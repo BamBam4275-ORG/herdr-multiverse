@@ -6,16 +6,33 @@
 # reaches the real `herdr` on PATH and produces a real pane, for both a
 # write-nothing role (Scout) and a role with its own git lane (Builder).
 #
-# Isolation, so a rehearsal run can never touch anything real:
+# THIS SCRIPT TOUCHES THE REAL FLEET. It is an operator tool, never a test:
+# nothing automated may run it, and it refuses to start unless the operator
+# opts in explicitly, twice over:
+#   - MV_LIVE_SMOKE=1 must be set in the environment, AND
+#   - --confirm-real-herdr must be passed on the command line.
+# It also refuses outright, before creating anything, whenever the test
+# guard MV_TEST_FORBID_REAL_HERDR is set (any value but empty or `0`, the
+# same rule as crates/mv-herdr/src/run.rs) -- scripts/test_plugin.py and
+# every `cargo` run set it -- so a test harness can never reach this
+# script's bare `herdr` calls even with both opt-ins present.
+#
+# Isolation, so a rehearsal run touches as little as possible:
 #   - A fresh `mktemp -d` sandbox holds a brand-new git repo (one commit)
 #     as the only registered project.
-#   - $HOME and $CLAUDE_CONFIG_DIR are left exactly as the caller's shell
-#     already has them — the `claude` seat this script dispatches needs
-#     its real login, and there is no sandboxed substitute for that.
+#   - The `claude` seat's CLAUDE_CONFIG_DIR points at a throwaway home
+#     inside the sandbox ($WORK/home/.claude) by default, so the seat's
+#     config writes never land in the operator's real ~/.claude. That seat
+#     starts logged out, so a default run proves dispatch reaches real
+#     Herdr and opens a pane but usually cannot finish the role's work.
+#     Pass --real-claude-config to opt in to the caller's real
+#     ${CLAUDE_CONFIG_DIR:-$HOME/.claude} (its real login) instead.
+#     $HOME itself is never changed, so the real `herdr` CLI still finds
+#     its own socket.
 #   - `$MULTIVERSE_CONFIG` and `$MULTIVERSE_STATE_DIR` point into the
 #     sandbox instead. `dispatch`'s own config loader never reads the
 #     global `--config` flag (it calls `resolve_config_path_from_env(None)`
-#     directly — see crates/mv-cli/src/commands/dispatch.rs's
+#     directly -- see crates/mv-cli/src/commands/dispatch.rs's
 #     `load_config`), so `--config` alone would silently fall through to
 #     whatever config the caller's environment already resolves. This
 #     script sets the env var (what dispatch actually reads) and still
@@ -30,7 +47,7 @@
 #     project's .multiverse.
 #   - The fleet halt marker lives under $MULTIVERSE_STATE_DIR
 #     (mv-cli/src/commands/halt.rs's state_dir_from_config), which this
-#     script points at a directory that has never existed before — so the
+#     script points at a directory that has never existed before -- so the
 #     operator's real halt (if any) cannot reach this run, and --force is
 #     never passed or needed. If dispatch refuses over a halt anyway, that
 #     is a real finding, not something to retry with --force.
@@ -38,31 +55,56 @@
 # POSIX sh only. Takes the binary as an argument; bakes in no real path.
 #
 # Usage:
-#   scripts/rehearsal/live_smoke.sh --bin PATH [--keep]
+#   MV_LIVE_SMOKE=1 scripts/rehearsal/live_smoke.sh --confirm-real-herdr \
+#       --bin PATH [--real-claude-config] [--keep]
 #
-#   --bin PATH   The `multiverse` binary to run (e.g.
-#                target/release/multiverse from a `cargo build --release
-#                -p mv-cli`).
-#   --keep       Do not delete the working temp dir on exit; print its
-#                path instead. Default is to always delete it. Does not
-#                affect the real-Herdr cleanup steps below, which always
-#                run when they apply.
+#   --confirm-real-herdr  Required. Confirms this run may dispatch through
+#                         the real `herdr` on PATH (with MV_LIVE_SMOKE=1).
+#   --bin PATH            The `multiverse` binary to run (e.g.
+#                         target/release/multiverse from a `cargo build
+#                         --release -p mv-cli`).
+#   --real-claude-config  Point the seat at the caller's real Claude config
+#                         dir instead of the sandbox's throwaway home.
+#   --keep                Do not delete the working temp dir on exit; print
+#                         its path instead. Default is to always delete it.
+#                         Does not affect the real-Herdr cleanup steps
+#                         below, which always run when they apply.
 
 set -eu
 
 BIN=""
 KEEP=0
+CONFIRMED=0
+REAL_CLAUDE_CONFIG=0
+USAGE="usage: MV_LIVE_SMOKE=1 $0 --confirm-real-herdr --bin PATH [--real-claude-config] [--keep]"
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --bin) BIN="$2"; shift 2 ;;
+        --bin)
+            [ $# -ge 2 ] || { echo "$USAGE" >&2; exit 2; }
+            BIN="$2"; shift 2 ;;
         --keep) KEEP=1; shift ;;
+        --confirm-real-herdr) CONFIRMED=1; shift ;;
+        --real-claude-config) REAL_CLAUDE_CONFIG=1; shift ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
 
+# Fail closed before anything is created: the test guard wins over every
+# opt-in, then both opt-ins are required.
+forbid_real_herdr=$(printf '%s' "${MV_TEST_FORBID_REAL_HERDR:-}" | tr -d ' \t\r\n')
+if [ -n "$forbid_real_herdr" ] && [ "$forbid_real_herdr" != 0 ]; then
+    echo "live_smoke: refusing to run: MV_TEST_FORBID_REAL_HERDR is set, and this script dispatches through the real herdr on PATH" >&2
+    exit 2
+fi
+if [ "${MV_LIVE_SMOKE:-}" != 1 ] || [ "$CONFIRMED" -ne 1 ]; then
+    echo "live_smoke: refusing to run: this touches the real Herdr fleet; set MV_LIVE_SMOKE=1 and pass --confirm-real-herdr" >&2
+    echo "$USAGE" >&2
+    exit 2
+fi
+
 if [ -z "$BIN" ]; then
-    echo "usage: $0 --bin PATH [--keep]" >&2
+    echo "$USAGE" >&2
     exit 2
 fi
 if [ ! -x "$BIN" ]; then
@@ -104,11 +146,18 @@ echo "Throwaway project for scripts/rehearsal/live_smoke.sh. Safe to delete." > 
 git -C "$SANDBOX_REPO" add README.md
 git -C "$SANDBOX_REPO" commit -q -m "Initial commit"
 
-# --- isolated config and state; real $HOME/$CLAUDE_CONFIG_DIR ----------
+# --- isolated config and state; sandbox Claude home unless opted out ----
 STATE_DIR="$WORK/state"
 mkdir -p "$STATE_DIR"
 
-REAL_CLAUDE_CONFIG_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+if [ "$REAL_CLAUDE_CONFIG" -eq 1 ]; then
+    SEAT_CLAUDE_CONFIG_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+    note "seat uses the caller's real Claude config dir (--real-claude-config)"
+else
+    SEAT_CLAUDE_CONFIG_DIR="$WORK/home/.claude"
+    mkdir -p "$SEAT_CLAUDE_CONFIG_DIR"
+    note "seat uses a throwaway Claude config dir: $SEAT_CLAUDE_CONFIG_DIR (pass --real-claude-config for the real login)"
+fi
 
 CONFIG="$WORK/config.toml"
 cat > "$CONFIG" <<EOF
@@ -117,7 +166,7 @@ max_concurrent = 1
 [accounts.claude-sandbox]
 kind = "claude"
 config_dir_var = "CLAUDE_CONFIG_DIR"
-config_dir = "$REAL_CLAUDE_CONFIG_DIR"
+config_dir = "$SEAT_CLAUDE_CONFIG_DIR"
 pool = "claude:sandbox"
 available = true
 command = "claude"

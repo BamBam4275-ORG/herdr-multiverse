@@ -112,15 +112,19 @@ list_projects() {
     ' "$CONFIG_DIR/config.toml"
 }
 
-PROJECT_PAIRS=$(list_projects)
-if [ -z "$PROJECT_PAIRS" ]; then
+# One key:abspath record per line, kept in a sandbox-owned file and read
+# back one whole line at a time (`while IFS= read -r`), never word-split:
+# a configured path such as "/srv/project with spaces" stays one record.
+PROJECTS_FILE="$WORK/map/projects.txt"
+list_projects >"$PROJECTS_FILE"
+if [ ! -s "$PROJECTS_FILE" ]; then
     echo "no [projects.*] path entries found in $CONFIG_DIR/config.toml" >&2
     exit 2
 fi
 
 echo "copying project .multiverse dirs (read-only source, worktrees/ contents listed not copied)..." >&2
 : >"$WORK/map/mapping.txt"
-for pair in $PROJECT_PAIRS; do
+while IFS= read -r pair <&3; do
     key=${pair%%:*}
     src=${pair#*:}
     if [ ! -d "$src" ]; then
@@ -130,7 +134,7 @@ for pair in $PROJECT_PAIRS; do
     dest="$WORK/projects/$key"
     copy_project "$src" "$dest"
     echo "$src=$dest" >>"$WORK/map/mapping.txt"
-done
+done 3<"$PROJECTS_FILE"
 
 mkdir -p "$WORK/projects/_unmapped/.multiverse"
 
@@ -237,14 +241,15 @@ note "== multiverse tasks (every configured project, named explicitly) =="
 # Naming every project explicitly resolves each root from the already-
 # migrated, already-rewritten sandbox config instead, which is what this
 # rehearsal is supposed to exercise.
-TASK_PROJECT_NAMES=""
-for pair in $PROJECT_PAIRS; do
+# One argv entry per project name, collected in "$@" so a name is never
+# word-split.
+set --
+while IFS= read -r pair <&3; do
     key=${pair%%:*}
     [ -d "$WORK/projects/$key" ] || continue
-    TASK_PROJECT_NAMES="$TASK_PROJECT_NAMES $key"
-done
-# shellcheck disable=SC2086 # intentional word-splitting: one argv entry per project name
-rc=$(run_step "tasks" tasks $TASK_PROJECT_NAMES --read-only)
+    set -- "$@" "$key"
+done 3<"$PROJECTS_FILE"
+rc=$(run_step "tasks" tasks "$@" --read-only)
 cat "$WORK/out/tasks.out"
 if [ "$rc" = "0" ]; then
     ok "tasks exited 0"
@@ -298,7 +303,7 @@ else
 fi
 
 note "== multiverse worktrees <path>, once per project (no --prune) =="
-for pair in $PROJECT_PAIRS; do
+while IFS= read -r pair <&3; do
     key=${pair%%:*}
     [ -d "$WORK/projects/$key" ] || continue
     label="worktrees-$key"
@@ -309,7 +314,7 @@ for pair in $PROJECT_PAIRS; do
     else
         bad "$key: worktrees exited $rc (see $WORK/out/$label.out)"
     fi
-done
+done 3<"$PROJECTS_FILE"
 
 note ""
 if [ "$FAIL" -eq 0 ]; then

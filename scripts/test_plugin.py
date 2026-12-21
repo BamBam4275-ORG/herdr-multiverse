@@ -94,6 +94,9 @@ class PluginTests(unittest.TestCase):
             "HOME": self.temp.name,
             "SHELL": "/bin/true",
             "HERDR_BIN_PATH": str(fake_herdr),
+            # The same guard every cargo run sets: no script may fall back
+            # to a real herdr on PATH from inside this harness.
+            "MV_TEST_FORBID_REAL_HERDR": "1",
             "HERDR_PLUGIN_CONFIG_DIR": str(self.config),
             "HERDR_PLUGIN_STATE_DIR": str(self.state),
             "HERDR_PLUGIN_CONTEXT_JSON": json.dumps({"focused_pane_id": "w1:p1"}),
@@ -685,24 +688,53 @@ class PluginTests(unittest.TestCase):
             ["pane list", "plugin pane focus w99:p1"],
         )
 
-    def test_dashboard_falls_back_to_path_herdr_without_bin_path(self):
+    def _path_herdr_env(self):
+        """Env with no HERDR_BIN_PATH and the logging fake as `herdr` on PATH."""
         self._install_dashboard_herdr([])
         bindir = Path(self.temp.name) / "path-herdr"
-        bindir.mkdir()
+        bindir.mkdir(exist_ok=True)
         shutil.copy2(Path(self.env["HERDR_BIN_PATH"]), bindir / "herdr")
         env = self.env.copy()
         env.pop("HERDR_BIN_PATH")
         env["PATH"] = str(bindir) + os.pathsep + env["PATH"]
-        result = self._run_dashboard(env)
+        return env
+
+    def test_dashboard_falls_back_to_path_herdr_without_bin_path(self):
+        # Production behaviour: a real install finds Herdr on PATH when
+        # HERDR_BIN_PATH is absent, as long as the test guard is off.
+        for guard in (None, "", "0", " 0 "):
+            with self.subTest(guard=guard):
+                env = self._path_herdr_env()
+                env.pop("MV_TEST_FORBID_REAL_HERDR")
+                if guard is not None:
+                    env["MV_TEST_FORBID_REAL_HERDR"] = guard
+                result = self._run_dashboard(env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("opening multiverse dashboard", result.stdout)
+                self.assertEqual(
+                    self._herdr_argv_log(),
+                    [
+                        "pane list",
+                        "plugin pane open --plugin multiverse --entrypoint dashboard",
+                    ],
+                )
+
+    def test_dashboard_refuses_bare_herdr_under_test_guard(self):
+        # Mirrors mv-herdr's run.rs: any guard value but empty/`0` refuses
+        # the bare `herdr` token before a single Herdr call.
+        for guard in ("1", " 1 ", "yes"):
+            with self.subTest(guard=guard):
+                env = self._path_herdr_env()
+                env["MV_TEST_FORBID_REAL_HERDR"] = guard
+                result = self._run_dashboard(env)
+                self.assertEqual(result.returncode, 3, result.stdout)
+                self.assertIn("MV_TEST_FORBID_REAL_HERDR", result.stderr)
+                self.assertEqual(self._herdr_argv_log(), [])
+        # A HERDR_BIN_PATH fake is still used while the guard is set.
+        self._install_dashboard_herdr([])
+        result = self._run_dashboard()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("opening multiverse dashboard", result.stdout)
-        self.assertEqual(
-            self._herdr_argv_log(),
-            [
-                "pane list",
-                "plugin pane open --plugin multiverse --entrypoint dashboard",
-            ],
-        )
+        self.assertEqual(self._herdr_argv_log()[0], "pane list")
 
     def test_reconcile_events_wake_status_file_gated_reconcile(self):
         log = self.state / "event-argv.jsonl"
@@ -911,6 +943,79 @@ class PluginTests(unittest.TestCase):
                     1,
                 )
 
+        # 4c. The debounce stamp is serialized by a per-task lock file. A
+        #     lock held by a live process suppresses the wake (and is left
+        #     alone); a lock whose pid is gone is stale and is replaced; and
+        #     concurrent events for one task reconcile exactly once. With a
+        #     60s window every later lock holder sees the first holder's
+        #     stamp, so "exactly one" holds for any interleaving.
+        stamp_dir = self.state / "reconcile-event"
+        stamp = stamp_dir / "task-20261204-critic-aaaaaa.stamp"
+        lock = stamp_dir / "task-20261204-critic-aaaaaa.stamp.lock"
+        slow = {"MULTIVERSE_RECONCILE_DEBOUNCE_SECONDS": "60"}
+        status_idle = {
+            "event": "pane.agent_status_changed",
+            "data": {"pane_id": "w1:p7", "agent_status": "idle"},
+        }
+
+        def reset_stamp():
+            stamp.unlink(missing_ok=True)
+            lock.unlink(missing_ok=True)
+            clear_calls()
+
+        reset_stamp()
+        stamp_dir.mkdir(exist_ok=True)
+        lock.write_text(f"{os.getpid()}\n")
+        result = fire("pane.agent_status_changed", status_idle, extra_env=slow)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([c for c in read_calls() if "--reconcile" in c["argv"]], [])
+        self.assertEqual(lock.read_text(), f"{os.getpid()}\n")
+        self.assertFalse(stamp.exists())
+
+        reset_stamp()
+        dead = subprocess.Popen(["/bin/sh", "-c", "exit 0"])
+        dead.wait()
+        lock.write_text(f"{dead.pid}\n")
+        result = fire("pane.agent_status_changed", status_idle, extra_env=slow)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            [c["argv"] for c in read_calls() if "--reconcile" in c["argv"]],
+            [["tasks", "--reconcile", "--", "sandbox"]],
+        )
+        self.assertFalse(lock.exists())
+        self.assertTrue(stamp.exists())
+
+        reset_stamp()
+        procs = []
+        for i in range(6):
+            env = self.env.copy()
+            env.pop("HERDR_PLUGIN_CONTEXT_JSON", None)
+            event_name = "pane.exited" if i % 2 else "pane.agent_status_changed"
+            payload = (
+                {"event": "pane.exited", "data": {"pane_id": "w1:p7"}}
+                if i % 2
+                else status_idle
+            )
+            env["HERDR_PLUGIN_EVENT"] = event_name
+            env["HERDR_PLUGIN_EVENT_JSON"] = json.dumps(payload)
+            env.update(slow)
+            procs.append(subprocess.Popen(
+                self._event(event_name)["command"], cwd=self.root, env=env,
+                text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ))
+        for proc in procs:
+            _, err = proc.communicate(timeout=60)
+            self.assertEqual(proc.returncode, 0, err)
+        self.assertEqual(
+            [c["argv"] for c in read_calls() if "--reconcile" in c["argv"]],
+            [["tasks", "--reconcile", "--", "sandbox"]],
+        )
+        self.assertEqual(
+            len([c for c in read_calls() if "--write" in c["argv"]]), 1
+        )
+        self.assertFalse(lock.exists())
+        self.assertEqual(sorted(p.name for p in stamp_dir.glob("*.lock*")), [])
+
         # 5. Missing config/binary is a quiet no-op (never bootstraps);
         #    invalid plugin dir env exits 3; script never passes --yes.
         self.assertNotIn("--yes", (REPO / "scripts/reconcile-event.sh").read_text())
@@ -924,6 +1029,174 @@ class PluginTests(unittest.TestCase):
         result = fire("pane.exited", {"pane_id": "w1:p7"})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("unexpected bootstrap", result.stderr)
+
+    # Rehearsal scripts. Each run here is refused before it creates
+    # anything, or runs only against fakes inside this test's own temp dir.
+
+    def _rehearsal_env(self):
+        tmp = Path(self.temp.name) / "rehearsal-tmp"
+        tmp.mkdir(exist_ok=True)
+        env = self.env.copy()
+        env["TMPDIR"] = str(tmp)
+        return env, tmp
+
+    def _write_script(self, path, body):
+        path.write_text("#!/bin/sh\n" + body)
+        path.chmod(0o755)
+        return path
+
+    def test_live_smoke_fails_closed_without_opt_in_or_under_test_guard(self):
+        script = REPO / "scripts/rehearsal/live_smoke.sh"
+        trap_dir = Path(self.temp.name) / "live-trap"
+        trap_dir.mkdir()
+        trap_log = Path(self.temp.name) / "live-trap.log"
+        for name in ("herdr", "claude", "git"):
+            self._write_script(
+                trap_dir / name,
+                f"printf '%s %s\\n' {name} \"$*\" >> {shlex.quote(str(trap_log))}\nexit 96\n",
+            )
+        bin_log = Path(self.temp.name) / "live-bin.log"
+        fake_bin = self._write_script(
+            Path(self.temp.name) / "live-multiverse",
+            f"printf '%s\\n' \"$*\" >> {shlex.quote(str(bin_log))}\nexit 0\n",
+        )
+        base, tmp = self._rehearsal_env()
+        base["PATH"] = str(trap_dir) + os.pathsep + base["PATH"]
+        base.pop("HERDR_BIN_PATH")
+        base.pop("MV_TEST_FORBID_REAL_HERDR")
+        confirmed = ["--confirm-real-herdr", "--bin", str(fake_bin)]
+        for label, extra, args, needle in (
+            (
+                "test guard beats both opt-ins",
+                {"MV_TEST_FORBID_REAL_HERDR": "1", "MV_LIVE_SMOKE": "1"},
+                confirmed,
+                "MV_TEST_FORBID_REAL_HERDR",
+            ),
+            ("no MV_LIVE_SMOKE", {}, confirmed, "MV_LIVE_SMOKE=1"),
+            ("MV_LIVE_SMOKE=0", {"MV_LIVE_SMOKE": "0"}, confirmed, "MV_LIVE_SMOKE=1"),
+            (
+                "no confirmation flag",
+                {"MV_LIVE_SMOKE": "1"},
+                ["--bin", str(fake_bin)],
+                "--confirm-real-herdr",
+            ),
+        ):
+            with self.subTest(case=label):
+                env = base.copy()
+                env.update(extra)
+                result = subprocess.run(
+                    [str(script), *args], cwd=self.temp.name, env=env,
+                    text=True, capture_output=True, check=False,
+                )
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("refusing to run", result.stderr)
+                self.assertIn(needle, result.stderr)
+                self.assertFalse(
+                    trap_log.exists(), trap_log.read_text() if trap_log.exists() else ""
+                )
+                self.assertFalse(bin_log.exists())
+                self.assertEqual(list(tmp.iterdir()), [])
+
+    def test_rehearsal_fake_herdr_must_resolve_inside_checkout_under_test_guard(self):
+        outside_dir = tempfile.TemporaryDirectory(prefix="mv-outside-herdr-")
+        self.addCleanup(outside_dir.cleanup)
+        outside = self._write_script(
+            Path(outside_dir.name) / "herdr", "echo outside-herdr-ran >&2\nexit 96\n"
+        )
+        linked = Path(self.temp.name) / "linked-herdr"
+        linked.symlink_to(outside)
+        not_checkout = Path(self.temp.name) / "not-a-checkout"
+        not_checkout.mkdir()
+        (not_checkout / "herdr-plugin.toml").write_text("# fixture\n")
+        config_dir = Path(self.temp.name) / "fleet-config"
+        config_dir.mkdir()
+        (config_dir / "config.toml").write_text("# fixture\n")
+        fake_rust = self._write_script(
+            Path(self.temp.name) / "rehearsal-multiverse", "echo rust-ran >&2\nexit 95\n"
+        )
+        missing_python_repo = Path(self.temp.name) / "no-python-reference"
+        env, tmp = self._rehearsal_env()
+        # Keep git from finding this checkout above the fixture: a guard
+        # regression must stop at `git archive`, never build a plugin root.
+        env["GIT_CEILING_DIRECTORIES"] = self.temp.name
+        rehearsal = REPO / "scripts/rehearsal"
+        for fake in (outside, linked):
+            for name, args in (
+                ("simulate-plugin-install.sh", [not_checkout, fake]),
+                ("cutover.sh", [config_dir, fake_rust, fake]),
+                (
+                    "read_parity.sh",
+                    [self.temp.name, config_dir, missing_python_repo, fake_rust, fake],
+                ),
+                (
+                    "write_parity.sh",
+                    [self.temp.name, config_dir, missing_python_repo, fake_rust, fake],
+                ),
+            ):
+                with self.subTest(script=name, fake=fake.name):
+                    result = subprocess.run(
+                        [str(rehearsal / name), *map(str, args)], cwd=self.temp.name,
+                        env=env, text=True, capture_output=True, check=False,
+                    )
+                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                    self.assertIn("refusing fake-herdr binary", result.stderr)
+                    self.assertNotIn("outside-herdr-ran", result.stderr)
+                    self.assertNotIn("rust-ran", result.stderr)
+                    self.assertEqual(list(tmp.iterdir()), [])
+
+    def test_cutover_rehearsal_keeps_project_path_with_spaces_whole(self):
+        if shutil.which("rsync") is None:
+            self.skipTest("rsync is not available")
+        base = Path(self.temp.name)
+        spaced = base / "project with spaces"
+        plain = base / "plain"
+        for project in (spaced, plain):
+            (project / ".multiverse").mkdir(parents=True)
+            (project / ".multiverse/routing.log").write_text("")
+        config_dir = base / "fleet-config"
+        config_dir.mkdir()
+        (config_dir / "config.toml").write_text(
+            f"[projects.spaced]\npath = {json.dumps(str(spaced))}\n\n"
+            f"[projects.plain]\npath = {json.dumps(str(plain))}\n"
+        )
+        log = base / "rehearsal-calls.log"
+        # Fake multiverse: `start <key>` makes one Herdr call through the
+        # rehearsal's logging wrapper and reports whether the copied config
+        # maps <key> to its sandbox copy (only true when the project was
+        # copied whole).
+        fake_rust = self._write_script(
+            base / "rehearsal-multiverse",
+            f"printf '%s\\n' \"$*\" >> {shlex.quote(str(log))}\n"
+            'if [ "${1:-}" = start ]; then\n'
+            '    "$HERDR_BIN_PATH" pane list >/dev/null\n'
+            '    if grep -qF "\\"${HOME%/home}/projects/$2\\"" '
+            '"$HOME/.config/multiverse/config.toml"; then\n'
+            '        echo "mapped: $2"\n'
+            "    fi\n"
+            '    echo "  handoff: fake $2"\n'
+            "fi\n"
+            "exit 0\n",
+        )
+        # Inside this checkout, so the test guard in self.env accepts it.
+        fake_herdr = self._write_script(base / "rehearsal-fake-herdr", "echo '{}'\n")
+        env, tmp = self._rehearsal_env()
+        result = subprocess.run(
+            [
+                str(REPO / "scripts/rehearsal/cutover.sh"),
+                str(config_dir), str(fake_rust), str(fake_herdr),
+            ],
+            cwd=base, env=env, text=True, capture_output=True, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("WARNING", result.stderr)
+        self.assertIn("mapped: spaced", result.stdout)
+        self.assertIn("mapped: plain", result.stdout)
+        self.assertIn("PASS: spaced: 1 Herdr call(s) recorded in the transcript", result.stdout)
+        self.assertIn("overall: PASS", result.stdout)
+        calls = log.read_text().splitlines()
+        self.assertIn("start spaced", calls)
+        self.assertIn("start plain", calls)
+        self.assertEqual(list(tmp.iterdir()), [])
 
     def test_reconcile_events_with_real_cli_and_isolated_herdr(self):
         cli = self._require_multiverse_bin("check real event reconcile")
