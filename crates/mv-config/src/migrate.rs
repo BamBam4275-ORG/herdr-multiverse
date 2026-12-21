@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use toml_edit::{DocumentMut, Item, Key, Table, Value};
+use toml_edit::{DocumentMut, Item, Key, TableLike, Value};
 
 use crate::error::ConfigError;
 use crate::roles::Role;
@@ -76,29 +76,29 @@ impl MigrationReport {
 /// just because one key in the table got renamed (finding 5: the
 /// previous version appended every rename to the end of its table,
 /// which silently reordered every sibling declared after it on every
-/// run). A key already spelled the current way is left alone, so
+/// run). Regular tables, inline tables and dotted keys are supported at
+/// every schema level above. A key already spelled the current way is left alone, so
 /// running this twice is a no-op the second time.
 pub fn migrate_role_keys(doc: &mut DocumentMut) -> MigrationReport {
     let mut report = MigrationReport::default();
 
-    if let Some(roles) = doc.get_mut("roles").and_then(Item::as_table_mut) {
+    if let Some(roles) = doc.get_mut("roles") {
         rename_role_keys_in(roles, "roles", &mut report);
     }
 
     // `roster.toml`'s shape: `[chains]` at the document root.
-    if let Some(chains) = doc.get_mut("chains").and_then(Item::as_table_mut) {
+    if let Some(chains) = doc.get_mut("chains") {
         rename_role_keys_in(chains, "chains", &mut report);
     }
 
     // The global config's shape: `[projects.<name>.chains]`.
-    if let Some(projects) = doc.get_mut("projects").and_then(Item::as_table_mut) {
+    if let Some(projects) = doc.get_mut("projects").and_then(Item::as_table_like_mut) {
         let project_names: Vec<String> = projects.iter().map(|(k, _)| k.to_string()).collect();
         for name in project_names {
             let chains = projects
                 .get_mut(&name)
-                .and_then(Item::as_table_mut)
-                .and_then(|project| project.get_mut("chains"))
-                .and_then(Item::as_table_mut);
+                .and_then(Item::as_table_like_mut)
+                .and_then(|project| project.get_mut("chains"));
             if let Some(chains) = chains {
                 rename_role_keys_in(chains, &format!("projects.{name}.chains"), &mut report);
             }
@@ -107,10 +107,10 @@ pub fn migrate_role_keys(doc: &mut DocumentMut) -> MigrationReport {
 
     // `[accounts.<name>].roles_allowed` names roles as array VALUES,
     // not keys — the one place in the schema that does.
-    if let Some(accounts) = doc.get_mut("accounts").and_then(Item::as_table_mut) {
+    if let Some(accounts) = doc.get_mut("accounts").and_then(Item::as_table_like_mut) {
         let account_names: Vec<String> = accounts.iter().map(|(k, _)| k.to_string()).collect();
         for name in account_names {
-            if let Some(account) = accounts.get_mut(&name).and_then(Item::as_table_mut) {
+            if let Some(account) = accounts.get_mut(&name).and_then(Item::as_table_like_mut) {
                 rename_roles_allowed_values_in(account, &name, &mut report);
             }
         }
@@ -119,7 +119,10 @@ pub fn migrate_role_keys(doc: &mut DocumentMut) -> MigrationReport {
     report
 }
 
-fn rename_role_keys_in(table: &mut Table, location: &str, report: &mut MigrationReport) {
+fn rename_role_keys_in(item: &mut Item, location: &str, report: &mut MigrationReport) {
+    let Some(table) = item.as_table_like_mut() else {
+        return;
+    };
     // Decide the renames first, exactly as before: a retired key with
     // no current-spelling sibling already present gets renamed; one
     // that does (a half-done hand edit) is left alone for a human to
@@ -142,7 +145,7 @@ fn rename_role_keys_in(table: &mut Table, location: &str, report: &mut Migration
     // (with the old key's own decor) where one applies. `Table::clear`
     // only empties the key-value map — the table's own header decor,
     // position, and implicit/dotted flags are separate fields and
-    // survive untouched.
+    // survive untouched, as do an inline table's decor and dotted flag.
     let order: Vec<String> = table.iter().map(|(k, _)| k.to_string()).collect();
     let entries: Vec<(Key, Item)> = order
         .iter()
@@ -155,20 +158,34 @@ fn rename_role_keys_in(table: &mut Table, location: &str, report: &mut Migration
         .collect();
 
     table.clear();
-    for (old_key, item) in entries {
-        match rename_for.get(old_key.get()) {
+    for (old_key, value) in entries {
+        let key = match rename_for.get(old_key.get()) {
             Some(&new) => {
-                let new_key = Key::new(new).with_leaf_decor(old_key.leaf_decor().clone());
-                table.insert_formatted(&new_key, item);
+                let new_key = Key::new(new)
+                    .with_leaf_decor(old_key.leaf_decor().clone())
+                    .with_dotted_decor(old_key.dotted_decor().clone());
                 report.renames.push(RoleKeyRename {
                     location: location.to_string(),
                     old_key: old_key.get().to_string(),
                     new_key: new.to_string(),
                 });
+                new_key
             }
-            None => {
-                table.insert_formatted(&old_key, item);
+            None => old_key,
+        };
+        // Use each table type's formatted insertion: TableLike's entry
+        // insertion does not keep all inline-key whitespace.
+        match item {
+            Item::Table(table) => {
+                table.insert_formatted(&key, value);
             }
+            Item::Value(Value::InlineTable(table)) => {
+                table.insert_formatted(
+                    &key,
+                    value.into_value().expect("inline table entry is a value"),
+                );
+            }
+            _ => unreachable!("as_table_like_mut accepted this item"),
         }
     }
 }
@@ -183,7 +200,7 @@ fn rename_role_keys_in(table: &mut Table, location: &str, report: &mut Migration
 /// both spellings is left alone rather than guessed at — a human
 /// needs to resolve that by hand, same as a half-renamed table would.
 fn rename_roles_allowed_values_in(
-    account: &mut Table,
+    account: &mut dyn TableLike,
     account_name: &str,
     report: &mut MigrationReport,
 ) {
@@ -630,6 +647,151 @@ pub fn migrate_file_and_project_rosters(
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn inline_tables_and_dotted_keys_change_only_retired_role_bytes() {
+        let fixtures = [
+            (
+                "# roles\nroles = { council = {}, 'fixer'   = { models = { default = 'fixer-model' } }, watcher = {} } # tail\n",
+                "# roles\nroles = { council = {}, builder   = { models = { default = 'fixer-model' } }, watcher = {} } # tail\n",
+                "roles",
+            ),
+            (
+                "roles = {  fixer . models = { default = 'fixer-model' }, council = {}  }\n",
+                "roles = {  builder . models = { default = 'fixer-model' }, council = {}  }\n",
+                "roles",
+            ),
+            (
+                "# dotted role\nroles .  fixer  . models = { default = 'fixer-model' } # tail\n",
+                "# dotted role\nroles .  builder  . models = { default = 'fixer-model' } # tail\n",
+                "roles",
+            ),
+            (
+                "# roster\nchains = { council = ['a'], fixer  = [ 'a',  'b' ], watcher = ['b'] } # tail\n",
+                "# roster\nchains = { council = ['a'], builder  = [ 'a',  'b' ], watcher = ['b'] } # tail\n",
+                "chains",
+            ),
+            (
+                "chains . fixer = [ 'a' ] # dotted roster\n",
+                "chains . builder = [ 'a' ] # dotted roster\n",
+                "chains",
+            ),
+            (
+                "[projects.x]\npath = '/home/op/code/x'\nchains = { fixer  = [ 'a' ], council = ['b'] } # tail\n",
+                "[projects.x]\npath = '/home/op/code/x'\nchains = { builder  = [ 'a' ], council = ['b'] } # tail\n",
+                "projects.x.chains",
+            ),
+            (
+                "[projects]\nx = { path = '/home/op/code/x', chains = { fixer = ['a'] } } # tail\n",
+                "[projects]\nx = { path = '/home/op/code/x', chains = { builder = ['a'] } } # tail\n",
+                "projects.x.chains",
+            ),
+            (
+                "projects = { x = { path = '/home/op/code/x', chains = { fixer = ['a'] } } }\n",
+                "projects = { x = { path = '/home/op/code/x', chains = { builder = ['a'] } } }\n",
+                "projects.x.chains",
+            ),
+            (
+                "projects . x . chains . fixer = [ 'a' ] # tail\n",
+                "projects . x . chains . builder = [ 'a' ] # tail\n",
+                "projects.x.chains",
+            ),
+            (
+                "projects = { x . chains . fixer = [ 'a' ] } # tail\n",
+                "projects = { x . chains . builder = [ 'a' ] } # tail\n",
+                "projects.x.chains",
+            ),
+            (
+                "[accounts]\na = { kind = 'codex', roles_allowed = [ 'fixer',  'council' ] } # tail\n",
+                "[accounts]\na = { kind = 'codex', roles_allowed = [ \"builder\",  'council' ] } # tail\n",
+                "accounts.a.roles_allowed",
+            ),
+            (
+                "accounts = { a = { kind = 'codex', roles_allowed = [ 'fixer',  'council' ] } }\n",
+                "accounts = { a = { kind = 'codex', roles_allowed = [ \"builder\",  'council' ] } }\n",
+                "accounts.a.roles_allowed",
+            ),
+            (
+                "accounts = { a . roles_allowed = [ 'fixer' ] } # tail\n",
+                "accounts = { a . roles_allowed = [ \"builder\" ] } # tail\n",
+                "accounts.a.roles_allowed",
+            ),
+            (
+                "accounts . a . roles_allowed = [\n # eligibility\n 'fixer', # keep this\n 'council',\n] # tail\n",
+                "accounts . a . roles_allowed = [\n # eligibility\n \"builder\", # keep this\n 'council',\n] # tail\n",
+                "accounts.a.roles_allowed",
+            ),
+        ];
+        for (input, expected, location) in fixtures {
+            for original in [input.to_string(), input.replace('\n', "\r\n")] {
+                let mut doc: DocumentMut = original.parse().unwrap();
+                let report = migrate_role_keys(&mut doc);
+                assert_eq!(
+                    report.renames,
+                    vec![RoleKeyRename {
+                        location: location.into(),
+                        old_key: "fixer".into(),
+                        new_key: "builder".into(),
+                    }],
+                    "{original}"
+                );
+                let rendered =
+                    render_migrated(Path::new("/home/op/config.toml"), &original, &doc).unwrap();
+                let expected = if original.contains("\r\n") {
+                    expected.replace('\n', "\r\n")
+                } else {
+                    expected.to_string()
+                };
+                assert_eq!(rendered.as_bytes(), expected.as_bytes(), "{original}");
+                assert!(migrate_role_keys(&mut doc).is_empty());
+                assert_eq!(
+                    render_migrated(Path::new("/home/op/config.toml"), &original, &doc).unwrap(),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn inline_tables_migrate_configs_that_the_loader_refuses() {
+        let fixtures = [
+            "roles = { fixer = { models = { codex = 'model' } } }\n",
+            "accounts = { a = { kind = 'codex', config_dir_var = 'CODEX_HOME', config_dir = '/home/op/.config/codex' } }\n[projects.x]\npath = '/home/op/code/x'\nchains = { fixer = ['a'] }\n",
+            "[accounts]\na = { kind = 'codex', config_dir_var = 'CODEX_HOME', config_dir = '/home/op/.config/codex', roles_allowed = ['fixer'] }\n",
+        ];
+        for input in fixtures {
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            fs::write(&path, input).unwrap();
+            let error = crate::load::load_config(&path).unwrap_err();
+            assert!(error.message().contains("retired role key"), "{error}");
+            let report = migrate_file(&path).unwrap();
+            assert_eq!(report.renames.len(), 1, "{input}");
+            assert_eq!(
+                fs::read_to_string(dir.path().join("config.toml.pre-rename")).unwrap(),
+                input
+            );
+            let migrated = fs::read_to_string(&path).unwrap();
+            assert!(!migrated.contains("fixer"));
+            crate::load::load_config(&path).unwrap();
+        }
+    }
+
+    #[test]
+    fn inline_tables_keep_collisions_and_unrelated_retired_words_untouched() {
+        for input in [
+            "roles = { fixer = {}, builder = {} }\n",
+            "chains = { fixer = ['a'], builder = ['b'] }\n",
+            "projects = { x = { chains = { fixer = ['a'], builder = ['b'] } } }\n",
+            "accounts = { a = { roles_allowed = ['fixer', 'builder'] } }\n",
+            "roles = { fixer.models = {}, builder.models = {} }\n",
+            "roles = { builder = { models = { fixer = 'fixer' } } }\nnotes = { fixer = 'fixer' }\n",
+        ] {
+            let mut doc: DocumentMut = input.parse().unwrap();
+            assert!(migrate_role_keys(&mut doc).is_empty(), "{input}");
+            assert_eq!(doc.to_string(), input);
+        }
+    }
 
     #[test]
     fn renames_a_retired_role_table_preserving_its_comment() {
