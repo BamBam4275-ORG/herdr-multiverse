@@ -3506,7 +3506,11 @@ fn run_with(
     let mut admission_store_errors = Vec::new();
     // Closing recovered automatic fences frees seats without starting work,
     // including on bare sweeps and while halted. Never persist a preview.
-    if !dry_run && !read_only {
+    if dry_run || read_only {
+        if let Err(error) = mv_state::breaker_store::load(&state_dir) {
+            admission_store_errors.push(super::board_data::admission_degraded_line(&error));
+        }
+    } else {
         let pools: HashSet<&str> = config.accounts.values().map(|a| a.pool.as_str()).collect();
         for pool in pools {
             if let Err(error) = mv_engine::breaker::pool_status_persisting(&state_dir, pool) {

@@ -985,11 +985,11 @@ fn warn_missing_dispatch_tickets(
 }
 
 fn snapshot_seat_caps(config: &Config, state_dir: &Path) -> Result<BTreeMap<String, u32>, Failure> {
+    let state = mv_state::seatstate_store::load(state_dir)
+        .map_err(|error| Failure::Operation(error.to_string()))?;
     let mut caps = BTreeMap::new();
     for seat in config.accounts.keys() {
-        if let Some(cap) = mv_engine::seatstate::get_cap(state_dir, seat)
-            .map_err(|error| Failure::Operation(error.to_string()))?
-        {
+        if let Some(cap) = state.get(seat).and_then(|entry| entry.cap) {
             if cap >= 1 && mv_core::id::is_valid_identifier(seat) {
                 caps.insert(seat.clone(), cap);
             }
@@ -1282,6 +1282,12 @@ fn run_upgrade_prep_with(args: &ArgMatches, timeout_arg_id: &str) -> Result<(), 
     // runs on `--dry-run`, without touching the lock file).
     let existing_manifest_preview = check_existing_manifest(&state_dir)?;
 
+    // Refuse damaged admission stores before halting or writing a manifest.
+    // Keep this snapshot so no later seat-state read can refuse after halt.
+    let seat_caps = snapshot_seat_caps(&config, &state_dir)?;
+    mv_state::breaker_store::load(&state_dir)
+        .map_err(|error| Failure::Operation(error.to_string()))?;
+
     let mut herdr = ProcessHerdr;
     let fleet = FleetState::fetch(&mut herdr, true).map_err(|message| {
         eprintln!("{message}");
@@ -1397,7 +1403,7 @@ fn run_upgrade_prep_with(args: &ArgMatches, timeout_arg_id: &str) -> Result<(), 
 
     let fleet_snapshot = FleetSnapshot {
         max_concurrent: config.max_concurrent,
-        seat_caps: snapshot_seat_caps(&config, &state_dir)?,
+        seat_caps,
         halt_reason: halt_plan.halt_reason.clone(),
         halt_owned_by_prep: halt_plan.halt_owned_by_prep,
         halt_owner_token: halt_plan.halt_owner_token.clone(),
