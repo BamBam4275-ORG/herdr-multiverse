@@ -33,14 +33,45 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
 /// Create `path` atomically at mode `0600`, refusing any existing entry,
 /// including a dangling symlink. `write` fills a same-directory temporary
 /// file; an error drops that file without publishing it. After chmod and
-/// fsync, a no-replace rename publishes the complete inode on Linux/macOS;
-/// other targets use hard link and unlink. The directory is then synced.
+/// fsync, a no-replace rename publishes the complete inode on Linux/macOS.
+/// If unsupported, or on other targets, hard link and unlink publish it
+/// without replacing an existing entry. The directory is then synced.
 ///
 /// The parent directory must exist. An error after publication can leave a
 /// complete destination, but never a partially written one.
 pub fn write_atomic_new(
     path: &Path,
     write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    write_atomic_new_with_publish(path, write, rename_new, |from, to| fs::hard_link(from, to))
+}
+
+fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    {
+        use rustix::fs::{renameat_with, RenameFlags, CWD};
+        Ok(renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)?)
+    }
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+    {
+        let _ = (from, to);
+        Err(rustix::io::Errno::NOSYS.into())
+    }
+}
+
+fn publish_unsupported(error: &io::Error) -> bool {
+    use rustix::io::Errno;
+    [Errno::INVAL, Errno::NOTSUP, Errno::OPNOTSUPP, Errno::NOSYS]
+        .iter()
+        .any(|errno| error.raw_os_error() == Some(errno.raw_os_error()))
+}
+
+/// Publication callbacks let tests force unsupported filesystem operations.
+fn write_atomic_new_with_publish(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+    rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+    link: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
     let dir = path.parent().ok_or_else(|| {
         io::Error::new(
@@ -56,19 +87,30 @@ pub fn write_atomic_new(
     fault(Step::Sync)?;
     tmp.as_file().sync_all()?;
     fault(Step::Rename)?;
-    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
-    {
-        use rustix::fs::{renameat_with, RenameFlags, CWD};
-        // Do not fall back to link/unlink on these targets: scratch readers
-        // reject multiple hard links, including one left by a crash between
-        // publication and unlinking the temporary name.
-        renameat_with(CWD, tmp.path(), CWD, path, RenameFlags::NOREPLACE)?;
-        drop(tmp);
-    }
-    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
-    {
-        fs::hard_link(tmp.path(), path)?;
-        tmp.close()?;
+    match rename(tmp.path(), path) {
+        Ok(()) => drop(tmp),
+        Err(error) if publish_unsupported(&error) => {
+            // A hard link publishes the complete inode and refuses every
+            // existing destination (including dangling symlinks). Unlink the
+            // temporary name before syncing the directory. A crash between
+            // link and unlink can leave two names; scratch readers then
+            // conservatively refuse that inode rather than read partial data.
+            link(tmp.path(), path).map_err(|error| {
+                if publish_unsupported(&error) {
+                    io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        format!(
+                            "filesystem can't publish {} without replacing: {error}",
+                            path.display()
+                        ),
+                    )
+                } else {
+                    error
+                }
+            })?;
+            tmp.close()?;
+        }
+        Err(error) => return Err(error),
     }
     fault(Step::FsyncDir)?;
     fsync_dir(dir)
@@ -585,6 +627,137 @@ mod tests {
         assert_eq!(fs::read_link(&path).unwrap(), nowhere);
         assert!(!nowhere.exists());
         assert_eq!(entries(&root), vec![std::ffi::OsString::from("state.json")]);
+    }
+
+    #[test]
+    fn write_atomic_new_falls_back_when_rename_is_unsupported() {
+        use rustix::io::Errno;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        for errno in [Errno::INVAL, Errno::NOTSUP, Errno::OPNOTSUPP, Errno::NOSYS] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+            let path = root.join("state.json");
+            let synced_root = root.clone();
+            with_fault(
+                move |step| {
+                    if step == Step::FsyncDir {
+                        assert_eq!(
+                            entries(&synced_root),
+                            vec![std::ffi::OsString::from("state.json")]
+                        );
+                        assert_eq!(
+                            fs::metadata(synced_root.join("state.json"))
+                                .unwrap()
+                                .nlink(),
+                            1
+                        );
+                    }
+                    Ok(())
+                },
+                || {
+                    write_atomic_new_with_publish(
+                        &path,
+                        |file| {
+                            assert!(!path.exists());
+                            io::Write::write_all(file, b"whole")
+                        },
+                        |_, _| Err(errno.into()),
+                        |from, to| fs::hard_link(from, to),
+                    )
+                    .unwrap();
+                },
+            );
+            assert_eq!(fs::read(&path).unwrap(), b"whole");
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(entries(&root), vec![std::ffi::OsString::from("state.json")]);
+        }
+    }
+
+    #[test]
+    fn write_atomic_new_fallback_refuses_existing_entries_without_temps() {
+        use rustix::io::Errno;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = root.join("state.json");
+        let nowhere = root.join("nowhere");
+        for symlink in [false, true] {
+            if symlink {
+                fs::remove_file(&path).unwrap();
+                std::os::unix::fs::symlink(&nowhere, &path).unwrap();
+            } else {
+                fs::write(&path, b"old").unwrap();
+            }
+            let error = write_atomic_new_with_publish(
+                &path,
+                |file| io::Write::write_all(file, b"new"),
+                |_, _| Err(Errno::INVAL.into()),
+                |from, to| fs::hard_link(from, to),
+            )
+            .unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(Errno::EXIST.raw_os_error()));
+            if symlink {
+                assert_eq!(fs::read_link(&path).unwrap(), nowhere);
+                assert!(!nowhere.exists());
+            } else {
+                assert_eq!(fs::read(&path).unwrap(), b"old");
+            }
+            assert_eq!(entries(&root), vec![std::ffi::OsString::from("state.json")]);
+        }
+    }
+
+    #[test]
+    fn write_atomic_new_reports_unsupported_publish_with_path() {
+        use rustix::io::Errno;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = root.join("state.json");
+        for errno in [Errno::INVAL, Errno::NOTSUP, Errno::OPNOTSUPP, Errno::NOSYS] {
+            let error = write_atomic_new_with_publish(
+                &path,
+                |file| io::Write::write_all(file, b"whole"),
+                |_, _| Err(Errno::INVAL.into()),
+                |_, _| Err(errno.into()),
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+            let message = error.to_string();
+            assert!(message.contains(path.to_str().unwrap()), "{message}");
+            assert!(message.contains("filesystem can't publish"), "{message}");
+            assert!(message.contains("without replacing"), "{message}");
+            assert!(entries(&root).is_empty());
+        }
+    }
+
+    #[test]
+    fn write_atomic_new_does_not_fall_back_for_other_rename_errors() {
+        use rustix::io::Errno;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        for errno in [Errno::EXIST, Errno::ACCESS, Errno::IO] {
+            let error = write_atomic_new_with_publish(
+                &root.join("state.json"),
+                |file| io::Write::write_all(file, b"whole"),
+                |_, _| Err(errno.into()),
+                |_, _| panic!("unexpected hard-link fallback for {errno}"),
+            )
+            .unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(errno.raw_os_error()));
+            assert!(entries(&root).is_empty());
+        }
     }
 
     #[test]
