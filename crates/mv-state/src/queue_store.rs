@@ -469,6 +469,8 @@ impl QueueStore {
     /// to a private sidecar first; failed writes or syncs roll back.
     /// Before appending, a file over 4 MiB replaces `telemetry.jsonl.1`;
     /// the rename and fresh current file are synced to the directory.
+    /// A non-regular archive is left alone with a warning; the current
+    /// file keeps growing until the archive is moved aside.
     pub fn append_telemetry(&self, event: &TelemetryEvent) -> Result<(), StoreError> {
         self.append_telemetry_with_limit(event, TELEMETRY_ROTATE_BYTES)
     }
@@ -487,9 +489,39 @@ impl QueueStore {
         let path = telemetry_path(&self.state_dir);
         match fs::metadata(&path) {
             Ok(metadata) if metadata.len() > rotate_bytes => {
-                fs::rename(&path, telemetry_previous_path(&self.state_dir))?;
-                mv_core::atomic::fsync_dir(parent(&path))?;
-                mv_core::atomic::write_atomic(&path, b"")?;
+                let previous = telemetry_previous_path(&self.state_dir);
+                let rotate = match fs::symlink_metadata(&previous) {
+                    Ok(metadata) if !metadata.is_file() => {
+                        eprintln!(
+                            "queue telemetry: cannot rotate: {} is not a regular file; move it aside",
+                            previous.display()
+                        );
+                        false
+                    }
+                    Ok(_) => true,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+                    Err(error) => return Err(error.into()),
+                };
+                if rotate {
+                    let mut file = OpenOptions::new().read(true).append(true).open(&path)?;
+                    crate::log::recover_unterminated_tail(
+                        &mut file,
+                        &path,
+                        metadata.len(),
+                        crate::log::AppendKind::QueueTelemetry,
+                    )
+                    .map_err(|error| match error {
+                        crate::log::LogError::Io(error) => error,
+                        error => io::Error::other(error),
+                    })?;
+                    // Recovery may have completed a JSON object by adding
+                    // its newline; sync that before publishing the archive.
+                    file.sync_data()?;
+                    drop(file);
+                    fs::rename(&path, &previous)?;
+                    mv_core::atomic::fsync_dir(parent(&path))?;
+                    mv_core::atomic::write_atomic(&path, b"")?;
+                }
             }
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -1256,6 +1288,144 @@ mod tests {
     }
 
     #[test]
+    fn telemetry_rotation_quarantines_torn_tail_before_archiving() {
+        let _ = crate::log::take_torn_warnings();
+        let dir = mv_core::test_support::private_tempdir();
+        let store = store(dir.path());
+        let path = telemetry_path(dir.path());
+        let previous = telemetry_previous_path(dir.path());
+        let event = telemetry_event();
+        store.append_telemetry(&event).unwrap();
+        let complete = fs::read(&path).unwrap();
+        let fragment = b"{\"at\":\"torn-\xff";
+        let mut bytes = complete.clone();
+        bytes.extend_from_slice(fragment);
+        fs::write(&path, &bytes).unwrap();
+
+        store.append_telemetry_with_limit(&event, 0).unwrap();
+
+        assert_eq!(fs::read(&previous).unwrap(), complete);
+        let archived = QueueStore::read_telemetry_file_checked(previous).unwrap();
+        assert_eq!(archived.events, std::slice::from_ref(&event));
+        assert!(archived.warning().is_none());
+        assert_eq!(
+            store.read_telemetry().unwrap(),
+            std::slice::from_ref(&event)
+        );
+        let sidecars: Vec<_> = fs::read_dir(queue_dir(dir.path()))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("telemetry.jsonl.torn-")
+            })
+            .collect();
+        assert_eq!(sidecars.len(), 1);
+        assert_eq!(fs::read(&sidecars[0]).unwrap(), fragment);
+        assert_eq!(
+            fs::metadata(&sidecars[0]).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let warnings = crate::log::take_torn_warnings();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains(&sidecars[0].display().to_string()));
+    }
+
+    const ROTATION_HELPER_STATE: &str = "MV_STATE_QUEUE_ROTATION_TEST_STATE";
+
+    /// Re-exec'd to capture the rotation warning; a no-op in a normal run.
+    #[test]
+    fn telemetry_rotation_helper_process() {
+        let Ok(state) = std::env::var(ROTATION_HELPER_STATE) else {
+            return;
+        };
+        store(Path::new(&state))
+            .append_telemetry_with_limit(&telemetry_event(), 0)
+            .unwrap();
+    }
+
+    #[test]
+    fn telemetry_non_regular_archive_warns_and_keeps_appending() {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+        for kind in ["directory", "symlink", "dangling symlink", "fifo"] {
+            let dir = mv_core::test_support::private_tempdir();
+            let store = store(dir.path());
+            let event = telemetry_event();
+            store.append_telemetry(&event).unwrap();
+            let path = telemetry_path(dir.path());
+            let previous = telemetry_previous_path(dir.path());
+            let before = fs::read(&path).unwrap();
+            let target = dir.path().join("archive-target");
+            match kind {
+                "directory" => {
+                    fs::create_dir(&previous).unwrap();
+                    fs::write(previous.join("canary"), b"untouched").unwrap();
+                }
+                "symlink" => {
+                    fs::write(&target, b"untouched").unwrap();
+                    std::os::unix::fs::symlink(&target, &previous).unwrap();
+                }
+                "dangling symlink" => {
+                    std::os::unix::fs::symlink(&target, &previous).unwrap();
+                }
+                "fifo" => assert!(Command::new("mkfifo")
+                    .arg(&previous)
+                    .status()
+                    .unwrap()
+                    .success()),
+                _ => unreachable!(),
+            }
+            let metadata = fs::symlink_metadata(&previous).unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "queue_store::tests::telemetry_rotation_helper_process",
+                    "--nocapture",
+                ])
+                .env(ROTATION_HELPER_STATE, dir.path())
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(output.status.success(), "{kind}: {stderr}");
+            assert_eq!(
+                stderr,
+                format!(
+                    "queue telemetry: cannot rotate: {} is not a regular file; move it aside\n",
+                    previous.display()
+                ),
+                "{kind}"
+            );
+            let mut expected = before.clone();
+            expected.extend_from_slice(&before);
+            assert_eq!(fs::read(&path).unwrap(), expected, "{kind}");
+            assert_eq!(store.read_telemetry().unwrap(), [event.clone(), event]);
+            let after = fs::symlink_metadata(&previous).unwrap();
+            assert_eq!(after.ino(), metadata.ino(), "{kind}");
+            assert_eq!(after.file_type(), metadata.file_type(), "{kind}");
+            match kind {
+                "directory" => {
+                    assert_eq!(fs::read(previous.join("canary")).unwrap(), b"untouched");
+                    assert_eq!(fs::read_dir(&previous).unwrap().count(), 1);
+                }
+                "symlink" => {
+                    assert_eq!(fs::read_link(&previous).unwrap(), target);
+                    assert_eq!(fs::read(&target).unwrap(), b"untouched");
+                }
+                "dangling symlink" => {
+                    assert_eq!(fs::read_link(&previous).unwrap(), target);
+                    assert!(!target.exists());
+                }
+                "fifo" => assert!(after.file_type().is_fifo()),
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
     fn telemetry_second_rotation_replaces_the_previous_generation() {
         let dir = mv_core::test_support::private_tempdir();
         let store = store(dir.path());
@@ -1360,14 +1530,17 @@ mod tests {
             .read_waiting_skips_checked(&store.snapshot().unwrap(), &[current])
             .unwrap();
         assert_eq!(read.events, [event]);
-        assert_eq!(read.skipped_lines, [2, 3, 4, 5]);
+        assert_eq!(read.skipped_lines, [2, 3, 4]);
         let warning = read.warning().unwrap();
         assert!(
             warning.contains(&previous.display().to_string()),
             "{warning}"
         );
-        assert!(warning.contains("lines 2, 3, 4, 5"), "{warning}");
-        assert_eq!(fs::read(&previous).unwrap(), bytes);
+        assert!(warning.contains("lines 2, 3, 4"), "{warning}");
+        assert_eq!(
+            fs::read(&previous).unwrap(),
+            bytes.strip_suffix(b"{\"at\":\"torn").unwrap()
+        );
     }
 
     #[test]
