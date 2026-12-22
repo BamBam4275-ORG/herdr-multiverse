@@ -560,6 +560,23 @@ and still gets the tick heartbeat. `--dry-run` prints `would resume on
 `multiverse timer` is the opt-in host clock that runs that tick when no
 Nexus is left to.
 
+Only a missing `quota-park.state` is treated as absent. A symlink, another
+non-regular file, non-UTF-8 bytes, or damaged content (including an empty
+file or a missing `pool=` line) keeps the project held. The tick prints
+`quota held: quota-park.state unreadable at <path>` and
+`inspect <path>; to release the hold, fix it or move it aside`, finishes
+the other projects and its tick snapshot, then exits 1. It leaves the
+damaged file and the project's `passdown.state` unchanged. Unknown
+`key=value` fields in valid records survive rewrites.
+
+Moving the record aside releases this read-error hold. If `passdown.state`
+still says `quota-wrapped`, the next tick treats it as a legacy park from
+before park records existed: it uses the project's own Nexus seat (the
+`seat` pin, otherwise the interactive seat), the stored weekly reset clock,
+and `passdown.state`'s modification time as the park time. Normal quota
+resume rules still apply. Otherwise there is no recorded park; the tick
+uses the sidecar and current quota readings to decide what to do.
+
 **Stuck resume.** A lane past the stuck threshold with a matching pane
 banner is not resumed on the first observation. `sweep` records that
 read in `.multiverse/stuck-signal-memory.json` and only confirms stuck
