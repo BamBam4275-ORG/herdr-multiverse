@@ -34,6 +34,7 @@ rustc-stable-hash = { workspace = true }
 test-support = []
 
 [dev-dependencies]
+mv-core = { workspace = true, features = ["test-support"] }
 # This crate's own integration tests (tests/scale_history.rs) link it
 # without cfg(test); this turns test-support on for them.
 mv-state = { workspace = true, features = ["test-support"] }

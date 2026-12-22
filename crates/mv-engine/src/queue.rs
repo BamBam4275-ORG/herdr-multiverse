@@ -478,6 +478,22 @@ fn start_next<H: DrainHost>(
             Vec::new()
         }
     };
+    match store.read_waiting_skips_checked(&store.snapshot()?, &previous) {
+        Ok(read) => {
+            if let Some(warning) = read.warning() {
+                report.warnings.push(
+                    warning
+                        .strip_prefix("warning: ")
+                        .unwrap_or(&warning)
+                        .to_string(),
+                );
+            }
+            previous.extend(read.events);
+        }
+        Err(error) => report
+            .warnings
+            .push(format!("dispatch queue telemetry: {error}")),
+    }
     loop {
         let mut ready: Vec<Ticket> = Vec::new();
         for entry in store.snapshot()?.waiting {
@@ -1445,6 +1461,61 @@ mod tests {
                 Some(first_line(reason))
             );
         }
+    }
+
+    #[test]
+    fn drain_preserves_archived_skip_deduplication_and_warns_on_torn_lines() {
+        let dir = mv_core::test_support::private_tempdir();
+        let store = QueueStore::new(dir.path());
+        let task = "20261222-builder-aaaaaa";
+        queued(&store, task, "alpha", "fleet");
+        let mut host = FakeHost {
+            room: 1,
+            skip: HashMap::from([(task.to_string(), "workers full".to_string())]),
+            ..FakeHost::default()
+        };
+        let report = drain(&store, settings(), &mut host).unwrap();
+        assert!(report.warnings.is_empty(), "{report:?}");
+        let path = mv_state::queue_store::telemetry_path(dir.path());
+        let previous = mv_state::queue_store::telemetry_previous_path(dir.path());
+        let mut archived = std::fs::read(&path).unwrap();
+        archived.extend_from_slice(b"{\"at\":\"torn");
+        std::fs::write(&path, &archived).unwrap();
+        std::fs::rename(&path, &previous).unwrap();
+        // A missing current file must not cause the unchanged skip to append.
+        let report = drain(&store, settings(), &mut host).unwrap();
+        assert_eq!(report.skipped.len(), 1);
+        assert!(report.started.is_empty());
+        assert_eq!(report.warnings.len(), 1);
+        assert!(report.warnings[0].contains("telemetry.jsonl.1"));
+        assert!(report.warnings[0].contains("line 3"));
+        assert!(!path.exists());
+        // Current events for another ticket must still allow the fallback.
+        store
+            .append_telemetry(&TelemetryEvent {
+                at: "2026-12-22T00:00:00Z".into(),
+                task_id: "20261222-builder-bbbbbb".into(),
+                project: "alpha".into(),
+                event: TelemetryKind::Enqueue,
+                wait_seconds: 0,
+                reason: None,
+            })
+            .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let report = drain(&store, settings(), &mut host).unwrap();
+        assert_eq!(report.skipped.len(), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(std::fs::read(&previous).unwrap(), archived);
+        assert_eq!(waiting(&store), [task]);
+        // A changed reason still appends normally after rotation.
+        host.skip.insert(task.to_string(), "seat full".into());
+        drain(&store, settings(), &mut host).unwrap();
+        let current = store.read_telemetry().unwrap();
+        assert_eq!(current.len(), 2);
+        assert_eq!(
+            last_skip_reason(&current, task).as_deref(),
+            Some("seat full")
+        );
     }
 
     /// Fairness skips bypass `skip` and may repeat inside a retry round.

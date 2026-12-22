@@ -97,6 +97,26 @@ Telemetry errors remain warnings to queue operations, so a committed ticket
 survives. The routing log, its index and its lock are opened with
 `O_NOFOLLOW`, so a symlinked `routing.log` is never appended through.
 
+Before telemetry append recovery, while holding `queue.lock`, a current
+`telemetry.jsonl` larger than the fixed 4 MiB limit is renamed to
+`telemetry.jsonl.1`, replacing the previous generation. The parent directory
+is fsynced after the rename, and an empty mode `0600` current file is
+published with the atomic-write helper and directory fsync. Only one previous
+generation is retained; the event being appended goes into the current file.
+The size check precedes the append, so an append may take the current file
+over the limit before the next append rotates it. There is no config key.
+
+Telemetry readers use the current file by default. Queue list and drain's
+unchanged-skip lookup also read `.1` for tickets still waiting that have no
+valid event in the current file. They use only archived Skip events, keeping
+the last skip reason visible and avoiding a duplicate Skip for an unchanged
+reason after rotation. Archived Start events do not contribute to ETA or
+per-project wait aggregates; those samples come only from the current file,
+alongside live ticket waits. Status reads only the current file. Both files
+skip damaged, non-UTF-8, or unknown-kind lines and report the path and line
+numbers in a warning when read. Missing files are silent, and readers never
+rewrite either generation.
+
 Routing-log readers decode a `\r\n` line as its `\n` equivalent. The sidecar
 index normalizes all metadata fields, including `seq`, while preserving the
 source bytes, byte offsets and index format. A fingerprint revision rejects
@@ -310,7 +330,7 @@ and [dispatch tickets][ticket-format].
 |---|---|---|---|---|---|---|---|
 | [`routing.log`][routing-read] (including hub `mail/routing.log`) | No history | Skip damaged and newer-schema lines; failed file read is unknown history | Refuse symlink without following it, directory, or other non-regular file | Dispatch and council admission, queue cancel (ticket's configured project only, damaged lines skipped; unconfigured project tickets are removed with a note that history was not checked and exit 0), grant, reset, scratch, task correction, and review lookups refuse required unknown history; pinned own-queue exception described above | [Board][routing-board] skips reconcile and names history failures; [status][routing-status] gives a project error and null history fields | Refusing commands and `tasks --reconcile`: 1; fleet reconcile continues healthy projects first. [Sweep][sweep-routing] skips that project and leaves tickets waiting, 0 for routing damage alone; board/status still render | `inspect <path>; damaged lines are skipped, so an unreadable FILE needs its permissions or file type fixed (do not delete history)` |
 | [`gauge-state.json`][gauge-read] | Empty gauges, silent | Fail open to unknown gauges; reads leave bytes alone. Locked writer quarantines unparseable bytes to `.corrupt-<stamp>`; an unreadable writer input errors | Display reader refuses symlinks without following; directory is unreadable | Gauge consumers receive an empty map; quota readings are unknown | [Board header][display-state] and [plain status][fleet-status] show `degraded: gauge store ...`; JSON `fleet.degraded.gauge_store` is `"unparseable"` or `"unreadable"`. Other `gauge::load` callers warn once per process on stderr. A failed advisory gauge update (lock or write) prints `warning: could not update gauge store <path>: <error>` on stderr and the command continues | No failure solely from display damage | No refusal step; locked writer reports `moved it to <path> and started an empty gauge store` |
-| [`dispatch-queue/telemetry.jsonl`][telemetry-read] | No events, silent | Skip bad/non-UTF-8 lines and unknown event kinds, recording line numbers; whole-file read error is degraded | Refuse symlink without following; directory is unreadable | Display only; ticket operations survive telemetry failures | [Status][fleet-status] prints a `degraded:` line naming the file and skipped lines; JSON `fleet.degraded.damaged_telemetry_lines` is the skipped count or null if unreadable. [Queue list][queue-display] warns on stderr and keeps listing tickets; board does not read telemetry | No failure solely from telemetry damage | None; warning ends `wait and ETA figures may be incomplete` (queue's unreadable-file warning says `wait and ETA figures show as unknown`) |
+| [`dispatch-queue/telemetry.jsonl`][telemetry-read] and `telemetry.jsonl.1` | No events, silent | Skip bad/non-UTF-8 lines and unknown event kinds, recording line numbers; whole-file read error is degraded | Refuse symlink without following; directory is unreadable | Display and unchanged-skip deduplication; ticket operations survive telemetry failures. Current file by default; queue list and drain use `.1` Skip events only for waiting tickets with no current event | [Status][fleet-status] reads current only and prints a `degraded:` line naming the file and skipped lines; JSON `fleet.degraded.damaged_telemetry_lines` is the skipped count or null if unreadable. [Queue list][queue-display] and drain warn about damage in either generation they read and continue; board does not read telemetry | No failure solely from telemetry damage | None; warning ends `wait and ETA figures may be incomplete` (queue's unreadable-file warning says `wait and ETA figures show as unknown`) |
 | [`notify-outbox.jsonl`][outbox-read] and claims | No notifications | Skip bad lines; preserve bytes at `<file>.corrupt-<stamp>` before rewrite/removal, or refuse that rewrite; unreadable stale claims stay in place | Readable symlinks are followed; directory/read failure errors with the path | Notification replay uses surviving records; unknown fields survive rewrites | Warnings name skipped lines and preserved copy; [stale-claim warning][outbox-claims] names unreadable claims | [Notify CLI][notify-cli] keeps send/flush I/O failures advisory, exit 0 | None; preserved-copy warning says `kept its bytes at <path>`; stale-claim warning says `left the stale claim in place` |
 | [Heavy queue][heavy-read] (`heavy/tickets/<pool>/*`, `heavy/*.holder*.json`) | Missing queue is empty; a missing holder for a locked slot is an orphan, not free capacity | Empty/truncated/corrupt records or unsupported schemas refuse the snapshot; corrupt records name the full path, while I/O errors name `heavy/...` | Refuse symlinked queue directories and symlinked, hard-linked, or non-regular files | [Admission][heavy-format] validates tickets and holders; a display snapshot never authorizes admission | [Heavy status][heavy-display] fails; [status JSON][heavy-status] uses `fleet.heavy_slots: null`; board does not read heavy state | `heavy` store failure: 1; board/status still render | Corrupt-record refusal names the full path: `corrupt heavy-slot record <path>: <reason>; inspect <path>; restore a valid record before retrying (do not remove active tickets or holders)` |
 | [`breaker-state.json`][breaker-read] | Empty breaker map | Admission reads fail closed; locked read-modify-writes preserve damaged bytes; no automatic quarantine | Readable symlinks are followed; dangling links and directories error | Dispatch, council, [check][check-stores], [upgrade-prep][prep-stores], and breaker mutators refuse | [Board][display-state]/[accounts][accounts-state] and [status][seat-status] show degraded notes; status breaker is `unknown` | Refusals: 1, including check. [Sweep][sweep-stores] keeps Nexus holds/park state, finishes other work, then exits 1, including dry-run/read-only checks | [`admission state unreadable: <path>: <reason>; move <path> aside to reset`][store-refusal] |
@@ -338,7 +358,7 @@ and [dispatch tickets][ticket-format].
 [display-state]: ../crates/mv-cli/src/commands/board_data.rs#L736
 [accounts-state]: ../crates/mv-cli/src/commands/accounts.rs#L833
 [fleet-status]: ../crates/mv-cli/src/commands/status.rs#L687
-[telemetry-read]: ../crates/mv-state/src/queue_store.rs#L385
+[telemetry-read]: ../crates/mv-state/src/queue_store.rs#L403
 [queue-display]: ../crates/mv-cli/src/commands/queue.rs#L31
 [outbox-read]: ../crates/mv-state/src/notify.rs#L436
 [outbox-claims]: ../crates/mv-state/src/notify.rs#L1416
