@@ -568,9 +568,9 @@ file or a missing `pool=` line) keeps the project held. The tick prints
 the other projects and its tick snapshot, then exits 1. It leaves the
 damaged file and the project's `passdown.state` unchanged. Unknown
 `key=value` fields in valid records survive rewrites. Sources:
-[record reader/writer](../crates/mv-cli/src/commands/sweep.rs#L2057),
-[hold](../crates/mv-cli/src/commands/sweep.rs#L2451), and
-[final sweep result](../crates/mv-cli/src/commands/sweep.rs#L3719).
+[record reader/writer](../crates/mv-cli/src/commands/sweep.rs#L2058),
+[hold](../crates/mv-cli/src/commands/sweep.rs#L2452), and
+[final sweep result](../crates/mv-cli/src/commands/sweep.rs#L3735).
 
 Moving the record aside releases this read-error hold. If `passdown.state`
 still says `quota-wrapped`, the next tick treats it as a legacy park from
@@ -1079,6 +1079,12 @@ admission does, and walks tickets oldest first:
 
 - A ticket whose backlog card is closed, or whose project left the config,
   is dropped without starting.
+- A ticket whose project's routing log already records it as
+  `event=dispatch` or `event=started` is dropped as `already-started`, never
+  started twice. That check skips damaged routing-log lines with a stderr
+  warning. If `routing.log` cannot be read, the ticket stays queued and the
+  drain prints `queue: still queued <task> for <project> (routing history unreadable: <path>: <reason>; inspect <path>; damaged lines are skipped, so an unreadable FILE needs its permissions or file type fixed (do not delete history))`;
+  `multiverse queue` shows the same text as its last skip reason.
 - A ticket with no room in its own frozen seat chain or pin (every seat at
   its cap, fenced, unavailable, below a quota floor, or vendor-excluded), or
   whose pool is full, is skipped and stays queued; later tickets may still
@@ -1096,7 +1102,11 @@ lock-free: position, task, project, role, wait, eta, and the last skip
 reason. `--json` emits `schema_version`, `waiting[]`, and
 `wait_seconds_by_project` (p50/max/count from start events plus live
 tickets) and never includes brief text. `multiverse queue cancel <task>`
-removes one waiting ticket by exact id under the fleet lock.
+removes one waiting ticket by exact id under the fleet lock. A ticket whose
+project is no longer configured is removed without a routing-history check:
+cancel prints
+`project <project> is no longer configured; removed the ticket without checking its history (the drain would drop it too)`,
+then `cancelled <task>`, and exits 0.
 
 The started ticket runs from its frozen brief and request, under its
 already-minted task id, and is recorded exactly as a live dispatch is. It

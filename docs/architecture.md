@@ -138,7 +138,9 @@ Dispatch's `--reviewing` lane resolution, author-vendor exclusion, and
 reviewer budget also refuse.
 [Queue cancellation][queue-history] checks only the ticket's project and
 skips damaged lines; a genuinely unreadable history still refuses
-cancellation.
+cancellation. The queue drain's already-started check reads history the
+same way: damaged lines are skipped, and an unreadable log keeps the ticket
+queued with that refusal as its visible skip reason.
 Grant card selection and notices, reset targeting, scratch ownership, and
 task correction also refuse unknown history rather than infer an absent
 record. See the [admission and lookup readers][routing-decisions],
@@ -177,7 +179,7 @@ binding — see each one's own module doc for the complete list.
 |---|---|---|
 | `dispatch` | Scoped task to a worker; execution requires `--yes` | Real: `--dry-run` reports the plan (seat selection, breaker/degrade policy); `--yes` drives the real `mv-engine::runner::dispatch` against `ProcessHerdr`, including `--into` lane adoption, a bounded `lane_setup` timeout, and real breaker trial claims (agent names use the shared naming budget, a task-id collision rebind supersedes its predecessor, and `--into` / `--from-revise` rebind failed-to-start leftovers in task dirs, evidence captures, or the routing log with a `-N` suffix; a dispatch that fails before its routing-log record rolls back only what that attempt created under a task id it proved unused beforehand — its task directory and, for a writer, the fresh lane, branch, and base ref — keeping, with a warning, a lane holding commits, tracked or staged changes, or untracked or ignored files other than its own unchanged ones, a lane a live pane is inside or one Herdr cannot list panes for, and everything when the routing log is unreadable; see `commands::dispatch`'s own module doc for what is not yet ported to full Python parity: Python's race-narrowing second dirty check immediately before the predecessor's pane close) |
 | `halt on\|off\|status` | Fleet halt | Real |
-| `scratch open\|read\|close` | Isolated scratch panes | Real |
+| `scratch open\|read\|close` | Isolated scratch panes | Real; a pane record is published complete and never replaces an existing record, with a fallback on filesystems without no-replace rename <!-- pending 08d98f --> |
 | `start` | Start or focus Nexus for the current or selected projects | Real: opens a live Nexus pane through `mv-engine::fleet_start`, bare `start` resolves the registered project for `cwd` (including the `multiverse` hub from its home dir), focusing its open Nexus pane or starting it when closed (and falling back to the project listing plus a hint outside any registered project), and `--reseed` on an already-open project now re-points its live session (dialog/blocked detection, agent-identity-by-name matching, retry-with-probe landing confirmation). Also ported: the project-level concurrency lock around check-then-create, the Claude deny-list launch wrapper (`mv-engine::trust::claude_orchestrator_launch`), the `--dashboard` tab, the seed's per-role dispatch-availability table (each configured chain walked through the same selector a real dispatch uses), and Python's agent-naming budget (with the current `nexu` role code; a lookup also matches Python's `orch` panes) (`commands::start`'s own module doc) |
 | `down` | Halt dispatch, ask each project's Nexus to wrap, then close its workspace | Real, Rust-only: thin CLI orchestration over `halt on` (reason prefixed `fleet down: `), a wrap prompt delivered to each open project's live Nexus through the same `deliver_prompt_to` path `start --reseed` uses, and a poll of `.multiverse/passdown.state` until it reads `wrapped` behind a non-empty `.multiverse/PASSDOWN.md`. Closes a wrapped workspace only once every live agent in it — not only the Nexus — is idle or done. Never runs `docker` or `compose`; never commits or merges, never passes `--force` to a close; a project with no open Nexus is skipped with a warning, never started as a side effect. `--for-upgrade` delegates to `upgrade-prep` (see `commands::lifecycle`'s own module doc) |
 | `upgrade-prep` | Halt dispatch, wrap each open Nexus hub-last, and write the upgrade-resume manifest | Real, Rust-only: halts dispatch, wraps open Nexus sessions hub-last with a live progress view, rescues lane artifacts before closing (keeping conflicts/busy workspaces open), and writes `<state_dir>/lifecycle/upgrade-resume.json` (`--reason`, `--timeout`, `--dry-run`, repeatable `--project`, and positional `projects...`; `down --for-upgrade` is an alias; see `commands::lifecycle`'s own module doc) |
@@ -195,7 +197,7 @@ binding — see each one's own module doc for the complete list.
 | `worktrees` | Inspect, prune, rescue, restore, or merge task worktrees | Real (`.multiverse/worktrees.lock` writes the live holder PID while locked and clears it on clean release while still holding `flock`, keeping the lock inode intact) |
 | `check` | Readiness (exit 0 ready, 3 needs configuration) | Real |
 | `doctor` | Installation prerequisites (exit 0 pass, 1 fail) | Real |
-| `import-python` | Copy a standalone Python install's config and fleet state into this install's config/state directories | Real: copies only, never moves or deletes the source; refuses to overwrite an existing destination file without `--force` |
+| `import-python` | Copy a standalone Python install's config and fleet state into this install's config/state directories | Real: copies only, never moves or deletes the source; refuses to overwrite an existing destination file without `--force`; a new destination is published complete and never replaces a file that appeared after the preflight check (that copy fails), with a fallback on filesystems without no-replace rename <!-- pending 08d98f --> |
 | `presence` | Operator presence (exit 2 if unknown) | Real: reads macOS's HID idle timer (`ioreg -c IOHIDSystem`) and reports active/away/unknown with exit 0/1/2; any probe failure, including a non-macOS host, reports `unknown` (`commands::presence`'s own module doc) |
 | `health` | Fleet health | Real |
 | `status` | Read or atomically write the versioned fleet status feed (`--json`, `--write`) | Real, Rust-only: `--json` prints one line of schema v1 JSON without writing; `--write` atomically writes the identical bytes to `<state>/status/status.json` (mode `0600`, refusing a symlinked `status` directory); `--json --write` writes and prints the same bytes; plain `status` prints a short text view of each project's seat, queue, Critic review mode, and borrowed Critics from config and routing logs only, never asking Herdr or writing. Emits `fleet` (`halt`, lock-free `fleet.heavy_slots` from `heavy_store::snapshot` — per configured pool `capacity`, `held`, `orphaned`, `external` (an outside `host_lock` holder), `holders[]` and `waiting[]`, `null` only when the heavy store is unreadable — and lock-free `fleet.grants` from `grant_store::load_snapshot`), `seats` (stored `<state>/gauge-state.json` only; `source` is `builtin:<vendor>` or `provider:file`/`provider:command`/`provider:http-json`, and `last_error` is the provider's last fixed error kind or `null`), `projects`, and `blocked[]` (one visible pane read per Herdr-`blocked` agent, classified into `dialog_kind` and `rule`, pane text and quote discarded in memory). Never reconciles or stamps `orchestrator-pass`; `--json` alone never runs usage providers (only `--write` refreshes configured providers), and neither mode spawns `grok` or touches the Claude token cache; Herdr-derived fields including `blocked` are `null` (never `0` or `[]`) when Herdr is unreachable, and a project whose routing history is unreadable gets an `error` string with its history fields `null`, while `fleet.heavy_slots` and `fleet.grants` stay populated from disk. Shares writer-free fleet facts with `board` via `commands::fleet_facts`. Snapshots are also written by `scripts/reconcile-event.sh` (`trigger: "event"`), `sweep --tick` (`trigger: "tick"`), and the optional timer status job (`trigger: "timer"`) (`commands::status`) |
@@ -300,7 +302,7 @@ and [dispatch tickets][ticket-format].
 | File | Missing | Damaged or unreadable | Non-regular (symlink or directory) | Decision readers | Display | Exit code | Recovery text |
 |---|---|---|---|---|---|---|---|
 | [`routing.log`][routing-read] (including hub `mail/routing.log`) | No history | Skip damaged and newer-schema lines; failed file read is unknown history | Refuse symlink without following it, directory, or other non-regular file | Dispatch and council admission, queue cancel (ticket's configured project only, damaged lines skipped; unconfigured project tickets are removed with a note that history was not checked and exit 0), grant, reset, scratch, task correction, and review lookups refuse required unknown history; pinned own-queue exception described above | [Board][routing-board] skips reconcile and names history failures; [status][routing-status] gives a project error and null history fields | Refusing commands and `tasks --reconcile`: 1; fleet reconcile continues healthy projects first. [Sweep][sweep-routing] skips that project and leaves tickets waiting, 0 for routing damage alone; board/status still render | `inspect <path>; damaged lines are skipped, so an unreadable FILE needs its permissions or file type fixed (do not delete history)` |
-| [`gauge-state.json`][gauge-read] | Empty gauges, silent | Fail open to unknown gauges; reads leave bytes alone. Locked writer quarantines unparseable bytes to `.corrupt-<stamp>`; an unreadable writer input errors | Display reader refuses symlinks without following; directory is unreadable | Gauge consumers receive an empty map; quota readings are unknown | [Board header][display-state] and [plain status][fleet-status] show `degraded: gauge store ...`; JSON `fleet.degraded.gauge_store` is `"unparseable"` or `"unreadable"`. Other `gauge::load` callers warn once per process on stderr | No failure solely from display damage | No refusal step; locked writer reports `moved it to <path> and started an empty gauge store` |
+| [`gauge-state.json`][gauge-read] | Empty gauges, silent | Fail open to unknown gauges; reads leave bytes alone. Locked writer quarantines unparseable bytes to `.corrupt-<stamp>`; an unreadable writer input errors | Display reader refuses symlinks without following; directory is unreadable | Gauge consumers receive an empty map; quota readings are unknown | [Board header][display-state] and [plain status][fleet-status] show `degraded: gauge store ...`; JSON `fleet.degraded.gauge_store` is `"unparseable"` or `"unreadable"`. Other `gauge::load` callers warn once per process on stderr. A failed advisory gauge update (lock or write) prints `warning: could not update gauge store <path>: <error>` on stderr and the command continues | No failure solely from display damage | No refusal step; locked writer reports `moved it to <path> and started an empty gauge store` |
 | [`dispatch-queue/telemetry.jsonl`][telemetry-read] | No events, silent | Skip bad/non-UTF-8 lines and unknown event kinds, recording line numbers; whole-file read error is degraded | Refuse symlink without following; directory is unreadable | Display only; ticket operations survive telemetry failures | [Status][fleet-status] prints a `degraded:` line naming the file and skipped lines; JSON `fleet.degraded.damaged_telemetry_lines` is the skipped count or null if unreadable. [Queue list][queue-display] warns on stderr and keeps listing tickets; board does not read telemetry | No failure solely from telemetry damage | None; warning ends `wait and ETA figures may be incomplete` (queue's unreadable-file warning says `wait and ETA figures show as unknown`) |
 | [`notify-outbox.jsonl`][outbox-read] and claims | No notifications | Skip bad lines; preserve bytes at `<file>.corrupt-<stamp>` before rewrite/removal, or refuse that rewrite; unreadable stale claims stay in place | Readable symlinks are followed; directory/read failure errors with the path | Notification replay uses surviving records; unknown fields survive rewrites | Warnings name skipped lines and preserved copy; [stale-claim warning][outbox-claims] names unreadable claims | [Notify CLI][notify-cli] keeps send/flush I/O failures advisory, exit 0 | None; preserved-copy warning says `kept its bytes at <path>`; stale-claim warning says `left the stale claim in place` |
 | [Heavy queue][heavy-read] (`heavy/tickets/<pool>/*`, `heavy/*.holder*.json`) | Missing queue is empty; a missing holder for a locked slot is an orphan, not free capacity | Empty/truncated/corrupt records or unsupported schemas refuse the snapshot; corrupt records name the full path, while I/O errors name `heavy/...` | Refuse symlinked queue directories and symlinked, hard-linked, or non-regular files | [Admission][heavy-format] validates tickets and holders; a display snapshot never authorizes admission | [Heavy status][heavy-display] fails; [status JSON][heavy-status] uses `fleet.heavy_slots: null`; board does not read heavy state | `heavy` store failure: 1; board/status still render | Corrupt-record refusal names the full path: `corrupt heavy-slot record <path>: <reason>; inspect <path>; restore a valid record before retrying (do not remove active tickets or holders)` |
@@ -312,50 +314,50 @@ and [dispatch tickets][ticket-format].
 | [Dispatch tickets][ticket-read] (`dispatch-queue/tickets/*`) | Empty queue | Corrupt ticket or unreadable tickets directory fails closed | Ticket symlink (never followed) or directory errors | Queue readers never silently drop a bad ticket | [Board/status][queue-board] show `queue: unreadable`; JSON `dispatch_queue: null` | Queue errors: 1; displays still render | None; `corrupt dispatch-queue ticket <path>: <reason>` or `cannot read dispatch-queue path <path>: <reason>` |
 | [Mail events][mail-read] (`mail/<id>/events`) | No events | Skip each corrupt line and warn; keep unknown event names | Refuse symlink (never followed), directory, or unreadable file | No CLI reader today | Library warning names file and line | No CLI exit mapping | None |
 
-[routing-read]: ../crates/mv-state/src/log.rs#L851
-[fleet-history]: ../crates/mv-cli/src/commands/dispatch.rs#L8052
-[queue-history]: ../crates/mv-cli/src/commands/queue.rs#L208
-[store-refusal]: ../crates/mv-state/src/breaker_store.rs#L285
+[routing-read]: ../crates/mv-state/src/log.rs#L852
+[fleet-history]: ../crates/mv-cli/src/commands/dispatch.rs#L8059
+[queue-history]: ../crates/mv-cli/src/commands/queue.rs#L231
+[store-refusal]: ../crates/mv-state/src/breaker_store.rs#L291
 [routing-decisions]: ../crates/mv-engine/src/dispatch.rs#L1989
 [council-history]: ../crates/mv-cli/src/commands/council.rs#L457
 [grant-history]: ../crates/mv-cli/src/commands/grant.rs#L707
 [reset-history]: ../crates/mv-cli/src/commands/accounts.rs#L2538
-[scratch-history]: ../crates/mv-state/src/scratch.rs#L198
+[scratch-history]: ../crates/mv-state/src/scratch.rs#L197
 [correction-history]: ../crates/mv-cli/src/commands/tasks.rs#L550
 [routing-board]: ../crates/mv-cli/src/commands/board_data.rs#L2132
-[routing-status]: ../crates/mv-cli/src/commands/status.rs#L1633
+[routing-status]: ../crates/mv-cli/src/commands/status.rs#L1694
 [sweep-routing]: ../crates/mv-cli/src/commands/sweep.rs#L165
 [gauge-read]: ../crates/mv-state/src/gauge.rs#L156
-[display-state]: ../crates/mv-cli/src/commands/board_data.rs#L735
+[display-state]: ../crates/mv-cli/src/commands/board_data.rs#L736
 [accounts-state]: ../crates/mv-cli/src/commands/accounts.rs#L833
 [fleet-status]: ../crates/mv-cli/src/commands/status.rs#L687
 [telemetry-read]: ../crates/mv-state/src/queue_store.rs#L385
-[queue-display]: ../crates/mv-cli/src/commands/queue.rs#L28
+[queue-display]: ../crates/mv-cli/src/commands/queue.rs#L31
 [outbox-read]: ../crates/mv-state/src/notify.rs#L436
-[outbox-claims]: ../crates/mv-state/src/notify.rs#L1399
-[notify-cli]: ../crates/mv-cli/src/commands/notify.rs#L343
+[outbox-claims]: ../crates/mv-state/src/notify.rs#L1416
+[notify-cli]: ../crates/mv-cli/src/commands/notify.rs#L344
 [heavy-read]: ../crates/mv-state/src/heavy_store.rs#L1063
-[heavy-format]: ../crates/mv-state/src/heavy_store.rs#L1522
+[heavy-format]: ../crates/mv-state/src/heavy_store.rs#L1529
 [heavy-display]: ../crates/mv-cli/src/commands/heavy.rs#L259
 [heavy-status]: ../crates/mv-cli/src/commands/status.rs#L1124
-[manifest-format]: ../crates/mv-state/src/lifecycle.rs#L17
-[manifest-read]: ../crates/mv-state/src/lifecycle.rs#L1221
-[manifest-decisions]: ../crates/mv-cli/src/commands/lifecycle.rs#L1057
-[breaker-entry]: ../crates/mv-state/src/breaker_store.rs#L30
-[breaker-read]: ../crates/mv-state/src/breaker_store.rs#L152
-[seat-read]: ../crates/mv-state/src/seatstate_store.rs#L24
+[manifest-format]: ../crates/mv-state/src/lifecycle.rs#L18
+[manifest-read]: ../crates/mv-state/src/lifecycle.rs#L1278
+[manifest-decisions]: ../crates/mv-cli/src/commands/lifecycle.rs#L1130
+[breaker-entry]: ../crates/mv-state/src/breaker_store.rs#L36
+[breaker-read]: ../crates/mv-state/src/breaker_store.rs#L158
+[seat-read]: ../crates/mv-state/src/seatstate_store.rs#L29
 [check-stores]: ../crates/mv-cli/src/commands/check.rs#L1617
-[prep-stores]: ../crates/mv-cli/src/commands/lifecycle.rs#L1311
+[prep-stores]: ../crates/mv-cli/src/commands/lifecycle.rs#L1353
 [seat-status]: ../crates/mv-cli/src/commands/status.rs#L1331
-[sweep-stores]: ../crates/mv-cli/src/commands/sweep.rs#L3550
+[sweep-stores]: ../crates/mv-cli/src/commands/sweep.rs#L3566
 [passdown-read]: ../crates/mv-engine/src/nexus_seed.rs#L247
-[passdown-lifecycle]: ../crates/mv-cli/src/commands/lifecycle.rs#L921
+[passdown-lifecycle]: ../crates/mv-cli/src/commands/lifecycle.rs#L939
 [passdown-status]: ../crates/mv-cli/src/commands/status.rs#L1596
-[quota-read]: ../crates/mv-cli/src/commands/sweep.rs#L2057
+[quota-read]: ../crates/mv-cli/src/commands/sweep.rs#L2058
 [quota-decisions]: ../crates/mv-cli/src/commands/sweep.rs#L2442
 [ticket-format]: ../crates/mv-state/src/queue_store.rs#L86
 [ticket-read]: ../crates/mv-state/src/queue_store.rs#L556
-[queue-board]: ../crates/mv-cli/src/commands/board_data.rs#L2700
+[queue-board]: ../crates/mv-cli/src/commands/board_data.rs#L2707
 [mail-read]: ../crates/mv-state/src/mail.rs#L503
 
 ## Prompts, skills, and templates
