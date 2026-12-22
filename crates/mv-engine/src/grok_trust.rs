@@ -609,7 +609,7 @@ mod tests {
         let home = root.path().join("seat");
         fs::create_dir(&home).unwrap();
         let target = root.path().join("trust.toml");
-        fs::write(&target, "# kept\n").unwrap();
+        fs::write(&target, "# kept\nmodel = \"x\"\n").unwrap();
         let link = home.join(STORE_FILENAME);
         std::os::unix::fs::symlink(&target, &link).unwrap();
         // The normal case: the operator owns the linked store, so passing
