@@ -9,6 +9,28 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.74] - 2026-12-22
+
+### Changed
+
+- Tests: share private, canonical fixture directories across heavy-suite and
+  Codex rule tests so directory permissions do not depend on umask.
+
+### Fixed
+
+- Host disk reporting now uses the current user's Claude temp root on macOS
+  and other platforms, and the stale-temp scan skips that user's directory.
+- Scratch: retry temporary-name cleanup after hard-link publication and report
+  leftover names without failing a published write. Recover matching temporary
+  hard links under the scratch lock while continuing to refuse other hard links.
+- Notify: refresh claim timestamps under the rate lock so an old outbox cannot
+  be reclaimed while its new flush is starting.
+- Host disk: scan `/tmp` on Linux and other non-macOS hosts for stale temporary
+  files, using the same platform root as Claude temporary-directory reporting.
+- Queue: record skip telemetry only when a ticket's reason changes, and
+  group still-queued sweep output by project and reason on each tick.
+  Removed-project waits share a reason with a `queue cancel <task-id>` remedy.
+
 ## [0.1.73] - 2026-12-22
 
 ### Changed
