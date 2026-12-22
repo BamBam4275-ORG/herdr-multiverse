@@ -2360,6 +2360,7 @@ mod tests {
         assert!(second.try_admit(2).unwrap().is_none());
         drop(first_slot);
         drop(first);
+        wait_for_slot_release(dir.path(), 1);
         assert!(second.try_admit(2).unwrap().is_some());
         drop(other_slot);
     }
@@ -2463,6 +2464,7 @@ mod tests {
         assert!(b.try_admit(1).unwrap().is_none());
         drop(guard);
         drop(a);
+        wait_for_slot_release(dir.path(), 0);
         assert!(b.try_admit(1).unwrap().is_some());
     }
 
@@ -2479,11 +2481,13 @@ mod tests {
         assert!(b.try_admit(1).unwrap().is_none());
         drop(guard_a);
         drop(a);
+        wait_for_slot_release(dir.path(), 0);
         assert!(c.try_admit(1).unwrap().is_none(), "c overtook b");
         let guard_b = b.try_admit(1).unwrap().expect("b admitted second");
         assert!(c.try_admit(1).unwrap().is_none());
         drop(guard_b);
         drop(b);
+        wait_for_slot_release(dir.path(), 0);
         assert!(c.try_admit(1).unwrap().is_some(), "c admitted third");
     }
 
@@ -2539,6 +2543,7 @@ mod tests {
         assert!(pool.holders.is_empty());
         assert_eq!(pool.waiting[0].ticket.label, "b");
         drop(inherited);
+        wait_for_slot_release(dir.path(), 0);
         assert!(b.try_admit(1).unwrap().is_some());
     }
 
@@ -2579,6 +2584,7 @@ mod tests {
         let cwd = std::env::current_dir().unwrap();
         assert_eq!(holder.cwd.as_deref(), cwd.to_str());
         drop(inherited);
+        wait_for_slot_release(dir.path(), 0);
         let pool = &snapshot(dir.path()).unwrap().pools[0];
         assert!(!pool.orphaned);
         assert!(pool.orphans.is_empty(), "a free slot is never an orphan");
@@ -2906,6 +2912,7 @@ mod tests {
         drop(guard);
         let b = queue(dir.path(), "b");
         b.die_without_unlinking();
+        wait_for_slot_release(dir.path(), 0);
         let pool = &snapshot(dir.path()).unwrap().pools[0];
         assert_eq!(pool.held, 0);
         assert!(!pool.orphaned);
@@ -3165,6 +3172,10 @@ mod tests {
         assert!(!projected[1].external);
 
         drop(file);
+        until(
+            || probe_locked(&lock_path).unwrap() == Some(false),
+            "external host lock stayed held after its descriptor dropped",
+        );
         let after = project_pools(dir.path(), &heavy).unwrap();
         assert_eq!(after[0].held, 0);
         assert!(!after[0].orphaned);
@@ -3418,6 +3429,7 @@ mod tests {
         assert_eq!(snapshot(dir.path()).unwrap().pools[0].waiting.len(), 1);
         drop(guard);
         drop(a);
+        wait_for_slot_release(dir.path(), 0);
         assert!(
             c.try_admit(1).unwrap().is_some(),
             "queued behind a dead waiter"
@@ -3462,6 +3474,7 @@ mod tests {
         );
         drop(guard_a);
         drop(a);
+        wait_for_slot_release(dir.path(), 0);
         assert!(
             c.try_admit(2).unwrap().is_some(),
             "c waited after a release"
@@ -3678,6 +3691,8 @@ mod tests {
         );
         drop(guard_a);
         drop(a);
+        wait_for_slot_release(dir.path(), 0);
+        wait_for_slot_release(dir.path(), 1);
         let guard_c = c
             .try_admit(1)
             .unwrap()
@@ -3785,6 +3800,7 @@ mod tests {
         }
         drop(slot);
         drop(first);
+        wait_for_slot_release(path, 0);
         match second
             .try_admit_with(1, Some(disk_gate(20, path, &available, &calls)))
             .unwrap()
@@ -3821,6 +3837,7 @@ mod tests {
         assert_eq!(calls.get(), 0, "a Queue wait must not call the probe");
         drop(slot);
         drop(ticket);
+        wait_for_slot_release(dir.path(), 0);
         assert!(
             probed.try_admit(1).unwrap().is_some(),
             "try_admit without a floor is unchanged once a slot is free"
@@ -3842,6 +3859,7 @@ mod tests {
             other => panic!("available == floor must admit: {other:?}"),
         }
         drop(ticket);
+        wait_for_slot_release(path, 0);
         let mut failing = queue(path, "failing");
         let err = failing
             .try_admit_with(
