@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::ArgMatches;
+use mv_board::layout::{sanitize_field, sanitize_multiline};
 use mv_core::redact::{redact, redact_text};
 use mv_engine::fleet_start::{find_nexus_target, FleetState};
 use mv_engine::mv_herdr::argv;
@@ -511,12 +512,9 @@ fn nudge_one(
 /// names and Herdr's own error/dialog text, so both are sanitized before
 /// they reach the operator's terminal.
 fn nudge_line(label: &str, name: &str, reason: Option<&str>) -> String {
-    let name = mv_board::layout::sanitize_title(name);
+    let name = sanitize_field(name);
     match reason {
-        Some(reason) => format!(
-            "{label:<10}{name} — {}",
-            mv_board::layout::sanitize_title(reason)
-        ),
+        Some(reason) => format!("{label:<10}{name} — {}", sanitize_field(reason)),
         None => format!("{label:<10}{name}"),
     }
 }
@@ -695,6 +693,7 @@ fn send(args: &ArgMatches) -> Result<(), Failure> {
                          reply to it; sending as a plain message. Use \
                          `multiverse activity reply {seq}` or `--re {seq}` to answer it \
                          directly.",
+                        to = sanitize_field(to),
                         seq = candidate.seq
                     );
                 }
@@ -742,7 +741,7 @@ fn send(args: &ArgMatches) -> Result<(), Failure> {
             &redact,
         )
         .map_err(fail)?;
-        println!("sent to {to}.");
+        println!("sent to {}.", sanitize_field(to));
         println!("  linked as reply to #{}.", ask_message.seq);
     } else {
         let recipient_log = open_project_log(&config, to, &to_root);
@@ -760,12 +759,16 @@ fn send(args: &ArgMatches) -> Result<(), Failure> {
         .map_err(fail)?;
         match outcome {
             SendOutcome::Sent { .. } => {
-                println!("sent to {to}.");
+                println!("sent to {}.", sanitize_field(to));
                 if ask {
                     notify_ask_posted(args, to, &from, body);
                 }
             }
-            SendOutcome::AlreadySent => println!("message {id} was already sent to {to}"),
+            SendOutcome::AlreadySent => println!(
+                "message {} was already sent to {}",
+                sanitize_field(&id),
+                sanitize_field(to)
+            ),
         }
         if !ask && body.contains('?') {
             println!(
@@ -834,13 +837,17 @@ fn reply(args: &ArgMatches) -> Result<(), Failure> {
         SendOutcome::Sent { seq } => {
             if relayed_by.is_some() {
                 println!(
-                    "replied to {asker_name} as seq {seq}, relayed on behalf of {holder_name}"
+                    "replied to {} as seq {seq}, relayed on behalf of {}",
+                    sanitize_field(&asker_name),
+                    sanitize_field(&holder_name)
                 );
             } else {
-                println!("replied to {asker_name} as seq {seq}");
+                println!("replied to {} as seq {seq}", sanitize_field(&asker_name));
             }
         }
-        SendOutcome::AlreadySent => println!("reply {reply_id} was already sent"),
+        SendOutcome::AlreadySent => {
+            println!("reply {} was already sent", sanitize_field(&reply_id))
+        }
     }
     print_unacked_mail_hint(&config, &own_name, &own_root);
     Ok(())
@@ -994,7 +1001,7 @@ fn close_ref(
     let holder_log = open_project_log(config, &holder_name, &holder_root);
     let label = ask_ref_label(raw);
     if activity::has_close_record(&holder_log, ask.seq).map_err(fail)? {
-        println!("already closed {label}.");
+        println!("already closed {}.", sanitize_field(&label));
         return Ok(());
     }
     activity::close_ask(&holder_log, ask.seq, reason, &redact).map_err(fail)?;
@@ -1008,7 +1015,7 @@ fn close_ref(
             ),
         )
     } else {
-        println!("closed {label}.");
+        println!("closed {}.", sanitize_field(&label));
         let asker_name = config
             .canonical_project_name(&ask.from_project)
             .unwrap_or(&ask.from_project)
@@ -1035,22 +1042,41 @@ fn close_ref(
     ) {
         Ok(_) => {
             if remote {
-                println!("retracted {holder_name}#{}; told {holder_name}.", ask.seq);
+                println!("{}", retract_line(&holder_name, ask.seq, true));
             } else {
                 println!("told the asker why.");
             }
         }
         Err(exc) => {
             if remote {
-                println!("retracted {holder_name}#{}.", ask.seq);
-                println!("  could not tell {holder_name}: {exc}");
+                println!("{}", retract_line(&holder_name, ask.seq, false));
+                println!(
+                    "{}",
+                    retract_error_line(Some(&holder_name), &exc.to_string())
+                );
             } else {
-                println!("  could not tell the asker: {exc}");
+                println!("{}", retract_error_line(None, &exc.to_string()));
             }
         }
     }
     print_unacked_mail_hint(config, own_name, own_root);
     Ok(())
+}
+
+fn retract_line(holder_name: &str, seq: u64, told: bool) -> String {
+    let holder_name = sanitize_field(holder_name);
+    if told {
+        format!("retracted {holder_name}#{seq}; told {holder_name}.")
+    } else {
+        format!("retracted {holder_name}#{seq}.")
+    }
+}
+
+fn retract_error_line(holder_name: Option<&str>, error: &str) -> String {
+    let who = holder_name
+        .map(sanitize_field)
+        .unwrap_or_else(|| "the asker".to_string());
+    format!("  could not tell {who}: {}", sanitize_multiline(error))
 }
 
 // Unqualified `SEQ` only ever means "in my own log" — if it's not there,
@@ -1224,10 +1250,10 @@ fn broadcast(args: &ArgMatches) -> Result<(), Failure> {
     let sent_count = report.sent().count();
     let skipped_count = report.skipped().count();
     for name in report.sent() {
-        println!("{:<10}{name}", "sent");
+        println!("{}", nudge_line("sent", name, None));
     }
     for (name, reason) in report.skipped() {
-        println!("{:<10}{name} — {reason}", "skipped");
+        println!("{}", nudge_line("skipped", name, Some(reason)));
     }
     println!("{sent_count} sent, {skipped_count} skipped.");
     Ok(())
@@ -1357,19 +1383,21 @@ fn inbox_at_with_aliases(
     let will_acknowledge = acking_requested && (is_orchestrator || as_nexus);
     let page = activity::read_inbox(&state_dir, &log, limit, !will_acknowledge).map_err(fail)?;
     if page.messages.is_empty() {
-        println!("nothing new for {name}.");
+        println!("nothing new for {}.", sanitize_field(name));
     }
     for message in &page.messages {
         println!("{}", format_inbox_line(message));
     }
     println!(
         "current through event {} as of {}",
-        page.current_seq, page.current_at
+        page.current_seq,
+        sanitize_field(&page.current_at)
     );
     let verb = if will_acknowledge { "read" } else { "peeked" };
     println!(
         "last {verb} at {}, through event {}",
-        page.marker_at, page.marker_seq
+        sanitize_field(&page.marker_at),
+        page.marker_seq
     );
     if !will_acknowledge {
         println!("sequence numbers are per project and cannot be compared across projects.");
@@ -1392,6 +1420,8 @@ fn inbox_at_with_aliases(
 }
 
 fn task_id_refusal_message(name: &str, id: &str) -> String {
+    let name = sanitize_field(name);
+    let id = sanitize_field(id);
     format!(
         "not acknowledged: this process carries a dispatched task id ({id}), not \
          {name}'s Nexus — a specialist must never advance the cursor the \
@@ -1453,7 +1483,7 @@ fn replay_last_at_with_aliases(
 
 fn print_replay(name: &str, messages: &[mv_state::activity::MessageRecord]) {
     if messages.is_empty() {
-        println!("nothing to replay for {name}.");
+        println!("nothing to replay for {}.", sanitize_field(name));
     }
     for message in messages {
         println!("{}", format_inbox_line(message));
@@ -1607,6 +1637,44 @@ fn update_suppressed_line(task: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activity_broadcast_plain_lines_sanitize_names_and_reasons() {
+        let name = "project\x1b[31m\r\nVisibleName";
+        let reason = "denied\x1b[31m\r\nVisibleReason";
+        for line in [
+            nudge_line("sent", name, None),
+            nudge_line("skipped", name, Some(reason)),
+        ] {
+            assert!(!line.chars().any(char::is_control), "{line:?}");
+            assert!(line.contains("project\\nVisibleName"), "{line}");
+            if line.starts_with("skipped") {
+                assert!(line.contains("denied\\nVisibleReason"), "{line}");
+            }
+        }
+    }
+
+    #[test]
+    fn activity_retract_plain_lines_sanitize_names_and_errors() {
+        let name = "holder\x1b[31m\r\nVisibleName";
+        let error = "failed\x1b[31m\r\nVisibleError";
+        for told in [true, false] {
+            let line = retract_line(name, 7, told);
+            assert!(!line.chars().any(char::is_control), "{line:?}");
+            assert!(line.contains("holder\\nVisibleName#7"), "{line}");
+        }
+        for holder in [Some(name), None] {
+            let line = retract_error_line(holder, error);
+            assert!(
+                !line.chars().any(|ch| ch.is_control() && ch != '\n'),
+                "{line:?}"
+            );
+            assert!(line.contains("failed\nVisibleError"), "{line}");
+            if holder.is_some() {
+                assert!(line.contains("holder\\nVisibleName"), "{line}");
+            }
+        }
+    }
 
     /// Removed on drop, including on panic (card `20261115-b-c8065f`: the
     /// plain `PathBuf` this replaced left every one of these behind in

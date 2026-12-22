@@ -20,6 +20,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use clap::ArgMatches;
+use mv_board::layout::{sanitize_field, sanitize_multiline};
 
 use mv_config::load::{Config, Project, UsageKind};
 
@@ -267,6 +268,28 @@ pub(crate) struct UsageProviderDiagnostic {
     pub(crate) summary: String,
     pub(crate) fixes: Vec<String>,
     pub(crate) has_issue: bool,
+}
+
+fn usage_provider_lines(diag: &UsageProviderDiagnostic) -> Vec<String> {
+    let marker = if diag.has_issue {
+        "\u{2717}"
+    } else {
+        "\u{2713}"
+    };
+    let mut lines = vec![format!(
+        "{marker} usage provider {} ({}): {}",
+        sanitize_field(&diag.account),
+        diag.kind,
+        sanitize_field(&diag.summary),
+    )];
+    if diag.has_issue {
+        lines.extend(
+            diag.fixes
+                .iter()
+                .map(|fix| format!("  Fix: {}", sanitize_field(fix))),
+        );
+    }
+    lines
 }
 
 struct UsageProviderSpec<'a> {
@@ -691,20 +714,20 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
     let mut lines: Vec<String> = Vec::new();
     let mut issues = 0usize;
 
-    lines.push(mv_state::halt::format_halt_line(
+    lines.push(sanitize_field(&mv_state::halt::format_halt_line(
         &mv_state::halt::read_halt_state(&state_dir),
-    ));
+    )));
 
     let config_exists = config_path.is_file();
     if config_exists {
         lines.push(format!(
             "\u{2713} config file found: {} (resolved via {source_label})",
-            config_path.display()
+            sanitize_field(&config_path.display().to_string())
         ));
     } else {
         lines.push(format!(
             "\u{2717} config file found: {} (resolved via {source_label})",
-            config_path.display()
+            sanitize_field(&config_path.display().to_string())
         ));
         lines.push(
             "  Fix: Create a config file (see config.example.toml) or point $MULTIVERSE_CONFIG at one."
@@ -716,12 +739,18 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
     // discoverable, which otherwise has no `herdr plugin config-dir`-style
     // lookup of its own under a Herdr-managed install (this task's
     // `result.md`: the cutover runbook's gap item 3).
-    lines.push(format!("state directory: {}", state_dir.display()));
+    lines.push(format!(
+        "state directory: {}",
+        sanitize_field(&state_dir.display().to_string())
+    ));
     let config = if config_exists {
         match mv_config::load::load_config(&config_path) {
             Ok(config) => Some(config),
             Err(error) => {
-                lines.push(format!("\u{2717} config parses: {error}"));
+                lines.push(format!(
+                    "\u{2717} config parses: {}",
+                    sanitize_multiline(&error.to_string())
+                ));
                 lines.push("  Fix: Fix the error above and re-run doctor.".to_string());
                 issues += 1;
                 None
@@ -806,20 +835,9 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
         None => Vec::new(),
     };
     for diag in usage_diagnostics {
+        lines.extend(usage_provider_lines(&diag));
         if diag.has_issue {
-            lines.push(format!(
-                "\u{2717} usage provider {} ({}): {}",
-                diag.account, diag.kind, diag.summary
-            ));
-            for fix in diag.fixes {
-                lines.push(format!("  Fix: {fix}"));
-            }
             issues += 1;
-        } else {
-            lines.push(format!(
-                "\u{2713} usage provider {} ({}): {}",
-                diag.account, diag.kind, diag.summary
-            ));
         }
     }
 
@@ -831,27 +849,36 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
                 Some(path) if path.exists() => {
                     lines.push(format!(
                         "\u{2713} project {} path exists: {}",
-                        project.name,
-                        path.display()
+                        sanitize_field(&project.name),
+                        sanitize_field(&path.display().to_string())
                     ));
                     if git_is_repo(path) {
-                        lines.push(format!("\u{2713} project {} git repo", project.name));
+                        lines.push(format!(
+                            "\u{2713} project {} git repo",
+                            sanitize_field(&project.name)
+                        ));
                     } else if project.name == mv_state::activity::HUB_PROJECT_NAME {
                         lines.push(format!(
                             "- project {}: not a git repo (home hub)",
-                            project.name
+                            sanitize_field(&project.name)
                         ));
                     } else {
-                        lines.push(format!("\u{2717} project {} git repo", project.name));
-                        lines.push(format!("  Fix: Run `git init` in {}.", path.display()));
+                        lines.push(format!(
+                            "\u{2717} project {} git repo",
+                            sanitize_field(&project.name)
+                        ));
+                        lines.push(format!(
+                            "  Fix: Run `git init` in {}.",
+                            sanitize_field(&path.display().to_string())
+                        ));
                         issues += 1;
                     }
                 }
                 Some(path) => {
                     lines.push(format!(
                         "\u{2717} project {} path exists: {}",
-                        project.name,
-                        path.display()
+                        sanitize_field(&project.name),
+                        sanitize_field(&path.display().to_string())
                     ));
                     lines.push(
                         "  Fix: Create the project directory, or correct its path in the config."
@@ -862,8 +889,8 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
                 None => {
                     lines.push(format!(
                         "\u{2717} project {} path exists: {}",
-                        project.name,
-                        project.path.as_raw()
+                        sanitize_field(&project.name),
+                        sanitize_field(project.path.as_raw())
                     ));
                     lines.push(
                         "  Fix: Replace the placeholder path with the project's real location."
@@ -901,6 +928,35 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
 mod tests {
     use super::*;
     use crate::commands::worktrees::herdr_env::HerdrEnvGuard;
+
+    #[test]
+    fn doctor_plain_usage_diagnostic_sanitizes_names_and_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage\x1b[31m\r\nVisiblePath.json");
+        let spec = UsageProviderSpec {
+            account: "seat\x1b[31m\r\nVisibleSeat",
+            pool: "test-pool",
+            kind: UsageKind::File,
+            path: path.to_str(),
+            argv0: None,
+            auth_env: None,
+            auth_file: None,
+            invalid_auth_ref: false,
+        };
+        let diag = diagnose_spec(&spec, &mv_state::gauge::GaugeMap::new(), None, &|_| None);
+        assert!(diag.has_issue);
+        let lines = usage_provider_lines(&diag);
+        assert!(
+            lines.iter().all(|line| !line.chars().any(char::is_control)),
+            "{lines:?}"
+        );
+        let output = lines.join("\n");
+        assert!(output.contains("seat\\nVisibleSeat"), "{output}");
+        assert!(output.contains("usage\\nVisiblePath.json"), "{output}");
+        // The shared diagnostic keeps its source values; only terminal rendering escapes them.
+        assert!(diag.account.contains('\x1b'));
+        assert!(diag.fixes.iter().any(|fix| fix.contains('\x1b')));
+    }
 
     /// Card `20261114-b-74029b`: locks `worktrees::herdr_env`'s
     /// process-wide mutex (the same lock every other `StateDirEnvGuard`
