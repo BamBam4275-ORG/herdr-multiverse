@@ -5,6 +5,7 @@
 
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use mv_herdr::{argv, run};
@@ -368,38 +369,82 @@ impl ScratchStore {
         }
     }
 
+    fn scratch_lock(&self) -> Result<mv_core::lock::LockGuard> {
+        // Match the command adapter's project lock when rooted in a lane.
+        let project = self
+            .project
+            .parent()
+            .filter(|parent| parent.file_name().is_some_and(|name| name == "worktrees"))
+            .and_then(Path::parent)
+            .filter(|parent| parent.file_name().is_some_and(|name| name == ".multiverse"))
+            .and_then(Path::parent)
+            .unwrap_or(&self.project);
+        let lock_path = crate::log::ProjectLog::new(project)
+            .path()
+            .with_file_name("scratch.lock");
+        mv_core::lock::acquire_default(&lock_path, "scratch")
+            .map_err(|error| ScratchError::Refused(error.to_string()))
+    }
+
+    // Caller holds the scratch lock. Only remove temporary names left by
+    // write_atomic_new's hard-link fallback, never other links to a record.
+    fn recover_temp_links(&self, task: &str) -> Result<()> {
+        let path = self.record_path(task)?;
+        let metadata = fs::symlink_metadata(&path)?;
+        if !metadata.is_file() || metadata.nlink() <= 1 {
+            return Ok(());
+        }
+        let dir = path.parent().expect("record parent");
+        let mut removed = 0;
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let sibling = entry.path();
+            if sibling == path || !entry.file_name().as_encoded_bytes().starts_with(b".tmp") {
+                continue;
+            }
+            let sibling_metadata = fs::symlink_metadata(&sibling)?;
+            if sibling_metadata.is_file()
+                && sibling_metadata.dev() == metadata.dev()
+                && sibling_metadata.ino() == metadata.ino()
+            {
+                fs::remove_file(&sibling)?;
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            mv_core::atomic::fsync_dir(dir)?;
+            eprintln!("note: removed {removed} temporary scratch link(s) for {path:?}");
+        }
+        Ok(())
+    }
+
     /// Reads and validates the task's current record, if any. Used both to
     /// check ownership directly and to resolve the live pane for read/close.
     /// Empty files left by older versions are removed under the project's
     /// scratch lock; they never contained a pane id that could be orphaned.
+    /// Same-inode `.tmp*` links left by interrupted publication are recovered
+    /// under that lock too; other hard links remain refused.
     pub fn load(&self, task: &str) -> Result<Option<ScratchPane>> {
         let path = self.record_path(task)?;
         // symlink_metadata (not metadata) so a symlinked record is caught
         // without first following it; `read_regular` below enforces this
         // more strictly, but existence must not be checked through the link.
-        match fs::symlink_metadata(&path) {
+        let metadata = match fs::symlink_metadata(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
-            Ok(_) => (),
-        }
+            Ok(metadata) => metadata,
+        };
+        let _recovery_lock = if metadata.is_file() && metadata.nlink() > 1 {
+            let lock = self.scratch_lock()?;
+            self.recover_temp_links(task)?;
+            Some(lock)
+        } else {
+            None
+        };
         let relative = path.strip_prefix(&self.project).expect("guarded path");
         let mut contents = read_regular(&self.project, relative)?;
         if contents.is_empty() {
-            // Match the command adapter's project scratch lock even though
-            // this store is rooted in the dispatched lane worktree.
-            let project = self
-                .project
-                .parent()
-                .filter(|parent| parent.file_name().is_some_and(|name| name == "worktrees"))
-                .and_then(Path::parent)
-                .filter(|parent| parent.file_name().is_some_and(|name| name == ".multiverse"))
-                .and_then(Path::parent)
-                .unwrap_or(&self.project);
-            let lock_path = crate::log::ProjectLog::new(project)
-                .path()
-                .with_file_name("scratch.lock");
-            let _lock = mv_core::lock::acquire_default(&lock_path, "scratch")
-                .map_err(|error| ScratchError::Refused(error.to_string()))?;
+            let _lock = self.scratch_lock()?;
             // An opener may have replaced the empty file while we waited.
             contents = match read_regular(&self.project, relative) {
                 Ok(contents) => contents,
@@ -524,6 +569,84 @@ mod tests {
         assert!(store.load("task").unwrap().is_none());
         assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 0);
         store.reserve("task").unwrap();
+    }
+
+    #[test]
+    fn load_recovers_only_same_inode_temporary_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let store = ScratchStore::new(&root).unwrap();
+        let record = ScratchPane::new("task", "p1").unwrap();
+        store.record(&record).unwrap();
+        let path = store.record_path("task").unwrap();
+        let parent = path.parent().unwrap();
+        let temp = parent.join(".tmpXXXXXX");
+        let other = parent.join(".tmpOther");
+        let symlink = parent.join(".tmpSymlink");
+        fs::hard_link(&path, &temp).unwrap();
+        fs::write(&other, b"unrelated").unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&path, &symlink).unwrap();
+
+        // Exercise the reentrant case used by command adapters as well.
+        let _lock = store.scratch_lock().unwrap();
+        assert_eq!(store.load("task").unwrap(), Some(record));
+        assert!(!temp.exists());
+        assert_eq!(fs::metadata(&path).unwrap().nlink(), 1);
+        assert_eq!(fs::read(&other).unwrap(), b"unrelated");
+        assert_eq!(fs::read_link(symlink).unwrap(), path);
+    }
+
+    #[test]
+    fn reserve_recovers_temporary_links_to_an_opening_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let store = ScratchStore::new(&root).unwrap();
+        store.reserve("task").unwrap();
+        let path = store.record_path("task").unwrap();
+        let temp = path.with_file_name(".tmpXXXXXX");
+        fs::hard_link(&path, &temp).unwrap();
+
+        store.reserve("task").unwrap();
+        assert!(!temp.exists());
+        assert_eq!(
+            store.load("task").unwrap(),
+            Some(ScratchPane::opening("task").unwrap())
+        );
+        assert_eq!(fs::metadata(path).unwrap().nlink(), 1);
+    }
+
+    #[test]
+    fn non_temp_hard_links_remain_refused_after_temporary_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let store = ScratchStore::new(&root).unwrap();
+        store
+            .record(&ScratchPane::new("task", "p1").unwrap())
+            .unwrap();
+        let path = store.record_path("task").unwrap();
+        let other = path.with_file_name("other-record");
+        fs::hard_link(&path, &other).unwrap();
+        let before = fs::read(&path).unwrap();
+        for with_temp in [false, true] {
+            let temp = path.with_file_name(".tmpXXXXXX");
+            if with_temp {
+                fs::hard_link(&path, &temp).unwrap();
+            }
+            assert!(store
+                .load("task")
+                .unwrap_err()
+                .to_string()
+                .contains("unlinked file"));
+            assert!(store.reserve("task").is_err());
+            assert!(!temp.exists());
+            assert_eq!(fs::read(&path).unwrap(), before);
+            assert_eq!(fs::read(&other).unwrap(), before);
+            assert_eq!(fs::metadata(&path).unwrap().nlink(), 2);
+        }
     }
 
     #[test]
