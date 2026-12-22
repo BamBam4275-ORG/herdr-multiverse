@@ -31,7 +31,7 @@
 //! survives byte-for-byte.
 
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -75,7 +75,7 @@ const STORE_FILENAME: &str = "trusted_folders.toml";
 /// reader-mode dispatch, where `worktree == project_root`, writes only one.
 /// A symlinked store is resolved before locking and writing, refusing a
 /// dangling link or a target that is not a regular file owned by the current
-/// user. Linked stores retain their mode. Locks the seat's
+/// user. Linked stores retain their ordinary permission bits. Locks the seat's
 /// `trusted_folders.toml.lock` first, then the canonical `<target>.lock`
 /// sidecar, so aliases serialize and both possible Grok lock paths are held.
 pub fn ensure_grok_trusted(
@@ -87,7 +87,7 @@ pub fn ensure_grok_trusted(
     let store_path = grok_home.join(STORE_FILENAME);
     // Resolve before locking so aliases share the target's lock and an
     // atomic write replaces the target, preserving the operator's link.
-    let (store_path, mode) = if store_path.is_symlink() {
+    let (store_path, linked) = if store_path.is_symlink() {
         let target = fs::read_link(&store_path)?;
         let resolved = fs::canonicalize(&store_path).map_err(|error| {
             io::Error::new(
@@ -102,15 +102,15 @@ pub fn ensure_grok_trusted(
         // Stat before any lock-file open or store read: a FIFO must never
         // block a launch, and an invalid target must leave no sidecars.
         let metadata = fs::symlink_metadata(&resolved)?;
-        let mode = validate_symlink_target(
+        validate_symlink_target(
             &store_path,
             &resolved,
             &metadata,
             mv_core::proc::current_uid(),
         )?;
-        (resolved, mode)
+        (resolved, true)
     } else {
-        (fs::canonicalize(grok_home)?.join(STORE_FILENAME), 0o600)
+        (fs::canonicalize(grok_home)?.join(STORE_FILENAME), false)
     };
     let mut lock_path = store_path.as_os_str().to_os_string();
     lock_path.push(".lock");
@@ -143,9 +143,18 @@ pub fn ensure_grok_trusted(
         }
     }
 
-    let text = match fs::read_to_string(&store_path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+    let (text, mode) = match mv_core::atomic::open_owned_regular(&store_path) {
+        Ok(mut file) => {
+            let mode = if linked {
+                file.metadata()?.mode() & 0o777
+            } else {
+                0o600
+            };
+            let mut text = String::new();
+            file.read_to_string(&mut text)?;
+            (text, mode)
+        }
+        Err(e) if !linked && e.kind() == io::ErrorKind::NotFound => (String::new(), 0o600),
         Err(e) => return Err(e.into()),
     };
     let mut doc: DocumentMut = text.parse().map_err(|source| GrokTrustError::Parse {
@@ -203,7 +212,7 @@ pub fn ensure_grok_trusted(
         return Ok(());
     }
 
-    // Linked stores keep the operator's mode; seat-local stores use 0600.
+    // Linked stores keep ordinary permission bits; seat-local stores use 0600.
     mv_core::atomic::write_atomic_with_mode(&store_path, doc.to_string().as_bytes(), mode)?;
     Ok(())
 }
@@ -213,7 +222,7 @@ fn validate_symlink_target(
     target: &Path,
     metadata: &fs::Metadata,
     uid: u32,
-) -> io::Result<u32> {
+) -> io::Result<()> {
     if !metadata.is_file() || metadata.uid() != uid {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -224,7 +233,7 @@ fn validate_symlink_target(
             ),
         ));
     }
-    Ok(metadata.mode() & 0o7777)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -396,6 +405,73 @@ mod tests {
         );
         assert!(dotfiles.join("seat-trust.toml.lock").is_file());
         assert!(home.join("trusted_folders.toml.lock").is_file());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn seat_local_fifo_is_refused_without_waiting_for_a_writer() {
+        use std::os::unix::fs::FileTypeExt;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let home = mv_core::test_support::private_tempdir();
+        let home_path = fs::canonicalize(home.path()).unwrap();
+        let store = home_path.join("trusted_folders.toml");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&store)
+            .status()
+            .unwrap()
+            .success());
+        let metadata = fs::symlink_metadata(&store).unwrap();
+        let project = mv_core::test_support::private_tempdir();
+        let (send, receive) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let project_path = fs::canonicalize(project.path()).unwrap();
+            let result = ensure_grok_trusted(&home_path, &project_path, &project_path);
+            send.send(result).ok();
+        });
+
+        let result = receive.recv_timeout(Duration::from_secs(2));
+        if result.is_ok() {
+            worker.join().unwrap();
+        } else {
+            // Detach on timeout so a regressed blocking open cannot hang the test.
+            drop(worker);
+        }
+        let error = result
+            .expect("trust store refusal must not wait for a FIFO writer")
+            .unwrap_err();
+
+        assert_eq!(error.to_string(), "migration target must be a regular file");
+        let after = fs::symlink_metadata(&store).unwrap();
+        assert!(after.file_type().is_fifo());
+        assert_eq!(after.ino(), metadata.ino());
+        assert_eq!(after.mode(), metadata.mode());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn symlinked_store_drops_special_permission_bits() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let root = mv_core::test_support::private_tempdir();
+        let root_path = fs::canonicalize(root.path()).unwrap();
+        let home = root_path.join("seat");
+        fs::create_dir(&home).unwrap();
+        let target = root_path.join("trust.toml");
+        fs::write(&target, "# kept\nmodel = \"x\"\n").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o4644)).unwrap();
+        assert_eq!(fs::metadata(&target).unwrap().mode() & 0o7777, 0o4644);
+        let link = home.join("trusted_folders.toml");
+        symlink(&target, &link).unwrap();
+        let project = mv_core::test_support::private_tempdir();
+        let project_path = fs::canonicalize(project.path()).unwrap();
+
+        ensure_grok_trusted(&home, &project_path, &project_path).unwrap();
+
+        assert_eq!(fs::metadata(&target).unwrap().mode() & 0o7777, 0o644);
+        assert_eq!(fs::read_link(&link).unwrap(), target);
+        assert!(fs::read_to_string(&target).unwrap().starts_with("# kept\n"));
     }
 
     #[test]
