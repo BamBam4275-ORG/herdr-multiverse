@@ -475,7 +475,7 @@ fn write_rewrites_validated_with(
         let mut sidecar = target.into_os_string();
         sidecar.push(".lock");
         locks.push(
-            mv_core::lock::acquire_default(Path::new(&sidecar), "config migrate")
+            mv_core::lock::acquire_sidecar_preserving_parent(Path::new(&sidecar), "config migrate")
                 .map_err(|e| ConfigError::new(e.to_string()))?,
         );
     }

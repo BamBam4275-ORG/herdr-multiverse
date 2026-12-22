@@ -162,6 +162,32 @@ pub fn acquire_default(path: &Path, lock_name: &str) -> Result<LockGuard, LockEr
     acquire(path, lock_name, LOCK_ACQUIRE_TIMEOUT)
 }
 
+/// Acquire a sidecar lock with [`LOCK_ACQUIRE_TIMEOUT`], preserving the
+/// permissions of existing parent directories. Missing parents are created
+/// recursively with mode `0700` on Unix, applied only at creation so a
+/// directory created by another writer also keeps its permissions.
+///
+/// Uses [`acquire_with`] for the same reentrancy and contention behavior as
+/// [`acquire_default`], and [`open_lock_file`] for the lock file itself.
+pub fn acquire_sidecar_preserving_parent(
+    path: &Path,
+    lock_name: &str,
+) -> Result<LockGuard, LockError> {
+    acquire_with(path, lock_name, LOCK_ACQUIRE_TIMEOUT, || {
+        if let Some(parent) = path.parent() {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.create(parent)?;
+        }
+        open_lock_file(path)
+    })
+}
+
 fn flock_file(
     file: File,
     path: &Path,

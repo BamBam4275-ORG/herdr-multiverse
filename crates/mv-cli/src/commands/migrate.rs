@@ -254,7 +254,7 @@ fn lock_config(path: &Path) -> Result<Option<mv_core::lock::LockGuard>, Failure>
     };
     let mut lock_path = canonical.into_os_string();
     lock_path.push(".lock");
-    mv_core::lock::acquire_default(Path::new(&lock_path), "config migrate")
+    mv_core::lock::acquire_sidecar_preserving_parent(Path::new(&lock_path), "config migrate")
         .map(Some)
         .map_err(|error| {
             Failure::Operation(format!(
@@ -542,6 +542,97 @@ mod tests {
             fs::read_to_string(dir.path().join(&backups[0])).unwrap(),
             original
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn backup_preserves_existing_config_directory_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _herdr = crate::commands::worktrees::herdr_env::HerdrEnvGuard::unreachable();
+        let dir = mv_core::test_support::private_tempdir();
+        let parent = dir.path().join("config");
+        fs::create_dir(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+        let parent = fs::canonicalize(parent).unwrap();
+        let original = "# kept\n[roles.fixer]\nwrite_scope = \"declared\"\n";
+        let path = fs::canonicalize(write_config(&parent, original)).unwrap();
+
+        run_at(&backup_args(&path), &mut Vec::new(), "20261222T120000Z").unwrap();
+
+        assert_eq!(
+            fs::metadata(&parent).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::metadata(parent.join("config.toml.lock"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            "# kept\n[roles.builder]\nwrite_scope = \"declared\"\n"
+        );
+        assert_eq!(
+            fs::read_to_string(parent.join("config.toml.bak-20261222T120000Z")).unwrap(),
+            original
+        );
+    }
+
+    /// Call the library migrator directly so no CLI-held reentrant lock
+    /// can mask the per-target sidecar's directory handling.
+    #[test]
+    #[cfg(unix)]
+    fn migrate_file_preserves_symlink_target_directory_mode() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let _herdr = crate::commands::worktrees::herdr_env::HerdrEnvGuard::unreachable();
+        let dir = mv_core::test_support::private_tempdir();
+        let real_dir = dir.path().join("dotfiles");
+        let config_dir = dir.path().join("config");
+        fs::create_dir(&real_dir).unwrap();
+        fs::create_dir(&config_dir).unwrap();
+        fs::set_permissions(&real_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&config_dir, fs::Permissions::from_mode(0o750)).unwrap();
+        let real_dir = fs::canonicalize(real_dir).unwrap();
+        let config_dir = fs::canonicalize(config_dir).unwrap();
+        let original = "# kept\n[roles.fixer]\nwrite_scope = \"declared\"\n";
+        let target = fs::canonicalize(write_config(&real_dir, original)).unwrap();
+        let link = config_dir.join("config.toml");
+        symlink(&target, &link).unwrap();
+
+        mv_config::migrate::migrate_file(&link).unwrap();
+
+        assert_eq!(
+            fs::metadata(&real_dir).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::metadata(&config_dir).unwrap().permissions().mode() & 0o777,
+            0o750
+        );
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_link(&link).unwrap(), target);
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "# kept\n[roles.builder]\nwrite_scope = \"declared\"\n"
+        );
+        assert_eq!(
+            fs::read_to_string(config_dir.join("config.toml.pre-rename")).unwrap(),
+            original
+        );
+        assert_eq!(
+            fs::metadata(real_dir.join("config.toml.lock"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert!(!config_dir.join("config.toml.lock").exists());
     }
 
     #[test]

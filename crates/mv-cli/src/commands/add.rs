@@ -127,27 +127,7 @@ pub(crate) fn lock_config(config_path: &Path) -> Result<mv_core::lock::LockGuard
     let mut lock_path = config_path.as_os_str().to_owned();
     lock_path.push(".lock");
     let lock_path = Path::new(&lock_path);
-    mv_core::lock::acquire_with(
-        lock_path,
-        "config add",
-        mv_core::lock::LOCK_ACQUIRE_TIMEOUT,
-        || {
-            if let Some(parent) = lock_path.parent() {
-                // Set the mode at creation so an existing operator-owned
-                // directory keeps its permissions, including after a race.
-                let mut builder = std::fs::DirBuilder::new();
-                builder.recursive(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::DirBuilderExt;
-                    builder.mode(0o700);
-                }
-                builder.create(parent)?;
-            }
-            mv_core::lock::open_lock_file(lock_path)
-        },
-    )
-    .map_err(|error| {
+    mv_core::lock::acquire_sidecar_preserving_parent(lock_path, "config add").map_err(|error| {
         Failure::AccountSelection(format!("{error}; retry when the other add finishes"))
     })
 }
