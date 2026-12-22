@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use clap::ArgMatches;
+use mv_board::layout::{sanitize_field, sanitize_multiline};
 use mv_config::load::{Account, Config, FallbackPolicy as ConfigFallbackPolicy, Project};
 use mv_config::roles::Role;
 use mv_engine::breaker;
@@ -338,7 +339,7 @@ fn project_advisories(name: &str, root: &Path) -> Vec<String> {
             let lines =
                 log.split(|byte| *byte == b'\n').count() - usize::from(log.ends_with(b"\n"));
             if lines > 10_000 || log.len() > 2 * 1024 * 1024 {
-                notes.push(with_onboarding_link(format!("note: {name}'s routing log is {} lines ({:.1} MB). Nothing is wrong and nothing trims it automatically — there is no compaction command, deliberately. Archive or truncate it by hand when you want it smaller; anything already recorded stays true.", super::accounts::with_commas(lines as u64), log.len() as f64 / 1024.0 / 1024.0), NoteKind::RoutingLogSize));
+                notes.push(with_onboarding_link(format!("note: {}'s routing log is {} lines ({:.1} MB). Nothing is wrong and nothing trims it automatically — there is no compaction command, deliberately. Archive or truncate it by hand when you want it smaller; anything already recorded stays true.", sanitize_field(name), super::accounts::with_commas(lines as u64), log.len() as f64 / 1024.0 / 1024.0), NoteKind::RoutingLogSize));
             }
         }
     }
@@ -366,7 +367,7 @@ fn project_advisories(name: &str, root: &Path) -> Vec<String> {
             }
         }
         if !excluded {
-            notes.push(with_onboarding_link(format!("warning: {name} builds a docker image from its root without excluding .multiverse in .dockerignore — every lane's worktree (each with its own node_modules) ships as build context. add .multiverse to {}/.dockerignore.", root.display()), NoteKind::DockerContext));
+            notes.push(with_onboarding_link(format!("warning: {} builds a docker image from its root without excluding .multiverse in .dockerignore — every lane's worktree (each with its own node_modules) ships as build context. add .multiverse to {}/.dockerignore.", sanitize_field(name), sanitize_field(&root.display().to_string())), NoteKind::DockerContext));
         }
     }
     notes
@@ -452,7 +453,8 @@ fn idle_sleep_warning_with_timeout(timeout: Duration) -> Option<String> {
         Err(error) => {
             return Some(format!(
                 "note: this Mac's idle-sleep setting is unknown \u{2014} the pmset \
-                 probe failed ({error}). Run `pmset -g custom` by hand to check it."
+                 probe failed ({}). Run `pmset -g custom` by hand to check it.",
+                sanitize_multiline(&error.to_string())
             ));
         }
     };
@@ -614,8 +616,10 @@ fn newer_release_warning_at(
     let latest = parse_release_version(tag.strip_prefix('v')?)?;
     if latest > parse_release_version(running)? {
         Some(format!(
-            "warning: multiverse {tag} is available; this is {running}. `herdr plugin update` \
-             keeps a pinned tag, so reinstall from the new tag \u{2014} see {UPGRADE_DOCS}"
+            "warning: multiverse {} is available; this is {}. `herdr plugin update` \
+             keeps a pinned tag, so reinstall from the new tag \u{2014} see {UPGRADE_DOCS}",
+            sanitize_field(&tag),
+            sanitize_field(running)
         ))
     } else {
         None
@@ -1169,11 +1173,14 @@ fn seed_note(name: &str, seed_path: &Path, context: &SeedContext<'_>) -> Option<
         Ok(_) => return None,
         Err(error) => {
             return Some(format!(
-                "warning: {name}: cannot read Nexus seed {}: {error}",
-                seed_path.display()
+                "warning: {}: cannot read Nexus seed {}: {}",
+                sanitize_field(name),
+                sanitize_field(&seed_path.display().to_string()),
+                sanitize_multiline(&error.to_string())
             ))
         }
     };
+    let name = sanitize_field(name);
     Some(format!(
         "note: {name}'s Nexus seed is stale — {why}. \
          `multiverse stop {name}` then `multiverse start {name}` \
@@ -1278,7 +1285,7 @@ fn tmp_scratch_warning_at(
     }
     let where_text = locations
         .iter()
-        .map(|path| path.display().to_string())
+        .map(|path| sanitize_field(&path.display().to_string()))
         .collect::<Vec<_>>()
         .join(" and ");
     let deadline = Instant::now() + TMP_SCRATCH_TIMEOUT;
@@ -1401,9 +1408,9 @@ fn tmp_scratch_warning_at(
              projects, so there's no safe marker for a cleanup command; \
              clear them by hand.",
             star_dirs.len(),
-            best_project.name,
+            sanitize_field(&best_project.name),
             biggest_members.len(),
-            best_project.name
+            sanitize_field(&best_project.name)
         ));
     };
     let mut parent_counts: BTreeMap<PathBuf, usize> = BTreeMap::new();
@@ -1420,14 +1427,15 @@ fn tmp_scratch_warning_at(
     let find_cmd = format!(
         "find {} -maxdepth 1 -name 'tmp.*' -mmin +60 -exec sh -c \
          'test -f \"$1/{marker}\"' _ {{}} \\; -exec rm -rf {{}} +",
-        target_dir.display()
+        sanitize_field(&target_dir.display().to_string()),
+        marker = sanitize_field(marker)
     );
     Some(format!(
         "{where_text} together hold {total_gb:.1} GB — {} tmp.* \
          dir(s) ({star_size_text}), mostly {} copies \
          ({} of them). Clear stale ones: {find_cmd}",
         star_dirs.len(),
-        best_project.name,
+        sanitize_field(&best_project.name),
         biggest_members.len()
     ))
 }
@@ -1465,6 +1473,7 @@ fn unrecorded_note(project: &str, tasks: &[SweepTask]) -> Option<String> {
         .filter(|task| !task.recorded && task.file_status.is_some())
         .count();
     (unrecorded > 0).then(|| {
+        let project = sanitize_field(project);
         with_onboarding_link(
             format!("note: {project} has {unrecorded} unrecorded outcome(s) — task(s) that finished after their dispatch gave up. `multiverse tasks {project} --reconcile` records them, or run `multiverse sweep` to reconcile it."),
             NoteKind::Unrecorded,
@@ -1476,7 +1485,7 @@ fn unrecorded_note(project: &str, tasks: &[SweepTask]) -> Option<String> {
 /// `20261102-b-5c41bb`): this file owns only this call site, so it keeps
 /// its own copy rather than a cross-file shared helper.
 fn print_config_load_error(message: &str) {
-    println!("config error: {message}");
+    println!("config error: {}", sanitize_multiline(message));
     if is_retired_role_key_error(message) {
         println!("{MIGRATE_FIX_LINE}");
     } else {
@@ -1516,7 +1525,9 @@ fn format_usage_provider_diagnostics(
         let status = if diag.has_issue { "warning" } else { "ok" };
         lines.push(format!(
             "  {} ({}): {status} \u{2014} {}",
-            diag.account, diag.kind, diag.summary
+            sanitize_field(&diag.account),
+            diag.kind,
+            sanitize_field(&diag.summary)
         ));
     }
     Some(lines.join("\n"))
@@ -1901,6 +1912,39 @@ mod tests {
     use super::*;
     use mv_config::load::load_config_str;
     use std::fs;
+
+    #[test]
+    fn check_plain_advisories_sanitize_project_names_and_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project\x1b[31m\r\nVisiblePath");
+        fs::create_dir_all(root.join(".multiverse")).unwrap();
+        fs::write(root.join("Dockerfile"), "FROM scratch\n").unwrap();
+        fs::write(root.join(".multiverse/routing.log"), "\n".repeat(10_001)).unwrap();
+        let notes = project_advisories("project\x1b[31m\r\nVisibleName", &root);
+        assert_eq!(notes.len(), 2);
+        assert!(
+            notes.iter().all(|line| !line.chars().any(char::is_control)),
+            "{notes:?}"
+        );
+        let output = notes.join("\n");
+        assert!(output.contains("project\\nVisibleName"), "{output}");
+        assert!(output.contains("project\\nVisiblePath"), "{output}");
+        let diagnostics =
+            format_usage_provider_diagnostics(&[super::super::doctor::UsageProviderDiagnostic {
+                account: "seat\x1b[31m\r\nVisibleSeat".to_string(),
+                kind: "file",
+                summary: "path\x1b[31m\r\nVisibleSummary".to_string(),
+                fixes: Vec::new(),
+                has_issue: true,
+            }])
+            .unwrap();
+        assert!(!diagnostics.chars().any(|ch| ch.is_control() && ch != '\n'));
+        assert!(diagnostics.contains("seat\\nVisibleSeat"), "{diagnostics}");
+        assert!(
+            diagnostics.contains("path\\nVisibleSummary"),
+            "{diagnostics}"
+        );
+    }
 
     fn write_unrecorded(root: &Path, agent: &str) {
         let state = root.join(".multiverse");

@@ -213,10 +213,27 @@ fn sidecar_path(repository: &Path) -> PathBuf {
     repository.join(PASSDOWN_STATE_FILE)
 }
 
-pub(crate) fn sidecar_value(repository: &Path) -> Option<String> {
-    fs::read_to_string(sidecar_path(repository))
-        .ok()
-        .map(|text| text.trim().to_string())
+/// Only an absent sidecar is `None`; all other read errors refuse decisions.
+pub(crate) fn sidecar_value(repository: &Path) -> io::Result<Option<String>> {
+    let path = sidecar_path(repository);
+    match fs::read_to_string(&path) {
+        Ok(text) => Ok(Some(text.trim().to_string())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(io::Error::new(
+            error.kind(),
+            format!("passdown.state unreadable at {}: {error}", path.display()),
+        )),
+    }
+}
+
+fn sidecar_is(repository: &Path, expected: &str) -> bool {
+    match sidecar_value(repository) {
+        Ok(value) => value.as_deref() == Some(expected),
+        Err(error) => {
+            eprintln!("warning: {error}; confirmation withheld");
+            false
+        }
+    }
 }
 
 /// Refuses a pre-planted symlink at `path` before it is created, chmod'd,
@@ -321,7 +338,7 @@ fn ensure_pending_sidecar(repository: &Path) -> io::Result<()> {
     let path = sidecar_path(repository);
     let _lock = lock_private_file(&path)?;
     refuse_symlink(&path)?;
-    if sidecar_value(repository).as_deref() == Some("wrapped") {
+    if sidecar_value(repository)?.as_deref() == Some("wrapped") {
         return Ok(());
     }
     write_private_file(&path, "pending")
@@ -336,7 +353,7 @@ pub(crate) fn passdown_nonempty(repository: &Path) -> bool {
 /// Design §2's acceptance rule: `wrapped` alone is not enough — the
 /// document behind it must exist and be non-empty.
 fn wrap_confirmed(repository: &Path) -> bool {
-    sidecar_value(repository).as_deref() == Some("wrapped") && passdown_nonempty(repository)
+    sidecar_is(repository, "wrapped") && passdown_nonempty(repository)
 }
 
 /// The quota-park twin of [`wrap_confirmed`] (card `20261130-b-f39dae`):
@@ -344,16 +361,20 @@ fn wrap_confirmed(repository: &Path) -> bool {
 /// --tick` closes such a project once its agents settle, and `down` reports
 /// a closed one as already parked rather than skipped.
 pub(crate) fn quota_wrap_confirmed(repository: &Path) -> bool {
-    sidecar_value(repository).as_deref() == Some("quota-wrapped") && passdown_nonempty(repository)
+    sidecar_is(repository, "quota-wrapped") && passdown_nonempty(repository)
 }
 
-/// `up`'s own "has this project's bring-up finished" check, built on
-/// [`resolve_passdown`]: that function reads `None` exactly when the
-/// sidecar is missing or reads `up` (and `Some` for `pending`/`wrapped`/
-/// an unreadable-but-existing sidecar) — precisely the up/not-up split
-/// `up` needs, already proven correct by Lane A's own tests.
+/// `up`'s bring-up check uses [`resolve_passdown`] for readable or missing
+/// sidecars. Check readability first: that resolver also returns `None`
+/// without a PASSDOWN document, which must not confirm an unreadable sidecar.
 fn bring_up_confirmed(repository: &Path) -> bool {
-    resolve_passdown(repository).is_none()
+    match sidecar_value(repository) {
+        Ok(_) => resolve_passdown(repository).is_none(),
+        Err(error) => {
+            eprintln!("warning: {error}; confirmation withheld");
+            false
+        }
+    }
 }
 
 /// Sleep for `poll`, clamped to whatever remains of `budget`. The same
@@ -624,6 +645,11 @@ pub(crate) fn run_down(args: &ArgMatches) -> Result<(), Failure> {
             problems.push(project.name.clone());
             continue;
         };
+        if let Err(error) = sidecar_value(path) {
+            println!("  {:<LABEL_WIDTH$}KEPT — {error}", project.name);
+            problems.push(project.name.clone());
+            continue;
+        }
         if fleet.is_open(&project.name, path) {
             open_targets.push((project, path));
         } else if wrap_confirmed(path) {
@@ -691,7 +717,7 @@ pub(crate) fn run_down(args: &ArgMatches) -> Result<(), Failure> {
     let timing = Timing::default();
     let mut waiting: Vec<(&Project, &Path)> = Vec::new();
     for (project, path) in &open_targets {
-        let already_wrapped = sidecar_value(path).as_deref() == Some("wrapped");
+        let already_wrapped = sidecar_is(path, "wrapped");
         if let Err(error) = ensure_pending_sidecar(path) {
             println!(
                 "  {:<width$}KEPT \u{2014} could not write passdown.state: {error}",
@@ -858,14 +884,33 @@ fn absolute_path(path: &Path) -> PathBuf {
     }
 }
 
-fn snapshot_passdown_state(repository: &Path) -> PassdownState {
-    match sidecar_value(repository).as_deref() {
+fn snapshot_passdown_state(repository: &Path) -> io::Result<PassdownState> {
+    Ok(match sidecar_value(repository)?.as_deref() {
         Some("pending") => PassdownState::Pending,
         Some("wrapped") => PassdownState::Wrapped,
         Some("up") => PassdownState::Up,
         Some("quota-pending") => PassdownState::QuotaPending,
         Some("quota-wrapped") => PassdownState::QuotaWrapped,
         _ => PassdownState::None,
+    })
+}
+
+/// Use the existing failure field so v0.1.69 can read this manifest on rollback.
+fn snapshot_project_passdown(
+    repository: &Path,
+    project: &mut ProjectSnapshot,
+) -> Result<(), String> {
+    match snapshot_passdown_state(repository) {
+        Ok(state) => {
+            project.passdown.state = state;
+            Ok(())
+        }
+        Err(error) => {
+            let message = error.to_string();
+            project.passdown.state = PassdownState::None;
+            project.failure = Some(message.clone());
+            Err(message)
+        }
     }
 }
 
@@ -1342,7 +1387,7 @@ fn run_upgrade_prep_with(args: &ArgMatches, timeout_arg_id: &str) -> Result<(), 
             close_order: ((idx + 1) * 10) as u32,
             next_steps: Vec::new(),
             passdown: PassdownRef {
-                state: snapshot_passdown_state(path),
+                state: PassdownState::None,
                 path: PASSDOWN_FILE.to_string(),
             },
             restart_notes: Vec::new(),
@@ -1357,6 +1402,11 @@ fn run_upgrade_prep_with(args: &ArgMatches, timeout_arg_id: &str) -> Result<(), 
             rescue_conflicts: Vec::new(),
         });
         statuses.push(PrepStatus::Pending);
+        if let Err(message) = snapshot_project_passdown(path, &mut manifest.projects[idx]) {
+            statuses[idx] = PrepStatus::Kept(message.clone());
+            println!("  {:<LABEL_WIDTH$}KEPT — {message}", project.name);
+            continue;
+        }
         if let Some(prior) = prior_manifest
             .as_ref()
             .filter(|m| m.state != ManifestState::Consumed)
@@ -1364,7 +1414,7 @@ fn run_upgrade_prep_with(args: &ArgMatches, timeout_arg_id: &str) -> Result<(), 
                 m.projects.iter().find(|p| {
                     p.name == project.name
                         && p.path == manifest.projects[idx].path
-                        && sidecar_value(path).as_deref() != Some("up")
+                        && manifest.projects[idx].passdown.state != PassdownState::Up
                 })
             })
         {
@@ -1448,7 +1498,13 @@ fn run_upgrade_prep_with(args: &ArgMatches, timeout_arg_id: &str) -> Result<(), 
             let (project, ref path) = targets[idx];
             let stop = manifest.projects[idx].prod_stop;
             let needs_stop = stop.requested && !stop.stopped;
-            let already_wrapped = !needs_stop && sidecar_value(path).as_deref() == Some("wrapped");
+            if let Err(message) = snapshot_project_passdown(path, &mut manifest.projects[idx]) {
+                statuses[idx] = PrepStatus::Kept(message.clone());
+                println!("  {:<LABEL_WIDTH$}KEPT — {message}", project.name);
+                continue;
+            }
+            let already_wrapped =
+                !needs_stop && manifest.projects[idx].passdown.state == PassdownState::Wrapped;
             let pending = if needs_stop {
                 // Retire any old receipt before waking this attempt. A stale
                 // success must never authorize a new stop or readiness.
@@ -1475,7 +1531,11 @@ fn run_upgrade_prep_with(args: &ArgMatches, timeout_arg_id: &str) -> Result<(), 
                 flush_stdout();
                 continue;
             }
-            manifest.projects[idx].passdown.state = snapshot_passdown_state(path);
+            if let Err(message) = snapshot_project_passdown(path, &mut manifest.projects[idx]) {
+                statuses[idx] = PrepStatus::Kept(message.clone());
+                println!("  {:<LABEL_WIDTH$}KEPT — {message}", project.name);
+                continue;
+            }
 
             if already_wrapped {
                 if wrap_confirmed(path) {
@@ -1567,7 +1627,11 @@ fn run_upgrade_prep_with(args: &ArgMatches, timeout_arg_id: &str) -> Result<(), 
             let (project, ref path) = targets[idx];
             let msg = format!("PASSDOWN.md was not confirmed within {budget_label}");
             statuses[idx] = PrepStatus::TimedOut(msg.clone());
-            manifest.projects[idx].passdown.state = snapshot_passdown_state(path);
+            if let Err(message) = snapshot_project_passdown(path, &mut manifest.projects[idx]) {
+                statuses[idx] = PrepStatus::Kept(message.clone());
+                println!("  {:<LABEL_WIDTH$}KEPT — {message}", project.name);
+                continue;
+            }
             manifest.projects[idx].failure = Some(format!("TIMEOUT \u{2014} {msg}"));
             println!(
                 "  {:<width$}TIMEOUT \u{2014} {msg}",
@@ -1582,7 +1646,7 @@ fn run_upgrade_prep_with(args: &ArgMatches, timeout_arg_id: &str) -> Result<(), 
     // Check even already-closed projects, before close or readiness claims.
     for (idx, (_, path)) in targets.iter().enumerate() {
         let stop = manifest.projects[idx].prod_stop;
-        if stop.requested && !stop.stopped {
+        if manifest.projects[idx].failure.is_none() && stop.requested && !stop.stopped {
             match manifest_store::confirmed_prod_stop(path, &manifest.created_at) {
                 Ok(confirmed) => manifest.projects[idx].prod_stop = confirmed,
                 Err(error) => {
@@ -1604,6 +1668,13 @@ fn run_upgrade_prep_with(args: &ArgMatches, timeout_arg_id: &str) -> Result<(), 
             Ok(fleet_after) => {
                 for &idx in &wrapped_indices {
                     let (project, ref path) = targets[idx];
+                    if let Err(message) =
+                        snapshot_project_passdown(path, &mut manifest.projects[idx])
+                    {
+                        statuses[idx] = PrepStatus::Kept(message.clone());
+                        println!("  {:<LABEL_WIDTH$}KEPT — {message}", project.name);
+                        continue;
+                    }
                     match rescue_lanes_for_upgrade_close(path) {
                         Ok(rescue) => {
                             for report in &rescue.reports {
@@ -1966,16 +2037,7 @@ fn run_upgrade_resume(
         }
         let failure = match start_projects(config_path, std::slice::from_ref(&name)) {
             Err(error) => Some(format!("resume: start failed: {error}")),
-            Ok(())
-                if wait_until(
-                    &path,
-                    |path| sidecar_value(path).as_deref() == Some("up"),
-                    timeout,
-                    WRAP_POLL,
-                ) =>
-            {
-                None
-            }
+            Ok(()) if wait_until(&path, |path| sidecar_is(path, "up"), timeout, WRAP_POLL) => None,
             Ok(()) => Some(format!(
                 "resume: TIMEOUT — bring-up was not confirmed within {}",
                 describe_timeout(timeout)
@@ -2299,16 +2361,107 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_sidecar_refuses_pending_and_all_confirmations() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let sidecar = sidecar_path(&root);
+        fs::create_dir_all(&sidecar).unwrap();
+        let error = sidecar_value(&root).unwrap_err();
+        assert!(error.to_string().contains(sidecar.to_str().unwrap()));
+        assert!(ensure_pending_sidecar(&root).is_err());
+        assert!(!wrap_confirmed(&root));
+        assert!(!quota_wrap_confirmed(&root));
+        assert!(!bring_up_confirmed(&root));
+        write_passdown(&root, "## STATE\n").unwrap();
+        assert!(!wrap_confirmed(&root));
+        assert!(!quota_wrap_confirmed(&root));
+        assert!(!bring_up_confirmed(&root));
+        assert!(!sidecar_is(&root, "up"));
+        assert!(sidecar.is_dir());
+    }
+
+    #[test]
+    fn unreadable_passdown_snapshot_survives_manifest_and_refuses_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let repository = root.join("project");
+        let state_dir = root.join("state");
+        let config_path = root.join("config.toml");
+        fs::create_dir_all(sidecar_path(&repository)).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        let mut config = test_config();
+        config.projects.insert(
+            "sandbox".to_string(),
+            project("sandbox", repository.to_str().unwrap()),
+        );
+        let mut manifest = LifecycleManifest::new_preparing(
+            state_dir.to_str().unwrap(),
+            config_path.to_str().unwrap(),
+            "2026-12-21T12:00:00Z",
+            FleetSnapshot {
+                max_concurrent: 4,
+                seat_caps: BTreeMap::new(),
+                halt_reason: None,
+                halt_owned_by_prep: false,
+                halt_owner_token: None,
+            },
+        );
+        manifest.projects.push(ProjectSnapshot {
+            name: "sandbox".to_string(),
+            previous_names: Vec::new(),
+            path: repository.to_str().unwrap().to_string(),
+            hub: false,
+            was_open: true,
+            close_order: 10,
+            next_steps: Vec::new(),
+            passdown: PassdownRef {
+                state: PassdownState::Wrapped,
+                path: PASSDOWN_FILE.to_string(),
+            },
+            restart_notes: Vec::new(),
+            pending_asks: Vec::new(),
+            pending_mail: None,
+            prod_stop: ProdStopState::default(),
+            failure: None,
+            rescue_reports: Vec::new(),
+            rescue_conflicts: Vec::new(),
+        });
+        let message =
+            snapshot_project_passdown(&repository, &mut manifest.projects[0]).unwrap_err();
+        assert!(message.contains("passdown.state unreadable"));
+        assert!(message.contains(sidecar_path(&repository).to_str().unwrap()));
+        for state in [ManifestState::Preparing, ManifestState::Failed] {
+            manifest.state = state;
+            manifest_store::save(&state_dir, &manifest).unwrap();
+            let loaded = manifest_store::load(&state_dir).unwrap().unwrap();
+            assert_eq!(loaded.projects[0].passdown.state, PassdownState::None);
+            assert_eq!(
+                loaded.projects[0].failure.as_deref(),
+                Some(message.as_str())
+            );
+            let error = load_resume_manifest(&config_path, &config, &state_dir).unwrap_err();
+            assert_eq!(error.code(), 1);
+            assert!(error.to_string().contains("upgrade prep is incomplete"));
+        }
+    }
+
+    #[test]
     fn sidecar_round_trips_and_ensure_pending_never_rewinds_wrapped() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(sidecar_value(dir.path()), None);
-        ensure_pending_sidecar(dir.path()).unwrap();
-        assert_eq!(sidecar_value(dir.path()).as_deref(), Some("pending"));
-        write_sidecar(dir.path(), "wrapped").unwrap();
-        assert_eq!(sidecar_value(dir.path()).as_deref(), Some("wrapped"));
+        assert_eq!(sidecar_value(dir.path()).unwrap(), None);
         ensure_pending_sidecar(dir.path()).unwrap();
         assert_eq!(
-            sidecar_value(dir.path()).as_deref(),
+            sidecar_value(dir.path()).unwrap().as_deref(),
+            Some("pending")
+        );
+        write_sidecar(dir.path(), "wrapped").unwrap();
+        assert_eq!(
+            sidecar_value(dir.path()).unwrap().as_deref(),
+            Some("wrapped")
+        );
+        ensure_pending_sidecar(dir.path()).unwrap();
+        assert_eq!(
+            sidecar_value(dir.path()).unwrap().as_deref(),
             Some("wrapped"),
             "a repeat down must never rewind a wrapped sidecar back to pending"
         );
@@ -2770,7 +2923,7 @@ mod tests {
 
         worker.join().unwrap();
         assert_eq!(
-            sidecar_value(&repo).as_deref(),
+            sidecar_value(&repo).unwrap().as_deref(),
             Some("wrapped"),
             "ensure_pending_sidecar must re-read under lock and preserve wrapped"
         );

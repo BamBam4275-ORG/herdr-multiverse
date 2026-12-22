@@ -164,7 +164,7 @@ fn cancel(args: &ArgMatches, sub: &ArgMatches) -> Result<(), Failure> {
         mv_core::lock::LOCK_ACQUIRE_TIMEOUT,
     )
     .map_err(|error| Failure::Operation(format!("dispatch queue: {error}")))?;
-    if already_started(&config, task_id) {
+    if already_started(&config, task_id)? {
         return Err(Failure::Operation(format!(
             "task {task_id} already started; the queue cannot cancel a running dispatch"
         )));
@@ -205,20 +205,40 @@ fn cancel(args: &ArgMatches, sub: &ArgMatches) -> Result<(), Failure> {
     Ok(())
 }
 
-fn already_started(config: &mv_config::load::Config, task_id: &str) -> bool {
-    config.projects.values().any(|project| {
-        let Some(root) = project_path(project) else {
-            return false;
-        };
-        routing_log_names_start(&read_routing_log(root), task_id)
-    })
-}
-
-fn read_routing_log(project_root: &Path) -> String {
-    let Ok(path) = mv_state::log::routing_log_path_for_root(project_root) else {
-        return String::new();
-    };
-    std::fs::read_to_string(path).unwrap_or_default()
+fn already_started(config: &mv_config::load::Config, task_id: &str) -> Result<bool, Failure> {
+    for project in config.projects.values() {
+        let root = project_path(project).ok_or_else(|| {
+            Failure::Operation(format!(
+                "queue cancel refused: project {} path is unresolved: {}",
+                project.name,
+                project.path.as_raw()
+            ))
+        })?;
+        let root = root.canonicalize().map_err(|error| {
+            Failure::Operation(format!(
+                "queue cancel refused: cannot resolve project path {}: {error}",
+                root.display()
+            ))
+        })?;
+        if !root.is_dir() {
+            return Err(Failure::Operation(format!(
+                "queue cancel refused: project path is not a directory: {}",
+                root.display()
+            )));
+        }
+        let (path, snapshot) = mv_state::log::read_history_for_root(&root)
+            .map_err(|error| Failure::Operation(format!("queue cancel refused: {error}")))?;
+        let log = std::str::from_utf8(&snapshot.bytes).map_err(|error| {
+            Failure::Operation(format!(
+                "queue cancel refused: routing history {} unreadable: {error}",
+                path.display()
+            ))
+        })?;
+        if routing_log_names_start(log, task_id) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn store_failure(error: StoreError) -> Failure {
@@ -315,6 +335,70 @@ mod tests {
             path: PathBuf::from(format!("/state/dispatch-queue/tickets/{name}")),
             reason: "EOF while parsing an object".into(),
         }
+    }
+
+    fn config_with_project(root: &Path) -> mv_config::load::Config {
+        mv_config::load::load_config_str(
+            &format!("[projects.sandbox]\npath = {:?}\n", root.to_str().unwrap()),
+            &root.join("config.toml"),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn cancel_guard_refuses_unreadable_routing_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let log = root.join(".multiverse/routing.log");
+        std::fs::create_dir_all(&log).unwrap();
+        let config = config_with_project(&root);
+        let error = already_started(&config, "20261209-builder-aaaaaa").unwrap_err();
+        assert_eq!(error.code(), 1);
+        assert!(error.to_string().contains(log.to_str().unwrap()), "{error}");
+        assert!(log.is_dir());
+    }
+
+    #[test]
+    fn cancel_guard_refuses_unresolved_project_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mut config = config_with_project(&root);
+        let missing = root.join("missing");
+        config.projects.get_mut("sandbox").unwrap().path =
+            mv_config::placeholder::MaybePlaceholder::parse(missing.to_str().unwrap());
+        let error = already_started(&config, "20261209-builder-aaaaaa").unwrap_err();
+        assert_eq!(error.code(), 1);
+        assert!(
+            error.to_string().contains(missing.to_str().unwrap()),
+            "{error}"
+        );
+
+        config.projects.get_mut("sandbox").unwrap().path =
+            mv_config::placeholder::MaybePlaceholder::parse("<<PLACEHOLDER: project path>>");
+        let error = already_started(&config, "20261209-builder-aaaaaa").unwrap_err();
+        assert_eq!(error.code(), 1);
+        assert!(error.to_string().contains("<<PLACEHOLDER: project path>>"));
+    }
+
+    #[test]
+    fn cancel_guard_distinguishes_missing_history_and_exact_started_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let config = config_with_project(&root);
+        let task = "20261209-builder-aaaaaa";
+        assert!(!already_started(&config, task).unwrap());
+        let log = root.join(".multiverse/routing.log");
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::write(&log, format!("event=started\ttask={task}-2\n")).unwrap();
+        assert!(!already_started(&config, task).unwrap());
+        for event in ["started", "dispatch"] {
+            std::fs::write(&log, format!("event={event}\ttask={task}\n")).unwrap();
+            assert!(already_started(&config, task).unwrap());
+        }
+        std::fs::write(&log, [0xff]).unwrap();
+        let error = already_started(&config, task).unwrap_err();
+        assert_eq!(error.code(), 1);
+        assert!(error.to_string().contains(log.to_str().unwrap()), "{error}");
     }
 
     #[test]
