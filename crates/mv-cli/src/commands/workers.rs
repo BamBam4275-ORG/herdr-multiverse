@@ -941,6 +941,7 @@ struct WorkersReport {
 /// `workers`' seat-cap and own-queue sections (card `20261207-b-540d0a`).
 #[derive(Debug, Default, PartialEq, Eq)]
 struct PlacementReport {
+    degraded: Vec<String>,
     /// `(seat, open across every project, fleet-wide cap)` for every seat
     /// with a cap: the lower of `accounts limit` and `[seats.<seat>]
     /// max_lanes`. `open` is `None` only when Herdr was unreachable.
@@ -961,12 +962,29 @@ fn placement_report(
     seats: &[(String, Option<u32>)],
     histories: &[ProjectHistory<'_>],
 ) -> Option<PlacementReport> {
-    if !config.has_seat_placement() {
-        return None;
-    }
     let mut report = PlacementReport::default();
+    if let Some(error) = state_dir.and_then(|dir| mv_state::seatstate_store::load(dir).err()) {
+        report
+            .degraded
+            .push(super::board_data::admission_degraded_line(&error));
+    }
+    if !config.has_seat_placement() {
+        return (!report.degraded.is_empty()).then_some(report);
+    }
     for (name, open) in seats {
-        let state_cap = state_dir.and_then(|dir| mv_engine::seatstate::get_cap(dir, name));
+        let state_cap = match state_dir
+            .map(|dir| mv_engine::seatstate::get_cap(dir, name))
+            .transpose()
+        {
+            Ok(cap) => cap.flatten(),
+            Err(error) => {
+                let note = super::board_data::admission_degraded_line(&error);
+                if !report.degraded.contains(&note) {
+                    report.degraded.push(note);
+                }
+                continue;
+            }
+        };
         if let Some(cap) = mv_engine::dispatch::seat_limit(state_cap, config.seat_max_lanes(name)) {
             report.seat_caps.push((name.clone(), *open, cap));
         }
@@ -1010,7 +1028,7 @@ fn placement_report(
 
 /// [`PlacementReport`]'s text lines, appended after the summary lines.
 fn placement_lines(report: &PlacementReport) -> Vec<String> {
-    let mut lines = Vec::new();
+    let mut lines = report.degraded.clone();
     if !report.seat_caps.is_empty() {
         lines.push(format!(
             "seat caps (all projects): {}",
@@ -1101,7 +1119,23 @@ fn placement_json(report: &PlacementReport) -> (String, String, String) {
     (
         format!(", \"own_queues\": [{}]", own_queues.join(", ")),
         format!(", \"project_seat_caps\": [{}]", project_seats.join(", ")),
-        format!(", \"seat_caps\": [{}]", seat_caps.join(", ")),
+        format!(
+            ", \"seat_caps\": [{}]{}",
+            seat_caps.join(", "),
+            if report.degraded.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    ", \"degraded\": [{}]",
+                    report
+                        .degraded
+                        .iter()
+                        .map(|note| json_escape(note))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            }
+        ),
     )
 }
 
@@ -1910,6 +1944,7 @@ mod tests {
         report.projects = vec![(dirty.into(), Some(0), 3, false)];
         report.github.insert(dirty.into(), dirty.into());
         report.placement = Some(PlacementReport {
+            degraded: Vec::new(),
             seat_caps: vec![(dirty.into(), Some(0), 3)],
             project_seats: vec![(dirty.into(), dirty.into(), 0, Some(3), true)],
             own_queues: vec![(dirty.into(), 0, 3, Some(dirty.into()))],

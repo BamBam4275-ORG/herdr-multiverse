@@ -57,7 +57,6 @@ use mv_config::roles::Role;
 use crate::dispatch;
 use crate::gateway::TaskStatus;
 use crate::runner::{self, DispatchStore, Herdr, RunnerError, Timing};
-use crate::seatstate;
 use crate::selector;
 
 /// Below this many distinct vendors, it is not a council — §12.1: "two
@@ -133,6 +132,7 @@ pub struct ChainSelector<'a> {
     breaker: &'a dyn selector::BreakerQuery,
     now: Instant,
     selections: HashMap<String, selector::Selection>,
+    admission_error: Option<String>,
 }
 
 impl<'a> ChainSelector<'a> {
@@ -161,11 +161,18 @@ impl<'a> ChainSelector<'a> {
             breaker,
             now,
             selections: HashMap::new(),
+            admission_error: None,
         }
     }
 
-    /// The full selection made for `account` — including its half-open
-    /// trial token — once seating has produced it.
+    /// A store failure must abort the whole council, even if enough other
+    /// vendors have already been seated. Retained across string-only seams.
+    pub fn admission_error(&self) -> Option<&str> {
+        self.admission_error.as_deref()
+    }
+
+    /// The full selection made for `account`, including its half-open
+    /// trial token, once seating has produced it.
     pub fn selection(&self, account: &str) -> Option<&selector::Selection> {
         self.selections.get(account)
     }
@@ -190,8 +197,17 @@ impl Selector for ChainSelector<'_> {
             task_id: self.task_id,
             trial_token: None,
         };
-        let selection = selector::select(self.chain, &params, self.breaker, self.now)
-            .map_err(|error| error.message)?;
+        let selection =
+            selector::select(self.chain, &params, self.breaker, self.now).map_err(|error| {
+                if error
+                    .skipped
+                    .iter()
+                    .any(|skip| skip.cause == selector::Cause::AdmissionState)
+                {
+                    self.admission_error = Some(error.to_string());
+                }
+                error.message
+            })?;
         let seat = Seat {
             vendor: selection.seat.vendor.clone(),
             account: selection.seat.name.clone(),
@@ -233,7 +249,16 @@ impl Selector for ChainSelector<'_> {
             self.now,
         )
         .map(|_| ())
-        .map_err(|error| error.message)
+        .map_err(|error| {
+            if error
+                .skipped
+                .iter()
+                .any(|skip| skip.cause == selector::Cause::AdmissionState)
+            {
+                self.admission_error = Some(error.to_string());
+            }
+            error.message
+        })
     }
 }
 
@@ -483,6 +508,17 @@ pub fn recheck_seat_availability(
     )
 }
 
+/// Capacity rechecks distinguish damaged admission state from a small roster.
+#[derive(Debug, thiserror::Error)]
+pub enum SeatCapRecheckError {
+    /// The seat-state file cannot be trusted.
+    #[error(transparent)]
+    Store(#[from] mv_state::breaker_store::StoreError),
+    /// Too few councillors remain within their caps.
+    #[error(transparent)]
+    TooSmall(#[from] CouncilTooSmallError),
+}
+
 /// Skip every councillor whose seat is at its open-agent cap right now.
 /// `cap` is read from `mv_state`'s seatstate store (already landed,
 /// [`crate::seatstate::get_cap`]); `open_counts` is the fleet's current
@@ -499,16 +535,22 @@ pub fn recheck_seat_availability(
 /// cap as 0 open (critic-grok3 row 5).
 ///
 /// # Errors
-/// [`CouncilTooSmallError`] if skipping leaves fewer than
-/// [`MINIMUM_COUNCILLORS`] distinct vendors still active.
+/// [`SeatCapRecheckError::Store`] if admission state is unreadable, or
+/// [`SeatCapRecheckError::TooSmall`] if fewer than [`MINIMUM_COUNCILLORS`]
+/// distinct vendors remain.
 pub fn recheck_seat_caps(
     council: &mut Council,
     config_dir: &Path,
     open_counts: Option<&HashMap<String, u32>>,
-) -> Result<(), CouncilTooSmallError> {
+) -> Result<(), SeatCapRecheckError> {
+    let state = mv_state::seatstate_store::load(config_dir)?;
     let mut full: Vec<String> = Vec::new();
     for councillor in council.councillors.iter_mut().filter(|c| !c.skipped) {
-        let Some(cap) = seatstate::get_cap(config_dir, &councillor.seat.account) else {
+        let Some(cap) = state
+            .get(&councillor.seat.account)
+            .and_then(|entry| entry.cap)
+            .filter(|cap| *cap >= 1)
+        else {
             continue;
         };
         let open_now = match open_counts {
@@ -531,6 +573,7 @@ pub fn recheck_seat_caps(
         &full,
         "Seat(s) at their open-agent cap by convene time",
     )
+    .map_err(Into::into)
 }
 
 fn too_small_after_skipping(
@@ -1140,6 +1183,26 @@ mod tests {
     }
 
     #[test]
+    fn seat_cap_recheck_refuses_damaged_and_directory_state_without_changing_roster() {
+        for directory in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let path = mv_state::seatstate_store::store_path(&root);
+            if directory {
+                std::fs::create_dir(&path).unwrap();
+            } else {
+                std::fs::write(&path, b"{not json").unwrap();
+            }
+            let mut council = two_seat_council();
+            let error = recheck_seat_caps(&mut council, &root, None).unwrap_err();
+            assert!(matches!(&error, SeatCapRecheckError::Store(_)));
+            assert!(error.to_string().contains(&path.display().to_string()));
+            assert!(error.to_string().contains("aside to reset"));
+            assert!(council.councillors.iter().all(|c| !c.skipped));
+        }
+    }
+
+    #[test]
     fn recheck_seat_caps_leaves_an_uncapped_council_alone_without_asking_herdr() {
         let mut council = two_seat_council();
         let dir = tempfile::tempdir().unwrap();
@@ -1357,11 +1420,19 @@ mod tests {
 
     struct AlwaysClosed;
     impl selector::BreakerQuery for AlwaysClosed {
-        fn status(&self, _pool: &str) -> selector::BreakerStatus {
-            selector::BreakerStatus::CLOSED
+        fn status(
+            &self,
+            _pool: &str,
+        ) -> Result<selector::BreakerStatus, mv_state::breaker_store::StoreError> {
+            Ok(selector::BreakerStatus::CLOSED)
         }
-        fn claim_trial(&self, _pool: &str, _task_id: &str, _token: Option<&str>) -> Option<String> {
-            None
+        fn claim_trial(
+            &self,
+            _pool: &str,
+            _task_id: &str,
+            _token: Option<&str>,
+        ) -> Result<Option<String>, mv_state::breaker_store::StoreError> {
+            Ok(None)
         }
     }
 
@@ -1426,8 +1497,11 @@ mod tests {
     fn chain_selector_recheck_reflects_an_open_breaker() {
         struct Fenced;
         impl selector::BreakerQuery for Fenced {
-            fn status(&self, pool: &str) -> selector::BreakerStatus {
-                if pool == "chatgpt:openai" {
+            fn status(
+                &self,
+                pool: &str,
+            ) -> Result<selector::BreakerStatus, mv_state::breaker_store::StoreError> {
+                Ok(if pool == "chatgpt:openai" {
                     selector::BreakerStatus {
                         open: true,
                         half_open: false,
@@ -1437,10 +1511,15 @@ mod tests {
                     }
                 } else {
                     selector::BreakerStatus::CLOSED
-                }
+                })
             }
-            fn claim_trial(&self, _: &str, _: &str, _: Option<&str>) -> Option<String> {
-                None
+            fn claim_trial(
+                &self,
+                _: &str,
+                _: &str,
+                _: Option<&str>,
+            ) -> Result<Option<String>, mv_state::breaker_store::StoreError> {
+                Ok(None)
             }
         }
         let chain = vec![
@@ -1491,39 +1570,43 @@ mod tests {
             claimed: RefCell<Option<selector::TrialClaim>>,
         }
         impl selector::BreakerQuery for HalfOpenClaiming {
-            fn status(&self, pool: &str) -> selector::BreakerStatus {
+            fn status(
+                &self,
+                pool: &str,
+            ) -> Result<selector::BreakerStatus, mv_state::breaker_store::StoreError> {
                 if pool != "chatgpt:openai" {
-                    return selector::BreakerStatus::CLOSED;
+                    return Ok(selector::BreakerStatus::CLOSED);
                 }
-                selector::BreakerStatus {
+                Ok(selector::BreakerStatus {
                     open: true,
                     half_open: true,
                     reset_at: selector::ResetAt::None,
                     reset_display: None,
                     trial_claimed_by: self.claimed.borrow().clone(),
-                }
+                })
             }
             fn claim_trial(
                 &self,
                 _pool: &str,
                 task_id: &str,
                 token: Option<&str>,
-            ) -> Option<String> {
+            ) -> Result<Option<String>, mv_state::breaker_store::StoreError> {
                 let mut claimed = self.claimed.borrow_mut();
                 if let Some(existing) = claimed.as_ref() {
-                    return if existing.task_id == task_id && Some(existing.token.as_str()) == token
-                    {
-                        Some(existing.token.clone())
-                    } else {
-                        None
-                    };
+                    return Ok(
+                        if existing.task_id == task_id && Some(existing.token.as_str()) == token {
+                            Some(existing.token.clone())
+                        } else {
+                            None
+                        },
+                    );
                 }
                 let token = token.map(str::to_string).unwrap_or_else(|| "tok".into());
                 *claimed = Some(selector::TrialClaim {
                     task_id: task_id.to_string(),
                     token: token.clone(),
                 });
-                Some(token)
+                Ok(Some(token))
             }
         }
 

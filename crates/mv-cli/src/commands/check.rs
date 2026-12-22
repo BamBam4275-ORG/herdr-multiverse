@@ -149,11 +149,16 @@ fn live_nexus_projects(config: &Config, agents: &[LiveAgentRef<'_>]) -> BTreeSet
         .collect()
 }
 
-fn any_capped_seat(config: &Config, state_dir: &Path) -> bool {
-    config
-        .accounts
-        .keys()
-        .any(|name| mv_engine::seatstate::get_cap(state_dir, name).is_some())
+fn any_capped_seat(
+    config: &Config,
+    state_dir: &Path,
+) -> Result<bool, mv_state::breaker_store::StoreError> {
+    for name in config.accounts.keys() {
+        if mv_engine::seatstate::get_cap(state_dir, name)?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 // Calls Herdr's `agent list` once and reduces its JSON payload to the
@@ -684,7 +689,10 @@ struct CheckBreaker<'a> {
 }
 
 impl selector::BreakerQuery for CheckBreaker<'_> {
-    fn status(&self, pool: &str) -> selector::BreakerStatus {
+    fn status(
+        &self,
+        pool: &str,
+    ) -> Result<selector::BreakerStatus, mv_state::breaker_store::StoreError> {
         let config_dir = self.config_dir;
         let query = breaker::StoreBreakerQuery {
             config_dir,
@@ -699,8 +707,13 @@ impl selector::BreakerQuery for CheckBreaker<'_> {
         query.status(pool)
     }
 
-    fn claim_trial(&self, _pool: &str, _task_id: &str, token: Option<&str>) -> Option<String> {
-        Some(token.unwrap_or("check-readonly").to_string())
+    fn claim_trial(
+        &self,
+        _pool: &str,
+        _task_id: &str,
+        token: Option<&str>,
+    ) -> Result<Option<String>, mv_state::breaker_store::StoreError> {
+        Ok(Some(token.unwrap_or("check-readonly").to_string()))
     }
 }
 
@@ -741,13 +754,13 @@ fn check_seat(
     live_open: Option<&BTreeMap<String, u32>>,
     seat_gauges: &SeatGauges,
     local_liveness_probe: &dyn selector::LocalLivenessProbe,
-) -> selector::Seat {
+) -> Result<selector::Seat, mv_state::breaker_store::StoreError> {
     let has_model = config
         .roles
         .get(&role)
         .map(|settings| settings.models.contains_key(&account.kind))
         .unwrap_or(true);
-    let cap = mv_engine::seatstate::get_cap(state_dir, &account.name);
+    let cap = mv_engine::seatstate::get_cap(state_dir, &account.name)?;
     let open_count =
         cap.and_then(|_| live_open.map(|counts| counts.get(&account.short).copied().unwrap_or(0)));
     let (quota_primary_percent, quota_secondary_percent) = seat_gauges
@@ -760,8 +773,9 @@ fn check_seat(
                 mv_core::time::now_utc(),
             )
         })
+        .transpose()?
         .unwrap_or((None, None));
-    selector::Seat {
+    Ok(selector::Seat {
         name: account.name.clone(),
         vendor: account.vendor.clone(),
         pool: account.pool.clone(),
@@ -769,7 +783,7 @@ fn check_seat(
         available: account.available,
         unavailable_reason: account.unavailable_reason.clone(),
         unavailable_until: unavailable_until_instant(account.unavailable_until.as_deref()),
-        lent: mv_engine::seatstate::is_lent(state_dir, &account.name),
+        lent: mv_engine::seatstate::is_lent(state_dir, &account.name)?,
         has_model,
         roles_allowed: account
             .roles_allowed
@@ -783,7 +797,7 @@ fn check_seat(
         quota_secondary_percent,
         local_alive: (account.vendor == "local")
             .then(|| local_liveness_probe.probe(&account.name, &account.health_url)),
-    }
+    })
 }
 
 // Only called when `roster.toml` locally overrides this role's chain:
@@ -821,6 +835,10 @@ fn check_chain_rows(
     seat_gauges: &SeatGauges,
     local_liveness_probe: &dyn selector::LocalLivenessProbe,
 ) -> (Vec<String>, bool) {
+    let state = match mv_state::seatstate_store::load(state_dir) {
+        Ok(state) => state,
+        Err(error) => return (vec![clip_check_line(&format!("UNRESOLVED: {error}"))], true),
+    };
     let breaker = CheckBreaker {
         config_dir: state_dir,
     };
@@ -856,7 +874,7 @@ fn check_chain_rows(
                 unresolved_chain = true;
                 "→ UNRESOLVED: no account is marked interactive = true".to_string()
             } else {
-                let seats: Vec<selector::Seat> = chain
+                let seats = chain
                     .iter()
                     .filter_map(|name| {
                         config.accounts.get(name).map(|account| {
@@ -871,9 +889,17 @@ fn check_chain_rows(
                             )
                         })
                     })
-                    .collect();
+                    .collect::<Result<Vec<selector::Seat>, _>>();
+                let seats = match seats {
+                    Ok(seats) => seats,
+                    Err(error) => {
+                        return (vec![clip_check_line(&format!("UNRESOLVED: {error}"))], true)
+                    }
+                };
                 let seats = selector::reorder_chain_by_preference(&seats, |name| {
-                    mv_engine::seatstate::is_preferred(state_dir, name)
+                    state
+                        .get(name)
+                        .is_some_and(|entry| entry.prefer == Some(true))
                 });
                 let on_exhausted = config
                     .roles
@@ -906,9 +932,17 @@ fn check_chain_rows(
                         }
                         format!("→ {} (chain-fallback)", selection.seat.name)
                     }
-                    Err(_) => {
+                    Err(error) => {
                         unresolved_chain = true;
-                        "→ UNRESOLVED: ChainExhaustedError".to_string()
+                        if error
+                            .skipped
+                            .iter()
+                            .any(|skip| skip.cause == selector::Cause::AdmissionState)
+                        {
+                            format!("→ UNRESOLVED: {error}")
+                        } else {
+                            "→ UNRESOLVED: ChainExhaustedError".to_string()
+                        }
                     }
                 }
             };
@@ -980,12 +1014,20 @@ fn seed_seat(account: &Account) -> selector::Seat {
 struct ClosedBreaker;
 
 impl selector::BreakerQuery for ClosedBreaker {
-    fn status(&self, _pool: &str) -> selector::BreakerStatus {
-        selector::BreakerStatus::CLOSED
+    fn status(
+        &self,
+        _pool: &str,
+    ) -> Result<selector::BreakerStatus, mv_state::breaker_store::StoreError> {
+        Ok(selector::BreakerStatus::CLOSED)
     }
 
-    fn claim_trial(&self, _pool: &str, _task_id: &str, _token: Option<&str>) -> Option<String> {
-        None
+    fn claim_trial(
+        &self,
+        _pool: &str,
+        _task_id: &str,
+        _token: Option<&str>,
+    ) -> Result<Option<String>, mv_state::breaker_store::StoreError> {
+        Ok(None)
     }
 }
 
@@ -1519,6 +1561,10 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
     // for the fleet state directory at all (this task's `result.md`: the
     // cutover runbook's gap item 3).
     let state_dir = state_dir_from_config(&config_path);
+    mv_state::seatstate_store::load(&state_dir)
+        .map_err(|error| Failure::Operation(error.to_string()))?;
+    mv_state::breaker_store::load(&state_dir)
+        .map_err(|error| Failure::Operation(error.to_string()))?;
 
     let mut blocks: Vec<String> = Vec::new();
     blocks.push(format!(
@@ -1556,7 +1602,11 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
     let history_needs_live = needs_live_open_counts(&config);
     let history_unreadable = history_needs_live.is_err();
     let needs_listing = match history_needs_live {
-        Ok(needed) => needed || any_capped_seat(&config, &state_dir),
+        Ok(needed) => {
+            needed
+                || any_capped_seat(&config, &state_dir)
+                    .map_err(|error| Failure::Operation(error.to_string()))?
+        }
         Err(error) => {
             blocks.push(error.to_string());
             unresolved = true;
@@ -1600,11 +1650,13 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
         )
     };
     for account in config.accounts.values() {
-        let count = mv_engine::seatstate::get_cap(&state_dir, &account.name).and_then(|_| {
-            live_by_short
-                .as_ref()
-                .map(|counts| counts.get(&account.short).copied().unwrap_or(0))
-        });
+        let count = mv_engine::seatstate::get_cap(&state_dir, &account.name)
+            .map_err(|error| Failure::Operation(error.to_string()))?
+            .and_then(|_| {
+                live_by_short
+                    .as_ref()
+                    .map(|counts| counts.get(&account.short).copied().unwrap_or(0))
+            });
         let state = super::accounts::account_state_with_gauge(
             &config,
             &state_dir,

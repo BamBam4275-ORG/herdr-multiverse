@@ -872,14 +872,17 @@ pub fn reset(
 }
 
 /// Read current pool admission state without mutating any store.
-pub fn pool_status(state_dir: &Path, pool: &str) -> BreakerStatus {
+pub fn pool_status(
+    state_dir: &Path,
+    pool: &str,
+) -> Result<BreakerStatus, breaker_store::StoreError> {
     let now = OffsetDateTime::now_utc();
-    let entries = breaker_store::load(state_dir);
+    let entries = breaker_store::load(state_dir)?;
     let gauges = mv_state::gauge::load(state_dir);
     let gauge = gauges
         .get(pool)
         .and_then(|entry| gauge_reading_from_entry_at(entry, now));
-    read_status(entries.get(pool), gauge.as_ref(), now)
+    Ok(read_status(entries.get(pool), gauge.as_ref(), now))
 }
 
 /// Same decision as [`pool_status`], but — like Python's
@@ -891,7 +894,10 @@ pub fn pool_status(state_dir: &Path, pool: &str) -> BreakerStatus {
 /// same as [`read_status`]. A legacy bare entry stays open until its
 /// cooldown expires. Callers that must leave the store untouched (a `--read-only`/`MULTIVERSE_READ_ONLY`
 /// listing) use [`pool_status`] instead.
-pub fn pool_status_persisting(state_dir: &Path, pool: &str) -> BreakerStatus {
+pub fn pool_status_persisting(
+    state_dir: &Path,
+    pool: &str,
+) -> Result<BreakerStatus, breaker_store::StoreError> {
     if std::env::var("MULTIVERSE_READ_ONLY").as_deref() == Ok("1") {
         return pool_status(state_dir, pool);
     }
@@ -900,7 +906,7 @@ pub fn pool_status_persisting(state_dir: &Path, pool: &str) -> BreakerStatus {
     let gauge = gauge_entry
         .as_ref()
         .and_then(|entry| gauge_reading_from_entry_at(entry, now));
-    let entries = breaker_store::load(state_dir);
+    let entries = breaker_store::load(state_dir)?;
     let Some(entry) = entries.get(pool) else {
         return trip_from_gauge_persisting(
             state_dir,
@@ -947,7 +953,7 @@ pub fn pool_status_persisting(state_dir: &Path, pool: &str) -> BreakerStatus {
         if manual {
             let mut status = open_status_from_entry(entry, reset_at);
             status.half_open = true;
-            return status;
+            return Ok(status);
         }
         return trip_from_gauge_persisting(
             state_dir,
@@ -960,7 +966,7 @@ pub fn pool_status_persisting(state_dir: &Path, pool: &str) -> BreakerStatus {
     }
 
     if tripped_at.is_none() {
-        return open_status_from_entry(entry, reset_at);
+        return Ok(open_status_from_entry(entry, reset_at));
     }
 
     let gauge_reopens = gauge.is_some_and(|g| {
@@ -968,13 +974,13 @@ pub fn pool_status_persisting(state_dir: &Path, pool: &str) -> BreakerStatus {
     });
 
     if !gauge_reopens {
-        return open_status_from_entry(entry, reset_at);
+        return Ok(open_status_from_entry(entry, reset_at));
     }
 
     if manual {
         let mut status = open_status_from_entry(entry, reset_at);
         status.gauge_would_reopen = true;
-        return status;
+        return Ok(status);
     }
 
     close_automatic(
@@ -998,7 +1004,7 @@ fn close_automatic(
     gauge: Option<&GaugeReading>,
     now: OffsetDateTime,
     reason: &str,
-) -> BreakerStatus {
+) -> Result<BreakerStatus, breaker_store::StoreError> {
     let wrote = breaker_store::with_locked(state_dir, |map| {
         if map.get(pool) != Some(expected) {
             return false;
@@ -1012,15 +1018,15 @@ fn close_automatic(
         }
         true
     });
-    if !matches!(wrote, Ok(true)) {
-        let entries = breaker_store::load(state_dir);
+    if !wrote? {
+        let entries = breaker_store::load(state_dir)?;
         let gauges = mv_state::gauge::load(state_dir);
         let fresh_gauge = gauges
             .get(pool)
             .and_then(|entry| gauge_reading_from_entry_at(entry, now));
-        return read_status(entries.get(pool), fresh_gauge.as_ref(), now);
+        return Ok(read_status(entries.get(pool), fresh_gauge.as_ref(), now));
     }
-    BreakerStatus::closed()
+    Ok(BreakerStatus::closed())
 }
 
 /// [`pool_status_persisting`]'s step-4 write: a pool can open purely from a
@@ -1037,7 +1043,7 @@ fn trip_from_gauge_persisting(
     gauge: Option<&GaugeReading>,
     gauge_entry: Option<&GaugeEntry>,
     now: OffsetDateTime,
-) -> BreakerStatus {
+) -> Result<BreakerStatus, breaker_store::StoreError> {
     let last_change_at = expected.and_then(|entry| {
         entry
             .closed_at
@@ -1057,7 +1063,7 @@ fn trip_from_gauge_persisting(
         }) {
             return close_automatic(state_dir, pool, entry, None, now, "cooldown elapsed");
         }
-        return BreakerStatus::closed();
+        return Ok(BreakerStatus::closed());
     };
     let reset_at = status
         .reset_at
@@ -1080,15 +1086,15 @@ fn trip_from_gauge_persisting(
         );
         true
     });
-    if !matches!(wrote, Ok(true)) {
-        let entries = breaker_store::load(state_dir);
+    if !wrote? {
+        let entries = breaker_store::load(state_dir)?;
         let gauges = mv_state::gauge::load(state_dir);
         let fresh_gauge = gauges
             .get(pool)
             .and_then(|entry| gauge_reading_from_entry_at(entry, now));
-        return read_status(entries.get(pool), fresh_gauge.as_ref(), now);
+        return Ok(read_status(entries.get(pool), fresh_gauge.as_ref(), now));
     }
-    status
+    Ok(status)
 }
 
 /// Human-readable reason used by the account listing. Mirrors Python's
@@ -1330,21 +1336,27 @@ where
         pool: &str,
         task_id: &str,
         token: Option<&str>,
-    ) -> Option<String> {
-        let map = breaker_store::load(self.config_dir);
+    ) -> Result<Option<String>, breaker_store::StoreError> {
+        let map = breaker_store::load(self.config_dir)?;
         let default = BreakerEntry::default();
         let entry = map.get(pool).unwrap_or(&default);
         let gauge = (self.gauge_for_pool)(pool);
         let token = token
             .map(str::to_string)
             .unwrap_or_else(generate_trial_token);
-        trial_claim_would_succeed(entry, self.clock.wall_now, task_id, &token, gauge.as_ref())
-            .ok()
-            .map(|()| token)
+        Ok(
+            trial_claim_would_succeed(entry, self.clock.wall_now, task_id, &token, gauge.as_ref())
+                .ok()
+                .map(|()| token),
+        )
     }
 
-    fn status_with_persistence(&self, pool: &str, persist: bool) -> selector::BreakerStatus {
-        let map = breaker_store::load(self.config_dir);
+    fn status_with_persistence(
+        &self,
+        pool: &str,
+        persist: bool,
+    ) -> Result<selector::BreakerStatus, breaker_store::StoreError> {
+        let map = breaker_store::load(self.config_dir)?;
         let gauge = (self.gauge_for_pool)(pool);
         let mut status = read_status(map.get(pool), gauge.as_ref(), self.clock.wall_now);
         if persist && !status.open {
@@ -1373,11 +1385,11 @@ where
                     } else {
                         "gauge shows window open"
                     },
-                );
+                )?;
             }
         }
         if !status.open {
-            return selector::BreakerStatus::CLOSED;
+            return Ok(selector::BreakerStatus::CLOSED);
         }
         let (reset_at, reset_display) = match status.reset_at {
             Some(t) if t.year() == NO_AUTOMATIC_RESET_YEAR => {
@@ -1391,7 +1403,7 @@ where
         };
         let trial_claimed_by = if status.half_open {
             let map = if persist {
-                breaker_store::load(self.config_dir)
+                breaker_store::load(self.config_dir)?
             } else {
                 map
             };
@@ -1401,13 +1413,13 @@ where
         } else {
             None
         };
-        selector::BreakerStatus {
+        Ok(selector::BreakerStatus {
             open: true,
             half_open: status.half_open,
             reset_at,
             reset_display,
             trial_claimed_by,
-        }
+        })
     }
 }
 
@@ -1431,14 +1443,19 @@ where
     G: Fn(&str) -> Option<GaugeReading>,
     L: Fn(&str) -> bool,
 {
-    fn status(&self, pool: &str) -> selector::BreakerStatus {
+    fn status(&self, pool: &str) -> Result<selector::BreakerStatus, breaker_store::StoreError> {
         let persist = self.persist && std::env::var("MULTIVERSE_READ_ONLY").as_deref() != Ok("1");
         self.query.status_with_persistence(pool, persist)
     }
 
-    fn claim_trial(&self, pool: &str, task_id: &str, token: Option<&str>) -> Option<String> {
+    fn claim_trial(
+        &self,
+        pool: &str,
+        task_id: &str,
+        token: Option<&str>,
+    ) -> Result<Option<String>, breaker_store::StoreError> {
         if std::env::var("MULTIVERSE_READ_ONLY").as_deref() == Ok("1") {
-            return None;
+            return Ok(None);
         }
         if !self.persist {
             return self.query.preview_claim_trial(pool, task_id, token);
@@ -1452,11 +1469,16 @@ where
     G: Fn(&str) -> Option<GaugeReading>,
     L: Fn(&str) -> bool,
 {
-    fn status(&self, pool: &str) -> selector::BreakerStatus {
+    fn status(&self, pool: &str) -> Result<selector::BreakerStatus, breaker_store::StoreError> {
         self.status_with_persistence(pool, false)
     }
 
-    fn claim_trial(&self, pool: &str, task_id: &str, token: Option<&str>) -> Option<String> {
+    fn claim_trial(
+        &self,
+        pool: &str,
+        task_id: &str,
+        token: Option<&str>,
+    ) -> Result<Option<String>, breaker_store::StoreError> {
         let gauge = (self.gauge_for_pool)(pool);
         let token = token
             .map(str::to_string)
@@ -1469,8 +1491,9 @@ where
             &token,
             gauge.as_ref(),
         ) {
-            Ok(Ok(())) => Some(token),
-            Ok(Err(_)) | Err(_) => None,
+            Ok(Ok(())) => Ok(Some(token)),
+            Ok(Err(_)) => Ok(None),
+            Err(error) => Err(error),
         }
     }
 }
@@ -1481,16 +1504,85 @@ mod tests {
     use time::macros::datetime;
 
     #[test]
+    fn damaged_and_directory_breaker_state_refuse_status_trials_and_selection() {
+        use selector::BreakerQuery;
+        for directory in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let path = breaker_store::store_path(&root);
+            if directory {
+                fs::create_dir(&path).unwrap();
+            } else {
+                fs::write(&path, b"{not json").unwrap();
+            }
+            let query = StoreBreakerQuery {
+                config_dir: &root,
+                clock: ClockBridge::now(),
+                gauge_for_pool: |_: &str| None,
+                is_pane_live: |_: &str| false,
+            };
+            for error in [
+                pool_status(&root, "pool").unwrap_err(),
+                pool_status_persisting(&root, "pool").unwrap_err(),
+                query.status("pool").unwrap_err(),
+                query.preview_claim_trial("pool", "task", None).unwrap_err(),
+                query.claim_trial("pool", "task", None).unwrap_err(),
+            ] {
+                assert!(
+                    matches!(&error, breaker_store::StoreError::Unreadable { path: named, .. } if named == &path)
+                );
+                assert!(error.to_string().contains("aside to reset"));
+            }
+            let query = query.persisting();
+            assert!(query.status("pool").is_err());
+            let chain = [usable_seat("first", "pool"), usable_seat("second", "other")];
+            let params = select_params("task", None);
+            let error = selector::select(&chain, &params, &query, Instant::now()).unwrap_err();
+            assert_eq!(
+                error.skipped.len(),
+                1,
+                "must not fall back after a store error"
+            );
+            assert_eq!(error.skipped[0].cause, selector::Cause::AdmissionState);
+            assert!(error.to_string().contains(&path.display().to_string()));
+            if directory {
+                assert!(path.is_dir());
+            } else {
+                assert_eq!(fs::read(&path).unwrap(), b"{not json");
+            }
+        }
+    }
+
+    #[test]
+    fn missing_breaker_state_keeps_status_and_preview_defaults_without_creating_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let query = StoreBreakerQuery {
+            config_dir: &root,
+            clock: ClockBridge::now(),
+            gauge_for_pool: |_: &str| None,
+            is_pane_live: |_: &str| false,
+        };
+        assert!(!pool_status(&root, "pool").unwrap().open);
+        assert!(!pool_status_persisting(&root, "pool").unwrap().open);
+        assert!(query
+            .preview_claim_trial("pool", "task", None)
+            .unwrap()
+            .is_none());
+        assert!(!breaker_store::store_path(&root).exists());
+    }
+
+    #[test]
     fn manual_budget_trip_and_reset_round_trip_from_a_missing_store() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(!pool_status(dir.path(), "codex:test").open);
+        assert!(!pool_status(dir.path(), "codex:test").unwrap().open);
         manual_trip(dir.path(), "codex:test", "codex", Some("budget"), None).unwrap();
-        let status = pool_status(dir.path(), "codex:test");
+        let status = pool_status(dir.path(), "codex:test").unwrap();
         assert_eq!(describe("codex:test", &status), "breaker open for pool 'codex:test': no automatic reset — a human has to resolve this and run `accounts reset`; kind=budget, vendor=codex, tripped by cmd_accounts");
         assert!(status.manual);
         manual_reset(dir.path(), "codex:test").unwrap();
-        assert!(!pool_status(dir.path(), "codex:test").open);
-        let store = breaker_store::load(dir.path());
+        assert!(!pool_status(dir.path(), "codex:test").unwrap().open);
+        let store = breaker_store::load(dir.path()).unwrap();
         assert_eq!(store["codex:test"].open, Some(false));
         assert!(store["codex:test"].closed_at.is_some());
         assert_eq!(
@@ -1518,7 +1610,7 @@ mod tests {
             !text.contains("\"rule\""),
             "manual trip must omit rule, not write an empty string: {text}"
         );
-        let store = breaker_store::load(dir.path());
+        let store = breaker_store::load(dir.path()).unwrap();
         assert_eq!(store["codex:test"].rule, None);
         assert_eq!(store["codex:test"].caller.as_deref(), Some("cmd_accounts"));
         assert_eq!(store["codex:test"].kind.as_deref(), Some("weekly"));
@@ -1574,11 +1666,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         assert!(manual_trip(dir.path(), "pool", "codex", Some("typo"), None).is_err());
         assert!(manual_trip(dir.path(), "pool", "codex", None, Some("bad time")).is_err());
-        assert!(breaker_store::load(dir.path()).is_empty());
+        assert!(breaker_store::load(dir.path()).unwrap().is_empty());
         let until = "2030-01-01T00:00:00Z";
         let status = manual_trip(dir.path(), "pool", "codex", Some("budget"), Some(until)).unwrap();
         assert_eq!(status.reset_at, parse_stored_timestamp(until));
-        assert_eq!(pool_status(dir.path(), "pool").reset_at, status.reset_at);
+        assert_eq!(
+            pool_status(dir.path(), "pool").unwrap().reset_at,
+            status.reset_at
+        );
         assert!(manual_trip(dir.path(), "local", "local", None, None).is_err());
     }
 
@@ -1630,13 +1725,13 @@ mod tests {
             now - time::Duration::minutes(5),
         );
 
-        let status = pool_status_persisting(dir.path(), "codex:test");
+        let status = pool_status_persisting(dir.path(), "codex:test").unwrap();
         assert!(
             !status.open,
             "a fresh positive gauge reading must close an automatic fence"
         );
 
-        let stored = breaker_store::load(dir.path());
+        let stored = breaker_store::load(dir.path()).unwrap();
         let entry = &stored["codex:test"];
         assert_eq!(entry.open, Some(false));
         assert_eq!(
@@ -1652,8 +1747,15 @@ mod tests {
 
         // Idempotent: a second read sees the already-closed tombstone and
         // makes no further change.
-        assert!(!pool_status_persisting(dir.path(), "codex:test").open);
-        assert_eq!(breaker_store::load(dir.path())["codex:test"], *entry);
+        assert!(
+            !pool_status_persisting(dir.path(), "codex:test")
+                .unwrap()
+                .open
+        );
+        assert_eq!(
+            breaker_store::load(dir.path()).unwrap()["codex:test"],
+            *entry
+        );
     }
 
     // Revert: allow a gauge recovery to close manual entries and this stored
@@ -1682,11 +1784,11 @@ mod tests {
             now - time::Duration::minutes(5),
         );
 
-        let status = pool_status_persisting(dir.path(), "codex:test");
+        let status = pool_status_persisting(dir.path(), "codex:test").unwrap();
         assert!(status.open, "a manual fence is never silently overridden");
         assert!(status.gauge_would_reopen);
 
-        let stored = breaker_store::load(dir.path());
+        let stored = breaker_store::load(dir.path()).unwrap();
         assert_eq!(
             stored["codex:test"], map["codex:test"],
             "a manual entry must be left byte-for-byte untouched"
@@ -1697,14 +1799,14 @@ mod tests {
     fn pool_status_persisting_opens_and_persists_a_fresh_exhausted_gauge() {
         let dir = tempfile::tempdir().unwrap();
         let now = OffsetDateTime::now_utc();
-        assert!(breaker_store::load(dir.path()).is_empty());
+        assert!(breaker_store::load(dir.path()).unwrap().is_empty());
         save_gauge(dir.path(), "chatgpt:codex", "codex", 0.0, now);
 
-        let status = pool_status_persisting(dir.path(), "chatgpt:codex");
+        let status = pool_status_persisting(dir.path(), "chatgpt:codex").unwrap();
         assert!(status.open);
         assert_eq!(status.caller.as_deref(), Some("gauge exhausted"));
 
-        let stored = breaker_store::load(dir.path());
+        let stored = breaker_store::load(dir.path()).unwrap();
         let entry = &stored["chatgpt:codex"];
         assert!(entry.tripped_at.is_some());
         assert_eq!(entry.kind.as_deref(), Some("rolling"));
@@ -1853,20 +1955,20 @@ mod tests {
             )
             .unwrap();
             let before = fs::read(breaker_store::store_path(dir.path())).unwrap();
-            assert!(!pool_status(dir.path(), "pool").open);
+            assert!(!pool_status(dir.path(), "pool").unwrap().open);
             assert_eq!(
                 fs::read(breaker_store::store_path(dir.path())).unwrap(),
                 before
             );
-            assert!(!pool_status_persisting(dir.path(), "pool").open);
-            let stored = &breaker_store::load(dir.path())["pool"];
+            assert!(!pool_status_persisting(dir.path(), "pool").unwrap().open);
+            let stored = &breaker_store::load(dir.path()).unwrap()["pool"];
             assert_eq!(stored.open, Some(false));
             assert_eq!(stored.rule, entry.rule);
             assert_eq!(stored.vendor, entry.vendor);
             assert_eq!(stored.close_reason.as_deref(), Some("cooldown elapsed"));
             assert!(stored.closed_at.is_some());
             let closed = fs::read(breaker_store::store_path(dir.path())).unwrap();
-            assert!(!pool_status_persisting(dir.path(), "pool").open);
+            assert!(!pool_status_persisting(dir.path(), "pool").unwrap().open);
             assert_eq!(
                 fs::read(breaker_store::store_path(dir.path())).unwrap(),
                 closed
@@ -1905,7 +2007,7 @@ mod tests {
         );
         assert!(status.open);
         assert!(status.manual);
-        assert_eq!(breaker_store::load(dir.path())["pool"], manual);
+        assert_eq!(breaker_store::load(dir.path()).unwrap()["pool"], manual);
     }
 
     // Revert: use read_status alone in the persisting adapter and the query
@@ -1939,22 +2041,31 @@ mod tests {
                 is_pane_live: |_: &str| panic!("automatic recovery must not call Herdr"),
             };
             let before = fs::read(breaker_store::store_path(dir.path())).unwrap();
-            assert_eq!(query.status("pool"), selector::BreakerStatus::CLOSED);
+            assert_eq!(
+                query.status("pool").unwrap(),
+                selector::BreakerStatus::CLOSED
+            );
             assert_eq!(
                 fs::read(breaker_store::store_path(dir.path())).unwrap(),
                 before
             );
             let query = query.persisting().with_persistence(false);
-            assert_eq!(query.status("pool"), selector::BreakerStatus::CLOSED);
+            assert_eq!(
+                query.status("pool").unwrap(),
+                selector::BreakerStatus::CLOSED
+            );
             assert_eq!(
                 fs::read(breaker_store::store_path(dir.path())).unwrap(),
                 before
             );
             assert_eq!(
-                query.with_persistence(true).status("pool"),
+                query.with_persistence(true).status("pool").unwrap(),
                 selector::BreakerStatus::CLOSED
             );
-            assert_eq!(breaker_store::load(dir.path())["pool"].open, Some(false));
+            assert_eq!(
+                breaker_store::load(dir.path()).unwrap()["pool"].open,
+                Some(false)
+            );
         }
     }
 
@@ -2009,7 +2120,10 @@ mod tests {
         .persisting();
         assert!(query.persist);
         let before = fs::read(breaker_store::store_path(dir.path())).unwrap();
-        assert_eq!(query.status("pool"), selector::BreakerStatus::CLOSED);
+        assert_eq!(
+            query.status("pool").unwrap(),
+            selector::BreakerStatus::CLOSED
+        );
         assert_eq!(
             fs::read(breaker_store::store_path(dir.path())).unwrap(),
             before
@@ -2059,12 +2173,17 @@ mod tests {
             is_pane_live: |_: &str| panic!("automatic recovery must not call Herdr"),
         }
         .persisting();
-        assert_eq!(query.status("pool"), selector::BreakerStatus::CLOSED);
-        assert_eq!(breaker_store::load(dir.path())["pool"], concurrent);
+        assert_eq!(
+            query.status("pool").unwrap(),
+            selector::BreakerStatus::CLOSED
+        );
+        assert_eq!(breaker_store::load(dir.path()).unwrap()["pool"], concurrent);
         // The step-4 compare-failure path must use the same decision clock.
         let exhausted = gauge(0.0, now);
         assert!(
-            !trip_from_gauge_persisting(dir.path(), "pool", None, Some(&exhausted), None, now).open
+            !trip_from_gauge_persisting(dir.path(), "pool", None, Some(&exhausted), None, now)
+                .unwrap()
+                .open
         );
     }
 
@@ -2096,7 +2215,7 @@ mod tests {
                 gauge_for_pool: |_: &str| Some(reading),
                 is_pane_live: |_: &str| panic!("automatic recovery must not call Herdr"),
             };
-            assert_eq!(query.status("pool").open, open);
+            assert_eq!(query.status("pool").unwrap().open, open);
         }
     }
 
@@ -2358,7 +2477,7 @@ mod tests {
             fs::read_to_string(&path).unwrap(),
             "Limit reached — café\nBearer …[redacted]\napi_key='…[redacted]'"
         );
-        let entries = breaker_store::load(config.path());
+        let entries = breaker_store::load(config.path()).unwrap();
         assert_eq!(entries["chatgpt:codex"].evidence_path, status.evidence_path);
         assert_eq!(
             read_status(entries.get("chatgpt:codex"), None, now).evidence_path,
@@ -2475,7 +2594,14 @@ mod tests {
         assert!(status.open);
         assert_eq!(status.reset_at, Some(now + DEFAULT_COOLDOWN));
         assert_eq!(status.evidence_path, None);
-        assert!(read_status(breaker_store::load(config.path()).get("pool"), None, now).open);
+        assert!(
+            read_status(
+                breaker_store::load(config.path()).unwrap().get("pool"),
+                None,
+                now
+            )
+            .open
+        );
     }
 
     #[test]
@@ -2523,7 +2649,7 @@ mod tests {
             },
         )
         .unwrap();
-        let map = breaker_store::load(dir.path());
+        let map = breaker_store::load(dir.path()).unwrap();
         let status = read_status(map.get("chatgpt"), None, now);
         assert!(status.open);
         assert!(!status.manual);
@@ -2550,7 +2676,7 @@ mod tests {
         )
         .unwrap();
         reset(dir.path(), "chatgpt", now, "manual reset").unwrap();
-        let map = breaker_store::load(dir.path());
+        let map = breaker_store::load(dir.path()).unwrap();
         let entry = map.get("chatgpt").expect("tombstone, not a deletion");
         assert_eq!(entry.open, Some(false));
         assert_eq!(entry.close_reason.as_deref(), Some("manual reset"));
@@ -2655,7 +2781,7 @@ mod tests {
         .unwrap();
         let released = release_trial(dir.path(), "chatgpt", "task-1", "token-1").unwrap();
         assert!(released);
-        let map = breaker_store::load(dir.path());
+        let map = breaker_store::load(dir.path()).unwrap();
         let entry = &map["chatgpt"];
         assert_eq!(entry.trial_task_id, None);
         assert_ne!(entry.open, Some(false));
@@ -2736,7 +2862,10 @@ mod tests {
             gauge_for_pool: |_: &str| None,
             is_pane_live: |_: &str| false,
         };
-        assert_eq!(store.status("nope"), selector::BreakerStatus::CLOSED);
+        assert_eq!(
+            store.status("nope").unwrap(),
+            selector::BreakerStatus::CLOSED
+        );
     }
 
     #[test]
@@ -2750,7 +2879,7 @@ mod tests {
             gauge_for_pool: |_: &str| None,
             is_pane_live: |_: &str| false,
         };
-        let status = store.status("codex:test");
+        let status = store.status("codex:test").unwrap();
         assert!(status.open);
         assert!(matches!(
             status.reset_at,
@@ -2795,7 +2924,7 @@ mod tests {
             gauge_for_pool: |_: &str| None,
             is_pane_live: |_: &str| false,
         };
-        let status = store.status("chatgpt");
+        let status = store.status("chatgpt").unwrap();
         assert!(status.open);
         assert!(status.half_open);
         assert!(status.trial_claimed_by.is_none());
@@ -2840,17 +2969,23 @@ mod tests {
 
         let token = store
             .claim_trial("chatgpt", "task-1", None)
+            .unwrap()
             .expect("a half-open pool with no active trial must mint a token");
         assert!(!token.is_empty());
 
         // The same owner re-presenting its own token is idempotent.
-        let same = store.claim_trial("chatgpt", "task-1", Some(&token));
+        let same = store
+            .claim_trial("chatgpt", "task-1", Some(&token))
+            .unwrap();
         assert_eq!(same.as_deref(), Some(token.as_str()));
 
         // A different task, with no token, is refused — the trial is live.
-        assert!(store.claim_trial("chatgpt", "task-2", None).is_none());
+        assert!(store
+            .claim_trial("chatgpt", "task-2", None)
+            .unwrap()
+            .is_none());
 
-        let status = store.status("chatgpt");
+        let status = store.status("chatgpt").unwrap();
         let claim = status.trial_claimed_by.expect("claim recorded on status");
         assert_eq!(claim.task_id, "task-1");
         assert_eq!(claim.token, token);
@@ -2886,7 +3021,10 @@ mod tests {
             gauge_for_pool: |_: &str| None,
             is_pane_live: |_: &str| false,
         };
-        assert!(store.claim_trial("chatgpt", "task-1", None).is_none());
+        assert!(store
+            .claim_trial("chatgpt", "task-1", None)
+            .unwrap()
+            .is_none());
     }
 
     #[test]
@@ -3165,6 +3303,7 @@ mod tests {
         let query = persisting_query(config_dir.path(), wall_now).with_persistence(false);
         let token = query
             .claim_trial("chatgpt", "20261102-builder-aaaaaa", None)
+            .unwrap()
             .expect("a free half-open trial must preview as claimable");
         assert!(!token.is_empty());
 
@@ -3180,7 +3319,7 @@ mod tests {
 
         assert_eq!(file_hashes(config_dir.path()), before_config);
         assert_eq!(file_hashes(state_dir.path()), before_state);
-        let stored = breaker_store::load(config_dir.path());
+        let stored = breaker_store::load(config_dir.path()).unwrap();
         assert!(stored["chatgpt"].trial_task_id.is_none());
         assert!(stored["chatgpt"].trial_token.is_none());
         assert!(stored["chatgpt"].trial_claimed_at.is_none());
@@ -3215,6 +3354,7 @@ mod tests {
         assert!(
             query
                 .claim_trial("chatgpt", "20261102-builder-aaaaaa", None)
+                .unwrap()
                 .is_none(),
             "another dispatch's unexpired trial must preview as unclaimable"
         );
@@ -3240,7 +3380,7 @@ mod tests {
 
         assert_eq!(file_hashes(config_dir.path()), before_config);
         assert_eq!(file_hashes(state_dir.path()), before_state);
-        let stored = breaker_store::load(config_dir.path());
+        let stored = breaker_store::load(config_dir.path()).unwrap();
         assert_eq!(
             stored["chatgpt"].trial_task_id.as_deref(),
             Some("20261102-builder-bbbbbb")
@@ -3272,6 +3412,7 @@ mod tests {
         assert_eq!(
             query
                 .claim_trial("chatgpt", "20261102-builder-aaaaaa", Some("owned-token"))
+                .unwrap()
                 .as_deref(),
             Some("owned-token")
         );

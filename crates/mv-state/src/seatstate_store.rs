@@ -1,18 +1,9 @@
 //! Atomic on-disk store for per-seat state.
 //!
-//! Mirrors `seatstate.py`'s `seat-state.json`: `{"<seat>": {"cap": int>=1,
-//! "lend": bool, "prefer": bool}}`, all three independently settable and
-//! clearable. This store only owns the raw JSON shape and persistence; the
-//! fail-open defaults on a missing/corrupt field ("no cap = uncapped,
-//! missing/non-bool `lend` = lent, missing/non-bool `prefer` = not
-//! preferred") are a read-path *policy* decision, applied by
-//! `mv_engine::seatstate`, not here — this module just stores what is
-//! there (or isn't).
-//!
-//! Per `architecture.md`'s L10 brief, the write path (`accounts
-//! lend/prefer/trip`) is Wave 2 work; `save`/`with_locked` exist here
-//! because they are trivial given the shared atomic-write shim and useful
-//! for tests, but no caller in this lane's `seatstate.rs` uses them yet.
+//! Stores cap/lend/prefer independently. This build is deliberately stricter
+//! than Python: existing unreadable or invalid state refuses admission and
+//! mutation, because defaulting would remove capacity and lending controls.
+//! A missing file or absent seat still uses first-run defaults.
 //!
 //! The lock/atomic-write primitive is the same temporary shim documented in
 //! [`crate::breaker_store`]. Unlike `breaker-state.json`'s lock, which
@@ -28,28 +19,20 @@ use serde::{Deserialize, Serialize};
 
 use crate::breaker_store::support;
 
-/// One seat's cap/lend/prefer flags. `serde`'s default `bool`/`Option`
-/// handling already matches the Python reader's "missing field" case;
-/// Python's additional "non-bool value present" fail-open case is handled
-/// by `mv_engine::seatstate`'s callers treating any field that fails to
-/// deserialize as absent (a store whose `lend` field holds e.g. a string
-/// fails this struct's deserialization entirely for that seat, which
-/// `load` below already turns into "nothing recorded" at the whole-store
-/// level — see `load`'s doc for why that is the intended fail-open
-/// behavior here, not a per-field one).
+/// One seat's cap/lend/prefer flags. Absent fields use engine defaults;
+/// invalid field types reject the store rather than discard other seats.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SeatEntry {
-    /// Explicit capacity override set by `accounts limit`. `None` (or a
-    /// stored value the read side rejects) leaves the seat uncapped.
+    /// Explicit capacity override set by `accounts limit`. `None` leaves the seat uncapped.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cap: Option<u32>,
     /// Whether the seat is lent to other projects, set by `accounts lend`.
-    /// `None` (or a non-bool value) reads as lent (`true`) on the engine
+    /// `None` reads as lent (`true`) on the engine
     /// side, so an unmentioned seat is never accidentally blocked.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lend: Option<bool>,
     /// Whether the seat is preferred for assignment, set by `accounts
-    /// prefer`. `None` (or a non-bool value) reads as not preferred
+    /// prefer`. `None` reads as not preferred
     /// (`false`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prefer: Option<bool>,
@@ -77,18 +60,30 @@ fn lock_path(path: &Path) -> PathBuf {
     path.with_extension("lock")
 }
 
-/// Load the seat-state store, failing open (empty map) on a missing or
-/// unparseable file. A store with one corrupt seat entry (e.g. `"cap":
-/// "not a number"`) fails whole-file JSON parsing in `serde_json`, which
-/// this treats the same as "no store" — matching the Python original's
-/// posture that a damaged store blocks nobody rather than only the one bad
-/// seat.
-pub fn load(config_dir: &Path) -> SeatMap {
+/// Load admission state. Only a missing file is empty; unreadable or
+/// damaged state must be moved aside explicitly before admission can resume.
+pub fn load(config_dir: &Path) -> Result<SeatMap, support::StoreError> {
     let path = store_path(config_dir);
-    let Ok(text) = fs::read_to_string(&path) else {
-        return SeatMap::new();
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && fs::symlink_metadata(&path)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Ok(SeatMap::new())
+        }
+        Err(error) => {
+            return Err(support::StoreError::Unreadable {
+                path,
+                reason: error.to_string(),
+            })
+        }
     };
-    serde_json::from_str(&text).unwrap_or_default()
+    serde_json::from_str(&text).map_err(|error| support::StoreError::Unreadable {
+        path,
+        reason: error.to_string(),
+    })
 }
 
 /// Persist the seat-state store atomically, under the store's advisory
@@ -112,10 +107,7 @@ pub fn with_locked<T>(
 ) -> Result<T, support::StoreError> {
     let path = store_path(config_dir);
     let _lock = support::acquire(&lock_path(&path))?;
-    let mut map: SeatMap = fs::read_to_string(&path)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default();
+    let mut map = load(config_dir)?;
     let result = f(&mut map);
     let bytes = serde_json::to_vec_pretty(&map).expect("SeatMap always serializes");
     support::write_atomic(&path, &bytes)?;
@@ -137,14 +129,35 @@ mod tests {
     #[test]
     fn missing_store_loads_as_empty_not_an_error() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(load(dir.path()).is_empty());
+        assert!(load(dir.path()).unwrap().is_empty());
     }
 
     #[test]
-    fn corrupt_store_fails_open_to_empty() {
+    fn directory_store_refuses_reads_and_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = store_path(&root);
+        fs::create_dir(&path).unwrap();
+        assert!(load(&root)
+            .unwrap_err()
+            .to_string()
+            .contains(&path.display().to_string()));
+        assert!(with_locked(&root, |_| panic!("must not mutate unreadable state")).is_err());
+        assert!(path.is_dir());
+    }
+
+    #[test]
+    fn damaged_store_refuses_reads_and_writes_without_changing_bytes() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(store_path(dir.path()), b"{").unwrap();
-        assert!(load(dir.path()).is_empty());
+        let root = dir.path().canonicalize().unwrap();
+        let path = store_path(&root);
+        let before = fs::read(&path).unwrap();
+        let error = load(&root).unwrap_err();
+        assert!(error.to_string().contains(&path.display().to_string()));
+        assert!(error.to_string().contains("aside to reset"));
+        assert!(with_locked(&root, |_| panic!("must not mutate damaged state")).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
     }
 
     #[test]
@@ -172,7 +185,7 @@ mod tests {
             },
         );
         save(dir.path(), &map).unwrap();
-        let reloaded = load(dir.path());
+        let reloaded = load(dir.path()).unwrap();
         assert_eq!(reloaded["claude-1"].cap, Some(2));
         assert_eq!(reloaded["claude-1"].lend, None);
         assert_eq!(reloaded["claude-1"].prefer, Some(true));
@@ -189,7 +202,7 @@ mod tests {
             map.entry("codex-1".to_string()).or_default().cap = Some(1);
         })
         .unwrap();
-        let reloaded = load(dir.path());
+        let reloaded = load(dir.path()).unwrap();
         assert_eq!(reloaded["codex-1"].lend, Some(false));
         assert_eq!(reloaded["codex-1"].cap, Some(1));
     }
@@ -215,7 +228,7 @@ mod tests {
             prune_if_empty(map, "grok-1");
         })
         .unwrap();
-        assert!(!load(dir.path()).contains_key("grok-1"));
+        assert!(!load(dir.path()).unwrap().contains_key("grok-1"));
     }
 
     #[test]

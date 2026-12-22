@@ -229,13 +229,16 @@ pub struct QuotaSnapshot {
 }
 
 impl QuotaSnapshot {
-    pub fn load(policy: mv_config::load::DispatchQuota, state_dir: &std::path::Path) -> Self {
-        Self {
+    pub fn load(
+        policy: mv_config::load::DispatchQuota,
+        state_dir: &std::path::Path,
+    ) -> Result<Self, mv_state::breaker_store::StoreError> {
+        Ok(Self {
             policy,
             gauges: mv_state::gauge::load(state_dir),
-            breakers: mv_state::breaker_store::load(state_dir),
+            breakers: mv_state::breaker_store::load(state_dir)?,
             now: mv_core::time::now_utc(),
-        }
+        })
     }
 
     fn manual_reset_at(&self, pool: &str) -> Option<time::OffsetDateTime> {
@@ -675,6 +678,8 @@ pub enum Cause {
     /// Capacity requires an active operator grant whose `--seat` target does
     /// not include this seat.
     GrantSeatMismatch,
+    /// Admission state could not be read; never fall back or wait.
+    AdmissionState,
 }
 
 /// Causes that reflect deliberate configuration rather than an outage —
@@ -815,12 +820,17 @@ pub struct TrialClaim {
 /// No other breaker mechanics (trip/reset/escalation) are needed here.
 pub trait BreakerQuery {
     /// Current fence state for `pool`.
-    fn status(&self, pool: &str) -> BreakerStatus;
+    fn status(&self, pool: &str) -> Result<BreakerStatus, mv_state::breaker_store::StoreError>;
 
     /// Attempt to claim (or re-confirm) the half-open trial slot for
     /// `pool` on behalf of `task_id`. Returns the owning token on
     /// success, `None` if another dispatch already holds it.
-    fn claim_trial(&self, pool: &str, task_id: &str, token: Option<&str>) -> Option<String>;
+    fn claim_trial(
+        &self,
+        pool: &str,
+        task_id: &str,
+        token: Option<&str>,
+    ) -> Result<Option<String>, mv_state::breaker_store::StoreError>;
 }
 
 /// `select`/`select_or_wait`'s fixed horizon for "returns soon"
@@ -847,7 +857,9 @@ fn returns_soon(seat: &Seat, breaker: &dyn BreakerQuery, now: Instant) -> bool {
     // rule it out); a closed breaker leaves `unavailable_until` as the
     // whole answer, matching `_returns_soon` only consulting
     // `self._breaker_view` inside its `if status.open:` branch.
-    let status = breaker.status(&seat.pool);
+    let Ok(status) = breaker.status(&seat.pool) else {
+        return false;
+    };
     if status.open {
         let reset_at = match status.reset_at {
             ResetAt::At(t) => Some(t),
@@ -882,6 +894,16 @@ fn unavailable(
         reason: reason.into(),
         returns_soon: returns_soon(seat, breaker, now),
         transient,
+    }
+}
+
+fn admission_skip(seat: &Seat, error: mv_state::breaker_store::StoreError) -> Skip {
+    Skip {
+        seat: seat.name.clone(),
+        cause: Cause::AdmissionState,
+        reason: error.to_string(),
+        returns_soon: false,
+        transient: false,
     }
 }
 
@@ -948,7 +970,9 @@ fn availability(
     }
 
     // 4. Pool breaker, bypassed only for the orchestrator while not half-open.
-    let status = breaker.status(&seat.pool);
+    let status = breaker
+        .status(&seat.pool)
+        .map_err(|error| admission_skip(seat, error))?;
     let trial_candidate = status.half_open
         && status.trial_claimed_by.as_ref().is_none_or(|claim| {
             trial_token.is_some_and(|token| claim.task_id == task_id && claim.token == token)
@@ -1655,7 +1679,7 @@ pub struct SelectParams<'a> {
 /// The preference walk stays deliberately store-agnostic (see the module
 /// doc) — `preferred` is a plain closure rather than a live
 /// `mv_engine::seatstate` read, so a caller supplies
-/// `|name| seatstate::is_preferred(state_dir, name)` (or an
+/// a predicate over a successfully loaded seat-state map (or an
 /// equivalent) once it has a seatstate store to read, and calls this
 /// before [`select`]/[`select_or_wait`] rather than this module
 /// reading one itself.
@@ -1968,7 +1992,16 @@ pub fn select_with_quota_preference_and_grants(
         );
         let skip = match candidate {
             Ok(()) => {
-                let status = breaker.status(&seat.pool);
+                let store_refusal = |error| {
+                    ChainExhaustedError::new(
+                        params.role,
+                        params.project,
+                        vec![admission_skip(seat, error)],
+                        params.exclude_vendors,
+                        None,
+                    )
+                };
+                let status = breaker.status(&seat.pool).map_err(store_refusal)?;
                 if !status.half_open {
                     return Ok(Selection {
                         seat: seat.clone(),
@@ -1979,7 +2012,10 @@ pub fn select_with_quota_preference_and_grants(
                         selected_via_preference: in_preferred_prefix,
                     });
                 }
-                match breaker.claim_trial(&seat.pool, params.task_id, params.trial_token) {
+                match breaker
+                    .claim_trial(&seat.pool, params.task_id, params.trial_token)
+                    .map_err(store_refusal)?
+                {
                     Some(token) => {
                         return Ok(Selection {
                             seat: seat.clone(),
@@ -2002,8 +2038,9 @@ pub fn select_with_quota_preference_and_grants(
             Err(skip) => skip,
         };
 
-        let stop =
-            !promoted_by_preference && should_stop(params.policy, &skip, &mut degrade_once_spent);
+        let stop = skip.cause == Cause::AdmissionState
+            || !promoted_by_preference
+                && should_stop(params.policy, &skip, &mut degrade_once_spent);
         skipped.push(skip);
         if stop {
             return Err(ChainExhaustedError::new(
@@ -2905,16 +2942,22 @@ mod tests {
     }
 
     impl BreakerQuery for FakeBreaker {
-        fn status(&self, pool: &str) -> BreakerStatus {
-            self.statuses
+        fn status(&self, pool: &str) -> Result<BreakerStatus, mv_state::breaker_store::StoreError> {
+            Ok(self
+                .statuses
                 .get(pool)
                 .cloned()
-                .unwrap_or(BreakerStatus::CLOSED)
+                .unwrap_or(BreakerStatus::CLOSED))
         }
 
-        fn claim_trial(&self, pool: &str, task_id: &str, token: Option<&str>) -> Option<String> {
+        fn claim_trial(
+            &self,
+            pool: &str,
+            task_id: &str,
+            token: Option<&str>,
+        ) -> Result<Option<String>, mv_state::breaker_store::StoreError> {
             let mut claims = self.claims.borrow_mut();
-            match claims.get(pool) {
+            Ok(match claims.get(pool) {
                 Some((holder_task, holder_token)) => {
                     if holder_task == task_id && Some(holder_token.as_str()) == token {
                         Some(holder_token.clone())
@@ -2927,7 +2970,7 @@ mod tests {
                     claims.insert(pool.to_string(), (task_id.to_string(), new_token.clone()));
                     Some(new_token)
                 }
-            }
+            })
         }
     }
 

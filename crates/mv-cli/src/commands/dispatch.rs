@@ -1863,7 +1863,8 @@ pub(crate) fn reorder_chain_by_preference(
     chain: &[String],
     accounts: &BTreeMap<String, Account>,
     config_dir: &Path,
-) -> Vec<String> {
+) -> Result<Vec<String>, mv_state::breaker_store::StoreError> {
+    let state = mv_state::seatstate_store::load(config_dir)?;
     let mut result = chain.to_vec();
     let mut positions_by_kind: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     for (index, name) in chain.iter().enumerate() {
@@ -1877,9 +1878,11 @@ pub(crate) fn reorder_chain_by_preference(
             continue;
         }
         let names: Vec<&String> = positions.iter().map(|&i| &chain[i]).collect();
-        let (preferred, rest): (Vec<&String>, Vec<&String>) = names
-            .iter()
-            .partition(|name| mv_engine::seatstate::is_preferred(config_dir, name));
+        let (preferred, rest): (Vec<&String>, Vec<&String>) = names.iter().partition(|name| {
+            state
+                .get(name.as_str())
+                .is_some_and(|entry| entry.prefer == Some(true))
+        });
         if preferred.is_empty() {
             continue;
         }
@@ -1887,7 +1890,7 @@ pub(crate) fn reorder_chain_by_preference(
             result[index] = name.clone();
         }
     }
-    result
+    Ok(result)
 }
 
 /// `project_slots_grace_counts`'s open-task reading, narrowed to this
@@ -2703,11 +2706,11 @@ fn seat_from_account(
     live_counts: &Option<HashMap<String, u32>>,
     quota: &selector::QuotaSnapshot,
     seat_max_lanes: Option<u32>,
-) -> Seat {
+) -> Result<Seat, mv_state::breaker_store::StoreError> {
     // Card 20261207-b-540d0a: the operator's `[seats.<seat>] max_lanes`
     // ceiling joins the state-file cap; the lower of the two applies.
     let cap = engine_dispatch::seat_limit(
-        mv_engine::seatstate::get_cap(config_dir, &account.name),
+        mv_engine::seatstate::get_cap(config_dir, &account.name)?,
         seat_max_lanes,
     );
     let open_count = cap.and_then(|_| {
@@ -2721,8 +2724,9 @@ fn seat_from_account(
         .map(|entry| {
             super::accounts::fresh_window_percents(entry, config_dir, &account.pool, quota.now)
         })
+        .transpose()?
         .unwrap_or((None, None));
-    Seat {
+    Ok(Seat {
         name: account.name.clone(),
         vendor: account.vendor.clone(),
         pool: account.pool.clone(),
@@ -2730,7 +2734,7 @@ fn seat_from_account(
         available: account.available,
         unavailable_reason: account.unavailable_reason.clone(),
         unavailable_until: None,
-        lent: mv_engine::seatstate::is_lent(config_dir, &account.name),
+        lent: mv_engine::seatstate::is_lent(config_dir, &account.name)?,
         // Selector still sees a model here: chain validation only checks
         // `[roles.<role>.models]` when that table exists. A miss is turned
         // into `NeedsConfig` by [`model_for_account`], not a panic.
@@ -2747,7 +2751,7 @@ fn seat_from_account(
         quota_secondary_percent,
         local_alive: (account.vendor == "local")
             .then(|| selector::HttpLocalLivenessProbe.probe(&account.name, &account.health_url)),
-    }
+    })
 }
 
 /// Evaluate one pool gauge candidate using [`selector::QuotaSnapshot`]'s own
@@ -2854,8 +2858,11 @@ fn compare_pool_gauges(
 /// and `board`. When multiple accounts share a pool, keeps the most
 /// constraining (and on ties, freshest) reading for that pool regardless of
 /// account name order.
-fn dispatch_quota_snapshot(config: &Config, state_dir: &Path) -> selector::QuotaSnapshot {
-    let mut quota = selector::QuotaSnapshot::load(config.dispatch_quota, state_dir);
+fn dispatch_quota_snapshot(
+    config: &Config,
+    state_dir: &Path,
+) -> Result<selector::QuotaSnapshot, mv_state::breaker_store::StoreError> {
+    let mut quota = selector::QuotaSnapshot::load(config.dispatch_quota, state_dir)?;
     let stored = std::mem::take(&mut quota.gauges);
     let mut accounts: Vec<&Account> = config.accounts.values().collect();
     accounts.sort_by(|a, b| a.name.cmp(&b.name));
@@ -2891,7 +2898,7 @@ fn dispatch_quota_snapshot(config: &Config, state_dir: &Path) -> selector::Quota
             quota.gauges.insert(pool, entry);
         }
     }
-    quota
+    Ok(quota)
 }
 
 /// Account `model`, else `[roles.<role>.models.<kind>]`. `[roles.<role>]`
@@ -3064,6 +3071,14 @@ fn to_engine_error(
     project: &str,
 ) -> EngineError {
     match error {
+        engine_dispatch::DispatchError::ChainExhausted(chain_err)
+            if chain_err
+                .skipped
+                .iter()
+                .any(|skip| skip.cause == selector::Cause::AdmissionState) =>
+        {
+            EngineError::Refused(chain_err.to_string())
+        }
         engine_dispatch::DispatchError::ChainExhausted(chain_err) => {
             EngineError::NeedsConfig(render_chain_exhausted(&chain_err, role_display, project))
         }
@@ -3091,6 +3106,17 @@ fn to_engine_error(
         pin @ (engine_dispatch::DispatchError::SeatPinUnavailable { .. }
         | engine_dispatch::DispatchError::SeatPinExcluded { .. }) => {
             EngineError::Refused(pin.to_string())
+        }
+        engine_dispatch::DispatchError::AdmissionState(error) => {
+            EngineError::Refused(error.to_string())
+        }
+        engine_dispatch::DispatchError::Wait(selector::WaitError::ChainExhausted(ref error))
+            if error
+                .skipped
+                .iter()
+                .any(|skip| skip.cause == selector::Cause::AdmissionState) =>
+        {
+            EngineError::Refused(error.to_string())
         }
         engine_dispatch::DispatchError::RoutingHistoryUnreadable(history) => {
             EngineError::Refused(routing_history_refusal(project, history))
@@ -4003,6 +4029,7 @@ impl RealEngine {
                 })?;
                 if request.prefer.is_empty() && fleet_prefer.is_empty() {
                     reorder_chain_by_preference(&chain_names, &config.accounts, &config_dir)
+                        .map_err(|error| EngineError::Refused(error.to_string()))?
                 } else {
                     chain_names
                 }
@@ -4061,15 +4088,20 @@ impl RealEngine {
         // Card 20261102-b-15ee38: one live `agent list` call, made only
         // when at least one chain entry is actually capped — see
         // `live_open_counts`/`seat_from_account`'s own doc comments.
-        let read_chain = |pin: bool| -> Result<Vec<Seat>, mv_state::log::HistoryUnreadable> {
+        let last_quota = std::cell::RefCell::new(None::<selector::QuotaSnapshot>);
+        let read_chain = |pin: bool| -> Result<Vec<Seat>, engine_dispatch::DispatchError> {
             mv_state::log::probe_history_for_root(&project_root)?;
-            let quota = dispatch_quota_snapshot(&config, &config_dir);
+            let quota = dispatch_quota_snapshot(&config, &config_dir)?;
+            let state = mv_state::seatstate_store::load(&config_dir)?;
             let needs_open_counts = chain_names.iter().any(|name| {
                 quota
                     .effective_cap(
                         &config.accounts[name].pool,
                         engine_dispatch::seat_limit(
-                            mv_engine::seatstate::get_cap(&config_dir, name),
+                            state
+                                .get(name)
+                                .and_then(|entry| entry.cap)
+                                .filter(|cap| *cap >= 1),
                             config.seat_max_lanes(name),
                         ),
                     )
@@ -4088,7 +4120,7 @@ impl RealEngine {
                 live_open_counts(&config)?
             };
             let seat_lanes = project_seat_lanes_now()?;
-            Ok(chain_names
+            let seats = chain_names
                 .iter()
                 .map(|name| {
                     let mut seat = seat_from_account(
@@ -4097,7 +4129,7 @@ impl RealEngine {
                         &live_counts,
                         &quota,
                         config.seat_max_lanes(name),
-                    );
+                    )?;
                     if quota.effective_cap(&seat.pool, seat.cap).is_some() {
                         seat.open_count = live_counts.as_ref().map(|counts| {
                             counts
@@ -4116,12 +4148,14 @@ impl RealEngine {
                         seat.cap = Some(full.cap);
                         seat.open_count = Some(full.open_now.max(full.cap));
                     }
-                    seat
+                    Ok(seat)
                 })
-                .collect())
+                .collect::<Result<Vec<_>, mv_state::breaker_store::StoreError>>()?;
+            *last_quota.borrow_mut() = Some(quota);
+            Ok(seats)
         };
         let seats: Vec<Seat> = read_chain(true)
-            .map_err(|error| to_engine_error(error.into(), &role_display, &project_name))?;
+            .map_err(|error| to_engine_error(error, &role_display, &project_name))?;
 
         let role_settings = config.roles.get(&role);
         let on_exhausted = role_settings
@@ -4363,7 +4397,7 @@ impl RealEngine {
             &breaker,
             &mut sleeper,
             Instant::now(),
-            &|| Some(dispatch_quota_snapshot(&config, &config_dir)),
+            &|| last_quota.borrow().clone(),
             &load_grant_view,
         )
         .map_err(|e| {
@@ -4507,10 +4541,11 @@ fn pinned_seat_limit_text(
     read: Option<&Seat>,
     project_lanes: &std::collections::BTreeMap<String, u32>,
 ) -> String {
-    let limit = engine_dispatch::seat_limit(
-        mv_engine::seatstate::get_cap(config_dir, seat),
-        config.seat_max_lanes(seat),
-    );
+    let cap = match mv_engine::seatstate::get_cap(config_dir, seat) {
+        Ok(cap) => cap,
+        Err(error) => return format!("degraded: {error}"),
+    };
+    let limit = engine_dispatch::seat_limit(cap, config.seat_max_lanes(seat));
     let mut text = match limit {
         Some(cap) => {
             let open = read
@@ -8095,14 +8130,16 @@ impl DispatchStore for RealDispatchStore {
             ));
         }
 
-        let quota = dispatch_quota_snapshot(&self.config, &self.config_dir);
+        let quota = dispatch_quota_snapshot(&self.config, &self.config_dir)
+            .map_err(|error| RunnerError::Refused(error.to_string()))?;
         let mut seat = seat_from_account(
             &self.account,
             &self.config_dir,
             &None,
             &quota,
             self.config.seat_max_lanes(&self.account.name),
-        );
+        )
+        .map_err(|error| RunnerError::Refused(error.to_string()))?;
         let live_counts = if quota.effective_cap(&self.account.pool, seat.cap).is_some() {
             // Seats are shared even by own queues. Keep cap history fleet-wide,
             // including when Herdr cannot supply a usable live listing.
@@ -11025,7 +11062,7 @@ review_scope = "repo"
             .unwrap();
         assert!(tripped);
 
-        let status = breaker::pool_status(&config_dir, &pool);
+        let status = breaker::pool_status(&config_dir, &pool).unwrap();
         assert!(status.open);
         assert_eq!(status.rule.as_deref(), Some("codex_usage_limit_reached"));
         assert_eq!(status.vendor.as_deref(), Some("codex"));
@@ -11641,7 +11678,7 @@ review_scope = "repo"
             "claude-a".to_string(),
             "codex-b".to_string(),
         ];
-        let reordered = reorder_chain_by_preference(&chain, &config.accounts, config_dir);
+        let reordered = reorder_chain_by_preference(&chain, &config.accounts, config_dir).unwrap();
         assert_eq!(reordered, vec!["codex-b", "claude-a", "codex-a"]);
     }
 
@@ -11655,7 +11692,7 @@ review_scope = "repo"
         let config_dir = dir.path().join("state");
 
         let chain = vec!["codex-a".to_string(), "codex-b".to_string()];
-        let reordered = reorder_chain_by_preference(&chain, &config.accounts, &config_dir);
+        let reordered = reorder_chain_by_preference(&chain, &config.accounts, &config_dir).unwrap();
         assert_eq!(reordered, chain);
     }
 
@@ -13862,6 +13899,54 @@ review_scope = "repo"
         let dir = tempfile::tempdir().unwrap();
         let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
         config.accounts["seat"].clone()
+    }
+
+    #[test]
+    fn dispatch_admission_errors_name_each_store_and_exit_one() {
+        let _guard = HerdrEnvGuard::unreachable();
+        for filename in ["breaker-state.json", "seat-state.json"] {
+            for directory in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path().canonicalize().unwrap();
+                let account = seat_account(&root);
+                let quota = selector::QuotaSnapshot::load(Default::default(), &root).unwrap();
+                let path = root.join(filename);
+                if directory {
+                    std::fs::create_dir(&path).unwrap();
+                } else {
+                    std::fs::write(&path, b"{not json").unwrap();
+                }
+                let error = if filename == "breaker-state.json" {
+                    selector::QuotaSnapshot::load(Default::default(), &root).unwrap_err()
+                } else {
+                    seat_from_account(&account, &root, &None, &quota, None).unwrap_err()
+                };
+                let failure = to_failure(to_engine_error(error.into(), "Scout", "demo"));
+                assert_eq!(failure.code(), 1);
+                assert!(
+                    failure.to_string().contains(&path.display().to_string()),
+                    "{failure}"
+                );
+                assert!(failure.to_string().contains("aside to reset"), "{failure}");
+                if directory {
+                    assert!(path.is_dir());
+                } else {
+                    assert_eq!(std::fs::read(&path).unwrap(), b"{not json");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dispatch_missing_admission_stores_keep_uncapped_lent_defaults() {
+        let _guard = HerdrEnvGuard::unreachable();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let quota = selector::QuotaSnapshot::load(Default::default(), &root).unwrap();
+        let seat = seat_from_account(&seat_account(&root), &root, &None, &quota, None).unwrap();
+        assert_eq!(seat.cap, None);
+        assert!(seat.lent);
+        assert!(quota.breakers.is_empty());
     }
 
     /// Card `20261219-b-888291`: an `--into` round resolves citations at
@@ -18716,7 +18801,7 @@ review_scope = "repo"
                 )
                 .unwrap();
 
-                let snapshot = dispatch_quota_snapshot(&config, state_dir);
+                let snapshot = dispatch_quota_snapshot(&config, state_dir).unwrap();
                 assert_eq!(
                     snapshot.gauges.get("pool-a").and_then(|e| e.percent_left),
                     Some(5.0),
@@ -18735,7 +18820,8 @@ review_scope = "repo"
                     &None,
                     &snapshot,
                     None,
-                );
+                )
+                .unwrap();
                 assert_eq!(
                     seat.quota_primary_percent,
                     Some(5.0),

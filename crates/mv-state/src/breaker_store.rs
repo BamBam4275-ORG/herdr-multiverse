@@ -3,9 +3,8 @@
 //! Mirrors `breaker.py`'s `breaker-state.json`: a JSON object keyed by pool
 //! name, each value a loosely-typed entry whose fields accumulated ad hoc
 //! over time (`spec-seats-quotas.md`, "Per-pool breaker entry fields").
-//! Reads fail open — a missing or corrupt file is "nothing recorded," never
-//! an error — so a hand-edited or not-yet-created store never blocks a
-//! seat.
+//! Missing state is empty. Existing unreadable or damaged state refuses
+//! admission and mutation so a damaged file cannot remove a fence.
 //!
 //! Tombstone contract (`audit-dispatch-tasks-seats.md` finding 6, which
 //! corrects the plain spec and wins per this task's brief): an **active**
@@ -150,15 +149,30 @@ fn lock_path(path: &Path) -> PathBuf {
     PathBuf::from(p)
 }
 
-/// Load the breaker store, failing open (empty map) on a missing or
-/// unparseable file — never an error, matching the Python original's
-/// `_load`.
-pub fn load(config_dir: &Path) -> BreakerMap {
+/// Load admission state. Only a missing file is empty; unreadable or
+/// damaged state must be moved aside explicitly before admission can resume.
+pub fn load(config_dir: &Path) -> Result<BreakerMap, support::StoreError> {
     let path = store_path(config_dir);
-    let Ok(text) = fs::read_to_string(&path) else {
-        return BreakerMap::new();
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && fs::symlink_metadata(&path)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Ok(BreakerMap::new())
+        }
+        Err(error) => {
+            return Err(support::StoreError::Unreadable {
+                path,
+                reason: error.to_string(),
+            })
+        }
     };
-    serde_json::from_str(&text).unwrap_or_default()
+    serde_json::from_str(&text).map_err(|error| support::StoreError::Unreadable {
+        path,
+        reason: error.to_string(),
+    })
 }
 
 /// Pretty-printed store bytes matching Python's `json.dump(..., indent=2,
@@ -190,10 +204,7 @@ pub fn with_locked<T>(
 ) -> Result<T, support::StoreError> {
     let path = store_path(config_dir);
     let _lock = support::acquire(&lock_path(&path))?;
-    let mut map: BreakerMap = fs::read_to_string(&path)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default();
+    let mut map = load(config_dir)?;
     let result = f(&mut map);
     support::write_atomic(&path, &serialize_map(&map))?;
     Ok(result)
@@ -268,6 +279,10 @@ pub(crate) mod support {
     /// fail.
     #[derive(Debug, thiserror::Error)]
     pub enum StoreError {
+        /// Existing admission state could not be read or decoded. Preserve it
+        /// until the operator explicitly resets the store.
+        #[error("admission state unreadable: {path}: {reason}; move {path} aside to reset", path = .path.display())]
+        Unreadable { path: PathBuf, reason: String },
         #[error(transparent)]
         LockTimeout(#[from] LockTimeoutError),
         #[error("store I/O error: {0}")]
@@ -310,7 +325,7 @@ mod tests {
             map.insert("pool".to_string(), BreakerEntry::default());
         })
         .unwrap();
-        assert!(load(&state_dir).contains_key("pool"));
+        assert!(load(&state_dir).unwrap().contains_key("pool"));
         assert_eq!(
             fs::metadata(&state_dir).unwrap().permissions().mode() & 0o777,
             0o700
@@ -328,14 +343,35 @@ mod tests {
     #[test]
     fn missing_store_loads_as_empty_not_an_error() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(load(dir.path()).is_empty());
+        assert!(load(dir.path()).unwrap().is_empty());
     }
 
     #[test]
-    fn corrupt_store_fails_open_to_empty() {
+    fn directory_store_refuses_reads_and_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = store_path(&root);
+        fs::create_dir(&path).unwrap();
+        assert!(load(&root)
+            .unwrap_err()
+            .to_string()
+            .contains(&path.display().to_string()));
+        assert!(with_locked(&root, |_| panic!("must not mutate unreadable state")).is_err());
+        assert!(path.is_dir());
+    }
+
+    #[test]
+    fn damaged_store_refuses_reads_and_writes_without_changing_bytes() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(store_path(dir.path()), b"{not json").unwrap();
-        assert!(load(dir.path()).is_empty());
+        let root = dir.path().canonicalize().unwrap();
+        let path = store_path(&root);
+        let before = fs::read(&path).unwrap();
+        let error = load(&root).unwrap_err();
+        assert!(error.to_string().contains(&path.display().to_string()));
+        assert!(error.to_string().contains("aside to reset"));
+        assert!(with_locked(&root, |_| panic!("must not mutate damaged state")).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
     }
 
     #[test]
@@ -352,7 +388,7 @@ mod tests {
             },
         );
         save(dir.path(), &map).unwrap();
-        let reloaded = load(dir.path());
+        let reloaded = load(dir.path()).unwrap();
         assert_eq!(reloaded["chatgpt"].open, Some(false));
         assert_eq!(
             reloaded["chatgpt"].close_reason.as_deref(),
@@ -430,13 +466,13 @@ mod tests {
             br#"{"chatgpt": {"tripped_at": "2026-11-02T12:00:00+00:00", "future_field": 42}}"#,
         )
         .unwrap();
-        let map = load(dir.path());
+        let map = load(dir.path()).unwrap();
         assert_eq!(
             map["chatgpt"].extra.get("future_field"),
             Some(&Value::from(42))
         );
         save(dir.path(), &map).unwrap();
-        let reloaded = load(dir.path());
+        let reloaded = load(dir.path()).unwrap();
         assert_eq!(
             reloaded["chatgpt"].extra.get("future_field"),
             Some(&Value::from(42))
@@ -450,7 +486,7 @@ mod tests {
             map.insert("grok".to_string(), BreakerEntry::default());
         })
         .unwrap();
-        assert!(load(dir.path()).contains_key("grok"));
+        assert!(load(dir.path()).unwrap().contains_key("grok"));
     }
 
     #[test]

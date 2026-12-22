@@ -919,16 +919,18 @@ fn warn_missing_dispatch_tickets(
     Ok(())
 }
 
-fn snapshot_seat_caps(config: &Config, state_dir: &Path) -> BTreeMap<String, u32> {
+fn snapshot_seat_caps(config: &Config, state_dir: &Path) -> Result<BTreeMap<String, u32>, Failure> {
     let mut caps = BTreeMap::new();
     for seat in config.accounts.keys() {
-        if let Some(cap) = mv_engine::seatstate::get_cap(state_dir, seat) {
+        if let Some(cap) = mv_engine::seatstate::get_cap(state_dir, seat)
+            .map_err(|error| Failure::Operation(error.to_string()))?
+        {
             if cap >= 1 && mv_core::id::is_valid_identifier(seat) {
                 caps.insert(seat.clone(), cap);
             }
         }
     }
-    caps
+    Ok(caps)
 }
 
 fn compute_deadline_at(now: OffsetDateTime, timeout: Duration) -> Option<String> {
@@ -1304,7 +1306,7 @@ fn run_upgrade_prep_with(args: &ArgMatches, timeout_arg_id: &str) -> Result<(), 
 
     let fleet_snapshot = FleetSnapshot {
         max_concurrent: config.max_concurrent,
-        seat_caps: snapshot_seat_caps(&config, &state_dir),
+        seat_caps: snapshot_seat_caps(&config, &state_dir)?,
         halt_reason: halt_plan.halt_reason.clone(),
         halt_owned_by_prep: halt_plan.halt_owned_by_prep,
         halt_owner_token: halt_plan.halt_owner_token.clone(),

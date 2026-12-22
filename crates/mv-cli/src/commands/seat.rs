@@ -42,6 +42,7 @@ fn config_error_message(message: String) -> String {
 pub struct SeatState {
     pub seat: String,
     pub cap: Option<u32>,
+    pub degraded: Option<String>,
     pub kind: String,
     pub model: Option<String>,
     pub provider: Option<SeatProvider>,
@@ -122,9 +123,15 @@ impl LiveConfig {
             .ok_or_else(|| Failure::Operation(format!("unknown seat {seat:?}")))?;
         let state_dir = state_dir_from_config(&path);
         let counts = count(&account.short, &config);
+        let cap = seatstate::get_cap(&state_dir, &account.name);
+        let degraded = cap
+            .as_ref()
+            .err()
+            .map(super::board_data::admission_degraded_line);
         Ok(SeatState {
             seat: account.name.clone(),
-            cap: seatstate::get_cap(&state_dir, &account.name),
+            cap: cap.ok().flatten(),
+            degraded,
             kind: account.kind.clone(),
             model: account.model.clone(),
             provider: seat_provider(account),
@@ -141,6 +148,12 @@ impl LiveConfig {
 /// same `workers N/<cap>, nexus M/<slots>` wording `accounts` renders for
 /// a split seat (card `20261115-b-4cda58`).
 fn render_human(state: &SeatState) -> String {
+    if let Some(note) = &state.degraded {
+        return format!(
+            "seat: {}\n{note}\ncap: unknown",
+            mv_board::layout::sanitize_field(&state.seat)
+        );
+    }
     let base = seatstate::show_human(
         &state.seat,
         &state.kind,
@@ -183,6 +196,13 @@ fn render_human(state: &SeatState) -> String {
 /// `serde_json` dependency (only as a dev-dependency for tests), so this
 /// splices the formatted string rather than re-parsing it.
 fn render_json(state: &SeatState) -> String {
+    if let Some(note) = &state.degraded {
+        return format!(
+            "{{\"seat\": {}, \"cap\": null, \"degraded\": {}}}",
+            super::workers::json_escape(&state.seat),
+            super::workers::json_escape(note)
+        );
+    }
     let base = seatstate::show_json(
         &state.seat,
         &state.kind,
@@ -455,6 +475,7 @@ mod tests {
         assert_eq!(
             state,
             SeatState {
+                degraded: None,
                 seat: "testacct".into(),
                 cap: None,
                 kind: "codex".into(),
@@ -531,6 +552,7 @@ mod tests {
     #[test]
     fn a_known_seat_prints_its_state() {
         let state = SeatState {
+            degraded: None,
             seat: "scout-1".into(),
             cap: Some(2),
             kind: "codex".into(),
@@ -546,6 +568,7 @@ mod tests {
     #[test]
     fn json_flag_is_accepted_and_reaches_the_source() {
         let state = SeatState {
+            degraded: None,
             seat: "scout-1".into(),
             cap: None,
             kind: "codex".into(),
@@ -564,6 +587,7 @@ mod tests {
 
     fn split_state(cap: Option<u32>) -> SeatState {
         SeatState {
+            degraded: None,
             seat: "testacct".into(),
             cap,
             kind: "codex".into(),
@@ -582,6 +606,7 @@ mod tests {
     #[test]
     fn render_human_is_byte_identical_to_show_human_when_nexus_slots_is_zero() {
         let state = SeatState {
+            degraded: None,
             seat: "testacct".into(),
             cap: Some(2),
             kind: "codex".into(),
@@ -634,6 +659,7 @@ mod tests {
     #[test]
     fn render_json_is_byte_identical_to_show_json_when_nexus_slots_is_zero() {
         let state = SeatState {
+            degraded: None,
             seat: "testacct".into(),
             cap: Some(2),
             kind: "codex".into(),
