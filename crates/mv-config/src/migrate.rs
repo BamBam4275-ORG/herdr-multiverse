@@ -60,17 +60,24 @@ impl MigrationReport {
     }
 
     /// Refuse publication when both spellings are present, naming the
-    /// file and the fully qualified names the operator must resolve.
+    /// file and the keys or array elements the operator must resolve.
     pub fn ensure_no_conflicts(&self, path: &Path) -> Result<(), ConfigError> {
         if let Some(conflict) = self.conflicts.first() {
-            let old = format!("{}.{}", conflict.location, conflict.old_key);
-            let new = format!("{}.{}", conflict.location, conflict.new_key);
-            return Err(ConfigError::at(
-                path,
+            let message = if conflict.location.starts_with("accounts.")
+                && conflict.location.ends_with(".roles_allowed")
+            {
                 format!(
-                    "both {old} and {new} are set; remove {old} (its value is ignored) and rerun"
-                ),
-            ));
+                    "{} lists both {:?} and {:?}; remove {:?} and rerun",
+                    conflict.location, conflict.old_key, conflict.new_key, conflict.old_key
+                )
+            } else {
+                let old = format!("{}.{}", conflict.location, conflict.old_key);
+                let new = format!("{}.{}", conflict.location, conflict.new_key);
+                format!(
+                    "both {old} and {new} are set; remove {old} and rerun (keep the value you want under {new})"
+                )
+            };
+            return Err(ConfigError::at(path, message));
         }
         Ok(())
     }
