@@ -406,7 +406,7 @@ mod tests {
         let home = root_path.join("seat");
         fs::create_dir(&home).unwrap();
         let target = root_path.join("trust.toml");
-        fs::write(&target, "# kept\n").unwrap();
+        fs::write(&target, "# kept\nmodel = \"x\"\n").unwrap();
         fs::set_permissions(&target, fs::Permissions::from_mode(0o4644)).unwrap();
         assert_eq!(fs::metadata(&target).unwrap().mode() & 0o7777, 0o4644);
         let link = home.join("config.toml");
