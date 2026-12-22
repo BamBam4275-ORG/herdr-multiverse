@@ -1593,11 +1593,11 @@ fn lane_counts(tasks: &[DispatchedTaskSnapshot]) -> Lanes {
 }
 
 /// `.multiverse/passdown.state`, as one of the §4 enum values: `absent`
-/// when there is no sidecar, `unreadable` for an unreadable file or an
-/// unknown value (the sidecar contract fails closed on both).
+/// when there is no sidecar, `unreadable` for an unreadable file, a symlink,
+/// or an unknown value (the sidecar contract fails closed).
 fn passdown_state(root: &Path) -> &'static str {
-    match std::fs::read_to_string(root.join(mv_engine::nexus_seed::PASSDOWN_STATE_FILE)) {
-        Ok(text) => {
+    match mv_engine::nexus_seed::read_passdown_state(root) {
+        Ok(Some(text)) => {
             let value = text.trim();
             PASSDOWN_VALUES
                 .iter()
@@ -1605,7 +1605,7 @@ fn passdown_state(root: &Path) -> &'static str {
                 .copied()
                 .unwrap_or("unreadable")
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => "absent",
+        Ok(None) => "absent",
         Err(_) => "unreadable",
     }
 }
@@ -2946,6 +2946,21 @@ mod tests {
         }
         std::fs::write(dir.path().join(".multiverse/passdown.state"), "upp\n").unwrap();
         assert_eq!(passdown_state(dir.path()), "unreadable");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn passdown_state_refuses_a_symlink_to_a_known_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let sidecar = root.join(mv_engine::nexus_seed::PASSDOWN_STATE_FILE);
+        let target = root.join("passdown-target");
+        std::fs::create_dir_all(sidecar.parent().unwrap()).unwrap();
+        std::fs::write(&target, "up\n").unwrap();
+        std::os::unix::fs::symlink(&target, &sidecar).unwrap();
+        assert_eq!(passdown_state(&root), "unreadable");
+        assert_eq!(std::fs::read_link(&sidecar).unwrap(), target);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "up\n");
     }
 
     const FIXTURE_CODEX_SANDBOX: &str = include_str!(

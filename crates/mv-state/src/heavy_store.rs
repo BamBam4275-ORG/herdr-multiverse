@@ -98,9 +98,8 @@ pub enum StoreError {
     UnsupportedSchema(u32),
     /// A ticket or holder record that exists but is not a valid record:
     /// empty, truncated, corrupt, a future `schema_version`, or contents
-    /// that disagree with its name. `path` is relative to the state dir
-    /// (`heavy/...`), matching the I/O errors' own naming.
-    #[error("corrupt heavy-slot record {}: {reason}", path.display())]
+    /// that disagree with its name. `path` is the full record path.
+    #[error("corrupt heavy-slot record {}: {reason}; inspect {}; restore a valid record before retrying (do not remove active tickets or holders)", path.display(), path.display())]
     CorruptRecord { path: PathBuf, reason: String },
     #[error("invalid heavy-slot state: {0}")]
     Invalid(String),
@@ -430,7 +429,7 @@ fn enqueue_with_caps(
         .ok_or_else(|| invalid("ticket directory disappeared"))?;
     let live = reap_pool(&dir)?;
     if let (Some(project), Some((held_cap, waiting_cap))) = (&meta.project, caps) {
-        let counts = live_project_counts(&queue.root, &dir, pool, &live)?;
+        let counts = live_project_counts(state_dir, &queue.root, &dir, pool, &live)?;
         let counts = counts.get(project).copied().unwrap_or_default();
         let extra =
             read_grant_locked(queue.grants(false)?, project)?.map_or(0, |grant| grant.slots(pool));
@@ -767,14 +766,14 @@ impl Ticket {
         {
             return Err(invalid("ticket is no longer queued"));
         }
-        let locked = locked_slots(&queue.root, self.pool())?;
+        let locked = locked_slots(&self.state_dir, &queue.root, self.pool())?;
         let free = capacity.saturating_sub(locked.len() as u32);
         let holding: BTreeSet<&str> = locked
             .iter()
             .filter_map(|slot| slot.request_id.as_deref())
             .collect();
         let mut counts = if self.project_held_cap.is_some() {
-            live_project_counts(&queue.root, &dir, self.pool(), &live)?
+            live_project_counts(&self.state_dir, &queue.root, &dir, self.pool(), &live)?
         } else {
             BTreeMap::new()
         };
@@ -792,7 +791,7 @@ impl Ticket {
                 let Some(bytes) = dir.read(&ticket.name)? else {
                     continue;
                 };
-                let record = parse_ticket(&bytes, self.pool(), &ticket.name)?;
+                let record = parse_ticket(&self.state_dir, &bytes, self.pool(), &ticket.name)?;
                 if let Some(project) = record.project {
                     let limit = match limits.get(&project) {
                         Some(limit) => *limit,
@@ -1090,13 +1089,14 @@ pub fn snapshot(state_dir: &Path) -> Result<HeavySnapshot, StoreError> {
         .into_iter()
         .map(|pool| {
             let dir = queue.pool(&pool, false)?;
-            snapshot_pool(&queue.root, dir.as_deref(), &pool)
+            snapshot_pool(state_dir, &queue.root, dir.as_deref(), &pool)
         })
         .collect::<Result<_, StoreError>>()?;
     Ok(HeavySnapshot { pools })
 }
 
 fn snapshot_pool(
+    state_dir: &Path,
     root: &QueueDir,
     dir: Option<&QueueDir>,
     pool: &str,
@@ -1111,9 +1111,10 @@ fn snapshot_pool(
         let Some(bytes) = dir.read(&entry.name)? else {
             continue;
         };
-        let record = parse_ticket(&bytes, pool, &entry.name)?;
+        let record = parse_ticket(state_dir, &bytes, pool, &entry.name)?;
         if record.request_id != entry.request_id || record.pool != pool {
             return Err(corrupt_record(
+                state_dir,
                 ticket_record_path(pool, &entry.name),
                 "ticket name does not match its contents",
             ));
@@ -1125,7 +1126,7 @@ fn snapshot_pool(
     // Parse every existing holder record, locked or not, so a malformed
     // file is an error even when its slot is free.
     for index in list_holder_indices(root, pool)? {
-        read_holder(root, &holder_name(pool, index))?;
+        read_holder(state_dir, root, &holder_name(pool, index))?;
     }
     let mut holders = Vec::new();
     let mut orphans = Vec::new();
@@ -1135,7 +1136,7 @@ fn snapshot_pool(
             continue;
         }
         held += 1;
-        let Some(holder) = read_holder(root, &holder_name(pool, index))? else {
+        let Some(holder) = read_holder(state_dir, root, &holder_name(pool, index))? else {
             orphans.push(OrphanSnapshot {
                 slot: index,
                 holder: None,
@@ -1184,12 +1185,13 @@ struct ProjectCounts {
 }
 
 fn live_project_counts(
+    state_dir: &Path,
     root: &QueueDir,
     dir: &QueueDir,
     pool: &str,
     live: &[TicketName],
 ) -> Result<BTreeMap<String, ProjectCounts>, StoreError> {
-    let locked = locked_slots(root, pool)?;
+    let locked = locked_slots(state_dir, root, pool)?;
     let holding: BTreeSet<&str> = locked
         .iter()
         .filter_map(|slot| slot.request_id.as_deref())
@@ -1199,9 +1201,10 @@ fn live_project_counts(
         let Some(bytes) = dir.read(&ticket.name)? else {
             continue;
         };
-        let record = parse_ticket(&bytes, pool, &ticket.name)?;
+        let record = parse_ticket(state_dir, &bytes, pool, &ticket.name)?;
         if record.pool != pool || record.request_id != ticket.request_id {
             return Err(corrupt_record(
+                state_dir,
                 ticket_record_path(pool, &ticket.name),
                 "ticket name does not match its contents",
             ));
@@ -1393,7 +1396,11 @@ fn list_indices_for(
     Ok(indices)
 }
 
-fn locked_slots(root: &QueueDir, pool: &str) -> Result<Vec<SlotProbe>, StoreError> {
+fn locked_slots(
+    state_dir: &Path,
+    root: &QueueDir,
+    pool: &str,
+) -> Result<Vec<SlotProbe>, StoreError> {
     let mut locked = Vec::new();
     for index in list_slot_indices(root, pool)? {
         if probe_file(root.open_file(&slot_name(pool, index), false)?)? != Some(true) {
@@ -1401,7 +1408,7 @@ fn locked_slots(root: &QueueDir, pool: &str) -> Result<Vec<SlotProbe>, StoreErro
         }
         locked.push(SlotProbe {
             index,
-            request_id: read_holder(root, &holder_name(pool, index))?
+            request_id: read_holder(state_dir, root, &holder_name(pool, index))?
                 .map(|holder| holder.request_id),
         });
     }
@@ -1520,14 +1527,18 @@ fn probe_file(file: Option<File>) -> Result<Option<bool>, StoreError> {
 }
 
 /// A holder record, failing closed: anything but a valid record is
-/// [`StoreError::CorruptRecord`] naming `heavy/<name>`.
-fn read_holder(root: &QueueDir, name: &str) -> Result<Option<HolderRecord>, StoreError> {
+/// [`StoreError::CorruptRecord`] naming the full record path.
+fn read_holder(
+    state_dir: &Path,
+    root: &QueueDir,
+    name: &str,
+) -> Result<Option<HolderRecord>, StoreError> {
     let Some(bytes) = root.read(name)? else {
         return Ok(None);
     };
     parse_holder(&bytes)
         .map(Some)
-        .map_err(|error| corrupt_record(Path::new("heavy").join(name), error))
+        .map_err(|error| corrupt_record(state_dir, Path::new("heavy").join(name), error))
 }
 
 fn parse_holder(bytes: &[u8]) -> Result<HolderRecord, StoreError> {
@@ -1568,12 +1579,17 @@ fn bad_text(text: &str) -> bool {
 }
 
 /// A ticket record, failing closed: anything but a valid record is
-/// [`StoreError::CorruptRecord`] naming `heavy/tickets/<pool>/<name>`.
-fn parse_ticket(bytes: &[u8], pool: &str, name: &str) -> Result<TicketRecord, StoreError> {
+/// [`StoreError::CorruptRecord`] naming the full record path.
+fn parse_ticket(
+    state_dir: &Path,
+    bytes: &[u8],
+    pool: &str,
+    name: &str,
+) -> Result<TicketRecord, StoreError> {
     serde_json::from_slice(bytes)
         .map_err(StoreError::from)
         .and_then(|record: TicketRecord| validate_ticket(&record).map(|()| record))
-        .map_err(|error| corrupt_record(ticket_record_path(pool, name), error))
+        .map_err(|error| corrupt_record(state_dir, ticket_record_path(pool, name), error))
 }
 
 /// `heavy/tickets/<pool>/<name>`, relative to the state dir.
@@ -1581,10 +1597,13 @@ fn ticket_record_path(pool: &str, name: &str) -> PathBuf {
     Path::new("heavy").join("tickets").join(pool).join(name)
 }
 
-fn corrupt_record(path: PathBuf, reason: impl std::fmt::Display) -> StoreError {
-    StoreError::CorruptRecord {
-        path,
-        reason: reason.to_string(),
+fn corrupt_record(state_dir: &Path, path: PathBuf, reason: impl std::fmt::Display) -> StoreError {
+    match std::path::absolute(state_dir.join(path)) {
+        Ok(path) => StoreError::CorruptRecord {
+            path,
+            reason: reason.to_string(),
+        },
+        Err(error) => error.into(),
     }
 }
 
@@ -2987,7 +3006,8 @@ mod tests {
     #[test]
     fn damaged_ticket_and_holder_states_fail_closed_naming_the_file() {
         let dir = crate::gauge::target_tempdir();
-        let state = dir.path();
+        let state = dir.path().canonicalize().unwrap();
+        let state = state.as_path();
         let mut held = queue(state, "held");
         let guard = held.try_admit(1).unwrap().expect("first ticket admits");
         let a = queue(state, "a");
@@ -3030,9 +3050,13 @@ mod tests {
             let error = snapshot(state).unwrap_err();
             assert!(
                 matches!(&error, StoreError::CorruptRecord { path, .. }
-                    if path == &Path::new("heavy/tickets/local").join(&ticket_name)),
+                    if path == &state.join("heavy/tickets/local").join(&ticket_name)),
                 "{case}: {error:?}"
             );
+            assert!(error.to_string().ends_with(&format!(
+                "; inspect {}; restore a valid record before retrying (do not remove active tickets or holders)",
+                a.path.display()
+            )), "{case}: {error}");
             assert_eq!(fs::read(&a.path).unwrap(), ticket.as_bytes(), "{case}");
             fs::write(&a.path, &ticket_bytes).unwrap();
 
@@ -3040,9 +3064,13 @@ mod tests {
             let error = snapshot(state).unwrap_err();
             assert!(
                 matches!(&error, StoreError::CorruptRecord { path, .. }
-                    if path == Path::new("heavy/local.holder.json")),
+                    if path == &holder),
                 "{case}: {error:?}"
             );
+            assert!(error.to_string().ends_with(&format!(
+                "; inspect {}; restore a valid record before retrying (do not remove active tickets or holders)",
+                holder.display()
+            )), "{case}: {error}");
             assert_eq!(fs::read(&holder).unwrap(), holder_text.as_bytes(), "{case}");
             fs::write(&holder, &holder_bytes).unwrap();
         }

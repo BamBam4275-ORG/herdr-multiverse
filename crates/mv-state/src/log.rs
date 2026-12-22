@@ -854,7 +854,7 @@ impl ProjectLog {
 /// I/O error). A command that reports history must fail on this rather
 /// than show the empty view a missing log would give.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("routing history unreadable: {}: {reason}", path.display())]
+#[error("routing history unreadable: {}: {reason}; inspect {}; damaged lines are skipped, so an unreadable FILE needs its permissions or file type fixed (do not delete history)", path.display(), path.display())]
 pub struct HistoryUnreadable {
     /// The `routing.log` path (or, when the path itself could not be
     /// resolved, the project's `.multiverse/` directory).
@@ -3009,6 +3009,23 @@ pub(crate) mod tests {
         // The next sequence never reuses one a skipped record already holds.
         let appended = log.append_versioned(WHEN, "update", &[]).unwrap();
         assert_eq!(appended.seq, Some(52));
+    }
+
+    #[test]
+    fn unreadable_history_refusal_names_full_path_and_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join(".multiverse/routing.log");
+        fs::create_dir_all(&path).unwrap();
+        let error = read_history(&path).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "routing history unreadable: {}: is a directory; inspect {}; damaged lines are skipped, so an unreadable FILE needs its permissions or file type fixed (do not delete history)",
+                path.display(), path.display()
+            )
+        );
+        assert!(path.is_dir());
     }
 
     #[test]

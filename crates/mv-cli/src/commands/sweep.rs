@@ -165,7 +165,7 @@
 //! tick drains nothing (`queue: N waiting; drain skipped ...`) and the
 //! next tick retries. A project whose `routing.log` exists but cannot be
 //! read prints `<project>: degraded: routing history unreadable: <path>:
-//! <reason>; reconcile skipped` in place of its summary line and is
+//! <reason>; <recovery text>; reconcile skipped` in place of its summary line and is
 //! skipped; the drain leaves that project's tickets queued, and the other
 //! projects are swept as usual.
 
@@ -2442,8 +2442,10 @@ fn quota_pass(
         let state = match super::lifecycle::sidecar_value(path) {
             Ok(state) => state,
             Err(error) => {
-                pass.outcomes
-                    .insert(project.name.clone(), format!("quota held: {error}"));
+                pass.store_error = true;
+                let note = format!("quota held: {error}");
+                pass.lines.push(format!("{}: {note}", project.name));
+                pass.outcomes.insert(project.name.clone(), note);
                 continue;
             }
         };
@@ -6303,7 +6305,9 @@ mod tests {
                     &zero_timing(),
                     now,
                 );
+                assert!(pass.store_error);
                 let note = &pass.outcomes["sandbox"];
+                assert!(pass.lines.iter().any(|line| line.contains(note.as_str())));
                 assert!(note.contains("quota held"), "{note}");
                 assert!(note.contains(&format!("{unreadable} unreadable")), "{note}");
                 assert!(note.contains(bad.to_str().unwrap()), "{note}");
@@ -6352,7 +6356,12 @@ mod tests {
                 super::super::lifecycle::write_sidecar(&parked, state).unwrap();
                 let sidecar = parked.join(mv_engine::nexus_seed::PASSDOWN_STATE_FILE);
                 let sidecar_before = std::fs::read(&sidecar).unwrap();
-                let path = parked.join(super::super::lifecycle::QUOTA_PARK_FILE);
+                let path = if shape == "passdown-directory" {
+                    std::fs::remove_file(&sidecar).unwrap();
+                    sidecar.clone()
+                } else {
+                    parked.join(super::super::lifecycle::QUOTA_PARK_FILE)
+                };
                 let target = root.join("park-target");
                 let before: &[u8] = match shape {
                     "damaged" => b"pool=held\nnot a record\n",
@@ -6360,11 +6369,11 @@ mod tests {
                     "pool-less" => b"seat=alpha\nparked_at=2026-12-03T11:00:00Z\n",
                     "non-utf8" => b"pool=held\n\xff\n",
                     "symlink" => b"pool=held\nseat=alpha\n",
-                    "directory" => b"",
+                    "directory" | "passdown-directory" => b"",
                     _ => unreachable!(),
                 };
                 match shape {
-                    "directory" => std::fs::create_dir(&path).unwrap(),
+                    "directory" | "passdown-directory" => std::fs::create_dir(&path).unwrap(),
                     #[cfg(unix)]
                     "symlink" => {
                         std::fs::write(&target, before).unwrap();
@@ -6396,18 +6405,24 @@ mod tests {
                 );
                 assert!(pass.store_error);
                 let note = &pass.outcomes["a-parked"];
-                assert!(
-                    note.starts_with("quota held: quota-park.state unreadable at "),
-                    "{note}"
-                );
-                assert!(
-                    note.contains(&format!("inspect {}", path.display())),
-                    "{note}"
-                );
-                assert!(
-                    note.contains("to release the hold, fix it or move it aside"),
-                    "{note}"
-                );
+                let recovery = if shape == "passdown-directory" {
+                    assert!(
+                        note.starts_with("quota held: passdown.state unreadable at "),
+                        "{note}"
+                    );
+                    "inspect it, then remove it or restore a known value"
+                } else {
+                    assert!(
+                        note.starts_with("quota held: quota-park.state unreadable at "),
+                        "{note}"
+                    );
+                    assert!(
+                        note.contains(&format!("inspect {}", path.display())),
+                        "{note}"
+                    );
+                    "to release the hold, fix it or move it aside"
+                };
+                assert!(note.contains(recovery), "{note}");
                 assert!(pass.lines.iter().any(|line| line.contains(note.as_str())));
                 assert!(!pass.lines.iter().any(|line| {
                     line.starts_with("quota: parked ") || line.starts_with("quota: resumed ")
@@ -6433,12 +6448,7 @@ mod tests {
                     error.to_string().contains(&path.display().to_string()),
                     "{error}"
                 );
-                assert!(
-                    error
-                        .to_string()
-                        .contains("to release the hold, fix it or move it aside"),
-                    "{error}"
-                );
+                assert!(error.to_string().contains(recovery), "{error}");
                 assert_eq!(
                     herdr.prompt_calls,
                     u32::from(!dry_run),
@@ -6451,9 +6461,16 @@ mod tests {
                         "tick snapshot must finish before exit 1"
                     );
                 }
-                assert_eq!(std::fs::read(&sidecar).unwrap(), sidecar_before);
+                if shape == "passdown-directory" {
+                    assert!(sidecar.is_dir());
+                    assert!(!parked
+                        .join(super::super::lifecycle::QUOTA_PARK_FILE)
+                        .exists());
+                } else {
+                    assert_eq!(std::fs::read(&sidecar).unwrap(), sidecar_before);
+                }
                 assert!(!parked.join(mv_engine::nexus_seed::PASSDOWN_FILE).exists());
-                if shape == "directory" {
+                if matches!(shape, "directory" | "passdown-directory") {
                     assert!(path.is_dir());
                 } else {
                     assert_eq!(std::fs::read(&path).unwrap(), before);
@@ -6468,6 +6485,11 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn sweep_unreadable_passdown_keeps_hold_finishes_tick_and_exits_one() {
+        assert_bad_quota_park_keeps_hold_and_exits_one("passdown-directory");
     }
 
     #[test]

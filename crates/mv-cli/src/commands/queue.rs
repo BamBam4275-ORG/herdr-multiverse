@@ -383,8 +383,8 @@ mod tests {
         assert_eq!(
             error.to_string(),
             format!(
-                "queue cancel refused: routing history unreadable: {}: is a directory",
-                log.display()
+                "queue cancel refused: routing history unreadable: {}: is a directory; inspect {}; damaged lines are skipped, so an unreadable FILE needs its permissions or file type fixed (do not delete history)",
+                log.display(), log.display()
             )
         );
         assert!(log.is_dir());

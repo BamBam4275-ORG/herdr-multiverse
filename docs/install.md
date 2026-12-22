@@ -492,9 +492,11 @@ Lifecycle readers also refuse non-regular or unreadable sidecars; upgrade
 prep records `FAILED (sidecar)` for a read error and keeps the project.
 Unknown prep/resume states keep the project untouched; lifecycle snapshots
 also accept `none` as no wrap. Quota ticks print
-`quota held: passdown.state unreadable at <path>: <reason>` on a read error;
-that sidecar hold alone does not set sweep's final exit-1 flag. The lifecycle
-read error itself gives no recovery step. Sources:
+`quota held: passdown.state unreadable at <path>: <reason>; inspect it, then remove it or restore a known value`
+on a read error. Lifecycle read refusals use the same text without the
+`quota held: ` prefix. A quota sidecar read hold finishes other projects and
+the tick snapshot, then exits 1 (also 1 in dry-run). Status shows `unreadable`
+for a symlinked sidecar, even if its target holds a known value. Sources:
 [lifecycle read](../crates/mv-cli/src/commands/lifecycle.rs#L218),
 [prep snapshot](../crates/mv-cli/src/commands/lifecycle.rs#L897),
 [resume checks](../crates/mv-cli/src/commands/lifecycle.rs#L1092),

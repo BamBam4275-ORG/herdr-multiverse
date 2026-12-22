@@ -231,7 +231,7 @@ pub(crate) fn sidecar_value(repository: &Path) -> io::Result<Option<String>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(io::Error::new(
             error.kind(),
-            format!("passdown.state unreadable at {}: {error}", path.display()),
+            format!("passdown.state unreadable at {}: {error}; inspect it, then remove it or restore a known value", path.display()),
         )),
     }
 }
@@ -2447,6 +2447,9 @@ mod tests {
         fs::create_dir_all(&sidecar).unwrap();
         let error = sidecar_value(&root).unwrap_err();
         assert!(error.to_string().contains(sidecar.to_str().unwrap()));
+        assert!(error
+            .to_string()
+            .ends_with("; inspect it, then remove it or restore a known value"));
         assert!(ensure_pending_sidecar(&root).is_err());
         assert!(!wrap_confirmed(&root));
         assert!(!quota_wrap_confirmed(&root));
