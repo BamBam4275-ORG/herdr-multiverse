@@ -12,4 +12,6 @@ pub mod lock;
 pub mod proc;
 pub mod redact;
 pub mod secure_open;
+#[cfg(feature = "test-support")]
+pub mod test_support;
 pub mod time;

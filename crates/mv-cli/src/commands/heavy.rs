@@ -3779,7 +3779,7 @@ mod tests {
     use mv_state::heavy_store::WaitReason;
 
     fn suite_test_temp() -> tempfile::TempDir {
-        use std::os::unix::fs::DirBuilderExt;
+        use mv_core::test_support::{private_dir_all, private_tempdir_in};
         // Cargo supplies CARGO_TARGET_TMPDIR for integration tests, but not
         // always for binary unit tests. Their executable is also in target.
         let root = option_env!("CARGO_TARGET_TMPDIR")
@@ -3791,12 +3791,8 @@ mod tests {
                     .unwrap()
                     .join("heavy-suite-unit")
             });
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&root)
-            .unwrap();
-        tempfile::tempdir_in(root).unwrap()
+        private_dir_all(&root).unwrap();
+        private_tempdir_in(root)
     }
 
     fn identity() -> super::CallerIdentity {

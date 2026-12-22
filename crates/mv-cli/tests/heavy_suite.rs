@@ -8,11 +8,12 @@
 //! `MV_REQUIRE_HEAVY_SUITE_INTEGRATION=1` fails instead of skipping. See
 //! `docs/configuration.md`, "Running the heavy_suite integration tests".
 use std::fs;
-use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+use mv_core::test_support::{private_dir_all, private_tempdir_in};
 use mv_state::heavy_store::{self, TicketMeta};
 use rustix::process::{kill_process, Pid, Signal};
 use tempfile::TempDir;
@@ -21,11 +22,7 @@ use tempfile::TempDir;
 mod support;
 
 fn private_directory(path: &Path) {
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(path)
-        .unwrap();
+    private_dir_all(path).unwrap();
 }
 
 /// Operator-supplied private directory for fixtures on hosts whose Cargo
@@ -124,13 +121,7 @@ fn target_temp() -> TempDir {
         private_directory(&root);
         root
     });
-    // tempfile defaults directories to 0777 & !umask, so a 0002 umask would
-    // leave this broker-checked ancestor group-writable. Ask for 0700.
-    tempfile::Builder::new()
-        .prefix("heavy-suite-")
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir_in(root)
-        .unwrap()
+    private_tempdir_in(root)
 }
 
 fn integration_required() -> bool {
@@ -356,7 +347,7 @@ fn suite_codex_parent() {
 // Keep this file's fixtures under Cargo's target tree without changing the
 // shared Sandbox constructor used by unrelated integration tests.
 fn target_sandbox() -> Option<support::Sandbox> {
-    let root = target_temp().keep().canonicalize().unwrap();
+    let root = target_temp().keep();
     let sandbox = support::Sandbox {
         project: root.join("project with spaces"),
         recipient: root.join("recipient"),
@@ -531,7 +522,7 @@ impl Fixture {
         Some(fixture)
     }
     fn path(&self, relative: &str) -> PathBuf {
-        self.0.path().canonicalize().unwrap().join(relative)
+        self.0.path().join(relative)
     }
     fn git(&self, args: &[&str]) {
         let output = Command::new("git")
