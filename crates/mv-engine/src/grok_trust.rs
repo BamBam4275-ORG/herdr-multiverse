@@ -601,4 +601,120 @@ mod tests {
         assert!(!root.path().join(destination).exists());
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
     }
+
+    #[test]
+    #[cfg(unix)]
+    fn symlinked_target_owned_by_current_user_is_accepted() {
+        let root = mv_core::test_support::private_tempdir();
+        let home = root.path().join("seat");
+        fs::create_dir(&home).unwrap();
+        let target = root.path().join("trust.toml");
+        fs::write(&target, "# kept\n").unwrap();
+        let link = home.join(STORE_FILENAME);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        // The normal case: the operator owns the linked store, so passing
+        // the real current uid to the target check must accept it.
+        assert_eq!(
+            fs::symlink_metadata(&target).unwrap().uid(),
+            mv_core::proc::current_uid()
+        );
+        let project = mv_core::test_support::private_tempdir();
+
+        ensure_grok_trusted(&home, project.path(), project.path()).unwrap();
+
+        assert_eq!(fs::read_link(&link).unwrap(), target);
+        let rendered = fs::read_to_string(&target).unwrap();
+        assert!(rendered.starts_with("# kept\n"), "{rendered}");
+        let doc: DocumentMut = rendered.parse().unwrap();
+        let key = project.path().to_string_lossy();
+        assert_eq!(
+            doc["folders"][key.as_ref()]["trusted"].as_bool(),
+            Some(true),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_held_seat_lock_excludes_the_writer_until_released() {
+        use std::sync::mpsc::{self, RecvTimeoutError};
+        use std::time::Duration;
+
+        // Seat-local: the seat lock is also the target lock. Symlinked: the
+        // target lock is a different file, so only the seat lock can block.
+        for linked in [false, true] {
+            let root = mv_core::test_support::private_tempdir();
+            let home = root.path().join("seat");
+            fs::create_dir(&home).unwrap();
+            let store = if linked {
+                let target = root.path().join("trust.toml");
+                fs::write(&target, "# kept\n").unwrap();
+                std::os::unix::fs::symlink(&target, home.join(STORE_FILENAME)).unwrap();
+                target
+            } else {
+                let store = home.join(STORE_FILENAME);
+                fs::write(&store, "# kept\n").unwrap();
+                store
+            };
+            let seat_lock_path = home.join("trusted_folders.toml.lock");
+            let project = mv_core::test_support::private_tempdir();
+            let project_path = project.path().to_path_buf();
+
+            // The lock is reentrant per thread by path, so the holder must be
+            // a thread other than the writer's worker.
+            let (held_send, held_receive) = mpsc::channel();
+            let (release_send, release_receive) = mpsc::channel::<()>();
+            let holder = std::thread::spawn(move || {
+                let guard = mv_core::lock::acquire_with(
+                    &seat_lock_path,
+                    "test-holder",
+                    mv_core::lock::LOCK_ACQUIRE_TIMEOUT,
+                    || mv_core::lock::open_lock_file(&seat_lock_path),
+                )
+                .unwrap();
+                held_send.send(()).unwrap();
+                // Released on request, or when the test thread hangs up.
+                release_receive.recv().ok();
+                drop(guard);
+            });
+            held_receive
+                .recv_timeout(Duration::from_secs(5))
+                .expect("holder must acquire the seat lock");
+
+            let (done_send, done_receive) = mpsc::channel();
+            let worker_home = home.clone();
+            let worker = std::thread::spawn(move || {
+                let result = ensure_grok_trusted(&worker_home, &project_path, &project_path);
+                done_send.send(result).ok();
+            });
+
+            let early = done_receive.recv_timeout(Duration::from_millis(300));
+            let blocked = matches!(early, Err(RecvTimeoutError::Timeout));
+            let while_held = fs::read_to_string(&store).unwrap();
+            release_send.send(()).unwrap();
+            holder.join().unwrap();
+            let finished = match early {
+                Ok(result) => Ok(result),
+                Err(_) => done_receive.recv_timeout(Duration::from_secs(5)),
+            };
+            worker.join().unwrap();
+
+            assert!(
+                blocked,
+                "linked={linked}: writer finished while seat lock held"
+            );
+            assert_eq!(while_held, "# kept\n", "linked={linked}");
+            finished
+                .expect("writer must finish within 5s of the seat lock's release")
+                .unwrap();
+            let rendered = fs::read_to_string(&store).unwrap();
+            let doc: DocumentMut = rendered.parse().unwrap();
+            let key = project.path().to_string_lossy();
+            assert_eq!(
+                doc["folders"][key.as_ref()]["trusted"].as_bool(),
+                Some(true),
+                "linked={linked}: {rendered}"
+            );
+        }
+    }
 }

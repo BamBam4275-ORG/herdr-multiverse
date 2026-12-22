@@ -548,4 +548,36 @@ mod tests {
         assert!(!root.path().join(destination).exists());
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
     }
+
+    #[test]
+    #[cfg(unix)]
+    fn symlinked_target_owned_by_current_user_is_accepted() {
+        let root = mv_core::test_support::private_tempdir();
+        let home = root.path().join("seat");
+        fs::create_dir(&home).unwrap();
+        let target = root.path().join("trust.toml");
+        fs::write(&target, "# kept\n").unwrap();
+        let link = home.join(CONFIG_FILENAME);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        // The normal case: the operator owns the linked config, so passing
+        // the real current uid to the target check must accept it.
+        assert_eq!(
+            fs::symlink_metadata(&target).unwrap().uid(),
+            mv_core::proc::current_uid()
+        );
+        let project = mv_core::test_support::private_tempdir();
+
+        ensure_codex_trusted(&home, project.path(), project.path()).unwrap();
+
+        assert_eq!(fs::read_link(&link).unwrap(), target);
+        let rendered = fs::read_to_string(&target).unwrap();
+        assert!(rendered.starts_with("# kept\n"), "{rendered}");
+        let doc: DocumentMut = rendered.parse().unwrap();
+        let key = project.path().to_string_lossy();
+        assert_eq!(
+            doc["projects"][key.as_ref()]["trust_level"].as_str(),
+            Some("trusted"),
+            "{rendered}"
+        );
+    }
 }
