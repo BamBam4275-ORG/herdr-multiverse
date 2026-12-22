@@ -355,7 +355,7 @@ pub struct DrainReport {
     pub dropped: Vec<DrainedTicket>,
     /// Left queued.
     pub skipped: Vec<DrainedTicket>,
-    /// Telemetry lines that could not be appended. Never a reason to fail.
+    /// Telemetry that could not be read or appended. Never a reason to fail.
     pub warnings: Vec<String>,
 }
 
@@ -456,6 +456,28 @@ fn start_next<H: DrainHost>(
         report.blocked = Some(reason);
         return Ok(None);
     }
+    // Read under both locks so repeat skips compare against committed events.
+    // Keep successful appends here too: fairness can skip a ticket more than
+    // once while this round retries other tickets.
+    let mut previous = match store.read_telemetry_checked() {
+        Ok(read) => {
+            if let Some(warning) = read.warning() {
+                report.warnings.push(
+                    warning
+                        .strip_prefix("warning: ")
+                        .unwrap_or(&warning)
+                        .to_string(),
+                );
+            }
+            read.events
+        }
+        Err(error) => {
+            report
+                .warnings
+                .push(format!("dispatch queue telemetry: {error}"));
+            Vec::new()
+        }
+    };
     loop {
         let mut ready: Vec<Ticket> = Vec::new();
         for entry in store.snapshot()?.waiting {
@@ -465,26 +487,42 @@ fn start_next<H: DrainHost>(
             }
             match host.already_started(&ticket) {
                 Ok(true) => {
-                    remove(store, settled, report, &ticket, ALREADY_STARTED.to_string())?;
+                    remove(
+                        store,
+                        &mut previous,
+                        settled,
+                        report,
+                        &ticket,
+                        ALREADY_STARTED.to_string(),
+                    )?;
                     continue;
                 }
                 Err(reason) => {
-                    skip(store, settled, report, &ticket, reason);
+                    skip(store, &mut previous, settled, report, &ticket, reason);
                     continue;
                 }
                 Ok(false) => {}
             }
             match host.probe(&ticket) {
                 Probe::Ready => ready.push(ticket),
-                Probe::Skip(reason) => skip(store, settled, report, &ticket, reason),
-                Probe::Drop(reason) => remove(store, settled, report, &ticket, reason)?,
+                Probe::Skip(reason) => skip(store, &mut previous, settled, report, &ticket, reason),
+                Probe::Drop(reason) => {
+                    remove(store, &mut previous, settled, report, &ticket, reason)?
+                }
             }
         }
         if host.at_fleet_capacity() {
             let (fleet, rest): (Vec<_>, Vec<_>) =
                 ready.into_iter().partition(|ticket| ticket.pool == "fleet");
             for ticket in fleet {
-                skip(store, settled, report, &ticket, WORKERS_FULL.to_string());
+                skip(
+                    store,
+                    &mut previous,
+                    settled,
+                    report,
+                    &ticket,
+                    WORKERS_FULL.to_string(),
+                );
             }
             ready = rest;
         }
@@ -497,7 +535,14 @@ fn start_next<H: DrainHost>(
             report
                 .skipped
                 .push(DrainedTicket::new(ticket, FAIRNESS.to_string()));
-            telemetry(store, report, ticket, TelemetryKind::Skip, Some(FAIRNESS));
+            telemetry(
+                store,
+                &mut previous,
+                report,
+                ticket,
+                TelemetryKind::Skip,
+                Some(FAIRNESS),
+            );
         }
         let ticket = ready.remove(index);
         match host.start(&ticket) {
@@ -515,11 +560,22 @@ fn start_next<H: DrainHost>(
                         ticket.task_id
                     ));
                 }
-                telemetry(store, report, &ticket, TelemetryKind::Start, None);
+                telemetry(
+                    store,
+                    &mut previous,
+                    report,
+                    &ticket,
+                    TelemetryKind::Start,
+                    None,
+                );
                 return Ok(Some((ticket, started)));
             }
-            StartOutcome::Skip(reason) => skip(store, settled, report, &ticket, reason),
-            StartOutcome::Drop(reason) => remove(store, settled, report, &ticket, reason)?,
+            StartOutcome::Skip(reason) => {
+                skip(store, &mut previous, settled, report, &ticket, reason)
+            }
+            StartOutcome::Drop(reason) => {
+                remove(store, &mut previous, settled, report, &ticket, reason)?
+            }
         }
     }
 }
@@ -555,18 +611,27 @@ fn choose<H: DrainHost>(
 
 fn skip(
     store: &QueueStore,
+    previous: &mut Vec<TelemetryEvent>,
     settled: &mut HashSet<String>,
     report: &mut DrainReport,
     ticket: &Ticket,
     reason: String,
 ) {
     settled.insert(ticket.task_id.clone());
-    telemetry(store, report, ticket, TelemetryKind::Skip, Some(&reason));
+    telemetry(
+        store,
+        previous,
+        report,
+        ticket,
+        TelemetryKind::Skip,
+        Some(&reason),
+    );
     report.skipped.push(DrainedTicket::new(ticket, reason));
 }
 
 fn remove(
     store: &QueueStore,
+    previous: &mut Vec<TelemetryEvent>,
     settled: &mut HashSet<String>,
     report: &mut DrainReport,
     ticket: &Ticket,
@@ -574,34 +639,51 @@ fn remove(
 ) -> Result<(), StoreError> {
     settled.insert(ticket.task_id.clone());
     store.cancel(&ticket.task_id)?;
-    telemetry(store, report, ticket, TelemetryKind::Drop, Some(&reason));
+    telemetry(
+        store,
+        previous,
+        report,
+        ticket,
+        TelemetryKind::Drop,
+        Some(&reason),
+    );
     report.dropped.push(DrainedTicket::new(ticket, reason));
     Ok(())
 }
 
-/// Append one telemetry line for `ticket`, best effort.
+/// Append one telemetry line for `ticket`, best effort. A skip records
+/// a change of reason, rather than every drain that observes the same wait.
 fn telemetry(
     store: &QueueStore,
+    previous: &mut Vec<TelemetryEvent>,
     report: &mut DrainReport,
     ticket: &Ticket,
     event: TelemetryKind,
     reason: Option<&str>,
 ) {
+    let reason = reason.map(first_line);
+    if event == TelemetryKind::Skip
+        && last_skip_reason(previous, &ticket.task_id).as_deref() == reason
+    {
+        return;
+    }
     let now = mv_core::time::now_utc();
     let wait_seconds = mv_core::time::parse_flexible(&ticket.enqueued_at)
         .map(|at| (now - at).whole_seconds().max(0) as u64)
         .unwrap_or(0);
-    if let Err(error) = store.append_telemetry(&TelemetryEvent {
+    let event = TelemetryEvent {
         at: mv_core::time::now_stamp(),
         task_id: ticket.task_id.clone(),
         project: ticket.project.clone(),
         event,
         wait_seconds,
-        reason: reason.map(|reason| first_line(reason).to_string()),
-    }) {
-        report
+        reason: reason.map(str::to_string),
+    };
+    match store.append_telemetry(&event) {
+        Ok(()) => previous.push(event),
+        Err(error) => report
             .warnings
-            .push(format!("dispatch queue telemetry: {error}"));
+            .push(format!("dispatch queue telemetry: {error}")),
     }
 }
 
@@ -1105,6 +1187,8 @@ mod tests {
         recorded: HashSet<String>,
         /// Per-ticket failures of the checked start-history read.
         history_errors: HashMap<String, String>,
+        /// A refusal at final admission after a ready probe.
+        start_skips: HashMap<String, String>,
     }
 
     impl DrainHost for FakeHost {
@@ -1141,6 +1225,9 @@ mod tests {
                 .is_some_and(|cap| self.workers.values().copied().sum::<u32>() >= cap)
         }
         fn start(&mut self, ticket: &Ticket) -> StartOutcome<String> {
+            if let Some(reason) = self.start_skips.get(&ticket.task_id) {
+                return StartOutcome::Skip(reason.clone());
+            }
             self.started.push(ticket.task_id.clone());
             if ticket.pool == "fleet" {
                 *self.workers.entry(ticket.project.clone()).or_default() += 1;
@@ -1314,6 +1401,115 @@ mod tests {
                 reason: "card closed".to_string(),
             }]
         );
+    }
+
+    /// Revert the skip comparison and unchanged waits append every drain;
+    /// compare raw reasons and a changed second line also appends.
+    #[test]
+    fn drain_records_only_changes_to_normalized_skip_reasons() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let store = QueueStore::new(&root);
+        let task = "20261222-builder-aaaaaa";
+        queued(&store, task, "alpha", "fleet");
+        for (reason, count) in [
+            ("\n workers full \nold details", 1),
+            ("workers full\nnew details", 1),
+            (CRITIC_QUOTA_FLOOR, 2),
+            ("workers full", 3),
+        ] {
+            let mut host = FakeHost {
+                room: 1,
+                skip: HashMap::from([(task.to_string(), reason.to_string())]),
+                ..FakeHost::default()
+            };
+            let report = drain(&store, settings(), &mut host).unwrap();
+            assert!(report.started.is_empty(), "{report:?}");
+            assert!(report.dropped.is_empty(), "{report:?}");
+            assert!(report.warnings.is_empty(), "{report:?}");
+            assert_eq!(report.skipped.len(), 1);
+            assert_eq!(waiting(&store), vec![task]);
+            let events = store.read_telemetry().unwrap();
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| event.event == TelemetryKind::Skip)
+                    .count(),
+                count
+            );
+            assert_eq!(
+                last_skip_reason(&events, task).as_deref(),
+                Some(first_line(reason))
+            );
+        }
+    }
+
+    /// Fairness skips bypass `skip` and may repeat inside a retry round.
+    #[test]
+    fn fairness_and_final_admission_skips_record_each_unchanged_reason_once() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let store = QueueStore::new(&root);
+        let alpha = "20261222-builder-aaaaaa";
+        let beta = ["20261222-builder-bbbbbb", "20261222-builder-cccccc"];
+        queued(&store, alpha, "alpha", "fleet");
+        for task in beta {
+            queued(&store, task, "beta", "fleet");
+        }
+        for round in 0..3 {
+            let mut host = FakeHost {
+                room: 3,
+                workers: HashMap::from([("alpha".to_string(), 1)]),
+                start_skips: beta
+                    .into_iter()
+                    .map(|task| (task.to_string(), "seat full".to_string()))
+                    .collect(),
+                ..FakeHost::default()
+            };
+            let report = drain(&store, settings(), &mut host).unwrap();
+            assert!(report.warnings.is_empty(), "{report:?}");
+            assert_eq!(report.blocked, None, "{report:?}");
+            assert!(report.dropped.is_empty(), "{report:?}");
+            assert_eq!(report.started.len(), usize::from(round == 0));
+            if round == 0 {
+                assert_eq!(host.started, vec![alpha]);
+                assert_eq!(
+                    report
+                        .skipped
+                        .iter()
+                        .filter(|ticket| { ticket.task_id == alpha && ticket.reason == FAIRNESS })
+                        .count(),
+                    2
+                );
+            }
+            let events = store.read_telemetry().unwrap();
+            let skips: Vec<_> = events
+                .iter()
+                .filter(|event| event.event == TelemetryKind::Skip)
+                .collect();
+            assert_eq!(skips.len(), 3);
+            assert_eq!(last_skip_reason(&events, alpha).as_deref(), Some(FAIRNESS));
+            for task in beta {
+                assert_eq!(
+                    last_skip_reason(&events, task).as_deref(),
+                    Some("seat full")
+                );
+            }
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| event.event == TelemetryKind::Start)
+                    .count(),
+                1
+            );
+            assert_eq!(waiting(&store), beta.to_vec());
+        }
     }
 
     /// Revert: ignore `max_per_project` in `choose` and alpha's second

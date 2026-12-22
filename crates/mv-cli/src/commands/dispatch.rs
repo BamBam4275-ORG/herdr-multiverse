@@ -5373,10 +5373,10 @@ fn drain_queue_checked_with_history_warnings(
     drain_lines(&report, scope)
 }
 
-/// One stdout line per started, dropped, or still-queued ticket, each
-/// naming its ticket's project: the drain walks the whole fleet's queue,
-/// so a reason such as "project already has 2 agent(s) running" must not
-/// read as being about the project the command ran in.
+/// One stdout line per started or dropped ticket, and per project/reason
+/// group still queued, each naming its project: the drain walks the whole
+/// fleet's queue, so a reason such as "project already has 2 agent(s)
+/// running" must not read as being about the project the command ran in.
 ///
 /// With a `scope`, still-queued tickets of projects outside it fold into
 /// one count line: the command neither touched them nor was asked about
@@ -5431,15 +5431,32 @@ fn drain_lines(report: &mv_engine::queue::DrainReport, scope: Option<&[String]>)
     }
     let in_scope = |project: &str| scope.is_none_or(|names| names.iter().any(|n| n == project));
     let mut elsewhere = 0usize;
+    let mut groups: Vec<(&mv_engine::queue::DrainedTicket, usize)> = Vec::new();
     for skipped in kept {
         if !in_scope(&skipped.project) {
             elsewhere += 1;
             continue;
         }
-        lines.push(format!(
-            "queue: still queued {} for {} ({})",
-            skipped.task_id, skipped.project, skipped.reason
-        ));
+        match groups
+            .iter_mut()
+            .find(|(seen, _)| seen.project == skipped.project && seen.reason == skipped.reason)
+        {
+            Some((_, count)) => *count += 1,
+            None => groups.push((skipped, 1)),
+        }
+    }
+    for (skipped, count) in groups {
+        if count == 1 {
+            lines.push(format!(
+                "queue: still queued {} for {} ({})",
+                skipped.task_id, skipped.project, skipped.reason
+            ));
+        } else {
+            lines.push(format!(
+                "queue: {count} ticket(s) still queued for {} ({})",
+                skipped.project, skipped.reason
+            ));
+        }
     }
     match elsewhere {
         0 => {}
@@ -5888,8 +5905,8 @@ impl RealDrainHost {
     ) -> Option<String> {
         (!self.config.projects.contains_key(&ticket.project)).then(|| {
             format!(
-                "project {} is not configured; restore it in the config or run `multiverse queue cancel {}` to remove the ticket",
-                ticket.project, ticket.task_id
+                "project {} is not configured; restore it in the config or run `multiverse queue cancel <task-id>` to remove a ticket",
+                ticket.project
             )
         })
     }
@@ -12363,6 +12380,16 @@ review_scope = "repo"
         ] {
             std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
+        for file in [
+            config_path.clone(),
+            herdr_root.join("herdr-agents/demo-nexu-sa.pane"),
+            herdr_root.join("herdr-agents/demo-nexu-sa.cwd"),
+        ] {
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        if history.is_some() {
+            std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         let mut host = RealDrainHost {
             check_history: true,
             config,
@@ -12381,9 +12408,9 @@ review_scope = "repo"
         with_drain_history(Some(b""), |host, store, project| {
             host.config.projects.remove("demo").unwrap();
             let task = "20261222-scout-aaaaaa";
-            let reason = "project demo is not configured; restore it in the config or run `multiverse queue cancel 20261222-scout-aaaaaa` to remove the ticket";
+            let reason = "project demo is not configured; restore it in the config or run `multiverse queue cancel <task-id>` to remove a ticket";
             let frozen = mv_engine::queue::read_frozen(&host.state_dir, task).unwrap();
-            for round in 1..=2 {
+            for _ in 1..=2 {
                 let report = mv_engine::queue::drain(
                     store,
                     mv_engine::queue::DrainSettings {
@@ -12412,7 +12439,7 @@ review_scope = "repo"
                     .iter()
                     .filter(|event| event.event == mv_state::queue_store::TelemetryKind::Skip)
                     .collect();
-                assert_eq!(skips.len(), round);
+                assert_eq!(skips.len(), 1);
                 assert!(skips
                     .iter()
                     .all(|event| event.reason.as_deref() == Some(reason)));
@@ -12427,6 +12454,104 @@ review_scope = "repo"
                     mv_engine::queue::read_frozen(&host.state_dir, task).unwrap(),
                     frozen
                 );
+                assert!(!routing_log_records_start(project, task, &mut BTreeSet::new()).unwrap());
+            }
+        });
+    }
+
+    /// Card e4415c: repeated ticks keep visibility without repeating telemetry.
+    #[test]
+    fn drain_deduplicates_five_removed_project_skips_across_three_drains() {
+        with_drain_history(Some(b""), |host, store, project| {
+            let tasks = [
+                "20261222-scout-aaaaaa",
+                "20261222-scout-bbbbbb",
+                "20261222-scout-cccccc",
+                "20261222-scout-dddddd",
+                "20261222-scout-eeeeee",
+            ];
+            for task in &tasks[1..] {
+                enqueue_fleet_scout(store, task, project, &host.config_path);
+            }
+            let configured = host.config.projects.remove("demo").unwrap();
+            let reason = "project demo is not configured; restore it in the config or run `multiverse queue cancel <task-id>` to remove a ticket";
+            let settings = mv_engine::queue::DrainSettings {
+                max_per_project: 1,
+                round_robin: true,
+            };
+            for _ in 0..3 {
+                let report = mv_engine::queue::drain(store, settings, host).unwrap();
+                assert_eq!(report.blocked, None, "{report:?}");
+                assert!(report.started.is_empty(), "{report:?}");
+                assert!(report.dropped.is_empty(), "{report:?}");
+                assert!(report.warnings.is_empty(), "{report:?}");
+                assert_eq!(report.skipped.len(), 5);
+                assert!(report.skipped.iter().all(|ticket| ticket.reason == reason));
+                assert_eq!(
+                    drain_lines(&report, None),
+                    vec![format!(
+                        "queue: 5 ticket(s) still queued for demo ({reason})"
+                    )]
+                );
+                let events = store.read_telemetry().unwrap();
+                let skips: Vec<_> = events
+                    .iter()
+                    .filter(|event| event.event == mv_state::queue_store::TelemetryKind::Skip)
+                    .collect();
+                assert_eq!(skips.len(), 5);
+                for task in tasks {
+                    assert_eq!(
+                        skips.iter().filter(|event| event.task_id == task).count(),
+                        1
+                    );
+                }
+                let snapshot = store.snapshot().unwrap();
+                let view = mv_engine::queue::list_view(mv_engine::queue::ListInputs {
+                    snapshot: &snapshot,
+                    telemetry: &events,
+                    now: mv_core::time::now_utc(),
+                    free_slots: None,
+                });
+                assert_eq!(view.waiting.len(), 5);
+                assert!(view
+                    .waiting
+                    .iter()
+                    .all(|ticket| ticket.skip_reason.as_deref() == Some(reason)));
+            }
+
+            // A restored project can still be blocked by a different reason.
+            host.config.projects.insert("demo".to_string(), configured);
+            host.config.max_concurrent = 0;
+            for _ in 0..2 {
+                let report = mv_engine::queue::drain(store, settings, host).unwrap();
+                assert_eq!(report.blocked, None, "{report:?}");
+                assert!(report.started.is_empty(), "{report:?}");
+                assert!(report.dropped.is_empty(), "{report:?}");
+                assert!(report.warnings.is_empty(), "{report:?}");
+                assert_eq!(report.skipped.len(), 5);
+                let events = store.read_telemetry().unwrap();
+                let skips: Vec<_> = events
+                    .iter()
+                    .filter(|event| event.event == mv_state::queue_store::TelemetryKind::Skip)
+                    .collect();
+                assert_eq!(skips.len(), 10);
+                for skipped in &report.skipped {
+                    assert_ne!(skipped.reason, reason);
+                    assert_eq!(
+                        mv_engine::queue::last_skip_reason(&events, &skipped.task_id).as_deref(),
+                        Some(skipped.reason.as_str())
+                    );
+                    assert_eq!(
+                        skips
+                            .iter()
+                            .filter(|event| event.task_id == skipped.task_id)
+                            .count(),
+                        2
+                    );
+                }
+                assert_eq!(store.snapshot().unwrap().waiting.len(), 5);
+            }
+            for task in tasks {
                 assert!(!routing_log_records_start(project, task, &mut BTreeSet::new()).unwrap());
             }
         });
@@ -12511,7 +12636,7 @@ review_scope = "repo"
                 StartOutcome::Skip(reason) => reason,
                 _ => panic!("an unconfigured project must skip final admission"),
             };
-            assert_eq!(reason, "project demo is not configured; restore it in the config or run `multiverse queue cancel 20261222-scout-aaaaaa` to remove the ticket");
+            assert_eq!(reason, "project demo is not configured; restore it in the config or run `multiverse queue cancel <task-id>` to remove a ticket");
             assert_eq!(host.drop_reason(ticket), None);
             assert_eq!(store.snapshot().unwrap().waiting.len(), 1);
         });
@@ -12986,6 +13111,52 @@ review_scope = "repo"
             vec![
                 "queue: 1 ticket for another project still queued (see `multiverse queue`)"
                     .to_string()
+            ]
+        );
+    }
+
+    /// Group by the final reason per ticket, preserving project and scope.
+    #[test]
+    fn drain_lines_group_skips_by_project_and_reason_after_ticket_deduplication() {
+        let ticket = |task: &str, project: &str, reason: &str| mv_engine::queue::DrainedTicket {
+            task_id: task.to_string(),
+            project: project.to_string(),
+            reason: reason.to_string(),
+        };
+        let report = mv_engine::queue::DrainReport {
+            started: vec![mv_engine::queue::DrainedStart {
+                task_id: "started".into(),
+                project: "alpha".into(),
+                outcome: Ok("prompted".into()),
+            }],
+            skipped: vec![
+                ticket("a", "alpha", "workers full"),
+                ticket("b", "alpha", "workers full"),
+                ticket("c", "beta", "workers full"),
+                ticket("d", "alpha", "critic-quota-floor"),
+                ticket("e", "alpha", "fairness"),
+                ticket("e", "alpha", "workers full"),
+                ticket("b", "alpha", "workers full"),
+                ticket("started", "alpha", "workers full"),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            drain_lines(&report, None),
+            vec![
+                "queue: started started for alpha: prompted",
+                "queue: 3 ticket(s) still queued for alpha (workers full)",
+                "queue: still queued c for beta (workers full)",
+                "queue: still queued d for alpha (critic-quota-floor)",
+            ]
+        );
+        assert_eq!(
+            drain_lines(&report, Some(&["alpha".to_string()])),
+            vec![
+                "queue: started started for alpha: prompted",
+                "queue: 3 ticket(s) still queued for alpha (workers full)",
+                "queue: still queued d for alpha (critic-quota-floor)",
+                "queue: 1 ticket for another project still queued (see `multiverse queue`)",
             ]
         );
     }
