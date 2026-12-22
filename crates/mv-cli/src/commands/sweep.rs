@@ -2058,7 +2058,7 @@ fn live_nexus_count(account: &Account, config: &Config, live: &[LiveAgentStatus]
 /// One project's quota park record ([`super::lifecycle::QUOTA_PARK_FILE`]):
 /// the pool and seat that parked it, the park's weekly reset clock, and —
 /// once slice 4 resumed it — where and when. `key=value` lines, unknown
-/// keys ignored.
+/// keys retained on rewrite.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct QuotaPark {
     pool: String,
@@ -2068,39 +2068,73 @@ struct QuotaPark {
     resumed_on: Option<String>,
     resumed_at: Option<String>,
     fallback_low_notified: bool,
+    extra: BTreeMap<String, String>,
 }
 
 impl QuotaPark {
     fn read(path: &Path) -> std::io::Result<Option<Self>> {
         let path = path.join(super::lifecycle::QUOTA_PARK_FILE);
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => {
-                return Err(std::io::Error::new(
-                    error.kind(),
-                    format!("quota-park.state unreadable at {}: {error}", path.display()),
-                ))
-            }
+        let unreadable = |error: std::io::Error| {
+            std::io::Error::new(
+                error.kind(),
+                format!(
+                    "quota-park.state unreadable at {}: {error}; inspect {}; to release the hold, fix it or move it aside (a missing record uses a legacy park if passdown.state is quota-wrapped, otherwise no recorded park)",
+                    path.display(),
+                    path.display()
+                ),
+            )
         };
+        let invalid = |message| {
+            unreadable(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                message,
+            ))
+        };
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(unreadable(error)),
+        };
+        if !metadata.file_type().is_file() {
+            return Err(unreadable(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "expected a regular file; refusing symlinks and other file types",
+            )));
+        }
+        let text = std::fs::read_to_string(&path).map_err(unreadable)?;
         let mut park = Self::default();
         for line in text.lines() {
-            let Some((key, value)) = line.split_once('=') else {
+            if line.trim().is_empty() {
                 continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                return Err(invalid("expected key=value lines"));
             };
             let value = value.trim().to_string();
             match key.trim() {
+                "" => return Err(invalid("empty key")),
                 "pool" => park.pool = value,
                 "seat" => park.seat = value,
                 "resets_at" => park.resets_at = Some(value),
                 "parked_at" => park.parked_at = value,
                 "resumed_on" => park.resumed_on = Some(value),
                 "resumed_at" => park.resumed_at = Some(value),
-                "fallback_low_notified" => park.fallback_low_notified = value == "1",
-                _ => {}
+                "fallback_low_notified" => {
+                    park.fallback_low_notified = match value.as_str() {
+                        "0" => false,
+                        "1" => true,
+                        _ => return Err(invalid("fallback_low_notified must be 0 or 1")),
+                    };
+                }
+                key => {
+                    park.extra.insert(key.to_string(), value);
+                }
             }
         }
-        Ok((!park.pool.is_empty()).then_some(park))
+        if park.pool.is_empty() {
+            return Err(invalid("missing or empty pool= line"));
+        }
+        Ok(Some(park))
     }
 
     fn render(&self) -> String {
@@ -2118,12 +2152,15 @@ impl QuotaPark {
         if self.fallback_low_notified {
             text.push_str("fallback_low_notified=1\n");
         }
+        for (key, value) in &self.extra {
+            text.push_str(&format!("{key}={value}\n"));
+        }
         text
     }
 
-    /// A park written before slice 4 kept no record: every such park was
-    /// on the interactive seat, with the stored weekly clock and the
-    /// sidecar's mtime standing in for the reset and park times.
+    /// A park written before slice 4 kept no record: use the project's
+    /// own Nexus seat, with the stored weekly clock and the sidecar's
+    /// mtime standing in for the reset and park times.
     fn legacy(path: &Path, seat: &Account, gauges: &GaugeMap, now: OffsetDateTime) -> Self {
         let parked_at = std::fs::metadata(path.join(mv_engine::nexus_seed::PASSDOWN_STATE_FILE))
             .and_then(|metadata| metadata.modified())
@@ -2413,8 +2450,10 @@ fn quota_pass(
         let record = match QuotaPark::read(path) {
             Ok(record) => record,
             Err(error) => {
-                pass.outcomes
-                    .insert(project.name.clone(), format!("quota held: {error}"));
+                pass.store_error = true;
+                let note = format!("quota held: {error}");
+                pass.lines.push(format!("{}: {note}", project.name));
+                pass.outcomes.insert(project.name.clone(), note);
                 continue;
             }
         };
@@ -2422,6 +2461,7 @@ fn quota_pass(
             // A fleet down owns this project; a quota park never rewinds it.
             Some("pending" | "wrapped") => continue,
             Some("quota-wrapped") => {
+                // Only a missing record can reach the legacy fallback.
                 let park = record
                     .clone()
                     .unwrap_or_else(|| QuotaPark::legacy(path, home, gauges, now));
@@ -2494,6 +2534,10 @@ fn quota_pass(
                         seat: seat.name.clone(),
                         resets_at: window.resets_at.clone(),
                         parked_at: mv_core::time::format_seconds_utc(now),
+                        extra: record
+                            .as_ref()
+                            .map(|park| park.extra.clone())
+                            .unwrap_or_default(),
                         ..QuotaPark::default()
                     };
                     let recorded = match super::lifecycle::write_quota_park(path, &park.render()) {
@@ -6283,6 +6327,283 @@ mod tests {
     #[test]
     fn quota_pass_holds_unreadable_park_record() {
         assert_quota_pass_holds_unreadable_file("quota-park.state");
+    }
+
+    fn assert_bad_quota_park_keeps_hold_and_exits_one(shape: &str) {
+        let _guard = StateDirEnvGuard::new();
+        for state in ["up", "quota-pending", "quota-wrapped"] {
+            for dry_run in [false, true] {
+                let _state = StateDirEnvOverride::new();
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path().canonicalize().unwrap();
+                let active = root.join("active");
+                let parked = root.join("parked");
+                std::fs::create_dir_all(&active).unwrap();
+                std::fs::create_dir_all(&parked).unwrap();
+                let config_path =
+                    write_sandbox_config_with_interactive_seat(&root.join("config"), &active);
+                let mut content = std::fs::read_to_string(&config_path).unwrap();
+                content.push_str(&format!(
+                    "\n[projects.a-parked]\npath = {:?}\n",
+                    parked.to_str().unwrap()
+                ));
+                std::fs::write(&config_path, content).unwrap();
+                let config = load_sandbox(&config_path);
+                super::super::lifecycle::write_sidecar(&parked, state).unwrap();
+                let sidecar = parked.join(mv_engine::nexus_seed::PASSDOWN_STATE_FILE);
+                let sidecar_before = std::fs::read(&sidecar).unwrap();
+                let path = parked.join(super::super::lifecycle::QUOTA_PARK_FILE);
+                let target = root.join("park-target");
+                let before: &[u8] = match shape {
+                    "damaged" => b"pool=held\nnot a record\n",
+                    "empty" => b"",
+                    "pool-less" => b"seat=alpha\nparked_at=2026-12-03T11:00:00Z\n",
+                    "non-utf8" => b"pool=held\n\xff\n",
+                    "symlink" => b"pool=held\nseat=alpha\n",
+                    "directory" => b"",
+                    _ => unreachable!(),
+                };
+                match shape {
+                    "directory" => std::fs::create_dir(&path).unwrap(),
+                    #[cfg(unix)]
+                    "symlink" => {
+                        std::fs::write(&target, before).unwrap();
+                        std::os::unix::fs::symlink(&target, &path).unwrap();
+                    }
+                    _ => std::fs::write(&path, before).unwrap(),
+                }
+                let project = &config.projects["a-parked"];
+                let seat = config.nexus_account("a-parked").unwrap();
+                let now = time::macros::datetime!(2026-12-03 12:00 UTC);
+                let gauges = GaugeMap::from([(
+                    seat.pool.clone(),
+                    quota_entry(Some("2026-12-03T12:00:00Z")),
+                )]);
+                let live = vec![LiveAgentStatus {
+                    pane_id: "w1:p2".to_string(),
+                    name: Some(nexus_names(project, seat)[0].clone()),
+                    status: Some(mv_herdr::envelope::AgentState::Idle),
+                }];
+                let pass = quota_pass(
+                    &[project],
+                    &config,
+                    &gauges,
+                    &live,
+                    &mut NullHerdr,
+                    dry_run,
+                    &zero_timing(),
+                    now,
+                );
+                assert!(pass.store_error);
+                let note = &pass.outcomes["a-parked"];
+                assert!(
+                    note.starts_with("quota held: quota-park.state unreadable at "),
+                    "{note}"
+                );
+                assert!(
+                    note.contains(&format!("inspect {}", path.display())),
+                    "{note}"
+                );
+                assert!(
+                    note.contains("to release the hold, fix it or move it aside"),
+                    "{note}"
+                );
+                assert!(pass.lines.iter().any(|line| line.contains(note.as_str())));
+                assert!(!pass.lines.iter().any(|line| {
+                    line.starts_with("quota: parked ") || line.starts_with("quota: resumed ")
+                }));
+
+                let mut herdr = TickFake {
+                    project_root: active,
+                    agent_status: "idle",
+                    pane_text: "Ready >",
+                    landed_status: "working",
+                    prompt_calls: 0,
+                };
+                let mut agents = NamedFakeAgents {
+                    panes: vec![("w1:p1".into(), "sandbox-nexu-al".into())],
+                };
+                let mut argv = vec!["sweep", "--tick", "--config", config_path.to_str().unwrap()];
+                if dry_run {
+                    argv.push("--dry-run");
+                }
+                let error = run_with(&matches(&argv), &mut agents, &mut herdr).unwrap_err();
+                assert_eq!(error.code(), 1);
+                assert!(
+                    error.to_string().contains(&path.display().to_string()),
+                    "{error}"
+                );
+                assert!(
+                    error
+                        .to_string()
+                        .contains("to release the hold, fix it or move it aside"),
+                    "{error}"
+                );
+                assert_eq!(
+                    herdr.prompt_calls,
+                    u32::from(!dry_run),
+                    "other project's heartbeat must finish"
+                );
+                if !dry_run {
+                    let state_dir = state_dir_from_config(&config_path);
+                    assert!(
+                        state_dir.join("status/status.json").is_file(),
+                        "tick snapshot must finish before exit 1"
+                    );
+                }
+                assert_eq!(std::fs::read(&sidecar).unwrap(), sidecar_before);
+                assert!(!parked.join(mv_engine::nexus_seed::PASSDOWN_FILE).exists());
+                if shape == "directory" {
+                    assert!(path.is_dir());
+                } else {
+                    assert_eq!(std::fs::read(&path).unwrap(), before);
+                }
+                if shape == "symlink" {
+                    assert!(std::fs::symlink_metadata(&path)
+                        .unwrap()
+                        .file_type()
+                        .is_symlink());
+                    assert_eq!(std::fs::read_link(&path).unwrap(), target);
+                    assert_eq!(std::fs::read(&target).unwrap(), before);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sweep_damaged_quota_park_keeps_hold_finishes_tick_and_exits_one() {
+        assert_bad_quota_park_keeps_hold_and_exits_one("damaged");
+    }
+
+    #[test]
+    fn sweep_empty_quota_park_keeps_hold_finishes_tick_and_exits_one() {
+        assert_bad_quota_park_keeps_hold_and_exits_one("empty");
+    }
+
+    #[test]
+    fn sweep_pool_less_quota_park_keeps_hold_finishes_tick_and_exits_one() {
+        assert_bad_quota_park_keeps_hold_and_exits_one("pool-less");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sweep_symlink_quota_park_keeps_hold_finishes_tick_and_exits_one() {
+        assert_bad_quota_park_keeps_hold_and_exits_one("symlink");
+    }
+
+    #[test]
+    fn sweep_non_utf8_quota_park_keeps_hold_finishes_tick_and_exits_one() {
+        assert_bad_quota_park_keeps_hold_and_exits_one("non-utf8");
+    }
+
+    #[test]
+    fn sweep_directory_quota_park_keeps_hold_finishes_tick_and_exits_one() {
+        assert_bad_quota_park_keeps_hold_and_exits_one("directory");
+    }
+
+    #[test]
+    fn quota_park_rejects_unparsable_records_without_changing_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join(super::super::lifecycle::QUOTA_PARK_FILE);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for text in [
+            "garbage",
+            "\n \n",
+            "pool=\n",
+            "pool=held\n=value\n",
+            "pool=held\nfallback_low_notified=garbage\n",
+        ] {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(
+                QuotaPark::read(&root).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidData
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn quota_park_rewrite_preserves_unknown_keys_and_known_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let known = "pool=held\nseat=alpha\nresets_at=2026-12-10T00:00:00Z\nparked_at=2026-12-03T11:00:00Z\nresumed_on=beta\nresumed_at=2026-12-03T12:00:00Z\nfallback_low_notified=1\n";
+        super::super::lifecycle::write_quota_park(&root, known).unwrap();
+        let park = QuotaPark::read(&root).unwrap().unwrap();
+        assert_eq!(park.render(), known);
+        let extended = format!("{known}future_clock=2027-01-01T00:00:00Z\nfuture_value=a=b\n");
+        super::super::lifecycle::write_quota_park(&root, &extended).unwrap();
+        let mut park = QuotaPark::read(&root).unwrap().unwrap();
+        assert_eq!(park.render(), extended);
+        park.resumed_on = Some("gamma".to_string());
+        super::super::lifecycle::write_quota_park(&root, &park.render()).unwrap();
+        let rewritten = QuotaPark::read(&root).unwrap().unwrap();
+        assert_eq!(rewritten.extra, park.extra);
+        assert_eq!(
+            rewritten.render(),
+            extended.replace("resumed_on=beta", "resumed_on=gamma")
+        );
+    }
+
+    #[test]
+    fn quota_pass_synthesizes_legacy_park_only_when_record_is_missing() {
+        let _guard = StateDirEnvGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let config_path = write_sandbox_config_with_interactive_seat(&root.join("config"), &root);
+        let config = load_sandbox(&config_path);
+        let project = &config.projects["sandbox"];
+        let seat = config.nexus_account("sandbox").unwrap();
+        let now = time::macros::datetime!(2026-12-03 12:00 UTC);
+        let gauges =
+            GaugeMap::from([(seat.pool.clone(), quota_entry(Some("2026-12-03T12:00:00Z")))]);
+        assert_eq!(QuotaPark::read(&root).unwrap(), None);
+        let pass = quota_pass(
+            &[project],
+            &config,
+            &gauges,
+            &[],
+            &mut NullHerdr,
+            false,
+            &zero_timing(),
+            now,
+        );
+        assert!(!pass.store_error);
+        assert_eq!(QuotaPark::read(&root).unwrap(), None);
+
+        super::super::lifecycle::write_sidecar(&root, "quota-wrapped").unwrap();
+        let modified = std::fs::metadata(root.join(mv_engine::nexus_seed::PASSDOWN_STATE_FILE))
+            .unwrap()
+            .modified()
+            .unwrap();
+        for dry_run in [true, false] {
+            let pass = quota_pass(
+                &[project],
+                &config,
+                &gauges,
+                &[],
+                &mut NullHerdr,
+                dry_run,
+                &zero_timing(),
+                now,
+            );
+            assert!(!pass.store_error);
+            assert_eq!(
+                pass.outcomes["sandbox"],
+                "quota parked: waiting for PASSDOWN.md"
+            );
+            if dry_run {
+                assert_eq!(QuotaPark::read(&root).unwrap(), None);
+            }
+        }
+        let park = QuotaPark::read(&root).unwrap().unwrap();
+        assert_eq!(park.pool, seat.pool);
+        assert_eq!(park.seat, seat.name);
+        assert_eq!(park.resets_at, weekly_clock(gauges.get(&seat.pool)));
+        assert_eq!(
+            park.parked_at,
+            mv_core::time::format_seconds_utc(OffsetDateTime::from(modified))
+        );
     }
 
     #[test]
