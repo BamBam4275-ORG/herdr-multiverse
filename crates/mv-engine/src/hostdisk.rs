@@ -2008,8 +2008,8 @@ mod tests {
             },
             STALE_TEMP_SCAN_BUDGET,
         );
-        assert_eq!(sized, [other_cache.clone()]);
-        assert_eq!(opened, [other_cache.clone()]);
+        assert_eq!(sized, std::slice::from_ref(&other_cache));
+        assert_eq!(opened, std::slice::from_ref(&other_cache));
         assert_eq!(
             lines,
             [format!(
