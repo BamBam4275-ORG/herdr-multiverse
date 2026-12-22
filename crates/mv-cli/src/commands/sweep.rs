@@ -2525,11 +2525,13 @@ fn quota_pass(
                     .push(project.name.as_str());
                 if dry_run {
                     "would quota park".to_string()
-                } else if let Err(error) = super::lifecycle::write_sidecar(path, "quota-pending") {
+                } else if let Err(note) =
+                    quota_write_sidecar(path, state.as_deref(), "quota-pending")
+                {
                     if let Some(names) = parked.get_mut(&seat.pool) {
                         names.pop();
                     }
-                    format!("quota park failed: could not write passdown.state: {error}")
+                    format!("quota park {note}")
                 } else {
                     let park = QuotaPark {
                         pool: seat.pool.clone(),
@@ -2850,6 +2852,18 @@ fn quota_wrapped(
     )
 }
 
+/// Re-check a quota decision under the sidecar lock. The returned note is
+/// included in the project's printed outcome, with no later park/close work.
+fn quota_write_sidecar(path: &Path, expected: Option<&str>, value: &str) -> Result<(), String> {
+    match super::lifecycle::compare_and_write_sidecar(path, expected, value) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(format!(
+            "skipped: passdown.state changed before writing {value}; keeping current state"
+        )),
+        Err(error) => Err(format!("failed: could not write passdown.state: {error}")),
+    }
+}
+
 /// A `quota-pending` project on a later tick: past
 /// [`QUOTA_PENDING_TIMEOUT`], write the stub `PASSDOWN.md` (unless the Nexus
 /// already wrote a newer, non-empty one) and `quota-wrapped`, then try the
@@ -2893,8 +2907,8 @@ fn quota_pending(
                 return format!("quota pending {minutes}m: could not write PASSDOWN.md: {error}");
             }
         }
-        if let Err(error) = super::lifecycle::write_sidecar(path, "quota-wrapped") {
-            return format!("quota pending {minutes}m: could not write passdown.state: {error}");
+        if let Err(note) = quota_write_sidecar(path, Some("quota-pending"), "quota-wrapped") {
+            return format!("quota pending {minutes}m: {note}");
         }
         let written = if nexus_wrote {
             "quota-wrapped written"
@@ -6263,6 +6277,56 @@ mod tests {
             label_secondary: Some(QUOTA_SESSION_LABEL.to_string()),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn quota_write_sidecar_preserves_newer_pending_and_reports_skip() {
+        for (initial, next) in [
+            (None, "quota-pending"),
+            (Some("up"), "quota-pending"),
+            (Some("quota-pending"), "quota-wrapped"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            if let Some(value) = initial {
+                super::super::lifecycle::write_sidecar(dir.path(), value).unwrap();
+            }
+            let expected = super::super::lifecycle::sidecar_value(dir.path()).unwrap();
+            // Simulate `down` landing after the quota decision, before its write.
+            super::super::lifecycle::write_sidecar(dir.path(), "pending\n").unwrap();
+            let note = quota_write_sidecar(dir.path(), expected.as_deref(), next).unwrap_err();
+            assert_eq!(
+                note,
+                format!(
+                    "skipped: passdown.state changed before writing {next}; keeping current state"
+                )
+            );
+            assert_eq!(
+                std::fs::read_to_string(
+                    dir.path().join(mv_engine::nexus_seed::PASSDOWN_STATE_FILE)
+                )
+                .unwrap(),
+                "pending\n"
+            );
+        }
+    }
+
+    #[test]
+    fn quota_write_sidecar_writes_only_matching_state() {
+        let dir = tempfile::tempdir().unwrap();
+        quota_write_sidecar(dir.path(), None, "quota-pending").unwrap();
+        assert_eq!(
+            super::super::lifecycle::sidecar_value(dir.path())
+                .unwrap()
+                .as_deref(),
+            Some("quota-pending")
+        );
+        quota_write_sidecar(dir.path(), Some("quota-pending"), "quota-wrapped").unwrap();
+        assert_eq!(
+            super::super::lifecycle::sidecar_value(dir.path())
+                .unwrap()
+                .as_deref(),
+            Some("quota-wrapped")
+        );
     }
 
     fn assert_quota_pass_holds_unreadable_file(unreadable: &str) {
