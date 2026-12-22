@@ -1464,7 +1464,7 @@ mod tests {
     }
 
     #[test]
-    fn drain_preserves_archived_skip_deduplication_and_warns_on_torn_lines() {
+    fn drain_preserves_archived_skip_deduplication_after_tail_quarantine() {
         let dir = mv_core::test_support::private_tempdir();
         let store = QueueStore::new(dir.path());
         let task = "20261222-builder-aaaaaa";
@@ -1479,31 +1479,49 @@ mod tests {
         let path = mv_state::queue_store::telemetry_path(dir.path());
         let previous = mv_state::queue_store::telemetry_previous_path(dir.path());
         let mut archived = std::fs::read(&path).unwrap();
-        archived.extend_from_slice(b"{\"at\":\"torn");
-        std::fs::write(&path, &archived).unwrap();
-        std::fs::rename(&path, &previous).unwrap();
+        // A blank padded line takes current over the production rotation
+        // limit without adding any events for the waiting ticket.
+        archived.resize(archived.len() + 4 * 1024 * 1024, b' ');
+        archived.push(b'\n');
+        let fragment = b"{\"at\":\"torn";
+        let mut torn = archived.clone();
+        torn.extend_from_slice(fragment);
+        std::fs::write(&path, &torn).unwrap();
+        let other = TelemetryEvent {
+            at: "2026-12-22T00:00:00Z".into(),
+            task_id: "20261222-builder-bbbbbb".into(),
+            project: "alpha".into(),
+            event: TelemetryKind::Enqueue,
+            wait_seconds: 0,
+            reason: None,
+        };
+        store.append_telemetry(&other).unwrap();
+        assert_eq!(std::fs::read(&previous).unwrap(), archived);
+        let sidecars: Vec<_> = std::fs::read_dir(mv_state::queue_store::queue_dir(dir.path()))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("telemetry.jsonl.torn-")
+            })
+            .collect();
+        assert_eq!(sidecars.len(), 1);
+        assert_eq!(std::fs::read(&sidecars[0]).unwrap(), fragment);
+        std::fs::remove_file(&path).unwrap();
         // A missing current file must not cause the unchanged skip to append.
         let report = drain(&store, settings(), &mut host).unwrap();
         assert_eq!(report.skipped.len(), 1);
         assert!(report.started.is_empty());
-        assert_eq!(report.warnings.len(), 1);
-        assert!(report.warnings[0].contains("telemetry.jsonl.1"));
-        assert!(report.warnings[0].contains("line 3"));
+        assert!(report.warnings.is_empty(), "{report:?}");
         assert!(!path.exists());
         // Current events for another ticket must still allow the fallback.
-        store
-            .append_telemetry(&TelemetryEvent {
-                at: "2026-12-22T00:00:00Z".into(),
-                task_id: "20261222-builder-bbbbbb".into(),
-                project: "alpha".into(),
-                event: TelemetryKind::Enqueue,
-                wait_seconds: 0,
-                reason: None,
-            })
-            .unwrap();
+        store.append_telemetry(&other).unwrap();
         let before = std::fs::read(&path).unwrap();
         let report = drain(&store, settings(), &mut host).unwrap();
         assert_eq!(report.skipped.len(), 1);
+        assert!(report.warnings.is_empty(), "{report:?}");
         assert_eq!(std::fs::read(&path).unwrap(), before);
         assert_eq!(std::fs::read(&previous).unwrap(), archived);
         assert_eq!(waiting(&store), [task]);

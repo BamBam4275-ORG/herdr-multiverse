@@ -1405,7 +1405,7 @@ fn sync_log_file(file: &File, kind: AppendKind) -> io::Result<()> {
 /// `<log>.torn-<unix-ts>` (mode 0600, atomically published and directory-synced),
 /// then truncate to the last newline. Refuse with the damaged-tail error
 /// when durable publication fails, so the evidence stays in the log.
-fn recover_unterminated_tail(
+pub(crate) fn recover_unterminated_tail(
     file: &mut File,
     path: &Path,
     len: u64,
