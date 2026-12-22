@@ -135,6 +135,40 @@ fn add_worker_agent(sandbox: &Sandbox, name: &str) {
     ]);
 }
 
+#[test]
+fn up_corrupt_manifest_names_path_and_recovery_without_rewriting() {
+    let sandbox = Sandbox::new();
+    let root = sandbox.root.canonicalize().unwrap();
+    let path = mv_state::lifecycle::manifest_path(&root.join("runtime"));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let bytes = b"{truncated";
+    fs::write(&path, bytes).unwrap();
+    fs::create_dir_all(sidecar(&sandbox).parent().unwrap()).unwrap();
+    fs::write(sidecar(&sandbox), "wrapped\n").unwrap();
+
+    let output = sandbox.cli(&["up"]);
+    assert_code(&output, 1);
+    let message = stderr(&output);
+    assert!(message.contains(&format!(
+        "inspect {}; to abandon the pending resume and start fresh, move it aside (projects already wrapped stay wrapped; re-run `multiverse up <project>` to bring each back)",
+        path.display()
+    )), "{message}");
+    assert!(
+        message.contains("ordinary autostart selection"),
+        "{message}"
+    );
+    assert!(
+        message.contains("does not clear an upgrade-prep halt"),
+        "{message}"
+    );
+    assert!(
+        message.contains("This abandons the recorded fleet resume selection, order, progress, and halt ownership"),
+        "{message}"
+    );
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert_eq!(fs::read_to_string(sidecar(&sandbox)).unwrap(), "wrapped\n");
+}
+
 // ---------------------------------------------------------------------
 // (a) `down --dry-run` writes no halt file and no sidecar.
 // ---------------------------------------------------------------------
