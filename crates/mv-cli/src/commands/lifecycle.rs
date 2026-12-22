@@ -891,7 +891,8 @@ fn snapshot_passdown_state(repository: &Path) -> io::Result<PassdownState> {
         Some("up") => PassdownState::Up,
         Some("quota-pending") => PassdownState::QuotaPending,
         Some("quota-wrapped") => PassdownState::QuotaWrapped,
-        _ => PassdownState::None,
+        Some("none") | None => PassdownState::None,
+        Some(value) => PassdownState::Unknown(value.to_string()),
     })
 }
 
@@ -901,6 +902,15 @@ fn snapshot_project_passdown(
     project: &mut ProjectSnapshot,
 ) -> Result<(), String> {
     match snapshot_passdown_state(repository) {
+        Ok(PassdownState::Unknown(value)) => {
+            let message = format!(
+                "unknown passdown state {value:?} at {}; keeping project untouched",
+                sidecar_path(repository).display()
+            );
+            project.passdown.state = PassdownState::Unknown(value);
+            project.failure = Some(message.clone());
+            Err(message)
+        }
         Ok(state) => {
             project.passdown.state = state;
             Ok(())
@@ -1032,6 +1042,31 @@ fn resolve_upgrade_halt(
     }
 }
 
+/// Unknown states can be read for rollback diagnostics, but never authorize
+/// prep retries, close, or recovery, even for projects recorded as closed.
+fn refuse_unknown_states(
+    state_dir: &Path,
+    manifest: &LifecycleManifest,
+    action: &str,
+) -> Result<(), Failure> {
+    let path = manifest_store::manifest_path(state_dir);
+    if let ManifestState::Unknown(value) = &manifest.state {
+        return Err(Failure::Operation(format!(
+            "cannot {action}: lifecycle manifest {} has unknown state {value:?}; keeping projects untouched",
+            path.display()
+        )));
+    }
+    for project in &manifest.projects {
+        if let PassdownState::Unknown(value) = &project.passdown.state {
+            return Err(Failure::Operation(format!(
+                "cannot {action}: lifecycle manifest {} project {:?} has unknown passdown state {value:?}; keeping project untouched",
+                path.display(), project.name
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn check_existing_manifest(state_dir: &Path) -> Result<Option<LifecycleManifest>, Failure> {
     let existing = manifest_store::load(state_dir).map_err(|err| {
         Failure::Operation(format!(
@@ -1039,6 +1074,7 @@ fn check_existing_manifest(state_dir: &Path) -> Result<Option<LifecycleManifest>
         ))
     })?;
     if let Some(ref manifest) = existing {
+        refuse_unknown_states(state_dir, manifest, "run upgrade-prep")?;
         if manifest.state == ManifestState::Resuming {
             return Err(Failure::Operation(
                 "cannot run upgrade-prep: a lifecycle resume is already in progress (manifest state: resuming)"
@@ -1911,6 +1947,7 @@ fn load_resume_manifest(
     else {
         return Ok(None);
     };
+    refuse_unknown_states(state_dir, &manifest, "resume upgrade")?;
     if manifest.state.is_terminal() {
         return Ok(None);
     }
@@ -2441,6 +2478,132 @@ mod tests {
             assert_eq!(error.code(), 1);
             assert!(error.to_string().contains("upgrade prep is incomplete"));
         }
+    }
+
+    fn unknown_state_fixture(root: &Path) -> (Config, PathBuf, PathBuf, LifecycleManifest) {
+        let repository = root.join("project");
+        let state_dir = root.join("state");
+        let config_path = root.join("config.toml");
+        fs::create_dir_all(&repository).unwrap();
+        fs::create_dir_all(manifest_store::lifecycle_dir(&state_dir)).unwrap();
+        write_sidecar(&repository, "wrapped").unwrap();
+        let mut config = test_config();
+        config.projects.insert(
+            "sandbox".to_string(),
+            project("sandbox", repository.to_str().unwrap()),
+        );
+        let mut manifest = LifecycleManifest::new_preparing(
+            state_dir.to_str().unwrap(),
+            config_path.to_str().unwrap(),
+            "2026-12-21T12:00:00Z",
+            FleetSnapshot {
+                max_concurrent: 4,
+                seat_caps: BTreeMap::new(),
+                halt_reason: None,
+                halt_owned_by_prep: false,
+                halt_owner_token: None,
+            },
+        );
+        manifest.state = ManifestState::Ready;
+        manifest.projects.push(
+            serde_json::from_value(serde_json::json!({
+                "name": "sandbox", "path": repository, "hub": false,
+                "was_open": true, "close_order": 10,
+                "passdown": {"state": "wrapped", "path": PASSDOWN_FILE},
+                "prod_stop": {"requested": false, "backup_verified": false, "stopped": false}
+            }))
+            .unwrap(),
+        );
+        manifest_store::save(&state_dir, &manifest).unwrap();
+        assert!(check_existing_manifest(&state_dir).unwrap().is_some());
+        assert!(load_resume_manifest(&config_path, &config, &state_dir)
+            .unwrap()
+            .is_some());
+        (config, config_path, state_dir, manifest)
+    }
+
+    #[test]
+    fn unknown_manifest_states_refuse_prep_and_resume_without_rewriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (config, config_path, state_dir, manifest) = unknown_state_fixture(&root);
+        let path = manifest_store::manifest_path(&state_dir);
+        let mut value = serde_json::to_value(&manifest).unwrap();
+        value["state"] = serde_json::json!("future-resume");
+        let bytes = serde_json::to_vec(&value).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        for error in [
+            check_existing_manifest(&state_dir).unwrap_err(),
+            load_resume_manifest(&config_path, &config, &state_dir).unwrap_err(),
+        ] {
+            assert_eq!(error.code(), 1);
+            let message = error.to_string();
+            assert!(message.contains("future-resume"));
+            assert!(message.contains(path.to_str().unwrap()));
+        }
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(
+            sidecar_value(&root.join("project")).unwrap().as_deref(),
+            Some("wrapped")
+        );
+    }
+
+    #[test]
+    fn unknown_passdown_states_keep_open_and_closed_projects_on_prep_and_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (config, config_path, state_dir, manifest) = unknown_state_fixture(&root);
+        let path = manifest_store::manifest_path(&state_dir);
+        for was_open in [false, true] {
+            for state in ["preparing", "ready", "resuming", "failed", "consumed"] {
+                let mut value = serde_json::to_value(&manifest).unwrap();
+                value["state"] = serde_json::json!(state);
+                value["projects"][0]["was_open"] = serde_json::json!(was_open);
+                value["projects"][0]["passdown"]["state"] = serde_json::json!("future-wrap");
+                let bytes = serde_json::to_vec(&value).unwrap();
+                fs::write(&path, &bytes).unwrap();
+                for error in [
+                    check_existing_manifest(&state_dir).unwrap_err(),
+                    load_resume_manifest(&config_path, &config, &state_dir).unwrap_err(),
+                ] {
+                    assert_eq!(error.code(), 1);
+                    let message = error.to_string();
+                    assert!(message.contains("future-wrap"));
+                    assert!(message.contains("sandbox"));
+                    assert!(message.contains(path.to_str().unwrap()));
+                }
+                assert_eq!(fs::read(&path).unwrap(), bytes);
+                assert_eq!(
+                    sidecar_value(&root.join("project")).unwrap().as_deref(),
+                    Some("wrapped")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_passdown_sidecar_keeps_project_before_recovery_and_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (_, _, _, mut manifest) = unknown_state_fixture(&root);
+        let repository = root.join("project");
+        write_sidecar(&repository, "future-wrap").unwrap();
+        let message =
+            snapshot_project_passdown(&repository, &mut manifest.projects[0]).unwrap_err();
+        assert!(message.contains("future-wrap"));
+        assert!(message.contains(sidecar_path(&repository).to_str().unwrap()));
+        assert_eq!(
+            manifest.projects[0].passdown.state,
+            PassdownState::Unknown("future-wrap".into())
+        );
+        assert_eq!(
+            manifest.projects[0].failure.as_deref(),
+            Some(message.as_str())
+        );
+        assert_eq!(
+            sidecar_value(&repository).unwrap().as_deref(),
+            Some("future-wrap")
+        );
     }
 
     #[test]
