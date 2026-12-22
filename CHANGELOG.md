@@ -9,6 +9,18 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.70] - 2026-12-22
+
+### Fixed
+
+- CLI: `queue cancel` refuses cancellation when project paths or routing history cannot be read safely.
+- CLI: lifecycle and quota sweeps keep projects on hold when passdown or quota park state is unreadable. Upgrade manifests retain the diagnostic in the existing failure field for rollback compatibility.
+- Lifecycle: reject symlinked and other non-regular `passdown.state` files before reading; upgrade prep reports `FAILED (sidecar)` and leaves their targets untouched.
+- CLI: escape untrusted names, paths and terminal controls in plain accounts, doctor, activity and check advisory output while preserving raw JSON values.
+- CLI: sanitize remaining plain `check` names, paths, state diagnostics, and errors while preserving report line breaks.
+- Admission now refuses unreadable or damaged breaker and seat-state stores, naming the file and explaining how to move it aside to reset. Locked writers preserve damaged bytes; board and account reports show degraded state. Sweep keeps parked Nexus state, completes other work, and exits 1 when breaker state is unreadable.
+- Lifecycle manifests accept additive fields and unknown state strings within the supported schema version, allowing rollback readers to load newer manifests. Upgrade prep and resume keep projects untouched when a manifest or passdown state is unknown; newer schema versions remain refused.
+
 ## [0.1.69] - 2026-12-21
 
 ### Changed

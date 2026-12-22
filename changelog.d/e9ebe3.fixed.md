@@ -1,1 +1,0 @@
-- Admission now refuses unreadable or damaged breaker and seat-state stores, naming the file and explaining how to move it aside to reset. Locked writers preserve damaged bytes; board and account reports show degraded state. Sweep keeps parked Nexus state, completes other work, and exits 1 when breaker state is unreadable.
