@@ -12285,13 +12285,17 @@ review_scope = "repo"
         let repo = tempfile::tempdir().unwrap();
         let project = repo.path().canonicalize().unwrap();
         init_git_project(&project);
-        let agents = serde_json::json!([{
-            "name": "demo-nexu-sa",
-            "pane_id": "w1:p0",
-            "cwd": project,
-            "agent_status": "idle",
-        }]);
-        let script = write_fake_herdr_agents(&agents.to_string());
+        let herdr_dir = tempfile::tempdir().unwrap();
+        let herdr_root = herdr_dir.path().canonicalize().unwrap();
+        let agents_dir = herdr_root.join("herdr-agents");
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        std::fs::write(agents_dir.join("demo-nexu-sa.pane"), "w1:p1").unwrap();
+        std::fs::write(
+            agents_dir.join("demo-nexu-sa.cwd"),
+            project.to_str().unwrap(),
+        )
+        .unwrap();
+        let script = write_live_fake_herdr(&herdr_root);
         let script_path = script.canonicalize().unwrap();
         let guard = StateDirEnvGuard::with_herdr(&script_path);
         let state_dir = guard._dir.path().canonicalize().unwrap();
@@ -16878,12 +16882,14 @@ review_scope = "repo"
                        [ -f \"$f\" ] || continue\n\
                        NAME=$(basename \"$f\" .pane)\n\
                        PANE=$(cat \"$f\")\n\
+                       CWD=\n\
+                       if [ -f \"$AGENTS_DIR/$NAME.cwd\" ]; then CWD=$(cat \"$AGENTS_DIR/$NAME.cwd\"); fi\n\
                        STATE=idle\n\
                        SEQ=1\n\
                        if [ -f \"$AGENTS_DIR/$NAME.prompted\" ]; then STATE=working; SEQ=2; fi\n\
                        if [ \"$FIRST\" -eq 0 ]; then printf ','; fi\n\
                        FIRST=0\n\
-                       printf '{{\"name\":\"%s\",\"pane_id\":\"%s\",\"agent_status\":\"%s\",\"state_change_seq\":%s}}' \"$NAME\" \"$PANE\" \"$STATE\" \"$SEQ\"\n\
+                       printf '{{\"name\":\"%s\",\"pane_id\":\"%s\",\"cwd\":\"%s\",\"agent_status\":\"%s\",\"state_change_seq\":%s}}' \"$NAME\" \"$PANE\" \"$CWD\" \"$STATE\" \"$SEQ\"\n\
                      done\n\
                      printf ']}}}}'\n\
                      ;;\n\
