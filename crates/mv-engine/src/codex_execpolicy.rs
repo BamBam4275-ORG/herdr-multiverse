@@ -381,8 +381,10 @@ mod location_tests {
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
         let rules = root.join("rules");
         fs::create_dir(&rules).unwrap();
+        fs::set_permissions(&rules, fs::Permissions::from_mode(0o700)).unwrap();
         let leftover = rules.join(format!(
             ".multiverse-heavy-suite-{}.rules",
             std::process::id()
