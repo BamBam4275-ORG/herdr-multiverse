@@ -9,6 +9,24 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.72] - 2026-12-22
+
+### Fixed
+
+- CLI: `queue cancel` removes tickets whose project is no longer configured,
+  exits 0, and notes that its history was not checked because the drain would
+  drop the ticket too. Configured projects still refuse cancellation when
+  their history is unreadable or their path cannot be resolved.
+- Queue drain uses checked routing history for start and collision checks,
+  skips damaged records, and keeps tickets queued with a visible reason when
+  the routing log cannot be read.
+- Preserve newer fleet-down passdown state when a sweep quota decision becomes
+  stale, and report the skipped write. Nexus wrap and bring-up prompts now request
+  an atomic temporary-file replacement of `passdown.state`.
+- Scratch pane records and new `import-python` destinations are published
+  atomically without replacing existing files. Empty scratch records left by
+  older versions are cleared under the project scratch lock so opening can retry.
+
 ## [0.1.71] - 2026-12-22
 
 ### Changed
