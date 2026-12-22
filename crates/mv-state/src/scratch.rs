@@ -3,9 +3,8 @@
 //! splitting, then completes or removes the record.
 //! Close verifies the current pane label before closing, then removes the record.
 
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use mv_herdr::{argv, run};
@@ -303,23 +302,22 @@ impl ScratchStore {
 
     /// A record is created exclusively: an existing owner must close first.
     pub fn record(&self, record: &ScratchPane) -> Result<()> {
+        self.record_with(record, || Ok(()))
+    }
+
+    fn record_with(
+        &self,
+        record: &ScratchPane,
+        after_write: impl FnOnce() -> std::io::Result<()>,
+    ) -> Result<()> {
         record.validate(&record.task)?;
         let path = self.record_path(&record.task)?;
         private_dir(path.parent().expect("record parent"))?;
-        // create_new refuses if a record already exists: creation is
-        // exclusive, never a silent overwrite of another owner's record.
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)?;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        file.write_all(record.encode()?.as_bytes())?;
-        // Sync the file, then its parent directory entry, so the new
-        // record is durable on disk rather than surviving only in a page
-        // cache that a crash could lose.
-        file.sync_all()?;
-        mv_core::atomic::fsync_dir(path.parent().expect("record parent"))?;
+        let contents = record.encode()?;
+        mv_core::atomic::write_atomic_new(&path, |file| {
+            file.write_all(contents.as_bytes())?;
+            after_write()
+        })?;
         Ok(())
     }
 
@@ -372,6 +370,8 @@ impl ScratchStore {
 
     /// Reads and validates the task's current record, if any. Used both to
     /// check ownership directly and to resolve the live pane for read/close.
+    /// Empty files left by older versions are removed under the project's
+    /// scratch lock; they never contained a pane id that could be orphaned.
     pub fn load(&self, task: &str) -> Result<Option<ScratchPane>> {
         let path = self.record_path(task)?;
         // symlink_metadata (not metadata) so a symlinked record is caught
@@ -383,7 +383,42 @@ impl ScratchStore {
             Ok(_) => (),
         }
         let relative = path.strip_prefix(&self.project).expect("guarded path");
-        let record: ScratchPane = serde_json::from_str(&read_regular(&self.project, relative)?)?;
+        let mut contents = read_regular(&self.project, relative)?;
+        if contents.is_empty() {
+            // Match the command adapter's project scratch lock even though
+            // this store is rooted in the dispatched lane worktree.
+            let project = self
+                .project
+                .parent()
+                .filter(|parent| parent.file_name().is_some_and(|name| name == "worktrees"))
+                .and_then(Path::parent)
+                .filter(|parent| parent.file_name().is_some_and(|name| name == ".multiverse"))
+                .and_then(Path::parent)
+                .unwrap_or(&self.project);
+            let lock_path = crate::log::ProjectLog::new(project)
+                .path()
+                .with_file_name("scratch.lock");
+            let _lock = mv_core::lock::acquire_default(&lock_path, "scratch")
+                .map_err(|error| ScratchError::Refused(error.to_string()))?;
+            // An opener may have replaced the empty file while we waited.
+            contents = match read_regular(&self.project, relative) {
+                Ok(contents) => contents,
+                Err(WorktreeError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(None);
+                }
+                Err(error) => return Err(error.into()),
+            };
+            if contents.is_empty() {
+                fs::remove_file(&path)?;
+                mv_core::atomic::fsync_dir(path.parent().expect("record parent"))?;
+                eprintln!(
+                    "note: removed empty legacy scratch record {}",
+                    path.display()
+                );
+                return Ok(None);
+            }
+        }
+        let record: ScratchPane = serde_json::from_str(&contents)?;
         record.validate(task)?;
         Ok(Some(record))
     }
@@ -438,6 +473,7 @@ impl ScratchStore {
 mod tests {
     use super::*;
     use crate::worktrees::tests::TempRepo;
+    use std::os::unix::fs::PermissionsExt;
 
     struct Panes {
         label: String,
@@ -457,6 +493,78 @@ mod tests {
             }
             self.closed = true;
             Ok(())
+        }
+    }
+
+    #[test]
+    fn failed_record_write_leaves_no_record_or_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let store = ScratchStore::new(&root).unwrap();
+        let record = ScratchPane::new("task", "p1").unwrap();
+        let path = store.record_path("task").unwrap();
+
+        let error = store
+            .record_with(&record, || {
+                assert!(!path.exists());
+                let staged: Vec<_> = fs::read_dir(path.parent().unwrap())
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .collect();
+                assert_eq!(staged.len(), 1);
+                assert_eq!(
+                    fs::read(&staged[0]).unwrap(),
+                    record.encode().unwrap().as_bytes()
+                );
+                Err(std::io::Error::other("injected failure after temp write"))
+            })
+            .unwrap_err();
+
+        assert!(error.to_string().contains("injected failure"));
+        assert!(store.load("task").unwrap().is_none());
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 0);
+        store.reserve("task").unwrap();
+    }
+
+    #[test]
+    fn empty_legacy_record_is_removed_and_reserve_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().canonicalize().unwrap();
+        let lane = project.join(".multiverse/worktrees/lane");
+        fs::create_dir_all(&lane).unwrap();
+        let store = ScratchStore::new(&lane).unwrap();
+        let path = store.record_path("task").unwrap();
+        private_dir(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"").unwrap();
+
+        assert!(store.load("task").unwrap().is_none());
+        assert!(!path.exists());
+        let lock_path = crate::log::ProjectLog::new(&project)
+            .path()
+            .with_file_name("scratch.lock");
+        assert!(lock_path.is_file());
+        // The command adapter already holds this lock during reserve.
+        let _lock = mv_core::lock::acquire_default(&lock_path, "scratch").unwrap();
+        fs::write(&path, b"").unwrap();
+        store.reserve("task").unwrap();
+        assert_eq!(
+            store.load("task").unwrap(),
+            Some(ScratchPane::opening("task").unwrap())
+        );
+    }
+
+    #[test]
+    fn nonempty_damaged_record_is_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let store = ScratchStore::new(&root).unwrap();
+        let path = store.record_path("task").unwrap();
+        private_dir(path.parent().unwrap()).unwrap();
+        for contents in [" ", "{\"pane\":"] {
+            fs::write(&path, contents).unwrap();
+            assert!(store.load("task").is_err());
+            assert!(store.reserve("task").is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), contents);
         }
     }
 
