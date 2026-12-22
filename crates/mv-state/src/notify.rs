@@ -1326,6 +1326,8 @@ pub fn enqueue(path: &Path, record: QueuedNotification) -> Result<(), NotifyErro
 /// flush crash on an already-removed file). Returns `None` if there was no
 /// outbox to claim. An existing claim is preserved by choosing an unused
 /// numeric suffix before `.claimed`, under the rate lock.
+/// Refresh the claim's mtime before releasing the lock so reclaim measures
+/// time since this claim, even when the outbox was already old.
 ///
 /// Held under the same rate lock as [`enqueue`] (`critic-engine-state.md`
 /// finding 2): without it, this rename can land between a concurrent
@@ -1355,6 +1357,7 @@ pub fn claim_outbox(path: &Path) -> Result<Option<PathBuf>, NotifyError> {
         }
     }
     fs::rename(path, &claimed)?;
+    fs::File::open(&claimed)?.set_modified(std::time::SystemTime::now())?;
     Ok(Some(claimed))
 }
 
@@ -2612,6 +2615,41 @@ mod tests {
 
         let second_claim = claim_outbox(&path).unwrap();
         assert!(second_claim.is_none());
+    }
+
+    #[test]
+    fn old_outbox_claim_is_fresh_and_concurrent_reclaim_leaves_it() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::SystemTime;
+
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = root.join("notify-outbox.jsonl");
+        enqueue(&path, sample("demo-app", "one")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let old = SystemTime::now() - STALE_CLAIM_AFTER - Duration::from_secs(60);
+        fs::File::open(&path).unwrap().set_modified(old).unwrap();
+        let before = fs::read(&path).unwrap();
+
+        let before_claim = SystemTime::now();
+        let claimed = claim_outbox(&path).unwrap().unwrap();
+        let now = SystemTime::now();
+        let modified = fs::metadata(&claimed).unwrap().modified().unwrap();
+        assert!(modified >= before_claim - Duration::from_secs(1));
+        assert!(modified <= now);
+        assert_eq!(fs::read(&claimed).unwrap(), before);
+        assert!(!path.exists());
+
+        // Another flush reaches reclaim before the claimant's first save.
+        let reclaim_path = path.clone();
+        let within_claim = modified + STALE_CLAIM_AFTER - Duration::from_secs(60);
+        let reclaimed =
+            std::thread::spawn(move || reclaim_stale_claims(&reclaim_path, within_claim).unwrap())
+                .join()
+                .unwrap();
+        assert!(reclaimed.is_empty());
+        assert_eq!(fs::read(&claimed).unwrap(), before);
     }
 
     #[test]

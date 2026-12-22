@@ -115,13 +115,13 @@ pub struct DiskReport {
     pub notice_sent: bool,
 }
 
+#[cfg(target_os = "macos")]
+const FIXED_TEMP_ROOT: &str = "/private/tmp";
+#[cfg(not(target_os = "macos"))]
+const FIXED_TEMP_ROOT: &str = "/tmp";
+
 fn claude_temp_root(uid: u32) -> PathBuf {
-    let base = if cfg!(target_os = "macos") {
-        "/private/tmp"
-    } else {
-        "/tmp"
-    };
-    Path::new(base).join(format!("claude-{uid}"))
+    Path::new(FIXED_TEMP_ROOT).join(format!("claude-{uid}"))
 }
 
 /// Once per host pass, including while halted: an exhausted disk is still
@@ -449,7 +449,7 @@ fn human_size(bytes: u64) -> String {
     }
 }
 
-/// Card `20261019-fixer-29a027`: report-only stale `/private/tmp`/`$TMPDIR`
+/// Card `20261019-fixer-29a027`: report-only stale system-temp/`$TMPDIR`
 /// scratch over 5 GB. Never deletes. Python's `stale_temp_report`
 /// (`cli.py:12182-12390`).
 const STALE_TEMP_AFTER: Duration = Duration::from_secs(2 * 3600);
@@ -457,7 +457,6 @@ const STALE_TEMP_WARN_GB: f64 = 5.0;
 const STALE_TEMP_README_DEPTH: usize = 3;
 const STALE_TEMP_README_MARKER: &str = "cached build artifacts from the Go build system";
 const STALE_TEMP_MAX_ENTRIES: usize = 50_000;
-const PRIVATE_TMP: &str = "/private/tmp";
 /// A result younger than this is reused instead of rescanned
 /// (`cli.py`'s `STALE_TEMP_CACHE_SECONDS`).
 const STALE_TEMP_CACHE_SECONDS: i64 = 30 * 60;
@@ -469,8 +468,8 @@ const STALE_TEMP_SCAN_BUDGET: Duration = Duration::from_secs(5);
 /// remaining scan budget is smaller (`cli.py:11977-11981`).
 const STALE_TEMP_LSOF_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Production wrapper: real `$TMPDIR` and `/private/tmp`, `du -sk` via the
-/// host probe, `lsof +D` fail-open as "not open".
+/// Production wrapper: real `$TMPDIR` and the fixed system temp root,
+/// `du -sk` via the host probe, `lsof +D` fail-open as "not open".
 pub fn stale_temp_report(
     config: &Config,
     recorded_tasks: &BTreeMap<String, String>,
@@ -484,7 +483,7 @@ pub fn stale_temp_report(
         recorded_tasks,
         now,
         tmpdir.as_deref(),
-        Some(Path::new(PRIVATE_TMP)),
+        Some(Path::new(FIXED_TEMP_ROOT)),
         running_worktrees,
         &mut |path| du_size_kb(path),
         &mut |path| {
@@ -1155,6 +1154,12 @@ mod tests {
 
     fn df(available_gb: u32) -> String {
         format!("Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/fake 104857600 1048576 {} 1% /test mount\n", u64::from(available_gb) * (1 << 20))
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn linux_fixed_temp_root_is_tmp() {
+        assert_eq!(FIXED_TEMP_ROOT, "/tmp");
     }
 
     #[test]
