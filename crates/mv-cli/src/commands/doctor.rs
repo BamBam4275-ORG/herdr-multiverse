@@ -103,7 +103,16 @@ fn panic_unless_resolved_under_test_sandbox(state_dir: &Path) {
         return;
     }
     let temp_dir = std::env::temp_dir();
-    if state_dir.starts_with(&temp_dir) {
+    let resolved_state_dir = state_dir
+        .canonicalize()
+        .unwrap_or_else(|_| state_dir.to_path_buf());
+    // macOS temp paths can use either /var or its canonical /private/var spelling.
+    if state_dir.starts_with(&temp_dir)
+        || resolved_state_dir.starts_with(&temp_dir)
+        || temp_dir
+            .canonicalize()
+            .is_ok_and(|root| resolved_state_dir.starts_with(root))
+    {
         return;
     }
     panic!(
@@ -1014,6 +1023,42 @@ mod tests {
         let _state = SimulatedAmbientStateDirGuard::set(dir.path());
         let resolved = state_dir_from_config(Path::new("/irrelevant/config.toml"));
         assert_eq!(resolved, dir.path());
+    }
+
+    #[test]
+    fn test_sandbox_guard_accepts_a_raw_temp_path() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(dir.path().starts_with(std::env::temp_dir()));
+        panic_unless_resolved_under_test_sandbox(dir.path());
+    }
+
+    #[test]
+    fn test_sandbox_guard_accepts_a_canonical_temp_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().canonicalize().unwrap();
+        let temp_dir = std::env::temp_dir().canonicalize().unwrap();
+        assert!(state_dir.starts_with(temp_dir));
+        panic_unless_resolved_under_test_sandbox(&state_dir);
+    }
+
+    #[test]
+    fn test_sandbox_guard_accepts_a_missing_state_dir_under_a_canonical_temp_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().canonicalize().unwrap().join("state");
+        assert!(!state_dir.exists());
+        assert!(state_dir.starts_with(std::env::temp_dir().canonicalize().unwrap()));
+        panic_unless_resolved_under_test_sandbox(&state_dir);
+    }
+
+    #[test]
+    #[should_panic(expected = "neither under the test sandbox")]
+    fn test_sandbox_guard_panics_for_a_home_rooted_path_outside_temp() {
+        let home = PathBuf::from(std::env::var_os("HOME").expect("test requires HOME"));
+        let state_dir = home.join(".local/state/mv-cli-test-sandbox-guard");
+        let temp_dir = std::env::temp_dir();
+        assert!(!state_dir.starts_with(&temp_dir));
+        assert!(!state_dir.starts_with(temp_dir.canonicalize().unwrap()));
+        panic_unless_resolved_under_test_sandbox(&state_dir);
     }
 
     /// [`ForbiddenConfigEnvGuard`]'s twin for `MULTIVERSE_CONFIG`, so this
