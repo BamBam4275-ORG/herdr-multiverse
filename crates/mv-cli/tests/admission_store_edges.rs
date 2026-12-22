@@ -38,14 +38,7 @@ fn prep_refuses_store(file: &str) {
         damage(&path, directory);
         for args in [
             vec!["upgrade-prep", "--project", "sandbox", "--timeout", "1"],
-            vec![
-                "down",
-                "--for-upgrade",
-                "--project",
-                "sandbox",
-                "--timeout",
-                "1",
-            ],
+            vec!["down", "--for-upgrade", "--timeout", "1", "sandbox"],
             vec!["upgrade-prep", "--project", "sandbox", "--dry-run"],
         ] {
             let output = sandbox.cli(&args);
