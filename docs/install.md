@@ -498,18 +498,18 @@ on a read error. Lifecycle read refusals use the same text without the
 the tick snapshot, then exits 1 (also 1 in dry-run). Status shows `unreadable`
 for a symlinked sidecar, even if its target holds a known value. Sources:
 [lifecycle read](../crates/mv-cli/src/commands/lifecycle.rs#L218),
-[prep snapshot](../crates/mv-cli/src/commands/lifecycle.rs#L897),
-[resume checks](../crates/mv-cli/src/commands/lifecycle.rs#L1092),
+[prep snapshot](../crates/mv-cli/src/commands/lifecycle.rs#L939),
+[resume checks](../crates/mv-cli/src/commands/lifecycle.rs#L1130),
 [quota hold](../crates/mv-cli/src/commands/sweep.rs#L2442), and
-[sweep result](../crates/mv-cli/src/commands/sweep.rs#L3722).
+[sweep result](../crates/mv-cli/src/commands/sweep.rs#L3738).
 
 `.multiverse/PASSDOWN.md` itself holds six prompt-enforced sections:
 `## STATE`, `## IN FLIGHT`, `## DECISIONS`, `## NEXT UP`, `## BRING-UP`, and
 `## GOTCHAS`, written and read by the Nexus. The CLI checks it is non-empty
 before accepting `wrapped`. Seed readers treat an unreadable or unknown
 sidecar as pending when a PASSDOWN file exists. Sources:
-[wrap prompt](../crates/mv-engine/src/nexus_seed.rs#L326),
-[wrap confirmation](../crates/mv-cli/src/commands/lifecycle.rs#L357) and
+[wrap prompt](../crates/mv-engine/src/nexus_seed.rs#L327),
+[wrap confirmation](../crates/mv-cli/src/commands/lifecycle.rs#L398) and
 [seed resolution](../crates/mv-engine/src/nexus_seed.rs#L284).
 
 The CLI never touches docker/compose, never commits or merges, and never
@@ -657,24 +657,24 @@ Within the supported manifest schema version, readers accept additive
 fields. Unknown manifest or per-project passdown state strings load for
 rollback diagnostics, but authorize neither prep nor resume; both commands
 keep projects untouched. Unsupported schema versions are refused. Sources:
-[manifest format](../crates/mv-state/src/lifecycle.rs#L17),
+[manifest format](../crates/mv-state/src/lifecycle.rs#L18),
 [version check](../crates/mv-state/src/lifecycle.rs#L1221), and
-[decision refusal](../crates/mv-cli/src/commands/lifecycle.rs#L1092).
+[decision refusal](../crates/mv-cli/src/commands/lifecycle.rs#L1130).
 
 If the manifest is corrupt, truncated, unreadable, a directory or symlink,
 or has an unsupported schema version or unknown state, bare `up` and
 `upgrade-prep` refuse with exit `1`, name the full manifest path, and leave
 it untouched. A higher schema version specifically reports
 `written by a newer multiverse; upgrade, or move it aside`.
-Sources: [manifest load](../crates/mv-state/src/lifecycle.rs#L1274) and
-[CLI refusal](../crates/mv-cli/src/commands/lifecycle.rs#L1064).
+Sources: [manifest load](../crates/mv-state/src/lifecycle.rs#L1278) and
+[CLI refusal](../crates/mv-cli/src/commands/lifecycle.rs#L1106).
 
 The refusal gives this manual recovery, where `<path>` is the full
 `<fleet state dir>/lifecycle/upgrade-resume.json` path:
 
 > ``inspect <path>; to abandon the pending resume and start fresh, move it aside (projects already wrapped stay wrapped; re-run `multiverse up <project>` to bring each back). This abandons the recorded fleet resume selection, order, progress, and halt ownership. Bare `multiverse up` then uses ordinary autostart selection and does not clear an upgrade-prep halt. Project PASSDOWN and local upgrade recovery files remain``
 
-Source: [recovery message](../crates/mv-cli/src/commands/lifecycle.rs#L1057).
+Source: [recovery message](../crates/mv-cli/src/commands/lifecycle.rs#L1099).
 
 Keep the moved manifest for inspection. Moving it aside does not reopen
 projects or change their sidecars. Without that manifest, bare `up` starts
@@ -708,7 +708,11 @@ not already a fleet `pending`/`wrapped` or a quota park, the tick writes
 minutes still `quota-pending`, the tick writes a stub `PASSDOWN.md` (all
 six sections, `resets_at`, `BRING-UP: nothing to restart`) unless the
 Nexus already wrote a newer one, then writes `quota-wrapped` and tries
-the close.
+the close. Each of these sidecar writes rechecks `passdown.state` under its
+lock. If a fleet `down` changed it after the tick read it, the tick keeps the
+newer value, does no further park or close work for that project, and prints
+`<project>: quota park skipped: passdown.state changed before writing quota-pending; keeping current state`
+(or `<project>: quota pending <N>m: skipped: passdown.state changed before writing quota-wrapped; keeping current state`).
 
 `.multiverse/passdown.state` values `quota-pending` and `quota-wrapped`
 are the quota park; they are not the fleet sidecar. Fleet `pending`,
@@ -721,9 +725,9 @@ leaving the record and sidecar unchanged. The tick finishes other projects
 and its status snapshot, then exits 1. Its recovery text is
 `inspect <path>; to release the hold, fix it or move it aside (a missing record uses a legacy park if passdown.state is quota-wrapped, otherwise no recorded park)`.
 Valid `key=value` records preserve unknown keys on rewrite. Sources:
-[record reader/writer](../crates/mv-cli/src/commands/sweep.rs#L2057),
-[hold and legacy fallback](../crates/mv-cli/src/commands/sweep.rs#L2451), and
-[final exit](../crates/mv-cli/src/commands/sweep.rs#L3719).
+[record reader/writer](../crates/mv-cli/src/commands/sweep.rs#L2058),
+[hold and legacy fallback](../crates/mv-cli/src/commands/sweep.rs#L2452), and
+[final exit](../crates/mv-cli/src/commands/sweep.rs#L3735).
 See [quota recovery](configuration.md#quota-park) for legacy resume rules.
 
 Resume is driven only by `sweep --tick`. A `quota-wrapped` project whose
