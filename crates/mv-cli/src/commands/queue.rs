@@ -8,7 +8,9 @@ use std::path::Path;
 
 use clap::ArgMatches;
 use mv_engine::queue::{list_view, wait_seconds_since, ListInputs, QueueList};
-use mv_state::queue_store::{CancelOutcome, QueueStore, StoreError, TelemetryEvent, TelemetryKind};
+use mv_state::queue_store::{
+    CancelOutcome, QueueSnapshot, QueueStore, StoreError, TelemetryEvent, TelemetryKind,
+};
 
 use super::doctor::{project_path, state_dir_from_config};
 use super::load_config;
@@ -31,18 +33,7 @@ fn list(args: &ArgMatches, json: bool) -> Result<(), Failure> {
     // Tickets fail closed (exit 1 naming the file); telemetry only feeds
     // wait/ETA display, so it fails open with a one-line warning.
     let snapshot = store.snapshot().map_err(store_failure)?;
-    let telemetry = match store.read_telemetry_checked() {
-        Ok(read) => {
-            if let Some(warning) = read.warning() {
-                eprintln!("{warning}");
-            }
-            read.events
-        }
-        Err(error) => {
-            eprintln!("{}", telemetry_unreadable_warning(&error));
-            Vec::new()
-        }
-    };
+    let telemetry = list_telemetry(&store, &snapshot);
     let start_waits: Vec<u64> = telemetry
         .iter()
         .filter(|event| event.event == TelemetryKind::Start)
@@ -80,6 +71,31 @@ fn list(args: &ArgMatches, json: bool) -> Result<(), Failure> {
     }
     print_table(&view);
     Ok(())
+}
+
+fn list_telemetry(store: &QueueStore, snapshot: &QueueSnapshot) -> Vec<TelemetryEvent> {
+    let mut telemetry = match store.read_telemetry_checked() {
+        Ok(read) => {
+            if let Some(warning) = read.warning() {
+                eprintln!("{warning}");
+            }
+            read.events
+        }
+        Err(error) => {
+            eprintln!("{}", telemetry_unreadable_warning(&error));
+            Vec::new()
+        }
+    };
+    match store.read_waiting_skips_checked(snapshot, &telemetry) {
+        Ok(read) => {
+            if let Some(warning) = read.warning() {
+                eprintln!("{warning}");
+            }
+            telemetry.extend(read.events);
+        }
+        Err(error) => eprintln!("{}", telemetry_unreadable_warning(&error)),
+    }
+    telemetry
 }
 
 fn print_table(view: &QueueList) {
@@ -413,6 +429,63 @@ mod tests {
         store
             .enqueue(&ticket, "# brief\n", &serde_json::json!({}))
             .unwrap();
+    }
+
+    #[test]
+    fn queue_list_preserves_archived_skip_reason_without_archived_start_samples() {
+        let dir = mv_core::test_support::private_tempdir();
+        let store = QueueStore::new(dir.path());
+        let task = "20261222-builder-aaaaaa";
+        enqueue_ticket(&store, task, "sandbox");
+        let event = TelemetryEvent {
+            at: "2026-12-22T00:00:00Z".into(),
+            task_id: task.into(),
+            project: "sandbox".into(),
+            event: TelemetryKind::Skip,
+            wait_seconds: 10,
+            reason: Some("workers full".into()),
+        };
+        store.append_telemetry(&event).unwrap();
+        for _ in 0..3 {
+            store
+                .append_telemetry(&TelemetryEvent {
+                    event: TelemetryKind::Start,
+                    reason: None,
+                    ..event.clone()
+                })
+                .unwrap();
+        }
+        let path = mv_state::queue_store::telemetry_path(dir.path());
+        let previous = mv_state::queue_store::telemetry_previous_path(dir.path());
+        std::fs::rename(&path, &previous).unwrap();
+        let snapshot = store.snapshot().unwrap();
+        let telemetry = list_telemetry(&store, &snapshot);
+        let view = list_view(ListInputs {
+            snapshot: &snapshot,
+            telemetry: &telemetry,
+            now: mv_core::time::now_utc(),
+            free_slots: Some(1),
+        });
+        assert_eq!(view.waiting.len(), 1);
+        assert_eq!(view.waiting[0].skip_reason.as_deref(), Some("workers full"));
+        assert_eq!(view.waiting[0].eta_seconds, None);
+        assert_eq!(view.wait_seconds_by_project["sandbox"].count, 1);
+        assert!(!path.exists(), "listing must not create current telemetry");
+        // A current Skip supersedes the archive.
+        store
+            .append_telemetry(&TelemetryEvent {
+                reason: Some("seat full".into()),
+                ..event
+            })
+            .unwrap();
+        let telemetry = list_telemetry(&store, &snapshot);
+        let view = list_view(ListInputs {
+            snapshot: &snapshot,
+            telemetry: &telemetry,
+            now: mv_core::time::now_utc(),
+            free_slots: Some(1),
+        });
+        assert_eq!(view.waiting[0].skip_reason.as_deref(), Some("seat full"));
     }
 
     #[test]

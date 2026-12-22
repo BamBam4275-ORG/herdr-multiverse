@@ -14,7 +14,8 @@
 //! dispatch-queue/tickets/<seq:012>-<task_id>.json one per queued dispatch
 //! dispatch-queue/briefs/<task_id>.md              frozen rendered brief
 //! dispatch-queue/requests/<task_id>.json          frozen request fields
-//! dispatch-queue/telemetry.jsonl                  append-only, never brief text
+//! dispatch-queue/telemetry.jsonl                  current events, never brief text
+//! dispatch-queue/telemetry.jsonl.1                one rotated generation
 //! ```
 //!
 //! Tickets are pretty JSON plus a trailing newline, `schema_version` 1,
@@ -42,6 +43,7 @@
 //! store writes nothing: enqueue, cancel and [`QueueStore::with_lock`] refuse
 //! with [`StoreError::ReadOnly`], and telemetry appends are dropped.
 
+use std::collections::HashSet;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -55,6 +57,7 @@ pub const SCHEMA_VERSION: u32 = 1;
 
 const SEQ_WIDTH: usize = 12;
 const LOCK_NAME: &str = "dispatch-queue";
+const TELEMETRY_ROTATE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Filesystem, lock, schema, and validation failures.
 #[derive(Debug, thiserror::Error)]
@@ -136,7 +139,7 @@ pub struct QueuedTicket {
 /// plus the 1-based numbers of lines that did not.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TelemetryRead {
-    /// The `telemetry.jsonl` path that was read.
+    /// The current or rotated telemetry path that was read.
     pub path: PathBuf,
     /// Every line that parsed, in file order.
     pub events: Vec<TelemetryEvent>,
@@ -240,9 +243,14 @@ pub fn request_path(state_dir: &Path, task_id: &str) -> PathBuf {
         .join(format!("{task_id}.json"))
 }
 
-/// The append-only telemetry log.
+/// The current telemetry log, rotated before an append when over 4 MiB.
 pub fn telemetry_path(state_dir: &Path) -> PathBuf {
     queue_dir(state_dir).join("telemetry.jsonl")
+}
+
+/// The single previous generation of telemetry.
+pub fn telemetry_previous_path(state_dir: &Path) -> PathBuf {
+    queue_dir(state_dir).join("telemetry.jsonl.1")
 }
 
 /// A handle on one fleet state directory's queue. Creating or dropping it
@@ -393,7 +401,40 @@ impl QueueStore {
     /// [`StoreError::Unreadable`] naming it; callers render that as
     /// degraded, not as a failed command. Never rewrites the file.
     pub fn read_telemetry_checked(&self) -> Result<TelemetryRead, StoreError> {
-        let path = telemetry_path(&self.state_dir);
+        Self::read_telemetry_file_checked(telemetry_path(&self.state_dir))
+    }
+
+    /// Archived skips for waiting tickets with no event in `current`.
+    /// Reads `telemetry.jsonl.1` only when such tickets exist, with the same
+    /// damaged-line diagnostics as the current file. Only skips are returned:
+    /// merging them into current events must not extend the ETA/start window.
+    pub fn read_waiting_skips_checked(
+        &self,
+        snapshot: &QueueSnapshot,
+        current: &[TelemetryEvent],
+    ) -> Result<TelemetryRead, StoreError> {
+        let seen: HashSet<&str> = current.iter().map(|event| event.task_id.as_str()).collect();
+        let missing: HashSet<&str> = snapshot
+            .waiting
+            .iter()
+            .map(|entry| entry.ticket.task_id.as_str())
+            .filter(|task_id| !seen.contains(task_id))
+            .collect();
+        let path = telemetry_previous_path(&self.state_dir);
+        if missing.is_empty() {
+            return Ok(TelemetryRead {
+                path,
+                ..TelemetryRead::default()
+            });
+        }
+        let mut read = Self::read_telemetry_file_checked(path)?;
+        read.events.retain(|event| {
+            event.event == TelemetryKind::Skip && missing.contains(event.task_id.as_str())
+        });
+        Ok(read)
+    }
+
+    fn read_telemetry_file_checked(path: PathBuf) -> Result<TelemetryRead, StoreError> {
         let bytes = match crate::gauge::read_nofollow(&path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -426,22 +467,43 @@ impl QueueStore {
     /// Append one line to `telemetry.jsonl` under `queue.lock`. Dropped
     /// without error under `MULTIVERSE_READ_ONLY=1`. Recovers a torn tail
     /// to a private sidecar first; failed writes or syncs roll back.
+    /// Before appending, a file over 4 MiB replaces `telemetry.jsonl.1`;
+    /// the rename and fresh current file are synced to the directory.
     pub fn append_telemetry(&self, event: &TelemetryEvent) -> Result<(), StoreError> {
+        self.append_telemetry_with_limit(event, TELEMETRY_ROTATE_BYTES)
+    }
+
+    fn append_telemetry_with_limit(
+        &self,
+        event: &TelemetryEvent,
+        rotate_bytes: u64,
+    ) -> Result<(), StoreError> {
         if self.read_only {
             return Ok(());
         }
         validate_telemetry(event)?;
         let line = serde_json::to_string(event)?;
         let _lock = self.lock()?;
+        let path = telemetry_path(&self.state_dir);
+        match fs::metadata(&path) {
+            Ok(metadata) if metadata.len() > rotate_bytes => {
+                fs::rename(&path, telemetry_previous_path(&self.state_dir))?;
+                mv_core::atomic::fsync_dir(parent(&path))?;
+                mv_core::atomic::write_atomic(&path, b"")?;
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
         let mut file = OpenOptions::new()
             .create(true)
             .read(true)
             .append(true)
             .mode(0o600)
-            .open(telemetry_path(&self.state_dir))?;
+            .open(&path)?;
         crate::log::append_complete_lines_for(
             &mut file,
-            &telemetry_path(&self.state_dir),
+            &path,
             &[&line],
             crate::log::AppendKind::QueueTelemetry,
         )
@@ -1160,6 +1222,168 @@ mod tests {
             wait_seconds: 0,
             reason: None,
         }
+    }
+
+    #[test]
+    fn telemetry_rotates_only_when_current_file_exceeds_limit() {
+        let dir = mv_core::test_support::private_tempdir();
+        let store = store(dir.path());
+        let path = telemetry_path(dir.path());
+        let previous = telemetry_previous_path(dir.path());
+        let event = telemetry_event();
+        let limit = serde_json::to_vec(&event).unwrap().len() as u64 + 1;
+        store.append_telemetry_with_limit(&event, limit).unwrap();
+        // At the limit, the next event still appends to the current file.
+        store.append_telemetry_with_limit(&event, limit).unwrap();
+        assert!(!previous.exists());
+        let old_bytes = fs::read(&path).unwrap();
+        assert!(old_bytes.len() as u64 > limit);
+        let mut next = event.clone();
+        next.event = TelemetryKind::Start;
+        store.append_telemetry_with_limit(&next, limit).unwrap();
+        assert_eq!(fs::read(&previous).unwrap(), old_bytes);
+        assert_eq!(store.read_telemetry().unwrap(), [next.clone()]);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!("{}\n", serde_json::to_string(&next).unwrap())
+        );
+        for file in [&path, &previous] {
+            assert_eq!(
+                fs::metadata(file).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[test]
+    fn telemetry_second_rotation_replaces_the_previous_generation() {
+        let dir = mv_core::test_support::private_tempdir();
+        let store = store(dir.path());
+        let path = telemetry_path(dir.path());
+        let previous = telemetry_previous_path(dir.path());
+        let mut event = telemetry_event();
+        store.append_telemetry_with_limit(&event, 0).unwrap();
+        let first = fs::read(&path).unwrap();
+        event.event = TelemetryKind::Skip;
+        event.reason = Some("workers full".into());
+        store.append_telemetry_with_limit(&event, 0).unwrap();
+        assert_eq!(fs::read(&previous).unwrap(), first);
+        let second = fs::read(&path).unwrap();
+        event.event = TelemetryKind::Start;
+        event.reason = None;
+        store.append_telemetry_with_limit(&event, 0).unwrap();
+        assert_eq!(fs::read(&previous).unwrap(), second);
+        assert_eq!(store.read_telemetry().unwrap(), [event]);
+        assert!(!queue_dir(dir.path()).join("telemetry.jsonl.2").exists());
+    }
+
+    #[test]
+    fn waiting_skip_fallback_is_scoped_to_tickets_without_current_events() {
+        let dir = mv_core::test_support::private_tempdir();
+        let store = store(dir.path());
+        queue(&store, "task-a");
+        queue(&store, "task-b");
+        let mut event = telemetry_event();
+        event.event = TelemetryKind::Skip;
+        event.reason = Some("workers full".into());
+        let first = event.clone();
+        event.reason = Some("seat full".into());
+        let last = event.clone();
+        for archived in [
+            first.clone(),
+            last.clone(),
+            TelemetryEvent {
+                task_id: "task-b".into(),
+                ..event.clone()
+            },
+            TelemetryEvent {
+                task_id: "task-gone".into(),
+                ..event.clone()
+            },
+            TelemetryEvent {
+                event: TelemetryKind::Start,
+                reason: None,
+                ..event
+            },
+        ] {
+            store.append_telemetry(&archived).unwrap();
+        }
+        fs::rename(
+            telemetry_path(dir.path()),
+            telemetry_previous_path(dir.path()),
+        )
+        .unwrap();
+        // Even a non-Skip current event for task-b rules out its archive.
+        let current = TelemetryEvent {
+            task_id: "task-b".into(),
+            ..telemetry_event()
+        };
+        store.append_telemetry(&current).unwrap();
+        let snapshot = store.snapshot().unwrap();
+        let current = store.read_telemetry_checked().unwrap();
+        let fallback = store
+            .read_waiting_skips_checked(&snapshot, &current.events)
+            .unwrap();
+        assert_eq!(fallback.events, [first, last]);
+        assert_eq!(fallback.warning(), None);
+        assert_eq!(current.events.len(), 1);
+    }
+
+    #[test]
+    fn waiting_skip_fallback_reports_damaged_archive_lines() {
+        let dir = mv_core::test_support::private_tempdir();
+        let store = store(dir.path());
+        queue(&store, "task-a");
+        let event = TelemetryEvent {
+            event: TelemetryKind::Skip,
+            reason: Some("workers full".into()),
+            ..telemetry_event()
+        };
+        let good = serde_json::to_string(&event).unwrap();
+        let future = good.replace("\"skip\"", "\"future\"");
+        let mut bytes = format!("{good}\n{{bad json}}\n{future}\n").into_bytes();
+        bytes.extend_from_slice(b"\xff\xfe\n{\"at\":\"torn");
+        let previous = telemetry_previous_path(dir.path());
+        fs::write(&previous, &bytes).unwrap();
+        let read = store
+            .read_waiting_skips_checked(&store.snapshot().unwrap(), &[])
+            .unwrap();
+        assert_eq!(read.events, [event]);
+        assert_eq!(read.skipped_lines, [2, 3, 4, 5]);
+        let warning = read.warning().unwrap();
+        assert!(
+            warning.contains(&previous.display().to_string()),
+            "{warning}"
+        );
+        assert!(warning.contains("lines 2, 3, 4, 5"), "{warning}");
+        assert_eq!(fs::read(&previous).unwrap(), bytes);
+        assert!(store.read_telemetry().unwrap().is_empty());
+        assert!(!telemetry_path(dir.path()).exists());
+    }
+
+    #[test]
+    fn waiting_skip_fallback_reads_archive_only_when_needed_and_refuses_symlinks() {
+        let dir = mv_core::test_support::private_tempdir();
+        let store = store(dir.path());
+        queue(&store, "task-a");
+        let previous = telemetry_previous_path(dir.path());
+        let target = dir.path().join("archive-target");
+        fs::write(&target, b"do not read").unwrap();
+        std::os::unix::fs::symlink(&target, &previous).unwrap();
+        let snapshot = store.snapshot().unwrap();
+        let read = store
+            .read_waiting_skips_checked(&snapshot, &[telemetry_event()])
+            .unwrap();
+        assert!(read.events.is_empty() && read.warning().is_none());
+        let read = store
+            .read_waiting_skips_checked(&QueueSnapshot::default(), &[])
+            .unwrap();
+        assert!(read.events.is_empty() && read.warning().is_none());
+        let error = store
+            .read_waiting_skips_checked(&snapshot, &[])
+            .unwrap_err();
+        assert!(matches!(error, StoreError::Unreadable { path, .. } if path == previous));
+        assert_eq!(fs::read(&target).unwrap(), b"do not read");
     }
 
     #[test]
