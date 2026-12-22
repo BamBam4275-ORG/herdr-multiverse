@@ -2071,8 +2071,18 @@ struct QuotaPark {
 }
 
 impl QuotaPark {
-    fn read(path: &Path) -> Option<Self> {
-        let text = std::fs::read_to_string(path.join(super::lifecycle::QUOTA_PARK_FILE)).ok()?;
+    fn read(path: &Path) -> std::io::Result<Option<Self>> {
+        let path = path.join(super::lifecycle::QUOTA_PARK_FILE);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(std::io::Error::new(
+                    error.kind(),
+                    format!("quota-park.state unreadable at {}: {error}", path.display()),
+                ))
+            }
+        };
         let mut park = Self::default();
         for line in text.lines() {
             let Some((key, value)) = line.split_once('=') else {
@@ -2090,7 +2100,7 @@ impl QuotaPark {
                 _ => {}
             }
         }
-        (!park.pool.is_empty()).then_some(park)
+        Ok((!park.pool.is_empty()).then_some(park))
     }
 
     fn render(&self) -> String {
@@ -2388,8 +2398,23 @@ fn quota_pass(
                 pools.push(seat.pool.clone());
             }
         }
-        let record = QuotaPark::read(path);
-        let outcome = match super::lifecycle::sidecar_value(path).as_deref() {
+        let state = match super::lifecycle::sidecar_value(path) {
+            Ok(state) => state,
+            Err(error) => {
+                pass.outcomes
+                    .insert(project.name.clone(), format!("quota held: {error}"));
+                continue;
+            }
+        };
+        let record = match QuotaPark::read(path) {
+            Ok(record) => record,
+            Err(error) => {
+                pass.outcomes
+                    .insert(project.name.clone(), format!("quota held: {error}"));
+                continue;
+            }
+        };
+        let outcome = match state.as_deref() {
             // A fleet down owns this project; a quota park never rewinds it.
             Some("pending" | "wrapped") => continue,
             Some("quota-wrapped") => {
@@ -5966,6 +5991,88 @@ mod tests {
             label_secondary: Some(QUOTA_SESSION_LABEL.to_string()),
             ..Default::default()
         }
+    }
+
+    fn assert_quota_pass_holds_unreadable_file(unreadable: &str) {
+        for state in ["up", "quota-pending", "quota-wrapped"] {
+            for dry_run in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path().canonicalize().unwrap();
+                let config_path =
+                    write_sandbox_config_with_interactive_seat(&root.join("config"), &root);
+                let config = load_sandbox(&config_path);
+                let project = &config.projects["sandbox"];
+                let seat = config.nexus_account("sandbox").unwrap();
+                let sidecar = root.join(mv_engine::nexus_seed::PASSDOWN_STATE_FILE);
+                let park = root.join(super::super::lifecycle::QUOTA_PARK_FILE);
+                std::fs::create_dir_all(sidecar.parent().unwrap()).unwrap();
+                let (bad, other, contents) = if unreadable == "passdown.state" {
+                    (&sidecar, &park, "pool=held\nresumed_on=alpha\n".to_string())
+                } else {
+                    (&park, &sidecar, state.to_string())
+                };
+                std::fs::create_dir(bad).unwrap();
+                std::fs::write(other, &contents).unwrap();
+                let now = time::macros::datetime!(2026-12-03 12:00 UTC);
+                let gauges = GaugeMap::from([(
+                    seat.pool.clone(),
+                    quota_entry(Some("2026-12-03T12:00:00Z")),
+                )]);
+                let live = vec![LiveAgentStatus {
+                    pane_id: "w1:p1".to_string(),
+                    name: Some(nexus_names(project, seat)[0].clone()),
+                    status: Some(mv_herdr::envelope::AgentState::Idle),
+                }];
+                let pass = quota_pass(
+                    &[project],
+                    &config,
+                    &gauges,
+                    &live,
+                    &mut NullHerdr,
+                    dry_run,
+                    &zero_timing(),
+                    now,
+                );
+                let note = &pass.outcomes["sandbox"];
+                assert!(note.contains("quota held"), "{note}");
+                assert!(note.contains(&format!("{unreadable} unreadable")), "{note}");
+                assert!(note.contains(bad.to_str().unwrap()), "{note}");
+                assert!(bad.is_dir());
+                assert_eq!(std::fs::read_to_string(other).unwrap(), contents);
+                assert!(!root.join(mv_engine::nexus_seed::PASSDOWN_FILE).exists());
+                assert!(!pass
+                    .lines
+                    .iter()
+                    .any(|line| line.starts_with("quota: parked ")
+                        || line.starts_with("quota: resumed ")));
+            }
+        }
+    }
+
+    #[test]
+    fn quota_pass_holds_unreadable_sidecar() {
+        assert_quota_pass_holds_unreadable_file("passdown.state");
+    }
+
+    #[test]
+    fn quota_pass_holds_unreadable_park_record() {
+        assert_quota_pass_holds_unreadable_file("quota-park.state");
+    }
+
+    #[test]
+    fn quota_park_read_distinguishes_missing_and_readable_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        assert_eq!(QuotaPark::read(&root).unwrap(), None);
+        let park = QuotaPark {
+            pool: "pool".to_string(),
+            seat: "alpha".to_string(),
+            resumed_on: Some("alpha".to_string()),
+            resumed_at: Some("2026-12-03T12:00:00Z".to_string()),
+            ..Default::default()
+        };
+        super::super::lifecycle::write_quota_park(&root, &park.render()).unwrap();
+        assert_eq!(QuotaPark::read(&root).unwrap(), Some(park));
     }
 
     #[test]
