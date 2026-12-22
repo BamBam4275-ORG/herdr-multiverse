@@ -386,7 +386,7 @@ fn accounts_limit_writes_state_only_and_leaves_config_byte_identical() {
     assert_code(&cli(&sandbox, &["accounts", "limit", "seat-a", "3"]), 0);
     assert_eq!(fs::read(&config).unwrap(), before);
     assert_eq!(
-        mv_engine::seatstate::get_cap(&sandbox.root.join("runtime"), "seat-a"),
+        mv_engine::seatstate::get_cap(&sandbox.root.join("runtime"), "seat-a").unwrap(),
         Some(3)
     );
 }

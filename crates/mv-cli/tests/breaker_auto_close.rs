@@ -76,7 +76,7 @@ fn add_unused_pool(sandbox: &Sandbox) {
     fs::write(&config_path, config).unwrap();
     mv_config::load::load_config(&config_path).expect("unused seat fixture must load");
     let state_dir = sandbox.root.join("runtime");
-    let mut entries = breaker_store::load(&state_dir);
+    let mut entries = breaker_store::load(&state_dir).unwrap();
     entries.insert("codex:unused".to_string(), entries[POOL].clone());
     breaker_store::save(&state_dir, &entries).unwrap();
     let mut gauges = gauge::load(&state_dir);
@@ -89,7 +89,7 @@ fn bytes(sandbox: &Sandbox) -> Vec<u8> {
 }
 
 fn assert_closed(sandbox: &Sandbox) {
-    let map = breaker_store::load(&sandbox.root.join("runtime"));
+    let map = breaker_store::load(&sandbox.root.join("runtime")).unwrap();
     let entry = &map[POOL];
     assert_eq!(entry.open, Some(false), "{entry:?}");
     assert!(entry.closed_at.is_some());
@@ -118,7 +118,7 @@ fn sweep_closes_recovered_automatic_fences_on_bare_tick_and_halted_passes() {
             let output = sandbox.cli(args);
             assert_code(&output, 0);
             assert_closed(&sandbox);
-            let entries = breaker_store::load(&sandbox.root.join("runtime"));
+            let entries = breaker_store::load(&sandbox.root.join("runtime")).unwrap();
             assert_eq!(entries["codex:unused"].open, Some(false));
         }
     }
@@ -257,7 +257,7 @@ fn sweep_ignores_an_old_zero_reading_with_a_future_reset() {
     // Keep the observation newer than the trip so freshness alone prevents
     // the retrip, rather than last_change_at independently masking it.
     let state_dir = sandbox.root.join("runtime");
-    let mut entries = breaker_store::load(&state_dir);
+    let mut entries = breaker_store::load(&state_dir).unwrap();
     entries.get_mut(POOL).unwrap().tripped_at = Some(format_seconds_utc(
         OffsetDateTime::now_utc() - Duration::hours(8),
     ));
@@ -283,7 +283,7 @@ fn a_fresh_eighty_percent_gauge_leaves_a_manual_fence_open() {
         stderr(&refused)
     );
     assert_eq!(bytes(&sandbox), before);
-    let entry = &breaker_store::load(&sandbox.root.join("runtime"))[POOL];
+    let entry = &breaker_store::load(&sandbox.root.join("runtime")).unwrap()[POOL];
     assert_eq!(entry.open, Some(true));
     assert_eq!(entry.manual, Some(true));
 }

@@ -313,8 +313,8 @@ pub(crate) fn fresh_window_percents(
     state_dir: &Path,
     pool: &str,
     now: time::OffsetDateTime,
-) -> (Option<f64>, Option<f64>) {
-    let reset_at = manual_reset_at(state_dir, pool);
+) -> Result<(Option<f64>, Option<f64>), mv_state::breaker_store::StoreError> {
+    let reset_at = manual_reset_at(state_dir, pool)?;
     let observed_at = entry
         .observed_at
         .as_deref()
@@ -342,7 +342,7 @@ pub(crate) fn fresh_window_percents(
         ))
     .then_some(entry.percent_left_secondary)
     .flatten();
-    (primary, secondary)
+    Ok((primary, secondary))
 }
 
 /// Read one seat's normalized gauge without side effects.
@@ -830,6 +830,7 @@ impl AccountsSource for LiveConfig {
             "{:<18} {:<16} {:<12} CONFIG DIR",
             "ACCOUNT", "POOL", "STATE"
         )];
+        lines.extend(super::board_data::admission_degraded_lines(&self.state_dir));
         let mut accounts: Vec<_> = self.config.accounts.values().collect();
         accounts.sort_by(|a, b| a.name.cmp(&b.name));
 
@@ -881,7 +882,9 @@ impl AccountsSource for LiveConfig {
             .map(|account| {
                 (
                     account.name.as_str(),
-                    seatstate::get_cap(&self.state_dir, &account.name),
+                    seatstate::get_cap(&self.state_dir, &account.name)
+                        .ok()
+                        .flatten(),
                 )
             })
             .collect();
@@ -920,7 +923,10 @@ impl AccountsSource for LiveConfig {
 
         for account in accounts {
             if !read_only {
-                breaker::pool_status_persisting(&self.state_dir, &account.pool);
+                if let Err(error) = breaker::pool_status_persisting(&self.state_dir, &account.pool)
+                {
+                    lines.push(super::board_data::admission_degraded_line(&error));
+                }
             }
             let cap = caps.get(account.name.as_str()).copied().flatten();
             let counts = live_counts.get(account.name.as_str()).copied().flatten();
@@ -1013,7 +1019,7 @@ impl AccountsSource for LiveConfig {
                         sanitize_field(&fleet_prefer.join(" → ")),
                     ));
                 }
-            } else if seatstate::is_preferred(&self.state_dir, &account.name) {
+            } else if seatstate::is_preferred(&self.state_dir, &account.name).unwrap_or(false) {
                 lines.push(format!(
                     "{:<18} ⛁ prefer: ahead of its same-kind siblings \
                      (`accounts prefer --clear` to drop this)",
@@ -1034,7 +1040,11 @@ impl AccountsSource for LiveConfig {
             for sibling_name in siblings {
                 let sibling = &self.config.accounts[sibling_name];
                 if !read_only {
-                    breaker::pool_status_persisting(&self.state_dir, &sibling.pool);
+                    if let Err(error) =
+                        breaker::pool_status_persisting(&self.state_dir, &sibling.pool)
+                    {
+                        lines.push(super::board_data::admission_degraded_line(&error));
+                    }
                 }
                 let sibling_live_open_count = live_counts
                     .get(sibling.name.as_str())
@@ -1094,7 +1104,8 @@ impl AccountsSource for LiveConfig {
 
     fn reset(&self, pool: &str) -> Result<Vec<String>, Failure> {
         self.pool_vendor(pool, true)?;
-        let status = breaker::pool_status(&self.state_dir, pool);
+        let status = breaker::pool_status(&self.state_dir, pool)
+            .map_err(|error| Failure::Operation(error.to_string()))?;
         // Card `20261103-b-09f3fc` / Python `cli.py` cmd_accounts reset:
         // snapshot stranded panes fail-open *before* the breaker closes.
         // An unreachable Herdr (or a forbidden real-binary fallback) means
@@ -1164,6 +1175,10 @@ impl AccountsSource for LiveConfig {
     /// drops both the ordered fleet preference (`fleet-prefer.json`) and
     /// every configured seat's `seat-state.json` flag.
     fn prefer(&self, seats: &[String], clear: bool) -> Result<(), Failure> {
+        // Refuse before changing the ordered preference if seat flags cannot
+        // be read; the locked writers below recheck under their own lock.
+        mv_state::seatstate_store::load(&self.state_dir)
+            .map_err(|error| Failure::Operation(error.to_string()))?;
         if clear {
             selector::clear_fleet_prefer(&self.state_dir).map_err(Failure::Operation)?;
             for account in self.config.accounts.values() {
@@ -2055,6 +2070,14 @@ pub(crate) fn account_state_with_gauge(
     live_open_count: Option<u32>,
     local_liveness_probe: &dyn selector::LocalLivenessProbe,
 ) -> String {
+    let seat = match mv_state::seatstate_store::load(state_dir) {
+        Ok(map) => map.get(&account.name).copied().unwrap_or_default(),
+        Err(error) => return super::board_data::admission_degraded_line(&error),
+    };
+    let status = match breaker::pool_status(state_dir, &account.pool) {
+        Ok(status) => status,
+        Err(error) => return super::board_data::admission_degraded_line(&error),
+    };
     if !account.available {
         return "unavailable".to_owned();
     }
@@ -2070,10 +2093,9 @@ pub(crate) fn account_state_with_gauge(
             );
         }
     }
-    if !seatstate::is_lent(state_dir, &account.name) {
+    if !seat.lend.unwrap_or(true) {
         return "lent off — not in chains right now (`accounts lend` to change it)".to_owned();
     }
-    let status = breaker::pool_status(state_dir, &account.pool);
     if status.half_open {
         return format!(
             "HALF-OPEN (trial: {})",
@@ -2088,7 +2110,7 @@ pub(crate) fn account_state_with_gauge(
         };
         return format!("{label}{}", breaker::describe(&account.pool, &status));
     }
-    if let Some(cap) = seatstate::get_cap(state_dir, &account.name) {
+    if let Some(cap) = seat.cap.filter(|cap| *cap >= 1) {
         match live_open_count {
             None => {
                 return "open: unknown (Herdr unreachable)".to_owned();
@@ -2105,11 +2127,15 @@ pub(crate) fn account_state_with_gauge(
         }
     }
     if config.dispatch_min_quota_percent > 0 {
+        let reset_at = match manual_reset_at(state_dir, &account.pool) {
+            Ok(reset_at) => reset_at,
+            Err(error) => return super::board_data::admission_degraded_line(&error),
+        };
         if let Some(detail) = draining_detail(
             gauge,
             config.dispatch_min_quota_percent as f64,
             mv_core::time::now_utc(),
-            manual_reset_at(state_dir, &account.pool),
+            reset_at,
         ) {
             return format!("DRAINING — {detail}");
         }
@@ -2123,15 +2149,16 @@ pub(crate) fn account_state_with_gauge(
 /// closes the breaker but does not erase the last gauge snapshot, so
 /// without this a seat a human just reset could read DRAINING again off a
 /// reading from before the reset.
-fn manual_reset_at(state_dir: &Path, pool: &str) -> Option<time::OffsetDateTime> {
-    let entry = mv_state::breaker_store::load(state_dir).get(pool)?.clone();
-    if entry.close_reason.as_deref() != Some("manual reset") {
-        return None;
-    }
-    entry
-        .closed_at
-        .as_deref()
-        .and_then(breaker::parse_stored_timestamp)
+fn manual_reset_at(
+    state_dir: &Path,
+    pool: &str,
+) -> Result<Option<time::OffsetDateTime>, mv_state::breaker_store::StoreError> {
+    let map = mv_state::breaker_store::load(state_dir)?;
+    Ok(map
+        .get(pool)
+        .filter(|entry| entry.close_reason.as_deref() == Some("manual reset"))
+        .and_then(|entry| entry.closed_at.as_deref())
+        .and_then(breaker::parse_stored_timestamp))
 }
 
 /// `limits.gauge_reading_is_before_reset`: whether a gauge observed at
@@ -2249,7 +2276,10 @@ fn format_grok_usage_summary(summary: &mv_engine::grok_usage::UsageSummary) -> S
 /// pool and gives the same fix instruction `breaker::describe` gives in
 /// the plain `accounts` listing, rather than diverging from it.
 fn grok_breaker_suffix(state_dir: &Path, pool: &str) -> String {
-    let status = breaker::pool_status(state_dir, pool);
+    let status = match breaker::pool_status(state_dir, pool) {
+        Ok(status) => status,
+        Err(error) => return format!(" · {}", super::board_data::admission_degraded_line(&error)),
+    };
     if !status.open {
         return String::new();
     }
@@ -4275,7 +4305,7 @@ vendor = "claude"
             enabled: true,
             ..Default::default()
         };
-        let mut snapshot = selector::QuotaSnapshot::load(policy, state.path());
+        let mut snapshot = selector::QuotaSnapshot::load(policy, state.path()).unwrap();
         let entry = read_seat_gauge(
             &live.config.accounts["claude-seat"],
             state.path(),
@@ -4810,7 +4840,8 @@ vendor = "claude"
         );
 
         let mut snapshot =
-            selector::QuotaSnapshot::load(mv_config::load::DispatchQuota::default(), state.path());
+            selector::QuotaSnapshot::load(mv_config::load::DispatchQuota::default(), state.path())
+                .unwrap();
         snapshot.gauges.insert("claude:seat".to_owned(), gauge);
         assert!(snapshot.rate_limited_until("claude:seat").is_some());
         assert!(snapshot
@@ -4847,7 +4878,8 @@ vendor = "claude"
             refreshed.extra
         );
         let mut snapshot2 =
-            selector::QuotaSnapshot::load(mv_config::load::DispatchQuota::default(), state.path());
+            selector::QuotaSnapshot::load(mv_config::load::DispatchQuota::default(), state.path())
+                .unwrap();
         snapshot2.gauges.insert("claude:seat".to_owned(), refreshed);
         assert!(snapshot2.rate_limited_until("claude:seat").is_none());
         assert!(snapshot2
@@ -5187,20 +5219,20 @@ vendor = "claude"
         let live = two_seat_live_config(dir.path());
 
         live.prefer(&["scout-1".to_owned()], false).unwrap();
-        assert!(seatstate::is_preferred(dir.path(), "scout-1"));
-        assert!(!seatstate::is_preferred(dir.path(), "scout-2"));
+        assert!(seatstate::is_preferred(dir.path(), "scout-1").unwrap());
+        assert!(!seatstate::is_preferred(dir.path(), "scout-2").unwrap());
         assert_eq!(selector::load_fleet_prefer(dir.path()), vec!["scout-1"]);
 
         live.prefer(&["scout-2".to_owned()], false).unwrap();
-        assert!(seatstate::is_preferred(dir.path(), "scout-2"));
+        assert!(seatstate::is_preferred(dir.path(), "scout-2").unwrap());
         // Setting one seat's preference does not disturb another's —
         // only `--clear` unprefers every seat at once.
-        assert!(seatstate::is_preferred(dir.path(), "scout-1"));
+        assert!(seatstate::is_preferred(dir.path(), "scout-1").unwrap());
         assert_eq!(selector::load_fleet_prefer(dir.path()), vec!["scout-2"]);
 
         live.prefer(&[], true).unwrap();
-        assert!(!seatstate::is_preferred(dir.path(), "scout-1"));
-        assert!(!seatstate::is_preferred(dir.path(), "scout-2"));
+        assert!(!seatstate::is_preferred(dir.path(), "scout-1").unwrap());
+        assert!(!seatstate::is_preferred(dir.path(), "scout-2").unwrap());
         assert!(selector::load_fleet_prefer(dir.path()).is_empty());
     }
 
@@ -5215,9 +5247,9 @@ vendor = "claude"
         live.prefer(&["claude".to_owned()], false).unwrap();
         live.prefer(&["codex-a".to_owned()], false).unwrap();
         live.prefer(&["codex-b".to_owned()], false).unwrap();
-        assert!(!seatstate::is_preferred(dir.path(), "codex-a"));
-        assert!(seatstate::is_preferred(dir.path(), "codex-b"));
-        assert!(seatstate::is_preferred(dir.path(), "claude"));
+        assert!(!seatstate::is_preferred(dir.path(), "codex-a").unwrap());
+        assert!(seatstate::is_preferred(dir.path(), "codex-b").unwrap());
+        assert!(seatstate::is_preferred(dir.path(), "claude").unwrap());
     }
 
     #[test]
@@ -5251,6 +5283,82 @@ short = "cb"
             config,
             state_dir: state_dir.to_path_buf(),
         }
+    }
+
+    #[test]
+    fn accounts_lists_damaged_and_directory_admission_stores_as_degraded() {
+        let _guard = HerdrEnvGuard::unreachable();
+        for filename in ["breaker-state.json", "seat-state.json"] {
+            for directory in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path().canonicalize().unwrap();
+                let path = root.join(filename);
+                if directory {
+                    std::fs::create_dir(&path).unwrap();
+                } else {
+                    std::fs::write(&path, b"{not json").unwrap();
+                }
+                let live = two_codex_pools_live_config(&root);
+                let lines = live.list().unwrap();
+                let note = lines
+                    .iter()
+                    .find(|line| line.starts_with("degraded:"))
+                    .expect("visible degradation");
+                assert!(note.contains(&path.display().to_string()), "{lines:?}");
+                assert!(note.contains("aside to reset"), "{lines:?}");
+                assert_eq!(*note, mv_board::layout::sanitize_field(note));
+                assert!(
+                    lines
+                        .iter()
+                        .filter(|line| line.starts_with("codex-"))
+                        .all(|line| line.contains("degraded:")),
+                    "{lines:?}"
+                );
+                if directory {
+                    assert!(path.is_dir());
+                } else {
+                    assert_eq!(std::fs::read(&path).unwrap(), b"{not json");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prefer_preserves_ordered_preference_when_seat_state_is_damaged() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let live = two_codex_pools_live_config(&root);
+        selector::save_fleet_prefer(&root, &["codex-a".into()]).unwrap();
+        let ordered = std::fs::read(selector::fleet_prefer_path(&root)).unwrap();
+        let path = mv_state::seatstate_store::store_path(&root);
+        std::fs::write(&path, b"{not json").unwrap();
+        for clear in [false, true] {
+            let error = live.prefer(&["codex-b".into()], clear).unwrap_err();
+            assert_eq!(error.code(), 1);
+            assert!(error.to_string().contains(&path.display().to_string()));
+            assert_eq!(
+                std::fs::read(selector::fleet_prefer_path(&root)).unwrap(),
+                ordered
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), b"{not json");
+        }
+    }
+
+    #[test]
+    fn accounts_missing_admission_stores_keep_available_defaults() {
+        let _guard = HerdrEnvGuard::unreachable();
+        let dir = tempfile::tempdir().unwrap();
+        let lines = two_codex_pools_live_config(dir.path()).list().unwrap();
+        assert!(
+            !lines.iter().any(|line| line.contains("degraded:")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("codex-a") && line.contains("available")),
+            "{lines:?}"
+        );
     }
 
     #[test]
@@ -5322,7 +5430,7 @@ short = "cb"
             "a fresh positive gauge reading must reopen the fence for this listing: {lines:?}"
         );
 
-        let stored = mv_state::breaker_store::load(dir.path());
+        let stored = mv_state::breaker_store::load(dir.path()).unwrap();
         let entry = &stored["codex:solo"];
         assert_eq!(
             entry.open,
@@ -5392,7 +5500,7 @@ short = "cb"
         );
 
         assert_eq!(
-            mv_state::breaker_store::load(dir.path())["codex:solo"],
+            mv_state::breaker_store::load(dir.path()).unwrap()["codex:solo"],
             original,
             "read-only must leave the store exactly as it found it"
         );
@@ -5634,7 +5742,7 @@ short = "cb"
         })
         .unwrap();
         let gauges = mv_state::gauge::load(dir.path());
-        let reset_at = manual_reset_at(dir.path(), "codex:solo");
+        let reset_at = manual_reset_at(dir.path(), "codex:solo").unwrap();
         assert!(reset_at.is_some());
 
         let now = time::macros::datetime!(2020-01-02 01:00:00 UTC);
@@ -6571,7 +6679,11 @@ path = {:?}
             error.to_string().contains(&log.display().to_string()),
             "{error}"
         );
-        assert!(breaker::pool_status(state.path(), "codex:solo").open);
+        assert!(
+            breaker::pool_status(state.path(), "codex:solo")
+                .unwrap()
+                .open
+        );
         assert!(!root
             .join(".multiverse")
             .join(nudge_memory::STRANDED_TRIP_MEMORY_FILENAME)

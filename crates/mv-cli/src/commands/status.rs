@@ -364,6 +364,8 @@ struct ProjectHalt {
 
 #[derive(Debug, Serialize)]
 struct Seat {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    degraded: Option<String>,
     name: String,
     vendor: String,
     pool: String,
@@ -531,6 +533,9 @@ pub(super) fn run(args: &ArgMatches) -> Result<(), Failure> {
             "{}",
             render_text(&projects, queue_text_line(&state_dir, now).as_deref(), now,)
         );
+        for line in super::board_data::admission_degraded_lines(&state_dir) {
+            println!("{line}");
+        }
         let telemetry = queue_store::QueueStore::new(&state_dir).read_telemetry_checked();
         for line in fleet_degraded_text_lines(&mv_state::gauge::read(&state_dir), &telemetry) {
             println!("{line}");
@@ -1321,10 +1326,23 @@ fn seats(
     accounts
         .into_iter()
         .map(|account| {
+            let seat_state = mv_state::seatstate_store::load(state_dir);
+            let status =
+                super::board_data::pool_status_with_gauges(state_dir, &account.pool, gauges);
+            let degraded = seat_state
+                .as_ref()
+                .err()
+                .or_else(|| status.as_ref().err())
+                .map(super::board_data::admission_degraded_line);
+            let entry = seat_state
+                .as_ref()
+                .ok()
+                .and_then(|map| map.get(&account.name));
+            let cap = entry.and_then(|entry| entry.cap).filter(|cap| *cap >= 1);
             // Same precedence as `accounts`' prefer line: a fleet-wide
             // ordered preference, when set, replaces the per-seat flag.
             let preferred = if fleet_prefer.is_empty() {
-                mv_engine::seatstate::is_preferred(state_dir, &account.name)
+                entry.and_then(|entry| entry.prefer).unwrap_or(false)
             } else {
                 fleet_prefer.contains(&account.name)
             };
@@ -1338,24 +1356,31 @@ fn seats(
                 .is_some_and(|until| until > now);
             let available = account.available
                 && !unavailable_until_future
-                && mv_engine::seatstate::is_lent(state_dir, &account.name);
+                && degraded.is_none()
+                && entry.and_then(|entry| entry.lend).unwrap_or(true);
             Seat {
                 name: account.name.clone(),
                 vendor: account.vendor.clone(),
                 pool: account.pool.clone(),
                 usage: usage(account, gauges, now),
                 open: agents.map(|live| seat_open_count(live, &account.short)),
-                cap: mv_engine::seatstate::get_cap(state_dir, &account.name),
+                cap,
+                degraded,
                 preferred,
                 available,
-                breaker: breaker_view(&super::board_data::pool_status_with_gauges(
-                    state_dir,
-                    &account.pool,
-                    gauges,
-                )),
+                breaker: match status {
+                    Ok(status) => breaker_view(&status),
+                    Err(_) => Breaker {
+                        state: "unknown",
+                        kind: None,
+                        rule: None,
+                        reset_at: None,
+                        manual: false,
+                    },
+                },
                 max_lanes: config.seat_max_lanes(&account.name),
                 effective_cap: mv_engine::dispatch::seat_limit(
-                    mv_engine::seatstate::get_cap(state_dir, &account.name),
+                    cap,
                     config.seat_max_lanes(&account.name),
                 ),
             }

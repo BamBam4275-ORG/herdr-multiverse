@@ -255,7 +255,7 @@ into a process exit code and a printed message. Herdr's own exit codes
 and JSON error envelopes are never reinterpreted as Multiverse's own exit
 status.
 
-Doctor stays 0/1. Check stays 0/3.
+Doctor stays 0/1. Check stays 0/3 for configuration findings; unreadable admission state exits 1.
 
 ### Damaged-state reader policy
 
@@ -268,6 +268,8 @@ a trailing newline is read normally.
 |---|---|---|
 | Heavy tickets and holders (`heavy/`) | Fail closed. Never follows a symlink. The snapshot error names the file (`heavy/...`) and never drops a ticket | `heavy` exits 1; board and status render the heavy state as unreadable |
 | Dispatch tickets (`dispatch-queue/tickets/`) | Fail closed. Never follows a symlink. The error names the ticket, or the unreadable `tickets/` directory | `queue` exits 1; board and status render `queue: unreadable`, and `status --json` reports `dispatch_queue: null` |
+| Breaker store (`breaker-state.json`) | Admission state fails closed. Only a missing file is empty. An existing unreadable or invalid file causes a typed error naming the path; locked writers refuse without changing its bytes. Board and reports show a sanitized degraded note in their output, never board stderr. Recovery is manual: `move <path> aside to reset`; no automatic quarantine | Dispatch and writers exit 1. Sweep preserves Nexus holds and park state, finishes other work, then exits 1; displays remain available with degraded notes |
+| Seat-state store (`seat-state.json`) | Admission state fails closed for cap, lend and prefer. Only a missing file or absent seat uses defaults. Existing unreadable or invalid state refuses reads and locked writes without changing bytes. This build deliberately differs from Python so corruption cannot remove capacity or lending controls. Reports show a sanitized degraded note. Recovery is manual: `move <path> aside to reset`; no automatic quarantine | Dispatch, council, check, lifecycle snapshots and writers exit 1; displays remain available with degraded notes |
 | Gauge store (`gauge-state.json`) | Fail open, visibly. Never follows a symlink. Reads as unknown, with a one-line stderr warning that names the file, printed once per process. A read never rewrites the file; the locked writer moves a corrupt file aside, keeping its bytes | Unchanged |
 | Queue telemetry (`dispatch-queue/telemetry.jsonl`) | Fail open, visibly. Never follows a symlink. Skips bad lines; one warning names the file and the line numbers. An unreadable file shows wait and ETA as unknown | Unchanged; `queue` still lists the tickets |
 | Notification outbox (`notify-outbox.jsonl`) | Fail open per line. Skipped line numbers are reported. Before an outbox or claim with damaged lines is rewritten or removed, its bytes are kept at `<file>.corrupt-<stamp>`, with a warning. An unreadable stale claim stays in place | Unchanged |

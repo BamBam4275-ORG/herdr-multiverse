@@ -2,11 +2,9 @@
 //! [`mv_state::seatstate_store`]. `cap`/`lend`/`prefer` are all wired
 //! here (`accounts limit`/`accounts lend`/`accounts prefer`).
 //!
-//! Fail-open defaults, matching `seatstate.py`: a seat absent from the
-//! store, or with a field the store couldn't parse into the right type,
-//! reads as uncapped / lent / not-preferred — never as blocked. A seat name
-//! is never validated here; an unknown seat simply reads as all-defaults,
-//! same as an empty entry.
+//! Missing seats retain uncapped/lent/not-preferred defaults. Existing
+//! unreadable or invalid stores refuse admission, deliberately stricter than
+//! Python so damaged bytes cannot remove capacity or lending controls.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -17,10 +15,10 @@ use mv_herdr::listing::{parse_herdr_listing, HerdrListing, HerdrRecord, NeedsCwd
 use mv_state::breaker_store::StoreError;
 use mv_state::seatstate_store::{self, SeatEntry};
 
-/// Missing/non-bool `lend` reads as **lent** (`true`) — a store that
+/// Missing `lend` reads as **lent** (`true`) — a store that
 /// doesn't mention a seat at all must not block it.
-pub fn is_lent(config_dir: &Path, seat: &str) -> bool {
-    entry(config_dir, seat).lend.unwrap_or(true)
+pub fn is_lent(config_dir: &Path, seat: &str) -> Result<bool, StoreError> {
+    Ok(entry(config_dir, seat)?.lend.unwrap_or(true))
 }
 
 /// `None` means uncapped (fail-open toward availability). A stored `cap`
@@ -28,19 +26,19 @@ pub fn is_lent(config_dir: &Path, seat: &str) -> bool {
 /// rejects `cap<1` at the write side, so a `0` on disk can only be a
 /// hand-edit, and the read side's job is to stay available, not enforce
 /// the write-side invariant.
-pub fn get_cap(config_dir: &Path, seat: &str) -> Option<u32> {
-    entry(config_dir, seat).cap.filter(|&cap| cap >= 1)
+pub fn get_cap(config_dir: &Path, seat: &str) -> Result<Option<u32>, StoreError> {
+    Ok(entry(config_dir, seat)?.cap.filter(|&cap| cap >= 1))
 }
 
-/// Missing/non-bool `prefer` reads as **not preferred**.
-pub fn is_preferred(config_dir: &Path, seat: &str) -> bool {
-    entry(config_dir, seat).prefer.unwrap_or(false)
+/// Missing `prefer` reads as **not preferred**.
+pub fn is_preferred(config_dir: &Path, seat: &str) -> Result<bool, StoreError> {
+    Ok(entry(config_dir, seat)?.prefer.unwrap_or(false))
 }
 
-fn entry(config_dir: &Path, seat: &str) -> SeatEntry {
-    seatstate_store::load(config_dir)
+fn entry(config_dir: &Path, seat: &str) -> Result<SeatEntry, StoreError> {
+    Ok(seatstate_store::load(config_dir)?
         .remove(seat)
-        .unwrap_or_default()
+        .unwrap_or_default())
 }
 
 /// `accounts limit <seat> <cap>` / `accounts limit <seat> --off`'s write
@@ -997,9 +995,9 @@ mod tests {
     #[test]
     fn a_seat_missing_from_the_store_is_lent_uncapped_and_not_preferred() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(is_lent(dir.path(), "claude-1"));
-        assert_eq!(get_cap(dir.path(), "claude-1"), None);
-        assert!(!is_preferred(dir.path(), "claude-1"));
+        assert!(is_lent(dir.path(), "claude-1").unwrap());
+        assert_eq!(get_cap(dir.path(), "claude-1").unwrap(), None);
+        assert!(!is_preferred(dir.path(), "claude-1").unwrap());
     }
 
     #[test]
@@ -1014,7 +1012,7 @@ mod tests {
             },
         );
         seatstate_store::save(dir.path(), &map).unwrap();
-        assert!(!is_lent(dir.path(), "claude-1"));
+        assert!(!is_lent(dir.path(), "claude-1").unwrap());
     }
 
     #[test]
@@ -1027,7 +1025,7 @@ mod tests {
             br#"{"claude-1": {"cap": 0}}"#,
         )
         .unwrap();
-        assert_eq!(get_cap(dir.path(), "claude-1"), None);
+        assert_eq!(get_cap(dir.path(), "claude-1").unwrap(), None);
     }
 
     #[test]
@@ -1043,28 +1041,43 @@ mod tests {
             },
         );
         seatstate_store::save(dir.path(), &map).unwrap();
-        assert_eq!(get_cap(dir.path(), "codex-1"), Some(3));
-        assert!(is_lent(dir.path(), "codex-1"));
-        assert!(is_preferred(dir.path(), "codex-1"));
+        assert_eq!(get_cap(dir.path(), "codex-1").unwrap(), Some(3));
+        assert!(is_lent(dir.path(), "codex-1").unwrap());
+        assert!(is_preferred(dir.path(), "codex-1").unwrap());
     }
 
     #[test]
-    fn a_corrupt_store_fails_open_for_every_seat() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(seatstate_store::store_path(dir.path()), b"{not json").unwrap();
-        assert!(is_lent(dir.path(), "anything"));
-        assert_eq!(get_cap(dir.path(), "anything"), None);
-        assert!(!is_preferred(dir.path(), "anything"));
+    fn damaged_and_directory_store_refuse_all_admission_reads() {
+        for directory in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let path = seatstate_store::store_path(&root);
+            if directory {
+                std::fs::create_dir(&path).unwrap();
+            } else {
+                std::fs::write(&path, b"{not json").unwrap();
+            }
+            for error in [
+                is_lent(&root, "anything").unwrap_err(),
+                get_cap(&root, "anything").unwrap_err(),
+                is_preferred(&root, "anything").unwrap_err(),
+            ] {
+                assert!(error.to_string().contains(&path.display().to_string()));
+                assert!(error.to_string().contains("aside to reset"));
+            }
+        }
     }
 
     #[test]
     fn set_cap_round_trips_and_clears() {
         let dir = tempfile::tempdir().unwrap();
         set_cap(dir.path(), "codex-1", Some(1)).unwrap();
-        assert_eq!(get_cap(dir.path(), "codex-1"), Some(1));
+        assert_eq!(get_cap(dir.path(), "codex-1").unwrap(), Some(1));
         set_cap(dir.path(), "codex-1", None).unwrap();
-        assert_eq!(get_cap(dir.path(), "codex-1"), None);
-        assert!(!seatstate_store::load(dir.path()).contains_key("codex-1"));
+        assert_eq!(get_cap(dir.path(), "codex-1").unwrap(), None);
+        assert!(!seatstate_store::load(dir.path())
+            .unwrap()
+            .contains_key("codex-1"));
     }
 
     #[test]
@@ -1074,7 +1087,7 @@ mod tests {
             set_cap(dir.path(), "codex-1", Some(0)),
             Err(SetCapError::InvalidCap(0))
         ));
-        assert!(seatstate_store::load(dir.path()).is_empty());
+        assert!(seatstate_store::load(dir.path()).unwrap().is_empty());
     }
 
     #[test]
@@ -1082,10 +1095,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         set_cap(dir.path(), "seat-a", Some(2)).unwrap();
         set_lend(dir.path(), "seat-a", false).unwrap();
-        assert!(!is_lent(dir.path(), "seat-a"));
-        assert_eq!(get_cap(dir.path(), "seat-a"), Some(2));
+        assert!(!is_lent(dir.path(), "seat-a").unwrap());
+        assert_eq!(get_cap(dir.path(), "seat-a").unwrap(), Some(2));
         set_lend(dir.path(), "seat-a", true).unwrap();
-        assert!(is_lent(dir.path(), "seat-a"));
+        assert!(is_lent(dir.path(), "seat-a").unwrap());
     }
 
     /// Card `20261115-b-234610`, proof: a busy Nexus pane's agent name is
@@ -1215,9 +1228,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         set_cap(dir.path(), "seat-a", Some(2)).unwrap();
         set_prefer(dir.path(), "seat-a", true).unwrap();
-        assert!(is_preferred(dir.path(), "seat-a"));
-        assert_eq!(get_cap(dir.path(), "seat-a"), Some(2));
+        assert!(is_preferred(dir.path(), "seat-a").unwrap());
+        assert_eq!(get_cap(dir.path(), "seat-a").unwrap(), Some(2));
         set_prefer(dir.path(), "seat-a", false).unwrap();
-        assert!(!is_preferred(dir.path(), "seat-a"));
+        assert!(!is_preferred(dir.path(), "seat-a").unwrap());
     }
 }

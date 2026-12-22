@@ -2629,7 +2629,7 @@ esac
         assert!(outbox.contains("\"project\": \"beta\""), "{outbox}");
         assert!(outbox.contains("queued during rename"), "{outbox}");
 
-        let breakers = breaker_store::load(&state_dir);
+        let breakers = breaker_store::load(&state_dir).unwrap();
         assert!(breakers.contains_key("codex:seed") && breakers.contains_key("codex:concurrent"));
 
         let episodes: Value =

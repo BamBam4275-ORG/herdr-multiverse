@@ -2580,7 +2580,13 @@ fn sync_seat_outages(config: &mv_config::load::Config, hub_root: &Path) -> Resul
 }
 
 fn recheck_fenced_seats(config: &mv_config::load::Config, breaker_dir: &Path) {
-    let entries = mv_state::breaker_store::load(breaker_dir);
+    let entries = match mv_state::breaker_store::load(breaker_dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            println!("{}", super::board_data::admission_degraded_line(&error));
+            return;
+        }
+    };
     let now = mv_core::time::now_utc();
     let mut recovered = Vec::new();
     for (pool, entry) in &entries {

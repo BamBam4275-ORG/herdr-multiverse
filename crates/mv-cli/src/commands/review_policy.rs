@@ -326,7 +326,15 @@ fn reviewer_seat_display(
     // a busy Nexus pane dispatched under this same seat must not occupy
     // any of its reviewer cap, the same exclusion `commands::dispatch`'s
     // `is_nexus_role` already applies.
-    let cap = seatstate::get_cap(state_dir, name);
+    let cap = match seatstate::get_cap(state_dir, name) {
+        Ok(cap) => cap,
+        Err(error) => {
+            return format!(
+                "{name}: {}",
+                super::board_data::admission_degraded_line(&error)
+            )
+        }
+    };
     let live_open_count = cap
         .and_then(|_| seatstate::live_seat_open_counts(&account.short, nexus_agents))
         .map(|counts| counts.workers);

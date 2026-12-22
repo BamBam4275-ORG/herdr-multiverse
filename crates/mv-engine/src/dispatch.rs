@@ -1590,6 +1590,9 @@ pub enum DispatchError {
     /// task's dispatch record can be neither found nor ruled out.
     #[error(transparent)]
     RoutingHistoryUnreadable(#[from] HistoryUnreadable),
+    /// Admission state exists but cannot be trusted.
+    #[error(transparent)]
+    AdmissionState(#[from] mv_state::breaker_store::StoreError),
 
     /// The reviewed task's routing-log entry has no recorded account to
     /// resolve a vendor from.
@@ -1995,7 +1998,7 @@ pub fn plan_dispatch_checked_with_quota_and_grants(
     accounts: &dyn AccountLookup,
     budget: &dyn ReviewBudget,
     capacity: &mut dyn FnMut() -> Result<FleetCapacityInputs, HistoryUnreadable>,
-    chain_source: &mut dyn FnMut() -> Result<Vec<Seat>, HistoryUnreadable>,
+    chain_source: &mut dyn FnMut() -> Result<Vec<Seat>, DispatchError>,
     halt: &dyn HaltQuery,
     breaker: &dyn BreakerQuery,
     sleeper: &mut dyn selector::Sleeper,
@@ -2112,9 +2115,7 @@ pub fn plan_dispatch_checked_with_quota_and_grants(
             active_grant_rules,
         )
         .map_err(|err| match err {
-            selector::CheckedWaitError::Source(error) => {
-                DispatchError::RoutingHistoryUnreadable(error)
-            }
+            selector::CheckedWaitError::Source(error) => error,
             selector::CheckedWaitError::Wait(WaitError::TimedOut { error, waited_secs }) => {
                 DispatchError::Wait(WaitError::TimedOut {
                     error,
@@ -3277,11 +3278,19 @@ mod tests {
 
     struct AlwaysOpenBreaker;
     impl BreakerQuery for AlwaysOpenBreaker {
-        fn status(&self, _pool: &str) -> selector::BreakerStatus {
-            selector::BreakerStatus::CLOSED
+        fn status(
+            &self,
+            _pool: &str,
+        ) -> Result<selector::BreakerStatus, mv_state::breaker_store::StoreError> {
+            Ok(selector::BreakerStatus::CLOSED)
         }
-        fn claim_trial(&self, _pool: &str, _task_id: &str, _token: Option<&str>) -> Option<String> {
-            None
+        fn claim_trial(
+            &self,
+            _pool: &str,
+            _task_id: &str,
+            _token: Option<&str>,
+        ) -> Result<Option<String>, mv_state::breaker_store::StoreError> {
+            Ok(None)
         }
     }
 
@@ -3857,7 +3866,7 @@ mod tests {
                 if polls == 1 {
                     Ok(chain.to_vec())
                 } else {
-                    Err(error.clone())
+                    Err(error.clone().into())
                 }
             },
             &FakeHalt(Ok(None)),

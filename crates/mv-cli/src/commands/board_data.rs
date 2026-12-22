@@ -756,6 +756,23 @@ fn counts_degraded_line(error: &mv_state::log::HistoryUnreadable) -> String {
     format!("degraded: {error}; worker and seat counts unknown")
 }
 
+/// Admission stores are reported in-frame by board and status. No read here
+/// logs to stderr or resets damaged bytes.
+pub(super) fn admission_degraded_lines(state_dir: &Path) -> Vec<String> {
+    [
+        mv_state::breaker_store::load(state_dir).err(),
+        mv_state::seatstate_store::load(state_dir).err(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|error| admission_degraded_line(&error))
+    .collect()
+}
+
+pub(super) fn admission_degraded_line(error: &mv_state::breaker_store::StoreError) -> String {
+    mv_board::layout::sanitize_field(&format!("degraded: {error}"))
+}
+
 /// [`breaker::pool_status`] against a gauge map this poll already read.
 /// `pool_status` re-reads the store through `mv_state::gauge::load`, which
 /// prints a damaged store's warning on stderr; the board and `status`
@@ -765,11 +782,11 @@ pub(super) fn pool_status_with_gauges(
     state_dir: &Path,
     pool: &str,
     gauges: &mv_state::gauge::GaugeMap,
-) -> breaker::BreakerStatus {
+) -> Result<breaker::BreakerStatus, mv_state::breaker_store::StoreError> {
     let now = OffsetDateTime::now_utc();
-    let entries = mv_state::breaker_store::load(state_dir);
+    let entries = mv_state::breaker_store::load(state_dir)?;
     let gauge = gauges.get(pool).and_then(breaker::gauge_reading_from_entry);
-    breaker::read_status(entries.get(pool), gauge.as_ref(), now)
+    Ok(breaker::read_status(entries.get(pool), gauge.as_ref(), now))
 }
 
 /// Log-derived folds for one project. Bytes of `routing.log` are dropped
@@ -1191,14 +1208,22 @@ impl LiveSource {
         gauges: &mv_state::gauge::GaugeMap,
         poll_tokens: &mut HashMap<Tokens24hKey, Option<String>>,
     ) -> AccountSnapshot {
-        let status = pool_status_with_gauges(&self.state_dir, &account.pool, gauges);
-        // Both cap and lend are seat-state, written by `accounts limit`/
-        // `accounts lend` keyed by the account's own config name.
-        // The shared cap snapshot uses account shorts for its count keys;
-        // the state store uses full account names for cap and lend.
-        let cap = mv_engine::seatstate::get_cap(&self.state_dir, &account.name);
+        let status_result = pool_status_with_gauges(&self.state_dir, &account.pool, gauges);
+        let seat_state = mv_state::seatstate_store::load(&self.state_dir);
+        let admission_error = status_result
+            .as_ref()
+            .err()
+            .or_else(|| seat_state.as_ref().err());
+        let entry = seat_state
+            .as_ref()
+            .ok()
+            .and_then(|map| map.get(&account.name));
+        let cap = entry.and_then(|entry| entry.cap).filter(|cap| *cap >= 1);
         let open = cap_counts.map(|counts| counts.get(&account.short).copied().unwrap_or(0));
-        let lent = mv_engine::seatstate::is_lent(&self.state_dir, &account.name);
+        let lent = entry.and_then(|entry| entry.lend).unwrap_or(true);
+        // An error below always renders FENCED with the degraded reason;
+        // this placeholder is never shown as an available pool.
+        let status = status_result.as_ref().ok();
         // `account.unavailable_until` is a scheduled return time, not a
         // standing flag — only still-future counts against the seat
         // (`selector::availability` check 2 / `accounts._availability`).
@@ -1230,7 +1255,9 @@ impl LiveSource {
         // of that chain: a trial seat still reads HALF-OPEN, not FENCED,
         // as long as the three human-owned gates (available/until/lent)
         // and the cap are otherwise clear.
-        let (state, detail) = if status.half_open
+        let (state, detail) = if let Some(error) = admission_error {
+            (AccountState::Fenced, Some(admission_degraded_line(error)))
+        } else if status.is_some_and(|status| status.half_open)
             && account.available
             && !unavailable_until_future
             && lent
@@ -1240,7 +1267,9 @@ impl LiveSource {
                 AccountState::HalfOpen,
                 Some(format!(
                     "(trial: {})",
-                    status.trial_task_id.as_deref().unwrap_or("unclaimed")
+                    status
+                        .and_then(|status| status.trial_task_id.as_deref())
+                        .unwrap_or("unclaimed")
                 )),
             )
         } else if !account.available {
@@ -1266,10 +1295,10 @@ impl LiveSource {
                         .to_string(),
                 ),
             )
-        } else if status.open {
+        } else if status.is_some_and(|status| status.open) {
             (
                 AccountState::Fenced,
-                Some(fenced_board_detail(&status, now)),
+                Some(fenced_board_detail(status.expect("healthy breaker"), now)),
             )
         } else if at_cap {
             (AccountState::AtCap, None)
@@ -1526,6 +1555,7 @@ impl LiveSource {
             .map(gauge_degraded_line)
             .into_iter()
             .collect();
+        warnings.extend(admission_degraded_lines(&self.state_dir));
         let cap_counts =
             agents.and_then(
                 |list| match super::fleet_facts::cap_counts(&self.config, list, now) {
@@ -8869,6 +8899,15 @@ esac"#,
     /// holds `gauge` as `gauge-state.json` when `Some`. Returns one frame's
     /// header, how many gauge reads that poll made, and the store path.
     fn gauge_frame_header(tag: &str, gauge: Option<&[u8]>) -> (String, u32, PathBuf) {
+        store_frame_header(tag, "gauge-state.json", gauge, false)
+    }
+
+    fn store_frame_header(
+        tag: &str,
+        filename: &str,
+        bytes: Option<&[u8]>,
+        directory: bool,
+    ) -> (String, u32, PathBuf) {
         let root = target_project(tag);
         let project = root.join("demo");
         std::fs::create_dir_all(project.join(".multiverse")).unwrap();
@@ -8877,8 +8916,11 @@ esac"#,
         std::fs::create_dir_all(&codex_home).unwrap();
         let state_dir = root.join("state");
         std::fs::create_dir_all(&state_dir).unwrap();
-        let store = mv_state::gauge::store_path(&state_dir);
-        if let Some(bytes) = gauge {
+        let store = state_dir.join(filename);
+        if directory {
+            std::fs::create_dir(&store).unwrap();
+        }
+        if let Some(bytes) = bytes {
             std::fs::write(&store, bytes).unwrap();
         }
         let config = mv_config::load::load_config_str(
@@ -8900,7 +8942,41 @@ esac"#,
         let (header, _) = source
             .snapshot_with(&BoardScope::All, fake.to_str().unwrap())
             .unwrap();
+        if filename != "gauge-state.json" {
+            if directory {
+                assert!(store.is_dir());
+            } else if let Some(bytes) = bytes {
+                assert_eq!(std::fs::read(&store).unwrap(), bytes);
+            } else {
+                assert!(!store.exists());
+            }
+        }
         (header.unwrap_or_default(), gauge_load_count(), store)
+    }
+
+    #[test]
+    fn board_frame_names_damaged_and_directory_admission_stores_in_header() {
+        for filename in ["breaker-state.json", "seat-state.json"] {
+            for directory in [false, true] {
+                let tag = format!("admission-{filename}-{directory}");
+                let bytes: Option<&[u8]> = if directory { None } else { Some(b"{not json") };
+                let (header, _, store) = store_frame_header(&tag, filename, bytes, directory);
+                let note = header
+                    .lines()
+                    .find(|line| line.starts_with("degraded: admission state unreadable:"))
+                    .expect("in-frame degraded note");
+                assert!(note.contains(&store.display().to_string()), "{header}");
+                assert!(note.contains("aside to reset"), "{header}");
+                assert_eq!(note, mv_board::layout::sanitize_field(note));
+            }
+            let (header, _, _) = store_frame_header(
+                &format!("admission-missing-{filename}"),
+                filename,
+                None,
+                false,
+            );
+            assert!(!header.contains("admission state unreadable"), "{header}");
+        }
     }
 
     /// Card `20261221-b-35c372`: a damaged `gauge-state.json` is one
@@ -8972,6 +9048,47 @@ esac"#,
             "the child must have run exactly this test:\n{stdout}"
         );
         assert!(stderr.is_empty(), "board wrote to stderr:\n{stderr}");
+    }
+
+    #[test]
+    fn board_frame_over_damaged_admission_stores_writes_nothing_to_stderr() {
+        const CHILD: &str = "MV_CLI_BOARD_ADMISSION_STDERR_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            for filename in ["breaker-state.json", "seat-state.json"] {
+                let (header, _, _) = store_frame_header(
+                    &format!("admission-stderr-{filename}"),
+                    filename,
+                    Some(b"{not json"),
+                    false,
+                );
+                assert!(
+                    header.contains("degraded: admission state unreadable:"),
+                    "{header}"
+                );
+            }
+            return;
+        }
+        let path = module_path!();
+        let name = format!(
+            "{}::board_frame_over_damaged_admission_stores_writes_nothing_to_stderr",
+            path.split_once("::").map_or(path, |(_, rest)| rest)
+        );
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([name.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        assert!(
+            output.stderr.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     /// Capacity reads cover the whole fleet even in a one-project view.

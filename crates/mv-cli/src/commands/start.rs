@@ -833,12 +833,20 @@ fn seed_seat(account: &Account) -> selector::Seat {
 struct ClosedBreaker;
 
 impl selector::BreakerQuery for ClosedBreaker {
-    fn status(&self, _pool: &str) -> selector::BreakerStatus {
-        selector::BreakerStatus::CLOSED
+    fn status(
+        &self,
+        _pool: &str,
+    ) -> Result<selector::BreakerStatus, mv_state::breaker_store::StoreError> {
+        Ok(selector::BreakerStatus::CLOSED)
     }
 
-    fn claim_trial(&self, _pool: &str, _task_id: &str, _token: Option<&str>) -> Option<String> {
-        None
+    fn claim_trial(
+        &self,
+        _pool: &str,
+        _task_id: &str,
+        _token: Option<&str>,
+    ) -> Result<Option<String>, mv_state::breaker_store::StoreError> {
+        Ok(None)
     }
 }
 

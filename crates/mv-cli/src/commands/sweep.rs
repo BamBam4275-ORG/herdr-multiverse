@@ -2181,9 +2181,9 @@ fn seat_unfit(
     taken: &HashMap<String, u32>,
     gauge: bool,
     now: OffsetDateTime,
-) -> Option<String> {
+) -> Result<Option<String>, mv_state::breaker_store::StoreError> {
     if !account.available {
-        return Some("unavailable".to_string());
+        return Ok(Some("unavailable".to_string()));
     }
     if let Some(until) = account
         .unavailable_until
@@ -2191,26 +2191,26 @@ fn seat_unfit(
         .and_then(mv_engine::breaker::parse_stored_timestamp)
         .filter(|until| *until > now)
     {
-        return Some(format!(
+        return Ok(Some(format!(
             "unavailable until {}",
             mv_core::time::format_seconds_utc(until)
-        ));
+        )));
     }
-    let status = mv_engine::breaker::pool_status(state_dir, &account.pool);
+    let status = mv_engine::breaker::pool_status(state_dir, &account.pool)?;
     if status.half_open {
-        return Some("HALF-OPEN".to_string());
+        return Ok(Some("HALF-OPEN".to_string()));
     }
     if status.open {
-        return Some("FENCED".to_string());
+        return Ok(Some("FENCED".to_string()));
     }
     if !home {
         let open = live_nexus_count(account, config, live)
             + taken.get(&account.name).copied().unwrap_or(0);
         if open >= account.nexus_slots {
-            return Some(format!(
+            return Ok(Some(format!(
                 "no free nexus slot ({open}/{})",
                 account.nexus_slots
-            ));
+            )));
         }
     }
     if gauge {
@@ -2220,10 +2220,13 @@ fn seat_unfit(
             .and_then(|entry| quota_window(entry, QUOTA_WEEKLY_LABEL, now))
             .filter(|window| window.percent_used >= threshold)
         {
-            return Some(format!("{} used", format_percent(window.percent_used)));
+            return Ok(Some(format!(
+                "{} used",
+                format_percent(window.percent_used)
+            )));
         }
     }
-    None
+    Ok(None)
 }
 
 /// Whether the pool `park` parked on is free again: its reset clock has
@@ -2308,6 +2311,7 @@ fn push_quota_notify(config: &Config, key: &str, title: &str, body: &str, urgent
 /// heartbeat. A project absent from `outcomes` is ticked as usual.
 #[derive(Default)]
 struct QuotaPass {
+    store_error: bool,
     lines: Vec<String>,
     outcomes: HashMap<String, String>,
 }
@@ -2435,6 +2439,13 @@ fn quota_pass(
                     now,
                     &mut resume,
                 )
+                .unwrap_or_else(|error| {
+                    pass.store_error = true;
+                    resume.parks.remove(&project.name);
+                    let note = super::board_data::admission_degraded_line(&error);
+                    pass.lines.push(note.clone());
+                    format!("quota parked: {note}")
+                })
             }
             Some("quota-pending") => {
                 let pool = record
@@ -2654,29 +2665,34 @@ fn quota_wrapped(
     dry_run: bool,
     now: OffsetDateTime,
     resume: &mut ResumeState,
-) -> String {
+) -> Result<String, mv_state::breaker_store::StoreError> {
+    let state_dir = state_dir_from_config(&config.source_path);
+    // Check before closing a pane, changing a hold, or mutating park state.
+    mv_state::breaker_store::load(&state_dir)?;
     let Some(park) = resume
         .parks
         .get(&project.name)
         .map(|(_, _, park)| park.clone())
     else {
-        return "quota parked".to_string();
+        return Ok("quota parked".to_string());
     };
     if !super::lifecycle::passdown_nonempty(path) {
-        return "quota parked: waiting for PASSDOWN.md".to_string();
+        return Ok("quota parked: waiting for PASSDOWN.md".to_string());
     }
     let open = match FleetState::fetch(herdr, true) {
         Ok(fleet) => fleet.is_open(&project.name, path),
-        Err(_) => return "quota parked (herdr unreachable)".to_string(),
+        Err(_) => return Ok("quota parked (herdr unreachable)".to_string()),
     };
     let mut prefix = String::new();
     if open {
         if let Some(seat) = &park.resumed_on {
-            return format!("quota resumed on {seat}: waiting for passdown.state `up`");
+            return Ok(format!(
+                "quota resumed on {seat}: waiting for passdown.state `up`"
+            ));
         }
         let (message, closed) = quota_close(herdr, project, path, dry_run);
         if !closed {
-            return message;
+            return Ok(message);
         }
         prefix = format!("{message}; ");
     }
@@ -2686,14 +2702,13 @@ fn quota_wrapped(
     // be auto-resumed onto any seat — home or `quota_backup_accounts`.
     if !project.autostart {
         resume.parks.remove(&project.name);
-        return if prefix.is_empty() {
+        return Ok(if prefix.is_empty() {
             "quota parked (skipped \u{2014} autostart = false)".to_string()
         } else {
             format!("{prefix}skipped \u{2014} autostart = false")
-        };
+        });
     }
 
-    let state_dir = state_dir_from_config(&config.source_path);
     let threshold = f64::from(config.quota_wrap_percent_used);
     // Card `20261207-b-be6aa4`: the project's own Nexus seat first — its
     // `seat` pin, else the interactive seat. A pinned project never resumes
@@ -2724,7 +2739,7 @@ fn quota_wrapped(
             &resume.taken,
             !parked_pool,
             now,
-        ) {
+        )? {
             if !parked_pool {
                 skipped.push(format!("{} \u{2014} {why}", account.name));
             }
@@ -2750,7 +2765,9 @@ fn quota_wrapped(
                 reasons.push(line.clone());
             }
         }
-        return format!("{prefix}quota parked: waiting for the reset ({clock})");
+        return Ok(format!(
+            "{prefix}quota parked: waiting for the reset ({clock})"
+        ));
     };
     if dry_run {
         resume
@@ -2758,31 +2775,33 @@ fn quota_wrapped(
             .entry(park.pool.clone())
             .or_default()
             .push(format!("{} on {}", project.name, seat.name));
-        return format!(
+        return Ok(format!(
             "{prefix}quota parked: would resume on {} ({reason})",
             seat.name
-        );
+        ));
     }
-    match super::start::start_on_seat(herdr, config, project, path, seat) {
-        Ok(_) => {
-            *resume.taken.entry(seat.name.clone()).or_insert(0) += 1;
-            resume
-                .resumed
-                .entry(park.pool.clone())
-                .or_default()
-                .push(format!("{} on {}", project.name, seat.name));
-            if let Some((_, _, record)) = resume.parks.get_mut(&project.name) {
-                record.resumed_on = Some(seat.name.clone());
-                record.resumed_at = Some(mv_core::time::format_seconds_utc(now));
+    Ok(
+        match super::start::start_on_seat(herdr, config, project, path, seat) {
+            Ok(_) => {
+                *resume.taken.entry(seat.name.clone()).or_insert(0) += 1;
+                resume
+                    .resumed
+                    .entry(park.pool.clone())
+                    .or_default()
+                    .push(format!("{} on {}", project.name, seat.name));
+                if let Some((_, _, record)) = resume.parks.get_mut(&project.name) {
+                    record.resumed_on = Some(seat.name.clone());
+                    record.resumed_at = Some(mv_core::time::format_seconds_utc(now));
+                }
+                format!("{prefix}quota resumed on {} ({reason})", seat.name)
             }
-            format!("{prefix}quota resumed on {} ({reason})", seat.name)
-        }
-        Err(message) => format!(
-            "{prefix}quota resume on {} failed: {}",
-            seat.name,
-            message.trim()
-        ),
-    }
+            Err(message) => format!(
+                "{prefix}quota resume on {} failed: {}",
+                seat.name,
+                message.trim()
+            ),
+        },
+    )
 }
 
 /// A `quota-pending` project on a later tick: past
@@ -3484,12 +3503,18 @@ fn run_with(
         fold_grok_gauges(&config, &state_dir, &mut gauges, !dry_run, now);
     }
 
+    let mut admission_store_errors = Vec::new();
     // Closing recovered automatic fences frees seats without starting work,
     // including on bare sweeps and while halted. Never persist a preview.
     if !dry_run && !read_only {
         let pools: HashSet<&str> = config.accounts.values().map(|a| a.pool.as_str()).collect();
         for pool in pools {
-            mv_engine::breaker::pool_status_persisting(&state_dir, pool);
+            if let Err(error) = mv_engine::breaker::pool_status_persisting(&state_dir, pool) {
+                let note = super::board_data::admission_degraded_line(&error);
+                if !admission_store_errors.contains(&note) {
+                    admission_store_errors.push(note);
+                }
+            }
         }
     }
 
@@ -3607,6 +3632,9 @@ fn run_with(
         ),
         _ => QuotaPass::default(),
     };
+    for line in &admission_store_errors {
+        println!("{line}");
+    }
     for line in &quota.lines {
         println!("{line}");
     }
@@ -3642,6 +3670,16 @@ fn run_with(
     }
     if tick && !dry_run && !read_only {
         super::status::write_tick(&config, &state_dir)?;
+    }
+    if quota.store_error || !admission_store_errors.is_empty() {
+        return Err(Failure::Operation(format!(
+            "sweep completed with unreadable admission state; {}",
+            if admission_store_errors.is_empty() {
+                quota.lines.join("; ")
+            } else {
+                admission_store_errors.join("; ")
+            }
+        )));
     }
     Ok(())
 }
@@ -3904,6 +3942,190 @@ mod tests {
                 other => panic!("unexpected call {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn resumed_nexus_refuses_damaged_and_directory_breaker_state_and_keeps_park() {
+        let _guard = StateDirEnvGuard::new();
+        for directory in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let config_path =
+                write_sandbox_config_with_interactive_seat(&root.join("config"), &root);
+            let config = load_sandbox(&config_path);
+            let state_dir = state_dir_from_config(&config_path);
+            std::fs::create_dir_all(&state_dir).unwrap();
+            let path = mv_state::breaker_store::store_path(&state_dir);
+            if directory {
+                std::fs::create_dir(&path).unwrap();
+            } else {
+                std::fs::write(&path, b"{not json").unwrap();
+            }
+            let account = &config.accounts["alpha"];
+            let error = seat_unfit(
+                account,
+                true,
+                &config,
+                &state_dir,
+                &GaugeMap::new(),
+                &[],
+                &HashMap::new(),
+                false,
+                mv_core::time::now_utc(),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains(&path.display().to_string()));
+            super::super::lifecycle::write_sidecar(&root, "quota-wrapped").unwrap();
+            super::super::lifecycle::write_passdown(&root, "Continue later").unwrap();
+            let park = QuotaPark {
+                pool: account.pool.clone(),
+                seat: account.name.clone(),
+                resets_at: Some("2020-01-01T00:00:00Z".into()),
+                parked_at: "2019-12-31T23:00:00Z".into(),
+                ..QuotaPark::default()
+            };
+            super::super::lifecycle::write_quota_park(&root, &park.render()).unwrap();
+            let park_path = root.join(super::super::lifecycle::QUOTA_PARK_FILE);
+            let before = std::fs::read(&park_path).unwrap();
+            let pass = quota_pass(
+                &[&config.projects["sandbox"]],
+                &config,
+                &GaugeMap::new(),
+                &[],
+                &mut NullHerdr,
+                false,
+                &zero_timing(),
+                mv_core::time::now_utc(),
+            );
+            assert!(pass.store_error);
+            assert!(
+                pass.lines
+                    .iter()
+                    .any(|line| line.contains(&path.display().to_string())
+                        && line.contains("aside to reset")),
+                "{:?}",
+                pass.lines
+            );
+            assert!(pass.outcomes["sandbox"].starts_with("quota parked: degraded:"));
+            assert_eq!(std::fs::read(&park_path).unwrap(), before);
+            assert_eq!(
+                super::super::lifecycle::sidecar_value(&root)
+                    .unwrap()
+                    .as_deref(),
+                Some("quota-wrapped")
+            );
+            if directory {
+                std::fs::remove_dir(&path).unwrap();
+            } else {
+                assert_eq!(std::fs::read(&path).unwrap(), b"{not json");
+                std::fs::remove_file(&path).unwrap();
+            }
+        }
+    }
+
+    fn sweep_admission_store_tick(shape: &str) {
+        let _guard = StateDirEnvGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let active = root.join("active");
+        let parked = root.join("parked");
+        std::fs::create_dir_all(&active).unwrap();
+        std::fs::create_dir_all(&parked).unwrap();
+        let config_path = write_sandbox_config_with_interactive_seat(&root.join("config"), &active);
+        let mut content = std::fs::read_to_string(&config_path).unwrap();
+        content.push_str(&format!(
+            "\n[projects.a-parked]\npath = {:?}\n",
+            parked.to_str().unwrap()
+        ));
+        std::fs::write(&config_path, content).unwrap();
+        let config = load_sandbox(&config_path);
+        let state_dir = state_dir_from_config(&config_path);
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let path = mv_state::breaker_store::store_path(&state_dir);
+        match shape {
+            "damaged" => std::fs::write(&path, b"{not json").unwrap(),
+            "directory" => std::fs::create_dir(&path).unwrap(),
+            "missing" => {}
+            _ => unreachable!(),
+        }
+        super::super::lifecycle::write_sidecar(&parked, "quota-wrapped").unwrap();
+        super::super::lifecycle::write_passdown(&parked, "Continue later").unwrap();
+        let account = &config.accounts["alpha"];
+        let park = QuotaPark {
+            pool: account.pool.clone(),
+            seat: account.name.clone(),
+            resets_at: Some("2099-01-01T00:00:00Z".into()),
+            parked_at: mv_core::time::format_seconds_utc(mv_core::time::now_utc()),
+            ..QuotaPark::default()
+        };
+        super::super::lifecycle::write_quota_park(&parked, &park.render()).unwrap();
+        let park_path = parked.join(super::super::lifecycle::QUOTA_PARK_FILE);
+        let before = std::fs::read(&park_path).unwrap();
+        let mut herdr = TickFake {
+            project_root: active,
+            agent_status: "idle",
+            pane_text: "Ready >",
+            landed_status: "working",
+            prompt_calls: 0,
+        };
+        let mut agents = NamedFakeAgents {
+            panes: vec![("w1:p1".into(), "sandbox-nexu-al".into())],
+        };
+        let result = run_with(
+            &matches(&["sweep", "--tick", "--config", config_path.to_str().unwrap()]),
+            &mut agents,
+            &mut herdr,
+        );
+        if shape == "missing" {
+            result.unwrap();
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(error.code(), 1);
+            assert!(
+                error.to_string().contains(&path.display().to_string()),
+                "{error}"
+            );
+            assert!(error.to_string().contains("aside to reset"), "{error}");
+        }
+        assert_eq!(
+            herdr.prompt_calls, 1,
+            "other project's heartbeat still runs after the store refusal"
+        );
+        assert_eq!(std::fs::read(&park_path).unwrap(), before);
+        assert_eq!(
+            super::super::lifecycle::sidecar_value(&parked)
+                .unwrap()
+                .as_deref(),
+            Some("quota-wrapped")
+        );
+        let status = std::fs::read_to_string(state_dir.join("status/status.json")).unwrap();
+        if shape != "missing" {
+            assert!(
+                status.contains("degraded: admission state unreadable:"),
+                "{status}"
+            );
+        }
+        if shape == "damaged" {
+            assert_eq!(std::fs::read(&path).unwrap(), b"{not json");
+        }
+        if shape == "directory" {
+            assert!(path.is_dir());
+        }
+    }
+
+    #[test]
+    fn sweep_damaged_breaker_store_keeps_hold_finishes_other_work_and_exits_one() {
+        sweep_admission_store_tick("damaged");
+    }
+
+    #[test]
+    fn sweep_directory_breaker_store_keeps_hold_finishes_other_work_and_exits_one() {
+        sweep_admission_store_tick("directory");
+    }
+
+    #[test]
+    fn sweep_missing_breaker_store_keeps_normal_admission_and_recovery() {
+        sweep_admission_store_tick("missing");
     }
 
     #[test]
