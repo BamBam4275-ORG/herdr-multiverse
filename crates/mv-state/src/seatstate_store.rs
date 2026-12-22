@@ -5,6 +5,12 @@
 //! mutation, because defaulting would remove capacity and lending controls.
 //! A missing file or absent seat still uses first-run defaults.
 //!
+//! Same-format readers ignore unknown per-entry fields for admission and keep
+//! them on rewrite. A breaking change must use a new filename (for example,
+//! `seat-state.v2.json`), never reinterpret `seat-state.json`, so older binaries
+//! keep reading the old file safely. The store remains a bare map with no
+//! schema version or reserved seat names.
+//!
 //! The lock/atomic-write primitive is the same temporary shim documented in
 //! [`crate::breaker_store`]. Unlike `breaker-state.json`'s lock, which
 //! appends `.lock` to the full filename, this store's lock path mirrors
@@ -16,12 +22,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::breaker_store::support;
 
 /// One seat's cap/lend/prefer flags. Absent fields use engine defaults;
 /// invalid field types reject the store rather than discard other seats.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SeatEntry {
     /// Explicit capacity override set by `accounts limit`. `None` leaves the seat uncapped.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -36,15 +43,18 @@ pub struct SeatEntry {
     /// (`false`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prefer: Option<bool>,
+    /// Unknown per-entry fields, preserved when an older reader rewrites the store.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
 }
 
 impl SeatEntry {
-    /// True once `cap`, `lend`, and `prefer` are all unset, i.e. this
-    /// entry has nothing left worth keeping. Callers that clear the last
-    /// set field should pair this with [`prune_if_empty`] so the seat is
-    /// dropped rather than left behind as a stray `{}`.
+    /// True once `cap`, `lend`, and `prefer` are all unset and no unknown
+    /// fields remain. Callers that clear the last set field should pair this
+    /// with [`prune_if_empty`] so an empty seat is dropped rather than left
+    /// behind as a stray `{}`.
     pub fn is_empty(&self) -> bool {
-        self.cap.is_none() && self.lend.is_none() && self.prefer.is_none()
+        self.cap.is_none() && self.lend.is_none() && self.prefer.is_none() && self.extra.is_empty()
     }
 }
 
@@ -100,7 +110,7 @@ pub fn save(config_dir: &Path, map: &SeatMap) -> Result<(), support::StoreError>
 /// [`crate::breaker_store::with_locked`] for the same pattern. Callers that
 /// clear the last of a seat's `cap`/`lend`/`prefer` should follow with
 /// [`prune_if_empty`] so an emptied seat is popped rather than left as
-/// `{}` (`seatstate.py:180-184,256-261`).
+/// `{}` (`seatstate.py:180-184,256-261`). Unknown fields keep the seat alive.
 pub fn with_locked<T>(
     config_dir: &Path,
     f: impl FnOnce(&mut SeatMap) -> T,
@@ -173,6 +183,105 @@ mod tests {
     }
 
     #[test]
+    fn unknown_fields_survive_locked_rewrite_without_changing_other_known_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = store_path(&root);
+        let mut expected = serde_json::json!({
+            "claude-1": {
+                "cap": 2,
+                "lend": false,
+                "prefer": true,
+                "future_field": {"items": [null, true, 42, "value"]}
+            }
+        });
+        fs::write(&path, serde_json::to_vec(&expected).unwrap()).unwrap();
+        let before = load(&root).unwrap();
+        assert_eq!(before["claude-1"].cap, Some(2));
+        assert_eq!(before["claude-1"].lend, Some(false));
+        assert_eq!(before["claude-1"].prefer, Some(true));
+        assert_eq!(
+            before["claude-1"].extra["future_field"],
+            expected["claude-1"]["future_field"]
+        );
+
+        with_locked(&root, |map| {
+            map.get_mut("claude-1").unwrap().cap = Some(3);
+        })
+        .unwrap();
+        expected["claude-1"]["cap"] = Value::from(3);
+        let actual: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(actual, expected);
+        let after = load(&root).unwrap();
+        assert_eq!(after["claude-1"].cap, Some(3));
+        assert_eq!(after["claude-1"].lend, before["claude-1"].lend);
+        assert_eq!(after["claude-1"].prefer, before["claude-1"].prefer);
+        assert_eq!(after["claude-1"].extra, before["claude-1"].extra);
+    }
+
+    #[test]
+    fn clearing_the_last_known_field_keeps_unknown_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = store_path(&root);
+        fs::write(&path, br#"{"claude-1":{"lend":false,"future_field":null}}"#).unwrap();
+        with_locked(&root, |map| {
+            map.get_mut("claude-1").unwrap().lend = None;
+            prune_if_empty(map, "claude-1");
+        })
+        .unwrap();
+        let reloaded = load(&root).unwrap();
+        assert_eq!(
+            reloaded["claude-1"],
+            SeatEntry {
+                extra: BTreeMap::from([("future_field".into(), Value::Null)]),
+                ..Default::default()
+            }
+        );
+        assert!(!reloaded["claude-1"].is_empty());
+        let actual: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            actual,
+            serde_json::json!({"claude-1": {"future_field": null}})
+        );
+    }
+
+    #[test]
+    fn existing_bare_map_loads_and_saves_without_changing_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = store_path(&root);
+        let bytes = br#"{
+  "claude-1": {
+    "cap": 2,
+    "lend": false,
+    "prefer": true
+  },
+  "empty": {}
+}"#;
+        fs::write(&path, bytes).unwrap();
+        let map = load(&root).unwrap();
+        assert_eq!(
+            map,
+            SeatMap::from([
+                (
+                    "claude-1".into(),
+                    SeatEntry {
+                        cap: Some(2),
+                        lend: Some(false),
+                        prefer: Some(true),
+                        ..Default::default()
+                    }
+                ),
+                ("empty".into(), SeatEntry::default())
+            ])
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        save(&root, &map).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
     fn cap_lend_prefer_are_independently_settable() {
         let dir = tempfile::tempdir().unwrap();
         let mut map = SeatMap::new();
@@ -182,6 +291,7 @@ mod tests {
                 cap: Some(2),
                 lend: None,
                 prefer: Some(true),
+                ..Default::default()
             },
         );
         save(dir.path(), &map).unwrap();
@@ -217,6 +327,7 @@ mod tests {
                     cap: None,
                     lend: Some(true),
                     prefer: None,
+                    ..Default::default()
                 },
             );
         })
@@ -240,6 +351,7 @@ mod tests {
                 cap: Some(1),
                 lend: None,
                 prefer: None,
+                ..Default::default()
             },
         );
         prune_if_empty(&mut map, "claude-1");

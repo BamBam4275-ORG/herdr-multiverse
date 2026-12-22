@@ -1038,6 +1038,7 @@ mod tests {
                 cap: Some(3),
                 lend: None,
                 prefer: Some(true),
+                ..Default::default()
             },
         );
         seatstate_store::save(dir.path(), &map).unwrap();
