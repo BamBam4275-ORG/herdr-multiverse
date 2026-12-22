@@ -1242,7 +1242,7 @@ mod tests {
         next.event = TelemetryKind::Start;
         store.append_telemetry_with_limit(&next, limit).unwrap();
         assert_eq!(fs::read(&previous).unwrap(), old_bytes);
-        assert_eq!(store.read_telemetry().unwrap(), [next.clone()]);
+        assert_eq!(store.read_telemetry().unwrap(), std::slice::from_ref(&next));
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             format!("{}\n", serde_json::to_string(&next).unwrap())
@@ -1352,7 +1352,10 @@ mod tests {
         };
         store.append_telemetry_with_limit(&current, 0).unwrap();
         let previous = telemetry_previous_path(dir.path());
-        assert_eq!(store.read_telemetry().unwrap(), [current.clone()]);
+        assert_eq!(
+            store.read_telemetry().unwrap(),
+            std::slice::from_ref(&current)
+        );
         let read = store
             .read_waiting_skips_checked(&store.snapshot().unwrap(), &[current])
             .unwrap();
