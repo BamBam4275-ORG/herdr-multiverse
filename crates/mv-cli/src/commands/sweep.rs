@@ -3588,11 +3588,11 @@ fn run_with(
     // `queue.lock`, after it). Bare and `--tick` alike; never a preview.
     // An empty queue is a no-op with no output; a halt, read-only mode, or
     // an unreachable Herdr starts nothing and keeps every ticket. A sweep
-    // is the fleet's own pass, so its output is unscoped: every ticket's
-    // line, each naming its project. A ticket whose project history is
-    // unreadable stays queued, named. Without a trustworthy listing (a
-    // failed or malformed `agent list`) this tick makes no drain decision
-    // at all; the next tick retries.
+    // is the fleet's own pass, so its output is unscoped: still-queued
+    // tickets fold by project and reason on every tick. A ticket whose
+    // project history is unreadable stays queued, named. Without a trustworthy
+    // listing (a failed or malformed `agent list`) this tick makes no drain
+    // decision at all; the next tick retries.
     if !dry_run {
         if live.is_some() {
             for line in super::dispatch::drain_queue_for_reconcile(&config_path, None) {
