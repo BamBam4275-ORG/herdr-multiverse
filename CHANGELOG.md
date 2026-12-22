@@ -9,6 +9,31 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.73] - 2026-12-22
+
+### Changed
+
+- CLI: the queue drain keeps tickets waiting when their project is missing
+  from the config, with a skip reason explaining how to restore the project
+  or cancel the ticket. Restored projects can start on the next drain.
+- Docs: repoint stale source-line anchors in the architecture, cheat-sheet,
+  install, and configuration docs, and describe the queue drain's checked
+  start history, `queue cancel` for unconfigured projects, stale quota
+  `passdown.state` writes, no-replace scratch and import publishing, and
+  gauge update warnings.
+
+### Fixed
+
+- Atomic file creation falls back to hard-link publication when a filesystem
+  rejects no-replace rename, preserving existing destinations and reporting a
+  clear path-specific error if neither safe publication method is supported.
+- Queue drains print each distinct damaged-history warning once per drain,
+  including across tickets and rounds.
+- Write store lock PIDs through the held descriptor and warn when advisory gauge
+  updates fail, naming the gauge store and error.
+- Use unique temporary files for heavy service definitions and Codex rules, and
+  preserve existing notification claims when a PID is reused.
+
 ## [0.1.72] - 2026-12-22
 
 ### Fixed
