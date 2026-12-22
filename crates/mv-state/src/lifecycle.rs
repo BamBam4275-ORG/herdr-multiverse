@@ -8,7 +8,7 @@
 //! committed atomically via same-directory temp file, fsync, mode `0600`,
 //! rename, and parent-directory fsync ([`mv_core::atomic::write_atomic`]).
 //!
-//! Unlike fail-open diagnostic stores (`breaker_store`, `seatstate_store`),
+//! Like admission stores (`breaker_store`, `seatstate_store`),
 //! reads here **fail closed**: corrupt or truncated JSON, unknown schema
 //! versions, mismatched `state_dir` or project paths, symlinked manifest
 //! entries, and broken project/ask/queue references all return typed errors

@@ -308,7 +308,7 @@ pub fn command() -> Command {
                 .arg(value("merge", "TASK_ID", "Scan a lane for secrets, then merge it into this checkout; refuses on a finding or a missing required scanner").conflicts_with("prune").conflicts_with("rescue")),
         )
         .subcommand(
-            Command::new("check").about("Report readiness (exit 0 ready, 3 needs configuration)")
+            Command::new("check").about("Report readiness (exit 0 ready, 1 unreadable admission store with path reported, 3 needs configuration)")
                 .arg(flag("dispatch-only", "Check only dispatch readiness"))
                 .arg(no_reconcile()).arg(read_only())
                 .arg(flag("verbose", "Include review policy, prunable lanes, stale seeds, and scratch advisory scans")),
