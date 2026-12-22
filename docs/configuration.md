@@ -563,11 +563,14 @@ Nexus is left to.
 Only a missing `quota-park.state` is treated as absent. A symlink, another
 non-regular file, non-UTF-8 bytes, or damaged content (including an empty
 file or a missing `pool=` line) keeps the project held. The tick prints
-`quota held: quota-park.state unreadable at <path>` and
-`inspect <path>; to release the hold, fix it or move it aside`, finishes
+`quota held: quota-park.state unreadable at <path>: <reason>` and
+`inspect <path>; to release the hold, fix it or move it aside (a missing record uses a legacy park if passdown.state is quota-wrapped, otherwise no recorded park)`, finishes
 the other projects and its tick snapshot, then exits 1. It leaves the
 damaged file and the project's `passdown.state` unchanged. Unknown
-`key=value` fields in valid records survive rewrites.
+`key=value` fields in valid records survive rewrites. Sources:
+[record reader/writer](../crates/mv-cli/src/commands/sweep.rs#L2057),
+[hold](../crates/mv-cli/src/commands/sweep.rs#L2451), and
+[final sweep result](../crates/mv-cli/src/commands/sweep.rs#L3719).
 
 Moving the record aside releases this read-error hold. If `passdown.state`
 still says `quota-wrapped`, the next tick treats it as a legacy park from
@@ -1732,6 +1735,9 @@ A change that an older reader could misinterpret must bump `schema_version`;
 readers still refuse unsupported versions and validate all known fields.
 Readers leave foreign records unchanged, including fields they do not know.
 Already released binaries with stricter readers still need an upgrade.
+See the [reader-policy table](architecture.md#damaged-state-reader-policy)
+for the other stores, including stores without a schema version that need
+a new file name for a breaking format change.
 
 New tickets use no-replace rename on Linux and macOS when the filesystem
 supports it. Otherwise, the destination is checked under `heavy.lock` before
