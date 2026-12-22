@@ -6335,7 +6335,13 @@ mod tests {
 
     fn assert_bad_quota_park_keeps_hold_and_exits_one(shape: &str) {
         let _guard = StateDirEnvGuard::new();
-        for state in ["up", "quota-pending", "quota-wrapped"] {
+        let bad_passdown = shape.starts_with("passdown-");
+        let states: &[&str] = if bad_passdown {
+            &["up"]
+        } else {
+            &["up", "quota-pending", "quota-wrapped"]
+        };
+        for state in states {
             for dry_run in [false, true] {
                 let _state = StateDirEnvOverride::new();
                 let dir = tempfile::tempdir().unwrap();
@@ -6356,7 +6362,7 @@ mod tests {
                 super::super::lifecycle::write_sidecar(&parked, state).unwrap();
                 let sidecar = parked.join(mv_engine::nexus_seed::PASSDOWN_STATE_FILE);
                 let sidecar_before = std::fs::read(&sidecar).unwrap();
-                let path = if shape == "passdown-directory" {
+                let path = if bad_passdown {
                     std::fs::remove_file(&sidecar).unwrap();
                     sidecar.clone()
                 } else {
@@ -6369,7 +6375,8 @@ mod tests {
                     "pool-less" => b"seat=alpha\nparked_at=2026-12-03T11:00:00Z\n",
                     "non-utf8" => b"pool=held\n\xff\n",
                     "symlink" => b"pool=held\nseat=alpha\n",
-                    "directory" | "passdown-directory" => b"",
+                    "passdown-unknown" => b"quota-wrappe\n",
+                    "directory" | "passdown-directory" | "passdown-empty" => b"",
                     _ => unreachable!(),
                 };
                 match shape {
@@ -6393,40 +6400,56 @@ mod tests {
                     name: Some(nexus_names(project, seat)[0].clone()),
                     status: Some(mv_herdr::envelope::AgentState::Idle),
                 }];
-                let pass = quota_pass(
-                    &[project],
-                    &config,
-                    &gauges,
-                    &live,
-                    &mut NullHerdr,
-                    dry_run,
-                    &zero_timing(),
-                    now,
-                );
-                assert!(pass.store_error);
-                let note = &pass.outcomes["a-parked"];
-                let recovery = if shape == "passdown-directory" {
-                    assert!(
-                        note.starts_with("quota held: passdown.state unreadable at "),
-                        "{note}"
-                    );
+                // Unknown passdown values must hold both below and above the
+                // weekly threshold, rather than heartbeat or start a park.
+                let quota_levels: &[f64] = if bad_passdown { &[9.0, 99.0] } else { &[9.0] };
+                let recovery = if bad_passdown {
                     "inspect it, then remove it or restore a known value"
                 } else {
-                    assert!(
-                        note.starts_with("quota held: quota-park.state unreadable at "),
-                        "{note}"
-                    );
-                    assert!(
-                        note.contains(&format!("inspect {}", path.display())),
-                        "{note}"
-                    );
                     "to release the hold, fix it or move it aside"
                 };
-                assert!(note.contains(recovery), "{note}");
-                assert!(pass.lines.iter().any(|line| line.contains(note.as_str())));
-                assert!(!pass.lines.iter().any(|line| {
-                    line.starts_with("quota: parked ") || line.starts_with("quota: resumed ")
-                }));
+                for percent_left in quota_levels {
+                    let mut gauges = gauges.clone();
+                    gauges.get_mut(&seat.pool).unwrap().percent_left = Some(*percent_left);
+                    let pass = quota_pass(
+                        &[project],
+                        &config,
+                        &gauges,
+                        &live,
+                        &mut NullHerdr,
+                        dry_run,
+                        &zero_timing(),
+                        now,
+                    );
+                    assert!(pass.store_error);
+                    let note = &pass.outcomes["a-parked"];
+                    if bad_passdown {
+                        assert!(
+                            note.starts_with("quota held: passdown.state unreadable at "),
+                            "{note}"
+                        );
+                        assert!(note.contains(&path.display().to_string()), "{note}");
+                    } else {
+                        assert!(
+                            note.starts_with("quota held: quota-park.state unreadable at "),
+                            "{note}"
+                        );
+                        assert!(
+                            note.contains(&format!("inspect {}", path.display())),
+                            "{note}"
+                        );
+                    }
+                    assert!(note.contains(recovery), "{note}");
+                    assert!(pass.lines.iter().any(|line| line.contains(note.as_str())));
+                    assert!(!pass.lines.iter().any(|line| {
+                        line.starts_with("quota: parked ") || line.starts_with("quota: resumed ")
+                    }));
+                    if matches!(shape, "directory" | "passdown-directory") {
+                        assert!(path.is_dir());
+                    } else {
+                        assert_eq!(std::fs::read(&path).unwrap(), before);
+                    }
+                }
 
                 let mut herdr = TickFake {
                     project_root: active,
@@ -6461,8 +6484,7 @@ mod tests {
                         "tick snapshot must finish before exit 1"
                     );
                 }
-                if shape == "passdown-directory" {
-                    assert!(sidecar.is_dir());
+                if bad_passdown {
                     assert!(!parked
                         .join(super::super::lifecycle::QUOTA_PARK_FILE)
                         .exists());
@@ -6490,6 +6512,16 @@ mod tests {
     #[test]
     fn sweep_unreadable_passdown_keeps_hold_finishes_tick_and_exits_one() {
         assert_bad_quota_park_keeps_hold_and_exits_one("passdown-directory");
+    }
+
+    #[test]
+    fn sweep_unknown_passdown_keeps_bytes_finishes_tick_and_exits_one() {
+        assert_bad_quota_park_keeps_hold_and_exits_one("passdown-unknown");
+    }
+
+    #[test]
+    fn sweep_empty_passdown_keeps_bytes_finishes_tick_and_exits_one() {
+        assert_bad_quota_park_keeps_hold_and_exits_one("passdown-empty");
     }
 
     #[test]

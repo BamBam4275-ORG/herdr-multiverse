@@ -45,8 +45,8 @@ use mv_config::load::{Account, Config, Project};
 use mv_engine::fleet_start::{close_workspace, FleetState};
 use mv_engine::mv_herdr::argv;
 use mv_engine::nexus_seed::{
-    capture_upgrade_recovery, persist_upgrade_recovery, resolve_passdown, upgrade_wrap_prompt,
-    PASSDOWN_FILE, PASSDOWN_STATE_FILE, UPGRADE_RECOVERY_FILE, WRAP_PROMPT,
+    capture_upgrade_recovery, persist_upgrade_recovery, read_passdown_state, resolve_passdown,
+    upgrade_wrap_prompt, PASSDOWN_FILE, PASSDOWN_STATE_FILE, UPGRADE_RECOVERY_FILE, WRAP_PROMPT,
 };
 use mv_engine::runner::{deliver_prompt_to, dialog_or_menu_reason, Herdr, ProcessHerdr, Timing};
 use mv_state::activity::HUB_PROJECT_NAME;
@@ -213,9 +213,15 @@ fn sidecar_path(repository: &Path) -> PathBuf {
     repository.join(PASSDOWN_STATE_FILE)
 }
 
-/// Only an absent sidecar is `None`; non-regular files (including symlinks)
-/// and all other read errors refuse decisions.
+/// Only an absent sidecar is `None`; unknown/empty values, non-regular files
+/// (including symlinks), and all other read errors refuse decisions.
 pub(crate) fn sidecar_value(repository: &Path) -> io::Result<Option<String>> {
+    read_passdown_state(repository)
+}
+
+/// Preserve unknown text only for lifecycle snapshots and an operator's `down`
+/// replacement. Automatic decisions use the checked `sidecar_value` reader.
+fn sidecar_text(repository: &Path) -> io::Result<Option<String>> {
     let path = sidecar_path(repository);
     let result = fs::symlink_metadata(&path).and_then(|metadata| {
         if !metadata.file_type().is_file() {
@@ -345,13 +351,30 @@ fn write_private_file(path: &Path, value: &str) -> io::Result<()> {
 /// already recorded. Serialized under the sidecar's lock so a concurrent
 /// transition to `wrapped` cannot be overwritten.
 fn ensure_pending_sidecar(repository: &Path) -> io::Result<()> {
+    ensure_pending_sidecar_with(repository, &mut io::stdout())
+}
+
+fn ensure_pending_sidecar_with(repository: &Path, output: &mut impl Write) -> io::Result<()> {
     let path = sidecar_path(repository);
     let _lock = lock_private_file(&path)?;
     refuse_symlink(&path)?;
-    if sidecar_value(repository)?.as_deref() == Some("wrapped") {
-        return Ok(());
+    let replaced = match sidecar_value(repository) {
+        Ok(value) if value.as_deref() == Some("wrapped") => return Ok(()),
+        Ok(_) => None,
+        // `down` is an explicit operator action. Preserve its ability to
+        // replace unknown text, but still refuse invalid UTF-8 or file types.
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => sidecar_text(repository)?,
+        Err(error) => return Err(error),
+    };
+    write_private_file(&path, "pending")?;
+    if let Some(value) = replaced {
+        writeln!(
+            output,
+            "replaced unknown passdown.state value {value:?} with pending at {}",
+            path.display()
+        )?;
     }
-    write_private_file(&path, "pending")
+    Ok(())
 }
 
 pub(crate) fn passdown_nonempty(repository: &Path) -> bool {
@@ -655,7 +678,8 @@ pub(crate) fn run_down(args: &ArgMatches) -> Result<(), Failure> {
             problems.push(project.name.clone());
             continue;
         };
-        if let Err(error) = sidecar_value(path) {
+        // `down` may replace unknown text, but never unreadable sidecars.
+        if let Err(error) = sidecar_text(path) {
             println!("  {:<LABEL_WIDTH$}KEPT — {error}", project.name);
             problems.push(project.name.clone());
             continue;
@@ -895,7 +919,7 @@ fn absolute_path(path: &Path) -> PathBuf {
 }
 
 fn snapshot_passdown_state(repository: &Path) -> io::Result<PassdownState> {
-    Ok(match sidecar_value(repository)?.as_deref() {
+    Ok(match sidecar_text(repository)?.as_deref() {
         Some("pending") => PassdownState::Pending,
         Some("wrapped") => PassdownState::Wrapped,
         Some("up") => PassdownState::Up,
@@ -2655,10 +2679,8 @@ mod tests {
             manifest.projects[0].failure.as_deref(),
             Some(message.as_str())
         );
-        assert_eq!(
-            sidecar_value(&repository).unwrap().as_deref(),
-            Some("future-wrap")
-        );
+        assert!(sidecar_value(&repository).is_err());
+        assert_eq!(fs::read(sidecar_path(&repository)).unwrap(), b"future-wrap");
     }
 
     #[cfg(unix)]
@@ -2735,6 +2757,36 @@ mod tests {
             Some("wrapped"),
             "a repeat down must never rewind a wrapped sidecar back to pending"
         );
+    }
+
+    #[test]
+    fn down_reports_unknown_and_empty_passdown_values_replaced_with_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for value in ["quota-wrappe", "", "Wrapped"] {
+            write_sidecar(&root, value).unwrap();
+            let error = sidecar_value(&root).unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("inspect it, then remove it or restore a known value"));
+            assert_eq!(
+                snapshot_passdown_state(&root).unwrap(),
+                PassdownState::Unknown(value.to_string())
+            );
+            assert!(!wrap_confirmed(&root));
+            assert!(!quota_wrap_confirmed(&root));
+            assert!(!bring_up_confirmed(&root));
+            let mut output = Vec::new();
+            ensure_pending_sidecar_with(&root, &mut output).unwrap();
+            assert_eq!(fs::read(sidecar_path(&root)).unwrap(), b"pending");
+            assert_eq!(
+                String::from_utf8(output).unwrap(),
+                format!(
+                    "replaced unknown passdown.state value {value:?} with pending at {}\n",
+                    sidecar_path(&root).display()
+                )
+            );
+        }
     }
 
     #[test]
