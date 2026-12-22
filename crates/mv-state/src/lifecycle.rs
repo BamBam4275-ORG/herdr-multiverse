@@ -14,6 +14,14 @@
 //! entries, and broken project/ask/queue references all return typed errors
 //! so a caller can never resume a different fleet or treat partial state as
 //! safe.
+//!
+//! Within one schema version, readers tolerate additive fields and retain
+//! unknown enum strings as explicit unknown states. Orchestration must keep
+//! projects untouched rather than close or recover them in an unknown state.
+//! Breaking changes require a schema version bump; older readers refuse newer
+//! versions with an unsupported-version error. Unknown fields are ignored and
+//! dropped by an older rewrite. This is acceptable because prep produces the
+//! manifest for resume to consume, not a shared extensible store to maintain.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
@@ -73,7 +81,7 @@ pub fn lock_path(state_dir: &Path) -> PathBuf {
 // ---------------------------------------------------------------------------
 
 /// Lifecycle state of an upgrade-resume manifest.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ManifestState {
     /// Prep is in progress (projects are wrapping/rescuing/closing).
@@ -86,22 +94,26 @@ pub enum ManifestState {
     Failed,
     /// Resume completed and cleared the prep-owned halt.
     Consumed,
+    /// State introduced by a newer writer; never authorizes lifecycle actions.
+    #[serde(untagged)]
+    Unknown(String),
 }
 
 impl ManifestState {
     /// Wire string representation of this state.
-    pub fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> &str {
         match self {
             Self::Preparing => "preparing",
             Self::Ready => "ready",
             Self::Resuming => "resuming",
             Self::Failed => "failed",
             Self::Consumed => "consumed",
+            Self::Unknown(value) => value,
         }
     }
 
     /// Whether this manifest has finished its lifecycle and is no longer active.
-    pub fn is_terminal(self) -> bool {
+    pub fn is_terminal(&self) -> bool {
         matches!(self, Self::Consumed)
     }
 }
@@ -130,7 +142,7 @@ impl FromStr for ManifestState {
 }
 
 /// Recorded state of a project's `.multiverse/passdown.state` sidecar.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PassdownState {
     /// No sidecar present.
@@ -145,11 +157,14 @@ pub enum PassdownState {
     QuotaPending,
     /// Quota park wrapped.
     QuotaWrapped,
+    /// Sidecar state introduced by a newer writer; keep the project untouched.
+    #[serde(untagged)]
+    Unknown(String),
 }
 
 impl PassdownState {
     /// Wire string representation matching `.multiverse/passdown.state`.
-    pub fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> &str {
         match self {
             Self::None => "none",
             Self::Pending => "pending",
@@ -157,6 +172,7 @@ impl PassdownState {
             Self::Up => "up",
             Self::QuotaPending => "quota-pending",
             Self::QuotaWrapped => "quota-wrapped",
+            Self::Unknown(value) => value,
         }
     }
 }
@@ -169,7 +185,6 @@ impl fmt::Display for PassdownState {
 
 /// Fleet-level capacity and halt ownership metadata recorded at prep time.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct FleetSnapshot {
     /// Configured fleet concurrency cap (`max_concurrent`).
     pub max_concurrent: u32,
@@ -189,7 +204,6 @@ pub struct FleetSnapshot {
 
 /// Reference to a project's passdown sidecar state and document path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PassdownRef {
     /// Sidecar state observed for this project.
     pub state: PassdownState,
@@ -199,7 +213,6 @@ pub struct PassdownRef {
 
 /// Reference to a backlog card annotation recorded as a restart note.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RestartNoteRef {
     /// Backlog card identifier (e.g. `20261204-b-4fcc7b`).
     pub card: String,
@@ -213,7 +226,6 @@ pub struct RestartNoteRef {
 /// manifest records only the `(holder, asker, seq)` coordinate for idempotent
 /// replay on resume.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PendingAskRef {
     /// Project holding the ask in its own routing log (must match the
     /// enclosing project's `name`).
@@ -226,7 +238,6 @@ pub struct PendingAskRef {
 
 /// Unread inbox sequence range recorded for a project at prep time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PendingMailRange {
     /// Last-read inbox cursor (0 if nothing read yet).
     pub cursor: u64,
@@ -236,7 +247,6 @@ pub struct PendingMailRange {
 
 /// Opt-in production stack stop/backup state for one project.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ProdStopState {
     /// Whether this project explicitly opted in to stopping its production stack.
     pub requested: bool,
@@ -312,7 +322,6 @@ pub fn confirmed_prod_stop(repository: &Path, attempt: &str) -> io::Result<ProdS
 
 /// Per-lane artifact rescue outcome recorded before closing a project.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct LaneRescueReport {
     /// Lane task identifier (unique within a project's `rescue_reports`).
     pub lane: String,
@@ -329,7 +338,6 @@ pub struct LaneRescueReport {
 
 /// Per-project lifecycle snapshot inside [`LifecycleManifest`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ProjectSnapshot {
     /// Configured project identifier (unique within the manifest).
     pub name: String,
@@ -380,7 +388,6 @@ pub struct ProjectSnapshot {
 /// Never carries the frozen brief body; tickets stay on disk through an
 /// upgrade and resume only verifies they are still present.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct DispatchQueueEntry {
     /// Task identifier for the queued dispatch.
     pub task_id: String,
@@ -399,7 +406,6 @@ pub struct DispatchQueueEntry {
 
 /// Durable heavy-slot admission queue entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct HeavySlotQueueEntry {
     /// Unique identifier for this queued dispatch request.
     pub request_id: String,
@@ -419,7 +425,6 @@ pub struct HeavySlotQueueEntry {
 /// Schema-versioned upgrade-resume manifest stored under
 /// `<state_dir>/lifecycle/upgrade-resume.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct LifecycleManifest {
     /// Schema version (must equal [`MANIFEST_SCHEMA_VERSION`]).
     pub schema_version: u32,
@@ -530,7 +535,7 @@ impl LifecycleManifest {
             for project in &self.projects {
                 if let Some(failure) = project.failure.as_deref() {
                     return Err(LifecycleManifestError::InvalidManifestState {
-                        state: self.state,
+                        state: self.state.clone(),
                         reason: format!(
                             "project {:?} still carries a failure ({failure:?})",
                             project.name
@@ -539,7 +544,7 @@ impl LifecycleManifest {
                 }
                 if !project.rescue_conflicts.is_empty() {
                     return Err(LifecycleManifestError::InvalidManifestState {
-                        state: self.state,
+                        state: self.state.clone(),
                         reason: format!(
                             "project {:?} still has {} rescue conflict(s)",
                             project.name,
@@ -553,7 +558,7 @@ impl LifecycleManifest {
                     .find(|report| report.error.is_some())
                 {
                     return Err(LifecycleManifestError::InvalidManifestState {
-                        state: self.state,
+                        state: self.state.clone(),
                         reason: format!(
                             "project {:?} lane {:?} still carries a rescue error ({:?})",
                             project.name,
@@ -1226,8 +1231,8 @@ pub fn parse_bytes(
         LifecycleManifestError::Corrupt("manifest top-level value must be a JSON object".into())
     })?;
 
-    // Inspect schema_version first so newer versions with unknown fields
-    // produce UnsupportedSchemaVersion instead of a serde unknown-field error.
+    // Inspect schema_version first so incompatible versions produce
+    // UnsupportedSchemaVersion before interpreting any version-specific fields.
     let raw_version = obj.get("schema_version").ok_or_else(|| {
         LifecycleManifestError::Corrupt("missing required field \"schema_version\"".into())
     })?;
@@ -1751,7 +1756,7 @@ mod tests {
             ManifestState::Consumed,
         ] {
             let mut manifest = sample_manifest(dir.path(), &proj_a, &proj_hub);
-            manifest.state = state;
+            manifest.state = state.clone();
 
             let expected_bytes = to_bytes(&manifest).unwrap();
             save(dir.path(), &manifest).unwrap();
@@ -1770,6 +1775,128 @@ mod tests {
     }
 
     #[test]
+    fn additive_manifest_fields_are_ignored_with_known_fields_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manifest = sample_manifest(
+            dir.path(),
+            &dir.path().join("alpha"),
+            &dir.path().join("hub"),
+        );
+        manifest.projects[0].rescue_reports.push(LaneRescueReport {
+            lane: "20261204-builder-abcdef".to_string(),
+            copied: Vec::new(),
+            skipped: Vec::new(),
+            error: None,
+        });
+        let mut value = serde_json::to_value(&manifest).unwrap();
+        for pointer in [
+            "",
+            "/fleet",
+            "/projects/0",
+            "/projects/0/passdown",
+            "/projects/0/restart_notes/0",
+            "/projects/0/pending_asks/0",
+            "/projects/0/pending_mail",
+            "/projects/0/prod_stop",
+            "/projects/0/rescue_reports/0",
+            "/dispatch_queue/0",
+            "/heavy_slot_queue/0",
+        ] {
+            value
+                .pointer_mut(pointer)
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .insert(
+                    "future_field".to_string(),
+                    serde_json::json!({"nested": [true, 17, "future"]}),
+                );
+        }
+        let path = manifest_path(dir.path());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let loaded = load(dir.path()).unwrap().unwrap();
+        assert_eq!(loaded, manifest);
+        // Older rewrites intentionally discard extensions and keep today's format.
+        assert_eq!(to_bytes(&loaded).unwrap(), to_bytes(&manifest).unwrap());
+    }
+
+    #[test]
+    fn unknown_manifest_and_passdown_states_load_as_explicit_unknowns() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = sample_manifest(
+            dir.path(),
+            &dir.path().join("alpha"),
+            &dir.path().join("hub"),
+        );
+        let mut value = serde_json::to_value(&manifest).unwrap();
+        value["future_top"] = serde_json::json!(true);
+        value["projects"][0]["future_project"] = serde_json::json!([1, 2]);
+        value["projects"][0]["passdown"]["state"] = serde_json::json!("future-wrap");
+        let bytes = serde_json::to_vec(&value).unwrap();
+        let loaded = parse_bytes(&bytes, dir.path()).unwrap();
+        assert_eq!(loaded.state, ManifestState::Ready);
+        assert_eq!(
+            loaded.projects[0].passdown.state,
+            PassdownState::Unknown("future-wrap".to_string())
+        );
+        assert_eq!(loaded.projects[0].name, manifest.projects[0].name);
+
+        value["state"] = serde_json::json!("future-prep");
+        let loaded = parse_bytes(&serde_json::to_vec(&value).unwrap(), dir.path()).unwrap();
+        assert_eq!(
+            loaded.state,
+            ManifestState::Unknown("future-prep".to_string())
+        );
+        assert!(!loaded.state.is_terminal());
+        assert_eq!(loaded.state.as_str(), "future-prep");
+        assert_eq!(loaded.projects[0].passdown.state.as_str(), "future-wrap");
+    }
+
+    #[test]
+    fn lifecycle_state_wire_strings_remain_unchanged() {
+        for (state, wire) in [
+            (ManifestState::Preparing, "preparing"),
+            (ManifestState::Ready, "ready"),
+            (ManifestState::Resuming, "resuming"),
+            (ManifestState::Failed, "failed"),
+            (ManifestState::Consumed, "consumed"),
+            (ManifestState::Unknown("future-prep".into()), "future-prep"),
+        ] {
+            let json = serde_json::json!(wire);
+            assert_eq!(serde_json::to_value(&state).unwrap(), json);
+            assert_eq!(
+                serde_json::from_value::<ManifestState>(json).unwrap(),
+                state
+            );
+        }
+        for (state, wire) in [
+            (PassdownState::None, "none"),
+            (PassdownState::Pending, "pending"),
+            (PassdownState::Wrapped, "wrapped"),
+            (PassdownState::Up, "up"),
+            (PassdownState::QuotaPending, "quota-pending"),
+            (PassdownState::QuotaWrapped, "quota-wrapped"),
+            (PassdownState::Unknown("future-wrap".into()), "future-wrap"),
+        ] {
+            let json = serde_json::json!(wire);
+            assert_eq!(serde_json::to_value(&state).unwrap(), json);
+            assert_eq!(
+                serde_json::from_value::<PassdownState>(json).unwrap(),
+                state
+            );
+        }
+        for value in [
+            serde_json::json!(null),
+            serde_json::json!(42),
+            serde_json::json!({"future": true}),
+        ] {
+            assert!(serde_json::from_value::<ManifestState>(value.clone()).is_err());
+            assert!(serde_json::from_value::<PassdownState>(value).is_err());
+        }
+    }
+
+    #[test]
     fn missing_manifest_loads_as_none() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(load(dir.path()).unwrap(), None);
@@ -1784,7 +1911,10 @@ mod tests {
 
         let cases: &[(&str, &[u8])] = &[
             ("empty", b""),
-            ("truncated object", b"{\"schema_version\": 1, \"kind\": \"upgrade-"),
+            (
+                "truncated object",
+                b"{\"schema_version\": 1, \"kind\": \"upgrade-",
+            ),
             ("invalid utf-8", &[0xff, 0xfe, 0x00]),
             ("non-object json", b"[1, 2, 3]"),
             ("missing schema_version", b"{\"kind\": \"upgrade-resume\"}"),
@@ -1793,12 +1923,8 @@ mod tests {
                 b"{\"schema_version\": \"1\", \"kind\": \"upgrade-resume\"}",
             ),
             (
-                "unknown state",
+                "missing required fields with unknown state",
                 br#"{"schema_version":1,"kind":"upgrade-resume","state":"bogus"}"#,
-            ),
-            (
-                "unknown v1 field",
-                br#"{"schema_version":1,"kind":"upgrade-resume","state":"preparing","state_dir":"/tmp","created_at":"2026-12-04T18:00:00+00:00","config_path":"/tmp/config.toml","fleet":{"max_concurrent":1,"halt_owned_by_prep":false},"projects":[],"queue_supported":false,"heavy_slot_queue":[],"unexpected":true}"#,
             ),
         ];
 

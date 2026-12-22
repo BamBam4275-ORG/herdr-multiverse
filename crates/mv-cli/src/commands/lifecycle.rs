@@ -213,10 +213,20 @@ fn sidecar_path(repository: &Path) -> PathBuf {
     repository.join(PASSDOWN_STATE_FILE)
 }
 
-/// Only an absent sidecar is `None`; all other read errors refuse decisions.
+/// Only an absent sidecar is `None`; non-regular files (including symlinks)
+/// and all other read errors refuse decisions.
 pub(crate) fn sidecar_value(repository: &Path) -> io::Result<Option<String>> {
     let path = sidecar_path(repository);
-    match fs::read_to_string(&path) {
+    let result = fs::symlink_metadata(&path).and_then(|metadata| {
+        if !metadata.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "expected a regular file; refusing symlinks and other file types",
+            ));
+        }
+        fs::read_to_string(&path)
+    });
+    match result {
         Ok(text) => Ok(Some(text.trim().to_string())),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(io::Error::new(
@@ -891,7 +901,8 @@ fn snapshot_passdown_state(repository: &Path) -> io::Result<PassdownState> {
         Some("up") => PassdownState::Up,
         Some("quota-pending") => PassdownState::QuotaPending,
         Some("quota-wrapped") => PassdownState::QuotaWrapped,
-        _ => PassdownState::None,
+        Some("none") | None => PassdownState::None,
+        Some(value) => PassdownState::Unknown(value.to_string()),
     })
 }
 
@@ -899,8 +910,17 @@ fn snapshot_passdown_state(repository: &Path) -> io::Result<PassdownState> {
 fn snapshot_project_passdown(
     repository: &Path,
     project: &mut ProjectSnapshot,
-) -> Result<(), String> {
+) -> Result<(), PrepStatus> {
     match snapshot_passdown_state(repository) {
+        Ok(PassdownState::Unknown(value)) => {
+            let message = format!(
+                "unknown passdown state {value:?} at {}; keeping project untouched",
+                sidecar_path(repository).display()
+            );
+            project.passdown.state = PassdownState::Unknown(value);
+            project.failure = Some(message.clone());
+            Err(PrepStatus::Kept(message))
+        }
         Ok(state) => {
             project.passdown.state = state;
             Ok(())
@@ -909,7 +929,7 @@ fn snapshot_project_passdown(
             let message = error.to_string();
             project.passdown.state = PassdownState::None;
             project.failure = Some(message.clone());
-            Err(message)
+            Err(PrepStatus::SidecarError(message))
         }
     }
 }
@@ -1034,6 +1054,31 @@ fn resolve_upgrade_halt(
     }
 }
 
+/// Unknown states can be read for rollback diagnostics, but never authorize
+/// prep retries, close, or recovery, even for projects recorded as closed.
+fn refuse_unknown_states(
+    state_dir: &Path,
+    manifest: &LifecycleManifest,
+    action: &str,
+) -> Result<(), Failure> {
+    let path = manifest_store::manifest_path(state_dir);
+    if let ManifestState::Unknown(value) = &manifest.state {
+        return Err(Failure::Operation(format!(
+            "cannot {action}: lifecycle manifest {} has unknown state {value:?}; keeping projects untouched",
+            path.display()
+        )));
+    }
+    for project in &manifest.projects {
+        if let PassdownState::Unknown(value) = &project.passdown.state {
+            return Err(Failure::Operation(format!(
+                "cannot {action}: lifecycle manifest {} project {:?} has unknown passdown state {value:?}; keeping project untouched",
+                path.display(), project.name
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn check_existing_manifest(state_dir: &Path) -> Result<Option<LifecycleManifest>, Failure> {
     let existing = manifest_store::load(state_dir).map_err(|err| {
         Failure::Operation(format!(
@@ -1041,6 +1086,7 @@ fn check_existing_manifest(state_dir: &Path) -> Result<Option<LifecycleManifest>
         ))
     })?;
     if let Some(ref manifest) = existing {
+        refuse_unknown_states(state_dir, manifest, "run upgrade-prep")?;
         if manifest.state == ManifestState::Resuming {
             return Err(Failure::Operation(
                 "cannot run upgrade-prep: a lifecycle resume is already in progress (manifest state: resuming)"
@@ -1402,9 +1448,9 @@ fn run_upgrade_prep_with(args: &ArgMatches, timeout_arg_id: &str) -> Result<(), 
             rescue_conflicts: Vec::new(),
         });
         statuses.push(PrepStatus::Pending);
-        if let Err(message) = snapshot_project_passdown(path, &mut manifest.projects[idx]) {
-            statuses[idx] = PrepStatus::Kept(message.clone());
-            println!("  {:<LABEL_WIDTH$}KEPT — {message}", project.name);
+        if let Err(status) = snapshot_project_passdown(path, &mut manifest.projects[idx]) {
+            println!("  {:<LABEL_WIDTH$}{}", project.name, status.summary_label());
+            statuses[idx] = status;
             continue;
         }
         if let Some(prior) = prior_manifest
@@ -1498,9 +1544,9 @@ fn run_upgrade_prep_with(args: &ArgMatches, timeout_arg_id: &str) -> Result<(), 
             let (project, ref path) = targets[idx];
             let stop = manifest.projects[idx].prod_stop;
             let needs_stop = stop.requested && !stop.stopped;
-            if let Err(message) = snapshot_project_passdown(path, &mut manifest.projects[idx]) {
-                statuses[idx] = PrepStatus::Kept(message.clone());
-                println!("  {:<LABEL_WIDTH$}KEPT — {message}", project.name);
+            if let Err(status) = snapshot_project_passdown(path, &mut manifest.projects[idx]) {
+                println!("  {:<LABEL_WIDTH$}{}", project.name, status.summary_label());
+                statuses[idx] = status;
                 continue;
             }
             let already_wrapped =
@@ -1531,9 +1577,9 @@ fn run_upgrade_prep_with(args: &ArgMatches, timeout_arg_id: &str) -> Result<(), 
                 flush_stdout();
                 continue;
             }
-            if let Err(message) = snapshot_project_passdown(path, &mut manifest.projects[idx]) {
-                statuses[idx] = PrepStatus::Kept(message.clone());
-                println!("  {:<LABEL_WIDTH$}KEPT — {message}", project.name);
+            if let Err(status) = snapshot_project_passdown(path, &mut manifest.projects[idx]) {
+                println!("  {:<LABEL_WIDTH$}{}", project.name, status.summary_label());
+                statuses[idx] = status;
                 continue;
             }
 
@@ -1627,9 +1673,9 @@ fn run_upgrade_prep_with(args: &ArgMatches, timeout_arg_id: &str) -> Result<(), 
             let (project, ref path) = targets[idx];
             let msg = format!("PASSDOWN.md was not confirmed within {budget_label}");
             statuses[idx] = PrepStatus::TimedOut(msg.clone());
-            if let Err(message) = snapshot_project_passdown(path, &mut manifest.projects[idx]) {
-                statuses[idx] = PrepStatus::Kept(message.clone());
-                println!("  {:<LABEL_WIDTH$}KEPT — {message}", project.name);
+            if let Err(status) = snapshot_project_passdown(path, &mut manifest.projects[idx]) {
+                println!("  {:<LABEL_WIDTH$}{}", project.name, status.summary_label());
+                statuses[idx] = status;
                 continue;
             }
             manifest.projects[idx].failure = Some(format!("TIMEOUT \u{2014} {msg}"));
@@ -1668,11 +1714,11 @@ fn run_upgrade_prep_with(args: &ArgMatches, timeout_arg_id: &str) -> Result<(), 
             Ok(fleet_after) => {
                 for &idx in &wrapped_indices {
                     let (project, ref path) = targets[idx];
-                    if let Err(message) =
+                    if let Err(status) =
                         snapshot_project_passdown(path, &mut manifest.projects[idx])
                     {
-                        statuses[idx] = PrepStatus::Kept(message.clone());
-                        println!("  {:<LABEL_WIDTH$}KEPT — {message}", project.name);
+                        println!("  {:<LABEL_WIDTH$}{}", project.name, status.summary_label());
+                        statuses[idx] = status;
                         continue;
                     }
                     match rescue_lanes_for_upgrade_close(path) {
@@ -1913,6 +1959,7 @@ fn load_resume_manifest(
     else {
         return Ok(None);
     };
+    refuse_unknown_states(state_dir, &manifest, "resume upgrade")?;
     if manifest.state.is_terminal() {
         return Ok(None);
     }
@@ -2426,8 +2473,11 @@ mod tests {
             rescue_reports: Vec::new(),
             rescue_conflicts: Vec::new(),
         });
-        let message =
-            snapshot_project_passdown(&repository, &mut manifest.projects[0]).unwrap_err();
+        let PrepStatus::SidecarError(message) =
+            snapshot_project_passdown(&repository, &mut manifest.projects[0]).unwrap_err()
+        else {
+            panic!("an unreadable sidecar must be a sidecar error");
+        };
         assert!(message.contains("passdown.state unreadable"));
         assert!(message.contains(sidecar_path(&repository).to_str().unwrap()));
         for state in [ManifestState::Preparing, ManifestState::Failed] {
@@ -2443,6 +2493,189 @@ mod tests {
             assert_eq!(error.code(), 1);
             assert!(error.to_string().contains("upgrade prep is incomplete"));
         }
+    }
+
+    fn unknown_state_fixture(root: &Path) -> (Config, PathBuf, PathBuf, LifecycleManifest) {
+        let repository = root.join("project");
+        let state_dir = root.join("state");
+        let config_path = root.join("config.toml");
+        fs::create_dir_all(&repository).unwrap();
+        fs::create_dir_all(manifest_store::lifecycle_dir(&state_dir)).unwrap();
+        write_sidecar(&repository, "wrapped").unwrap();
+        let mut config = test_config();
+        config.projects.insert(
+            "sandbox".to_string(),
+            project("sandbox", repository.to_str().unwrap()),
+        );
+        let mut manifest = LifecycleManifest::new_preparing(
+            state_dir.to_str().unwrap(),
+            config_path.to_str().unwrap(),
+            "2026-12-21T12:00:00Z",
+            FleetSnapshot {
+                max_concurrent: 4,
+                seat_caps: BTreeMap::new(),
+                halt_reason: None,
+                halt_owned_by_prep: false,
+                halt_owner_token: None,
+            },
+        );
+        manifest.state = ManifestState::Ready;
+        manifest.projects.push(
+            serde_json::from_value(serde_json::json!({
+                "name": "sandbox", "path": repository, "hub": false,
+                "was_open": true, "close_order": 10,
+                "passdown": {"state": "wrapped", "path": PASSDOWN_FILE},
+                "prod_stop": {"requested": false, "backup_verified": false, "stopped": false}
+            }))
+            .unwrap(),
+        );
+        manifest_store::save(&state_dir, &manifest).unwrap();
+        assert!(check_existing_manifest(&state_dir).unwrap().is_some());
+        assert!(load_resume_manifest(&config_path, &config, &state_dir)
+            .unwrap()
+            .is_some());
+        (config, config_path, state_dir, manifest)
+    }
+
+    #[test]
+    fn unknown_manifest_states_refuse_prep_and_resume_without_rewriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (config, config_path, state_dir, manifest) = unknown_state_fixture(&root);
+        let path = manifest_store::manifest_path(&state_dir);
+        let mut value = serde_json::to_value(&manifest).unwrap();
+        value["state"] = serde_json::json!("future-resume");
+        let bytes = serde_json::to_vec(&value).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        for error in [
+            check_existing_manifest(&state_dir).unwrap_err(),
+            load_resume_manifest(&config_path, &config, &state_dir).unwrap_err(),
+        ] {
+            assert_eq!(error.code(), 1);
+            let message = error.to_string();
+            assert!(message.contains("future-resume"));
+            assert!(message.contains(path.to_str().unwrap()));
+        }
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(
+            sidecar_value(&root.join("project")).unwrap().as_deref(),
+            Some("wrapped")
+        );
+    }
+
+    #[test]
+    fn unknown_passdown_states_keep_open_and_closed_projects_on_prep_and_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (config, config_path, state_dir, manifest) = unknown_state_fixture(&root);
+        let path = manifest_store::manifest_path(&state_dir);
+        for was_open in [false, true] {
+            for state in ["preparing", "ready", "resuming", "failed", "consumed"] {
+                let mut value = serde_json::to_value(&manifest).unwrap();
+                value["state"] = serde_json::json!(state);
+                value["projects"][0]["was_open"] = serde_json::json!(was_open);
+                value["projects"][0]["passdown"]["state"] = serde_json::json!("future-wrap");
+                let bytes = serde_json::to_vec(&value).unwrap();
+                fs::write(&path, &bytes).unwrap();
+                for error in [
+                    check_existing_manifest(&state_dir).unwrap_err(),
+                    load_resume_manifest(&config_path, &config, &state_dir).unwrap_err(),
+                ] {
+                    assert_eq!(error.code(), 1);
+                    let message = error.to_string();
+                    assert!(message.contains("future-wrap"));
+                    assert!(message.contains("sandbox"));
+                    assert!(message.contains(path.to_str().unwrap()));
+                }
+                assert_eq!(fs::read(&path).unwrap(), bytes);
+                assert_eq!(
+                    sidecar_value(&root.join("project")).unwrap().as_deref(),
+                    Some("wrapped")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_passdown_sidecar_keeps_project_before_recovery_and_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (_, _, _, mut manifest) = unknown_state_fixture(&root);
+        let repository = root.join("project");
+        write_sidecar(&repository, "future-wrap").unwrap();
+        let PrepStatus::Kept(message) =
+            snapshot_project_passdown(&repository, &mut manifest.projects[0]).unwrap_err()
+        else {
+            panic!("an unknown regular-file state must keep the project untouched");
+        };
+        assert!(message.contains("future-wrap"));
+        assert!(message.contains(sidecar_path(&repository).to_str().unwrap()));
+        assert_eq!(
+            manifest.projects[0].passdown.state,
+            PassdownState::Unknown("future-wrap".into())
+        );
+        assert_eq!(
+            manifest.projects[0].failure.as_deref(),
+            Some(message.as_str())
+        );
+        assert_eq!(
+            sidecar_value(&repository).unwrap().as_deref(),
+            Some("future-wrap")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_passdown_is_a_sidecar_error_without_reading_or_changing_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (_, _, _, mut manifest) = unknown_state_fixture(&root);
+        let repository = root.join("project");
+        let sidecar = sidecar_path(&repository);
+        let target = root.join("target.txt");
+        fs::remove_file(&sidecar).unwrap();
+        std::os::unix::fs::symlink(&target, &sidecar).unwrap();
+        write_passdown(&repository, "## STATE\n").unwrap();
+
+        for value in ["untouched", "pending", "wrapped", "up", "quota-wrapped"] {
+            fs::write(&target, value).unwrap();
+            let error = sidecar_value(&repository).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert!(error.to_string().contains(sidecar.to_str().unwrap()));
+            assert!(error.to_string().contains("regular file"));
+            assert!(snapshot_passdown_state(&repository).is_err());
+            let PrepStatus::SidecarError(message) =
+                snapshot_project_passdown(&repository, &mut manifest.projects[0]).unwrap_err()
+            else {
+                panic!("a symlinked sidecar must be a sidecar error, never an unknown state");
+            };
+            assert!(message.contains(sidecar.to_str().unwrap()));
+            assert_eq!(manifest.projects[0].passdown.state, PassdownState::None);
+            assert_eq!(
+                manifest.projects[0].failure.as_deref(),
+                Some(message.as_str())
+            );
+            assert!(PrepStatus::SidecarError(message)
+                .summary_label()
+                .starts_with("FAILED (sidecar)"));
+            assert!(!wrap_confirmed(&repository));
+            assert!(!quota_wrap_confirmed(&repository));
+            assert!(!bring_up_confirmed(&repository));
+            assert!(!sidecar_is(&repository, "up"));
+            assert!(ensure_pending_sidecar(&repository).is_err());
+            assert_eq!(fs::read(&target).unwrap(), value.as_bytes());
+            assert!(fs::symlink_metadata(&sidecar)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+        }
+
+        // A dangling symlink is an error, not an absent sidecar.
+        fs::remove_file(&target).unwrap();
+        let error = sidecar_value(&repository).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains(sidecar.to_str().unwrap()));
+        assert!(!target.exists());
     }
 
     #[test]
