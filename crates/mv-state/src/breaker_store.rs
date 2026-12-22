@@ -6,6 +6,12 @@
 //! Missing state is empty. Existing unreadable or damaged state refuses
 //! admission and mutation so a damaged file cannot remove a fence.
 //!
+//! Same-format readers ignore unknown per-entry fields for admission and keep
+//! them on rewrite. A breaking change must use a new filename (for example,
+//! `breaker-state.v2.json`), never reinterpret `breaker-state.json`, so older
+//! binaries keep reading the old file safely. The store remains a bare map
+//! with no schema version or reserved pool names.
+//!
 //! Tombstone contract (`audit-dispatch-tasks-seats.md` finding 6, which
 //! corrects the plain spec and wins per this task's brief): an **active**
 //! trip may omit `open` entirely for backward compatibility with entries
@@ -514,6 +520,90 @@ mod tests {
             reloaded["chatgpt"].extra.get("future_field"),
             Some(&Value::from(42))
         );
+    }
+
+    #[test]
+    fn unknown_fields_survive_locked_rewrite_without_changing_other_known_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = store_path(&root);
+        let mut expected = serde_json::json!({
+            "chatgpt": {
+                "tripped_at": "2026-11-02T12:00:00+00:00",
+                "trip_count": 2,
+                "manual": true,
+                "future_field": {"items": [null, true, 42, "value"]}
+            }
+        });
+        fs::write(&path, serde_json::to_vec(&expected).unwrap()).unwrap();
+        let before = load(&root).unwrap();
+        assert_eq!(
+            before["chatgpt"].tripped_at.as_deref(),
+            Some("2026-11-02T12:00:00+00:00")
+        );
+        assert_eq!(before["chatgpt"].trip_count, Some(2));
+        assert_eq!(before["chatgpt"].manual, Some(true));
+        assert_eq!(before["chatgpt"].open, None);
+        assert_eq!(
+            before["chatgpt"].extra["future_field"],
+            expected["chatgpt"]["future_field"]
+        );
+
+        with_locked(&root, |map| {
+            map.get_mut("chatgpt").unwrap().trip_count = Some(3);
+        })
+        .unwrap();
+        expected["chatgpt"]["trip_count"] = Value::from(3);
+        let actual: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(actual, expected);
+        let mut after = load(&root).unwrap();
+        assert_eq!(after["chatgpt"].trip_count, Some(3));
+        after.get_mut("chatgpt").unwrap().trip_count = Some(2);
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn existing_bare_map_loads_and_saves_without_changing_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = store_path(&root);
+        let bytes = br#"{
+  "chatgpt": {
+    "tripped_at": "2026-11-02T12:00:00+00:00"
+  },
+  "claude": {
+    "close_reason": "manual reset",
+    "closed_at": "2026-11-02T13:00:00+00:00",
+    "open": false
+  }
+}
+"#;
+        fs::write(&path, bytes).unwrap();
+        let map = load(&root).unwrap();
+        assert_eq!(
+            map,
+            BreakerMap::from([
+                (
+                    "chatgpt".into(),
+                    BreakerEntry {
+                        tripped_at: Some("2026-11-02T12:00:00+00:00".into()),
+                        ..Default::default()
+                    }
+                ),
+                (
+                    "claude".into(),
+                    BreakerEntry {
+                        close_reason: Some("manual reset".into()),
+                        closed_at: Some("2026-11-02T13:00:00+00:00".into()),
+                        open: Some(false),
+                        ..Default::default()
+                    }
+                )
+            ])
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        save(&root, &map).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), bytes);
     }
 
     #[test]
