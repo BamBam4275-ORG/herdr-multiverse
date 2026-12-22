@@ -9,6 +9,20 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.77] - 2026-12-22
+
+### Fixed
+
+- CLI: `add` and `new` preserve an existing config directory's permissions
+  while creating missing config directories at mode `0700`.
+- Config: migration conflicts distinguish role keys from `roles_allowed`
+  array elements and explain how to resolve each without assuming which
+  value the operator wants to keep.
+- Codex and Grok trust updates preserve symlink target modes and leave their
+  parent directory permissions unchanged. Non-regular or foreign-owned
+  symlink targets are refused before reading or locking, and Grok holds both
+  the seat and canonical target locks.
+
 ## [0.1.76] - 2026-12-22
 
 ### Fixed
