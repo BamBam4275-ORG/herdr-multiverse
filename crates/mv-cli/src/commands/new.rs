@@ -131,15 +131,7 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
     let lock = if dry_run {
         None
     } else {
-        let mut lock_path = config_path.as_os_str().to_owned();
-        lock_path.push(".lock");
-        Some(
-            mv_core::lock::acquire_default(Path::new(&lock_path), "config add").map_err(
-                |error| {
-                    Failure::AccountSelection(format!("{error}; retry when the other add finishes"))
-                },
-            )?,
-        )
+        Some(super::add::lock_config(&config_path)?)
     };
     let config = mv_config::load::load_config(&config_path).map_err(|error| {
         print_config_load_error(&error.to_string());
@@ -275,6 +267,47 @@ codex = \"m\"
         }
         argv.extend(["--seat".to_owned(), "seat".to_owned()]);
         crate::args::command().try_get_matches_from(argv).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_preserves_existing_config_directory_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use super::super::add::{registration_expected, REGISTRATION_FIXTURE};
+
+        let _herdr = crate::commands::worktrees::herdr_env::HerdrEnvGuard::unreachable();
+        let dir = mv_core::test_support::private_tempdir();
+        let parent = dir.path().join("config");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let parent = std::fs::canonicalize(parent).unwrap();
+        let config = parent.join("config.toml");
+        std::fs::write(&config, REGISTRATION_FIXTURE).unwrap();
+        let config = std::fs::canonicalize(config).unwrap();
+        let project = dir.path().join("new.repo");
+        let args = registration_args("new", &config, &project);
+
+        run(args.subcommand_matches("new").unwrap()).unwrap();
+
+        assert_eq!(
+            std::fs::metadata(&parent).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            std::fs::metadata(parent.join("config.toml.lock"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert!(has_commits(&project), "new must finish git initialization");
+        let canonical = std::fs::canonicalize(&project).unwrap();
+        assert_eq!(
+            std::fs::read(&config).unwrap(),
+            registration_expected(REGISTRATION_FIXTURE, &canonical, true).as_bytes()
+        );
     }
 
     #[test]

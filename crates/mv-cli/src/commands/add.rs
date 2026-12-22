@@ -126,7 +126,28 @@ pub(crate) fn register(
 pub(crate) fn lock_config(config_path: &Path) -> Result<mv_core::lock::LockGuard, Failure> {
     let mut lock_path = config_path.as_os_str().to_owned();
     lock_path.push(".lock");
-    mv_core::lock::acquire_default(Path::new(&lock_path), "config add").map_err(|error| {
+    let lock_path = Path::new(&lock_path);
+    mv_core::lock::acquire_with(
+        lock_path,
+        "config add",
+        mv_core::lock::LOCK_ACQUIRE_TIMEOUT,
+        || {
+            if let Some(parent) = lock_path.parent() {
+                // Set the mode at creation so an existing operator-owned
+                // directory keeps its permissions, including after a race.
+                let mut builder = std::fs::DirBuilder::new();
+                builder.recursive(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                builder.create(parent)?;
+            }
+            mv_core::lock::open_lock_file(lock_path)
+        },
+    )
+    .map_err(|error| {
         Failure::AccountSelection(format!("{error}; retry when the other add finishes"))
     })
 }
@@ -554,6 +575,73 @@ scout = [\"seat\"]\n{marker}{tail}",
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_config_preserves_existing_directory_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = mv_core::test_support::private_tempdir();
+        let parent = dir.path().join("config");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let parent = std::fs::canonicalize(parent).unwrap();
+        let config_path = parent.join("config.toml");
+        std::fs::write(&config_path, REGISTRATION_FIXTURE).unwrap();
+        let config_path = std::fs::canonicalize(config_path).unwrap();
+
+        let _lock = lock_config(&config_path).unwrap();
+
+        assert_eq!(
+            std::fs::metadata(&parent).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            std::fs::metadata(parent.join("config.toml.lock"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::read_to_string(config_path).unwrap(),
+            REGISTRATION_FIXTURE
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_config_creates_private_missing_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = mv_core::test_support::private_tempdir();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let parent = root.join("config");
+        assert!(!parent.exists());
+
+        let lock = lock_config(&parent.join("config.toml")).unwrap();
+
+        assert_eq!(std::fs::canonicalize(&parent).unwrap(), parent);
+        assert_eq!(
+            std::fs::metadata(&parent).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(parent.join("config.toml.lock"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        drop(lock);
+        let _lock = lock_config(&parent.join("config.toml")).unwrap();
+        assert_eq!(
+            std::fs::metadata(&parent).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
 
     #[test]
     fn register_preserves_combined_fixture_bytes() {

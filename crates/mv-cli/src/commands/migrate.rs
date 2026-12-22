@@ -1281,31 +1281,34 @@ roles_allowed = [ \"librarian\",   \"builder\" ] # odd spacing\n\n\
 
     #[test]
     fn conflicting_global_keys_refuse_with_exact_message_and_unchanged_files() {
-        for (conflict, old, new) in [
+        for (conflict, message) in [
             (
                 "[roles.fixer]\n[roles.builder]\n",
-                "roles.fixer",
-                "roles.builder",
+                "both roles.fixer and roles.builder are set; remove roles.fixer and rerun (keep the value you want under roles.builder)",
             ),
             (
                 "roles = { fixer = {}, builder = {} }\n",
-                "roles.fixer",
-                "roles.builder",
+                "both roles.fixer and roles.builder are set; remove roles.fixer and rerun (keep the value you want under roles.builder)",
             ),
             (
                 "roles.fixer.write_scope = 'declared'\nroles.builder.write_scope = 'declared'\n",
-                "roles.fixer",
-                "roles.builder",
+                "both roles.fixer and roles.builder are set; remove roles.fixer and rerun (keep the value you want under roles.builder)",
             ),
             (
                 "[projects.alpha.chains]\nfixer = ['a']\nbuilder = ['b']\n",
-                "projects.alpha.chains.fixer",
-                "projects.alpha.chains.builder",
+                "both projects.alpha.chains.fixer and projects.alpha.chains.builder are set; remove projects.alpha.chains.fixer and rerun (keep the value you want under projects.alpha.chains.builder)",
             ),
             (
                 "[accounts.local]\nroles_allowed = ['fixer', 'builder']\n",
-                "accounts.local.roles_allowed.fixer",
-                "accounts.local.roles_allowed.builder",
+                "accounts.local.roles_allowed lists both \"fixer\" and \"builder\"; remove \"fixer\" and rerun",
+            ),
+            (
+                "accounts.local.roles_allowed = ['fixer', 'builder']\n",
+                "accounts.local.roles_allowed lists both \"fixer\" and \"builder\"; remove \"fixer\" and rerun",
+            ),
+            (
+                "accounts = { local = { roles_allowed = ['fixer', 'builder'] } }\n",
+                "accounts.local.roles_allowed lists both \"fixer\" and \"builder\"; remove \"fixer\" and rerun",
             ),
         ] {
             for flag in [None, Some("--dry-run"), Some("--backup")] {
@@ -1319,10 +1322,7 @@ roles_allowed = [ \"librarian\",   \"builder\" ] # odd spacing\n\n\
                 let error = run(&matches(&argv), &mut out).unwrap_err();
 
                 assert_eq!(error.code(), 1, "{error}");
-                assert_eq!(error.to_string(), format!(
-                    "{}: both {old} and {new} are set; remove {old} (its value is ignored) and rerun",
-                    path.display()
-                ));
+                assert_eq!(error.to_string(), format!("{}: {message}", path.display()));
                 assert!(out.is_empty());
                 assert_eq!(fs::read_to_string(&path).unwrap(), conflict);
                 assert_eq!(inode(&path), before);
@@ -1353,7 +1353,7 @@ roles_allowed = [ \"librarian\",   \"builder\" ] # odd spacing\n\n\
 
             assert_eq!(error.code(), 1);
             assert_eq!(error.to_string(), format!(
-                "{}: both chains.fixer and chains.builder are set; remove chains.fixer (its value is ignored) and rerun",
+                "{}: both chains.fixer and chains.builder are set; remove chains.fixer and rerun (keep the value you want under chains.builder)",
                 fx.second.display()
             ));
             assert!(out.is_empty());
@@ -1496,7 +1496,7 @@ roles_allowed = [ \"librarian\",   \"builder\" ] # odd spacing\n\n\
         let error = mv_config::migrate::migrate_file(&path).unwrap_err();
 
         assert_eq!(error.to_string(), format!(
-            "{}: both roles.fixer and roles.builder are set; remove roles.fixer (its value is ignored) and rerun",
+            "{}: both roles.fixer and roles.builder are set; remove roles.fixer and rerun (keep the value you want under roles.builder)",
             path.display()
         ));
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
