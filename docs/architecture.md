@@ -141,6 +141,13 @@ skips damaged lines; a genuinely unreadable history still refuses
 cancellation. The queue drain's already-started check reads history the
 same way: damaged lines are skipped, and an unreadable log keeps the ticket
 queued with that refusal as its visible skip reason.
+If a ticket's project is no longer configured, the drain also leaves it waiting
+and records ``project <name> is not configured; restore it in the config or run
+`multiverse queue cancel <task-id>` to remove the ticket`` as its skip reason.
+`queue` lists that reason. Restoring the project makes the ticket eligible on
+the next drain; `queue cancel <task-id>` still removes it without checking
+history and prints a note saying so. Closed-card and already-started tickets
+are still dropped.
 Grant card selection and notices, reset targeting, scratch ownership, and
 task correction also refuse unknown history rather than infer an absent
 record. See the [admission and lookup readers][routing-decisions],

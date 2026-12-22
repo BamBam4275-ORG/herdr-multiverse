@@ -257,10 +257,10 @@ pub enum Probe {
     /// It would start now.
     Ready,
     /// Leave it queued, without blocking later tickets: no seat in its
-    /// frozen chain or pin has room, or its pool is full.
+    /// frozen chain or pin has room, its pool is full, or its project is
+    /// not configured.
     Skip(String),
-    /// Remove it without starting: its card is closed, or its project left
-    /// the config.
+    /// Remove it without starting: its card is closed.
     Drop(String),
 }
 

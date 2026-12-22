@@ -208,7 +208,7 @@ fn cancel_from_store(
         .filter(|ticket| !config.projects.contains_key(&ticket.project))
         .map(|ticket| {
             format!(
-                "project {} is no longer configured; removed the ticket without checking its history (the drain would drop it too)",
+                "project {} is no longer configured; removed the ticket without checking its history",
                 ticket.project
             )
         });
@@ -615,12 +615,21 @@ mod tests {
 
     #[test]
     fn cancel_removes_an_unconfigured_ticket_project_with_note_and_exit_zero() {
+        use std::os::unix::fs::PermissionsExt;
+
         let _env = crate::commands::worktrees::herdr_env::lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let config = config_with_project(&root);
         // Unrelated unreadable history must not prevent removing this ticket.
         std::fs::create_dir_all(root.join(".multiverse/routing.log")).unwrap();
+        for dir in [
+            root.clone(),
+            root.join(".multiverse"),
+            root.join(".multiverse/routing.log"),
+        ] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         let store = QueueStore::new(&root.join("state"));
         let task = "20261209-builder-aaaaaa";
         enqueue_ticket(&store, task, "unknown");
@@ -633,7 +642,7 @@ mod tests {
         );
         assert_eq!(
             result.unwrap().as_deref(),
-            Some("project unknown is no longer configured; removed the ticket without checking its history (the drain would drop it too)")
+            Some("project unknown is no longer configured; removed the ticket without checking its history")
         );
         assert!(store.snapshot().unwrap().waiting.is_empty());
     }
