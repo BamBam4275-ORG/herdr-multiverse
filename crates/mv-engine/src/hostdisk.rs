@@ -115,6 +115,15 @@ pub struct DiskReport {
     pub notice_sent: bool,
 }
 
+fn claude_temp_root(uid: u32) -> PathBuf {
+    let base = if cfg!(target_os = "macos") {
+        "/private/tmp"
+    } else {
+        "/tmp"
+    };
+    Path::new(base).join(format!("claude-{uid}"))
+}
+
 /// Once per host pass, including while halted: an exhausted disk is still
 /// actionable when dispatch is paused. Dry-run probes but never sends mail.
 pub fn sweep_report(config: &Config, apply: bool, now: OffsetDateTime) -> Vec<String> {
@@ -126,7 +135,7 @@ pub fn sweep_report(config: &Config, apply: bool, now: OffsetDateTime) -> Vec<St
         apply,
         now,
         &home,
-        Path::new("/private/tmp/claude-501"),
+        &claude_temp_root(mv_core::proc::current_uid()),
         &mut dockerreport::host_probe,
     )
 }
@@ -533,6 +542,34 @@ pub fn stale_temp_report_with(
     is_open: &mut impl FnMut(&Path) -> bool,
     scan_budget: Duration,
 ) -> Vec<String> {
+    stale_temp_report_for_uid_with(
+        mv_core::proc::current_uid(),
+        config,
+        recorded_tasks,
+        now,
+        tmpdir,
+        private_tmp,
+        running_worktrees,
+        size_kb,
+        is_open,
+        scan_budget,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stale_temp_report_for_uid_with(
+    uid: u32,
+    config: &Config,
+    recorded_tasks: &BTreeMap<String, String>,
+    now: OffsetDateTime,
+    tmpdir: Option<&Path>,
+    private_tmp: Option<&Path>,
+    running_worktrees: &[PathBuf],
+    size_kb: &mut impl FnMut(&Path) -> Option<u64>,
+    is_open: &mut impl FnMut(&Path) -> bool,
+    scan_budget: Duration,
+) -> Vec<String> {
+    let claude_root = claude_temp_root(uid);
     let Some(hub_path) = hub_project_path(config) else {
         return Vec::new();
     };
@@ -595,7 +632,7 @@ pub fn stale_temp_report_with(
                 partial = true;
                 break;
             }
-            if candidate.file_name().and_then(|n| n.to_str()) == Some("claude-501") {
+            if candidate.file_name() == claude_root.file_name() {
                 last_finished = Some(candidate.to_string_lossy().into_owned());
                 continue;
             }
@@ -1118,6 +1155,47 @@ mod tests {
 
     fn df(available_gb: u32) -> String {
         format!("Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/fake 104857600 1048576 {} 1% /test mount\n", u64::from(available_gb) * (1 << 20))
+    }
+
+    #[test]
+    fn claude_temp_root_uses_the_uid_and_platform_temp_directory() {
+        let expected = if cfg!(target_os = "macos") {
+            "/private/tmp/claude-4242"
+        } else {
+            "/tmp/claude-4242"
+        };
+        assert_eq!(claude_temp_root(4242), PathBuf::from(expected));
+    }
+
+    #[test]
+    fn sweep_report_uses_the_injected_claude_temp_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let root = claude_temp_root(4242);
+        let tmp = dir.path().join(root.file_name().unwrap());
+        let own_cache = tmp.join("cache");
+        let other_cache = dir.path().join("claude-4343/cache");
+        std::fs::create_dir_all(&own_cache).unwrap();
+        std::fs::create_dir_all(&other_cache).unwrap();
+        let mut sized = Vec::new();
+        let lines = sweep_report_with(
+            &config,
+            false,
+            OffsetDateTime::UNIX_EPOCH,
+            dir.path(),
+            &tmp,
+            &mut |program, args| match (program, args) {
+                ("df", _) => Some(df(10)),
+                ("du", ["-sh", path]) => {
+                    sized.push(PathBuf::from(path));
+                    Some("1.5G cache\n".into())
+                }
+                _ => panic!("unexpected probe {program} {args:?}"),
+            },
+        );
+        assert!(sized.contains(&own_cache));
+        assert!(!sized.contains(&other_cache));
+        assert!(lines.contains(&format!("disk: {} 1.5G", own_cache.display())));
     }
 
     #[test]
@@ -1897,6 +1975,50 @@ mod tests {
         std::fs::write(cache_dir.join("README"), GO_CACHE_README).unwrap();
         backdate(&cache_dir, 3);
         cache_dir
+    }
+
+    #[test]
+    fn stale_temp_report_skips_only_the_injected_users_claude_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = stale_config(dir.path());
+        let private_tmp = dir.path().join("private_tmp");
+        let own_cache = plant_stale_go_cache(&private_tmp, "claude-4242");
+        let other_cache = plant_stale_go_cache(&private_tmp, "claude-4343");
+        let recorded = BTreeMap::from([
+            ("claude-4242".into(), "sandbox".into()),
+            ("claude-4343".into(), "sandbox".into()),
+        ]);
+        let mut sized = Vec::new();
+        let mut opened = Vec::new();
+        let lines = stale_temp_report_for_uid_with(
+            4242,
+            &config,
+            &recorded,
+            mv_core::time::now_utc(),
+            None,
+            Some(&private_tmp),
+            &[],
+            &mut |path| {
+                sized.push(path.to_path_buf());
+                Some(6_000_000)
+            },
+            &mut |path| {
+                opened.push(path.to_path_buf());
+                false
+            },
+            STALE_TEMP_SCAN_BUDGET,
+        );
+        assert_eq!(sized, [other_cache.clone()]);
+        assert_eq!(opened, [other_cache.clone()]);
+        assert_eq!(
+            lines,
+            [format!(
+                "sandbox: stale temp {:.1} GB — claude-4343",
+                6_000_000.0 / (1024.0 * 1024.0)
+            )]
+        );
+        assert!(own_cache.is_dir());
+        assert!(other_cache.is_dir());
     }
 
     #[test]
