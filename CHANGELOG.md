@@ -9,6 +9,19 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.75] - 2026-12-22
+
+### Fixed
+
+- Queue telemetry now rotates before an append when the current file exceeds
+  4 MiB, retaining one previous generation. Waiting tickets keep their archived
+  skip reasons in queue listings and avoid duplicate unchanged-skip events after
+  rotation. Damaged lines in either generation are skipped with a warning;
+  historical wait and ETA samples use only the current file.
+- Queue telemetry quarantines torn tails before rotation so archived events
+  remain readable. A non-regular `telemetry.jsonl.1` is left untouched with a
+  warning while events continue appending to the current file.
+
 ## [0.1.74] - 2026-12-22
 
 ### Changed
