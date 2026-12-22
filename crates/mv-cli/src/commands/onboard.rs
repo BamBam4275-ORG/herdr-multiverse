@@ -607,7 +607,7 @@ fn run_with(
         // both the whole-file write and the first-project append so neither
         // deadlocks nor leaves a gap for another writer to interleave.
         let lock_target = canonical_config_path_for_lock(&config_path)?;
-        let lock = add::lock_config(&lock_target)?;
+        let lock = lock_config(&lock_target)?;
 
         let (latest, latest_text) = split_existing(read_existing_text(&config_path)?);
         if !merge && latest.is_some() {
@@ -1563,8 +1563,26 @@ fn role_effort(role: Role) -> Option<&'static str> {
     }
 }
 
+// The parent already exists here. Use add's same sidecar without the
+// directory chmod performed by acquire_default, which would change an
+// operator-owned config directory even if write_config leaves it alone.
+fn lock_config(config_path: &Path) -> Result<mv_core::lock::LockGuard, Failure> {
+    let mut lock_path = config_path.as_os_str().to_os_string();
+    lock_path.push(".lock");
+    let lock_path = Path::new(&lock_path);
+    mv_core::lock::acquire_with(
+        lock_path,
+        "config add",
+        mv_core::lock::LOCK_ACQUIRE_TIMEOUT,
+        || mv_core::lock::open_lock_file(lock_path),
+    )
+    .map_err(|error| {
+        Failure::AccountSelection(format!("{error}; retry when the other add finishes"))
+    })
+}
+
 fn write_config(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent().filter(|parent| !parent.exists()) {
         std::fs::create_dir_all(parent).map_err(|error| {
             Failure::Operation(format!("could not create {}: {error}", parent.display()))
         })?;
@@ -2027,13 +2045,13 @@ fn add_first_project(
                 config_path.display()
             ))
         })?;
-        Some(add::lock_config(&resolved)?)
+        Some(lock_config(&resolved)?)
     };
     add_first_project_locked(options, config_path, config, path, name, write_chains, out)
 }
 
 /// Register onboard's first project while the caller already holds
-/// `add::lock_config` (or during `--dry-run`, which writes nothing).
+/// the config sidecar (or during `--dry-run`, which writes nothing).
 fn add_first_project_locked(
     options: &Options,
     config_path: &Path,
@@ -2134,7 +2152,7 @@ mod tests {
         fn new() -> Self {
             // `HerdrEnvGuard::unreachable` already holds `herdr_env::lock()`.
             let herdr = HerdrEnvGuard::unreachable();
-            let dir = tempfile::tempdir().unwrap();
+            let dir = mv_core::test_support::private_tempdir();
             let previous_home = std::env::var_os("HOME");
             let previous_state = std::env::var_os("MULTIVERSE_STATE_DIR");
             let previous_config = std::env::var_os("MULTIVERSE_CONFIG");
@@ -4305,5 +4323,62 @@ grok = \"<<PLACEHOLDER: grok model id for the fast/cheap tier>>\" } # inline tab
             .mode();
         assert_eq!(mode & 0o777, 0o700);
         assert!(backups(config.parent().unwrap()).is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn onboard_keeps_an_existing_config_parent_at_mode_0755() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for merge in [false, true] {
+            let env = Env::new();
+            let parent = env.dir.path().join("existing");
+            fs::create_dir(&parent).unwrap();
+            fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+            let config = parent.join("config.toml");
+            if merge {
+                fs::write(&config, HAND_KEPT).unwrap();
+            }
+
+            run_onboard(&[
+                "onboard",
+                "--non-interactive",
+                "--yes",
+                "--config",
+                config.to_str().unwrap(),
+            ])
+            .unwrap();
+
+            assert!(fs::read_to_string(&config)
+                .unwrap()
+                .contains("[accounts.claude-personal]"));
+            assert_eq!(
+                fs::metadata(&parent).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn write_config_creates_only_new_parents_at_mode_0700() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = mv_core::test_support::private_tempdir();
+        let parent = root.path().join("new");
+        let config = parent.join("config.toml");
+        write_config(&config, b"# new\n").unwrap();
+        assert_eq!(
+            fs::metadata(&parent).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+        write_config(&config, b"# edited\n").unwrap();
+        assert_eq!(
+            fs::metadata(&parent).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(fs::read(&config).unwrap(), b"# edited\n");
     }
 }

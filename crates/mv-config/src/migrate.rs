@@ -28,7 +28,7 @@ use toml_edit::{DocumentMut, Item, Key, TableLike, Value};
 use crate::error::ConfigError;
 use crate::roles::Role;
 
-/// One renamed key: where it was, and what it became.
+/// One retired/current name pair and its location in the document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoleKeyRename {
     /// The table that held the key, e.g. `"roles"` or
@@ -36,26 +36,43 @@ pub struct RoleKeyRename {
     pub location: String,
     /// The retired key or role name, exactly as it was on disk.
     pub old_key: String,
-    /// The current key or role name it was rewritten to.
+    /// The current spelling corresponding to the retired key or name.
     pub new_key: String,
 }
 
-/// What [`migrate_role_keys`] did. Empty means the document already
-/// used only current role keys — a no-op migration is not an error,
-/// since re-running the migrator against an already-migrated file (or
+/// What [`migrate_role_keys`] did and any conflicts it found. Empty means
+/// the document already used only current role keys. A no-op migration is
+/// not an error, since re-running the migrator against an already-migrated file (or
 /// one that never had the old keys) must be safe (`architecture.md`
 /// calls this "one-shot", not "run exactly once ever").
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MigrationReport {
     /// Every rewrite this run made, in the order they were found.
     pub renames: Vec<RoleKeyRename>,
+    /// Retired/current pairs both present, left untouched for the operator.
+    pub conflicts: Vec<RoleKeyRename>,
 }
 
 impl MigrationReport {
-    /// True when nothing was rewritten — see this struct's own doc for
-    /// why that is a normal, non-error outcome.
+    /// True when nothing needs rewriting or conflict resolution.
     pub fn is_empty(&self) -> bool {
-        self.renames.is_empty()
+        self.renames.is_empty() && self.conflicts.is_empty()
+    }
+
+    /// Refuse publication when both spellings are present, naming the
+    /// file and the fully qualified names the operator must resolve.
+    pub fn ensure_no_conflicts(&self, path: &Path) -> Result<(), ConfigError> {
+        if let Some(conflict) = self.conflicts.first() {
+            let old = format!("{}.{}", conflict.location, conflict.old_key);
+            let new = format!("{}.{}", conflict.location, conflict.new_key);
+            return Err(ConfigError::at(
+                path,
+                format!(
+                    "both {old} and {new} are set; remove {old} (its value is ignored) and rerun"
+                ),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -78,7 +95,8 @@ impl MigrationReport {
 /// which silently reordered every sibling declared after it on every
 /// run). Regular tables, inline tables and dotted keys are supported at
 /// every schema level above. A key already spelled the current way is left alone, so
-/// running this twice is a no-op the second time.
+/// running this twice is a no-op the second time. Both spellings present
+/// are reported as conflicts; callers must refuse publication until resolved.
 pub fn migrate_role_keys(doc: &mut DocumentMut) -> MigrationReport {
     let mut report = MigrationReport::default();
 
@@ -123,15 +141,21 @@ fn rename_role_keys_in(item: &mut Item, location: &str, report: &mut MigrationRe
     let Some(table) = item.as_table_like_mut() else {
         return;
     };
-    // Decide the renames first, exactly as before: a retired key with
-    // no current-spelling sibling already present gets renamed; one
-    // that does (a half-done hand edit) is left alone for a human to
-    // resolve.
+    // A half-migrated pair is a conflict, never an implicit choice of
+    // which value wins. Leave that pair untouched for the operator.
     let mut rename_for: BTreeMap<String, &'static str> = BTreeMap::new();
     for role in Role::ALL {
         let old = role.legacy_config_key();
         let new = role.config_key();
-        if old == new || !table.contains_key(old) || table.contains_key(new) {
+        if old == new || !table.contains_key(old) {
+            continue;
+        }
+        if table.contains_key(new) {
+            report.conflicts.push(RoleKeyRename {
+                location: location.to_string(),
+                old_key: old.to_string(),
+                new_key: new.to_string(),
+            });
             continue;
         }
         rename_for.insert(old.to_string(), new);
@@ -197,8 +221,8 @@ fn rename_role_keys_in(item: &mut Item, location: &str, report: &mut MigrationRe
 ///
 /// Mirrors [`rename_role_keys_in`]'s two guards: a role whose name did
 /// not change (`council`) is skipped, and an array already carrying
-/// both spellings is left alone rather than guessed at — a human
-/// needs to resolve that by hand, same as a half-renamed table would.
+/// both spellings is reported as a conflict and left alone for the
+/// operator, the same as a half-renamed table.
 fn rename_roles_allowed_values_in(
     account: &mut dyn TableLike,
     account_name: &str,
@@ -221,6 +245,13 @@ fn rename_roles_allowed_values_in(
         let has_new_already =
             (0..array.len()).any(|i| array.get(i).and_then(Value::as_str) == Some(new));
         if has_new_already {
+            if array.iter().any(|value| value.as_str() == Some(old)) {
+                report.conflicts.push(RoleKeyRename {
+                    location: location.clone(),
+                    old_key: old.to_string(),
+                    new_key: new.to_string(),
+                });
+            }
             continue;
         }
         for i in 0..array.len() {
@@ -282,6 +313,7 @@ fn plan_pre_rename_source(
         .map_err(|e| ConfigError::at(path, format!("malformed TOML: {e}")))?;
 
     let report = migrate_role_keys(&mut doc);
+    report.ensure_no_conflicts(path)?;
     if report.is_empty() {
         return Ok((report, None));
     }
@@ -389,13 +421,39 @@ const BACKUP_EXISTS: &str =
 /// transaction journal. Recover using the per-file backups. Advisory locks
 /// do not exclude arbitrary external writers or close every filesystem race.
 pub fn write_rewrites(rewrites: &[Rewrite]) -> Result<(), ConfigError> {
-    write_rewrites_with(rewrites, |_| {}, mv_core::atomic::write_atomic_with_mode)
+    write_rewrites_validated(rewrites, |_| Ok(()))
 }
 
+/// [`write_rewrites`] with caller validation immediately before each backup
+/// and publication, under the target locks. A validation failure rolls back
+/// earlier writes. Migration callers can use
+/// [`crate::load::validate_role_key_rewrite`] without loading settings or rosters.
+pub fn write_rewrites_validated(
+    rewrites: &[Rewrite],
+    validate: impl FnMut(&Rewrite) -> Result<(), ConfigError>,
+) -> Result<(), ConfigError> {
+    write_rewrites_validated_with(
+        rewrites,
+        |_| {},
+        mv_core::atomic::write_atomic_with_mode,
+        validate,
+    )
+}
+
+#[cfg(test)]
 fn write_rewrites_with(
+    rewrites: &[Rewrite],
+    before_commit: impl FnMut(usize),
+    write: impl FnMut(&Path, &[u8], u32) -> std::io::Result<()>,
+) -> Result<(), ConfigError> {
+    write_rewrites_validated_with(rewrites, before_commit, write, |_| Ok(()))
+}
+
+fn write_rewrites_validated_with(
     rewrites: &[Rewrite],
     mut before_commit: impl FnMut(usize),
     mut write: impl FnMut(&Path, &[u8], u32) -> std::io::Result<()>,
+    mut validate: impl FnMut(&Rewrite) -> Result<(), ConfigError>,
 ) -> Result<(), ConfigError> {
     // Deterministic ordering prevents two overlapping transactions from
     // waiting on one another's locks. Reentrant locks also support callers
@@ -434,7 +492,9 @@ fn write_rewrites_with(
 
     for (i, rewrite) in rewrites.iter().enumerate() {
         before_commit(i);
-        let result = verify_original(rewrite).and_then(|()| create_backup(rewrite));
+        let result = verify_original(rewrite)
+            .and_then(|()| validate(rewrite))
+            .and_then(|()| create_backup(rewrite));
         if let Err(error) = result {
             let failures = roll_back(&rewrites[..i], &mut write);
             return Err(with_rollback_note(error, i, &failures));
@@ -778,7 +838,7 @@ mod tests {
     }
 
     #[test]
-    fn inline_tables_keep_collisions_and_unrelated_retired_words_untouched() {
+    fn inline_tables_report_conflicts_and_keep_unrelated_retired_words_untouched() {
         for input in [
             "roles = { fixer = {}, builder = {} }\n",
             "chains = { fixer = ['a'], builder = ['b'] }\n",
@@ -788,7 +848,11 @@ mod tests {
             "roles = { builder = { models = { fixer = 'fixer' } } }\nnotes = { fixer = 'fixer' }\n",
         ] {
             let mut doc: DocumentMut = input.parse().unwrap();
-            assert!(migrate_role_keys(&mut doc).is_empty(), "{input}");
+            let report = migrate_role_keys(&mut doc);
+            assert!(report.renames.is_empty(), "{input}");
+            let has_conflict = !input.starts_with("roles = { builder =");
+            assert_eq!(report.conflicts.len(), usize::from(has_conflict), "{input}");
+            assert_eq!(report.is_empty(), !has_conflict, "{input}");
             assert_eq!(doc.to_string(), input);
         }
     }
@@ -859,12 +923,15 @@ effort = "medium"
     }
 
     #[test]
-    fn roles_allowed_with_both_spellings_present_is_left_alone() {
+    fn roles_allowed_with_both_spellings_present_reports_a_conflict() {
         let input = "[accounts.local]\nroles_allowed = [\"fixer\", \"builder\"]\n";
         let mut doc: DocumentMut = input.parse().unwrap();
         let report = migrate_role_keys(&mut doc);
 
-        assert!(report.is_empty());
+        assert!(!report.is_empty());
+        assert!(report.renames.is_empty());
+        assert_eq!(report.conflicts.len(), 1);
+        assert_eq!(report.conflicts[0].location, "accounts.local.roles_allowed");
         assert!(doc
             .to_string()
             .contains("roles_allowed = [\"fixer\", \"builder\"]"));

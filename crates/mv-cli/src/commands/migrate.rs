@@ -21,8 +21,11 @@
 //! unloadable after cutover, since `roster.rs` refuses a retired role
 //! key the same way the global config does. Each roster gets its own
 //! timestamped backup and its own atomic write. Every file and backup path
-//! is checked before the first write; reported write errors trigger rollback
-//! attempts (`mv_config::migrate::write_rewrites`). Interruption between
+//! is checked before the first write; each edited file must parse as TOML and
+//! contain no retired role keys. Incomplete settings can still be migrated.
+//! Conflicting old/new spellings refuse with exit 1.
+//! Reported write errors trigger rollback
+//! attempts (`mv_config::migrate::write_rewrites_validated`). Interruption between
 //! files can leave a partial run requiring manual recovery from backups.
 //! A symlinked config or roster stays a symlink; its target receives the migrated bytes.
 
@@ -34,10 +37,10 @@ use clap::ArgMatches;
 use toml_edit::DocumentMut;
 
 use mv_config::error::ConfigError;
-use mv_config::load::resolve_config_path_from_env;
+use mv_config::load::{resolve_config_path_from_env, validate_role_key_rewrite};
 use mv_config::migrate::{
-    discover_project_roster_paths, migrate_role_keys, read_source, render_migrated, write_rewrites,
-    MigrationReport, Rewrite, Source,
+    discover_project_roster_paths, migrate_role_keys, read_source, render_migrated,
+    write_rewrites_validated, MigrationReport, Rewrite, Source,
 };
 use mv_core::time::now_stamp;
 
@@ -220,10 +223,15 @@ fn load_roster_migrations(
             .parse()
             .map_err(|e| to_failure(ConfigError::at(&path, format!("malformed TOML: {e}"))))?;
         let report = migrate_role_keys(&mut doc);
+        report
+            .ensure_no_conflicts(&path)
+            .map_err(|error| Failure::Operation(error.to_string()))?;
         let migrated = if report.is_empty() || !render {
             String::new()
         } else {
-            render_migrated(&path, &original, &doc).map_err(to_failure)?
+            let migrated = render_migrated(&path, &original, &doc).map_err(to_failure)?;
+            validate_role_key_rewrite(&migrated, &path).map_err(to_failure)?;
+            migrated
         };
         out.push(RosterMigration {
             path,
@@ -287,6 +295,9 @@ fn run_at(args: &ArgMatches, out: &mut dyn Write, stamp: &str) -> Result<(), Fai
         .parse()
         .map_err(|e| to_failure(ConfigError::at(&path, format!("malformed TOML: {e}"))))?;
     let report = migrate_role_keys(&mut doc);
+    report
+        .ensure_no_conflicts(&path)
+        .map_err(|error| Failure::Operation(error.to_string()))?;
 
     // Every project roster.toml this config names gets migrated
     // alongside it (finding 7) — parsed from the original bytes, which
@@ -375,12 +386,19 @@ fn run_at(args: &ArgMatches, out: &mut dyn Write, stamp: &str) -> Result<(), Fai
     // Release the planning lock before acquiring all target locks in sorted
     // order. The transaction verifies the captured identity and bytes again.
     drop(_lock);
-    write_rewrites(&rewrites).map_err(to_failure)?;
+    write_migrations(&rewrites)?;
 
     for summary in summaries {
         let _ = writeln!(out, "{summary}");
     }
     Ok(())
+}
+
+fn write_migrations(rewrites: &[Rewrite]) -> Result<(), Failure> {
+    write_rewrites_validated(rewrites, |rewrite| {
+        validate_role_key_rewrite(&rewrite.migrated, &rewrite.path)
+    })
+    .map_err(to_failure)
 }
 
 /// Entry point registered for the `config` subcommand: dispatches to
@@ -397,31 +415,17 @@ pub fn run_default(args: &ArgMatches) -> Result<(), Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mv_config::roster::load_roster_str;
 
-    struct TempDir(PathBuf);
+    struct TempDir(tempfile::TempDir);
 
     impl TempDir {
-        fn new(tag: &str) -> Self {
-            let stamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let dir = std::env::temp_dir().join(format!(
-                "mv-cli-migrate-test-{tag}-{}-{stamp}",
-                std::process::id()
-            ));
-            fs::create_dir_all(&dir).unwrap();
-            Self(dir)
+        fn new(_tag: &str) -> Self {
+            Self(mv_core::test_support::private_tempdir())
         }
 
         fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+            self.0.path()
         }
     }
 
@@ -679,12 +683,14 @@ effort = "low"
 
 # fixer is the first writer
 [roles.fixer]
+models = { claude = "test-model" }
 write_scope = "declared"
 # nested: codex writers also get build-cache access
 effort = "medium"
 
 # reviewer excludes the author's vendor
 [roles.reviewer]
+models = { codex = "test-model", grok = "test-model" }
 write_scope = "none"
 
 # oracle takes the hardest questions
@@ -707,7 +713,24 @@ write_scope = "declared"
 [roles.observer]
 write_scope = "none"
 
+[accounts.claude-work]
+kind = "claude"
+config_dir_var = "CLAUDE_CONFIG_DIR"
+config_dir = "<<PLACEHOLDER: Claude config>>"
+
+[accounts.codex-work]
+kind = "codex"
+config_dir_var = "CODEX_HOME"
+config_dir = "<<PLACEHOLDER: Codex config>>"
+
+[accounts.grok]
+kind = "grok"
+config_dir_var = "GROK_HOME"
+config_dir = "<<PLACEHOLDER: Grok config>>"
+
 # --- chains ------------------------------------------------------------
+[projects.example]
+path = "<<PLACEHOLDER: project root>>"
 [projects.example.chains]
 # scout's only seat for now
 fixer = ["claude-work"]
@@ -777,6 +800,11 @@ reviewer = ["codex-work", "grok"]
             .contains("already on current role keys"));
     }
 
+    const STALE_ROLE_AND_SEAT: &str = "[accounts.claude-work]\n\
+kind = \"claude\"\nconfig_dir_var = \"CLAUDE_CONFIG_DIR\"\n\
+config_dir = \"<<PLACEHOLDER: Claude config>>\"\n\n\
+[roles.fixer]\nwrite_scope = \"declared\"\nmodels = { claude = \"test-model\" }\n";
+
     /// Finding 7: a project's `.multiverse/roster.toml` is migrated
     /// alongside the global config, with its own backup, not left
     /// behind on the retired role keys.
@@ -793,7 +821,7 @@ reviewer = ["codex-work", "grok"]
         .unwrap();
 
         let config = format!(
-            "[roles.fixer]\nwrite_scope = \"declared\"\n\n[projects.example]\npath = \"{path}\"\n",
+            "{STALE_ROLE_AND_SEAT}\n[projects.example]\npath = \"{path}\"\n",
             path = project_root.display()
         );
         let path = write_config(dir.path(), &config);
@@ -817,6 +845,8 @@ reviewer = ["codex-work", "grok"]
         let migrated_roster = fs::read_to_string(&roster_path).unwrap();
         assert!(migrated_roster.contains("builder = [\"claude-work\"]"));
         assert!(migrated_roster.contains("# roster"));
+        mv_config::load::load_config_str(&migrated_config, &path).unwrap();
+        load_roster_str(&migrated_roster, &roster_path).unwrap();
 
         let roster_backups: Vec<_> = fs::read_dir(roster_path.parent().unwrap())
             .unwrap()
@@ -918,7 +948,7 @@ reviewer = ["codex-work", "grok"]
             rosters.push((root, roster, bytes));
         }
         let config_bytes = format!(
-            "# fleet\n[roles.fixer]\nwrite_scope = \"declared\"\n\n\
+            "# fleet\n{STALE_ROLE_AND_SEAT}\n\
              [projects.alpha]\npath = \"{}\"\n\n[projects.beta]\npath = \"{}\"\n",
             rosters[0].0.display(),
             rosters[1].0.display(),
@@ -1039,9 +1069,12 @@ reviewer = ["codex-work", "grok"]
 max_concurrent = 3 # inline comment\n\
 \"quoted top\" = { note = \"fixer stays in an inline table\" }\n\n\
 [accounts.\"claude work\"] # quoted account key\n\
+kind = \"claude\"\nconfig_dir_var = \"CLAUDE_CONFIG_DIR\"\n\
+config_dir = \"<<PLACEHOLDER: Claude config>>\"\n\
 roles_allowed = [ \"librarian\",   \"builder\" ] # odd spacing\n\n\
 [[hooks]] # array of tables\nname = \"first\"\n\n[[hooks]]\nname = \"second\"\n\n\
 # retired key, quoted\n[roles.\"observer\"] # header comment\nwrite_scope = \"none\"\n\n\
+[projects.\"my project\"]\npath = \"<<PLACEHOLDER: project root>>\"\n\
 [projects.\"my project\".chains]\ndesigner = [\"claude work\"]   # entry comment\n\
 # final trailing comment\n";
         let expected = fixture
@@ -1177,8 +1210,15 @@ roles_allowed = [ \"librarian\",   \"builder\" ] # odd spacing\n\n\
         let premature = rx.recv_timeout(std::time::Duration::from_millis(150));
 
         let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
-        std::io::Write::write_all(&mut file, b"\n[projects.added]\npath = \"/tmp/added\"\n")
-            .unwrap();
+        std::io::Write::write_all(
+            &mut file,
+            format!(
+                "\n[projects.added]\npath = {:?}\n",
+                dir.path().join("added").to_str().unwrap()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
         drop(file);
         drop(lock);
 
@@ -1217,7 +1257,7 @@ roles_allowed = [ \"librarian\",   \"builder\" ] # odd spacing\n\n\
             let roster_content = if roster_mixed {
                 "[chains]\r\nfixer = []\n"
             } else {
-                "[chains]\nfixer = []\n"
+                "[chains]\nfixer = [\"claude-work\"]\n"
             };
             fs::write(&roster, roster_content).unwrap();
             let args = matches(&["config", "migrate", "--config", path.to_str().unwrap()]);
@@ -1237,5 +1277,229 @@ roles_allowed = [ \"librarian\",   \"builder\" ] # odd spacing\n\n\
             assert_eq!(fs::read_to_string(&path).unwrap(), content);
             assert_eq!(fs::read_to_string(&roster).unwrap(), roster_content);
         }
+    }
+
+    #[test]
+    fn conflicting_global_keys_refuse_with_exact_message_and_unchanged_files() {
+        for (conflict, old, new) in [
+            (
+                "[roles.fixer]\n[roles.builder]\n",
+                "roles.fixer",
+                "roles.builder",
+            ),
+            (
+                "roles = { fixer = {}, builder = {} }\n",
+                "roles.fixer",
+                "roles.builder",
+            ),
+            (
+                "roles.fixer.write_scope = 'declared'\nroles.builder.write_scope = 'declared'\n",
+                "roles.fixer",
+                "roles.builder",
+            ),
+            (
+                "[projects.alpha.chains]\nfixer = ['a']\nbuilder = ['b']\n",
+                "projects.alpha.chains.fixer",
+                "projects.alpha.chains.builder",
+            ),
+            (
+                "[accounts.local]\nroles_allowed = ['fixer', 'builder']\n",
+                "accounts.local.roles_allowed.fixer",
+                "accounts.local.roles_allowed.builder",
+            ),
+        ] {
+            for flag in [None, Some("--dry-run"), Some("--backup")] {
+                let dir = mv_core::test_support::private_tempdir();
+                let path = write_config(dir.path(), conflict);
+                let mut argv = vec!["config", "migrate", "--config", path.to_str().unwrap()];
+                argv.extend(flag);
+                let mut out = Vec::new();
+                let before = inode(&path);
+
+                let error = run(&matches(&argv), &mut out).unwrap_err();
+
+                assert_eq!(error.code(), 1, "{error}");
+                assert_eq!(error.to_string(), format!(
+                    "{}: both {old} and {new} are set; remove {old} (its value is ignored) and rerun",
+                    path.display()
+                ));
+                assert!(out.is_empty());
+                assert_eq!(fs::read_to_string(&path).unwrap(), conflict);
+                assert_eq!(inode(&path), before);
+                assert_eq!(
+                    names_in(dir.path())
+                        .into_iter()
+                        .filter(|n| n != "config.toml.lock")
+                        .collect::<Vec<_>>(),
+                    ["config.toml"]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_later_roster_conflict_refuses_before_any_file_is_rewritten() {
+        for flag in [None, Some("--dry-run"), Some("--backup")] {
+            let dir = mv_core::test_support::private_tempdir();
+            let fx = config_with_two_stale_rosters(dir.path());
+            let conflict = "# kept\n[chains]\nfixer = ['a']\nbuilder = ['b']\n";
+            fs::write(&fx.second, conflict).unwrap();
+            let before = [inode(&fx.config), inode(&fx.first), inode(&fx.second)];
+            let mut argv = vec!["config", "migrate", "--config", fx.config.to_str().unwrap()];
+            argv.extend(flag);
+            let mut out = Vec::new();
+
+            let error = run(&matches(&argv), &mut out).unwrap_err();
+
+            assert_eq!(error.code(), 1);
+            assert_eq!(error.to_string(), format!(
+                "{}: both chains.fixer and chains.builder are set; remove chains.fixer (its value is ignored) and rerun",
+                fx.second.display()
+            ));
+            assert!(out.is_empty());
+            assert_eq!(
+                [inode(&fx.config), inode(&fx.first), inode(&fx.second)],
+                before
+            );
+            assert_eq!(fs::read_to_string(&fx.config).unwrap(), fx.config_bytes);
+            assert_eq!(fs::read_to_string(&fx.first).unwrap(), fx.first_bytes);
+            assert_eq!(fs::read_to_string(&fx.second).unwrap(), conflict);
+            assert_eq!(names_in(fx.first.parent().unwrap()), ["roster.toml"]);
+            assert_eq!(names_in(fx.second.parent().unwrap()), ["roster.toml"]);
+        }
+    }
+
+    fn rewrite_with_text(path: &Path, migrated: &str, noun: &'static str) -> Rewrite {
+        let (original, source) = read_source(path).unwrap();
+        Rewrite {
+            path: path.to_path_buf(),
+            source,
+            backup_path: timestamped_backup_path(path, "20261222T120000Z"),
+            original,
+            migrated: migrated.to_string(),
+            noun,
+        }
+    }
+
+    #[test]
+    fn an_invalid_config_rewrite_is_refused_before_publication() {
+        let dir = mv_core::test_support::private_tempdir();
+        let original = "[roles.fixer]\n";
+        let path = write_config(dir.path(), original);
+        let before = inode(&path);
+        // Inject a faulty renderer's output at the transaction seam: it left
+        // a retired key behind. Required settings are deliberately absent.
+        let rewrite = rewrite_with_text(&path, "[roles.builder]\n[roles.explorer]\n", "config");
+        let expected = validate_role_key_rewrite(&rewrite.migrated, &path).unwrap_err();
+
+        let error = write_migrations(std::slice::from_ref(&rewrite)).unwrap_err();
+
+        assert_eq!(error.code(), 3);
+        assert_eq!(error.to_string(), format!("config error: {expected}"));
+        assert_eq!(inode(&path), before);
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(names_in(dir.path()), ["config.toml", "config.toml.lock"]);
+    }
+
+    #[test]
+    fn an_invalid_later_roster_rewrite_restores_every_file() {
+        let dir = mv_core::test_support::private_tempdir();
+        let fx = config_with_two_stale_rosters(dir.path());
+        let invalid = "[chains]\nbuilder = [\n";
+        let rewrites = [
+            rewrite_with_text(
+                &fx.config,
+                &fx.config_bytes.replace("fixer", "builder"),
+                "config",
+            ),
+            rewrite_with_text(
+                &fx.first,
+                &fx.first_bytes.replace("fixer", "builder"),
+                "roster",
+            ),
+            rewrite_with_text(&fx.second, invalid, "roster"),
+        ];
+        let before = inode(&fx.second);
+
+        let error = write_migrations(&rewrites).unwrap_err();
+
+        assert_eq!(error.code(), 3);
+        assert!(error.to_string().contains("malformed TOML"), "{error}");
+        assert!(
+            error.to_string().contains(fx.second.to_str().unwrap()),
+            "{error}"
+        );
+        assert_eq!(inode(&fx.second), before);
+        assert_eq!(fs::read_to_string(&fx.config).unwrap(), fx.config_bytes);
+        assert_eq!(fs::read_to_string(&fx.first).unwrap(), fx.first_bytes);
+        assert_eq!(fs::read_to_string(&fx.second).unwrap(), fx.second_bytes);
+        assert_eq!(
+            names_in(fx.first.parent().unwrap()),
+            ["roster.toml", "roster.toml.lock"]
+        );
+        assert_eq!(
+            names_in(fx.second.parent().unwrap()),
+            ["roster.toml", "roster.toml.lock"]
+        );
+        assert!(!timestamped_backup_path(&fx.config, "20261222T120000Z").exists());
+    }
+
+    #[test]
+    fn global_pure_validation_failure_restores_rosters_migrated_before_validation() {
+        let dir = mv_core::test_support::private_tempdir();
+        let fx = config_with_two_stale_rosters(dir.path());
+        let invalid = "[roles.fixer]\n";
+        let rewrites = [
+            rewrite_with_text(
+                &fx.first,
+                &fx.first_bytes.replace("fixer", "builder"),
+                "roster",
+            ),
+            rewrite_with_text(
+                &fx.second,
+                &fx.second_bytes.replace("fixer", "builder"),
+                "roster",
+            ),
+            rewrite_with_text(&fx.config, invalid, "config"),
+        ];
+        let before = inode(&fx.config);
+
+        let error = write_migrations(&rewrites).unwrap_err();
+
+        assert_eq!(error.code(), 3);
+        assert!(error.to_string().contains("retired role key"), "{error}");
+        assert!(
+            error.to_string().contains(fx.config.to_str().unwrap()),
+            "{error}"
+        );
+        assert_eq!(inode(&fx.config), before);
+        assert_eq!(fs::read_to_string(&fx.config).unwrap(), fx.config_bytes);
+        assert_eq!(fs::read_to_string(&fx.first).unwrap(), fx.first_bytes);
+        assert_eq!(fs::read_to_string(&fx.second).unwrap(), fx.second_bytes);
+        assert_eq!(
+            names_in(fx.first.parent().unwrap()),
+            ["roster.toml", "roster.toml.lock"]
+        );
+        assert_eq!(
+            names_in(fx.second.parent().unwrap()),
+            ["roster.toml", "roster.toml.lock"]
+        );
+        assert!(!timestamped_backup_path(&fx.config, "20261222T120000Z").exists());
+    }
+    #[test]
+    fn migrate_file_refuses_conflicting_keys_without_a_backup_or_write() {
+        let dir = mv_core::test_support::private_tempdir();
+        let path = dir.path().join("config.toml");
+        let original = "# kept\n[roles.fixer]\n[roles.builder]\n[roles.explorer]\n";
+        fs::write(&path, original).unwrap();
+
+        let error = mv_config::migrate::migrate_file(&path).unwrap_err();
+
+        assert_eq!(error.to_string(), format!(
+            "{}: both roles.fixer and roles.builder are set; remove roles.fixer (its value is ignored) and rerun",
+            path.display()
+        ));
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }

@@ -1059,7 +1059,7 @@ fn parse_account(
         Some(keys) => {
             let mut roles = Vec::with_capacity(keys.len());
             for key in keys {
-                if Role::is_legacy_key(&key) && Role::from_config_key(&key).is_err() {
+                if is_retired_role_key(&key) {
                     return Err(ConfigError::new(format!(
                         "{scope}: roles_allowed: {key:?} is a retired role key; run the config \
                          migrator (`multiverse config migrate`) before loading this file"
@@ -1435,7 +1435,7 @@ fn parse_project(
     if let Some(chains_value) = table.get("chains") {
         let chains_table = require_table(chains_value, &format!("{scope}.chains"))?;
         for (key, list_value) in chains_table {
-            if Role::is_legacy_key(key) && Role::from_config_key(key).is_err() {
+            if is_retired_role_key(key) {
                 return Err(ConfigError::new(format!(
                     "{scope}.chains: {key:?} is a retired role key; run the config migrator \
                      (`multiverse config migrate`) before adding new chains"
@@ -2906,6 +2906,61 @@ pub fn load_config(path: &Path) -> Result<Config, ConfigError> {
     load_config_str(&content, path)
 }
 
+fn is_retired_role_key(key: &str) -> bool {
+    Role::is_legacy_key(key) && Role::from_config_key(key).is_err()
+}
+
+/// Checks a rewritten config or roster for valid TOML and remaining retired
+/// role keys. This does not validate settings, read environment variables, or
+/// access the filesystem, so incomplete configurations can still be migrated.
+pub fn validate_role_key_rewrite(content: &str, path: &Path) -> Result<(), ConfigError> {
+    let root: Table = content
+        .parse()
+        .map_err(|e| ConfigError::at(path, format!("malformed TOML: {e}")))?;
+    let check_key = |key: &str, scope: &str| {
+        if is_retired_role_key(key) {
+            Err(ConfigError::at(
+                path,
+                format!(
+                    "{scope}: {key:?} is a retired role key; run the config migrator \
+                     (`multiverse config migrate`) before loading this file"
+                ),
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    let check_table = |table: Option<&Table>, scope: &str| -> Result<(), ConfigError> {
+        if let Some(table) = table {
+            for key in table.keys() {
+                check_key(key, scope)?;
+            }
+        }
+        Ok(())
+    };
+
+    check_table(root.get("roles").and_then(Value::as_table), "roles")?;
+    check_table(root.get("chains").and_then(Value::as_table), "chains")?;
+    if let Some(projects) = root.get("projects").and_then(Value::as_table) {
+        for (name, project) in projects {
+            check_table(
+                project.get("chains").and_then(Value::as_table),
+                &format!("projects.{name}.chains"),
+            )?;
+        }
+    }
+    if let Some(accounts) = root.get("accounts").and_then(Value::as_table) {
+        for (name, account) in accounts {
+            if let Some(keys) = account.get("roles_allowed").and_then(Value::as_array) {
+                for key in keys.iter().filter_map(Value::as_str) {
+                    check_key(key, &format!("accounts.{name}.roles_allowed"))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `load_config`'s parse/validate core, given the file's contents
 /// directly — split out so tests do not need a real file on disk for
 /// every case.
@@ -2933,7 +2988,7 @@ pub fn load_config_str(content: &str, path: &Path) -> Result<Config, ConfigError
         let roles_table =
             require_table(roles_value, "roles").map_err(|e| ConfigError::at(path, e.message()))?;
         for (key, value) in roles_table {
-            if Role::is_legacy_key(key) && Role::from_config_key(key).is_err() {
+            if is_retired_role_key(key) {
                 return Err(ConfigError::at(
                     path,
                     format!(
@@ -3547,6 +3602,60 @@ impl fmt::Display for Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rewrite_validation_accepts_incomplete_settings_without_resolving_paths() {
+        let text = "[roles.builder]\nwrite_scope = 42\n\
+                    [accounts.seat]\nroles_allowed = ['builder', 'council']\n\
+                    [projects.multiverse]\n\
+                    [projects.absent]\npath = '/does-not-exist'\n\
+                    [projects.absent.chains]\nbuilder = []\n\
+                    [chains]\ncouncil = 42\n";
+        validate_role_key_rewrite(text, Path::new("not-present/config.toml")).unwrap();
+    }
+
+    #[test]
+    fn rewrite_validation_refuses_retired_keys_in_each_role_surface() {
+        let path = Path::new("not-present/config.toml");
+        for role in Role::ALL {
+            let old = role.legacy_config_key();
+            if old == role.config_key() {
+                continue;
+            }
+            for (text, scope) in [
+                (format!("[roles.{old}]\n"), "roles"),
+                (format!("roles = {{ {old} = {{}} }}\n"), "roles"),
+                (format!("[chains]\n{old} = []\n"), "chains"),
+                (
+                    format!("projects.sample.chains.{old} = []\n"),
+                    "projects.sample.chains",
+                ),
+                (
+                    format!("accounts = {{ seat = {{ roles_allowed = ['{old}'] }} }}\n"),
+                    "accounts.seat.roles_allowed",
+                ),
+            ] {
+                let error = validate_role_key_rewrite(&text, path).unwrap_err();
+                let message = error.to_string();
+                assert!(message.contains("retired role key"), "{message}");
+                assert!(message.contains(old), "{message}");
+                assert!(message.contains(scope), "{message}");
+                assert!(message.contains("not-present/config.toml"), "{message}");
+            }
+        }
+    }
+
+    #[test]
+    fn rewrite_validation_checks_toml_but_leaves_unrelated_words_alone() {
+        let path = Path::new("not-present/config.toml");
+        let text = "# fixer\nmodel = 'explorer'\n\
+                    [roles.council]\nnote = 'librarian'\n\
+                    [projects.fixer.chains]\nbuilder = ['reviewer']\n\
+                    [accounts.oracle]\nroles_allowed = ['council']\n";
+        validate_role_key_rewrite(text, path).unwrap();
+        let error = validate_role_key_rewrite("roles = [", path).unwrap_err();
+        assert!(error.to_string().contains("malformed TOML"), "{error}");
+    }
 
     #[test]
     fn lane_env_file_load_accepts_an_absolute_path_without_opening_it() {

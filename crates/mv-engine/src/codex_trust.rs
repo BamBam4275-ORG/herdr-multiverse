@@ -49,7 +49,6 @@ pub enum CodexTrustError {
 }
 
 const CONFIG_FILENAME: &str = "config.toml";
-const LOCK_FILENAME: &str = ".config.toml.lock";
 
 /// Persist `trust_level = "trusted"` for `worktree` and `project_root` in
 /// the Codex `config.toml` under `config_dir`, creating `config_dir` if
@@ -58,10 +57,10 @@ const LOCK_FILENAME: &str = ".config.toml.lock";
 /// Both paths are canonicalized before use, so the same worktree reached
 /// two different ways (a symlinked `/tmp`, say) collapses to one entry —
 /// and a reader-mode dispatch, where `worktree == project_root`, writes
-/// only one. Holds an exclusive file lock on `config_dir`'s own
-/// `.config.toml.lock` for the duration, the same lock file Python's
-/// `fcntl.flock` uses, so two concurrent Codex launches sharing a seat
-/// never race each other's read-modify-write.
+/// only one. Resolves a symlinked config before locking and writing,
+/// refusing a dangling link. Holds an exclusive `.<target filename>.lock`
+/// beside the target for the duration (`.config.toml.lock` for a regular
+/// config), so concurrent launches through aliases share the same lock.
 pub fn ensure_codex_trusted(
     config_dir: &Path,
     worktree: &Path,
@@ -69,7 +68,32 @@ pub fn ensure_codex_trusted(
 ) -> Result<(), CodexTrustError> {
     fs::create_dir_all(config_dir)?;
     let config_path = config_dir.join(CONFIG_FILENAME);
-    let lock_path = config_dir.join(LOCK_FILENAME);
+    // Resolve before locking so aliases share the target's lock and an
+    // atomic write replaces the target, preserving the operator's link.
+    let config_path = if config_path.is_symlink() {
+        let target = fs::read_link(&config_path)?;
+        fs::canonicalize(&config_path).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "cannot resolve symlink {} -> {}: {error}",
+                    config_path.display(),
+                    target.display()
+                ),
+            )
+        })?
+    } else {
+        fs::canonicalize(config_dir)?.join(CONFIG_FILENAME)
+    };
+    let mut lock_name = std::ffi::OsString::from(".");
+    lock_name.push(config_path.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} has no file name", config_path.display()),
+        )
+    })?);
+    lock_name.push(".lock");
+    let lock_path = config_path.with_file_name(lock_name);
 
     let _guard = mv_core::lock::acquire_default(&lock_path, "codex-trust")?;
 
@@ -236,5 +260,73 @@ mod tests {
         ensure_codex_trusted(&config_dir, project.path(), project.path()).unwrap();
 
         assert!(config_dir.join("config.toml").exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn symlinked_store_updates_target_and_keeps_link_and_private_mode() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let root = mv_core::test_support::private_tempdir();
+        let home = root.path().join("seat");
+        let dotfiles = root.path().join("dotfiles");
+        fs::create_dir(&home).unwrap();
+        fs::create_dir(&dotfiles).unwrap();
+        let target = dotfiles.join("seat-trust.toml");
+        fs::write(&target, "# kept\nmodel = \"x\"\n").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+        let link = home.join("config.toml");
+        let destination = Path::new("../dotfiles/seat-trust.toml");
+        symlink(destination, &link).unwrap();
+        let project = mv_core::test_support::private_tempdir();
+        let lane = mv_core::test_support::private_tempdir();
+
+        ensure_codex_trusted(&home, lane.path(), project.path()).unwrap();
+
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_link(&link).unwrap(), destination);
+        assert_eq!(
+            fs::canonicalize(&link).unwrap(),
+            fs::canonicalize(&target).unwrap()
+        );
+        let rendered = fs::read_to_string(&target).unwrap();
+        assert!(rendered.starts_with("# kept\nmodel = \"x\"\n"));
+        let doc: DocumentMut = rendered.parse().unwrap();
+        assert_eq!(doc["model"].as_str(), Some("x"));
+        for path in [project.path(), lane.path()] {
+            let resolved = fs::canonicalize(path).unwrap();
+            let path_key = resolved.to_string_lossy();
+            assert_eq!(
+                doc["projects"][path_key.as_ref()]["trust_level"].as_str(),
+                Some("trusted")
+            );
+        }
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(dotfiles.join(".seat-trust.toml.lock").is_file());
+        assert!(!home.join(".config.toml.lock").exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn dangling_store_symlink_is_refused_without_replacing_link() {
+        let root = mv_core::test_support::private_tempdir();
+        let link = root.path().join("config.toml");
+        let destination = Path::new("missing-trust.toml");
+        std::os::unix::fs::symlink(destination, &link).unwrap();
+        let project = mv_core::test_support::private_tempdir();
+
+        let error = ensure_codex_trusted(root.path(), project.path(), project.path()).unwrap_err();
+
+        let message = error.to_string();
+        assert!(message.contains("cannot resolve symlink"), "{message}");
+        assert!(message.contains(link.to_str().unwrap()), "{message}");
+        assert!(message.contains(destination.to_str().unwrap()), "{message}");
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_link(&link).unwrap(), destination);
+        assert!(!root.path().join(destination).exists());
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
     }
 }
