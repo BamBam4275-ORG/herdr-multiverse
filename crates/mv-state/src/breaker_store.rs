@@ -256,6 +256,7 @@ pub(crate) mod support {
     use std::fs;
     use std::io;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
 
     use mv_core::lock::{self, LockError, LockGuard};
 
@@ -263,7 +264,7 @@ pub(crate) mod support {
 
     /// Mirrors `LockAcquireTimeoutError`: names the lock path, the bound,
     /// and (when readable) the holding pid.
-    #[derive(Debug, thiserror::Error)]
+    #[derive(Debug, Clone, thiserror::Error)]
     #[error("could not acquire lock {path:?} within {timeout_secs}s (held by pid {holder_pid:?})")]
     pub struct LockTimeoutError {
         /// Path to the lock file that could not be acquired.
@@ -277,7 +278,7 @@ pub(crate) mod support {
 
     /// Every way acquiring the store's lock or reading/writing its file can
     /// fail.
-    #[derive(Debug, thiserror::Error)]
+    #[derive(Debug, Clone, thiserror::Error)]
     pub enum StoreError {
         /// Existing admission state could not be read or decoded. Preserve it
         /// until the operator explicitly resets the store.
@@ -286,7 +287,13 @@ pub(crate) mod support {
         #[error(transparent)]
         LockTimeout(#[from] LockTimeoutError),
         #[error("store I/O error: {0}")]
-        Io(#[from] io::Error),
+        Io(#[source] Arc<io::Error>),
+    }
+
+    impl From<io::Error> for StoreError {
+        fn from(error: io::Error) -> Self {
+            Self::Io(Arc::new(error))
+        }
     }
 
     /// Acquire the shared reentrant lock, preserving store error diagnostics
@@ -300,7 +307,7 @@ pub(crate) mod support {
                     .ok()
                     .and_then(|text| text.trim().parse().ok()),
             }),
-            LockError::Io(error) => StoreError::Io(error),
+            LockError::Io(error) => StoreError::from(error),
         })?;
         // Best effort: a failure to record the pid must never fail the lock
         // acquisition itself, only make a future timeout's holder_pid blank.
@@ -312,6 +319,36 @@ pub(crate) mod support {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloned_store_errors_preserve_paths_and_sources() {
+        use std::error::Error;
+
+        let path = PathBuf::from("state/breaker-state.json");
+        for error in [
+            StoreError::Unreadable {
+                path: path.clone(),
+                reason: "invalid JSON".into(),
+            },
+            StoreError::LockTimeout(support::LockTimeoutError {
+                path: path.with_extension("json.lock"),
+                timeout_secs: 5,
+                holder_pid: Some(123),
+            }),
+            StoreError::from(std::io::Error::from_raw_os_error(13)),
+        ] {
+            let cloned = error.clone();
+            assert_eq!(cloned.to_string(), error.to_string());
+            assert_eq!(
+                cloned.source().map(ToString::to_string),
+                error.source().map(ToString::to_string)
+            );
+            if let StoreError::Io(source) = cloned {
+                assert_eq!(source.kind(), std::io::ErrorKind::PermissionDenied);
+                assert_eq!(source.raw_os_error(), Some(13));
+            }
+        }
+    }
 
     #[test]
     fn store_lock_reenters_the_shared_lock_and_creates_private_parent() {

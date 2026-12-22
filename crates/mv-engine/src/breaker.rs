@@ -2004,7 +2004,8 @@ mod tests {
             Some(&reading),
             now,
             "gauge shows window open",
-        );
+        )
+        .unwrap();
         assert!(status.open);
         assert!(status.manual);
         assert_eq!(breaker_store::load(dir.path()).unwrap()["pool"], manual);
