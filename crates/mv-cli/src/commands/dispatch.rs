@@ -12437,25 +12437,27 @@ review_scope = "repo"
                 true,
                 |warning| printed.push(warning.to_owned()),
             );
-            // One start followed by a second round with the two remaining
-            // tickets at the project cap. Both rounds read damaged history.
-            assert!(
+            // All three tickets start in separate rounds that read damaged history.
+            assert_eq!(
                 lines
                     .iter()
-                    .any(|line| line.starts_with("queue: started ")
-                        && !line.contains("failed to start")),
+                    .filter(|line| line.starts_with("queue: started ")
+                        && !line.contains("failed to start"))
+                    .count(),
+                3,
                 "{lines:?}"
             );
-            assert_eq!(store.snapshot().unwrap().waiting.len(), 2);
+            assert!(store.snapshot().unwrap().waiting.is_empty());
             assert_eq!(printed, expected);
 
             // A new drain must still warn, once, even for the same damage.
+            enqueue_fleet_scout(store, "20261222-scout-dddddd", project, &host.config_path);
             printed.clear();
             drain_queue_checked_with_history_warnings(&host.config_path, None, true, |warning| {
                 printed.push(warning.to_owned())
             });
             assert_eq!(printed, expected);
-            assert_eq!(store.snapshot().unwrap().waiting.len(), 2);
+            assert!(store.snapshot().unwrap().waiting.is_empty());
         });
     }
 
