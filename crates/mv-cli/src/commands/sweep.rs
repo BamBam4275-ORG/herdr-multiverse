@@ -4009,7 +4009,7 @@ mod tests {
             assert!(pass.outcomes["sandbox"].starts_with("quota parked: degraded:"));
             assert_eq!(std::fs::read(&park_path).unwrap(), before);
             assert_eq!(
-                super::super::lifecycle::sidecar_value(&root).as_deref(),
+                super::super::lifecycle::sidecar_value(&root).unwrap().as_deref(),
                 Some("quota-wrapped")
             );
             if directory {
@@ -4091,7 +4091,7 @@ mod tests {
         );
         assert_eq!(std::fs::read(&park_path).unwrap(), before);
         assert_eq!(
-            super::super::lifecycle::sidecar_value(&parked).as_deref(),
+            super::super::lifecycle::sidecar_value(&parked).unwrap().as_deref(),
             Some("quota-wrapped")
         );
         let status = std::fs::read_to_string(state_dir.join("status/status.json")).unwrap();
