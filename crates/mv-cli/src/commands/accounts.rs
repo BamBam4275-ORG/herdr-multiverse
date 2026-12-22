@@ -2071,7 +2071,7 @@ pub(crate) fn account_state_with_gauge(
     local_liveness_probe: &dyn selector::LocalLivenessProbe,
 ) -> String {
     let seat = match mv_state::seatstate_store::load(state_dir) {
-        Ok(map) => map.get(&account.name).copied().unwrap_or_default(),
+        Ok(map) => map.get(&account.name).cloned().unwrap_or_default(),
         Err(error) => return super::board_data::admission_degraded_line(&error),
     };
     let status = match breaker::pool_status(state_dir, &account.pool) {
