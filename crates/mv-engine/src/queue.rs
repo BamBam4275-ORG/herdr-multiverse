@@ -294,8 +294,9 @@ pub trait DrainHost {
     }
     /// Whether the routing log already names `ticket`'s id as dispatched
     /// or started. [`drain`] drops such a ticket ([`ALREADY_STARTED`])
-    /// before probing it, never starting it a second time.
-    fn already_started(&mut self, ticket: &Ticket) -> bool;
+    /// before probing it, never starting it a second time. An unreadable
+    /// history returns `Err` with the visible reason to keep it queued.
+    fn already_started(&mut self, ticket: &Ticket) -> Result<bool, String>;
     /// Whether `ticket` could start now, from its frozen request.
     fn probe(&mut self, ticket: &Ticket) -> Probe;
     /// Running fleet workers attributed to `project`, counted as admission
@@ -462,9 +463,16 @@ fn start_next<H: DrainHost>(
             if settled.contains(&ticket.task_id) {
                 continue;
             }
-            if host.already_started(&ticket) {
-                remove(store, settled, report, &ticket, ALREADY_STARTED.to_string())?;
-                continue;
+            match host.already_started(&ticket) {
+                Ok(true) => {
+                    remove(store, settled, report, &ticket, ALREADY_STARTED.to_string())?;
+                    continue;
+                }
+                Err(reason) => {
+                    skip(store, settled, report, &ticket, reason);
+                    continue;
+                }
+                Ok(false) => {}
             }
             match host.probe(&ticket) {
                 Probe::Ready => ready.push(ticket),
@@ -828,18 +836,6 @@ pub fn status_view(
     }
 }
 
-/// Whether a routing-log body names `task_id` as `event=dispatch` or
-/// `event=started`, with an exact `task=` field (not a prefix).
-pub fn routing_log_names_start(log: &str, task_id: &str) -> bool {
-    log.lines().any(|line| {
-        let mut fields = line.split('\t');
-        let started = fields
-            .clone()
-            .any(|field| field == "event=dispatch" || field == "event=started");
-        started && fields.any(|field| field.strip_prefix("task=") == Some(task_id))
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1107,6 +1103,8 @@ mod tests {
         started: Vec<String>,
         /// Ids the routing log already names as dispatched or started.
         recorded: HashSet<String>,
+        /// Per-ticket failures of the checked start-history read.
+        history_errors: HashMap<String, String>,
     }
 
     impl DrainHost for FakeHost {
@@ -1117,8 +1115,11 @@ mod tests {
         fn begin_round(&mut self) -> Option<String> {
             self.begin_round.clone()
         }
-        fn already_started(&mut self, ticket: &Ticket) -> bool {
-            self.recorded.contains(&ticket.task_id)
+        fn already_started(&mut self, ticket: &Ticket) -> Result<bool, String> {
+            if let Some(reason) = self.history_errors.get(&ticket.task_id) {
+                return Err(reason.clone());
+            }
+            Ok(self.recorded.contains(&ticket.task_id))
         }
         fn probe(&mut self, ticket: &Ticket) -> Probe {
             if let Some(reason) = self.drop.get(&ticket.task_id) {
@@ -1396,6 +1397,40 @@ mod tests {
         );
     }
 
+    #[test]
+    fn unreadable_start_history_keeps_ticket_and_allows_other_tickets() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let store = QueueStore::new(&root);
+        let unreadable = "20261222-builder-aaaaaa";
+        let ready = "20261222-builder-bbbbbb";
+        queued(&store, unreadable, "alpha", "fleet");
+        queued(&store, ready, "beta", "fleet");
+        let reason = "routing history unreadable: is a directory";
+        let mut host = FakeHost {
+            room: 3,
+            history_errors: HashMap::from([(unreadable.into(), reason.into())]),
+            ..FakeHost::default()
+        };
+        let report = drain(&store, settings(), &mut host).unwrap();
+        assert_eq!(host.started, vec![ready]);
+        assert_eq!(waiting(&store), vec![unreadable]);
+        assert!(report.dropped.is_empty(), "{report:?}");
+        assert_eq!(report.skipped.len(), 1, "{report:?}");
+        assert_eq!(report.skipped[0].task_id, unreadable);
+        assert_eq!(report.skipped[0].reason, reason);
+        let telemetry =
+            std::fs::read_to_string(mv_state::queue_store::telemetry_path(&root)).unwrap();
+        assert!(
+            telemetry.lines().any(|line| {
+                line.contains("\"event\":\"skip\"")
+                    && line.contains(unreadable)
+                    && line.contains(reason)
+            }),
+            "{telemetry}"
+        );
+    }
+
     /// Revert: drop the `blocked` check and a halted fleet starts work.
     #[test]
     fn a_blocked_fleet_starts_nothing_and_keeps_every_ticket() {
@@ -1556,17 +1591,5 @@ mod tests {
         assert_eq!(view.by_project[1].waiting, 1);
         assert_eq!(view.by_project[1].wait_seconds_p50, 120);
         assert_eq!(view.by_project[1].wait_seconds_max, 120);
-    }
-
-    /// Revert: treat a prefix of the task id as a match.
-    #[test]
-    fn routing_log_start_match_is_exact() {
-        let log = "2026-12-09T00:00:00Z\tevent=dispatch\ttask=20261209-builder-aaaaaa\n";
-        assert!(routing_log_names_start(log, "20261209-builder-aaaaaa"));
-        assert!(!routing_log_names_start(log, "20261209-builder-aaaa"));
-        assert!(!routing_log_names_start(
-            "2026-12-09T00:00:00Z\tevent=result\ttask=20261209-builder-aaaaaa\n",
-            "20261209-builder-aaaaaa",
-        ));
     }
 }

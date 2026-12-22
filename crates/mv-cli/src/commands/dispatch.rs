@@ -1638,14 +1638,17 @@ fn rebind_free_task_id(
 /// any later result. Prefix matches (`task=foo` vs `task=foo-2`) are not
 /// records of `foo`. Returns `None` when the log exists but cannot
 /// be located or read: a caller about to delete something must not read
-/// that as "unrecorded". An absent log names nothing (`Some(false)`).
+/// that as "unrecorded". Damaged records are skipped by the shared history
+/// reader. An absent log names nothing (`Some(false)`).
 fn routing_log_names_task_checked(project_root: &Path, task_id: &str) -> Option<bool> {
     let (_, snapshot) = mv_state::log::read_history_for_root(project_root).ok()?;
-    let log = std::str::from_utf8(&snapshot.bytes).ok()?;
-    Some(log.lines().any(|line| {
-        line.split('\t')
-            .any(|field| field.strip_prefix("task=").is_some_and(|id| id == task_id))
-    }))
+    Some(
+        snapshot
+            .records(mv_state::index::Selector::All)
+            .iter()
+            .filter_map(|record| record.parse().ok())
+            .any(|record| record.fields.get("task").is_some_and(|id| id == task_id)),
+    )
 }
 
 /// `AccountLookup` over a loaded [`Config`] — a newtype rather than `impl
@@ -5568,21 +5571,24 @@ fn drain_pane_placement(
 
 /// Whether `project_root`'s routing log records `task_id` as dispatched or
 /// started (`event=dispatch` / `event=started`), with an exact `task=`
-/// field.
-fn routing_log_records_start(project_root: &Path, task_id: &str) -> bool {
-    let Ok(log_path) = mv_state::log::routing_log_path_for_root(project_root) else {
-        return false;
-    };
-    let Ok(log) = std::fs::read_to_string(log_path) else {
-        return false;
-    };
-    log.lines().any(|line| {
-        let mut fields = line.split('\t');
-        let started = fields
-            .clone()
-            .any(|field| field == "event=dispatch" || field == "event=started");
-        started && fields.any(|field| field.strip_prefix("task=") == Some(task_id))
-    })
+/// field. Use the same checked history reader as queue cancel: damaged
+/// records are skipped, but an unreadable file is never "not started".
+fn routing_log_records_start(
+    project_root: &Path,
+    task_id: &str,
+) -> Result<bool, mv_state::log::HistoryUnreadable> {
+    let (path, snapshot) = mv_state::log::read_history_for_root(project_root)?;
+    let records = snapshot.records(mv_state::index::Selector::All);
+    for warning in mv_state::log::history_warnings(&path, &records) {
+        eprintln!("{warning}");
+    }
+    Ok(records
+        .iter()
+        .filter_map(|record| record.parse().ok())
+        .any(|record| {
+            matches!(record.event(), "dispatch" | "started")
+                && record.fields.get("task").is_some_and(|id| id == task_id)
+        }))
 }
 
 /// Remove what an unrecorded start of a drained ticket left under the
@@ -5959,15 +5965,16 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
         }
     }
 
-    fn already_started(&mut self, ticket: &mv_state::queue_store::Ticket) -> bool {
-        if self.unreadable_history(ticket).is_some() {
-            return false;
-        }
-        self.config
+    fn already_started(&mut self, ticket: &mv_state::queue_store::Ticket) -> Result<bool, String> {
+        let Some(root) = self
+            .config
             .projects
             .get(&ticket.project)
             .and_then(canonical_project_root)
-            .is_some_and(|root| routing_log_records_start(&root, &ticket.task_id))
+        else {
+            return Ok(false);
+        };
+        routing_log_records_start(&root, &ticket.task_id).map_err(|error| error.to_string())
     }
 
     fn probe(&mut self, ticket: &mv_state::queue_store::Ticket) -> mv_engine::queue::Probe {
@@ -12269,6 +12276,166 @@ review_scope = "repo"
         mv_engine::queue::enqueue(store, &ticket, "# brief\n", &frozen).unwrap();
     }
 
+    /// Exercise the real drain against isolated history and a fake Herdr.
+    /// `None` installs a directory where the routing log should be.
+    fn with_drain_history(
+        history: Option<&[u8]>,
+        check: impl FnOnce(&mut RealDrainHost, &mv_state::queue_store::QueueStore, &Path),
+    ) {
+        let repo = tempfile::tempdir().unwrap();
+        let project = repo.path().canonicalize().unwrap();
+        init_git_project(&project);
+        let herdr_dir = tempfile::tempdir().unwrap();
+        let herdr_root = herdr_dir.path().canonicalize().unwrap();
+        let agents_dir = herdr_root.join("herdr-agents");
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        std::fs::write(agents_dir.join("demo-nexu-sa.pane"), "w1:p1").unwrap();
+        std::fs::write(
+            agents_dir.join("demo-nexu-sa.cwd"),
+            project.to_str().unwrap(),
+        )
+        .unwrap();
+        let script = write_live_fake_herdr(&herdr_root);
+        let script_path = script.canonicalize().unwrap();
+        let guard = StateDirEnvGuard::with_herdr(&script_path);
+        let state_dir = guard._dir.path().canonicalize().unwrap();
+        let cfg = tempfile::tempdir().unwrap();
+        let config_dir = cfg.path().canonicalize().unwrap();
+        std::fs::create_dir_all(config_dir.join("account-a")).unwrap();
+        let config_path = write_grant_test_config(
+            &config_dir,
+            10,
+            &format!(
+                "[projects.demo]\npath = '{}'\n[projects.demo.chains]\nscout = [\"seat-a\"]\n",
+                project.display()
+            ),
+            "",
+        );
+        let config = load_config(Some(config_path.to_str().unwrap())).unwrap();
+        let store = mv_state::queue_store::QueueStore::new(&state_dir);
+        enqueue_fleet_scout(&store, "20261222-scout-aaaaaa", &project, &config_path);
+        let log = project.join(".multiverse/routing.log");
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        match history {
+            Some(bytes) => std::fs::write(&log, bytes).unwrap(),
+            None => std::fs::create_dir(&log).unwrap(),
+        }
+        let mut host = RealDrainHost {
+            check_history: true,
+            config,
+            config_path,
+            state_dir,
+            started_this_drain: Vec::new(),
+            round_listing: None,
+            round_histories: None,
+        };
+        check(&mut host, &store, &project);
+    }
+
+    #[test]
+    fn drain_drops_started_ticket_despite_non_utf8_history_line() {
+        for event in ["dispatch", "started"] {
+            let mut log = b"damaged\xff\n".to_vec();
+            log.extend_from_slice(
+                format!("2026-12-22T00:00:00Z\tevent={event}\ttask=20261222-scout-aaaaaa\n")
+                    .as_bytes(),
+            );
+            with_drain_history(Some(&log), |host, store, project| {
+                assert_eq!(
+                    routing_log_names_task_checked(project, "20261222-scout-aaaaaa"),
+                    Some(true)
+                );
+                let settings = mv_engine::queue::DrainSettings {
+                    max_per_project: 1,
+                    round_robin: true,
+                };
+                let report = mv_engine::queue::drain(store, settings, host).unwrap();
+                assert!(report.started.is_empty(), "{report:?}");
+                assert!(report.skipped.is_empty(), "{report:?}");
+                assert_eq!(report.dropped.len(), 1, "{report:?}");
+                assert_eq!(report.dropped[0].reason, mv_engine::queue::ALREADY_STARTED);
+                assert!(store.snapshot().unwrap().waiting.is_empty());
+            });
+        }
+    }
+
+    #[test]
+    fn drain_starts_unrecorded_ticket_despite_non_utf8_history_line() {
+        let log = b"damaged\xff\n";
+        with_drain_history(Some(log), |host, store, project| {
+            assert_eq!(
+                routing_log_names_task_checked(project, "20261222-scout-aaaaaa"),
+                Some(false)
+            );
+            let settings = mv_engine::queue::DrainSettings {
+                max_per_project: 1,
+                round_robin: true,
+            };
+            let report = mv_engine::queue::drain(store, settings, host).unwrap();
+            assert_eq!(report.started.len(), 1, "{report:?}");
+            assert_eq!(report.started[0].task_id, "20261222-scout-aaaaaa");
+            assert!(report.started[0].outcome.is_ok(), "{report:?}");
+            assert!(report.dropped.is_empty(), "{report:?}");
+            assert!(report.skipped.is_empty(), "{report:?}");
+            assert!(store.snapshot().unwrap().waiting.is_empty());
+            assert!(routing_log_records_start(project, "20261222-scout-aaaaaa").unwrap());
+            assert!(std::fs::read(project.join(".multiverse/routing.log"))
+                .unwrap()
+                .starts_with(log));
+        });
+    }
+
+    #[test]
+    fn drain_keeps_ticket_with_visible_note_when_history_is_directory() {
+        with_drain_history(None, |host, store, project| {
+            let settings = mv_engine::queue::DrainSettings {
+                max_per_project: 1,
+                round_robin: true,
+            };
+            let report = mv_engine::queue::drain(store, settings, host).unwrap();
+            assert!(report.started.is_empty(), "{report:?}");
+            assert!(report.dropped.is_empty(), "{report:?}");
+            assert_eq!(report.skipped.len(), 1, "{report:?}");
+            let reason = &report.skipped[0].reason;
+            assert!(reason.contains("routing history unreadable"), "{reason}");
+            assert!(reason.contains("is a directory"), "{reason}");
+            assert!(
+                reason.contains(
+                    &project
+                        .join(".multiverse/routing.log")
+                        .display()
+                        .to_string()
+                ),
+                "{reason}"
+            );
+            let lines = drain_lines(&report, None);
+            assert!(lines.iter().any(|line| line.contains(reason)), "{lines:?}");
+            let waiting = store.snapshot().unwrap().waiting;
+            assert_eq!(waiting.len(), 1);
+            assert_eq!(waiting[0].ticket.task_id, "20261222-scout-aaaaaa");
+        });
+    }
+
+    #[test]
+    fn drain_start_reader_matches_exact_task_and_start_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let task = "20261222-scout-aaaaaa";
+        assert!(!routing_log_records_start(&root, task).unwrap());
+        for (event, recorded_task, expected) in [
+            ("dispatch", task.to_string(), true),
+            ("started", task.to_string(), true),
+            ("dispatch", format!("{task}-2"), false),
+            ("result", task.to_string(), false),
+        ] {
+            write_routing_log(
+                &root,
+                &format!("2026-12-22T00:00:00Z\tevent={event}\ttask={recorded_task}\n"),
+            );
+            assert_eq!(routing_log_records_start(&root, task).unwrap(), expected);
+        }
+    }
+
     /// Card `20261210-b-c2904d` / `20261210-b-44e471`: three fleet tickets,
     /// one stranded recorded task (conservative occupancy full, live listing
     /// empty so a fleet *and* project-ceiling slot is free), and one free
@@ -16715,12 +16882,14 @@ review_scope = "repo"
                        [ -f \"$f\" ] || continue\n\
                        NAME=$(basename \"$f\" .pane)\n\
                        PANE=$(cat \"$f\")\n\
+                       CWD=\n\
+                       if [ -f \"$AGENTS_DIR/$NAME.cwd\" ]; then CWD=$(cat \"$AGENTS_DIR/$NAME.cwd\"); fi\n\
                        STATE=idle\n\
                        SEQ=1\n\
                        if [ -f \"$AGENTS_DIR/$NAME.prompted\" ]; then STATE=working; SEQ=2; fi\n\
                        if [ \"$FIRST\" -eq 0 ]; then printf ','; fi\n\
                        FIRST=0\n\
-                       printf '{{\"name\":\"%s\",\"pane_id\":\"%s\",\"agent_status\":\"%s\",\"state_change_seq\":%s}}' \"$NAME\" \"$PANE\" \"$STATE\" \"$SEQ\"\n\
+                       printf '{{\"name\":\"%s\",\"pane_id\":\"%s\",\"cwd\":\"%s\",\"agent_status\":\"%s\",\"state_change_seq\":%s}}' \"$NAME\" \"$PANE\" \"$CWD\" \"$STATE\" \"$SEQ\"\n\
                      done\n\
                      printf ']}}}}'\n\
                      ;;\n\
