@@ -122,13 +122,27 @@ plus `reconcile skipped` in its header and does not reconcile that project,
 the same posture as `herdr unavailable`. `sweep` (bare and `--tick`) prints
 `<project>: degraded: routing history unreadable: <path>: <reason>; reconcile
 skipped` in place of that project's summary line, skips its pass, leaves its
-queued tickets waiting, sweeps the other projects, and exits 0 like its other
-degraded passes. `status --json` gives that project an `error` string naming
+queued tickets waiting, sweeps the other projects, and exits 0 for routing
+damage alone. Admission-store and quota-record failures can still make the
+same sweep exit 1, as the reader-policy table below describes. `status --json` gives that project an `error` string naming
 the file relative to the project (`.multiverse/routing.log`) with a fixed
 reason, and nulls every history-derived field; plain `status` prints the same
-text as a `degraded:` line. The dispatch routing lookups (`--reviewing` lane
-resolution, the Critic's author-vendor exclusion, the reviewer budget) fail
-with that error instead of reading the task as never dispatched. The check
+text as a `degraded:` line. Dispatch and council admission refuse unreadable
+project or required fleet history, including during seat waits. Own queues
+on their pinned seat can proceed despite unreadable foreign history when no
+shared seat cap requires it; fleet queues, off-pin seats, and shared caps
+still require readable fleet history ([capacity readers][fleet-history]).
+Dispatch's `--reviewing` lane resolution, author-vendor exclusion, and
+reviewer budget also refuse.
+[Queue cancellation][queue-history] checks only the ticket's project and
+skips damaged lines; a genuinely unreadable history still refuses
+cancellation. <!-- pending 8208d2 -->
+Grant card selection and notices, reset targeting, scratch ownership, and
+task correction also refuse unknown history rather than infer an absent
+record. See the [admission and lookup readers][routing-decisions],
+[council counts][council-history], [grant readers][grant-history],
+[reset targeting][reset-history], [scratch ownership][scratch-history], and
+[task corrections][correction-history]. The history reader
 opens the log once (`O_NOFOLLOW`, non-blocking), `fstat`s that descriptor,
 and reads the same descriptor, so a path swapped after the check is never
 followed. A missing `routing.log` is still a project with no history.
@@ -259,23 +273,89 @@ Doctor stays 0/1. Check stays 0/3 for configuration findings; unreadable admissi
 
 ### Damaged-state reader policy
 
-How each singleton or queue-state reader treats an empty, truncated,
-corrupt, future-schema, symlinked, directory, or unreadable file. A
-missing file is always empty and silent; a final line or object without
-a trailing newline is read normally.
+The table separates missing files, damaged bytes, and filesystem failures.
+`<path>` and `<reason>` stand for values inserted by the code.
+Recovery text in backticks quotes the refusal; “none” means the code gives
+no recovery step. Gauge and telemetry display damage does not by itself
+fail a command. The linked readers and callers define each row.
 
-| Reader | Policy | Exit |
-|---|---|---|
-| Heavy tickets and holders (`heavy/`) | Fail closed. Never follows a symlink. The snapshot error names the file (`heavy/...`) and never drops a ticket | `heavy` exits 1; board and status render the heavy state as unreadable |
-| Dispatch tickets (`dispatch-queue/tickets/`) | Fail closed. Never follows a symlink. The error names the ticket, or the unreadable `tickets/` directory | `queue` exits 1; board and status render `queue: unreadable`, and `status --json` reports `dispatch_queue: null` |
-| Breaker store (`breaker-state.json`) | Admission state fails closed. Only a missing file is empty. An existing unreadable or invalid file causes a typed error naming the path; locked writers refuse without changing its bytes. Board and reports show a sanitized degraded note in their output, never board stderr. Recovery is manual: `move <path> aside to reset`; no automatic quarantine | Dispatch and writers exit 1. Sweep preserves Nexus holds and park state, finishes other work, then exits 1; displays remain available with degraded notes |
-| Seat-state store (`seat-state.json`) | Admission state fails closed for cap, lend and prefer. Only a missing file or absent seat uses defaults. Existing unreadable or invalid state refuses reads and locked writes without changing bytes. This build deliberately differs from Python so corruption cannot remove capacity or lending controls. Reports show a sanitized degraded note. Recovery is manual: `move <path> aside to reset`; no automatic quarantine | Dispatch, council, check, lifecycle snapshots and writers exit 1; displays remain available with degraded notes |
-| Lifecycle manifest (`lifecycle/upgrade-resume.json`) | Fail closed on corrupt or unreadable files, directories, symlinks, unsupported schema versions, and unknown states. Refusals name the full path and preserve the file. Newer schemas say `written by a newer multiverse; upgrade, or move it aside`. Recovery: inspect the path; to abandon the pending resume and start fresh, move it aside (projects already wrapped stay wrapped; re-run `multiverse up <project>` to bring each back). This abandons the recorded fleet resume selection, order, progress, and halt ownership; bare `up` uses ordinary autostart selection and does not clear an upgrade-prep halt. Project PASSDOWN and local upgrade recovery files remain. See [upgrade recovery](install.md#fleet-down--up) | Bare `up` and `upgrade-prep` exit 1 |
-| Gauge store (`gauge-state.json`) | Fail open, visibly. Never follows a symlink. Reads as unknown, with a one-line stderr warning that names the file, printed once per process. A read never rewrites the file; the locked writer moves a corrupt file aside, keeping its bytes | Unchanged |
-| Queue telemetry (`dispatch-queue/telemetry.jsonl`) | Fail open, visibly. Never follows a symlink. Skips bad lines; one warning names the file and the line numbers. An unreadable file shows wait and ETA as unknown | Unchanged; `queue` still lists the tickets |
-| Notification outbox (`notify-outbox.jsonl`) | Fail open per line. Skipped line numbers are reported. Before an outbox or claim with damaged lines is rewritten or removed, its bytes are kept at `<file>.corrupt-<stamp>`, with a warning. An unreadable stale claim stays in place | Unchanged |
-| Mail events (`mail/<id>/events`) | Skips each corrupt line, with a warning naming the file and line; good events stay readable. An unknown event name is kept. A symlink, directory, or unreadable file is an error naming the file | No CLI reads mail events today |
-| Routing history (`routing.log`, the hub's `mail/routing.log`) | Damaged and newer-schema lines are skipped, with warnings where the command reports them. A log that exists but is a symlink (never followed), a directory, another non-regular file, or fails to open is unreadable, never empty: one `O_NOFOLLOW` open, an `fstat` of that descriptor, and a read of the same descriptor | `tasks`, `backlog list` and item lookup exit 1; a fleet `tasks --reconcile` and `sweep` skip that project and continue (`tasks` exits 1, `sweep` 0); board shows `reconcile skipped`; `status --json` reports `error` and `null` history fields; dispatch's `--reviewing` lookups refuse |
+Same-format readers ignore unknown fields when interpreting known fields;
+this does not promise every writer preserves them. Breaker, gauge, notify
+outbox, quota-park, and seat-state entries retain extras on rewrite.
+<!-- pending 183cce -->
+Unknown enum values in decision records fail closed: heavy rejects the
+record; lifecycle loads unknown strings for diagnostics but refuses prep
+and resume. Telemetry instead skips unknown event kinds, mail keeps unknown
+event names, and routing skips newer-version lines. Breaker `kind` and
+`rule` are free-form strings, not validated enums. For future writers, a
+breaking interpretation change must bump the manifest/record
+`schema_version`, or use a new file name for an unversioned store. Dispatch tickets remain stricter and reject
+unknown fields. Sources: [heavy format][heavy-format], [manifest format][manifest-format],
+[breaker entries][breaker-entry], [gauge entries][gauge-read],
+[outbox records][outbox-read], [quota records][quota-read],
+[seat entries][seat-read], [telemetry][telemetry-read], [mail events][mail-read],
+and [dispatch tickets][ticket-format].
+
+| File | Missing | Damaged or unreadable | Non-regular (symlink or directory) | Decision readers | Display | Exit code | Recovery text |
+|---|---|---|---|---|---|---|---|
+| [`routing.log`][routing-read] (including hub `mail/routing.log`) <!-- pending 8208d2 --> | No history | Skip damaged and newer-schema lines; failed file read is unknown history | Refuse symlink without following it, directory, or other non-regular file | Dispatch and council admission, queue cancel (ticket's project only, damaged lines skipped), grant, reset, scratch, task correction, and review lookups refuse required unknown history; pinned own-queue exception described above | [Board][routing-board] skips reconcile and names history failures; [status][routing-status] gives a project error and null history fields | Refusing commands and `tasks --reconcile`: 1; fleet reconcile continues healthy projects first. [Sweep][sweep-routing] skips that project and leaves tickets waiting, 0 for routing damage alone; board/status still render | None; diagnostic is `routing history unreadable: <path>: <reason>` |
+| [`gauge-state.json`][gauge-read] | Empty gauges, silent | Fail open to unknown gauges; reads leave bytes alone. Locked writer quarantines unparseable bytes to `.corrupt-<stamp>`; an unreadable writer input errors | Display reader refuses symlinks without following; directory is unreadable | Gauge consumers receive an empty map; quota readings are unknown | [Board header][display-state] and [plain status][fleet-status] show `degraded: gauge store ...`; JSON `fleet.degraded.gauge_store` is `"unparseable"` or `"unreadable"`. Other `gauge::load` callers warn once per process on stderr | No failure solely from display damage | No refusal step; locked writer reports `moved it to <path> and started an empty gauge store` |
+| [`dispatch-queue/telemetry.jsonl`][telemetry-read] | No events, silent | Skip bad/non-UTF-8 lines and unknown event kinds, recording line numbers; whole-file read error is degraded | Refuse symlink without following; directory is unreadable | Display only; ticket operations survive telemetry failures | [Status][fleet-status] prints a `degraded:` line naming the file and skipped lines; JSON `fleet.degraded.damaged_telemetry_lines` is the skipped count or null if unreadable. [Queue list][queue-display] warns on stderr and keeps listing tickets; board does not read telemetry | No failure solely from telemetry damage | None; warning ends `wait and ETA figures may be incomplete` (queue's unreadable-file warning says `wait and ETA figures show as unknown`) |
+| [`notify-outbox.jsonl`][outbox-read] and claims | No notifications | Skip bad lines; preserve bytes at `<file>.corrupt-<stamp>` before rewrite/removal, or refuse that rewrite; unreadable stale claims stay in place | Readable symlinks are followed; directory/read failure errors with the path | Notification replay uses surviving records; unknown fields survive rewrites | Warnings name skipped lines and preserved copy; [stale-claim warning][outbox-claims] names unreadable claims | [Notify CLI][notify-cli] keeps send/flush I/O failures advisory, exit 0 | None; preserved-copy warning says `kept its bytes at <path>`; stale-claim warning says `left the stale claim in place` |
+| [Heavy queue][heavy-read] (`heavy/tickets/<pool>/*`, `heavy/*.holder*.json`) | Missing queue is empty; a missing holder for a locked slot is an orphan, not free capacity | Empty/truncated/corrupt records or unsupported schemas refuse the snapshot; unreadable record errors name `heavy/...` | Refuse symlinked queue directories and symlinked, hard-linked, or non-regular files | [Admission][heavy-format] validates tickets and holders; a display snapshot never authorizes admission | [Heavy status][heavy-display] fails; [status JSON][heavy-status] uses `fleet.heavy_slots: null`; board does not read heavy state | `heavy` store failure: 1; board/status still render | None; corrupt-record diagnostic is `corrupt heavy-slot record <path>: <reason>` |
+| [`breaker-state.json`][breaker-read] | Empty breaker map | Admission reads fail closed; locked read-modify-writes preserve damaged bytes; no automatic quarantine | Readable symlinks are followed; dangling links and directories error | Dispatch, council, [check][check-stores], [upgrade-prep][prep-stores], and breaker mutators refuse | [Board][display-state]/[accounts][accounts-state] and [status][seat-status] show degraded notes; status breaker is `unknown` | Refusals: 1, including check. [Sweep][sweep-stores] keeps Nexus holds/park state, finishes other work, then exits 1, including dry-run/read-only checks | [`admission state unreadable: <path>: <reason>; move <path> aside to reset`][store-refusal] |
+| [`seat-state.json`][seat-read] <!-- pending 183cce --> | Default cap/lend/prefer for missing store or absent seat | Admission reads fail closed; locked read-modify-writes preserve damaged bytes; unknown per-entry fields survive rewrites | Readable symlinks are followed; dangling links and directories error | Dispatch, council, [check][check-stores], [lifecycle seat snapshots][prep-stores], and cap/lend/prefer writers refuse | [Board][display-state]/[accounts][accounts-state] show degraded notes; [status JSON][seat-status] includes per-seat `degraded`, `cap_unknown: true`, `cap: null`, and `available: false` | Refusals: 1; displays still render | [`admission state unreadable: <path>: <reason>; move <path> aside to reset`][store-refusal] |
+| [`.multiverse/passdown.state`][passdown-read] | No recorded wrap in dispatch/seeds; upgrade resume still requires explicit `up` | Dispatch refuses unknown/empty/non-UTF-8/unreadable values. Seeds treat errors as pending when PASSDOWN exists. [Lifecycle][passdown-lifecycle] refuses unreadable sidecars and unknown prep/resume states (its snapshot also accepts `none` as no wrap); quota tick holds on read errors | Checked decision readers refuse symlink or directory without reading its contents | Dispatch quota-park check, seed resume, lifecycle wrap/bring-up confirmation, quota tick | [Status][passdown-status] uses `unreadable` for read failures or unknown values, but follows readable symlinks; prep reports `FAILED (sidecar)` for read errors | Dispatch and lifecycle failures: 1; quota sidecar read hold alone does not set sweep's final error flag | Dispatch: `passdown.state unreadable at <path>: <reason>; inspect it, then remove it or restore a known value`. Lifecycle read error: `passdown.state unreadable at <path>: <reason>` (no recovery step) |
+| [`.multiverse/quota-park.state`][quota-read] | Absent record; `quota-wrapped` uses a legacy park | Tick holds on damaged/non-UTF-8/unreadable data, including empty content, malformed lines, missing/empty `pool`, or invalid `fallback_low_notified`; preserves bytes and sidecar | Tick refuses symlink or directory without reading its contents | [Quota tick][quota-decisions] refuses park/resume decisions for that project; dispatch's reset-clock lookup is only a best-effort hint | Tick prints `quota held: quota-park.state unreadable at <path>: <reason>; ...`; no dedicated board/status park-store degradation field | Tick finishes other projects and snapshot, then 1 | `inspect <path>; to release the hold, fix it or move it aside (a missing record uses a legacy park if passdown.state is quota-wrapped, otherwise no recorded park)` |
+| [`lifecycle/upgrade-resume.json`][manifest-read] | No active upgrade plan; bare `up` uses ordinary startup | Corrupt/truncated/unreadable or unsupported schema refuses; same-version additive fields load; unknown state strings load for diagnostics but refuse decisions | Refuse symlink or directory | [Upgrade prep and bare up][manifest-decisions] preserve the file and keep projects untouched on incompatible/unknown state; newer schema adds `written by a newer multiverse; upgrade, or move it aside` | Command refusal names full manifest path; no dedicated board/status manifest field | Prep and bare `up`: 1 | ``inspect <path>; to abandon the pending resume and start fresh, move it aside (projects already wrapped stay wrapped; re-run `multiverse up <project>` to bring each back). This abandons the recorded fleet resume selection, order, progress, and halt ownership. Bare `multiverse up` then uses ordinary autostart selection and does not clear an upgrade-prep halt. Project PASSDOWN and local upgrade recovery files remain`` |
+| [Dispatch tickets][ticket-read] (`dispatch-queue/tickets/*`) | Empty queue | Corrupt ticket or unreadable tickets directory fails closed | Ticket symlink (never followed) or directory errors | Queue readers never silently drop a bad ticket | [Board/status][queue-board] show `queue: unreadable`; JSON `dispatch_queue: null` | Queue errors: 1; displays still render | None; `corrupt dispatch-queue ticket <path>: <reason>` or `cannot read dispatch-queue path <path>: <reason>` |
+| [Mail events][mail-read] (`mail/<id>/events`) | No events | Skip each corrupt line and warn; keep unknown event names | Refuse symlink (never followed), directory, or unreadable file | No CLI reader today | Library warning names file and line | No CLI exit mapping | None |
+
+[routing-read]: ../crates/mv-state/src/log.rs#L851
+[fleet-history]: ../crates/mv-cli/src/commands/dispatch.rs#L8052
+[queue-history]: ../crates/mv-cli/src/commands/queue.rs#L208
+[store-refusal]: ../crates/mv-state/src/breaker_store.rs#L285
+[routing-decisions]: ../crates/mv-engine/src/dispatch.rs#L1989
+[council-history]: ../crates/mv-cli/src/commands/council.rs#L457
+[grant-history]: ../crates/mv-cli/src/commands/grant.rs#L707
+[reset-history]: ../crates/mv-cli/src/commands/accounts.rs#L2538
+[scratch-history]: ../crates/mv-state/src/scratch.rs#L198
+[correction-history]: ../crates/mv-cli/src/commands/tasks.rs#L550
+[routing-board]: ../crates/mv-cli/src/commands/board_data.rs#L2132
+[routing-status]: ../crates/mv-cli/src/commands/status.rs#L1633
+[sweep-routing]: ../crates/mv-cli/src/commands/sweep.rs#L165
+[gauge-read]: ../crates/mv-state/src/gauge.rs#L156
+[display-state]: ../crates/mv-cli/src/commands/board_data.rs#L735
+[accounts-state]: ../crates/mv-cli/src/commands/accounts.rs#L833
+[fleet-status]: ../crates/mv-cli/src/commands/status.rs#L687
+[telemetry-read]: ../crates/mv-state/src/queue_store.rs#L385
+[queue-display]: ../crates/mv-cli/src/commands/queue.rs#L28
+[outbox-read]: ../crates/mv-state/src/notify.rs#L436
+[outbox-claims]: ../crates/mv-state/src/notify.rs#L1399
+[notify-cli]: ../crates/mv-cli/src/commands/notify.rs#L343
+[heavy-read]: ../crates/mv-state/src/heavy_store.rs#L1063
+[heavy-format]: ../crates/mv-state/src/heavy_store.rs#L1522
+[heavy-display]: ../crates/mv-cli/src/commands/heavy.rs#L259
+[heavy-status]: ../crates/mv-cli/src/commands/status.rs#L1124
+[manifest-format]: ../crates/mv-state/src/lifecycle.rs#L17
+[manifest-read]: ../crates/mv-state/src/lifecycle.rs#L1221
+[manifest-decisions]: ../crates/mv-cli/src/commands/lifecycle.rs#L1057
+[breaker-entry]: ../crates/mv-state/src/breaker_store.rs#L30
+[breaker-read]: ../crates/mv-state/src/breaker_store.rs#L152
+[seat-read]: ../crates/mv-state/src/seatstate_store.rs#L24
+[check-stores]: ../crates/mv-cli/src/commands/check.rs#L1617
+[prep-stores]: ../crates/mv-cli/src/commands/lifecycle.rs#L1311
+[seat-status]: ../crates/mv-cli/src/commands/status.rs#L1331
+[sweep-stores]: ../crates/mv-cli/src/commands/sweep.rs#L3550
+[passdown-read]: ../crates/mv-engine/src/nexus_seed.rs#L247
+[passdown-lifecycle]: ../crates/mv-cli/src/commands/lifecycle.rs#L897
+[passdown-status]: ../crates/mv-cli/src/commands/status.rs#L1596
+[quota-read]: ../crates/mv-cli/src/commands/sweep.rs#L2057
+[quota-decisions]: ../crates/mv-cli/src/commands/sweep.rs#L2442
+[ticket-format]: ../crates/mv-state/src/queue_store.rs#L86
+[ticket-read]: ../crates/mv-state/src/queue_store.rs#L556
+[queue-board]: ../crates/mv-cli/src/commands/board_data.rs#L2700
+[mail-read]: ../crates/mv-state/src/mail.rs#L503
 
 ## Prompts, skills, and templates
 
