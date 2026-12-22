@@ -1,7 +1,6 @@
 //! `multiverse check`: read-only readiness report (exit 0 ready, 3 needs
-//! configuration — never 1; spec-cli.md §5: "`check` returns only
-//! `EXIT_NEEDS_CONFIG` or `EXIT_OK` ... never `EXIT_ERROR`, consistent
-//! with its read-only, 'report don't fail' contract").
+//! configuration). An unreadable admission store (`seat-state.json` or
+//! `breaker-state.json`) fails closed with exit 1 and an error naming its path.
 //!
 //! The non-verbose, zero-accounts shape below is pinned byte-for-byte by
 //! `conformance/scenarios/check-missing-accounts.json`. Live per-project
@@ -1579,9 +1578,9 @@ fn format_check_review_policy(policy: &mv_config::load::ReviewPolicy) -> String 
 /// Builds and prints the full readiness report (config/state summary,
 /// fenced/draining accounts, placeholders, chain rows, per-project
 /// scratch/seed advisories), then exits `NEEDS_CONFIG` if anything it
-/// found is unresolved, `OK` otherwise — never `ERROR`, per this
-/// module's own doc comment. The report itself is always printed before
-/// the exit code is decided, since `check` reports rather than fails.
+/// found is unresolved, `OK` otherwise. An unreadable admission store
+/// returns `Failure::Operation` (exit 1), naming its path before the
+/// readiness report is built or printed.
 pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
     let (config_path, _source) =
         resolve_config_path(args.get_one::<String>("config").map(String::as_str))?;
@@ -1964,6 +1963,83 @@ mod tests {
     use super::*;
     use mv_config::load::load_config_str;
     use std::fs;
+
+    struct ScopedEnvVar {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl ScopedEnvVar {
+        // Callers hold the crate-wide herdr_env lock through HerdrEnvGuard.
+        fn set(key: &'static str, value: &Path) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for ScopedEnvVar {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    #[test]
+    fn check_admission_errors_name_each_store_and_exit_one() {
+        let _herdr = crate::commands::worktrees::herdr_env::HerdrEnvGuard::unreachable();
+        for filename in ["breaker-state.json", "seat-state.json"] {
+            for directory in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path().canonicalize().unwrap();
+                let config_dir = root.join("config");
+                let state_dir = root.join("state");
+                let home = root.join("home");
+                let project = root.join("project");
+                for path in [&config_dir, &state_dir, &home, &project] {
+                    fs::create_dir(path).unwrap();
+                }
+                let _config_env = ScopedEnvVar::set("HERDR_PLUGIN_CONFIG_DIR", &config_dir);
+                let _state_env = ScopedEnvVar::set("HERDR_PLUGIN_STATE_DIR", &state_dir);
+                let _legacy_state_env = ScopedEnvVar::set("MULTIVERSE_STATE_DIR", &state_dir);
+                let _home_env = ScopedEnvVar::set("HOME", &home);
+                let config_path = config_dir.join("config.toml");
+                fs::write(
+                    &config_path,
+                    format!("[projects.demo]\npath = {:?}\n", project.to_string_lossy()),
+                )
+                .unwrap();
+                let path = state_dir.join(filename);
+                if directory {
+                    fs::create_dir(&path).unwrap();
+                } else {
+                    fs::write(&path, b"{not json").unwrap();
+                }
+                let matches = crate::args::command()
+                    .try_get_matches_from([
+                        "multiverse",
+                        "--config",
+                        config_path.to_str().unwrap(),
+                        "check",
+                    ])
+                    .unwrap();
+                let failure = run(matches.subcommand_matches("check").unwrap()).unwrap_err();
+                assert_eq!(failure.code(), 1, "{failure}");
+                assert!(
+                    failure.to_string().contains(&path.display().to_string()),
+                    "{failure}"
+                );
+                assert!(failure.to_string().contains("aside to reset"), "{failure}");
+                if directory {
+                    assert!(path.is_dir());
+                } else {
+                    assert_eq!(fs::read(&path).unwrap(), b"{not json");
+                }
+            }
+        }
+    }
 
     #[test]
     fn check_plain_advisories_sanitize_project_names_and_paths() {
