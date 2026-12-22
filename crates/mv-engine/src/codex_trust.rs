@@ -19,6 +19,7 @@
 
 use std::fs;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use toml_edit::{DocumentMut, Item, Table};
@@ -58,9 +59,11 @@ const CONFIG_FILENAME: &str = "config.toml";
 /// two different ways (a symlinked `/tmp`, say) collapses to one entry —
 /// and a reader-mode dispatch, where `worktree == project_root`, writes
 /// only one. Resolves a symlinked config before locking and writing,
-/// refusing a dangling link. Holds an exclusive `.<target filename>.lock`
-/// beside the target for the duration (`.config.toml.lock` for a regular
-/// config), so concurrent launches through aliases share the same lock.
+/// refusing a dangling link or a target that is not a regular file owned
+/// by the current user. Linked stores retain their mode. Holds an exclusive
+/// `.<target filename>.lock` beside the target for the duration
+/// (`.config.toml.lock` for a regular config), so concurrent launches
+/// through aliases share the same lock.
 pub fn ensure_codex_trusted(
     config_dir: &Path,
     worktree: &Path,
@@ -70,9 +73,9 @@ pub fn ensure_codex_trusted(
     let config_path = config_dir.join(CONFIG_FILENAME);
     // Resolve before locking so aliases share the target's lock and an
     // atomic write replaces the target, preserving the operator's link.
-    let config_path = if config_path.is_symlink() {
+    let (config_path, mode) = if config_path.is_symlink() {
         let target = fs::read_link(&config_path)?;
-        fs::canonicalize(&config_path).map_err(|error| {
+        let resolved = fs::canonicalize(&config_path).map_err(|error| {
             io::Error::new(
                 error.kind(),
                 format!(
@@ -81,9 +84,19 @@ pub fn ensure_codex_trusted(
                     target.display()
                 ),
             )
-        })?
+        })?;
+        // Stat before any lock-file open or store read: a FIFO must never
+        // block a launch, and an invalid target must leave no sidecars.
+        let metadata = fs::symlink_metadata(&resolved)?;
+        let mode = validate_symlink_target(
+            &config_path,
+            &resolved,
+            &metadata,
+            mv_core::proc::current_uid(),
+        )?;
+        (resolved, mode)
     } else {
-        fs::canonicalize(config_dir)?.join(CONFIG_FILENAME)
+        (fs::canonicalize(config_dir)?.join(CONFIG_FILENAME), 0o600)
     };
     let mut lock_name = std::ffi::OsString::from(".");
     lock_name.push(config_path.file_name().ok_or_else(|| {
@@ -95,7 +108,14 @@ pub fn ensure_codex_trusted(
     lock_name.push(".lock");
     let lock_path = config_path.with_file_name(lock_name);
 
-    let _guard = mv_core::lock::acquire_default(&lock_path, "codex-trust")?;
+    // The target's parent belongs to the operator; acquiring a lock must
+    // never change its permissions.
+    let _guard = mv_core::lock::acquire_with(
+        &lock_path,
+        "codex-trust",
+        mv_core::lock::LOCK_ACQUIRE_TIMEOUT,
+        || mv_core::lock::open_lock_file(&lock_path),
+    )?;
 
     let mut paths: Vec<PathBuf> = Vec::new();
     for path in [project_root, worktree] {
@@ -153,17 +173,28 @@ pub fn ensure_codex_trusted(
         return Ok(());
     }
 
-    // Unlike Python (which preserves an existing `config.toml`'s own
-    // mode, falling back to `mkstemp`'s default of `0600` for a brand
-    // new one), this always writes at `0600`: `mv_core::atomic::
-    // write_atomic` is the one atomic-write helper every other store in
-    // this workspace already uses, and a seat's Codex config is exactly
-    // the kind of file that should not be group/world-readable regardless
-    // of what mode it happened to have before. Not exercised by Python's
-    // own `ensure_codex_trusted` test, which only covers content/
-    // idempotency — see this task's `result.md`.
-    mv_core::atomic::write_atomic(&config_path, doc.to_string().as_bytes())?;
+    // Linked stores keep the operator's mode; seat-local stores use 0600.
+    mv_core::atomic::write_atomic_with_mode(&config_path, doc.to_string().as_bytes(), mode)?;
     Ok(())
+}
+
+fn validate_symlink_target(
+    link: &Path,
+    target: &Path,
+    metadata: &fs::Metadata,
+    uid: u32,
+) -> io::Result<u32> {
+    if !metadata.is_file() || metadata.uid() != uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} -> {}: trust store target must be a regular file you own",
+                link.display(),
+                target.display()
+            ),
+        ));
+    }
+    Ok(metadata.mode() & 0o7777)
 }
 
 #[cfg(test)]
@@ -264,7 +295,7 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn symlinked_store_updates_target_and_keeps_link_and_private_mode() {
+    fn symlinked_store_updates_target_and_preserves_link_and_modes() {
         use std::os::unix::fs::{symlink, PermissionsExt};
 
         let root = mv_core::test_support::private_tempdir();
@@ -272,6 +303,7 @@ mod tests {
         let dotfiles = root.path().join("dotfiles");
         fs::create_dir(&home).unwrap();
         fs::create_dir(&dotfiles).unwrap();
+        fs::set_permissions(&dotfiles, fs::Permissions::from_mode(0o755)).unwrap();
         let target = dotfiles.join("seat-trust.toml");
         fs::write(&target, "# kept\nmodel = \"x\"\n").unwrap();
         fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
@@ -303,10 +335,121 @@ mod tests {
         }
         assert_eq!(
             fs::metadata(&target).unwrap().permissions().mode() & 0o777,
-            0o600
+            0o644
+        );
+        assert_eq!(
+            fs::metadata(&dotfiles).unwrap().permissions().mode() & 0o777,
+            0o755
         );
         assert!(dotfiles.join(".seat-trust.toml.lock").is_file());
         assert!(!home.join(".config.toml.lock").exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn non_regular_store_symlinks_are_refused_before_locking_or_reading() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        for kind in ["fifo", "directory"] {
+            let root = mv_core::test_support::private_tempdir();
+            let root_path = fs::canonicalize(root.path()).unwrap();
+            let home = root_path.join("seat");
+            let dotfiles = root_path.join("dotfiles");
+            fs::create_dir(&home).unwrap();
+            fs::create_dir(&dotfiles).unwrap();
+            fs::set_permissions(&dotfiles, fs::Permissions::from_mode(0o755)).unwrap();
+            let target = dotfiles.join("invalid-trust.toml");
+            if kind == "fifo" {
+                assert!(std::process::Command::new("mkfifo")
+                    .arg(&target)
+                    .status()
+                    .unwrap()
+                    .success());
+            } else {
+                fs::create_dir(&target).unwrap();
+            }
+            let metadata = fs::symlink_metadata(&target).unwrap();
+            let link = home.join("config.toml");
+            symlink(&target, &link).unwrap();
+            let project = mv_core::test_support::private_tempdir();
+            let (send, receive) = mpsc::channel();
+            let worker_home = home.clone();
+            let worker = std::thread::spawn(move || {
+                let error =
+                    ensure_codex_trusted(&worker_home, project.path(), project.path()).unwrap_err();
+                send.send(error.to_string()).ok();
+            });
+
+            let message = receive
+                .recv_timeout(Duration::from_secs(2))
+                .expect("trust store refusal must not wait for a FIFO writer");
+            worker.join().unwrap();
+
+            assert_eq!(
+                message,
+                format!(
+                    "{} -> {}: trust store target must be a regular file you own",
+                    link.display(),
+                    fs::canonicalize(&target).unwrap().display()
+                )
+            );
+            assert_eq!(fs::read_link(&link).unwrap(), target);
+            let after = fs::symlink_metadata(&target).unwrap();
+            assert_eq!(after.ino(), metadata.ino());
+            assert_eq!(after.mode(), metadata.mode());
+            assert_eq!(fs::read_dir(&home).unwrap().count(), 1);
+            assert_eq!(fs::read_dir(&dotfiles).unwrap().count(), 1);
+            assert_eq!(fs::metadata(&dotfiles).unwrap().mode() & 0o777, 0o755);
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn symlink_target_check_refuses_a_foreign_owner() {
+        let root = mv_core::test_support::private_tempdir();
+        let root_path = fs::canonicalize(root.path()).unwrap();
+        let target = root_path.join("trust.toml");
+        fs::write(&target, "# unchanged\n").unwrap();
+        let link = root_path.join("config.toml");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let metadata = fs::symlink_metadata(&target).unwrap();
+        assert!(validate_symlink_target(&link, &target, &metadata, metadata.uid()).is_ok());
+
+        let error =
+            validate_symlink_target(&link, &target, &metadata, metadata.uid().wrapping_add(1))
+                .unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "{} -> {}: trust store target must be a regular file you own",
+                link.display(),
+                target.display()
+            )
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), "# unchanged\n");
+        assert_eq!(fs::read_link(&link).unwrap(), target);
+        assert_eq!(fs::read_dir(&root_path).unwrap().count(), 2);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn regular_store_is_written_with_private_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = mv_core::test_support::private_tempdir();
+        let store = home.path().join("config.toml");
+        fs::write(&store, "# kept\nmodel = \"x\"\n").unwrap();
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o644)).unwrap();
+        let project = mv_core::test_support::private_tempdir();
+
+        ensure_codex_trusted(home.path(), project.path(), project.path()).unwrap();
+
+        assert_eq!(fs::metadata(&store).unwrap().mode() & 0o777, 0o600);
+        assert!(fs::read_to_string(&store).unwrap().starts_with("# kept\n"));
     }
 
     #[test]
