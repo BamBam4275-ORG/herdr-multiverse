@@ -1052,13 +1052,12 @@ mod tests {
 
     #[test]
     #[should_panic(expected = "neither under the test sandbox")]
-    fn test_sandbox_guard_panics_for_a_home_rooted_path_outside_temp() {
-        let home = PathBuf::from(std::env::var_os("HOME").expect("test requires HOME"));
-        let state_dir = home.join(".local/state/mv-cli-test-sandbox-guard");
+    fn test_sandbox_guard_panics_for_a_path_outside_temp() {
+        let state_dir = Path::new("/MV_NOT_TEMP/state");
         let temp_dir = std::env::temp_dir();
         assert!(!state_dir.starts_with(&temp_dir));
         assert!(!state_dir.starts_with(temp_dir.canonicalize().unwrap()));
-        panic_unless_resolved_under_test_sandbox(&state_dir);
+        panic_unless_resolved_under_test_sandbox(state_dir);
     }
 
     /// [`ForbiddenConfigEnvGuard`]'s twin for `MULTIVERSE_CONFIG`, so this
