@@ -507,7 +507,9 @@ fn down_refuses_a_symlinked_sidecar_and_leaves_its_target_untouched() {
     assert_code(&output, 1);
     let text = stdout(&output);
     assert!(
-        text.contains("sandbox") && text.contains("could not write passdown.state"),
+        text.contains("sandbox")
+            && text.contains("passdown.state unreadable")
+            && text.contains("refusing symlinks"),
         "the project must be reported as refused, not silently skipped: {text}"
     );
     assert_eq!(
