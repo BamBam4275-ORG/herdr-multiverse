@@ -30,6 +30,50 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
     write_atomic_with_mode(path, contents, 0o600)
 }
 
+/// Create `path` atomically at mode `0600`, refusing any existing entry,
+/// including a dangling symlink. `write` fills a same-directory temporary
+/// file; an error drops that file without publishing it. After chmod and
+/// fsync, a no-replace rename publishes the complete inode on Linux/macOS;
+/// other targets use hard link and unlink. The directory is then synced.
+///
+/// The parent directory must exist. An error after publication can leave a
+/// complete destination, but never a partially written one.
+pub fn write_atomic_new(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    let dir = path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "atomic write path has no parent directory",
+        )
+    })?;
+    let mut tmp = NamedTempFile::new_in(dir)?;
+    fault(Step::Write)?;
+    write(tmp.as_file_mut())?;
+    fault(Step::Mode)?;
+    set_file_mode(tmp.as_file(), 0o600)?;
+    fault(Step::Sync)?;
+    tmp.as_file().sync_all()?;
+    fault(Step::Rename)?;
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    {
+        use rustix::fs::{renameat_with, RenameFlags, CWD};
+        // Do not fall back to link/unlink on these targets: scratch readers
+        // reject multiple hard links, including one left by a crash between
+        // publication and unlinking the temporary name.
+        renameat_with(CWD, tmp.path(), CWD, path, RenameFlags::NOREPLACE)?;
+        drop(tmp);
+    }
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+    {
+        fs::hard_link(tmp.path(), path)?;
+        tmp.close()?;
+    }
+    fault(Step::FsyncDir)?;
+    fsync_dir(dir)
+}
+
 /// Write `contents` to `path` durably and atomically with Unix permission
 /// bits `mode`: temp file in the same directory, `fchmod` on the open temp
 /// descriptor, fsync, rename over `path`, then fsync the directory.
@@ -500,6 +544,76 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn write_atomic_new_publishes_complete_private_file_without_temps() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("state.json");
+        write_atomic_new(&path, |file| {
+            io::Write::write_all(file, b"{\"complete\":true}\n")?;
+            assert!(!path.exists());
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(fs::read(&path).unwrap(), b"{\"complete\":true}\n");
+        let metadata = fs::metadata(&path).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        assert_eq!(metadata.nlink(), 1);
+        assert_eq!(entries(&root), vec![std::ffi::OsString::from("state.json")]);
+    }
+
+    #[test]
+    fn write_atomic_new_refuses_existing_entries_without_temps() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("state.json");
+        fs::write(&path, b"old").unwrap();
+        let error = write_atomic_new(&path, |file| io::Write::write_all(file, b"new")).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+
+        fs::remove_file(&path).unwrap();
+        let nowhere = root.join("nowhere");
+        std::os::unix::fs::symlink(&nowhere, &path).unwrap();
+        let error = write_atomic_new(&path, |file| io::Write::write_all(file, b"new")).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_link(&path).unwrap(), nowhere);
+        assert!(!nowhere.exists());
+        assert_eq!(entries(&root), vec![std::ffi::OsString::from("state.json")]);
+    }
+
+    #[test]
+    fn write_atomic_new_failures_leave_absent_or_complete_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("state.json");
+        let error = write_atomic_new(&path, |file| {
+            io::Write::write_all(file, b"partial")?;
+            Err(io::Error::other("injected write failure"))
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("injected write failure"));
+        assert!(entries(&root).is_empty());
+
+        for step in [Step::Write, Step::Mode, Step::Sync, Step::Rename] {
+            with_fault(fail_at(step, 0), || {
+                assert!(
+                    write_atomic_new(&path, |file| io::Write::write_all(file, b"whole")).is_err()
+                );
+            });
+            assert!(!path.exists(), "destination published before {step:?}");
+            assert!(entries(&root).is_empty(), "temp left after {step:?}");
+        }
+        with_fault(fail_at(Step::FsyncDir, 0), || {
+            assert!(write_atomic_new(&path, |file| io::Write::write_all(file, b"whole")).is_err());
+        });
+        assert_eq!(fs::read(&path).unwrap(), b"whole");
+        assert_eq!(entries(&root), vec![std::ffi::OsString::from("state.json")]);
     }
 
     #[test]

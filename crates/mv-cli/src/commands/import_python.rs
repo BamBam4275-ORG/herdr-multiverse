@@ -38,7 +38,7 @@ use std::path::{Path, PathBuf};
 
 use clap::ArgMatches;
 
-use mv_core::atomic::{create_owner_read_write_only, write_atomic};
+use mv_core::atomic::{write_atomic, write_atomic_new};
 
 use super::doctor::{resolve_config_path, state_dir_from_config};
 use crate::exit::Failure;
@@ -217,7 +217,7 @@ fn run_plan(
                 let contents = fs::read(source).map_err(|error| {
                     Failure::Operation(format!("could not read {}: {error}", source.display()))
                 })?;
-                if exists {
+                if exists && force {
                     write_atomic(dest, &contents).map_err(|error| {
                         Failure::Operation(format!("could not write {}: {error}", dest.display()))
                     })?;
@@ -228,7 +228,7 @@ fn run_plan(
                         dest.display()
                     );
                 } else {
-                    create_owner_read_write_only(dest, &contents).map_err(|error| {
+                    write_atomic_new(dest, |file| file.write_all(&contents)).map_err(|error| {
                         Failure::Operation(format!("could not write {}: {error}", dest.display()))
                     })?;
                     let _ = writeln!(out, "copied: {} -> {}", source.display(), dest.display());
@@ -312,9 +312,10 @@ mod tests {
 
     fn layout() -> Layout {
         let dir = tempfile::tempdir().unwrap();
-        let from = dir.path().join("from");
-        let config_dir = dir.path().join("config");
-        let state_dir = dir.path().join("state");
+        let root = dir.path().canonicalize().unwrap();
+        let from = root.join("from");
+        let config_dir = root.join("config");
+        let state_dir = root.join("state");
         fs::create_dir_all(&from).unwrap();
         fs::create_dir_all(&config_dir).unwrap();
         Layout {
@@ -495,6 +496,72 @@ mod tests {
             "old contents\n",
             "refused import must not touch the existing file"
         );
+    }
+
+    #[test]
+    fn new_state_destinations_use_atomic_create_and_preserve_all_bytes() {
+        // mv-core owns fault injection for the atomic writer. Pin this
+        // call site too, so the live stores cannot regress to in-place create.
+        let source = include_str!("import_python.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        assert!(source.contains("write_atomic_new(dest, |file| file.write_all(&contents))"));
+
+        let _guard = serialized();
+        let fixture = layout();
+        let contents = b"{\"complete\":true,\"payload\":\"all bytes\"}\n";
+        for name in ["breaker-state.json", "seat-state.json"] {
+            fs::write(fixture.from.join(name), contents).unwrap();
+        }
+        run_import(&fixture, &[]).unwrap();
+        for name in ["breaker-state.json", "seat-state.json"] {
+            assert_eq!(fs::read(fixture.state_dir.join(name)).unwrap(), contents);
+        }
+        assert_eq!(fs::read_dir(&fixture.state_dir).unwrap().count(), 2);
+
+        let error = run_import(&fixture, &[]).unwrap_err();
+        assert_eq!(error.code(), 1);
+        assert!(error.to_string().contains("refuses to overwrite"));
+        for name in ["breaker-state.json", "seat-state.json"] {
+            assert_eq!(fs::read(fixture.state_dir.join(name)).unwrap(), contents);
+        }
+    }
+
+    #[test]
+    fn a_destination_created_after_preflight_is_refused_without_force() {
+        struct RacingOutput(PathBuf);
+        impl Write for RacingOutput {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                fs::write(&self.0, b"concurrent contents")?;
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let fixture = layout();
+        let source = fixture.from.join("config.toml");
+        let dest = fixture.config_dir.join("config.toml");
+        fs::write(&source, b"imported contents").unwrap();
+        let plan = [
+            PlanItem::Skip {
+                source: fixture.from.join("unused"),
+                reason: "test preflight race",
+            },
+            PlanItem::Copy {
+                source,
+                dest: dest.clone(),
+            },
+        ];
+
+        let error = run_plan(&plan, false, false, &mut RacingOutput(dest.clone())).unwrap_err();
+
+        assert_eq!(error.code(), 1);
+        assert!(error.to_string().contains("could not write"));
+        assert_eq!(fs::read(&dest).unwrap(), b"concurrent contents");
+        assert_eq!(fs::read_dir(&fixture.config_dir).unwrap().count(), 1);
     }
 
     #[test]
