@@ -1,4 +1,4 @@
-//! Kill only a process group this process created for a child it still holds.
+//! Process identity and safe signaling of process groups we created.
 //!
 //! Operator rule: production and tests may signal only a process we started
 //! and still track by pid, or the process group we created with
@@ -15,6 +15,11 @@ use std::io;
 use std::process::Child;
 
 use rustix::process::{getpgid, kill_process_group, Pid, Signal};
+
+/// The real user id of the calling process.
+pub fn current_uid() -> u32 {
+    rustix::process::getuid().as_raw()
+}
 
 /// Why [`kill_own_group`] refused to send a signal.
 #[derive(Debug, thiserror::Error)]
