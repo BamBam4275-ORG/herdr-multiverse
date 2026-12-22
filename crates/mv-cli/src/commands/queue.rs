@@ -156,8 +156,20 @@ fn cancel(args: &ArgMatches, sub: &ArgMatches) -> Result<(), Failure> {
     let config = load_config(args)?;
     let state_dir = state_dir_from_config(&config.source_path);
     let store = QueueStore::new(&state_dir);
+    if let Some(note) = cancel_from_store(&config, task_id, &store)? {
+        println!("{note}");
+    }
+    println!("cancelled {task_id}");
+    Ok(())
+}
+
+fn cancel_from_store(
+    config: &mv_config::load::Config,
+    task_id: &str,
+    store: &QueueStore,
+) -> Result<Option<String>, Failure> {
     let _fleet = mv_core::lock::acquire(
-        &mv_state::grant_store::lock_path(&state_dir),
+        &mv_state::grant_store::lock_path(store.state_dir()),
         "fleet",
         mv_core::lock::LOCK_ACQUIRE_TIMEOUT,
     )
@@ -177,7 +189,7 @@ fn cancel(args: &ArgMatches, sub: &ArgMatches) -> Result<(), Failure> {
         }
     };
     if already_started(
-        &config,
+        config,
         task_id,
         ticket.as_ref().map(|ticket| ticket.project.as_str()),
     )? {
@@ -191,6 +203,15 @@ fn cancel(args: &ArgMatches, sub: &ArgMatches) -> Result<(), Failure> {
         }
         CancelOutcome::Removed => {}
     }
+    let note = ticket
+        .as_ref()
+        .filter(|ticket| !config.projects.contains_key(&ticket.project))
+        .map(|ticket| {
+            format!(
+                "project {} is no longer configured; removed the ticket without checking its history (the drain would drop it too)",
+                ticket.project
+            )
+        });
     if let Some(ticket) = ticket {
         let now = mv_core::time::now_utc();
         if let Err(error) = store.append_telemetry(&TelemetryEvent {
@@ -204,8 +225,7 @@ fn cancel(args: &ArgMatches, sub: &ArgMatches) -> Result<(), Failure> {
             eprintln!("warning: dispatch queue telemetry: {error}");
         }
     }
-    println!("cancelled {task_id}");
-    Ok(())
+    Ok(note)
 }
 
 fn already_started(
@@ -214,11 +234,7 @@ fn already_started(
     ticket_project: Option<&str>,
 ) -> Result<bool, Failure> {
     let projects: Vec<_> = match ticket_project {
-        Some(name) => vec![config.projects.get(name).ok_or_else(|| {
-            Failure::Operation(format!(
-                "queue cancel refused: project {name} is not configured; cannot verify routing history"
-            ))
-        })?],
+        Some(name) => config.projects.get(name).into_iter().collect(),
         None => config.projects.values().collect(),
     };
     let unreadable = |path, reason| {
@@ -370,15 +386,47 @@ mod tests {
         .unwrap()
     }
 
+    fn enqueue_ticket(store: &QueueStore, task_id: &str, project: &str) {
+        let ticket = mv_state::queue_store::Ticket {
+            schema_version: mv_state::queue_store::SCHEMA_VERSION,
+            task_id: task_id.into(),
+            project: project.into(),
+            card: String::new(),
+            role: "builder".into(),
+            priority: 0,
+            enqueued_at: "2026-12-09T00:00:00Z".into(),
+            seat_chain: vec!["sandbox-seat".into()],
+            prefer: Vec::new(),
+            pin: "unpinned".into(),
+            pool: "fleet".into(),
+            reviewing: Vec::new(),
+            into: None,
+            exclude_vendor: Vec::new(),
+            commits: Vec::new(),
+            scope: Vec::new(),
+            input: Vec::new(),
+            title: None,
+            column: None,
+            full: false,
+            from_revise: None,
+        };
+        store
+            .enqueue(&ticket, "# brief\n", &serde_json::json!({}))
+            .unwrap();
+    }
+
     #[test]
     fn cancel_guard_refuses_unreadable_routing_history() {
+        let _env = crate::commands::worktrees::herdr_env::lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let log = root.join(".multiverse/routing.log");
         std::fs::create_dir_all(&log).unwrap();
         let config = config_with_project(&root);
-        let error =
-            already_started(&config, "20261209-builder-aaaaaa", Some("sandbox")).unwrap_err();
+        let store = QueueStore::new(&root.join("state"));
+        let task = "20261209-builder-aaaaaa";
+        enqueue_ticket(&store, task, "sandbox");
+        let error = cancel_from_store(&config, task, &store).unwrap_err();
         assert_eq!(error.code(), 1);
         assert_eq!(
             error.to_string(),
@@ -388,6 +436,9 @@ mod tests {
             )
         );
         assert!(log.is_dir());
+        let snapshot = store.snapshot().unwrap();
+        assert_eq!(snapshot.waiting.len(), 1);
+        assert_eq!(snapshot.waiting[0].ticket.task_id, task);
     }
 
     #[test]
@@ -563,16 +614,28 @@ mod tests {
     }
 
     #[test]
-    fn cancel_guard_refuses_an_unconfigured_ticket_project() {
+    fn cancel_removes_an_unconfigured_ticket_project_with_note_and_exit_zero() {
+        let _env = crate::commands::worktrees::herdr_env::lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let config = config_with_project(&root);
-        let error =
-            already_started(&config, "20261209-builder-aaaaaa", Some("unknown")).unwrap_err();
-        assert_eq!(error.code(), 1);
-        assert!(error
-            .to_string()
-            .contains("project unknown is not configured"));
+        // Unrelated unreadable history must not prevent removing this ticket.
+        std::fs::create_dir_all(root.join(".multiverse/routing.log")).unwrap();
+        let store = QueueStore::new(&root.join("state"));
+        let task = "20261209-builder-aaaaaa";
+        enqueue_ticket(&store, task, "unknown");
+        let result = cancel_from_store(&config, task, &store);
+        assert_eq!(
+            result
+                .as_ref()
+                .map_or_else(|error| error.code(), |_| crate::exit::OK),
+            0
+        );
+        assert_eq!(
+            result.unwrap().as_deref(),
+            Some("project unknown is no longer configured; removed the ticket without checking its history (the drain would drop it too)")
+        );
+        assert!(store.snapshot().unwrap().waiting.is_empty());
     }
 
     #[test]
