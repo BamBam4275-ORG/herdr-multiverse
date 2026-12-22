@@ -845,7 +845,7 @@ config_dir = \"<<PLACEHOLDER: Claude config>>\"\n\n\
         let migrated_roster = fs::read_to_string(&roster_path).unwrap();
         assert!(migrated_roster.contains("builder = [\"claude-work\"]"));
         assert!(migrated_roster.contains("# roster"));
-        load_config_str(&migrated_config, &path).unwrap();
+        mv_config::load::load_config_str(&migrated_config, &path).unwrap();
         load_roster_str(&migrated_roster, &roster_path).unwrap();
 
         let roster_backups: Vec<_> = fs::read_dir(roster_path.parent().unwrap())
