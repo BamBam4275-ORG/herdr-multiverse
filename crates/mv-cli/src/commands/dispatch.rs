@@ -5312,6 +5312,17 @@ fn drain_queue_checked(
     scope: Option<&[String]>,
     check_history: bool,
 ) -> Vec<String> {
+    drain_queue_checked_with_history_warnings(config_path, scope, check_history, |warning| {
+        eprintln!("{warning}");
+    })
+}
+
+fn drain_queue_checked_with_history_warnings(
+    config_path: &Path,
+    scope: Option<&[String]>,
+    check_history: bool,
+    mut emit_warning: impl FnMut(&str),
+) -> Vec<String> {
     let state_dir = state_dir_from_config(config_path);
     let store = mv_state::queue_store::QueueStore::new(&state_dir);
     match store.snapshot() {
@@ -5342,8 +5353,14 @@ fn drain_queue_checked(
         started_this_drain: Vec::new(),
         round_listing: None,
         round_histories: None,
+        history_warnings: BTreeSet::new(),
     };
-    let report = match mv_engine::queue::drain(&store, settings, &mut host) {
+    let result = mv_engine::queue::drain(&store, settings, &mut host);
+    // Keep damaged-history warnings visible even when the drain later fails.
+    for warning in &host.history_warnings {
+        emit_warning(warning);
+    }
+    let report = match result {
         Ok(report) => report,
         Err(error) => {
             eprintln!("warning: dispatch queue: {error}");
@@ -5576,12 +5593,11 @@ fn drain_pane_placement(
 fn routing_log_records_start(
     project_root: &Path,
     task_id: &str,
+    warnings: &mut BTreeSet<String>,
 ) -> Result<bool, mv_state::log::HistoryUnreadable> {
     let (path, snapshot) = mv_state::log::read_history_for_root(project_root)?;
     let records = snapshot.records(mv_state::index::Selector::All);
-    for warning in mv_state::log::history_warnings(&path, &records) {
-        eprintln!("{warning}");
-    }
+    warnings.extend(mv_state::log::history_warnings(&path, &records));
     Ok(records
         .iter()
         .filter_map(|record| record.parse().ok())
@@ -5781,6 +5797,8 @@ struct RealDrainHost {
     /// Checked lazily for fleet fairness, so a foreign history cannot block
     /// an own-queue ticket. Admission still re-reads under lock.
     round_histories: Option<Result<FleetHistories, mv_state::log::HistoryUnreadable>>,
+    /// Distinct damaged-history warnings across every ticket and round of this drain.
+    history_warnings: BTreeSet<String>,
 }
 
 /// A drained ticket started and countable, waiting for its prompt.
@@ -5974,7 +5992,8 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
         else {
             return Ok(false);
         };
-        routing_log_records_start(&root, &ticket.task_id).map_err(|error| error.to_string())
+        routing_log_records_start(&root, &ticket.task_id, &mut self.history_warnings)
+            .map_err(|error| error.to_string())
     }
 
     fn probe(&mut self, ticket: &mv_state::queue_store::Ticket) -> mv_engine::queue::Probe {
@@ -12320,6 +12339,17 @@ review_scope = "repo"
             Some(bytes) => std::fs::write(&log, bytes).unwrap(),
             None => std::fs::create_dir(&log).unwrap(),
         }
+        for dir in [
+            project.clone(),
+            project.join(".multiverse"),
+            herdr_root.clone(),
+            agents_dir,
+            state_dir.clone(),
+            config_dir.clone(),
+            config_dir.join("account-a"),
+        ] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         let mut host = RealDrainHost {
             check_history: true,
             config,
@@ -12328,6 +12358,7 @@ review_scope = "repo"
             started_this_drain: Vec::new(),
             round_listing: None,
             round_histories: None,
+            history_warnings: BTreeSet::new(),
         };
         check(&mut host, &store, &project);
     }
@@ -12378,10 +12409,55 @@ review_scope = "repo"
             assert!(report.dropped.is_empty(), "{report:?}");
             assert!(report.skipped.is_empty(), "{report:?}");
             assert!(store.snapshot().unwrap().waiting.is_empty());
-            assert!(routing_log_records_start(project, "20261222-scout-aaaaaa").unwrap());
+            assert!(routing_log_records_start(
+                project,
+                "20261222-scout-aaaaaa",
+                &mut BTreeSet::new()
+            )
+            .unwrap());
             assert!(std::fs::read(project.join(".multiverse/routing.log"))
                 .unwrap()
                 .starts_with(log));
+        });
+    }
+
+    #[test]
+    fn drain_prints_each_history_warning_once_across_tickets_and_rounds() {
+        with_drain_history(Some(b"damaged\xff\n"), |host, store, project| {
+            for task in ["20261222-scout-bbbbbb", "20261222-scout-cccccc"] {
+                enqueue_fleet_scout(store, task, project, &host.config_path);
+            }
+            assert_eq!(store.snapshot().unwrap().waiting.len(), 3);
+            let expected = mv_state::log::check_history(project).unwrap();
+            assert_eq!(expected.len(), 1);
+            let mut printed = Vec::new();
+            let lines = drain_queue_checked_with_history_warnings(
+                &host.config_path,
+                None,
+                true,
+                |warning| printed.push(warning.to_owned()),
+            );
+            // All three tickets start in separate rounds that read damaged history.
+            assert_eq!(
+                lines
+                    .iter()
+                    .filter(|line| line.starts_with("queue: started ")
+                        && !line.contains("failed to start"))
+                    .count(),
+                3,
+                "{lines:?}"
+            );
+            assert!(store.snapshot().unwrap().waiting.is_empty());
+            assert_eq!(printed, expected);
+
+            // A new drain must still warn, once, even for the same damage.
+            enqueue_fleet_scout(store, "20261222-scout-dddddd", project, &host.config_path);
+            printed.clear();
+            drain_queue_checked_with_history_warnings(&host.config_path, None, true, |warning| {
+                printed.push(warning.to_owned())
+            });
+            assert_eq!(printed, expected);
+            assert!(store.snapshot().unwrap().waiting.is_empty());
         });
     }
 
@@ -12421,7 +12497,7 @@ review_scope = "repo"
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let task = "20261222-scout-aaaaaa";
-        assert!(!routing_log_records_start(&root, task).unwrap());
+        assert!(!routing_log_records_start(&root, task, &mut BTreeSet::new()).unwrap());
         for (event, recorded_task, expected) in [
             ("dispatch", task.to_string(), true),
             ("started", task.to_string(), true),
@@ -12432,7 +12508,10 @@ review_scope = "repo"
                 &root,
                 &format!("2026-12-22T00:00:00Z\tevent={event}\ttask={recorded_task}\n"),
             );
-            assert_eq!(routing_log_records_start(&root, task).unwrap(), expected);
+            assert_eq!(
+                routing_log_records_start(&root, task, &mut BTreeSet::new()).unwrap(),
+                expected
+            );
         }
     }
 
@@ -12491,6 +12570,7 @@ review_scope = "repo"
             started_this_drain: Vec::new(),
             round_listing: None,
             round_histories: None,
+            history_warnings: BTreeSet::new(),
         };
         assert!(
             host.blocked().is_none(),
@@ -12596,6 +12676,7 @@ review_scope = "repo"
             started_this_drain: Vec::new(),
             round_listing: None,
             round_histories: None,
+            history_warnings: BTreeSet::new(),
         };
         let settings = mv_engine::queue::DrainSettings {
             max_per_project: 1,
@@ -17917,6 +17998,7 @@ review_scope = "repo"
             started_this_drain: vec![],
             round_listing: None,
             round_histories: None,
+            history_warnings: BTreeSet::new(),
         };
         assert_eq!(host.drop_reason(&ticket), None);
         assert_eq!(queue.snapshot().unwrap().waiting.len(), 1);
