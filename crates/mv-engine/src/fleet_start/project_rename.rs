@@ -286,8 +286,9 @@ fn execute_rename_inner(
         lifecycle::acquire_lock(&request.state_dir).map_err(|e| lock_err("lifecycle", &e))?;
     let mut config_lock_path = canonical_config.as_os_str().to_owned();
     config_lock_path.push(".lock");
-    let config_lock = lock::acquire_default(Path::new(&config_lock_path), "config rename")
-        .map_err(|e| lock_err("config", &e))?;
+    let config_lock =
+        lock::acquire_sidecar_preserving_parent(Path::new(&config_lock_path), "config rename")
+            .map_err(|e| lock_err("config", &e))?;
     let fleet_lock = lock::acquire_default(&grant_store::lock_path(&request.state_dir), "fleet")
         .map_err(|e| lock_err("fleet", &e))?;
     let queue_lock = if queue_store::queue_dir(&request.state_dir).is_dir() {
@@ -2186,6 +2187,47 @@ mod tests {
         assert!(err.to_string().contains("unrecognised worktree"), "{err}");
         assert!(repo.is_dir());
         assert!(!state_dir.join("backups").exists(), "refused before backup");
+    }
+
+    #[test]
+    fn rename_preserves_existing_config_directory_mode() {
+        let dir = mv_core::test_support::private_tempdir();
+        let config_dir = dir.path().join("config");
+        let state_dir = dir.path().join("state");
+        let project = dir.path().join("alpha");
+        for path in [&config_dir, &state_dir, &project] {
+            fs::create_dir(path).unwrap();
+        }
+        fs::set_permissions(&config_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let config_dir = fs::canonicalize(config_dir).unwrap();
+        let config_path = config_dir.join("config.toml");
+        fs::write(
+            &config_path,
+            format!("[projects.alpha]\npath = {:?}\n", project.to_string_lossy()),
+        )
+        .unwrap();
+        let config_path = fs::canonicalize(config_path).unwrap();
+        let request = rename_alpha_to_beta(config_path.clone(), state_dir);
+
+        let outcome = execute_rename(&request, &mut FakeHerdr::empty()).unwrap();
+
+        assert!(!outcome.dry_run);
+        assert!(outcome.backup_dir.unwrap().is_dir());
+        let config = load::load_config(&config_path).unwrap();
+        assert!(config.projects.contains_key("beta"));
+        assert!(!config.projects.contains_key("alpha"));
+        assert_eq!(
+            fs::metadata(&config_dir).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::metadata(config_dir.join("config.toml.lock"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
     }
 
     fn lane_fixture() -> (tempfile::TempDir, RenameRequest) {
