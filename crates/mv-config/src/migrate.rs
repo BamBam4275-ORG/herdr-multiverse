@@ -424,10 +424,10 @@ pub fn write_rewrites(rewrites: &[Rewrite]) -> Result<(), ConfigError> {
     write_rewrites_validated(rewrites, |_| Ok(()))
 }
 
-/// [`write_rewrites`] with loader validation immediately before each backup
+/// [`write_rewrites`] with caller validation immediately before each backup
 /// and publication, under the target locks. A validation failure rolls back
-/// earlier writes. Callers order dependencies first: roster rewrites must
-/// precede a global config whose loader reads those rosters from disk.
+/// earlier writes. Migration callers can use
+/// [`crate::load::validate_role_key_rewrite`] without loading settings or rosters.
 pub fn write_rewrites_validated(
     rewrites: &[Rewrite],
     validate: impl FnMut(&Rewrite) -> Result<(), ConfigError>,

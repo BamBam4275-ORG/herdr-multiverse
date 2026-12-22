@@ -21,8 +21,9 @@
 //! unloadable after cutover, since `roster.rs` refuses a retired role
 //! key the same way the global config does. Each roster gets its own
 //! timestamped backup and its own atomic write. Every file and backup path
-//! is checked before the first write; each edited file must pass its normal
-//! config or roster loader. Conflicting old/new spellings refuse with exit 1.
+//! is checked before the first write; each edited file must parse as TOML and
+//! contain no retired role keys. Incomplete settings can still be migrated.
+//! Conflicting old/new spellings refuse with exit 1.
 //! Reported write errors trigger rollback
 //! attempts (`mv_config::migrate::write_rewrites_validated`). Interruption between
 //! files can leave a partial run requiring manual recovery from backups.
@@ -36,12 +37,11 @@ use clap::ArgMatches;
 use toml_edit::DocumentMut;
 
 use mv_config::error::ConfigError;
-use mv_config::load::{load_config_str, resolve_config_path_from_env};
+use mv_config::load::{resolve_config_path_from_env, validate_role_key_rewrite};
 use mv_config::migrate::{
     discover_project_roster_paths, migrate_role_keys, read_source, render_migrated,
     write_rewrites_validated, MigrationReport, Rewrite, Source,
 };
-use mv_config::roster::load_roster_str;
 use mv_core::time::now_stamp;
 
 use crate::exit::Failure;
@@ -230,7 +230,7 @@ fn load_roster_migrations(
             String::new()
         } else {
             let migrated = render_migrated(&path, &original, &doc).map_err(to_failure)?;
-            load_roster_str(&migrated, &path).map_err(to_failure)?;
+            validate_role_key_rewrite(&migrated, &path).map_err(to_failure)?;
             migrated
         };
         out.push(RosterMigration {
@@ -386,23 +386,19 @@ fn run_at(args: &ArgMatches, out: &mut dyn Write, stamp: &str) -> Result<(), Fai
     // Release the planning lock before acquiring all target locks in sorted
     // order. The transaction verifies the captured identity and bytes again.
     drop(_lock);
-    // The global loader reads local rosters from disk. Publish validated
-    // rosters first so it sees their current keys; a global validation
-    // failure rolls back those writes through the same transaction.
-    rewrites.sort_by_key(|rewrite| rewrite.noun != "roster");
-    write_rewrites_validated(&rewrites, |rewrite| {
-        if rewrite.noun == "roster" {
-            load_roster_str(&rewrite.migrated, &rewrite.path).map(|_| ())
-        } else {
-            load_config_str(&rewrite.migrated, &rewrite.path).map(|_| ())
-        }
-    })
-    .map_err(to_failure)?;
+    write_migrations(&rewrites)?;
 
     for summary in summaries {
         let _ = writeln!(out, "{summary}");
     }
     Ok(())
+}
+
+fn write_migrations(rewrites: &[Rewrite]) -> Result<(), Failure> {
+    write_rewrites_validated(rewrites, |rewrite| {
+        validate_role_key_rewrite(&rewrite.migrated, &rewrite.path)
+    })
+    .map_err(to_failure)
 }
 
 /// Entry point registered for the `config` subcommand: dispatches to
@@ -419,6 +415,7 @@ pub fn run_default(args: &ArgMatches) -> Result<(), Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mv_config::roster::load_roster_str;
 
     struct TempDir(tempfile::TempDir);
 
@@ -1372,75 +1369,111 @@ roles_allowed = [ \"librarian\",   \"builder\" ] # odd spacing\n\n\
         }
     }
 
+    fn rewrite_with_text(path: &Path, migrated: &str, noun: &'static str) -> Rewrite {
+        let (original, source) = read_source(path).unwrap();
+        Rewrite {
+            path: path.to_path_buf(),
+            source,
+            backup_path: timestamped_backup_path(path, "20261222T120000Z"),
+            original,
+            migrated: migrated.to_string(),
+            noun,
+        }
+    }
+
     #[test]
-    fn an_unloadable_config_rewrite_is_refused_before_publication() {
+    fn an_invalid_config_rewrite_is_refused_before_publication() {
         let dir = mv_core::test_support::private_tempdir();
-        let original = "[roles.fixer]\nwrite_scope = 42\n";
+        let original = "[roles.fixer]\n";
         let path = write_config(dir.path(), original);
         let before = inode(&path);
-        let expected = load_config_str(&original.replace("fixer", "builder"), &path).unwrap_err();
-        let mut out = Vec::new();
+        // Inject a faulty renderer's output at the transaction seam: it left
+        // a retired key behind. Required settings are deliberately absent.
+        let rewrite = rewrite_with_text(&path, "[roles.builder]\n[roles.explorer]\n", "config");
+        let expected = validate_role_key_rewrite(&rewrite.migrated, &path).unwrap_err();
 
-        let error = run(&backup_args(&path), &mut out).unwrap_err();
+        let error = write_migrations(std::slice::from_ref(&rewrite)).unwrap_err();
 
         assert_eq!(error.code(), 3);
         assert_eq!(error.to_string(), format!("config error: {expected}"));
-        assert!(out.is_empty());
         assert_eq!(inode(&path), before);
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
         assert_eq!(names_in(dir.path()), ["config.toml", "config.toml.lock"]);
     }
 
     #[test]
-    fn an_unloadable_later_roster_rewrite_leaves_every_file_untouched() {
+    fn an_invalid_later_roster_rewrite_restores_every_file() {
         let dir = mv_core::test_support::private_tempdir();
         let fx = config_with_two_stale_rosters(dir.path());
-        let invalid = "[chains]\nfixer = 42\n";
-        fs::write(&fx.second, invalid).unwrap();
-        let before = [inode(&fx.config), inode(&fx.first), inode(&fx.second)];
-        let expected =
-            load_roster_str(&invalid.replace("fixer", "builder"), &fx.second).unwrap_err();
-        let mut out = Vec::new();
+        let invalid = "[chains]\nbuilder = [\n";
+        let rewrites = [
+            rewrite_with_text(
+                &fx.config,
+                &fx.config_bytes.replace("fixer", "builder"),
+                "config",
+            ),
+            rewrite_with_text(
+                &fx.first,
+                &fx.first_bytes.replace("fixer", "builder"),
+                "roster",
+            ),
+            rewrite_with_text(&fx.second, invalid, "roster"),
+        ];
+        let before = inode(&fx.second);
 
-        let error = run(&backup_args(&fx.config), &mut out).unwrap_err();
+        let error = write_migrations(&rewrites).unwrap_err();
 
         assert_eq!(error.code(), 3);
-        assert_eq!(error.to_string(), format!("config error: {expected}"));
-        assert!(out.is_empty());
-        assert_eq!(
-            [inode(&fx.config), inode(&fx.first), inode(&fx.second)],
-            before
+        assert!(error.to_string().contains("malformed TOML"), "{error}");
+        assert!(
+            error.to_string().contains(fx.second.to_str().unwrap()),
+            "{error}"
         );
+        assert_eq!(inode(&fx.second), before);
         assert_eq!(fs::read_to_string(&fx.config).unwrap(), fx.config_bytes);
         assert_eq!(fs::read_to_string(&fx.first).unwrap(), fx.first_bytes);
-        assert_eq!(fs::read_to_string(&fx.second).unwrap(), invalid);
-        assert_eq!(names_in(fx.first.parent().unwrap()), ["roster.toml"]);
-        assert_eq!(names_in(fx.second.parent().unwrap()), ["roster.toml"]);
+        assert_eq!(fs::read_to_string(&fx.second).unwrap(), fx.second_bytes);
+        assert_eq!(
+            names_in(fx.first.parent().unwrap()),
+            ["roster.toml", "roster.toml.lock"]
+        );
+        assert_eq!(
+            names_in(fx.second.parent().unwrap()),
+            ["roster.toml", "roster.toml.lock"]
+        );
+        assert!(!timestamped_backup_path(&fx.config, "20261222T120000Z").exists());
     }
 
     #[test]
-    fn global_loader_failure_restores_rosters_migrated_before_validation() {
+    fn global_pure_validation_failure_restores_rosters_migrated_before_validation() {
         let dir = mv_core::test_support::private_tempdir();
         let fx = config_with_two_stale_rosters(dir.path());
-        let invalid = fx
-            .config_bytes
-            .replace("write_scope = \"declared\"", "write_scope = 42");
-        assert_ne!(invalid, fx.config_bytes);
-        fs::write(&fx.config, &invalid).unwrap();
+        let invalid = "[roles.fixer]\n";
+        let rewrites = [
+            rewrite_with_text(
+                &fx.first,
+                &fx.first_bytes.replace("fixer", "builder"),
+                "roster",
+            ),
+            rewrite_with_text(
+                &fx.second,
+                &fx.second_bytes.replace("fixer", "builder"),
+                "roster",
+            ),
+            rewrite_with_text(&fx.config, invalid, "config"),
+        ];
         let before = inode(&fx.config);
-        let mut out = Vec::new();
 
-        let error = run_at(&backup_args(&fx.config), &mut out, "20261222T120000Z").unwrap_err();
+        let error = write_migrations(&rewrites).unwrap_err();
 
         assert_eq!(error.code(), 3);
-        assert!(error.to_string().contains("write_scope"), "{error}");
+        assert!(error.to_string().contains("retired role key"), "{error}");
         assert!(
             error.to_string().contains(fx.config.to_str().unwrap()),
             "{error}"
         );
-        assert!(out.is_empty());
         assert_eq!(inode(&fx.config), before);
-        assert_eq!(fs::read_to_string(&fx.config).unwrap(), invalid);
+        assert_eq!(fs::read_to_string(&fx.config).unwrap(), fx.config_bytes);
         assert_eq!(fs::read_to_string(&fx.first).unwrap(), fx.first_bytes);
         assert_eq!(fs::read_to_string(&fx.second).unwrap(), fx.second_bytes);
         assert_eq!(

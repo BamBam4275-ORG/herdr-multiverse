@@ -308,7 +308,7 @@ mod tests {
         fs::create_dir(&home).unwrap();
         fs::create_dir(&dotfiles).unwrap();
         let target = dotfiles.join("seat-trust.toml");
-        fs::write(&target, "# kept\n").unwrap();
+        fs::write(&target, "# kept\nmodel = \"x\"\n").unwrap();
         fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
         let link = home.join("trusted_folders.toml");
         let destination = Path::new("../dotfiles/seat-trust.toml");
@@ -325,8 +325,9 @@ mod tests {
             fs::canonicalize(&target).unwrap()
         );
         let rendered = fs::read_to_string(&target).unwrap();
-        assert!(rendered.starts_with("# kept\n"));
+        assert!(rendered.starts_with("# kept\nmodel = \"x\"\n"));
         let doc: DocumentMut = rendered.parse().unwrap();
+        assert_eq!(doc["model"].as_str(), Some("x"));
         for path in [project.path(), lane.path()] {
             let resolved = fs::canonicalize(path).unwrap();
             let path_key = resolved.to_string_lossy();
