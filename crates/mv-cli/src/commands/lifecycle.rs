@@ -1054,6 +1054,35 @@ fn resolve_upgrade_halt(
     }
 }
 
+fn manifest_recovery(state_dir: &Path) -> String {
+    format!(
+        "inspect {}; to abandon the pending resume and start fresh, move it aside (projects already wrapped stay wrapped; re-run `multiverse up <project>` to bring each back). This abandons the recorded fleet resume selection, order, progress, and halt ownership. Bare `multiverse up` then uses ordinary autostart selection and does not clear an upgrade-prep halt. Project PASSDOWN and local upgrade recovery files remain",
+        manifest_store::manifest_path(state_dir).display()
+    )
+}
+
+fn manifest_load_failure(
+    state_dir: &Path,
+    action: &str,
+    err: manifest_store::LifecycleManifestError,
+) -> Failure {
+    let newer = matches!(
+        &err,
+        manifest_store::LifecycleManifestError::UnsupportedSchemaVersion { found, supported }
+            if *found > u64::from(*supported)
+    );
+    let version_hint = if newer {
+        "; written by a newer multiverse; upgrade, or move it aside"
+    } else {
+        ""
+    };
+    Failure::Operation(format!(
+        "cannot {action}: lifecycle manifest {} is incompatible or corrupt: {err}{version_hint}; {}",
+        manifest_store::manifest_path(state_dir).display(),
+        manifest_recovery(state_dir)
+    ))
+}
+
 /// Unknown states can be read for rollback diagnostics, but never authorize
 /// prep retries, close, or recovery, even for projects recorded as closed.
 fn refuse_unknown_states(
@@ -1064,15 +1093,15 @@ fn refuse_unknown_states(
     let path = manifest_store::manifest_path(state_dir);
     if let ManifestState::Unknown(value) = &manifest.state {
         return Err(Failure::Operation(format!(
-            "cannot {action}: lifecycle manifest {} has unknown state {value:?}; keeping projects untouched",
-            path.display()
+            "cannot {action}: lifecycle manifest {} has unknown state {value:?}; keeping projects untouched; {}",
+            path.display(), manifest_recovery(state_dir)
         )));
     }
     for project in &manifest.projects {
         if let PassdownState::Unknown(value) = &project.passdown.state {
             return Err(Failure::Operation(format!(
-                "cannot {action}: lifecycle manifest {} project {:?} has unknown passdown state {value:?}; keeping project untouched",
-                path.display(), project.name
+                "cannot {action}: lifecycle manifest {} project {:?} has unknown passdown state {value:?}; keeping project untouched; {}",
+                path.display(), project.name, manifest_recovery(state_dir)
             )));
         }
     }
@@ -1080,18 +1109,15 @@ fn refuse_unknown_states(
 }
 
 fn check_existing_manifest(state_dir: &Path) -> Result<Option<LifecycleManifest>, Failure> {
-    let existing = manifest_store::load(state_dir).map_err(|err| {
-        Failure::Operation(format!(
-            "cannot run upgrade-prep: existing lifecycle manifest is incompatible or corrupt: {err}"
-        ))
-    })?;
+    let existing = manifest_store::load(state_dir)
+        .map_err(|err| manifest_load_failure(state_dir, "run upgrade-prep", err))?;
     if let Some(ref manifest) = existing {
         refuse_unknown_states(state_dir, manifest, "run upgrade-prep")?;
         if manifest.state == ManifestState::Resuming {
-            return Err(Failure::Operation(
-                "cannot run upgrade-prep: a lifecycle resume is already in progress (manifest state: resuming)"
-                    .to_string(),
-            ));
+            return Err(Failure::Operation(format!(
+                "cannot run upgrade-prep: a lifecycle resume is already in progress (manifest {} state: resuming)",
+                manifest_store::manifest_path(state_dir).display()
+            )));
         }
     }
     Ok(existing)
@@ -1957,11 +1983,8 @@ fn load_resume_manifest(
     config: &Config,
     state_dir: &Path,
 ) -> Result<Option<LifecycleManifest>, Failure> {
-    let Some(manifest) = manifest_store::load(state_dir).map_err(|err| {
-        Failure::Operation(format!(
-            "cannot resume upgrade: incompatible or corrupt lifecycle manifest: {err}"
-        ))
-    })?
+    let Some(manifest) = manifest_store::load(state_dir)
+        .map_err(|err| manifest_load_failure(state_dir, "resume upgrade", err))?
     else {
         return Ok(None);
     };
@@ -1971,9 +1994,11 @@ fn load_resume_manifest(
     }
     let resolved = |path: &Path| path.canonicalize().unwrap_or_else(|_| absolute_path(path));
     if resolved(Path::new(&manifest.config_path)) != resolved(config_path) {
-        return Err(Failure::Operation(
-            "cannot resume upgrade: manifest belongs to a different config".to_string(),
-        ));
+        return Err(Failure::Operation(format!(
+            "cannot resume upgrade: manifest {} belongs to a different config; {}",
+            manifest_store::manifest_path(state_dir).display(),
+            manifest_recovery(state_dir)
+        )));
     }
     let paths: BTreeMap<String, &Path> = config
         .projects
@@ -1982,7 +2007,7 @@ fn load_resume_manifest(
         .collect();
     manifest
         .verify_project_paths(&paths)
-        .map_err(|err| Failure::Operation(format!("cannot resume upgrade: {err}")))?;
+        .map_err(|err| manifest_load_failure(state_dir, "resume upgrade", err))?;
     // Failed prep and failed resume share a wire state. Resume failures are
     // explicitly tagged; unfinished prep must never be consumed by `up`.
     if manifest.state == ManifestState::Preparing
@@ -2003,9 +2028,10 @@ fn load_resume_manifest(
                     ))
         })
     {
-        return Err(Failure::Operation(
-            "upgrade prep is incomplete; rerun `multiverse upgrade-prep` before `up`".to_string(),
-        ));
+        return Err(Failure::Operation(format!(
+            "upgrade prep is incomplete (manifest {}); rerun `multiverse upgrade-prep` before `up`",
+            manifest_store::manifest_path(state_dir).display()
+        )));
     }
     Ok(Some(manifest))
 }
@@ -2179,7 +2205,7 @@ fn clear_down_project_halts(
 /// ([`clears_our_halt`]). Reports `ERROR` if any pending project timed out.
 pub(crate) fn run_up(args: &ArgMatches) -> Result<(), Failure> {
     let (config_path, config) = load_config_or_report(args)?;
-    let state_dir = state_dir_from_config(&config_path);
+    let state_dir = absolute_path(&state_dir_from_config(&config_path));
     let requested: Vec<String> = args
         .get_many::<String>("projects")
         .map(|values| values.cloned().collect())
@@ -2561,6 +2587,7 @@ mod tests {
             let message = error.to_string();
             assert!(message.contains("future-resume"));
             assert!(message.contains(path.to_str().unwrap()));
+            assert!(message.contains(&manifest_recovery(&state_dir)));
         }
         assert_eq!(fs::read(&path).unwrap(), bytes);
         assert_eq!(
@@ -2592,6 +2619,7 @@ mod tests {
                     assert!(message.contains("future-wrap"));
                     assert!(message.contains("sandbox"));
                     assert!(message.contains(path.to_str().unwrap()));
+                    assert!(message.contains(&manifest_recovery(&state_dir)));
                 }
                 assert_eq!(fs::read(&path).unwrap(), bytes);
                 assert_eq!(

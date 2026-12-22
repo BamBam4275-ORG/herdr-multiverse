@@ -74,6 +74,99 @@ fn state_dir(sandbox: &Sandbox) -> PathBuf {
     sandbox.root.join("runtime")
 }
 
+#[test]
+fn upgrade_prep_corrupt_manifest_names_path_and_recovery_without_rewriting() {
+    let sandbox = Sandbox::new();
+    let root = sandbox.root.canonicalize().unwrap();
+    let path = manifest_store::manifest_path(&root.join("runtime"));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let bytes = b"{truncated";
+    fs::write(&path, bytes).unwrap();
+
+    let output = sandbox.cli(&["upgrade-prep"]);
+    assert_code(&output, 1);
+    let message = stderr(&output);
+    assert!(message.contains(&format!(
+        "inspect {}; to abandon the pending resume and start fresh, move it aside (projects already wrapped stay wrapped; re-run `multiverse up <project>` to bring each back)",
+        path.display()
+    )), "{message}");
+    assert!(
+        message.contains("ordinary autostart selection"),
+        "{message}"
+    );
+    assert!(
+        message.contains("does not clear an upgrade-prep halt"),
+        "{message}"
+    );
+    assert!(
+        message.contains("This abandons the recorded fleet resume selection, order, progress, and halt ownership"),
+        "{message}"
+    );
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert!(!halt_file(&sandbox).exists());
+}
+
+#[test]
+fn manifest_version_and_file_type_refusals_name_path_and_recovery() {
+    let sandbox = Sandbox::new();
+    let root = sandbox.root.canonicalize().unwrap();
+    let path = manifest_store::manifest_path(&root.join("runtime"));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+    for version in [0, 99] {
+        let bytes = format!(r#"{{"schema_version":{version}}}"#);
+        fs::write(&path, &bytes).unwrap();
+        for command in ["up", "upgrade-prep"] {
+            let output = sandbox.cli(&[command]);
+            assert_code(&output, 1);
+            let message = stderr(&output);
+            assert!(message.contains(path.to_str().unwrap()), "{message}");
+            assert!(message.contains("move it aside"), "{message}");
+            assert!(
+                message.contains("unsupported lifecycle manifest schema_version"),
+                "{message}"
+            );
+            assert_eq!(
+                message.contains("written by a newer multiverse; upgrade, or move it aside"),
+                version > 1,
+                "{message}"
+            );
+            assert_eq!(fs::read(&path).unwrap(), bytes.as_bytes());
+        }
+    }
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    for command in ["up", "upgrade-prep"] {
+        let output = sandbox.cli(&[command]);
+        assert_code(&output, 1);
+        let message = stderr(&output);
+        assert!(message.contains(path.to_str().unwrap()), "{message}");
+        assert!(message.contains("move it aside"), "{message}");
+        assert!(path.is_dir());
+    }
+
+    #[cfg(unix)]
+    {
+        fs::remove_dir(&path).unwrap();
+        let target = root.join("manifest-target.json");
+        let bytes = b"{truncated";
+        fs::write(&target, bytes).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        for command in ["up", "upgrade-prep"] {
+            let output = sandbox.cli(&[command]);
+            assert_code(&output, 1);
+            let message = stderr(&output);
+            assert!(message.contains(path.to_str().unwrap()), "{message}");
+            assert!(message.contains("move it aside"), "{message}");
+            assert!(fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert_eq!(fs::read(&target).unwrap(), bytes);
+        }
+    }
+}
+
 fn halt_file(sandbox: &Sandbox) -> PathBuf {
     state_dir(sandbox).join("halt")
 }

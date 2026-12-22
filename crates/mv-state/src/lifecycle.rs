@@ -1276,21 +1276,27 @@ pub fn parse_bytes(
 /// bytes, unknown schema versions, mismatched `state_dir`, and broken
 /// references.
 pub fn load(state_dir: &Path) -> Result<Option<LifecycleManifest>, LifecycleManifestError> {
+    let io_error = |err: io::Error| {
+        LifecycleManifestError::Io(io::Error::new(
+            err.kind(),
+            format!("{}: {err}", manifest_path(state_dir).display()),
+        ))
+    };
     let resolved_state_dir = match state_dir.canonicalize() {
         Ok(path) => path,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(LifecycleManifestError::Io(err)),
+        Err(err) => return Err(io_error(err)),
     };
 
     let rel = Path::new(LIFECYCLE_DIR_NAME).join(MANIFEST_FILENAME);
     let mut reader = match open_regular(&resolved_state_dir, &rel, "lifecycle manifest") {
         Ok(reader) => reader,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(LifecycleManifestError::Io(err)),
+        Err(err) => return Err(io_error(err)),
     };
 
     let mut bytes = Vec::new();
-    reader.read_to_end(&mut bytes)?;
+    reader.read_to_end(&mut bytes).map_err(io_error)?;
     let manifest = parse_bytes(&bytes, state_dir)?;
     Ok(Some(manifest))
 }
@@ -1901,6 +1907,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(load(dir.path()).unwrap(), None);
         assert_eq!(load(&dir.path().join("does-not-exist")).unwrap(), None);
+    }
+
+    #[test]
+    fn directory_manifest_is_refused_with_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = manifest_path(&root);
+        fs::create_dir_all(&path).unwrap();
+
+        let err = load(&root).unwrap_err();
+        assert!(matches!(err, LifecycleManifestError::Io(_)));
+        assert!(err.to_string().contains(path.to_str().unwrap()));
+        assert!(path.is_dir());
     }
 
     #[test]

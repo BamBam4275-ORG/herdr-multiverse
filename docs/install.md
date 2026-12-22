@@ -626,6 +626,29 @@ later bare `up` uses ordinary fleet startup. Explicit `up PROJECT...` keeps
 its ordinary behavior and does not consume the upgrade manifest. Production
 recovery still follows the recorded opt-in/verified-stop policy in its seed.
 
+If the manifest is corrupt, truncated, unreadable, a directory or symlink,
+or has an unsupported schema version or unknown state, bare `up` and
+`upgrade-prep` refuse with exit `1`, name the full manifest path, and leave
+it untouched. A higher schema version specifically reports
+`written by a newer multiverse; upgrade, or move it aside`.
+
+The refusal gives this manual recovery, where `<path>` is the full
+`<fleet state dir>/lifecycle/upgrade-resume.json` path:
+
+> `inspect <path>`; to abandon the pending resume and start fresh, move it aside (projects already wrapped stay wrapped; re-run `multiverse up <project>` to bring each back). This abandons the recorded fleet resume selection, order, progress, and halt ownership. Bare `multiverse up` then uses ordinary autostart selection and does not clear an upgrade-prep halt. Project PASSDOWN and local upgrade recovery files remain
+
+Keep the moved manifest for inspection. Moving it aside does not reopen
+projects or change their sidecars. Without that manifest, bare `up` starts
+all configured autostart projects, including any omitted from prep or
+previously closed; it waits on their pending PASSDOWNs using ordinary startup
+behavior. Explicit `multiverse up <project>` lets you bring back each chosen
+project, including one with `autostart = false`. The project-local
+`.multiverse/upgrade-recovery.json` still supplies recorded production-stop
+and message recovery to the seed. The fleet's upgrade-prep halt remains for
+the operator to review because its ownership can no longer be verified from
+the manifest. A subsequent `upgrade-prep` creates a fresh snapshot of the
+current fleet, rather than continuing the abandoned attempt.
+
 ### Quota park
 
 A spent weekly quota parks the projects whose Nexus runs on that pool,
