@@ -779,27 +779,24 @@ pub fn check_quota_park(
 /// `quota-wrapped`, the reset clock from `.multiverse/quota-park.state`
 /// (`resets_at=`) or `.multiverse/PASSDOWN.md` (`resets_at:`). Fleet
 /// `pending`/`wrapped`/`up` (and a missing sidecar) return `Ok(None)`
-/// so they never refuse. An existing sidecar that cannot be read fails
-/// closed as [`DispatchError::QuotaParkUnreadable`].
+/// so they never refuse. A non-regular, unreadable, or unknown sidecar fails
+/// closed as [`DispatchError::QuotaParkUnreadable`], naming its path and recovery.
 pub fn read_quota_park(
     repository: &Path,
     project: &str,
 ) -> Result<Option<QuotaPark>, DispatchError> {
-    let path = repository.join(crate::nexus_seed::PASSDOWN_STATE_FILE);
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(DispatchError::QuotaParkUnreadable {
-                detail: error.to_string(),
-            })
+    let Some(state) = crate::nexus_seed::read_passdown_state(repository).map_err(|error| {
+        DispatchError::QuotaParkUnreadable {
+            detail: error.to_string(),
         }
+    })?
+    else {
+        return Ok(None);
     };
-    let state = text.trim();
-    match state {
+    match state.as_str() {
         "quota-pending" | "quota-wrapped" => Ok(Some(QuotaPark {
             project: project.to_string(),
-            state: state.to_string(),
+            state,
             resets_at: read_resets_at(repository),
         })),
         _ => Ok(None),
@@ -1652,7 +1649,7 @@ pub enum DispatchError {
         resets_at: Option<String>,
     },
 
-    /// The project's passdown sidecar exists but could not be read, so
+    /// The project's passdown sidecar could not be read as a known state, so
     /// dispatch refuses rather than guessing whether it is quota-parked.
     #[error("dispatch refused: could not verify quota park ({detail})")]
     QuotaParkUnreadable { detail: String },
@@ -2870,32 +2867,124 @@ mod tests {
     }
 
     #[test]
-    fn read_quota_park_only_refuses_quota_pending_and_quota_wrapped() {
+    fn read_quota_park_preserves_missing_and_known_values() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(read_quota_park(dir.path(), "example").unwrap(), None);
+        let root = dir.path().canonicalize().unwrap();
+        assert_eq!(read_quota_park(&root, "example").unwrap(), None);
 
-        for fleet in ["pending", "wrapped", "up", ""] {
-            write_sidecar(dir.path(), fleet);
+        for fleet in ["pending", "wrapped", "up"] {
+            write_sidecar(&root, fleet);
             assert_eq!(
-                read_quota_park(dir.path(), "example").unwrap(),
+                read_quota_park(&root, "example").unwrap(),
                 None,
                 "fleet sidecar {fleet:?} must not refuse"
             );
         }
 
-        write_sidecar(dir.path(), "quota-wrapped\n");
-        let park = read_quota_park(dir.path(), "example")
+        write_sidecar(&root, "quota-wrapped\n");
+        let park = read_quota_park(&root, "example")
             .unwrap()
             .expect("quota-wrapped");
         assert_eq!(park.state, "quota-wrapped");
         assert_eq!(park.project, "example");
         assert_eq!(park.resets_at, None);
 
-        write_sidecar(dir.path(), "quota-pending");
-        let park = read_quota_park(dir.path(), "example")
+        write_sidecar(&root, "quota-pending");
+        let park = read_quota_park(&root, "example")
             .unwrap()
             .expect("quota-pending");
         assert_eq!(park.state, "quota-pending");
+    }
+
+    fn assert_quota_park_unreadable(root: &Path) {
+        let error = read_quota_park(root, "example").unwrap_err();
+        // mv-cli maps this variant to EngineError::QuotaParked and exit 1.
+        assert!(matches!(error, DispatchError::QuotaParkUnreadable { .. }));
+        let message = error.to_string();
+        let path = root.join(crate::nexus_seed::PASSDOWN_STATE_FILE);
+        assert!(message.contains(&path.display().to_string()), "{message}");
+        assert!(
+            message.contains("inspect it, then remove it or restore a known value"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn read_quota_park_refuses_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join(crate::nexus_seed::PASSDOWN_STATE_FILE);
+        std::fs::create_dir_all(&path).unwrap();
+        assert_quota_park_unreadable(&root);
+        assert!(path.is_dir());
+    }
+
+    #[test]
+    fn read_quota_park_refuses_a_symlink_without_changing_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join(".multiverse")).unwrap();
+        let target = root.join("target.state");
+        let path = root.join(crate::nexus_seed::PASSDOWN_STATE_FILE);
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        for value in ["up\n", "quota-wrapped\n"] {
+            std::fs::write(&target, value).unwrap();
+            assert_quota_park_unreadable(&root);
+            assert_eq!(std::fs::read(&target).unwrap(), value.as_bytes());
+            assert!(std::fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+        }
+    }
+
+    #[test]
+    fn read_quota_park_refuses_a_dangling_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join(".multiverse")).unwrap();
+        let target = root.join("missing.state");
+        std::os::unix::fs::symlink(&target, root.join(crate::nexus_seed::PASSDOWN_STATE_FILE))
+            .unwrap();
+        assert_quota_park_unreadable(&root);
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn read_quota_park_refuses_an_unknown_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        write_sidecar(&root, "unknown\n");
+        assert_quota_park_unreadable(&root);
+    }
+
+    #[test]
+    fn read_quota_park_refuses_a_torn_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        write_sidecar(&root, "quota-wrappe");
+        assert_quota_park_unreadable(&root);
+    }
+
+    #[test]
+    fn read_quota_park_refuses_an_empty_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        write_sidecar(&root, " \n");
+        assert_quota_park_unreadable(&root);
+    }
+
+    #[test]
+    fn read_quota_park_refuses_non_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join(".multiverse")).unwrap();
+        std::fs::write(
+            root.join(crate::nexus_seed::PASSDOWN_STATE_FILE),
+            b"quota-wrapped\xff\n",
+        )
+        .unwrap();
+        assert_quota_park_unreadable(&root);
     }
 
     #[test]

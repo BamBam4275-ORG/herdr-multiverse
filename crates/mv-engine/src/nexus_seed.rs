@@ -241,6 +241,46 @@ pub const PASSDOWN_FILE: &str = ".multiverse/PASSDOWN.md";
 /// quota park read and write the same file this module resolves.
 pub const PASSDOWN_STATE_FILE: &str = ".multiverse/passdown.state";
 
+/// Read a known passdown state from a regular sidecar, trimming whitespace.
+/// Only a missing sidecar returns `None`; symlinks, other non-regular files,
+/// invalid UTF-8, and unknown values return an error naming the recovery path.
+pub fn read_passdown_state(repository: &Path) -> io::Result<Option<String>> {
+    let path = repository.join(PASSDOWN_STATE_FILE);
+    let read = || {
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if !metadata.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "expected a regular file; refusing symlinks and other file types",
+            ));
+        }
+        let text = fs::read_to_string(&path)?;
+        let value = text.trim();
+        match value {
+            "pending" | "wrapped" | "up" | "quota-pending" | "quota-wrapped" => {
+                Ok(Some(value.to_string()))
+            }
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unknown passdown state {value:?}"),
+            )),
+        }
+    };
+    read().map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "passdown.state unreadable at {}: {error}; inspect it, then remove it or restore a known value",
+                path.display()
+            ),
+        )
+    })
+}
+
 /// Resolve whether `repository` (or the home root, for the hub) is sitting
 /// on a pending wrap — a fleet down (`pending`/`wrapped`) or a quota park
 /// (`quota-pending`/`quota-wrapped`, card `20261130-b-f39dae`). `None` when
@@ -252,14 +292,9 @@ pub const PASSDOWN_STATE_FILE: &str = ".multiverse/passdown.state";
 /// Either way, `Some` additionally requires [`PASSDOWN_FILE`] to exist as a
 /// file, so a sidecar with no document behind it resolves to `None` too.
 pub fn resolve_passdown(repository: &Path) -> Option<PathBuf> {
-    let pending = match fs::read_to_string(repository.join(PASSDOWN_STATE_FILE)) {
-        Ok(text) => match text.trim() {
-            "up" => false,
-            "pending" | "wrapped" | "quota-pending" | "quota-wrapped" => true,
-            // Unrecognized (a typo, a torn write): fail closed as pending.
-            _ => true,
-        },
-        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+    let pending = match read_passdown_state(repository) {
+        Ok(None) => false,
+        Ok(Some(state)) => state != "up",
         Err(_) => true,
     };
     if !pending {
@@ -2175,6 +2210,29 @@ mod tests {
         fs::remove_dir(dir.0.join(".multiverse").join("passdown.state")).unwrap();
         write_sidecar(&dir.0, "garbage\n");
         assert!(resolve_passdown(&dir.0).is_some());
+    }
+
+    #[test]
+    fn resolve_passdown_fails_closed_on_a_symlink_to_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        write_passdown(&root);
+        let target = root.join("target.state");
+        fs::write(&target, "up\n").unwrap();
+        std::os::unix::fs::symlink(&target, root.join(PASSDOWN_STATE_FILE)).unwrap();
+        assert_eq!(resolve_passdown(&root), Some(root.join(PASSDOWN_FILE)));
+        assert_eq!(fs::read(&target).unwrap(), b"up\n");
+        fs::remove_file(&target).unwrap();
+        assert_eq!(resolve_passdown(&root), Some(root.join(PASSDOWN_FILE)));
+    }
+
+    #[test]
+    fn resolve_passdown_fails_closed_on_non_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        write_passdown(&root);
+        fs::write(root.join(PASSDOWN_STATE_FILE), b"up\xff\n").unwrap();
+        assert_eq!(resolve_passdown(&root), Some(root.join(PASSDOWN_FILE)));
     }
 
     #[test]
