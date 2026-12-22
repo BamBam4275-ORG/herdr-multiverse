@@ -5881,15 +5881,22 @@ impl RealDrainHost {
         })
     }
 
-    /// A ticket that can never start: its project left the config, or the
-    /// backlog card it names is closed.
+    /// A removed project may return; keep its ticket until then or cancellation.
+    fn unconfigured_project_reason(
+        &self,
+        ticket: &mv_state::queue_store::Ticket,
+    ) -> Option<String> {
+        (!self.config.projects.contains_key(&ticket.project)).then(|| {
+            format!(
+                "project {} is not configured; restore it in the config or run `multiverse queue cancel {}` to remove the ticket",
+                ticket.project, ticket.task_id
+            )
+        })
+    }
+
+    /// A ticket that can never start: the backlog card it names is closed.
     fn drop_reason(&self, ticket: &mv_state::queue_store::Ticket) -> Option<String> {
-        let Some(project) = self.config.projects.get(&ticket.project) else {
-            return Some(format!(
-                "project {} is no longer configured",
-                ticket.project
-            ));
-        };
+        let project = self.config.projects.get(&ticket.project)?;
         if ticket.card.is_empty() {
             return None;
         }
@@ -5997,6 +6004,9 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
     }
 
     fn probe(&mut self, ticket: &mv_state::queue_store::Ticket) -> mv_engine::queue::Probe {
+        if let Some(reason) = self.unconfigured_project_reason(ticket) {
+            return mv_engine::queue::Probe::Skip(reason);
+        }
         if let Some(error) = self.unreadable_history(ticket) {
             return mv_engine::queue::Probe::Skip(error);
         }
@@ -6077,6 +6087,9 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
         ticket: &mv_state::queue_store::Ticket,
     ) -> mv_engine::queue::StartOutcome<DrainStarted> {
         use mv_engine::queue::StartOutcome;
+        if let Some(reason) = self.unconfigured_project_reason(ticket) {
+            return StartOutcome::Skip(reason);
+        }
         if let Some(error) = self.unreadable_history(ticket) {
             return StartOutcome::Skip(error);
         }
@@ -12361,6 +12374,175 @@ review_scope = "repo"
             history_warnings: BTreeSet::new(),
         };
         check(&mut host, &store, &project);
+    }
+
+    #[test]
+    fn drain_keeps_unconfigured_ticket_across_two_drains_with_visible_reason() {
+        with_drain_history(Some(b""), |host, store, project| {
+            host.config.projects.remove("demo").unwrap();
+            let task = "20261222-scout-aaaaaa";
+            let reason = "project demo is not configured; restore it in the config or run `multiverse queue cancel 20261222-scout-aaaaaa` to remove the ticket";
+            let frozen = mv_engine::queue::read_frozen(&host.state_dir, task).unwrap();
+            for round in 1..=2 {
+                let report = mv_engine::queue::drain(
+                    store,
+                    mv_engine::queue::DrainSettings {
+                        max_per_project: 1,
+                        round_robin: true,
+                    },
+                    host,
+                )
+                .unwrap();
+                assert_eq!(report.blocked, None, "{report:?}");
+                assert!(report.started.is_empty(), "{report:?}");
+                assert!(report.dropped.is_empty(), "{report:?}");
+                assert_eq!(report.skipped.len(), 1, "{report:?}");
+                assert_eq!(report.skipped[0].task_id, task);
+                assert_eq!(report.skipped[0].reason, reason);
+                assert!(report.warnings.is_empty(), "{report:?}");
+                assert!(drain_lines(&report, None)
+                    .iter()
+                    .any(|line| line.contains(reason)));
+                let snapshot = store.snapshot().unwrap();
+                assert_eq!(snapshot.waiting.len(), 1);
+                assert_eq!(snapshot.waiting[0].ticket.task_id, task);
+                let telemetry = store.read_telemetry_checked().unwrap();
+                let skips: Vec<_> = telemetry
+                    .events
+                    .iter()
+                    .filter(|event| event.event == mv_state::queue_store::TelemetryKind::Skip)
+                    .collect();
+                assert_eq!(skips.len(), round);
+                assert!(skips
+                    .iter()
+                    .all(|event| event.reason.as_deref() == Some(reason)));
+                let view = mv_engine::queue::list_view(mv_engine::queue::ListInputs {
+                    snapshot: &snapshot,
+                    telemetry: &telemetry.events,
+                    now: mv_core::time::now_utc(),
+                    free_slots: None,
+                });
+                assert_eq!(view.waiting[0].skip_reason.as_deref(), Some(reason));
+                assert_eq!(
+                    mv_engine::queue::read_frozen(&host.state_dir, task).unwrap(),
+                    frozen
+                );
+                assert!(!routing_log_records_start(project, task, &mut BTreeSet::new()).unwrap());
+            }
+        });
+    }
+
+    #[test]
+    fn drain_starts_waiting_ticket_after_project_is_restored() {
+        with_drain_history(Some(b""), |host, store, project| {
+            let configured = std::fs::read_to_string(&host.config_path).unwrap();
+            write_grant_test_config(host.config_path.parent().unwrap(), 10, "", "");
+            let skipped = drain_queue_checked(&host.config_path, None, true);
+            assert!(
+                skipped
+                    .iter()
+                    .any(|line| line.contains("project demo is not configured")),
+                "{skipped:?}"
+            );
+            assert_eq!(store.snapshot().unwrap().waiting.len(), 1);
+            std::fs::write(&host.config_path, configured).unwrap();
+            let started = drain_queue_checked(&host.config_path, None, true);
+            assert!(
+                started.iter().any(|line| line
+                    .starts_with("queue: started 20261222-scout-aaaaaa for demo")
+                    && !line.contains("failed to start")),
+                "{started:?}"
+            );
+            assert!(store.snapshot().unwrap().waiting.is_empty());
+            assert!(routing_log_records_start(
+                project,
+                "20261222-scout-aaaaaa",
+                &mut BTreeSet::new()
+            )
+            .unwrap());
+        });
+    }
+
+    #[test]
+    fn queue_cancel_removes_ticket_after_unconfigured_project_drain() {
+        with_drain_history(Some(b""), |host, store, _| {
+            write_grant_test_config(host.config_path.parent().unwrap(), 10, "", "");
+            let skipped = drain_queue_checked(&host.config_path, None, true);
+            assert!(
+                skipped
+                    .iter()
+                    .any(|line| line.contains("project demo is not configured")),
+                "{skipped:?}"
+            );
+            assert_eq!(store.snapshot().unwrap().waiting.len(), 1);
+            let matches = crate::args::command()
+                .try_get_matches_from([
+                    "multiverse",
+                    "--config",
+                    host.config_path.to_str().unwrap(),
+                    "queue",
+                    "cancel",
+                    "20261222-scout-aaaaaa",
+                ])
+                .unwrap();
+            let result = crate::commands::run(&matches);
+            assert_eq!(
+                result
+                    .as_ref()
+                    .map_or_else(|error| error.code(), |_| crate::exit::OK),
+                0
+            );
+            assert!(store.snapshot().unwrap().waiting.is_empty());
+            let events = store.read_telemetry_checked().unwrap().events;
+            assert_eq!(
+                events.last().unwrap().event,
+                mv_state::queue_store::TelemetryKind::Cancel
+            );
+        });
+    }
+
+    #[test]
+    fn drain_start_skips_unconfigured_project() {
+        use mv_engine::queue::{DrainHost, StartOutcome};
+        with_drain_history(Some(b""), |host, store, _| {
+            host.config.projects.remove("demo").unwrap();
+            let ticket = &store.snapshot().unwrap().waiting[0].ticket;
+            let reason = match host.start(ticket) {
+                StartOutcome::Skip(reason) => reason,
+                _ => panic!("an unconfigured project must skip final admission"),
+            };
+            assert_eq!(reason, "project demo is not configured; restore it in the config or run `multiverse queue cancel 20261222-scout-aaaaaa` to remove the ticket");
+            assert_eq!(host.drop_reason(ticket), None);
+            assert_eq!(store.snapshot().unwrap().waiting.len(), 1);
+        });
+    }
+
+    #[test]
+    fn drain_still_drops_tickets_for_closed_cards() {
+        use mv_engine::queue::{DrainHost, Probe, StartOutcome};
+        with_drain_history(Some(b""), |host, store, project| {
+            let item = mv_state::backlog::add(
+                project,
+                "closed card",
+                "demo",
+                "",
+                None,
+                None,
+                None,
+                "P2",
+                None,
+            )
+            .unwrap();
+            mv_state::backlog::done(project, &item.item, "closed in fixture", None).unwrap();
+            let mut ticket = store.snapshot().unwrap().waiting.remove(0).ticket;
+            ticket.card = item.item;
+            let reason = format!("card {} is closed", ticket.card);
+            assert_eq!(host.probe(&ticket), Probe::Drop(reason.clone()));
+            match host.start(&ticket) {
+                StartOutcome::Drop(actual) => assert_eq!(actual, reason),
+                _ => panic!("closed cards must still drop at final admission"),
+            }
+        });
     }
 
     #[test]
