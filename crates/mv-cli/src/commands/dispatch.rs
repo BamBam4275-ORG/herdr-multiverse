@@ -12520,12 +12520,24 @@ review_scope = "repo"
     #[test]
     fn drain_still_drops_tickets_for_closed_cards() {
         use mv_engine::queue::{DrainHost, Probe, StartOutcome};
-        let history = b"2026-12-22T00:00:00Z\tevent=backlog\titem=20261222-b-aaaaaa\tstate=done\n";
-        with_drain_history(Some(history), |host, store, _| {
+        with_drain_history(Some(b""), |host, store, project| {
+            let item = mv_state::backlog::add(
+                project,
+                "closed card",
+                "demo",
+                "",
+                None,
+                None,
+                None,
+                "P2",
+                None,
+            )
+            .unwrap();
+            mv_state::backlog::done(project, &item.item, "closed in fixture", None).unwrap();
             let mut ticket = store.snapshot().unwrap().waiting.remove(0).ticket;
-            ticket.card = "20261222-b-aaaaaa".into();
-            let reason = "card 20261222-b-aaaaaa is closed";
-            assert_eq!(host.probe(&ticket), Probe::Drop(reason.into()));
+            ticket.card = item.item;
+            let reason = format!("card {} is closed", ticket.card);
+            assert_eq!(host.probe(&ticket), Probe::Drop(reason.clone()));
             match host.start(&ticket) {
                 StartOutcome::Drop(actual) => assert_eq!(actual, reason),
                 _ => panic!("closed cards must still drop at final admission"),
