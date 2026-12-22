@@ -289,6 +289,24 @@ pub(crate) fn write_sidecar(repository: &Path, value: &str) -> io::Result<()> {
     write_private_file(&sidecar_path(repository), value)
 }
 
+/// Replace a sidecar only if it still matches the caller's decision. The
+/// comparison and atomic write share `ensure_pending_sidecar`'s lock, so a
+/// quota pass cannot overwrite a newer fleet-down request.
+pub(crate) fn compare_and_write_sidecar(
+    repository: &Path,
+    expected: Option<&str>,
+    value: &str,
+) -> io::Result<bool> {
+    let path = sidecar_path(repository);
+    let _lock = lock_private_file(&path)?;
+    refuse_symlink(&path)?;
+    if sidecar_value(repository)?.as_deref() != expected {
+        return Ok(false);
+    }
+    mv_core::atomic::write_atomic(&path, value.as_bytes())?;
+    Ok(true)
+}
+
 /// Write the stub `PASSDOWN.md` `sweep --tick` leaves for a quota park
 /// whose Nexus never confirmed (card `20261130-b-f39dae`), with the same
 /// symlink refusal, atomic replacement, and 0600/0700 posture as
@@ -3208,6 +3226,56 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn compare_and_write_sidecar_rechecks_after_waiting_for_lock() {
+        use std::sync::mpsc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().to_path_buf();
+        write_sidecar(&repo, "up").unwrap();
+        let expected = sidecar_value(&repo).unwrap();
+        let lock_path = private_file_lock_path(&sidecar_path(&repo));
+        let held = mv_core::lock::acquire_default(&lock_path, "test").unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let worker_repo = repo.clone();
+        let worker = thread::spawn(move || {
+            tx.send(()).unwrap();
+            compare_and_write_sidecar(&worker_repo, expected.as_deref(), "quota-pending").unwrap()
+        });
+
+        rx.recv().unwrap();
+        mv_state::worktrees::test_support::wait_for_open_descriptors(&lock_path, 2);
+        thread::sleep(Duration::from_millis(100));
+        assert!(
+            !worker.is_finished(),
+            "comparison must wait for the sidecar lock"
+        );
+
+        ensure_pending_sidecar(&repo).unwrap();
+        drop(held);
+        assert!(!worker.join().unwrap());
+        assert_eq!(fs::read_to_string(sidecar_path(&repo)).unwrap(), "pending");
+    }
+
+    #[test]
+    fn compare_and_write_sidecar_preserves_unreadable_or_unknown_state() {
+        let dir = tempfile::tempdir().unwrap();
+        write_sidecar(dir.path(), "quota-pending").unwrap();
+        for text in [b"future-wrap".as_slice(), b"", b"\xff"] {
+            fs::write(sidecar_path(dir.path()), text).unwrap();
+            assert!(
+                compare_and_write_sidecar(dir.path(), Some("quota-pending"), "quota-wrapped")
+                    .is_err()
+            );
+            assert_eq!(fs::read(sidecar_path(dir.path())).unwrap(), text);
+        }
+        fs::remove_file(sidecar_path(dir.path())).unwrap();
+        fs::create_dir(sidecar_path(dir.path())).unwrap();
+        assert!(compare_and_write_sidecar(dir.path(), None, "quota-pending").is_err());
+        assert!(sidecar_path(dir.path()).is_dir());
     }
 
     #[test]

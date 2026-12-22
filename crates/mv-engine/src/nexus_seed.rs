@@ -312,8 +312,9 @@ pub fn resolve_passdown(repository: &Path) -> Option<PathBuf> {
 fn pending_passdown_block(path: &Path) -> String {
     format!(
         "A pending PASSDOWN is at `{}`. Read it now. Execute its BRING-UP section before \
-         dispatching. When checks pass, replace `.multiverse/passdown.state` with the single \
-         line `up`, then continue Every cycle. ",
+         dispatching. When checks pass, write the single line `up` to a unique temporary file \
+         created with `mktemp .multiverse/passdown.state.XXXXXX` under `umask 077`, then \
+         atomically `mv` it over `.multiverse/passdown.state`, then continue Every cycle. ",
         path.display()
     )
 }
@@ -329,8 +330,10 @@ pub const WRAP_PROMPT: &str = "The fleet is going down. Let any live lane finish
     `## GOTCHAS` sections; `BRING-UP` names exact commands for this project, or says \"nothing \
     to restart\" when there is none. Leave production stacks running unless the operator \
     explicitly opted this project in to a production stop; a stop requires recording a verified \
-    backup first, then `compose down`, never `-v`. Restart only a stack recorded as stopped. Then replace `.multiverse/passdown.state` with the \
-    single line `wrapped` and go idle. Do not close your own pane.";
+    backup first, then `compose down`, never `-v`. Restart only a stack recorded as stopped. \
+    Then write the single line `wrapped` to a unique temporary file created with \
+    `mktemp .multiverse/passdown.state.XXXXXX` under `umask 077`, then atomically \
+    `mv` it over `.multiverse/passdown.state` and go idle. Do not close your own pane.";
 
 /// Upgrade-only wrap request. Delivered directly while the fleet halt remains
 /// set; ordinary activity nudges retain their halt refusal.
@@ -342,8 +345,10 @@ pub const UPGRADE_WRAP_PROMPT: &str = "The fleet is halted for upgrade preparati
     `.multiverse/PASSDOWN.md` with `## STATE`, `## IN FLIGHT`, `## DECISIONS`, `## NEXT UP`, \
     `## BRING-UP`, and `## GOTCHAS`; NEXT UP names those cards and BRING-UP gives exact \
     verification commands. Preserve unread mail and open asks in the routing log without \
-    acknowledging them merely to wrap. Leave production stacks running. Then replace \
-    `.multiverse/passdown.state` with `wrapped` and go idle. Do not close your own pane.";
+    acknowledging them merely to wrap. Leave production stacks running. Then write the single \
+    line `wrapped` to a unique temporary file created with \
+    `mktemp .multiverse/passdown.state.XXXXXX` under `umask 077`, then atomically `mv` it over \
+    `.multiverse/passdown.state` and go idle. Do not close your own pane.";
 
 /// Add project-specific production policy before allowing wrap confirmation.
 /// No command is inferred from PASSDOWN; project commands remain Nexus-owned.
@@ -544,9 +549,10 @@ pub const QUOTA_WRAP_PROMPT: &str = "This is a quota park, not a fleet down: thi
     reason (weekly quota park) and `resets_at`, and `BRING-UP` names exact commands for this \
     project, or says \"nothing to restart\" when there is none. Leave production stacks running \
     unless the operator explicitly opted this project in; record a verified backup before \
-    `compose down`, never `-v`. Restart only a stack recorded as stopped. Then replace \
-    `.multiverse/passdown.state` with the single line `quota-wrapped` and go idle. Do not close \
-    your own pane.";
+    `compose down`, never `-v`. Restart only a stack recorded as stopped. Then write the single \
+    line `quota-wrapped` to a unique temporary file created with \
+    `mktemp .multiverse/passdown.state.XXXXXX` under `umask 077`, then atomically `mv` it over \
+    `.multiverse/passdown.state` and go idle. Do not close your own pane.";
 
 /// [`QUOTA_WRAP_PROMPT`] plus the reset clock: `resets_at` as the gauge
 /// recorded it when the caller knows it, else an instruction to record the
