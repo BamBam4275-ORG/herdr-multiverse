@@ -1,10 +1,11 @@
 //! Operator-owned Codex exec-policy rule for the fixed heavy-suite broker.
 //! Dispatch reads status only: it never creates a rules directory/file.
-use std::fs::{self, DirBuilder};
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// One rule per seat. Generated bindings are replaced explicitly after upgrades.
 pub const RULE_FILE: &str = "multiverse-heavy-suite.rules";
@@ -152,11 +153,7 @@ impl SuiteRule {
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
         };
-        let mut file = tempfile::Builder::new()
-            .prefix(".multiverse-heavy-suite-")
-            .suffix(".rules")
-            .tempfile_in(rules)?;
-        let candidate = file.path().to_path_buf();
+        let (candidate, mut file) = stage_rule_candidate(rules)?;
         let result = (|| {
             file.write_all(self.text.as_bytes())?;
             file.sync_all()?;
@@ -186,12 +183,42 @@ impl SuiteRule {
             }
             Ok(())
         })();
-        let removed = match file.close() {
+        drop(file);
+        let removed = match fs::remove_file(&candidate) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             other => other,
         };
         result.and(removed)
     }
+}
+
+fn stage_rule_candidate(rules: &Path) -> io::Result<(PathBuf, File)> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..8 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let candidate = rules.join(format!(
+            ".multiverse-heavy-suite-{}-{nanos}-{}.rules",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "heavy: could not create suite rule candidate",
+    ))
 }
 
 /// Only paths may differ from a v1 file emitted by this generator. Parsing
