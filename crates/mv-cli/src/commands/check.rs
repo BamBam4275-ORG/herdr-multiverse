@@ -841,7 +841,15 @@ fn check_chain_rows(
 ) -> (Vec<String>, bool) {
     let state = match mv_state::seatstate_store::load(state_dir) {
         Ok(state) => state,
-        Err(error) => return (vec![clip_check_line(&format!("UNRESOLVED: {error}"))], true),
+        Err(error) => {
+            return (
+                vec![clip_check_line(&format!(
+                    "UNRESOLVED: {}",
+                    sanitize_multiline(&error.to_string())
+                ))],
+                true,
+            )
+        }
     };
     let breaker = CheckBreaker {
         config_dir: state_dir,
@@ -897,7 +905,13 @@ fn check_chain_rows(
                 let seats = match seats {
                     Ok(seats) => seats,
                     Err(error) => {
-                        return (vec![clip_check_line(&format!("UNRESOLVED: {error}"))], true)
+                        return (
+                            vec![clip_check_line(&format!(
+                                "UNRESOLVED: {}",
+                                sanitize_multiline(&error.to_string())
+                            ))],
+                            true,
+                        )
                     }
                 };
                 let seats = selector::reorder_chain_by_preference(&seats, |name| {
@@ -934,7 +948,10 @@ fn check_chain_rows(
                         if !selection.is_fallback() {
                             continue;
                         }
-                        format!("→ {} (chain-fallback)", selection.seat.name)
+                        format!(
+                            "→ {} (chain-fallback)",
+                            sanitize_field(&selection.seat.name)
+                        )
                     }
                     Err(error) => {
                         unresolved_chain = true;
@@ -943,7 +960,7 @@ fn check_chain_rows(
                             .iter()
                             .any(|skip| skip.cause == selector::Cause::AdmissionState)
                         {
-                            format!("→ UNRESOLVED: {error}")
+                            format!("→ UNRESOLVED: {}", sanitize_multiline(&error.to_string()))
                         } else {
                             "→ UNRESOLVED: ChainExhaustedError".to_string()
                         }
@@ -957,16 +974,16 @@ fn check_chain_rows(
             };
             let line = format!(
                 "  {}/{}: {}  {resolved}{local}",
-                project.name,
+                sanitize_field(&project.name),
                 role.display_name(),
-                chain.join(" → ")
+                sanitize_field(&chain.join(" → "))
             );
             rows.push(clip_check_line(&line));
             if mv_config::roster::is_locally_overridden(roster.as_ref(), role) {
                 if let Some(global) = shadowed_global_chain(config_path, &project.name, role) {
                     rows.push(clip_check_line(&format!(
                         "      shadows global: {}",
-                        global.join(" → ")
+                        sanitize_field(&global.join(" → "))
                     )));
                 }
             }
@@ -1533,6 +1550,32 @@ fn format_usage_provider_diagnostics(
     Some(lines.join("\n"))
 }
 
+fn format_check_header(config: &Config, config_path: &Path, state_dir: &Path) -> String {
+    format!(
+        "config: {}\nstate directory: {}\naccounts: {}   projects: {}   roles: {}   max_concurrent: {}",
+        sanitize_field(&config_path.display().to_string()),
+        sanitize_field(&state_dir.display().to_string()),
+        config.accounts.len(),
+        config.projects.len(),
+        config.roles.len(),
+        config.max_concurrent,
+    )
+}
+
+fn format_check_review_policy(policy: &mv_config::load::ReviewPolicy) -> String {
+    // Sanitize fields before formatting so the policy's own line breaks survive.
+    let mut policy = policy.clone();
+    policy.require_cross_vendor_for = policy
+        .require_cross_vendor_for
+        .iter()
+        .map(|area| sanitize_field(area))
+        .collect();
+    policy.rereview = sanitize_field(&policy.rereview);
+    policy.effort = sanitize_field(&policy.effort);
+    policy.output = sanitize_field(&policy.output);
+    super::review_policy::format_policy(&policy)
+}
+
 /// Builds and prints the full readiness report (config/state summary,
 /// fenced/draining accounts, placeholders, chain rows, per-project
 /// scratch/seed advisories), then exits `NEEDS_CONFIG` if anything it
@@ -1545,7 +1588,7 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
     if !config_path.is_file() {
         println!(
             "config error: no config file found at {}\nRun `multiverse doctor` for a full readiness check.",
-            config_path.display()
+            sanitize_field(&config_path.display().to_string())
         );
         return Err(Failure::Reported(NEEDS_CONFIG));
     }
@@ -1573,20 +1616,12 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
     // cutover runbook's gap item 3).
     let state_dir = state_dir_from_config(&config_path);
     mv_state::seatstate_store::load(&state_dir)
-        .map_err(|error| Failure::Operation(error.to_string()))?;
+        .map_err(|error| Failure::Operation(sanitize_multiline(&error.to_string())))?;
     mv_state::breaker_store::load(&state_dir)
-        .map_err(|error| Failure::Operation(error.to_string()))?;
+        .map_err(|error| Failure::Operation(sanitize_multiline(&error.to_string())))?;
 
     let mut blocks: Vec<String> = Vec::new();
-    blocks.push(format!(
-        "config: {}\nstate directory: {}\naccounts: {}   projects: {}   roles: {}   max_concurrent: {}",
-        config_path.display(),
-        state_dir.display(),
-        config.accounts.len(),
-        config.projects.len(),
-        config.roles.len(),
-        config.max_concurrent,
-    ));
+    blocks.push(format_check_header(&config, &config_path, &state_dir));
 
     let mut unresolved = config.accounts.is_empty() || config.projects.is_empty();
     if config.accounts.is_empty() {
@@ -1616,10 +1651,10 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
         Ok(needed) => {
             needed
                 || any_capped_seat(&config, &state_dir)
-                    .map_err(|error| Failure::Operation(error.to_string()))?
+                    .map_err(|error| Failure::Operation(sanitize_multiline(&error.to_string())))?
         }
         Err(error) => {
-            blocks.push(error.to_string());
+            blocks.push(sanitize_multiline(&error.to_string()));
             unresolved = true;
             false
         }
@@ -1637,7 +1672,10 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
                 (Some(snapshot.counts), Some(snapshot.by_short))
             }
             Err(message) => {
-                blocks.push(format!("ERROR: live Herdr state unavailable: {message}"));
+                blocks.push(format!(
+                    "ERROR: live Herdr state unavailable: {}",
+                    sanitize_multiline(&message)
+                ));
                 unresolved = true;
                 (None, None)
             }
@@ -1662,7 +1700,7 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
     };
     for account in config.accounts.values() {
         let count = mv_engine::seatstate::get_cap(&state_dir, &account.name)
-            .map_err(|error| Failure::Operation(error.to_string()))?
+            .map_err(|error| Failure::Operation(sanitize_multiline(&error.to_string())))?
             .and_then(|_| {
                 live_by_short
                     .as_ref()
@@ -1680,7 +1718,11 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
             || state.starts_with("DRAINING")
             || state.starts_with("HALF-OPEN")
         {
-            blocks.push(format!("{}: {state}", account.name));
+            blocks.push(format!(
+                "{}: {}",
+                sanitize_field(&account.name),
+                sanitize_field(&state)
+            ));
         }
     }
     let usage_diags = super::doctor::diagnose_configured_usage_providers(&config, &stored_gauges);
@@ -1692,8 +1734,8 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
         if account.config_dir.is_placeholder() {
             placeholders.push(format!(
                 "accounts.{}.config_dir = {}",
-                account.name,
-                account.config_dir.as_raw()
+                sanitize_field(&account.name),
+                sanitize_field(account.config_dir.as_raw())
             ));
         }
         if let Some(model) = account
@@ -1701,18 +1743,24 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
             .as_deref()
             .filter(|model| mv_config::placeholder::is_placeholder(model))
         {
-            placeholders.push(format!("accounts.{}.model = {model}", account.name));
+            placeholders.push(format!(
+                "accounts.{}.model = {}",
+                sanitize_field(&account.name),
+                sanitize_field(model)
+            ));
         }
         if account.kind == "claude" && account.command.trim().is_empty() {
-            blocks.push(with_onboarding_link(format!("note: account {} is a Claude seat without the required command wrapper. Set accounts.{}.command to the wrapper from docs/install.md before dispatching.", account.name, account.name), NoteKind::ClaudeCommand));
+            blocks.push(with_onboarding_link(format!("note: account {} is a Claude seat without the required command wrapper. Set accounts.{}.command to the wrapper from docs/install.md before dispatching.", sanitize_field(&account.name), sanitize_field(&account.name)), NoteKind::ClaudeCommand));
         }
     }
     for (role, settings) in &config.roles {
         for (kind, model) in &settings.models {
             if mv_config::placeholder::is_placeholder(model) {
                 placeholders.push(format!(
-                    "roles.{}.models.{kind} = {model}",
-                    role.config_key()
+                    "roles.{}.models.{} = {}",
+                    role.config_key(),
+                    sanitize_field(kind),
+                    sanitize_field(model)
                 ));
             }
         }
@@ -1745,7 +1793,7 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
                  `multiverse worktrees <path> --merge <task>` will refuse with exit code 3 \
                  until it is installed (https://github.com/gitleaks/gitleaks#installing) or \
                  [secrets_scan] required is set to false.",
-                config.secrets_scan.gitleaks
+                sanitize_field(&config.secrets_scan.gitleaks)
             ),
             NoteKind::Gitleaks,
         ));
@@ -1760,7 +1808,7 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
     }
     for project in &projects {
         let short = match &project.short {
-            Some(value) => format!("short={value}"),
+            Some(value) => format!("short={}", sanitize_field(value)),
             None => "short=(none \u{2014} derived slug)".to_string(),
         };
         let ceiling = project.max_slots.unwrap_or(config.max_concurrent);
@@ -1779,7 +1827,7 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
         };
         project_lines.push(format!(
             "  {}: {short}  slots: {open_display} open, floor {}, ceiling {ceiling}{dormant_note}{}",
-            project.name,
+            sanitize_field(&project.name),
             project.min_slots,
             hub_project_note(&project.name)
         ));
@@ -1787,11 +1835,11 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
             match super::dispatch::validate_lane_env_file(path) {
                 Ok(keys) => project_lines.push(format!(
                     "    lane_env_file: {} ({} keys)",
-                    path.display(),
+                    sanitize_field(&path.display().to_string()),
                     keys.len()
                 )),
                 Err(error) => {
-                    project_lines.push(format!("    {error}"));
+                    project_lines.push(format!("    {}", sanitize_multiline(&error.to_string())));
                     unresolved = true;
                 }
             }
@@ -1809,7 +1857,11 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
         let tasks = match sweep_tasks_checked(root) {
             Ok(tasks) => tasks,
             Err(error) => {
-                blocks.push(format!("project {:?}: {error}", project.name));
+                blocks.push(format!(
+                    "project {:?}: {}",
+                    sanitize_field(&project.name),
+                    sanitize_multiline(&error.to_string())
+                ));
                 unresolved = true;
                 continue;
             }
@@ -1825,7 +1877,7 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
                 })
                 .count();
             if awaiting > 0 {
-                blocks.push(with_onboarding_link(format!("note: {} has {awaiting} task(s) awaiting with no live agent, still inside their {}m lease. `multiverse tasks {} --close-stranded` classifies one right now; left alone, `sweep` records it `failed` once the lease expires.", project.name, config.awaiting_lease_minutes, project.name), NoteKind::Awaiting));
+                blocks.push(with_onboarding_link(format!("note: {} has {awaiting} task(s) awaiting with no live agent, still inside their {}m lease. `multiverse tasks {} --close-stranded` classifies one right now; left alone, `sweep` records it `failed` once the lease expires.", sanitize_field(&project.name), config.awaiting_lease_minutes, sanitize_field(&project.name)), NoteKind::Awaiting));
             }
         }
     }
@@ -1836,8 +1888,8 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
                 continue;
             };
             match prunable_count(root) {
-                Ok(count) if count > 0 => blocks.push(with_onboarding_link(format!("note: {} has {count} prunable lane(s)/branch(es). Preview with `multiverse worktrees {} --prune --dry-run`; `multiverse worktrees {} --prune` would reclaim, archive, or remove them — nothing does this automatically.", project.name, root.display(), root.display()), NoteKind::Prunable)),
-                Err(error) => blocks.push(format!("advisory scan: {} worktree pile check unavailable: {error}", project.name)),
+                Ok(count) if count > 0 => blocks.push(with_onboarding_link(format!("note: {} has {count} prunable lane(s)/branch(es). Preview with `multiverse worktrees {} --prune --dry-run`; `multiverse worktrees {} --prune` would reclaim, archive, or remove them — nothing does this automatically.", sanitize_field(&project.name), sanitize_field(&root.display().to_string()), sanitize_field(&root.display().to_string())), NoteKind::Prunable)),
+                Err(error) => blocks.push(format!("advisory scan: {} worktree pile check unavailable: {}", sanitize_field(&project.name), sanitize_multiline(&error))),
                 _ => {},
             }
         }
@@ -1857,7 +1909,7 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
         }
         blocks.push(format!(
             "review policy:\n  {}",
-            super::review_policy::format_policy(&config.review_policy).replace('\n', "\n  ")
+            format_check_review_policy(&config.review_policy).replace('\n', "\n  ")
         ));
     } else if !projects.is_empty() {
         blocks.push("advisory scan: worktree pile check skipped; rerun `multiverse check --verbose` for details.".to_string());
@@ -1944,6 +1996,93 @@ mod tests {
             diagnostics.contains("path\\nVisibleSummary"),
             "{diagnostics}"
         );
+    }
+
+    #[test]
+    fn check_plain_report_sanitizes_project_account_and_config_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = chained_config(dir.path(), "scout = [\"seat\"]");
+        let project_name = "p\x1b[31m\r\nProject";
+        let account_name = "a\x1b[31m\r\nAccount";
+        let config_path = dir.path().join("config\x1b[31m\r\nVisibleConfig");
+        let state_dir = dir.path().join("state\x1b[31m\r\nVisibleState");
+        let mut primary = config.accounts.remove("seat").unwrap();
+        let mut fallback = primary.clone();
+        primary.name = "primary".to_string();
+        primary.available = false;
+        fallback.name = account_name.to_string();
+        config.accounts.insert(primary.name.clone(), primary);
+        config.accounts.insert(fallback.name.clone(), fallback);
+        let mut project = config.projects.remove("sandbox").unwrap();
+        project.name = project_name.to_string();
+        project.chains.insert(
+            Role::Scout,
+            vec!["primary".to_string(), account_name.to_string()],
+        );
+        config.projects.insert(project.name.clone(), project);
+
+        let header = format_check_header(&config, &config_path, &state_dir);
+        let (rows, unresolved) = check_chain_rows(
+            &config,
+            &config_path,
+            dir.path(),
+            None,
+            &SeatGauges::default(),
+            &selector::HttpLocalLivenessProbe,
+        );
+        assert!(!unresolved, "{rows:?}");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(!rows[0].chars().any(char::is_control), "{rows:?}");
+        assert!(rows[0].contains("p\\nProject/Scout:"), "{rows:?}");
+        assert!(rows[0].contains("primary → a\\nAccount"), "{rows:?}");
+        assert!(
+            rows[0].contains("→ a\\nAccount (chain-fallback)"),
+            "{rows:?}"
+        );
+        let output = format!("{header}\n\nchains:\n{}", rows.join("\n"));
+        assert!(
+            !output.chars().any(|ch| ch.is_control() && ch != '\n'),
+            "{output:?}"
+        );
+        assert!(
+            output.contains("config\\nVisibleConfig\nstate directory:"),
+            "{output}"
+        );
+        assert!(
+            output.contains("state\\nVisibleState\naccounts:"),
+            "{output}"
+        );
+        assert_eq!(config.projects[project_name].name, project_name);
+        assert_eq!(config.accounts[account_name].name, account_name);
+    }
+
+    #[test]
+    fn check_plain_review_policy_sanitizes_fields_and_keeps_report_lines() {
+        let mut policy = mv_config::load::ReviewPolicy::default();
+        let expected_lines = super::super::review_policy::format_policy(&policy)
+            .lines()
+            .count()
+            + 1; // The unknown risk area adds a warning.
+        let area = "risk\x1b[31m\r\nVisibleArea";
+        policy.require_cross_vendor_for = vec![area.to_string()];
+        policy.rereview = "diff\x1b[31m\r\nVisibleRereview".to_string();
+        policy.effort = "medium\x1b[31m\r\nVisibleEffort".to_string();
+        policy.output = "terse\x1b[31m\r\nVisibleOutput".to_string();
+        let output = format_check_review_policy(&policy);
+        assert!(
+            !output.chars().any(|ch| ch.is_control() && ch != '\n'),
+            "{output:?}"
+        );
+        assert_eq!(output.lines().count(), expected_lines, "{output}");
+        for field in [
+            "risk\\nVisibleArea",
+            "diff\\nVisibleRereview",
+            "medium\\nVisibleEffort",
+            "terse\\nVisibleOutput",
+        ] {
+            assert!(output.contains(field), "{output}");
+        }
+        assert_eq!(policy.require_cross_vendor_for, vec![area.to_string()]);
     }
 
     fn write_unrecorded(root: &Path, agent: &str) {
