@@ -374,17 +374,16 @@ fn validate_outside_locations(
 #[cfg(test)]
 mod location_tests {
     use super::*;
+    use mv_core::test_support::{private_dir_all, private_tempdir};
 
     #[test]
     fn suite_rule_candidates_ignore_pid_leftovers_and_clean_up_on_error() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let dir = private_tempdir();
+        let root = dir.path();
         let rules = root.join("rules");
-        fs::create_dir(&rules).unwrap();
-        fs::set_permissions(&rules, fs::Permissions::from_mode(0o700)).unwrap();
+        private_dir_all(&rules).unwrap();
         let leftover = rules.join(format!(
             ".multiverse-heavy-suite-{}.rules",
             std::process::id()
@@ -404,7 +403,7 @@ mod location_tests {
             config: PathBuf::from("/etc/multiverse.toml"),
             target: rules.join(RULE_FILE),
             text: format!("{HEADER}prefix_rule(pattern=[\"/opt/multiverse\",\"--config\",\"/etc/multiverse.toml\",\"heavy\",\"suite\"], decision=\"allow\")\n"),
-            owner: fs::metadata(&root).unwrap().uid(),
+            owner: fs::metadata(root).unwrap().uid(),
         };
         for _ in 0..2 {
             rule.install(&codex).unwrap();

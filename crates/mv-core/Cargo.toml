@@ -11,6 +11,9 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+test-support = []
+
 [dependencies]
 thiserror = { workspace = true }
 time = { workspace = true }
