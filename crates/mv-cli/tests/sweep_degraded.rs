@@ -487,8 +487,8 @@ fn unreadable_history_skips_that_project_and_sweeps_the_rest() {
         text.lines().any(|line| line
             == format!(
                 "recipient: degraded: routing history unreadable: {}: is a directory; \
-                 reconcile skipped",
-                broken.display()
+                 inspect {}; damaged lines are skipped, so an unreadable FILE needs its permissions or file type fixed (do not delete history); reconcile skipped",
+                broken.display(), broken.display()
             )),
         "{text}"
     );
