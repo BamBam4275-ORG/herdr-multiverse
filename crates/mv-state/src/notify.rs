@@ -1324,7 +1324,8 @@ pub fn enqueue(path: &Path, record: QueuedNotification) -> Result<(), NotifyErro
 /// `<path>.<pid>.claimed` so a concurrent `flush` can't also claim it
 /// (`cca0c1e`: unconditional unlink-after-read let a losing concurrent
 /// flush crash on an already-removed file). Returns `None` if there was no
-/// outbox to claim.
+/// outbox to claim. An existing claim is preserved by choosing an unused
+/// numeric suffix before `.claimed`, under the rate lock.
 ///
 /// Held under the same rate lock as [`enqueue`] (`critic-engine-state.md`
 /// finding 2): without it, this rename can land between a concurrent
@@ -1336,7 +1337,23 @@ pub fn claim_outbox(path: &Path) -> Result<Option<PathBuf>, NotifyError> {
     if !path.exists() {
         return Ok(None);
     }
-    let claimed = claim_path(path, std::process::id());
+    let pid = std::process::id();
+    let mut claimed = claim_path(path, pid);
+    let mut suffix = 0_u64;
+    loop {
+        match fs::symlink_metadata(&claimed) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+            Err(error) => return Err(error.into()),
+            Ok(_) => {
+                // A previous flush may have left this claim for the operator.
+                // Include dangling symlinks in the names we must preserve.
+                suffix += 1;
+                let mut name = path.file_name().unwrap_or_default().to_os_string();
+                name.push(format!(".{pid}.{suffix}.claimed"));
+                claimed = path.with_file_name(name);
+            }
+        }
+    }
     fs::rename(path, &claimed)?;
     Ok(Some(claimed))
 }
@@ -2595,6 +2612,54 @@ mod tests {
 
         let second_claim = claim_outbox(&path).unwrap();
         assert!(second_claim.is_none());
+    }
+
+    #[test]
+    fn existing_pid_claim_survives_and_both_claim_names_are_reclaimed() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("notify-outbox.jsonl");
+        enqueue(&path, sample("demo-app", "old")).unwrap();
+        let old = claim_outbox(&path).unwrap().unwrap();
+        assert_eq!(old, claim_path(&path, std::process::id()));
+        let before = fs::read(&old).unwrap();
+        enqueue(&path, sample("demo-app", "new")).unwrap();
+        let new = claim_outbox(&path).unwrap().unwrap();
+        assert_ne!(old, new);
+        assert_eq!(fs::read(&old).unwrap(), before);
+        assert_eq!(load_outbox(&new).unwrap()[0].title, "new");
+        let later = std::time::SystemTime::now() + STALE_CLAIM_AFTER + Duration::from_secs(60);
+        let mut titles: Vec<_> = reclaim_stale_claims(&path, later)
+            .unwrap()
+            .into_iter()
+            .map(|record| record.title)
+            .collect();
+        titles.sort();
+        assert_eq!(titles, ["new", "old"]);
+        assert!(!old.exists());
+        assert!(!new.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claim_preserves_a_dangling_pid_claim_and_occupied_suffix() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("notify-outbox.jsonl");
+        let old = claim_path(&path, std::process::id());
+        let target = root.join("missing");
+        symlink(&target, &old).unwrap();
+        enqueue(&path, sample("demo-app", "one")).unwrap();
+        let first = claim_outbox(&path).unwrap().unwrap();
+        let before = fs::read(&first).unwrap();
+        enqueue(&path, sample("demo-app", "two")).unwrap();
+        let second = claim_outbox(&path).unwrap().unwrap();
+        assert_ne!(first, second);
+        assert_eq!(fs::read(&first).unwrap(), before);
+        assert_eq!(fs::read_link(&old).unwrap(), target);
+        assert_eq!(load_outbox(&second).unwrap()[0].title, "two");
     }
 
     #[test]
