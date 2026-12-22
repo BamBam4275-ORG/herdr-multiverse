@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use clap::ArgMatches;
+use mv_board::layout::sanitize_field;
 use mv_config::load::{self, Account, Config};
 use mv_engine::mv_herdr::envelope::AgentState;
 use mv_engine::{breaker, limits, seatstate, selector, usage};
@@ -174,27 +175,28 @@ impl LiveConfig {
             return Ok(vec![format!(
                 "{} is a {:?} seat — only grok has a per-day/per-project detail source today \
                  (card 20260930-b-57dbff).",
-                account.name, account.vendor
+                sanitize_field(&account.name),
+                sanitize_field(&account.vendor)
             )]);
         }
         let Some(home) = account.config_dir.value() else {
             return Ok(vec![format!(
                 "{}: no grok sessions found in the last {}d.",
-                account.name,
+                sanitize_field(&account.name),
                 mv_engine::grok_usage::WINDOW_DAYS
             )]);
         };
         let Some(detail) = mv_engine::grok_usage::detail(Path::new(home)) else {
             return Ok(vec![format!(
                 "{}: no grok sessions found in the last {}d.",
-                account.name,
+                sanitize_field(&account.name),
                 mv_engine::grok_usage::WINDOW_DAYS
             )]);
         };
         let mut lines = vec![
             format!(
                 "{} — grok usage detail (ESTIMATE; grok keeps no real token counter, card 20260930-b-57dbff)",
-                account.name
+                sanitize_field(&account.name)
             ),
             String::new(),
             "By day (UTC):".to_owned(),
@@ -203,7 +205,7 @@ impl LiveConfig {
         for day in &detail.by_day {
             lines.push(format!(
                 "  {:<12} {:>8} {:>14}",
-                day.day,
+                sanitize_field(&day.day),
                 day.sessions,
                 with_commas(day.estimated_tokens)
             ));
@@ -223,7 +225,7 @@ impl LiveConfig {
             for project in &detail.by_project {
                 lines.push(format!(
                     "  {:<24} {:>8} {:>14}",
-                    project.project,
+                    sanitize_field(&project.project),
                     project.sessions,
                     with_commas(project.estimated_tokens)
                 ));
@@ -646,18 +648,25 @@ fn render_usage_text(rows: &[UsageRow]) -> Vec<String> {
         let status = row
             .status
             .as_deref()
-            .map(|status| format!(" · {status}"))
+            .map(|status| format!(" · {}", sanitize_field(status)))
             .unwrap_or_default();
         let suffix = format!("{provider}{status}");
         match &row.usage {
-            Some(usage) => lines.push(format!("{:<18} {usage}{suffix}", row.account)),
-            None => lines.push(format!("{:<18} unknown{suffix}", row.account)),
+            Some(usage) => lines.push(format!(
+                "{:<18} {}{suffix}",
+                sanitize_field(&row.account),
+                sanitize_field(usage)
+            )),
+            None => lines.push(format!(
+                "{:<18} unknown{suffix}",
+                sanitize_field(&row.account)
+            )),
         }
         for detail in row.grants.text_lines() {
             lines.push(format!("{:<18} {detail}", ""));
         }
         if let Some(warn) = &row.warn {
-            lines.push(format!("{:<18} WARN: {warn}", ""));
+            lines.push(format!("{:<18} WARN: {}", "", sanitize_field(warn)));
         }
     }
     lines
@@ -938,11 +947,11 @@ impl AccountsSource for LiveConfig {
             };
             lines.push(format!(
                 "{:<18} {:<16} {:<12} {}={}{marker}",
-                account.name,
-                account.pool,
-                state,
-                account.config_dir_var,
-                account.config_dir.as_raw()
+                sanitize_field(&account.name),
+                sanitize_field(&account.pool),
+                sanitize_field(&state),
+                sanitize_field(&account.config_dir_var),
+                sanitize_field(account.config_dir.as_raw())
             ));
 
             for detail in grants.for_seat(Some(&account.name)).text_lines() {
@@ -957,13 +966,13 @@ impl AccountsSource for LiveConfig {
                     "",
                     evidence.count,
                     mv_core::time::format_seconds_utc(evidence.earliest_at),
-                    evidence.latest_path.display(),
+                    sanitize_field(&evidence.latest_path.display().to_string()),
                 ));
             }
 
             if let Some(entry) = seat_gauges.get(&account.name) {
                 for detail in quota_lines(entry) {
-                    lines.push(format!("{:<18} ⛁ quota: {detail}", ""));
+                    lines.push(format!("{:<18} ⛁ quota: {}", "", sanitize_field(&detail)));
                 }
             }
             if let Some(cap) = cap {
@@ -990,7 +999,7 @@ impl AccountsSource for LiveConfig {
                     None => lines.push(format!(
                         "{:<18} ⛁ open: unknown (cap: {cap}; {})",
                         "",
-                        herdr_unreachable_label(listing_error.as_ref())
+                        sanitize_field(&herdr_unreachable_label(listing_error.as_ref()))
                     )),
                 }
             }
@@ -1001,7 +1010,7 @@ impl AccountsSource for LiveConfig {
                          `accounts prefer --clear` to drop this)",
                         "",
                         rank + 1,
-                        fleet_prefer.join(" → "),
+                        sanitize_field(&fleet_prefer.join(" → ")),
                     ));
                 }
             } else if seatstate::is_preferred(&self.state_dir, &account.name) {
@@ -1048,8 +1057,12 @@ impl AccountsSource for LiveConfig {
                     }
                 }
                 lines.push(format!(
-                    "{:<18} ↳ same vendor ({}): {sibling_name} on {} — {sibling_state}",
-                    "", account.vendor, sibling.pool
+                    "{:<18} ↳ same vendor ({}): {} on {} — {}",
+                    "",
+                    sanitize_field(&account.vendor),
+                    sanitize_field(sibling_name),
+                    sanitize_field(&sibling.pool),
+                    sanitize_field(&sibling_state)
                 ));
             }
         }
@@ -1092,10 +1105,11 @@ impl AccountsSource for LiveConfig {
         let mut lines = reset_confirmation(pool, &status);
         if !exempted.is_empty() {
             lines.push(format!(
-                "reset {pool}: {} still-stranded pane(s) exempted from \
+                "reset {}: {} still-stranded pane(s) exempted from \
                  re-tripping until they show new text: {}.",
+                sanitize_field(pool),
                 exempted.len(),
-                exempted.join(", "),
+                sanitize_field(&exempted.join(", ")),
             ));
         }
         Ok(lines)
@@ -1123,10 +1137,11 @@ impl AccountsSource for LiveConfig {
             .map_err(|error| Failure::Operation(error.to_string()))?;
         match cap {
             Some(cap) => println!(
-                "{name}: capped at {cap} open agent{} fleet-wide.",
+                "{}: capped at {cap} open agent{} fleet-wide.",
+                sanitize_field(name),
                 if cap == 1 { "" } else { "s" }
             ),
-            None => println!("{name}: uncapped."),
+            None => println!("{}: uncapped.", sanitize_field(name)),
         }
         Ok(())
     }
@@ -1135,9 +1150,12 @@ impl AccountsSource for LiveConfig {
         seatstate::set_lend(&self.state_dir, name, lend)
             .map_err(|error| Failure::Operation(error.to_string()))?;
         if lend {
-            println!("{name}: lent — back in its chains.");
+            println!("{}: lent — back in its chains.", sanitize_field(name));
         } else {
-            println!("{name}: not lent — pulled from every chain until turned back on.");
+            println!(
+                "{}: not lent — pulled from every chain until turned back on.",
+                sanitize_field(name)
+            );
         }
         Ok(())
     }
@@ -1180,7 +1198,10 @@ impl AccountsSource for LiveConfig {
             }
             seatstate::set_prefer(&self.state_dir, name, true)
                 .map_err(|error| Failure::Operation(error.to_string()))?;
-            println!("{name}: ahead of every same-kind sibling in its chains now.");
+            println!(
+                "{}: ahead of every same-kind sibling in its chains now.",
+                sanitize_field(name)
+            );
         } else {
             let preferred_set: std::collections::HashSet<&str> =
                 resolved.iter().map(String::as_str).collect();
@@ -1195,7 +1216,7 @@ impl AccountsSource for LiveConfig {
             println!(
                 "fleet seat preference set: {} (chains try these first when eligible; \
                  `accounts prefer --clear` to drop).",
-                resolved.join(" → ")
+                sanitize_field(&resolved.join(" → "))
             );
         }
         Ok(())
@@ -1265,11 +1286,18 @@ impl AccountsSource for LiveConfig {
             } else {
                 "already has this usage statusLine; nothing to change"
             };
-            return Ok(vec![format!("{name}: {} {outcome}.", path.display())]);
+            return Ok(vec![format!(
+                "{}: {} {outcome}.",
+                sanitize_field(name),
+                sanitize_field(&path.display().to_string())
+            )]);
         };
         let mut lines = settings_diff(&path, before.as_deref(), &after);
         if request.dry_run {
-            lines.push(format!("dry run: {} not written.", path.display()));
+            lines.push(format!(
+                "dry run: {} not written.",
+                sanitize_field(&path.display().to_string())
+            ));
             return Ok(lines);
         }
         mv_core::atomic::write_atomic(&target, after.as_bytes()).map_err(|error| {
@@ -1277,14 +1305,16 @@ impl AccountsSource for LiveConfig {
         })?;
         lines.push(if request.uninstall {
             format!(
-                "{name}: removed the usage statusLine from {}.",
-                path.display()
+                "{}: removed the usage statusLine from {}.",
+                sanitize_field(name),
+                sanitize_field(&path.display().to_string())
             )
         } else {
             format!(
-                "{name}: installed the usage statusLine in {} (pool {}).",
-                path.display(),
-                account.pool
+                "{}: installed the usage statusLine in {} (pool {}).",
+                sanitize_field(name),
+                sanitize_field(&path.display().to_string()),
+                sanitize_field(&account.pool)
             )
         });
         Ok(lines)
@@ -1909,10 +1939,10 @@ fn settings_diff(path: &Path, before: Option<&str>, after: &str) -> Vec<String> 
     let new_end = new.len() - suffix + trail;
     let mut lines = vec![
         match before {
-            Some(_) => format!("--- {}", path.display()),
+            Some(_) => format!("--- {}", sanitize_field(&path.display().to_string())),
             None => "--- /dev/null".to_owned(),
         },
-        format!("+++ {}", path.display()),
+        format!("+++ {}", sanitize_field(&path.display().to_string())),
         format!(
             "@@ -{},{} +{},{} @@",
             lead + 1,
@@ -1921,21 +1951,25 @@ fn settings_diff(path: &Path, before: Option<&str>, after: &str) -> Vec<String> 
             new_end - lead
         ),
     ];
-    lines.extend(old[lead..prefix].iter().map(|line| format!(" {line}")));
+    lines.extend(
+        old[lead..prefix]
+            .iter()
+            .map(|line| format!(" {}", sanitize_field(line))),
+    );
     lines.extend(
         old[prefix..old.len() - suffix]
             .iter()
-            .map(|line| format!("-{line}")),
+            .map(|line| format!("-{}", sanitize_field(line))),
     );
     lines.extend(
         new[prefix..new.len() - suffix]
             .iter()
-            .map(|line| format!("+{line}")),
+            .map(|line| format!("+{}", sanitize_field(line))),
     );
     lines.extend(
         old[old.len() - suffix..old_end]
             .iter()
-            .map(|line| format!(" {line}")),
+            .map(|line| format!(" {}", sanitize_field(line))),
     );
     lines
 }
@@ -2414,11 +2448,14 @@ fn trip_confirmation(
     until: Option<&str>,
     status: &breaker::BreakerStatus,
 ) -> Vec<String> {
+    let pool = sanitize_field(pool);
+    let kind_text = sanitize_field(kind);
     let mut lines = Vec::new();
     if let Some(until) = until {
         if kind != "rolling" {
             lines.push(format!(
-                "--until {until} overrides --kind {kind}'s cooldown; the explicit time was used."
+                "--until {} overrides --kind {kind_text}'s cooldown; the explicit time was used.",
+                sanitize_field(until)
             ));
         }
     }
@@ -2427,7 +2464,7 @@ fn trip_confirmation(
         .is_some_and(|reset| reset.year() == breaker::NO_AUTOMATIC_RESET_YEAR);
     if no_automatic_reset {
         lines.push(format!(
-            "tripped {pool}: no automatic reset (kind={kind}) — a \
+            "tripped {pool}: no automatic reset (kind={kind_text}) — a \
              human has to resolve this and run `accounts reset`"
         ));
     } else if let Some(reset_at) = status.reset_at {
@@ -2448,6 +2485,7 @@ fn trip_confirmation(
 /// Python `cli.py` cmd_accounts reset (~9191-9199): one line saying
 /// whether a breaker actually closed.
 fn reset_confirmation(pool: &str, status: &breaker::BreakerStatus) -> Vec<String> {
+    let pool = sanitize_field(pool);
     if status.open {
         let reset_at = status
             .reset_at
@@ -2686,6 +2724,44 @@ mod tests {
     use crate::args;
     use crate::commands::worktrees::herdr_env::HerdrEnvGuard;
     use std::cell::RefCell;
+
+    #[test]
+    fn accounts_listing_sanitizes_names_paths_and_siblings() {
+        let _herdr = HerdrEnvGuard::unreachable();
+        let dir = tempfile::tempdir().unwrap();
+        let mut live = two_seat_live_config(dir.path());
+        let accounts = std::mem::take(&mut live.config.accounts);
+        for (_, mut account) in accounts {
+            account.name.push_str("\x1b[31m\r\nVisibleSeat");
+            account.pool.push_str("\x1b[31m\r\nVisiblePool");
+            account.config_dir_var.push_str("\x1b[31m\r\nVisibleVar");
+            account.config_dir = mv_config::placeholder::MaybePlaceholder::parse(
+                "<<PLACEHOLDER: /seat\x1b[31m\r\nVisiblePath>>",
+            );
+            account.vendor = "codex".to_string();
+            account.available = false;
+            live.config.accounts.insert(account.name.clone(), account);
+        }
+        let lines = live.list().unwrap();
+        assert!(
+            lines.iter().all(|line| !line.chars().any(char::is_control)),
+            "{lines:?}"
+        );
+        let output = lines.join("\n");
+        for field in ["VisibleSeat", "VisiblePool", "VisibleVar", "VisiblePath"] {
+            assert!(output.contains(field), "{output}");
+        }
+        assert!(output.contains("\\nVisibleSeat"), "{output}");
+        assert!(output.contains("same vendor (codex)"), "{output}");
+        let usage = live.usage(None, false).unwrap();
+        assert!(usage.iter().all(|line| !line.chars().any(char::is_control)));
+        let json = live.usage(None, true).unwrap();
+        let raw: serde_json::Value = serde_json::from_str(&json[0]).unwrap();
+        for row in raw.as_array().unwrap() {
+            assert!(row["account"].as_str().unwrap().contains('\x1b'));
+            assert!(row["pool"].as_str().unwrap().contains('\r'));
+        }
+    }
 
     type TripCall = (String, Option<String>, Option<String>);
 
