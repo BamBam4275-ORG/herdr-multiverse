@@ -9,6 +9,42 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.71] - 2026-12-22
+
+### Changed
+
+- Docs: align state-reader policies and recovery with current routing,
+  quota, admission, display, and lifecycle behavior, including sweep/check
+  exit 1 cases and format compatibility rules.
+- CLI: `check --help` now lists exit 1 for an unreadable admission store and
+  states that the error reports the store's path.
+
+### Fixed
+
+- Dispatch refuses non-regular, non-UTF-8, or unknown `passdown.state`
+  sidecars, including symlinks and torn quota values. The refusal names the
+  path and explains how to recover. Nexus resume decisions share the checked
+  reader and treat unreadable states as pending.
+- Preserve unknown per-seat fields through locked seat-state rewrites and pruning.
+  Keep admission stores as bare maps for rollback compatibility; breaking formats
+  must use new filenames.
+- Lifecycle manifest refusals name the full path and explain manual recovery,
+  including the resume plan and halt ownership lost when moving it aside.
+  Newer schema versions retain specific upgrade guidance.
+- Routing-history, corrupt heavy-record, and lifecycle passdown refusals now
+  include recovery steps; corrupt heavy-record errors name the full file path.
+- Status reports symlinked passdown sidecars as unreadable, and quota ticks
+  finish with exit 1 when an unreadable passdown sidecar holds a project.
+- CLI: `queue cancel` skips damaged routing-history records and checks only the ticket project when ticket details are available; unreadable history still refuses cancellation.
+- CLI: `upgrade-prep` refuses unreadable admission stores before halting;
+  `tasks --reconcile` retains SEAT OUT reports when a breaker write is refused.
+  Dry-run and read-only sweeps report damaged breaker state and exit 1, and
+  status JSON marks unreadable seat caps with `cap_unknown: true`.
+- Quota ticks now hold on unknown or empty `passdown.state` values, preserve the bytes, print the same recovery note as dispatch, and finish the tick with exit 1. An explicit `down` still replaces unknown values with `pending` and now reports the old value.
+- Quota ticks keep holds on damaged or non-regular `quota-park.state`
+  files, preserve the original bytes, and exit 1 after finishing the tick.
+  Refusals explain recovery, and valid records retain unknown fields on rewrite.
+
 ## [0.1.70] - 2026-12-22
 
 ### Fixed
