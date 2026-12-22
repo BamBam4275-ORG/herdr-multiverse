@@ -9,6 +9,18 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.78] - 2026-12-22
+
+### Fixed
+
+- Config migration and project rename preserve existing config directory
+  permissions, including the target directory of a symlinked config. Their
+  sidecar locks now share the parent-preserving helper used by `add` and `new`.
+- Codex and Grok trust stores are opened and checked after locking, so a FIFO
+  or a replaced symlink is refused without blocking a launch. Linked stores
+  keep ordinary permission bits from the opened file and drop special mode
+  bits on rewrite; seat-local stores remain private.
+
 ## [0.1.77] - 2026-12-22
 
 ### Fixed
