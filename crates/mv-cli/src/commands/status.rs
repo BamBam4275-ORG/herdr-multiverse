@@ -372,6 +372,8 @@ struct Seat {
     usage: Option<Usage>,
     open: Option<u32>,
     cap: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cap_unknown: Option<bool>,
     preferred: bool,
     available: bool,
     breaker: Breaker,
@@ -1365,6 +1367,7 @@ fn seats(
                 usage: usage(account, gauges, now),
                 open: agents.map(|live| seat_open_count(live, &account.short)),
                 cap,
+                cap_unknown: seat_state.is_err().then_some(true),
                 degraded,
                 preferred,
                 available,

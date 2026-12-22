@@ -900,7 +900,7 @@ fn run_with(args: &ArgMatches, agents: &mut impl AgentPanes) -> Result<(), Failu
             )));
         }
         if reconcile && !read_only_mode(args) {
-            sync_seat_outages_if_hub_in_scope(&config, &names, args);
+            sync_seat_outages_if_hub_in_scope(&config, &names, args)?;
         }
         let mut failed = false;
         for project in &resolved {
@@ -1127,7 +1127,7 @@ fn list_fleet(args: &ArgMatches, agents: &mut impl AgentPanes) -> Result<(), Fai
     refuse_task_unless_one_project(args, config.projects.len(), &config)?;
     if args.get_flag("reconcile") && !read_only_mode(args) {
         let names: Vec<String> = config.project_order.clone();
-        sync_seat_outages_if_hub_in_scope(&config, &names, args);
+        sync_seat_outages_if_hub_in_scope(&config, &names, args)?;
     }
     println!(
         "(cwd is outside any project — showing the whole fleet: {} project(s).)",
@@ -1156,7 +1156,7 @@ fn list_hub_widened(args: &ArgMatches, agents: &mut impl AgentPanes) -> Result<(
     refuse_task_unless_one_project(args, config.projects.len(), &config)?;
     if args.get_flag("reconcile") && !read_only_mode(args) {
         let names: Vec<String> = config.project_order.clone();
-        sync_seat_outages_if_hub_in_scope(&config, &names, args);
+        sync_seat_outages_if_hub_in_scope(&config, &names, args)?;
     }
     list_configured_projects(&config, args, agents)
 }
@@ -2406,7 +2406,7 @@ fn probe_blocking_prompt(
         return;
     }
     let state_dir = state_dir_from_config(&config.source_path);
-    let _ = breaker::trip(
+    if let Err(error) = breaker::trip(
         &state_dir,
         &account.pool,
         mv_core::time::now_utc(),
@@ -2420,7 +2420,14 @@ fn probe_blocking_prompt(
             project_root: Some(root),
             manual: false,
         },
-    );
+    ) {
+        // Pane probing is advisory: retain the limit event below, but make
+        // a refused fence visible on every listing until the store is fixed.
+        println!(
+            "  seat probe not actioned: {}",
+            sanitize_field(&error.to_string())
+        );
+    }
     let stamp = mv_core::time::now_stamp();
     let line = format!(
         "{stamp}\tevent=limit\ttask={}\trule={}\tkind={}",
@@ -2457,18 +2464,18 @@ fn sync_seat_outages_if_hub_in_scope(
     config: &mv_config::load::Config,
     named: &[String],
     _args: &ArgMatches,
-) {
+) -> Result<(), Failure> {
     if !named
         .iter()
         .any(|name| name == mv_state::activity::HUB_PROJECT_NAME)
     {
-        return;
+        return Ok(());
     }
     let Some(hub) = config.projects.get(mv_state::activity::HUB_PROJECT_NAME) else {
-        return;
+        return Ok(());
     };
     let Some(hub_root) = hub.path.value().map(Path::new) else {
-        return;
+        return Ok(());
     };
     if let Err(err) = sync_seat_outages(config, hub_root) {
         println!(
@@ -2476,7 +2483,9 @@ fn sync_seat_outages_if_hub_in_scope(
             mv_state::activity::HUB_PROJECT_NAME,
             err = sanitize_field(&err)
         );
+        return Err(Failure::Reported(1));
     }
+    Ok(())
 }
 
 fn sync_seat_outages(config: &mv_config::load::Config, hub_root: &Path) -> Result<(), String> {
@@ -2519,6 +2528,9 @@ fn sync_seat_outages(config: &mv_config::load::Config, hub_root: &Path) -> Resul
             },
         ) {
             Ok(_) => tripped.push((pool, detail, message.id.clone())),
+            // Do not advance the inbox cursor past a fence we could not
+            // persist. The report must be retried after the store is fixed.
+            Err(breaker::TripError::Store(err)) => return Err(err.to_string()),
             Err(err) => skipped.push((message.id.clone(), err.to_string())),
         }
     }
