@@ -7,9 +7,7 @@
 use std::path::Path;
 
 use clap::ArgMatches;
-use mv_engine::queue::{
-    list_view, routing_log_names_start, wait_seconds_since, ListInputs, QueueList,
-};
+use mv_engine::queue::{list_view, wait_seconds_since, ListInputs, QueueList};
 use mv_state::queue_store::{CancelOutcome, QueueStore, StoreError, TelemetryEvent, TelemetryKind};
 
 use super::doctor::{project_path, state_dir_from_config};
@@ -164,13 +162,9 @@ fn cancel(args: &ArgMatches, sub: &ArgMatches) -> Result<(), Failure> {
         mv_core::lock::LOCK_ACQUIRE_TIMEOUT,
     )
     .map_err(|error| Failure::Operation(format!("dispatch queue: {error}")))?;
-    if already_started(&config, task_id)? {
-        return Err(Failure::Operation(format!(
-            "task {task_id} already started; the queue cannot cancel a running dispatch"
-        )));
-    }
-    // Snapshot is only for cancel telemetry. A corrupt sibling ticket
-    // must not block removal: `QueueStore::cancel` matches the file name.
+    // The ticket scopes the history check to its project and supplies
+    // cancel telemetry. If a corrupt ticket prevents the snapshot, keep
+    // the fleet-wide guard: `QueueStore::cancel` can still remove by name.
     let ticket = match store.snapshot() {
         Ok(snapshot) => snapshot
             .waiting
@@ -182,6 +176,15 @@ fn cancel(args: &ArgMatches, sub: &ArgMatches) -> Result<(), Failure> {
             None
         }
     };
+    if already_started(
+        &config,
+        task_id,
+        ticket.as_ref().map(|ticket| ticket.project.as_str()),
+    )? {
+        return Err(Failure::Operation(format!(
+            "task {task_id} already started; the queue cannot cancel a running dispatch"
+        )));
+    }
     match store.cancel(task_id).map_err(store_failure)? {
         CancelOutcome::NotFound => {
             return Err(Failure::ItemLookup(format!("unknown task id {task_id}")));
@@ -205,36 +208,58 @@ fn cancel(args: &ArgMatches, sub: &ArgMatches) -> Result<(), Failure> {
     Ok(())
 }
 
-fn already_started(config: &mv_config::load::Config, task_id: &str) -> Result<bool, Failure> {
-    for project in config.projects.values() {
-        let root = project_path(project).ok_or_else(|| {
+fn already_started(
+    config: &mv_config::load::Config,
+    task_id: &str,
+    ticket_project: Option<&str>,
+) -> Result<bool, Failure> {
+    let projects: Vec<_> = match ticket_project {
+        Some(name) => vec![config.projects.get(name).ok_or_else(|| {
             Failure::Operation(format!(
-                "queue cancel refused: project {} path is unresolved: {}",
-                project.name,
-                project.path.as_raw()
+                "queue cancel refused: project {name} is not configured; cannot verify routing history"
             ))
+        })?],
+        None => config.projects.values().collect(),
+    };
+    let unreadable = |path, reason| {
+        Failure::Operation(format!(
+            "queue cancel refused: {}",
+            mv_state::log::HistoryUnreadable { path, reason }
+        ))
+    };
+    for project in projects {
+        let root = project_path(project).ok_or_else(|| {
+            unreadable(
+                Path::new(project.path.as_raw()).join(".multiverse"),
+                format!("project {} path is unresolved", project.name),
+            )
         })?;
         let root = root.canonicalize().map_err(|error| {
-            Failure::Operation(format!(
-                "queue cancel refused: cannot resolve project path {}: {error}",
-                root.display()
-            ))
+            unreadable(
+                root.join(".multiverse"),
+                format!("cannot resolve project path: {error}"),
+            )
         })?;
         if !root.is_dir() {
-            return Err(Failure::Operation(format!(
-                "queue cancel refused: project path is not a directory: {}",
-                root.display()
-            )));
+            return Err(unreadable(
+                root.join(".multiverse"),
+                "project path is not a directory".into(),
+            ));
         }
         let (path, snapshot) = mv_state::log::read_history_for_root(&root)
             .map_err(|error| Failure::Operation(format!("queue cancel refused: {error}")))?;
-        let log = std::str::from_utf8(&snapshot.bytes).map_err(|error| {
-            Failure::Operation(format!(
-                "queue cancel refused: routing history {} unreadable: {error}",
-                path.display()
-            ))
-        })?;
-        if routing_log_names_start(log, task_id) {
+        let records = snapshot.records(mv_state::index::Selector::All);
+        for warning in mv_state::log::history_warnings(&path, &records) {
+            eprintln!("{warning}");
+        }
+        if records
+            .iter()
+            .filter_map(|record| record.parse().ok())
+            .any(|record| {
+                matches!(record.event(), "dispatch" | "started")
+                    && record.fields.get("task").is_some_and(|id| id == task_id)
+            })
+        {
             return Ok(true);
         }
     }
@@ -352,9 +377,16 @@ mod tests {
         let log = root.join(".multiverse/routing.log");
         std::fs::create_dir_all(&log).unwrap();
         let config = config_with_project(&root);
-        let error = already_started(&config, "20261209-builder-aaaaaa").unwrap_err();
+        let error =
+            already_started(&config, "20261209-builder-aaaaaa", Some("sandbox")).unwrap_err();
         assert_eq!(error.code(), 1);
-        assert!(error.to_string().contains(log.to_str().unwrap()), "{error}");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "queue cancel refused: routing history unreadable: {}: is a directory",
+                log.display()
+            )
+        );
         assert!(log.is_dir());
     }
 
@@ -366,7 +398,8 @@ mod tests {
         let missing = root.join("missing");
         config.projects.get_mut("sandbox").unwrap().path =
             mv_config::placeholder::MaybePlaceholder::parse(missing.to_str().unwrap());
-        let error = already_started(&config, "20261209-builder-aaaaaa").unwrap_err();
+        let error =
+            already_started(&config, "20261209-builder-aaaaaa", Some("sandbox")).unwrap_err();
         assert_eq!(error.code(), 1);
         assert!(
             error.to_string().contains(missing.to_str().unwrap()),
@@ -375,7 +408,8 @@ mod tests {
 
         config.projects.get_mut("sandbox").unwrap().path =
             mv_config::placeholder::MaybePlaceholder::parse("<<PLACEHOLDER: project path>>");
-        let error = already_started(&config, "20261209-builder-aaaaaa").unwrap_err();
+        let error =
+            already_started(&config, "20261209-builder-aaaaaa", Some("sandbox")).unwrap_err();
         assert_eq!(error.code(), 1);
         assert!(error.to_string().contains("<<PLACEHOLDER: project path>>"));
     }
@@ -386,19 +420,159 @@ mod tests {
         let root = dir.path().canonicalize().unwrap();
         let config = config_with_project(&root);
         let task = "20261209-builder-aaaaaa";
-        assert!(!already_started(&config, task).unwrap());
+        assert!(!already_started(&config, task, Some("sandbox")).unwrap());
         let log = root.join(".multiverse/routing.log");
         std::fs::create_dir_all(log.parent().unwrap()).unwrap();
-        std::fs::write(&log, format!("event=started\ttask={task}-2\n")).unwrap();
-        assert!(!already_started(&config, task).unwrap());
+        std::fs::write(
+            &log,
+            format!("2026-12-09T00:00:00Z\tevent=started\ttask={task}-2\n"),
+        )
+        .unwrap();
+        assert!(!already_started(&config, task, Some("sandbox")).unwrap());
         for event in ["started", "dispatch"] {
-            std::fs::write(&log, format!("event={event}\ttask={task}\n")).unwrap();
-            assert!(already_started(&config, task).unwrap());
+            std::fs::write(
+                &log,
+                format!("2026-12-09T00:00:00Z\tevent={event}\ttask={task}\n"),
+            )
+            .unwrap();
+            assert!(already_started(&config, task, Some("sandbox")).unwrap());
         }
-        std::fs::write(&log, [0xff]).unwrap();
-        let error = already_started(&config, task).unwrap_err();
+    }
+
+    fn config_with_other_project(root: &Path, other: &Path) -> mv_config::load::Config {
+        mv_config::load::load_config_str(
+            &format!(
+                "[projects.sandbox]\npath = {:?}\n[projects.other]\npath = {:?}\n",
+                root.to_str().unwrap(),
+                other.to_str().unwrap(),
+            ),
+            &root.join("config.toml"),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn cancel_guard_ignores_non_utf8_in_another_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let other_dir = tempfile::tempdir().unwrap();
+        let other = other_dir.path().canonicalize().unwrap();
+        let log = other.join(".multiverse/routing.log");
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        let task = "20261209-builder-aaaaaa";
+        let mut bytes = b"\xff\n".to_vec();
+        bytes.extend_from_slice(
+            format!("2026-12-09T00:00:00Z\tevent=dispatch\ttask={task}\n").as_bytes(),
+        );
+        std::fs::write(&log, &bytes).unwrap();
+        let config = config_with_other_project(&root, &other);
+        assert!(!already_started(&config, task, Some("sandbox")).unwrap());
+        assert_eq!(std::fs::read(log).unwrap(), bytes);
+    }
+
+    #[test]
+    fn cancel_guard_ignores_unreadable_or_unresolved_other_projects() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let other_dir = tempfile::tempdir().unwrap();
+        let other = other_dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(other.join(".multiverse/routing.log")).unwrap();
+        let mut config = config_with_other_project(&root, &other);
+        let task = "20261209-builder-aaaaaa";
+        assert!(!already_started(&config, task, Some("sandbox")).unwrap());
+        config.projects.get_mut("other").unwrap().path =
+            mv_config::placeholder::MaybePlaceholder::parse("<<PLACEHOLDER: project path>>");
+        assert!(!already_started(&config, task, Some("sandbox")).unwrap());
+    }
+
+    #[test]
+    fn cancel_guard_skips_non_utf8_in_ticket_project_without_a_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let config = config_with_project(&root);
+        let log = root.join(".multiverse/routing.log");
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        let task = "20261209-builder-aaaaaa";
+        let mut bytes = b"\xff\n".to_vec();
+        bytes.extend_from_slice(
+            format!("2026-12-09T00:00:00Z\tevent=started\ttask={task}-2\n").as_bytes(),
+        );
+        std::fs::write(&log, &bytes).unwrap();
+        assert!(!already_started(&config, task, Some("sandbox")).unwrap());
+        assert_eq!(std::fs::read(&log).unwrap(), bytes);
+        std::fs::write(&log, b"\xff").unwrap();
+        assert!(!already_started(&config, task, Some("sandbox")).unwrap());
+    }
+
+    #[test]
+    fn cancel_guard_detects_start_after_non_utf8_in_ticket_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let config = config_with_project(&root);
+        let log = root.join(".multiverse/routing.log");
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        let task = "20261209-builder-aaaaaa";
+        for event in ["started", "dispatch"] {
+            let mut bytes = b"\xff\n".to_vec();
+            bytes.extend_from_slice(
+                format!("2026-12-09T00:00:00Z\tevent={event}\ttask={task}\n").as_bytes(),
+            );
+            std::fs::write(&log, &bytes).unwrap();
+            assert!(already_started(&config, task, Some("sandbox")).unwrap());
+            assert_eq!(std::fs::read(&log).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn cancel_guard_skips_invalid_and_future_start_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let config = config_with_project(&root);
+        let log = root.join(".multiverse/routing.log");
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        let task = "20261209-builder-aaaaaa";
+        for version in [1, 2] {
+            std::fs::write(
+                &log,
+                format!("2026-12-09T00:00:00Z\tv={version}\tseq=1\tevent=started\ttask={task}\n"),
+            )
+            .unwrap();
+            assert!(!already_started(&config, task, Some("sandbox")).unwrap());
+        }
+    }
+
+    #[test]
+    fn cancel_guard_checks_all_projects_without_ticket_details() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let config = config_with_project(&root);
+        let log = root.join(".multiverse/routing.log");
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        let task = "20261209-builder-aaaaaa";
+        std::fs::write(&log, b"\xff\n").unwrap();
+        assert!(!already_started(&config, task, None).unwrap());
+        std::fs::write(
+            &log,
+            format!("2026-12-09T00:00:00Z\tevent=started\ttask={task}\n"),
+        )
+        .unwrap();
+        assert!(already_started(&config, task, None).unwrap());
+        std::fs::remove_file(&log).unwrap();
+        std::fs::create_dir(&log).unwrap();
+        assert_eq!(already_started(&config, task, None).unwrap_err().code(), 1);
+    }
+
+    #[test]
+    fn cancel_guard_refuses_an_unconfigured_ticket_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let config = config_with_project(&root);
+        let error =
+            already_started(&config, "20261209-builder-aaaaaa", Some("unknown")).unwrap_err();
         assert_eq!(error.code(), 1);
-        assert!(error.to_string().contains(log.to_str().unwrap()), "{error}");
+        assert!(error
+            .to_string()
+            .contains("project unknown is not configured"));
     }
 
     #[test]
