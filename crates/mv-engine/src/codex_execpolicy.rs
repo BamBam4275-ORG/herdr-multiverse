@@ -1,10 +1,11 @@
 //! Operator-owned Codex exec-policy rule for the fixed heavy-suite broker.
 //! Dispatch reads status only: it never creates a rules directory/file.
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// One rule per seat. Generated bindings are replaced explicitly after upgrades.
 pub const RULE_FILE: &str = "multiverse-heavy-suite.rules";
@@ -152,15 +153,7 @@ impl SuiteRule {
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
         };
-        let candidate = rules.join(format!(
-            ".multiverse-heavy-suite-{}.rules",
-            std::process::id()
-        ));
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&candidate)?;
+        let (candidate, mut file) = stage_rule_candidate(rules)?;
         let result = (|| {
             file.write_all(self.text.as_bytes())?;
             file.sync_all()?;
@@ -197,6 +190,35 @@ impl SuiteRule {
         };
         result.and(removed)
     }
+}
+
+fn stage_rule_candidate(rules: &Path) -> io::Result<(PathBuf, File)> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..8 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let candidate = rules.join(format!(
+            ".multiverse-heavy-suite-{}-{nanos}-{}.rules",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "heavy: could not create suite rule candidate",
+    ))
 }
 
 /// Only paths may differ from a v1 file emitted by this generator. Parsing
@@ -352,6 +374,77 @@ fn validate_outside_locations(
 #[cfg(test)]
 mod location_tests {
     use super::*;
+
+    #[test]
+    fn suite_rule_candidates_ignore_pid_leftovers_and_clean_up_on_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let rules = root.join("rules");
+        fs::create_dir(&rules).unwrap();
+        fs::set_permissions(&rules, fs::Permissions::from_mode(0o700)).unwrap();
+        let leftover = rules.join(format!(
+            ".multiverse-heavy-suite-{}.rules",
+            std::process::id()
+        ));
+        fs::write(&leftover, "left by a previous process").unwrap();
+        let codex = root.join("fake-codex");
+        fs::write(
+            &codex,
+            "#!/bin/sh\nprintf '%s\\n' '{\"decision\":\"allow\"}'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
+        // Installation checks this seat directory, not the binding ancestors.
+        // Construct the fixture directly so no real executable/config is needed.
+        let rule = SuiteRule {
+            executable: PathBuf::from("/opt/multiverse"),
+            config: PathBuf::from("/etc/multiverse.toml"),
+            target: rules.join(RULE_FILE),
+            text: format!("{HEADER}prefix_rule(pattern=[\"/opt/multiverse\",\"--config\",\"/etc/multiverse.toml\",\"heavy\",\"suite\"], decision=\"allow\")\n"),
+            owner: fs::metadata(&root).unwrap().uid(),
+        };
+        for _ in 0..2 {
+            rule.install(&codex).unwrap();
+            assert_eq!(rule.status(), RuleStatus::Matching);
+        }
+        assert_eq!(fs::metadata(&rule.target).unwrap().mode() & 0o777, 0o600);
+
+        let mut replacement = rule;
+        replacement.executable = PathBuf::from("/opt/new-multiverse");
+        replacement.text = replacement
+            .text
+            .replace("/opt/multiverse", "/opt/new-multiverse");
+        replacement.install(&codex).unwrap();
+        assert_eq!(replacement.status(), RuleStatus::Matching);
+        fs::write(
+            &codex,
+            "#!/bin/sh\nprintf '%s\\n' '{\"decision\":\"deny\"}'\n",
+        )
+        .unwrap();
+        assert!(replacement.install(&codex).is_err());
+        // Also cover failure to spawn the validator after staging the candidate.
+        assert!(replacement.install(&root.join("missing-codex")).is_err());
+        assert_eq!(replacement.status(), RuleStatus::Matching);
+        assert_eq!(
+            fs::read_to_string(&leftover).unwrap(),
+            "left by a previous process"
+        );
+        let mut names: Vec<_> = fs::read_dir(&rules)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        let mut expected = vec![
+            leftover.file_name().unwrap().to_os_string(),
+            std::ffi::OsString::from(RULE_FILE),
+            std::ffi::OsString::from("multiverse-heavy-suite.lock"),
+        ];
+        expected.sort();
+        assert_eq!(names, expected, "all new candidates must be cleaned up");
+    }
 
     #[test]
     fn every_lane_write_root_refuses_either_binding() {

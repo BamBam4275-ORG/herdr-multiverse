@@ -357,7 +357,7 @@ pub fn read_and_record_codex_usage(
     pool: &str,
 ) -> Option<CodexUsage> {
     let (usage, observed_at) = latest_codex_usage(codex_home)?;
-    let _ = mv_state::gauge::with_locked(state_dir, |map| {
+    update_gauge(state_dir, |map| {
         let entry = map.entry(pool.to_owned()).or_default();
         // Never replace newer persisted evidence with an older transcript.
         if entry
@@ -574,7 +574,7 @@ pub fn sweep_tick_codex_probe_with(
         }
     }
     let now_stamp = mv_core::time::format_seconds_utc(now);
-    let _ = mv_state::gauge::with_locked(state_dir, |map| {
+    update_gauge(state_dir, |map| {
         record_probe(map.entry(account.pool.clone()).or_default(), now_stamp);
     });
     run_codex_recovery_probe(binary, &account.config_dir_var, config_dir);
@@ -855,16 +855,32 @@ pub fn sweep_tick_gauge(
 /// *healthy* reading with no `resets_at` of its own is never touched by
 /// this — carrying a stale clock onto an unrelated positive reading would
 /// misreport it, not merely omit it. Best-effort, like [`record_probe`]'s
-/// own caller: a lock/write failure here is silently swallowed rather than
-/// hiding a valid reading from the operator.
+/// own caller: a lock/write failure warns without hiding a valid reading
+/// from the operator.
 ///
 /// A banner refreshes only its own window's observation time. A Claude
 /// session banner updates the secondary when the primary is weekly,
 /// preserving the weekly headline and its wrap clock.
 pub fn record_gauge(state_dir: &Path, pool: &str, gauge: &Gauge, observed_at: OffsetDateTime) {
-    let _ = mv_state::gauge::with_locked(state_dir, |map| {
+    update_gauge(state_dir, |map| {
         apply_gauge(map, pool, gauge, observed_at);
     });
+}
+
+/// Gauge updates are advisory, but losing one must be visible to the operator.
+fn update_gauge(state_dir: &Path, update: impl FnOnce(&mut mv_state::gauge::GaugeMap)) {
+    if let Err(error) = mv_state::gauge::with_locked(state_dir, update) {
+        eprintln!("{}", gauge_update_warning(state_dir, &error));
+    }
+}
+
+fn gauge_update_warning(state_dir: &Path, error: &dyn std::fmt::Display) -> String {
+    format!(
+        "warning: could not update gauge store {}: {error}",
+        mv_state::gauge::store_path(state_dir).display()
+    )
+    .replace('\r', "\\r")
+    .replace('\n', "\\n")
 }
 
 const SECONDARY_OBSERVED_AT: &str = "observed_at_secondary";
@@ -1035,13 +1051,13 @@ pub fn claude_statusline_gauge(
 /// [`claude_statusline_gauge`], read-modify-write under the store's own
 /// lock so the newer-evidence check sees whatever a concurrent tick just
 /// wrote. Best-effort, like [`record_gauge`]: a lock or write failure is
-/// swallowed.
+/// reported as a warning.
 pub fn record_claude_statusline(
     state_dir: &Path,
     pool: &str,
     reading: &crate::usage::ClaudeStatusLineUsage,
 ) {
-    let _ = mv_state::gauge::with_locked(state_dir, |map| {
+    update_gauge(state_dir, |map| {
         if let Some(entry) = claude_statusline_gauge(reading, map.get(pool)) {
             map.insert(pool.to_owned(), entry);
         }
@@ -1083,9 +1099,9 @@ pub fn grok_seat_gauge(
 
 /// Persist a Grok seat-usage reading as `pool`'s gauge through
 /// [`grok_seat_gauge`], read-modify-write under the store's own lock.
-/// Best-effort: a lock or write failure is swallowed.
+/// Best-effort: a lock or write failure is reported as a warning.
 pub fn record_grok_usage(state_dir: &Path, pool: &str, reading: &crate::usage::GrokUsage) {
-    let _ = mv_state::gauge::with_locked(state_dir, |map| {
+    update_gauge(state_dir, |map| {
         if let Some(entry) = grok_seat_gauge(reading, map.get(pool)) {
             map.insert(pool.to_owned(), entry);
         }
@@ -1416,6 +1432,22 @@ later session can diff against a new release rather than re-deriving).
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn gauge_update_warning_names_store_and_error_on_one_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let error = std::io::Error::other("lock timeout\nsecond line\r");
+        let warning = gauge_update_warning(&root, &error);
+        assert_eq!(
+            warning,
+            format!(
+                "warning: could not update gauge store {}: lock timeout\\nsecond line\\r",
+                mv_state::gauge::store_path(&root).display()
+            )
+        );
+        assert_eq!(warning.lines().count(), 1);
+    }
 
     #[test]
     fn codex_rollout_records_support_both_shapes_and_reject_bad_percentages() {

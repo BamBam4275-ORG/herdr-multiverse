@@ -2207,29 +2207,9 @@ fn write_service_definition(path: &Path, text: &str) -> std::io::Result<()> {
         .recursive(true)
         .mode(0o755)
         .create(parent)?;
-    let name = path
-        .file_name()
+    path.file_name()
         .ok_or_else(|| std::io::Error::other("definition has no file name"))?;
-    let staged = parent.join(format!(
-        ".{}.{}.tmp",
-        name.to_string_lossy(),
-        std::process::id()
-    ));
-    let written = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o644)
-            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-            .open(&staged)?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        std::fs::rename(&staged, path)
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&staged);
-    }
-    written
+    mv_core::atomic::write_atomic_with_mode(path, text.as_bytes(), 0o644)
 }
 
 /// Runs one service-manager command; `Ok(None)` is a failed exit.
@@ -5087,6 +5067,49 @@ FragmentPath=/home/op/.config/systemd/user/multiverse-heavy-suite.service
                 ));
             }
         }
+    }
+
+    #[test]
+    fn service_definition_ignores_pid_leftovers_and_cleans_failed_staging() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("multiverse.service");
+        let leftover = root.join(format!(".multiverse.service.{}.tmp", std::process::id()));
+        std::fs::write(&leftover, "left by a previous process").unwrap();
+        super::write_service_definition(&path, "complete definition").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "complete definition"
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        assert_eq!(
+            std::fs::read_to_string(&leftover).unwrap(),
+            "left by a previous process"
+        );
+        let blocked = root.join("blocked.service");
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(super::write_service_definition(&blocked, "new definition").is_err());
+        assert!(blocked.is_dir());
+        let mut names: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        let mut expected = vec![
+            leftover.file_name().unwrap().to_os_string(),
+            path.file_name().unwrap().to_os_string(),
+            blocked.file_name().unwrap().to_os_string(),
+        ];
+        expected.sort();
+        assert_eq!(
+            names, expected,
+            "failed staging must leave no new temp files"
+        );
     }
 
     #[test]

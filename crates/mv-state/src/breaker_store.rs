@@ -260,7 +260,7 @@ pub fn serialize_breaker_map(map: &BreakerMap) -> Vec<u8> {
 /// Shared store adapters; lock and atomic-write algorithms live in mv-core.
 pub(crate) mod support {
     use std::fs;
-    use std::io;
+    use std::io::{self, Write};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
@@ -317,7 +317,11 @@ pub(crate) mod support {
         })?;
         // Best effort: a failure to record the pid must never fail the lock
         // acquisition itself, only make a future timeout's holder_pid blank.
-        let _ = fs::write(lock_path, std::process::id().to_string());
+        if let Some(mut file) = guard.file() {
+            let _ = file
+                .set_len(0)
+                .and_then(|()| file.write_all(std::process::id().to_string().as_bytes()));
+        }
         Ok(guard)
     }
 }
@@ -325,6 +329,43 @@ pub(crate) mod support {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn store_lock_pid_replaces_old_diagnostics_on_the_held_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("store.lock");
+        fs::write(&path, "old diagnostics longer than a PID").unwrap();
+        let guard = support::acquire(&path).unwrap();
+        assert!(guard.file().is_some());
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            std::process::id().to_string()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reentrant_store_lock_does_not_follow_a_replaced_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("store.lock");
+        let target = root.join("operator-file");
+        fs::write(&target, "keep these bytes").unwrap();
+        let _held = support::acquire(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        symlink(&target, &path).unwrap();
+
+        let reentrant = support::acquire(&path).unwrap();
+        assert!(reentrant.file().is_none());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep these bytes");
+        drop(reentrant);
+        drop(_held);
+        assert!(support::acquire(&path).is_err());
+        assert_eq!(fs::read_to_string(target).unwrap(), "keep these bytes");
+    }
 
     #[test]
     fn cloned_store_errors_preserve_paths_and_sources() {
