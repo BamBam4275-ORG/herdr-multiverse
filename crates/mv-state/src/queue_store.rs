@@ -1330,7 +1330,7 @@ mod tests {
     }
 
     #[test]
-    fn waiting_skip_fallback_reports_damaged_archive_lines() {
+    fn waiting_skip_fallback_reports_damaged_lines_after_rotation() {
         let dir = mv_core::test_support::private_tempdir();
         let store = store(dir.path());
         queue(&store, "task-a");
@@ -1343,10 +1343,18 @@ mod tests {
         let future = good.replace("\"skip\"", "\"future\"");
         let mut bytes = format!("{good}\n{{bad json}}\n{future}\n").into_bytes();
         bytes.extend_from_slice(b"\xff\xfe\n{\"at\":\"torn");
+        let path = telemetry_path(dir.path());
+        store.append_telemetry(&event).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let current = TelemetryEvent {
+            task_id: "task-b".into(),
+            ..telemetry_event()
+        };
+        store.append_telemetry_with_limit(&current, 0).unwrap();
         let previous = telemetry_previous_path(dir.path());
-        fs::write(&previous, &bytes).unwrap();
+        assert_eq!(store.read_telemetry().unwrap(), [current.clone()]);
         let read = store
-            .read_waiting_skips_checked(&store.snapshot().unwrap(), &[])
+            .read_waiting_skips_checked(&store.snapshot().unwrap(), &[current])
             .unwrap();
         assert_eq!(read.events, [event]);
         assert_eq!(read.skipped_lines, [2, 3, 4, 5]);
@@ -1357,8 +1365,6 @@ mod tests {
         );
         assert!(warning.contains("lines 2, 3, 4, 5"), "{warning}");
         assert_eq!(fs::read(&previous).unwrap(), bytes);
-        assert!(store.read_telemetry().unwrap().is_empty());
-        assert!(!telemetry_path(dir.path()).exists());
     }
 
     #[test]
