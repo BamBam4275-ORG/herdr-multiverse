@@ -666,7 +666,9 @@ touch; edits are always appends, never a full-file rewrite.
 validating the result before an atomic write and refusing an inline
 `projects = { ... }` table with exit code 3. `add` holds the
 `<config.toml>.lock` sidecar lock around that load/validate/write, and
-`new` holds it across its registration. `onboard` registers its first
+`new` holds it across its registration. Taking that lock never changes an
+existing config directory's mode; a missing one is created with mode
+`0700`. `onboard` registers its first
 project through the same `append_project` under the same lock: the block
 it previews is the exact `toml_edit` output it commits, re-parsed through
 `mv_config::load` before the file is replaced, and it never writes an
@@ -701,8 +703,9 @@ moves its repository directory while keeping history and open cards intact:
   `.multiverse/notify-state.json.lock`, `<state_dir>/notify-state.json.lock`,
   and (with `--path`) the project's `.multiverse/routing.log.lock`, and holds
   them through planning, backup, apply, and rollback, so a concurrent writer
-  to any rewritten store waits rather than being overwritten. It then writes
-  a timestamped backup of every file it will change under
+  to any rewritten store waits rather than being overwritten. Taking
+  `<config.toml>.lock` leaves the config directory's mode unchanged. It
+  then writes a timestamped backup of every file it will change under
   `<state_dir>/backups/rename-<old>-to-<new>-<stamp>/`, applies all
   file/directory changes atomically, and restores every file (including
   every worktree pointer `git worktree repair` touched) byte-identically from
@@ -2475,8 +2478,9 @@ path), immediately before the seat starts:
   pass `--no-daemon` so the Codex TUI reads these entries from disk instead
   of using a shared app-server daemon's cached config.
 - Grok: `[folders."<path>"] trusted = true` (plus `decided_at`, the Unix
-  time) in `$GROK_HOME/trusted_folders.toml`, under the
-  `trusted_folders.toml.lock` lock Grok itself uses
+  time) in `$GROK_HOME/trusted_folders.toml`, holding the
+  `trusted_folders.toml.lock` lock Grok itself uses (plus the target's own
+  lock when the store is a link; see below)
   (`crates/mv-engine/src/grok_trust.rs`). This is Grok's own folder-trust
   store, the one `grok --trust` and an interactive `y` write. A nested
   git checkout counts as a separate folder to Grok, so the lane gets its
@@ -2489,6 +2493,19 @@ the file is kept as it was. An explicit "not trusted" entry
 overwritten: the dispatch is refused and names the folder. Remove or
 change that entry to dispatch there. A Grok seat with no `GROK_HOME` in
 its launch environment is skipped rather than falling back to `~/.grok`.
+
+Either store may be a symlink, for example into a dotfiles repository.
+A dispatch keeps the link and edits the file it resolves to. That target
+must be a regular file you own. A dangling link, a FIFO or other
+non-regular file, or a file owned by another user refuses the dispatch
+without blocking on it, and leaves no lock file behind. The target is
+checked before locking and checked again through the opened file after
+locking. An edited target keeps its permission bits, except that setuid,
+setgid and sticky are dropped, and no directory's mode is changed. Codex
+locks `.<target name>.lock` beside the target (`.config.toml.lock` for a
+store that is not a link). For a linked store, Grok locks the seat's
+`trusted_folders.toml.lock` first and then `<target>.lock` beside the
+target. A store that is not a link is written with mode `0600`.
 
 Antigravity (`antigravity` / `agy`) has a narrower rule: dispatch adds only
 its own task's canonical `<project>/.multiverse/worktrees/<task>` directory
@@ -2635,12 +2652,22 @@ multiverse config migrate [--config PATH] [--dry-run] [--backup]
   to migrate a file in place without a safety copy.
 - Running it again against an already-migrated file reports nothing to do
   and writes neither a backup nor a new file.
+- If a config or roster sets both the retired and the current spelling
+  of a role key, or an account's `roles_allowed` lists both names,
+  migration refuses with exit code 1 before rewriting any file or writing
+  a backup, with or without `--dry-run`. The message names the file and
+  what to remove, for example `both roles.fixer and roles.builder are
+  set; remove roles.fixer and rerun (keep the value you want under
+  roles.builder)` or `accounts.<name>.roles_allowed lists both "fixer" and
+  "builder"; remove "fixer" and rerun`. The human keeps the wanted value
+  under the current name and reruns.
 
 Migration preflights every changed config and roster, including its backup
 path, before writing. Each file's canonical `<target>.lock` sidecar is held
 while checking its planned identity and bytes, publishing, and attempting
-rollback. A file changed since planning is refused without overwriting it;
-earlier publications are rolled back. These are advisory locks for
+rollback. Taking these locks leaves each file's directory mode
+unchanged. A file changed since planning is refused without overwriting
+it; earlier publications are rolled back. These are advisory locks for
 cooperating writers. An arbitrary external writer can still race a check
 or edit a file after publication.
 
