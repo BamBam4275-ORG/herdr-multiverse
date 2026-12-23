@@ -5,6 +5,10 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    # dirs 5+ pulls in option-ext (MPL-2.0), which deny.toml rejects.
+    ignore:
+      - dependency-name: "dirs"
+        update-types: ["version-update:semver-major"]
     groups:
       cargo-minor-patch:
         patterns: ["*"]
@@ -15,6 +19,10 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    # dirs 5+ pulls in option-ext (MPL-2.0), which deny.toml rejects.
+    ignore:
+      - dependency-name: "dirs"
+        update-types: ["version-update:semver-major"]
     groups:
       history-runner-minor-patch:
         patterns: ["*"]
