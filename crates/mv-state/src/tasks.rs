@@ -148,18 +148,49 @@ pub fn read_status(status_path: &Path) -> Option<TaskStatus> {
     None
 }
 
+/// How far before a run's own start a status file's mtime may fall and
+/// still count as that run's. The start is a full-precision
+/// `SystemTime::now()`, but a filesystem stamps mtimes from its own, coarser
+/// clock (Linux ext4 was seen about 5 ms behind), so a status written just
+/// after the start can carry an earlier mtime. Two seconds also covers
+/// one-second mtimes and small clock skew.
+///
+/// The window cannot let in an earlier run's status: dispatch never reuses
+/// a task id that has a branch, a task directory or a routing-log record,
+/// and creates the new task directory exclusively, so it starts with no
+/// status file. The mtime check is a second line of defence behind that.
+const STATUS_MTIME_TOLERANCE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Whether a file stamped `modified` is too old to belong to the run that
+/// started at `since`, allowing for [`STATUS_MTIME_TOLERANCE`].
+fn predates_run(modified: std::time::SystemTime, since: std::time::SystemTime) -> bool {
+    since
+        .duration_since(modified)
+        .is_ok_and(|age| age > STATUS_MTIME_TOLERANCE)
+}
+
+/// Whether a status file exists at `status_path` but is older than the run
+/// that started at `since` — the case [`read_status_since`] reports as the
+/// same `None` a missing file gets.
+pub fn status_predates_run(status_path: &Path, since: std::time::SystemTime) -> bool {
+    std::fs::metadata(task_read_path(status_path))
+        .and_then(|meta| meta.modified())
+        .is_ok_and(|modified| predates_run(modified, since))
+}
+
 /// Like [`read_status`], but a status file whose mtime predates `since`
-/// reads as absent rather than terminal — the same rule Python's
-/// `_status_predates_run` applies (`tasks.py:811-839`): a status file left
-/// over from a previous occupant of this task id must never be read as
-/// *this* run's own terminal state. A caller driving automatic
-/// completion detection across a same-id redispatch (e.g.
-/// `mv_engine::runner::wait_for_result`) should use this instead of
-/// [`read_status`] (`critic-history-compat.md` finding 6).
+/// by more than two seconds reads as absent rather than terminal — the rule
+/// Python's `_status_predates_run` applies (`tasks.py:811-839`), plus a
+/// tolerance for coarse filesystem timestamps: a status file left over from
+/// a previous occupant of this task id must never be read as *this* run's
+/// own terminal state. A caller driving automatic completion detection
+/// across a same-id redispatch (e.g. `mv_engine::runner::wait_for_result`)
+/// should use this instead of [`read_status`] (`critic-history-compat.md`
+/// finding 6).
 pub fn read_status_since(status_path: &Path, since: std::time::SystemTime) -> Option<TaskStatus> {
     let status_path = task_read_path(status_path);
     let modified = std::fs::metadata(&status_path).ok()?.modified().ok()?;
-    if modified < since {
+    if predates_run(modified, since) {
         return None;
     }
     read_status(&status_path)
@@ -251,7 +282,7 @@ fn read_status_verbose_maybe_since(
             .ok()
             .and_then(|meta| meta.modified().ok())
         {
-            Some(modified) if modified < since => return StatusRead::Absent,
+            Some(modified) if predates_run(modified, since) => return StatusRead::Absent,
             Some(_) => {}
             None => return StatusRead::Absent,
         }
@@ -4060,8 +4091,8 @@ fn has_current_status_file(root: &Path, task: &SweepTask) -> bool {
         };
         match std::fs::metadata(&path).and_then(|meta| meta.modified()) {
             Ok(modified) => {
-                let predates_run = since.is_some_and(|since| modified < since);
-                if !predates_run {
+                let stale = since.is_some_and(|since| predates_run(modified, since));
+                if !stale {
                     return true;
                 }
             }
@@ -4890,6 +4921,45 @@ mod tests {
             read_status_since(&path, run_started_before_the_write),
             Some(TaskStatus::Done)
         );
+    }
+
+    #[test]
+    fn a_status_stamped_just_before_the_run_s_start_is_still_this_run_s() {
+        // Revert mutation: compare `modified < since` with no tolerance.
+        let dir = mv_core::test_support::private_tempdir();
+        let path = dir.path().join("status");
+        let since = SystemTime::now();
+        for (age, accepted) in [
+            (Duration::from_millis(10), true),
+            (Duration::from_secs(1), true),
+            (STATUS_MTIME_TOLERANCE + Duration::from_secs(1), false),
+            (Duration::from_secs(60), false),
+        ] {
+            write_status(&path, "done\n");
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(since - age)
+                .unwrap();
+            assert_eq!(
+                read_status_since(&path, since),
+                accepted.then_some(TaskStatus::Done),
+                "status stamped {age:?} before the start"
+            );
+            assert_eq!(
+                read_status_verbose_maybe_since(&path, Some(since)),
+                if accepted {
+                    StatusRead::Terminal(TaskStatus::Done)
+                } else {
+                    StatusRead::Absent
+                },
+                "status stamped {age:?} before the start"
+            );
+            assert_eq!(status_predates_run(&path, since), !accepted, "{age:?}");
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert!(!status_predates_run(&path, since));
     }
 
     #[test]

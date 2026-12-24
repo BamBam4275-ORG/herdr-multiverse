@@ -4581,6 +4581,41 @@ fn wait_status(task: &Dispatched) -> Option<crate::gateway::TaskStatus> {
     mv_state::tasks::read_status_since(&task_dir(&task.launch).join("status"), task.started_at)
 }
 
+/// Why [`wait_for_result`] came back with no usable status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoStatusReason {
+    /// No status file.
+    Missing,
+    /// A status file older than this run's own start.
+    Stale,
+    /// A status file that is unreadable or holds none of the three terminal
+    /// values.
+    Unrecognized,
+    /// `done`, but `result.md` is missing or empty.
+    NoResult,
+    /// A usable status file, but the wait ended before accepting it: the
+    /// turn never settled, or the file landed after the last read.
+    NotAccepted,
+}
+
+/// Look again at a finished wait's status file to name why it was unusable.
+pub fn no_status_reason(task: &Dispatched) -> NoStatusReason {
+    use mv_state::tasks::StatusRead;
+
+    let path = task_dir(&task.launch).join("status");
+    if mv_state::tasks::status_predates_run(&path, task.started_at) {
+        return NoStatusReason::Stale;
+    }
+    match mv_state::tasks::read_status_verbose(&path) {
+        StatusRead::Absent if fs::symlink_metadata(&path).is_err() => NoStatusReason::Missing,
+        StatusRead::Absent | StatusRead::Unrecognized(_) => NoStatusReason::Unrecognized,
+        StatusRead::Terminal(status) if usable_wait_status(task, Some(status)).is_none() => {
+            NoStatusReason::NoResult
+        }
+        StatusRead::Terminal(_) => NoStatusReason::NotAccepted,
+    }
+}
+
 /// Python `_usable_result` (`tasks.py:744-747`) is applied only to DONE:
 /// a blocked/failed status file stands on its own. DONE also needs a
 /// nonempty result.md, otherwise `live.status` is cleared to None.
@@ -8997,6 +9032,39 @@ mod tests {
             wait_for_result(&mut fake, &task, Duration::ZERO, Duration::ZERO).unwrap(),
             (Some(crate::gateway::TaskStatus::Done), AgentState::Done)
         );
+    }
+
+    #[test]
+    fn no_status_reason_names_what_is_wrong_with_the_status_file() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        let status_path = task_dir(&task.launch).join("status");
+        let result_path = task_dir(&task.launch).join("result.md");
+
+        fs::write(&status_path, "done\n").unwrap();
+        fs::write(&result_path, "findings\n").unwrap();
+        assert_eq!(no_status_reason(&task), NoStatusReason::NotAccepted);
+
+        fs::write(&result_path, " \n").unwrap();
+        assert_eq!(no_status_reason(&task), NoStatusReason::NoResult);
+        fs::remove_file(&result_path).unwrap();
+        assert_eq!(no_status_reason(&task), NoStatusReason::NoResult);
+
+        fs::write(&status_path, "donedone\n").unwrap();
+        assert_eq!(no_status_reason(&task), NoStatusReason::Unrecognized);
+        fs::write(&status_path, b"\xff\xfe").unwrap();
+        assert_eq!(no_status_reason(&task), NoStatusReason::Unrecognized);
+
+        File::options()
+            .write(true)
+            .open(&status_path)
+            .unwrap()
+            .set_modified(task.started_at - Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(no_status_reason(&task), NoStatusReason::Stale);
+
+        fs::remove_file(&status_path).unwrap();
+        assert_eq!(no_status_reason(&task), NoStatusReason::Missing);
     }
 
     #[test]

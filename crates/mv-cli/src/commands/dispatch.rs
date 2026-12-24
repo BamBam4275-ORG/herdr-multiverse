@@ -259,8 +259,8 @@ pub struct Plan {
     /// (`cli.py:3780-3781`).
     pub status_path: String,
     /// Set only when `--wait` was given and a real dispatch started: the
-    /// settled turn's own terminal status, or `None` when the agent settled
-    /// without ever writing a usable `status`/`result.md` pair — Python's
+    /// settled turn's own terminal status, or the reason there is none when
+    /// the agent never left a usable `status`/`result.md` pair — Python's
     /// `live.status is None` branch (`cli.py:3793-3806`). `result_path` is
     /// always the path `result.md` would be at, named in the "no status"
     /// message either way.
@@ -283,7 +283,8 @@ pub struct Plan {
 /// dispatch started.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WaitOutcome {
-    pub status: Option<mv_state::tasks::TaskStatus>,
+    /// The agent's own status, or why the wait has none to report.
+    pub status: Result<mv_state::tasks::TaskStatus, runner::NoStatusReason>,
     /// Raw Herdr `agent_status` at settle — Python's `live.settled.state`
     /// (`cli.py:3792`). `None` when `wait_for_result` timed out before a
     /// settled snapshot. Both fields, because they answer different
@@ -1208,17 +1209,11 @@ pub fn run(args: &ArgMatches, engine: &dyn Engine, out: &mut dyn Write) -> Resul
             let _ = writeln!(out, "  settled as {state}");
         }
         match wait.status {
-            None => {
-                let _ = writeln!(
-                    out,
-                    "  no status file at {}\n  The agent settled without recording an outcome. \
-                     That is either a crash or a protocol miss; the pane may still be open — \
-                     read it before drawing a conclusion.",
-                    wait.status_path
-                );
+            Err(reason) => {
+                let _ = writeln!(out, "{}", no_status_report(wait, reason));
                 return Err(Failure::Reported(crate::exit::ERROR));
             }
-            Some(status) => {
+            Ok(status) => {
                 let _ = writeln!(out, "  status {status}");
                 // Q15, Python `cli.py:3808-3821`: louder than the revision
                 // notice below it — a breach of the contract the brief
@@ -1282,6 +1277,40 @@ pub fn run(args: &ArgMatches, engine: &dyn Engine, out: &mut dyn Write) -> Resul
         }
     }
     Ok(())
+}
+
+/// What `--wait` prints when it has no usable status: the actual reason,
+/// so a stale, garbled or resultless status file is never reported as a
+/// missing one.
+fn no_status_report(wait: &WaitOutcome, reason: runner::NoStatusReason) -> String {
+    use runner::NoStatusReason;
+
+    let status_path = &wait.status_path;
+    let finding = match reason {
+        NoStatusReason::Missing => {
+            return format!(
+                "  no status file at {status_path}\n  The agent settled without recording an \
+                 outcome. That is either a crash or a protocol miss; the pane may still be open \
+                 — read it before drawing a conclusion."
+            )
+        }
+        NoStatusReason::Stale => {
+            format!(
+                "status file at {status_path} is older than this run's start, so it was ignored"
+            )
+        }
+        NoStatusReason::Unrecognized => {
+            format!("status file at {status_path} does not hold a readable done, blocked or failed")
+        }
+        NoStatusReason::NoResult => format!(
+            "status file at {status_path} says done, but {} is missing or empty",
+            wait.result_path
+        ),
+        NoStatusReason::NotAccepted => {
+            format!("status file at {status_path} was not accepted before the wait ended")
+        }
+    };
+    format!("  {finding}\n  The pane may still be open — read it before drawing a conclusion.")
 }
 
 /// A dispatch refused at cap (card `20261208-b-b9ced6`): parked in the
@@ -4900,13 +4929,14 @@ impl Engine for RealEngine {
                         Ok((status, state)) => (status, Some(state)),
                         Err(_) => (None, None),
                     };
+                    let status = status.ok_or_else(|| runner::no_status_reason(&dispatched));
                     // Python `runner.py:2906-2907`: `close_pane_when_done`
                     // defaults true and no caller turns it off, so a `--wait`
                     // that settles with a usable `done` result always closes
                     // the agent's pane and tidies the row behind it, rather
                     // than leaving a finished pane open until a later `tasks
                     // --reclaimable` sweeps it up.
-                    if status == Some(mv_state::tasks::TaskStatus::Done) {
+                    if status == Ok(mv_state::tasks::TaskStatus::Done) {
                         runner::teardown(&mut herdr, &dispatched.pane, &current_pane);
                     }
                     let tree_after = tree_state(&store.project_root);
@@ -4922,7 +4952,7 @@ impl Engine for RealEngine {
                     // `record_wait_result`'s own doc comment for why this is
                     // never gated by `--no-reconcile` and never skipped in
                     // favor of a later reconciler's guess.
-                    if let (Some(status), Some(state)) = (status, settled_state) {
+                    if let (Ok(status), Some(state)) = (status, settled_state) {
                         store.record_wait_result(
                             &dispatched.launch.task_id,
                             status,
@@ -9766,7 +9796,7 @@ mod tests {
     fn wait_reports_a_scope_violation_for_a_read_only_turn() {
         let mut dispatched = plan();
         dispatched.wait_outcome = Some(WaitOutcome {
-            status: Some(mv_state::tasks::TaskStatus::Done),
+            status: Ok(mv_state::tasks::TaskStatus::Done),
             settled_state: None,
             result_path: "/repo/result.md".into(),
             status_path: "/repo/status".into(),
@@ -9793,7 +9823,7 @@ mod tests {
     fn wait_prints_a_revisions_notice_when_the_result_asks_for_changes() {
         let mut dispatched = plan();
         dispatched.wait_outcome = Some(WaitOutcome {
-            status: Some(mv_state::tasks::TaskStatus::Done),
+            status: Ok(mv_state::tasks::TaskStatus::Done),
             settled_state: None,
             result_path: "/repo/result.md".into(),
             status_path: "/repo/status".into(),
@@ -9821,7 +9851,7 @@ mod tests {
     fn wait_prints_uncommitted_changes_and_handback_for_a_writer() {
         let mut dispatched = plan();
         dispatched.wait_outcome = Some(WaitOutcome {
-            status: Some(mv_state::tasks::TaskStatus::Done),
+            status: Ok(mv_state::tasks::TaskStatus::Done),
             settled_state: None,
             result_path: "/repo/.multiverse/worktrees/t/result.md".into(),
             status_path: "/repo/.multiverse/worktrees/t/status".into(),
@@ -11379,7 +11409,7 @@ review_scope = "repo"
     fn wait_prints_the_result_path_and_exits_zero_on_done() {
         let mut dispatched = plan();
         dispatched.wait_outcome = Some(WaitOutcome {
-            status: Some(mv_state::tasks::TaskStatus::Done),
+            status: Ok(mv_state::tasks::TaskStatus::Done),
             settled_state: None,
             result_path: "/repo/.multiverse/tasks/20261102-builder-abc123/result.md".into(),
             status_path: "/repo/.multiverse/tasks/20261102-builder-abc123/status".into(),
@@ -11408,7 +11438,7 @@ review_scope = "repo"
     fn wait_prints_settled_as_the_raw_herdr_agent_status() {
         let mut dispatched = plan();
         dispatched.wait_outcome = Some(WaitOutcome {
-            status: Some(mv_state::tasks::TaskStatus::Done),
+            status: Ok(mv_state::tasks::TaskStatus::Done),
             settled_state: Some(AgentState::Done),
             result_path: "/repo/.multiverse/tasks/20261102-builder-abc123/result.md".into(),
             status_path: "/repo/.multiverse/tasks/20261102-builder-abc123/status".into(),
@@ -11440,7 +11470,7 @@ review_scope = "repo"
     fn wait_exits_nonzero_on_a_blocked_or_failed_settle_with_no_extra_stderr() {
         let mut dispatched = plan();
         dispatched.wait_outcome = Some(WaitOutcome {
-            status: Some(mv_state::tasks::TaskStatus::Blocked),
+            status: Ok(mv_state::tasks::TaskStatus::Blocked),
             settled_state: None,
             result_path: "/repo/result.md".into(),
             status_path: "/repo/status".into(),
@@ -11468,7 +11498,7 @@ review_scope = "repo"
     fn wait_reports_an_ambiguous_settle_with_no_status_file() {
         let mut dispatched = plan();
         dispatched.wait_outcome = Some(WaitOutcome {
-            status: None,
+            status: Err(runner::NoStatusReason::Missing),
             settled_state: Some(AgentState::Done),
             result_path: "/repo/result.md".into(),
             status_path: "/repo/.multiverse/tasks/20261102-builder-abc123/status".into(),
@@ -11498,6 +11528,51 @@ review_scope = "repo"
             "settled as must precede the no-status-file line"
         );
         assert!(printed.contains("settled without recording an outcome"));
+    }
+
+    #[test]
+    fn wait_names_why_an_existing_status_file_was_not_used() {
+        use runner::NoStatusReason;
+        for (reason, expected) in [
+            (
+                NoStatusReason::Stale,
+                "  status file at /repo/status is older than this run's start, so it was ignored\n",
+            ),
+            (
+                NoStatusReason::Unrecognized,
+                "  status file at /repo/status does not hold a readable done, blocked or failed\n",
+            ),
+            (
+                NoStatusReason::NoResult,
+                "  status file at /repo/status says done, but /repo/result.md is missing or empty\n",
+            ),
+            (
+                NoStatusReason::NotAccepted,
+                "  status file at /repo/status was not accepted before the wait ended\n",
+            ),
+        ] {
+            let mut dispatched = plan();
+            dispatched.wait_outcome = Some(WaitOutcome {
+                status: Err(reason),
+                settled_state: Some(AgentState::Done),
+                result_path: "/repo/result.md".into(),
+                status_path: "/repo/status".into(),
+                scope_violations: Vec::new(),
+                revisions: Vec::new(),
+                lane_handback: None,
+            });
+            let fake = Fake {
+                plan: Ok(plan()),
+                dispatch: Ok(dispatched),
+            };
+            let args = matches(&["dispatch", "proj", "task", "--yes", "--wait"]);
+            let mut out = Vec::new();
+            let error = run(&args, &fake, &mut out).unwrap_err();
+            assert_eq!(error.code(), 1);
+            let printed = String::from_utf8(out).unwrap();
+            assert!(printed.contains(expected), "{reason:?}: {printed:?}");
+            assert!(!printed.contains("no status file"), "{reason:?}: {printed:?}");
+        }
     }
 
     /// Critic finding 2 / the smoke finding's exit-code bug: a trust dialog
