@@ -9,6 +9,73 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.79] - 2026-12-24
+
+### Added
+
+- Release: `scripts/release/install-local.sh` installs a published tag in
+  one idempotent command (wait for `sweep --tick`, `herdr plugin install`
+  with fetch retries, verify `--version`, atomic `--link` symlink,
+  `timer refresh`, keep two install directories). If `timer refresh` fails
+  after the re-point, it rolls `--link` back to its previous target, prunes
+  nothing, and exits 1.
+
+### Changed
+
+- Docs: configuration.md documents symlinked Codex/Grok trust stores
+  (kept links, owner and file-type checks, locks, modes), the
+  `config migrate` both-spellings refusal (exit 1), and that config locks
+  leave an existing config directory's mode unchanged.
+
+### Fixed
+
+- Redaction: a signed JWT whose payload is empty (`{}`) or starts with
+  whitespace is now masked too.
+- Dispatch: a dispatch and a queue drain no longer hold the fleet lock while
+  the agent starts, which can take minutes. They reserve the seat and open
+  the pane under the lock, then start the agent, so other dispatches no
+  longer time out waiting for the lock.
+- Dispatch: a worker relaunched in a fresh pane after its first agent never
+  started now gets its `lane_env_file` variables again.
+- Redaction: a credential-named component of a path or URL
+  (`path=/tmp/token:value`, `url=https://host/token:latest`) is no longer
+  masked, and only a complete JWT is, not every dotted name starting with `eyJ`.
+- State: `worktrees --prune`'s orphan sweep treats a skipped build-dir as
+  the same directory through a symlink alias (`/var` vs `/private/var`),
+  so a measure-only pass does not report those bytes a second time.
+- CLI: `dispatch --wait` no longer ignores a status file the agent wrote
+  just after the run started. Status freshness checks now allow two seconds
+  for coarse filesystem timestamps and small clock skew. When a status file
+  exists but cannot be used, the report says why (older than the run,
+  unrecognized, or `done` without a `result.md`) instead of claiming that
+  there is no status file.
+- Redaction: a credential inside an ordinary key's value (`error: password=…`,
+  `url=https://host/?token=…`) is now masked. So are private keys cut off
+  before their END line, passwords in URLs, `Authorization: Basic`, JWTs, the
+  `ghs_`, `ghu_`, `ghr_`, `xai-`, `AIza`, `npm_` and `xapp-` token prefixes,
+  and quoted values that contain the other quote character.
+- `worktrees --merge` scans and merges one pinned lane commit. It repeats its
+  checks under the worktree lock after the scan, and refuses if the lane or
+  HEAD moved meanwhile.
+- `worktrees --merge` no longer aborts a merge someone else started in the
+  main checkout while the lane was being scanned.
+- `worktrees --merge` reads the gitleaks allowlist only from the commit being
+  merged into, and ignores inline `gitleaks:allow` comments, so a lane can no
+  longer relax its own secrets scan. A lane's allowlist edits apply once merged.
+- Breaker: a rate-limit banner or outage report no longer replaces a manual
+  fence that is still running, and a rolling or weekly trip no longer
+  replaces a budget fence. A half-open pool can still be fenced again after
+  a failed trial.
+- Breaker: an automatic trip uses the reset time the vendor states ("Retry
+  in 60s."), held between one minute and the usual cooldown, instead of
+  always fencing the pool for five hours.
+- Breaker: a healthy gauge no longer closes an automatic budget trip, and
+  closes a weekly or rolling trip only when the reading is of that window.
+- Breaker: a budget trip made on 29 February no longer expires at once.
+- Breaker: a new half-open trial starts without the previous trial's pane
+  and paths, a refused claim writes nothing, and a trial whose pane is still
+  live is not taken over after its timeout.
+
 ## [0.1.78] - 2026-12-22
 
 ### Fixed
