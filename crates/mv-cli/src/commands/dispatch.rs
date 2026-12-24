@@ -80,12 +80,16 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Child, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use clap::ArgMatches;
+use rustix::io::Errno;
+use rustix::process::{kill_process_group, test_kill_process_group, Signal};
 use sha2::{Digest, Sha256};
 
 use mv_config::load::{
@@ -134,6 +138,18 @@ const FLEET_LOCK_FILENAME: &str = "dispatch.lock";
 /// it); this value is this port's own choice, not a ported byte-parity
 /// constant.
 const LANE_SETUP_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// How long a timed-out `lane_setup`'s process group has between TERM and
+/// KILL to clean up after itself.
+const LANE_SETUP_KILL_GRACE: Duration = Duration::from_secs(2);
+
+/// How long to wait for `lane_setup`'s output pipes to close once its shell
+/// is gone. Whatever the shell itself wrote is already in the pipe by then,
+/// so only a process it left running can hold a pipe open past this.
+const LANE_SETUP_DRAIN_GRACE: Duration = Duration::from_secs(2);
+
+/// Poll step for the two graces above.
+const LANE_SETUP_GRACE_POLL: Duration = Duration::from_millis(10);
 
 /// Everything this command needs from the dispatch planner/runner, kept
 /// narrow and local rather than reaching into `mv-engine`'s stub modules.
@@ -8942,14 +8958,12 @@ impl DispatchStore for RealDispatchStore {
     /// Runs `[projects.<name>].lane_setup` for a writer lane only — Python
     /// never runs lane setup in the shared checkout a reader uses, since
     /// it exists to prepare a *fresh* worktree. Synchronous, POSIX `sh`,
-    /// per `AGENTS.md` — no new async runtime, just a poll loop over
-    /// `Child::try_wait` bounded by [`LANE_SETUP_TIMEOUT`] (critic finding
-    /// 8), with stdout/stderr drained concurrently on their own threads so
-    /// a chatty command cannot deadlock on a full pipe while this thread is
-    /// only polling for exit. The combined, redacted output always lands in
-    /// `lane-setup.log` beside the brief — even on a timeout kill — for the
-    /// same reason a failed dispatch's pane stays open: evidence of what
-    /// went wrong, with credentials scrubbed before they ever touch disk.
+    /// per `AGENTS.md`, and bounded by [`LANE_SETUP_TIMEOUT`] (critic
+    /// finding 8); see [`run_lane_setup`]. The combined, redacted output
+    /// always lands in `lane-setup.log` beside the brief — even on a
+    /// timeout kill — for the same reason a failed dispatch's pane stays
+    /// open: evidence of what went wrong, with credentials scrubbed before
+    /// they ever touch disk.
     fn setup_lane(&mut self, launch: &PreparedLaunch) -> Result<(), RunnerError> {
         if !self.isolated {
             return Ok(());
@@ -8957,57 +8971,17 @@ impl DispatchStore for RealDispatchStore {
         let Some(command) = self.lane_setup.clone().filter(|c| !c.trim().is_empty()) else {
             return Ok(());
         };
-        let mut child = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(&command)
-            .current_dir(&launch.cwd)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| {
-                self.lane_setup_failed = true;
-                RunnerError::Refused(format!("lane_setup: {e}"))
-            })?;
-        let mut stdout_pipe = child.stdout.take().expect("piped stdout");
-        let mut stderr_pipe = child.stderr.take().expect("piped stderr");
-        let stdout_reader = thread::spawn(move || -> Vec<u8> {
-            let mut buffer = Vec::new();
-            let _ = stdout_pipe.read_to_end(&mut buffer);
-            buffer
-        });
-        let stderr_reader = thread::spawn(move || -> Vec<u8> {
-            let mut buffer = Vec::new();
-            let _ = stderr_pipe.read_to_end(&mut buffer);
-            buffer
-        });
-
-        let start = Instant::now();
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break Some(status),
-                Ok(None) => {}
-                Err(e) => {
-                    self.lane_setup_failed = true;
-                    return Err(RunnerError::Refused(format!("lane_setup: {e}")));
-                }
-            }
-            if start.elapsed() >= LANE_SETUP_TIMEOUT {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-            thread::sleep(Duration::from_millis(100));
-        };
-
-        let stdout = stdout_reader.join().unwrap_or_default();
-        let stderr = stderr_reader.join().unwrap_or_default();
-        let mut log = redact_text(&String::from_utf8_lossy(&stdout)).into_bytes();
+        let run = run_lane_setup(&command, &launch.cwd, LANE_SETUP_TIMEOUT).map_err(|e| {
+            self.lane_setup_failed = true;
+            RunnerError::Refused(format!("lane_setup: {e}"))
+        })?;
+        let mut log = redact_text(&String::from_utf8_lossy(&run.stdout)).into_bytes();
         log.push(b'\n');
-        log.extend_from_slice(redact_text(&String::from_utf8_lossy(&stderr)).as_bytes());
+        log.extend_from_slice(redact_text(&String::from_utf8_lossy(&run.stderr)).as_bytes());
         let log_path = self.task_dir(&launch.cwd).join("lane-setup.log");
         let _ = std::fs::write(&log_path, log);
 
-        let Some(status) = status else {
+        let Some(status) = run.status else {
             self.lane_setup_failed = true;
             return Err(RunnerError::Refused(format!(
                 "lane_setup did not finish within {LANE_SETUP_TIMEOUT:?}; see {}",
@@ -9044,6 +9018,120 @@ impl DispatchStore for RealDispatchStore {
 
     fn warn(&mut self, message: &str) {
         eprintln!("warning: {message}");
+    }
+}
+
+/// What one `lane_setup` command did: its exit status, or `None` when it
+/// outlived its timeout and was killed, plus the output read either way.
+struct LaneSetupRun {
+    status: Option<ExitStatus>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+/// Run `command` with POSIX `sh` in `cwd` for at most `timeout`: a poll loop
+/// over `Child::try_wait`, with stdout/stderr drained concurrently on their
+/// own threads so a chatty command cannot deadlock on a full pipe while this
+/// thread is only polling for exit.
+///
+/// The command leads its own process group, so a timeout ends everything it
+/// started and not just the shell. A process the command deliberately left
+/// running after exiting in time is not signalled; it only stops being
+/// waited for once [`LANE_SETUP_DRAIN_GRACE`] is spent.
+fn run_lane_setup(command: &str, cwd: &Path, timeout: Duration) -> std::io::Result<LaneSetupRun> {
+    let mut child = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(command)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()?;
+    let stdout = LaneSetupPipe::drain(child.stdout.take().expect("piped stdout"));
+    let stderr = LaneSetupPipe::drain(child.stderr.take().expect("piped stderr"));
+
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {}
+            Err(e) => {
+                terminate_lane_setup(&mut child);
+                return Err(e);
+            }
+        }
+        if start.elapsed() >= timeout {
+            terminate_lane_setup(&mut child);
+            break None;
+        }
+        thread::sleep(Duration::from_millis(100));
+    };
+
+    let deadline = Instant::now() + LANE_SETUP_DRAIN_GRACE;
+    Ok(LaneSetupRun {
+        status,
+        stdout: stdout.finish(deadline),
+        stderr: stderr.finish(deadline),
+    })
+}
+
+/// TERM, then KILL, the process group `child` leads, and reap `child`. The
+/// child is not reaped before the KILL: its pid is what keeps the group id
+/// from being reused while descendants are still cleaning up.
+fn terminate_lane_setup(child: &mut Child) {
+    if let Ok(group) = mv_core::proc::own_group_leader_pid(child.id()) {
+        let _ = kill_process_group(group, Signal::TERM);
+        let deadline = Instant::now() + LANE_SETUP_KILL_GRACE;
+        while Instant::now() < deadline && test_kill_process_group(group) != Err(Errno::SRCH) {
+            thread::sleep(LANE_SETUP_GRACE_POLL);
+        }
+        let _ = kill_process_group(group, Signal::KILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// One output pipe of a `lane_setup` command, read on its own thread into a
+/// buffer the caller can take without waiting for the pipe to close.
+struct LaneSetupPipe {
+    /// `None` once [`finish`](LaneSetupPipe::finish) has taken the output.
+    /// The thread then keeps reading but discards, so a process still
+    /// holding the pipe neither blocks on it nor grows this buffer.
+    output: Arc<Mutex<Option<Vec<u8>>>>,
+    reader: thread::JoinHandle<()>,
+}
+
+impl LaneSetupPipe {
+    fn drain(mut pipe: impl Read + Send + 'static) -> Self {
+        let output = Arc::new(Mutex::new(Some(Vec::new())));
+        let sink = Arc::clone(&output);
+        let reader = thread::spawn(move || {
+            let mut chunk = [0u8; 8192];
+            loop {
+                let read = match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(read) => read,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                };
+                let mut output = sink.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(output) = output.as_mut() {
+                    output.extend_from_slice(&chunk[..read]);
+                }
+            }
+        });
+        Self { output, reader }
+    }
+
+    /// The output read by the time the pipe closes or `deadline` passes,
+    /// whichever is first.
+    fn finish(self, deadline: Instant) -> Vec<u8> {
+        while !self.reader.is_finished() && Instant::now() < deadline {
+            thread::sleep(LANE_SETUP_GRACE_POLL);
+        }
+        let mut output = self.output.lock().unwrap_or_else(PoisonError::into_inner);
+        output.take().unwrap_or_default()
     }
 }
 
@@ -15389,6 +15477,101 @@ review_scope = "repo"
             "failed-to-start"
         };
         assert_eq!(state, "lane-setup-failed");
+    }
+
+    /// A `lane_setup` that succeeds but leaves a process holding its output
+    /// pipes must not hold the dispatch, and that process is left running.
+    /// It polls for `release` for at most 30 s, so it ends on its own even
+    /// when an assertion here fails first.
+    #[test]
+    fn lane_setup_returns_while_a_backgrounded_child_still_holds_its_pipes() {
+        let dir = mv_core::test_support::private_tempdir();
+        let project = dir.path().join("project");
+        let config_dir = mv_core::test_support::private_tempdir();
+        let task_id = "20261102-builder-abcdef";
+        let task_dir = project.join(".multiverse/tasks").join(task_id);
+        std::fs::create_dir_all(&task_dir).unwrap();
+        let mut store = store_for(&project, config_dir.path(), Role::Builder, task_id);
+        store.isolated = true;
+        store.lane_setup = Some(
+            "echo ready; \
+             (i=0; while [ ! -e release ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done; \
+             [ -e release ] && : > finished) &"
+                .into(),
+        );
+        let launch = PreparedLaunch {
+            project_root: project.clone(),
+            cwd: project.clone(),
+            task_id: task_id.into(),
+            agent_name: "a".into(),
+            role: "builder".into(),
+            kind: "codex".into(),
+            model: "m".into(),
+            seat: "s".into(),
+            brief: String::new(),
+            native_args: Vec::new(),
+            environment: Vec::new(),
+            clear_auth: Vec::new(),
+            command: None,
+        };
+
+        let start = Instant::now();
+        store.setup_lane(&launch).unwrap();
+        let elapsed = start.elapsed();
+        std::fs::write(project.join("release"), "").unwrap();
+
+        assert!(elapsed < Duration::from_secs(20), "{elapsed:?}");
+        assert!(!store.lane_setup_failed);
+        let log = std::fs::read_to_string(task_dir.join("lane-setup.log")).unwrap();
+        assert!(log.contains("ready"), "{log:?}");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !project.join("finished").exists() {
+            assert!(
+                Instant::now() < deadline,
+                "the backgrounded child was killed"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The grandchild ignores TERM and holds both pipes, so only a KILL of
+    /// the whole group ends it. It stops on its own after about 30 s.
+    #[test]
+    fn lane_setup_timeout_kills_a_grandchild_that_outlives_the_shell() {
+        let dir = mv_core::test_support::private_tempdir();
+        let ticks = dir.path().join("ticks");
+        let start = Instant::now();
+        let run = run_lane_setup(
+            "echo started; \
+             (trap '' TERM; i=0; while [ $i -lt 300 ]; do \
+             echo tick >> ticks; sleep 0.1; i=$((i+1)); done) & wait",
+            dir.path(),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let elapsed = start.elapsed();
+
+        assert!(run.status.is_none());
+        assert!(elapsed < Duration::from_secs(20), "{elapsed:?}");
+        assert_eq!(String::from_utf8_lossy(&run.stdout), "started\n");
+        thread::sleep(Duration::from_millis(200));
+        let after_kill = std::fs::metadata(&ticks).unwrap().len();
+        thread::sleep(Duration::from_secs(1));
+        assert_eq!(std::fs::metadata(&ticks).unwrap().len(), after_kill);
+    }
+
+    #[test]
+    fn lane_setup_timeout_sends_term_before_kill() {
+        let dir = mv_core::test_support::private_tempdir();
+        let run = run_lane_setup(
+            "trap 'echo cleaned; exit 0' TERM; echo started; sleep 30 & wait",
+            dir.path(),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+
+        assert!(run.status.is_none());
+        assert_eq!(String::from_utf8_lossy(&run.stdout), "started\ncleaned\n");
     }
 
     /// Card `20261115-b-dbfd1d`: the reason a `failed-to-start`
