@@ -78,15 +78,22 @@ fn basic_auth_re() -> &'static Regex {
     })
 }
 
-/// A JWT: header, payload and signature. The header and payload are both
-/// JSON objects, so each starts with an encoded `{"`; requiring that of both,
-/// and a header long enough to name an algorithm, keeps dotted names such as
-/// `eyJenkins.example.com` out. Any further segments are masked with it.
+/// A JWT: header, payload and signature. The header starts with an encoded
+/// `{"` and is long enough to name an algorithm. The payload usually starts
+/// the same way, but an empty (`{}`) or whitespace-led one does not, and reads
+/// like any other word; it counts only before a signature of at least 43
+/// characters, the length of the shortest standard one (HS256). That keeps
+/// dotted names such as `eyJenkins.example.com` out. Any further segments are
+/// masked with it.
 fn jwt_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"eyJ[A-Za-z0-9_-]{15,}\.eyJ[A-Za-z0-9_-]{7,}(?:\.[A-Za-z0-9_-]+)+")
-            .expect("static regex compiles")
+        Regex::new(concat!(
+            r"eyJ[A-Za-z0-9_-]{15,}\.",
+            r"(?:eyJ[A-Za-z0-9_-]{7,}\.[A-Za-z0-9_-]+|[A-Za-z0-9_-]{3,}\.[A-Za-z0-9_-]{43,})",
+            r"(?:\.[A-Za-z0-9_-]+)*",
+        ))
+        .expect("static regex compiles")
     })
 }
 
@@ -948,6 +955,37 @@ mod tests {
                 redact_text(&format!("Bearer {token}")),
                 format!("Bearer {REDACTED_MARKER}")
             );
+        }
+    }
+
+    /// `{}` encodes to `e30`, which does not start with `eyJ`.
+    #[test]
+    fn masks_a_signed_json_web_token_with_an_empty_payload() {
+        let header = concat!("eyJ", "fakefakefakefake1");
+        let signature = "s".repeat(43);
+        let redacted = redact_text(&format!("cookie {header}.e30.{signature} end"));
+        assert_eq!(redacted, format!("cookie eyJ{REDACTED_MARKER} end"));
+        assert_eq!(redact_text(&redacted), redacted);
+    }
+
+    /// Whitespace before the claims object shifts the whole encoding.
+    #[test]
+    fn masks_json_web_tokens_whose_payload_starts_with_whitespace() {
+        let header = concat!("eyJ", "fakefakefakefake1");
+        let signature = "s".repeat(43);
+        for payload in [
+            // ` {"sub":"fake"}`
+            concat!("IHsi", "c3ViIjoiZmFrZSJ9"),
+            // `\n{"sub":"fake"}`
+            concat!("Cnsi", "c3ViIjoiZmFrZSJ9"),
+            // `\r\n{"sub":"fake"}`
+            concat!("DQp7", "InN1YiI6ImZha2UifQ"),
+            // `\t{}`
+            "CXt9",
+        ] {
+            let redacted = redact_text(&format!("cookie {header}.{payload}.{signature} end"));
+            assert_eq!(redacted, format!("cookie eyJ{REDACTED_MARKER} end"));
+            assert_eq!(redact_text(&redacted), redacted);
         }
     }
 
