@@ -556,8 +556,9 @@ impl QueueStore {
         self.snapshot()
     }
 
-    /// Waiting tickets whose `project` is `old`, rewritten to `new` as
-    /// pretty JSON plus a trailing newline. A missing directory is empty
+    /// Waiting tickets whose `project` is `old`, rewritten to `new` (as is
+    /// the project's own pool, `own:<old>`) as pretty JSON plus a trailing
+    /// newline. A missing directory is empty
     /// and creates nothing. Does not take `queue.lock`; the caller holds it
     /// (or is a lock-free dry-run).
     pub fn planned_project_rewrites(
@@ -575,6 +576,9 @@ impl QueueStore {
                 continue;
             }
             ticket.project = new.to_string();
+            if ticket.pool.strip_prefix("own:") == Some(old) {
+                ticket.pool = format!("own:{new}");
+            }
             let mut ticket_bytes = serde_json::to_vec_pretty(&ticket)?;
             ticket_bytes.push(b'\n');
             out.push((name.path, ticket_bytes));
@@ -582,7 +586,8 @@ impl QueueStore {
         Ok(out)
     }
 
-    /// Rewrite `project` from `old` to `new` on every waiting ticket under
+    /// Rewrite `project` (and an `own:<old>` pool) from `old` to `new` on
+    /// every waiting ticket under
     /// `queue.lock`. A missing directory returns 0 and creates nothing.
     pub fn rename_project(&self, old: &str, new: &str) -> Result<usize, StoreError> {
         self.refuse_if_read_only()?;
@@ -2015,6 +2020,30 @@ mod tests {
             .collect();
         assert_eq!(by_id["task-local"], "renamed");
         assert_eq!(by_id["task-shared"], "shared");
+    }
+
+    // Finding A26. Revert that fails it: rewrite only `ticket.project`.
+    #[test]
+    fn rename_project_rewrites_the_projects_own_pool_and_leaves_fleet_alone() {
+        let dir = mv_core::test_support::private_tempdir();
+        let store = store(dir.path());
+        for (id, pool) in [("task-own", "own:local"), ("task-fleet", "fleet")] {
+            let mut ticket = ticket(id);
+            ticket.project = "local".into();
+            ticket.pool = pool.into();
+            store
+                .enqueue(&ticket, "# brief\n", &serde_json::json!({}))
+                .unwrap();
+        }
+        assert_eq!(store.rename_project("local", "renamed").unwrap(), 2);
+        let snap = store.snapshot().unwrap();
+        let pools: std::collections::BTreeMap<_, _> = snap
+            .waiting
+            .iter()
+            .map(|entry| (entry.ticket.task_id.as_str(), entry.ticket.pool.as_str()))
+            .collect();
+        assert_eq!(pools["task-own"], "own:renamed");
+        assert_eq!(pools["task-fleet"], "fleet");
     }
 
     // Revert that fails it: have with_lock skip the lock, or make its

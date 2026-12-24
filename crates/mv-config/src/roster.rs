@@ -46,24 +46,25 @@ pub struct RosterOverride {
 /// project's roster (card `20261122-b-9b2612`). The cost is that a
 /// mis-permissioned roster is ignored silently, for the Nexus too.
 pub fn load_roster(path: &Path) -> Result<Option<RosterOverride>, ConfigError> {
-    let content = match fs::read_to_string(path) {
-        Ok(c) => c,
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
-            ) =>
-        {
-            return Ok(None)
-        }
-        Err(e) => {
-            return Err(ConfigError::at(
-                path,
-                format!("could not read roster.toml: {e}"),
-            ))
-        }
-    };
-    load_roster_str(&content, path).map(Some)
+    match fs::read_to_string(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Ok(None),
+        read => parse_read_roster(read, path),
+    }
+}
+
+/// Parses the outcome of reading `path`: only a missing file is `Ok(None)`.
+fn parse_read_roster(
+    read: std::io::Result<String>,
+    path: &Path,
+) -> Result<Option<RosterOverride>, ConfigError> {
+    match read {
+        Ok(content) => load_roster_str(&content, path).map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(ConfigError::at(
+            path,
+            format!("could not read roster.toml: {e}"),
+        )),
+    }
 }
 
 /// `load_roster`'s parse core, given the file's contents directly.
@@ -202,12 +203,13 @@ fn parse_lane_setup(value: &Value, path: &Path) -> Result<Vec<String>, ConfigErr
 
 /// `<project_root>/.multiverse/roster.toml`'s `[lane_setup] regenerable`
 /// list, or empty when the project has no roster file or the file names
-/// no such list. A malformed roster is still an error: the merge gate
-/// must not silently fall back to the defaults when the operator's own
-/// declaration failed to load.
+/// no such list. A malformed or unreadable roster is an error, unlike
+/// [`load_roster`]'s permission case: the merge gate must not silently
+/// fall back to the defaults when the operator's own declaration failed
+/// to load.
 pub fn lane_setup_regenerable(project_root: &Path) -> Result<Vec<String>, ConfigError> {
     let path = project_root.join(".multiverse").join("roster.toml");
-    Ok(load_roster(&path)?
+    Ok(parse_read_roster(fs::read_to_string(&path), &path)?
         .map(|roster| roster.lane_setup_regenerable)
         .unwrap_or_default())
 }
@@ -316,6 +318,32 @@ critic = ["claude-work"]
         }
         assert_eq!(load_roster(&path).unwrap(), None);
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    /// Finding A21: the merge and prune gates must refuse rather than use the
+    /// built-in regenerable list when the declaration exists but is unreadable.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_roster_is_an_error_for_the_regenerable_list() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        assert!(lane_setup_regenerable(dir.path()).unwrap().is_empty());
+        fs::create_dir(dir.path().join(".multiverse")).unwrap();
+        let path = dir.path().join(".multiverse/roster.toml");
+        fs::write(&path, "[lane_setup]\nregenerable = [\"gen/\"]\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_to_string(&path).is_ok() {
+            // Running as root: mode 000 does not stop the read.
+            return;
+        }
+        let error = lane_setup_regenerable(dir.path()).unwrap_err();
+        assert!(
+            error.to_string().contains("could not read roster.toml"),
+            "{error}"
+        );
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(lane_setup_regenerable(dir.path()).unwrap(), ["gen/"]);
     }
 
     #[test]

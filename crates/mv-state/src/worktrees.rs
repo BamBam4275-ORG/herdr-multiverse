@@ -391,13 +391,43 @@ pub fn lane_touched_files(project_root: &Path, task: &str) -> Result<Vec<String>
             .to_string()
     };
 
-    let range = format!("{base}..{branch}");
-    let diff = git(project_root, &["diff", "--name-only", &range], None)?;
-    Ok(diff
-        .lines()
+    changed_paths(project_root, &format!("{base}..{branch}"))
+}
+
+/// Every path that differs across `range`, unquoted. `--no-renames` lists a
+/// renamed file under its old name as well as its new one, and `-z` keeps
+/// git from quoting a name with special or non-ASCII characters, so neither
+/// can slip past a path match. A git failure is an error, never "no paths".
+fn changed_paths(root: &Path, range: &str) -> Result<Vec<String>> {
+    let args = ["diff", "--name-only", "--no-renames", "-z", range];
+    let output = git_output(root, &args, None)?;
+    if !output.status.success() {
+        return Err(WorktreeError::Git {
+            args: args.iter().map(|s| (*s).into()).collect(),
+            message: String::from_utf8_lossy(&output.stderr).trim().into(),
+        });
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .split('\0')
+        .filter(|path| !path.is_empty())
         .map(str::to_owned)
-        .filter(|line| !line.is_empty())
         .collect())
+}
+
+/// `paths` joined for one line of terminal text. [`changed_paths`] is
+/// unquoted, so a name holding a control character is escaped here.
+fn display_paths(paths: &[&str]) -> String {
+    paths
+        .iter()
+        .map(|path| {
+            if path.contains(char::is_control) {
+                path.escape_debug().to_string()
+            } else {
+                (*path).to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// This lane's own recorded cut point (`refs/multiverse/base/<task>`), or
@@ -482,21 +512,12 @@ pub fn merge_readiness(project_root: &Path, task: &str) -> Option<String> {
     if trunk_tip == base {
         return None;
     }
-    let trunk_paths = git(
-        project_root,
-        &["diff", "--name-only", &format!("{base}..{trunk_tip}")],
-        None,
-    )
-    .ok()?;
-    let lane_paths = git(
-        project_root,
-        &["diff", "--name-only", &format!("{base}..{branch}")],
-        None,
-    )
-    .ok()?;
-    let trunk_set: HashSet<&str> = trunk_paths.lines().collect();
+    let trunk_paths = changed_paths(project_root, &format!("{base}..{trunk_tip}")).ok()?;
+    let lane_paths = changed_paths(project_root, &format!("{base}..{branch}")).ok()?;
+    let trunk_set: HashSet<&str> = trunk_paths.iter().map(String::as_str).collect();
     let mut overlap: Vec<&str> = lane_paths
-        .lines()
+        .iter()
+        .map(String::as_str)
         .filter(|path| trunk_set.contains(path))
         .collect();
     overlap.sort_unstable();
@@ -506,7 +527,7 @@ pub fn merge_readiness(project_root: &Path, task: &str) -> Option<String> {
     }
     Some(format!(
         "main moved since this lane's branch point and both changed: {}",
-        overlap.join(", ")
+        display_paths(&overlap)
     ))
 }
 
@@ -531,7 +552,7 @@ pub fn multiverse_commit_refusal(project_root: &Path, task: &str) -> Option<Stri
     }
     Some(format!(
         "refused: lane commits .multiverse/ files: {}",
-        offending.join(", ")
+        display_paths(&offending)
     ))
 }
 
@@ -2762,8 +2783,9 @@ fn free_orphaned_build_dir(
 
 impl Worktrees {
     /// Sweep finished tasks older than two days, preserving audit records,
-    /// `*.log` files and UTF-8 text files of at most 8192 bytes. Project
-    /// scratch uses the newest descendant's age; finished, clean lanes'
+    /// `*.log` files and UTF-8 text files of at most 8192 bytes. A task's and
+    /// project scratch's age is its newest descendant's, since editing a file
+    /// in place leaves its directory's time alone; finished, clean lanes'
     /// named scratch caches are eligible immediately. Preview only reports.
     /// `lanes` must be the snapshot taken before ordinary lane pruning.
     pub fn deep_prune(&self, lanes: &[Lane], dry_run: bool, out: &mut impl Write) -> Result<()> {
@@ -2830,10 +2852,7 @@ impl Worktrees {
                     )?;
                     continue;
                 }
-                if !fs::metadata(&task)
-                    .and_then(|info| info.modified())
-                    .is_ok_and(|mtime| mtime < cutoff)
-                {
+                if deep_prune_newest_mtime(&task).is_none_or(|mtime| mtime >= cutoff) {
                     continue;
                 }
                 for entry in deep_prune_entries(&task).unwrap_or_default() {
@@ -8203,6 +8222,35 @@ pub(crate) mod tests {
             .unwrap();
     }
 
+    /// [`deep_old`] for `path` and everything under it, symlinks included
+    /// (not followed).
+    fn deep_old_tree(path: &Path) {
+        if fs::symlink_metadata(path).unwrap().is_dir() {
+            for entry in deep_prune_entries(path).unwrap() {
+                deep_old_tree(&entry);
+            }
+        }
+        let old = std::time::UNIX_EPOCH
+            .elapsed()
+            .unwrap()
+            .as_secs()
+            .saturating_sub(3 * 86400);
+        let old = rustix::fs::Timespec {
+            tv_sec: old as i64,
+            tv_nsec: 0,
+        };
+        rustix::fs::utimensat(
+            rustix::fs::CWD,
+            path,
+            &rustix::fs::Timestamps {
+                last_access: old,
+                last_modification: old,
+            },
+            rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+        )
+        .unwrap();
+    }
+
     fn deep_task(root: &Path, task: &str, status: &str, old: bool) -> PathBuf {
         let task = root.join(".multiverse/tasks").join(task);
         fs::create_dir_all(task.join("unknown-build-cache")).unwrap();
@@ -8220,7 +8268,7 @@ pub(crate) mod tests {
         fs::write(task.join("binary"), [0xff]).unwrap();
         fs::write(task.join("large.txt"), vec![b'a'; 8193]).unwrap();
         if old {
-            deep_old(&task);
+            deep_old_tree(&task);
         }
         task
     }
@@ -8235,6 +8283,7 @@ pub(crate) mod tests {
         }
         let status = format!("status=done\n{}", "x".repeat(8193));
         fs::write(finished.join("status"), &status).unwrap();
+        deep_old_tree(&finished);
         let running = deep_task(&repo.0, "running", "working\n", true);
         let young = deep_task(&repo.0, "young", "blocked\n", false);
         let expected = deep_prune_size(&finished.join("unknown-build-cache")) + 1 + 8193;
@@ -8272,6 +8321,27 @@ pub(crate) mod tests {
         assert!(out.ends_with(&format!(
             "\ndeep cleanup: freed {expected} bytes in 3 path(s)\n"
         )));
+    }
+
+    /// Finding A32: editing a file in place leaves its directory's time
+    /// alone, so an old directory can hold recent work, at any depth.
+    #[test]
+    fn deep_prune_keeps_a_task_whose_file_was_edited_in_place_recently() {
+        let repo = TempRepo::new();
+        let edited = deep_task(&repo.0, "edited", "done\n", true);
+        fs::write(edited.join("large.txt"), vec![b'b'; 9000]).unwrap();
+        let nested = deep_task(&repo.0, "nested", "done\n", true);
+        fs::write(nested.join("unknown-build-cache/data"), b"fresh").unwrap();
+        let untouched = deep_task(&repo.0, "untouched", "done\n", true);
+        repo.store()
+            .deep_prune(&[], false, &mut Vec::new())
+            .unwrap();
+        for task in [&edited, &nested] {
+            for name in ["unknown-build-cache/data", "binary", "large.txt"] {
+                assert!(task.join(name).exists(), "swept {name}");
+            }
+        }
+        assert!(!untouched.join("large.txt").exists());
     }
 
     #[test]
@@ -8321,7 +8391,7 @@ pub(crate) mod tests {
         fs::write(external.join("data"), "keep").unwrap();
         let task = deep_task(&repo.0, "finished", "done", true);
         std::os::unix::fs::symlink(&external, task.join("linked-cache")).unwrap();
-        deep_old(&task);
+        deep_old_tree(&task);
         repo.store()
             .deep_prune(&[], false, &mut Vec::new())
             .unwrap();
@@ -8443,7 +8513,7 @@ pub(crate) mod tests {
         fs::write(recorded.join("boundary-text"), vec![b'a'; 8192]).unwrap();
         fs::create_dir(recorded.join("directory.log")).unwrap();
         fs::create_dir(recorded.join("brief.md-dir")).unwrap();
-        deep_old(&recorded);
+        deep_old_tree(&recorded);
         repo.store()
             .deep_prune(&[], false, &mut Vec::new())
             .unwrap();
@@ -8540,6 +8610,48 @@ pub(crate) mod tests {
             touched,
             vec!["README.md".to_string(), "auth.rs".to_string()]
         );
+    }
+
+    /// Finding A14: a rename must list the old name too, and a name git
+    /// would quote must come back as itself.
+    #[test]
+    fn lane_touched_files_lists_both_rename_names_and_unquoted_paths() {
+        let repo = TempRepo::new();
+        let task = "20261101-fixer-abcdef";
+        let lane = repo.store().create(task, "HEAD").unwrap();
+        git(&lane.path, &["mv", "README.md", "MOVED.md"], None).unwrap();
+        fs::write(lane.path.join("tab\tand \"quote\".rs"), "x\n").unwrap();
+        fs::write(lane.path.join("\u{65e5}\u{672c}.rs"), "x\n").unwrap();
+        git(&lane.path, &["add", "."], None).unwrap();
+        git(&lane.path, &["commit", "-m", "work"], None).unwrap();
+
+        let mut touched = lane_touched_files(&repo.0, task).unwrap();
+        touched.sort();
+        assert_eq!(
+            touched,
+            [
+                "MOVED.md",
+                "README.md",
+                "tab\tand \"quote\".rs",
+                "\u{65e5}\u{672c}.rs"
+            ]
+        );
+        assert!(changed_paths(&repo.0, "no-such-ref..HEAD").is_err());
+    }
+
+    /// Finding A14: a `.multiverse/` file git would quote started with `"`,
+    /// so the committed-audit-files refusal missed it.
+    #[test]
+    fn multiverse_commit_refusal_sees_a_path_git_would_quote() {
+        let repo = TempRepo::new();
+        let task = "20261101-fixer-abcdef";
+        let lane = repo.store().create(task, "HEAD").unwrap();
+        fs::create_dir_all(lane.path.join(".multiverse")).unwrap();
+        fs::write(lane.path.join(".multiverse/no\ttes.md"), "x\n").unwrap();
+        git(&lane.path, &["add", "-f", ".multiverse/no\ttes.md"], None).unwrap();
+        git(&lane.path, &["commit", "-m", "work"], None).unwrap();
+        let refusal = multiverse_commit_refusal(&repo.0, task).unwrap();
+        assert!(refusal.ends_with(": .multiverse/no\\ttes.md"), "{refusal}");
     }
 
     #[test]

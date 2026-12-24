@@ -1100,7 +1100,9 @@ impl ProjectLog {
     /// so that a checksum-damaged record's `seq` is never handed out again
     /// to a newly appended one. Using `Self::envelopes` here (crc32-
     /// validated only) would let a damaged record's `seq` silently come
-    /// back into circulation.
+    /// back into circulation. The one exception is a damaged `seq` too
+    /// large to be real (over half of `u64::MAX`), which would otherwise
+    /// leave no number to assign and block every append.
     pub fn high_water_seq(&self) -> io::Result<u64> {
         Ok(Self::high_water_seq_from_text(&self.read_raw()?))
     }
@@ -1110,7 +1112,10 @@ impl ProjectLog {
     pub fn high_water_seq_from_text(text: &str) -> u64 {
         text.lines()
             .filter(|l| !l.is_empty())
-            .filter_map(raw_seq_field)
+            .filter_map(|line| {
+                let seq = raw_seq_field(line)?;
+                crate::log::line_reserves_seq(seq, || crate::log::parse(line)).then_some(seq)
+            })
             .max()
             .unwrap_or(0)
     }
@@ -2930,6 +2935,42 @@ mod tests {
         );
     }
 
+    /// Finding A27: a damaged line holding the maximum `seq` is not history,
+    /// and must not block every later append.
+    #[test]
+    fn a_damaged_maximum_seq_does_not_block_the_next_append() {
+        let dir = mv_core::test_support::private_tempdir();
+        let log = log_in(dir.path(), "example");
+        let send = |id: &str| {
+            send_message(
+                &log,
+                id,
+                "multiverse",
+                "example",
+                "body",
+                false,
+                None,
+                true,
+                &no_redact,
+            )
+            .unwrap()
+        };
+        assert_eq!(send("a"), SendOutcome::Sent { seq: 1 });
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(log.log_path())
+            .unwrap();
+        writeln!(
+            file,
+            "2026-11-02T12:00:00+00:00\tv=1\tseq={}\tevent=message\tid=z\t\
+             from=multiverse\tto=example\tbody=\"x\"\tcrc32=00000000",
+            u64::MAX
+        )
+        .unwrap();
+        assert_eq!(log.high_water_seq().unwrap(), 1);
+        assert_eq!(send("b"), SendOutcome::Sent { seq: 2 });
+    }
+
     #[test]
     fn from_text_readers_match_file_readers_and_damaged_update_close_is_err() {
         let dir = tempdir().unwrap();
@@ -3008,11 +3049,18 @@ mod tests {
     fn appending_past_the_max_sequence_is_refused_not_wrapped() {
         let dir = tempdir().unwrap();
         let log = log_in(dir.path(), "example");
-        let maxed = format!(
-            "2026-11-02T12:00:00+00:00\tv=1\tseq={}\tevent=message\tid=z\t\
-             from=multiverse\tto=example\tbody=\"x\"\tcrc32=00000000",
-            u64::MAX
-        );
+        let maxed = encode_v1(
+            "2026-11-02T12:00:00+00:00",
+            u64::MAX,
+            "message",
+            &[
+                ("id", "z".to_string()),
+                ("from", "multiverse".to_string()),
+                ("to", "example".to_string()),
+                ("body", "\"x\"".to_string()),
+            ],
+        )
+        .unwrap();
         fs::create_dir_all(log.log_path().parent().unwrap()).unwrap();
         {
             let mut file = OpenOptions::new()

@@ -273,6 +273,30 @@ impl NotifyState {
         }
     }
 
+    /// [`Self::load`] for a writer holding the rate lock. A file that is not
+    /// valid JSON is renamed to `<path>.corrupt-<stamp>` (bytes kept, never
+    /// deleted) with a warning on stderr, and reads as empty: this is only a
+    /// rate-limit cache, so losing it must not silence an alert. An
+    /// unreadable file is still an error.
+    fn load_or_quarantine(path: &Path) -> Result<Self, NotifyError> {
+        let reason = match Self::load(path) {
+            Err(NotifyError::MalformedState(error)) => error.to_string(),
+            // `read_to_string` reports bytes that are not UTF-8 this way.
+            Err(NotifyError::Io(error)) if error.kind() == io::ErrorKind::InvalidData => {
+                error.to_string()
+            }
+            loaded => return loaded,
+        };
+        let quarantined = crate::gauge::quarantine_path(path, mv_core::time::now_utc());
+        fs::rename(path, &quarantined)?;
+        eprintln!(
+            "warning: notify-state.json did not parse ({reason}); moved it to {} and started \
+             with empty rate-limit state",
+            quarantined.display()
+        );
+        Ok(Self::default())
+    }
+
     /// `tmp+replace, sort_keys=True, indent=2`
     /// (`.multiverse/input/spec-on-disk-contract.md` §A). Converting
     /// through [`serde_json::Value`] rather than serializing the struct
@@ -1286,8 +1310,13 @@ pub fn rename_project_in_outbox_text(
 /// Serialize outbox records to the exact sorted-keys JSONL bytes [`save_outbox`] writes.
 pub fn serialize_outbox(records: &[QueuedNotification]) -> Vec<u8> {
     let start = records.len().saturating_sub(OUTBOX_MAX_LINES);
+    serialize_records(&records[start..])
+}
+
+/// [`serialize_outbox`]'s line format, without its [`OUTBOX_MAX_LINES`] cap.
+fn serialize_records(records: &[QueuedNotification]) -> Vec<u8> {
     let mut text = String::new();
-    for record in &records[start..] {
+    for record in records {
         let value = serde_json::to_value(record).expect("QueuedNotification always serializes");
         text.push_str(&to_py_json_line(&value));
         text.push('\n');
@@ -1372,9 +1401,12 @@ fn claim_path(outbox_path: &Path, pid: u32) -> PathBuf {
 
 /// Find every `*.claimed` sibling of `outbox_path` whose mtime is older
 /// than [`STALE_CLAIM_AFTER`] — left behind by a `flush` that crashed
-/// mid-replay (`a4ca6fa`) — load their queued records back out, and remove
-/// the stale claim file. The caller is responsible for re-enqueuing
-/// whatever of the returned records it did not finish delivering.
+/// mid-replay (`a4ca6fa`) — move their queued records back to the front of
+/// the outbox, and only then remove the stale claim files. Returns the
+/// records moved; they are already durable in the outbox, so a caller claims
+/// them with [`claim_outbox`] like any other. A crash before the removal
+/// can deliver a record twice but never loses one. Not capped at
+/// [`OUTBOX_MAX_LINES`]: recovery itself drops nothing.
 ///
 /// Held under the same rate lock as [`enqueue`]/[`claim_outbox`]
 /// (`rereview-engine.md`: "stale claims remain outside the shared lock"):
@@ -1394,6 +1426,7 @@ pub fn reclaim_stale_claims(
         .unwrap_or_default();
     let prefix = format!("{stem}.");
     let mut reclaimed = Vec::new();
+    let mut consumed = Vec::new();
     let Ok(entries) = fs::read_dir(dir) else {
         return Ok(reclaimed);
     };
@@ -1423,12 +1456,22 @@ pub fn reclaim_stale_claims(
         match read {
             Ok(read) => {
                 reclaimed.extend(read.records);
-                let _ = fs::remove_file(&claimed_path);
+                consumed.push(claimed_path);
             }
             Err(error) => {
                 eprintln!("warning: {error}; left the stale claim in place");
             }
         }
+    }
+    if !reclaimed.is_empty() {
+        let current = load_outbox_checked(outbox_path)?;
+        preserve_damaged_outbox(&current)?;
+        let mut records = reclaimed.clone();
+        records.extend(current.records);
+        support::atomic_write(outbox_path, &serialize_records(&records), 0o600)?;
+    }
+    for claimed_path in consumed {
+        let _ = fs::remove_file(claimed_path);
     }
     Ok(reclaimed)
 }
@@ -1499,7 +1542,7 @@ pub fn send(
 
     let _guard = acquire_rate_lock(state_dir)?;
     let state_path = state_dir.join("notify-state.json");
-    let mut state = NotifyState::load(&state_path)?;
+    let mut state = NotifyState::load_or_quarantine(&state_path)?;
     let key = record.dedup_key.as_deref().unwrap_or(&record.title);
     let now = OffsetDateTime::now_utc();
     let outcome = decide_and_record(&mut state, &record.project, key, priority, now);
@@ -1593,7 +1636,9 @@ pub fn flush(
     push: &mut impl FnMut(&QueuedNotification) -> bool,
 ) -> Result<Vec<(QueuedNotification, SendResult)>, NotifyError> {
     let outbox = state_dir.join("notify-outbox.jsonl");
-    let mut records = reclaim_stale_claims(&outbox, std::time::SystemTime::now())?;
+    // Reclaimed records are back in the outbox, so the claim below takes them.
+    reclaim_stale_claims(&outbox, std::time::SystemTime::now())?;
+    let mut records = Vec::new();
     let claim = claim_outbox(&outbox)?;
     if let Some(path) = &claim {
         let read = load_outbox_checked(path)?;
@@ -2594,6 +2639,94 @@ mod tests {
         assert_eq!(copies.len(), 1);
         assert_eq!(fs::read_to_string(&copies[0]).unwrap(), bytes);
         assert!(unreadable.is_dir(), "an unreadable claim is left in place");
+    }
+
+    /// Finding A12: a stale claim's records must be on disk at every point of
+    /// a flush, including when there was no outbox to claim beside them.
+    /// Revert that fails it: remove the claim before saving its records.
+    #[test]
+    fn a_recovered_stale_claim_stays_on_disk_until_it_is_delivered() {
+        let dir = mv_core::test_support::private_tempdir();
+        let outbox = dir.path().join("notify-outbox.jsonl");
+        enqueue(&outbox, sample("demo-app", "one")).unwrap();
+        let stale = claim_outbox(&outbox).unwrap().unwrap();
+        let old = std::time::SystemTime::now() - STALE_CLAIM_AFTER - Duration::from_secs(60);
+        fs::File::open(&stale).unwrap().set_modified(old).unwrap();
+        assert!(!outbox.exists());
+
+        // What a crash inside the transport would leave behind.
+        let mut on_disk = Vec::new();
+        let delivered = flush(dir.path(), &mut |_| {
+            for entry in fs::read_dir(dir.path()).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                if name.starts_with("notify-outbox.jsonl") {
+                    on_disk.extend(load_outbox(&path).unwrap());
+                }
+            }
+            true
+        })
+        .unwrap();
+        let titles: Vec<&str> = on_disk.iter().map(|r| r.title.as_str()).collect();
+        assert_eq!(titles, ["one"], "the record must survive a crash mid-send");
+        assert_eq!(delivered.len(), 1);
+        assert!(!stale.exists());
+        assert!(!outbox.exists());
+        assert!(flush(dir.path(), &mut |_| true).unwrap().is_empty());
+    }
+
+    /// Finding A12: recovery puts old records ahead of newer ones, and keeps
+    /// the claim when the outbox it must merge into cannot be read.
+    #[test]
+    fn reclaim_merges_ahead_of_the_outbox_or_leaves_the_claim() {
+        let dir = mv_core::test_support::private_tempdir();
+        let outbox = dir.path().join("notify-outbox.jsonl");
+        enqueue(&outbox, sample("demo-app", "old")).unwrap();
+        let stale = claim_outbox(&outbox).unwrap().unwrap();
+        let later = std::time::SystemTime::now() + STALE_CLAIM_AFTER + Duration::from_secs(60);
+
+        fs::create_dir(&outbox).unwrap();
+        reclaim_stale_claims(&outbox, later).unwrap_err();
+        assert_eq!(load_outbox(&stale).unwrap()[0].title, "old");
+        fs::remove_dir(&outbox).unwrap();
+
+        enqueue(&outbox, sample("demo-app", "new")).unwrap();
+        assert_eq!(reclaim_stale_claims(&outbox, later).unwrap().len(), 1);
+        assert!(!stale.exists());
+        let titles: Vec<String> = load_outbox(&outbox)
+            .unwrap()
+            .into_iter()
+            .map(|record| record.title)
+            .collect();
+        assert_eq!(titles, ["old", "new"]);
+    }
+
+    /// Finding A13: a corrupt rate-limit cache must not stop an alert.
+    #[test]
+    fn a_corrupt_notify_state_is_moved_aside_and_the_alert_still_sends() {
+        for corrupt in [&b"{\"fleet_sends\": ["[..], &b"\xff\xfe"[..]] {
+            let dir = mv_core::test_support::private_tempdir();
+            let state_path = dir.path().join("notify-state.json");
+            fs::write(&state_path, corrupt).unwrap();
+            let mut pushed = 0;
+            let result = send(
+                dir.path(),
+                &sample("demo-app", "quota low"),
+                Priority::Urgent,
+                &mut |_| {
+                    pushed += 1;
+                    true
+                },
+            )
+            .unwrap();
+            assert_eq!(result.outcome, Outcome::Sent);
+            assert_eq!(pushed, 1);
+            let copies = corrupt_copies(dir.path(), "notify-state.json");
+            assert_eq!(copies.len(), 1);
+            assert_eq!(fs::read(&copies[0]).unwrap(), corrupt);
+            let state = NotifyState::load(&state_path).unwrap();
+            assert_eq!(state.fleet_sends.len(), 1);
+        }
     }
 
     #[test]

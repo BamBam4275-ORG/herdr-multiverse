@@ -178,17 +178,27 @@ fn read_or_quarantine(path: &Path) -> Result<GaugeMap, support::StoreError> {
 /// Read `path` without following a symlink at its final component. A
 /// symlink is `ELOOP`, a directory fails at `read` (`EISDIR`), and a
 /// missing file keeps [`io::ErrorKind::NotFound`] so callers can tell
-/// "absent" from "damaged". Shared by this crate's tolerant display readers.
+/// "absent" from "damaged". `O_NONBLOCK` keeps a FIFO from stalling the
+/// open; it and any other special file are then refused unread. Shared by
+/// this crate's tolerant display readers.
 pub(crate) fn read_nofollow(path: &Path) -> io::Result<Vec<u8>> {
     use rustix::fs::{Mode, OFlags};
     use std::io::Read;
     let fd = rustix::fs::open(
         path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
     )?;
+    let mut file = fs::File::from(fd);
+    let file_type = file.metadata()?.file_type();
+    if !file_type.is_file() && !file_type.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
     let mut bytes = Vec::new();
-    fs::File::from(fd).read_to_end(&mut bytes)?;
+    file.read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 
@@ -395,6 +405,27 @@ mod tests {
         assert!(got.map.is_empty(), "mode 000");
         assert!(got.warning.unwrap().contains("unreadable"), "mode 000");
         assert_eq!(fs::read(&path).unwrap(), good);
+    }
+
+    /// Finding A33: opening a FIFO with no writer used to block forever.
+    #[test]
+    fn a_fifo_store_is_refused_instead_of_hanging_the_reader() {
+        let dir = mv_core::test_support::private_tempdir();
+        let path = store_path(dir.path());
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let config_dir = dir.path().to_path_buf();
+        std::thread::spawn(move || tx.send(read(&config_dir)));
+        let got = rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the read must not block on a FIFO");
+        assert!(got.map.is_empty());
+        let warning = got.warning.unwrap();
+        assert!(warning.contains("not a regular file"), "{warning}");
     }
 
     #[test]

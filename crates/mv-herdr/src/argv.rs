@@ -348,15 +348,12 @@ pub fn pane_split(
 ) -> HerdrCommand {
     let mut argv = vec![herdr_binary(), "pane".into(), "split".into()];
     if let Some(pane) = pane {
-        argv.push("--pane".into());
-        argv.push(pane.into());
+        push_valued_flag(&mut argv, "--pane", pane);
     } else if current {
         argv.push("--current".into());
     }
-    argv.push("--direction".into());
-    argv.push(direction.unwrap_or("right").into());
-    argv.push("--cwd".into());
-    argv.push(path_str(cwd));
+    push_valued_flag(&mut argv, "--direction", direction.unwrap_or("right"));
+    push_valued_flag(&mut argv, "--cwd", path_str(cwd));
     push_env_flags(&mut argv, env);
     argv.push(if focus {
         "--focus".into()
@@ -396,8 +393,7 @@ pub fn workspace_create(
 pub fn pane_list(workspace: Option<&str>) -> HerdrCommand {
     let mut argv = vec![herdr_binary(), "pane".into(), "list".into()];
     if let Some(workspace) = workspace {
-        argv.push("--workspace".into());
-        argv.push(workspace.into());
+        push_valued_flag(&mut argv, "--workspace", workspace);
     }
     json_command(argv, "see which panes are already open")
 }
@@ -420,36 +416,22 @@ pub fn pane_rename(pane_id: &str, label: &str) -> HerdrCommand {
 /// pane's own tab: panes in another tab are not in the layout being
 /// reasoned about.
 pub fn pane_layout(pane_id: &str) -> HerdrCommand {
-    json_command(
-        vec![
-            herdr_binary(),
-            "pane".into(),
-            "layout".into(),
-            "--pane".into(),
-            pane_id.into(),
-        ],
-        "see where the open panes sit, to place the next one",
-    )
+    let mut argv = vec![herdr_binary(), "pane".into(), "layout".into()];
+    push_valued_flag(&mut argv, "--pane", pane_id);
+    json_command(argv, "see where the open panes sit, to place the next one")
 }
 
 /// Move one of `pane`'s dividers. `amount` is a fraction of the
 /// containing split's total width, not a column count, and may be
 /// negative to shrink rather than grow.
 pub fn pane_resize(pane: &str, direction: &str, amount: f64) -> HerdrCommand {
-    json_command(
-        vec![
-            herdr_binary(),
-            "pane".into(),
-            "resize".into(),
-            "--pane".into(),
-            pane.into(),
-            "--direction".into(),
-            direction.into(),
-            "--amount".into(),
-            format_amount(amount),
-        ],
-        format!("resize pane {pane} toward an equal share"),
-    )
+    let mut argv = vec![herdr_binary(), "pane".into(), "resize".into()];
+    push_valued_flag(&mut argv, "--pane", pane);
+    push_valued_flag(&mut argv, "--direction", direction);
+    // Bare even when negative: this is the measured `pane resize` shape.
+    argv.push("--amount".into());
+    argv.push(format_amount(amount));
+    json_command(argv, format!("resize pane {pane} toward an equal share"))
 }
 
 /// Rename an existing workspace's display label.
@@ -463,15 +445,9 @@ pub fn workspace_rename(workspace_id: &str, label: &str) -> HerdrCommand {
 /// is the only way an agent ends, so this ends every agent in the
 /// workspace and takes their scrollback with them.
 pub fn workspace_close(workspace_id: &str) -> HerdrCommand {
-    command(
-        vec![
-            herdr_binary(),
-            "workspace".into(),
-            "close".into(),
-            workspace_id.into(),
-        ],
-        format!("close workspace {workspace_id}"),
-    )
+    let mut argv = vec![herdr_binary(), "workspace".into(), "close".into()];
+    push_positionals(&mut argv, &[workspace_id]);
+    command(argv, format!("close workspace {workspace_id}"))
 }
 
 /// List workspaces, so a launcher can tell new from already-open.
@@ -486,8 +462,7 @@ pub fn workspace_list() -> HerdrCommand {
 pub fn tab_list(workspace: Option<&str>) -> HerdrCommand {
     let mut argv = vec![herdr_binary(), "tab".into(), "list".into()];
     if let Some(workspace) = workspace {
-        argv.push("--workspace".into());
-        argv.push(workspace.into());
+        push_valued_flag(&mut argv, "--workspace", workspace);
     }
     json_command(argv, "see which tabs are already open")
 }
@@ -589,10 +564,8 @@ pub fn agent_start(
     // run.
     let kind = herdr_kind(kind);
     if looks_like_flag(name) {
-        argv.push("--kind".into());
-        argv.push(kind.into());
-        argv.push("--pane".into());
-        argv.push(pane.into());
+        push_valued_flag(&mut argv, "--kind", kind);
+        push_valued_flag(&mut argv, "--pane", pane);
         if let Some(timeout_ms) = timeout_ms {
             argv.push("--timeout".into());
             argv.push(timeout_ms.to_string());
@@ -602,10 +575,8 @@ pub fn agent_start(
         argv.extend(agent_args.iter().cloned());
     } else {
         argv.push(name.into());
-        argv.push("--kind".into());
-        argv.push(kind.into());
-        argv.push("--pane".into());
-        argv.push(pane.into());
+        push_valued_flag(&mut argv, "--kind", kind);
+        push_valued_flag(&mut argv, "--pane", pane);
         if let Some(timeout_ms) = timeout_ms {
             argv.push("--timeout".into());
             argv.push(timeout_ms.to_string());
@@ -702,8 +673,7 @@ pub fn agent_wait(name: &str, until: &[&str], timeout_ms: Option<u64>) -> HerdrC
     // `--until`/`--timeout`/`--help` (same guard as `agent_prompt`).
     if looks_like_flag(name) {
         for state in until {
-            argv.push("--until".into());
-            argv.push((*state).into());
+            push_valued_flag(&mut argv, "--until", *state);
         }
         if let Some(timeout_ms) = timeout_ms {
             argv.push("--timeout".into());
@@ -714,8 +684,7 @@ pub fn agent_wait(name: &str, until: &[&str], timeout_ms: Option<u64>) -> HerdrC
     } else {
         argv.push(name.into());
         for state in until {
-            argv.push("--until".into());
-            argv.push((*state).into());
+            push_valued_flag(&mut argv, "--until", *state);
         }
         if let Some(timeout_ms) = timeout_ms {
             argv.push("--timeout".into());
@@ -731,17 +700,21 @@ pub fn agent_wait(name: &str, until: &[&str], timeout_ms: Option<u64>) -> HerdrC
 /// freshly dispatched agent. Never scrape a pane for the result; this is
 /// for diagnostics when a dispatch goes wrong.
 pub fn agent_read(name: &str, source: Option<&str>, lines: Option<u32>) -> HerdrCommand {
-    let mut argv = vec![
-        herdr_binary(),
-        "agent".into(),
-        "read".into(),
-        name.into(),
-        "--source".into(),
-        source.unwrap_or("visible").into(),
-    ];
+    let mut argv = vec![herdr_binary(), "agent".into(), "read".into()];
+    // Flags before `--` so a dash-leading name cannot be parsed as
+    // `--source`/`--lines`/`--help` (same guard as `pane_read`).
+    let guarded = looks_like_flag(name);
+    if !guarded {
+        argv.push(name.into());
+    }
+    push_valued_flag(&mut argv, "--source", source.unwrap_or("visible"));
     if let Some(lines) = lines {
         argv.push("--lines".into());
         argv.push(lines.to_string());
+    }
+    if guarded {
+        argv.push("--".into());
+        argv.push(name.into());
     }
     command(argv, "read the agent's screen (diagnostics)")
 }
@@ -774,14 +747,10 @@ pub fn pane_run(pane_id: &str, script: &str) -> HerdrCommand {
         pane_run_fits(script),
         "pane run script has a line of {PANE_RUN_LINE_LIMIT} bytes or more"
     );
+    let mut argv = vec![herdr_binary(), "pane".into(), "run".into()];
+    push_positionals(&mut argv, &[pane_id, script]);
     command(
-        vec![
-            herdr_binary(),
-            "pane".into(),
-            "run".into(),
-            pane_id.into(),
-            script.into(),
-        ],
+        argv,
         "clear inherited auth vars so the seat's own login is used",
     )
 }
@@ -793,8 +762,7 @@ pub fn pane_read(pane_id: &str, source: Option<&str>, lines: Option<u32>) -> Her
     // Flags before `--` so a dash-leading pane id cannot be parsed as
     // `--source`/`--lines`/`--help` (same guard as `agent_wait`).
     if looks_like_flag(pane_id) {
-        argv.push("--source".into());
-        argv.push(source.unwrap_or("recent-unwrapped").into());
+        push_valued_flag(&mut argv, "--source", source.unwrap_or("recent-unwrapped"));
         if let Some(lines) = lines {
             argv.push("--lines".into());
             argv.push(lines.to_string());
@@ -803,8 +771,7 @@ pub fn pane_read(pane_id: &str, source: Option<&str>, lines: Option<u32>) -> Her
         argv.push(pane_id.into());
     } else {
         argv.push(pane_id.into());
-        argv.push("--source".into());
-        argv.push(source.unwrap_or("recent-unwrapped").into());
+        push_valued_flag(&mut argv, "--source", source.unwrap_or("recent-unwrapped"));
         if let Some(lines) = lines {
             argv.push("--lines".into());
             argv.push(lines.to_string());
@@ -822,15 +789,9 @@ pub fn clear_auth_script(variables: &[&str]) -> String {
 /// ends: there is no `herdr agent stop`, so teardown is abrupt by
 /// construction — the pane is removed from underneath a running process.
 pub fn pane_close(pane_id: &str) -> HerdrCommand {
-    command(
-        vec![
-            herdr_binary(),
-            "pane".into(),
-            "close".into(),
-            pane_id.into(),
-        ],
-        "tear the pane down (the only way to end an agent)",
-    )
+    let mut argv = vec![herdr_binary(), "pane".into(), "close".into()];
+    push_positionals(&mut argv, &[pane_id]);
+    command(argv, "tear the pane down (the only way to end an agent)")
 }
 
 /// The `HERDR_ENV` guardrail, confirmed by the bundled skill. Prevents
@@ -1473,6 +1434,83 @@ mod tests {
         let _guard = HerdrBinPathGuard::unset();
         let command = agent_read("explorer", None, Some(40));
         assert_eq!(&command.argv[command.argv.len() - 2..], &["--lines", "40"]);
+    }
+
+    /// Finding A25: every builder that takes a caller-supplied value keeps a
+    /// dash-leading one from being read as an option — either joined to its
+    /// own flag (`--flag=value`) or after `--`. `env` values cannot lead with
+    /// a dash (`KEY=value`), and `--amount` is a number, so neither is here.
+    #[test]
+    fn no_builder_lets_a_dash_leading_value_be_read_as_an_option() {
+        let _guard = HerdrBinPathGuard::unset();
+        const X: &str = "--evil";
+        let commands = [
+            pane_split(X, &[], Some(X), false, Some(X), false),
+            workspace_create(X, X, &[], false),
+            pane_list(Some(X)),
+            pane_get(X),
+            pane_rename(X, X),
+            pane_layout(X),
+            pane_resize(X, X, 0.1),
+            workspace_rename(X, X),
+            workspace_close(X),
+            tab_list(Some(X)),
+            tab_create(X, X, X, &[], false),
+            plugin_pane_open(X, X, Some(X), false),
+            agent_start(X, X, X, Some(1), &[]),
+            agent_start("x", X, X, Some(1), &[]),
+            agent_prompt(X, X, true, Some(1)),
+            agent_send_keys(X, &[X]),
+            agent_rename(X, X),
+            agent_get(X),
+            agent_wait(X, &[X], Some(1)),
+            agent_wait("x", &[X], Some(1)),
+            agent_read(X, Some(X), Some(1)),
+            agent_read("x", Some(X), Some(1)),
+            pane_run(X, X),
+            pane_read(X, Some(X), Some(1)),
+            pane_read("x", Some(X), Some(1)),
+            pane_close(X),
+        ];
+        for command in commands {
+            let options_end = command
+                .argv
+                .iter()
+                .position(|part| part == "--")
+                .unwrap_or(command.argv.len());
+            assert!(
+                command.argv[..options_end].iter().all(|part| part != X),
+                "{:?}",
+                command.argv
+            );
+            assert!(
+                command.argv.iter().any(|part| part.contains(X)),
+                "{:?}",
+                command.argv
+            );
+        }
+    }
+
+    /// The guard changes nothing for an ordinary value.
+    #[test]
+    fn ordinary_values_keep_the_unguarded_argv_shape() {
+        let _guard = HerdrBinPathGuard::unset();
+        assert_eq!(
+            workspace_close("w1").argv,
+            ["herdr", "workspace", "close", "w1"]
+        );
+        assert_eq!(
+            pane_run("w1:p2", "unset A").argv,
+            ["herdr", "pane", "run", "w1:p2", "unset A"]
+        );
+        assert_eq!(
+            agent_read("x", None, Some(5)).argv,
+            ["herdr", "agent", "read", "x", "--source", "visible", "--lines", "5"]
+        );
+        assert_eq!(
+            pane_list(Some("w1")).argv,
+            ["herdr", "pane", "list", "--workspace", "w1"]
+        );
     }
 
     #[test]

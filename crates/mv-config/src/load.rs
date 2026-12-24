@@ -3474,8 +3474,13 @@ pub(crate) fn validate_chain_entry(
 }
 
 fn validate_slots(config: &Config) -> Result<(), ConfigError> {
-    let summed: u32 = config.projects.values().map(|p| p.min_slots).sum();
-    if summed > config.max_concurrent {
+    // Summed as u64: a u32 total can wrap past the limit it is checked against.
+    let summed: u64 = config
+        .projects
+        .values()
+        .map(|p| u64::from(p.min_slots))
+        .sum();
+    if summed > u64::from(config.max_concurrent) {
         return Err(ConfigError::new(format!(
             "projects' min_slots sum to {summed}, which exceeds max_concurrent ({})",
             config.max_concurrent
@@ -4946,6 +4951,39 @@ min_slots = 2
         let config_path = dir.path().join("config.toml");
         let err = load_config_str(&content, &config_path).unwrap_err();
         assert!(err.message().contains("min_slots"));
+    }
+
+    /// Finding A23: `u32::MAX + 2` wraps to 1, which would pass the check.
+    #[test]
+    fn summed_min_slots_past_u32_max_is_refused_not_wrapped() {
+        let dir = tempdir().unwrap();
+        let project_a = dir.path().join("a");
+        let project_b = dir.path().join("b");
+        fs::create_dir_all(&project_a).unwrap();
+        fs::create_dir_all(&project_b).unwrap();
+        let content = format!(
+            r#"
+max_concurrent = 3
+
+[projects.a]
+path = "{a}"
+min_slots = {max}
+
+[projects.b]
+path = "{b}"
+min_slots = 2
+"#,
+            a = project_a.display(),
+            b = project_b.display(),
+            max = u32::MAX
+        );
+        let config_path = dir.path().join("config.toml");
+        let err = load_config_str(&content, &config_path).unwrap_err();
+        assert!(
+            err.message().contains("min_slots sum to 4294967297"),
+            "{}",
+            err.message()
+        );
     }
 
     #[test]

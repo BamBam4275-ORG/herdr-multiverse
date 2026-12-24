@@ -36,6 +36,11 @@ pub enum LaneDiffError {
          dispatched as a writer, or its lane was already reclaimed"
     )]
     NoLaneDiff { task_id: String },
+    /// Both ends of the lane resolved but git could not list what changed
+    /// between them. Never reported as a lane that touched nothing: that
+    /// would classify a risky lane as low risk.
+    #[error("could not list the files {task_id:?} changed: git diff {range} failed")]
+    ChangedFilesUnreadable { task_id: String, range: String },
 }
 
 /// Port of Python's `worktrees.LaneDiff` — see this module's doc comment.
@@ -67,6 +72,14 @@ fn git(root: &Path, args: &[&str]) -> Option<String> {
         .status
         .success()
         .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// The paths in `-z --name-only` output, which git never quotes.
+fn nul_separated_paths(output: &str) -> impl Iterator<Item = String> + '_ {
+    output
+        .split('\0')
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned)
 }
 
 fn ref_exists(root: &Path, reference: &str) -> bool {
@@ -210,12 +223,15 @@ pub fn lane_diff(root: &Path, task_id: &str, max_lines: u32) -> Result<LaneDiff,
         .unwrap_or_default()
         .trim()
         .to_owned();
-    let touched_files = git(root, &["diff", "--name-only", &range])
-        .unwrap_or_default()
-        .lines()
-        .filter(|line| !line.is_empty())
-        .map(str::to_owned)
-        .collect();
+    // `--no-renames` lists a renamed file's old name as well as its new one.
+    let names =
+        git(root, &["diff", "--name-only", "--no-renames", "-z", &range]).ok_or_else(|| {
+            LaneDiffError::ChangedFilesUnreadable {
+                task_id: task_id.to_owned(),
+                range: range.clone(),
+            }
+        })?;
+    let touched_files = nul_separated_paths(&names).collect();
     let body_full = git(root, &["diff", &range]).unwrap_or_default();
     let body_lines: Vec<&str> = body_full.lines().collect();
     let truncated = body_lines.len() > max_lines as usize;
@@ -245,16 +261,13 @@ fn touched_paths_for_commits(root: &Path, commits: &[String]) -> Vec<String> {
                 "diff-tree",
                 "--no-commit-id",
                 "--name-only",
+                "--no-renames",
+                "-z",
                 "-r",
                 sha.as_str(),
             ],
         ) {
-            paths.extend(
-                output
-                    .lines()
-                    .filter(|line| !line.is_empty())
-                    .map(str::to_owned),
-            );
+            paths.extend(nul_separated_paths(&output));
         }
     }
     paths.into_iter().collect()
@@ -455,6 +468,57 @@ mod tests {
         let diff = lane_diff(repo.path(), task, 1500).unwrap();
         assert_eq!(diff.touched_files, vec!["src/auth/login.rs".to_string()]);
         assert!(diff.body_text.contains("+fn login() {}"));
+    }
+
+    /// Finding A14: risk globs match these names, so a renamed file's old
+    /// name must be listed and a non-ASCII one must not be quoted.
+    #[test]
+    fn touched_files_list_both_rename_names_and_unquoted_paths() {
+        let repo = Repo::new();
+        let task = "20261101-builder-abcdef";
+        repo.write_commit("src/auth/login.rs", "fn login() {}\n", "seed");
+        repo.record_base(task);
+        git_ok(
+            repo.path(),
+            &["checkout", "-q", "-b", &format!("multiverse/{task}")],
+        );
+        git_ok(repo.path(), &["mv", "src/auth/login.rs", "src/entry.rs"]);
+        repo.write_commit("src/\u{65e5}\u{672c}.rs", "fn x() {}\n", "work");
+
+        let expected = [
+            "src/auth/login.rs",
+            "src/entry.rs",
+            "src/\u{65e5}\u{672c}.rs",
+        ];
+        let diff = lane_diff(repo.path(), task, 1500).unwrap();
+        assert_eq!(diff.touched_files, expected);
+        let diff = commit_set_diff(repo.path(), &[repo.head()], 1500);
+        assert_eq!(diff.touched_files, expected);
+        assert!(diff.body_text.contains("+fn x() {}"), "{}", diff.body_text);
+    }
+
+    /// Finding A14: a diff git cannot produce is an error, not an empty
+    /// (low-risk) file list.
+    #[test]
+    fn an_unreadable_lane_diff_is_an_error_not_an_empty_list() {
+        let repo = Repo::new();
+        let task = "20261101-builder-abcdef";
+        repo.write_commit("a.rs", "fn a() {}\n", "work");
+        git_ok(repo.path(), &["branch", &format!("multiverse/{task}")]);
+        // A recorded base that names a blob: the ref resolves, the diff fails.
+        git_ok(
+            repo.path(),
+            &[
+                "update-ref",
+                &format!("refs/multiverse/base/{task}"),
+                "HEAD:a.rs",
+            ],
+        );
+        let error = lane_diff(repo.path(), task, 1500).unwrap_err();
+        assert!(
+            matches!(error, LaneDiffError::ChangedFilesUnreadable { .. }),
+            "{error}"
+        );
     }
 
     #[test]

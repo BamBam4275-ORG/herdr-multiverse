@@ -3351,19 +3351,36 @@ fn contains_branch_token(text: &str, needle: &str) -> bool {
     false
 }
 
-/// Durable main-history evidence that a now-missing `branch` landed before
-/// it was pruned: a merge on `main` naming it exactly, or a main-reachable
+/// Durable trunk-history evidence that a now-missing `branch` landed before
+/// it was pruned: the tip `worktrees --merge` recorded at
+/// `refs/multiverse/merged/<lane_task_id>`, a merge naming the lane exactly
+/// (`Merge lane <lane_task_id>`, or the branch itself in older merges), or a
 /// commit descended from its recorded cut point carrying an exact
-/// `Task: <lane_task_id>` trailer. Mirrors `tasks._pruned_branch_merge_evidence`.
+/// `Task: <lane_task_id>` trailer. All three must be reachable from the
+/// project's own `HEAD`, whatever its trunk is named. Extends
+/// `tasks._pruned_branch_merge_evidence`.
 fn pruned_branch_merge_evidence(root: &Path, lane_task_id: &str, branch: &str) -> Option<String> {
+    let merged_ref = format!("refs/multiverse/merged/{lane_task_id}");
+    if let Some(tip) = git_stdout(root, &["rev-parse", "--verify", "--quiet", &merged_ref]) {
+        let tip = tip.trim();
+        if !tip.is_empty() && git_ok(root, &["merge-base", "--is-ancestor", tip, "HEAD"]) {
+            let short = &tip[..tip.len().min(12)];
+            return Some(format!(
+                "branch '{branch}' was pruned after its merged tip {short} was recorded"
+            ));
+        }
+    }
+
+    let merge_subject = format!("Merge lane {lane_task_id}");
     if let Some(merges) = git_stdout(
         root,
         &[
             "log",
-            "main",
+            "HEAD",
             "--merges",
             "--fixed-strings",
             &format!("--grep={branch}"),
+            &format!("--grep={merge_subject}"),
             "--format=%H%x1f%B%x1e",
         ],
     ) {
@@ -3375,7 +3392,9 @@ fn pruned_branch_merge_evidence(root: &Path, lane_task_id: &str, branch: &str) -
             let Some((sha, message)) = record.split_once('\u{1f}') else {
                 continue;
             };
-            if contains_branch_token(message, branch) {
+            if contains_branch_token(message, branch)
+                || contains_branch_token(message, &merge_subject)
+            {
                 let short = &sha[..sha.len().min(12)];
                 return Some(format!(
                     "branch '{branch}' was pruned after main merge {short} named it"
@@ -3399,7 +3418,16 @@ fn pruned_branch_merge_evidence(root: &Path, lane_task_id: &str, branch: &str) -
     }
 
     let trailer = format!("Task: {lane_task_id}");
-    let commits = git_stdout(root, &["log", "main", "--format=%H%x1f%B%x1e"])?;
+    let commits = git_stdout(
+        root,
+        &[
+            "log",
+            "HEAD",
+            "--fixed-strings",
+            &format!("--grep={trailer}"),
+            "--format=%H%x1f%B%x1e",
+        ],
+    )?;
     for record in commits.split('\u{1e}') {
         let record = record.trim_matches('\n');
         if record.is_empty() {
@@ -7173,6 +7201,60 @@ mod tests {
         // A second pass sees the outcome it just wrote and leaves it alone.
         let again = close_stranded(&root, true, &mut agents);
         assert!(again.is_empty(), "a recorded task is no longer AWAITING");
+    }
+
+    /// Finding A15: a pruned lane's landing is proven by the ref every merge
+    /// records, or by our own merge subject, on a trunk of any name.
+    #[test]
+    fn a_pruned_lane_landing_is_found_by_merged_ref_or_merge_subject_on_any_trunk() {
+        for trunk in ["main", "trunk"] {
+            for record_ref in [true, false] {
+                let dir = mv_core::test_support::private_tempdir();
+                let root = dir.path();
+                let lane = "20260101-builder-aaaaaa";
+                let branch = format!("multiverse/{lane}");
+                init_main_repo(root);
+                create_lane_branch(root, lane);
+                commit_on_branch(root, &branch, "work.txt", "a\n");
+                git(root, &["branch", "-m", "main", trunk]);
+                let subject = format!("Merge lane {lane}");
+                git(root, &["merge", "--no-ff", "-q", "-m", &subject, &branch]);
+                let merged = format!("refs/multiverse/merged/{lane}");
+                if record_ref {
+                    git(root, &["update-ref", &merged, &branch]);
+                }
+                git(root, &["branch", "-D", &branch]);
+
+                let (verdict, evidence) = branch_disposition(root, lane);
+                assert_eq!(verdict, BranchVerdict::Landed, "{trunk}: {evidence}");
+                assert_eq!(
+                    evidence.contains("merged tip"),
+                    record_ref,
+                    "{trunk}: {evidence}"
+                );
+                // A longer id that this one is a prefix of never matches.
+                assert_eq!(
+                    branch_disposition(root, "20260101-builder-aaaaa").0,
+                    BranchVerdict::Gone
+                );
+            }
+        }
+    }
+
+    /// Finding A15: a recorded tip the trunk does not contain proves nothing.
+    #[test]
+    fn a_merged_ref_outside_the_trunk_is_not_landing_evidence() {
+        let dir = mv_core::test_support::private_tempdir();
+        let root = dir.path();
+        let lane = "20260101-builder-bbbbbb";
+        let branch = format!("multiverse/{lane}");
+        init_main_repo(root);
+        create_lane_branch(root, lane);
+        commit_on_branch(root, &branch, "work.txt", "b\n");
+        let merged = format!("refs/multiverse/merged/{lane}");
+        git(root, &["update-ref", &merged, &branch]);
+        git(root, &["branch", "-D", &branch]);
+        assert_eq!(branch_disposition(root, lane).0, BranchVerdict::Gone);
     }
 
     #[test]
