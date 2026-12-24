@@ -1944,10 +1944,11 @@ default, spelled out):
   than letting an unscanned lane land silently; `false` only warns and
   lets the merge proceed.
 - `allowlist` (default `".gitleaks.toml"`) — a path relative to the
-  project being merged (not to `config.toml`). Read from the lane's tip
-  commit first, falling back to the project root checkout if the path is
-  absent at that tip. If neither has the file, scan with the built-in rules
-  and no `--config` argument.
+  project being merged (not to `config.toml`). Always read from the trunk
+  commit being merged into, never from the lane or from uncommitted files in
+  the checkout. If that commit has no such file, scan with the built-in rules
+  and no `--config` argument. Inline `gitleaks:allow` comments are ignored
+  (`--ignore-gitleaks-allow`).
 
 When an allowlist exists, the gate parses it as TOML and passes a generated
 config to Gitleaks. This config always sets `[extend] useDefault = true`
@@ -1963,17 +1964,20 @@ allowlist table shapes refuse the merge (exit 1), even with `required = false`.
 Gitleaks validates the remaining allowlist fields when it loads the config;
 a scanner error also refuses the merge.
 
-Merge output names the allowlist source (`none`, `project root`, or `lane tip`)
+Merge output names the allowlist source (`none` or `trunk`)
 and whether the lane changed the file relative to its merge base with trunk.
 A lane addition, edit, or deletion emits a warning asking for review of the
 scan policy change. This information also appears in secrets-scan refusal
-messages. A deletion at the lane tip still falls back to the project checkout.
+messages. A lane's change never affects its own scan; it takes effect once
+merged.
 Environment configs and Gitleaks' implicit checkout config cannot replace
 the gate's built-in rules, including when no allowlist was selected.
 
-The gate scans every commit in `<trunk>..<lane>`. A secret removed in a later
-lane commit remains in the history that merging pushes, so scanning only the
-final diff would miss it. The repository pins Gitleaks 8.30.1; its
+The gate scans every commit in `<trunk>..<lane>`. The lane tip is resolved
+once; that commit is scanned and merged. The merge is refused if HEAD or the
+lane branch moves during the scan. A secret removed in a later lane commit
+remains in the history that merging pushes, so scanning only the final diff
+would miss it. The repository pins Gitleaks 8.30.1; its
 [configuration documentation](https://github.com/gitleaks/gitleaks/blob/v8.30.1/README.md#configuration)
 confirms that a custom config replaces built-in rules unless it extends them.
 

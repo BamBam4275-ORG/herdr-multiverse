@@ -19,21 +19,81 @@ use regex::{Captures, Regex};
 
 const REDACTED_MARKER: &str = "…[redacted]";
 
-fn pem_re() -> &'static Regex {
+fn pem_begin_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(
-            r"(?s)(?P<begin>-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----).*?(?P<end>-----END [A-Z0-9 ]*PRIVATE KEY-----)",
-        )
-        .expect("static regex compiles")
+        Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----").expect("static regex compiles")
     })
+}
+
+fn pem_end_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"-----END [A-Z0-9 ]*PRIVATE KEY-----").expect("static regex compiles")
+    })
+}
+
+/// A run of base64 too long to be an ordinary word.
+fn key_material_run_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"[A-Za-z0-9+/=]{24}").expect("static regex compiles"))
 }
 
 fn prefix_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(sk-ant-|sk-|ghp_|gho_|github_pat_|glpat-|xox[bpas]-)([A-Za-z0-9._~+/=-]{4,})")
+        Regex::new(
+            r"(sk-ant-|sk-|gh[pousr]_|github_pat_|glpat-|xox[bpas]-|xapp-|AIza)([A-Za-z0-9._~+/=-]{4,})",
+        )
+        .expect("static regex compiles")
+    })
+}
+
+/// Prefixes ordinary names also start with (`npm_config_registry`,
+/// `xai-org/…`), so these need a long unbroken alphanumeric run.
+fn long_prefix_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(npm_|xai-)[A-Za-z0-9]{16}[A-Za-z0-9._~+/=-]*").expect("static regex compiles")
+    })
+}
+
+/// The password in a URL's `user:password@host`.
+fn userinfo_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"([A-Za-z][A-Za-z0-9+.-]*://[^\s/?#:@"<>]*):[^\s/?#"<>]+@"#)
             .expect("static regex compiles")
+    })
+}
+
+/// `Basic` is an ordinary word, so it only counts after `Authorization`.
+fn basic_auth_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)(authorization(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?basic[ \t]+)[A-Za-z0-9._~+/=-]+"#,
+        )
+        .expect("static regex compiles")
+    })
+}
+
+/// A JWT: header, payload and signature. The header starts with an encoded
+/// `{"` and is long enough to name an algorithm. The payload usually starts
+/// the same way, but an empty (`{}`) or whitespace-led one does not, and reads
+/// like any other word; it counts only before a signature of at least 43
+/// characters, the length of the shortest standard one (HS256). That keeps
+/// dotted names such as `eyJenkins.example.com` out. Any further segments are
+/// masked with it.
+fn jwt_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(concat!(
+            r"eyJ[A-Za-z0-9_-]{15,}\.",
+            r"(?:eyJ[A-Za-z0-9_-]{7,}\.[A-Za-z0-9_-]+|[A-Za-z0-9_-]{3,}\.[A-Za-z0-9_-]{43,})",
+            r"(?:\.[A-Za-z0-9_-]+)*",
+        ))
+        .expect("static regex compiles")
     })
 }
 
@@ -82,21 +142,31 @@ fn camel_credential_suffix_re() -> &'static Regex {
     })
 }
 
-/// Assignment of a credential-shaped key to a value.
+/// The key and separator of an assignment.
 ///
-/// Written without lookbehind or a matching-quote conditional so the
-/// `regex` crate's linear engine can run it. Groups 1/2/3 are the
-/// double-quoted, single-quoted, or bare key. Group 4 is the separator.
-/// Groups 5/6/7 are the double-quoted, single-quoted, or bare value.
-/// The leading `(?<![A-Za-z0-9_-])` boundary is checked in
-/// [`replace_bounded`], not consumed by the pattern.
-fn assignment_re() -> &'static Regex {
+/// Written without lookbehind so the `regex` crate's linear engine can run
+/// it. Groups 1/2/3 are the double-quoted, single-quoted, or bare key.
+/// Group 4 is the separator. The leading `(?<![A-Za-z0-9_-])` boundary is
+/// checked in [`redact_assignments`], not consumed by the pattern. The
+/// value is matched separately ([`assignment_value_re`]) and only after a
+/// credential-shaped key, so an ordinary key never hides one in its value.
+fn assignment_key_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?:"([A-Za-z][A-Za-z0-9_-]{0,63})"|'([A-Za-z][A-Za-z0-9_-]{0,63})'|([A-Za-z][A-Za-z0-9_-]{0,63}))(\s*[:=]\s*)(?:"([^"'\r\n]*)"|'([^"'\r\n]*)'|([^\s,;]*))"#,
+            r#"(?i)(?:"([A-Za-z][A-Za-z0-9_-]{0,63})"|'([A-Za-z][A-Za-z0-9_-]{0,63})'|([A-Za-z][A-Za-z0-9_-]{0,63}))(\s*[:=]\s*)"#,
         )
         .expect("static regex compiles")
+    })
+}
+
+/// An assignment's value, from the start of the haystack. Groups 1/2 are
+/// the double-quoted or single-quoted value, each allowed to contain the
+/// other quote character; anything else is bare. Always matches.
+fn assignment_value_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"^(?:"([^"\r\n]*)"|'([^'\r\n]*)'|[^\s,;]*)"#).expect("static regex compiles")
     })
 }
 
@@ -238,35 +308,147 @@ fn replace_bearer(_: &Captures) -> String {
     format!("Bearer {REDACTED_MARKER}")
 }
 
-fn replace_assignment(caps: &Captures) -> String {
-    let (keyquote, key) = if let Some(key) = caps.get(1) {
-        ("\"", key.as_str())
-    } else if let Some(key) = caps.get(2) {
-        ("'", key.as_str())
-    } else {
-        (
-            "",
-            caps.get(3)
-                .expect("assignment regex always has a key group")
-                .as_str(),
-        )
-    };
-    if !is_credential_key(key) {
-        return caps
-            .get(0)
-            .expect("match always has group 0")
-            .as_str()
-            .to_string();
+/// Whether `line`, somewhere after a `BEGIN … PRIVATE KEY` marker with no
+/// `END`, still reads as key body: blank, a PEM header, a long base64 run,
+/// or at most one word (a short last line, possibly behind a line number).
+fn is_key_material(line: &str) -> bool {
+    line.contains("Proc-Type:")
+        || line.contains("DEK-Info:")
+        || key_material_run_re().is_match(line)
+        || line
+            .split_whitespace()
+            .filter(|word| word.contains(|c: char| c.is_ascii_alphabetic()))
+            .count()
+            <= 1
+}
+
+/// How much of `tail`, the text after an unterminated `BEGIN` marker, is
+/// key body. Stops at the first line of ordinary text, so merely naming
+/// the marker does not mask the rest of the report around it.
+fn cut_key_len(tail: &str) -> usize {
+    let mut len = 0;
+    let mut at = 0;
+    for line in tail.split_inclusive('\n') {
+        let body = line.trim_end();
+        if !is_key_material(body) {
+            break;
+        }
+        if body.contains(|c: char| c.is_ascii_alphanumeric()) {
+            len = at + body.len();
+        }
+        at += line.len();
     }
-    let separator = &caps[4];
-    let quote = if caps.get(5).is_some() {
-        "\""
-    } else if caps.get(6).is_some() {
-        "'"
-    } else {
-        ""
+    len
+}
+
+/// Mask each PEM private key's body, including one cut off before its
+/// `END` line.
+fn redact_private_keys(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    // Once no END follows, none follows any later BEGIN either.
+    let mut end_ahead = true;
+    while let Some(begin) = pem_begin_re().find(rest) {
+        let (head, tail) = rest.split_at(begin.end());
+        out.push_str(head);
+        let end = if end_ahead {
+            pem_end_re().find(tail)
+        } else {
+            None
+        };
+        if let Some(end) = end {
+            out.push_str(&format!("\n{REDACTED_MARKER}\n{}", end.as_str()));
+            rest = &tail[end.end()..];
+        } else {
+            end_ahead = false;
+            let len = cut_key_len(tail);
+            if len > 0 {
+                out.push_str(&format!("\n{REDACTED_MARKER}"));
+            }
+            rest = &tail[len..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Whether the key at `start` is part of a path or URL, whose `:` separates
+/// path segments, a tag, or a port rather than a key from its value: the
+/// middle of `a::key::b`, or a path component ([`is_path_component`]). A `=`, or a
+/// `:` followed by a space, still reads as an assignment.
+fn is_path_segment(text: &str, start: usize, separator: &str, value: usize) -> bool {
+    separator == ":"
+        && ((text[..start].ends_with("::") && text[value..].starts_with(':'))
+            || is_path_component(text, start))
+}
+
+/// Whether the bare key at `start` ends a component of a path or URL
+/// (`/tmp/token`, `https://host/token`, `/certs/server.key`). One slash
+/// between plain words is not enough: `user/password:…` and the option
+/// `/password:…` carry a value.
+fn is_path_component(text: &str, start: usize) -> bool {
+    if text[start..].starts_with(['"', '\'']) {
+        return false;
+    }
+    let component = text[..start]
+        .trim_end_matches(|c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '@'));
+    let Some(parent) = component.strip_suffix('/') else {
+        return false;
     };
-    format!("{keyquote}{key}{keyquote}{separator}{quote}{REDACTED_MARKER}{quote}")
+    if parent.ends_with('/') {
+        return parent.ends_with(":/");
+    }
+    parent
+        .chars()
+        .rev()
+        .find(|&c| !(c.is_alphanumeric() || matches!(c, '_' | '-' | ':' | '@' | '%' | '+')))
+        .is_some_and(|c| matches!(c, '/' | '.' | '~' | '$'))
+}
+
+/// Mask the value of every credential-shaped key. After any other key the
+/// search resumes at the start of its value, so `error: password=…` and
+/// `url=https://host/?token=…` are still examined.
+fn redact_assignments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    let mut search_at = 0;
+    while search_at < text.len() {
+        let Some(caps) = assignment_key_re().captures_at(text, search_at) else {
+            break;
+        };
+        let m = caps.get(0).expect("match always has group 0");
+        if !leading_ident_ok(text, m.start(), m.end()) {
+            search_at = next_char_index(text, m.start());
+            continue;
+        }
+        let key = caps
+            .get(1)
+            .or_else(|| caps.get(2))
+            .or_else(|| caps.get(3))
+            .expect("assignment regex always has a key group")
+            .as_str();
+        let value_at = m.end();
+        if !is_credential_key(key) || is_path_segment(text, m.start(), &caps[4], value_at) {
+            search_at = value_at;
+            continue;
+        }
+        let value = assignment_value_re()
+            .captures(&text[value_at..])
+            .expect("value regex matches the empty string");
+        let quote = if value.get(1).is_some() {
+            "\""
+        } else if value.get(2).is_some() {
+            "'"
+        } else {
+            ""
+        };
+        out.push_str(&text[last..value_at]);
+        out.push_str(&format!("{quote}{REDACTED_MARKER}{quote}"));
+        last = value_at + value[0].len();
+        search_at = last;
+    }
+    out.push_str(&text[last..]);
+    out
 }
 
 /// Mask common credentials while leaving identifiers and ordinary text intact.
@@ -276,26 +458,36 @@ fn replace_assignment(caps: &Captures) -> String {
 /// secrets. Key names may be bare, colon- or equals-separated, quoted (as in
 /// JSON), and compound (`SECRET_TOKEN=`, `X-Api-Key:`, `client_secret=`,
 /// `clientSecret=`) when a credential stem is delimited or ends a camelCase
-/// key. Applying this function again is safe: its own redaction marker is
-/// not a credential-shaped value, so the result is idempotent.
+/// key, and may sit inside another key's value, but not when they name part of
+/// a path or URL (`/tmp/token:…`). Private keys that were cut short are masked
+/// as far as they go. Applying this function again is safe: its own redaction
+/// marker is not a credential-shaped value, so the result is idempotent.
 pub fn redact_text(text: &str) -> String {
     if text.is_empty() {
         return String::new();
     }
 
-    let text = pem_re().replace_all(text, |caps: &Captures| {
-        format!("{}\n{REDACTED_MARKER}\n{}", &caps["begin"], &caps["end"])
-    });
-
+    let text = redact_private_keys(text);
+    let text = replace_bounded(&text, prefix_re(), leading_ascii_alnum_ok, replace_prefix);
     let text = replace_bounded(
-        text.as_ref(),
-        prefix_re(),
+        &text,
+        long_prefix_re(),
         leading_ascii_alnum_ok,
         replace_prefix,
     );
     let text = replace_bounded(&text, aws_re(), aws_boundary_ok, replace_aws);
+    let text = userinfo_re().replace_all(&text, |caps: &Captures| {
+        format!("{}:{REDACTED_MARKER}@", &caps[1])
+    });
     let text = replace_bounded(&text, bearer_re(), bearer_boundary_ok, replace_bearer);
-    replace_bounded(&text, assignment_re(), leading_ident_ok, replace_assignment)
+    let text = basic_auth_re().replace_all(&text, |caps: &Captures| {
+        format!("{}{REDACTED_MARKER}", &caps[1])
+    });
+    // After `Bearer`, which already masks the whole of a JWT it introduces.
+    let text = replace_bounded(&text, jwt_re(), leading_ascii_alnum_ok, |_: &Captures| {
+        format!("eyJ{REDACTED_MARKER}")
+    });
+    redact_assignments(&text)
 }
 
 /// Alias matching the Python module's `redact = redact_text`.
@@ -521,6 +713,316 @@ mod tests {
         assert!(redacted.contains(r#"password="…[redacted]""#));
         assert!(redacted.contains("api_key='…[redacted]'"));
         assert!(redacted.contains("ordinary=x"));
+    }
+
+    /// Finding A1: a credential inside an ordinary key's value.
+    #[test]
+    fn masks_credentials_that_follow_an_ordinary_key() {
+        for (text, expected) in [
+            ("error: password=hunter2", "error: password=…[redacted]"),
+            ("env: DB_PASSWORD=hunter2", "env: DB_PASSWORD=…[redacted]"),
+            (
+                "url=https://x/?token=abc123",
+                "url=https://x/?token=…[redacted]",
+            ),
+            (
+                "a: b: c=d: password: hunter2 done",
+                "a: b: c=d: password: …[redacted] done",
+            ),
+            (
+                r#"{"env": {"API_TOKEN": "abc 123"}}"#,
+                r#"{"env": {"API_TOKEN": "…[redacted]"}}"#,
+            ),
+            (
+                r#"note="password=hunter2 and more""#,
+                r#"note="password=…[redacted] and more""#,
+            ),
+            (
+                "error:\n  password=hunter2\n",
+                "error:\n  password=…[redacted]\n",
+            ),
+        ] {
+            let redacted = redact_text(text);
+            assert_eq!(redacted, expected);
+            assert_eq!(redact_text(&redacted), redacted);
+        }
+    }
+
+    /// Resuming inside an ordinary key's value must not start treating the
+    /// middle of a path as an assignment.
+    #[test]
+    fn preserves_paths_and_ordinary_nested_assignments() {
+        for text in [
+            "see mv_core::token::Grant and crate::key::Name",
+            "url=https://host:8080/path?page=2&sort_key=name",
+            "at 10:30: status: done, count=3",
+        ] {
+            assert_eq!(redact_text(text), text);
+        }
+    }
+
+    /// A credential-named component of a path or URL is not a key.
+    #[test]
+    fn preserves_credential_named_path_and_url_components() {
+        for text in [
+            "url=https://host/token:latest",
+            "url=https://host:8080/v1/token:latest",
+            "url=http://localhost:8080/token:latest",
+            "https://token:8080/path",
+            "url=https://auth.token:8080/path",
+            "path=/tmp/token:value",
+            "/tmp/token:value",
+            "path: /tmp/api_key:12:5",
+            r#"{"path":"/tmp/token:value"}"#,
+            "path=./token:value path=~/token:value path=$HOME/token:value",
+            "image=ghcr.io/org/token:v1",
+            "volume=/certs/server.key:/certs/server.key:ro",
+        ] {
+            assert_eq!(redact_text(text), text);
+        }
+    }
+
+    /// The path check must not swallow an assignment that sits next to a
+    /// slash, or one in a URL's query or fragment.
+    #[test]
+    fn masks_assignments_beside_paths_and_in_url_queries() {
+        for (text, expected) in [
+            (
+                "url=https://x/token:latest?token=abc123",
+                "url=https://x/token:latest?token=…[redacted]",
+            ),
+            (
+                "url=https://x/a?b=1&api_key=abc123",
+                "url=https://x/a?b=1&api_key=…[redacted]",
+            ),
+            (
+                "url=https://x/cb#access_token=abc123",
+                "url=https://x/cb#access_token=…[redacted]",
+            ),
+            (
+                "path=/tmp/token:value password=hunter2",
+                "path=/tmp/token:value password=…[redacted]",
+            ),
+            (
+                "login user/password:hunter2",
+                "login user/password:…[redacted]",
+            ),
+            (
+                "run /user:bob /password:hunter2",
+                "run /user:bob /password:…[redacted]",
+            ),
+            ("//password:hunter2", "//password:…[redacted]"),
+            (
+                "example.com/token: hunter2",
+                "example.com/token: …[redacted]",
+            ),
+            ("/prod/db/password=hunter2", "/prod/db/password=…[redacted]"),
+            (
+                "spring.datasource.password:hunter2",
+                "spring.datasource.password:…[redacted]",
+            ),
+        ] {
+            let redacted = redact_text(text);
+            assert_eq!(redacted, expected);
+            assert_eq!(redact_text(&redacted), redacted);
+        }
+    }
+
+    /// A long chain of ordinary keys is one pass, not one pass per key.
+    #[test]
+    fn nested_ordinary_keys_stay_linear() {
+        let mut text = "a=".repeat(50_000);
+        text.push_str("password=hunter2");
+        let redacted = redact_text(&text);
+        assert!(redacted.ends_with("a=password=…[redacted]"));
+    }
+
+    /// Finding A20: a private key with no `END` line.
+    #[test]
+    fn masks_private_keys_cut_off_before_their_end_line() {
+        let begin = concat!("-----BEGIN RSA ", "PRIVATE KEY-----");
+        let line = "MIIEfakefakefakefakefakefakefakefakefake";
+        for (body, rest) in [
+            (format!("\n{line}\n{line}\nMIIEfa"), ""),
+            (format!("\r\n{line}\r\n{line}"), "\r\n"),
+            (
+                format!("\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00\n\n{line}"),
+                "\n",
+            ),
+            (format!("\n 2 | {line}\n 3 | MIIEfa"), "\n"),
+            (format!(r"\n{line}\nMIIEfa"), ""),
+            (
+                format!("\n{line}\nMIIEfa"),
+                "\nthe next report line stays\n",
+            ),
+        ] {
+            let redacted = redact_text(&format!("key {begin}{body}{rest}"));
+            assert_eq!(redacted, format!("key {begin}\n{REDACTED_MARKER}{rest}"));
+            assert_eq!(redact_text(&redacted), redacted);
+        }
+
+        // A cut-off key does not hide a later complete one, and naming the
+        // marker in prose masks nothing.
+        let end = concat!("-----END RSA ", "PRIVATE KEY-----");
+        let both = format!("{begin}\n{line}\n{end}\nthen again\n{begin}\n{line}");
+        assert_eq!(
+            redact_text(&both),
+            format!("{begin}\n{REDACTED_MARKER}\n{end}\nthen again\n{begin}\n{REDACTED_MARKER}")
+        );
+        let prose = format!("a file with {begin} in it is refused\nsee the docs for more");
+        assert_eq!(redact_text(&prose), prose);
+    }
+
+    /// Finding A20: `user:password@` in a URL.
+    #[test]
+    fn masks_url_userinfo_passwords() {
+        for (text, expected) in [
+            (
+                "clone https://user:hunter2@host/repo failed",
+                "clone https://user:…[redacted]@host/repo failed",
+            ),
+            (
+                "postgres://app:hun@ter2@db:5432/x",
+                "postgres://app:…[redacted]@db:5432/x",
+            ),
+            ("redis://:hunter2@cache", "redis://:…[redacted]@cache"),
+        ] {
+            let redacted = redact_text(text);
+            assert_eq!(redacted, expected);
+            assert_eq!(redact_text(&redacted), redacted);
+        }
+        for text in [
+            "https://host:8080/@scope/pkg",
+            "ssh://git@host:22/repo",
+            "git@host:owner/repo",
+        ] {
+            assert_eq!(redact_text(text), text);
+        }
+    }
+
+    /// Finding A20: `Authorization: Basic`.
+    #[test]
+    fn masks_basic_authorization_headers() {
+        for (text, expected) in [
+            (
+                "> Authorization: Basic dXNlcjpwYXNz",
+                "> Authorization: Basic …[redacted]",
+            ),
+            (
+                r#"{"authorization": "basic dXNlcjpwYXNz"}"#,
+                r#"{"authorization": "basic …[redacted]"}"#,
+            ),
+            (
+                "-H 'Proxy-Authorization: Basic YTpi'",
+                "-H 'Proxy-Authorization: Basic …[redacted]'",
+            ),
+        ] {
+            let redacted = redact_text(text);
+            assert_eq!(redacted, expected);
+            assert_eq!(redact_text(&redacted), redacted);
+        }
+        let ordinary = "Basic checks passed; authorization: basic";
+        assert_eq!(redact_text(ordinary), ordinary);
+    }
+
+    /// Finding A20: the prefixes the original list left out.
+    #[test]
+    fn masks_the_remaining_token_prefixes() {
+        let body = "fake1234567890fake1234567890";
+        for prefix in ["ghs_", "ghu_", "ghr_", "xai-", "AIza", "npm_", "xapp-"] {
+            let redacted = redact_text(&format!("got {prefix}{body} here"));
+            assert_eq!(redacted, format!("got {prefix}{REDACTED_MARKER} here"));
+            assert_eq!(redact_text(&redacted), redacted);
+        }
+        let ordinary = "npm_config_registry npm_lifecycle_event xai-org/some-long-repository-name";
+        assert_eq!(redact_text(ordinary), ordinary);
+    }
+
+    /// Finding A20: JWTs.
+    #[test]
+    fn masks_json_web_tokens() {
+        let header = concat!("eyJ", "fakefakefakefake1");
+        let payload = concat!("eyJ", "bodybodybody");
+        for token in [
+            format!("{header}.{payload}.sig-nature_1"),
+            format!("{header}.{payload}.s"),
+            format!("{header}.{payload}.sig.more"),
+        ] {
+            let redacted = redact_text(&format!("cookie {token} end"));
+            assert_eq!(redacted, format!("cookie eyJ{REDACTED_MARKER} end"));
+            assert_eq!(redact_text(&redacted), redacted);
+            assert_eq!(
+                redact_text(&format!("Bearer {token}")),
+                format!("Bearer {REDACTED_MARKER}")
+            );
+        }
+    }
+
+    /// `{}` encodes to `e30`, which does not start with `eyJ`.
+    #[test]
+    fn masks_a_signed_json_web_token_with_an_empty_payload() {
+        let header = concat!("eyJ", "fakefakefakefake1");
+        let signature = "s".repeat(43);
+        let redacted = redact_text(&format!("cookie {header}.e30.{signature} end"));
+        assert_eq!(redacted, format!("cookie eyJ{REDACTED_MARKER} end"));
+        assert_eq!(redact_text(&redacted), redacted);
+    }
+
+    /// Whitespace before the claims object shifts the whole encoding.
+    #[test]
+    fn masks_json_web_tokens_whose_payload_starts_with_whitespace() {
+        let header = concat!("eyJ", "fakefakefakefake1");
+        let signature = "s".repeat(43);
+        for payload in [
+            // ` {"sub":"fake"}`
+            concat!("IHsi", "c3ViIjoiZmFrZSJ9"),
+            // `\n{"sub":"fake"}`
+            concat!("Cnsi", "c3ViIjoiZmFrZSJ9"),
+            // `\r\n{"sub":"fake"}`
+            concat!("DQp7", "InN1YiI6ImZha2UifQ"),
+            // `\t{}`
+            "CXt9",
+        ] {
+            let redacted = redact_text(&format!("cookie {header}.{payload}.{signature} end"));
+            assert_eq!(redacted, format!("cookie eyJ{REDACTED_MARKER} end"));
+            assert_eq!(redact_text(&redacted), redacted);
+        }
+    }
+
+    /// `eyJ` also starts ordinary names; only header, payload and signature
+    /// together make a JWT.
+    #[test]
+    fn preserves_dotted_names_that_only_start_like_a_json_web_token() {
+        for text in [
+            "https://eyJenkins.example/path",
+            "url=https://eyJenkins.example.com:8080/job/build.xml",
+            "eyJenkins.internal.example.com",
+            "eyJenkinsBuildController.internal.example.com",
+            "eyJavaPackageNameLong.ClassName.methodName",
+            "eyJenkinsBuildController.eyJenkinsAgentNode",
+            "eyJenkins. Then more.",
+        ] {
+            assert_eq!(redact_text(text), text);
+        }
+    }
+
+    /// Finding A20: a quoted value holding the other quote character.
+    #[test]
+    fn masks_quoted_values_containing_the_other_quote() {
+        for (text, expected) in [
+            (
+                r#"password="it's a secret" next"#,
+                r#"password="…[redacted]" next"#,
+            ),
+            (
+                r#"'token': 'say "hi" now', x"#,
+                r#"'token': '…[redacted]', x"#,
+            ),
+        ] {
+            let redacted = redact_text(text);
+            assert_eq!(redacted, expected);
+            assert_eq!(redact_text(&redacted), redacted);
+        }
     }
 
     #[test]
