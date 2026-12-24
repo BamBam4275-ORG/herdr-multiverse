@@ -2513,6 +2513,26 @@ fn is_shared_build_root_path(path: &Path, shared_root: Option<&Path>) -> bool {
     shared_root.is_some_and(|root| path.starts_with(root))
 }
 
+/// Whether `path` is already in `listed` as the same existing directory,
+/// including through a symlink alias (`/var` vs `/private/var` on macOS).
+/// Exact `PathBuf` equality is tried first so a matching spelling never
+/// pays for canonicalize. The orphan sweep's skip list is each lane this
+/// same run already reported (`PruneOutcome::build_dir`); `hash_dir_candidates`
+/// re-lists those dirs from `read_dir`, whose spelling follows `shared_root`
+/// rather than the computed join, so a lexical `contains` can miss the dir
+/// this run must pass over.
+fn listed_existing_path(listed: &[PathBuf], path: &Path) -> bool {
+    if listed.iter().any(|candidate| candidate == path) {
+        return true;
+    }
+    let Ok(real) = fs::canonicalize(path) else {
+        return false;
+    };
+    listed.iter().any(|candidate| {
+        candidate == &real || fs::canonicalize(candidate).is_ok_and(|canonical| canonical == real)
+    })
+}
+
 /// Whether `file_path` — a source file a build-evidence line names — still
 /// exists on disk (card `20261115-b-673528`, fix round). The prior rule
 /// instead asked whether any *ancestor* of `file_path` currently held a
@@ -4359,7 +4379,7 @@ impl Worktrees {
             }
         }
         let mut candidates = hash_dir_candidates(&shared_root);
-        candidates.retain(|candidate| !handled.contains(candidate));
+        candidates.retain(|candidate| !listed_existing_path(&handled, candidate));
         let mut budget = scan_budget(candidates.len());
         for candidate in candidates {
             budget.ensure_dir_slice();
@@ -4429,7 +4449,7 @@ impl Worktrees {
                 _ => continue,
             }
             let dir = computed_hash_dir(shared_root, &lane_path);
-            if dir == main_dir || skip.contains(&dir) {
+            if dir == main_dir || listed_existing_path(skip, &dir) {
                 continue;
             }
             if fs::symlink_metadata(&dir).is_ok_and(|info| info.is_dir()) {
@@ -9140,33 +9160,44 @@ pub(crate) mod tests {
     /// Scopes `CARGO_HOME` to a throwaway directory for the duration of a
     /// `shared_build_root`/`cargo_cache_home` resolution a test makes, so
     /// `{cargo-cache-home}` never resolves into the real, shared `~/.cargo`.
-    /// `std::env::set_var` is process-wide, so concurrent tests touching
-    /// this still need the lock even though each uses its own directory —
-    /// same save/restore-under-a-lock shape as `mv_config::load`'s own
-    /// `StateDirEnvGuard`. Owns the throwaway directory itself (card
-    /// `20261115-b-c8065f`: the directory used to outlive the guard and
-    /// leak into `TMPDIR`), so dropping the guard also removes it.
+    /// The directory is canonical (`private_tempdir`), including on hosts
+    /// where `TMPDIR` is a symlink alias (`/var` vs `/private/var` on
+    /// macOS), so computed hash dirs and `read_dir` listings under it
+    /// compare equal. Also clears inherited `CARGO_BUILD_BUILD_DIR` (the
+    /// Nexus and every lane export one) so `{cargo-cache-home}` templates
+    /// are not shadowed; `BuildDirEnvGuard::set` can still pin a different
+    /// override while this guard is held. `std::env::set_var` is
+    /// process-wide, so concurrent tests touching this still need the lock
+    /// even though each uses its own directory — same save/restore-under-
+    /// a-lock shape as `mv_config::load`'s own `StateDirEnvGuard`. This
+    /// lock is *not* shared with `BuildDirEnvGuard`: tests nest both
+    /// guards, and a shared `Mutex` would deadlock. Owns the throwaway
+    /// directory itself (card `20261115-b-c8065f`: the directory used to
+    /// outlive the guard and leak into `TMPDIR`), so dropping the guard
+    /// also removes it.
     struct CargoHomeEnvGuard {
         dir: PathBuf,
         previous: Option<std::ffi::OsString>,
+        previous_build_dir: Option<std::ffi::OsString>,
         _lock: std::sync::MutexGuard<'static, ()>,
+        _temp: tempfile::TempDir,
     }
     impl CargoHomeEnvGuard {
         fn new() -> Self {
             static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
             let held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let dir = std::env::temp_dir().join(format!(
-                "mv-cargo-home-{}-{}",
-                std::process::id(),
-                nonce()
-            ));
-            fs::create_dir_all(&dir).unwrap();
+            let temp = mv_core::test_support::private_tempdir();
+            let dir = temp.path().to_path_buf();
             let previous = std::env::var_os("CARGO_HOME");
+            let previous_build_dir = std::env::var_os("CARGO_BUILD_BUILD_DIR");
             std::env::set_var("CARGO_HOME", &dir);
+            std::env::remove_var("CARGO_BUILD_BUILD_DIR");
             Self {
                 dir,
                 previous,
+                previous_build_dir,
                 _lock: held,
+                _temp: temp,
             }
         }
     }
@@ -9176,7 +9207,10 @@ pub(crate) mod tests {
                 Some(value) => std::env::set_var("CARGO_HOME", value),
                 None => std::env::remove_var("CARGO_HOME"),
             }
-            let _ = fs::remove_dir_all(&self.dir);
+            match self.previous_build_dir.take() {
+                Some(value) => std::env::set_var("CARGO_BUILD_BUILD_DIR", value),
+                None => std::env::remove_var("CARGO_BUILD_BUILD_DIR"),
+            }
         }
     }
 
@@ -11006,6 +11040,21 @@ pub(crate) mod tests {
         git(&repo.0, &["commit", "-m", "workspace"], None).unwrap();
     }
 
+    /// Skip-list identity is directory identity, not path spelling: a
+    /// symlink alias of an existing hash dir must match, as `/var` vs
+    /// `/private/var` does on macOS.
+    #[test]
+    fn listed_existing_path_matches_a_symlink_alias() {
+        let dir = mv_core::test_support::private_tempdir();
+        let real = fs::canonicalize(dir.path()).unwrap();
+        let alias_root = mv_core::test_support::private_tempdir();
+        let alias = alias_root.path().join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        assert!(listed_existing_path(std::slice::from_ref(&real), &alias));
+        assert!(listed_existing_path(std::slice::from_ref(&alias), &real));
+        assert!(!listed_existing_path(&[], &real));
+    }
+
     /// Card `20261119-b-4ec912`: plain `--prune` (no `--yes`) removes a
     /// lane but only measures its build-dir, and that run's own sweep
     /// passes it over (card `20261119-b-c3f9f5`). Nested in the main
@@ -11022,6 +11071,10 @@ pub(crate) mod tests {
         );
         let cargo_home = CargoHomeEnvGuard::new();
         let _build_dir = BuildDirEnvGuard::cleared();
+        // Committed with the workspace below: the `src/lib.rs` that
+        // `write_build_evidence` names for the main checkout must exist,
+        // or its hash dir names only a missing file and reads as orphaned.
+        write_workspace_marker(&repo.0);
         commit_nested_workspace(&repo);
 
         let store = repo.store();
@@ -11035,7 +11088,19 @@ pub(crate) mod tests {
         let lane_hash_dir = computed_hash_dir(&shared_root, &lane.path);
         write_real_build_dir_layout(&lane_hash_dir, &lane.path, &cargo_home.dir);
         let main_hash_dir = computed_hash_dir(&shared_root, &repo.0);
-        write_real_build_dir_layout(&main_hash_dir, &repo.0, &cargo_home.dir);
+        // One dep-info line naming a source that exists is enough for the
+        // generic sweep to keep the main checkout's dir. A full
+        // `write_real_build_dir_layout` fingerprint tree is walked before
+        // `debug/deps/` and can burn the whole-scan deadline on a loaded
+        // macOS host, reporting the live dir as kept-out-of-time and
+        // failing the skip assertion.
+        write_build_evidence(&main_hash_dir, &[&repo.0]);
+        assert!(
+            repo.0.join("src/lib.rs").exists(),
+            "the main checkout's evidence must name a live source"
+        );
+        let lane_hash_dir = fs::canonicalize(&lane_hash_dir).unwrap();
+        let main_hash_dir = fs::canonicalize(&main_hash_dir).unwrap();
         let size = deep_prune_size(&lane_hash_dir);
 
         let outcomes = store
@@ -11048,17 +11113,30 @@ pub(crate) mod tests {
                 ..
             } => {
                 assert_eq!(*freed, size);
-                dir.clone()
+                fs::canonicalize(dir).unwrap()
             }
             other => panic!("expected Removed with a measured build-dir, got {other:?}"),
         };
         assert_eq!(reported, lane_hash_dir);
         assert!(!lane.path.exists(), "the lane itself must be removed");
-        assert!(store
-            .prune_orphaned_build_dirs_skipping(false, &[reported])
-            .unwrap()
-            .is_empty());
+        let swept = store
+            .prune_orphaned_build_dirs_skipping(false, std::slice::from_ref(&reported))
+            .unwrap();
+        assert!(swept.is_empty(), "{swept:?}");
+        assert!(main_hash_dir.exists(), "a live workspace's dir is kept");
         assert!(lane_hash_dir.exists(), "a measure-only run keeps it");
+
+        let alias_root = mv_core::test_support::private_tempdir();
+        let alias = alias_root.path().join("reported");
+        std::os::unix::fs::symlink(&reported, &alias).unwrap();
+        let swept_alias = store
+            .prune_orphaned_build_dirs_skipping(false, std::slice::from_ref(&alias))
+            .unwrap();
+        assert!(swept_alias.is_empty(), "{swept_alias:?}");
+        assert!(
+            lane_hash_dir.exists(),
+            "a skip list entry that names the dir through a symlink must still pass it over"
+        );
 
         let expected = vec![OrphanedBuildDir {
             path: lane_hash_dir.clone(),
