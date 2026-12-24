@@ -11071,6 +11071,10 @@ pub(crate) mod tests {
         );
         let cargo_home = CargoHomeEnvGuard::new();
         let _build_dir = BuildDirEnvGuard::cleared();
+        // Committed with the workspace below: the `src/lib.rs` that
+        // `write_build_evidence` names for the main checkout must exist,
+        // or its hash dir names only a missing file and reads as orphaned.
+        write_workspace_marker(&repo.0);
         commit_nested_workspace(&repo);
 
         let store = repo.store();
@@ -11084,12 +11088,17 @@ pub(crate) mod tests {
         let lane_hash_dir = computed_hash_dir(&shared_root, &lane.path);
         write_real_build_dir_layout(&lane_hash_dir, &lane.path, &cargo_home.dir);
         let main_hash_dir = computed_hash_dir(&shared_root, &repo.0);
-        // A live workspace marker is enough for the generic sweep to keep
-        // the main checkout's dir. A full `write_real_build_dir_layout`
-        // fingerprint tree is walked before `debug/deps/` and can burn
-        // the whole-scan deadline on a loaded macOS host, reporting the
-        // live dir as kept-out-of-time and failing the skip assertion.
+        // One dep-info line naming a source that exists is enough for the
+        // generic sweep to keep the main checkout's dir. A full
+        // `write_real_build_dir_layout` fingerprint tree is walked before
+        // `debug/deps/` and can burn the whole-scan deadline on a loaded
+        // macOS host, reporting the live dir as kept-out-of-time and
+        // failing the skip assertion.
         write_build_evidence(&main_hash_dir, &[&repo.0]);
+        assert!(
+            repo.0.join("src/lib.rs").exists(),
+            "the main checkout's evidence must name a live source"
+        );
         let lane_hash_dir = fs::canonicalize(&lane_hash_dir).unwrap();
         let main_hash_dir = fs::canonicalize(&main_hash_dir).unwrap();
         let size = deep_prune_size(&lane_hash_dir);
@@ -11114,6 +11123,7 @@ pub(crate) mod tests {
             .prune_orphaned_build_dirs_skipping(false, std::slice::from_ref(&reported))
             .unwrap();
         assert!(swept.is_empty(), "{swept:?}");
+        assert!(main_hash_dir.exists(), "a live workspace's dir is kept");
         assert!(lane_hash_dir.exists(), "a measure-only run keeps it");
 
         let alias_root = mv_core::test_support::private_tempdir();
