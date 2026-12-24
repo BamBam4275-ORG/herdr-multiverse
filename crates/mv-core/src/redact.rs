@@ -78,12 +78,15 @@ fn basic_auth_re() -> &'static Regex {
     })
 }
 
-/// A JWT header and whatever follows its first dot, so a token cut off
-/// before its signature still matches.
+/// A JWT: header, payload and signature. The header and payload are both
+/// JSON objects, so each starts with an encoded `{"`; requiring that of both,
+/// and a header long enough to name an algorithm, keeps dotted names such as
+/// `eyJenkins.example.com` out. Any further segments are masked with it.
 fn jwt_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"eyJ[A-Za-z0-9_-]{5,}(?:\.[A-Za-z0-9_-]*)+").expect("static regex compiles")
+        Regex::new(r"eyJ[A-Za-z0-9_-]{15,}\.eyJ[A-Za-z0-9_-]{7,}(?:\.[A-Za-z0-9_-]+)+")
+            .expect("static regex compiles")
     })
 }
 
@@ -362,10 +365,37 @@ fn redact_private_keys(text: &str) -> String {
     out
 }
 
-/// Whether the key at `start` is the middle of a `a::key::b` path, whose
-/// `:` separates path segments rather than a key from its value.
+/// Whether the key at `start` is part of a path or URL, whose `:` separates
+/// path segments, a tag, or a port rather than a key from its value: the
+/// middle of `a::key::b`, or a path component ([`is_path_component`]). A `=`, or a
+/// `:` followed by a space, still reads as an assignment.
 fn is_path_segment(text: &str, start: usize, separator: &str, value: usize) -> bool {
-    separator == ":" && text[..start].ends_with("::") && text[value..].starts_with(':')
+    separator == ":"
+        && ((text[..start].ends_with("::") && text[value..].starts_with(':'))
+            || is_path_component(text, start))
+}
+
+/// Whether the bare key at `start` ends a component of a path or URL
+/// (`/tmp/token`, `https://host/token`, `/certs/server.key`). One slash
+/// between plain words is not enough: `user/password:…` and the option
+/// `/password:…` carry a value.
+fn is_path_component(text: &str, start: usize) -> bool {
+    if text[start..].starts_with(['"', '\'']) {
+        return false;
+    }
+    let component = text[..start]
+        .trim_end_matches(|c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '@'));
+    let Some(parent) = component.strip_suffix('/') else {
+        return false;
+    };
+    if parent.ends_with('/') {
+        return parent.ends_with(":/");
+    }
+    parent
+        .chars()
+        .rev()
+        .find(|&c| !(c.is_alphanumeric() || matches!(c, '_' | '-' | ':' | '@' | '%' | '+')))
+        .is_some_and(|c| matches!(c, '/' | '.' | '~' | '$'))
 }
 
 /// Mask the value of every credential-shaped key. After any other key the
@@ -421,9 +451,10 @@ fn redact_assignments(text: &str) -> String {
 /// secrets. Key names may be bare, colon- or equals-separated, quoted (as in
 /// JSON), and compound (`SECRET_TOKEN=`, `X-Api-Key:`, `client_secret=`,
 /// `clientSecret=`) when a credential stem is delimited or ends a camelCase
-/// key, and may sit inside another key's value. Private keys and JWTs that
-/// were cut short are masked as far as they go. Applying this function again is safe: its own redaction marker is
-/// not a credential-shaped value, so the result is idempotent.
+/// key, and may sit inside another key's value, but not when they name part of
+/// a path or URL (`/tmp/token:…`). Private keys that were cut short are masked
+/// as far as they go. Applying this function again is safe: its own redaction
+/// marker is not a credential-shaped value, so the result is idempotent.
 pub fn redact_text(text: &str) -> String {
     if text.is_empty() {
         return String::new();
@@ -723,6 +754,73 @@ mod tests {
         }
     }
 
+    /// A credential-named component of a path or URL is not a key.
+    #[test]
+    fn preserves_credential_named_path_and_url_components() {
+        for text in [
+            "url=https://host/token:latest",
+            "url=https://host:8080/v1/token:latest",
+            "url=http://localhost:8080/token:latest",
+            "https://token:8080/path",
+            "url=https://auth.token:8080/path",
+            "path=/tmp/token:value",
+            "/tmp/token:value",
+            "path: /tmp/api_key:12:5",
+            r#"{"path":"/tmp/token:value"}"#,
+            "path=./token:value path=~/token:value path=$HOME/token:value",
+            "image=ghcr.io/org/token:v1",
+            "volume=/certs/server.key:/certs/server.key:ro",
+        ] {
+            assert_eq!(redact_text(text), text);
+        }
+    }
+
+    /// The path check must not swallow an assignment that sits next to a
+    /// slash, or one in a URL's query or fragment.
+    #[test]
+    fn masks_assignments_beside_paths_and_in_url_queries() {
+        for (text, expected) in [
+            (
+                "url=https://x/token:latest?token=abc123",
+                "url=https://x/token:latest?token=…[redacted]",
+            ),
+            (
+                "url=https://x/a?b=1&api_key=abc123",
+                "url=https://x/a?b=1&api_key=…[redacted]",
+            ),
+            (
+                "url=https://x/cb#access_token=abc123",
+                "url=https://x/cb#access_token=…[redacted]",
+            ),
+            (
+                "path=/tmp/token:value password=hunter2",
+                "path=/tmp/token:value password=…[redacted]",
+            ),
+            (
+                "login user/password:hunter2",
+                "login user/password:…[redacted]",
+            ),
+            (
+                "run /user:bob /password:hunter2",
+                "run /user:bob /password:…[redacted]",
+            ),
+            ("//password:hunter2", "//password:…[redacted]"),
+            (
+                "example.com/token: hunter2",
+                "example.com/token: …[redacted]",
+            ),
+            ("/prod/db/password=hunter2", "/prod/db/password=…[redacted]"),
+            (
+                "spring.datasource.password:hunter2",
+                "spring.datasource.password:…[redacted]",
+            ),
+        ] {
+            let redacted = redact_text(text);
+            assert_eq!(redacted, expected);
+            assert_eq!(redact_text(&redacted), redacted);
+        }
+    }
+
     /// A long chain of ordinary keys is one pass, not one pass per key.
     #[test]
     fn nested_ordinary_keys_stay_linear() {
@@ -833,15 +931,15 @@ mod tests {
         assert_eq!(redact_text(ordinary), ordinary);
     }
 
-    /// Finding A20: JWTs, whole or cut off before the signature.
+    /// Finding A20: JWTs.
     #[test]
     fn masks_json_web_tokens() {
-        let header = concat!("eyJ", "fakefakefake");
+        let header = concat!("eyJ", "fakefakefakefake1");
         let payload = concat!("eyJ", "bodybodybody");
         for token in [
             format!("{header}.{payload}.sig-nature_1"),
-            format!("{header}.{payload}"),
-            format!("{header}.eyJib"),
+            format!("{header}.{payload}.s"),
+            format!("{header}.{payload}.sig.more"),
         ] {
             let redacted = redact_text(&format!("cookie {token} end"));
             assert_eq!(redacted, format!("cookie eyJ{REDACTED_MARKER} end"));
@@ -850,6 +948,23 @@ mod tests {
                 redact_text(&format!("Bearer {token}")),
                 format!("Bearer {REDACTED_MARKER}")
             );
+        }
+    }
+
+    /// `eyJ` also starts ordinary names; only header, payload and signature
+    /// together make a JWT.
+    #[test]
+    fn preserves_dotted_names_that_only_start_like_a_json_web_token() {
+        for text in [
+            "https://eyJenkins.example/path",
+            "url=https://eyJenkins.example.com:8080/job/build.xml",
+            "eyJenkins.internal.example.com",
+            "eyJenkinsBuildController.internal.example.com",
+            "eyJavaPackageNameLong.ClassName.methodName",
+            "eyJenkinsBuildController.eyJenkinsAgentNode",
+            "eyJenkins. Then more.",
+        ] {
+            assert_eq!(redact_text(text), text);
         }
     }
 

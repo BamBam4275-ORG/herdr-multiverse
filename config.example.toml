@@ -757,8 +757,8 @@ scout = ["claude-personal"]
 # required = true
 #
 # Path to a gitleaks config/allowlist, relative to the project being
-# merged — not to this config file. Passed as `--config <path>` only when
-# that file actually exists under the project; otherwise gitleaks runs
+# merged — not to this config file. Read from the commit being merged into,
+# never from the lane; when that commit has no such file, gitleaks runs
 # with no allowlist.
 # allowlist = ".gitleaks.toml"
 

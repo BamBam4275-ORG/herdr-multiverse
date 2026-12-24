@@ -2223,8 +2223,8 @@ pub struct SecretsScan {
     /// `trufflehog`) blocks the merge (exit 3) rather than skipping the scan
     /// silently when true (the default); `false` only warns.
     pub required: bool,
-    /// Project-relative global gitleaks allowlist file. Read from the lane
-    /// tip, falling back to the project checkout; absent is allowed.
+    /// Project-relative global gitleaks allowlist file. Read from the trunk
+    /// commit, never the lane; absent is allowed.
     /// Only allowlists are imported, always extending the built-in rules.
     pub allowlist: String,
 }
