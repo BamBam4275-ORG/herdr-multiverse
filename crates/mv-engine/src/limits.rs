@@ -48,15 +48,11 @@ use crate::breaker::BreakerKind;
 // remains a kind a human sets by hand (`breaker::ManualTripError`, `accounts
 // trip --kind budget` in the frozen Python CLI).
 //
-// **Not wired to [`crate::breaker::trip`] by this port.** `breaker::trip`'s
-// only public, non-manual entry point always derives its own reset time (the
-// escalation ladder for `codex_retry_limit_exceeded`, or `reset_for_kind`
-// otherwise) and has no parameter for a caller-supplied override, so
-// `Verdict::reset_at` — claude's parsed "Retry in Ns.", codex's own
-// five-minute 429 floor — has nowhere to plug in yet. A caller that wants
-// `breaker::trip` to honour an explicit `reset_at` needs that gap closed on
-// the `breaker` side first, which is outside this task's `limits`/
-// `blocking_prompt` write scope — see this task's `result.md`.
+// A caller hands `Verdict::reset_at` to [`crate::breaker::trip`] as
+// `TripRequest::reset_at`, which bounds it before use. Claude's parsed
+// "Retry in Ns." takes effect there; codex's own five-minute 429 floor does
+// not, because the escalation ladder for `codex_retry_limit_exceeded` starts
+// at that same five minutes and governs instead.
 
 /// What a pane's text proved, and what a caller should do about it. Mirrors
 /// Python's `Verdict`. `kind` says which clock (if any) governs the reset —
@@ -177,7 +173,7 @@ fn classify_claude(text: &str, now: Option<OffsetDateTime>) -> Option<Verdict> {
             .last()
             .and_then(|caps| caps.get(1))
             .and_then(|m| m.as_str().parse::<i64>().ok())
-            .map(|secs| now + time::Duration::seconds(secs))
+            .and_then(|secs| now.checked_add(time::Duration::seconds(secs)))
     });
     Some(Verdict {
         vendor: "claude".to_owned(),
@@ -1298,6 +1294,15 @@ later session can diff against a new release rather than re-deriving).
         let verdict = classify(CLAUDE_ROLLING, "claude", Some(now)).unwrap();
         assert_eq!(verdict.reset_at, Some(now + time::Duration::seconds(60)));
         assert_eq!(verdict.kind, BreakerKind::Rolling);
+    }
+
+    // Revert: add the parsed seconds with `+` and this panics on overflow.
+    #[test]
+    fn an_unrepresentable_claude_cooldown_is_no_reset_at_all() {
+        let now = datetime!(2026-09-11 06:09:56 UTC);
+        let text = r#"{"type": "rate_limit_error", "message": "Retry in 999999999999999s."}"#;
+        let verdict = classify(text, "claude", Some(now)).unwrap();
+        assert_eq!(verdict.reset_at, None);
     }
 
     #[test]

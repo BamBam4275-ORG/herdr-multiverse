@@ -2050,6 +2050,7 @@ pool = "codex:b"
                 pane_text: None,
                 project_root: None,
                 manual: true,
+                reset_at: None,
             },
         )
         .unwrap();

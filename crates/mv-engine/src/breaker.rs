@@ -8,7 +8,8 @@
 //! 3. Still within `reset_at`: a fresh gauge reading that would reopen the
 //!    pool surfaces as `gauge_would_reopen` on a **manual** trip (a human's
 //!    fence is never silently overridden) but actually closes an
-//!    **automatic** one.
+//!    **automatic** one, provided the reading is of the window its `kind`
+//!    names. A `budget` trip never closes this way.
 //! 4. Otherwise, a fresh exhausted gauge reading (`percent_left<=0`,
 //!    strictly newer than the entry's last recorded change) can open the
 //!    pool with no prior pane-banner trip at all.
@@ -53,6 +54,10 @@ pub const ESCALATION_RESET_WINDOW: time::Duration = time::Duration::minutes(30);
 /// the last step for any further trip within the window.
 pub const ESCALATION_STEPS_MINUTES: [i64; 3] = [5, 10, 15];
 
+/// The shortest fence a vendor's own stated reset can set: a "Retry in 0s."
+/// still has to outlast the dispatch that is about to read it.
+pub const MIN_STATED_RESET: time::Duration = time::Duration::minutes(1);
+
 /// A year far enough out that a `BUDGET` trip never auto-resets — a
 /// human-reset-only sentinel rather than a special-cased `Option`, so every
 /// other comparison (`now >= reset_at`) stays uniform.
@@ -93,14 +98,14 @@ impl BreakerKind {
 pub fn reset_for_kind(kind: BreakerKind, now: OffsetDateTime) -> OffsetDateTime {
     match kind {
         BreakerKind::Weekly => now + WEEKLY_COOLDOWN,
-        BreakerKind::Budget => budget_sentinel(now),
+        BreakerKind::Budget => BUDGET_SENTINEL,
         BreakerKind::Rolling => now + DEFAULT_COOLDOWN,
     }
 }
 
-fn budget_sentinel(now: OffsetDateTime) -> OffsetDateTime {
-    now.replace_year(NO_AUTOMATIC_RESET_YEAR).unwrap_or(now)
-}
+/// A fixed instant in [`NO_AUTOMATIC_RESET_YEAR`], never derived from "now":
+/// that year has no 29 February to move a leap day onto.
+const BUDGET_SENTINEL: OffsetDateTime = time::macros::datetime!(9999-01-01 00:00:00 UTC);
 
 /// The decision this module exists to make: is a pool open (fenced) or
 /// closed (available) right now, and why.
@@ -142,13 +147,64 @@ impl BreakerStatus {
 }
 
 /// A fresh quota reading, already parsed out of [`GaugeEntry`]'s raw
-/// strings — see [`gauge_reading_from_entry`].
+/// strings — see [`gauge_reading_from_entry`]. The top-level fields are the
+/// primary window.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GaugeReading {
     pub percent_left: f64,
     pub observed_at: OffsetDateTime,
     pub resets_at: Option<OffsetDateTime>,
     pub window_minutes: Option<u32>,
+    /// Which kind of trip the primary window can answer for.
+    pub window_kind: BreakerKind,
+    pub secondary: Option<GaugeWindow>,
+}
+
+/// One quota window of a [`GaugeReading`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GaugeWindow {
+    pub percent_left: f64,
+    pub observed_at: OffsetDateTime,
+    pub resets_at: Option<OffsetDateTime>,
+    pub window_minutes: Option<u32>,
+    pub window_kind: BreakerKind,
+}
+
+impl GaugeReading {
+    fn primary(&self) -> GaugeWindow {
+        GaugeWindow {
+            percent_left: self.percent_left,
+            observed_at: self.observed_at,
+            resets_at: self.resets_at,
+            window_minutes: self.window_minutes,
+            window_kind: self.window_kind,
+        }
+    }
+}
+
+/// Whether a stored gauge window is the weekly or the rolling one: by its
+/// stated length, else by its label, else `by_position` (a [`GaugeEntry`]'s
+/// secondary is the longer-period window). Grok's pane banner stores no
+/// label, and only ever states the weekly limit.
+fn gauge_window_kind(
+    minutes: Option<u32>,
+    label: Option<&str>,
+    vendor: Option<&str>,
+    by_position: BreakerKind,
+) -> BreakerKind {
+    if let Some(minutes) = minutes.filter(|minutes| *minutes > 0) {
+        return if time::Duration::minutes(minutes.into()) >= WEEKLY_COOLDOWN {
+            BreakerKind::Weekly
+        } else {
+            BreakerKind::Rolling
+        };
+    }
+    match label {
+        Some("weekly limit" | "weekly") => BreakerKind::Weekly,
+        Some("session limit" | "5h") => BreakerKind::Rolling,
+        _ if vendor == Some("grok") => BreakerKind::Weekly,
+        _ => by_position,
+    }
 }
 
 /// `limits.GAUGE_MAX_AGE`: how long a reset-less gauge reading stays
@@ -188,6 +244,25 @@ pub fn gauge_reading_from_entry(entry: &GaugeEntry) -> Option<GaugeReading> {
 }
 
 fn gauge_reading_from_entry_at(entry: &GaugeEntry, now: OffsetDateTime) -> Option<GaugeReading> {
+    let vendor = entry.vendor.as_deref();
+    let secondary = entry
+        .percent_left_secondary
+        .zip(crate::limits::secondary_observed_at(entry).and_then(parse_stored_timestamp))
+        .map(|(percent_left, observed_at)| GaugeWindow {
+            percent_left,
+            observed_at,
+            resets_at: entry
+                .resets_at_secondary
+                .as_deref()
+                .and_then(parse_stored_timestamp),
+            window_minutes: entry.window_minutes_secondary,
+            window_kind: gauge_window_kind(
+                entry.window_minutes_secondary,
+                entry.label_secondary.as_deref(),
+                vendor,
+                BreakerKind::Weekly,
+            ),
+        });
     let reading = GaugeReading {
         percent_left: entry.percent_left?,
         observed_at: entry
@@ -196,6 +271,13 @@ fn gauge_reading_from_entry_at(entry: &GaugeEntry, now: OffsetDateTime) -> Optio
             .and_then(parse_stored_timestamp)?,
         resets_at: entry.resets_at.as_deref().and_then(parse_stored_timestamp),
         window_minutes: entry.window_minutes,
+        window_kind: gauge_window_kind(
+            entry.window_minutes,
+            entry.label.as_deref(),
+            vendor,
+            BreakerKind::Rolling,
+        ),
+        secondary,
     };
     (!gauge_is_stale(
         reading.resets_at,
@@ -268,12 +350,59 @@ fn trip_from_gauge(
         rule: None,
         kind: Some(BreakerKind::Rolling.as_str().to_string()),
         vendor: None,
-        caller: Some("gauge exhausted".to_string()),
+        caller: Some(GAUGE_EXHAUSTED_CALLER.to_string()),
         evidence_path: None,
         manual: false,
         gauge_would_reopen: false,
         trial_task_id: None,
     })
+}
+
+/// The `caller` recorded on a trip that came from the gauge itself.
+const GAUGE_EXHAUSTED_CALLER: &str = "gauge exhausted";
+
+/// The gauge window that shows `entry`'s quota is back: positive, and
+/// observed after the entry last changed. A `budget` trip has none, since
+/// no quota window speaks for a spent budget. A `weekly` or `rolling` trip
+/// needs its own window, except one the gauge's primary window made
+/// ([`trip_from_gauge`] always records `rolling`), which that same window
+/// answers. A manual fence is only ever told what the primary shows, and an
+/// entry with no recorded kind has nothing better to go by.
+fn recovered_window(
+    entry: &BreakerEntry,
+    gauge: &GaugeReading,
+    now: OffsetDateTime,
+) -> Option<GaugeWindow> {
+    let primary = gauge.primary();
+    // A reading that would itself trip the pool never reopens it.
+    if primary.percent_left <= 0.0 {
+        return None;
+    }
+    let by_primary =
+        entry.manual == Some(true) || entry.caller.as_deref() == Some(GAUGE_EXHAUSTED_CALLER);
+    let window = match entry.kind.as_deref() {
+        _ if by_primary => primary,
+        Some("budget") => return None,
+        Some(kind @ ("weekly" | "rolling")) => [Some(primary), gauge.secondary]
+            .into_iter()
+            .flatten()
+            .find(|window| window.window_kind.as_str() == kind)?,
+        _ => primary,
+    };
+    let last_change_at = entry
+        .closed_at
+        .as_deref()
+        .or(entry.tripped_at.as_deref())
+        .and_then(parse_stored_timestamp);
+    (window.percent_left > 0.0
+        && last_change_at.is_none_or(|last| window.observed_at > last)
+        && !gauge_is_stale(
+            window.resets_at,
+            Some(window.observed_at),
+            window.window_minutes,
+            now,
+        ))
+    .then_some(window)
 }
 
 /// The pure FENCED/AVAILABLE decision for one pool. See the module doc for
@@ -330,11 +459,7 @@ pub fn read_status(
         return open_status_from_entry(entry, reset_at);
     }
 
-    let gauge_reopens = gauge.is_some_and(|g| {
-        g.percent_left > 0.0 && last_change_at.is_none_or(|last| g.observed_at > last)
-    });
-
-    if gauge_reopens {
+    if gauge.is_some_and(|g| recovered_window(entry, g, now).is_some()) {
         if manual {
             // Step 3: a human's fence is never silently overridden — it
             // only surfaces that a fresh reading would reopen it.
@@ -422,6 +547,7 @@ fn trial_claim_would_succeed(
     task_id: &str,
     token: &str,
     gauge: Option<&GaugeReading>,
+    is_pane_live: impl FnOnce(&str) -> bool,
 ) -> Result<(), ClaimRefused> {
     let status = read_status(Some(entry), gauge, now);
     if !status.half_open {
@@ -430,11 +556,16 @@ fn trial_claim_would_succeed(
     if owns_trial(entry, task_id, token) {
         return Ok(());
     }
+    // Same rule as `with_active_trial`: past the timeout, a live pane still
+    // holds the trial.
     let trial_active = entry
         .trial_claimed_at
         .as_deref()
         .and_then(parse_stored_timestamp)
-        .is_some_and(|claimed| now - claimed <= TRIAL_TIMEOUT);
+        .is_some_and(|claimed| {
+            now - claimed <= TRIAL_TIMEOUT
+                || entry.trial_pane_id.as_deref().is_some_and(is_pane_live)
+        });
     if trial_active && entry.trial_task_id.is_some() {
         return Err(ClaimRefused::AlreadyClaimed);
     }
@@ -443,7 +574,12 @@ fn trial_claim_would_succeed(
 
 /// Step: `claim_trial` only succeeds when the pool is currently half-open;
 /// an existing unexpired trial refuses any claimant except the exact same
-/// `(task_id, token)`.
+/// `(task_id, token)`. `is_pane_live` follows [`with_active_trial`]'s
+/// contract.
+///
+/// The store is read once before the lock is taken, so a refusal writes
+/// nothing and the liveness check (a Herdr call) never runs under the
+/// breaker lock.
 pub fn claim_trial(
     config_dir: &Path,
     pool: &str,
@@ -451,13 +587,32 @@ pub fn claim_trial(
     task_id: &str,
     token: &str,
     gauge: Option<&GaugeReading>,
+    is_pane_live: impl FnOnce(&str) -> bool,
 ) -> Result<Result<(), ClaimRefused>, breaker_store::StoreError> {
+    let seen = breaker_store::load(config_dir)?;
+    let Some(seen) = seen.get(pool) else {
+        return Ok(Err(ClaimRefused::NotHalfOpen));
+    };
+    if let Err(refused) = trial_claim_would_succeed(seen, now, task_id, token, gauge, is_pane_live)
+    {
+        return Ok(Err(refused));
+    }
     breaker_store::with_locked(config_dir, |map| {
-        let entry = map.entry(pool.to_string()).or_default();
-        trial_claim_would_succeed(entry, now, task_id, token, gauge)?;
+        let Some(entry) = map.get_mut(pool) else {
+            return Err(ClaimRefused::NotHalfOpen);
+        };
+        // The liveness answer above covers only the pane it was asked about;
+        // a pane bound since then counts as live.
+        trial_claim_would_succeed(entry, now, task_id, token, gauge, |pane| {
+            seen.trial_pane_id.as_deref() != Some(pane)
+        })?;
         if owns_trial(entry, task_id, token) {
             return Ok(());
         }
+        entry.trial_pane_id = None;
+        entry.trial_artifact_root = None;
+        entry.trial_project_root = None;
+        entry.trial_harness = None;
         entry.trial_task_id = Some(task_id.to_string());
         entry.trial_token = Some(token.to_string());
         entry.trial_claimed_at = Some(format_seconds_utc(now));
@@ -756,6 +911,10 @@ pub struct TripRequest<'a> {
     pub pane_text: Option<&'a str>,
     pub project_root: Option<&'a Path>,
     pub manual: bool,
+    /// The vendor's own stated reset time, when its text gave one. Held
+    /// between [`MIN_STATED_RESET`] and `kind`'s flat cooldown, and ignored
+    /// for an escalating rule, whose ladder already governs the wait.
+    pub reset_at: Option<OffsetDateTime>,
 }
 
 /// Why [`trip`] failed to record a trip.
@@ -770,7 +929,9 @@ pub enum TripError {
 }
 
 /// Trip `pool`'s breaker. `vendor == "local"` is refused outright — a local
-/// (e.g. Ollama) seat has nothing to fence behind a breaker.
+/// (e.g. Ollama) seat has nothing to fence behind a breaker. An automatic
+/// trip never replaces a running fence that only a human may lift (a manual
+/// or `budget` one); it returns that fence's status instead.
 pub fn trip(
     config_dir: &Path,
     pool: &str,
@@ -778,6 +939,34 @@ pub fn trip(
     req: TripRequest<'_>,
 ) -> Result<BreakerStatus, TripError> {
     trip_with_reset(config_dir, pool, now, req, None)
+}
+
+/// The reset time of a fence an automatic trip of `kind` must not replace: a
+/// manual one, or a `budget` one unless the new trip is `budget` too. Only
+/// while its reset is still ahead: `manual` alone also describes a half-open
+/// pool, where a failed trial must be able to trip the pool again.
+fn standing_human_fence(
+    entry: &BreakerEntry,
+    kind: BreakerKind,
+    now: OffsetDateTime,
+) -> Option<OffsetDateTime> {
+    let budget = BreakerKind::Budget;
+    let human_only = entry.manual == Some(true)
+        || (entry.kind.as_deref() == Some(budget.as_str()) && kind != budget);
+    if !human_only {
+        return None;
+    }
+    running_reset(entry, now)
+}
+
+/// When an entry that is still fenced on its own clock resets.
+fn running_reset(entry: &BreakerEntry, now: OffsetDateTime) -> Option<OffsetDateTime> {
+    entry
+        .reset_at
+        .as_deref()
+        .filter(|_| entry.open != Some(false))
+        .and_then(parse_stored_timestamp)
+        .filter(|reset_at| now < *reset_at)
 }
 
 fn trip_with_reset(
@@ -797,6 +986,12 @@ fn trip_with_reset(
     let escalating = is_escalating_rule(req.rule);
     let status = breaker_store::with_locked(config_dir, |map| {
         let prior = map.get(pool);
+        if let Some((prior, reset_at)) = prior
+            .filter(|_| !req.manual)
+            .and_then(|prior| Some((prior, standing_human_fence(prior, req.kind, now)?)))
+        {
+            return open_status_from_entry(prior, reset_at);
+        }
         let (reset_at, trip_count, last_tripped_at) = if escalating {
             let prior_count = prior.and_then(|e| e.trip_count).unwrap_or(0);
             let prior_last = prior
@@ -809,7 +1004,16 @@ fn trip_with_reset(
                 Some(now),
             )
         } else {
-            (reset_for_kind(req.kind, now), None, None)
+            let flat = reset_for_kind(req.kind, now);
+            let reset_at = req.reset_at.map_or(flat, |stated| {
+                // A brief throttle does not cut short a longer fence that is
+                // already running.
+                prior
+                    .and_then(|prior| running_reset(prior, now))
+                    .map_or(stated, |running| running.max(stated))
+                    .clamp(now + MIN_STATED_RESET, flat)
+            });
+            (reset_at, None, None)
         };
 
         let reset_at = reset_override.unwrap_or(reset_at);
@@ -918,12 +1122,6 @@ pub fn pool_status_persisting(
         );
     };
 
-    let last_change_at = entry
-        .closed_at
-        .as_deref()
-        .or(entry.tripped_at.as_deref())
-        .and_then(parse_stored_timestamp);
-
     if entry.open == Some(false) {
         return trip_from_gauge_persisting(
             state_dir,
@@ -969,11 +1167,8 @@ pub fn pool_status_persisting(
         return Ok(open_status_from_entry(entry, reset_at));
     }
 
-    let gauge_reopens = gauge.is_some_and(|g| {
-        g.percent_left > 0.0 && last_change_at.is_none_or(|last| g.observed_at > last)
-    });
-
-    if !gauge_reopens {
+    let recovered = gauge.and_then(|g| recovered_window(entry, &g, now));
+    if recovered.is_none() {
         return Ok(open_status_from_entry(entry, reset_at));
     }
 
@@ -1013,7 +1208,10 @@ fn close_automatic(
         current.open = Some(false);
         current.closed_at = Some(format_seconds_utc(now));
         current.close_reason = Some(reason.to_string());
-        if let Some(resets_at) = gauge.and_then(|g| g.resets_at) {
+        if let Some(resets_at) = gauge
+            .and_then(|g| recovered_window(expected, g, now))
+            .and_then(|window| window.resets_at)
+        {
             current.reset_at = Some(format_seconds_utc(resets_at));
         }
         true
@@ -1080,7 +1278,7 @@ fn trip_from_gauge_persisting(
                 reset_at: Some(format_seconds_utc(reset_at)),
                 vendor,
                 kind: Some(BreakerKind::Rolling.as_str().to_string()),
-                caller: Some("gauge exhausted".to_string()),
+                caller: Some(GAUGE_EXHAUSTED_CALLER.to_string()),
                 ..Default::default()
             },
         );
@@ -1202,6 +1400,7 @@ pub fn manual_trip(
             pane_text: None,
             project_root: None,
             manual: true,
+            reset_at: None,
         },
         reset,
     )?)
@@ -1344,11 +1543,16 @@ where
         let token = token
             .map(str::to_string)
             .unwrap_or_else(generate_trial_token);
-        Ok(
-            trial_claim_would_succeed(entry, self.clock.wall_now, task_id, &token, gauge.as_ref())
-                .ok()
-                .map(|()| token),
+        Ok(trial_claim_would_succeed(
+            entry,
+            self.clock.wall_now,
+            task_id,
+            &token,
+            gauge.as_ref(),
+            &self.is_pane_live,
         )
+        .ok()
+        .map(|()| token))
     }
 
     fn status_with_persistence(
@@ -1490,6 +1694,7 @@ where
             task_id,
             &token,
             gauge.as_ref(),
+            &self.is_pane_live,
         ) {
             Ok(Ok(())) => Ok(Some(token)),
             Ok(Err(_)) => Ok(None),
@@ -1830,12 +2035,16 @@ mod tests {
                 observed_at: now - time::Duration::minutes(5),
                 resets_at: Some(now - time::Duration::minutes(1)),
                 window_minutes: None,
+                window_kind: BreakerKind::Rolling,
+                secondary: None,
             },
             GaugeReading {
                 percent_left: 0.0,
                 observed_at: now - time::Duration::hours(6),
                 resets_at: Some(now + time::Duration::hours(2)),
                 window_minutes: None,
+                window_kind: BreakerKind::Rolling,
+                secondary: None,
             },
             gauge(0.0, now - time::Duration::hours(7)),
         ];
@@ -2226,6 +2435,8 @@ mod tests {
             observed_at,
             resets_at: None,
             window_minutes: None,
+            window_kind: BreakerKind::Rolling,
+            secondary: None,
         }
     }
 
@@ -2439,6 +2650,7 @@ mod tests {
                 pane_text: None,
                 project_root: None,
                 manual: false,
+                reset_at: None,
             },
         );
         assert!(matches!(result, Err(TripError::LocalVendor)));
@@ -2454,6 +2666,7 @@ mod tests {
             pane_text: text,
             project_root: root,
             manual: false,
+            reset_at: None,
         }
     }
 
@@ -2647,6 +2860,7 @@ mod tests {
                 pane_text: None,
                 project_root: None,
                 manual: false,
+                reset_at: None,
             },
         )
         .unwrap();
@@ -2673,6 +2887,7 @@ mod tests {
                 pane_text: None,
                 project_root: None,
                 manual: true,
+                reset_at: None,
             },
         )
         .unwrap();
@@ -2704,11 +2919,21 @@ mod tests {
                 pane_text: None,
                 project_root: None,
                 manual: false,
+                reset_at: None,
             },
         )
         .unwrap();
         // Not manual, so never half-open: claim must refuse.
-        let result = claim_trial(dir.path(), "chatgpt", now, "task-1", "token-1", None).unwrap();
+        let result = claim_trial(
+            dir.path(),
+            "chatgpt",
+            now,
+            "task-1",
+            "token-1",
+            None,
+            |_| false,
+        )
+        .unwrap();
         assert_eq!(result, Err(ClaimRefused::NotHalfOpen));
     }
 
@@ -2729,6 +2954,7 @@ mod tests {
                 pane_text: None,
                 project_root: None,
                 manual: true,
+                reset_at: None,
             },
         )
         .unwrap();
@@ -2740,14 +2966,41 @@ mod tests {
         .unwrap();
         let now = trip_time + time::Duration::hours(1);
 
-        let first = claim_trial(dir.path(), "chatgpt", now, "task-1", "token-1", None).unwrap();
+        let first = claim_trial(
+            dir.path(),
+            "chatgpt",
+            now,
+            "task-1",
+            "token-1",
+            None,
+            |_| false,
+        )
+        .unwrap();
         assert_eq!(first, Ok(()));
 
-        let second = claim_trial(dir.path(), "chatgpt", now, "task-2", "token-2", None).unwrap();
+        let second = claim_trial(
+            dir.path(),
+            "chatgpt",
+            now,
+            "task-2",
+            "token-2",
+            None,
+            |_| false,
+        )
+        .unwrap();
         assert_eq!(second, Err(ClaimRefused::AlreadyClaimed));
 
         // The same (task_id, token) re-claiming is idempotent, not refused.
-        let same = claim_trial(dir.path(), "chatgpt", now, "task-1", "token-1", None).unwrap();
+        let same = claim_trial(
+            dir.path(),
+            "chatgpt",
+            now,
+            "task-1",
+            "token-1",
+            None,
+            |_| false,
+        )
+        .unwrap();
         assert_eq!(same, Ok(()));
     }
 
@@ -2906,6 +3159,7 @@ mod tests {
                 pane_text: None,
                 project_root: None,
                 manual: true,
+                reset_at: None,
             },
         )
         .unwrap();
@@ -2949,6 +3203,7 @@ mod tests {
                 pane_text: None,
                 project_root: None,
                 manual: true,
+                reset_at: None,
             },
         )
         .unwrap();
@@ -3010,6 +3265,7 @@ mod tests {
                 pane_text: None,
                 project_root: None,
                 manual: false,
+                reset_at: None,
             },
         )
         .unwrap();
@@ -3223,6 +3479,7 @@ mod tests {
                 pane_text: None,
                 project_root: None,
                 manual: true,
+                reset_at: None,
             },
         )
         .unwrap();
@@ -3345,6 +3602,7 @@ mod tests {
             "20261102-builder-bbbbbb",
             "held-token",
             None,
+            |_| false,
         )
         .unwrap();
         assert_eq!(wrote, Ok(()));
@@ -3404,6 +3662,7 @@ mod tests {
                 "20261102-builder-aaaaaa",
                 "owned-token",
                 None,
+                |_| false,
             )
             .unwrap(),
             Ok(())
@@ -3418,5 +3677,386 @@ mod tests {
             Some("owned-token")
         );
         assert_eq!(file_hashes(config_dir.path()), before);
+    }
+
+    fn stored_entry(kind: Option<&str>, now: OffsetDateTime) -> BreakerEntry {
+        BreakerEntry {
+            tripped_at: Some(format_seconds_utc(now - time::Duration::hours(2))),
+            reset_at: Some(format_seconds_utc(now + time::Duration::hours(3))),
+            vendor: Some("claude".into()),
+            kind: kind.map(str::to_string),
+            caller: Some("dispatch".into()),
+            ..Default::default()
+        }
+    }
+
+    /// A stored gauge read five minutes ago, one `(percent_left, label)`
+    /// per window.
+    fn two_window_gauge(
+        vendor: &str,
+        primary: (f64, Option<&str>),
+        secondary: Option<(f64, Option<&str>)>,
+        now: OffsetDateTime,
+    ) -> GaugeEntry {
+        GaugeEntry {
+            vendor: Some(vendor.into()),
+            percent_left: Some(primary.0),
+            label: primary.1.map(str::to_string),
+            observed_at: Some(format_seconds_utc(now - time::Duration::minutes(5))),
+            percent_left_secondary: secondary.map(|(left, _)| left),
+            label_secondary: secondary.and_then(|(_, label)| label.map(str::to_string)),
+            ..Default::default()
+        }
+    }
+
+    // Revert: drop trip_with_reset's standing_human_fence check and the
+    // rolling banner replaces the week-long manual fence.
+    #[test]
+    fn automatic_trip_keeps_a_running_manual_fence() {
+        let dir = mv_core::test_support::private_tempdir();
+        manual_trip(dir.path(), "pool", "codex", Some("weekly"), None).unwrap();
+        breaker_store::with_locked(dir.path(), |map| {
+            map.get_mut("pool").unwrap().trial_task_id = Some("earlier-trial".into());
+        })
+        .unwrap();
+        let before = breaker_store::load(dir.path()).unwrap();
+        let now = OffsetDateTime::now_utc();
+        let status = trip(dir.path(), "pool", now, evidence_request(None, None)).unwrap();
+        assert!(status.open && status.manual);
+        assert_eq!(status.kind.as_deref(), Some("weekly"));
+        assert_eq!(breaker_store::load(dir.path()).unwrap(), before);
+
+        // A person can still replace their own fence.
+        let replaced = manual_trip(dir.path(), "pool", "codex", Some("budget"), None).unwrap();
+        assert_eq!(replaced.kind.as_deref(), Some("budget"));
+    }
+
+    // Revert: test the manual flag alone in standing_human_fence and the
+    // failed trial leaves the pool half-open instead of fencing it again.
+    #[test]
+    fn automatic_trip_replaces_a_half_open_manual_fence_after_a_failed_trial() {
+        let dir = mv_core::test_support::private_tempdir();
+        let trip_time = datetime!(2026-11-02 06:00:00 UTC);
+        open_manual_pool_past_reset(dir.path(), "pool", trip_time);
+        let now = trip_time + time::Duration::hours(1);
+        claim_trial(dir.path(), "pool", now, "task", "token", None, |_| false)
+            .unwrap()
+            .unwrap();
+        trip(dir.path(), "pool", now, evidence_request(None, None)).unwrap();
+        let stored = &breaker_store::load(dir.path()).unwrap()["pool"];
+        assert_eq!(stored.manual, None);
+        assert_eq!(stored.trial_task_id, None);
+        let status = read_status(Some(stored), None, now);
+        assert!(status.open && !status.half_open);
+        assert_eq!(status.reset_at, Some(now + DEFAULT_COOLDOWN));
+    }
+
+    // Revert: drop the budget half of standing_human_fence and a rolling
+    // banner turns the budget fence into one that closes in five hours.
+    #[test]
+    fn automatic_rolling_trip_keeps_an_automatic_budget_fence() {
+        let dir = mv_core::test_support::private_tempdir();
+        let now = datetime!(2026-11-02 12:00:00 UTC);
+        let budget = TripRequest {
+            kind: BreakerKind::Budget,
+            rule: "",
+            ..evidence_request(None, None)
+        };
+        trip(dir.path(), "pool", now, budget).unwrap();
+        let before = breaker_store::load(dir.path()).unwrap();
+        let later = now + time::Duration::minutes(1);
+        let status = trip(dir.path(), "pool", later, evidence_request(None, None)).unwrap();
+        assert_eq!(status.kind.as_deref(), Some("budget"));
+        assert_eq!(breaker_store::load(dir.path()).unwrap(), before);
+    }
+
+    // Revert: ignore TripRequest::reset_at and every case below reads five
+    // hours; drop the clamp and the first and last cases escape its bounds.
+    #[test]
+    fn trip_honours_the_vendors_stated_reset_within_bounds() {
+        let now = datetime!(2026-11-02 12:00:00 UTC);
+        for (stated, expected) in [
+            (Some(time::Duration::seconds(8)), MIN_STATED_RESET),
+            (Some(-time::Duration::hours(1)), MIN_STATED_RESET),
+            (
+                Some(time::Duration::minutes(20)),
+                time::Duration::minutes(20),
+            ),
+            (Some(time::Duration::days(30)), DEFAULT_COOLDOWN),
+            (None, DEFAULT_COOLDOWN),
+        ] {
+            let dir = mv_core::test_support::private_tempdir();
+            let request = TripRequest {
+                rule: "claude_rate_limit_error",
+                reset_at: stated.map(|wait| now + wait),
+                ..evidence_request(None, None)
+            };
+            let status = trip(dir.path(), "pool", now, request).unwrap();
+            assert_eq!(status.reset_at, Some(now + expected), "{stated:?}");
+            let stored = &breaker_store::load(dir.path()).unwrap()["pool"];
+            assert_eq!(
+                stored.reset_at.as_deref().and_then(parse_stored_timestamp),
+                Some(now + expected)
+            );
+        }
+    }
+
+    // Revert: use the stated reset without looking at the running fence and
+    // a "Retry in 8s" reopens a pool that was out for another two hours.
+    #[test]
+    fn a_stated_reset_never_shortens_a_longer_running_fence() {
+        let dir = mv_core::test_support::private_tempdir();
+        let now = datetime!(2026-11-02 12:00:00 UTC);
+        trip(dir.path(), "pool", now, evidence_request(None, None)).unwrap();
+        let later = now + time::Duration::hours(3);
+        let request = TripRequest {
+            rule: "claude_rate_limit_error",
+            reset_at: Some(later + time::Duration::seconds(8)),
+            ..evidence_request(None, None)
+        };
+        let status = trip(dir.path(), "pool", later, request).unwrap();
+        assert_eq!(status.reset_at, Some(now + DEFAULT_COOLDOWN));
+    }
+
+    // Revert: let a stated reset override the ladder and the second and
+    // third trips stay at codex's five-minute floor.
+    #[test]
+    fn a_stated_reset_does_not_flatten_the_escalation_ladder() {
+        let dir = mv_core::test_support::private_tempdir();
+        let mut now = datetime!(2026-11-02 12:00:00 UTC);
+        for minutes in ESCALATION_STEPS_MINUTES {
+            let request = TripRequest {
+                rule: "codex_retry_limit_exceeded",
+                reset_at: Some(now + crate::limits::CODEX_RETRY_COOLDOWN),
+                ..evidence_request(None, None)
+            };
+            let status = trip(dir.path(), "pool", now, request).unwrap();
+            assert_eq!(
+                status.reset_at,
+                Some(now + time::Duration::minutes(minutes))
+            );
+            now += time::Duration::minutes(minutes);
+        }
+    }
+
+    // Revert: drop the budget arm of recovered_window and both the pure and
+    // the persisting reader close the fence on a healthy gauge.
+    #[test]
+    fn a_healthy_gauge_never_closes_an_automatic_budget_trip() {
+        let dir = mv_core::test_support::private_tempdir();
+        let now = OffsetDateTime::now_utc();
+        let entry = BreakerEntry {
+            reset_at: Some(format_seconds_utc(BUDGET_SENTINEL)),
+            ..stored_entry(Some("budget"), now)
+        };
+        breaker_store::save(dir.path(), &BreakerMap::from([("pool".into(), entry)])).unwrap();
+        let gauge = two_window_gauge("codex", (90.0, None), Some((90.0, None)), now);
+        mv_state::gauge::save(
+            dir.path(),
+            &mv_state::gauge::GaugeMap::from([("pool".into(), gauge)]),
+        )
+        .unwrap();
+        let before = breaker_store::load(dir.path()).unwrap();
+        assert!(pool_status(dir.path(), "pool").unwrap().open);
+        assert!(pool_status_persisting(dir.path(), "pool").unwrap().open);
+        assert_eq!(breaker_store::load(dir.path()).unwrap(), before);
+    }
+
+    // Revert: judge a weekly trip by the primary window and the first case
+    // closes on a healthy five-hour window with no weekly quota left.
+    #[test]
+    fn a_weekly_trip_reopens_only_on_its_weekly_window() {
+        let now = datetime!(2026-11-02 12:00:00 UTC);
+        let entry = stored_entry(Some("weekly"), now);
+        for (gauge, open) in [
+            (
+                two_window_gauge("codex", (80.0, None), Some((0.0, None)), now),
+                true,
+            ),
+            (two_window_gauge("codex", (80.0, None), None, now), true),
+            (
+                two_window_gauge("codex", (80.0, None), Some((40.0, None)), now),
+                false,
+            ),
+            // Grok's banner carries no label but is always the weekly limit.
+            (two_window_gauge("grok", (40.0, None), None, now), false),
+        ] {
+            let reading = gauge_reading_from_entry_at(&gauge, now).unwrap();
+            let status = read_status(Some(&entry), Some(&reading), now);
+            assert_eq!(status.open, open, "{gauge:?}");
+        }
+    }
+
+    // Revert: judge a rolling trip by the primary window and Claude's weekly
+    // headline closes a fence its session window is still holding.
+    #[test]
+    fn a_rolling_trip_reopens_only_on_its_rolling_window() {
+        let now = datetime!(2026-11-02 12:00:00 UTC);
+        let entry = stored_entry(Some("rolling"), now);
+        let weekly = (80.0, Some("weekly limit"));
+        let session = |left| Some((left, Some("session limit")));
+        for (gauge, open) in [
+            (two_window_gauge("claude", weekly, session(0.0), now), true),
+            (two_window_gauge("claude", weekly, None, now), true),
+            (
+                two_window_gauge("claude", weekly, session(60.0), now),
+                false,
+            ),
+            (two_window_gauge("codex", (80.0, None), None, now), false),
+        ] {
+            let reading = gauge_reading_from_entry_at(&gauge, now).unwrap();
+            let status = read_status(Some(&entry), Some(&reading), now);
+            assert_eq!(status.open, open, "{gauge:?}");
+        }
+
+        // The matching window is held to its own observation time.
+        let mut gauge = two_window_gauge("claude", weekly, session(60.0), now);
+        gauge.extra.insert(
+            "observed_at_secondary".into(),
+            format_seconds_utc(now - time::Duration::hours(3)).into(),
+        );
+        let reading = gauge_reading_from_entry_at(&gauge, now).unwrap();
+        assert!(read_status(Some(&entry), Some(&reading), now).open);
+    }
+
+    // Revert: drop the "gauge exhausted" case from recovered_window. The
+    // trip is stored as rolling, so a weekly primary could never reopen it.
+    #[test]
+    fn a_gauge_exhausted_trip_reopens_on_the_window_that_tripped_it() {
+        let now = datetime!(2026-11-02 12:00:00 UTC);
+        let entry = BreakerEntry {
+            caller: Some(GAUGE_EXHAUSTED_CALLER.into()),
+            ..stored_entry(Some("rolling"), now)
+        };
+        for (left, open) in [(30.0, false), (0.0, true)] {
+            let gauge = two_window_gauge(
+                "claude",
+                (left, Some("weekly limit")),
+                Some((60.0, Some("session limit"))),
+                now,
+            );
+            let reading = gauge_reading_from_entry_at(&gauge, now).unwrap();
+            let status = read_status(Some(&entry), Some(&reading), now);
+            assert_eq!(status.open, open, "{left}");
+        }
+    }
+
+    // Revert: derive the sentinel with now.replace_year and a budget trip on
+    // a leap day resets at the moment it is made.
+    #[test]
+    fn a_budget_trip_on_a_leap_day_still_never_resets() {
+        let dir = mv_core::test_support::private_tempdir();
+        let now = datetime!(2028-02-29 12:00:00 UTC);
+        let budget = TripRequest {
+            kind: BreakerKind::Budget,
+            ..evidence_request(None, None)
+        };
+        let status = trip(dir.path(), "pool", now, budget).unwrap();
+        assert_eq!(
+            status.reset_at.map(OffsetDateTime::year),
+            Some(NO_AUTOMATIC_RESET_YEAR)
+        );
+        let map = breaker_store::load(dir.path()).unwrap();
+        assert!(read_status(map.get("pool"), None, now + time::Duration::days(400)).open);
+    }
+
+    // Revert: stop clearing the bound fields in claim_trial and the new
+    // trial inherits the dead one's pane, roots and harness.
+    #[test]
+    fn a_new_trial_claim_drops_the_previous_trials_bindings() {
+        let dir = mv_core::test_support::private_tempdir();
+        let trip_time = datetime!(2026-11-02 06:00:00 UTC);
+        open_manual_pool_past_reset(dir.path(), "pool", trip_time);
+        let first = trip_time + time::Duration::hours(1);
+        claim_trial(dir.path(), "pool", first, "old", "old-token", None, |_| {
+            false
+        })
+        .unwrap()
+        .unwrap();
+        assert!(bind_trial(
+            dir.path(),
+            "pool",
+            "old",
+            "old-token",
+            "w1:p1",
+            Some("/artifacts"),
+            Some("/project"),
+            Some("codex"),
+        )
+        .unwrap());
+
+        let later = first + TRIAL_TIMEOUT + time::Duration::minutes(1);
+        claim_trial(dir.path(), "pool", later, "new", "new-token", None, |_| {
+            false
+        })
+        .unwrap()
+        .unwrap();
+        let stored = &breaker_store::load(dir.path()).unwrap()["pool"];
+        assert!(owns_trial(stored, "new", "new-token"));
+        assert_eq!(stored.trial_claimed_at, Some(format_seconds_utc(later)));
+        assert_eq!(stored.trial_pane_id, None);
+        assert_eq!(stored.trial_artifact_root, None);
+        assert_eq!(stored.trial_project_root, None);
+        assert_eq!(stored.trial_harness, None);
+    }
+
+    // Revert: go back to map.entry(..).or_default() under the lock and the
+    // refused claim leaves an empty entry, and a store file, behind.
+    #[test]
+    fn a_refused_trial_claim_writes_nothing() {
+        let dir = mv_core::test_support::private_tempdir();
+        let now = datetime!(2026-11-02 12:00:00 UTC);
+        let refused = claim_trial(dir.path(), "pool", now, "task", "token", None, |_| false);
+        assert_eq!(refused.unwrap(), Err(ClaimRefused::NotHalfOpen));
+        assert!(!breaker_store::store_path(dir.path()).exists());
+    }
+
+    // Revert: judge an old claim by its age alone and a second dispatch
+    // takes over a trial whose pane is still running.
+    #[test]
+    fn a_trial_past_its_timeout_is_still_held_while_its_pane_is_live() {
+        use super::selector::BreakerQuery;
+        let dir = mv_core::test_support::private_tempdir();
+        let trip_time = datetime!(2026-11-02 06:00:00 UTC);
+        open_manual_pool_past_reset(dir.path(), "pool", trip_time);
+        let first = trip_time + time::Duration::hours(1);
+        claim_trial(dir.path(), "pool", first, "old", "old-token", None, |_| {
+            false
+        })
+        .unwrap()
+        .unwrap();
+        assert!(bind_trial(
+            dir.path(),
+            "pool",
+            "old",
+            "old-token",
+            "w1:p1",
+            None,
+            None,
+            None
+        )
+        .unwrap());
+        let before = breaker_store::load(dir.path()).unwrap();
+        let query = |live: bool| StoreBreakerQuery {
+            config_dir: dir.path(),
+            clock: ClockBridge {
+                wall_now: first + TRIAL_TIMEOUT + time::Duration::minutes(1),
+                instant_now: Instant::now(),
+            },
+            gauge_for_pool: |_: &str| None,
+            is_pane_live: move |pane: &str| live && pane == "w1:p1",
+        };
+        assert_eq!(query(true).claim_trial("pool", "new", None).unwrap(), None);
+        assert_eq!(
+            query(true)
+                .preview_claim_trial("pool", "new", None)
+                .unwrap(),
+            None
+        );
+        assert_eq!(breaker_store::load(dir.path()).unwrap(), before);
+        assert!(query(false)
+            .claim_trial("pool", "new", None)
+            .unwrap()
+            .is_some());
     }
 }
