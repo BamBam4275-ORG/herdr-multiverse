@@ -55,9 +55,55 @@ messages. Keep its command and deny list outside the repository.
    It checks versions, builds the platform archives, and publishes the
    GitHub Release. Wait for publication before installing from the tag.
 
+4. After publication, install that tag on the operator Mac with one
+   idempotent command (see [Post-release local install](#post-release-local-install)):
+
+   ```sh
+   sh scripts/release/install-local.sh --link <symlink> vX.Y.Z
+   ```
+
 The release commit and tag belong to this repository. The separate public
 checkout and `v<version>-source` marker are retired. Preserve the history
 rooted at the cutover root on every later push.
+
+## Post-release local install
+
+`scripts/release/install-local.sh` is the cold-start-capable local install
+after a GitHub Release is published. `--link` (or `MULTIVERSE_LINK`) is
+required and must be an absolute symlink path; there is no default machine
+path in the repository. `--dry-run` prints the actions and writes nothing.
+`--help` prints usage.
+
+```sh
+sh scripts/release/install-local.sh --dry-run --link <symlink> vX.Y.Z
+sh scripts/release/install-local.sh --link <symlink> vX.Y.Z
+# or: MULTIVERSE_LINK=<symlink> sh scripts/release/install-local.sh vX.Y.Z
+```
+
+The script:
+
+1. Waits until no `multiverse sweep --tick` process is running (timeout
+   `MULTIVERSE_SWEEP_WAIT_SECONDS`, default 120).
+2. Runs `herdr plugin install BamBam4275-ORG/herdr-multiverse --ref vX.Y.Z --yes`,
+   retrying up to 3 attempts on transient git fetch errors (for example
+   `invalid index-pack output`).
+3. Selects the newest
+   `$HOME/.config/herdr/plugins/github-installations/multiverse-*/*/checkout/bin/multiverse`
+   by mtime (`MULTIVERSE_INSTALL_ROOT` overrides that github-installations
+   directory).
+4. Verifies that binary's `--version` reports `X.Y.Z`; otherwise it fails.
+5. Atomically re-points `--link` at that binary (`ln -s` to a temporary
+   name in the same directory, then `mv`).
+6. Runs `<link> timer refresh`.
+7. Deletes older install directories under the `multiverse-*` tree, keeping
+   the one just installed and the previous one (rollback). It never deletes
+   the current link target, and it prints each path it removes.
+8. Prints `installed X.Y.Z -> <link>` (exit 0) or a clear error (exit 1).
+
+Re-running the same version is a no-op after the version check: it does
+not call `herdr plugin install` again, and it does not rewrite the
+symlink or prune. `HERDR_BIN_PATH` overrides `herdr` (default `herdr`).
+POSIX sh only. Offline regressions: `python3 -B scripts/release/test_install_local.py`.
 
 ## Host-held release signing
 

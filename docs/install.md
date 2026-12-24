@@ -388,7 +388,27 @@ echo "$TAG"
 The `git ls-remote` form skips pre-release tags, but it can also see a tag
 whose release is still being built. If the install below cannot download
 the release archive, wait for that tag to appear on the releases page
-before retrying. Reinstall from that tag, then check the version:
+before retrying.
+
+After the GitHub Release for that tag is published, one command does the
+post-release local install: it waits for any `multiverse sweep --tick` to
+finish, installs the tag, verifies `--version`, atomically re-points
+`--link`, refreshes host timers, and keeps the new checkout plus one
+previous for rollback. `--link` (or `MULTIVERSE_LINK`) is required and
+must be an absolute symlink path; there is no default machine path.
+`--dry-run` prints the actions and writes nothing. Re-running the same
+version is a no-op after the version check. See
+[Post-release local install](../scripts/release/README.md#post-release-local-install).
+
+```sh
+sh scripts/release/install-local.sh --link "$(command -v multiverse)" "$TAG"
+```
+
+On a cold start with no `multiverse` on `PATH` yet, pass an explicit
+absolute symlink path instead of `command -v`. The command prints
+`installed X.Y.Z -> <link>` on success.
+
+The same steps by hand, if you cannot run the script:
 
 ```sh
 herdr plugin install BamBam4275-ORG/herdr-multiverse --ref "$TAG" --yes
