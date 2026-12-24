@@ -1417,7 +1417,7 @@ const LANE_ENV_SNAPSHOT_DIR: &str = "lane-env";
 
 /// A snapshot this old was left by a dispatch process that died before
 /// [`LaneEnvSnapshot`]'s own removal ran; a live launch releases its
-/// snapshot within one start attempt, far sooner than this.
+/// snapshot when its prompt phase ends, far sooner than this.
 const LANE_ENV_SNAPSHOT_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 
 /// A private copy of exactly the bytes [`snapshot_lane_env_file`] validated,
@@ -5848,10 +5848,12 @@ struct RealDrainHost {
     history_warnings: BTreeSet<String>,
 }
 
-/// A drained ticket started and countable, waiting for its prompt.
-struct DrainStarted {
+/// A drained ticket whose seat is reserved: `D` is the dispatch waiting for
+/// its agent ([`runner::ReservedDispatch`]), then for its prompt
+/// ([`runner::StartedDispatch`]).
+struct DrainPending<D> {
     store: RealDispatchStore,
-    started: runner::StartedDispatch,
+    dispatch: D,
     commits: Vec<String>,
 }
 
@@ -6011,7 +6013,8 @@ impl RealDrainHost {
 }
 
 impl mv_engine::queue::DrainHost for RealDrainHost {
-    type Started = DrainStarted;
+    type Reserved = DrainPending<runner::ReservedDispatch>;
+    type Started = DrainPending<runner::StartedDispatch>;
 
     fn blocked(&mut self) -> Option<String> {
         if mv_state::halt::read_halt_state(&self.state_dir).halted {
@@ -6132,7 +6135,7 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
     fn start(
         &mut self,
         ticket: &mv_state::queue_store::Ticket,
-    ) -> mv_engine::queue::StartOutcome<DrainStarted> {
+    ) -> mv_engine::queue::StartOutcome<Self::Reserved> {
         use mv_engine::queue::StartOutcome;
         if let Some(reason) = self.unconfigured_project_reason(ticket) {
             return StartOutcome::Skip(reason);
@@ -6208,25 +6211,17 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
             }
         };
         let mut herdr = runner::ProcessHerdr;
-        let timing = runner::Timing::for_host();
-        match runner::start_dispatch_at(
+        match runner::reserve_dispatch_at(
             &mut store,
             &mut herdr,
             &placement,
-            &timing,
             runner::FleetLock::AlreadyHeld,
         ) {
-            Ok(started) => {
-                if ticket.pool == "fleet" {
-                    self.started_this_drain
-                        .push((ticket.task_id.clone(), ticket.project.clone()));
-                }
-                StartOutcome::Started(DrainStarted {
-                    store,
-                    started,
-                    commits: request.commits,
-                })
-            }
+            Ok(dispatch) => StartOutcome::Reserved(DrainPending {
+                store,
+                dispatch,
+                commits: request.commits,
+            }),
             Err(error) => match routing_log_names_task_checked(&project_root, &ticket.task_id) {
                 // Recorded failed-to-start: the id is spent, so is the ticket.
                 Some(true) => StartOutcome::Drop(format!(
@@ -6262,10 +6257,39 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
         }
     }
 
-    fn finish(&mut self, pending: DrainStarted) -> Result<String, String> {
-        let DrainStarted {
+    fn launch(
+        &mut self,
+        ticket: &mv_state::queue_store::Ticket,
+        reserved: Self::Reserved,
+    ) -> Result<Self::Started, String> {
+        let DrainPending {
             mut store,
-            started,
+            dispatch,
+            commits,
+        } = reserved;
+        let started = runner::launch_reserved(
+            &mut store,
+            &mut runner::ProcessHerdr,
+            dispatch,
+            &runner::Timing::for_host(),
+            runner::FleetLock::Acquire,
+        )
+        .map_err(|error| format!("failed to start: {}", compact_reason(&error.to_string())))?;
+        if ticket.pool == "fleet" {
+            self.started_this_drain
+                .push((ticket.task_id.clone(), ticket.project.clone()));
+        }
+        Ok(DrainPending {
+            store,
+            dispatch: started,
+            commits,
+        })
+    }
+
+    fn finish(&mut self, pending: Self::Started) -> Result<String, String> {
+        let DrainPending {
+            mut store,
+            dispatch: started,
             commits,
         } = pending;
         let mut herdr = runner::ProcessHerdr;
@@ -7807,9 +7831,10 @@ fn supersede_collision_predecessor(
     // ready, and with a forward `state_change_seq`, is still not durable
     // identity across a Herdr restart that reissues this exact
     // deterministic name into a recycled pane id —
-    // `RealDispatchStore::unfinished_agent_names` is empty in this port,
-    // so uniqueness at mint time is only the live `agent list`
-    // (`runner::unique_agent_name`). The pane's own label
+    // `RealDispatchStore::unfinished_agent_names` reserves a name only
+    // until its agent has started, so after that uniqueness at mint time is
+    // only the live `agent list` (`runner::unique_agent_name`). The pane's
+    // own label
     // (`runner::pane_rename` always ends it with the dispatching task's
     // own id) and, when the predecessor has its own worktree, the live
     // `agent get` cwd are both dispatch-unique in a way the name alone is
@@ -8647,13 +8672,6 @@ impl DispatchStore for RealDispatchStore {
         })
     }
 
-    /// Best-effort in-flight reservation: Python also folds a routing
-    /// log's own not-yet-resolved dispatches into this set
-    /// (`runner.py:2464`), which this adapter does not — `mv_engine::
-    /// runner::dispatch` already unions whatever this returns with a live
-    /// `agent list`, so an empty set here only means one less layer of
-    /// protection against naming a brand-new agent the same as one whose
-    /// pane has not shown up in that listing yet, not an incorrect one.
     fn unique_agent_name(
         &self,
         _base: &str,
@@ -8674,8 +8692,22 @@ impl DispatchStore for RealDispatchStore {
         )
     }
 
+    /// This project's dispatches with no `event=started` and no outcome
+    /// yet. Their agents start outside the fleet lock, so the live
+    /// `agent list` the runner adds to this set may not show them. One
+    /// project is enough: every name carries its project's short name.
+    /// A dispatch that died before it started keeps its name reserved
+    /// until its outcome is recorded; the next one takes a numbered name.
     fn unfinished_agent_names(&mut self) -> Result<HashSet<String>, RunnerError> {
-        Ok(HashSet::new())
+        let tasks = mv_state::tasks::sweep_tasks_checked(&self.project_root)
+            .map_err(|error| RunnerError::Refused(error.to_string()))?;
+        Ok(tasks
+            .into_iter()
+            .filter(|task| {
+                !task.recorded && task.file_status.is_none() && task.started_at.is_none()
+            })
+            .filter_map(|task| task.agent)
+            .collect())
     }
 
     /// `role=` is this task's own current name (task `20261102-fixer-e1e2c3`:
@@ -12380,6 +12412,66 @@ review_scope = "repo"
             .parse()
             .unwrap();
         assert_eq!(calls, 1, "admission must not retry agent list");
+    }
+
+    /// An agent starts outside the fleet lock, so Herdr may not list it yet
+    /// when the next dispatch mints a name. Revert: return an empty set and
+    /// both dispatches get the same agent name.
+    #[test]
+    fn unfinished_agent_names_reserves_a_dispatch_whose_agent_is_still_starting() {
+        let guard = StateDirEnvGuard::new();
+        let dir = mv_core::test_support::private_tempdir();
+        let root = dir.path().canonicalize().unwrap();
+        let project = root.join("demo");
+        init_git_project(&project);
+        let dispatched = |task: &str, agent: &str| {
+            format!(
+                "2026-12-24T00:00:00+00:00\tevent=dispatch\ttask={task}\tproject=demo\t\
+                 role=scout\taccount=seat-a\tpool=codex:a\toutcome=chain-primary\t\
+                 reason=\tagent={agent}\tbranch=main\n"
+            )
+        };
+        write_routing_log(
+            &project,
+            &format!(
+                "{}{}{}\
+                 2026-12-24T00:01:00+00:00\tevent=started\ttask=20261224-scout-bbbbbb\tpane=w1:p2\n\
+                 2026-12-24T00:01:00+00:00\tevent=result\ttask=20261224-scout-cccccc\tstatus=failed\n",
+                dispatched("20261224-scout-aaaaaa", "demo-scou-sa"),
+                dispatched("20261224-scout-bbbbbb", "demo-scou-running"),
+                dispatched("20261224-scout-cccccc", "demo-scou-over"),
+            ),
+        );
+        let config_path = write_grant_test_config(
+            &root,
+            3,
+            &format!(
+                "[projects.demo]\npath = '{}'\n[projects.demo.chains]\nscout = [\"seat-a\"]\n",
+                project.display()
+            ),
+            "",
+        );
+        let config = load_config(Some(config_path.to_str().unwrap())).unwrap();
+        let account = config.accounts["seat-a"].clone();
+        let mut store = RealDispatchStore::for_seat(
+            config,
+            guard._dir.path().to_path_buf(),
+            "demo".into(),
+            project,
+            Role::Scout,
+            account,
+            "gpt-test".into(),
+            "20261224-scout-dddddd".into(),
+            "work".into(),
+            "test".into(),
+            false,
+        );
+        let taken = store.unfinished_agent_names().unwrap();
+        assert_eq!(taken, HashSet::from(["demo-scou-sa".to_string()]));
+        assert_eq!(
+            store.unique_agent_name("demo-scou-sa", &taken).unwrap(),
+            "demo-scou-sa-2"
+        );
     }
 
     const EMPTY_AGENT_LIST: &str = r#"printf '%s' '{"result":{"agents":[]}}'"#;

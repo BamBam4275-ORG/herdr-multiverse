@@ -22,9 +22,10 @@
 //! queued ticket. It runs from `multiverse sweep` (bare and `--tick`,
 //! under `sweep.lock`) and `multiverse tasks --reconcile` — never from a
 //! read-only command — and holds the fleet `dispatch.lock`, then
-//! `queue.lock`, while it re-counts, picks, and starts. The rules it
-//! applies live here; the start itself, which needs the dispatch command's
-//! own store, is a [`DrainHost`].
+//! `queue.lock`, while it re-counts, picks, and reserves the ticket's seat.
+//! The agent starts after both are released. The rules it applies live
+//! here; the start itself, which needs the dispatch command's own store, is
+//! a [`DrainHost`].
 //!
 //! [`list_view`] (slice 4, §2.10-§2.11) is the lock-free roll-up
 //! `multiverse queue` prints: wait, skip reason, ETA, and
@@ -267,9 +268,9 @@ pub enum Probe {
 /// What [`DrainHost::start`] did with one ticket.
 #[derive(Debug)]
 pub enum StartOutcome<S> {
-    /// The agent is started and countable (`event=dispatch` and its pane
-    /// recorded); only its prompt is left, for [`DrainHost::finish`].
-    Started(S),
+    /// The seat is reserved and countable (`event=dispatch` and its pane
+    /// recorded); its agent is left to start, for [`DrainHost::launch`].
+    Reserved(S),
     /// Nothing was recorded; leave it queued.
     Skip(String),
     /// The ticket can never start (or its id is already recorded); remove it.
@@ -278,9 +279,12 @@ pub enum StartOutcome<S> {
 
 /// The fleet the drain starts work on: the dispatch command's own start
 /// path, its live counts, and its config. [`drain`] calls
-/// [`DrainHost::blocked`] before any lock, then every other method except
-/// [`DrainHost::finish`] while holding `dispatch.lock` then `queue.lock`.
+/// [`DrainHost::blocked`] before any lock, [`DrainHost::launch`] and
+/// [`DrainHost::finish`] after both are released, and every other method
+/// while holding `dispatch.lock` then `queue.lock`.
 pub trait DrainHost {
+    /// A ticket whose seat is reserved, waiting for its agent to start.
+    type Reserved;
     /// A started ticket waiting for its prompt.
     type Started;
     /// Why nothing may start at all right now (a fleet halt, Herdr
@@ -305,10 +309,20 @@ pub trait DrainHost {
     /// Whether the fleet has no free worker slot, counted as admission
     /// counts them and including workers this drain already started.
     fn at_fleet_capacity(&mut self) -> bool;
-    /// Admit and start `ticket` from its frozen brief and request, under
-    /// the caller's fleet lock (`FleetLock::AlreadyHeld`).
-    fn start(&mut self, ticket: &Ticket) -> StartOutcome<Self::Started>;
-    /// After both locks are released: deliver the started ticket's prompt.
+    /// Admit `ticket` from its frozen brief and request and reserve its
+    /// seat, under the caller's fleet lock (`FleetLock::AlreadyHeld`). It
+    /// must not wait for the agent: that can take minutes, and every other
+    /// dispatch gives up on these locks after 30 seconds.
+    fn start(&mut self, ticket: &Ticket) -> StartOutcome<Self::Reserved>;
+    /// After both locks are released: start the reserved ticket's agent.
+    /// `Err` is why it never started (the dispatch is already recorded
+    /// failed-to-start, which releases the seat).
+    fn launch(
+        &mut self,
+        ticket: &Ticket,
+        reserved: Self::Reserved,
+    ) -> Result<Self::Started, String>;
+    /// After [`Self::launch`]: deliver the started ticket's prompt.
     /// `Ok` is a one-line summary of where it runs; `Err` why the prompt
     /// failed (the dispatch is already recorded failed-to-start).
     fn finish(&mut self, started: Self::Started) -> Result<String, String>;
@@ -351,7 +365,7 @@ pub struct DrainReport {
     /// pre-lock [`DrainHost::blocked`] check).
     pub blocked: Option<String>,
     pub started: Vec<DrainedStart>,
-    /// Removed without starting.
+    /// Removed without starting, or because the agent never started.
     pub dropped: Vec<DrainedTicket>,
     /// Left queued.
     pub skipped: Vec<DrainedTicket>,
@@ -381,13 +395,15 @@ pub struct DrainReport {
 ///   (workers started earlier in this drain count), without blocking
 ///   `own:` tickets.
 ///
-/// A started ticket is removed under `queue.lock` before the locks are
-/// released, then prompted; a failed removal is retried once, and a ticket
-/// still left behind is dropped as [`ALREADY_STARTED`] by the next drain
-/// rather than started twice. Rounds repeat until nothing is ready, the
-/// fleet is at cap, or [`DrainHost::begin_round`] blocks. A ticket skipped
-/// or dropped once is not retried in the same drain, so the walk is
-/// bounded by the queue's length.
+/// The picked ticket's seat is reserved and the ticket removed before the
+/// locks are released; its agent is then started and prompted with neither
+/// held. An agent that never starts is reported as a dropped ticket. A
+/// failed removal is retried once, and a ticket still left behind is
+/// dropped as [`ALREADY_STARTED`] by the next drain rather than started
+/// twice. Rounds repeat until nothing is ready, the fleet is at cap, or
+/// [`DrainHost::begin_round`] blocks. A ticket skipped or dropped once is
+/// not retried in the same drain, so the walk is bounded by the queue's
+/// length.
 pub fn drain<H: DrainHost>(
     store: &QueueStore,
     settings: DrainSettings,
@@ -425,9 +441,24 @@ pub fn drain<H: DrainHost>(
                 )
             })?
         };
-        let Some((ticket, started)) = picked else {
+        let Some((ticket, reserved)) = picked else {
             return Ok(report);
         };
+        let started = match host.launch(&ticket, reserved) {
+            Ok(started) => started,
+            Err(reason) => {
+                record(
+                    store,
+                    &mut report,
+                    &ticket,
+                    TelemetryKind::Drop,
+                    Some(&reason),
+                );
+                report.dropped.push(DrainedTicket::new(&ticket, reason));
+                continue;
+            }
+        };
+        record(store, &mut report, &ticket, TelemetryKind::Start, None);
         let outcome = host.finish(started);
         last_started = Some(ticket.project.clone());
         report.started.push(DrainedStart {
@@ -439,8 +470,9 @@ pub fn drain<H: DrainHost>(
 }
 
 /// One drain round, under both locks: [`DrainHost::begin_round`], probe
-/// every unsettled ticket, pick one by [`choose`], and start it. `None`
-/// when nothing is ready or the round is blocked.
+/// every unsettled ticket, pick one by [`choose`], reserve its seat, and
+/// remove it from the queue. `None` when nothing is ready or the round is
+/// blocked.
 fn start_next<H: DrainHost>(
     store: &QueueStore,
     settings: DrainSettings,
@@ -448,7 +480,7 @@ fn start_next<H: DrainHost>(
     settled: &mut HashSet<String>,
     last_started: Option<&str>,
     report: &mut DrainReport,
-) -> Result<Option<(Ticket, H::Started)>, StoreError> {
+) -> Result<Option<(Ticket, H::Reserved)>, StoreError> {
     // Once per `start_next` call (one round / one lock hold), not each
     // inner Skip/Drop retry: occupancy did not change, and a second
     // listing would hold `dispatch.lock` for another Herdr round trip.
@@ -562,10 +594,10 @@ fn start_next<H: DrainHost>(
         }
         let ticket = ready.remove(index);
         match host.start(&ticket) {
-            StartOutcome::Started(started) => {
+            StartOutcome::Reserved(reserved) => {
                 settled.insert(ticket.task_id.clone());
-                // The worker is running whatever happens here, so its prompt
-                // is still delivered: never return early with it unsent.
+                // The seat is taken whatever happens here, so its agent is
+                // still started: never return early and strand it.
                 if let Err(error) = store
                     .cancel(&ticket.task_id)
                     .or_else(|_| store.cancel(&ticket.task_id))
@@ -576,15 +608,7 @@ fn start_next<H: DrainHost>(
                         ticket.task_id
                     ));
                 }
-                telemetry(
-                    store,
-                    &mut previous,
-                    report,
-                    &ticket,
-                    TelemetryKind::Start,
-                    None,
-                );
-                return Ok(Some((ticket, started)));
+                return Ok(Some((ticket, reserved)));
             }
             StartOutcome::Skip(reason) => {
                 skip(store, &mut previous, settled, report, &ticket, reason)
@@ -683,6 +707,20 @@ fn telemetry(
     {
         return;
     }
+    if let Some(event) = record(store, report, ticket, event, reason) {
+        previous.push(event);
+    }
+}
+
+/// Append one telemetry line for `ticket` and return it, or warn in
+/// `report`. Needs no lock held: the append takes `queue.lock` itself.
+fn record(
+    store: &QueueStore,
+    report: &mut DrainReport,
+    ticket: &Ticket,
+    event: TelemetryKind,
+    reason: Option<&str>,
+) -> Option<TelemetryEvent> {
     let now = mv_core::time::now_utc();
     let wait_seconds = mv_core::time::parse_flexible(&ticket.enqueued_at)
         .map(|at| (now - at).whole_seconds().max(0) as u64)
@@ -693,13 +731,16 @@ fn telemetry(
         project: ticket.project.clone(),
         event,
         wait_seconds,
-        reason: reason.map(str::to_string),
+        reason: reason.map(|reason| first_line(reason).to_string()),
     };
     match store.append_telemetry(&event) {
-        Ok(()) => previous.push(event),
-        Err(error) => report
-            .warnings
-            .push(format!("dispatch queue telemetry: {error}")),
+        Ok(()) => Some(event),
+        Err(error) => {
+            report
+                .warnings
+                .push(format!("dispatch queue telemetry: {error}"));
+            None
+        }
     }
 }
 
@@ -1205,9 +1246,39 @@ mod tests {
         history_errors: HashMap<String, String>,
         /// A refusal at final admission after a ready probe.
         start_skips: HashMap<String, String>,
+        /// Per-ticket failures of the agent start after a reservation.
+        launch_failures: HashMap<String, String>,
+        /// State directory whose locks each [`DrainHost::launch`] and
+        /// [`DrainHost::finish`] probes into `locks_free`.
+        probe_locks: Option<std::path::PathBuf>,
+        locks_free: Vec<bool>,
+    }
+
+    impl FakeHost {
+        /// Whether another process could take both drain locks right now.
+        /// Probed from a second thread: the lock is reentrant within one.
+        fn probe_locks(&mut self) {
+            let Some(state_dir) = self.probe_locks.clone() else {
+                return;
+            };
+            let free = std::thread::spawn(move || {
+                [
+                    mv_state::grant_store::lock_path(&state_dir),
+                    mv_state::queue_store::lock_path(&state_dir),
+                ]
+                .iter()
+                .all(|path| {
+                    mv_core::lock::acquire(path, "probe", std::time::Duration::ZERO).is_ok()
+                })
+            })
+            .join()
+            .unwrap();
+            self.locks_free.push(free);
+        }
     }
 
     impl DrainHost for FakeHost {
+        type Reserved = String;
         type Started = String;
         fn blocked(&mut self) -> Option<String> {
             self.blocked.clone()
@@ -1248,9 +1319,17 @@ mod tests {
             if ticket.pool == "fleet" {
                 *self.workers.entry(ticket.project.clone()).or_default() += 1;
             }
-            StartOutcome::Started(ticket.task_id.clone())
+            StartOutcome::Reserved(ticket.task_id.clone())
+        }
+        fn launch(&mut self, ticket: &Ticket, reserved: String) -> Result<String, String> {
+            self.probe_locks();
+            match self.launch_failures.get(&ticket.task_id) {
+                Some(reason) => Err(reason.clone()),
+                None => Ok(reserved),
+            }
         }
         fn finish(&mut self, started: String) -> Result<String, String> {
+            self.probe_locks();
             Ok(format!("prompted {started}"))
         }
     }
@@ -1713,6 +1792,75 @@ mod tests {
                     && line.contains(reason)
             }),
             "{telemetry}"
+        );
+    }
+
+    /// Revert: start the agent inside the locked round and the launch
+    /// probe finds `dispatch.lock` and `queue.lock` held.
+    #[test]
+    fn a_drained_ticket_starts_its_agent_with_neither_lock_held() {
+        let dir = mv_core::test_support::private_tempdir();
+        let root = dir.path().canonicalize().unwrap();
+        let store = QueueStore::new(&root);
+        queued(&store, "20261224-builder-aaaaaa", "alpha", "fleet");
+        let mut host = FakeHost {
+            room: 1,
+            probe_locks: Some(root.clone()),
+            ..FakeHost::default()
+        };
+        let report = drain(&store, settings(), &mut host).unwrap();
+        assert_eq!(report.started.len(), 1, "{report:?}");
+        assert_eq!(host.locks_free, [true, true], "launch, then finish");
+    }
+
+    /// Revert: record the start at reservation, or end the drain on a
+    /// failed launch, and the telemetry or the second ticket is wrong.
+    #[test]
+    fn a_failed_launch_is_dropped_and_later_tickets_still_start() {
+        let dir = mv_core::test_support::private_tempdir();
+        let root = dir.path().canonicalize().unwrap();
+        let store = QueueStore::new(&root);
+        let failing = "20261224-builder-aaaaaa";
+        let healthy = "20261224-builder-bbbbbb";
+        queued(&store, failing, "alpha", "fleet");
+        queued(&store, healthy, "beta", "fleet");
+        let reason = "failed to start: never detected";
+        let mut host = FakeHost {
+            room: 3,
+            launch_failures: HashMap::from([(failing.into(), reason.into())]),
+            ..FakeHost::default()
+        };
+        let report = drain(&store, settings(), &mut host).unwrap();
+        assert_eq!(host.started, [failing, healthy], "each reserved once");
+        assert!(waiting(&store).is_empty());
+        assert_eq!(
+            report.dropped,
+            [DrainedTicket {
+                task_id: failing.to_string(),
+                project: "alpha".to_string(),
+                reason: reason.to_string(),
+            }]
+        );
+        assert_eq!(report.started.len(), 1, "{report:?}");
+        assert_eq!(report.started[0].task_id, healthy);
+        let events: Vec<_> = store
+            .read_telemetry_checked()
+            .unwrap()
+            .events
+            .into_iter()
+            .filter(|event| event.event != TelemetryKind::Enqueue)
+            .map(|event| (event.task_id, event.event, event.reason))
+            .collect();
+        assert_eq!(
+            events,
+            [
+                (
+                    failing.to_string(),
+                    TelemetryKind::Drop,
+                    Some(reason.to_string())
+                ),
+                (healthy.to_string(), TelemetryKind::Start, None),
+            ]
         );
     }
 
