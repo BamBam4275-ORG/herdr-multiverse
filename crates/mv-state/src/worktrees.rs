@@ -5128,11 +5128,14 @@ impl Worktrees {
 
     /// Build an allowlist-only overlay in an owner-only temporary directory.
     /// The repository's extend settings and rules can never replace defaults.
+    /// Always read from the `trunk` commit: a lane must not supply the
+    /// allowlist for its own scan, so its edits are only reported here and
+    /// take effect once they have been merged.
     fn gitleaks_config(
         &self,
         secrets: &SecretsScan,
         trunk: &str,
-        branch: &str,
+        tip: &str,
         messages: &mut Vec<String>,
     ) -> Result<Option<tempfile::TempDir>> {
         let path = Path::new(&secrets.allowlist);
@@ -5145,24 +5148,11 @@ impl Worktrees {
                 "gitleaks allowlist must be a project-relative file path".into(),
             ));
         }
-        let lane = self.allowlist_at(branch, &secrets.allowlist)?;
-        let base = git(&self.project, &["merge-base", trunk, branch], None)?;
+        let lane = self.allowlist_at(tip, &secrets.allowlist)?;
+        let base = git(&self.project, &["merge-base", trunk, tip], None)?;
         let changed = lane != self.allowlist_at(base.trim(), &secrets.allowlist)?;
-        let (source, content) = if let Some(content) = lane {
-            ("lane tip", Some(content))
-        } else {
-            let root_path = guarded_path(&self.project, path, true)?;
-            match fs::read_to_string(&root_path) {
-                Ok(content) => ("project root", Some(content)),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => ("none", None),
-                Err(error) => {
-                    return Err(WorktreeError::Refused(format!(
-                        "cannot read project root gitleaks allowlist {:?}: {error}",
-                        secrets.allowlist
-                    )))
-                }
-            }
-        };
+        let content = self.allowlist_at(trunk, &secrets.allowlist)?;
+        let source = if content.is_some() { "trunk" } else { "none" };
         messages.push(format!(
             "{}gitleaks allowlist source: {source} ({:?}); lane changed: {}{}",
             if changed { "WARNING: " } else { "" },
@@ -5234,25 +5224,27 @@ impl Worktrees {
         Ok(Some(dir))
     }
 
-    /// Scan every lane commit with `<trunk>..<lane>`, including secrets
+    /// Scan every lane commit with `<trunk>..<tip>`, including secrets
     /// removed by a later commit: merging preserves that earlier history,
     /// so scanning only a squashed diff would miss secrets still pushed.
     /// A temporary config imports only global allowlists and always extends
     /// the scanner's built-in rules. Its directory is removed on every return.
+    /// Inline `gitleaks:allow` comments are ignored: the lane wrote them.
     fn run_gitleaks(
         &self,
         secrets: &SecretsScan,
         trunk: &str,
-        branch: &str,
+        tip: &str,
         messages: &mut Vec<String>,
     ) -> std::result::Result<Option<Vec<u8>>, ScanError> {
         let config = self
-            .gitleaks_config(secrets, trunk, branch, messages)
+            .gitleaks_config(secrets, trunk, tip, messages)
             .map_err(|error| ScanError::Failed(error.to_string()))?;
         let mut args = vec![
             "git".to_string(),
-            format!("--log-opts={trunk}..{branch}"),
+            format!("--log-opts={trunk}..{tip}"),
             "--redact".to_string(),
+            "--ignore-gitleaks-allow".to_string(),
             "--exit-code".to_string(),
             "1".to_string(),
         ];
@@ -5269,7 +5261,7 @@ impl Worktrees {
         )
     }
 
-    /// `trufflehog git file://<root> --since-commit <trunk> --branch <lane>
+    /// `trufflehog git file://<root> --since-commit <trunk> --branch <tip>
     /// --only-verified --fail --json`. Invoked only when `[secrets_scan]
     /// trufflehog` is explicitly configured; if it cannot be run
     /// (`ScanError::Missing`), [`Self::merge`] enforces `[secrets_scan]
@@ -5288,7 +5280,7 @@ impl Worktrees {
         &self,
         trufflehog: &str,
         trunk: &str,
-        branch: &str,
+        tip: &str,
     ) -> std::result::Result<Option<Vec<u8>>, ScanError> {
         let args = vec![
             "git".to_string(),
@@ -5296,7 +5288,7 @@ impl Worktrees {
             "--since-commit".to_string(),
             trunk.to_string(),
             "--branch".to_string(),
-            branch.to_string(),
+            tip.to_string(),
             "--only-verified".to_string(),
             "--fail".to_string(),
             "--json".to_string(),
@@ -5346,6 +5338,11 @@ impl Worktrees {
     /// `git merge --abort` before returning, so a conflicting lane never
     /// leaves the checkout mid-merge for the next caller to trip over.
     ///
+    /// The lane tip is resolved once, and that commit is what gets scanned
+    /// and merged. A scan can run for a long time, so every check above is
+    /// repeated under the worktree lock after it, and the merge is refused
+    /// if HEAD or the lane branch has moved since.
+    ///
     /// Every successful merge (ff or no-ff) records the landed lane tip at
     /// `refs/multiverse/merged/<lane-task-id>` so a later lane-diff
     /// recovery can find it after the branch is deleted. When `task` names
@@ -5377,18 +5374,15 @@ impl Worktrees {
         })?;
         let lane = self.lane(&owner, false)?;
         self.registered(&lane)?;
-        self.newest_outcome_done(&lane)?;
-        self.clean(&lane, false, true, &[])
-            .map_err(|error| name_cwd_holders(&self.project, &lane.path, error))?;
-        self.refuse_unrescued_ignored(&lane, regenerable)?;
+        self.refuse_unready_lane(&lane, regenerable)?;
 
         let branch = lane.branch.clone();
-        let trunk = git(&self.project, &["rev-parse", "--verify", "HEAD"], None)?
-            .trim()
-            .to_string();
+        let branch_ref = format!("refs/heads/{branch}");
+        let trunk = self.commit_at("HEAD")?;
+        let tip = self.commit_at(&branch_ref)?;
 
         let mut warnings = Vec::new();
-        let scan = self.run_gitleaks(secrets, &trunk, &branch, &mut warnings);
+        let scan = self.run_gitleaks(secrets, &trunk, &tip, &mut warnings);
         let scan_context = warnings.join("\n");
         match scan {
             Ok(Some(findings)) => {
@@ -5423,7 +5417,7 @@ impl Worktrees {
         }
 
         if let Some(trufflehog) = &secrets.trufflehog {
-            match self.run_trufflehog(trufflehog, &trunk, &branch) {
+            match self.run_trufflehog(trufflehog, &trunk, &tip) {
                 Ok(Some(findings)) => {
                     let evidence = self.write_secrets_evidence(task, "trufflehog", &findings)?;
                     return Err(MergeError::Refused(format!(
@@ -5455,33 +5449,35 @@ impl Worktrees {
             }
         }
 
-        let tip = git(&self.project, &["rev-parse", "--verify", &branch], None)?
-            .trim()
-            .to_string();
-        let message = format!("Merge lane {owner}");
-        let can_ff = mode == ProjectMerge::Ff && is_ancestor(&self.project, "HEAD", &branch);
         let _lock = lock(&self.project)?;
+        self.refuse_if_trunk_mid_merge()?;
+        for (name, revision, scanned) in [
+            ("HEAD", "HEAD", &trunk),
+            (branch.as_str(), branch_ref.as_str(), &tip),
+        ] {
+            let now = self.commit_at(revision)?;
+            if now != *scanned {
+                return Err(MergeError::Refused(format!(
+                    "{name} moved from {scanned} to {now} while {task} was being scanned; \
+                     nothing was merged, retry to scan the current commits"
+                )));
+            }
+        }
+        self.refuse_unready_lane(&lane, regenerable)?;
+
+        let message = format!("Merge lane {owner}");
+        let can_ff = mode == ProjectMerge::Ff && is_ancestor(&self.project, "HEAD", &tip);
         let merge_result = if can_ff {
-            git(&self.project, &["merge", "--ff-only", &branch], None)
+            git(&self.project, &["merge", "--ff-only", &tip], None)
         } else {
             git(
                 &self.project,
-                &["merge", "--no-ff", "--no-edit", "-m", &message, &branch],
+                &["merge", "--no-ff", "--no-edit", "-m", &message, &tip],
                 None,
             )
         };
         if let Err(error) = merge_result {
-            let conflicts = conflicting_paths(&self.project).unwrap_or_default();
-            let _ = git(&self.project, &["merge", "--abort"], None);
-            return Err(MergeError::Refused(if conflicts.is_empty() {
-                format!("merge of {task} failed and was aborted: {error}")
-            } else {
-                format!(
-                    "merge of {task} conflicted on {} and was aborted; resolve the \
-                     conflict in the lane and retry",
-                    conflicts.join(", ")
-                )
-            }));
+            return Err(self.abort_lane_merge(task, &tip, &error));
         }
         record_merged_tips(&self.project, task, &owner, &tip)?;
         let sha = git(&self.project, &["rev-parse", "--verify", "HEAD"], None)?
@@ -5491,6 +5487,51 @@ impl Worktrees {
             sha,
             branch,
             warnings,
+        })
+    }
+
+    /// The full sha of the commit `revision` names in the project checkout.
+    fn commit_at(&self, revision: &str) -> Result<String> {
+        let sha = git(&self.project, &["rev-parse", "--verify", revision], None)?;
+        Ok(sha.trim().to_string())
+    }
+
+    /// The lane's own half of [`Self::merge`]'s gate: recorded `done`,
+    /// clean, and holding no unrescued ignored file.
+    fn refuse_unready_lane(&self, lane: &Lane, regenerable: &[String]) -> Result<()> {
+        self.newest_outcome_done(lane)?;
+        self.clean(lane, false, true, &[])
+            .map_err(|error| name_cwd_holders(&self.project, &lane.path, error))?;
+        self.refuse_unrescued_ignored(lane, regenerable)
+    }
+
+    /// Cleans up after [`Self::merge`]'s own `git merge` of `tip` failed
+    /// with `error`, and says what happened. Aborts only a merge of `tip`:
+    /// any other `MERGE_HEAD` belongs to someone who started a merge in
+    /// this checkout meanwhile, and aborting it would discard their
+    /// conflict resolution.
+    fn abort_lane_merge(&self, task: &str, tip: &str, error: &WorktreeError) -> MergeError {
+        let merging = self.merge_head().unwrap_or_default();
+        if let Some(other) = merging.as_deref().filter(|head| *head != tip) {
+            return MergeError::Refused(format!(
+                "merge of {task} failed: {error}; {} is in the middle of another merge \
+                 (MERGE_HEAD is {other}), which was left alone",
+                self.project.display()
+            ));
+        }
+        let mut conflicts = Vec::new();
+        if merging.is_some() {
+            conflicts = conflicting_paths(&self.project).unwrap_or_default();
+            let _ = git(&self.project, &["merge", "--abort"], None);
+        }
+        MergeError::Refused(if conflicts.is_empty() {
+            format!("merge of {task} failed and was aborted: {error}")
+        } else {
+            format!(
+                "merge of {task} conflicted on {} and was aborted; resolve the \
+                 conflict in the lane and retry",
+                conflicts.join(", ")
+            )
         })
     }
 
@@ -5659,6 +5700,21 @@ impl Worktrees {
         )))
     }
 
+    /// What `MERGE_HEAD` holds in the project checkout, `None` when no
+    /// merge is in progress.
+    fn merge_head(&self) -> Result<Option<String>> {
+        let path = git(
+            &self.project,
+            &["rev-parse", "--git-path", "MERGE_HEAD"],
+            None,
+        )?;
+        match fs::read_to_string(self.project.join(path.trim())) {
+            Ok(head) => Ok(Some(head.trim().to_string())),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Refuses before touching anything when this checkout is already
     /// mid-merge: `MERGE_HEAD` present from an earlier `git merge` that
     /// crashed or still needs resolving, or `git` reporting unmerged
@@ -5668,12 +5724,7 @@ impl Worktrees {
     /// ("you have not concluded your merge") that names no path and
     /// leaves the stuck state exactly as unresolved as it found it.
     fn refuse_if_trunk_mid_merge(&self) -> Result<()> {
-        let merge_head = git(
-            &self.project,
-            &["rev-parse", "--git-path", "MERGE_HEAD"],
-            None,
-        )?;
-        if self.project.join(merge_head.trim()).try_exists()? {
+        if self.merge_head()?.is_some() {
             return Err(WorktreeError::Refused(format!(
                 "{proj} already has a merge in progress (MERGE_HEAD is present); \
                  run `git -C {proj} status` to inspect it, then resolve and commit \
@@ -15461,7 +15512,7 @@ exit {exit_code}
     }
 
     #[test]
-    fn merge_gitleaks_lane_deletion_uses_project_root_and_reports_change() {
+    fn merge_gitleaks_lane_deletion_uses_trunk_and_reports_change() {
         let scanner = RecordingGitleaks::new(0);
         let repo = TempRepo::new();
         commit_allowlist(&repo.0, "[allowlist]\npaths = ['fixtures/.*']\n");
@@ -15476,7 +15527,7 @@ exit {exit_code}
             scanner.config()["allowlist"]["paths"][0].as_str(),
             Some("fixtures/.*")
         );
-        assert!(result.warnings[0].contains("source: project root"));
+        assert!(result.warnings[0].contains("source: trunk"));
         assert!(result.warnings[0].contains("lane changed: yes"));
     }
 
@@ -15495,7 +15546,7 @@ commits = ['0000000000000000000000000000000000000000']
 regexTarget = "line"
 condition = "OR"
 "#;
-        fs::write(repo.0.join(".gitleaks.toml"), content).unwrap();
+        commit_allowlist(&repo.0, content);
         let result = store
             .merge("task", &secrets_scan_with(Path::new("gitleaks")), &[])
             .unwrap();
@@ -15503,7 +15554,7 @@ condition = "OR"
         let config = scanner.config();
         assert_eq!(config["allowlist"], original["allowlist"]);
         assert_eq!(config.len(), 2);
-        assert!(result.warnings[0].contains("source: project root"));
+        assert!(result.warnings[0].contains("source: trunk"));
         assert!(result.warnings[0].contains("lane changed: no"));
     }
 
@@ -15539,43 +15590,54 @@ regex = "unused"
                 line.contains("WARNING: dropped repository gitleaks rule") && line.contains(id)
             }));
         }
-        assert!(result.warnings[0].contains("source: lane tip"));
+        assert!(result.warnings[0].contains("source: trunk"));
         assert!(result.warnings[0].contains("lane changed: no"));
     }
 
+    /// Finding A4: an allow-everything file the lane commits is reported,
+    /// never applied, and inline allow comments are switched off.
     #[test]
-    fn merge_gitleaks_uses_lane_added_allowlist_and_reports_change() {
+    fn merge_gitleaks_ignores_a_lane_added_allowlist_and_reports_change() {
         let scanner = RecordingGitleaks::new(0);
         let repo = TempRepo::new();
         let store = repo.store();
         let lane = done_lane(&store, "task");
-        commit_allowlist(&lane.path, "[[allowlists]]\npaths = ['lane-fixtures/.*']\n");
-        // A malformed checkout copy must not override the committed lane file.
-        fs::write(repo.0.join(".gitleaks.toml"), "invalid = [").unwrap();
-        let trunk = git(&repo.0, &["rev-parse", "HEAD"], None).unwrap();
-        let mut messages = Vec::new();
-        let overlay = store
-            .gitleaks_config(
-                &secrets_scan_with(Path::new("gitleaks")),
-                trunk.trim(),
-                &lane.branch,
-                &mut messages,
-            )
-            .unwrap();
-        assert!(messages[0].contains("source: lane tip"));
-        drop(overlay);
-        // Leave the project checkout ready for git to add the lane's file.
-        fs::remove_file(repo.0.join(".gitleaks.toml")).unwrap();
+        commit_allowlist(&lane.path, "[allowlist]\npaths = ['.*']\n");
         let result = store
             .merge("task", &secrets_scan_with(Path::new("gitleaks")), &[])
             .unwrap();
-        assert_eq!(
-            scanner.config()["allowlists"][0]["paths"][0].as_str(),
-            Some("lane-fixtures/.*")
+        let args = scanner.read("args");
+        assert!(!args.lines().any(|arg| arg == "--config"), "{args}");
+        assert!(
+            args.lines().any(|arg| arg == "--ignore-gitleaks-allow"),
+            "{args}"
         );
         assert!(result.warnings[0].contains("WARNING:"));
-        assert!(result.warnings[0].contains("source: lane tip"));
+        assert!(result.warnings[0].contains("source: none"));
         assert!(result.warnings[0].contains("lane changed: yes"));
+    }
+
+    /// Finding A4: trunk means its commit, not whatever is lying in the
+    /// checkout.
+    #[test]
+    fn merge_gitleaks_reads_the_committed_trunk_allowlist_not_the_checkout() {
+        let scanner = RecordingGitleaks::new(0);
+        let repo = TempRepo::new();
+        commit_allowlist(&repo.0, "[allowlist]\npaths = ['committed/.*']\n");
+        let store = repo.store();
+        done_lane(&store, "task");
+        fs::write(
+            repo.0.join(".gitleaks.toml"),
+            "[allowlist]\npaths = ['.*']\n",
+        )
+        .unwrap();
+        store
+            .merge("task", &secrets_scan_with(Path::new("gitleaks")), &[])
+            .unwrap();
+        assert_eq!(
+            scanner.config()["allowlist"]["paths"][0].as_str(),
+            Some("committed/.*")
+        );
     }
 
     #[test]
@@ -15609,7 +15671,7 @@ regex = "unused"
     }
 
     #[test]
-    fn merge_gitleaks_uses_lane_edit_and_does_not_attribute_trunk_edits_to_lane() {
+    fn merge_gitleaks_ignores_lane_edit_and_does_not_attribute_trunk_edits_to_lane() {
         let scanner = RecordingGitleaks::new(0);
         let repo = TempRepo::new();
         commit_allowlist(&repo.0, "[allowlist]\npaths = ['original/.*']\n");
@@ -15639,6 +15701,10 @@ regex = "unused"
                 & 0o777,
             0o600
         );
+        let overlay = fs::read_to_string(config.path().join("config.toml")).unwrap();
+        assert!(overlay.contains("original/.*"), "{overlay}");
+        assert!(!overlay.contains("lane/.*"), "{overlay}");
+        assert!(messages[0].contains("source: trunk"));
         assert!(messages[0].contains("lane changed: yes"));
         drop(config);
         // Revert the lane's file to its base, then move trunk independently.
@@ -15656,7 +15722,7 @@ regex = "unused"
             .is_ok());
         assert_eq!(
             scanner.config()["allowlist"]["paths"][0].as_str(),
-            Some("original/.*")
+            Some("trunk/.*")
         );
         assert!(messages[0].contains("lane changed: no"));
     }
@@ -15664,15 +15730,11 @@ regex = "unused"
     #[test]
     fn merge_gitleaks_malformed_allowlist_refuses_before_scanning() {
         let scanner = RecordingGitleaks::new(0);
-        for (content, lane_file) in [("[allowlist\n", false), ("allowlists = 42\n", true)] {
+        for content in ["[allowlist\n", "allowlists = 42\n"] {
             let repo = TempRepo::new();
             let store = repo.store();
-            let lane = done_lane(&store, "task");
-            if lane_file {
-                commit_allowlist(&lane.path, content);
-            } else {
-                fs::write(repo.0.join(".gitleaks.toml"), content).unwrap();
-            }
+            done_lane(&store, "task");
+            commit_allowlist(&repo.0, content);
             let before = git(&repo.0, &["rev-parse", "HEAD"], None).unwrap();
             let mut secrets = secrets_scan_with(Path::new("gitleaks"));
             secrets.required = false;
@@ -15716,16 +15778,17 @@ regex = "unused"
         for exit_code in [1, 2] {
             let scanner = RecordingGitleaks::new(exit_code);
             let repo = TempRepo::new();
+            commit_allowlist(&repo.0, "[allowlist]\npaths = ['fixtures/.*']\n");
             let store = repo.store();
             let lane = done_lane(&store, "task");
-            commit_allowlist(&lane.path, "[allowlist]\npaths = ['fixtures/.*']\n");
+            commit_allowlist(&lane.path, "[allowlist]\npaths = ['lane/.*']\n");
             let before = git(&repo.0, &["rev-parse", "HEAD"], None).unwrap();
             let error = store
                 .merge("task", &secrets_scan_with(Path::new("gitleaks")), &[])
                 .unwrap_err();
             assert!(matches!(&error, MergeError::Refused(_)));
             let message = error.to_string();
-            assert!(message.contains("source: lane tip"));
+            assert!(message.contains("source: trunk"));
             assert!(message.contains("lane changed: yes"));
             scanner.config();
             assert_eq!(before, git(&repo.0, &["rev-parse", "HEAD"], None).unwrap());
@@ -15747,7 +15810,8 @@ regex = "unused"
         store
             .merge("task", &secrets_scan_with(Path::new("gitleaks")), &[])
             .unwrap();
-        let range = format!("{}..{}", trunk.trim(), lane.branch);
+        let tip = git(&lane.path, &["rev-parse", "HEAD"], None).unwrap();
+        let range = format!("{}..{}", trunk.trim(), tip.trim());
         assert!(scanner
             .read("args")
             .lines()
@@ -16590,6 +16654,159 @@ regex = "unused"
         );
 
         fs::remove_file(&script).ok();
+    }
+
+    /// Finding A2: a commit that lands on the lane or on trunk while the
+    /// scanner runs was not scanned (or changes what was), so the merge is
+    /// refused rather than carrying it along.
+    #[test]
+    fn merge_refuses_when_the_lane_or_trunk_moves_during_the_scan() {
+        for lane_moves in [true, false] {
+            let repo = TempRepo::new();
+            let store = repo.store();
+            let lane = done_lane(&store, "task");
+            let moving = if lane_moves { &lane.path } else { &repo.0 };
+            let script = fake_scanner(&format!(
+                "cd '{}' && echo late > late.txt && git add late.txt && \
+                 git commit -qm late || exit 9",
+                moving.display()
+            ));
+            let error = store
+                .merge("task", &secrets_scan_with(&script), &[])
+                .unwrap_err();
+            let name = if lane_moves {
+                "multiverse/task"
+            } else {
+                "HEAD"
+            };
+            assert!(
+                matches!(&error, MergeError::Refused(m) if m.starts_with(&format!("{name} moved from"))),
+                "{error}"
+            );
+            assert!(
+                !repo.0.join("change.txt").exists(),
+                "a refused merge must not land the lane"
+            );
+            fs::remove_file(&script).ok();
+        }
+    }
+
+    /// Finding A2: the clean and outcome checks hold at the merge, not only
+    /// before the scan.
+    #[test]
+    fn merge_repeats_the_clean_and_outcome_checks_after_the_scan() {
+        for (change, expected) in [
+            ("echo late > late.txt", "uncommitted changes"),
+            ("echo blocked > .multiverse/tasks/task/status", "not done"),
+        ] {
+            let repo = TempRepo::new();
+            let store = repo.store();
+            let lane = done_lane(&store, "task");
+            let before = git(&repo.0, &["rev-parse", "HEAD"], None).unwrap();
+            let script = fake_scanner(&format!(
+                "cd '{}' && {change} || exit 9",
+                lane.path.display()
+            ));
+            let error = store
+                .merge("task", &secrets_scan_with(&script), &[])
+                .unwrap_err();
+            assert!(
+                matches!(&error, MergeError::Refused(m) if m.contains(expected)),
+                "{error}"
+            );
+            assert_eq!(before, git(&repo.0, &["rev-parse", "HEAD"], None).unwrap());
+            fs::remove_file(&script).ok();
+        }
+    }
+
+    /// Finding A2: the second scanner is given the pinned commit too.
+    #[test]
+    fn merge_scans_the_pinned_tip_with_trufflehog() {
+        let repo = TempRepo::new();
+        let store = repo.store();
+        let lane = done_lane(&store, "task");
+        let tip = git(&lane.path, &["rev-parse", "HEAD"], None).unwrap();
+        let gitleaks = fake_scanner("exit 0");
+        let trufflehog = fake_scanner("printf '%s\\n' \"$@\" > \"$0.args\"");
+        let mut secrets = secrets_scan_with(&gitleaks);
+        secrets.trufflehog = Some(trufflehog.display().to_string());
+        store.merge("task", &secrets, &[]).unwrap();
+        let recorded = PathBuf::from(format!("{}.args", trufflehog.display()));
+        let args = fs::read_to_string(&recorded).unwrap();
+        assert!(
+            args.contains(&format!("--branch\n{}\n", tip.trim())),
+            "{args}"
+        );
+        for path in [&gitleaks, &trufflehog, &recorded] {
+            fs::remove_file(path).ok();
+        }
+    }
+
+    /// Leaves `repo` with a commit on `other` that conflicts with main, and
+    /// returns that commit.
+    fn conflicting_branch(repo: &TempRepo) -> String {
+        git(&repo.0, &["checkout", "-b", "other"], None).unwrap();
+        fs::write(repo.0.join("README.md"), "other\n").unwrap();
+        git(&repo.0, &["commit", "-am", "other change"], None).unwrap();
+        git(&repo.0, &["checkout", "main"], None).unwrap();
+        fs::write(repo.0.join("README.md"), "main\n").unwrap();
+        git(&repo.0, &["commit", "-am", "main change"], None).unwrap();
+        git(&repo.0, &["rev-parse", "other"], None)
+            .unwrap()
+            .trim()
+            .to_string()
+    }
+
+    /// Finding A3: a merge a person starts in the main checkout during the
+    /// scan, and their half-finished resolution, survive our refusal.
+    #[test]
+    fn merge_leaves_a_merge_started_during_the_scan_alone() {
+        let repo = TempRepo::new();
+        let store = repo.store();
+        done_lane(&store, "task");
+        let other = conflicting_branch(&repo);
+        let script = fake_scanner(
+            "git merge --no-ff --no-edit other >/dev/null 2>&1\necho resolved > README.md",
+        );
+        let error = store
+            .merge("task", &secrets_scan_with(&script), &[])
+            .unwrap_err();
+        assert!(
+            matches!(&error, MergeError::Refused(m) if m.contains("already has a merge in progress")),
+            "{error}"
+        );
+        assert_eq!(store.merge_head().unwrap(), Some(other));
+        assert_eq!(
+            fs::read_to_string(repo.0.join("README.md")).unwrap(),
+            "resolved\n"
+        );
+        fs::remove_file(&script).ok();
+    }
+
+    /// Finding A3: the narrower race, where the other merge starts after
+    /// the repeated check and makes our own `git merge` fail.
+    #[test]
+    fn abort_lane_merge_only_aborts_a_merge_of_the_lane_tip() {
+        let repo = TempRepo::new();
+        let store = repo.store();
+        let lane = done_lane(&store, "task");
+        let tip = git(&lane.path, &["rev-parse", "HEAD"], None).unwrap();
+        let other = conflicting_branch(&repo);
+        git(&repo.0, &["merge", "--no-ff", "--no-edit", "other"], None).unwrap_err();
+        let failure = WorktreeError::Refused("git merge failed".into());
+
+        let error = store.abort_lane_merge("task", tip.trim(), &failure);
+        assert!(error.to_string().contains("left alone"), "{error}");
+        assert_eq!(store.merge_head().unwrap().as_ref(), Some(&other));
+
+        let error = store.abort_lane_merge("task", &other, &failure);
+        assert!(
+            error
+                .to_string()
+                .contains("conflicted on README.md and was aborted"),
+            "{error}"
+        );
+        assert_eq!(store.merge_head().unwrap(), None);
     }
 
     // -- card 20261122-b-40cb46: newest outcome, adopted ids, regenerable --
