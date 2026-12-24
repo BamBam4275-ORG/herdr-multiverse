@@ -620,7 +620,7 @@ fi"#,
 /// log and project lock, task directory, checkout, and agent name. A live
 /// dispatch takes `queue.lock` only when it is capped and enqueues.
 ///
-/// Ordering, not a race. `runner::start_dispatch_at` writes the brief
+/// Ordering, not a race. `runner::reserve_dispatch_at` writes the brief
 /// (`prepare`), lists agents for name collisions, then calls
 /// `record_dispatch`, which makes the slot visible to anyone else's
 /// count. The drain's count (`RealDrainHost::start`, which runs

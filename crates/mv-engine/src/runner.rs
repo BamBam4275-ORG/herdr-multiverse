@@ -77,11 +77,14 @@ pub struct PreparedLaunch {
 
 /// State integration boundary, with no permissive production default.
 /// Guards must own their locks and unlock on drop. All callbacks up through
-/// `record_started` run with the fleet lock held; `prepare` also holds the
-/// project lock. `prepare` must recheck admission/halt/seat limits, preserve
-/// review/exclusion decisions, bind a free task id, verify the lane, copy
-/// inputs, and prepare Codex trust/permissions before returning. Policy and
-/// Git lifecycle stay in their owning modules rather than being guessed here.
+/// `record_pane` run with the fleet lock held; `prepare` also holds the
+/// project lock. The agent itself starts after that lock is released, so
+/// `record_dispatch` is what reserves the seat, the fleet slot, and the
+/// agent name for it until an outcome is recorded. `prepare` must recheck
+/// admission/halt/seat limits, preserve review/exclusion decisions, bind a
+/// free task id, verify the lane, copy inputs, and prepare Codex
+/// trust/permissions before returning. Policy and Git lifecycle stay in
+/// their owning modules rather than being guessed here.
 pub trait DispatchStore {
     /// Lock guard type returned by [`lock_fleet`](Self::lock_fleet) and
     /// [`lock_project`](Self::lock_project); dropping it releases the lock.
@@ -115,8 +118,9 @@ pub trait DispatchStore {
         None
     }
     /// Remove the [`lane_env_file`](Self::lane_env_file) snapshot. Called
-    /// once per [`start_dispatch_at`], after the agent has started (its pane
-    /// shell has already sourced the line) or the attempt has failed.
+    /// once per dispatch: when [`prompt_dispatch`] ends, since its
+    /// never-started retry sources the snapshot again, or when an earlier
+    /// phase fails.
     fn release_lane_env(&mut self) {}
     /// Hub root resolved from this dispatch's already loaded configuration.
     /// Stores without a configured hub grant no additional access. Never load
@@ -126,7 +130,9 @@ pub trait DispatchStore {
     }
     /// Names of agents with no terminal outcome recorded yet, used as the
     /// starting "taken" set for [`unique_agent_name`](Self::unique_agent_name)
-    /// so a freshly minted name can't collide with one still running.
+    /// so a freshly minted name can't collide with one still running. It must
+    /// include every dispatch whose agent is still starting: that happens
+    /// outside the fleet lock, before Herdr lists the name.
     fn unfinished_agent_names(&mut self) -> Result<HashSet<String>, RunnerError>;
     /// Recompute collision names from the original project/role/seat when
     /// available, including the shorter project budget for each instance.
@@ -3443,7 +3449,8 @@ pub fn deliver_heartbeat(
 /// Whether [`start_dispatch`] should take the fleet lock itself.
 ///
 /// [`FleetLock::Acquire`] is the ordinary single-dispatch path: take the
-/// lock, recheck admission, start, drop the lock before the prompt.
+/// lock, recheck admission, reserve the seat and open the pane, then drop
+/// the lock before the agent starts.
 /// [`FleetLock::AlreadyHeld`] is Python's `DispatchRunner(config=None)`
 /// (`council.py:591-606`): the caller already holds `_fleet_lock` and has
 /// already run the batch-level cap/capacity checks, so a second acquire
@@ -3452,12 +3459,19 @@ pub fn deliver_heartbeat(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FleetLock {
     /// Ordinary single-dispatch path: take the fleet lock, recheck
-    /// admission, start, then drop the lock before the prompt.
+    /// admission, reserve, then drop the lock before the agent starts.
     Acquire,
     /// The caller already holds the fleet lock and has already run the
     /// batch-level cap/capacity checks; do not acquire or drop it here.
     AlreadyHeld,
 }
+
+/// A dispatch that holds its seat but whose agent has not started: its
+/// `event=dispatch` line is recorded, so every other admission counts it
+/// and keeps clear of its agent name, and its pane is open.
+/// [`launch_reserved`] starts the agent, or records the failure that
+/// releases the reservation.
+pub struct ReservedDispatch(StartedDispatch);
 
 /// Agent started and countable, but not yet prompted — the state Python
 /// has once `_start_agent` returns and `_fleet_lock` has released
@@ -3506,15 +3520,14 @@ pub fn dispatch(
 }
 
 /// Pane creation and agent start, up through the moment the new agent is
-/// countable. Drops a lock this call itself acquired before returning;
-/// does not acquire (and therefore cannot drop) a lock the caller still
-/// holds.
+/// countable. A lock this call itself acquires covers only the reservation
+/// ([`reserve_dispatch_at`]), never the agent start; it does not acquire
+/// (and therefore cannot drop) a lock the caller still holds.
 ///
 /// A command-routed seat whose pane Herdr never detects (`wait_detected`)
-/// is retried once in a fresh pane, reusing the fleet lock this call
-/// already holds rather than taking it again. A second miss fails with
-/// `reason=never-started`. Other start errors (a bad command, a spawn
-/// failure) are not retried.
+/// is retried once in a fresh pane ([`launch_reserved`]). A second miss
+/// fails with `reason=never-started`. Other start errors (a bad command, a
+/// spawn failure) are not retried.
 pub fn start_dispatch(
     store: &mut impl DispatchStore,
     herdr: &mut impl Herdr,
@@ -3531,10 +3544,8 @@ pub fn start_dispatch(
     )
 }
 
-/// [`start_dispatch`], with the pane opened at `placement`. A
-/// [`PanePlacement::Beside`] with an empty pane id is refused exactly as
-/// a live dispatch without `HERDR_PANE_ID` always was; only a drained
-/// queue ticket uses [`PanePlacement::NewWorkspace`].
+/// [`start_dispatch`], with the pane opened at `placement`:
+/// [`reserve_dispatch_at`], then [`launch_reserved`].
 pub fn start_dispatch_at(
     store: &mut impl DispatchStore,
     herdr: &mut impl Herdr,
@@ -3542,6 +3553,29 @@ pub fn start_dispatch_at(
     timing: &Timing,
     lock: FleetLock,
 ) -> Result<StartedDispatch, RunnerError> {
+    let reserved = reserve_dispatch_at(store, herdr, placement, lock)?;
+    launch_reserved(store, herdr, reserved, timing, lock)
+}
+
+/// The part of a start the fleet lock has to cover: recheck admission,
+/// prepare the lane, mint the agent name, record `event=dispatch` (which
+/// reserves the seat), and open the pane. The agent is not started: Herdr
+/// can take minutes to detect one, far longer than another dispatch or a
+/// queue drain waits for this lock.
+///
+/// A lock this call acquired is dropped before it returns. A failure after
+/// `event=dispatch` is recorded `failed-to-start`, which releases the
+/// reservation.
+///
+/// A [`PanePlacement::Beside`] with an empty pane id is refused exactly as
+/// a live dispatch without `HERDR_PANE_ID` always was; only a drained
+/// queue ticket uses [`PanePlacement::NewWorkspace`].
+pub fn reserve_dispatch_at(
+    store: &mut impl DispatchStore,
+    herdr: &mut impl Herdr,
+    placement: &PanePlacement,
+    lock: FleetLock,
+) -> Result<ReservedDispatch, RunnerError> {
     let mut owned_pane = None;
     let mut owned_agent = None;
     // Set the instant a `NewWorkspace` placement creates its workspace, so
@@ -3560,7 +3594,8 @@ pub fn start_dispatch_at(
                 ));
             }
         }
-        let mut fleet = match lock {
+        // Held to the end of this closure, and no longer.
+        let _fleet = match lock {
             FleetLock::Acquire => Some(store.lock_fleet()?),
             FleetLock::AlreadyHeld => None,
         };
@@ -3605,7 +3640,7 @@ pub fn start_dispatch_at(
         // its doing (finding 4; Python's `append_routing_log`).
         store.record_dispatch(&launch)?;
         dispatched = Some(launch.clone());
-        let mut pane = create_pane(
+        let pane = create_pane(
             store,
             herdr,
             &launch,
@@ -3618,38 +3653,75 @@ pub fn start_dispatch_at(
         ensure_grok_trust(&launch)?;
         ensure_agy_trust(store, &launch);
         apply_codex_worktree_permissions(store, &mut launch)?;
-        match start_agent_in_pane(store, herdr, &launch, &pane, timing, &mut fleet) {
-            Ok(()) => drop(fleet),
-            Err(first) if is_never_started(&first) => {
-                pane = restart_never_started(
-                    store,
-                    herdr,
-                    &launch,
-                    &pane,
-                    placement,
-                    timing,
-                    first,
-                    &mut owned_pane,
-                    &mut owned_workspace,
-                    fleet,
-                    lock,
-                )?;
-            }
-            Err(error) => return Err(error),
-        }
-        Ok(StartedDispatch {
+        Ok(ReservedDispatch(StartedDispatch {
             launch,
             pane,
             brief,
             started_at,
             placement: placement.clone(),
             workspace: owned_workspace.clone(),
-        })
+        }))
     })();
-    // The agent has started — its pane shell already ran the sourcing line
-    // — or the attempt failed, so the snapshot is no longer needed either
-    // way (card `20261218-b-ff0aed`).
-    store.release_lane_env();
+    if attempt.is_err() {
+        store.release_lane_env();
+    }
+    finalize_dispatch_attempt(
+        store,
+        herdr,
+        owned_pane,
+        owned_agent,
+        owned_workspace,
+        dispatched,
+        attempt,
+    )
+}
+
+/// Start the agent of a [`reserve_dispatch_at`] reservation in its pane,
+/// with no fleet lock taken by this call. `lock` says whether the caller
+/// still holds that lock; only the never-started retry's fresh pane needs
+/// it, for as long as it takes to open that pane.
+///
+/// On success the reservation stands and the agent waits for
+/// [`prompt_dispatch`]. A failure is recorded `failed-to-start`, which
+/// releases it.
+pub fn launch_reserved(
+    store: &mut impl DispatchStore,
+    herdr: &mut impl Herdr,
+    reserved: ReservedDispatch,
+    timing: &Timing,
+    lock: FleetLock,
+) -> Result<StartedDispatch, RunnerError> {
+    let ReservedDispatch(mut started) = reserved;
+    let mut owned_pane = Some(started.pane.clone());
+    let owned_agent = Some(started.launch.agent_name.clone());
+    let mut owned_workspace = started.workspace.clone();
+    let dispatched = Some(started.launch.clone());
+    let attempt: Result<StartedDispatch, RunnerError> = (|| {
+        match start_agent_in_pane(store, herdr, &started.launch, &started.pane, timing) {
+            Err(first) if is_never_started(&first) => {
+                started.pane = restart_never_started(
+                    store,
+                    herdr,
+                    &started.launch,
+                    &started.pane,
+                    &started.placement,
+                    timing,
+                    first,
+                    &mut owned_pane,
+                    &mut owned_workspace,
+                    lock,
+                )?;
+                started.workspace = owned_workspace.clone();
+            }
+            other => other?,
+        }
+        Ok(started)
+    })();
+    // A started agent keeps the snapshot: `prompt_dispatch` can still
+    // relaunch it in a fresh pane, whose launch line sources it again.
+    if attempt.is_err() {
+        store.release_lane_env();
+    }
     finalize_dispatch_attempt(
         store,
         herdr,
@@ -3812,18 +3884,14 @@ fn open_dispatch_workspace(
 }
 
 /// Run the launch line in `pane` and start (or, on the command route,
-/// detect and rename) the agent there. Takes the fleet lock guard by
-/// mutable reference and drops it before any screen read on a failed start,
-/// and before returning otherwise — except a never-started `wait_detected`
-/// miss, which leaves the lock in place so [`restart_never_started`] can
-/// reuse it rather than take it again.
+/// detect and rename) the agent there. Never needs the fleet lock: the
+/// dispatch already holds its reservation, and this can wait minutes.
 fn start_agent_in_pane<S: DispatchStore>(
     store: &mut S,
     herdr: &mut impl Herdr,
     launch: &PreparedLaunch,
     pane: &str,
     timing: &Timing,
-    fleet: &mut Option<S::Guard>,
 ) -> Result<(), RunnerError> {
     let cd = format!("cd {}", quote(&launch.cwd.to_string_lossy()));
     if let Some(command) = &launch.command {
@@ -3835,14 +3903,8 @@ fn start_agent_in_pane<S: DispatchStore>(
         checked(herdr, pane_run_checked(pane, &line)?, COMMAND_TIMEOUT)?;
         // Herdr has to *notice* the agent before it can be renamed; that
         // is not immediate for a command run in a pane's own shell
-        // (finding 2). A never-detected miss leaves `fleet` held so the
-        // one start retry can reuse it (card `20261124-b-976ac1`).
-        if let Err(error) = wait_detected(herdr, pane, timing) {
-            if !is_never_started(&error) {
-                drop(fleet.take());
-            }
-            return Err(error);
-        }
+        // (finding 2).
+        wait_detected(herdr, pane, timing)?;
         checked(
             herdr,
             argv::agent_rename(pane, &launch.agent_name),
@@ -3888,9 +3950,6 @@ fn start_agent_in_pane<S: DispatchStore>(
             )?
         };
         if !result.ok() {
-            // Release before any screen/readiness wait, including startup
-            // errors that may be recoverable trust dialogs.
-            drop(fleet.take());
             let screen = visible(herdr, &launch.agent_name, pane, &launch.kind);
             if let Err(error @ RunnerError::NeedsAttention { .. }) = screen {
                 return Err(error);
@@ -3904,7 +3963,6 @@ fn start_agent_in_pane<S: DispatchStore>(
             return Err(RunnerError::Refused(result.message()));
         }
     }
-    drop(fleet.take());
     Ok(())
 }
 
@@ -3999,11 +4057,9 @@ fn wait_agy_interactive_ready(
 ///    (`owned_workspace`) is closed with that workspace, which holds
 ///    nothing else.
 /// 3. Open a fresh pane (which re-checks the fleet halt and appends a
-///    second `event=pane` routing-log line), then start the agent there
-///    and release the lock. When [`prompt_dispatch`] has already dropped
-///    the fleet lock, take it for this restart (`lock` is
-///    [`FleetLock::Acquire`] and `fleet` is `None`). When [`start_dispatch`]
-///    still holds it, reuse `fleet` and do not take the lock again.
+///    second `event=pane` routing-log line) under the fleet lock, release
+///    it, then start the agent there. The lock is taken here unless the
+///    caller still holds it ([`FleetLock::AlreadyHeld`]).
 ///
 /// [`DispatchStore::recheck_admission`] is deliberately not re-run here.
 /// In the real store it rebinds a task id whose branch already exists,
@@ -4022,7 +4078,6 @@ fn restart_never_started<S: DispatchStore>(
     first: RunnerError,
     owned_pane: &mut Option<String>,
     owned_workspace: &mut Option<String>,
-    mut fleet: Option<S::Guard>,
     lock: FleetLock,
 ) -> Result<String, RunnerError> {
     capture_failed_to_start_evidence(
@@ -4049,9 +4104,10 @@ fn restart_never_started<S: DispatchStore>(
         "task {:?}: {first}; closed it and retrying once in a fresh pane",
         launch.task_id
     ));
-    if fleet.is_none() && matches!(lock, FleetLock::Acquire) {
-        fleet = Some(store.lock_fleet()?);
-    }
+    let fleet = match lock {
+        FleetLock::Acquire => Some(store.lock_fleet()?),
+        FleetLock::AlreadyHeld => None,
+    };
     let mut owned_agent = None;
     let pane = create_pane(
         store,
@@ -4062,7 +4118,8 @@ fn restart_never_started<S: DispatchStore>(
         &mut owned_agent,
         owned_workspace,
     )?;
-    start_agent_in_pane(store, herdr, launch, &pane, timing, &mut fleet)?;
+    drop(fleet);
+    start_agent_in_pane(store, herdr, launch, &pane, timing)?;
     Ok(pane)
 }
 
@@ -4070,10 +4127,10 @@ fn restart_never_started<S: DispatchStore>(
 /// span (`runner.py:2735-2777`). The fleet lock must already have been
 /// dropped by the caller (or by [`start_dispatch`] when it acquired it).
 /// A pane whose agent never started is retried once in a fresh pane
-/// (`restart_never_started`), which takes the fleet lock this call no
-/// longer holds. If that one never starts either, the dispatch fails
-/// with `reason=never-started`. A command-routed never-detected pane is
-/// retried earlier, in [`start_dispatch`], while that lock is still held.
+/// (`restart_never_started`), which takes the fleet lock to open that
+/// pane. If that one never starts either, the dispatch fails with
+/// `reason=never-started`. A command-routed never-detected pane is
+/// retried earlier, in [`launch_reserved`].
 pub fn prompt_dispatch(
     store: &mut impl DispatchStore,
     herdr: &mut impl Herdr,
@@ -4113,7 +4170,6 @@ pub fn prompt_dispatch(
                     first,
                     &mut owned_pane,
                     &mut owned_workspace,
-                    None,
                     FleetLock::Acquire,
                 )?;
                 wait_ready_or_trust_cleared(herdr, &launch.agent_name, &pane, timing, &launch.kind)?
@@ -4137,6 +4193,9 @@ pub fn prompt_dispatch(
         }
         Ok(task)
     })();
+    // Nothing relaunches this dispatch's agent from here on, so no launch
+    // line sources the snapshot again (card `20261218-b-ff0aed`).
+    store.release_lane_env();
     finalize_dispatch_attempt(
         store,
         herdr,
@@ -4895,6 +4954,7 @@ mod tests {
         }
         fn release_lane_env(&mut self) {
             self.lane_env_released += 1;
+            self.lane_env_file = None;
         }
         fn lock_fleet(&mut self) -> Result<Guard, RunnerError> {
             assert_eq!(self.locks.swap(1, Ordering::SeqCst), 0);
@@ -5094,6 +5154,8 @@ mod tests {
         /// per card `20261117-b-29aedd`.
         subprocess: bool,
         calls: Vec<HerdrCommand>,
+        /// Whether the fleet lock was held at each of `calls`.
+        fleet_held: Vec<bool>,
         fail: Option<&'static str>,
         trust: bool,
         unreadable: bool,
@@ -5347,28 +5409,27 @@ mod tests {
             timeout: Duration,
         ) -> Result<CommandResult, RunnerError> {
             let action = command.argv[2].as_str();
-            if matches!(
-                (command.argv[1].as_str(), action),
-                ("pane", "split") | ("agent", "start")
-            ) {
+            if matches!((command.argv[1].as_str(), action), ("pane", "split")) {
                 assert_eq!(
                     self.locks.load(Ordering::SeqCst),
                     1,
-                    "fleet lock must cover launch"
+                    "fleet lock must cover pane creation"
                 );
             }
-            // The Codex self-update check inside the shell-retry loop
-            // (finding 9) reads the pane while the fleet lock Python holds
-            // through the whole retry is still held; `get`/`prompt` stay
-            // strictly post-unlock, unchanged from before.
-            if matches!(action, "get" | "prompt" | "send-keys") {
+            if matches!(
+                (command.argv[1].as_str(), action),
+                ("pane", "run")
+                    | ("pane", "read")
+                    | ("agent", "start" | "rename" | "get" | "prompt" | "send-keys")
+            ) {
                 assert_eq!(
                     self.locks.load(Ordering::SeqCst),
                     0,
-                    "no fleet lock during readiness or prompt"
+                    "no fleet lock during agent start, readiness, or prompt"
                 );
             }
             self.calls.push(command.clone());
+            self.fleet_held.push(self.locks.load(Ordering::SeqCst) != 0);
             if command.argv[1] == "pane" && action == "close" {
                 if let Some(path) = &self.observe_on_pane_close {
                     self.seen_at_pane_close.push(fs::read_to_string(path).ok());
@@ -6283,6 +6344,7 @@ mod tests {
             locks,
             subprocess: false,
             calls: Vec::new(),
+            fleet_held: Vec::new(),
             fail: None,
             trust: false,
             unreadable: false,
@@ -8840,10 +8902,10 @@ mod tests {
     }
 
     /// Card `20261218-b-ff0aed`: the store's snapshot is released exactly
-    /// once per start attempt — after the launch line naming it was written
-    /// and the agent started, and on a failed attempt too.
+    /// once per dispatch — after the prompt landed, and on a failed
+    /// admission, agent start, or prompt too.
     #[test]
-    fn lane_env_snapshot_is_released_once_after_start_and_on_failure() {
+    fn lane_env_snapshot_is_released_once_after_the_prompt_and_on_failure() {
         let (_sandbox, mut store, mut fake) = fixture();
         let path = store.launch.project_root.join("snapshot.env");
         store.lane_env_file = Some(path.clone());
@@ -8856,11 +8918,129 @@ mod tests {
             .unwrap()
             .contains(&format!(". {};", quote(&path.to_string_lossy()))));
 
+        for failure in ["admission", "start", "setup"] {
+            let (_sandbox, mut store, mut fake) = fixture();
+            store.lane_env_file = Some(path.clone());
+            store.admission_failed = failure == "admission";
+            store.setup_failed = failure == "setup";
+            fake.fail = (failure == "start").then_some("start");
+            dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+            assert_eq!(store.lane_env_released, 1, "{failure}");
+        }
+    }
+
+    /// A pane whose agent never came up is relaunched from
+    /// `prompt_dispatch`, after the start phase ended. Revert: release the
+    /// lane environment once the agent has started, and the second setup
+    /// line no longer sources it.
+    #[test]
+    fn a_prompt_phase_restart_still_sources_the_lane_env_snapshot() {
         let (_sandbox, mut store, mut fake) = fixture();
-        store.lane_env_file = Some(path);
-        store.admission_failed = true;
-        dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        let path = store.launch.project_root.join("snapshot.env");
+        store.lane_env_file = Some(path.clone());
+        fake.blank_starts = 1;
+        dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        let sourced = format!(". {};", quote(&path.to_string_lossy()));
+        let runs = fake.called("pane", "run");
+        assert_eq!(runs.len(), 2, "the first launch and its retry");
+        for run in runs {
+            assert!(run.argv[4].contains(&sourced), "{}", run.argv[4]);
+        }
         assert_eq!(store.lane_env_released, 1);
+    }
+
+    /// Herdr can take minutes to detect an agent, and every other dispatch
+    /// and queue drain waits only 30 seconds for the fleet lock. Revert:
+    /// hold the lock through the agent start, and the calls after the
+    /// launch line are made with it held.
+    #[test]
+    fn the_fleet_lock_is_free_from_the_launch_line_to_the_prompt() {
+        for command_route in [false, true] {
+            let (_sandbox, mut store, mut fake) = fixture();
+            if command_route {
+                store.launch.kind = "claude".into();
+                store.launch.command = Some("wrapper".into());
+                fake.command_route = true;
+                fake.claude_detect_delay = 1;
+            }
+            let patient = Timing {
+                readiness: Duration::from_millis(200),
+                prompt: Duration::ZERO,
+                poll: Duration::from_millis(1),
+            };
+            dispatch(&mut store, &mut fake, "w52:p1", &patient).unwrap();
+            let launch_line = fake
+                .calls
+                .iter()
+                .position(|c| c.argv[1] == "pane" && c.argv[2] == "run")
+                .unwrap();
+            let (reserving, starting) = fake.fleet_held.split_at(launch_line);
+            assert!(reserving.iter().all(|held| *held), "{reserving:?}");
+            assert!(starting.iter().all(|held| !held), "{starting:?}");
+        }
+    }
+
+    /// The never-detected retry takes the lock again, only to open its
+    /// fresh pane: neither pane's detection wait runs under it.
+    #[test]
+    fn a_never_detected_retry_locks_only_to_open_its_fresh_pane() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        store.launch.kind = "claude".into();
+        store.launch.command = Some("wrapper".into());
+        fake.command_route = true;
+        fake.claude_detect_delay = 1;
+        dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        assert_eq!(fake.called("pane", "split").len(), 2);
+        let first_line = fake
+            .calls
+            .iter()
+            .position(|c| c.argv[1] == "pane" && c.argv[2] == "run")
+            .unwrap();
+        let locked: Vec<_> = fake.calls[first_line..]
+            .iter()
+            .zip(&fake.fleet_held[first_line..])
+            .filter(|(_, held)| **held)
+            .map(|(call, _)| format!("{} {}", call.argv[1], call.argv[2]))
+            .collect();
+        assert!(locked.iter().any(|call| call == "pane split"), "{locked:?}");
+        assert!(
+            locked.iter().all(|call| matches!(
+                call.as_str(),
+                "pane layout" | "pane split" | "pane resize" | "pane rename"
+            )),
+            "{locked:?}"
+        );
+    }
+
+    /// The reservation is on record before the lock is dropped, so other
+    /// admissions count it while the agent starts, and a failed start
+    /// records the outcome that frees it.
+    #[test]
+    fn a_reservation_is_recorded_before_launch_and_a_failed_launch_releases_it() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        let placement = PanePlacement::Beside("w52:p1".into());
+        let reserved =
+            reserve_dispatch_at(&mut store, &mut fake, &placement, FleetLock::Acquire).unwrap();
+        assert_eq!(store.locks.load(Ordering::SeqCst), 0, "lock dropped");
+        assert_eq!(store.dispatched, ["example-builder"]);
+        assert_eq!(store.panes.len(), 1);
+        assert!(store.failed_to_start.is_empty());
+        assert!(fake.called("pane", "run").is_empty());
+        assert!(fake.called("agent", "start").is_empty());
+
+        fake.fail = Some("start");
+        assert!(launch_reserved(
+            &mut store,
+            &mut fake,
+            reserved,
+            &timing(),
+            FleetLock::Acquire
+        )
+        .is_err());
+        assert_eq!(store.failed_to_start.len(), 1);
+        assert_eq!(store.failed_to_start[0].0, "example-builder");
+        assert_eq!(store.failed_to_start[0].1, store.panes[0].1);
+        assert_eq!(store.released, 1);
     }
 
     /// Card `20261207-b-942d0e`: the pane title names the program after a
