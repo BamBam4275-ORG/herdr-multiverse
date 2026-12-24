@@ -17,6 +17,11 @@
 # --link, runs `timer refresh`, and keeps two install directories (the new
 # one and the previous, for rollback). Never deletes the current link target.
 #
+# A version mismatch fails before --link is touched. If `timer refresh` fails
+# after the re-point, --link goes back to its previous target (when it had one
+# that still exists), `timer refresh` is retried there best effort, nothing is
+# pruned, and the exit code is 1.
+#
 # HERDR_BIN_PATH overrides `herdr`. MULTIVERSE_INSTALL_ROOT overrides the
 # github-installations directory (default
 # $HOME/.config/herdr/plugins/github-installations).
@@ -256,6 +261,17 @@ run_herdr_install() {
     die "herdr plugin install failed after 3 attempts"
 }
 
+swap_link() {
+    link_dir=$(dirname -- "$LINK")
+    mkdir -p "$link_dir"
+    tmp=$link_dir/.multiverse.new.$$
+    if [ -e "$tmp" ] || [ -L "$tmp" ]; then
+        die "temporary name already exists: $tmp"
+    fi
+    ln -s "$1" "$tmp"
+    mv -f "$tmp" "$LINK"
+}
+
 point_link() {
     bin=$1
     if [ -e "$LINK" ] && [ ! -L "$LINK" ]; then
@@ -264,14 +280,34 @@ point_link() {
     if [ -e "$LINK" ] && [ "$LINK" -ef "$bin" ]; then
         return 0
     fi
-    link_dir=$(dirname -- "$LINK")
-    mkdir -p "$link_dir"
-    tmp=$link_dir/.multiverse.new.$$
-    if [ -e "$tmp" ] || [ -L "$tmp" ]; then
-        die "temporary name already exists: $tmp"
+    swap_link "$bin"
+}
+
+# Undo point_link after a failed step, then exit 1. $1 is the failure, $2 the
+# new bin, $3 the link text from before the re-point (empty if there was none).
+roll_back() {
+    printf 'install-local: %s\n' "$1" >&2
+    # A re-run would no-op on this link, so name the step that is still owed.
+    kept="$LINK points at $2; retry with: $LINK timer refresh"
+    if [ -z "$3" ]; then
+        die "cannot roll back: $LINK had no previous target; $kept"
     fi
-    ln -s "$bin" "$tmp"
-    mv -f "$tmp" "$LINK"
+    case "$3" in
+        /*) previous=$3 ;;
+        *) previous=$(dirname -- "$LINK")/$3 ;;
+    esac
+    if [ ! -e "$previous" ]; then
+        die "cannot roll back: previous target $3 no longer exists; $kept"
+    fi
+    if [ "$previous" -ef "$2" ]; then
+        die "cannot roll back: the previous target is the new install; $kept"
+    fi
+    swap_link "$3" || die "rollback failed: could not re-point $LINK at $3"
+    if ! "$LINK" timer refresh; then
+        printf 'install-local: timer refresh also failed on the restored link\n' >&2
+    fi
+    printf 'rolled back to %s\n' "$3"
+    exit 1
 }
 
 prune_old() {
@@ -377,6 +413,10 @@ if [ "$current" != "multiverse $VERSION" ]; then
     die "installed binary reported '$current'; expected 'multiverse $VERSION' ($newest)"
 fi
 
+previous_target=
+if [ -L "$LINK" ]; then
+    previous_target=$(readlink "$LINK") || die "cannot read symlink $LINK"
+fi
 point_link "$newest"
 
 set +e
@@ -384,7 +424,7 @@ set +e
 refresh_status=$?
 set -e
 if [ "$refresh_status" -ne 0 ]; then
-    die "timer refresh failed (exit $refresh_status)"
+    roll_back "timer refresh failed (exit $refresh_status)" "$newest" "$previous_target"
 fi
 
 prune_old

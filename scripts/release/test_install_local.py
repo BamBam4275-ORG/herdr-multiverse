@@ -59,6 +59,7 @@ if [ -n "${FAKE_HERDR_FAIL_OTHER:-}" ]; then
 fi
 
 version=${FAKE_HERDR_VERSION:-${ref#v}}
+refresh_exit=${FAKE_MV_REFRESH_EXIT:-0}
 hash=install-$n
 dest="$MULTIVERSE_INSTALL_ROOT/multiverse-plugin/$hash/checkout/bin"
 mkdir -p "$dest"
@@ -69,7 +70,7 @@ case "\$1" in
   --version) printf '%s\n' "multiverse $version" ;;
   timer)
     if [ "\$2" = refresh ]; then
-      exit 0
+      exit $refresh_exit
     fi
     echo "fake-multiverse: unexpected timer \$*" >&2
     exit 99
@@ -193,7 +194,12 @@ class InstallLocalTests(unittest.TestCase):
             dirs.append(bin_path.parent.parent.parent)
         return dirs
 
-    def plant_install(self, name, version, mtime):
+    def refresh_calls(self):
+        if not self.mv_log.exists():
+            return 0
+        return self.mv_log.read_text().splitlines().count("timer refresh")
+
+    def plant_install(self, name, version, mtime, refresh_exit=0):
         dest = self.install_root / "multiverse-plugin" / name / "checkout" / "bin"
         dest.mkdir(parents=True)
         bin_path = dest / "multiverse"
@@ -202,7 +208,7 @@ class InstallLocalTests(unittest.TestCase):
             f'printf "%s\\n" "$*" >> "{self.mv_log}"\n'
             'case "$1" in\n'
             f'  --version) printf "%s\\n" "multiverse {version}" ;;\n'
-            "  timer) [ \"$2\" = refresh ] && exit 0; exit 99 ;;\n"
+            f'  timer) [ "$2" = refresh ] && exit {refresh_exit}; exit 99 ;;\n'
             "  *) exit 99 ;;\n"
             "esac\n"
         )
@@ -260,6 +266,90 @@ class InstallLocalTests(unittest.TestCase):
         self.assertIn("expected 'multiverse 1.2.3'", result.stderr)
         self.assertFalse(self.link.exists())
         self.assertEqual(self.path_herdr_calls(), [])
+
+    def test_version_mismatch_keeps_old_link_and_prunes_nothing(self):
+        old = self.plant_install("old-a", "0.1.0", 1_000_000_000)
+        self.plant_install("old-b", "0.1.1", 1_000_000_001)
+        self.plant_install("old-c", "0.1.2", 1_000_000_002)
+        self.link.symlink_to(old)
+        inode_before = self.link.lstat().st_ino
+        result = self.run_script(
+            ["--link", str(self.link), "1.2.3"],
+            check=False,
+            extra_env={"FAKE_HERDR_VERSION": "9.9.9"},
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("expected 'multiverse 1.2.3'", result.stderr)
+        self.assertEqual(os.readlink(self.link), str(old))
+        self.assertEqual(self.link.lstat().st_ino, inode_before)
+        self.assertEqual(len(self.install_dirs()), 4)
+        self.assertNotIn("removed ", result.stdout)
+        self.assertNotIn("rolled back", result.stdout)
+        self.assertEqual(self.refresh_calls(), 0)
+
+    def test_failed_refresh_rolls_back(self):
+        old = self.plant_install("old-a", "0.1.0", 1_000_000_000)
+        self.plant_install("old-b", "0.1.1", 1_000_000_001)
+        self.plant_install("old-c", "0.1.2", 1_000_000_002)
+        self.link.symlink_to(old)
+        result = self.run_script(
+            ["--link", str(self.link), "1.2.3"],
+            check=False,
+            extra_env={"FAKE_MV_REFRESH_EXIT": "7"},
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("timer refresh failed (exit 7)", result.stderr)
+        self.assertIn(f"rolled back to {old}", result.stdout.splitlines())
+        self.assertNotIn("installed 1.2.3 ->", result.stdout)
+        self.assertEqual(os.readlink(self.link), str(old))
+        # Once on the new bin, once on the restored link.
+        self.assertEqual(self.refresh_calls(), 2)
+        self.assertEqual(len(self.install_dirs()), 4)
+        self.assertNotIn("removed ", result.stdout)
+        self.assertEqual([p.name for p in self.link_dir.iterdir()], ["multiverse"])
+
+    def test_rollback_restores_relative_link_when_its_refresh_fails_too(self):
+        old = self.plant_install("old-a", "0.1.0", 1_000_000_000, refresh_exit=5)
+        relative = os.path.relpath(old, self.link_dir)
+        self.link.symlink_to(relative)
+        result = self.run_script(
+            ["--link", str(self.link), "1.2.3"],
+            check=False,
+            extra_env={"FAKE_MV_REFRESH_EXIT": "7"},
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("also failed on the restored link", result.stderr)
+        self.assertIn(f"rolled back to {relative}", result.stdout.splitlines())
+        self.assertEqual(os.readlink(self.link), relative)
+        self.assertEqual(self.refresh_calls(), 2)
+
+    def test_rollback_without_previous_link(self):
+        for index in range(3):
+            self.plant_install(f"old-{index}", f"0.1.{index}", 1_000_000_000 + index)
+        result = self.run_script(
+            ["--link", str(self.link), "1.2.3"],
+            check=False,
+            extra_env={"FAKE_MV_REFRESH_EXIT": "7"},
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("timer refresh failed (exit 7)", result.stderr)
+        self.assertIn("had no previous target", result.stderr)
+        self.assertNotIn("rolled back to", result.stdout)
+        self.assertEqual(self.refresh_calls(), 1)
+        self.assertEqual(len(self.install_dirs()), 4)
+
+    def test_rollback_with_missing_previous_target(self):
+        gone = self.install_root / "gone/multiverse"
+        self.link.symlink_to(gone)
+        result = self.run_script(
+            ["--link", str(self.link), "1.2.3"],
+            check=False,
+            extra_env={"FAKE_MV_REFRESH_EXIT": "7"},
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"previous target {gone} no longer exists", result.stderr)
+        self.assertNotIn("rolled back to", result.stdout)
+        self.assertEqual(self.refresh_calls(), 1)
 
     def test_retry_on_fetch_error(self):
         result = self.run_script(
