@@ -8873,7 +8873,8 @@ impl DispatchStore for RealDispatchStore {
     /// `self.account` is the exact seat `RealDispatchStore::new`/`for_seat`
     /// resolved this dispatch onto, so its `pool`/`vendor` are used rather
     /// than anything re-derived from `launch`. `breaker::trip` derives its
-    /// own cooldown from `verdict.kind` and writes `pane_text` as evidence
+    /// own cooldown from `verdict.kind`, or takes the vendor's stated
+    /// `verdict.reset_at` within that bound, and writes `pane_text` as evidence
     /// under `self.project_root` itself; a failure here (including the
     /// vendor `"local"` refusal, which `limits::classify` never produces a
     /// verdict for in the first place) is surfaced as an `Err` for the
@@ -8899,6 +8900,7 @@ impl DispatchStore for RealDispatchStore {
                 pane_text: Some(pane_text),
                 project_root: Some(&self.project_root),
                 manual: false,
+                reset_at: verdict.reset_at,
             },
         )
         .map_err(|e| RunnerError::Refused(format!("trip breaker: {e}")))?;
@@ -11164,6 +11166,50 @@ review_scope = "repo"
             std::fs::read_to_string(entries.remove(0)).unwrap(),
             "usage limit reached banner"
         );
+    }
+
+    // Revert: drop `verdict.reset_at` from trip_breaker's TripRequest and the
+    // pool is fenced for the five-hour rolling default instead.
+    #[test]
+    fn trip_breaker_passes_the_vendors_stated_reset_to_the_breaker() {
+        let _state_dir = StateDirEnvGuard::new();
+        let (_dir, request) = parity_fixture("builder");
+        let resolved = RealEngine.resolve(&request).unwrap();
+        let config_dir = resolved.config_dir.clone();
+        let project_root = resolved.project_root.clone();
+        let pool = resolved.selection.seat.pool.clone();
+        let mut store = RealDispatchStore::new(resolved, &request);
+        let launch = PreparedLaunch {
+            project_root: project_root.clone(),
+            cwd: project_root,
+            task_id: "task".into(),
+            agent_name: "agent".into(),
+            role: "builder".into(),
+            kind: "codex".into(),
+            model: "gpt-test".into(),
+            seat: "author".into(),
+            brief: String::new(),
+            native_args: Vec::new(),
+            environment: Vec::new(),
+            clear_auth: Vec::new(),
+            command: None,
+        };
+        let now = time::OffsetDateTime::now_utc()
+            .replace_nanosecond(0)
+            .unwrap();
+        let stated = now + time::Duration::minutes(20);
+        let verdict = limits::Verdict {
+            vendor: "claude".into(),
+            rule: "claude_rate_limit_error".into(),
+            kind: breaker::BreakerKind::Rolling,
+            reset_at: Some(stated),
+            interactive: false,
+        };
+        assert!(store
+            .trip_breaker(&launch, &verdict, "Retry in 1200s.", now)
+            .unwrap());
+        let status = breaker::pool_status(&config_dir, &pool).unwrap();
+        assert_eq!(status.reset_at, Some(stated));
     }
 
     #[test]
@@ -19153,6 +19199,7 @@ review_scope = "repo"
                 pane_text: None,
                 project_root: None,
                 manual: false,
+                reset_at: None,
             },
         )
         .unwrap();

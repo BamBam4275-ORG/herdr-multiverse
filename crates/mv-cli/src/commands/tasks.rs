@@ -2399,7 +2399,8 @@ fn probe_blocking_prompt(
     let Some(text) = agents.read_visible(pane) else {
         return;
     };
-    let Some(verdict) = limits::classify(&text, &account.kind, None) else {
+    let now = mv_core::time::now_utc();
+    let Some(verdict) = limits::classify(&text, &account.kind, Some(now)) else {
         return;
     };
     if read_only_mode(args) {
@@ -2409,7 +2410,7 @@ fn probe_blocking_prompt(
     if let Err(error) = breaker::trip(
         &state_dir,
         &account.pool,
-        mv_core::time::now_utc(),
+        now,
         breaker::TripRequest {
             vendor: &account.vendor,
             kind: verdict.kind,
@@ -2419,6 +2420,7 @@ fn probe_blocking_prompt(
             pane_text: Some(&text),
             project_root: Some(root),
             manual: false,
+            reset_at: verdict.reset_at,
         },
     ) {
         // Pane probing is advisory: retain the limit event below, but make
@@ -2525,6 +2527,7 @@ fn sync_seat_outages(config: &mv_config::load::Config, hub_root: &Path) -> Resul
                 pane_text: None,
                 project_root: None,
                 manual: false,
+                reset_at: None,
             },
         ) {
             Ok(_) => tripped.push((pool, detail, message.id.clone())),
@@ -6295,6 +6298,54 @@ mod tests {
             log.contains("event=limit\ttask=20261101-fixer-llllll\trule="),
             "expected event=limit: {log:?}"
         );
+    }
+
+    // Revert: classify with no clock, or drop the verdict's reset_at from
+    // the TripRequest, and this 90-second throttle fences the pool for hours.
+    #[test]
+    fn blocking_prompt_trip_honours_the_vendors_stated_reset() {
+        let _state = StateDirEnvGuard::new();
+        let dir = temp_dir("blocking-prompt-stated-reset");
+        let project = dir.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        for line in [
+            "2026-11-01T00:00:00+00:00\tevent=dispatch\ttask=20261101-fixer-llllll\t\
+             branch=\trole=fixer\taccount=seat\tagent=claude-1",
+            "2026-11-01T00:01:00+00:00\tevent=started\ttask=20261101-fixer-llllll\tpane=w1:p1",
+        ] {
+            mv_state::log::ProjectLog::new(&project)
+                .append(line)
+                .unwrap();
+        }
+        let config_path = dir.join("config.toml");
+        let toml = minimal_config(&format!(
+            "[projects.sandbox]\npath = {:?}\n\n[projects.sandbox.chains]\nscout = [\"seat\"]\n",
+            project.to_str().unwrap()
+        ))
+        .replace("kind = \"codex\"", "kind = \"claude\"")
+        .replace("CODEX_HOME", "CLAUDE_CONFIG_DIR")
+        .replace("codex:test", "claude:test")
+        .replace("codex = ", "claude = ");
+        write(&config_path, &toml);
+        let args = matches_cfg(&["tasks", "sandbox", "--no-reconcile"], &config_path);
+        let config = super::super::load_config(&args).unwrap();
+        let banner = r#"{"type": "rate_limit_error", "message": "Retry in 90s."}"#;
+        let mut agents = FakeAgents::new(&["w1:p1"])
+            .with_status("w1:p1", AgentState::Idle)
+            .with_visible("w1:p1", banner);
+        let wait = time::Duration::seconds(90);
+        // The store keeps whole seconds.
+        let earliest = mv_core::time::now_utc() + wait - time::Duration::seconds(1);
+        assert!(list(&project, Some("sandbox"), &args, &mut agents, Some(&config)).is_ok());
+        let latest = mv_core::time::now_utc() + wait;
+        let state_dir = state_dir_from_config(&config.source_path);
+        let stored = mv_state::breaker_store::load(&state_dir).unwrap();
+        let reset_at = stored["claude:test"]
+            .reset_at
+            .as_deref()
+            .and_then(breaker::parse_stored_timestamp)
+            .unwrap();
+        assert!((earliest..=latest).contains(&reset_at), "{reset_at}");
     }
 
     /// Card `20261118-b-9226e1`: the same probe, but for a task killed
