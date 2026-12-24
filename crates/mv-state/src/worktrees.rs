@@ -10,7 +10,9 @@
 //! HEAD (patch-id), a completed Scout/Seer `retire` sidecar names its exact
 //! tip, or `refs/multiverse/archive/<task>` already holds exactly that tip —
 //! nothing is lost by retiring a branch its archive ref already preserves. An
-//! archive ref at any other commit refuses, naming both commits.
+//! archive ref at any other commit refuses, naming both commits. The branch
+//! passes through `refs/multiverse/archive-pending/<task>` on the way; one a
+//! crash left there is finished or put back by the next `prune` or `restore`.
 //!
 //! A registered lane whose owner branch no longer exists is branchless:
 //! `prune` checks it against the worktree's own last commit (its `HEAD`
@@ -29,7 +31,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mv_config::load::{resolve_home_dir, ProjectMerge, SecretsScan};
-use mv_core::atomic::{fsync_dir, write_atomic, write_atomic_with_mode};
+use mv_core::atomic::{fsync_dir, write_atomic, write_atomic_new, write_atomic_with_mode};
 use mv_core::lock::{self, LockGuard};
 use mv_core::redact::redact_text;
 
@@ -3557,6 +3559,9 @@ impl Worktrees {
         } else {
             Some(lock(&self.project)?)
         };
+        if !dry_run {
+            self.restore_unfinishable_pending_archives()?;
+        }
         // Resolved once per call, not once per lane: every lane this pass
         // touches shares the same shared build root and the same main
         // checkout's own hash dir, each a read-only scan with its own
@@ -4128,6 +4133,8 @@ impl Worktrees {
 
     /// Reclaim recorded ancestors; archive authorized non-ancestors; keep
     /// everything else. A status file alone never authorizes an orphan sweep.
+    /// An archive a crash left pending is settled first, and reported as
+    /// archived when that finishes it.
     pub fn prune_orphans(&self, dry_run: bool) -> Result<Vec<BranchOutcome>> {
         let _lock = if dry_run {
             None
@@ -4154,7 +4161,7 @@ impl Worktrees {
             let recorded = recorded.get_or_init(|| recorded_task_outcomes_in(&ledger.records));
             self.retirement_authorized_with(task, tip, recorded, candidates)
         };
-        let mut outcomes = Vec::new();
+        let mut outcomes = self.settle_pending_archives(dry_run)?;
         for task in self.orphan_branches()? {
             if !ledger.has_terminal_outcome(&task)
                 && !self
@@ -4592,10 +4599,7 @@ impl Worktrees {
             .registrations()
             .is_ok_and(|checked| !checked.values().any(|b| b == &branch))
         {
-            let restore = format!(
-                "start\ncreate refs/heads/{branch} {tip}\ndelete {pending} {tip}\nprepare\ncommit\n"
-            );
-            git(&self.project, &["update-ref", "--stdin"], Some(&restore))?;
+            self.restore_pending_branch(task, &tip)?;
             return Err(WorktreeError::Refused(
                 "checkout raced with archive; branch restored".into(),
             ));
@@ -4627,6 +4631,138 @@ impl Worktrees {
             &["update-ref", "--stdin"],
             Some(&transaction),
         )?;
+        Ok(())
+    }
+
+    /// Moves `task`'s pending ref back to its branch, compare-and-swap on
+    /// both: an existing branch, or a pending ref no longer at `tip`,
+    /// refuses the whole transaction.
+    fn restore_pending_branch(&self, task: &str, tip: &str) -> Result<()> {
+        let branch = branch_name(task)?;
+        let pending = format!("refs/multiverse/archive-pending/{task}");
+        let transaction = format!(
+            "start\ncreate refs/heads/{branch} {tip}\ndelete {pending} {tip}\nprepare\ncommit\n"
+        );
+        git(
+            &self.project,
+            &["update-ref", "--stdin"],
+            Some(&transaction),
+        )?;
+        Ok(())
+    }
+
+    /// Every `refs/multiverse/archive-pending/<task>` and its commit. Read
+    /// under the worktree lock, each is one a dead process, or a failed
+    /// [`Self::finish_archive`], left behind.
+    fn pending_archives(&self) -> Result<Vec<(String, String)>> {
+        let mut pending = self.task_refs("refs/multiverse/archive-pending/")?;
+        pending.retain(|(task, _)| validate_id(task).is_ok());
+        Ok(pending)
+    }
+
+    /// What settles `task`'s pending ref at `tip`. The archive's authority
+    /// was already checked before that ref was written
+    /// ([`Self::archive_locked_with`]), so it is not asked again here.
+    fn pending_archive_step(&self, task: &str, tip: &str) -> Result<PendingArchiveStep> {
+        let branch = branch_name(task)?;
+        if self.owner_branch_exists(&branch)? {
+            let current = self.tip(task)?;
+            let contains = git_output(
+                &self.project,
+                &["merge-base", "--is-ancestor", tip, &current],
+                None,
+            )?;
+            return Ok(if contains.status.success() {
+                PendingArchiveStep::Drop { current }
+            } else {
+                PendingArchiveStep::Keep
+            });
+        }
+        if self.registrations()?.values().any(|value| value == &branch) {
+            return Ok(PendingArchiveStep::RestoreBranch);
+        }
+        match self.existing_archive(task, tip) {
+            Ok(old) => Ok(PendingArchiveStep::Finish {
+                old: old.unwrap_or_else(|| "0".repeat(tip.len())),
+            }),
+            // The archive ref holds another commit, which is never
+            // overwritten.
+            Err(WorktreeError::Refused(_)) => Ok(PendingArchiveStep::RestoreBranch),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Finishes or undoes the archive `task`'s pending ref at `tip` was
+    /// part of. True when the archive ref now holds `tip`. The caller holds
+    /// the worktree lock.
+    fn settle_pending_archive(&self, task: &str, tip: &str) -> Result<bool> {
+        match self.pending_archive_step(task, tip)? {
+            PendingArchiveStep::Finish { old } => {
+                self.finish_archive(task, tip, &old)?;
+                Ok(true)
+            }
+            PendingArchiveStep::RestoreBranch => {
+                self.restore_pending_branch(task, tip)?;
+                Ok(false)
+            }
+            PendingArchiveStep::Drop { current } => {
+                let branch = branch_name(task)?;
+                let transaction = format!(
+                    "start\nverify refs/heads/{branch} {current}\n\
+                     delete refs/multiverse/archive-pending/{task} {tip}\nprepare\ncommit\n"
+                );
+                git(
+                    &self.project,
+                    &["update-ref", "--stdin"],
+                    Some(&transaction),
+                )?;
+                Ok(false)
+            }
+            PendingArchiveStep::Keep => Ok(false),
+        }
+    }
+
+    /// [`Self::prune_orphans`]'s first step: settles every pending archive
+    /// and reports each one finished. One that fails is reported as kept,
+    /// and never stops the others. `dry_run` reports what would be finished
+    /// and writes nothing.
+    fn settle_pending_archives(&self, dry_run: bool) -> Result<Vec<BranchOutcome>> {
+        let mut outcomes = Vec::new();
+        for (task, tip) in self.pending_archives()? {
+            let finished = if dry_run {
+                self.pending_archive_step(&task, &tip)
+                    .map(|step| matches!(step, PendingArchiveStep::Finish { .. }))
+            } else {
+                self.settle_pending_archive(&task, &tip)
+            };
+            match finished {
+                Ok(true) => outcomes.push(BranchOutcome::Archived { task, tip }),
+                Ok(false) => {}
+                Err(error) => outcomes.push(BranchOutcome::Kept {
+                    reason: format!(
+                        "{error} (its commits are safe at refs/multiverse/archive-pending/{task})"
+                    ),
+                    task,
+                }),
+            }
+        }
+        Ok(outcomes)
+    }
+
+    /// The lane pass's share of the same recovery: a lane whose branch a
+    /// crash left pending gets it back before that lane is judged, rather
+    /// than reading as branchless. Archives that can be finished, and any
+    /// failure here, are left to [`Self::prune_orphans`], which reports
+    /// them.
+    fn restore_unfinishable_pending_archives(&self) -> Result<()> {
+        for (task, tip) in self.pending_archives()? {
+            if matches!(
+                self.pending_archive_step(&task, &tip),
+                Ok(PendingArchiveStep::RestoreBranch)
+            ) {
+                let _ = self.restore_pending_branch(&task, &tip);
+            }
+        }
         Ok(())
     }
 
@@ -4859,49 +4995,70 @@ impl Worktrees {
     /// at when [`Self::archive`] moved it there. [`Self::restore`] is
     /// what turns one of these back into a live branch.
     pub fn archived(&self) -> Result<Vec<(String, String)>> {
+        self.task_refs("refs/multiverse/archive/")
+    }
+
+    /// Every ref directly under `prefix`, as its task id and commit.
+    fn task_refs(&self, prefix: &str) -> Result<Vec<(String, String)>> {
         let output = git(
             &self.project,
-            &[
-                "for-each-ref",
-                "--format=%(refname) %(objectname)",
-                "refs/multiverse/archive/",
-            ],
+            &["for-each-ref", "--format=%(refname) %(objectname)", prefix],
             None,
         )?;
         Ok(output
             .lines()
             .filter_map(|line| line.split_once(' '))
             .filter_map(|(r, sha)| {
-                r.strip_prefix("refs/multiverse/archive/")
+                r.strip_prefix(prefix)
                     .map(|id| (id.to_owned(), sha.to_owned()))
             })
             .collect())
     }
 
+    /// The commit `reference` names, or `None` when there is no such ref.
+    fn ref_commit(&self, reference: &str) -> Result<Option<String>> {
+        let output = git_output(
+            &self.project,
+            &["rev-parse", "--verify", "--quiet", reference],
+            None,
+        )?;
+        Ok(output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned()))
+    }
+
     /// Restore only the branch. The archive remains, and no checkout is made.
     /// An existing branch is never overwritten; if it does not contain the
     /// archived tip, explain the checkout/archive race and name the saved ref.
+    /// An archive a crash left pending is settled first, so its branch
+    /// comes back the same way.
     pub fn restore(&self, task: &str) -> Result<String> {
         let branch = branch_name(task)?;
-        let reference = format!("refs/multiverse/archive/{task}");
-        let existing = git_output(
-            &self.project,
-            &[
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                &format!("refs/heads/{branch}"),
-            ],
-            None,
-        )?;
-        let archived = git_output(
-            &self.project,
-            &["rev-parse", "--verify", "--quiet", &reference],
-            None,
-        )?;
-        if existing.status.success() {
-            if archived.status.success() {
-                let sha = String::from_utf8_lossy(&archived.stdout).trim().to_owned();
+        let head = format!("refs/heads/{branch}");
+        let pending = format!("refs/multiverse/archive-pending/{task}");
+        let mut reference = format!("refs/multiverse/archive/{task}");
+        let existing = self.ref_commit(&head)?;
+        let mut archived = self.ref_commit(&reference)?;
+        if let Some(saved) = self.ref_commit(&pending)? {
+            if existing.is_none() {
+                let _lock = lock(&self.project)?;
+                // Read again now that no live archive can be between its
+                // two steps.
+                if let Some(tip) = self.ref_commit(&pending)? {
+                    self.settle_pending_archive(task, &tip)?;
+                }
+                if let Some(tip) = self.ref_commit(&head)? {
+                    return Ok(tip);
+                }
+                archived = self.ref_commit(&reference)?;
+            } else if archived.is_none() {
+                reference = pending;
+                archived = Some(saved);
+            }
+        }
+        if existing.is_some() {
+            if let Some(sha) = archived {
                 let contains = git_output(
                     &self.project,
                     &["merge-base", "--is-ancestor", &sha, &branch],
@@ -4924,21 +5081,15 @@ impl Worktrees {
             }
             return Err(WorktreeError::Refused(format!("{branch} already exists")));
         }
-        if !archived.status.success() {
+        let Some(tip) = archived else {
             return Err(WorktreeError::Refused(format!(
                 "no archive ref for {task} ({reference})"
             )));
-        }
-        let tip = String::from_utf8_lossy(&archived.stdout).trim().to_owned();
+        };
         let _lock = lock(&self.project)?;
         git(
             &self.project,
-            &[
-                "update-ref",
-                &format!("refs/heads/{branch}"),
-                &tip,
-                &"0".repeat(tip.len()),
-            ],
+            &["update-ref", &head, &tip, &"0".repeat(tip.len())],
             None,
         )?;
         Ok(tip)
@@ -6655,6 +6806,22 @@ struct RetirementCandidates {
     lanes: Vec<(PathBuf, PathBuf, BTreeSet<String>)>,
 }
 
+/// How [`Worktrees::settle_pending_archive`] settles one
+/// `refs/multiverse/archive-pending/<task>` ref.
+enum PendingArchiveStep {
+    /// Nothing holds the branch: complete the archive. `old` is the archive
+    /// ref's own current value, all zeros when there is none.
+    Finish { old: String },
+    /// A checkout still has the branch, or the archive ref holds another
+    /// commit: put the branch back.
+    RestoreBranch,
+    /// The branch is back at `current` and already contains the pending
+    /// commit, so the pending ref protects nothing.
+    Drop { current: String },
+    /// The branch was recreated without the pending commit: leave both.
+    Keep,
+}
+
 /// What [`recorded_task_outcomes`] keeps per task: the role its most recent
 /// `event=dispatch` record named, and the status its `event=result` record
 /// (if any) recorded — mirrors `multiverse/worktrees.py:1747-1758`'s
@@ -6779,8 +6946,47 @@ fn nonce() -> String {
     )
 }
 
-type StateSnapshot = BTreeMap<PathBuf, Option<Vec<u8>>>;
+/// Every path a rescue would consider under a state directory: `None` for a
+/// directory, a [`FileDigest`] for a file. Holds no file contents, so a
+/// large scratch directory costs no memory.
+type StateSnapshot = BTreeMap<PathBuf, Option<FileDigest>>;
 
+/// A file's length and SHA-256. Its modified time is left out on purpose: a
+/// late write that leaves the same bytes is not a change to restore for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileDigest {
+    len: u64,
+    sha256: [u8; 32],
+}
+
+impl FileDigest {
+    fn read(path: &Path) -> io::Result<Self> {
+        use sha2::{Digest, Sha256};
+        let mut file = File::open(path)?;
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0_u8; 64 * 1024];
+        let mut len = 0;
+        loop {
+            match file.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => {
+                    hasher.update(&buffer[..read]);
+                    len += read as u64;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(Self {
+            len,
+            sha256: hasher.finalize().into(),
+        })
+    }
+}
+
+/// Skips exactly what [`check_copy`] and [`copy_without_overwrite`] skip
+/// ([`rescue_skip`]), so a lane the pre-check calls removable is not refused
+/// here over a symlink inside a virtualenv.
 fn snapshot_state(root: &Path) -> Result<StateSnapshot> {
     fn collect(root: &Path, path: &Path, result: &mut StateSnapshot) -> Result<()> {
         for entry in fs::read_dir(path)? {
@@ -6790,12 +6996,16 @@ fn snapshot_state(root: &Path) -> Result<StateSnapshot> {
                 .strip_prefix(root)
                 .expect("snapshot root")
                 .to_path_buf();
+            match rescue_skip(&entry.file_name(), &relative) {
+                RescueSkip::Excluded | RescueSkip::Regenerable => continue,
+                RescueSkip::None => {}
+            }
             let kind = entry.file_type()?;
             if kind.is_dir() {
                 result.insert(relative, None);
                 collect(root, &path, result)?;
             } else if kind.is_file() {
-                result.insert(relative, Some(fs::read(path)?));
+                result.insert(relative, Some(FileDigest::read(&path)?));
             } else {
                 return Err(WorktreeError::Refused(
                     "unsafe artifact during state snapshot".into(),
@@ -6866,8 +7076,9 @@ pub(crate) fn is_regenerable_cache_name(name: &std::ffi::OsStr) -> bool {
     })
 }
 
-/// How [`check_copy`]/[`copy_without_overwrite`] treat one directory
-/// entry, given its name and its path relative to the `.multiverse/` root.
+/// How [`check_copy`]/[`copy_without_overwrite`]/[`snapshot_state`] treat
+/// one directory entry, given its name and its path relative to the
+/// `.multiverse/` root.
 enum RescueSkip {
     None,
     Excluded,
@@ -7075,6 +7286,10 @@ fn unique_rescue_dest(path: &Path) -> Result<PathBuf> {
     )))
 }
 
+/// Copies `src` to a `dst` that does not exist yet. `dst` only ever appears
+/// complete ([`write_atomic_new`]): a crash or a full disk partway leaves no
+/// truncated artifact for a reader to trust, or for the next rescue to
+/// refuse as a conflict.
 fn copy_rescue_file(
     src: &Path,
     dst: &Path,
@@ -7083,21 +7298,23 @@ fn copy_rescue_file(
     copied: &mut Vec<PathBuf>,
 ) -> Result<()> {
     let mut input = File::open(src)?;
-    match OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(dst)
-    {
-        Ok(mut output) => {
-            io::copy(&mut input, &mut output)?;
+    let written: io::Result<()> = match fs::symlink_metadata(dst) {
+        // Already there, usually from the rescue just before a removal:
+        // skip the copy the final no-overwrite move would only refuse.
+        Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => write_atomic_new(dst, |output| {
+            io::copy(&mut input, output)?;
             let meta = input.metadata()?;
             output.set_times(
                 std::fs::FileTimes::new()
                     .set_accessed(meta.accessed()?)
                     .set_modified(meta.modified()?),
-            )?;
-            output.sync_all()?;
+            )
+        }),
+        Err(e) => Err(e),
+    };
+    match written {
+        Ok(()) => {
             copied.push(dst.to_path_buf());
             Ok(())
         }
@@ -13014,6 +13231,106 @@ pub(crate) mod tests {
         );
     }
 
+    /// The real removal behind the preview above: its state snapshot used to
+    /// refuse the symlink every virtualenv holds.
+    #[test]
+    fn prune_removes_a_lane_with_a_task_dir_venv() {
+        let repo = TempRepo::new();
+        let store = repo.store();
+        let lane = store.create("owner", "HEAD").unwrap();
+        plant_task_venv_and_egg_info(&lane, "owner");
+        let outcomes = store
+            .prune(&mut Observer::idle(), true, false, &[])
+            .unwrap();
+        assert!(
+            matches!(&outcomes[0], PruneOutcome::Removed { .. }),
+            "expected Removed, got {:?}",
+            outcomes[0]
+        );
+        assert!(!lane.path.exists());
+        let project_task = repo.0.join(".multiverse/tasks/owner");
+        assert_eq!(
+            fs::read_to_string(project_task.join("result.md")).unwrap(),
+            "findings\n"
+        );
+        assert!(!project_task.join("venv").exists());
+    }
+
+    #[test]
+    fn state_snapshot_skips_caches_and_sees_a_same_length_edit_but_not_a_touch() {
+        let repo = TempRepo::new();
+        let store = repo.store();
+        let lane = store.create("owner", "HEAD").unwrap();
+        plant_task_venv_and_egg_info(&lane, "owner");
+        let state = lane.path.join(".multiverse");
+        let before = snapshot_state(&state).unwrap();
+        let files: Vec<_> = before
+            .iter()
+            .filter(|(_, digest)| digest.is_some())
+            .map(|(path, _)| path.to_str().unwrap())
+            .collect();
+        assert_eq!(
+            files,
+            [
+                "tasks/owner/brief.md",
+                "tasks/owner/result.md",
+                "tasks/owner/status",
+            ]
+        );
+        let digest = before[Path::new("tasks/owner/status")].as_ref().unwrap();
+        assert_eq!(digest.len, "done\n".len() as u64);
+
+        let status = state.join("tasks/owner/status");
+        deep_old(&status);
+        assert_eq!(snapshot_state(&state).unwrap(), before);
+        fs::write(&status, "gone\n").unwrap();
+        assert_ne!(snapshot_state(&state).unwrap(), before);
+    }
+
+    /// A directory opens but fails on its first read, so it stands in for a
+    /// copy that dies after the destination would have been created.
+    #[test]
+    fn a_rescue_copy_that_fails_partway_leaves_nothing_and_a_retry_succeeds() {
+        let dir = mv_core::test_support::private_tempdir();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let unreadable = root.join("unreadable");
+        let project = root.join("project");
+        fs::create_dir(&unreadable).unwrap();
+        fs::create_dir(&project).unwrap();
+        let name = std::ffi::OsStr::new("result.md");
+        let relative = Path::new("tasks/owner/result.md");
+        let dst = project.join(name);
+        let mut copied = Vec::new();
+        assert!(copy_rescue_file(&unreadable, &dst, name, relative, &mut copied).is_err());
+        assert!(copied.is_empty());
+        assert_eq!(
+            fs::read_dir(&project).unwrap().count(),
+            0,
+            "a failed copy must leave neither the artifact nor a temporary file"
+        );
+
+        let src = root.join("result.md");
+        fs::write(&src, "findings\n").unwrap();
+        deep_old(&src);
+        copy_rescue_file(&src, &dst, name, relative, &mut copied).unwrap();
+        assert_eq!(copied, std::slice::from_ref(&dst));
+        assert_eq!(fs::read_to_string(&dst).unwrap(), "findings\n");
+        let meta = fs::metadata(&dst).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            meta.modified().unwrap(),
+            fs::metadata(&src).unwrap().modified().unwrap()
+        );
+
+        // An artifact already there is still never overwritten.
+        fs::write(&src, "other\n").unwrap();
+        assert!(copy_rescue_file(&src, &dst, name, relative, &mut copied)
+            .unwrap_err()
+            .to_string()
+            .contains("rescue conflict"));
+        assert_eq!(fs::read_to_string(&dst).unwrap(), "findings\n");
+    }
+
     #[test]
     fn rescue_project_lanes_sweeps_all_lanes_and_isolates_conflicts() {
         // Non-git directory without `.multiverse/worktrees` returns empty.
@@ -15180,6 +15497,141 @@ pub(crate) mod tests {
             .unwrap()
             .iter()
             .any(|(task, _)| task == "racing"));
+    }
+
+    /// `task`'s branch with one unmerged commit, moved to its pending ref
+    /// the way an archive that died before finalizing leaves it.
+    fn archive_left_pending(repo: &TempRepo, task: &str) -> String {
+        let tip = git(
+            &repo.0,
+            &["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", task],
+            None,
+        )
+        .unwrap();
+        let tip = tip.trim().to_owned();
+        let pending = format!("refs/multiverse/archive-pending/{task}");
+        git(&repo.0, &["update-ref", &pending, &tip], None).unwrap();
+        tip
+    }
+
+    #[test]
+    fn prune_orphans_finishes_an_archive_a_crash_left_pending() {
+        let repo = TempRepo::new();
+        let store = repo.store();
+        let tip = archive_left_pending(&repo, "crashed");
+        let pending = "refs/multiverse/archive-pending/crashed";
+        let finished = BranchOutcome::Archived {
+            task: "crashed".into(),
+            tip: tip.clone(),
+        };
+
+        let preview = store.prune_orphans(true).unwrap();
+        assert_eq!(preview, std::slice::from_ref(&finished));
+        assert_eq!(store.ref_commit(pending).unwrap(), Some(tip.clone()));
+        assert!(store.archived().unwrap().is_empty());
+
+        let outcomes = store.prune_orphans(false).unwrap();
+        assert_eq!(outcomes, std::slice::from_ref(&finished));
+        assert_eq!(store.ref_commit(pending).unwrap(), None);
+        assert_eq!(
+            store.archived().unwrap(),
+            vec![("crashed".into(), tip.clone())]
+        );
+        assert!(!store.branch_exists("crashed").unwrap());
+        assert!(store.prune_orphans(false).unwrap().is_empty());
+        assert_eq!(store.restore("crashed").unwrap(), tip);
+    }
+
+    #[test]
+    fn restore_brings_back_a_branch_whose_archive_was_left_pending() {
+        let repo = TempRepo::new();
+        let store = repo.store();
+        let tip = archive_left_pending(&repo, "crashed");
+        assert_eq!(store.restore("crashed").unwrap(), tip);
+        assert_eq!(store.tip("crashed").unwrap(), tip);
+        assert_eq!(
+            store
+                .ref_commit("refs/multiverse/archive-pending/crashed")
+                .unwrap(),
+            None
+        );
+        assert_eq!(store.archived().unwrap(), vec![("crashed".into(), tip)]);
+    }
+
+    #[test]
+    fn prune_puts_back_a_pending_branch_its_lane_still_has_checked_out() {
+        let repo = TempRepo::new();
+        let store = repo.store();
+        let lane = store.create("raced", "HEAD").unwrap();
+        let tip = store.tip("raced").unwrap();
+        let pending = "refs/multiverse/archive-pending/raced";
+        git(&repo.0, &["update-ref", pending, &tip], None).unwrap();
+        git(
+            &repo.0,
+            &["update-ref", "-d", "refs/heads/multiverse/raced"],
+            None,
+        )
+        .unwrap();
+        let mut live = Observer {
+            live: true,
+            recorded: 0,
+        };
+
+        store.prune(&mut live, false, true, &[]).unwrap();
+        assert!(!store.branch_exists("raced").unwrap());
+        store.prune(&mut live, false, false, &[]).unwrap();
+        assert_eq!(store.tip("raced").unwrap(), tip);
+        assert_eq!(store.ref_commit(pending).unwrap(), None);
+        assert!(store.archived().unwrap().is_empty());
+        store.registered(&lane).unwrap();
+    }
+
+    #[test]
+    fn a_pending_archive_never_overwrites_a_recreated_branch_or_another_archive() {
+        let repo = TempRepo::new();
+        let store = repo.store();
+        let head = git(&repo.0, &["rev-parse", "HEAD"], None).unwrap();
+        let head = head.trim();
+        let pending = |task: &str| {
+            store
+                .ref_commit(&format!("refs/multiverse/archive-pending/{task}"))
+                .unwrap()
+        };
+
+        // Recreated without the pending commit: both stay, and `restore`
+        // names where that commit is.
+        let lost = archive_left_pending(&repo, "diverged");
+        git(&repo.0, &["branch", "multiverse/diverged"], None).unwrap();
+        // Recreated at the pending commit: the pending ref is redundant.
+        let kept = archive_left_pending(&repo, "contained");
+        git(&repo.0, &["branch", "multiverse/contained", &kept], None).unwrap();
+        // The archive ref holds an earlier lane's commit: the branch comes
+        // back rather than either commit being dropped.
+        let second = archive_left_pending(&repo, "reused");
+        git(
+            &repo.0,
+            &["update-ref", "refs/multiverse/archive/reused", head],
+            None,
+        )
+        .unwrap();
+
+        store.prune_orphans(false).unwrap();
+        assert_eq!(pending("diverged"), Some(lost.clone()));
+        assert_eq!(store.tip("diverged").unwrap(), head);
+        let refusal = store.restore("diverged").unwrap_err().to_string();
+        assert!(
+            refusal.contains("refs/multiverse/archive-pending/diverged")
+                && refusal.contains(&lost[..12]),
+            "{refusal}"
+        );
+        assert_eq!(pending("contained"), None);
+        assert_eq!(store.tip("contained").unwrap(), kept);
+        assert_eq!(pending("reused"), None);
+        assert_eq!(store.tip("reused").unwrap(), second);
+        assert_eq!(
+            store.archived().unwrap(),
+            vec![("reused".into(), head.to_owned())]
+        );
     }
 
     #[test]
