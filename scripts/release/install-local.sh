@@ -1,0 +1,393 @@
+#!/bin/sh
+# Post-release local install: one idempotent, cold-start-capable command
+# after a release tag's GitHub Release is published.
+#
+# Usage:
+#   install-local.sh [--dry-run] [--link PATH] VERSION
+#
+#   VERSION     tagged release, with or without a leading v (1.2.3 or v1.2.3)
+#   --link PATH symlink to point at the installed bin (or set MULTIVERSE_LINK)
+#   --dry-run   print the actions only; write nothing
+#   --help      show this help
+#
+# Waits until no `multiverse sweep --tick` is running, runs
+# `herdr plugin install BamBam4275-ORG/herdr-multiverse --ref vX.Y.Z --yes`
+# (up to 3 attempts on transient git fetch errors), verifies the newest
+# github-installations checkout reports that version, atomically re-points
+# --link, runs `timer refresh`, and keeps two install directories (the new
+# one and the previous, for rollback). Never deletes the current link target.
+#
+# HERDR_BIN_PATH overrides `herdr`. MULTIVERSE_INSTALL_ROOT overrides the
+# github-installations directory (default
+# $HOME/.config/herdr/plugins/github-installations).
+# MULTIVERSE_SWEEP_WAIT_SECONDS (default 120) and
+# MULTIVERSE_SWEEP_POLL_SECONDS (default 1) bound the sweep wait.
+#
+# POSIX sh only. Exit 0 on success, 1 on operational failure, 2 on usage.
+set -eu
+
+REPO='BamBam4275-ORG/herdr-multiverse'
+WAIT_SECONDS=${MULTIVERSE_SWEEP_WAIT_SECONDS:-120}
+POLL_SECONDS=${MULTIVERSE_SWEEP_POLL_SECONDS:-1}
+
+usage() {
+    printf '%s\n' "usage: install-local.sh [--dry-run] [--link PATH] VERSION" >&2
+}
+
+help() {
+    printf '%s\n' \
+        'Install a published Multiverse GitHub Release on this machine.' \
+        '' \
+        'Usage:' \
+        '  install-local.sh [--dry-run] [--link PATH] VERSION' \
+        '' \
+        '  VERSION     tagged release, with or without a leading v' \
+        '  --link PATH symlink to re-point (or set MULTIVERSE_LINK); required,' \
+        '              absolute; no default machine path' \
+        '  --dry-run   print the actions only; write nothing' \
+        '  --help      show this help' \
+        '' \
+        'Environment:' \
+        '  HERDR_BIN_PATH              herdr executable (default: herdr)' \
+        '  MULTIVERSE_LINK             symlink path if --link is omitted' \
+        '  MULTIVERSE_INSTALL_ROOT     github-installations directory' \
+        '  MULTIVERSE_SWEEP_WAIT_SECONDS   wait timeout (default 120)' \
+        '  MULTIVERSE_SWEEP_POLL_SECONDS   poll interval (default 1)'
+}
+
+die() {
+    printf 'install-local: %s\n' "$1" >&2
+    exit "${2:-1}"
+}
+
+is_nonneg_int() {
+    case "$1" in
+        ''|*[!0-9]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+is_transient() {
+    case "$1" in
+        *'invalid index-pack output'*) return 0 ;;
+        *'RPC failed'*) return 0 ;;
+        *'early EOF'*) return 0 ;;
+        *'The remote end hung up'*) return 0 ;;
+        *'Connection reset'*) return 0 ;;
+        *'unable to access'*) return 0 ;;
+    esac
+    return 1
+}
+
+install_dir_of() {
+    bin_dir=$(CDPATH='' cd -- "$(dirname -- "$1")" && pwd -P) || return 1
+    CDPATH='' cd -- "$bin_dir/../.." && pwd -P
+}
+
+find_newest() {
+    newest=
+    for bin in "$INSTALL_ROOT"/multiverse-*/*/checkout/bin/multiverse; do
+        [ -e "$bin" ] || continue
+        if [ -d "$bin" ]; then
+            continue
+        fi
+        if [ -z "$newest" ] || [ "$bin" -nt "$newest" ]; then
+            newest=$bin
+        fi
+    done
+    if [ -n "$newest" ]; then
+        newest_dir=$(CDPATH='' cd -- "$(dirname -- "$newest")" && pwd -P) || return 1
+        printf '%s/%s\n' "$newest_dir" "$(basename -- "$newest")"
+    fi
+}
+
+reported_version() {
+    ver=$("$1" --version 2>/dev/null) || return 1
+    printf '%s\n' "$ver"
+}
+
+DRY_RUN=0
+LINK=${MULTIVERSE_LINK:-}
+VERSION_ARG=
+seen_pos=0
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -h|--help)
+            help
+            exit 0
+            ;;
+        --dry-run)
+            DRY_RUN=1
+            shift
+            ;;
+        --link)
+            [ $# -ge 2 ] || { usage; die '--link needs an absolute path' 2; }
+            LINK=$2
+            shift 2
+            ;;
+        --link=*)
+            LINK=${1#--link=}
+            shift
+            ;;
+        --)
+            shift
+            break
+            ;;
+        -*)
+            usage
+            die "unknown option: $1" 2
+            ;;
+        *)
+            seen_pos=$((seen_pos + 1))
+            case $seen_pos in
+                1) VERSION_ARG=$1 ;;
+                *)
+                    usage
+                    die "unexpected argument: $1" 2
+                    ;;
+            esac
+            shift
+            ;;
+    esac
+done
+
+while [ $# -gt 0 ]; do
+    seen_pos=$((seen_pos + 1))
+    case $seen_pos in
+        1) VERSION_ARG=$1 ;;
+        *)
+            usage
+            die "unexpected argument: $1" 2
+            ;;
+    esac
+    shift
+done
+
+if [ -z "$VERSION_ARG" ]; then
+    usage
+    exit 2
+fi
+if [ -z "$LINK" ]; then
+    usage
+    die 'set --link PATH or MULTIVERSE_LINK (absolute symlink path; no default)' 2
+fi
+
+case "$LINK" in
+    /*) ;;
+    *) die "--link must be an absolute path" 2 ;;
+esac
+
+case "$VERSION_ARG" in
+    [vV]*) VERSION=${VERSION_ARG#?} ;;
+    *) VERSION=$VERSION_ARG ;;
+esac
+if ! printf '%s\n' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.~]+)?$'; then
+    die "invalid version: $VERSION_ARG" 2
+fi
+REF=v$VERSION
+
+is_nonneg_int "$WAIT_SECONDS" || die "MULTIVERSE_SWEEP_WAIT_SECONDS must be a non-negative integer"
+is_nonneg_int "$POLL_SECONDS" || die "MULTIVERSE_SWEEP_POLL_SECONDS must be a non-negative integer"
+# A zero poll with a positive timeout would never advance elapsed.
+if [ "$WAIT_SECONDS" -gt 0 ] && [ "$POLL_SECONDS" -eq 0 ]; then
+    POLL_SECONDS=1
+fi
+
+HERDR=${HERDR_BIN_PATH:-herdr}
+INSTALL_ROOT=${MULTIVERSE_INSTALL_ROOT:-"$HOME/.config/herdr/plugins/github-installations"}
+
+if [ -d "$INSTALL_ROOT" ]; then
+    INSTALL_ROOT=$(CDPATH='' cd -- "$INSTALL_ROOT" && pwd -P)
+fi
+
+wait_for_sweep() {
+    if [ "$DRY_RUN" -eq 1 ]; then
+        printf 'would wait until no multiverse sweep --tick process is running (timeout %ss)\n' "$WAIT_SECONDS"
+        return 0
+    fi
+    if ! command -v pgrep >/dev/null 2>&1; then
+        return 0
+    fi
+    elapsed=0
+    while :; do
+        if pgrep -f 'multiverse sweep --tick' >/dev/null 2>&1; then
+            if [ "$elapsed" -ge "$WAIT_SECONDS" ]; then
+                die "multiverse sweep --tick is still running after ${WAIT_SECONDS}s; retry when it exits"
+            fi
+            sleep "$POLL_SECONDS"
+            elapsed=$((elapsed + POLL_SECONDS))
+        else
+            return 0
+        fi
+    done
+}
+
+run_herdr_install() {
+    attempt=1
+    while [ "$attempt" -le 3 ]; do
+        set +e
+        out=$("$HERDR" plugin install "$REPO" --ref "$REF" --yes 2>&1)
+        status=$?
+        set -e
+        if [ "$status" -eq 0 ]; then
+            if [ -n "$out" ]; then
+                printf '%s\n' "$out"
+            fi
+            return 0
+        fi
+        if is_transient "$out" && [ "$attempt" -lt 3 ]; then
+            printf 'install-local: transient git fetch error; retrying (%s/3)\n' "$attempt" >&2
+            if [ -n "$out" ]; then
+                printf '%s\n' "$out" >&2
+            fi
+            sleep 1
+            attempt=$((attempt + 1))
+            continue
+        fi
+        if [ -n "$out" ]; then
+            printf '%s\n' "$out" >&2
+        fi
+        if [ "$attempt" -ge 3 ]; then
+            die "herdr plugin install failed after 3 attempts"
+        fi
+        die "herdr plugin install failed (exit $status)"
+    done
+    die "herdr plugin install failed after 3 attempts"
+}
+
+point_link() {
+    bin=$1
+    if [ -e "$LINK" ] && [ ! -L "$LINK" ]; then
+        die "$LINK exists and is not a symlink; this script only re-points a symlink"
+    fi
+    if [ -e "$LINK" ] && [ "$LINK" -ef "$bin" ]; then
+        return 0
+    fi
+    link_dir=$(dirname -- "$LINK")
+    mkdir -p "$link_dir"
+    tmp=$link_dir/.multiverse.new.$$
+    if [ -e "$tmp" ] || [ -L "$tmp" ]; then
+        die "temporary name already exists: $tmp"
+    fi
+    ln -s "$bin" "$tmp"
+    mv -f "$tmp" "$LINK"
+}
+
+prune_old() {
+    keep_newest=
+    keep_prev=
+    for bin in "$INSTALL_ROOT"/multiverse-*/*/checkout/bin/multiverse; do
+        [ -e "$bin" ] || continue
+        if [ -d "$bin" ]; then
+            continue
+        fi
+        if [ -z "$keep_newest" ] || [ "$bin" -nt "$keep_newest" ]; then
+            keep_prev=$keep_newest
+            keep_newest=$bin
+        elif [ -z "$keep_prev" ] || [ "$bin" -nt "$keep_prev" ]; then
+            keep_prev=$bin
+        fi
+    done
+    protected=
+    if [ -e "$LINK" ] || [ -L "$LINK" ]; then
+        for bin in "$INSTALL_ROOT"/multiverse-*/*/checkout/bin/multiverse; do
+            [ -e "$bin" ] || continue
+            if [ "$LINK" -ef "$bin" ]; then
+                protected=$bin
+                break
+            fi
+        done
+    fi
+    for bin in "$INSTALL_ROOT"/multiverse-*/*/checkout/bin/multiverse; do
+        [ -e "$bin" ] || continue
+        if [ -d "$bin" ]; then
+            continue
+        fi
+        if [ -n "$keep_newest" ] && [ "$bin" -ef "$keep_newest" ]; then
+            continue
+        fi
+        if [ -n "$keep_prev" ] && [ "$bin" -ef "$keep_prev" ]; then
+            continue
+        fi
+        if [ -n "$protected" ] && [ "$bin" -ef "$protected" ]; then
+            continue
+        fi
+        dir=$(install_dir_of "$bin") || die "cannot resolve install directory for $bin"
+        case "$dir" in
+            "$INSTALL_ROOT"/*) ;;
+            *) die "refusing to remove $dir (outside install root)" ;;
+        esac
+        rm -rf "$dir"
+        printf 'removed %s\n' "$dir"
+        parent=$(dirname -- "$dir")
+        rmdir "$parent" 2>/dev/null || :
+    done
+}
+
+wait_for_sweep
+
+newest=$(find_newest || true)
+if [ -n "$newest" ]; then
+    current=$(reported_version "$newest" || true)
+    if [ "$current" = "multiverse $VERSION" ] && [ -e "$LINK" ] && [ "$LINK" -ef "$newest" ]; then
+        if [ "$DRY_RUN" -eq 1 ]; then
+            printf 'would no-op: already at %s -> %s\n' "$VERSION" "$LINK"
+        fi
+        printf 'installed %s -> %s\n' "$VERSION" "$LINK"
+        exit 0
+    fi
+fi
+
+need_install=1
+if [ -n "$newest" ]; then
+    current=$(reported_version "$newest" || true)
+    if [ "$current" = "multiverse $VERSION" ]; then
+        need_install=0
+    fi
+fi
+
+if [ "$DRY_RUN" -eq 1 ]; then
+    if [ "$need_install" -eq 1 ]; then
+        printf 'would run: %s plugin install %s --ref %s --yes\n' "$HERDR" "$REPO" "$REF"
+    fi
+    printf 'would point %s at the newest %s/multiverse-*/*/checkout/bin/multiverse\n' "$LINK" "$INSTALL_ROOT"
+    printf 'would run: %s timer refresh\n' "$LINK"
+    printf 'would remove older install directories, keeping two\n'
+    printf 'would install %s -> %s\n' "$VERSION" "$LINK"
+    exit 0
+fi
+
+if [ "$need_install" -eq 1 ]; then
+    if [ ! -x "$HERDR" ] && ! command -v "$HERDR" >/dev/null 2>&1; then
+        die "herdr not found: $HERDR (set HERDR_BIN_PATH)"
+    fi
+    run_herdr_install
+    if [ -d "$INSTALL_ROOT" ]; then
+        INSTALL_ROOT=$(CDPATH='' cd -- "$INSTALL_ROOT" && pwd -P)
+    fi
+    newest=$(find_newest || true)
+fi
+
+if [ -z "$newest" ]; then
+    die "no checkout found under $INSTALL_ROOT/multiverse-*/*/checkout/bin/multiverse"
+fi
+current=$(reported_version "$newest" || true)
+if [ "$current" != "multiverse $VERSION" ]; then
+    die "installed binary reported '$current'; expected 'multiverse $VERSION' ($newest)"
+fi
+
+point_link "$newest"
+
+set +e
+"$LINK" timer refresh
+refresh_status=$?
+set -e
+if [ "$refresh_status" -ne 0 ]; then
+    die "timer refresh failed (exit $refresh_status)"
+fi
+
+prune_old
+
+printf 'installed %s -> %s\n' "$VERSION" "$LINK"
+exit 0
