@@ -2433,6 +2433,7 @@ const TOP_LEVEL_KEYS: &[&str] = &[
     "lend_interactive_to_workers",
     "max_concurrent",
     "awaiting_lease_minutes",
+    "liveness_check_after_minutes",
     "dispatch_min_quota_percent",
     "dispatch_quota",
     "quota_wrap_percent_used",
@@ -2885,6 +2886,10 @@ pub struct Config {
     pub lend_interactive_to_workers: bool,
     pub max_concurrent: u32,
     pub awaiting_lease_minutes: u32,
+    /// Minutes after launch before `sweep` and `workers` read a running
+    /// lane's screen for a shell, a `quote>` line, an unanswered prompt or
+    /// an empty pane. At least 1, default 5. Report only.
+    pub liveness_check_after_minutes: u32,
     pub dispatch_min_quota_percent: u32,
     pub dispatch_quota: DispatchQuota,
     /// Weekly-window percent *used* at or above which `sweep --tick` parks
@@ -3092,6 +3097,9 @@ pub fn load_config_str(content: &str, path: &Path) -> Result<Config, ConfigError
     let awaiting_lease_minutes =
         u32_with_default(&root, "<config>", "awaiting_lease_minutes", 1, 60)
             .map_err(|e| ConfigError::at(path, e.message()))?;
+    let liveness_check_after_minutes =
+        u32_with_default(&root, "<config>", "liveness_check_after_minutes", 1, 5)
+            .map_err(|e| ConfigError::at(path, e.message()))?;
     let dispatch_min_quota_percent =
         u32_with_default(&root, "<config>", "dispatch_min_quota_percent", 0, 5)
             .map_err(|e| ConfigError::at(path, e.message()))?;
@@ -3198,6 +3206,7 @@ pub fn load_config_str(content: &str, path: &Path) -> Result<Config, ConfigError
         lend_interactive_to_workers,
         max_concurrent,
         awaiting_lease_minutes,
+        liveness_check_after_minutes,
         dispatch_min_quota_percent,
         dispatch_quota,
         quota_wrap_percent_used,
@@ -5536,12 +5545,24 @@ allowlist = "security/.gitleaks.toml"
     }
 
     #[test]
+    fn liveness_check_after_minutes_is_read_and_must_be_at_least_one() {
+        let config_path = Path::new("config.toml");
+        let config = load_config_str("liveness_check_after_minutes = 12\n", config_path).unwrap();
+        assert_eq!(config.liveness_check_after_minutes, 12);
+        let error = load_config_str("liveness_check_after_minutes = 0\n", config_path)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("liveness_check_after_minutes"), "{error}");
+    }
+
+    #[test]
     fn an_empty_config_loads_with_every_default() {
         let dir = tempdir().unwrap();
         let config_path = dir.path().join("config.toml");
         let config = load_config_str("", &config_path).unwrap();
         assert_eq!(config.max_concurrent, 3);
         assert_eq!(config.awaiting_lease_minutes, 60);
+        assert_eq!(config.liveness_check_after_minutes, 5);
         assert_eq!(config.dispatch_min_quota_percent, 5);
         assert_eq!(config.quota_wrap_percent_used, 90);
         assert!(config.quota_backup_accounts.is_empty());

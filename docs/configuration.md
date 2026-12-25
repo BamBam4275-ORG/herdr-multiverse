@@ -71,6 +71,8 @@ intended fleet-wide schema:
 
 - Top-level knobs: `max_concurrent` (integer >= 1, default `3`),
   `awaiting_lease_minutes` (integer >= 1, default `60`),
+  `liveness_check_after_minutes` (integer >= 1, default `5`; see
+  [Lane screen check](#lane-screen-check)),
   `dispatch_min_quota_percent` (integer 0–100, default `5`),
   `lend_interactive_to_workers` (boolean, default `false`),
   `quota_wrap_percent_used` (integer 1–100, default `90`),
@@ -573,7 +575,7 @@ damaged file and the project's `passdown.state` unchanged. Unknown
 `key=value` fields in valid records survive rewrites. Sources:
 [record reader/writer](../crates/mv-cli/src/commands/sweep.rs#L2058),
 [hold](../crates/mv-cli/src/commands/sweep.rs#L2452), and
-[final sweep result](../crates/mv-cli/src/commands/sweep.rs#L3735).
+[final sweep result](../crates/mv-cli/src/commands/sweep.rs#L3758).
 
 Moving the record aside releases this read-error hold. If `passdown.state`
 still says `quota-wrapped`, the next tick treats it as a legacy park from
@@ -590,6 +592,43 @@ on a later pass that sees the same fingerprint
 (`stuck_signal_confirmed` in `crates/mv-state/src/nudge_memory.rs`).
 `--dry-run`, a fleet halt, and `MULTIVERSE_READ_ONLY=1` read that file and
 never write it, so they do not count as one of the two passes.
+
+<a id="lane-screen-check"></a>
+**Lane screen check.** Every `sweep` reads the pane of each running lane
+(no result recorded, no status file) launched more than
+`liveness_check_after_minutes` ago once and classifies what it shows:
+
+| Screen | Label |
+|---|---|
+| A working or idle agent, or anything not recognised | none |
+| A permission, tool-approval, trust or other question prompt of Claude, Codex or Grok | `parked-on-prompt` |
+| A bare shell prompt | `dead-launch` |
+| An unfinished shell line (`quote>`, `dquote>`, or `>` below a typed command) | `dead-launch` |
+| Nothing at all | `dead-launch` |
+
+For a labelled lane, `sweep` sends one message from `multiverse` to the
+lane's project (`multiverse inbox`), naming the lane, its seat, the screen
+and its last three lines, redacted. The same screen is not mailed again;
+timers, spinners and re-wrapped text do not make it a new one. A different
+prompt is mailed, and so is the same prompt after the lane has worked in
+between. What was mailed is kept in `.multiverse/lane-screen-memory.json`.
+The project's `sweep` line names the lane on every pass
+(`parked-on-prompt: <ids>`, `dead-launch: <ids>`).
+
+The check only reports. It never types into, closes, retries or records a
+lane, so it also runs while the fleet is halted. `--dry-run` and
+`MULTIVERSE_READ_ONLY=1` print the line but send and write nothing. A lane
+is skipped when Herdr gives no listing, when its pane now holds another
+agent or a later task, or when the pane cannot be read. While Herdr reports
+the agent `working`, only a recognised prompt is reported. The launch time
+is the `started` record, or the `dispatch` record when the brief never
+landed; host sleep is not subtracted.
+
+`multiverse workers` shows the same label as the lane's STATUS, in place of
+`stalled`, from the pane text it already reads. A lane whose agent has
+exited has no row there, because Herdr no longer lists it; look for it in
+the `sweep` line or the mail. Known gap: a themed shell prompt that is only
+`❯` looks like Claude's composer and is not reported.
 
 **Waiting on a shell.** A Claude lane back at its prompt while a
 background shell or monitor it started is still running shows a footer

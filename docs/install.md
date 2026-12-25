@@ -526,7 +526,7 @@ for a symlinked sidecar, even if its target holds a known value. Sources:
 [prep snapshot](../crates/mv-cli/src/commands/lifecycle.rs#L939),
 [resume checks](../crates/mv-cli/src/commands/lifecycle.rs#L1130),
 [quota hold](../crates/mv-cli/src/commands/sweep.rs#L2442), and
-[sweep result](../crates/mv-cli/src/commands/sweep.rs#L3738).
+[sweep result](../crates/mv-cli/src/commands/sweep.rs#L3761).
 
 `.multiverse/PASSDOWN.md` itself holds six prompt-enforced sections:
 `## STATE`, `## IN FLIGHT`, `## DECISIONS`, `## NEXT UP`, `## BRING-UP`, and
@@ -752,7 +752,7 @@ and its status snapshot, then exits 1. Its recovery text is
 Valid `key=value` records preserve unknown keys on rewrite. Sources:
 [record reader/writer](../crates/mv-cli/src/commands/sweep.rs#L2058),
 [hold and legacy fallback](../crates/mv-cli/src/commands/sweep.rs#L2452), and
-[final exit](../crates/mv-cli/src/commands/sweep.rs#L3735).
+[final exit](../crates/mv-cli/src/commands/sweep.rs#L3758).
 See [quota recovery](configuration.md#quota-park) for legacy resume rules.
 
 Resume is driven only by `sweep --tick`. A `quota-wrapped` project whose

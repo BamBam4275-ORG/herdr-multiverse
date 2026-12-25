@@ -1210,12 +1210,15 @@ keys:
   `seat`/`status`/`task`), or `null` when Herdr was unreachable (an empty,
   reachable fleet is `[]`). A field the text table shows as `\u{2014}`
   (no data joined) is JSON `null`, never `""`.
-- `status` — Herdr's own `agent_status`, except two display-only,
+- `status` — Herdr's own `agent_status`, except these display-only,
   Rust-only overrides read from the pane's text: `waiting-on-shell` (a
   Claude seat's idle/done pane whose footer still shows a running
-  background shell or monitor, card `20261122-b-e98304`), and otherwise
-  `stalled` (pane text unchanged for 30 minutes). Neither changes seat or
-  project occupancy.
+  background shell or monitor, card `20261122-b-e98304`), then
+  `parked-on-prompt` or `dead-launch` (a running lane past
+  `liveness_check_after_minutes` whose pane shows an unanswered prompt, or
+  a bare shell, unfinished shell line or nothing), and otherwise `stalled`
+  (pane text unchanged for 30 minutes). None changes seat or project
+  occupancy.
 - `worker_count` / `max_concurrent` — the `workers N/CAP` line's own two
   numbers; `worker_count` is `null` exactly when `workers` is.
 - `seats` / `projects` — the `seats:`/`projects:` lines, one object per

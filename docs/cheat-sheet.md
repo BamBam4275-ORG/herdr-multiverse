@@ -199,8 +199,9 @@ Printed after the table by `render_text` in
 | `projects: <name> N open, ceiling C` | Live panes attributed to that project, against that project's ceiling. `(home hub)` marks `[projects.multiverse]` |
 | `nexus sessions N (excluded from workers; they do not count against max_concurrent)` | Live Nexus panes, counted separately from workers |
 
-STATUS `stalled` / `waiting-on-shell` are display-only overlays on the
-table (see `workers.rs` module docs). `done` on STATUS is Herdr's idle
+STATUS `stalled` / `waiting-on-shell` / `parked-on-prompt` / `dead-launch`
+are display-only overlays on the table (see `workers.rs` module docs and
+[Lane screen check](configuration.md#lane-screen-check)). `done` on STATUS is Herdr's idle
 state, not "the session ended".
 
 `workers --json` rows also carry `last_activity`: the newest of the lane
@@ -289,8 +290,8 @@ seat state. Sweep finishes other work and exits 1 for unreadable breaker
 state (including dry-run/read-only passes) or a quota tick's damaged park
 record. A routing-history skip alone still leaves sweep at exit 0. Sources:
 [check](../crates/mv-cli/src/commands/check.rs#L1617),
-[sweep store checks](../crates/mv-cli/src/commands/sweep.rs#L3566),
-[final sweep result](../crates/mv-cli/src/commands/sweep.rs#L3738), and
+[sweep store checks](../crates/mv-cli/src/commands/sweep.rs#L3589),
+[final sweep result](../crates/mv-cli/src/commands/sweep.rs#L3761), and
 [routing skips](../crates/mv-cli/src/commands/sweep.rs#L165).
 The [reader-policy table](architecture.md#damaged-state-reader-policy) also
 covers heavy, notification outbox, and lifecycle files and their recovery.
