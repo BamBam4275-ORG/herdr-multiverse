@@ -2,7 +2,8 @@
 //! slice 2; `docs/proposals/dispatch-queue.md` §2.5, §2.7, §2.10).
 //!
 //! With `[queue] enabled = true`, a real `dispatch --yes` refused at fleet,
-//! project, or own-queue cap parks a ticket in
+//! project, or own-queue cap, or because its seats are at their open-agent
+//! caps or quota ceilings ([`seats_to_wait_for`]), parks a ticket in
 //! [`mv_state::queue_store`] instead: the task id is minted as for a live
 //! dispatch, the brief is rendered by the same builder, and both are frozen
 //! beside a [`FrozenRequest`]. Nothing else is written. There is no
@@ -14,9 +15,10 @@
 //! What never enqueues, so its behaviour is unchanged: `--dry-run`,
 //! `--wait-for-seat`/`--wait-for-seat-seconds` (the in-process wait and its
 //! timeout stay), `--no-queue`, a council (`multiverse council` refuses at
-//! cap, operator decision 2), and seat-chain exhaustion
-//! (`on_exhausted = "queue"` keeps its meaning; it is not a cap). The cap
-//! is the only trigger: a ticket gets no quota-floor bypass (decision 3).
+//! cap, operator decision 2), and a seat chain exhausted for any other reason
+//! (disabled, fenced, or excluded seats, a Critic's quota floor alone).
+//! `on_exhausted = "queue"` keeps its meaning. A ticket gets no quota bypass
+//! (decision 3): it starts only once a seat passes every check.
 //!
 //! [`drain`] (slice 3, §2.2-§2.4, §2.6) is the only thing that starts a
 //! queued ticket. It runs from `multiverse sweep` (bare and `--tick`,
@@ -44,6 +46,7 @@ use mv_state::queue_store::{
 };
 
 use crate::dispatch::{DispatchError, FleetCapacityInputs, OccupiedList, SeatPin};
+use crate::selector::{Cause, ChainExhaustedError, FallbackPolicy};
 
 /// Current schema of a frozen request (`dispatch-queue/requests/<task>.json`).
 pub const REQUEST_SCHEMA_VERSION: u32 = 1;
@@ -52,7 +55,7 @@ pub const REQUEST_SCHEMA_VERSION: u32 = 1;
 /// `max_concurrent` (with or without grant reservations), the project's
 /// slot ceiling, another project's unmet floor, or an own queue's
 /// `max_lanes`. Every other refusal, including a `--wait-for-seat`
-/// timeout and seat-chain exhaustion, is not.
+/// timeout, is not; [`seats_to_wait_for`] judges seat-chain exhaustion.
 pub fn is_capacity_refusal(error: &DispatchError) -> bool {
     matches!(
         error,
@@ -62,6 +65,29 @@ pub fn is_capacity_refusal(error: &DispatchError) -> bool {
             | DispatchError::ProjectFloorBorrowRefused { .. }
             | DispatchError::OwnQueueFull { .. }
     )
+}
+
+/// The seats a chain-exhausted dispatch may wait in the queue for: each one
+/// at its open-agent cap ([`Cause::AtCapacity`]) or out of quota
+/// ([`Cause::Draining`]: the hard ceiling, a rate limit, or the fleet floor).
+/// Both clear without a config change. Empty means the refusal stands: no
+/// such seat, a `warn` policy stop (which rules out capacity waits), or
+/// admission state that could not be read.
+pub fn seats_to_wait_for(error: &ChainExhaustedError) -> Vec<String> {
+    if error.policy == Some(FallbackPolicy::Warn)
+        || error
+            .skipped
+            .iter()
+            .any(|skip| skip.cause == Cause::AdmissionState)
+    {
+        return Vec::new();
+    }
+    error
+        .skipped
+        .iter()
+        .filter(|skip| matches!(skip.cause, Cause::AtCapacity | Cause::Draining))
+        .map(|skip| skip.seat.clone())
+        .collect()
 }
 
 /// The inputs that decide whether a dispatch refused at cap may enqueue.
@@ -87,7 +113,7 @@ impl EnqueueGate {
 /// Capacity inputs that never refuse, for re-planning a dispatch already
 /// refused at cap: the selection that follows names the seat its frozen
 /// brief is rendered for. Seat-level checks (caps, breakers, quota floors,
-/// vendor exclusions, pins) still apply in full.
+/// vendor exclusions, pins) are not these inputs' to lift.
 pub fn unbounded_capacity_inputs() -> FleetCapacityInputs {
     FleetCapacityInputs {
         max_concurrent: u32::MAX,
@@ -205,6 +231,25 @@ pub fn enqueue(
         position,
         telemetry_warning,
     })
+}
+
+/// Record why a just-queued `ticket` waits as its first `skip` line, so
+/// `multiverse queue` names the cause before any drain has looked at it.
+/// Best effort, like [`enqueue`]'s own line: `Some` is a warning to print.
+/// The caller still holds the fleet `dispatch.lock`, so no drain can have
+/// recorded a newer reason first.
+pub fn record_wait(store: &QueueStore, ticket: &Ticket, reason: &str) -> Option<String> {
+    store
+        .append_telemetry(&TelemetryEvent {
+            at: ticket.enqueued_at.clone(),
+            task_id: ticket.task_id.clone(),
+            project: ticket.project.clone(),
+            event: TelemetryKind::Skip,
+            wait_seconds: 0,
+            reason: Some(first_line(reason).to_string()),
+        })
+        .err()
+        .map(|error| error.to_string())
 }
 
 /// A queued ticket's frozen brief and request, exactly as [`enqueue`]
@@ -1334,6 +1379,79 @@ mod tests {
         assert_eq!(telemetry.lines().count(), 2);
         assert!(telemetry.contains("\"event\":\"enqueue\""), "{telemetry}");
         assert!(!telemetry.contains("# brief"), "{telemetry}");
+    }
+
+    fn exhausted(causes: &[(&str, Cause)], policy: Option<FallbackPolicy>) -> ChainExhaustedError {
+        ChainExhaustedError {
+            role: "builder".to_string(),
+            skipped: causes
+                .iter()
+                .map(|(seat, cause)| crate::selector::Skip {
+                    seat: seat.to_string(),
+                    cause: *cause,
+                    reason: "r".to_string(),
+                    returns_soon: false,
+                    transient: false,
+                })
+                .collect(),
+            exclude_vendors: Vec::new(),
+            policy,
+            message: String::new(),
+        }
+    }
+
+    /// Revert: drop `Draining` (or the `Warn`/`AdmissionState` guard) from
+    /// `seats_to_wait_for` and one of these cases fails.
+    #[test]
+    fn a_dispatch_waits_only_for_seats_at_a_cap_or_a_quota_ceiling() {
+        let mixed = [
+            ("grok", Cause::AtCapacity),
+            ("codex", Cause::Draining),
+            ("claude", Cause::VendorExcluded),
+        ];
+        assert_eq!(
+            seats_to_wait_for(&exhausted(&mixed, None)),
+            ["grok", "codex"]
+        );
+        for policy in [FallbackPolicy::Queue, FallbackPolicy::DegradeOnce] {
+            assert_eq!(
+                seats_to_wait_for(&exhausted(&[("grok", Cause::AtCapacity)], Some(policy))),
+                ["grok"]
+            );
+        }
+        assert!(seats_to_wait_for(&exhausted(&mixed, Some(FallbackPolicy::Warn))).is_empty());
+        for cause in [
+            Cause::VendorExcluded,
+            Cause::Unavailable,
+            Cause::NoCommand,
+            Cause::LowQuota,
+        ] {
+            assert!(
+                seats_to_wait_for(&exhausted(&[("grok", cause)], None)).is_empty(),
+                "{cause:?}"
+            );
+        }
+        let unreadable = [
+            ("grok", Cause::AtCapacity),
+            ("codex", Cause::AdmissionState),
+        ];
+        assert!(seats_to_wait_for(&exhausted(&unreadable, None)).is_empty());
+    }
+
+    /// Revert: record the wait as anything but a `skip` line and the listing
+    /// has no reason until a drain runs.
+    #[test]
+    fn a_recorded_wait_is_the_tickets_last_skip_reason() {
+        let dir = mv_core::test_support::private_tempdir();
+        let store = QueueStore::new(dir.path());
+        let waiting = ticket("20261225-builder-aaaaaa");
+        enqueue(&store, &waiting, "# brief\n", &request()).unwrap();
+        assert_eq!(record_wait(&store, &waiting, "grok at its cap 6/6"), None);
+        let events = store.read_telemetry_checked().unwrap().events;
+        assert_eq!(
+            last_skip_reason(&events, &waiting.task_id).as_deref(),
+            Some("grok at its cap 6/6")
+        );
     }
 
     #[test]

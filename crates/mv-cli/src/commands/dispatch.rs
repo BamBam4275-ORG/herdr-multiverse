@@ -161,8 +161,8 @@ pub trait Engine {
     fn plan(&self, request: &Request) -> Result<Plan, EngineError>;
     fn dispatch(&self, request: &Request, plan: Plan) -> Result<Plan, EngineError>;
     /// Park `request` in the fleet dispatch queue after `plan` or
-    /// `dispatch` refused it with [`EngineError::AtCapacity`]. `Ok(None)`
-    /// leaves that refusal standing.
+    /// `dispatch` refused it with [`EngineError::AtCapacity`] or
+    /// [`EngineError::SeatsFull`]. `Ok(None)` leaves that refusal standing.
     fn enqueue(&self, _request: &Request) -> Result<Option<Queued>, EngineError> {
         Ok(None)
     }
@@ -221,7 +221,7 @@ pub struct Request {
     /// (`commands::mod::config_override`) instead of only ever honoring
     /// `$MULTIVERSE_CONFIG`/the default (smoke finding 2).
     pub config_override: Option<String>,
-    /// `--no-queue`: refuse at fleet, project, or own-queue cap as before
+    /// `--no-queue`: refuse at fleet, project, own-queue, or seat cap as before
     /// the dispatch queue existed, even with `[queue] enabled = true`.
     pub no_queue: bool,
 }
@@ -388,6 +388,16 @@ pub enum EngineError {
     /// that stands when the dispatch is not parked; never raised for any
     /// other dispatch, so today's refusals keep their variant and exit.
     AtCapacity(Box<EngineError>),
+    /// The seat-level form of [`Self::AtCapacity`], raised under the same
+    /// conditions: the chain is exhausted, and `seats` are the ones at their
+    /// open-agent cap or quota ceiling
+    /// ([`mv_engine::queue::seats_to_wait_for`]). `causes` names every
+    /// skipped seat's cause on one line, the ticket's first LAST SKIP.
+    SeatsFull {
+        refusal: Box<EngineError>,
+        seats: Vec<String>,
+        causes: String,
+    },
     /// An explicit preference names a configured seat outside this role's chain.
     InvalidPreference(String),
 }
@@ -403,7 +413,9 @@ fn engine_error_text(error: EngineError) -> String {
         | EngineError::Refused(text)
         | EngineError::RoleNotImplemented(text)
         | EngineError::InvalidPreference(text) => text,
-        EngineError::AtCapacity(refusal) => engine_error_text(*refusal),
+        EngineError::AtCapacity(refusal) | EngineError::SeatsFull { refusal, .. } => {
+            engine_error_text(*refusal)
+        }
     }
 }
 
@@ -422,7 +434,9 @@ fn to_failure(error: EngineError) -> Failure {
         }
         EngineError::Refused(message) => Failure::Operation(message),
         EngineError::RoleNotImplemented(message) => Failure::RoleNotImplemented(message),
-        EngineError::AtCapacity(refusal) => to_failure(*refusal),
+        EngineError::AtCapacity(refusal) | EngineError::SeatsFull { refusal, .. } => {
+            to_failure(*refusal)
+        }
     }
 }
 
@@ -1176,7 +1190,7 @@ pub fn run(args: &ArgMatches, engine: &dyn Engine, out: &mut dyn Write) -> Resul
         eprintln!("{message}");
     }
     let plan = match planned {
-        Err(EngineError::AtCapacity(refusal)) => {
+        Err(EngineError::AtCapacity(refusal) | EngineError::SeatsFull { refusal, .. }) => {
             return enqueue_or_refuse(engine, &request, *refusal, out)
         }
         planned => planned.map_err(to_failure)?,
@@ -1193,7 +1207,7 @@ pub fn run(args: &ArgMatches, engine: &dyn Engine, out: &mut dyn Write) -> Resul
         return Ok(());
     }
     let outcome = match engine.dispatch(&request, plan) {
-        Err(EngineError::AtCapacity(refusal)) => {
+        Err(EngineError::AtCapacity(refusal) | EngineError::SeatsFull { refusal, .. }) => {
             return enqueue_or_refuse(engine, &request, *refusal, out)
         }
         outcome => outcome.map_err(to_failure)?,
@@ -1358,7 +1372,8 @@ fn no_status_report(wait: &WaitOutcome, reason: runner::NoStatusReason) -> Strin
     format!("  {finding}\n  The pane may still be open — read it before drawing a conclusion.")
 }
 
-/// A dispatch refused at cap (card `20261208-b-b9ced6`): parked in the
+/// A dispatch refused at a fleet, project, own-queue, or seat cap, or at its
+/// seats' quota ceilings (card `20261208-b-b9ced6`): parked in the
 /// fleet dispatch queue when [`Engine::enqueue`] takes it, printing only
 /// the [`mv_engine::queue::queued_line`] on stdout and exiting 0, never the
 /// `workers N/CAP; nothing was started` refusal. Otherwise `refusal`
@@ -3127,15 +3142,30 @@ fn skip_cause(skip: &selector::Skip, context: &RefusalContext) -> String {
     }
 }
 
-/// How every chain-exhausted refusal ends: one line naming each seat's cause,
-/// then [`ROUTE_BY_PATH`] only where it is true.
-fn refusal_tail(skipped: &[selector::Skip], context: &RefusalContext) -> String {
-    let causes = skipped
+/// Every skipped seat's [`skip_cause`], on one line.
+fn seat_causes(skipped: &[selector::Skip], context: &RefusalContext) -> String {
+    skipped
         .iter()
         .map(|skip| skip_cause(skip, context))
         .collect::<Vec<_>>()
-        .join("; ");
-    let mut tail = format!("No seat was admitted: {causes}");
+        .join("; ")
+}
+
+/// What opens the [`seat_causes`] line of a refusal.
+const NO_SEAT_ADMITTED: &str = "No seat was admitted: ";
+
+/// The [`seat_causes`] line inside a rendered refusal, for a drain's skip
+/// reason. `None` when the seats are not what refused.
+fn refusal_causes(refusal: &str) -> Option<&str> {
+    refusal
+        .lines()
+        .find_map(|line| line.strip_prefix(NO_SEAT_ADMITTED))
+}
+
+/// How every chain-exhausted refusal ends: one line naming each seat's cause,
+/// then [`ROUTE_BY_PATH`] only where it is true.
+fn refusal_tail(skipped: &[selector::Skip], context: &RefusalContext) -> String {
+    let mut tail = format!("{NO_SEAT_ADMITTED}{}", seat_causes(skipped, context));
     if context.room_outside_chain {
         tail.push('\n');
         tail.push_str(ROUTE_BY_PATH);
@@ -3219,10 +3249,10 @@ fn render_chain_exhausted_with_source(
     // seats will free; say so after the bullets and before the closing
     // cause line. Any configuration skip gets no such hint.
     //
-    // The fleet dispatch queue does not park chain-exhausted refusals
-    // (`queue::is_capacity_refusal`), so this path still reaches the
-    // operator with `[queue] enabled`; the hint therefore does not name
-    // the queue as an option.
+    // The fleet dispatch queue parks a chain whose seats are at a cap or a
+    // quota ceiling (`queue::seats_to_wait_for`), so the operator reads this
+    // only when the queue was off, declined, or could not help (every seat
+    // fenced); the hint therefore does not name the queue as an option.
     if chain_exhausted_skips_are_transient(&err.skipped) {
         message.push('\n');
         message.push_str(
@@ -4014,7 +4044,8 @@ struct FullAtAdmission {
 /// admission found full, then — when it was re-selection rather than the
 /// chain's length that stopped the walk — the selector's own refusal.
 /// Always [`EngineError::Refused`] (`EXIT_ERROR`), the same exit an
-/// admission-time seat-cap refusal had before any fallthrough existed.
+/// admission-time seat-cap refusal had before any fallthrough existed; the
+/// caller wraps it in [`EngineError::AtCapacity`] when the queue may park it.
 fn no_seat_admitted(
     role_display: &str,
     tried: &[FullAtAdmission],
@@ -4037,11 +4068,17 @@ fn no_seat_admitted(
 }
 
 /// Plan-time extras [`RealEngine::resolve_with`] does not take: enqueue
-/// ignores capacity so the parked ticket still names a seat; a drain
-/// round reuses [`mv_engine::queue::DrainHost::begin_round`]'s listing, and
-/// its probe, which holds no lock, only looks.
+/// ignores capacity, and lifts full seats' limits, so the parked ticket still
+/// names a seat; a drain round reuses
+/// [`mv_engine::queue::DrainHost::begin_round`]'s listing, and its probe,
+/// which holds no lock, only looks.
 struct ResolvePlanOpts<'a> {
     ignore_capacity: bool,
+    /// Chain seats planned as if under their open-agent cap and quota
+    /// ceiling. Only [`RealEngine::enqueue`] names any: the seats its ticket
+    /// waits for ([`EngineError::SeatsFull`]). Every other rule (vendor and
+    /// role exclusions, breakers, availability) still applies to them.
+    lifted: &'a [String],
     /// Never wait on `dispatch.lock` for the grant state, and never take a
     /// half-open breaker trial (card `20261225-b-6f856c`).
     probe: bool,
@@ -4106,6 +4143,7 @@ impl RealEngine {
             refresh_providers,
             ResolvePlanOpts {
                 ignore_capacity: false,
+                lifted: &[],
                 probe: false,
                 round_listing: None,
             },
@@ -4116,7 +4154,8 @@ impl RealEngine {
     /// re-plans a dispatch already refused at cap as if the fleet, project,
     /// and own queue had room ([`mv_engine::queue::unbounded_capacity_inputs`]),
     /// so [`RealEngine::enqueue`] learns the seat its frozen brief names;
-    /// every seat-level check still applies (card `20261208-b-b9ced6`).
+    /// every seat-level check still applies (card `20261208-b-b9ced6`),
+    /// except the cap and quota of a seat in [`ResolvePlanOpts::lifted`].
     /// [`ResolvePlanOpts::round_listing`] is the drain round's memo from
     /// [`mv_engine::queue::DrainHost::begin_round`]: occupancy and per-seat
     /// open counts use it instead of a fresh retrying `agent list` (card
@@ -4132,6 +4171,7 @@ impl RealEngine {
     ) -> Result<Resolved, EngineError> {
         let ResolvePlanOpts {
             ignore_capacity,
+            lifted,
             probe,
             round_listing,
         } = opts;
@@ -4252,7 +4292,7 @@ impl RealEngine {
         };
         let chain_names = match &pinned_seat {
             Some(seat) => {
-                if already_waited == 0.0 {
+                if already_waited == 0.0 && lifted.is_empty() {
                     if request.prefer.iter().any(|raw| raw != seat) {
                         eprintln!(
                             "note: --prefer ignored: project {project_name:?} is pinned to seat \
@@ -4398,6 +4438,12 @@ impl RealEngine {
                         seat.cap = Some(full.cap);
                         seat.open_count = Some(full.open_now.max(full.cap));
                     }
+                    if lifted.contains(name) {
+                        seat.cap = None;
+                        seat.open_count = None;
+                        seat.quota_primary_percent = None;
+                        seat.quota_secondary_percent = None;
+                    }
                     Ok(seat)
                 })
                 .collect::<Result<Vec<_>, mv_state::breaker_store::StoreError>>()?;
@@ -4538,7 +4584,9 @@ impl RealEngine {
             !request.dry_run && (request.wait_for_seat || request.wait_for_seat_seconds.is_some());
         // Card 20261208-b-b9ced6: a cap refusal this dispatch may park in
         // the fleet dispatch queue is returned as `EngineError::AtCapacity`.
-        let queue_gate = !ignore_capacity
+        // One its seats refused is returned as `EngineError::SeatsFull`, also
+        // to `enqueue`'s capacity-blind re-plan, which needs the seats.
+        let seat_gate = lifted.is_empty()
             && mv_engine::queue::EnqueueGate {
                 enabled: config.queue.enabled,
                 dry_run: request.dry_run,
@@ -4546,6 +4594,7 @@ impl RealEngine {
                 no_queue: request.no_queue,
             }
             .allows();
+        let queue_gate = seat_gate && !ignore_capacity;
         // Card `20261130-b-f39dae` slice 6: refuse a quota-parked project
         // (sidecar `quota-pending`/`quota-wrapped`) next to the fleet halt
         // check. `--dry-run` is not exempt; `--force` overrides and we
@@ -4556,7 +4605,7 @@ impl RealEngine {
         if let Some(note) = engine_dispatch::check_quota_park(quota_park.as_ref(), request.force)
             .map_err(|e| to_engine_error(e, &role_display, &project_name))?
         {
-            if already_waited == 0.0 {
+            if already_waited == 0.0 && lifted.is_empty() {
                 eprintln!("{note}");
             }
         }
@@ -4784,18 +4833,42 @@ impl RealEngine {
             &mut sleeper,
             &mut on_wait,
             Instant::now(),
-            &|| last_quota.borrow().clone(),
+            // The hard ceiling, pacing, and soft caps are the snapshot's.
+            &|| {
+                lifted
+                    .is_empty()
+                    .then(|| last_quota.borrow().clone())
+                    .flatten()
+            },
             &load_grant_view,
         )
         .map_err(|mut e| {
             let mut context = RefusalContext::default();
+            let mut waits_for = Vec::new();
+            let mut causes = String::new();
             if let Some(err) = exhausted_chain(&mut e) {
                 context = RefusalContext {
                     excluded_by: excluding_flags(&err.skipped, &config, &exclusions.notes),
-                    room_outside_chain: room_outside_chain(&err.skipped),
+                    // `enqueue` prints none of this text.
+                    room_outside_chain: !ignore_capacity && room_outside_chain(&err.skipped),
                 };
+                if seat_gate {
+                    waits_for = mv_engine::queue::seats_to_wait_for(err);
+                    causes = seat_causes(&err.skipped, &context);
+                }
                 retail_selector_message(err, &context);
             }
+            let parkable = |refusal: EngineError| {
+                if waits_for.is_empty() {
+                    refusal
+                } else {
+                    EngineError::SeatsFull {
+                        refusal: Box::new(refusal),
+                        seats: waits_for,
+                        causes,
+                    }
+                }
+            };
             let e = if placement.is_own_queue() {
                 engine_dispatch::own_queue_error(e, &project_name)
             } else {
@@ -4845,16 +4918,23 @@ impl RealEngine {
                     .iter()
                     .any(|skip| skip.cause == selector::Cause::AdmissionState);
                 if locally_overridden || !unreadable {
-                    return EngineError::NeedsConfig(render_chain_exhausted_with_source(
-                        chain_err,
-                        &role_display,
-                        &project_name,
-                        locally_overridden,
-                        &context,
+                    return parkable(EngineError::NeedsConfig(
+                        render_chain_exhausted_with_source(
+                            chain_err,
+                            &role_display,
+                            &project_name,
+                            locally_overridden,
+                            &context,
+                        ),
                     ));
                 }
             }
-            capacity_engine_error(e, queue_gate, &role_display, &project_name)
+            parkable(capacity_engine_error(
+                e,
+                queue_gate,
+                &role_display,
+                &project_name,
+            ))
         })?;
         // `breaker` is an opaque `impl Trait` (closures capturing
         // `&config_dir`); the borrow checker conservatively extends such a
@@ -5070,8 +5150,9 @@ impl Engine for RealEngine {
             }
         }
 
-        // Card 20261208-b-b9ced6: an admission-time fleet-full refusal of a
-        // dispatch the queue may park is returned as `AtCapacity`.
+        // Card 20261208-b-b9ced6: an admission-time fleet-full or seat-full
+        // refusal of a dispatch the queue may park is returned as
+        // `AtCapacity`; `enqueue` re-plans it and finds the seats' causes.
         let queue_gate = mv_engine::queue::EnqueueGate {
             enabled: resolved.config.queue.enabled,
             dry_run: request.dry_run,
@@ -5079,6 +5160,13 @@ impl Engine for RealEngine {
             no_queue: request.no_queue,
         }
         .allows();
+        // `warn` rules out capacity waits (`queue::seats_to_wait_for`).
+        let seat_gate = queue_gate
+            && resolved
+                .config
+                .roles
+                .get(&resolved.role)
+                .is_none_or(|r| r.on_exhausted != ConfigFallbackPolicy::Warn);
         let mut admission_capped = false;
 
         let mut store = RealDispatchStore::new(resolved, request);
@@ -5173,6 +5261,7 @@ impl Engine for RealEngine {
                 .then(|| store.admission_seat_full.take())
                 .flatten()
             else {
+                admission_capped = seat_gate && attempt.is_err() && store.admission_seat_draining;
                 break attempt;
             };
             fallthrough_notes.append(&mut store.reconcile_notes);
@@ -5226,9 +5315,15 @@ impl Engine for RealEngine {
                 // A one-seat chain had nowhere to fall through to: keep
                 // its refusal exactly as it always read.
                 if full_at_admission.len() == 1 {
+                    admission_capped = seat_gate;
                     break attempt;
                 }
-                return Err(no_seat_admitted(&role_display, &full_at_admission, None));
+                let refusal = no_seat_admitted(&role_display, &full_at_admission, None);
+                return Err(if seat_gate {
+                    EngineError::AtCapacity(Box::new(refusal))
+                } else {
+                    refusal
+                });
             }
             let next = match self.resolve_with(
                 request,
@@ -5245,11 +5340,13 @@ impl Engine for RealEngine {
                 ) => return Err(halt),
                 Err(capped @ EngineError::AtCapacity(_)) => return Err(capped),
                 Err(other) => {
-                    return Err(no_seat_admitted(
-                        &role_display,
-                        &full_at_admission,
-                        Some(other),
-                    ))
+                    let parkable = matches!(other, EngineError::SeatsFull { .. });
+                    let refusal = no_seat_admitted(&role_display, &full_at_admission, Some(other));
+                    return Err(if parkable {
+                        EngineError::AtCapacity(Box::new(refusal))
+                    } else {
+                        refusal
+                    });
                 }
             };
             fallthrough_notes.push(format!(
@@ -5444,14 +5541,20 @@ impl Engine for RealEngine {
     }
 
     /// Card `20261208-b-b9ced6` slice 2: park a dispatch refused at fleet,
-    /// project, or own-queue cap. Re-plans it with capacity ignored, so
-    /// every seat-level rule still applies: a dispatch that would still
-    /// refuse on its own seats, inputs, or flags is not parked and its cap
-    /// refusal stands (`Ok(None)`). Mints the task id as a live dispatch
-    /// does — its collision rebind, plus any id already queued — renders
-    /// the brief through [`RealDispatchStore::build_brief`], and freezes
-    /// both with a [`mv_engine::queue::FrozenRequest`] under the fleet
-    /// lock. Writes no routing-log line, task directory, worktree, or
+    /// project, or own-queue cap, or by seats at their open-agent cap or
+    /// quota ceiling. Re-plans it with capacity ignored. When its seats
+    /// still refuse and some are only full ([`EngineError::SeatsFull`]), it
+    /// re-plans once more with those seats' limits lifted and records every
+    /// seat's cause as the ticket's first skip reason. All other seat-level
+    /// rules apply both times: a dispatch that would still refuse on its own
+    /// seats, inputs, or flags is not parked and its refusal stands
+    /// (`Ok(None)`). The drain re-checks every limit before it starts the
+    /// ticket.
+    ///
+    /// Mints the task id as a live dispatch does — its collision rebind,
+    /// plus any id already queued — renders the brief through
+    /// [`RealDispatchStore::build_brief`], and freezes both with a
+    /// [`mv_engine::queue::FrozenRequest`] under the fleet lock. Writes no routing-log line, task directory, worktree, or
     /// pane.
     fn enqueue(&self, request: &Request) -> Result<Option<Queued>, EngineError> {
         // Critic finding 9's check, as `dispatch` makes it before anything
@@ -5465,18 +5568,30 @@ impl Engine for RealEngine {
         }
         // `plan` already warned about an unreadable grant state.
         let grant_state_warned = std::cell::Cell::new(true);
-        let resolved = match self.resolve_planned(
-            request,
-            &[],
-            0.0,
-            &grant_state_warned,
-            false,
-            ResolvePlanOpts {
-                ignore_capacity: true,
-                probe: false,
-                round_listing: None,
-            },
-        ) {
+        let replan = |lifted: &[String]| {
+            self.resolve_planned(
+                request,
+                &[],
+                0.0,
+                &grant_state_warned,
+                false,
+                ResolvePlanOpts {
+                    ignore_capacity: true,
+                    lifted,
+                    probe: false,
+                    round_listing: None,
+                },
+            )
+        };
+        let mut waits_on = None;
+        let replanned = match replan(&[]) {
+            Err(EngineError::SeatsFull { seats, causes, .. }) => {
+                waits_on = Some(causes);
+                replan(&seats)
+            }
+            replanned => replanned,
+        };
+        let resolved = match replanned {
             Ok(resolved) => resolved,
             Err(
                 halt @ (EngineError::FleetHalted(_)
@@ -5626,7 +5741,11 @@ impl Engine for RealEngine {
         };
         let enqueued = mv_engine::queue::enqueue(&queue, &ticket, &brief, &frozen)
             .map_err(|e| EngineError::Refused(format!("dispatch queue: {e}")))?;
-        if let Some(warning) = enqueued.telemetry_warning {
+        // One warning is enough when the telemetry file cannot be written.
+        let warning = enqueued
+            .telemetry_warning
+            .or_else(|| mv_engine::queue::record_wait(&queue, &ticket, waits_on.as_deref()?));
+        if let Some(warning) = warning {
             eprintln!("warning: dispatch queue telemetry: {warning}");
         }
         Ok(Some(Queued {
@@ -6377,6 +6496,7 @@ impl RealDrainHost {
                 false,
                 ResolvePlanOpts {
                     ignore_capacity: false,
+                    lifted: &[],
                     probe,
                     round_listing: self.round_listing.as_ref(),
                 },
@@ -6388,7 +6508,7 @@ impl RealDrainHost {
                 if critic && is_critic_quota_floor(&text) {
                     mv_engine::queue::CRITIC_QUOTA_FLOOR.to_string()
                 } else {
-                    compact_reason(&text)
+                    refusal_causes(&text).map_or_else(|| compact_reason(&text), str::to_string)
                 }
             })?;
         let seat = resolved.selection.seat.name.clone();
@@ -6861,6 +6981,10 @@ pub(super) struct RealDispatchStore {
     /// falling through to the next chain entry (card `20261122-b-e78b3b`)
     /// rather than returning. `None` for every other refusal.
     admission_seat_full: Option<(u32, u32)>,
+    /// Whether [`recheck_admission`](DispatchStore::recheck_admission) refused
+    /// because this store's own seat ran out of quota after selection. It
+    /// does not fall through, but the dispatch queue may park it.
+    admission_seat_draining: bool,
     /// The `agent list` reply the last
     /// [`recheck_admission`](DispatchStore::recheck_admission) counted from,
     /// for [`drain_pane_placement`] to reuse under the same fleet lock.
@@ -7001,6 +7125,7 @@ impl RealDispatchStore {
                 .map(|token| (resolved.selection.seat.pool.clone(), token)),
             reconcile_notes: Vec::new(),
             admission_seat_full: None,
+            admission_seat_draining: false,
             admission_listing: None,
             admission_fleet_full: None,
             admitted_grant_id: None,
@@ -7141,6 +7266,7 @@ impl RealDispatchStore {
             no_reconcile: false,
             reconcile_notes: Vec::new(),
             admission_seat_full: None,
+            admission_seat_draining: false,
             admission_listing: None,
             admission_fleet_full: None,
             admitted_grant_id: None,
@@ -8886,6 +9012,7 @@ impl DispatchStore for RealDispatchStore {
                     )));
                 }
             }
+            self.admission_seat_draining = skip.cause == selector::Cause::Draining;
             return Err(RunnerError::Refused(format!(
                 "seat {:?} cannot be admitted: {}",
                 self.account.name, skip.reason
