@@ -1243,6 +1243,21 @@ pub struct SweepTask {
     pub revisions: i64,
 }
 
+/// The `state=` of the `event=result` a dispatch gets when its start never
+/// landed. Nothing the agent wrote is behind it, only a start check's
+/// verdict, so a later `event=started` for the same run overrides it.
+pub const FAILED_TO_START: &str = "failed-to-start";
+
+/// Whether `record` is a [`FAILED_TO_START`] outcome. An `event=started`
+/// after one reopens the task (card `20261225-b-d9cf34`): reconcile found
+/// the lane running and adopted it. Every reader that folds outcomes has to
+/// apply this, or it goes on treating a running lane as failed. No other
+/// outcome is reopened by `event=started`.
+pub fn is_failed_start(record: &crate::log::LogRecord) -> bool {
+    record.event() == "result"
+        && record.fields.get("state").map(String::as_str) == Some(FAILED_TO_START)
+}
+
 #[derive(Default)]
 struct TaskEvents {
     branch: String,
@@ -1282,7 +1297,8 @@ struct TaskEvents {
 /// must not inherit an earlier round's pane or outcome. An `event=result`
 /// whose `status=none` is skipped entirely, matching `read_log`'s own
 /// `continue` for that value — a runner bug once wrote it for a turn that
-/// only looked settled, and it was never a real outcome. `supersede`
+/// only looked settled, and it was never a real outcome. A `started` after
+/// a [`FAILED_TO_START`] outcome clears it ([`is_failed_start`]). `supersede`
 /// replaces the recorded status the same way a later `result` would,
 /// without touching the pane (`read_log` never updates `task.pane` from a
 /// `supersede` line either).
@@ -1331,6 +1347,13 @@ fn task_events_from(records: &[IndexedRecord]) -> HashMap<String, TaskEvents> {
                 let entry = by_task.entry(task_id).or_default();
                 entry.started_pane = parsed.fields.get("pane").cloned();
                 entry.started_at = mv_core::time::parse_flexible(&parsed.when).ok();
+                if entry.result_state.as_deref() == Some(FAILED_TO_START) {
+                    entry.result_pane = None;
+                    entry.result_status = None;
+                    entry.result_state = None;
+                    entry.result_ordinal = None;
+                    entry.revisions = 0;
+                }
             }
             "result" => {
                 let status = parsed.fields.get("status").cloned().unwrap_or_default();
@@ -1964,6 +1987,163 @@ pub fn tasks_reconcile_skip(
     dirty_done_detail_cached(root, task, cache).map(TasksReconcileSkip::DirtyLane)
 }
 
+/// Whether `task` was recorded [`FAILED_TO_START`] but its own agent is alive
+/// in its own pane and on its brief: Herdr lists that pane under the task's
+/// agent name, and the agent is `Working` or has left this run's status
+/// file. An idle agent with no status file proves nothing, since the start
+/// may have failed before the brief was sent.
+///
+/// The run is identified by its launch id, as a status file is
+/// ([`in_run_task_dir`]); a task logged without one is never adopted. A
+/// later dispatch under the same agent name (`newest_dispatch`) means the
+/// listed agent is that one's.
+fn failed_start_is_running(
+    root: &Path,
+    task: &SweepTask,
+    live: &[LiveAgentStatus],
+    newest_dispatch: &HashMap<String, u64>,
+) -> bool {
+    if !task.recorded || task.outcome_state.as_deref() != Some(FAILED_TO_START) {
+        return false;
+    }
+    let (Some(pane), Some(agent)) = (task.pane.as_deref(), task.agent.as_deref()) else {
+        return false;
+    };
+    if pane.is_empty()
+        || agent.is_empty()
+        || newest_dispatch.get(agent) != Some(&task.dispatch_ordinal)
+    {
+        return false;
+    }
+    let Some(occupant) = live
+        .iter()
+        .find(|current| current.pane_id == pane && current.name.as_deref() == Some(agent))
+    else {
+        return false;
+    };
+    let own_status_path = safe_lane_root(root, lane_task_id(task))
+        .and_then(|lane| status_path_under(&lane, &task.task_id))
+        .into_iter()
+        .chain(status_path_under(root, &task.task_id))
+        .find(|path| in_run_task_dir(path, task.launch_id.as_deref()));
+    let Some(own_status_path) = own_status_path else {
+        return false;
+    };
+    occupant.status == Some(AgentState::Working) || read_status(&own_status_path).is_some()
+}
+
+/// Adopt every lane recorded [`FAILED_TO_START`] that is in fact running
+/// ([`failed_start_is_running`]), and return their ids. A start check can
+/// give up on a loaded host just before the agent comes up; the lane then
+/// ran on uncounted against the fleet cap, and its result was never read
+/// (card `20261225-b-d9cf34`). The pane's own label must name the task too
+/// ([`label_names_task`]), asked only for a lane that passed the rest.
+///
+/// Appends `event=started`, stamped with the run's own dispatch time so the
+/// staleness floor for its status file stays where it was, and reopens the
+/// task in `tasks` so the rest of the pass treats it as any running or
+/// finished lane. `apply == false` only names the lanes.
+fn adopt_failed_starts(
+    root: &Path,
+    tasks: &mut [SweepTask],
+    live: &[LiveAgentStatus],
+    only_task: Option<&str>,
+    apply: bool,
+    agents: &mut impl AgentPanes,
+) -> Vec<String> {
+    let mut newest_dispatch: HashMap<String, u64> = HashMap::new();
+    for task in tasks.iter() {
+        if let Some(agent) = &task.agent {
+            let newest = newest_dispatch.entry(agent.clone()).or_default();
+            *newest = (*newest).max(task.dispatch_ordinal);
+        }
+    }
+    let mut adopted = Vec::new();
+    for task in tasks.iter_mut() {
+        if only_task.is_some_and(|only| only != task.task_id)
+            || !failed_start_is_running(root, task, live, &newest_dispatch)
+        {
+            continue;
+        }
+        let Some(pane) = task.pane.clone() else {
+            continue;
+        };
+        if !label_names_task(agents.pane_label(&pane).as_deref(), &task.task_id) {
+            continue;
+        }
+        if apply {
+            let started_at = task.dispatched_at.unwrap_or_else(now_utc);
+            match append_adoption(root, task, &pane, started_at) {
+                Ok(true) => reopen_adopted(root, task, started_at),
+                Ok(false) => continue,
+                Err(error) => {
+                    eprintln!(
+                        "warning: {error}; did not record event=started for {}",
+                        task.task_id
+                    );
+                    continue;
+                }
+            }
+        }
+        adopted.push(task.task_id.clone());
+    }
+    adopted
+}
+
+/// The append behind [`adopt_failed_starts`], under the project lock and only
+/// while the log still holds the outcome `task` was read with. `Ok(false)`
+/// means another pass adopted it, or a correction replaced the outcome, first.
+fn append_adoption(
+    root: &Path,
+    task: &SweepTask,
+    pane: &str,
+    started_at: OffsetDateTime,
+) -> Result<bool, LogError> {
+    with_lock_retry(|| {
+        let log = ProjectLog::new(root);
+        let lock = log.lock()?;
+        let unchanged = sweep_tasks(root).iter().any(|current| {
+            current.task_id == task.task_id
+                && current.outcome_state.as_deref() == Some(FAILED_TO_START)
+                && current.outcome_ordinal == task.outcome_ordinal
+        });
+        if !unchanged {
+            return Ok(false);
+        }
+        let when = format_seconds_utc(started_at);
+        lock.append(&format!(
+            "{when}\tevent=started\ttask={}\tpane={pane}",
+            task.task_id
+        ))?;
+        Ok(true)
+    })
+}
+
+/// Bring an in-memory `task` in line with the `event=started` just appended
+/// for it, as a fresh [`sweep_tasks`] would read it.
+fn reopen_adopted(root: &Path, task: &mut SweepTask, started_at: OffsetDateTime) {
+    task.recorded = false;
+    task.started_at = Some(started_at);
+    task.status = None;
+    task.outcome_state = None;
+    task.outcome_ordinal = None;
+    task.revisions = 0;
+    let read = read_writer_status_verbose(
+        root,
+        TaskRef {
+            task_id: &task.task_id,
+            lane_task_id: lane_task_id(task),
+            launch_id: task.launch_id.as_deref(),
+        },
+        task.started_at,
+    );
+    (task.file_status, task.unrecognized_status) = match read {
+        StatusRead::Terminal(status) => (Some(status), None),
+        StatusRead::Unrecognized(raw) => (None, Some(raw)),
+        StatusRead::Absent => (None, None),
+    };
+}
+
 /// Options for [`reconcile_project`] — the shared write path `tasks`
 /// listing (auto and `--reconcile`) and, next, `board` both call.
 pub struct ReconcileRequest<'a> {
@@ -1993,6 +2173,9 @@ pub struct ReconcileRequest<'a> {
 /// What [`reconcile_project`] actually wrote.
 #[derive(Debug, Clone, Default)]
 pub struct ReconcileOutcome {
+    /// Task ids recorded [`FAILED_TO_START`] that this pass found running and
+    /// reopened as started.
+    pub adopted: Vec<String>,
     /// Task ids whose settled-but-unrecorded outcome this pass just wrote
     /// to the routing log.
     pub recorded: Vec<String>,
@@ -2075,6 +2258,7 @@ fn reconcile_project_inner(
             .map(|current| current.name.clone().unwrap_or_default())
     };
     let mut lane_probe_cache = LaneProbeCache::new();
+    let adopted = adopt_failed_starts(root, tasks, &live_status, req.only_task, true, agents);
 
     struct PendingOutcome {
         task_idx: usize,
@@ -2221,6 +2405,7 @@ fn reconcile_project_inner(
     }
 
     ReconcileOutcome {
+        adopted,
         recorded: recorded_ids,
         closed_panes,
         expired,
@@ -2335,7 +2520,8 @@ fn is_usable_result_fields(fields: &BTreeMap<String, String>) -> bool {
 /// Forward-fold equivalent of [`has_recorded_result`] for a batch of task ids
 /// under one held [`ProjectLog::lock`]: reads `routing.log` once and returns
 /// the subset of `pending_ids` whose latest relevant event is a usable
-/// `event=result` (resetting to unrecorded on `event=dispatch`, skipping
+/// `event=result` (resetting to unrecorded on `event=dispatch`, or on
+/// `event=started` after a [`FAILED_TO_START`] outcome, skipping
 /// `status=none` and lines missing `status`/`state`/`revisions`).
 fn recorded_among(root: &Path, pending_ids: &HashSet<&str>) -> HashSet<String> {
     let mut recorded = HashSet::new();
@@ -2348,6 +2534,7 @@ fn recorded_among(root: &Path, pending_ids: &HashSet<&str>) -> HashSet<String> {
     let Ok(records) = read_task_index_records(&log_path) else {
         return recorded;
     };
+    let mut failed_starts: HashSet<&str> = HashSet::new();
     for record in &records {
         let task_id = record.entry.task.as_str();
         if !pending_ids.contains(task_id) {
@@ -2359,9 +2546,23 @@ fn recorded_among(root: &Path, pending_ids: &HashSet<&str>) -> HashSet<String> {
         match fields.get("event").map(String::as_str) {
             Some("dispatch") => {
                 recorded.remove(task_id);
+                failed_starts.remove(task_id);
+            }
+            Some("started") => {
+                if failed_starts.remove(task_id) {
+                    recorded.remove(task_id);
+                }
             }
             Some("result") if is_usable_result_fields(&fields) => {
                 recorded.insert(record.entry.task.clone());
+                if fields.get("state").map(String::as_str) == Some(FAILED_TO_START) {
+                    failed_starts.insert(task_id);
+                } else {
+                    failed_starts.remove(task_id);
+                }
+            }
+            Some("supersede") => {
+                failed_starts.remove(task_id);
             }
             _ => {}
         }
@@ -2391,6 +2592,7 @@ fn format_outcome_line(
 ///
 /// Only outcomes after the latest `event=dispatch` for this id count, so a
 /// same-id redispatch's previous outcome never vetoes a recovered result.
+/// Nor does a [`FAILED_TO_START`] outcome with an `event=started` after it.
 /// A line missing `status=`/`state=`/`revisions=`, or carrying
 /// `status=none` (a past runner bug), is not usable and never vetoes a
 /// real write — a false negative here only risks one harmless extra line,
@@ -2403,6 +2605,7 @@ fn has_recorded_result(root: &Path, task_id: &str) -> bool {
     let Ok(records) = read_task_index_records(&log_path) else {
         return false;
     };
+    let mut started_since = false;
     for record in records.iter().rev() {
         if record.entry.task != task_id {
             continue;
@@ -2412,11 +2615,20 @@ fn has_recorded_result(root: &Path, task_id: &str) -> bool {
         let (_, fields) = crate::log::split_fields(line);
         match fields.get("event").map(String::as_str) {
             Some("dispatch") => return false,
+            Some("started") => {
+                started_since = true;
+                continue;
+            }
+            Some("supersede") => {
+                started_since = false;
+                continue;
+            }
             Some("result") => {}
             _ => continue,
         }
         if is_usable_result_fields(&fields) {
-            return true;
+            return !(started_since
+                && fields.get("state").map(String::as_str) == Some(FAILED_TO_START));
         }
     }
     false
@@ -2504,7 +2716,11 @@ fn record_reconciled(
 /// One project's `multiverse sweep` pass.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SweepReport {
-    /// How many tasks this pass found still unrecorded before it ran.
+    /// Task ids recorded [`FAILED_TO_START`] that this pass found running and
+    /// reopened as started, or would have under a dry run.
+    pub adopted: Vec<String>,
+    /// How many tasks this pass found still unrecorded before it ran,
+    /// counting the ones it adopted.
     pub in_progress_before: usize,
     /// How many of those remain unrecorded after this pass — the delta
     /// against [`Self::in_progress_before`] is what this pass settled.
@@ -2738,6 +2954,9 @@ pub fn sweep_project_from_tasks(
     live: Option<&[LiveAgentStatus]>,
     agents: &mut impl AgentPanes,
 ) -> (SweepReport, Vec<SweepTask>) {
+    let adopted = live.map_or_else(Vec::new, |live| {
+        adopt_failed_starts(root, &mut tasks, live, None, !dry_run, agents)
+    });
     let in_progress_before = tasks.iter().filter(|task| !task.recorded).count();
     // Snapshot of which ids `in_progress_before` actually counted, taken
     // before `auto_supersede` mutates `tasks` in place below — a task
@@ -2761,6 +2980,7 @@ pub fn sweep_project_from_tasks(
         let dirty_details = collect_dirty_details(root, &tasks, &mut lane_probe_cache);
         return (
             SweepReport {
+                adopted,
                 in_progress_before,
                 in_progress_after: in_progress_before,
                 recorded: 0,
@@ -3032,6 +3252,7 @@ pub fn sweep_project_from_tasks(
 
     (
         SweepReport {
+            adopted,
             in_progress_before,
             in_progress_after,
             recorded,
@@ -5795,6 +6016,217 @@ mod tests {
     const UNRECORDED_LOG: &str = "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask=20250101-fixer-aaaaaa\tproject=sandbox\trole=fixer\taccount=old-seat\tpool=old:test\toutcome=chain-primary\treason=\tbranch=main\n\
          2020-01-01T00:05:00+00:00\tevent=started\ttask=20250101-fixer-aaaaaa\tpane=w1:p1\n";
 
+    const FAILED_START_TASK: &str = "20261220-builder-aaaaaa";
+    const FAILED_START_LAUNCH: &str = "0123456789abcdef0123456789abcdef";
+
+    /// Card `20261225-b-d9cf34`: a lane recorded failed-to-start in `w1:p1`
+    /// as `demo-buil-gk`, with its launch id in its own task directory.
+    fn failed_start_fixture() -> tempfile::TempDir {
+        let dir = mv_core::test_support::private_tempdir();
+        let root = dir.path();
+        write(
+            &root.join(".multiverse/routing.log"),
+            &format!(
+                "2026-12-20T00:00:00+00:00\tevent=dispatch\ttask={FAILED_START_TASK}\t\
+                 role=builder\taccount=seat\tagent=demo-buil-gk\t\
+                 branch=multiverse/{FAILED_START_TASK}\tlaunch_id={FAILED_START_LAUNCH}\n\
+                 2026-12-20T00:00:01+00:00\tevent=pane\ttask={FAILED_START_TASK}\tpane=w1:p1\n\
+                 2026-12-20T00:06:00+00:00\tevent=result\ttask={FAILED_START_TASK}\t\
+                 status=failed\tstate=failed-to-start\trevisions=0\tpane=w1:p1\t\
+                 reason=not-ready-timeout\n"
+            ),
+        );
+        write(
+            &failed_start_task_dir(root).join(LAUNCH_ID_FILE),
+            FAILED_START_LAUNCH,
+        );
+        dir
+    }
+
+    fn failed_start_task_dir(root: &Path) -> PathBuf {
+        root.join(".multiverse/worktrees")
+            .join(FAILED_START_TASK)
+            .join(".multiverse/tasks")
+            .join(FAILED_START_TASK)
+    }
+
+    /// The fixture lane's own agent, in `status`, in its labelled pane.
+    fn failed_start_agents(status: AgentState) -> FakeAgents {
+        FakeAgents::new_idle(&[("w1:p1", "demo-buil-gk")])
+            .with_status("w1:p1", status)
+            .with_label("w1:p1", &format!("builder seat {FAILED_START_TASK}"))
+    }
+
+    fn routing_log(root: &Path) -> String {
+        std::fs::read_to_string(root.join(".multiverse/routing.log")).unwrap()
+    }
+
+    fn reconcile_all(root: &Path, agents: &mut FakeAgents) -> ReconcileOutcome {
+        reconcile_project(
+            root,
+            ReconcileRequest {
+                only_task: None,
+                close_panes: false,
+                expire_stale: true,
+                lease_minutes: 60,
+                lease_overrides: &HashMap::new(),
+                now: now_utc(),
+                require_live: true,
+            },
+            agents,
+        )
+    }
+
+    #[test]
+    fn reconcile_adopts_a_failed_start_whose_agent_is_working() {
+        // Revert mutation: drop `adopt_failed_starts` from
+        // `reconcile_project_inner`, or the reopening in `task_events_from`.
+        let dir = failed_start_fixture();
+        let root = dir.path();
+        assert!(sweep_tasks(root)[0].recorded);
+
+        let mut agents = failed_start_agents(AgentState::Working);
+        let outcome = reconcile_all(root, &mut agents);
+        assert_eq!(outcome.adopted, [FAILED_START_TASK]);
+        assert!(outcome.recorded.is_empty());
+        assert_eq!(outcome.expired, 0);
+        assert!(routing_log(root).ends_with(&format!(
+            "2026-12-20T00:00:00+00:00\tevent=started\ttask={FAILED_START_TASK}\tpane=w1:p1\n"
+        )));
+        let task = sweep_tasks(root).remove(0);
+        assert!(!task.recorded, "the lane counts again: {task:?}");
+        assert_eq!(task.pane.as_deref(), Some("w1:p1"));
+        assert_eq!(task.status, None);
+
+        // Once is enough, and its later result is read as usual.
+        assert!(reconcile_all(root, &mut agents).adopted.is_empty());
+        let task_dir = failed_start_task_dir(root);
+        write(&task_dir.join("status"), "blocked\n");
+        write(&task_dir.join("result.md"), "# Result\n");
+        let mut agents = failed_start_agents(AgentState::Idle);
+        let outcome = reconcile_all(root, &mut agents);
+        assert_eq!(outcome.recorded, [FAILED_START_TASK]);
+        let task = sweep_tasks(root).remove(0);
+        assert_eq!(task.status, Some(TaskStatus::Blocked));
+        assert_eq!(task.outcome_state.as_deref(), Some("reconciled"));
+        assert!(has_recorded_result(root, FAILED_START_TASK));
+    }
+
+    #[test]
+    fn a_failed_start_that_already_finished_is_adopted_and_recorded_in_one_pass() {
+        let dir = failed_start_fixture();
+        let root = dir.path();
+        let task_dir = failed_start_task_dir(root);
+        write(&task_dir.join("status"), "blocked\n");
+        write(&task_dir.join("result.md"), "# Result\n");
+        let outcome = reconcile_all(root, &mut failed_start_agents(AgentState::Idle));
+        assert_eq!(outcome.adopted, [FAILED_START_TASK]);
+        assert_eq!(outcome.recorded, [FAILED_START_TASK]);
+        assert_eq!(sweep_tasks(root)[0].status, Some(TaskStatus::Blocked));
+    }
+
+    #[test]
+    fn a_failed_start_without_proof_that_its_agent_runs_it_stays_failed() {
+        let unchanged = |what: &str, root: &Path, mut agents: FakeAgents| {
+            let before = routing_log(root);
+            let outcome = reconcile_all(root, &mut agents);
+            assert!(outcome.adopted.is_empty(), "{what}");
+            assert_eq!(routing_log(root), before, "{what}");
+            assert!(sweep_tasks(root).iter().any(|task| {
+                task.task_id == FAILED_START_TASK && task.status == Some(TaskStatus::Failed)
+            }));
+        };
+        let working = || failed_start_agents(AgentState::Working);
+
+        let dir = failed_start_fixture();
+        unchanged("the pane is gone", dir.path(), FakeAgents::new_idle(&[]));
+        unchanged(
+            "idle, with no status file",
+            dir.path(),
+            failed_start_agents(AgentState::Idle),
+        );
+        unchanged(
+            "another agent in the pane",
+            dir.path(),
+            FakeAgents::new_idle(&[("w1:p1", "demo-buil-cx")])
+                .with_status("w1:p1", AgentState::Working)
+                .with_label("w1:p1", FAILED_START_TASK),
+        );
+        unchanged(
+            "a pane labelled for another task",
+            dir.path(),
+            working().with_label("w1:p1", "builder seat 20261220-builder-cccccc"),
+        );
+
+        let id_file = failed_start_task_dir(dir.path()).join(LAUNCH_ID_FILE);
+        write(&id_file, "fedcba9876543210fedcba9876543210");
+        unchanged("another run's launch id", dir.path(), working());
+        std::fs::remove_file(&id_file).unwrap();
+        unchanged("no launch id", dir.path(), working());
+
+        // The agent name was handed to a later dispatch.
+        let dir = failed_start_fixture();
+        let reissued = format!(
+            "{}2026-12-20T01:00:00+00:00\tevent=dispatch\ttask=20261220-builder-bbbbbb\t\
+             role=builder\taccount=seat\tagent=demo-buil-gk\t\
+             branch=multiverse/20261220-builder-bbbbbb\n\
+             2026-12-20T01:00:01+00:00\tevent=started\ttask=20261220-builder-bbbbbb\tpane=w1:p1\n",
+            routing_log(dir.path())
+        );
+        write(&dir.path().join(".multiverse/routing.log"), &reissued);
+        unchanged("a reissued agent name", dir.path(), working());
+    }
+
+    #[test]
+    fn only_a_failed_to_start_outcome_is_reopened_by_a_later_started() {
+        let dir = failed_start_fixture();
+        let root = dir.path();
+        let started = format!(
+            "2026-12-20T00:00:00+00:00\tevent=started\ttask={FAILED_START_TASK}\tpane=w1:p1\n"
+        );
+        let failed = routing_log(root);
+        let pending = HashSet::from([FAILED_START_TASK]);
+        for (state, reopened) in [("failed-to-start", true), ("lane-setup-failed", false)] {
+            let log = failed.replace("state=failed-to-start", &format!("state={state}"));
+            write(
+                &root.join(".multiverse/routing.log"),
+                &format!("{log}{started}"),
+            );
+            assert_eq!(!sweep_tasks(root)[0].recorded, reopened, "{state}");
+            assert_eq!(
+                !has_recorded_result(root, FAILED_START_TASK),
+                reopened,
+                "{state}"
+            );
+            assert_eq!(
+                recorded_among(root, &pending).is_empty(),
+                reopened,
+                "{state}"
+            );
+        }
+    }
+
+    #[test]
+    fn sweep_adopts_a_running_failed_start_and_a_dry_run_only_names_it() {
+        let dir = failed_start_fixture();
+        let root = dir.path();
+        let before = routing_log(root);
+        let mut agents = failed_start_agents(AgentState::Working);
+        let none = HashMap::new();
+        let preview = sweep_project(root, true, 60, &none, now_utc(), &mut agents);
+        assert_eq!(preview.adopted, [FAILED_START_TASK]);
+        assert_eq!(preview.in_progress_before, 0);
+        assert_eq!(routing_log(root), before);
+
+        let report = sweep_project(root, false, 60, &none, now_utc(), &mut agents);
+        assert_eq!(report.adopted, [FAILED_START_TASK]);
+        assert_eq!(report.in_progress_before, 1);
+        assert_eq!(report.in_progress_after, 1);
+        assert_eq!(report.expired, 0);
+        assert!(agents.closed.is_empty());
+        assert!(!sweep_tasks(root)[0].recorded);
+    }
+
     #[test]
     fn sweep_project_finds_one_unrecorded_task_among_many_already_recorded() {
         // Sequential last-write-wins filtering must still pick the one
@@ -5990,6 +6422,7 @@ mod tests {
         assert_eq!(
             report,
             SweepReport {
+                adopted: Vec::new(),
                 in_progress_before: 1,
                 in_progress_after: 1,
                 recorded: 1,
@@ -6032,6 +6465,7 @@ mod tests {
         assert_eq!(
             report,
             SweepReport {
+                adopted: Vec::new(),
                 in_progress_before: 1,
                 in_progress_after: 0,
                 recorded: 1,
@@ -6587,6 +7021,7 @@ mod tests {
         assert_eq!(
             report,
             SweepReport {
+                adopted: Vec::new(),
                 in_progress_before: 0,
                 in_progress_after: 0,
                 recorded: 0,
@@ -6774,6 +7209,7 @@ mod tests {
         assert_eq!(
             report,
             SweepReport {
+                adopted: Vec::new(),
                 in_progress_before: 1,
                 in_progress_after: 1,
                 recorded: 0,
