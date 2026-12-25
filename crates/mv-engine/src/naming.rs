@@ -203,6 +203,22 @@ pub fn agent_name(
     Ok(name)
 }
 
+/// The first name `name_for` builds that is not already in `taken`, trying
+/// instance `1` through [`MAX_NAME_INSTANCE`]; `None` when all are taken.
+/// Both `unique_agent_name`s go through here, so their budgets cannot drift.
+pub(super) fn first_free_name(
+    taken: &HashSet<String>,
+    mut name_for: impl FnMut(u32) -> Result<String, RunnerError>,
+) -> Result<Option<String>, RunnerError> {
+    for instance in 1..=MAX_NAME_INSTANCE {
+        let name = name_for(instance)?;
+        if !taken.contains(&name) {
+            return Ok(Some(name));
+        }
+    }
+    Ok(None)
+}
+
 /// Retry with the original project metadata so each instance has its own
 /// project budget; appending to an already truncated base can overflow.
 pub fn unique_agent_name(
@@ -212,20 +228,17 @@ pub fn unique_agent_name(
     short: &str,
     taken: &HashSet<String>,
 ) -> Result<String, RunnerError> {
-    for instance in 1..=MAX_NAME_INSTANCE {
+    first_free_name(taken, |instance| {
         let suffix = instance.to_string();
-        let name = agent_name(
+        agent_name(
             project,
             role,
             (instance > 1).then_some(suffix.as_str()),
             seat,
             short,
-        )?;
-        if !taken.contains(&name) {
-            return Ok(name);
-        }
-    }
-    Err(RunnerError::Refused("no free agent name".into()))
+        )
+    })?
+    .ok_or_else(|| RunnerError::Refused("no free agent name".into()))
 }
 
 #[cfg(test)]
@@ -294,6 +307,26 @@ mod tests {
             unique_agent_name(&project, "buil", "cl", "", &taken).unwrap(),
             "aaaaaaaaaaaaaaaaa-563f-buil-cl-3"
         );
+    }
+
+    // Revert: give either `unique_agent_name` its own instance bound again
+    // and the two stop giving out names at different counts.
+    #[test]
+    fn both_unique_agent_names_share_one_collision_budget() {
+        let mut taken = HashSet::from(["app-buil-cl".to_string()]);
+        for instance in 2..MAX_NAME_INSTANCE {
+            taken.insert(format!("app-buil-cl-{instance}"));
+        }
+        let by_base =
+            |taken: &HashSet<String>| super::super::unique_agent_name("app-buil-cl", taken);
+        let by_project =
+            |taken: &HashSet<String>| unique_agent_name("app", "buil", "cl", "", taken);
+        let last = format!("app-buil-cl-{MAX_NAME_INSTANCE}");
+        assert_eq!(by_base(&taken).unwrap(), last);
+        assert_eq!(by_project(&taken).unwrap(), last);
+        taken.insert(last);
+        assert!(by_base(&taken).is_err());
+        assert!(by_project(&taken).is_err());
     }
 
     #[test]

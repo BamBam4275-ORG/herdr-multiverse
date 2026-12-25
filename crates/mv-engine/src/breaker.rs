@@ -17,7 +17,8 @@
 //!
 //! [`read_status`] is a pure decision function — it takes an entry and a
 //! gauge reading and returns a [`BreakerStatus`], with no store access of
-//! its own. The mutating entry points ([`trip`], [`reset`], the trial
+//! its own. The readers that also persist ([`pool_status_persisting`] and
+//! dispatch's query) act on the same `decide` call it returns from. The mutating entry points ([`trip`], [`reset`], the trial
 //! lifecycle functions) hold [`mv_state::breaker_store`]'s advisory lock
 //! across their entire read-decide-write span via `with_locked`, which is
 //! what makes them race-safe: there is no window where one writer's read
@@ -217,7 +218,8 @@ const GAUGE_MAX_AGE: time::Duration = time::Duration::hours(6);
 /// window's own `window_minutes`. A missing `observed_at` cannot establish
 /// age and so never expires on its own.
 ///
-/// Shared by breaker decisions and the accounts/board quota displays.
+/// Shared by breaker decisions, dispatch's quota pacing and the
+/// accounts/board quota displays.
 pub fn gauge_is_stale(
     resets_at: Option<time::OffsetDateTime>,
     observed_at: Option<time::OffsetDateTime>,
@@ -323,6 +325,16 @@ fn open_status_from_entry(entry: &BreakerEntry, reset_at: OffsetDateTime) -> Bre
     }
 }
 
+/// When an entry last changed state: its close on a tombstone, else its
+/// trip. A gauge reading must be newer than this to say anything about it.
+fn last_change_at(entry: &BreakerEntry) -> Option<OffsetDateTime> {
+    entry
+        .closed_at
+        .as_deref()
+        .or(entry.tripped_at.as_deref())
+        .and_then(parse_stored_timestamp)
+}
+
 /// Step 4: a pool can open purely from a fresh exhausted gauge reading —
 /// `percent_left <= 0`, strictly newer than `last_change_at` — with no
 /// prior pane-banner trip at all. Always `kind=Rolling`,
@@ -389,13 +401,8 @@ fn recovered_window(
             .find(|window| window.window_kind.as_str() == kind)?,
         _ => primary,
     };
-    let last_change_at = entry
-        .closed_at
-        .as_deref()
-        .or(entry.tripped_at.as_deref())
-        .and_then(parse_stored_timestamp);
     (window.percent_left > 0.0
-        && last_change_at.is_none_or(|last| window.observed_at > last)
+        && last_change_at(entry).is_none_or(|last| window.observed_at > last)
         && !gauge_is_stale(
             window.resets_at,
             Some(window.observed_at),
@@ -405,6 +412,90 @@ fn recovered_window(
     .then_some(window)
 }
 
+/// The store write that would make a [`decide`] answer durable.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Correction {
+    /// The stored entry already says what was decided.
+    None,
+    /// Step 4: record the fence an exhausted gauge opened.
+    OpenFromGauge,
+    /// Close an automatic fence. `resets_at` is the reset the recovered
+    /// gauge window states, if a gauge is what closed it.
+    Close {
+        reason: &'static str,
+        resets_at: Option<OffsetDateTime>,
+    },
+}
+
+/// The FENCED/AVAILABLE decision for one pool, with the correction a
+/// persisting reader writes for it. The only copy of the five-step order in
+/// the module doc: every reader goes through here.
+fn decide(
+    entry: Option<&BreakerEntry>,
+    gauge: Option<&GaugeReading>,
+    now: OffsetDateTime,
+) -> (BreakerStatus, Correction) {
+    let gauge = fresh_gauge(gauge, now);
+    // Nothing fences the pool any more: only a fresh exhausted gauge reading,
+    // newer than the entry's last change, can open it.
+    let unfenced = |correction: Correction| {
+        trip_from_gauge(gauge, entry.and_then(last_change_at), now).map_or_else(
+            || (BreakerStatus::closed(), correction),
+            |status| (status, Correction::OpenFromGauge),
+        )
+    };
+    let Some(fence) = entry.filter(|entry| entry.open != Some(false)) else {
+        // No entry, or a closed tombstone.
+        return unfenced(Correction::None);
+    };
+    let Some(reset_at) = fence.reset_at.as_deref().and_then(parse_stored_timestamp) else {
+        // Step 1: no store/entry/unparseable reset_at -> closed.
+        return unfenced(Correction::None);
+    };
+
+    let manual = fence.manual == Some(true);
+    let mut status = open_status_from_entry(fence, reset_at);
+
+    if now >= reset_at {
+        if manual {
+            // Step 2: a manual fence past its own reset_at is half-open,
+            // not closed — it waits for a trial, not the clock.
+            status.half_open = true;
+            return (status, Correction::None);
+        }
+        // An automatic trip past its own reset_at closes.
+        return unfenced(Correction::Close {
+            reason: "cooldown elapsed",
+            resets_at: None,
+        });
+    }
+
+    let tripped_at = fence.tripped_at.as_deref().and_then(parse_stored_timestamp);
+    if tripped_at.is_none() {
+        // A legacy bare entry with no tripped_at stays open unconditionally
+        // until reset_at.
+        return (status, Correction::None);
+    }
+
+    let Some(window) = gauge.and_then(|gauge| recovered_window(fence, gauge, now)) else {
+        return (status, Correction::None);
+    };
+    if manual {
+        // Step 3: a human's fence is never silently overridden — it
+        // only surfaces that a fresh reading would reopen it.
+        status.gauge_would_reopen = true;
+        return (status, Correction::None);
+    }
+    // An automatic trip actually closes.
+    (
+        BreakerStatus::closed(),
+        Correction::Close {
+            reason: "gauge shows window open",
+            resets_at: window.resets_at,
+        },
+    )
+}
+
 /// The pure FENCED/AVAILABLE decision for one pool. See the module doc for
 /// the five-step order this implements.
 pub fn read_status(
@@ -412,66 +503,7 @@ pub fn read_status(
     gauge: Option<&GaugeReading>,
     now: OffsetDateTime,
 ) -> BreakerStatus {
-    let gauge = fresh_gauge(gauge, now);
-    let Some(entry) = entry else {
-        return trip_from_gauge(gauge, None, now).unwrap_or_else(BreakerStatus::closed);
-    };
-
-    // Entries accumulate history fields (`closed_at` on a tombstone,
-    // `tripped_at` on an active trip); whichever is most recent is
-    // "_last_change_at" for judging whether a fresh gauge reading is
-    // actually newer than the last state change.
-    let last_change_at = entry
-        .closed_at
-        .as_deref()
-        .or(entry.tripped_at.as_deref())
-        .and_then(parse_stored_timestamp);
-
-    if entry.open == Some(false) {
-        // A closed tombstone: stays closed unless a fresh exhausted gauge
-        // reading (newer than the close) re-trips it.
-        return trip_from_gauge(gauge, last_change_at, now).unwrap_or_else(BreakerStatus::closed);
-    }
-
-    let Some(reset_at) = entry.reset_at.as_deref().and_then(parse_stored_timestamp) else {
-        // Step 1: no store/entry/unparseable reset_at -> closed.
-        return trip_from_gauge(gauge, last_change_at, now).unwrap_or_else(BreakerStatus::closed);
-    };
-
-    let manual = entry.manual == Some(true);
-    let tripped_at = entry.tripped_at.as_deref().and_then(parse_stored_timestamp);
-
-    if now >= reset_at {
-        if manual {
-            // Step 2: a manual fence past its own reset_at is half-open,
-            // not closed — it waits for a trial, not the clock.
-            let mut status = open_status_from_entry(entry, reset_at);
-            status.half_open = true;
-            return status;
-        }
-        // An automatic trip past its own reset_at closes.
-        return trip_from_gauge(gauge, last_change_at, now).unwrap_or_else(BreakerStatus::closed);
-    }
-
-    if tripped_at.is_none() {
-        // A legacy bare entry with no tripped_at stays open unconditionally
-        // until reset_at.
-        return open_status_from_entry(entry, reset_at);
-    }
-
-    if gauge.is_some_and(|g| recovered_window(entry, g, now).is_some()) {
-        if manual {
-            // Step 3: a human's fence is never silently overridden — it
-            // only surfaces that a fresh reading would reopen it.
-            let mut status = open_status_from_entry(entry, reset_at);
-            status.gauge_would_reopen = true;
-            return status;
-        }
-        // An automatic trip actually closes.
-        return BreakerStatus::closed();
-    }
-
-    open_status_from_entry(entry, reset_at)
+    decide(entry, gauge, now).0
 }
 
 /// Step 5: re-run [`read_status`] for every known pool — no separate
@@ -815,6 +847,58 @@ pub struct EvidenceSummary {
     pub latest_at: OffsetDateTime,
 }
 
+/// Every evidence file `project_root` holds for `pool`, with the time in its
+/// name, in directory order. Empty when there is no readable evidence
+/// directory.
+fn pool_evidence(project_root: &Path, pool: &str) -> Vec<(PathBuf, OffsetDateTime)> {
+    let safe_pool = safe_pool_component(pool);
+    let evidence_dir = project_root.join(".multiverse/evidence");
+    // `fs::read_dir` on a symlinked *directory* lists the target's own
+    // entries — `symlink_metadata` (not `metadata`) is what tells a
+    // real evidence directory apart from one a project root symlinks
+    // elsewhere, the same check `hostdisk::dir_size` already makes
+    // for a lane's `target/` (card `20261118-b-c328a3` M3).
+    if !fs::symlink_metadata(&evidence_dir).is_ok_and(|meta| !meta.file_type().is_symlink()) {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(&evidence_dir) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        // A symlinked file dirent would otherwise display as an
+        // in-tree `evidence/` path while its bytes live wherever the
+        // link points, so skip it outright.
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.file_type().is_symlink() => {}
+            _ => continue,
+        }
+        let Some(stem) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".txt"))
+        else {
+            continue;
+        };
+        if stem.len() <= EVIDENCE_TIMESTAMP_LEN + 1
+            || !stem.is_char_boundary(EVIDENCE_TIMESTAMP_LEN)
+            || !stem.is_char_boundary(EVIDENCE_TIMESTAMP_LEN + 1)
+            || stem.as_bytes()[EVIDENCE_TIMESTAMP_LEN] != b'-'
+        {
+            continue;
+        }
+        if stem[EVIDENCE_TIMESTAMP_LEN + 1..] != safe_pool {
+            continue;
+        }
+        let Some(observed_at) = parse_evidence_timestamp(&stem[..EVIDENCE_TIMESTAMP_LEN]) else {
+            continue;
+        };
+        found.push((path, observed_at));
+    }
+    found
+}
+
 /// Read-only: count `pool`'s sweep cap/resume escalation evidence
 /// ([`write_evidence`], called from `sweep_nudges.rs`'s `resume_stuck_
 /// lanes`/`cap_long_running_lanes`) written within [`EVIDENCE_WINDOW`] of
@@ -828,58 +912,12 @@ pub fn recent_evidence(
     pool: &str,
     now: OffsetDateTime,
 ) -> Option<EvidenceSummary> {
-    let safe_pool = safe_pool_component(pool);
     let cutoff = now - EVIDENCE_WINDOW;
     let mut count = 0usize;
     let mut earliest: Option<OffsetDateTime> = None;
     let mut latest: Option<(PathBuf, OffsetDateTime)> = None;
     for root in project_roots {
-        let evidence_dir = root.join(".multiverse/evidence");
-        // `fs::read_dir` on a symlinked *directory* lists the target's own
-        // entries — `symlink_metadata` (not `metadata`) is what tells a
-        // real evidence directory apart from one a project root symlinks
-        // elsewhere, the same check `hostdisk::dir_size` already makes
-        // for a lane's `target/` (card `20261118-b-c328a3` M3).
-        let Ok(dir_meta) = fs::symlink_metadata(&evidence_dir) else {
-            continue;
-        };
-        if dir_meta.file_type().is_symlink() {
-            continue;
-        }
-        let Ok(entries) = fs::read_dir(&evidence_dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            // A symlinked file dirent would otherwise display as an
-            // in-tree `evidence/` path while its bytes live wherever the
-            // link points — never read here, but the count and `latest:`
-            // path are still misleading enough to skip it outright.
-            match fs::symlink_metadata(&path) {
-                Ok(meta) if !meta.file_type().is_symlink() => {}
-                _ => continue,
-            }
-            let Some(stem) = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .and_then(|name| name.strip_suffix(".txt"))
-            else {
-                continue;
-            };
-            if stem.len() <= EVIDENCE_TIMESTAMP_LEN + 1
-                || !stem.is_char_boundary(EVIDENCE_TIMESTAMP_LEN)
-                || !stem.is_char_boundary(EVIDENCE_TIMESTAMP_LEN + 1)
-                || stem.as_bytes()[EVIDENCE_TIMESTAMP_LEN] != b'-'
-            {
-                continue;
-            }
-            if stem[EVIDENCE_TIMESTAMP_LEN + 1..] != safe_pool {
-                continue;
-            }
-            let Some(observed_at) = parse_evidence_timestamp(&stem[..EVIDENCE_TIMESTAMP_LEN])
-            else {
-                continue;
-            };
+        for (path, observed_at) in pool_evidence(root, pool) {
             if observed_at < cutoff {
                 continue;
             }
@@ -931,7 +969,9 @@ pub enum TripError {
 /// Trip `pool`'s breaker. `vendor == "local"` is refused outright — a local
 /// (e.g. Ollama) seat has nothing to fence behind a breaker. An automatic
 /// trip never replaces a running fence that only a human may lift (a manual
-/// or `budget` one); it returns that fence's status instead.
+/// or `budget` one); it returns that fence's status instead. Nor does it
+/// count one banner twice: while the fence a banner made is running, tripping
+/// on the same screen again changes nothing and writes no evidence.
 pub fn trip(
     config_dir: &Path,
     pool: &str,
@@ -969,6 +1009,68 @@ fn running_reset(entry: &BreakerEntry, now: OffsetDateTime) -> Option<OffsetDate
         .filter(|reset_at| now < *reset_at)
 }
 
+/// Whether the evidence file at `path` shows `banner`, a
+/// [`limits::banner_fingerprint`](crate::limits::banner_fingerprint) of
+/// already-redacted text.
+fn evidence_shows(path: &Path, rule: &str, banner: &str) -> bool {
+    mv_core::atomic::open_owned_regular(path)
+        .and_then(std::io::read_to_string)
+        .is_ok_and(|text| crate::limits::banner_fingerprint(&text, rule).as_deref() == Some(banner))
+}
+
+/// The running fence `req`'s own banner already made, if `entry` is it: the
+/// same rule, and evidence showing the same screen.
+fn same_banner_fence(
+    entry: &BreakerEntry,
+    req: &TripRequest<'_>,
+    now: OffsetDateTime,
+) -> Option<BreakerStatus> {
+    if req.manual || entry.rule.as_deref() != Some(req.rule) {
+        return None;
+    }
+    let reset_at = running_reset(entry, now)?;
+    let evidence = Path::new(entry.evidence_path.as_deref()?);
+    let banner = crate::limits::banner_fingerprint(&redact(req.pane_text?), req.rule)?;
+    evidence_shows(evidence, req.rule, &banner).then(|| open_status_from_entry(entry, reset_at))
+}
+
+/// Whether the `rule` banner in `pane_text` has already been acted on, so
+/// that seeing it again is not news even after its fence was reset or ran
+/// out. True when `project_root` holds evidence of the same screen and the
+/// pool's entry changed no earlier than that evidence was saved, or a fence
+/// only a human may lift is still on the pool. Evidence newer than the entry
+/// belongs to a trip that failed to reach the store, which must be retried.
+///
+/// Evidence names a pool, not a task, so a caller must know by other means
+/// that this same pane was already reported (`tasks` reads its own
+/// `event=limit` line).
+pub fn banner_already_tripped(
+    config_dir: &Path,
+    project_root: &Path,
+    pool: &str,
+    now: OffsetDateTime,
+    kind: BreakerKind,
+    rule: &str,
+    pane_text: &str,
+) -> bool {
+    let Ok(entries) = breaker_store::load(config_dir) else {
+        return false;
+    };
+    let Some(entry) = entries.get(pool) else {
+        return false;
+    };
+    let Some(banner) = crate::limits::banner_fingerprint(&redact(pane_text), rule) else {
+        return false;
+    };
+    let human_fence = (entry.manual == Some(true) && entry.open != Some(false))
+        || standing_human_fence(entry, kind, now).is_some();
+    let changed_at = last_change_at(entry);
+    pool_evidence(project_root, pool)
+        .iter()
+        .filter(|(_, saved_at)| human_fence || changed_at.is_some_and(|at| *saved_at <= at))
+        .any(|(path, _)| evidence_shows(path, rule, &banner))
+}
+
 fn trip_with_reset(
     config_dir: &Path,
     pool: &str,
@@ -979,6 +1081,15 @@ fn trip_with_reset(
     if req.vendor == "local" {
         return Err(TripError::LocalVendor);
     }
+    // Asked before any evidence is saved, and again under the lock in case a
+    // concurrent reader of the same pane got there first. A store that will
+    // not load is left for the locked write below to report.
+    if let Some(status) = breaker_store::load(config_dir)
+        .ok()
+        .and_then(|map| same_banner_fence(map.get(pool)?, &req, now))
+    {
+        return Ok(status);
+    }
     let evidence_path = req
         .project_root
         .zip(req.pane_text.filter(|text| !text.is_empty()))
@@ -986,6 +1097,9 @@ fn trip_with_reset(
     let escalating = is_escalating_rule(req.rule);
     let status = breaker_store::with_locked(config_dir, |map| {
         let prior = map.get(pool);
+        if let Some(status) = prior.and_then(|prior| same_banner_fence(prior, &req, now)) {
+            return status;
+        }
         if let Some((prior, reset_at)) = prior
             .filter(|_| !req.manual)
             .and_then(|prior| Some((prior, standing_human_fence(prior, req.kind, now)?)))
@@ -1111,81 +1225,34 @@ pub fn pool_status_persisting(
         .as_ref()
         .and_then(|entry| gauge_reading_from_entry_at(entry, now));
     let entries = breaker_store::load(state_dir)?;
-    let Some(entry) = entries.get(pool) else {
-        return trip_from_gauge_persisting(
-            state_dir,
-            pool,
-            None,
-            gauge.as_ref(),
-            gauge_entry.as_ref(),
-            now,
-        );
-    };
-
-    if entry.open == Some(false) {
-        return trip_from_gauge_persisting(
-            state_dir,
-            pool,
-            Some(entry),
-            gauge.as_ref(),
-            gauge_entry.as_ref(),
-            now,
-        );
-    }
-
-    let Some(reset_at) = entry.reset_at.as_deref().and_then(parse_stored_timestamp) else {
-        return trip_from_gauge_persisting(
-            state_dir,
-            pool,
-            Some(entry),
-            gauge.as_ref(),
-            gauge_entry.as_ref(),
-            now,
-        );
-    };
-
-    let manual = entry.manual == Some(true);
-    let tripped_at = entry.tripped_at.as_deref().and_then(parse_stored_timestamp);
-
-    if now >= reset_at {
-        if manual {
-            let mut status = open_status_from_entry(entry, reset_at);
-            status.half_open = true;
-            return Ok(status);
+    let entry = entries.get(pool);
+    let (status, correction) = decide(entry, gauge.as_ref(), now);
+    match (correction, entry) {
+        (Correction::OpenFromGauge, _) => {
+            // [`GaugeReading`] carries no vendor, so it comes from the
+            // gauge's own stored entry.
+            let vendor = gauge_entry.and_then(|entry| entry.vendor);
+            open_from_gauge(state_dir, pool, entry, status, vendor, now)
         }
-        return trip_from_gauge_persisting(
-            state_dir,
-            pool,
-            Some(entry),
-            gauge.as_ref(),
-            gauge_entry.as_ref(),
-            now,
-        );
+        (Correction::Close { reason, resets_at }, Some(entry)) => {
+            close_automatic(state_dir, pool, entry, resets_at, now, reason)
+        }
+        _ => Ok(status),
     }
+}
 
-    if tripped_at.is_none() {
-        return Ok(open_status_from_entry(entry, reset_at));
-    }
-
-    let recovered = gauge.and_then(|g| recovered_window(entry, &g, now));
-    if recovered.is_none() {
-        return Ok(open_status_from_entry(entry, reset_at));
-    }
-
-    if manual {
-        let mut status = open_status_from_entry(entry, reset_at);
-        status.gauge_would_reopen = true;
-        return Ok(status);
-    }
-
-    close_automatic(
-        state_dir,
-        pool,
-        entry,
-        gauge.as_ref(),
-        now,
-        "gauge shows window open",
-    )
+/// The pool's status as the stores now stand, for a correction that lost a
+/// race with another writer.
+fn reread_status(
+    state_dir: &Path,
+    pool: &str,
+    now: OffsetDateTime,
+) -> Result<BreakerStatus, breaker_store::StoreError> {
+    let entries = breaker_store::load(state_dir)?;
+    let gauge = mv_state::gauge::load(state_dir)
+        .get(pool)
+        .and_then(|entry| gauge_reading_from_entry_at(entry, now));
+    Ok(read_status(entries.get(pool), gauge.as_ref(), now))
 }
 
 /// Persist a computed automatic close, retaining the trip's history. The
@@ -1196,7 +1263,7 @@ fn close_automatic(
     state_dir: &Path,
     pool: &str,
     expected: &BreakerEntry,
-    gauge: Option<&GaugeReading>,
+    resets_at: Option<OffsetDateTime>,
     now: OffsetDateTime,
     reason: &str,
 ) -> Result<BreakerStatus, breaker_store::StoreError> {
@@ -1208,65 +1275,28 @@ fn close_automatic(
         current.open = Some(false);
         current.closed_at = Some(format_seconds_utc(now));
         current.close_reason = Some(reason.to_string());
-        if let Some(resets_at) = gauge
-            .and_then(|g| recovered_window(expected, g, now))
-            .and_then(|window| window.resets_at)
-        {
+        if let Some(resets_at) = resets_at {
             current.reset_at = Some(format_seconds_utc(resets_at));
         }
         true
-    });
-    if !wrote? {
-        let entries = breaker_store::load(state_dir)?;
-        let gauges = mv_state::gauge::load(state_dir);
-        let fresh_gauge = gauges
-            .get(pool)
-            .and_then(|entry| gauge_reading_from_entry_at(entry, now));
-        return Ok(read_status(entries.get(pool), fresh_gauge.as_ref(), now));
+    })?;
+    if !wrote {
+        return reread_status(state_dir, pool, now);
     }
     Ok(BreakerStatus::closed())
 }
 
-/// [`pool_status_persisting`]'s step-4 write: a pool can open purely from a
-/// fresh exhausted gauge reading, reached from every path that found every
-/// other reading closed — no entry, a closed tombstone, or an automatic
-/// entry past its own `reset_at`. `vendor` is read straight off the gauge's
-/// own stored entry, since [`GaugeReading`] itself carries no vendor field.
-/// Mirrors Python's `_trip_from_gauge`'s own read-decide-write, including
-/// its same-race fallback.
-fn trip_from_gauge_persisting(
+/// Persist `status`, the fence [`trip_from_gauge`] opened (step 4) over
+/// `expected`. Mirrors Python's `_trip_from_gauge`'s own read-decide-write,
+/// including its same-race fallback.
+fn open_from_gauge(
     state_dir: &Path,
     pool: &str,
     expected: Option<&BreakerEntry>,
-    gauge: Option<&GaugeReading>,
-    gauge_entry: Option<&GaugeEntry>,
+    status: BreakerStatus,
+    vendor: Option<String>,
     now: OffsetDateTime,
 ) -> Result<BreakerStatus, breaker_store::StoreError> {
-    let last_change_at = expected.and_then(|entry| {
-        entry
-            .closed_at
-            .as_deref()
-            .or(entry.tripped_at.as_deref())
-            .and_then(parse_stored_timestamp)
-    });
-    let Some(status) = trip_from_gauge(gauge, last_change_at, now) else {
-        if let Some(entry) = expected.filter(|entry| {
-            entry.open != Some(false)
-                && entry.manual != Some(true)
-                && entry
-                    .reset_at
-                    .as_deref()
-                    .and_then(parse_stored_timestamp)
-                    .is_some_and(|reset_at| now >= reset_at)
-        }) {
-            return close_automatic(state_dir, pool, entry, None, now, "cooldown elapsed");
-        }
-        return Ok(BreakerStatus::closed());
-    };
-    let reset_at = status
-        .reset_at
-        .expect("trip_from_gauge always sets reset_at when it returns Some");
-    let vendor = gauge_entry.and_then(|entry| entry.vendor.clone());
     let wrote = breaker_store::with_locked(state_dir, |map| {
         if map.get(pool) != expected {
             return false;
@@ -1275,22 +1305,17 @@ fn trip_from_gauge_persisting(
             pool.to_string(),
             BreakerEntry {
                 tripped_at: Some(format_seconds_utc(now)),
-                reset_at: Some(format_seconds_utc(reset_at)),
+                reset_at: status.reset_at.map(format_seconds_utc),
                 vendor,
-                kind: Some(BreakerKind::Rolling.as_str().to_string()),
-                caller: Some(GAUGE_EXHAUSTED_CALLER.to_string()),
+                kind: status.kind.clone(),
+                caller: status.caller.clone(),
                 ..Default::default()
             },
         );
         true
-    });
-    if !wrote? {
-        let entries = breaker_store::load(state_dir)?;
-        let gauges = mv_state::gauge::load(state_dir);
-        let fresh_gauge = gauges
-            .get(pool)
-            .and_then(|entry| gauge_reading_from_entry_at(entry, now));
-        return Ok(read_status(entries.get(pool), fresh_gauge.as_ref(), now));
+    })?;
+    if !wrote {
+        return reread_status(state_dir, pool, now);
     }
     Ok(status)
 }
@@ -1562,35 +1587,14 @@ where
     ) -> Result<selector::BreakerStatus, breaker_store::StoreError> {
         let map = breaker_store::load(self.config_dir)?;
         let gauge = (self.gauge_for_pool)(pool);
-        let mut status = read_status(map.get(pool), gauge.as_ref(), self.clock.wall_now);
-        if persist && !status.open {
-            if let Some(entry) = map.get(pool).filter(|entry| {
-                entry.open != Some(false)
-                    && entry.manual != Some(true)
-                    && entry
-                        .reset_at
-                        .as_deref()
-                        .and_then(parse_stored_timestamp)
-                        .is_some()
-            }) {
-                let expired = entry
-                    .reset_at
-                    .as_deref()
-                    .and_then(parse_stored_timestamp)
-                    .is_some_and(|reset_at| self.clock.wall_now >= reset_at);
-                status = close_automatic(
-                    self.config_dir,
-                    pool,
-                    entry,
-                    if expired { None } else { gauge.as_ref() },
-                    self.clock.wall_now,
-                    if expired {
-                        "cooldown elapsed"
-                    } else {
-                        "gauge shows window open"
-                    },
-                )?;
-            }
+        let now = self.clock.wall_now;
+        let (mut status, correction) = decide(map.get(pool), gauge.as_ref(), now);
+        // Only closes are written here; an exhausted gauge fences this
+        // selection without a store entry.
+        if let (true, Correction::Close { reason, resets_at }, Some(entry)) =
+            (persist, correction, map.get(pool))
+        {
+            status = close_automatic(self.config_dir, pool, entry, resets_at, now, reason)?;
         }
         if !status.open {
             return Ok(selector::BreakerStatus::CLOSED);
@@ -2205,12 +2209,11 @@ mod tests {
             &BreakerMap::from([("pool".into(), manual.clone())]),
         )
         .unwrap();
-        let reading = gauge(80.0, now - time::Duration::minutes(5));
         let status = close_automatic(
             dir.path(),
             "pool",
             &automatic,
-            Some(&reading),
+            None,
             now,
             "gauge shows window open",
         )
@@ -2391,9 +2394,16 @@ mod tests {
         // The step-4 compare-failure path must use the same decision clock.
         let exhausted = gauge(0.0, now);
         assert!(
-            !trip_from_gauge_persisting(dir.path(), "pool", None, Some(&exhausted), None, now)
-                .unwrap()
-                .open
+            !open_from_gauge(
+                dir.path(),
+                "pool",
+                None,
+                read_status(None, Some(&exhausted), now),
+                None,
+                now
+            )
+            .unwrap()
+            .open
         );
     }
 
@@ -4058,5 +4068,164 @@ mod tests {
             .claim_trial("pool", "new", None)
             .unwrap()
             .is_some());
+    }
+
+    fn retry_limit_request<'a>(root: &'a Path, screen: &'a str) -> TripRequest<'a> {
+        TripRequest {
+            rule: "codex_retry_limit_exceeded",
+            ..evidence_request(Some(root), Some(screen))
+        }
+    }
+
+    const RETRY_LIMIT_SCREEN: &str =
+        "Ran the suite\nexceeded retry limit, last status: 429 Too Many Requests\n";
+
+    // Revert: drop same_banner_fence from trip_with_reset and the second look
+    // climbs the ladder to ten minutes and saves a second evidence file.
+    #[test]
+    fn tripping_twice_on_one_banner_changes_nothing_while_its_fence_runs() {
+        let dir = mv_core::test_support::private_tempdir();
+        let project = mv_core::test_support::private_tempdir();
+        let now = datetime!(2026-11-02 12:00:00 UTC);
+        let request = || retry_limit_request(project.path(), RETRY_LIMIT_SCREEN);
+        let first = trip(dir.path(), "pool", now, request()).unwrap();
+        let before = breaker_store::load(dir.path()).unwrap();
+        let later = now + time::Duration::minutes(2);
+        assert_eq!(trip(dir.path(), "pool", later, request()).unwrap(), first);
+        assert_eq!(breaker_store::load(dir.path()).unwrap(), before);
+        assert_eq!(pool_evidence(project.path(), "pool").len(), 1);
+
+        // Another screen is another hit, and so is this one after its fence
+        // ran out: both climb the ladder.
+        let other = format!("Another lane\n{RETRY_LIMIT_SCREEN}");
+        let second = retry_limit_request(project.path(), &other);
+        let status = trip(dir.path(), "pool", later, second).unwrap();
+        assert_eq!(status.reset_at, Some(later + time::Duration::minutes(10)));
+        let expired = later + time::Duration::minutes(11);
+        let status = trip(dir.path(), "pool", expired, request()).unwrap();
+        assert_eq!(status.reset_at, Some(expired + time::Duration::minutes(15)));
+    }
+
+    // Revert: ignore the entry's last change and evidence of a trip that
+    // never reached the store reads as handled.
+    #[test]
+    fn a_banner_counts_as_tripped_only_once_the_store_has_changed_for_it() {
+        let dir = mv_core::test_support::private_tempdir();
+        let project = mv_core::test_support::private_tempdir();
+        let now = datetime!(2026-11-02 12:00:00 UTC);
+        let later = now + time::Duration::hours(6);
+        let handled = |screen: &str| {
+            banner_already_tripped(
+                dir.path(),
+                project.path(),
+                "pool",
+                later,
+                BreakerKind::Rolling,
+                "codex_retry_limit_exceeded",
+                screen,
+            )
+        };
+        write_evidence(project.path(), "pool", now, RETRY_LIMIT_SCREEN).unwrap();
+        assert!(!handled(RETRY_LIMIT_SCREEN), "no entry at all");
+        let earlier = now - time::Duration::hours(1);
+        reset(dir.path(), "pool", earlier, "manual reset").unwrap();
+        assert!(!handled(RETRY_LIMIT_SCREEN), "entry older than evidence");
+        reset(dir.path(), "pool", now, "manual reset").unwrap();
+        assert!(handled(RETRY_LIMIT_SCREEN));
+        assert!(!handled(
+            "exceeded retry limit, last status: 429 Too Many Requests"
+        ));
+        assert!(!handled("Ran the suite"));
+
+        // A person's fence answers for every banner seen while it stands.
+        breaker_store::with_locked(dir.path(), |map| {
+            map.insert(
+                "pool".into(),
+                BreakerEntry {
+                    manual: Some(true),
+                    tripped_at: Some(format_seconds_utc(earlier)),
+                    reset_at: Some(format_seconds_utc(BUDGET_SENTINEL)),
+                    ..Default::default()
+                },
+            );
+        })
+        .unwrap();
+        assert!(handled(RETRY_LIMIT_SCREEN));
+    }
+
+    // Revert: decide any of these entries differently in one reader (say, let
+    // pool_status_persisting close a budget trip) and the readers disagree.
+    #[test]
+    fn every_reader_makes_the_same_decision_for_the_same_entry() {
+        use selector::BreakerQuery;
+        let now = OffsetDateTime::now_utc();
+        let ago = |hours| Some(format_seconds_utc(now - time::Duration::hours(hours)));
+        let running = |kind| stored_entry(Some(kind), now);
+        let entries = [
+            BreakerEntry::default(),
+            BreakerEntry {
+                open: Some(false),
+                closed_at: ago(1),
+                ..Default::default()
+            },
+            BreakerEntry {
+                tripped_at: None,
+                ..running("rolling")
+            },
+            BreakerEntry {
+                reset_at: ago(1),
+                ..running("rolling")
+            },
+            BreakerEntry {
+                reset_at: ago(1),
+                manual: Some(true),
+                ..running("rolling")
+            },
+            BreakerEntry {
+                manual: Some(true),
+                ..running("rolling")
+            },
+            running("rolling"),
+            running("weekly"),
+            running("budget"),
+        ];
+        for entry in entries {
+            for percent_left in [None, Some(0.0), Some(90.0)] {
+                let dir = mv_core::test_support::private_tempdir();
+                breaker_store::save(
+                    dir.path(),
+                    &BreakerMap::from([("pool".into(), entry.clone())]),
+                )
+                .unwrap();
+                let gauge = percent_left.map(|left| {
+                    two_window_gauge("codex", (left, Some("5h")), Some((90.0, None)), now)
+                });
+                if let Some(gauge) = &gauge {
+                    mv_state::gauge::save(
+                        dir.path(),
+                        &mv_state::gauge::GaugeMap::from([("pool".into(), gauge.clone())]),
+                    )
+                    .unwrap();
+                }
+                let case = format!("{entry:?} with {percent_left:?}% left");
+                let query = StoreBreakerQuery {
+                    config_dir: dir.path(),
+                    clock: ClockBridge::now(),
+                    gauge_for_pool: |_: &str| gauge.as_ref().and_then(gauge_reading_from_entry),
+                    is_pane_live: |_: &str| false,
+                };
+                let queried = query.status("pool").unwrap();
+                let read = pool_status(dir.path(), "pool").unwrap();
+                assert_eq!(queried.open, read.open, "{case}");
+                assert_eq!(queried.half_open, read.half_open, "{case}");
+                let persisted = pool_status_persisting(dir.path(), "pool").unwrap();
+                assert_eq!(persisted.open, read.open, "{case}");
+                assert_eq!(persisted.half_open, read.half_open, "{case}");
+                assert_eq!(persisted.gauge_would_reopen, read.gauge_would_reopen);
+                // What was persisted reads back as the same decision.
+                let reread = pool_status(dir.path(), "pool").unwrap();
+                assert_eq!(reread.open, read.open, "{case}");
+            }
+        }
     }
 }

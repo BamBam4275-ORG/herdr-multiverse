@@ -1029,18 +1029,14 @@ pub mod naming;
 
 /// Pick `base`, or the first `base-2`, `base-3`, ... not already in `taken`.
 pub fn unique_agent_name(base: &str, taken: &HashSet<String>) -> Result<String, RunnerError> {
-    if !taken.contains(base) {
-        return Ok(base.into());
-    }
-    for instance in 2..100 {
-        let name = format!("{base}-{instance}");
-        if !taken.contains(&name) {
-            return Ok(name);
-        }
-    }
-    Err(RunnerError::Refused(format!(
-        "no free agent name for {base}"
-    )))
+    naming::first_free_name(taken, |instance| {
+        Ok(if instance == 1 {
+            base.to_owned()
+        } else {
+            format!("{base}-{instance}")
+        })
+    })?
+    .ok_or_else(|| RunnerError::Refused(format!("no free agent name for {base}")))
 }
 
 fn quote(value: &str) -> String {

@@ -98,6 +98,9 @@ struct TaskEvents {
     result_line: Option<usize>,
     corrected: bool,
     acknowledged: Vec<usize>,
+    /// The `rule=` of every `event=limit` recorded since this task's current
+    /// pane started: banners a listing has already reported once.
+    limit_rules: Vec<String>,
 }
 
 impl TaskEvents {
@@ -178,17 +181,26 @@ fn gather_task_events(root: &Path) -> (HashMap<String, TaskEvents>, Vec<String>)
                         result_line: None,
                         corrected: false,
                         acknowledged: Vec::new(),
+                        limit_rules: Vec::new(),
                     },
                 );
             }
             "pane" => {
                 let entry = by_task.entry(task_id).or_default();
                 entry.pane_event_pane = parsed.fields.get("pane").cloned();
+                entry.limit_rules.clear();
             }
             "started" => {
                 let entry = by_task.entry(task_id).or_default();
                 entry.started_pane = parsed.fields.get("pane").cloned();
                 entry.started_at = mv_core::time::parse_flexible(&parsed.when).ok();
+                entry.limit_rules.clear();
+            }
+            "limit" => {
+                if let Some(rule) = parsed.fields.get("rule") {
+                    let entry = by_task.entry(task_id).or_default();
+                    entry.limit_rules.push(rule.clone());
+                }
             }
             "result" => {
                 let entry = by_task.entry(task_id).or_default();
@@ -2363,6 +2375,10 @@ fn breaker_kind_token(kind: BreakerKind) -> &'static str {
     }
 }
 
+/// Fence the pool of an idle lane whose pane shows a limit banner, and log
+/// it. Only a banner that is news counts: a pane left idle keeps showing the
+/// same one, and looking at it again must not extend its fence, undo a reset
+/// or add to the history.
 fn probe_blocking_prompt(
     root: &Path,
     row: &Row,
@@ -2410,6 +2426,19 @@ fn probe_blocking_prompt(
         return;
     }
     let state_dir = state_dir_from_config(&config.source_path);
+    if events.limit_rules.contains(&verdict.rule)
+        && breaker::banner_already_tripped(
+            &state_dir,
+            root,
+            &account.pool,
+            now,
+            verdict.kind,
+            &verdict.rule,
+            &text,
+        )
+    {
+        return;
+    }
     if let Err(error) = breaker::trip(
         &state_dir,
         &account.pool,
@@ -6339,6 +6368,153 @@ mod tests {
             log.contains("event=limit\ttask=20261101-fixer-llllll\trule="),
             "expected event=limit: {log:?}"
         );
+    }
+
+    /// A project with one started lane on the `codex:test` pool, its config,
+    /// and a listing of it whose pane is idle and shows `screen`.
+    struct LimitedLane {
+        _dir: TempDir,
+        project: PathBuf,
+        config: mv_config::load::Config,
+        args: ArgMatches,
+    }
+
+    impl LimitedLane {
+        const TASK: &'static str = "20261101-fixer-llllll";
+
+        fn new(name: &str) -> Self {
+            let dir = temp_dir(name);
+            let project = dir.join("project");
+            std::fs::create_dir_all(&project).unwrap();
+            let config_path = dir.join("config.toml");
+            write(
+                &config_path,
+                &minimal_config(&format!(
+                    "[projects.sandbox]\npath = {:?}\n\n[projects.sandbox.chains]\nscout = [\"seat\"]\n",
+                    project.to_str().unwrap()
+                )),
+            );
+            let args = matches_cfg(&["tasks", "sandbox", "--no-reconcile"], &config_path);
+            let config = super::super::load_config(&args).unwrap();
+            let lane = Self {
+                _dir: dir,
+                project,
+                config,
+                args,
+            };
+            lane.append(&format!(
+                "2026-11-01T00:00:00+00:00\tevent=dispatch\ttask={}\tbranch=\trole=fixer\t\
+                 account=seat\tagent=codex-1",
+                Self::TASK
+            ));
+            lane.start();
+            lane
+        }
+
+        fn append(&self, line: &str) {
+            mv_state::log::ProjectLog::new(&self.project)
+                .append(line)
+                .unwrap();
+        }
+
+        fn start(&self) {
+            self.append(&format!(
+                "2026-11-01T00:01:00+00:00\tevent=started\ttask={}\tpane=w1:p1",
+                Self::TASK
+            ));
+        }
+
+        fn list(&self, screen: &str) {
+            let mut agents = FakeAgents::new(&["w1:p1"])
+                .with_status("w1:p1", AgentState::Idle)
+                .with_visible("w1:p1", screen);
+            assert!(list(
+                &self.project,
+                Some("sandbox"),
+                &self.args,
+                &mut agents,
+                Some(&self.config)
+            )
+            .is_ok());
+        }
+
+        fn state_dir(&self) -> PathBuf {
+            state_dir_from_config(&self.config.source_path)
+        }
+
+        fn entry(&self) -> mv_state::breaker_store::BreakerEntry {
+            mv_state::breaker_store::load(&self.state_dir()).unwrap()["codex:test"].clone()
+        }
+
+        fn limit_lines(&self) -> usize {
+            std::fs::read_to_string(self.project.join(".multiverse/routing.log"))
+                .unwrap()
+                .matches("event=limit")
+                .count()
+        }
+    }
+
+    const RETRY_LIMIT_SCREEN: &str = "Ran the suite\n\
+        exceeded retry limit, last status: 429 Too Many Requests\n";
+
+    // Revert: drop the banner_already_tripped check and the second listing
+    // logs again, and the third fences the pool a person just reset.
+    #[test]
+    fn listing_again_never_retrips_or_relogs_the_same_banner() {
+        let _state = StateDirEnvGuard::new();
+        let lane = LimitedLane::new("limit-banner-relisted");
+        lane.list(RETRY_LIMIT_SCREEN);
+        let first = lane.entry();
+        assert_eq!(first.trip_count, Some(1));
+        assert_eq!(lane.limit_lines(), 1);
+
+        // A footer that moved is still the same banner.
+        lane.list(&format!("{RETRY_LIMIT_SCREEN}\n› composer   3m idle\n"));
+        assert_eq!(lane.entry(), first);
+        assert_eq!(lane.limit_lines(), 1);
+
+        breaker::manual_reset(&lane.state_dir(), "codex:test").unwrap();
+        lane.list(RETRY_LIMIT_SCREEN);
+        assert_eq!(lane.entry().open, Some(false));
+        assert_eq!(lane.limit_lines(), 1);
+        let evidence = std::fs::read_dir(lane.project.join(".multiverse/evidence")).unwrap();
+        assert_eq!(evidence.count(), 1);
+    }
+
+    // Revert: skip on the recorded rule alone, without the screen or the
+    // pane start, and a lane that runs into the limit again goes unnoticed.
+    #[test]
+    fn listing_trips_again_on_a_new_banner_or_a_relaunched_pane() {
+        let _state = StateDirEnvGuard::new();
+        let lane = LimitedLane::new("limit-banner-new");
+        lane.list(RETRY_LIMIT_SCREEN);
+        breaker::manual_reset(&lane.state_dir(), "codex:test").unwrap();
+        let worked_on = format!("{RETRY_LIMIT_SCREEN}Resumed, ran it again\n{RETRY_LIMIT_SCREEN}");
+        lane.list(&worked_on);
+        assert_eq!(lane.entry().open, None);
+        assert_eq!(lane.limit_lines(), 2);
+
+        breaker::manual_reset(&lane.state_dir(), "codex:test").unwrap();
+        lane.start();
+        lane.list(&worked_on);
+        assert_eq!(lane.entry().open, None);
+        assert_eq!(lane.limit_lines(), 3);
+    }
+
+    // Revert: count a banner as handled without asking the store, and the
+    // trip that failed on the damaged store is never made.
+    #[test]
+    fn a_banner_whose_trip_failed_is_tripped_once_the_store_is_fixed() {
+        let _state = StateDirEnvGuard::new();
+        let lane = LimitedLane::new("limit-banner-store-damaged");
+        let store = mv_state::breaker_store::store_path(&lane.state_dir());
+        std::fs::create_dir_all(lane.state_dir()).unwrap();
+        std::fs::write(&store, "not json").unwrap();
+        lane.list(RETRY_LIMIT_SCREEN);
+        assert_eq!(lane.limit_lines(), 1);
+        std::fs::remove_file(&store).unwrap();
+        lane.list(RETRY_LIMIT_SCREEN);
+        assert_eq!(lane.entry().trip_count, Some(1));
     }
 
     // Revert: classify with no clock, or drop the verdict's reset_at from

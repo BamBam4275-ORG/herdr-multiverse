@@ -316,14 +316,7 @@ impl QuotaSnapshot {
             };
             let reset = reset.and_then(crate::breaker::parse_stored_timestamp);
             let observed = observed.and_then(crate::breaker::parse_stored_timestamp);
-            // Same freshness rule as accounts: elapsed reset, or age >= min(6h, window).
-            let max_age = minutes
-                .filter(|m| *m > 0)
-                .map_or(time::Duration::hours(6), |m| {
-                    time::Duration::minutes(m.into()).min(time::Duration::hours(6))
-                });
-            if reset.is_some_and(|r| r <= self.now)
-                || observed.is_some_and(|o| self.now - o >= max_age)
+            if crate::breaker::gauge_is_stale(reset, observed, minutes, self.now)
                 || matches!((observed, manual_reset), (Some(o), Some(r)) if o <= r)
             {
                 continue;
@@ -2619,6 +2612,38 @@ mod tests {
             .name,
             "unknown"
         );
+    }
+
+    // Revert: give headroom its own age limit again and it drifts from the
+    // rule the breaker and the account listing use.
+    #[test]
+    fn quota_headroom_expires_with_the_shared_staleness_rule() {
+        let mut q = quota_snapshot();
+        for minutes in [None, Some(0), Some(30), Some(300), Some(10080)] {
+            for age in [0, 29, 30, 299, 300, 359, 360] {
+                for resets_in in [None, Some(0), Some(60)] {
+                    let observed_at = q.now - time::Duration::minutes(age);
+                    let resets_at = resets_in.map(|left| q.now + time::Duration::minutes(left));
+                    let gauge = mv_state::gauge::GaugeEntry {
+                        window_minutes: minutes,
+                        observed_at: Some(mv_core::time::format_seconds_utc(observed_at)),
+                        resets_at: resets_at.map(mv_core::time::format_seconds_utc),
+                        ..quota_gauge(&q, 45.0, 300, 300)
+                    };
+                    q.gauges.insert("a".into(), gauge);
+                    assert_eq!(
+                        q.headroom("a").is_none(),
+                        crate::breaker::gauge_is_stale(
+                            resets_at,
+                            Some(observed_at),
+                            minutes,
+                            q.now
+                        ),
+                        "window {minutes:?}, age {age}, resets in {resets_in:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

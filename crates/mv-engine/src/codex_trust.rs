@@ -70,34 +70,8 @@ pub fn ensure_codex_trusted(
     project_root: &Path,
 ) -> Result<(), CodexTrustError> {
     fs::create_dir_all(config_dir)?;
-    let config_path = config_dir.join(CONFIG_FILENAME);
-    // Resolve before locking so aliases share the target's lock and an
-    // atomic write replaces the target, preserving the operator's link.
-    let (config_path, linked) = if config_path.is_symlink() {
-        let target = fs::read_link(&config_path)?;
-        let resolved = fs::canonicalize(&config_path).map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!(
-                    "cannot resolve symlink {} -> {}: {error}",
-                    config_path.display(),
-                    target.display()
-                ),
-            )
-        })?;
-        // Stat before any lock-file open or store read: a FIFO must never
-        // block a launch, and an invalid target must leave no sidecars.
-        let metadata = fs::symlink_metadata(&resolved)?;
-        validate_symlink_target(
-            &config_path,
-            &resolved,
-            &metadata,
-            mv_core::proc::current_uid(),
-        )?;
-        (resolved, true)
-    } else {
-        (fs::canonicalize(config_dir)?.join(CONFIG_FILENAME), false)
-    };
+    let store = TrustStore::resolve(config_dir, CONFIG_FILENAME)?;
+    let config_path = &store.path;
     let mut lock_name = std::ffi::OsString::from(".");
     lock_name.push(config_path.file_name().ok_or_else(|| {
         io::Error::new(
@@ -108,37 +82,11 @@ pub fn ensure_codex_trusted(
     lock_name.push(".lock");
     let lock_path = config_path.with_file_name(lock_name);
 
-    // The target's parent belongs to the operator; acquiring a lock must
-    // never change its permissions.
-    let _guard = mv_core::lock::acquire_with(
-        &lock_path,
-        "codex-trust",
-        mv_core::lock::LOCK_ACQUIRE_TIMEOUT,
-        || mv_core::lock::open_lock_file(&lock_path),
-    )?;
+    let _guard = lock_trust_store(&lock_path, "codex-trust")?;
 
-    let mut paths: Vec<PathBuf> = Vec::new();
-    for path in [project_root, worktree] {
-        let resolved = fs::canonicalize(path)?;
-        if !paths.contains(&resolved) {
-            paths.push(resolved);
-        }
-    }
+    let paths = trusted_paths(project_root, worktree)?;
 
-    let (text, mode) = match mv_core::atomic::open_owned_regular(&config_path) {
-        Ok(mut file) => {
-            let mode = if linked {
-                file.metadata()?.mode() & 0o777
-            } else {
-                0o600
-            };
-            let mut text = String::new();
-            file.read_to_string(&mut text)?;
-            (text, mode)
-        }
-        Err(e) if !linked && e.kind() == io::ErrorKind::NotFound => (String::new(), 0o600),
-        Err(e) => return Err(e.into()),
-    };
+    let (text, mode) = store.read()?;
     let mut doc: DocumentMut = text.parse().map_err(|source| CodexTrustError::Parse {
         path: config_path.clone(),
         source,
@@ -182,12 +130,96 @@ pub fn ensure_codex_trusted(
         return Ok(());
     }
 
-    // Linked stores keep ordinary permission bits; seat-local stores use 0600.
-    mv_core::atomic::write_atomic_with_mode(&config_path, doc.to_string().as_bytes(), mode)?;
+    mv_core::atomic::write_atomic_with_mode(config_path, doc.to_string().as_bytes(), mode)?;
     Ok(())
 }
 
-fn validate_symlink_target(
+/// A seat's trust file, resolved through an operator's symlink. Shared with
+/// [`crate::grok_trust`], whose store has the same ownership rules.
+pub(crate) struct TrustStore {
+    /// The file to lock, read and replace: the link's target when linked.
+    pub(crate) path: PathBuf,
+    linked: bool,
+}
+
+impl TrustStore {
+    /// Resolve `filename` in the existing directory `dir`. Done before
+    /// locking so aliases share the target's lock and an atomic write
+    /// replaces the target, preserving the operator's link.
+    pub(crate) fn resolve(dir: &Path, filename: &str) -> io::Result<Self> {
+        let path = dir.join(filename);
+        if !path.is_symlink() {
+            return Ok(Self {
+                path: fs::canonicalize(dir)?.join(filename),
+                linked: false,
+            });
+        }
+        let target = fs::read_link(&path)?;
+        let resolved = fs::canonicalize(&path).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "cannot resolve symlink {} -> {}: {error}",
+                    path.display(),
+                    target.display()
+                ),
+            )
+        })?;
+        // Stat before any lock-file open or store read: a FIFO must never
+        // block a launch, and an invalid target must leave no sidecars.
+        let metadata = fs::symlink_metadata(&resolved)?;
+        validate_symlink_target(&path, &resolved, &metadata, mv_core::proc::current_uid())?;
+        Ok(Self {
+            path: resolved,
+            linked: true,
+        })
+    }
+
+    /// The store's text and the mode to write it back with. A missing
+    /// seat-local store reads as empty; a missing link target is an error.
+    /// Linked stores keep ordinary permission bits; seat-local ones use 0600.
+    pub(crate) fn read(&self) -> io::Result<(String, u32)> {
+        let mut file = match mv_core::atomic::open_owned_regular(&self.path) {
+            Ok(file) => file,
+            Err(e) if !self.linked && e.kind() == io::ErrorKind::NotFound => {
+                return Ok((String::new(), 0o600))
+            }
+            Err(e) => return Err(e),
+        };
+        let mode = if self.linked {
+            file.metadata()?.mode() & 0o777
+        } else {
+            0o600
+        };
+        let mut text = String::new();
+        file.read_to_string(&mut text)?;
+        Ok((text, mode))
+    }
+}
+
+/// Take a trust store's exclusive lock. The lock file's parent can belong to
+/// the operator, so acquiring it must never change its permissions.
+pub(crate) fn lock_trust_store(
+    lock_path: &Path,
+    name: &str,
+) -> Result<mv_core::lock::LockGuard, mv_core::lock::LockError> {
+    mv_core::lock::acquire_with(lock_path, name, mv_core::lock::LOCK_ACQUIRE_TIMEOUT, || {
+        mv_core::lock::open_lock_file(lock_path)
+    })
+}
+
+/// The canonical paths a launch needs trusted: the project root, then the
+/// worktree unless it is the same directory.
+pub(crate) fn trusted_paths(project_root: &Path, worktree: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut paths = vec![fs::canonicalize(project_root)?];
+    let worktree = fs::canonicalize(worktree)?;
+    if !paths.contains(&worktree) {
+        paths.push(worktree);
+    }
+    Ok(paths)
+}
+
+pub(crate) fn validate_symlink_target(
     link: &Path,
     target: &Path,
     metadata: &fs::Metadata,
