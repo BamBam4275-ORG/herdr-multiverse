@@ -151,9 +151,9 @@ intended fleet-wide schema:
   for that seat in place of its builtin vendor reader: `kind = "file"`
   (`path`), `"command"` (`argv`), or `"http-json"` (`url`, optional
   `auth_env` or `auth_file`, which need an `https://` `url` unless the host
-  is `127.0.0.1`, `::1`, or `localhost`; otherwise a load-time config error,
-  exit code 3), plus `timeout_ms` (default `5000`, integer
-  `1`–`20000`; above that is a load-time config error, exit code 3),
+  is a loopback address (`127.0.0.0/8`, `::1` or `localhost`); otherwise a
+  load-time config error, exit code 3), plus `timeout_ms` (default `5000`,
+  integer `1`–`20000`; above that is a load-time config error, exit code 3),
   `min_interval_s` (default `300`, minimum `0`), and an
   `[accounts.<name>.usage.map]` of JSON Pointers (`pct_used` or `pct_left`,
   `scale`, `resets_at`, `window`, `rows`, `aggregate`). See

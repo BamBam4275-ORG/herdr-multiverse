@@ -251,10 +251,10 @@ An account table may declare `[accounts.<name>.usage]` (validated by
   `mode & 0o077 == 0`, checked at config load and re-checked on the opened
   file at refresh time); the two are mutually exclusive. Either one needs
   an `https://` `url`: over plain `http://` the config fails to load
-  (exit 3), unless the host is `127.0.0.1`, `::1`, or `localhost`. The
-  `Authorization: Bearer <token>` header is passed **only** on `curl`'s
-  stdin (`--header @-`), never on argv, and `auth_env` is removed from
-  `curl`'s environment.
+  (exit 3), unless the host is a loopback address (`127.0.0.0/8`, `::1` or
+  `localhost`). The `Authorization: Bearer <token>` header is passed **only**
+  on `curl`'s stdin (`--header @-`), never on argv, and `auth_env` is
+  removed from `curl`'s environment.
 - **Timing and mapping:** `timeout_ms` (default `5000`, integer `1`–`20000`),
   `min_interval_s` (default `300`, minimum `0`, throttling both successes
   and failures), and `[accounts.<name>.usage.map]` with RFC 6901 JSON

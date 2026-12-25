@@ -497,7 +497,8 @@ pub fn has_commits(project_root: &Path, task: &str) -> Result<bool> {
 /// own cut point and touched any file the lane itself also changed —
 /// Python's `merge_readiness` (`worktrees.py:2152-2182`). `None` when the
 /// comparison cannot be made (no recorded base, no resolvable `HEAD`) or
-/// there is simply nothing to warn about; never acted on, only shown.
+/// there is simply nothing to warn about; a failed listing of either side's
+/// changes is itself a warning. Never acted on, only shown.
 pub fn merge_readiness(project_root: &Path, task: &str) -> Option<String> {
     let branch = branch_name(task).ok()?;
     let base = lane_base(project_root, task, &branch).ok()?;
@@ -512,8 +513,16 @@ pub fn merge_readiness(project_root: &Path, task: &str) -> Option<String> {
     if trunk_tip == base {
         return None;
     }
-    let trunk_paths = changed_paths(project_root, &format!("{base}..{trunk_tip}")).ok()?;
-    let lane_paths = changed_paths(project_root, &format!("{base}..{branch}")).ok()?;
+    let (Ok(trunk_paths), Ok(lane_paths)) = (
+        changed_paths(project_root, &format!("{base}..{trunk_tip}")),
+        changed_paths(project_root, &format!("{base}..{branch}")),
+    ) else {
+        return Some(
+            "the trunk moved since this lane's branch point, but the files each side \
+             changed could not be listed; check for overlap before merging"
+                .into(),
+        );
+    };
     let trunk_set: HashSet<&str> = trunk_paths.iter().map(String::as_str).collect();
     let mut overlap: Vec<&str> = lane_paths
         .iter()
@@ -8788,6 +8797,16 @@ pub(crate) mod tests {
         );
         let warning = warning.unwrap();
         assert!(warning.contains("README.md"), "{warning}");
+    }
+
+    #[test]
+    fn merge_readiness_warns_when_the_changed_files_cannot_be_listed() {
+        let repo = TempRepo::new();
+        merge_readiness_after_overlapping_trunk_and_lane_edits(&repo).unwrap();
+        let branch = "refs/heads/multiverse/20261101-fixer-abcdef";
+        git(&repo.0, &["update-ref", "-d", branch], None).unwrap();
+        let warning = merge_readiness(&repo.0, "20261101-fixer-abcdef").unwrap();
+        assert!(warning.contains("could not be listed"), "{warning}");
     }
 
     #[test]

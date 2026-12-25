@@ -3397,7 +3397,7 @@ fn pruned_branch_merge_evidence(root: &Path, lane_task_id: &str, branch: &str) -
             {
                 let short = &sha[..sha.len().min(12)];
                 return Some(format!(
-                    "branch '{branch}' was pruned after main merge {short} named it"
+                    "branch '{branch}' was pruned after trunk merge {short} named it"
                 ));
             }
         }
@@ -3444,7 +3444,7 @@ fn pruned_branch_merge_evidence(root: &Path, lane_task_id: &str, branch: &str) -
         }
         let short = &sha[..sha.len().min(12)];
         return Some(format!(
-            "branch '{branch}' was pruned after main commit {short} carried '{trailer}'"
+            "branch '{branch}' was pruned after trunk commit {short} carried '{trailer}'"
         ));
     }
     None

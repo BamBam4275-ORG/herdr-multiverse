@@ -749,7 +749,10 @@ fn plain_http_beyond_loopback(url: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback());
     }
     let host = authority.split(':').next().unwrap_or_default();
-    host != "127.0.0.1" && !host.eq_ignore_ascii_case("localhost")
+    !host.eq_ignore_ascii_case("localhost")
+        && !host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Maximum allowed `[accounts.<name>.usage] timeout_ms` (20 seconds).
@@ -783,7 +786,7 @@ fn parse_usage_provider(value: &Value, account_scope: &str) -> Result<UsageProvi
             return Err(ConfigError::new(format!(
                 "{scope}: \"{key}\" would send its token unencrypted over a plain http:// \
                  \"url\"; use https:// (plain http:// with auth is allowed only for \
-                 127.0.0.1, ::1 and localhost)"
+                 a loopback address (127.0.0.0/8, ::1 or localhost))"
             )));
         }
     }
@@ -3889,7 +3892,7 @@ scale = "percent"
                 "http://host-canary.invalid/capacity",
                 "http://host-canary.invalid:8080",
                 "http://192.0.2.1/capacity",
-                "http://127.0.0.2/capacity",
+                "http://0.0.0.0/capacity",
                 "http://localhost.host-canary.invalid/",
                 "http://127.0.0.1.host-canary.invalid/",
                 "http://[2001:db8::1]:8080/capacity",
@@ -3906,6 +3909,8 @@ scale = "percent"
                 "https://host-canary.invalid/capacity",
                 "http://127.0.0.1/capacity",
                 "http://127.0.0.1:8080?q=1",
+                "http://127.0.0.2/capacity",
+                "http://127.255.255.254:8080/capacity",
                 "http://[::1]:8080/capacity",
                 "http://localhost",
                 "http://LOCALHOST:8080/capacity",
