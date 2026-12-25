@@ -4028,6 +4028,12 @@ impl RealEngine {
         if let Some(reason) = mv_state::halt::project_halt_refusal(&config_dir, &project_name) {
             return Err(EngineError::ProjectHalted(reason));
         }
+        // Finding A17: `load_config` keeps the fleet loadable past one
+        // project's retired roster key, so that project is refused here, with
+        // the text and exit code the whole config used to be refused with.
+        if let Some(refusal) = config.blocked_project_refusal(&project_name) {
+            return Err(EngineError::ProjectResolution(refusal));
+        }
 
         let from_revise = match &request.from_revise {
             Some(source_task_id) => Some(

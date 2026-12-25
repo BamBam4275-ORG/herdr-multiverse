@@ -238,7 +238,9 @@ Any Rust command that loads a config still using an old key
 inside `roles_allowed`) refuses to load it at all, naming the exact key
 and pointing you at `multiverse config migrate`
 (`crates/mv-config/src/load.rs`). That refusal is expected on an
-unmigrated file.
+unmigrated file. An old key in a project's own `.multiverse/roster.toml`
+blocks only that project: `check`, `dispatch` and `board` report it there,
+and the other projects keep working.
 
 First preview the migration — this only reads the file and prints a
 unified-style diff; it writes nothing:

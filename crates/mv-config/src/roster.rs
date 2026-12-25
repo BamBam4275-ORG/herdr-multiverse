@@ -36,6 +36,65 @@ pub struct RosterOverride {
     pub lane_setup_regenerable: Vec<String>,
 }
 
+/// Why one project is blocked while the rest of the fleet loads: its
+/// roster still names a role by a retired key, so its real chains are
+/// unknown until the file is migrated. Every other roster error still
+/// refuses the whole config.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockedRoster {
+    /// The first retired key found in the roster's `[chains]`.
+    pub key: String,
+    /// The full refusal, naming the roster file, the key and the migrator.
+    pub error: ConfigError,
+}
+
+/// One project's roster as the config load sees it.
+pub(crate) enum ProjectRoster {
+    Absent,
+    Loaded(RosterOverride),
+    Blocked(BlockedRoster),
+}
+
+/// [`load_roster`] for the fleet config load: a retired role key blocks
+/// the roster's own project instead of failing the load, whatever else is
+/// wrong in the same `[chains]` table or file. Malformed TOML names no key
+/// and stays an error.
+pub(crate) fn load_project_roster(path: &Path) -> Result<ProjectRoster, ConfigError> {
+    let read = fs::read_to_string(path);
+    if let Some(blocked) = read
+        .as_ref()
+        .ok()
+        .and_then(|content| blocked_roster(content, path))
+    {
+        return Ok(ProjectRoster::Blocked(blocked));
+    }
+    Ok(parse_readable_roster(read, path)?.map_or(ProjectRoster::Absent, ProjectRoster::Loaded))
+}
+
+/// The block for the first retired key in `content`'s `[chains]`, if any.
+fn blocked_roster(content: &str, path: &Path) -> Option<BlockedRoster> {
+    let root: toml::value::Table = content.parse().ok()?;
+    let key = root
+        .get("chains")?
+        .as_table()?
+        .keys()
+        .find(|key| load::is_retired_role_key(key))?;
+    Some(BlockedRoster {
+        key: key.clone(),
+        error: retired_key_error(path, key),
+    })
+}
+
+fn retired_key_error(path: &Path, key: &str) -> ConfigError {
+    ConfigError::at(
+        path,
+        format!(
+            "chains: {key:?} is a retired role key; run the config migrator \
+             (`multiverse config migrate`) before adding new chains"
+        ),
+    )
+}
+
 /// Loads `<project>/.multiverse/roster.toml`, or `Ok(None)` if the
 /// project has no local override at all — distinct from a present but
 /// empty `[chains]` table, which parses to `Some` with an empty map.
@@ -46,7 +105,15 @@ pub struct RosterOverride {
 /// project's roster (card `20261122-b-9b2612`). The cost is that a
 /// mis-permissioned roster is ignored silently, for the Nexus too.
 pub fn load_roster(path: &Path) -> Result<Option<RosterOverride>, ConfigError> {
-    match fs::read_to_string(path) {
+    parse_readable_roster(fs::read_to_string(path), path)
+}
+
+/// [`parse_read_roster`], with a permission refusal also read as absent.
+fn parse_readable_roster(
+    read: std::io::Result<String>,
+    path: &Path,
+) -> Result<Option<RosterOverride>, ConfigError> {
+    match read {
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Ok(None),
         read => parse_read_roster(read, path),
     }
@@ -90,18 +157,8 @@ pub fn load_roster_str(content: &str, path: &Path) -> Result<RosterOverride, Con
             .as_table()
             .ok_or_else(|| ConfigError::at(path, "chains must be a table"))?;
         for (key, list_value) in chains_table {
-            // `council`'s key is both legacy and current (the rename left
-            // it unchanged), so testing is_legacy_key alone would wrongly
-            // reject it as retired; only reject when the key is legacy
-            // *and* is not also a valid current key.
-            if Role::is_legacy_key(key) && Role::from_config_key(key).is_err() {
-                return Err(ConfigError::at(
-                    path,
-                    format!(
-                        "chains: {key:?} is a retired role key; run the config migrator \
-                         (`multiverse config migrate`) before adding new chains"
-                    ),
-                ));
+            if load::is_retired_role_key(key) {
+                return Err(retired_key_error(path, key));
             }
             let role = Role::from_config_key(key)
                 .map_err(|e| ConfigError::at(path, format!("chains: {e}")))?;

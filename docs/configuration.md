@@ -2162,6 +2162,26 @@ there is a hard error, not a warning or a silently ignored key. A
 worker chain may not name an `interactive = true` account unless
 `lend_interactive_to_workers` is true; the Nexus chain may.
 
+A retired role key in a roster's `[chains]` (for example `fixer = [...]`)
+blocks that project only; the rest of the fleet loads and works as usual.
+While a project is blocked, none of its roster is applied, and:
+
+- `check` prints `project "<name>" is blocked: <roster path>: ...` with the
+  key and the migration command, leaves out that project's `chains:` rows,
+  and exits 3.
+- `dispatch` and `council` (with `--dry-run` or `--yes`) refuse the project
+  with the same message and exit 3. Its queued tickets stay queued with that
+  reason.
+- `board` adds a line above the board when the project is in view:
+  ``<name>: blocked: roster.toml: retired role key "<key>"; run `multiverse check` ``.
+- `worktrees --merge` and `worktrees --prune` refuse that project, because
+  they read the same file for `[lane_setup] regenerable`.
+
+`doctor` and `start` do not check for this. Run `multiverse config migrate`
+to fix it (see [Migrations](#migrations)). Every other roster error,
+such as malformed TOML, an unknown table or role, an empty chain or an
+unknown account, still refuses the whole config.
+
 `config.toml`'s own `[accounts.<name>]` / `[roles.<key>]` split (above)
 is what lets two roles safely share or avoid sharing the same
 underlying vendor account; a project's `roster.toml` only overrides
@@ -2666,7 +2686,9 @@ rename — loading an old-format file is refused, not auto-migrated: every
 retired role key, wherever it appears (`[roles.<old>]`, a chain entry,
 or a `roles_allowed` value), fails config loading with a message naming
 the key and pointing at `multiverse config migrate`
-(`crates/mv-config/src/load.rs`). Migration itself is always the
+(`crates/mv-config/src/load.rs`). The one exception is a retired key in a
+project's own `.multiverse/roster.toml`, which blocks only that project
+(see [Roster files](#roster-files)). Migration itself is always the
 explicit, manual step below — a human decides when to rewrite the live
 file, keeping comments and a backup. No alias is accepted on new input
 after migration; history (existing task directories, routing logs) is
