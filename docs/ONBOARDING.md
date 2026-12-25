@@ -623,6 +623,11 @@ When prune records a merged lane's result from its terminal status file,
 it reclaims that lane's branch in the same pass. A separate reconcile or
 second prune pass is not needed to make that newly recorded result count.
 
+A removed lane's `.multiverse/` moves to `.multiverse/worktree-state/`. Prune
+drops caches such as `venv` and `node_modules` from that copy at once and
+keeps everything else; `--prune --deep --yes` clears old copies. See
+[Quarantined lane state](configuration.md#quarantined-lane-state).
+
 <!-- source: crates/mv-cli/src/args.rs (start, board, workers, tasks,
 backlog, activity, check, down, up, stop, worktrees),
 crates/mv-cli/src/commands/check.rs (stale_seed_note, prunable_count) -->
