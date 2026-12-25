@@ -2916,7 +2916,13 @@ pub(super) fn index_task_events(records: &[LogRecord]) -> HashMap<&str, TaskEven
         match record.event() {
             "dispatch" => entry.dispatch = Some(record),
             "pane" => entry.pane = Some(record),
-            "started" => entry.started = Some(record),
+            "started" => {
+                entry.started = Some(record);
+                // The lane was adopted: it is running, not failed.
+                if entry.outcome.is_some_and(mv_state::tasks::is_failed_start) {
+                    entry.outcome = None;
+                }
+            }
             "acknowledged" => entry.acknowledged = Some(record),
             "limit" => entry.limited_count += 1,
             "result" if record.fields.get("status").map(String::as_str) != Some("none") => {
@@ -7517,6 +7523,28 @@ scout = ["seat"]
             events.get(a).unwrap().outcome.unwrap().fields.get("status"),
             Some(&"blocked".to_string())
         );
+    }
+
+    /// Card `20261225-b-d9cf34`: a lane adopted after a failed-to-start
+    /// outcome is shown running, not failed. No other outcome is cleared.
+    #[test]
+    fn a_started_after_a_failed_start_clears_the_indexed_outcome() {
+        let index = |state: &str| {
+            let records: Vec<LogRecord> = [
+                "event=dispatch\ttask=a".to_string(),
+                format!("event=result\ttask=a\tstatus=failed\tstate={state}"),
+                "event=started\ttask=a\tpane=w1:p1".to_string(),
+            ]
+            .iter()
+            .map(|line| {
+                mv_state::log::parse(&format!("2026-12-20T00:00:00+00:00\t{line}")).unwrap()
+            })
+            .collect();
+            let events = index_task_events(&records);
+            events["a"].outcome.is_some()
+        };
+        assert!(!index("failed-to-start"));
+        assert!(index("lane-setup-failed"));
     }
 
     struct ScopedEnvVar {
