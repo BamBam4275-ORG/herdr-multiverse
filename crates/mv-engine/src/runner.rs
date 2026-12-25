@@ -4810,17 +4810,17 @@ pub fn no_status_reason(task: &Dispatched) -> NoStatusReason {
 
 /// Python `_usable_result` (`tasks.py:744-747`) is applied only to DONE:
 /// a blocked/failed status file stands on its own. DONE also needs a
-/// nonempty result.md, otherwise `live.status` is cleared to None.
+/// nonempty result.md, otherwise `live.status` is cleared to None. The
+/// result is found the way sweep and tasks find it, nested copy included.
 fn usable_wait_status(
     task: &Dispatched,
     status: Option<crate::gateway::TaskStatus>,
 ) -> Option<crate::gateway::TaskStatus> {
     let status = status?;
-    if status == crate::gateway::TaskStatus::Done {
-        let text = fs::read_to_string(task_dir(&task.launch).join("result.md")).ok()?;
-        if text.trim().is_empty() {
-            return None;
-        }
+    if status == crate::gateway::TaskStatus::Done
+        && !mv_state::tasks::has_usable_result(&task.launch.cwd, &task.launch.task_id)
+    {
+        return None;
     }
     Some(status)
 }
@@ -9671,6 +9671,42 @@ mod tests {
             "a settled turn with no status file must still return Herdr agent_status"
         );
         assert!(fake.called("pane", "close").is_empty());
+    }
+
+    #[test]
+    fn a_done_status_and_result_both_left_nested_are_accepted() {
+        // Revert mutation: read only the canonical result in usable_wait_status.
+        let (_sandbox, mut store, mut fake) = fixture();
+        let mut task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        // The fake agent already wrote both canonical files in the fixture's
+        // lane, so wait on a lane that holds neither.
+        let lane = mv_core::test_support::private_tempdir();
+        task.launch.cwd = lane.path().to_path_buf();
+        let dir = task_dir(&task.launch);
+        let nested = dir.join(".multiverse/tasks").join(&task.launch.task_id);
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("status"), "done\n").unwrap();
+        assert_eq!(
+            wait_for_result(&mut fake, &task, Duration::ZERO, Duration::ZERO).unwrap(),
+            (None, AgentState::Done),
+            "a nested done still needs a result"
+        );
+        assert_eq!(no_status_reason(&task), NoStatusReason::NoResult);
+
+        fs::write(nested.join("result.md"), "findings\n").unwrap();
+        assert!(!dir.join("status").exists());
+        assert!(!dir.join("result.md").exists());
+        assert_eq!(
+            wait_for_result(&mut fake, &task, Duration::ZERO, Duration::ZERO).unwrap(),
+            (Some(crate::gateway::TaskStatus::Done), AgentState::Done)
+        );
+
+        fs::write(dir.join("result.md"), " \n").unwrap();
+        assert_eq!(
+            wait_for_result(&mut fake, &task, Duration::ZERO, Duration::ZERO).unwrap(),
+            (None, AgentState::Done),
+            "an empty canonical result still wins over the nested copy"
+        );
     }
 
     #[test]
