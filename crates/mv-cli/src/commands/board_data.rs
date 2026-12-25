@@ -3149,11 +3149,69 @@ fn status_file_probe_count() -> u32 {
     STATUS_FILE_PROBES.with(std::cell::Cell::get)
 }
 
+/// Bound on one lane `git` call. Admission makes some of them under
+/// `dispatch.lock`, so a hung one (a stuck filesystem, an fsmonitor that
+/// never answers) must not hold that lock without limit.
+const LANE_GIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+// Shortens [`LANE_GIT_TIMEOUT`] on the calling test's own thread, so a
+// hung-git test does not wait out the real bound.
+#[cfg(test)]
+thread_local! {
+    static TEST_LANE_GIT_TIMEOUT: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn set_lane_git_timeout(timeout: Duration) {
+    TEST_LANE_GIT_TIMEOUT.with(|slot| slot.set(Some(timeout)));
+}
+
+fn lane_git_timeout() -> Duration {
+    #[cfg(test)]
+    if let Some(timeout) = TEST_LANE_GIT_TIMEOUT.with(std::cell::Cell::get) {
+        return timeout;
+    }
+    LANE_GIT_TIMEOUT
+}
+
+/// `git -C <dir> <args>` through the shared bounded runner, killed with its
+/// process group after [`LANE_GIT_TIMEOUT`]. `Err` says why git gave no
+/// answer; a non-zero exit is still `Ok`.
+pub(super) fn bounded_git(
+    dir: &Path,
+    args: &[&str],
+) -> Result<mv_engine::mv_herdr::envelope::CommandResult, String> {
+    use mv_engine::mv_herdr::argv::HerdrCommand;
+    use mv_engine::mv_herdr::error::HerdrError;
+
+    let dir = dir
+        .to_str()
+        .ok_or_else(|| format!("git: non-UTF-8 path {}", dir.display()))?;
+    let mut argv = vec!["git".to_string(), "-C".to_string(), dir.to_string()];
+    argv.extend(args.iter().map(|arg| (*arg).to_string()));
+    let command = HerdrCommand {
+        purpose: "git".into(),
+        ..HerdrCommand::new(argv)
+    };
+    mv_engine::mv_herdr::run::run(&command, Some(lane_git_timeout())).map_err(|error| match error {
+        // The runner's own text for these three talks about Herdr.
+        HerdrError::MissingBinary { source, .. } | HerdrError::SpawnFailed { source, .. } => {
+            format!("git: {source}")
+        }
+        HerdrError::Timeout { timeout_secs, .. } => {
+            format!("git: no answer within {timeout_secs}s")
+        }
+        error => error.to_string(),
+    })
+}
+
 /// `git status --porcelain` for a lane's own worktree directory, mirroring
 /// `mv_state::tasks::lane_porcelain` (private to its crate, duplicated for
 /// the same reason as `is_writing_role` above). `None` when the lane
-/// directory is gone or git could not be read — never read as dirty by
-/// omission. Spawns `git` every time it is called; callers that may ask
+/// directory is gone or git could not be read, a git that ran past
+/// [`LANE_GIT_TIMEOUT`] included — never read as dirty by omission.
+/// Spawns `git` every time it is called; callers that may ask
 /// about the same lane more than once in a single board build (a lane
 /// revisited by a later `--into` dispatch sharing the same branch) should
 /// go through [`cached_lane_porcelain`] instead so the second ask costs a
@@ -3169,17 +3227,12 @@ fn lane_porcelain(root: &Path, lane_task_id: &str) -> Option<String> {
     LANE_GIT_PROBES.with(|count| count.set(count.get() + 1));
     // `--no-optional-locks`: never refresh the lane's index stat cache, so
     // this probe stays a pure read for `board --read-only` and `status`.
-    let output = std::process::Command::new("git")
-        .arg("--no-optional-locks")
-        .arg("-C")
-        .arg(&lane_root)
-        .args(["status", "--porcelain"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+    let output = bounded_git(
+        &lane_root,
+        &["--no-optional-locks", "status", "--porcelain"],
+    )
+    .ok()?;
+    output.ok().then_some(output.stdout)
 }
 
 /// One project's worth of [`lane_porcelain`] results, keyed by
