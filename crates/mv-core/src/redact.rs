@@ -145,29 +145,76 @@ fn camel_credential_suffix_re() -> &'static Regex {
 /// The key and separator of an assignment.
 ///
 /// Written without lookbehind so the `regex` crate's linear engine can run
-/// it. Groups 1/2/3 are the double-quoted, single-quoted, or bare key.
-/// Group 4 is the separator. The leading `(?<![A-Za-z0-9_-])` boundary is
-/// checked in [`redact_assignments`], not consumed by the pattern. The
-/// value is matched separately ([`assignment_value_re`]) and only after a
+/// it. Groups 1/3/5 are the double-quoted, single-quoted, or bare key.
+/// Groups 2/4 are the backslashes escaping a quoted key's closing quote, as
+/// in JSON held inside a JSON string. Group 6 is the separator. The leading
+/// boundary, and the backslashes before the opening quote, are checked in
+/// [`redact_assignments`], not consumed by the pattern. The value is measured
+/// separately ([`quoted_value`], [`bare_value_len`]) and only after a
 /// credential-shaped key, so an ordinary key never hides one in its value.
 fn assignment_key_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?:"([A-Za-z][A-Za-z0-9_-]{0,63})"|'([A-Za-z][A-Za-z0-9_-]{0,63})'|([A-Za-z][A-Za-z0-9_-]{0,63}))(\s*[:=]\s*)"#,
+            r#"(?i)(?:"([A-Za-z][A-Za-z0-9_-]{0,63})(\\*)"|'([A-Za-z][A-Za-z0-9_-]{0,63})(\\*)'|([A-Za-z][A-Za-z0-9_-]{0,63}))(\s*[:=]\s*)"#,
         )
         .expect("static regex compiles")
     })
 }
 
-/// An assignment's value, from the start of the haystack. Groups 1/2 are
-/// the double-quoted or single-quoted value, each allowed to contain the
-/// other quote character; anything else is bare. Always matches.
-fn assignment_value_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r#"^(?:"([^"\r\n]*)"|'([^'\r\n]*)'|[^\s,;]*)"#).expect("static regex compiles")
-    })
+/// The length of the unquoted value at the start of `text`.
+fn bare_value_len(text: &str) -> usize {
+    text.find(|c: char| c.is_whitespace() || matches!(c, ',' | ';'))
+        .unwrap_or(text.len())
+}
+
+/// The length of the quoted value at the start of `text`, quotes included,
+/// and its opening quote with any backslashes before it. `None` when the
+/// value is bare, or its quote never recurs on the line. The value may
+/// contain the other quote character. Backslashes before the opening quote
+/// count only when `escaped`, that is when the key's quotes have them too.
+///
+/// Where quotes are written with `n` backslashes, each further level of
+/// escaping turns a run of `r` into `2r + 1` for a quote inside the value,
+/// and puts `2(n + 1)` before the closing quote for every backslash the
+/// value ends in. So the closing quote is the first whose run leaves `n`
+/// modulo `2(n + 1)`. A quote with fewer than `n` closes the string the
+/// whole assignment sits in, which cut the value short.
+///
+/// If every later quote is escaped, the value was cut short or ends in a
+/// literal backslash. It then runs through the last of them and whatever
+/// is attached to it.
+fn quoted_value(text: &str, escaped: bool) -> Option<(usize, &str)> {
+    let depth = text.len() - text.trim_start_matches('\\').len();
+    if depth > 0 && !escaped {
+        return None;
+    }
+    let quote = char_after(text, depth).filter(|c| matches!(c, '"' | '\''))?;
+    let (open, body) = text.split_at(depth + 1);
+    let mut run = 0;
+    let mut last = None;
+    for (at, c) in body.char_indices() {
+        match c {
+            '\r' | '\n' => break,
+            '\\' => {
+                run += 1;
+                continue;
+            }
+            _ if c == quote => {
+                if run < depth {
+                    return Some((open.len() + at - run, open));
+                }
+                let end = open.len() + at + 1;
+                if run % (2 * (depth + 1)) == depth {
+                    return Some((end, open));
+                }
+                last = Some(end);
+            }
+            _ => {}
+        }
+        run = 0;
+    }
+    last.map(|end| (end + bare_value_len(&text[end..]), open))
 }
 
 /// Insert `_` at the camelCase word boundaries the previous
@@ -254,8 +301,12 @@ fn bearer_boundary_ok(text: &str, start: usize, end: usize) -> bool {
         && !char_after(text, end).is_some_and(is_bearer_token_char)
 }
 
-fn leading_ident_ok(text: &str, start: usize, _end: usize) -> bool {
-    !char_before(text, start).is_some_and(is_ascii_ident)
+/// Dashes before a key belong to a command-line option (`--password=…`)
+/// unless they join it to a longer name.
+fn leading_ident_ok(text: &str, start: usize) -> bool {
+    !text[..start]
+        .trim_end_matches('-')
+        .ends_with(is_ascii_ident)
 }
 
 /// Replace matches of `re` that pass `boundary_ok`. Matches that fail
@@ -417,34 +468,38 @@ fn redact_assignments(text: &str) -> String {
             break;
         };
         let m = caps.get(0).expect("match always has group 0");
-        if !leading_ident_ok(text, m.start(), m.end()) {
+        let escape = caps
+            .get(2)
+            .or_else(|| caps.get(4))
+            .map_or("", |run| run.as_str());
+        // An escaped quote is its own boundary: the letter before it may
+        // belong to another escape, as in `\n\"password\"`.
+        let boundary_ok = if escape.is_empty() {
+            leading_ident_ok(text, m.start())
+        } else {
+            text[..m.start()].ends_with(escape)
+        };
+        if !boundary_ok {
             search_at = next_char_index(text, m.start());
             continue;
         }
         let key = caps
             .get(1)
-            .or_else(|| caps.get(2))
             .or_else(|| caps.get(3))
+            .or_else(|| caps.get(5))
             .expect("assignment regex always has a key group")
             .as_str();
         let value_at = m.end();
-        if !is_credential_key(key) || is_path_segment(text, m.start(), &caps[4], value_at) {
+        if !is_credential_key(key) || is_path_segment(text, m.start(), &caps[6], value_at) {
             search_at = value_at;
             continue;
         }
-        let value = assignment_value_re()
-            .captures(&text[value_at..])
-            .expect("value regex matches the empty string");
-        let quote = if value.get(1).is_some() {
-            "\""
-        } else if value.get(2).is_some() {
-            "'"
-        } else {
-            ""
-        };
+        let value = &text[value_at..];
+        let (len, quote) =
+            quoted_value(value, !escape.is_empty()).unwrap_or_else(|| (bare_value_len(value), ""));
         out.push_str(&text[last..value_at]);
         out.push_str(&format!("{quote}{REDACTED_MARKER}{quote}"));
-        last = value_at + value[0].len();
+        last = value_at + len;
         search_at = last;
     }
     out.push_str(&text[last..]);
@@ -458,10 +513,12 @@ fn redact_assignments(text: &str) -> String {
 /// secrets. Key names may be bare, colon- or equals-separated, quoted (as in
 /// JSON), and compound (`SECRET_TOKEN=`, `X-Api-Key:`, `client_secret=`,
 /// `clientSecret=`) when a credential stem is delimited or ends a camelCase
-/// key, and may sit inside another key's value, but not when they name part of
-/// a path or URL (`/tmp/token:…`). Private keys that were cut short are masked
-/// as far as they go. Applying this function again is safe: its own redaction
-/// marker is not a credential-shaped value, so the result is idempotent.
+/// key, may be a command-line option (`--api-token=`) or sit inside another
+/// key's value, including JSON escaped into a string, but not when they name
+/// part of a path or URL (`/tmp/token:…`). Private keys that were cut short are
+/// masked as far as they go. Applying this function again is safe: its own
+/// redaction marker is not a credential-shaped value, so the result is
+/// idempotent.
 pub fn redact_text(text: &str) -> String {
     if text.is_empty() {
         return String::new();
@@ -1017,6 +1074,135 @@ mod tests {
             (
                 r#"'token': 'say "hi" now', x"#,
                 r#"'token': '…[redacted]', x"#,
+            ),
+        ] {
+            let redacted = redact_text(text);
+            assert_eq!(redacted, expected);
+            assert_eq!(redact_text(&redacted), redacted);
+        }
+    }
+
+    /// Card `20261224-b-f51438`: a key preceded by a dash.
+    #[test]
+    fn masks_credentials_in_command_line_options() {
+        for (text, expected) in [
+            (
+                "run --password=hunter2 --verbose",
+                "run --password=…[redacted] --verbose",
+            ),
+            ("--api-token=abc123", "--api-token=…[redacted]"),
+            ("run -password=hunter2", "run -password=…[redacted]"),
+            (
+                r#"run --client-secret="two words" --user=bob"#,
+                r#"run --client-secret="…[redacted]" --user=bob"#,
+            ),
+        ] {
+            let redacted = redact_text(text);
+            assert_eq!(redacted, expected);
+            assert_eq!(redact_text(&redacted), redacted);
+        }
+    }
+
+    /// An option is judged by the same key rules as a bare key.
+    #[test]
+    fn options_follow_the_existing_key_rules() {
+        for key in ["token-limit", "api-key", "key"] {
+            let bare = redact_text(&format!("{key}=5"));
+            assert_eq!(bare, format!("{key}={REDACTED_MARKER}"));
+            assert_eq!(redact_text(&format!("--{key}=5")), format!("--{bare}"));
+        }
+        for text in [
+            "--passwords-file=path/to/x",
+            "--tokenizer-count=5",
+            "--sort-key=name --cache-key=v1",
+            "--passwordless=true",
+            "path=/tmp/--token:5",
+            // Dashes that join the key to a longer name are not an option.
+            "9--password=x",
+        ] {
+            assert_eq!(redact_text(text), text);
+        }
+    }
+
+    #[test]
+    fn preserves_prose_containing_the_word_password() {
+        for text in [
+            "the password was rotated, and the token is unchanged",
+            "pass --password on the command line - password rules apply",
+            r#"the \"password\" field is required; "password" is not a label"#,
+        ] {
+            assert_eq!(redact_text(text), text);
+        }
+    }
+
+    /// Card `20261224-b-f51438`: JSON held inside a JSON string.
+    #[test]
+    fn masks_credentials_in_escaped_json() {
+        for (text, expected) in [
+            (
+                r#"{\"password\":\"x\"}"#,
+                r#"{\"password\":\"…[redacted]\"}"#,
+            ),
+            (
+                r#"{"body":"{\"user\":\"bob\",\"api_key\": \"a, b\",\"n\":1}"}"#,
+                r#"{"body":"{\"user\":\"bob\",\"api_key\": \"…[redacted]\",\"n\":1}"}"#,
+            ),
+            // The key follows an escaped newline.
+            (
+                r#""{\n\"password\":\"x\"\n}""#,
+                r#""{\n\"password\":\"…[redacted]\"\n}""#,
+            ),
+            // Escaped twice.
+            (
+                r#"{\\\"token\\\":\\\"x y\\\",\\\"n\\\":1}"#,
+                r#"{\\\"token\\\":\\\"…[redacted]\\\",\\\"n\\\":1}"#,
+            ),
+            // The value holds a quote, then ends in a backslash.
+            (
+                r#"{\"token\":\"a\\\"b c\",\"n\":1}"#,
+                r#"{\"token\":\"…[redacted]\",\"n\":1}"#,
+            ),
+            (
+                r#"{\"token\":\"a b\\\\\",\"n\":1}"#,
+                r#"{\"token\":\"…[redacted]\",\"n\":1}"#,
+            ),
+            // The outer string ends before the value does.
+            (
+                r#"{"body":"{\"token\":\"a b","n":1}"#,
+                r#"{"body":"{\"token\":\"…[redacted]\"","n":1}"#,
+            ),
+        ] {
+            let redacted = redact_text(text);
+            assert_eq!(redacted, expected);
+            assert_eq!(redact_text(&redacted), redacted);
+        }
+        for text in [
+            r#"{\"passwordPolicy\":\"strict\",\"sort_key\":\"name\"}"#,
+            r#"{\"note\":\"a password\",\"n\":1}"#,
+        ] {
+            assert_eq!(redact_text(text), text);
+        }
+    }
+
+    /// Card `20261224-b-f51438`: an escaped quote does not end the value.
+    #[test]
+    fn masks_quoted_values_containing_an_escaped_quote() {
+        for (text, expected) in [
+            (
+                r#"{"password": "ab\"cd ef", "n": 1}"#,
+                r#"{"password": "…[redacted]", "n": 1}"#,
+            ),
+            (r"token='it\'s a secret' next", r"token='…[redacted]' next"),
+            // An even run of backslashes escapes itself, not the quote.
+            (
+                r#"password="ab\\" user="bob""#,
+                r#"password="…[redacted]" user="bob""#,
+            ),
+            // No closing quote: cut short, or a literal final backslash.
+            (r#"password="ab\"cd"#, r#"password="…[redacted]""#),
+            (
+                r#"password="C:\dir\" is set"#,
+                r#"password="…[redacted]" is set"#,
             ),
         ] {
             let redacted = redact_text(text);
