@@ -9,6 +9,79 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.80] - 2026-12-25
+
+### Changed
+
+- Config: `auth_env` or `auth_file` in an `[accounts.<name>.usage]` table is
+  now refused at load (exit 3) when its `url` is plain `http://`, unless the
+  host is a loopback address (`127.0.0.0/8`, `::1` or `localhost`). Switch
+  the `url` to `https://`.
+- Lane env files: `BASH_ENV`, `ENV`, `ZDOTDIR`, `NODE_OPTIONS`, `PYTHONPATH`
+  and every `GIT_*` key are now reserved, so a `lane_env_file` that sets one
+  is refused (exit 3). Remove those lines from the file.
+- `worktrees --prune --deep` keeps every `.md` file in a finished task's
+  folder, whatever its size. Other text files are still kept only up to 8192
+  bytes.
+
+### Fixed
+
+- Dispatch: a `lane_setup` command can no longer hang a dispatch past its
+  300 s timeout. The timeout now ends everything the command started, not
+  just its shell, and a command that exits but leaves a background process
+  holding its output is no longer waited on. The command also no longer
+  reads the caller's stdin.
+- Worktrees: `--prune` can now remove a lane whose task directory holds a
+  virtualenv. The dry run already called it removable, but the real run
+  refused it with "unsafe artifact during state snapshot".
+- Worktrees: `--prune` no longer reads a lane's whole `.multiverse/`
+  directory into memory, and skips regenerable caches when it checks for
+  late writes.
+- Worktrees: a crash or full disk during a rescue no longer leaves a
+  truncated `result.md` or `status` in the project, which readers took as
+  real and later prunes refused as a "rescue conflict".
+- Worktrees: a branch left at `refs/multiverse/archive-pending/<task>` by a
+  crash while archiving is now archived or put back by the next `--prune`,
+  and `--restore` finds it.
+- Herdr calls: an environment variable that is not valid Unicode no longer
+  crashes every command that talks to Herdr, a value that starts with a dash
+  is no longer read as an option by any Herdr command, and reading a very
+  long transcript no longer slows down with its length.
+- Notifications: queued alerts recovered from an interrupted flush stay on
+  disk until they are delivered, and a corrupt `notify-state.json` is moved
+  aside with a warning instead of stopping every later alert.
+- Merge and dispatch gates: a renamed file now counts under its old name too,
+  a file name with special or non-ASCII characters is matched as written, and
+  a lane whose changed files cannot be listed is an error instead of a lane
+  that touched nothing.
+- Tasks: the landing of a lane whose branch was already pruned is found
+  from the recorded merge or the `Merge lane` commit, on a trunk of any name.
+- `projects rename` now carries over `[heavy.suites]`, `pairs` written as an
+  inline table, and the project's own pool on queued tickets.
+- Config: `min_slots` values that add up past the 32-bit limit are refused
+  instead of wrapping around, and an unreadable `roster.toml` no longer makes
+  merge and prune fall back to the default `regenerable` list.
+- Routing log: one damaged line with an impossibly large sequence number no
+  longer blocks every later append.
+- Grants: revoking a grant works after the system clock has stepped back.
+- `worktrees --prune --deep` keeps a finished task folder whose files were
+  edited within the last two days.
+- A named pipe in place of a small state file no longer hangs the reader.
+- Handback: when the files changed by the lane or the trunk cannot be listed,
+  the handback now warns about it instead of leaving out the overlap check.
+- Dispatch: a slow Herdr no longer makes other dispatches fail with a fleet
+  lock timeout. The reconcile and reclaim pass before admission, which lists
+  agents once or more per configured project, now runs before `dispatch.lock`
+  is taken. Under the lock, admission makes one listing and counts again, so
+  two dispatches still cannot take the same last seat. Each idle pane is
+  checked again right before it is closed, because two passes can now overlap.
+- Dispatch: `--wait-for-seat-seconds N` now waits at most `N` seconds in
+  total. The time spent waiting while planning was forgotten, so a dispatch
+  could wait for up to twice the limit.
+- Tasks: a `git status` that hangs in a lane is stopped after 30 s instead of
+  hanging `dispatch`, `sweep` and `tasks --reconcile`. The lane is treated as
+  having uncommitted changes, so its `done` is not recorded.
+
 ## [0.1.79] - 2026-12-24
 
 ### Added
