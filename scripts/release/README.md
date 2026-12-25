@@ -20,8 +20,10 @@ sh scripts/github-direct/install.sh <repo> <root-sha> '<gate-command>'
 The installer sets `multiverse.cutoverRoot` and, when supplied,
 `multiverse.prePushGate`. It installs `scripts/github-direct/pre-push` in
 the common Git hooks directory, or the configured `core.hooksPath`.
-It refuses a hooks directory containing tracked files and refuses to
-overwrite a different hook without `--force` (which saves a backup).
+It refuses a `core.hooksPath` outside the repository unless
+`--allow-outside-hooks-path` is given, refuses a hooks directory containing
+tracked files, and refuses to overwrite a different hook without `--force`
+(which saves a backup).
 See [the hook README](../github-direct/README.md) before replacing an older
 hook installation.
 

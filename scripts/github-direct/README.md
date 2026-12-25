@@ -17,6 +17,7 @@ From this repository (or any checkout that contains these two files):
 sh scripts/github-direct/install.sh /path/to/repo <root-sha>
 sh scripts/github-direct/install.sh /path/to/repo <root-sha> 'make test'
 sh scripts/github-direct/install.sh --force /path/to/repo <root-sha>
+sh scripts/github-direct/install.sh --allow-outside-hooks-path /path/to/repo <root-sha>
 ```
 
 `<root-sha>` must already exist as a commit in that repo. The installer:
@@ -26,6 +27,13 @@ sh scripts/github-direct/install.sh --force /path/to/repo <root-sha>
 - Copies `pre-push` to `$(git rev-parse --git-common-dir)/hooks/pre-push`
   mode `0755`, unless `core.hooksPath` is set, in which case it installs
   into that directory.
+- Refuses (exit 2) when `core.hooksPath` is set in the repository's own
+  config but, with symlinks resolved, points outside the repository: not in
+  this worktree, the main worktree or the common Git directory. Hooks there
+  can be shared with, or changed by, something else. To install there on
+  purpose, pass `--allow-outside-hooks-path`. The flag lifts only this
+  refusal: a `core.hooksPath` from global or system config is still refused,
+  because the hook would then run in every repository that uses it.
 - Refuses (exit 2) when `core.hooksPath` points at a directory that has
   tracked files, and prints what to do instead of editing tracked files.
 - Refuses to overwrite a different existing `pre-push` unless `--force`
