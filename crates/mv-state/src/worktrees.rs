@@ -6491,7 +6491,7 @@ type RoutingLogKey = (u64, u64, u64, i64, i64, i64, i64);
 /// How many bytes at each end of a decoded prefix [`RoutingLogMemo`]
 /// keeps, and compares against the file again, before it trusts that
 /// prefix as unchanged — the same 4 KiB head and tail sample the routing
-/// log's own sidecar index fingerprints before extending itself from an
+/// log's own fingerprint file samples before extending itself from an
 /// old boundary (`index::append`). A rolled-back batch
 /// (`log::rollback_failed_batch`) or a recovered torn tail
 /// (`log::recover_unterminated_tail`) rewrites only the bytes at the end,

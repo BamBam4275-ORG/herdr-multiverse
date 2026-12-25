@@ -751,7 +751,7 @@ moves its repository directory while keeping history and open cards intact:
 | `<state_dir>/dispatch-queue/tickets/*` | Ticket `project` | **Rewrite** `<old>` -> `<new>` on every waiting ticket when the directory stays put (atomic temp-file rename under `queue.lock`). `--path` **refuses** while any waiting ticket names `<old>` (frozen request and brief still name the old root); `queue cancel` those ids and re-dispatch after the move. A missing `dispatch-queue/` directory is skipped and creates nothing |
 | `<state_dir>/dispatch-queue/telemetry.jsonl` | Append-only enqueue/skip/start/cancel/drop history | **Leave** untouched (readers see pre-rename names, matching `routing.log`) |
 | `<state_dir>/{gauge,seat}-state.json`, `halt`, `pane-watch.json`, `heavy/`, `status/status.json` | Keyed by pool/seat/pane or ephemeral snapshot | **Leave** untouched |
-| `<project>/.multiverse/routing.log` (+ `.index`/`.index.fp`) | Append-only CRC32 log (`from`/`to`, backlog cards, task rows) | **Leave** untouched; readers resolve `<old>` via `[projects.<new>].previous_names` |
+| `<project>/.multiverse/routing.log` (+ `.index.fp`, and `.index` from earlier versions) | Append-only CRC32 log (`from`/`to`, backlog cards, task rows) | **Leave** untouched; readers resolve `<old>` via `[projects.<new>].previous_names` |
 | `<project>/.multiverse/activity.{cursor,lastseen,lastack}`, `tasks/`, `evidence/`, `roster.toml`, nudge/hostsleep markers, `nexus.md` | Per-project state inside repo dir | **Leave** untouched (moves with repo on `--path`; `nexus.md` refreshes on next `start`) |
 | `<project>/.multiverse/worktrees/*` & `.git/worktrees/*` | Absolute worktree `gitdir` pointers | **Move + repair** on `--path` via `fs::rename` then `git -C <new-dir> worktree repair` |
 | Herdr workspace label | Workspace `label` | **Rename** via `herdr workspace rename` if open (warn-only on failure) |
@@ -2268,10 +2268,10 @@ consulted for it:
   itself, so the lane-side commands its brief names keep working:
   `multiverse activity update` and `activity inbox --peek` append to
   `routing.log` under `routing.log.lock`, maintain the
-  `routing.log.index`/`routing.log.index.fp` sidecars and rewrite
-  `activity.lastseen`, and `multiverse scratch open|read|close` takes the
-  same lock. Those entries, and the `.tmp*` temp files the sidecars are
-  replaced through, are left undenied; `worktrees`, `activity.cursor` (a
+  `routing.log.index.fp` fingerprint and rewrite `activity.lastseen`, and
+  `multiverse scratch open|read|close` takes the same lock. Those entries,
+  a `routing.log.index` from an earlier version, and the `.tmp*` temp files
+  the sidecars are replaced through, are left undenied; `worktrees`, `activity.cursor` (a
   lane may read the Nexus's inbox cursor but never advance it), and
   `roster.toml` (every `multiverse` call's config load reads it) are
   narrowed back to `read`, and every other name there — `tasks` (other
@@ -2761,16 +2761,18 @@ before rendering the edited files.
 ### Hub mail directory migration
 
 Ordinary projects keep their routing log directly under
-`<project>/.multiverse/routing.log` alongside its lock and index sidecars.
+`<project>/.multiverse/routing.log` alongside its lock and its fingerprint,
+`routing.log.index.fp` ([format](architecture.md)). A `routing.log.index`
+left by an earlier version is ignored and can be deleted.
 A failed append truncates back to the last complete record; a torn tail
 already on disk is moved to `routing.log.torn-<unix-ts>` (mode 0600) so
-later writes can continue, and the index fingerprint is dropped if it
+later writes can continue, and the fingerprint is dropped if it
 would point past the new EOF.
 The hub project (`multiverse`, resolved via `mv-config` including its
 pathless default) isolates its mail files in a dedicated subdirectory,
 `<hub>/.multiverse/mail/`, holding `routing.log`, `routing.log.lock`,
-`routing.log.index`, `routing.log.index.fp`, and the `.tmp*` staging files
-used for atomic index rewrites. Keeping those files out of
+`routing.log.index.fp`, and the `.tmp*` staging files used for atomic
+fingerprint rewrites. Keeping those files out of
 `<hub>/.multiverse` lets worker sandboxes (Codex and Antigravity) from
 other projects write only `<hub>/.multiverse/mail` without gaining write
 access to fleet-control scripts or the HEAVY queue in `<hub>/.multiverse`.
@@ -2831,8 +2833,8 @@ The resolver (`mv_state::log::mail_dir`) and automatic migration
    compatible with the legacy layout until a non-sandboxed caller acquires
    the legacy `<hub>/.multiverse/routing.log.lock`. Under that lock it
    creates `mail/` at mode `0700`, creates and locks
-   `mail/routing.log.lock` at mode `0600`, renames `routing.log.index` and
-   `routing.log.index.fp` into `mail/`, atomically renames `routing.log`
+   `mail/routing.log.lock` at mode `0600`, renames `routing.log.index.fp`
+   and any leftover `routing.log.index` into `mail/`, atomically renames `routing.log`
    into `mail/` (same filesystem), fsyncs both directories, leaves an empty
    mode-`0400` tombstone at `<hub>/.multiverse/routing.log`, and leaves the
    legacy lock file in place. A stale old binary that tries to append to

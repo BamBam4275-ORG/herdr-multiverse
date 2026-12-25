@@ -31,7 +31,7 @@ use rustix::io::Errno;
 use crate::index::{self, Selector};
 
 /// Subdirectory under the hub project's `.multiverse/` that holds its mail
-/// routing log, lock, index sidecars, and atomic index rewrite temp files.
+/// routing log, lock, fingerprint, and the fingerprint's rewrite temp files.
 pub const HUB_MAIL_SUBDIR: &str = "mail";
 
 /// Filename of the append-only routing log inside its mail directory.
@@ -443,7 +443,7 @@ pub fn is_hub_root(project_root: &Path) -> bool {
 }
 
 /// The single resolver for the directory holding `routing.log` (and its lock
-/// and index sidecars) for `project_root`.
+/// and fingerprint) for `project_root`.
 ///
 /// - Ordinary projects (`is_hub == false`): `<project_root>/.multiverse`.
 /// - Hub project (`is_hub == true`):
@@ -1218,20 +1218,20 @@ impl ProjectLock {
         event: &str,
         fields: &[(&str, &str)],
     ) -> Result<LogRecord, LogError> {
-        // Base the next sequence on the index's cached high-water mark
+        // Base the next sequence on the fingerprint's cached high-water mark
         // rather than re-parsing every record; holding the lock already
         // rules out a concurrent writer moving it underneath us. Prefer the
         // cheap, validated read that costs a handful of small reads
-        // regardless of log size; fall back to the full index scan whenever
+        // regardless of log size; fall back to the full log scan whenever
         // that trust can't be established (missing/stale fingerprint, torn
-        // tail, deleted index).
+        // tail).
         let high_water_seq = match index::high_water_seq(&self.path)? {
             Some(high_water_seq) => high_water_seq,
             None => index::records(&self.path, Selector::All)?
                 .last()
                 .map_or(0, |record| record.entry.high_water_seq),
         };
-        // The index folds every line's `seq`, damaged or not. Past the point
+        // Both fold every line's `seq`, damaged or not. Past the point
         // where a damaged one is implausible, recompute without those.
         let high_water_seq = if high_water_seq > MAX_DAMAGED_SEQ {
             index::records(&self.path, Selector::All)?
@@ -1267,7 +1267,7 @@ impl ProjectLock {
     /// every line first (rejecting the whole batch before touching disk),
     /// recover a torn existing tail once, write each complete line with its
     /// own `write_all`, `sync_all` once (plus `fsync_dir` when creating the
-    /// file), and update the sidecar index once from the first written
+    /// file), and update the fingerprint once from the first written
     /// offset. A failed write or sync truncates back to the pre-batch
     /// offset before the original error is returned.
     ///
@@ -1856,7 +1856,6 @@ pub(crate) mod tests {
         for path in [
             log.path().to_owned(),
             log.path().with_extension("log.lock"),
-            index::index_path(log.path()),
             index::fingerprint_path(log.path()),
         ] {
             assert_eq!(
@@ -1946,7 +1945,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn append_versioned_seqs_match_the_full_scan_baseline_across_many_calls_and_a_deleted_index() {
+    fn append_versioned_seqs_match_the_full_scan_baseline_even_without_a_fingerprint() {
         let project = TempProject::new();
         let log = project.log();
         let guard = log.lock().unwrap();
@@ -1961,10 +1960,9 @@ pub(crate) mod tests {
                 .unwrap();
             assert_eq!(record.seq, Some(expected_next));
         }
-        // Deleting the sidecar outright forces every subsequent call back
-        // onto the full-scan path; the assigned seq must still agree with
-        // it, not skip or repeat the last cached value.
-        fs::remove_file(index::index_path(log.path())).unwrap();
+        // Deleting the fingerprint outright forces the next call back onto
+        // the full-scan path; the assigned seq must still agree with it,
+        // not skip or repeat the last cached value.
         fs::remove_file(index::fingerprint_path(log.path())).unwrap();
         for i in 50..55 {
             let expected_next = index::records(log.path(), Selector::All)
@@ -1993,8 +1991,10 @@ pub(crate) mod tests {
         let project = TempProject::new();
         let log = project.log();
         let guard = log.lock().unwrap();
-        fs::create_dir(index::index_path(log.path())).unwrap();
-        guard.append_versioned(WHEN, "message", &[]).unwrap();
+        fs::create_dir(index::fingerprint_path(log.path())).unwrap();
+        guard
+            .append(&encode_versioned(WHEN, 1, "message", &[]).unwrap())
+            .unwrap();
         let records = index::records(log.path(), Selector::All).unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].parse().unwrap().seq, Some(1));
@@ -2077,15 +2077,7 @@ pub(crate) mod tests {
             assert_eq!(record.parse().unwrap().seq, Some(i as u64 + 1));
             assert!(record.bytes.ends_with(b"\n"));
         }
-        assert_eq!(
-            index::read_index(log.path())
-                .unwrap()
-                .unwrap()
-                .last()
-                .unwrap()
-                .high_water_seq,
-            100
-        );
+        assert_eq!(index::high_water_seq(log.path()).unwrap(), Some(100));
     }
 
     #[test]
@@ -2290,13 +2282,10 @@ pub(crate) mod tests {
             assert!(record.bytes.ends_with(b"\n"));
             assert!(record.entry.offset + record.entry.length <= after.len() as u64);
         }
-        let indexed = index::read_index(log.path())
-            .unwrap()
-            .expect("index is trusted after recovered append");
-        assert_eq!(indexed.len(), 3);
-        assert!(indexed
-            .iter()
-            .all(|entry| entry.offset + entry.length <= after.len() as u64));
+        assert!(
+            index::high_water_seq(log.path()).unwrap().is_some(),
+            "fingerprint is trusted after recovered append"
+        );
         let warnings = take_torn_warnings();
         assert_eq!(warnings.len(), 1);
         assert!(
@@ -2343,11 +2332,10 @@ pub(crate) mod tests {
             other => panic!("expected StorageFull, got {other:?}"),
         }
         assert_eq!(fs::read(log.path()).unwrap(), before);
-        let indexed = index::read_index(log.path())
-            .unwrap()
-            .expect("pre-batch index stays trusted");
-        assert_eq!(indexed.len(), 1);
-        assert!(indexed[0].offset + indexed[0].length <= before.len() as u64);
+        assert!(
+            index::high_water_seq(log.path()).unwrap().is_some(),
+            "pre-batch fingerprint stays trusted"
+        );
     }
 
     #[test]
@@ -2373,7 +2361,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn append_lines_writes_all_records_and_updates_index_once() {
+    fn append_lines_writes_all_records_and_updates_the_fingerprint() {
         let project = TempProject::new();
         let log = project.log();
         log.append(&format!(
@@ -2392,13 +2380,15 @@ pub(crate) mod tests {
         assert!(guard.append_lines(&[]).unwrap().is_empty());
         drop(guard);
 
-        let indexed = index::read_index(log.path())
-            .unwrap()
-            .expect("index stays trusted after batched append");
-        assert_eq!(indexed.len(), 4);
-        assert_eq!(indexed[1].offset, offsets[0]);
-        assert_eq!(indexed[2].offset, offsets[1]);
-        assert_eq!(indexed[3].offset, offsets[2]);
+        assert!(
+            index::high_water_seq(log.path()).unwrap().is_some(),
+            "fingerprint stays trusted after batched append"
+        );
+        let records = index::records(log.path(), Selector::All).unwrap();
+        assert_eq!(records.len(), 4);
+        for (record, offset) in records[1..].iter().zip(offsets) {
+            assert_eq!(record.entry.offset, offset);
+        }
     }
 
     // Revert note: returning `.multiverse` for the hub or `mail/` for non-hub projects breaks the path assertions.
@@ -2550,7 +2540,8 @@ pub(crate) mod tests {
         let old_index = index::index_path(&old_log);
         let old_fp = index::fingerprint_path(&old_log);
         let original_bytes = fs::read(&old_log).unwrap();
-        assert!(old_index.is_file());
+        // Left by an earlier version; migration still takes it along.
+        fs::write(&old_index, b"{}\n").unwrap();
         assert!(old_fp.is_file());
         assert!(old_lock.is_file());
 
@@ -2829,9 +2820,8 @@ pub(crate) mod tests {
                 .filter_map(|record| record.fields.get("task").cloned())
                 .collect();
             assert!(tasks.contains(&"t1".to_string()) && tasks.contains(&"t2".to_string()));
-            // The rebuilt index agrees with the completed file.
-            let indexed = index::read_index(log.path()).unwrap().expect("trusted");
-            assert_eq!(indexed.len(), 3);
+            // The rebuilt fingerprint agrees with the completed file.
+            assert!(index::high_water_seq(log.path()).unwrap().is_some());
         }
     }
 

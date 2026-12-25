@@ -46,10 +46,10 @@ max_concurrent = 3
 # color = false   # true = --color always, including inside a Herdr pane
 
 # Project state is private: Multiverse-created private-state directories are
-# mode 0700, and sensitive state files (including routing.log/index) are mode
-# 0600. `routing.log` is authoritative; `.multiverse/routing.log.index` is
-# only a derived reader index, rebuilt from the log if it is missing or
-# damaged.
+# mode 0700, and sensitive state files (including routing.log) are mode 0600.
+# `routing.log` is authoritative; `.multiverse/routing.log.index.fp` is only
+# a derived fingerprint, rebuilt from the log if it is missing or damaged. A
+# `.multiverse/routing.log.index` left by an earlier version is not read.
 
 
 # Fleet-wide floor, applied to every role (the stricter, Critic-only floor

@@ -54,7 +54,7 @@ and `mv-core`. There is no `tokio` dependency.
 | `mv-core` | Exit codes, typed-error leaves, task identifiers, file locking, atomic write-then-rename, timestamp formatting, redaction, CRC32 checksums | Herdr client code, TOML schema, CLI parsing |
 | `mv-config` | Loading and validating `config.toml`/`roster.toml`, placeholder handling, config append semantics, one-shot role-key migrations | Dispatch policy |
 | `mv-herdr` | Argv construction for every Herdr subcommand, JSON envelope parsing, subprocess execution, the `HERDR_BIN_PATH` override, a `fake-herdr` binary for tests | Fleet locking, task records |
-| `mv-state` | Everything under a project's `.multiverse/` directory: routing log and index, task directories, worktrees, scratch panes, activity, backlog, mail | Starting Herdr agents directly |
+| `mv-state` | Everything under a project's `.multiverse/` directory: routing log and fingerprint, task directories, worktrees, scratch panes, activity, backlog, mail | Starting Herdr agents directly |
 | `mv-engine` | Role selection, dispatch planning, the task runner, council coordination, prompt/skill embedding, usage and quota tracking | CLI argument parsing, terminal rendering |
 | `mv-board` | The plain-text board renderer and the `ratatui`-based `--watch` view | Writing files |
 | `mv-cli` | `clap` argument parsing, command dispatch, the single exception-to-exit-code boundary | Business logic |
@@ -94,7 +94,7 @@ append is refused; an already published sidecar may remain as duplicate
 evidence. Successful quarantine emits one stderr warning. The next record
 always starts on a fresh line.
 Telemetry errors remain warnings to queue operations, so a committed ticket
-survives. The routing log, its index and its lock are opened with
+survives. The routing log and its lock are opened with
 `O_NOFOLLOW`, so a symlinked `routing.log` is never appended through.
 
 Before telemetry append recovery, while holding `queue.lock`, a current
@@ -117,10 +117,29 @@ skip damaged, non-UTF-8, or unknown-kind lines and report the path and line
 numbers in a warning when read. Missing files are silent, and readers never
 rewrite either generation.
 
-Routing-log readers decode a `\r\n` line as its `\n` equivalent. The sidecar
-index normalizes all metadata fields, including `seq`, while preserving the
-source bytes, byte offsets and index format. A fingerprint revision rejects
-caches made by the earlier CRLF parser before allocating a sequence. A versioned record
+Every append to `routing.log` updates `routing.log.index.fp`, a fingerprint
+that lets the next writer allocate a `seq` without scanning the whole log. It
+is one JSON object:
+
+| Field | Meaning |
+|---|---|
+| `dev`, `ino` | Device and inode of `routing.log` |
+| `boundary` | Log length in bytes that the fingerprint covers |
+| `hash` | `crlf-v2:` plus the SHA-1 of the first and last 4096 bytes up to `boundary` |
+| `high_water_seq` | Highest `seq` up to `boundary` |
+
+A missing, damaged or non-matching fingerprint causes a full scan, and the
+next append rewrites it. Earlier versions also wrote `routing.log.index`, one
+JSON line per record, and four more fingerprint fields: `index_len`,
+`index_mtime_secs`, `index_mtime_nanos` and `count`. The index is no longer
+written or read, and those fields are ignored. A leftover index file is
+harmless and can be deleted. An earlier version that needs the four fields
+rejects the new fingerprint and does a full scan.
+
+Routing-log readers decode a `\r\n` line as its `\n` equivalent. The scan
+normalizes all metadata fields, including `seq`, while preserving the source
+bytes and byte offsets. The `crlf-v2:` prefix rejects fingerprints made by
+the earlier CRLF parser before allocating a sequence. A versioned record
 whose `v` is an integer above 1 comes from a newer schema. Readers skip it
 without failing, and its `seq` still counts toward the next sequence. The
 other damaged lines (a bad checksum, invalid UTF-8, a torn tail) are skipped

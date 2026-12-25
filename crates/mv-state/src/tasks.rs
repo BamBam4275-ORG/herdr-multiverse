@@ -9751,10 +9751,10 @@ mod tests {
             );
         }
         assert!(
-            crate::index::read_index(&root.join(".multiverse/routing.log"))
+            crate::index::high_water_seq(&root.join(".multiverse/routing.log"))
                 .unwrap()
                 .is_some(),
-            "sidecar index must remain trusted after concurrent batched reconcile"
+            "fingerprint must remain trusted after concurrent batched reconcile"
         );
     }
 
