@@ -1,6 +1,7 @@
 //! Git lane lifecycle. Callers supply fresh occupant observations and record
 //! outcomes through [`LaneObserver`]; this module never infers completion from
-//! an idle pane. Removal retains quarantined state, including open-file writes.
+//! an idle pane. Removal retains quarantined state, including open-file writes,
+//! except the regenerable caches in it, which are dropped at once.
 //! A removed lane's branch is reclaimed with `-d` only after its outcome is
 //! recorded and its tip is reachable from HEAD; forced unrecorded removal
 //! retains the branch.
@@ -1572,6 +1573,80 @@ fn deep_prune_remove_at(parent: &std::os::fd::OwnedFd, name: &std::ffi::OsStr) -
         unlinkat(parent, name, AtFlags::empty())?;
     }
     Ok(())
+}
+
+/// Removes every regenerable cache tree from the quarantine copy at `copy`,
+/// and nothing else: the directories (and symlinks, as links only) that
+/// [`rescue_skip`] calls `Regenerable`, the same list rescue skips. A
+/// regular file with a cache's name is not a cache tree, and rescue did not
+/// save it either, so it stays. Every step is relative to a directory handle
+/// opened without following symlinks, as in [`deep_prune_remove`]. One cache
+/// that cannot be removed does not stop the rest; the first error is
+/// returned.
+fn drop_quarantined_caches(copy: &Path) -> io::Result<()> {
+    use rustix::fs::{open, Mode, OFlags};
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let root = open(copy, flags, Mode::empty())?;
+    drop_quarantined_caches_at(&root, copy, Path::new(""))
+}
+
+fn drop_quarantined_caches_at(
+    directory: &std::os::fd::OwnedFd,
+    path: &Path,
+    relative: &Path,
+) -> io::Result<()> {
+    use rustix::fs::{openat, statat, AtFlags, Dir, FileType, Mode, OFlags};
+    use std::os::unix::ffi::OsStrExt;
+    let mut names = Vec::new();
+    for entry in Dir::read_from(directory)? {
+        let entry = entry?;
+        let name = entry.file_name().to_bytes();
+        if name != b"." && name != b".." {
+            names.push(std::ffi::OsStr::from_bytes(name).to_os_string());
+        }
+    }
+    let held = File::from(directory.try_clone()?);
+    // `prune_quarantine` ages a copy by its newest mtime, directories and
+    // caches included. Carry the newest one dropped here onto this
+    // directory, so the files left keep the retention they already had.
+    let mut newest = Some(held.metadata()?.modified()?);
+    let mut dropped = false;
+    let mut failed = None;
+    for name in names {
+        let kind = match statat(directory, name.as_os_str(), AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(info) => FileType::from_raw_mode(info.st_mode),
+            Err(error) => {
+                failed = failed.or(Some(io::Error::from(error)));
+                continue;
+            }
+        };
+        let child = join_relative(relative, &name);
+        let result = match (rescue_skip(&name, &child), kind) {
+            (RescueSkip::Regenerable, FileType::Directory | FileType::Symlink) => {
+                newest = newest
+                    .zip(deep_prune_newest_mtime(&path.join(&name)))
+                    .map(|(a, b)| a.max(b));
+                dropped = true;
+                deep_prune_remove_at(directory, &name)
+            }
+            (RescueSkip::None, FileType::Directory) => openat(
+                directory,
+                name.as_os_str(),
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(io::Error::from)
+            .and_then(|opened| drop_quarantined_caches_at(&opened, &path.join(&name), &child)),
+            _ => Ok(()),
+        };
+        if let Err(error) = result {
+            failed = failed.or(Some(error));
+        }
+    }
+    if let (true, Some(newest)) = (dropped, newest) {
+        held.set_modified(newest)?;
+    }
+    failed.map_or(Ok(()), Err)
 }
 
 struct DeepPrune<'a, W> {
@@ -4092,10 +4167,22 @@ impl Worktrees {
         // write here after Git returns. Callers can surface this path for
         // later rescue; `prune_quarantine` is what eventually drops it, once
         // it is provably redundant or old enough that no such descriptor
-        // could still be live.
+        // could still be live. The one exception is a regenerable cache,
+        // which no rescue ever saves: those go now, only once nothing can
+        // put this copy back as the lane's state, and whether or not the
+        // rescue succeeded. A cache that will not go is left for
+        // `prune_quarantine`; the lane itself is already removed.
         if let Some(path) = &retained {
             self.restore_if_changed(lane, path, &snapshot)?;
-            self.rescue_state(path)?;
+            let rescued = self.rescue_state(path);
+            if let Err(error) = drop_quarantined_caches(path) {
+                eprintln!(
+                    "warning: could not drop every regenerable cache from {}: {error}; \
+                     kept until quarantine retention ends",
+                    path.display()
+                );
+            }
+            rescued?;
         }
         Ok(retained)
     }
@@ -4254,7 +4341,9 @@ impl Worktrees {
     /// kept. `dry_run` reports what each copy would become without
     /// removing, rescuing, or writing anything, or taking the worktree
     /// lock, matching `prune_orphans`'s own preview behavior; a real run
-    /// takes the lock once for the whole sweep.
+    /// takes the lock once for the whole sweep. `remove_lane` has already
+    /// dropped a copy's regenerable caches (`drop_quarantined_caches`), so
+    /// both rules here are about everything else.
     pub fn prune_quarantine(&self, dry_run: bool) -> Result<Vec<QuarantineOutcome>> {
         let _lock = if dry_run {
             None
@@ -8314,7 +8403,12 @@ pub(crate) mod tests {
             let path =
                 std::env::temp_dir().join(format!("mv-lanes-{}-{}", std::process::id(), nonce()));
             fs::create_dir(&path).unwrap();
-            let repo = Self(fs::canonicalize(path).unwrap());
+            Self::init(fs::canonicalize(path).unwrap(), branch)
+        }
+
+        /// A repository in `path`, an existing canonical directory.
+        fn init(path: PathBuf, branch: &str) -> Self {
+            let repo = Self(path);
             repo.fixture_git(&["init", "-b", branch]);
             // Card `20261212-b-dd1ba7`: repo-local, so the production git
             // calls under test (lane worktrees, merges, reflog rewrites)
@@ -13412,6 +13506,130 @@ pub(crate) mod tests {
             "findings\n"
         );
         assert!(!project_task.join("venv").exists());
+    }
+
+    /// Card `20261224-b-d4a0e8`: removing a lane drops the caches from its
+    /// quarantine copy at once and keeps every other file there.
+    #[test]
+    fn quarantine_drops_task_caches_at_once_and_keeps_every_other_file() {
+        use std::os::unix::fs::symlink;
+        let temp = mv_core::test_support::private_tempdir();
+        let project = temp.path().join("project");
+        let outside = temp.path().join("outside");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("keep.txt"), "outside\n").unwrap();
+        let repo = TempRepo::init(project, "main");
+        let store = repo.store();
+        let lane = store.create("owner", "HEAD").unwrap();
+        plant_task_venv_and_egg_info(&lane, "owner");
+        let task = lane.path.join(".multiverse/tasks/owner");
+        symlink(&outside, task.join("venv/lib")).unwrap();
+        symlink(outside.join("keep.txt"), task.join("venv/bin/tool")).unwrap();
+        fs::create_dir_all(task.join("work/node_modules/pkg")).unwrap();
+        fs::write(task.join("work/node_modules/pkg/index.js"), "x\n").unwrap();
+        fs::write(task.join("work/note.md"), "note\n").unwrap();
+        let large = "finding\n".repeat(256 * 1024);
+        fs::write(task.join("result.md"), &large).unwrap();
+        // A file, not a cache tree: rescue skips it by name, so this copy is
+        // the only one left.
+        fs::write(task.join("target"), "a plain file\n").unwrap();
+
+        let outcomes = store
+            .prune(&mut Observer::idle(), true, false, &[])
+            .unwrap();
+        let PruneOutcome::Removed {
+            retained_state: Some(retained),
+            ..
+        } = &outcomes[0]
+        else {
+            panic!("{outcomes:?}")
+        };
+        let kept = retained.join("tasks/owner");
+        for cache in ["venv", "work/node_modules", "pkg/foo.egg-info"] {
+            assert!(
+                fs::symlink_metadata(kept.join(cache)).is_err(),
+                "{cache} must be gone from the quarantine copy"
+            );
+        }
+        for (file, text) in [
+            ("result.md", large.as_str()),
+            ("status", "done\n"),
+            ("brief.md", "brief\n"),
+            ("work/note.md", "note\n"),
+            ("target", "a plain file\n"),
+        ] {
+            assert_eq!(fs::read_to_string(kept.join(file)).unwrap(), text, "{file}");
+        }
+        assert!(kept.join("pkg").is_dir());
+        assert!(retained.join(".gitignore").is_file());
+        assert_eq!(
+            fs::read_to_string(outside.join("keep.txt")).unwrap(),
+            "outside\n"
+        );
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+
+        // Fresh and holding unsaved files, so `--deep` still keeps the copy.
+        let outcomes = store.prune_quarantine(false).unwrap();
+        assert!(matches!(&outcomes[0], QuarantineOutcome::Kept { .. }));
+        assert!(kept.join("target").is_file());
+    }
+
+    #[test]
+    fn quarantined_cache_symlink_is_unlinked_and_its_target_survives() {
+        use std::os::unix::fs::symlink;
+        let temp = mv_core::test_support::private_tempdir();
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(outside.join("node_modules")).unwrap();
+        fs::write(outside.join("node_modules/index.js"), "x\n").unwrap();
+        let copy = temp.path().join("copy");
+        let task = copy.join("tasks/owner");
+        fs::create_dir_all(&task).unwrap();
+        symlink(&outside, task.join("venv")).unwrap();
+        symlink(temp.path().join("missing"), task.join(".venv")).unwrap();
+        // Not named like a cache: neither removed nor walked into.
+        symlink(&outside, task.join("linked")).unwrap();
+        // Outside `tasks/<id>/`, and inside an excluded `input/`, the names
+        // are not caches.
+        fs::create_dir_all(copy.join("target")).unwrap();
+        fs::create_dir_all(task.join("input/node_modules")).unwrap();
+
+        drop_quarantined_caches(&copy).unwrap();
+
+        assert!(fs::symlink_metadata(task.join("venv")).is_err());
+        assert!(fs::symlink_metadata(task.join(".venv")).is_err());
+        assert_eq!(fs::read_link(task.join("linked")).unwrap(), outside);
+        assert_eq!(
+            fs::read_to_string(outside.join("node_modules/index.js")).unwrap(),
+            "x\n"
+        );
+        assert!(copy.join("target").is_dir());
+        assert!(task.join("input/node_modules").is_dir());
+    }
+
+    /// Deleting an entry touches its parent directory, which would restart
+    /// the copy's retention; dropping the newest file would shorten it.
+    #[test]
+    fn dropping_quarantined_caches_leaves_the_retention_clock_unchanged() {
+        let temp = mv_core::test_support::private_tempdir();
+        let copy = temp.path().join("copy");
+        let task = copy.join("tasks/owner");
+        let cache = task.join("__pycache__");
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(cache.join("m.pyc"), "x").unwrap();
+        fs::write(task.join("result.md"), "result").unwrap();
+        quarantine_old(&copy);
+        let newest = SystemTime::now() - Duration::from_secs(3 * 86400);
+        File::open(cache.join("m.pyc"))
+            .unwrap()
+            .set_modified(newest)
+            .unwrap();
+        let before = deep_prune_newest_mtime(&copy).unwrap();
+
+        drop_quarantined_caches(&copy).unwrap();
+
+        assert!(!cache.exists());
+        assert_eq!(deep_prune_newest_mtime(&copy).unwrap(), before);
     }
 
     #[test]

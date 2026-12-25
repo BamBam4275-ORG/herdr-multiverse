@@ -2038,6 +2038,29 @@ things before it lands a lane:
   unmerged work, live occupants and processes, and other ignored files
   still prevent removal.
 
+## Quarantined lane state
+
+When `worktrees --prune` removes a lane, it moves the lane's whole
+`.multiverse/` to `.multiverse/worktree-state/<task-id>-<nonce>/` in the
+project, so a late write is not lost.
+
+- **Dropped at once:** the caches rescue skips. These are directories named
+  `venv`, `.venv`, `__pycache__`, `node_modules`, `.pytest_cache`, `target`
+  or `*.egg-info` at any depth under `tasks/<id>/`, except inside a nested
+  `input/` or `worktrees/`. A symlink with one of those names is removed as
+  a link; its target is not touched. This needs neither `--deep` nor
+  `--yes`. The list is built in: `[lane_setup] regenerable` does not extend
+  it. Do not keep a report or other evidence in a directory with one of
+  these names, because rescue does not copy it either.
+- **Kept:** every other file, including a regular file with one of those
+  names. `--prune --deep --yes` removes the copy once everything in it is
+  saved in the project's `.multiverse/`, or 14 days after its newest write
+  if rescuing it conflicts with nothing. A conflicting copy stays.
+
+If a cache cannot be removed, prune prints a warning naming the copy and
+the cache stays with it. Copies made by an earlier version keep their
+caches until `--deep` removes the whole copy.
+
 ## Merge commit, fast-forward, and the merged-tip ref
 
 `worktrees --merge` lands a lane with a subject that names only the
