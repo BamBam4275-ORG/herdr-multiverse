@@ -9,6 +9,82 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.83] - 2026-12-25
+
+### Changed
+
+- `notify --flush` no longer pages a recovered backlog all at once. Records
+  queued more than 24 hours ago, or with an unreadable `queued_at`, are sent as
+  one default-priority summary and kept in `notify-digested.jsonl` in the state
+  directory. Replayed deliveries now count against the fleet cap of 20 an hour;
+  records over it stay queued, in order, for a later flush.
+
+### Fixed
+
+- `dispatch`: Ctrl-C or SIGTERM while `lane_setup` runs now ends the setup
+  command and everything it started. It used to end only `multiverse` and leave
+  the command running in the lane with no timeout.
+- Notify: a slow push no longer holds the rate-limit lock. Several slow pushes
+  in a row could keep another sender waiting past the lock timeout, and a
+  quota alert from `sweep` was then lost without a message.
+- Sweep: `composer-enter-memory.json` no longer keeps entries for tasks whose
+  outcome is already recorded, so it stops growing with every follow-up.
+- Tests: `heavy_suite` no longer depends on host speed for its exit codes. The
+  fixtures' 1 s `default_wait` also bounded the supervisor's pickup, so a slow
+  start turned an expected exit code into 1; it is now 30m except where expiry
+  is measured. The max-runtime, planted-result, closed-port and `ETXTBSY` races
+  use explicit synchronisation, and a failure names the calling line and prints
+  the stdout and stderr of commands still running.
+- Dispatch: the 24h Critic dispatch budget no longer reads as unused when the
+  hub's mail directory cannot be resolved (a migration tombstone without
+  `mail/`, or forked routing logs). `dispatch` now treats the budget as spent,
+  and `review-policy` reports the error.
+- Docs: the never-started retry in `docs/configuration.md` now says when the
+  retry takes the fleet lock again and when `council` reuses the one it holds.
+- Dispatch, board, status: a hung `git status` in a finished lane is now killed
+  after 30 seconds. It used to hold `dispatch.lock` without limit, so every
+  other dispatch failed to get the lock. An unanswered lane keeps its slot. The
+  same limit covers the git calls that clear an unrecorded queue start.
+- Breaker: two lanes fenced in the same second no longer share one evidence
+  file, which lost the first lane's pane text. Evidence files are now named
+  `.multiverse/evidence/<time>-<pool>+<task>+<n>.txt` and never replace an
+  existing file. Files with the old `<time>-<pool>.txt` name are still read.
+- Dispatch: `--wait` and council seats now accept a `done` task whose
+  `result.md` was left in the nested copy of the task directory, as `sweep` and
+  `tasks` already do. Before, `--wait` exited 1 and left the pane open.
+- Dispatch: the short git queries made while `dispatch.lock` is held (does the
+  branch exist, does it hold commits, what state is the tree in) are now
+  stopped after 30 seconds. One that runs out of time counts as "could not
+  tell", never as no branch, no commits or a clean tree, so nothing is deleted
+  because of it.
+- CI: a push to `main` no longer cancels the previous commit's `conformance`
+  run. As in `ci.yml`, only a pull request's superseded runs are cancelled.
+- CLI: `sweep --dry-run`, a halted sweep and a `MULTIVERSE_READ_ONLY=1` sweep
+  no longer write `.multiverse/stuck-signal-memory.json` or count as one of
+  the two passes that confirm a stuck lane. A preview could make the next real
+  sweep send its resume prompt one pass early.
+- `worktrees --rescue` and `--prune`: a regular file named like a cache, such
+  as `tasks/<id>/target` or `notes.egg-info`, is now rescued. Rescue used to
+  skip it by name, and `--prune --deep` later deleted the only copy. Only a
+  real directory counts as a cache. A symlink with one of those names is now
+  refused like any other symlink, so its lane is kept, and it is never
+  followed.
+- `tasks --reconcile` and `sweep`: the queued-dispatch drain no longer holds
+  `dispatch.lock` while it lists agents and probes every queued ticket. With a
+  slow Herdr it held the lock for 48 seconds, and waiting dispatches failed
+  with a fleet lock timeout. The drain now takes the lock only to re-check the
+  queue, record what it found, and admit and reserve one ticket, and releases
+  it between tickets. If another drain changed the queue in the meantime, it
+  lists and probes again, so no ticket is started or recorded twice.
+- `worktrees --rescue` and `--prune`: a file or symlink that replaces a cache
+  directory while its quarantine copy is being cleaned is no longer deleted,
+  and a symlink that replaces a file while rescue is copying it is refused
+  instead of being followed out of the lane.
+- Release: `collect-changelog.sh` no longer moves `[Unreleased]` headings that
+  are already there. A `### Fixed` placed above `### Added` used to be moved
+  below it, which made an unexpected diff at release time. Only a new heading
+  is now placed in Keep a Changelog order.
+
 ## [0.1.82] - 2026-12-25
 
 ### Changed
