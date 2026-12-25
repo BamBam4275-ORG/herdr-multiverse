@@ -98,6 +98,7 @@ use mv_config::load::{
     self, Account, Config, FallbackPolicy as ConfigFallbackPolicy, Project, RoleSettings,
 };
 use mv_config::roles::Role;
+use mv_core::proc::{self, Limits};
 use mv_core::redact::redact_text;
 use mv_engine::breaker;
 use mv_engine::dispatch as engine_dispatch;
@@ -1013,14 +1014,15 @@ fn record_drained_backlog_links(
 /// Python's plumbing (a single `git status --porcelain` call, nothing
 /// lane-specific) rather than a new `mv-state::worktrees` export, the same
 /// choice `mv_engine::lane_diff` already made for its own minimal git
-/// reads — see that module's doc comment.
+/// reads — see that module's doc comment. A git still running at the quick
+/// deadline is one that cannot answer.
 fn tree_state(root: &Path) -> Option<HashSet<String>> {
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["status", "--porcelain"])
-        .output()
-        .ok()?;
+    let mut command = proc::git_command();
+    command.arg("-C").arg(root).args(["status", "--porcelain"]);
+    let limits = Limits::git(mv_state::worktrees::quick_git_timeout());
+    let output = proc::run_bounded(&mut command, None, limits)
+        .ok()?
+        .finished()?;
     if !output.status.success() {
         return None;
     }
@@ -5787,8 +5789,9 @@ fn discard_unrecorded_leftovers(
     let lane = state.join("worktrees").join(task_id);
     let worktrees = match mv_state::worktrees::Worktrees::new(project_root) {
         Ok(worktrees) => worktrees,
-        // Not a repository root: no lane of this id can exist either.
-        Err(_) if !lane.exists() => return Ok(()),
+        // Not a repository root: no lane of this id can exist either. A git
+        // that ran out of time has not said that.
+        Err(error) if !lane.exists() && !error.timed_out() => return Ok(()),
         Err(error) => return Err(format!("worktree: {error}")),
     };
     let branch = worktrees
@@ -7262,7 +7265,8 @@ impl RealDispatchStore {
         match mv_state::worktrees::Worktrees::new(&self.project_root) {
             Ok(worktrees) => matches!(worktrees.branch_exists(candidate), Ok(false)),
             // Not a repository root: no lane or branch can exist under it.
-            Err(_) => true,
+            // A git that ran out of time has not said that.
+            Err(error) => !error.timed_out(),
         }
     }
 
@@ -10203,6 +10207,64 @@ mod tests {
         let state = tree_state(dir.path()).unwrap();
         assert_eq!(state.len(), 1);
         assert!(state.iter().next().unwrap().contains("untracked.txt"));
+    }
+
+    /// Card `20261225-b-e294eb`: a git that never answers must neither hold
+    /// `dispatch.lock` nor read as a clean tree, a free task id, or a lane
+    /// with nothing left in it.
+    #[test]
+    fn a_hung_git_never_reads_as_clean_unused_or_already_discarded() {
+        use mv_state::worktrees::test_support;
+        let Some(fake) = test_support::hangable_git_dir() else {
+            let dir = mv_core::test_support::private_tempdir();
+            let path = module_path!();
+            let name = format!(
+                "{}::a_hung_git_never_reads_as_clean_unused_or_already_discarded",
+                path.split_once("::").map_or(path, |(_, rest)| rest)
+            );
+            test_support::rerun_with_hangable_git(&name, dir.path());
+            return;
+        };
+        let root = fake.join("project");
+        std::fs::create_dir(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        git(&root, &["commit", "-q", "--allow-empty", "-m", "init"]);
+
+        assert_eq!(tree_state(&root), Some(HashSet::new()));
+        assert_eq!(
+            test_support::while_git_hangs(&fake, "*status --porcelain", || tree_state(&root)),
+            None
+        );
+
+        let task = "20261225-builder-aaaaaa";
+        let store = store_for(&root, &fake, Role::Builder, task);
+        assert!(store.task_id_unused(task));
+        for pattern in ["rev-parse --show-toplevel", "show-ref *"] {
+            assert!(
+                !test_support::while_git_hangs(&fake, pattern, || store.task_id_unused(task)),
+                "`git {pattern}` hung and the id read as unused"
+            );
+        }
+
+        // A commitless branch, all a crashed start left behind.
+        let branch = format!("multiverse/{task}");
+        let base = format!("refs/multiverse/base/{task}");
+        git(&root, &["branch", &branch]);
+        git(&root, &["update-ref", &base, "HEAD"]);
+        let discard = || discard_unrecorded_leftovers(&fake, &root, task, None, &BTreeMap::new());
+        for pattern in [
+            "rev-parse --show-toplevel",
+            "show-ref *",
+            "rev-parse --verify --quiet refs/multiverse/base/*",
+            "rev-parse --verify refs/heads/*",
+        ] {
+            let error = test_support::while_git_hangs(&fake, pattern, discard).unwrap_err();
+            assert!(error.contains("did not finish"), "{pattern}: {error}");
+            assert!(!store.task_id_unused(task), "{pattern}: branch deleted");
+        }
+        // The same leftovers go once git answers.
+        discard().unwrap();
+        assert!(store.task_id_unused(task));
     }
 
     #[test]
