@@ -19,6 +19,8 @@
 
 use std::path::Path;
 
+use mv_config::roles::Role;
+
 /// Agent kinds `herdr agent start --kind` accepts (`VERIFICATION.md` A14, E1).
 pub const AGENT_KINDS: &[&str] = &[
     "pi",
@@ -541,9 +543,162 @@ pub fn claude_specialist_launch_args(
     args
 }
 
+/// Read-only commands a dispatched critic or scout runs without a prompt
+/// (task `20261225-builder-ee8c65`): those seats sat 18-40 minutes on
+/// prompts for reads such as `git grep x | head`. Both vendors check every
+/// segment of a pipe on its own, so a pipe made only of these needs no rule
+/// of its own.
+///
+/// Prefix rules cannot see options: `sed -n -i` and `git diff --output=<file>`
+/// match too. `docs/configuration.md` lists what each vendor still checks.
+pub const READ_ONLY_COMMANDS: &[&str] = &[
+    "grep",
+    "rg",
+    "git grep",
+    "git show",
+    "git diff",
+    "git log",
+    "git status",
+    "git rev-parse",
+    "cat",
+    "head",
+    "tail",
+    "wc",
+    "ls",
+    "sed -n",
+];
+
+/// Claude's allow lever (`claude --help`: `--allowedTools <tools...>`),
+/// variadic like [`CLAUDE_DISALLOWED_TOOLS_FLAG`].
+pub const CLAUDE_ALLOWED_TOOLS_FLAG: &str = "--allowedTools";
+
+/// Grok's allow lever (`grok --help`: `--allow <RULE>`), one rule per flag
+/// like [`GROK_DENY_FLAG`].
+pub const GROK_ALLOW_FLAG: &str = "--allow";
+
+/// The [`READ_ONLY_COMMANDS`] allow arguments a dispatched seat's launch
+/// carries after its deny arguments. Cut on `role`, not `write_scope`:
+/// a council seat is a reader too and gets nothing, like every role but
+/// [`Role::Critic`] and [`Role::Scout`]. Both vendors evaluate a matching
+/// deny before any allow, whatever the order of the flags.
+///
+/// - `claude`: `Bash(<command> *)`, which also matches the bare command.
+/// - `grok`: `Bash(<command> *)` needs an argument, so the bare command has
+///   its own rule. It is written as a glob (`Bash([l]s)`) because Grok
+///   documents a plain `Bash(ls)` as a prefix with no word boundary, which
+///   would allow `lsof`, and `Bash(git diff)` would allow `git difftool`.
+/// - Any other kind gets nothing. Codex has no per-launch command rule, and
+///   its `fleet` profile already runs a sandboxed read without asking.
+pub fn read_only_allow_launch_args(kind: &str, role: Role) -> Vec<String> {
+    if !matches!(role, Role::Critic | Role::Scout) {
+        return Vec::new();
+    }
+    match kind {
+        "claude" => std::iter::once(CLAUDE_ALLOWED_TOOLS_FLAG.to_string())
+            .chain(
+                READ_ONLY_COMMANDS
+                    .iter()
+                    .map(|command| format!("Bash({command} *)")),
+            )
+            .collect(),
+        "grok" => READ_ONLY_COMMANDS
+            .iter()
+            .flat_map(|command| {
+                let (first, rest) = command.split_at(1);
+                [
+                    format!("Bash({command} *)"),
+                    format!("Bash([{first}]{rest})"),
+                ]
+            })
+            .flat_map(|rule| [GROK_ALLOW_FLAG.to_string(), rule])
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Task `20261225-builder-ee8c65`: the exact rules, spelled out so a
+    /// change to [`READ_ONLY_COMMANDS`] or to a vendor's syntax shows here.
+    #[test]
+    fn critics_and_scouts_get_exactly_the_read_only_allow_rules() {
+        let claude = [
+            "--allowedTools",
+            "Bash(grep *)",
+            "Bash(rg *)",
+            "Bash(git grep *)",
+            "Bash(git show *)",
+            "Bash(git diff *)",
+            "Bash(git log *)",
+            "Bash(git status *)",
+            "Bash(git rev-parse *)",
+            "Bash(cat *)",
+            "Bash(head *)",
+            "Bash(tail *)",
+            "Bash(wc *)",
+            "Bash(ls *)",
+            "Bash(sed -n *)",
+        ];
+        let grok: Vec<&str> = [
+            "Bash(grep *)",
+            "Bash([g]rep)",
+            "Bash(rg *)",
+            "Bash([r]g)",
+            "Bash(git grep *)",
+            "Bash([g]it grep)",
+            "Bash(git show *)",
+            "Bash([g]it show)",
+            "Bash(git diff *)",
+            "Bash([g]it diff)",
+            "Bash(git log *)",
+            "Bash([g]it log)",
+            "Bash(git status *)",
+            "Bash([g]it status)",
+            "Bash(git rev-parse *)",
+            "Bash([g]it rev-parse)",
+            "Bash(cat *)",
+            "Bash([c]at)",
+            "Bash(head *)",
+            "Bash([h]ead)",
+            "Bash(tail *)",
+            "Bash([t]ail)",
+            "Bash(wc *)",
+            "Bash([w]c)",
+            "Bash(ls *)",
+            "Bash([l]s)",
+            "Bash(sed -n *)",
+            "Bash([s]ed -n)",
+        ]
+        .into_iter()
+        .flat_map(|rule| ["--allow", rule])
+        .collect();
+        for role in [Role::Critic, Role::Scout] {
+            assert_eq!(read_only_allow_launch_args("claude", role), claude);
+            assert_eq!(read_only_allow_launch_args("grok", role), grok);
+            for kind in ["codex", "agy", "antigravity", "gemini"] {
+                assert!(read_only_allow_launch_args(kind, role).is_empty(), "{kind}");
+            }
+        }
+    }
+
+    /// Falsifier: cut on `write_scope` instead of role and the council,
+    /// a reader, gets the allow rules.
+    #[test]
+    fn no_other_role_gets_a_read_only_allow_rule() {
+        for role in Role::ALL {
+            if matches!(role, Role::Critic | Role::Scout) {
+                continue;
+            }
+            for kind in ["claude", "grok", "codex"] {
+                assert!(
+                    read_only_allow_launch_args(kind, role).is_empty(),
+                    "{kind} {role:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn agent_kinds_matches_the_verified_set() {

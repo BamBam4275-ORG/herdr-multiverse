@@ -8859,6 +8859,12 @@ impl DispatchStore for RealDispatchStore {
                 &self.project_root,
             ));
         }
+        // Task 20261225-builder-ee8c65: critics and scouts run read-only
+        // commands without a prompt. Empty for every other role and vendor.
+        native_args.extend(mv_engine::trust::read_only_allow_launch_args(
+            &self.account.kind,
+            self.role,
+        ));
         let short = self
             .config
             .projects
@@ -16117,6 +16123,136 @@ review_scope = "repo"
             "{line}"
         );
         assert!(line.contains(" '--deny' 'Bash(sudo *)' "), "{line}");
+    }
+
+    // --- task 20261225-builder-ee8c65: the read-only allowlist, from `prepare`
+
+    /// Every vendor's whole prepared launch, for the two roles that get the
+    /// allowlist and two that must not: `council` is a reader too, and
+    /// `builder` must stay byte-identical to the launch before this task
+    /// (the vendor args plus the deny args, and nothing after them).
+    /// Falsifier: drop the `read_only_allow_launch_args` call in `prepare`,
+    /// or cut it on `write_scope`.
+    #[test]
+    fn prepare_allows_read_only_commands_for_critics_and_scouts_only() {
+        use mv_core::test_support::private_tempdir;
+        use mv_engine::trust;
+
+        let _cwd = mv_state::worktrees::CwdProbeOverride::none();
+        let _herdr = HerdrEnvGuard::unreachable();
+        let home = private_tempdir();
+        let _home = HomeEnvGuard::set(home.path());
+        let code = private_tempdir();
+        let project = code.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("README.md"), "main\n").unwrap();
+        git(&project, &["init", "-q", "-b", "main"]);
+        git(
+            &project,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t.invalid",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "init",
+            ],
+        );
+        let config_dir = private_tempdir();
+        let seat_home = config_dir.path().join("seat-home");
+        let directives_root = mv_engine::directives::directives_root(config_dir.path());
+
+        for (index, (kind, var)) in [
+            ("claude", "CLAUDE_CONFIG_DIR"),
+            ("codex", "CODEX_HOME"),
+            ("grok", "GROK_HOME"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for role in [Role::Critic, Role::Scout, Role::Council, Role::Builder] {
+                let write_scope = if role == Role::Builder {
+                    "declared"
+                } else {
+                    "none"
+                };
+                let task = format!("20261225-{}-aaaaa{index}", role.config_key());
+                let mut store = store_for(&project, config_dir.path(), role, &task);
+                let toml = format!(
+                    "[accounts.seat]\nkind = \"{kind}\"\nshort = \"se\"\n\
+                     config_dir_var = \"{var}\"\nconfig_dir = \"{}\"\npool = \"{kind}:test\"\n",
+                    seat_home.display()
+                );
+                let account_dir = private_tempdir();
+                let accounts =
+                    load::load_config_str(&toml, &account_dir.path().join("config.toml")).unwrap();
+                store.account = accounts.accounts["seat"].clone();
+                store.write_scope = write_scope.into();
+                let effort = store.effort.clone();
+                let launch = store.prepare().unwrap();
+
+                // The launch before this task: vendor args, then denies.
+                let mut expected =
+                    argv::native_args("test-model", kind, effort.as_deref(), &launch.cwd);
+                expected.extend(match kind {
+                    "claude" => trust::claude_specialist_launch_args(
+                        &seat_home,
+                        home.path(),
+                        &directives_root,
+                        write_scope,
+                        &project,
+                    ),
+                    "grok" => {
+                        trust::grok_specialist_launch_args(home.path(), write_scope, &project)
+                    }
+                    _ => Vec::new(),
+                });
+                let (before, allow) = launch
+                    .native_args
+                    .split_at(expected.len().min(launch.native_args.len()));
+                assert_eq!(before, expected.as_slice(), "{kind} {role:?}");
+
+                let reads = matches!(role, Role::Critic | Role::Scout);
+                match kind {
+                    "claude" if reads => {
+                        assert_eq!(allow[0], "--allowedTools", "{role:?}");
+                        assert_eq!(allow.len(), 15, "{allow:?}");
+                        for rule in ["Bash(git grep *)", "Bash(head *)", "Bash(sed -n *)"] {
+                            assert!(allow.iter().any(|a| a == rule), "{rule}: {allow:?}");
+                        }
+                    }
+                    "grok" if reads => {
+                        assert_eq!(allow.len(), 56, "{allow:?}");
+                        assert!(allow.chunks(2).all(|pair| pair[0] == "--allow"));
+                        for rule in ["Bash(git grep *)", "Bash(head *)", "Bash([l]s)"] {
+                            assert!(allow.iter().any(|a| a == rule), "{rule}: {allow:?}");
+                        }
+                    }
+                    _ => assert!(allow.is_empty(), "{kind} {role:?}: {allow:?}"),
+                }
+
+                // Codex has no command rule: a critic or scout reads the
+                // checkout unprompted because the `fleet` profile grants it.
+                if kind == "codex" && reads {
+                    assert!(before
+                        .windows(2)
+                        .any(|w| w == ["-c", "default_permissions=\"fleet\""]));
+                    let table = mv_engine::codex_worktree_permissions::codex_worktree_permissions(
+                        &launch.cwd,
+                        &launch.project_root,
+                        &launch.task_id,
+                        None,
+                        None,
+                    )
+                    .unwrap()
+                    .unwrap();
+                    let readme = format!("\"{}\"=\"read\"", project.join("README.md").display());
+                    assert!(table.contains(&readme), "{role:?}: {table}");
+                }
+            }
+        }
     }
 
     // --- lane_setup redaction and distinct failure state (critic finding 8) -

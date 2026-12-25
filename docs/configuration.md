@@ -2505,6 +2505,51 @@ Limits:
   `systemd-run --user --scope` is how lanes cap build memory on Linux
   hosts.
 
+## Read-only command allowlist
+
+A dispatched **Critic** or **Scout** runs these commands without a
+permission prompt, alone or piped into each other:
+
+`grep`, `rg`, `git grep`, `git show`, `git diff`, `git log`, `git status`,
+`git rev-parse`, `cat`, `head`, `tail`, `wc`, `ls`, `sed -n`
+
+The list is fixed (`mv_engine::trust::READ_ONLY_COMMANDS`) and depends on
+the role, not on `write_scope`: Council seats are readers too and do not get
+it. No other role's launch changes. Every deny rule above stays, and both
+vendors apply a matching deny before any allow.
+
+- **Claude:** one `--allowedTools` flag with `Bash(<command> *)` for each
+  command, which also matches the command with no arguments. Dispatched
+  Claude seats already run with `--permission-mode bypassPermissions`, so
+  these rules only matter where that mode is unavailable, for example when
+  managed settings disable it.
+- **Grok:** one `--allow <rule>` per rule, two rules per command:
+  `Bash(<command> *)` and an exact form for the bare command, written as a
+  glob (`Bash([l]s)`). A plain `Bash(ls)` is documented as a prefix with no
+  word boundary, so it would also allow `lsof`. Grok's built-in read-only
+  list has no `git grep` or `sed`, so those prompted before.
+- **Codex:** no rule. Codex reads command rules only from `rules/`
+  directories, and the one in `CODEX_HOME` is shared by every role on that
+  account. With its default `on-request` approval policy, Codex 0.179.0 runs
+  any command inside the `fleet` profile without asking, except those it
+  flags as dangerous. It still asks when the model requests to run a command
+  outside the sandbox, including a read.
+- **Antigravity** already launches with `--dangerously-skip-permissions`.
+
+Limits:
+
+- In a pipe or chain, every command must be on the list. `git log | sort` is
+  not covered by these rules, though a vendor's own read-only list may still
+  allow it.
+- The rules match the start of a command and cannot see its options, and a
+  few options write files or run programs: `sed -n -i`, `sed -n 'w <file>'`,
+  `git diff --output=<file>`, `rg --pre <program>`,
+  `git grep --open-files-in-pager=<program>`. By its published source, Grok
+  still asks about redirects and about options that run a program, but an
+  allow rule can approve a file written through a command's own arguments,
+  as `sed -n -i` does. The deny on `.multiverse/worktrees/**` still covers
+  files that `sed` names there.
+
 ## Vendor folder trust
 
 Codex and Grok both ask, the first time they open a folder, whether to
