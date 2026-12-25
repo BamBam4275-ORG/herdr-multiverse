@@ -3910,9 +3910,13 @@ fn no_seat_admitted(
 
 /// Plan-time extras [`RealEngine::resolve_with`] does not take: enqueue
 /// ignores capacity so the parked ticket still names a seat; a drain
-/// round reuses [`mv_engine::queue::DrainHost::begin_round`]'s listing.
+/// round reuses [`mv_engine::queue::DrainHost::begin_round`]'s listing, and
+/// its probe, which holds no lock, only looks.
 struct ResolvePlanOpts<'a> {
     ignore_capacity: bool,
+    /// Never wait on `dispatch.lock` for the grant state, and never take a
+    /// half-open breaker trial (card `20261225-b-6f856c`).
+    probe: bool,
     round_listing: Option<&'a Result<CommandResult, AgentListError>>,
 }
 
@@ -3974,6 +3978,7 @@ impl RealEngine {
             refresh_providers,
             ResolvePlanOpts {
                 ignore_capacity: false,
+                probe: false,
                 round_listing: None,
             },
         )
@@ -3999,6 +4004,7 @@ impl RealEngine {
     ) -> Result<Resolved, EngineError> {
         let ResolvePlanOpts {
             ignore_capacity,
+            probe,
             round_listing,
         } = opts;
         if request.from_revise.is_some() && !request.task.trim().is_empty() {
@@ -4338,6 +4344,13 @@ impl RealEngine {
                 ..inputs
             })
         };
+        let load_grants = || {
+            if probe {
+                mv_state::grant_store::load_snapshot(&config_dir).unwrap_or_default()
+            } else {
+                load_grants_for_plan(&config_dir, grant_state_warned)
+            }
+        };
         let mut capacity_source = || {
             if ignore_capacity {
                 return Ok(mv_engine::queue::unbounded_capacity_inputs());
@@ -4363,12 +4376,12 @@ impl RealEngine {
             // Herdr-free.
             // A drain round already has that live answer in `round_listing`
             // (card `20261210-b-44e471`); never fetch a retrying listing
-            // per Ready ticket under `dispatch.lock`. Admission
+            // per Ready ticket, nor again under `dispatch.lock`. Admission
             // (`RealDispatchStore::recheck_admission`) is the authoritative
             // check and always takes a fresh listing (card
             // `20261123-b-a80bc1`): this plan-time pass cannot see a live
             // worker pane no task history accounts for.
-            let grant_state = load_grants_for_plan(&config_dir, grant_state_warned);
+            let grant_state = load_grants();
             let view = engine_dispatch::grant_capacity_view(
                 &grant_state,
                 &project_name,
@@ -4447,7 +4460,8 @@ impl RealEngine {
 
         let breaker = real_breaker(&config_dir)
             .persisting()
-            .with_persistence(!request.dry_run);
+            .with_persistence(!request.dry_run)
+            .with_claim_preview(probe);
         let halt = RealHalt {
             state_dir: &config_dir,
         };
@@ -4486,7 +4500,7 @@ impl RealEngine {
                 .unwrap_or_else(|| read_chain(false))
         };
         let load_grant_view = || -> engine_dispatch::GrantCapacityView {
-            let grant_state = load_grants_for_plan(&config_dir, grant_state_warned);
+            let grant_state = load_grants();
             let view = engine_dispatch::grant_capacity_view(
                 &grant_state,
                 &project_name,
@@ -5174,6 +5188,7 @@ impl Engine for RealEngine {
             false,
             ResolvePlanOpts {
                 ignore_capacity: true,
+                probe: false,
                 round_listing: None,
             },
         ) {
@@ -5684,9 +5699,14 @@ fn cwd_inside(record: &HerdrRecord, root: &Path) -> bool {
 /// placement is not "no project pane", and opening a workspace then could
 /// start the ticket in a second workspace beside a live Nexus. Only
 /// well-formed listings that found no project pane open a new workspace.
+///
+/// `admission` is the `agent list` reply admission just read under the same
+/// `dispatch.lock`, reused so the lock is not held for a second one (card
+/// `20261225-b-6f856c`); `None` asks Herdr.
 fn drain_pane_placement(
     project_name: &str,
     project_root: &Path,
+    admission: Option<&CommandResult>,
 ) -> Result<runner::PanePlacement, String> {
     let inside = |record: &HerdrRecord| cwd_inside(record, project_root);
     let is_nexus = |record: &HerdrRecord| {
@@ -5698,7 +5718,12 @@ fn drain_pane_placement(
     };
     let pane_of =
         |record: &HerdrRecord| (!record.pane_id.trim().is_empty()).then(|| record.pane_id.clone());
-    let agents = herdr_records(argv::agent_list(), HerdrListing::Agents)?;
+    let agents = match admission {
+        Some(result) => {
+            parse_herdr_listing(&result.stdout, HerdrListing::Agents, NeedsCwd::Always)?
+        }
+        None => herdr_records(argv::agent_list(), HerdrListing::Agents)?,
+    };
     if let Some(pane) = agents
         .iter()
         .filter(|&record| inside(record) && is_nexus(record))
@@ -6046,9 +6071,12 @@ impl RealDrainHost {
     /// within its frozen chain and pin, every capacity and seat check as a
     /// live dispatch makes them, nothing else. Occupancy and per-seat open
     /// counts use this round's memoized listing, never a fresh `agent list`.
+    /// `probe` only looks ([`ResolvePlanOpts::probe`]): the trial a probe's
+    /// selection names was never claimed, so there is none to release.
     fn plan(
         &self,
         ticket: &mv_state::queue_store::Ticket,
+        probe: bool,
     ) -> Result<(String, Request, Resolved), String> {
         let (brief, frozen) = mv_engine::queue::read_frozen(&self.state_dir, &ticket.task_id)
             .map_err(|e| format!("frozen request unreadable: {e}"))?;
@@ -6064,6 +6092,7 @@ impl RealDrainHost {
                 false,
                 ResolvePlanOpts {
                     ignore_capacity: false,
+                    probe,
                     round_listing: self.round_listing.as_ref(),
                 },
             )
@@ -6087,7 +6116,9 @@ impl RealDrainHost {
                 .then(|| format!("seat {seat} is not in the ticket's frozen chain")),
         };
         if let Some(reason) = refusal {
-            release_drain_trial(&mut RealDispatchStore::new(resolved, &request));
+            if !probe {
+                release_drain_trial(&mut RealDispatchStore::new(resolved, &request));
+            }
             return Err(reason);
         }
         Ok((brief, request, resolved))
@@ -6156,11 +6187,8 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
                 return mv_engine::queue::Probe::Skip(reason);
             }
         }
-        match self.plan(ticket) {
-            Ok((_, request, resolved)) => {
-                release_drain_trial(&mut RealDispatchStore::new(resolved, &request));
-                mv_engine::queue::Probe::Ready
-            }
+        match self.plan(ticket, true) {
+            Ok(_) => mv_engine::queue::Probe::Ready,
             Err(reason) => mv_engine::queue::Probe::Skip(reason),
         }
     }
@@ -6233,7 +6261,7 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
                 return StartOutcome::Skip(reason);
             }
         }
-        let (brief, request, resolved) = match self.plan(ticket) {
+        let (brief, request, resolved) = match self.plan(ticket, false) {
             Ok(planned) => planned,
             Err(reason) => return StartOutcome::Skip(reason),
         };
@@ -6280,7 +6308,9 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
             release_drain_trial(&mut store);
             return StartOutcome::Skip(compact_reason(&error.to_string()));
         }
-        let placement = match drain_pane_placement(&project_name, &project_root) {
+        let admission = store.admission_listing.take();
+        let placement = match drain_pane_placement(&project_name, &project_root, admission.as_ref())
+        {
             Ok(placement) => placement,
             Err(reason) => {
                 release_drain_trial(&mut store);
@@ -6546,6 +6576,11 @@ pub(super) struct RealDispatchStore {
     /// falling through to the next chain entry (card `20261122-b-e78b3b`)
     /// rather than returning. `None` for every other refusal.
     admission_seat_full: Option<(u32, u32)>,
+    /// The `agent list` reply the last
+    /// [`recheck_admission`](DispatchStore::recheck_admission) counted from,
+    /// for [`drain_pane_placement`] to reuse under the same fleet lock.
+    /// `None` when Herdr could not be asked.
+    admission_listing: Option<CommandResult>,
     /// The refusal text when [`recheck_admission`](DispatchStore::recheck_admission)
     /// refused because the fleet (or this project's slots) was already
     /// full under the fleet lock — the admission refusal a `--wait-for-seat`
@@ -6681,6 +6716,7 @@ impl RealDispatchStore {
                 .map(|token| (resolved.selection.seat.pool.clone(), token)),
             reconcile_notes: Vec::new(),
             admission_seat_full: None,
+            admission_listing: None,
             admission_fleet_full: None,
             admitted_grant_id: None,
             grant_state_warned: resolved.grant_state_warned,
@@ -6820,6 +6856,7 @@ impl RealDispatchStore {
             no_reconcile: false,
             reconcile_notes: Vec::new(),
             admission_seat_full: None,
+            admission_listing: None,
             admission_fleet_full: None,
             admitted_grant_id: None,
             grant_state_warned: false,
@@ -8328,6 +8365,7 @@ impl DispatchStore for RealDispatchStore {
         // here sleeps on `dispatch.lock` and can succeed with a roster that
         // omits a pane another drain just created.
         let listing = live_agent_listing_fresh();
+        self.admission_listing = listing.as_ref().ok().cloned();
         let live_statuses = listing.as_ref().ok().and_then(checked_agent_statuses);
         let grant_state = match mv_state::grant_store::load(&self.config_dir) {
             Ok(state) => state,
@@ -13788,6 +13826,83 @@ review_scope = "repo"
             agent_list_calls(herdr_dir.path()),
             2,
             "blocked() plus one failed fresh listing, no per-ticket retry"
+        );
+    }
+
+    /// Card `20261225-b-6f856c`: `tasks --reconcile`'s drain waits on a slow
+    /// Herdr for its round listing without `dispatch.lock`, so a dispatch
+    /// can take it. Revert: list inside the drain's locks and the acquire
+    /// finds it held.
+    #[test]
+    fn a_slow_reconcile_drain_listing_does_not_hold_the_fleet_lock() {
+        let herdr_dir = mv_core::test_support::private_tempdir();
+        let started = herdr_dir.path().join("started");
+        let release = herdr_dir.path().join("release");
+        // The first listing is the drain's reachability check. The round's
+        // own waits for `release`, for at most 8 seconds.
+        let script = counting_fake_herdr(
+            herdr_dir.path(),
+            EMPTY_AGENT_LIST,
+            &format!(
+                ": > '{}'\n\
+                 tries=0\n\
+                 while [ ! -f '{}' ] && [ \"$tries\" -lt 160 ]; do\n\
+                 sleep 0.05\n\
+                 tries=$((tries + 1))\n\
+                 done\n\
+                 {EMPTY_AGENT_LIST}",
+                started.display(),
+                release.display(),
+            ),
+        );
+        let guard = StateDirEnvGuard::with_herdr(&script);
+        let repo = mv_core::test_support::private_tempdir();
+        let project = std::fs::canonicalize(repo.path()).unwrap();
+        init_git_project(&project);
+        // One running lane fills the fleet, so the drain starts nothing.
+        write_routing_log(
+            &project,
+            &format!(
+                "{}\tevent=dispatch\ttask=20261225-scout-aaaaaa\tproject=demo\trole=scout\t\
+                 account=seat-a\tpool=codex:a\tagent=demo-scou-aaaaaa-sa\n",
+                mv_core::time::now_stamp()
+            ),
+        );
+        let cfg = mv_core::test_support::private_tempdir();
+        std::fs::create_dir_all(cfg.path().join("account-a")).unwrap();
+        let config_path = write_grant_test_config(
+            cfg.path(),
+            1,
+            &format!(
+                "[projects.demo]\npath = '{}'\n[projects.demo.chains]\nscout = [\"seat-a\"]\n",
+                project.display()
+            ),
+            "",
+        );
+        let store = mv_state::queue_store::QueueStore::new(guard._dir.path());
+        let task = "20261225-scout-bbbbbb";
+        enqueue_fleet_scout(&store, task, &project, &config_path);
+
+        let draining = std::thread::spawn(move || drain_queue_for_reconcile(&config_path, None));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !started.exists() && !draining.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let listing_began = started.exists();
+        let lock_was_free = mv_core::lock::acquire(
+            &guard._dir.path().join(FLEET_LOCK_FILENAME),
+            "fleet",
+            Duration::ZERO,
+        )
+        .is_ok();
+        std::fs::write(&release, "").unwrap();
+        let lines = draining.join().unwrap();
+
+        assert!(listing_began, "the round never listed agents: {lines:?}");
+        assert!(lock_was_free, "the drain held dispatch.lock");
+        assert!(
+            lines.len() == 1 && lines[0].contains(&format!("queue: still queued {task} for demo")),
+            "{lines:?}"
         );
     }
 
@@ -21304,7 +21419,7 @@ printf '%s' '{"result":{"agents":[]}}'"#,
             ),
         ] {
             let (_dir, _guard) = placement_herdr(agents, panes);
-            let placement = drain_pane_placement("demo", &root);
+            let placement = drain_pane_placement("demo", &root, None);
             assert!(
                 placement
                     .as_ref()
@@ -21325,7 +21440,7 @@ printf '%s' '{"result":{"agents":[]}}'"#,
             let (_dir, _guard) =
                 placement_herdr(r#"{"result":{"agents":[]}}"#, r#"{"result":{"panes":[]}}"#);
             assert_eq!(
-                drain_pane_placement("demo", &root),
+                drain_pane_placement("demo", &root, None),
                 Ok(runner::PanePlacement::NewWorkspace {
                     label: "demo".into()
                 })
@@ -21336,8 +21451,33 @@ printf '%s' '{"result":{"agents":[]}}'"#,
         );
         let (_dir, _guard) = placement_herdr(&agents, r#"{"result":{"panes":[]}}"#);
         assert_eq!(
-            drain_pane_placement("demo", &root),
+            drain_pane_placement("demo", &root, None),
             Ok(runner::PanePlacement::Beside("w1:p1".into()))
         );
+    }
+
+    /// Card `20261225-b-6f856c`: under `dispatch.lock`, placement reads the
+    /// listing admission just made. Revert: list again and the second call,
+    /// which fails, leaves placement unknown.
+    #[test]
+    fn placement_reuses_the_admission_listing() {
+        let project = mv_core::test_support::private_tempdir();
+        let root = std::fs::canonicalize(project.path()).unwrap();
+        let herdr_dir = mv_core::test_support::private_tempdir();
+        let script = counting_fake_herdr(
+            herdr_dir.path(),
+            &format!(
+                r#"printf '%s' '{{"result":{{"agents":[{{"pane_id":"w1:p1","name":"demo-nexu-cl","cwd":"{}"}}]}}}}'"#,
+                root.display()
+            ),
+            "exit 1",
+        );
+        let _guard = HerdrEnvGuard::set(&script);
+        let admission = live_agent_listing_fresh().unwrap();
+        assert_eq!(
+            drain_pane_placement("demo", &root, Some(&admission)),
+            Ok(runner::PanePlacement::Beside("w1:p1".into()))
+        );
+        assert_eq!(agent_list_calls(herdr_dir.path()), 1);
     }
 }
