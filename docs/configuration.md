@@ -2622,9 +2622,11 @@ like this:
    shows nothing.
 3. Under the fleet lock, the fleet halt is checked again and a fresh pane
    is opened, which writes a second `event=pane` line to `routing.log`.
-   The agent is then started there under the same name. `start_dispatch`
-   already holds that lock on a command-routed never-detected miss and
-   reuses it; `prompt_dispatch` has dropped it and takes it again.
+   The agent is then started there under the same name. A dispatch or
+   queue drain released that lock before its first agent start, so the
+   retry takes it again and releases it before this second start.
+   `council` holds the lock until every seat has started, so the retry of
+   a command-routed seat that Herdr never detected reuses it.
 
 If the second pane never starts either, the dispatch is recorded
 `failed-to-start` with `reason=never-started` and that pane is kept.

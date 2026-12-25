@@ -899,10 +899,11 @@ pub struct LiveAgentStatus {
 /// `cwd` and `terminal_id` (card `20261106-b-9d70c7`) exist for the same
 /// reason: a reissued deterministic name occupying a *recycled* pane id
 /// (after a Herdr restart) still matches on name, pane id, and even
-/// readiness — `unfinished_agent_names` is empty in this port, so
-/// uniqueness at mint time is only the live `agent list`. `cwd` is the
-/// one field here that is actually dispatch-unique for a task with its
-/// own worktree (`occupant_cwd_confirms_lane`'s own caller requires it to
+/// readiness — `unfinished_agent_names` reserves a name only until its
+/// agent has started, so after that uniqueness at mint time is only the
+/// live `agent list`. `cwd` is the one field here that is actually
+/// dispatch-unique for a task with its own worktree
+/// (`occupant_cwd_confirms_lane`'s own caller requires it to
 /// canonicalize to that lane). `terminal_id` is carried for the same
 /// "can't tell" posture but is not itself a gate: this port has no
 /// evidence it survives a Herdr restart, only that `fake-herdr` derives
@@ -4767,8 +4768,9 @@ pub fn reclaimable_panes(
         // Card 20261106-b-9d70c7: same pane id + same dispatched agent
         // name, even both still live, is not durable identity across a
         // Herdr restart that reissues this exact deterministic name into
-        // a recycled pane (`unfinished_agent_names` is empty in this
-        // port; uniqueness at mint time is only the live `agent list`).
+        // a recycled pane (`unfinished_agent_names` reserves a name only
+        // until its agent has started; after that uniqueness at mint time
+        // is only the live `agent list`).
         // The pane's own label (always ending in the dispatching task's
         // id, `runner::pane_rename`) and, for a task with its own
         // worktree, the live cwd (`agent get`) are both dispatch-unique

@@ -1256,8 +1256,8 @@ mod tests {
     /// A scripted fleet: `ready` probes say start, `skip`/`drop` name a
     /// reason, `room` caps how many starts succeed, `workers` is each
     /// project's running fleet count, and `cap` is the drain-level fleet
-    /// ceiling [`DrainHost::at_fleet_capacity`] consults (rises after a
-    /// fleet start).
+    /// ceiling [`DrainHost::at_fleet_capacity`] consults (`workers` rises
+    /// after a fleet start and falls again if its launch fails).
     #[derive(Default)]
     struct FakeHost {
         skip: HashMap<String, String>,
@@ -1359,7 +1359,13 @@ mod tests {
                 std::fs::write(path, "not a ticket").unwrap();
             }
             match self.launch_failures.get(&ticket.task_id) {
-                Some(reason) => Err(reason.clone()),
+                Some(reason) => {
+                    // Recorded failed-to-start, which releases the seat.
+                    if ticket.pool == "fleet" {
+                        *self.workers.get_mut(&ticket.project).unwrap() -= 1;
+                    }
+                    Err(reason.clone())
+                }
                 None => Ok(reserved),
             }
         }
@@ -1946,7 +1952,9 @@ mod tests {
     }
 
     /// Revert: record the start at reservation, or end the drain on a
-    /// failed launch, and the telemetry or the second ticket is wrong.
+    /// failed launch, and the telemetry or the second ticket is wrong. Keep
+    /// the failed launch's worker counted and the one-worker fleet stays
+    /// full, so the second ticket never starts.
     #[test]
     fn a_failed_launch_is_dropped_and_later_tickets_still_start() {
         let dir = mv_core::test_support::private_tempdir();
@@ -1959,6 +1967,7 @@ mod tests {
         let reason = "failed to start: never detected";
         let mut host = FakeHost {
             room: 3,
+            cap: Some(1),
             launch_failures: HashMap::from([(failing.into(), reason.into())]),
             ..FakeHost::default()
         };
