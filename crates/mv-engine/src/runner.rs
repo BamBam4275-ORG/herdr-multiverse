@@ -183,6 +183,15 @@ pub trait DispatchStore {
     fn check_halt_before_pane_creation(&mut self) -> Result<(), RunnerError> {
         Ok(())
     }
+    /// Re-read the halt immediately before a reserved seat's agent starts
+    /// ([`launch_reserved`]). A council opens every seat's pane before its
+    /// first agent starts, so a halt set while the earlier seats start is
+    /// past [`check_halt_before_pane_creation`](Self::check_halt_before_pane_creation)
+    /// (card `20261225-b-639769`). The default `Ok(())` leaves every other
+    /// launch with that check alone.
+    fn check_halt_before_launch(&mut self) -> Result<(), RunnerError> {
+        Ok(())
+    }
     /// Append the `event=pane` routing-log line the instant the pane
     /// exists — before it is renamed, before the agent is started, before
     /// `deliver_prompt` ever runs — so a hard kill anywhere between pane
@@ -3784,7 +3793,10 @@ pub fn reserve_dispatch_at(
 ///
 /// On success the reservation stands and the agent waits for
 /// [`prompt_dispatch`]. A failure is recorded `failed-to-start`, which
-/// releases it.
+/// releases it. A halt ([`DispatchStore::check_halt_before_launch`]) is
+/// recorded with no pane, exactly as a halt before the pane is opened:
+/// the pane is still unused, so it is closed even with
+/// `keep_pane_on_failure`.
 pub fn launch_reserved(
     store: &mut impl DispatchStore,
     herdr: &mut impl Herdr,
@@ -3798,6 +3810,23 @@ pub fn launch_reserved(
     let mut owned_workspace = started.workspace.clone();
     let dispatched = Some(started.launch.clone());
     let attempt: Result<StartedDispatch, RunnerError> = (|| {
+        if let Err(halted) = store.check_halt_before_launch() {
+            let close = match owned_workspace.as_deref() {
+                Some(workspace) => argv::workspace_close(workspace),
+                None => argv::pane_close(&started.pane),
+            };
+            match checked(herdr, close, COMMAND_TIMEOUT) {
+                Ok(_) => {
+                    owned_pane = None;
+                    owned_workspace = None;
+                }
+                Err(cleanup) => store.warn(&format!(
+                    "could not close unused pane {}: {cleanup}",
+                    started.pane
+                )),
+            }
+            return Err(halted);
+        }
         match start_agent_in_pane(store, herdr, &started.launch, &started.pane, timing) {
             Err(first) if is_never_started(&first) => {
                 started.pane = restart_never_started(
@@ -5144,6 +5173,12 @@ mod tests {
             assert_eq!(self.locks.load(Ordering::SeqCst), 1);
             if self.halt_failed {
                 return Err(RunnerError::Refused("fleet halt active".into()));
+            }
+            Ok(())
+        }
+        fn check_halt_before_launch(&mut self) -> Result<(), RunnerError> {
+            if self.halt_failed {
+                return Err(RunnerError::Refused("project halt active".into()));
             }
             Ok(())
         }
@@ -9381,6 +9416,75 @@ mod tests {
         assert_eq!(store.failed_to_start[0].0, "example-builder");
         assert_eq!(store.failed_to_start[0].1, store.panes[0].1);
         assert_eq!(store.released, 1);
+    }
+
+    /// Card `20261225-b-639769`: a halt set after the reservation starts no
+    /// agent, closes the unused pane, and is recorded as a halt before the
+    /// pane is. Revert: drop `launch_reserved`'s halt check and the agent
+    /// starts.
+    #[test]
+    fn a_halt_set_after_the_reservation_releases_it_without_starting_the_agent() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        let placement = PanePlacement::Beside("w52:p1".into());
+        let reserved =
+            reserve_dispatch_at(&mut store, &mut fake, &placement, FleetLock::Acquire).unwrap();
+
+        store.halt_failed = true;
+        let error = launch_reserved(
+            &mut store,
+            &mut fake,
+            reserved,
+            &timing(),
+            FleetLock::Acquire,
+        )
+        .err()
+        .expect("a halted launch is refused");
+        assert!(error.to_string().contains("project halt active"), "{error}");
+        assert!(fake.called("pane", "run").is_empty());
+        assert!(fake.called("agent", "start").is_empty());
+        let closed = fake.called("pane", "close");
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].argv[3], store.panes[0].1);
+        assert_eq!(
+            store.failed_to_start,
+            [(
+                "example-builder".to_string(),
+                String::new(),
+                "start-error".to_string()
+            )]
+        );
+        assert_eq!(store.released, 1);
+        assert_eq!(store.lane_env_released, 1);
+    }
+
+    /// The unused pane of a halted launch that will not close stays named
+    /// on the record, and the halt is still the error reported.
+    #[test]
+    fn a_halted_launch_whose_pane_will_not_close_records_that_pane() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        let placement = PanePlacement::Beside("w52:p1".into());
+        let reserved =
+            reserve_dispatch_at(&mut store, &mut fake, &placement, FleetLock::Acquire).unwrap();
+
+        store.halt_failed = true;
+        fake.fail = Some("close");
+        let error = launch_reserved(
+            &mut store,
+            &mut fake,
+            reserved,
+            &timing(),
+            FleetLock::Acquire,
+        )
+        .err()
+        .expect("a halted launch is refused");
+        assert!(error.to_string().contains("project halt active"), "{error}");
+        assert!(fake.called("agent", "start").is_empty());
+        assert_eq!(store.failed_to_start.len(), 1);
+        assert_eq!(store.failed_to_start[0].1, store.panes[0].1);
+        assert!(store
+            .warnings
+            .iter()
+            .any(|w| w.contains("could not close unused pane")));
     }
 
     /// Card `20261207-b-942d0e`: the pane title names the program after a
