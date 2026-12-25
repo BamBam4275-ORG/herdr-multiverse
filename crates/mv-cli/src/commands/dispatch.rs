@@ -8805,6 +8805,13 @@ impl DispatchStore for RealDispatchStore {
             launch.brief.as_bytes().to_vec(),
         );
         let task_dir = launch.cwd.join(&relative_task);
+        let launch_id = mv_state::tasks::read_launch_id(&task_dir);
+        if let Some(id) = &launch_id {
+            self.unrecorded_scaffold.insert(
+                relative_task.join(mv_state::tasks::LAUNCH_ID_FILE),
+                id.as_bytes().to_vec(),
+            );
+        }
         write_cited_copies(&task_dir, &self.cited)
             .map_err(|e| RunnerError::Refused(format!("cited task results: {e}")))?;
         for entry in &self.cited {
@@ -8837,6 +8844,9 @@ impl DispatchStore for RealDispatchStore {
         }
         if self.borrowed_critic {
             line.push_str("\tborrowed_critic=true");
+        }
+        if let Some(id) = &launch_id {
+            line.push_str(&format!("\tlaunch_id={id}"));
         }
         if let Some(grant_id) = self.admitted_grant_id.clone() {
             // Re-verify fleet halt right before consuming the reservation so a
@@ -13883,6 +13893,7 @@ review_scope = "repo"
             recorded: false,
             agent: Some("fleet-buil-sb".into()),
             account: Some("seat-b".into()),
+            launch_id: None,
             dispatched_at: Some(old),
             started_at: Some(old),
             dispatch_ordinal: 1,
@@ -13901,6 +13912,7 @@ review_scope = "repo"
             recorded: false,
             agent: Some("fleet-buil-sb-2".into()),
             account: Some("seat-b".into()),
+            launch_id: None,
             dispatched_at: Some(old),
             started_at: Some(old),
             dispatch_ordinal: 2,
@@ -13981,6 +13993,7 @@ review_scope = "repo"
             recorded: false,
             agent: agent.map(str::to_string),
             account: Some("seat-b".into()),
+            launch_id: None,
             dispatched_at: Some(old),
             started_at: Some(old),
             dispatch_ordinal: 1,
@@ -15766,6 +15779,55 @@ review_scope = "repo"
             line.ends_with("\tevent=pane\ttask=20261102-builder-eeeeee\tpane=w1:p1"),
             "{line:?}"
         );
+    }
+
+    #[test]
+    fn record_dispatch_logs_the_launch_id_and_claims_its_file() {
+        // Revert mutation: drop launch_id= from the dispatch line, or leave
+        // the file out of unrecorded_scaffold.
+        let dir = mv_core::test_support::private_tempdir();
+        let project = dir.path().join("project");
+        let task = "20261102-builder-eeeeee";
+        let task_dir = project.join(".multiverse/tasks").join(task);
+        std::fs::create_dir_all(&task_dir).unwrap();
+        let config_dir = mv_core::test_support::private_tempdir();
+        let mut store = store_for(&project, config_dir.path(), Role::Builder, task);
+        let launch = PreparedLaunch {
+            project_root: project.clone(),
+            cwd: project.clone(),
+            task_id: task.into(),
+            agent_name: "a".into(),
+            role: "builder".into(),
+            kind: "codex".into(),
+            model: "m".into(),
+            seat: "s".into(),
+            brief: String::new(),
+            native_args: Vec::new(),
+            environment: Vec::new(),
+            clear_auth: Vec::new(),
+            command: None,
+        };
+        // `runner::write_brief` writes the id before this hook.
+        mv_state::tasks::write_launch_id(&task_dir).unwrap();
+        let id = mv_state::tasks::read_launch_id(&task_dir).unwrap();
+        let relative = Path::new(".multiverse/tasks")
+            .join(task)
+            .join(mv_state::tasks::LAUNCH_ID_FILE);
+
+        store.record_dispatch(&launch).unwrap();
+
+        let tasks = mv_state::tasks::sweep_tasks_checked(&project).unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].launch_id.as_deref(), Some(id.as_str()));
+        assert_eq!(
+            store.unrecorded_scaffold.get(&relative).map(Vec::as_slice),
+            Some(id.as_bytes())
+        );
+
+        std::fs::remove_file(project.join(&relative)).unwrap();
+        store.record_dispatch(&launch).unwrap();
+        let tasks = mv_state::tasks::sweep_tasks_checked(&project).unwrap();
+        assert_eq!(tasks[0].launch_id, None);
     }
 
     #[test]

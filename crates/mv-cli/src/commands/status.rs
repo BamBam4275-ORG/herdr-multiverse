@@ -1502,6 +1502,7 @@ fn task_lane(
         TaskRef {
             task_id,
             lane_task_id,
+            launch_id: dispatch.fields.get("launch_id").map(String::as_str),
         },
         started_at.or(dispatched_at),
     ) {
@@ -2561,6 +2562,51 @@ mod tests {
 
         std::fs::write(lane.join("untracked.rs"), "// unfinished\n").unwrap();
         assert_eq!(counts_only(root, &agents).0.blocked, Some(1));
+    }
+
+    #[test]
+    fn a_launch_id_keeps_an_early_stamped_status_in_both_lane_counts() {
+        // Revert mutation: pass `launch_id: None` in `task_lane` or in
+        // `board_data::resolve_one_task`.
+        let id = "20261102-scout-aaaaaa";
+        for logged in [true, false] {
+            let temp = mv_core::test_support::private_tempdir();
+            let root = temp.path();
+            let dir = root.join(".multiverse/tasks").join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            mv_state::tasks::write_launch_id(&dir).unwrap();
+            let launch_id = mv_state::tasks::read_launch_id(&dir).unwrap();
+            let field = if logged {
+                format!("\tlaunch_id={launch_id}")
+            } else {
+                String::new()
+            };
+            std::fs::write(
+                root.join(".multiverse/routing.log"),
+                format!(
+                    "2026-11-02T00:00:00Z\tevent=dispatch\ttask={id}\trole=scout\taccount=seat-a{field}\n\
+                     2026-11-02T00:00:01Z\tevent=started\ttask={id}\tpane=p:gone\n"
+                ),
+            )
+            .unwrap();
+            let status = dir.join("status");
+            std::fs::write(&status, "done").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&status)
+                .unwrap()
+                .set_modified(time::macros::datetime!(2026-11-01 23:59:51 UTC).into())
+                .unwrap();
+            // Read, a finished task whose pane is gone needs a look;
+            // dropped, it reads as still awaiting.
+            let expected = Lanes {
+                running: Some(0),
+                blocked: Some(u32::from(logged)),
+                awaiting: Some(u32::from(!logged)),
+            };
+            assert_eq!(counts_only(root, &[]).0, expected, "logged {logged}");
+            assert_eq!(board_lane_counts(root, &[]).0, expected, "logged {logged}");
+        }
     }
 
     /// Card `20261206-b-725202`: the counts-only path gives the board's

@@ -79,6 +79,7 @@ pub fn reclaim_into_lane<A: mv_state::tasks::AgentPanes>(
                 TaskRef {
                     task_id: &task.task_id,
                     lane_task_id: lane,
+                    launch_id: task.launch_id.as_deref(),
                 },
                 task.started_at.or(task.dispatched_at),
             )

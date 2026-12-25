@@ -3462,6 +3462,9 @@ fn resolve_one_task(
             mv_state::tasks::TaskRef {
                 task_id,
                 lane_task_id,
+                launch_id: dispatch
+                    .and_then(|r| r.fields.get("launch_id"))
+                    .map(String::as_str),
             },
             started_at.or(dispatched_at),
         ) {

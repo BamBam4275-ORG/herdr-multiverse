@@ -162,7 +162,9 @@ pub fn read_status(status_path: &Path) -> Option<TaskStatus> {
 /// and creates the new task directory exclusively, so it starts with no
 /// status file. The mtime check is a second line of defence behind that.
 /// `dispatch --wait` skips it while the directory is still the one it
-/// created; readers of recorded history cannot tell, so they rely on it.
+/// created. Readers of recorded history skip it when the directory's
+/// [`LAUNCH_ID_FILE`] holds the id the run's `event=dispatch` recorded, and
+/// rely on it otherwise.
 const STATUS_MTIME_TOLERANCE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Whether a file stamped `modified` is too old to belong to the run that
@@ -198,6 +200,64 @@ pub fn read_status_since(status_path: &Path, since: std::time::SystemTime) -> Op
         return None;
     }
     read_status(&status_path)
+}
+
+/// The file in a task directory naming the run that created it: 32 lowercase
+/// hex digits, no newline, mode 0600. The dispatch runner writes it before
+/// the brief, and the run's `event=dispatch` line repeats it as `launch_id=`.
+/// A task dispatched by an older version has neither.
+pub const LAUNCH_ID_FILE: &str = "launch-id";
+
+const LAUNCH_ID_LEN: usize = 32;
+
+/// Write a fresh random [`LAUNCH_ID_FILE`] into `task_dir`, which the caller
+/// has just created exclusively.
+pub fn write_launch_id(task_dir: &Path) -> std::io::Result<()> {
+    use std::io::Read;
+
+    let mut bytes = [0u8; LAUNCH_ID_LEN / 2];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    let id: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    mv_core::atomic::write_atomic(&task_dir.join(LAUNCH_ID_FILE), id.as_bytes())
+}
+
+/// The launch id in `task_dir`. `None` when the file is absent, unreadable,
+/// not a plain regular file, or not exactly what [`write_launch_id`] writes.
+pub fn read_launch_id(task_dir: &Path) -> Option<String> {
+    use std::io::Read;
+
+    let file = mv_core::secure_open::open_regular(task_dir, Path::new(LAUNCH_ID_FILE), "launch id")
+        .ok()?;
+    let mut id = String::new();
+    file.take(LAUNCH_ID_LEN as u64 + 1)
+        .read_to_string(&mut id)
+        .ok()?;
+    let valid = id.len() == LAUNCH_ID_LEN
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    valid.then_some(id)
+}
+
+/// Whether the task directory holding `status_path` is the one the run
+/// recorded as `launch_id` created. That directory started empty, so any
+/// status in it is that run's whatever its mtime says.
+fn in_run_task_dir(status_path: &Path, launch_id: Option<&str>) -> bool {
+    launch_id.is_some() && status_path.parent().and_then(read_launch_id).as_deref() == launch_id
+}
+
+/// The start a status file at `status_path` must not predate, or `None` when
+/// its mtime does not matter: the start is unknown, or the launch id already
+/// ties the file to the run. The id is read only for a file the mtime check
+/// would reject, so the usual read opens nothing extra.
+fn status_cutoff(
+    status_path: &Path,
+    launch_id: Option<&str>,
+    since: Option<OffsetDateTime>,
+) -> Option<std::time::SystemTime> {
+    let since = since.and_then(offset_to_system_time)?;
+    let own = status_predates_run(status_path, since) && in_run_task_dir(status_path, launch_id);
+    (!own).then_some(since)
 }
 
 fn offset_to_system_time(when: OffsetDateTime) -> Option<std::time::SystemTime> {
@@ -255,12 +315,16 @@ fn read_status_maybe_since(
 pub struct TaskRef<'a> {
     pub task_id: &'a str,
     pub lane_task_id: &'a str,
+    /// `launch_id=` on the task's newest `event=dispatch` line; `None` when
+    /// that line has none (a dispatch by an older version).
+    pub launch_id: Option<&'a str>,
 }
 
 /// Writer status is read from the lane worktree first, then the project
 /// `.multiverse/tasks/` tree. A status whose mtime predates `since`
 /// (this run's `event=started`, else `event=dispatch`) is ignored as an
-/// earlier occupant's leftover — Python's `resolve` / `_status_predates_run`.
+/// earlier occupant's leftover — Python's `resolve` / `_status_predates_run`
+/// — unless the launch id beside it matches [`TaskRef::launch_id`].
 pub fn read_writer_status(
     root: &Path,
     task: TaskRef,
@@ -314,17 +378,20 @@ pub fn read_writer_status_verbose(
     let TaskRef {
         task_id,
         lane_task_id,
+        launch_id,
     } = task;
-    let since = since.and_then(offset_to_system_time);
+    let read = |path: PathBuf| {
+        read_status_verbose_maybe_since(&path, status_cutoff(&path, launch_id, since))
+    };
     let lane_read = safe_lane_root(root, lane_task_id)
         .and_then(|lane| status_path_under(&lane, task_id))
-        .map(|path| read_status_verbose_maybe_since(&path, since))
+        .map(read)
         .unwrap_or(StatusRead::Absent);
     if matches!(lane_read, StatusRead::Terminal(_)) {
         return lane_read;
     }
     let root_read = status_path_under(root, task_id)
-        .map(|path| read_status_verbose_maybe_since(&path, since))
+        .map(read)
         .unwrap_or(StatusRead::Absent);
     if matches!(root_read, StatusRead::Terminal(_)) {
         return root_read;
@@ -342,13 +409,12 @@ fn lane_holds_current_status(root: &Path, task: &SweepTask) -> bool {
     let Some(path) = status_path_under(&lane, &task.task_id) else {
         return false;
     };
-    read_status_maybe_since(
+    let cutoff = status_cutoff(
         &path,
-        task.started_at
-            .or(task.dispatched_at)
-            .and_then(offset_to_system_time),
-    )
-    .is_some()
+        task.launch_id.as_deref(),
+        task.started_at.or(task.dispatched_at),
+    );
+    read_status_maybe_since(&path, cutoff).is_some()
 }
 
 /// `result.md` for a `done` outcome: the lane copy when that is where
@@ -1138,6 +1204,9 @@ pub struct SweepTask {
     /// `dispatch` line) — `expire_awaiting`'s per-account lease override
     /// (finding 4) is keyed by this, not by role.
     pub account: Option<String>,
+    /// This run's own `event=dispatch` line's `launch_id=`, matched against
+    /// the task directory's [`LAUNCH_ID_FILE`]. `None` on older history.
+    pub launch_id: Option<String>,
     /// This run's own `event=dispatch` timestamp.
     pub dispatched_at: Option<OffsetDateTime>,
     /// This run's own `event=started` timestamp, when the prompt is known
@@ -1178,6 +1247,7 @@ struct TaskEvents {
     role: String,
     agent: Option<String>,
     account: Option<String>,
+    launch_id: Option<String>,
     dispatched_at: Option<OffsetDateTime>,
     dispatch_ordinal: u64,
     /// `event=pane`'s own `pane=` field — written the instant the pane
@@ -1237,6 +1307,7 @@ fn task_events_from(records: &[IndexedRecord]) -> HashMap<String, TaskEvents> {
                         role: parsed.fields.get("role").cloned().unwrap_or_default(),
                         agent: parsed.fields.get("agent").cloned(),
                         account: parsed.fields.get("account").cloned(),
+                        launch_id: parsed.fields.get("launch_id").cloned(),
                         dispatched_at: mv_core::time::parse_flexible(&parsed.when).ok(),
                         dispatch_ordinal: record.entry.ordinal,
                         pane_event_pane: None,
@@ -1417,6 +1488,7 @@ pub fn sweep_tasks_from(root: &Path, records: &[IndexedRecord]) -> Vec<SweepTask
                     TaskRef {
                         task_id: &task_id,
                         lane_task_id: lane_id,
+                        launch_id: events.launch_id.as_deref(),
                     },
                     events.started_at.or(events.dispatched_at),
                 ) {
@@ -1440,6 +1512,7 @@ pub fn sweep_tasks_from(root: &Path, records: &[IndexedRecord]) -> Vec<SweepTask
                 recorded,
                 agent: events.agent,
                 account: events.account,
+                launch_id: events.launch_id,
                 dispatched_at: events.dispatched_at,
                 started_at: events.started_at,
                 dispatch_ordinal: events.dispatch_ordinal,
@@ -4136,7 +4209,8 @@ fn branch_evidence(root: &Path, lane_task_id: &str) -> (String, bool) {
 /// first, then the project `.multiverse/tasks/` tree (the same lane-first
 /// order `read_writer_status`/`resolve` already use), and is satisfied by
 /// bare existence once the file postdates this run's own
-/// `started_at`/`dispatched_at` — content never has to parse as one of
+/// `started_at`/`dispatched_at`, or sits in the task directory this run's
+/// launch id names — content never has to parse as one of
 /// the three terminal tokens, unlike every other status reader here,
 /// because this gate only ever asks "did something just get written,"
 /// never "what does it say" (critic-codex-areas.md H2: a lane that
@@ -4154,7 +4228,8 @@ fn has_current_status_file(root: &Path, task: &SweepTask) -> bool {
         };
         match std::fs::metadata(&path).and_then(|meta| meta.modified()) {
             Ok(modified) => {
-                let stale = since.is_some_and(|since| predates_run(modified, since));
+                let stale = since.is_some_and(|since| predates_run(modified, since))
+                    && !in_run_task_dir(&path, task.launch_id.as_deref());
                 if !stale {
                     return true;
                 }
@@ -4799,6 +4874,7 @@ mod tests {
                 TaskRef {
                     task_id: task,
                     lane_task_id: task,
+                    launch_id: None,
                 },
                 Some(OffsetDateTime::UNIX_EPOCH),
             ),
@@ -5023,6 +5099,206 @@ mod tests {
         }
         std::fs::remove_file(&path).unwrap();
         assert!(!status_predates_run(&path, since));
+    }
+
+    const LAUNCHED_TASK: &str = "20200101-builder-aaaaaa";
+    const LAUNCH_A: &str = "0123456789abcdef0123456789abcdef";
+    const LAUNCH_B: &str = "fedcba9876543210fedcba9876543210";
+    /// `event=started` in [`launched_task`]'s log: 2020-01-01T00:01:00Z.
+    const LAUNCHED_AT: u64 = 1_577_836_860;
+
+    fn launched_lane(root: &Path) -> PathBuf {
+        root.join(".multiverse/worktrees").join(LAUNCHED_TASK)
+    }
+
+    /// The folded task after one `event=dispatch` per `logged` launch id and
+    /// a single `event=started`, with a `done` status under `parent` stamped
+    /// `age` before that start, beside a launch-id file holding `on_disk`.
+    fn launched_task(
+        root: &Path,
+        parent: &Path,
+        logged: &[Option<&str>],
+        on_disk: Option<&str>,
+        age: Duration,
+    ) -> SweepTask {
+        let mut log = String::new();
+        for launch_id in logged {
+            log.push_str(&format!(
+                "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask={LAUNCHED_TASK}\t\
+                 role=builder\tbranch=multiverse/{LAUNCHED_TASK}"
+            ));
+            if let Some(id) = launch_id {
+                log.push_str(&format!("\tlaunch_id={id}"));
+            }
+            log.push('\n');
+        }
+        log.push_str(&format!(
+            "2020-01-01T00:01:00+00:00\tevent=started\ttask={LAUNCHED_TASK}\tpane=w1:p1\n"
+        ));
+        write(&root.join(".multiverse/routing.log"), &log);
+        let task_dir = parent.join(".multiverse/tasks").join(LAUNCHED_TASK);
+        let status = task_dir.join("status");
+        write(&status, "done\n");
+        if let Some(id) = on_disk {
+            write(&task_dir.join(LAUNCH_ID_FILE), id);
+        }
+        std::fs::File::options()
+            .write(true)
+            .open(&status)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(LAUNCHED_AT) - age)
+            .unwrap();
+        let mut tasks = sweep_tasks(root);
+        assert_eq!(tasks.len(), 1);
+        tasks.remove(0)
+    }
+
+    /// What `read_writer_status_verbose`, `lane_holds_current_status` and
+    /// `has_current_status_file` each say about `task`'s status file.
+    fn status_is_current(root: &Path, task: &SweepTask) -> [bool; 3] {
+        let read = read_writer_status_verbose(
+            root,
+            TaskRef {
+                task_id: &task.task_id,
+                lane_task_id: lane_task_id(task),
+                launch_id: task.launch_id.as_deref(),
+            },
+            task.started_at.or(task.dispatched_at),
+        );
+        [
+            read == StatusRead::Terminal(TaskStatus::Done),
+            lane_holds_current_status(root, task),
+            has_current_status_file(root, task),
+        ]
+    }
+
+    #[test]
+    fn a_matching_launch_id_accepts_a_status_stamped_before_the_start() {
+        // Revert mutation: make in_run_task_dir always return false.
+        let dir = mv_core::test_support::private_tempdir();
+        let task = launched_task(
+            dir.path(),
+            &launched_lane(dir.path()),
+            &[Some(LAUNCH_A)],
+            Some(LAUNCH_A),
+            Duration::from_secs(10),
+        );
+        assert_eq!(status_is_current(dir.path(), &task), [true; 3]);
+        assert_eq!(task.file_status, Some(TaskStatus::Done));
+
+        // The project's own tasks tree, where a reader's status lives, is
+        // matched against its own launch-id file.
+        let dir = mv_core::test_support::private_tempdir();
+        let task = launched_task(
+            dir.path(),
+            dir.path(),
+            &[Some(LAUNCH_A)],
+            Some(LAUNCH_A),
+            Duration::from_secs(10),
+        );
+        assert_eq!(status_is_current(dir.path(), &task), [true, false, true]);
+    }
+
+    #[test]
+    fn a_mismatched_or_absent_launch_id_falls_back_to_the_mtime_check() {
+        // Revert mutation: drop the launch_id.is_some() guard in
+        // in_run_task_dir, or make status_cutoff ignore `since`.
+        for (logged, on_disk) in [
+            (None, None),
+            (None, Some(LAUNCH_A)),
+            (Some(LAUNCH_A), None),
+            (Some(LAUNCH_A), Some(LAUNCH_B)),
+            (Some("not-a-launch-id"), Some("not-a-launch-id")),
+        ] {
+            for (age, current) in [(Duration::from_secs(10), false), (Duration::ZERO, true)] {
+                let dir = mv_core::test_support::private_tempdir();
+                let lane = launched_lane(dir.path());
+                let task = launched_task(dir.path(), &lane, &[logged], on_disk, age);
+                assert_eq!(
+                    status_is_current(dir.path(), &task),
+                    [current; 3],
+                    "logged {logged:?}, on disk {on_disk:?}, stamped {age:?} before the start"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_earlier_run_s_status_in_a_re_dispatched_id_is_rejected() {
+        // Revert mutation: keep the first dispatch's launch_id in
+        // task_events_from.
+        let dir = mv_core::test_support::private_tempdir();
+        let task = launched_task(
+            dir.path(),
+            &launched_lane(dir.path()),
+            &[Some(LAUNCH_A), Some(LAUNCH_B)],
+            Some(LAUNCH_A),
+            Duration::from_secs(10),
+        );
+        assert_eq!(task.launch_id.as_deref(), Some(LAUNCH_B));
+        assert_eq!(status_is_current(dir.path(), &task), [false; 3]);
+        assert_eq!(task.file_status, None);
+    }
+
+    #[test]
+    fn expire_awaiting_spares_a_finished_lane_whose_launch_id_matches() {
+        // Revert mutation: drop in_run_task_dir from has_current_status_file.
+        for (on_disk, expired) in [(LAUNCH_A, 0), (LAUNCH_B, 1)] {
+            let dir = mv_core::test_support::private_tempdir();
+            let task = launched_task(
+                dir.path(),
+                &launched_lane(dir.path()),
+                &[Some(LAUNCH_A)],
+                Some(on_disk),
+                Duration::from_secs(10),
+            );
+            // The view taken just before the agent wrote its status.
+            let awaiting = SweepTask {
+                file_status: None,
+                ..task
+            };
+            let expiries = expire_awaiting(
+                dir.path(),
+                std::slice::from_ref(&awaiting),
+                60,
+                &HashMap::new(),
+                now_utc(),
+                0,
+                true,
+                &|_: &str| None,
+            );
+            assert_eq!(expiries.len(), expired, "launch id on disk {on_disk}");
+            let log = std::fs::read_to_string(dir.path().join(".multiverse/routing.log")).unwrap();
+            assert_eq!(log.matches("status=failed").count(), expired, "{log}");
+        }
+    }
+
+    #[test]
+    fn a_written_launch_id_is_private_random_and_read_back_strictly() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = mv_core::test_support::private_tempdir();
+        let path = dir.path().join(LAUNCH_ID_FILE);
+        assert_eq!(read_launch_id(dir.path()), None);
+        write_launch_id(dir.path()).unwrap();
+        let first = read_launch_id(dir.path()).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), first);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        write_launch_id(dir.path()).unwrap();
+        assert_ne!(read_launch_id(dir.path()).unwrap(), first);
+
+        let long = format!("{LAUNCH_A}0");
+        let upper = LAUNCH_A.to_uppercase();
+        for invalid in ["", "0123", long.as_str(), upper.as_str()] {
+            std::fs::write(&path, invalid).unwrap();
+            assert_eq!(read_launch_id(dir.path()), None, "{invalid:?}");
+        }
+        std::fs::remove_file(&path).unwrap();
+        let target = dir.path().join("elsewhere");
+        std::fs::write(&target, LAUNCH_A).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert_eq!(read_launch_id(dir.path()), None);
     }
 
     #[test]
@@ -8162,6 +8438,7 @@ mod tests {
             recorded: false,
             agent: None,
             account: None,
+            launch_id: None,
             dispatched_at: None,
             started_at: None,
             dispatch_ordinal,
