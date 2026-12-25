@@ -2001,9 +2001,8 @@ pub(crate) fn reorder_chain_by_preference(
 /// `max_concurrent`: a lane still working (a fix round after its first
 /// `done`) or holding uncommitted `done` work is one `tasks --reconcile`
 /// leaves unrecorded, and the queue drain that follows started a lane past
-/// `max_slots` beside it (card `20261225-b-7005f3`). Own queues keep the
-/// status-file reading alone, the one [`project_worker_lanes`] counts
-/// against `max_lanes`. `live_statuses` of `None` keeps it too.
+/// `max_slots` beside it (card `20261225-b-7005f3`). `live_statuses` of
+/// `None` keeps the status-file reading alone.
 ///
 /// This reading stays here rather than moving into `mv_state::tasks`:
 /// "finished but unrecorded does not hold a capacity slot" is a
@@ -2032,17 +2031,6 @@ pub(super) fn live_project_open(
     live_statuses: Option<&HashMap<String, String>>,
 ) -> Result<u32, mv_state::log::HistoryUnreadable> {
     let tasks = mv_state::tasks::sweep_tasks_checked(project_root)?;
-    let settling_statuses = live_statuses.filter(|_| {
-        !std::fs::canonicalize(project_root)
-            .is_ok_and(|root| own_queue_projects(config).contains_key(&root))
-    });
-    // A reissued agent name answers only for its newest dispatch.
-    let reissued = |task: &mv_state::tasks::SweepTask| {
-        task.agent.is_some()
-            && tasks.iter().any(|other| {
-                other.agent == task.agent && other.dispatch_ordinal > task.dispatch_ordinal
-            })
-    };
     let mut lanes = super::board_data::LaneProbeCache::new();
     Ok(tasks
         .iter()
@@ -2050,10 +2038,14 @@ pub(super) fn live_project_open(
         .filter(|task| is_task_pane_still_open(config, task, live_statuses))
         .filter(|task| {
             task.file_status.is_none()
-                || settling_statuses.is_some_and(|statuses| {
-                    !reissued(task)
-                        && !terminal_lane_is_settled(project_root, task, statuses, &mut lanes)
-                })
+                || terminal_lane_is_finishing(
+                    project_root,
+                    config,
+                    &tasks,
+                    task,
+                    live_statuses,
+                    &mut lanes,
+                )
         })
         .count() as u32)
 }
@@ -2314,41 +2306,79 @@ fn own_queue_projects(config: &Config) -> HashMap<PathBuf, &str> {
         .collect()
 }
 
-/// Whether `task` holds one of its project's worker lanes: unrecorded,
-/// no status file yet, and not a Nexus — the lanes an own queue's
-/// `max_lanes` and a project's `seat_caps` count.
-fn holds_worker_lane(task: &mv_state::tasks::SweepTask) -> bool {
-    !task.recorded && task.file_status.is_none() && !is_nexus_role(&task.role)
+/// The tasks that hold one of their project's worker lanes, the lanes an
+/// own queue's `max_lanes` and a project's `seat_caps` count: unrecorded,
+/// not a Nexus, and either with no status file yet or, on a listing, still
+/// finishing ([`terminal_lane_is_finishing`]). A lane in a fix round after
+/// its first `done` used to stop counting, so an own queue could start one
+/// past `max_lanes` beside it (card `20261225-b-cca716`). A task with no
+/// status file counts whether or not Herdr lists it.
+fn worker_lanes<'a>(
+    project_root: &Path,
+    config: &Config,
+    tasks: &'a [mv_state::tasks::SweepTask],
+    live_statuses: Option<&HashMap<String, String>>,
+) -> Vec<&'a mv_state::tasks::SweepTask> {
+    let mut lanes = super::board_data::LaneProbeCache::new();
+    tasks
+        .iter()
+        .filter(|task| !task.recorded && !is_nexus_role(&task.role))
+        .filter(|task| {
+            task.file_status.is_none()
+                || terminal_lane_is_finishing(
+                    project_root,
+                    config,
+                    tasks,
+                    task,
+                    live_statuses,
+                    &mut lanes,
+                )
+        })
+        .collect()
 }
 
 /// This project's own worker lanes, for an own queue's `max_lanes` (card
-/// `20261207-b-540d0a`). Like [`live_project_open`] with `None`, read from
-/// history with no Herdr call, but a Nexus never takes one of the
-/// project's lanes.
+/// `20261207-b-540d0a`). Makes no Herdr call of its own: `live_statuses` is
+/// the caller's listing, and `None` counts only tasks with no status file.
+/// Unlike [`live_project_open`], a Nexus never takes one of the project's
+/// lanes.
 /// Foreign councillors also hold fleet slots; the project's lane ceiling
 /// still covers its whole council, as it does at convene admission.
 pub(super) fn project_worker_lanes(
     project_root: &Path,
+    config: &Config,
+    live_statuses: Option<&HashMap<String, String>>,
 ) -> Result<u32, mv_state::log::HistoryUnreadable> {
-    Ok(worker_lane_count(&mv_state::tasks::sweep_tasks_checked(
+    let tasks = mv_state::tasks::sweep_tasks_checked(project_root)?;
+    Ok(worker_lane_count(
         project_root,
-    )?))
+        config,
+        &tasks,
+        live_statuses,
+    ))
 }
 
 /// [`project_worker_lanes`] over an already-read history.
-pub(super) fn worker_lane_count(tasks: &[mv_state::tasks::SweepTask]) -> u32 {
-    tasks.iter().filter(|task| holds_worker_lane(task)).count() as u32
+pub(super) fn worker_lane_count(
+    project_root: &Path,
+    config: &Config,
+    tasks: &[mv_state::tasks::SweepTask],
+    live_statuses: Option<&HashMap<String, String>>,
+) -> u32 {
+    worker_lanes(project_root, config, tasks, live_statuses).len() as u32
 }
 
 /// This project's worker lanes per seat (configured account name), for
 /// its `seat_caps` — the same lanes [`project_worker_lanes`] counts,
 /// attributed by [`resolve_task_account`].
 pub(super) fn project_seat_lanes(
+    project_root: &Path,
     config: &Config,
     tasks: &[mv_state::tasks::SweepTask],
+    live_statuses: Option<&HashMap<String, String>>,
 ) -> std::collections::BTreeMap<String, u32> {
     let mut lanes = std::collections::BTreeMap::new();
-    for task in tasks.iter().filter(|task| holds_worker_lane(task)) {
+    for task in worker_lanes(project_root, config, tasks, live_statuses) {
         if let Some(account) = resolve_task_account(task, config) {
             *lanes.entry(account.name.clone()).or_insert(0) += 1;
         }
@@ -2521,7 +2551,7 @@ pub(super) fn live_status_for_task<'a>(
 /// Whether `task` has a terminal status file and nothing left in flight, so
 /// it no longer holds a slot though its outcome is unrecorded: its agent is
 /// not working, and a writing role's `done` lane is known clean. Shared by
-/// the fleet count and the project ceiling ([`live_project_open`]).
+/// the fleet count and the project counts ([`terminal_lane_is_finishing`]).
 fn terminal_lane_is_settled(
     root: &Path,
     task: &mv_state::tasks::SweepTask,
@@ -2538,6 +2568,33 @@ fn terminal_lane_is_settled(
         && (task.file_status != Some(mv_state::tasks::TaskStatus::Done)
             || !mv_state::tasks::is_writing_role(&task.role)
             || lane_porcelain_is_known_clean(root, task, cache))
+}
+
+/// Whether `task` wrote a terminal status but still holds its project's
+/// slot or lane: its pane is still open and [`terminal_lane_is_settled`]
+/// does not hold yet. `tasks` is the project's whole history, since a
+/// reissued agent name answers only for its newest dispatch. Without a
+/// listing the status file alone decides, so this is false. Shared by
+/// [`live_project_open`] and [`worker_lanes`].
+fn terminal_lane_is_finishing(
+    root: &Path,
+    config: &Config,
+    tasks: &[mv_state::tasks::SweepTask],
+    task: &mv_state::tasks::SweepTask,
+    live_statuses: Option<&HashMap<String, String>>,
+    cache: &mut super::board_data::LaneProbeCache,
+) -> bool {
+    let Some(statuses) = live_statuses else {
+        return false;
+    };
+    let reissued = task.agent.is_some()
+        && tasks.iter().any(|other| {
+            other.agent == task.agent && other.dispatch_ordinal > task.dispatch_ordinal
+        });
+    task.file_status.is_some()
+        && !reissued
+        && is_task_pane_still_open(config, task, live_statuses)
+        && !terminal_lane_is_settled(root, task, statuses, cache)
 }
 
 /// Whether a writing-role `done` lane is known clean for capacity. A
@@ -4344,14 +4401,22 @@ impl RealEngine {
                 chain_names.join(" → ")
             )));
         }
+        // Drain-round occupancy uses the memo `begin_round` already took
+        // (card `20261210-b-44e471`); a live dispatch still starts
+        // conservative (`None`) and pays for a listing only when that
+        // count would refuse.
+        let round_live = round_listing
+            .and_then(|listing| listing.as_ref().ok().and_then(checked_agent_statuses));
         // This project's own lanes per seat, for its `seat_caps`. Read once
-        // per chain read (history only, no Herdr call).
+        // per chain read (no Herdr call: a live dispatch's final admission
+        // re-counts them on its own listing).
         let project_seat_lanes_now = || {
             if placement.seat_caps.is_empty() {
                 Ok(std::collections::BTreeMap::new())
             } else {
-                mv_state::tasks::sweep_tasks_checked(&project_root)
-                    .map(|tasks| project_seat_lanes(&config, &tasks))
+                mv_state::tasks::sweep_tasks_checked(&project_root).map(|tasks| {
+                    project_seat_lanes(&project_root, &config, &tasks, round_live.as_ref())
+                })
             }
         };
 
@@ -4491,12 +4556,6 @@ impl RealEngine {
         // every attempt, so a slot a Nexus reconciles mid-wait is seen the
         // next time around rather than only at the moment this dispatch
         // started waiting.
-        // Drain-round occupancy uses the memo `begin_round` already took
-        // (card `20261210-b-44e471`); a live dispatch still starts
-        // conservative (`None`) and pays for a listing only when that
-        // count would refuse.
-        let round_live = round_listing
-            .and_then(|listing| listing.as_ref().ok().and_then(checked_agent_statuses));
         let project_capacity = || {
             Ok::<_, mv_state::log::HistoryUnreadable>(engine_dispatch::FleetCapacityInputs {
                 max_concurrent: config.max_concurrent,
@@ -4535,7 +4594,7 @@ impl RealEngine {
             if let Some(max_lanes) = placement.max_lanes {
                 return Ok(engine_dispatch::own_queue_capacity_inputs(
                     &project_capacity()?,
-                    project_worker_lanes(&project_root)?,
+                    project_worker_lanes(&project_root, &config, round_live.as_ref())?,
                     max_lanes,
                 ));
             }
@@ -8840,7 +8899,7 @@ impl DispatchStore for RealDispatchStore {
             Some(max_lanes) => {
                 capacity = engine_dispatch::own_queue_capacity_inputs(
                     &capacity,
-                    project_worker_lanes(&self.project_root)
+                    project_worker_lanes(&self.project_root, &self.config, live_statuses.as_ref())
                         .map_err(|error| RunnerError::Refused(error.to_string()))?,
                     max_lanes,
                 );
@@ -8936,9 +8995,11 @@ impl DispatchStore for RealDispatchStore {
         // against its own lanes on this seat, binds once it is full.
         if let Some(project_cap) = placement.seat_caps.get(&self.account.name).copied() {
             let project_lanes = project_seat_lanes(
+                &self.project_root,
                 &self.config,
                 &mv_state::tasks::sweep_tasks_checked(&self.project_root)
                     .map_err(|error| RunnerError::Refused(error.to_string()))?,
+                live_statuses.as_ref(),
             )
             .get(&self.account.name)
             .copied()
@@ -10109,7 +10170,7 @@ mod tests {
         assert!(message.contains("demo"), "{message}");
         assert!(message.contains("routing history unreadable"), "{message}");
         assert!(live_project_open(root.path(), &config, None).is_err());
-        assert!(project_worker_lanes(root.path()).is_err());
+        assert!(project_worker_lanes(root.path(), &config, None).is_err());
         assert!(fleet_worker_occupancy(&config, None).is_err());
     }
 
@@ -13110,11 +13171,10 @@ review_scope = "repo"
         assert_eq!(open(&fleet, Some(&listed("done"))), 0, "settled");
         assert_eq!(open(&fleet, Some(&HashMap::new())), 0, "pane gone");
         assert_eq!(open(&fleet, None), 0, "no listing");
-        // An own queue's lanes are those with no status file.
         assert_eq!(
             open(&config("queue = \"own\""), Some(&listed("working"))),
-            0,
-            "own queue"
+            1,
+            "an own queue's `max_slots` reads the same lanes"
         );
 
         // The name was reissued: the working pane is the new dispatch's.
@@ -13124,6 +13184,76 @@ review_scope = "repo"
         )
         .unwrap();
         assert_eq!(open(&fleet, Some(&listed("working"))), 1, "reissued name");
+    }
+
+    /// Card `20261225-b-cca716`: a lane that wrote a terminal status but is
+    /// still working, or whose `done` tree is not known clean, holds its own
+    /// queue's lane and its `seat_caps` lane. Revert: count only tasks with
+    /// no status file in `worker_lanes` and the first four readings are 0.
+    #[test]
+    fn worker_lanes_hold_a_terminal_lane_until_it_is_settled() {
+        let dir = mv_core::test_support::private_tempdir();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let task = "20250101-builder-eeeeee";
+        let task_dir = root.join(".multiverse/tasks").join(task);
+        std::fs::create_dir_all(&task_dir).unwrap();
+        let log_path = root.join(".multiverse/routing.log");
+        let log = format!(
+            "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask={task}\tproject=sandbox\t\
+             role=builder\taccount=seat\tagent=sandbox-buil-st\tbranch=multiverse/{task}\n"
+        );
+        std::fs::write(&log_path, &log).unwrap();
+        let toml = format!(
+            "[projects.sandbox]\npath = '{}'\nqueue = \"own\"\nmax_lanes = 1\n\
+             seat_caps = {{ seat = 1 }}\n\
+             [accounts.seat]\nkind = \"codex\"\nshort = \"st\"\n\
+             config_dir_var = \"CODEX_HOME\"\nconfig_dir = '{}'\npool = \"codex:test\"\n",
+            root.display(),
+            root.display(),
+        );
+        let config = load::load_config_str(&toml, &root.join("config.toml")).unwrap();
+        let listed = |status: &str| -> HashMap<String, String> {
+            HashMap::from([("sandbox-buil-st".into(), status.into())])
+        };
+        // `max_lanes` and `seat_caps` must always read the same lanes.
+        let held = |live: Option<&HashMap<String, String>>| {
+            let lanes = project_worker_lanes(&root, &config, live).unwrap();
+            let tasks = mv_state::tasks::sweep_tasks(&root);
+            let on_seat = project_seat_lanes(&root, &config, &tasks, live)
+                .get("seat")
+                .copied()
+                .unwrap_or(0);
+            assert_eq!(lanes, on_seat, "own queue and seat cap disagree");
+            lanes
+        };
+
+        for status in ["done", "blocked", "failed"] {
+            std::fs::write(task_dir.join("status"), status).unwrap();
+            assert_eq!(held(Some(&listed("working"))), 1, "{status}, working");
+        }
+        std::fs::write(task_dir.join("status"), "done").unwrap();
+        // An existing lane directory git cannot read is never known clean.
+        let lane = root.join(".multiverse/worktrees").join(task);
+        std::fs::create_dir_all(&lane).unwrap();
+        assert_eq!(held(Some(&listed("done"))), 1, "not known clean");
+        std::fs::remove_dir_all(&lane).unwrap();
+        assert_eq!(held(Some(&listed("done"))), 0, "settled");
+        assert_eq!(held(Some(&HashMap::new())), 0, "pane gone");
+        assert_eq!(held(None), 0, "no listing");
+
+        // The name was reissued: the working pane is the new dispatch's.
+        std::fs::write(
+            &log_path,
+            format!("{log}{}", log.replace("eeeeee", "ffffff")),
+        )
+        .unwrap();
+        assert_eq!(held(Some(&listed("working"))), 1, "reissued name");
+
+        // With no status file a lane counts whether or not it is listed.
+        std::fs::write(&log_path, &log).unwrap();
+        std::fs::remove_file(task_dir.join("status")).unwrap();
+        assert_eq!(held(Some(&HashMap::new())), 1, "no status file");
+        assert_eq!(held(None), 1, "no status file, no listing");
     }
 
     #[test]
@@ -20354,7 +20484,12 @@ review_scope = "repo"
                 .map(|h| usize::from(h.join().unwrap()))
                 .sum::<usize>();
             assert_eq!(admitted, 1, "{placement}");
-            assert_eq!(project_worker_lanes(&project).unwrap(), 1, "{placement}");
+            let config = load_config(Some(config_path.to_str().unwrap())).unwrap();
+            assert_eq!(
+                project_worker_lanes(&project, &config, None).unwrap(),
+                1,
+                "{placement}"
+            );
         }
         drop(guard);
     }
@@ -20687,8 +20822,9 @@ printf '%s' '{"result":{"agents":[]}}'"#,
                 1,
                 "{placement}{seats}"
             );
+            let config = load_config(Some(config_path.to_str().unwrap())).unwrap();
             assert_eq!(
-                project_worker_lanes(&project).unwrap(),
+                project_worker_lanes(&project, &config, None).unwrap(),
                 1,
                 "{placement}{seats}"
             );
@@ -20762,10 +20898,11 @@ printf '%s' '{"result":{"agents":[]}}'"#,
             .map(|h| usize::from(h.join().unwrap()))
             .sum::<usize>();
         assert_eq!(admitted, 1);
+        let config = load_config(Some(config_path.to_str().unwrap())).unwrap();
         assert_eq!(
             projects
                 .iter()
-                .map(|p| project_worker_lanes(p).unwrap())
+                .map(|p| project_worker_lanes(p, &config, None).unwrap())
                 .sum::<u32>(),
             1
         );

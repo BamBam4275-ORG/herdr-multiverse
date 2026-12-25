@@ -768,6 +768,86 @@ fn own_queue_tickets_wait_for_their_own_queue_not_fleet_room() {
     assert!(waiting(&sandbox).is_empty());
 }
 
+/// Card 20261225-b-cca716: `local`'s one own-queue lane wrote its status but
+/// is still working, so the reconcile ahead of the drain leaves it
+/// unrecorded. The ticket must wait, whether `max_lanes` or `seat_caps` is
+/// what the lane fills. Revert: count only tasks with no status file in
+/// `worker_lanes` and the drain starts a second lane.
+#[test]
+fn an_own_queue_with_a_finishing_lane_starts_nothing_until_it_settles() {
+    for (placement, full) in [
+        (
+            "queue = \"own\"\nmax_lanes = 1\nseat = \"seat-a\"",
+            "own queue local 1/1",
+        ),
+        (
+            "queue = \"own\"\nmax_lanes = 3\nseat = \"seat-a\"\nseat_caps = { seat-a = 1 }",
+            "project cap 1, 1 open in this project",
+        ),
+    ] {
+        let sandbox = Sandbox::new();
+        // Only a full `max_lanes` parks a dispatch, so enqueue against that.
+        configure(
+            &sandbox,
+            4,
+            "",
+            "queue = \"own\"\nmax_lanes = 1\nseat = \"seat-a\"",
+        );
+        let finishing = "20261208-scout-eeeee1";
+        let agent = "local-scou-eeeee1";
+        running_lane(&sandbox.project, "local", finishing, agent);
+        let workspace = sandbox.herdr(&[
+            "workspace",
+            "create",
+            "--label",
+            "finishing",
+            "--cwd",
+            sandbox.root.to_str().unwrap(),
+        ]);
+        let workspace: Value = serde_json::from_slice(&workspace.stdout).unwrap();
+        let pane = workspace["result"]["root_pane"]["pane_id"]
+            .as_str()
+            .unwrap();
+        sandbox.herdr(&["agent", "start", agent, "--pane", pane, "--kind", "codex"]);
+        set_listed_agents_status(&sandbox, "working");
+        let mut log = routing_log(&sandbox.project);
+        log.push_str(&format!(
+            "{}\tevent=started\ttask={finishing}\tpane={pane}\n",
+            mv_core::time::now_stamp()
+        ));
+        fs::write(sandbox.project.join(".multiverse/routing.log"), log).unwrap();
+        let task = queued_task(&scout(&sandbox, "Inspect the local project"));
+        configure(&sandbox, 4, "", placement);
+
+        let task_dir = sandbox.project.join(".multiverse/tasks").join(finishing);
+        fs::create_dir_all(&task_dir).unwrap();
+        fs::write(task_dir.join("result.md"), "# Result\nDone.\n").unwrap();
+        fs::write(task_dir.join("status"), "done\n").unwrap();
+        let output = reconcile(&sandbox);
+        let text = stdout(&output);
+        assert!(started_pane(&sandbox.project, &task).is_none(), "{text}");
+        assert_eq!(waiting(&sandbox).as_slice(), std::slice::from_ref(&task));
+        let skips = telemetry_for(&sandbox, &task, "skip");
+        assert!(
+            skips.iter().any(|line| line["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains(full))),
+            "{placement}: {skips:?}"
+        );
+
+        // The lane settles, so its own-queue lane is free.
+        set_listed_agents_status(&sandbox, "done");
+        let output = reconcile(&sandbox);
+        assert!(
+            started_pane(&sandbox.project, &task).is_some(),
+            "{}\n{}",
+            stdout(&output),
+            stderr(&output)
+        );
+        assert!(waiting(&sandbox).is_empty());
+    }
+}
+
 /// Revert: skip `queue.lock` around the start (or re-plan from a snapshot
 /// read before the lock) and both drains start a ticket into the one slot.
 ///

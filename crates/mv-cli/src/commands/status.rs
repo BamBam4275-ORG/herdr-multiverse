@@ -969,27 +969,16 @@ fn build_from_histories(
             }
             distinct
         });
-    let counts = agents.map(|live| {
-        let mut statuses = HashMap::new();
-        let mut working = HashMap::new();
-        for agent in live {
-            for key in [&agent.name, &agent.pane_id]
-                .into_iter()
-                .filter(|key| !key.is_empty())
-            {
-                statuses.insert(key.clone(), agent.status.clone());
-                if agent.status == "working" {
-                    working.insert(key.clone(), agent.status.clone());
-                }
-            }
-        }
+    let statuses = agents.map(listed_statuses);
+    let counts = agents.zip(statuses.as_ref()).map(|(live, statuses)| {
+        let working = listed_statuses(live.iter().filter(|agent| agent.status == "working"));
         WorkerCounts {
             live: super::dispatch::fleet_worker_count_from_tagged(
                 config,
                 task_histories.iter().flat_map(|(root, tasks)| {
                     tasks.iter().map(move |task| (root.as_path(), task, true))
                 }),
-                Some(&statuses),
+                Some(statuses),
             ),
             working: super::dispatch::fleet_worker_count_from_tagged(
                 config,
@@ -1039,7 +1028,7 @@ fn build_from_histories(
             halt: halt(state_dir),
             heavy_slots: heavy_slots(config, state_dir, now),
             grants: grants(state_dir, now),
-            own_queues: own_queues(config, histories),
+            own_queues: own_queues(config, statuses.as_ref(), histories),
             dispatch_queue: dispatch_queue(state_dir, telemetry_events, now),
             degraded: fleet_degraded(&gauge, &telemetry),
         },
@@ -1052,6 +1041,21 @@ fn build_from_histories(
         },
         blocked: agents.map(|live| blocked(config, state_dir, live, now, read_pane, histories)),
     }
+}
+
+/// Each listed agent's status, keyed by name and by pane id, the way
+/// [`super::dispatch::live_status_for_task`] looks a task up.
+fn listed_statuses<'a>(agents: impl IntoIterator<Item = &'a LiveAgent>) -> HashMap<String, String> {
+    let mut statuses = HashMap::new();
+    for agent in agents {
+        for key in [&agent.name, &agent.pane_id]
+            .into_iter()
+            .filter(|key| !key.is_empty())
+        {
+            statuses.insert(key.clone(), agent.status.clone());
+        }
+    }
+    statuses
 }
 
 fn rfc3339_z(instant: OffsetDateTime) -> String {
@@ -1671,6 +1675,7 @@ fn projects_from_histories(
     histories: &Histories,
 ) -> Vec<ProjectStatus> {
     let view = projects_in_declaration_order(config);
+    let statuses = agents.map(listed_statuses);
     let (cycling, parked) = cycling_and_parked(config, &view, agents);
     let mut owed: HashMap<String, u32> = HashMap::new();
     let folds = view
@@ -1686,7 +1691,7 @@ fn projects_from_histories(
     view.iter()
         .map(|project| {
             let mut status = project_status(project, agents, &cycling, &parked, &owed, histories);
-            fill_placement(config, project, &mut status, histories);
+            fill_placement(config, project, &mut status, statuses.as_ref(), histories);
             status
         })
         .collect()
@@ -1743,6 +1748,7 @@ fn fill_placement(
     config: &Config,
     project: &Project,
     status: &mut ProjectStatus,
+    live_statuses: Option<&HashMap<String, String>>,
     histories: &Histories,
 ) {
     let placement = config.placement(&project.name);
@@ -1759,7 +1765,8 @@ fn fill_placement(
         Some(Vec::new())
     } else {
         project_tasks(project, histories).map(|tasks| {
-            let lanes = super::dispatch::project_seat_lanes(config, &tasks);
+            let root = Path::new(project.path.value().unwrap_or(""));
+            let lanes = super::dispatch::project_seat_lanes(root, config, &tasks, live_statuses);
             seats
                 .iter()
                 .map(|seat| ProjectSeatLanes {
@@ -1842,7 +1849,11 @@ fn dispatch_queue(
 }
 
 /// §4c `fleet.own_queues`, in declaration order.
-fn own_queues(config: &Config, histories: &Histories) -> Vec<OwnQueue> {
+fn own_queues(
+    config: &Config,
+    live_statuses: Option<&HashMap<String, String>>,
+    histories: &Histories,
+) -> Vec<OwnQueue> {
     projects_in_declaration_order(config)
         .iter()
         .filter_map(|project| {
@@ -1853,7 +1864,10 @@ fn own_queues(config: &Config, histories: &Histories) -> Vec<OwnQueue> {
             } else {
                 Some(
                     project_tasks(project, histories)
-                        .map(|tasks| super::dispatch::worker_lane_count(&tasks))
+                        .map(|tasks| {
+                            let root = Path::new(project.path.value().unwrap_or(""));
+                            super::dispatch::worker_lane_count(root, config, &tasks, live_statuses)
+                        })
                         .unwrap_or(0),
                 )
             };
