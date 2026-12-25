@@ -7,7 +7,8 @@
 //! Set MV_FAKE_HERDR_CALLS to a disposable JSONL path to log every argv,
 //! including failed calls, and serialize logged transactions across processes.
 //! Set MV_FAKE_HERDR_COMMAND_KIND for an arbitrary command-routed wrapper.
-//! Bare codex/native Codex arguments are detected; other routes default to claude.
+//! Bare codex/native Codex arguments are detected, in the script itself or in
+//! the `launch.sh` it sources; other routes default to claude.
 //!
 //! `script queue-text --file <path>` is a test-only hook: it queues pane
 //! text that the next `agent start` / `agent rename` will stamp instead of
@@ -819,8 +820,10 @@ impl State {
         }
         self.sequence += 1;
         let kind = env::var("MV_FAKE_HERDR_COMMAND_KIND").unwrap_or_else(|_| {
+            let sourced = sourced_script(script).unwrap_or_default();
             if script
                 .split_whitespace()
+                .chain(sourced.split_whitespace())
                 .any(|word| matches!(word.trim_matches(['\'', '"']), "codex" | "--no-daemon"))
             {
                 "codex".into()
@@ -1326,6 +1329,14 @@ fn options(
         return Err("--focus and --no-focus are mutually exclusive".into());
     }
     Ok(opts)
+}
+
+/// The contents of the file a `cd <dir> && . '<file>'` script sources —
+/// dispatch's `launch.sh` route, whose typed line never names the vendor.
+fn sourced_script(script: &str) -> Option<String> {
+    let (_, sourced) = script.split_once("&& . ")?;
+    let quoted = sourced.strip_prefix('\'')?.strip_suffix('\'')?;
+    fs::read_to_string(quoted.replace("'\"'\"'", "'")).ok()
 }
 
 fn brief_path(prompt: &str) -> Option<PathBuf> {
@@ -2049,6 +2060,30 @@ mod tests {
             .rename_agent(&[pane.clone(), "recovered-nexus".into()])
             .unwrap();
         assert_eq!(state.text[&pane], "Ready >\n› \n");
+    }
+
+    #[test]
+    fn pane_run_reads_the_vendor_from_a_sourced_launch_script() {
+        let sandbox = Sandbox::new();
+        let pane = split(&sandbox);
+        let lane = sandbox.0.join("writer's lane");
+        fs::create_dir(&lane).unwrap();
+        let launch = lane.join("launch.sh");
+        fs::write(&launch, "cd '/project' && unset A && codex '--no-daemon'\n").unwrap();
+        let quoted = launch.to_str().unwrap().replace('\'', "'\"'\"'");
+        sandbox
+            .call(&[
+                "pane",
+                "run",
+                &pane,
+                &format!("cd '/project' && . '{quoted}'"),
+            ])
+            .unwrap();
+        sandbox
+            .call(&["agent", "rename", &pane, "sourced-agent"])
+            .unwrap();
+        let agent = payload(sandbox.call(&["agent", "get", "sourced-agent"]).unwrap());
+        assert_eq!(agent["result"]["agent"]["agent"], "codex");
     }
 
     #[test]
