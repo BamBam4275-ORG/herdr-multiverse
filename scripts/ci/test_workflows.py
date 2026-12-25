@@ -487,14 +487,16 @@ jobs:
         ])
 
     def test_ci_cancels_only_superseded_pull_request_runs(self):
-        text = strip_yaml_comments((WORKFLOWS / "ci.yml").read_text())
-        self.assertRegex(
-            text,
-            r"(?m)^concurrency:\n"
-            r"  group: .+-\$\{\{ github\.event_name == 'pull_request' "
-            r"&& github\.ref \|\| github\.run_id \}\}\n"
-            r"  cancel-in-progress: true$",
-        )
+        for name in ("ci.yml", "conformance.yml"):
+            with self.subTest(workflow=name):
+                text = strip_yaml_comments((WORKFLOWS / name).read_text())
+                self.assertRegex(
+                    text,
+                    r"(?m)^concurrency:\n"
+                    r"  group: .+-\$\{\{ github\.event_name == 'pull_request' "
+                    r"&& github\.ref \|\| github\.run_id \}\}\n"
+                    r"  cancel-in-progress: true$",
+                )
 
     def test_deny_job_downloads_a_pinned_binary_and_covers_every_lockfile(self):
         text = strip_yaml_comments((WORKFLOWS / "ci.yml").read_text())
