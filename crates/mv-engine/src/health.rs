@@ -315,7 +315,7 @@ fn shell_prompt_re() -> &'static Regex {
 }
 
 /// A shell prompt with a command typed after it. A lone `>` is bash's
-/// secondary prompt only below such a line.
+/// secondary prompt only below such a line, while [`typed_command_is_open`].
 fn typed_command_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -329,6 +329,55 @@ fn typed_command_re() -> &'static Regex {
             r"|^[$%] \S",
         ))
         .expect("static regex compiles")
+    })
+}
+
+/// Whether the lowest typed command in `above` (bottom line first) still has
+/// a quote or heredoc open. A long launch line wraps, so every line from the
+/// command down is read, not only the one above the prompt.
+fn typed_command_is_open<'a>(above: impl Iterator<Item = &'a str>) -> bool {
+    let mut typed = Vec::new();
+    for line in above {
+        typed.push(line);
+        if typed_command_re().is_match(line) {
+            typed.reverse();
+            return quote_is_open(&typed.concat()) || heredoc_is_open(&typed);
+        }
+    }
+    false
+}
+
+fn quote_is_open(command: &str) -> bool {
+    let mut open: Option<char> = None;
+    let mut chars = command.chars();
+    while let Some(c) = chars.next() {
+        match (open, c) {
+            (Some(quote), _) if c == quote => open = None,
+            (None, '\'' | '"') => open = Some(c),
+            // A backslash is literal inside single quotes only.
+            (None | Some('"'), '\\') => {
+                chars.next();
+            }
+            _ => {}
+        }
+    }
+    open.is_some()
+}
+
+/// `typed` starts at the command's own line; bash prints `> ` before each
+/// line of the body.
+fn heredoc_is_open(typed: &[&str]) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r#"(?:^|[^<])<<-?\s*['"\\]?([A-Za-z_]\w*)"#).expect("static regex compiles")
+    });
+    let Some((command, body)) = typed.split_first() else {
+        return false;
+    };
+    re.captures(command).is_some_and(|found| {
+        !body
+            .iter()
+            .any(|line| line.trim_start_matches('>').trim() == &found[1])
     })
 }
 
@@ -367,9 +416,11 @@ pub fn classify_lane_screen(text: &str, kind: &str, herdr_working: bool) -> Lane
         };
     };
     if !herdr_working {
+        // Claude and Antigravity draw a lone `>` as their composer.
         let bash_continuation = last == ">"
+            && kind != "claude"
             && !crate::runner::is_antigravity_kind(kind)
-            && lines.any(|line| typed_command_re().is_match(line));
+            && typed_command_is_open(lines);
         if bash_continuation || continuation_re().is_match(last) {
             return LaneScreen::Continuation;
         }
@@ -1329,6 +1380,8 @@ mod tests {
             "agent@host project % cd x && \"codex\nquote> Read the brief",
             "agent@host project % cd x && \"codex\ncmdand dquote>",
             "agent@host:~/project$ 'codex' '-c' 'permissions={\n> ",
+            "agent@host:~/project$ 'codex' '-c'\n'permissions={ wrapped\n> ",
+            "agent@host:~/project$ cat <<'EOF'\n> one\n> ",
         ] {
             assert_eq!(
                 classify_lane_screen(text, "codex", false),
@@ -1341,6 +1394,34 @@ mod tests {
             assert_eq!(
                 classify_lane_screen("Ready\n> \n", kind, false),
                 LaneScreen::Working
+            );
+        }
+    }
+
+    #[test]
+    fn a_composer_below_the_launch_line_is_not_a_continuation() {
+        for (kind, text) in [
+            (
+                "claude",
+                "agent@host project % claude --permission-mode dontAsk\nReady\n> \n",
+            ),
+            // Claude's `>` is its composer whatever the line above looks like.
+            ("claude", "agent@host:~/project$ claude 'Read\n> \n"),
+            ("antigravity", "agent@host:~/project$ agy 'Read\n> \n"),
+            // Any other seat: the launch line is complete.
+            (
+                "codex",
+                "agent@host:~/project$ 'codex' '-c' 'a=\"b\"'\nReady\n> \n",
+            ),
+            (
+                "codex",
+                "agent@host:~/project$ cat <<EOF\n> one\n> EOF\none\n> \n",
+            ),
+        ] {
+            assert_eq!(
+                classify_lane_screen(text, kind, false),
+                LaneScreen::Working,
+                "{kind}: {text}"
             );
         }
     }

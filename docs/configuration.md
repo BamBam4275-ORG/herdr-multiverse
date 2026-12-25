@@ -603,7 +603,7 @@ never write it, so they do not count as one of the two passes.
 | A working or idle agent, or anything not recognised | none |
 | A permission, tool-approval, trust or other question prompt of Claude, Codex or Grok | `parked-on-prompt` |
 | A bare shell prompt | `dead-launch` |
-| An unfinished shell line (`quote>`, `dquote>`, or `>` below a typed command) | `dead-launch` |
+| An unfinished shell line (`quote>`, `dquote>`, or bash's `>` below a typed command with an open quote or heredoc; `>` is never counted for Claude or Antigravity, whose composer it is) | `dead-launch` |
 | Nothing at all | `dead-launch` |
 
 For a labelled lane, `sweep` sends one message from `multiverse` to the
