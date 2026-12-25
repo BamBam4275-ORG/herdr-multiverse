@@ -37,6 +37,14 @@ if [ "$HERDR" = herdr ] && [ -n "$forbid_real_herdr" ] && [ "$forbid_real_herdr"
     exit 3
 fi
 
+# This action never reaches plugin-action.sh, which warns for the others.
+BIN="$PLUGIN_ROOT/bin/multiverse"
+if [ -r "$SCRIPT_DIR/warn-version-drift.sh" ]; then
+    # shellcheck source=scripts/warn-version-drift.sh
+    . "$SCRIPT_DIR/warn-version-drift.sh"
+    warn_version_drift || :
+fi
+
 # stdin: `herdr pane list` JSON (compact or pretty). stdout: one
 # "workspace_id<TAB>pane_id" line per pane whose label is DASHBOARD_LABEL.
 # Walks the "panes" array so nested objects (scroll, agent_session) cannot

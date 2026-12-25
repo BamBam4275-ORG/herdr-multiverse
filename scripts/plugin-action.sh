@@ -48,6 +48,10 @@ esac
 # Linked checkouts skip [[build]]. Only bootstrap after config validation.
 if [ ! -x "$BIN" ]; then
     "$SCRIPT_DIR/bootstrap-plugin.sh" action
+elif [ -r "$SCRIPT_DIR/warn-version-drift.sh" ]; then
+    # shellcheck source=scripts/warn-version-drift.sh
+    . "$SCRIPT_DIR/warn-version-drift.sh"
+    warn_version_drift || :
 fi
 
 exec "$BIN" "$@"
