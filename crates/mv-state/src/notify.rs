@@ -146,14 +146,14 @@ fn lock_err(error: mv_core::lock::LockError) -> NotifyError {
 }
 
 /// `notify.py`'s `_rate_lock` (`notify.py:481-516`): one bounded, reentrant
-/// exclusive lock on `notify-state.json`'s `.lock` sibling, held across the
-/// whole decide -> save -> push -> outbox-mutation span. Reentrant per
-/// thread (`mv_core::lock::acquire`), so a caller already holding this lock
-/// (e.g. [`send`] calling [`enqueue`]) can acquire it again without
-/// self-deadlocking. Fixes `critic-engine-state.md` finding 2: `send` and
-/// `enqueue` previously ran their read-decide-write spans with no lock at
-/// all, unlike Python which holds this lock across the entire decision and
-/// outbox mutation.
+/// exclusive lock on `notify-state.json`'s `.lock` sibling, held across
+/// each decide -> save span and each outbox mutation, but never across a
+/// push: unlike Python, [`send`] releases it for the network call.
+/// Reentrant per thread (`mv_core::lock::acquire`), so a caller already
+/// holding this lock (e.g. [`send`] calling [`enqueue`]) can acquire it
+/// again without self-deadlocking. Fixes `critic-engine-state.md` finding
+/// 2: `send` and `enqueue` previously ran their read-decide-write spans
+/// with no lock at all.
 fn acquire_rate_lock(state_dir: &Path) -> Result<mv_core::lock::LockGuard, NotifyError> {
     mv_core::lock::acquire(
         &rate_lock_path(state_dir),
@@ -239,14 +239,32 @@ impl ProjectState {
         }
     }
 
-    /// Only called once a push has actually reached the network
-    /// (`notify.py:915-916`, under `if not pushed: ... return "queued"`'s
-    /// early return — the reset two lines below it is never reached on a
-    /// queued send) — not at decide time, so a send that merely decides
-    /// `Sent` but then queues on an unreachable push leaves a prior
-    /// suppression streak untouched, same as Python.
-    fn reset_suppression(&mut self) {
-        self.suppression = Some(Suppression::default());
+    /// End the suppression streak, handing it to the one send that will
+    /// report it. [`send`] gives it back through
+    /// [`Self::restore_suppression`] when its push does not reach the
+    /// network, so only a delivered push really ends a streak
+    /// (`notify.py:915-916`).
+    fn take_suppression(&mut self) -> Option<Suppression> {
+        self.suppression.replace(Suppression::default())
+    }
+
+    /// Put back a streak whose push never arrived, joined with any sends
+    /// held back while that push was running.
+    fn restore_suppression(&mut self, taken: Option<Suppression>) {
+        let later = self
+            .suppression
+            .take()
+            .filter(|streak| streak.suppressed_count > 0);
+        self.suppression = match (taken, later) {
+            (Some(mut taken), Some(later)) => {
+                taken.suppressed_count = taken
+                    .suppressed_count
+                    .saturating_add(later.suppressed_count);
+                taken.suppressed_since = taken.suppressed_since.or(later.suppressed_since);
+                Some(taken)
+            }
+            (taken, later) => taken.or(later),
+        };
     }
 }
 
@@ -1521,11 +1539,15 @@ pub struct SendResult {
 /// matching this means a retry does not get to decide twice. The original
 /// record queues behind the unreachable push either way.
 ///
-/// The whole decide -> save -> push -> outbox span runs under the rate
-/// lock (`notify.py:840-918`'s `with _rate_lock():`), not just the state
-/// read/write — two concurrent sends must not both decide against the same
-/// rate snapshot, and a push's outcome must be recorded before either can
-/// act on it again (`critic-engine-state.md` finding 2).
+/// The decide -> save span runs under the rate lock, so two concurrent
+/// sends never decide against the same rate snapshot
+/// (`critic-engine-state.md` finding 2). The push itself runs with the lock
+/// released: a push can take its transport's whole timeout, and a few slow
+/// ones in a row used to hold every other sender past the lock's own
+/// timeout, losing their alerts. A suppression streak is taken out of the
+/// state with the decision, so a concurrent send cannot report it twice. A
+/// push that fails retakes the lock to queue the record and give the streak
+/// back.
 pub fn send(
     state_dir: &Path,
     record: &QueuedNotification,
@@ -1540,43 +1562,44 @@ pub fn send(
     record.message = truncate_body(&record.message);
     let record = record;
 
-    let _guard = acquire_rate_lock(state_dir)?;
     let state_path = state_dir.join("notify-state.json");
+    let (outcome, push_record, streak) = {
+        let _guard = acquire_rate_lock(state_dir)?;
+        let mut state = NotifyState::load_or_quarantine(&state_path)?;
+        let key = record.dedup_key.as_deref().unwrap_or(&record.title);
+        let now = OffsetDateTime::now_utc();
+        let outcome = decide_and_record(&mut state, &record.project, key, priority, now);
+        // `notify.py:862-865`: the pushed body — not the one enqueued on
+        // failure or stored anywhere else — gains a "+N suppressed since
+        // HH:MMZ" suffix when a prior streak is ending.
+        let (push_record, streak) = if outcome == Outcome::Sent {
+            let push_record = suppressed_suffixed(&state, &record, now);
+            let streak = state.project_mut(&record.project).take_suppression();
+            (push_record, streak)
+        } else {
+            (record.clone(), None)
+        };
+        state.save(&state_path)?;
+        (outcome, push_record, streak)
+    };
+    if outcome != Outcome::Sent || push(&push_record) {
+        return Ok(SendResult {
+            outcome,
+            unreachable: false,
+        });
+    }
+
+    let _guard = acquire_rate_lock(state_dir)?;
+    // Queue first: the alert matters more than the streak's count.
+    enqueue(&state_dir.join("notify-outbox.jsonl"), record.clone())?;
     let mut state = NotifyState::load_or_quarantine(&state_path)?;
-    let key = record.dedup_key.as_deref().unwrap_or(&record.title);
-    let now = OffsetDateTime::now_utc();
-    let outcome = decide_and_record(&mut state, &record.project, key, priority, now);
-    if outcome != Outcome::Queued {
+    if let Some(project) = state.projects.get_mut(&record.project) {
+        project.restore_suppression(streak);
         state.save(&state_path)?;
-    }
-    // `notify.py:862-865`: the pushed body — not the one enqueued on
-    // failure or stored anywhere else — gains a "+N suppressed since
-    // HH:MMZ" suffix when a prior streak is ending.
-    let push_record = if outcome == Outcome::Sent {
-        suppressed_suffixed(&state, &record, now)
-    } else {
-        record.clone()
-    };
-    let unreachable = outcome == Outcome::Sent && !push(&push_record);
-    if outcome == Outcome::Sent && !unreachable {
-        // Confirmed delivery, not merely a decision: clears a prior
-        // suppression streak only once the push actually reached the
-        // network (`notify.py:915-918`), never on a decide that then
-        // queues behind an unreachable push.
-        state.project_mut(&record.project).reset_suppression();
-        state.save(&state_path)?;
-    }
-    let outcome = if unreachable {
-        Outcome::Queued
-    } else {
-        outcome
-    };
-    if outcome == Outcome::Queued {
-        enqueue(&state_dir.join("notify-outbox.jsonl"), record.clone())?;
     }
     Ok(SendResult {
-        outcome,
-        unreachable,
+        outcome: Outcome::Queued,
+        unreachable: true,
     })
 }
 
@@ -3024,6 +3047,102 @@ mod tests {
             pushed_message.contains("(+3 suppressed since") && pushed_message.ends_with("Z)"),
             "pushed message was {pushed_message:?}"
         );
+    }
+
+    #[test]
+    fn send_releases_the_rate_lock_while_the_push_runs() {
+        let dir = mv_core::test_support::private_tempdir();
+        let root = dir.path().to_path_buf();
+        let mut acquired = false;
+        let result = send(
+            &root,
+            &sample("demo-app", "disk-low"),
+            Priority::Normal,
+            &mut |_| {
+                // Held locks are per thread, so only another thread contends.
+                let path = rate_lock_path(&root);
+                acquired = std::thread::spawn(move || {
+                    mv_core::lock::acquire(&path, "test", Duration::from_secs(5)).is_ok()
+                })
+                .join()
+                .unwrap();
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(result.outcome, Outcome::Sent);
+        assert!(acquired, "another sender must get the lock during a push");
+    }
+
+    #[test]
+    fn a_failed_push_gives_back_the_suppression_streak_it_took() {
+        let dir = mv_core::test_support::private_tempdir();
+        let root = dir.path().to_path_buf();
+        let state_path = root.join("notify-state.json");
+        let first = sample("demo-app", "disk-low");
+        send(&root, &first, Priority::Normal, &mut |_| true).unwrap();
+        for _ in 0..2 {
+            send(&root, &first, Priority::Normal, &mut |_| true).unwrap();
+        }
+        let since = NotifyState::load(&state_path).unwrap().projects["demo-app"]
+            .suppressed_since()
+            .map(str::to_owned);
+        assert!(since.is_some());
+
+        let failing = sample("demo-app", "disk-low-2");
+        let result = send(&root, &failing, Priority::Normal, &mut |_| {
+            // Held back while the push is running.
+            let held_back = send(&root, &first, Priority::Normal, &mut |_| true).unwrap();
+            assert_eq!(held_back.outcome, Outcome::Suppressed);
+            false
+        })
+        .unwrap();
+        assert_eq!(result.outcome, Outcome::Queued);
+        assert!(result.unreachable);
+
+        let state = NotifyState::load(&state_path).unwrap();
+        let project = &state.projects["demo-app"];
+        assert_eq!(project.suppressed_count(), 3);
+        assert_eq!(project.suppressed_since().map(str::to_owned), since);
+        assert_eq!(
+            load_outbox(&root.join("notify-outbox.jsonl")).unwrap(),
+            vec![failing]
+        );
+    }
+
+    #[test]
+    fn a_send_during_another_push_does_not_report_the_same_streak_again() {
+        let dir = mv_core::test_support::private_tempdir();
+        let root = dir.path().to_path_buf();
+        let first = sample("demo-app", "disk-low");
+        for _ in 0..3 {
+            send(&root, &first, Priority::Normal, &mut |_| true).unwrap();
+        }
+
+        let mut outer = String::new();
+        let mut inner = String::new();
+        send(
+            &root,
+            &sample("demo-app", "disk-low-2"),
+            Priority::Normal,
+            &mut |pushed| {
+                outer = pushed.message.clone();
+                send(
+                    &root,
+                    &sample("demo-app", "disk-low-3"),
+                    Priority::Normal,
+                    &mut |pushed| {
+                        inner = pushed.message.clone();
+                        true
+                    },
+                )
+                .unwrap();
+                true
+            },
+        )
+        .unwrap();
+        assert!(outer.contains("(+2 suppressed since"), "{outer:?}");
+        assert_eq!(inner, "body");
     }
 
     #[test]
