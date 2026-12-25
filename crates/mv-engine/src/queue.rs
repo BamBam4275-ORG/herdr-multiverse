@@ -1168,7 +1168,7 @@ pub fn status_view(
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
-    use std::sync::{mpsc, Arc, Mutex};
+    use std::sync::{mpsc, Arc, Condvar, Mutex};
 
     use super::*;
 
@@ -2186,27 +2186,18 @@ mod tests {
         assert_eq!(host.survey_locks_free, [true; 7]);
     }
 
-    /// One of `drains` drains over a shared fleet with room for `cap`
-    /// tickets. `surveyed` holds each drain's first survey open until all
-    /// have one.
+    /// One of two drains over a shared fleet with room for every ticket.
+    /// `surveyed` holds each drain's first survey open until both have one.
     struct RacingHost {
-        drains: usize,
-        cap: usize,
         surveyed: Arc<Mutex<usize>>,
         met: bool,
         fleet: Arc<Mutex<Vec<String>>>,
-        /// Calls to [`DrainHost::begin_round`].
-        listings: usize,
     }
 
     impl DrainHost for RacingHost {
         type Reserved = ();
         type Started = ();
         fn blocked(&mut self) -> Option<String> {
-            None
-        }
-        fn begin_round(&mut self) -> Option<String> {
-            self.listings += 1;
             None
         }
         fn already_started(&mut self, ticket: &Ticket) -> Result<bool, String> {
@@ -2225,22 +2216,13 @@ mod tests {
                 self.met = true;
                 *self.surveyed.lock().unwrap() += 1;
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-                while *self.surveyed.lock().unwrap() < self.drains
-                    && std::time::Instant::now() < deadline
-                {
+                while *self.surveyed.lock().unwrap() < 2 && std::time::Instant::now() < deadline {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
             }
-            self.fleet.lock().unwrap().len() >= self.cap
+            false
         }
-        /// Counts, waits, then records, so two starts that overlap can both
-        /// take the last seat.
         fn start(&mut self, ticket: &Ticket) -> StartOutcome<()> {
-            let running = self.fleet.lock().unwrap().len();
-            if running >= self.cap {
-                return StartOutcome::Skip(WORKERS_FULL.to_string());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
             self.fleet.lock().unwrap().push(ticket.task_id.clone());
             StartOutcome::Reserved(())
         }
@@ -2271,12 +2253,9 @@ mod tests {
             .map(|_| {
                 let store = store.clone();
                 let mut host = RacingHost {
-                    drains: 2,
-                    cap: usize::MAX,
                     surveyed: Arc::clone(&surveyed),
                     met: false,
                     fleet: Arc::clone(&fleet),
-                    listings: 0,
                 };
                 std::thread::spawn(move || drain(&store, settings(), &mut host).unwrap())
             })
@@ -2317,69 +2296,224 @@ mod tests {
         );
     }
 
-    /// Card `20261225-b-51b546`: twelve drains over one queue all end, each
-    /// after at most two listings per round, and together start exactly what
-    /// the fleet has room for, oldest first. Revert: list again whenever the
-    /// queue changed and a drain lists once per ticket the others start;
-    /// start outside the locks and the fleet goes over its cap.
+    /// Runs drains over one queue in a fixed interleaving. Only the drain
+    /// with the turn runs, and it hands the turn on between each survey and
+    /// the locks, once the ticket the next drain is about to start is gone.
+    struct Relay {
+        store: QueueStore,
+        /// Tickets started, oldest first.
+        fleet: Mutex<Vec<String>>,
+        cap: usize,
+        turns: Mutex<Turns>,
+        passed: Condvar,
+    }
+
+    struct Turns {
+        /// The drains still running. The front one has the turn.
+        order: VecDeque<usize>,
+        /// What each waiting drain's survey picked.
+        picks: Vec<Option<String>>,
+    }
+
+    impl Relay {
+        /// Wait for drain `id`'s turn. Bounded, so a drain that panics
+        /// during its own turn fails the others instead of hanging them.
+        fn wait(&self, id: usize) {
+            let (_turns, waited) = self
+                .passed
+                .wait_timeout_while(
+                    self.turns.lock().unwrap(),
+                    std::time::Duration::from_secs(60),
+                    |turns| turns.order.front() != Some(&id),
+                )
+                .unwrap();
+            assert!(!waited.timed_out(), "drain {id} never got its turn");
+        }
+
+        /// Drain `id` has surveyed and picked `pick`: let every other drain
+        /// take a turn before it goes on to the locks.
+        fn pass(&self, id: usize, pick: Option<String>) {
+            {
+                let mut turns = self.turns.lock().unwrap();
+                turns.order.rotate_left(1);
+                turns.picks[id] = pick;
+                self.overtake(&mut turns);
+            }
+            self.wait(id);
+        }
+
+        /// The drain with the turn has ended.
+        fn leave(&self) {
+            let mut turns = self.turns.lock().unwrap();
+            turns.order.pop_front();
+            self.overtake(&mut turns);
+        }
+
+        /// Give the turn to the front drain with its pick gone: started by
+        /// a drain that ran since its survey, or else removed here.
+        fn overtake(&self, turns: &mut Turns) {
+            if let Some(&next) = turns.order.front() {
+                if let Some(pick) = turns.picks[next].take() {
+                    self.store.cancel(&pick).unwrap();
+                }
+            }
+            self.passed.notify_all();
+        }
+    }
+
+    /// The most listings one round may make: its own, and one more after a
+    /// stale pick.
+    const ROUND_LISTINGS: usize = 2;
+
+    /// Drain `id` of a [`Relay`].
+    struct RelayHost {
+        id: usize,
+        relay: Arc<Relay>,
+        /// The first ready ticket of the survey under way.
+        pick: Option<String>,
+        /// Calls to [`DrainHost::begin_round`] in each round.
+        listings: Vec<usize>,
+        /// Surveys whose pick was gone before this drain took the locks.
+        overtaken: usize,
+        /// Whether the drain locks were free at each [`DrainHost::start`].
+        start_locks_free: Vec<bool>,
+    }
+
+    impl DrainHost for RelayHost {
+        type Reserved = ();
+        type Started = ();
+        fn blocked(&mut self) -> Option<String> {
+            None
+        }
+        /// Ends a round that lists too often, so a drain that would go on
+        /// listing fails the test instead of hanging it.
+        fn begin_round(&mut self) -> Option<String> {
+            let listings = self.listings.last_mut().unwrap();
+            *listings += 1;
+            (*listings > ROUND_LISTINGS).then(|| format!("listing {listings} of one round"))
+        }
+        fn already_started(&mut self, ticket: &Ticket) -> Result<bool, String> {
+            Ok(self.relay.fleet.lock().unwrap().contains(&ticket.task_id))
+        }
+        fn probe(&mut self, ticket: &Ticket) -> Probe {
+            // One project, so the oldest ready ticket is the one picked.
+            self.pick.get_or_insert_with(|| ticket.task_id.clone());
+            Probe::Ready
+        }
+        fn fleet_workers(&mut self, _: &str) -> u32 {
+            0
+        }
+        /// The last question of a survey.
+        fn at_fleet_capacity(&mut self) -> bool {
+            let full = self.relay.fleet.lock().unwrap().len() >= self.relay.cap;
+            let pick = self.pick.take().filter(|_| !full);
+            // No other drain is running, so locks that are held are this
+            // drain's own, and nothing can overtake this survey.
+            if locks_are_free(self.relay.store.state_dir()) {
+                self.overtaken += usize::from(pick.is_some());
+                self.relay.pass(self.id, pick);
+            }
+            full
+        }
+        /// Refuses nothing, so a start made on a stale count shows.
+        fn start(&mut self, ticket: &Ticket) -> StartOutcome<()> {
+            self.start_locks_free
+                .push(locks_are_free(self.relay.store.state_dir()));
+            self.relay
+                .fleet
+                .lock()
+                .unwrap()
+                .push(ticket.task_id.clone());
+            self.listings.push(0);
+            StartOutcome::Reserved(())
+        }
+        fn launch(&mut self, _: &Ticket, (): ()) -> Result<(), String> {
+            Ok(())
+        }
+        fn finish(&mut self, (): ()) -> Result<String, String> {
+            Ok("prompted".to_string())
+        }
+    }
+
+    /// Card `20261225-b-51b546`: in every round of every drain, the ticket
+    /// it picked is gone before it takes the locks. Each drain still ends,
+    /// within [`ROUND_LISTINGS`] per round, and together they start exactly
+    /// what the fleet has room for, oldest first. Revert: list again, with
+    /// no lock held, whenever the queue changed, and every drain is still in
+    /// its first round at its third listing; start the next ticket on the
+    /// stale survey's counts and the fleet goes over its cap.
     #[test]
     fn many_concurrent_drains_end_in_bounded_rounds_without_over_admission() {
-        const DRAINS: usize = 12;
+        const DRAINS: usize = 4;
         const CAP: usize = 8;
         let dir = mv_core::test_support::private_tempdir();
         let store = QueueStore::new(dir.path());
-        let tasks: Vec<String> = (0..24)
+        let tasks: Vec<String> = (0..16)
             .map(|n| format!("20261225-builder-{n:06x}"))
             .collect();
         for task in &tasks {
             queued(&store, task, "alpha", "fleet");
         }
-        let surveyed = Arc::new(Mutex::new(0));
-        let fleet = Arc::new(Mutex::new(Vec::new()));
-        let (done, ended) = mpsc::channel();
-        for _ in 0..DRAINS {
-            let store = store.clone();
-            let done = done.clone();
-            let mut host = RacingHost {
-                drains: DRAINS,
-                cap: CAP,
-                surveyed: Arc::clone(&surveyed),
-                met: false,
-                fleet: Arc::clone(&fleet),
-                listings: 0,
-            };
-            std::thread::spawn(move || {
-                let report = drain(&store, settings(), &mut host);
-                done.send((report, host.listings)).unwrap();
-            });
-        }
-        // Not joined: a drain that never ends fails here instead.
+        let relay = Arc::new(Relay {
+            store: store.clone(),
+            fleet: Mutex::new(Vec::new()),
+            cap: CAP,
+            turns: Mutex::new(Turns {
+                order: (0..DRAINS).collect(),
+                picks: vec![None; DRAINS],
+            }),
+            passed: Condvar::new(),
+        });
         let drains: Vec<_> = (0..DRAINS)
-            .map(|_| {
-                let (report, listings) = ended
-                    .recv_timeout(std::time::Duration::from_secs(60))
-                    .expect("a drain never ended");
-                (report.unwrap(), listings)
+            .map(|id| {
+                let store = store.clone();
+                let relay = Arc::clone(&relay);
+                std::thread::spawn(move || {
+                    let mut host = RelayHost {
+                        id,
+                        relay: Arc::clone(&relay),
+                        pick: None,
+                        listings: vec![0],
+                        overtaken: 0,
+                        start_locks_free: Vec::new(),
+                    };
+                    relay.wait(id);
+                    let report = drain(&store, settings(), &mut host);
+                    relay.leave();
+                    (report.unwrap(), host)
+                })
             })
             .collect();
+        let drains: Vec<_> = drains
+            .into_iter()
+            .map(|drain| drain.join().unwrap())
+            .collect();
 
-        for (report, listings) in &drains {
-            // Every round but the last starts a ticket, and lists once, plus
-            // once more under the locks if its pick was stale.
-            let rounds = report.started.len() + 1;
-            assert!(*listings <= 2 * rounds, "{listings} listings: {report:?}");
+        for (report, host) in &drains {
+            let listings = &host.listings;
+            assert!(
+                listings.iter().all(|count| *count <= ROUND_LISTINGS),
+                "{listings:?} listings: {report:?}"
+            );
+            assert_eq!(report.blocked, None, "{report:?}");
+            // The turns are even, and every start followed a lost pick.
+            assert_eq!(report.started.len(), CAP / DRAINS, "{report:?}");
+            assert!(host.overtaken >= report.started.len(), "{report:?}");
+            assert_eq!(host.start_locks_free, [false; CAP / DRAINS]);
             assert!(report.dropped.is_empty(), "{report:?}");
             assert!(report.warnings.is_empty(), "{report:?}");
         }
-        assert_eq!(*fleet.lock().unwrap(), tasks[..CAP]);
+        // The first ticket was removed under the first drain's first pick.
+        // Every later pick was lost to another drain's start.
+        assert_eq!(*relay.fleet.lock().unwrap(), tasks[1..=CAP]);
         let mut reported: Vec<_> = drains
             .iter()
             .flat_map(|(report, _)| &report.started)
             .map(|start| start.task_id.clone())
             .collect();
         reported.sort();
-        assert_eq!(reported, tasks[..CAP]);
-        assert_eq!(waiting(&store), tasks[CAP..]);
+        assert_eq!(reported, tasks[1..=CAP]);
+        assert_eq!(waiting(&store), tasks[CAP + 1..]);
     }
 
     /// Card `20261225-b-51b546`: the queue changes after every survey, but
