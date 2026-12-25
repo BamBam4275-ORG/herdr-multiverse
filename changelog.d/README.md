@@ -35,9 +35,9 @@ two spaces, no blank line between bullets within one fragment:
 Fragments collect in filename order — stable, independent of directory
 listing order — and are appended after any text already under that
 section's heading in `[Unreleased]`; a heading that doesn't exist yet is
-created in Keep a Changelog order. Existing `[Unreleased]` text is never
-reordered or rewritten, only appended to. Collecting with no fragments
-present is a no-op.
+created in Keep a Changelog order. Existing `[Unreleased]` headings keep the
+order they are in, whatever it is; only a repeated heading is folded into the
+first one of that name. Collecting with no fragments present is a no-op.
 
 Run this before moving `[Unreleased]` into a dated version section at
 release time, so that step sees the full accumulated text.
