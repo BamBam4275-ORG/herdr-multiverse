@@ -88,9 +88,9 @@ on them.
 
 CI runs on standard GitHub-hosted runners (`ubuntu-latest` for Linux jobs,
 `macos-latest` for darwin jobs) on push to `main` and on pull requests
-(plus `workflow_dispatch`). A `v*` tag starts only `release.yml`, which does
-not check that CI passed for the tagged commit. There is no
-`pull_request_target` trigger. Every job has
+(plus `workflow_dispatch`). A `v*` tag starts only `release.yml`, which
+builds nothing until CI and conformance have passed for the tagged commit
+and that commit is on `main`. There is no `pull_request_target` trigger. Every job has
 `if: github.repository == 'BamBam4275-ORG/herdr-multiverse'` so scheduled and
 release jobs do not run on forks. Linux jobs use `runs-on: ubuntu-latest`;
 darwin jobs use `runs-on: macos-latest`. Jobs set `CARGO_BUILD_JOBS: 4`,
@@ -156,6 +156,16 @@ tags.
   publish. It cross-checks `${GITHUB_REF_NAME#v}` against both
   `Cargo.toml`'s workspace version and `herdr-plugin.toml`'s version
   field and fails the run if any of the three disagree (`ubuntu-latest`).
+  It then runs `scripts/ci/verify-release-commit.sh <commit>` (`actions:
+  read`, full-history checkout), which blocks the release unless the tagged
+  commit is on `main` and the newest `ci.yml` run and the newest
+  `conformance.yml` run for that exact commit both succeeded. Only `push`
+  and `workflow_dispatch` runs count; a pull request run tests a merge
+  commit. Unfinished runs are polled every 30 seconds for up to 45 minutes.
+  A red run blocks at once, a run that has not appeared after about 5
+  minutes blocks, and so does the time limit. Each case ends with a
+  `release blocked:` error naming the workflow. See
+  [when the release is blocked](#when-the-release-is-blocked).
   `build-linux` cross-compiles `x86_64-unknown-linux-gnu` and
   `aarch64-unknown-linux-gnu` via `scripts/build.sh <target>` on
   `ubuntu-latest`. The aarch64 Linux leg installs
@@ -275,9 +285,11 @@ for installer behavior, configuration, and scan ranges.
    ```
 
    The tag push starts `.github/workflows/release.yml`, which checks
-   versions, builds the platform archives, attests them, and publishes
-   the GitHub Release with assets and `SHA256SUMS`. Wait for it to finish
-   before installing from the tag. Both pushes use the same ancestry,
+   versions, waits up to 45 minutes for CI and conformance to pass on the
+   tagged commit, builds the platform archives, attests them, and publishes
+   the GitHub Release with assets and `SHA256SUMS`. Tag the commit that was
+   the tip of the push to `main`: GitHub starts CI only for that one. Wait
+   for the release to finish before installing from the tag. Both pushes use the same ancestry,
    gitleaks, and optional project gate checks.
 5. Reinstall the plugin from the published tag, then update any symlink or
    `PATH` entry that points at its installed binary with an atomic rename.
@@ -287,6 +299,24 @@ for installer behavior, configuration, and scan ranges.
 
 The release tag marks the source commit in this repository. A separate
 public clone and a `v<version>-source` marker are no longer used.
+
+### When the release is blocked
+
+`verify-version` prints `release blocked:` and the reason. Nothing has been
+built or published at that point.
+
+- **A run is red**: if the failure was not the code (a job cancelled
+  without a runner, for example), get that CI or conformance run green by
+  rerunning its failed jobs, then rerun the failed jobs of the Release run.
+  If the code is at fault, fix it on `main` and release a new version.
+- **A run is missing**: start it on the tag with
+  `gh workflow run ci.yml --ref vX.Y.Z` (or `conformance.yml`), then rerun
+  the failed jobs of the Release run.
+- **Timed out**: wait for the named run to finish, then rerun the failed
+  jobs of the Release run.
+- **Not on `main`**: push the commit to `main` and wait for its runs, then
+  rerun the failed jobs of the Release run. If it does not belong on
+  `main`, delete the tag.
 
 ## 6. Manual / GitHub settings
 

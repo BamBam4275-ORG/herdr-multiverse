@@ -6,6 +6,9 @@ workflow names a self-hosted runner, uses a runner label outside the
 standard free set, uses pull_request_target, names a classic escape
 event, has a job without the repository guard, uses a runs-on
 expression, or if Dependabot's weekly grouped updates drift from policy.
+Also checks that release.yml gates every build on
+scripts/ci/verify-release-commit.sh, and drives that script with a fake `gh`
+and a throwaway git repository (needs git and jq; no network).
 Dependabot checks use the checked-in block layout and flow lists, also
 without a YAML library; validate YAML syntax separately when editing it.
 
@@ -18,9 +21,14 @@ line, or a pull_request_target trigger encoded in a JSON workflow_call
 input.
 """
 
+import json
+import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
 
 
@@ -28,6 +36,7 @@ REPO = Path(__file__).resolve().parents[2]
 WORKFLOWS = REPO / ".github/workflows"
 DEPENDABOT = REPO / ".github/dependabot.yml"
 CHECKLIST = REPO / "docs/release/publishing-checklist.md"
+RELEASE_GATE = REPO / "scripts/ci/verify-release-commit.sh"
 
 ALLOWED_EVENTS = frozenset({"push", "workflow_dispatch", "pull_request"})
 REPO_GUARD = "github.repository == 'BamBam4275-ORG/herdr-multiverse'"
@@ -574,6 +583,200 @@ jobs:
                 if SELF_HOSTED_RE.search(line):
                     failures.append(f"{rel}:{lineno}: {line.strip()}")
         self.assertEqual(failures, [], "\n".join(failures))
+
+    def test_release_is_gated_on_main_ci_and_conformance(self):
+        text = strip_yaml_comments((WORKFLOWS / "release.yml").read_text())
+        jobs = {job_id: body for job_id, _, body in collect_jobs(text)}
+        gate = jobs["verify-version"]
+        self.assertRegex(gate, r"(?m)^    permissions:\n      actions: read\n      contents: read$")
+        # A shallow clone has no origin/main to compare the tag with.
+        self.assertRegex(gate, r"(?m)^          fetch-depth: 0$")
+        self.assertIn(
+            "        env:\n"
+            "          GH_TOKEN: ${{ github.token }}\n"
+            "        run: scripts/ci/verify-release-commit.sh "
+            "\"$(git rev-parse 'HEAD^{commit}')\"\n",
+            gate,
+        )
+        self.assertNotIn("continue-on-error", text)
+        # Nothing may start, directly or through its needs, without the gate.
+        # Only the rerun hook runs after a failure (always()).
+        for job_id, body in jobs.items():
+            if job_id in ("verify-version", "runnerless-rerun"):
+                continue
+            with self.subTest(job=job_id):
+                needs = re.search(r"(?m)^    needs: (.+)$", body)
+                self.assertIsNotNone(needs, "job does not wait for the gate")
+                upstream = _split_flow_sequence(needs.group(1))
+                self.assertTrue({"verify-version", "build-linux"} & set(upstream), upstream)
+                self.assertNotRegex(body, r"(?m)^    if: .*(always|failure|cancelled)\(\)")
+
+    def test_release_gate_reports_its_own_timeout(self):
+        """The job must outlive the script's polling, or GitHub cancels it
+        without the message naming what was missing."""
+        script = RELEASE_GATE.read_text()
+        seconds, limit = (
+            int(re.search(rf"\$\{{{name}:-(\d+)\}}", script).group(1))
+            for name in ("MV_RELEASE_POLL_SECONDS", "MV_RELEASE_POLL_LIMIT")
+        )
+        text = strip_yaml_comments((WORKFLOWS / "release.yml").read_text())
+        gate = {job_id: body for job_id, _, body in collect_jobs(text)}["verify-version"]
+        timeout = int(re.search(r"(?m)^    timeout-minutes: (\d+)$", gate).group(1))
+        self.assertGreaterEqual(timeout, seconds * limit / 60 + 10)
+
+
+FAKE_GH = r"""#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_GH_DIR/calls.log"
+[ "$1" = api ] || { echo "fake gh: unexpected $*" >&2; exit 9; }
+name=${2#*/actions/workflows/}
+name=${name%%/*}
+n=$(($(cat "$FAKE_GH_DIR/$name.count" 2>/dev/null || echo 0) + 1))
+echo "$n" > "$FAKE_GH_DIR/$name.count"
+[ -f "$FAKE_GH_DIR/$name.$n" ] || n=last
+cat "$FAKE_GH_DIR/$name.$n"
+"""
+
+
+@unittest.skipUnless(shutil.which("jq") and shutil.which("git"), "needs jq and git")
+class ReleaseGateTests(unittest.TestCase):
+    """verify-release-commit.sh against canned run lists."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="release-gate-test-"))
+        self.addCleanup(shutil.rmtree, self.tmp)
+        bindir = self.tmp / "bin"
+        bindir.mkdir()
+        gh = bindir / "gh"
+        gh.write_text(FAKE_GH)
+        gh.chmod(0o755)
+        self.fake = self.tmp / "fake"
+        self.fake.mkdir()
+        self.clone = self.tmp / "clone"
+        self.clone.mkdir()
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        self.env.update(
+            PATH=f"{bindir}{os.pathsep}{os.environ['PATH']}",
+            FAKE_GH_DIR=str(self.fake),
+            GITHUB_REPOSITORY="owner/repo",
+            GIT_CONFIG_GLOBAL=os.devnull,
+            GIT_CONFIG_NOSYSTEM="1",
+            GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
+            GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid",
+            MV_RELEASE_POLL_SECONDS="0",
+            MV_RELEASE_POLL_LIMIT="4",
+            MV_RELEASE_MISSING_POLLS="2",
+        )
+        self.git("init", "-q")
+        tree = self.git("mktree")
+        self.sha = self.git("commit-tree", tree, "-m", "release")
+        tip = self.git("commit-tree", tree, "-p", self.sha, "-m", "later")
+        self.stray = self.git("commit-tree", tree, "-p", self.sha, "-m", "stray")
+        self.git("update-ref", "refs/remotes/origin/main", tip)
+        self.serve("ci.yml", self.run_entry())
+        self.serve("conformance.yml", self.run_entry())
+
+    def git(self, *args):
+        return subprocess.run(["git", *args], cwd=self.clone, env=self.env, input="",
+                              capture_output=True, text=True, check=True).stdout.strip()
+
+    def run_entry(self, conclusion="success", status="completed", event="push", run_id=7, sha=None):
+        return {"id": run_id, "head_sha": sha or self.sha, "event": event, "status": status,
+                "conclusion": conclusion, "html_url": f"https://example.invalid/runs/{run_id}"}
+
+    def serve(self, workflow, *runs, poll="last"):
+        (self.fake / f"{workflow}.{poll}").write_text(json.dumps({"workflow_runs": runs}))
+
+    def gate(self, commit=None):
+        return subprocess.run(["sh", str(RELEASE_GATE), self.sha if commit is None else commit],
+                              cwd=self.clone, env=self.env, capture_output=True, text=True, check=False)
+
+    def calls(self):
+        log = self.fake / "calls.log"
+        return log.read_text().splitlines() if log.exists() else []
+
+    def assert_blocked(self, proc, *needles):
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        for needle in ("::error::release blocked: ", *needles):
+            self.assertIn(needle, proc.stdout)
+
+    def assert_passed(self, proc):
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn(f"CI and conformance passed for {self.sha}", proc.stdout)
+
+    def test_green_commit_on_main_passes(self):
+        self.assert_passed(self.gate())
+        self.assertEqual(self.calls(), [
+            f"api repos/owner/repo/actions/workflows/{name}/runs?head_sha={self.sha}&per_page=100"
+            for name in ("ci.yml", "conformance.yml")
+        ])
+
+    def test_commit_off_main_blocks_without_polling(self):
+        self.assert_blocked(self.gate(self.stray), f"{self.stray} is not on main")
+        self.assertEqual(self.calls(), [])
+
+    def test_unfinished_run_is_polled_until_green(self):
+        self.serve("ci.yml", self.run_entry(None, "queued"), poll=1)
+        self.serve("ci.yml", self.run_entry(None, "in_progress"), poll=2)
+        proc = self.gate()
+        self.assert_passed(proc)
+        self.assertIn("poll 3/4: ci.yml: success", proc.stdout)
+
+    def test_red_run_of_either_workflow_blocks_at_once(self):
+        for workflow in ("ci.yml", "conformance.yml"):
+            for conclusion in ("failure", "cancelled", "timed_out", "skipped"):
+                with self.subTest(workflow=workflow, conclusion=conclusion):
+                    self.serve(workflow, self.run_entry(conclusion))
+                    proc = self.gate()
+                    self.assert_blocked(proc, f"{workflow} did not pass for {self.sha}: {conclusion} https://")
+                    self.assertNotIn("poll 2/", proc.stdout)
+            self.serve(workflow, self.run_entry())
+
+    def test_missing_run_blocks_after_the_grace_polls(self):
+        self.serve("conformance.yml")
+        proc = self.gate()
+        self.assert_blocked(proc, f"conformance.yml has no push or workflow_dispatch run for {self.sha}")
+        self.assertIn("poll 2/4", proc.stdout)
+        self.assertNotIn("poll 3/4", proc.stdout)
+
+    def test_run_that_appears_late_passes(self):
+        self.serve("ci.yml", poll=1)
+        self.assert_passed(self.gate())
+
+    def test_pull_request_and_other_commit_runs_do_not_count(self):
+        for entry in (self.run_entry(event="pull_request"), self.run_entry(sha=self.stray)):
+            with self.subTest(entry=entry):
+                self.serve("ci.yml", entry)
+                self.assert_blocked(self.gate(), "ci.yml has no push or workflow_dispatch run")
+
+    def test_newest_run_decides(self):
+        old_red = self.run_entry("failure", run_id=7)
+        new_green = self.run_entry(event="workflow_dispatch", run_id=8)
+        self.serve("ci.yml", old_red, new_green)
+        self.assert_passed(self.gate())
+        self.serve("ci.yml", self.run_entry(run_id=7), self.run_entry("failure", run_id=8))
+        self.assert_blocked(self.gate(), "ci.yml did not pass", "/runs/8")
+
+    def test_time_limit_blocks_and_names_what_is_unfinished(self):
+        self.serve("ci.yml", self.run_entry(None, "in_progress"))
+        proc = self.gate()
+        self.assert_blocked(proc, "timed out after 4 polls", "ci.yml (pending in_progress https://")
+        self.assertNotIn("poll 5/", proc.stdout)
+
+    def test_api_errors_are_retried_then_block(self):
+        (self.fake / "ci.yml.1").write_text("not json")
+        self.assert_passed(self.gate())
+        (self.fake / "ci.yml.last").unlink()
+        self.assert_blocked(self.gate(), "timed out after 4 polls", "ci.yml (error)")
+
+    def test_bad_arguments_and_missing_main_exit_2(self):
+        for commit in ("", "v1.2.3", self.sha[:12], self.sha.upper() + "G"):
+            with self.subTest(commit=commit):
+                self.assertEqual(self.gate(commit).returncode, 2)
+        self.git("update-ref", "-d", "refs/remotes/origin/main")
+        proc = self.gate()
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("cannot compare", proc.stderr)
+        self.assertEqual(self.calls(), [])
 
 
 if __name__ == "__main__":

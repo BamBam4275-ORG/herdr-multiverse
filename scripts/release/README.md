@@ -52,8 +52,12 @@ messages. Keep its command and deny list outside the repository.
    ```
 
    The tag push starts the Release workflow in `.github/workflows/release.yml`.
-   It checks versions, builds the platform archives, and publishes the
-   GitHub Release. Wait for publication before installing from the tag.
+   It checks versions, waits up to 45 minutes for CI and conformance to pass
+   on the tagged commit, builds the platform archives, and publishes the
+   GitHub Release. It stops before building if either run is red, missing, or
+   late, or if the commit is not on `main`; see
+   [When the release is blocked](../../docs/release/publishing-checklist.md#when-the-release-is-blocked).
+   Wait for publication before installing from the tag.
 
 4. After publication, install that tag on the operator Mac with one
    idempotent command (see [Post-release local install](#post-release-local-install)):
