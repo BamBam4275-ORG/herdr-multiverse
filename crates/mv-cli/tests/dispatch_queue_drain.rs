@@ -467,6 +467,74 @@ fn a_head_at_its_project_ceiling_leaves_the_slot_to_another_project() {
     assert_eq!(waiting(&sandbox), [local]);
 }
 
+/// Card 20261225-b-7005f3: `local` runs two lanes at `max_slots = 2`, and
+/// one already wrote its status but is still working, so the reconcile
+/// ahead of the drain leaves it unrecorded. Fleet slots are free, yet the
+/// ticket must wait. Revert: free a project slot on the status file alone
+/// in `live_project_open` and the drain starts a third lane.
+#[test]
+fn a_project_at_its_ceiling_with_a_finishing_lane_starts_nothing_until_it_settles() {
+    let sandbox = Sandbox::new();
+    configure(&sandbox, 4, "", "max_slots = 2");
+    running_lane(
+        &sandbox.project,
+        "local",
+        "20261208-scout-eeeee0",
+        "local-scou-eeeee0",
+    );
+    let finishing = "20261208-scout-eeeee1";
+    let agent = "local-scou-eeeee1";
+    running_lane(&sandbox.project, "local", finishing, agent);
+    let workspace = sandbox.herdr(&[
+        "workspace",
+        "create",
+        "--label",
+        "finishing",
+        "--cwd",
+        sandbox.root.to_str().unwrap(),
+    ]);
+    let workspace: Value = serde_json::from_slice(&workspace.stdout).unwrap();
+    let pane = workspace["result"]["root_pane"]["pane_id"]
+        .as_str()
+        .unwrap();
+    sandbox.herdr(&["agent", "start", agent, "--pane", pane, "--kind", "codex"]);
+    set_listed_agents_status(&sandbox, "working");
+    let mut log = routing_log(&sandbox.project);
+    log.push_str(&format!(
+        "{}\tevent=started\ttask={finishing}\tpane={pane}\n",
+        mv_core::time::now_stamp()
+    ));
+    fs::write(sandbox.project.join(".multiverse/routing.log"), log).unwrap();
+    let task = queued_task(&scout(&sandbox, "Inspect the local project"));
+
+    let task_dir = sandbox.project.join(".multiverse/tasks").join(finishing);
+    fs::create_dir_all(&task_dir).unwrap();
+    fs::write(task_dir.join("result.md"), "# Result\nDone.\n").unwrap();
+    fs::write(task_dir.join("status"), "done\n").unwrap();
+    let output = reconcile(&sandbox);
+    let text = stdout(&output);
+    assert!(started_pane(&sandbox.project, &task).is_none(), "{text}");
+    assert_eq!(waiting(&sandbox).as_slice(), std::slice::from_ref(&task));
+    let skips = telemetry_for(&sandbox, &task, "skip");
+    assert!(
+        skips.iter().any(|line| line["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("its ceiling is 2"))),
+        "{skips:?}"
+    );
+
+    // The lane settles, so its slot is free.
+    set_listed_agents_status(&sandbox, "done");
+    let output = reconcile(&sandbox);
+    assert!(
+        started_pane(&sandbox.project, &task).is_some(),
+        "{}\n{}",
+        stdout(&output),
+        stderr(&output)
+    );
+    assert!(waiting(&sandbox).is_empty());
+}
+
 /// Card 20261219-b-fffec3: the drain is fleet-wide, so a reconcile run
 /// inside `shared` also walks `local`'s ticket, which yields its slot.
 /// That skip must not print as `shared`'s own: revert the scope fold and
