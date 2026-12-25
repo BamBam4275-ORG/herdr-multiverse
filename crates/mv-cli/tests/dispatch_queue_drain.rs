@@ -1420,6 +1420,113 @@ fn a_tickets_own_unrecorded_leftovers_do_not_refuse_it() {
     assert!(waiting(&sandbox).is_empty());
 }
 
+/// A queued Builder ticket whose earlier start died between `prepare` and
+/// `record_dispatch`: its fresh lane holds the state marker, the `--input`
+/// copy, the launch id and the frozen brief, and nothing is recorded.
+/// Returns the ticket's task id and that lane.
+fn crashed_writer_start(sandbox: &Sandbox) -> (String, PathBuf) {
+    configure(sandbox, 1, "", "");
+    ignore_task_state(sandbox);
+    fill_fleet(sandbox, 1);
+    let input = sandbox.root.join("notes.md");
+    fs::write(&input, "notes\n").unwrap();
+    let task = queued_task(&dispatch(
+        sandbox,
+        &[
+            "Build the local feature",
+            "--role",
+            "builder",
+            "--input",
+            input.to_str().unwrap(),
+            "--yes",
+        ],
+    ));
+    let lane = mv_state::worktrees::Worktrees::new(&sandbox.project)
+        .unwrap()
+        .create(&task, "HEAD")
+        .unwrap()
+        .path;
+    let inputs = lane.join(".multiverse/inputs").join(&task);
+    fs::create_dir_all(&inputs).unwrap();
+    fs::copy(&input, inputs.join("notes.md")).unwrap();
+    let task_dir = lane.join(".multiverse/tasks").join(&task);
+    fs::create_dir_all(&task_dir).unwrap();
+    mv_state::tasks::write_launch_id(&task_dir).unwrap();
+    fs::copy(
+        queue_dir(sandbox).join("briefs").join(format!("{task}.md")),
+        task_dir.join("brief.md"),
+    )
+    .unwrap();
+    free_fleet(sandbox);
+    (task, lane)
+}
+
+/// Finding C3: revert the pre-start discard to an empty scaffold and the
+/// crashed lane's own marker reads as uncommitted changes, so the ticket
+/// is skipped on every drain.
+#[test]
+fn a_crashed_writer_start_does_not_strand_its_ticket() {
+    let sandbox = Sandbox::new();
+    let (task, lane) = crashed_writer_start(&sandbox);
+    let old_id = mv_state::tasks::read_launch_id(&lane.join(".multiverse/tasks").join(&task));
+    assert!(old_id.is_some());
+
+    let output = reconcile(&sandbox);
+    let text = stdout(&output);
+    assert!(
+        text.contains(&format!("queue: started {task} for local")),
+        "{text}\n{}",
+        stderr(&output)
+    );
+    assert!(started_pane(&sandbox.project, &task).is_some(), "{text}");
+    assert_ne!(
+        mv_state::tasks::read_launch_id(&lane.join(".multiverse/tasks").join(&task)),
+        old_id,
+        "the ticket starts in a fresh lane"
+    );
+    assert!(!routing_log(&sandbox.project).contains(&format!("task={task}-2")));
+    assert!(waiting(&sandbox).is_empty());
+}
+
+/// Finding C3's limit: only what the crashed start itself wrote is exempt.
+/// Exempt by path instead of by bytes and the edited file is destroyed.
+#[test]
+fn a_crashed_writer_lane_with_other_content_is_kept() {
+    for changed in ["marker", "brief", "input", "other"] {
+        let sandbox = Sandbox::new();
+        let (task, lane) = crashed_writer_start(&sandbox);
+        let state = lane.join(".multiverse");
+        let path = match changed {
+            "marker" => state.join(".gitignore"),
+            "brief" => state.join("tasks").join(&task).join("brief.md"),
+            "input" => state.join("inputs").join(&task).join("notes.md"),
+            _ => state.join("tasks").join(&task).join("result.md"),
+        };
+        fs::write(&path, "*\nsomeone's own words\n").unwrap();
+
+        let output = reconcile(&sandbox);
+        let text = stdout(&output);
+        assert!(
+            text.contains(&format!(
+                "queue: still queued {task} for local (leftovers of an earlier start:"
+            )),
+            "{changed}: {text}\n{}",
+            stderr(&output)
+        );
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "*\nsomeone's own words\n",
+            "{changed}"
+        );
+        assert_eq!(
+            waiting(&sandbox).as_slice(),
+            std::slice::from_ref(&task),
+            "{changed}"
+        );
+        assert!(started_pane(&sandbox.project, &task).is_none(), "{text}");
+    }
+}
+
 /// Exercise both queue cleanup decisions with a log that cannot be read.
 /// A directory at the log path fails even for users that ignore file modes.
 fn unreadable_routing_log_keeps_queue_artifacts(into: bool, after_brief: bool) {

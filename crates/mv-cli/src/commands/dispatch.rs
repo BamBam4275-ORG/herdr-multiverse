@@ -5697,6 +5697,16 @@ fn routing_log_records_start(
         }))
 }
 
+/// The self-ignoring marker `Worktrees::create` writes into a fresh lane,
+/// relative to that lane, and its exact bytes. Keep in sync with
+/// `mv_state::worktrees::ensure_state_dir`.
+const LANE_STATE_MARKER: &str = ".multiverse/.gitignore";
+const LANE_STATE_MARKER_BYTES: &[u8] = b"# Multiverse's own artifacts. Not the project's.\n*\n\n\
+# ...except the one file a human writes: this project's own role\n\
+# chains (OPEN-QUESTIONS.md Q18). A routing decision that cannot be\n\
+# committed is one that vanishes with the checkout.\n\
+!roster.toml\n";
+
 /// Remove what an unrecorded start of a drained ticket left under the
 /// ticket's own id: a reader's task directory, an `--into` lane's task and
 /// input directories for it, or the fresh writer lane `prepare` created,
@@ -5788,8 +5798,9 @@ fn discard_unrecorded_leftovers(
 
 /// Whether `lane` has any changes except unchanged, untracked files this
 /// attempt wrote. Include ignored files: a project's `.gitignore` must not
-/// hide unrelated task state from a forced worktree removal. Older queue
-/// attempts have no in-memory ownership evidence, so exempt nothing.
+/// hide unrelated task state from a forced worktree removal. An earlier,
+/// crashed start of a queue ticket left no in-memory ownership evidence;
+/// [`RealDispatchStore::crashed_start_scaffold`] rebuilds it.
 fn lane_has_uncommitted_changes(
     lane: &Path,
     scaffold: &BTreeMap<PathBuf, Vec<u8>>,
@@ -6228,7 +6239,7 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
                     &project_root,
                     &ticket.task_id,
                     into.as_deref(),
-                    &BTreeMap::new(),
+                    &store.crashed_start_scaffold(),
                 ) {
                     release_drain_trial(&mut store);
                     return StartOutcome::Skip(format!("leftovers of an earlier start: {reason}"));
@@ -7265,6 +7276,61 @@ impl RealDispatchStore {
         ) {
             eprintln!("warning: dispatch: {task_id} left leftovers: {reason}");
         }
+    }
+
+    /// `brief` with the task results it cites listed in it, and those
+    /// results as they stand now.
+    fn with_cited_results(&self, brief: String) -> (String, Vec<CitedResult>) {
+        let ids = cited_task_ids(&self.task_text, &[&self.task_id, &self.task_id_base]);
+        let cited = resolve_cited_results(&self.project_root, &ids);
+        let brief = match cited_results_section(&self.task_id, &cited) {
+            Some(section) => splice_cited_results(&brief, &section),
+            None => brief,
+        };
+        (brief, cited)
+    }
+
+    /// The files an earlier start of this queue ticket can have written into
+    /// its own fresh lane before it died, between `prepare` and
+    /// `record_dispatch`: the state marker, the `--input` copies, the launch
+    /// id, the frozen brief, and the cited results. Contents are re-derived
+    /// from the ticket and the originals, never read back from the lane, so
+    /// a file that differs still counts as someone's work. The launch id is
+    /// random: only one [`mv_state::tasks::read_launch_id`] accepts is
+    /// listed.
+    fn crashed_start_scaffold(&self) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut scaffold = BTreeMap::from([(
+            PathBuf::from(LANE_STATE_MARKER),
+            LANE_STATE_MARKER_BYTES.to_vec(),
+        )]);
+        let inputs = Path::new(".multiverse/inputs").join(&self.task_id);
+        for raw in &self.inputs {
+            let source = Path::new(raw);
+            // A queued request names its inputs by absolute path. One that
+            // is gone or unreadable proves nothing about its copy.
+            if let (Some(name), Ok(bytes)) = (source.file_name(), std::fs::read(source)) {
+                scaffold.insert(inputs.join(name), bytes);
+            }
+        }
+        let task = Path::new(".multiverse/tasks").join(&self.task_id);
+        let lane = self
+            .project_root
+            .join(".multiverse/worktrees")
+            .join(&self.task_id);
+        if let Some(id) = mv_state::tasks::read_launch_id(&lane.join(&task)) {
+            scaffold.insert(task.join(mv_state::tasks::LAUNCH_ID_FILE), id.into_bytes());
+        }
+        if let Some(frozen) = &self.frozen_brief {
+            let (brief, cited) = self.with_cited_results(frozen.clone());
+            scaffold.insert(task.join("brief.md"), brief.into_bytes());
+            for entry in cited {
+                let name = entry.copy_name();
+                if let CitedOutcome::Copied { bytes, .. } = entry.outcome {
+                    scaffold.insert(task.join("cited").join(name), bytes);
+                }
+            }
+        }
+        scaffold
     }
 
     /// Leftovers a previous dispatch of `candidate` left behind, even when
@@ -8566,16 +8632,10 @@ impl DispatchStore for RealDispatchStore {
             if self.into.is_none() {
                 // `Worktrees::create` also writes this self-ignoring marker.
                 // Match its generated bytes, never a snapshot of whatever
-                // a checkout hook may have left there (keep in sync with
-                // mv_state::worktrees::ensure_state_dir).
+                // a checkout hook may have left there.
                 self.unrecorded_scaffold.insert(
-                    PathBuf::from(".multiverse/.gitignore"),
-                    b"# Multiverse's own artifacts. Not the project's.\n*\n\n\
-# ...except the one file a human writes: this project's own role\n\
-# chains (OPEN-QUESTIONS.md Q18). A routing decision that cannot be\n\
-# committed is one that vanishes with the checkout.\n\
-!roster.toml\n"
-                        .to_vec(),
+                    PathBuf::from(LANE_STATE_MARKER),
+                    LANE_STATE_MARKER_BYTES.to_vec(),
                 );
             }
             self.branch = lane.branch;
@@ -8758,12 +8818,8 @@ impl DispatchStore for RealDispatchStore {
         // actual launch — a queued ticket's frozen brief and an `--into`
         // round included — under the project lock, after the task id is
         // final. `record_dispatch` writes the copies.
-        let ids = cited_task_ids(&self.task_text, &[&self.task_id, &self.task_id_base]);
-        self.cited = resolve_cited_results(&self.project_root, &ids);
-        let brief = match cited_results_section(&self.task_id, &self.cited) {
-            Some(section) => splice_cited_results(&brief, &section),
-            None => brief,
-        };
+        let (brief, cited) = self.with_cited_results(brief);
+        self.cited = cited;
 
         Ok(PreparedLaunch {
             project_root: self.project_root.clone(),

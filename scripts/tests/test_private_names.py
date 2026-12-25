@@ -48,11 +48,11 @@ class CheckPrivateNamesTests(unittest.TestCase):
         path.write_text("\n".join(lines) + "\n")
         return path
 
-    def run_check(self, deny_list):
-        """Run check-private-names.sh against the fixture repo with
-        MV_PRIVATE_NAMES pointed at `deny_list`."""
+    def run_check(self, deny_list, *objects):
+        """Run check-private-names.sh against the fixture repo, or only the
+        given object ids, with MV_PRIVATE_NAMES pointed at `deny_list`."""
         return subprocess.run(
-            ["sh", str(SCRIPT)],
+            ["sh", str(SCRIPT), *objects],
             cwd=self.repo,
             env={"MV_PRIVATE_NAMES": str(deny_list), "PATH": "/usr/bin:/bin:/usr/local/bin"},
             text=True,
@@ -80,6 +80,36 @@ class CheckPrivateNamesTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn("check-private-names", result.stderr)
         self.assertIn("git grep failed", result.stderr)
+
+    def test_object_operands_check_those_trees_and_messages(self):
+        """With object ids the named commits are checked, not the checkout;
+        an invalid ERE still exits 2."""
+        def git(*args):
+            return subprocess.run(
+                ["git", "-C", str(self.repo), "-c", "user.name=Test",
+                 "-c", "user.email=test@example.invalid",
+                 "-c", "commit.gpgsign=false", *args],
+                check=True, capture_output=True, text=True,
+            ).stdout.strip()
+
+        git("commit", "-q", "-m", "tree hit")
+        tree_hit = git("rev-parse", "HEAD")
+        (self.repo / "note.txt").write_text("clean\n")
+        git("commit", "-q", "-a", "-m", "clean")
+        clean = git("rev-parse", "HEAD")
+        git("commit", "-q", "--allow-empty", "-m", f"about {NAME}")
+        message_hit = git("rev-parse", "HEAD")
+        (self.repo / "note.txt").write_text(f"{NAME}\n")
+        for objects, code in (
+            ([clean], 0),
+            ([clean, tree_hit], 1),
+            ([message_hit], 1),
+        ):
+            with self.subTest(objects=objects):
+                result = self.run_check(self.deny_list(NAME), *objects)
+                self.assertEqual(result.returncode, code, result.stderr)
+        result = self.run_check(self.deny_list(INVALID_ERE), clean)
+        self.assertEqual(result.returncode, 2, result.stderr)
 
     def test_missing_deny_list_skips(self):
         """MV_PRIVATE_NAMES pointing at a nonexistent file skips the check."""
