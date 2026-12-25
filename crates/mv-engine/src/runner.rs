@@ -421,11 +421,30 @@ pub struct Dispatched {
     pub baseline_seq: u64,
     pub warnings: Vec<String>,
     /// Wall-clock time this run's brief was written — [`wait_for_result`]'s
-    /// staleness floor. Mirrors Python's `_status_predates_run`
-    /// (`tasks.py:811-839`): a status file older than this run's own start
-    /// is a leftover from a previous occupant of this task id, never this
-    /// run's own result (`critic-history-compat.md` finding 6).
+    /// staleness floor when the task directory is no longer `own_dir`.
+    /// Mirrors Python's `_status_predates_run` (`tasks.py:811-839`): a
+    /// status file older than this run's own start is a leftover from a
+    /// previous occupant of this task id, never this run's own result
+    /// (`critic-history-compat.md` finding 6).
     pub started_at: SystemTime,
+    own_dir: OwnTaskDir,
+}
+
+/// The task directory [`write_brief`] created exclusively for this run.
+/// Holding it open keeps its inode from being reused, so a directory that
+/// later matches it by device and inode is the same one.
+#[derive(Debug)]
+struct OwnTaskDir(File);
+
+impl OwnTaskDir {
+    fn is_at(&self, path: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+
+        match (self.0.metadata(), fs::metadata(path)) {
+            (Ok(own), Ok(found)) => own.dev() == found.dev() && own.ino() == found.ino(),
+            _ => false,
+        }
+    }
 }
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
@@ -511,7 +530,7 @@ fn task_dir(launch: &PreparedLaunch) -> PathBuf {
 /// Fresh task directories prevent accidental overwrite on redispatch. The
 /// store must rebind collisions while holding its project lock. Fsync the
 /// brief and its directory before any pane or prompt can observe it.
-fn write_brief(launch: &PreparedLaunch) -> Result<PathBuf, RunnerError> {
+fn write_brief(launch: &PreparedLaunch) -> Result<(PathBuf, OwnTaskDir), RunnerError> {
     let state = launch.cwd.join(".multiverse");
     let tasks = state.join("tasks");
     for path in [&state, &tasks] {
@@ -543,11 +562,12 @@ fn write_brief(launch: &PreparedLaunch) -> Result<PathBuf, RunnerError> {
         .open(&brief)?;
     file.write_all(launch.brief.as_bytes())?;
     file.sync_all()?;
-    File::open(&directory)?.sync_all()?;
+    let own_dir = File::open(&directory)?;
+    own_dir.sync_all()?;
     File::open(&tasks)?.sync_all()?;
     File::open(&state)?.sync_all()?;
     File::open(&launch.cwd)?.sync_all()?;
-    Ok(brief)
+    Ok((brief, OwnTaskDir(own_dir)))
 }
 
 /// Card `20261124-b-258fad`: the command route's full launch line —
@@ -3481,6 +3501,7 @@ pub struct StartedDispatch {
     pane: String,
     brief: PathBuf,
     started_at: SystemTime,
+    own_dir: OwnTaskDir,
     /// Where the dispatch's pane was placed, kept so a never-started
     /// retry ([`prompt_dispatch`]) can place its fresh pane the same way.
     placement: PanePlacement,
@@ -3608,12 +3629,12 @@ pub fn reserve_dispatch_at(
             store.recheck_admission()?;
         }
         let started_at = SystemTime::now();
-        let (mut launch, brief) = {
+        let (mut launch, brief, own_dir) = {
             let _project = store.lock_project()?;
             let launch = store.prepare()?;
             validate(&launch)?;
-            let brief = write_brief(&launch)?;
-            (launch, brief)
+            let (brief, own_dir) = write_brief(&launch)?;
+            (launch, brief, own_dir)
         };
         launch
             .environment
@@ -3658,6 +3679,7 @@ pub fn reserve_dispatch_at(
             pane,
             brief,
             started_at,
+            own_dir,
             placement: placement.clone(),
             workspace: owned_workspace.clone(),
         }))
@@ -4142,6 +4164,7 @@ pub fn prompt_dispatch(
         pane,
         brief,
         started_at,
+        own_dir,
         placement,
         workspace,
     } = started;
@@ -4183,6 +4206,7 @@ pub fn prompt_dispatch(
             baseline_seq,
             warnings: Vec::new(),
             started_at,
+            own_dir,
         };
         deliver_prompt(herdr, &task, &brief, timing)?;
         // The prompt landing is what "started" means (finding 4; Python's
@@ -4637,7 +4661,21 @@ pub fn wait_for_result(
 }
 
 fn wait_status(task: &Dispatched) -> Option<crate::gateway::TaskStatus> {
-    mv_state::tasks::read_status_since(&task_dir(&task.launch).join("status"), task.started_at)
+    mv_state::tasks::read_status_since(&task_dir(&task.launch).join("status"), status_floor(task))
+}
+
+/// The oldest mtime a status file may carry and still be this run's.
+///
+/// The run's own task directory started empty, so any status in it is this
+/// run's whatever its mtime says: a host clock can step back by seconds
+/// between the start and the write. A directory that has since taken its
+/// place may hold an earlier run's files, and there only the mtime tells.
+fn status_floor(task: &Dispatched) -> SystemTime {
+    if task.own_dir.is_at(&task_dir(&task.launch)) {
+        SystemTime::UNIX_EPOCH
+    } else {
+        task.started_at
+    }
 }
 
 /// Why [`wait_for_result`] came back with no usable status.
@@ -4645,7 +4683,8 @@ fn wait_status(task: &Dispatched) -> Option<crate::gateway::TaskStatus> {
 pub enum NoStatusReason {
     /// No status file.
     Missing,
-    /// A status file older than this run's own start.
+    /// A status file older than this run's own start, in a task directory
+    /// other than the one this run created.
     Stale,
     /// A status file that is unreadable or holds none of the three terminal
     /// values.
@@ -4662,7 +4701,7 @@ pub fn no_status_reason(task: &Dispatched) -> NoStatusReason {
     use mv_state::tasks::StatusRead;
 
     let path = task_dir(&task.launch).join("status");
-    if mv_state::tasks::status_predates_run(&path, task.started_at) {
+    if mv_state::tasks::status_predates_run(&path, status_floor(task)) {
         return NoStatusReason::Stale;
     }
     match mv_state::tasks::read_status_verbose(&path) {
@@ -9175,39 +9214,83 @@ mod tests {
     }
 
     #[test]
-    fn a_status_file_older_than_this_run_s_start_is_not_mistaken_for_this_run_s_result() {
+    fn dispatch_refuses_a_leftover_task_dir_and_leaves_its_status_alone() {
+        // Revert mutation: let write_brief accept an existing task directory.
         let (_sandbox, mut store, mut fake) = fixture();
-        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
-        let status_path = task_dir(&task.launch).join("status");
-        let result_path = task_dir(&task.launch).join("result.md");
-        // The fake agent's own prompt handler already wrote a fresh "done" +
-        // result.md during dispatch (see fake-herdr's prompt handling); this
-        // simulates a stale pair left over from a previous occupant of the
-        // same task id by backdating the status file's mtime to before the
-        // run even started — same-id redispatch must not inherit it.
-        fs::write(&status_path, "done\n").unwrap();
-        fs::write(&result_path, "stale result from a previous run\n").unwrap();
-        let before_start = task.started_at - Duration::from_secs(10);
+        let leftover = task_dir(&store.launch);
+        fs::create_dir_all(&leftover).unwrap();
+        fs::write(leftover.join("status"), "done\n").unwrap();
+        assert!(dispatch(&mut store, &mut fake, "w52:p1", &timing()).is_err());
+        assert_eq!(
+            fs::read_to_string(leftover.join("status")).unwrap(),
+            "done\n"
+        );
+        assert!(!leftover.join("brief.md").exists());
+    }
+
+    fn set_status_mtime(task: &Dispatched, modified: SystemTime) {
         File::options()
             .write(true)
-            .open(&status_path)
+            .open(task_dir(&task.launch).join("status"))
             .unwrap()
-            .set_modified(before_start)
+            .set_modified(modified)
             .unwrap();
+    }
+
+    /// Puts another directory where this run's task directory was, the way
+    /// a removed and recreated one would look.
+    fn replace_task_dir(task: &Dispatched) {
+        let dir = task_dir(&task.launch);
+        fs::rename(&dir, dir.with_file_name("moved-away")).unwrap();
+        fs::create_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_status_stamped_before_the_start_in_this_run_s_own_task_dir_is_accepted() {
+        // Revert mutation: make status_floor always return started_at.
+        let (_sandbox, mut store, mut fake) = fixture();
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        let dir = task_dir(&task.launch);
+        fs::write(dir.join("result.md"), "findings\n").unwrap();
+        for (text, status) in [
+            ("done\n", crate::gateway::TaskStatus::Done),
+            ("blocked\n", crate::gateway::TaskStatus::Blocked),
+            ("failed\n", crate::gateway::TaskStatus::Failed),
+        ] {
+            fs::write(dir.join("status"), text).unwrap();
+            set_status_mtime(&task, task.started_at - Duration::from_secs(10));
+            assert_eq!(
+                wait_for_result(&mut fake, &task, Duration::ZERO, Duration::ZERO).unwrap(),
+                (Some(status), AgentState::Done),
+                "a clock step back must not drop this run's own status"
+            );
+            assert_eq!(no_status_reason(&task), NoStatusReason::NotAccepted);
+        }
+    }
+
+    #[test]
+    fn a_status_file_older_than_this_run_s_start_is_not_mistaken_for_this_run_s_result() {
+        // Revert mutation: make status_floor always return UNIX_EPOCH.
+        let (_sandbox, mut store, mut fake) = fixture();
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        // The task directory is no longer the one this run created, so it
+        // may hold a previous occupant's status/result pair, and only the
+        // mtime can tell.
+        replace_task_dir(&task);
+        let dir = task_dir(&task.launch);
+        fs::write(dir.join("status"), "done\n").unwrap();
+        fs::write(dir.join("result.md"), "stale result from a previous run\n").unwrap();
+        set_status_mtime(&task, task.started_at - Duration::from_secs(10));
         assert_eq!(
             wait_for_result(&mut fake, &task, Duration::ZERO, Duration::ZERO).unwrap(),
             (None, AgentState::Done),
             "a status file older than this run's start is not this run's Done; Herdr's settled state is still kept"
         );
+        assert_eq!(no_status_reason(&task), NoStatusReason::Stale);
 
         // A status file written at or after the run's own start is this
         // run's own result and must be honored.
-        File::options()
-            .write(true)
-            .open(&status_path)
-            .unwrap()
-            .set_modified(task.started_at)
-            .unwrap();
+        set_status_mtime(&task, task.started_at);
         assert_eq!(
             wait_for_result(&mut fake, &task, Duration::ZERO, Duration::ZERO).unwrap(),
             (Some(crate::gateway::TaskStatus::Done), AgentState::Done)
@@ -9235,12 +9318,12 @@ mod tests {
         fs::write(&status_path, b"\xff\xfe").unwrap();
         assert_eq!(no_status_reason(&task), NoStatusReason::Unrecognized);
 
-        File::options()
-            .write(true)
-            .open(&status_path)
-            .unwrap()
-            .set_modified(task.started_at - Duration::from_secs(10))
-            .unwrap();
+        set_status_mtime(&task, task.started_at - Duration::from_secs(10));
+        assert_eq!(no_status_reason(&task), NoStatusReason::Unrecognized);
+
+        replace_task_dir(&task);
+        fs::write(&status_path, "done\n").unwrap();
+        set_status_mtime(&task, task.started_at - Duration::from_secs(10));
         assert_eq!(no_status_reason(&task), NoStatusReason::Stale);
 
         fs::remove_file(&status_path).unwrap();
