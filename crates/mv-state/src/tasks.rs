@@ -11,11 +11,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::process::{Output, Stdio};
 use std::time::Duration;
 
+use mv_core::proc::{self, Capture, GroupChild, Limits};
 use mv_core::time::{format_seconds_utc, now_utc};
 use mv_herdr::envelope::AgentState;
-use mv_herdr::error::HerdrError;
 use mv_herdr::listing::{parse_herdr_listing, HerdrListing, NeedsCwd};
 use mv_herdr::{argv, run};
 use time::OffsetDateTime;
@@ -1747,22 +1748,36 @@ fn lane_porcelain_with(
     }
     #[cfg(test)]
     LANE_GIT_PROBES.with(|count| count.set(count.get() + 1));
-    let command = argv::HerdrCommand {
-        purpose: "lane git status".into(),
-        ..argv::HerdrCommand::new(vec![
-            git.into(),
-            "-C".into(),
-            lane_root.to_str()?.into(),
-            "status".into(),
-            "--porcelain".into(),
-        ])
+    let mut command = proc::git_command_at(git);
+    command
+        .arg("-C")
+        .arg(&lane_root)
+        .args(["status", "--porcelain"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let limits = Limits {
+        stdout: Capture::First(argv::MAX_OUTPUT_BYTES),
+        stderr: Capture::First(argv::MAX_OUTPUT_BYTES),
+        ..Limits::git(timeout)
     };
-    match run::run(&command, Some(timeout)) {
-        Ok(output) if output.ok() => Some(output.stdout),
-        Err(HerdrError::Timeout { .. } | HerdrError::OutputTooLarge { .. }) => {
-            Some(LANE_STATUS_UNFINISHED.to_string())
+    // Retried like a Herdr call: a spawn lost to a brief resource shortage
+    // would otherwise answer `None`, which reconcile takes as not dirty.
+    let output = GroupChild::spawn_with(&mut command, |command| {
+        run::spawn_with_retry(|| command.spawn(), git)
+    })
+    .ok()?
+    .finish(None, limits)
+    .ok()?;
+    if output.truncated {
+        return Some(LANE_STATUS_UNFINISHED.to_string());
+    }
+    match output.finished() {
+        None => Some(LANE_STATUS_UNFINISHED.to_string()),
+        Some(output) if output.status.success() => {
+            Some(String::from_utf8_lossy(&output.stdout).into_owned())
         }
-        _ => None,
+        Some(_) => None,
     }
 }
 
@@ -3402,33 +3417,46 @@ fn has_git(root: &Path) -> bool {
 /// One `git -C <root> <args>` call, succeeding stdout only on a clean
 /// exit — the same fail-closed posture every other git read in this
 /// module already takes for an unreadable repository.
-fn git_stdout(root: &Path, args: &[&str]) -> Option<String> {
+pub(crate) fn git_stdout(root: &Path, args: &[&str]) -> Option<String> {
     if !has_git(root) {
         return None;
     }
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .output()
-        .ok()?;
+    let output = git_output(root, args)?;
     if !output.status.success() {
         return None;
     }
     Some(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// `git -C <root> <args>` within [`proc::git_timeout`], or `None` when it
+/// could not run or did not finish.
+fn git_output(root: &Path, args: &[&str]) -> Option<Output> {
+    let mut command = proc::git_command();
+    command.arg("-C").arg(root).args(args);
+    let limits = Limits::git(proc::git_timeout(args));
+    #[cfg(test)]
+    GIT_DEADLINES.with(|calls| {
+        let subcommand = args.first().copied().unwrap_or_default().to_string();
+        calls.borrow_mut().push((subcommand, limits.timeout));
+    });
+    proc::run_bounded(&mut command, None, limits)
+        .ok()?
+        .finished()
+}
+
+// Each [`git_output`] call's subcommand and deadline, thread-local for the
+// same reason as `LANE_GIT_PROBES`.
+#[cfg(test)]
+thread_local! {
+    static GIT_DEADLINES: std::cell::RefCell<Vec<(String, Option<Duration>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Whether a `git -C <root> <args>` call exits cleanly — used for the
 /// existence/ancestry probes `branch_disposition` needs only a yes/no
 /// answer from.
 fn git_ok(root: &Path, args: &[&str]) -> bool {
-    has_git(root)
-        && std::process::Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(args)
-            .output()
-            .is_ok_and(|output| output.status.success())
+    has_git(root) && git_output(root, args).is_some_and(|output| output.status.success())
 }
 
 /// Whether `text` contains `needle` as a whole token — delimited by
@@ -7546,6 +7574,29 @@ mod tests {
         // A second pass sees the outcome it just wrote and leaves it alone.
         let again = close_stranded(&root, true, &mut agents);
         assert!(again.is_empty(), "a recorded task is no longer AWAITING");
+    }
+
+    /// A `git cherry` cut off early reads as unmerged work, so it needs the
+    /// same deadline as `worktrees`' own patch-id check.
+    #[test]
+    fn landed_by_patch_id_gives_git_cherry_the_long_deadline() {
+        let dir = mv_core::test_support::private_tempdir();
+        let root = dir.path();
+        let lane = "20260101-builder-cccccc";
+        let branch = format!("multiverse/{lane}");
+        init_main_repo(root);
+        create_lane_branch(root, lane);
+        commit_on_branch(root, &branch, "work.txt", "c\n");
+        // Moves `main` on first, so the picked commit gets a new sha.
+        commit_on_branch(root, "main", "other.txt", "o\n");
+        git(root, &["cherry-pick", &branch]);
+
+        GIT_DEADLINES.with(|calls| calls.borrow_mut().clear());
+        assert!(landed_by_patch_id(root, &branch));
+        assert_eq!(
+            GIT_DEADLINES.with(std::cell::RefCell::take),
+            [("cherry".to_string(), Some(proc::LONG_GIT_TIMEOUT))]
+        );
     }
 
     /// Finding A15: a pruned lane's landing is proven by the ref every merge

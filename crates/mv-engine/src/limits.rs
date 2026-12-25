@@ -21,9 +21,10 @@
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use mv_config::load::Account;
+use mv_core::proc::{GroupChild, Limits};
 use regex::Regex;
 use serde_json::Value;
 use time::OffsetDateTime;
@@ -506,45 +507,35 @@ const CODEX_RECOVERY_PROBE_ARGS: [&str; 5] = [
 /// directory, `config_dir_var` set to `config_dir` in its environment, no
 /// stdin, and no shell. Best-effort like Python's own
 /// `subprocess.run(..., check=False)`: a spawn failure, a nonzero exit, or
-/// a hung process past [`CODEX_RECOVERY_PROBE_TIMEOUT`] (killed, then
+/// a hung process past `timeout` (its whole process group killed, then
 /// waited on so it cannot linger as a zombie) are all silently swallowed —
 /// the caller's own `read_and_record_codex_usage` call afterward is what
 /// actually tells it whether the probe moved anything.
-fn run_codex_recovery_probe(binary: &Path, config_dir_var: &str, config_dir: &str) {
-    let cwd = std::env::temp_dir().join(format!(
-        "multiverse-codex-probe-{}-{}",
-        std::process::id(),
-        OffsetDateTime::now_utc().unix_timestamp_nanos()
-    ));
-    if std::fs::create_dir_all(&cwd).is_err() {
+fn run_codex_recovery_probe(
+    binary: &Path,
+    config_dir_var: &str,
+    config_dir: &str,
+    timeout: Duration,
+) {
+    let Ok(cwd) = tempfile::Builder::new()
+        .prefix("multiverse-codex-probe-")
+        .tempdir()
+    else {
         return;
-    }
-    let spawned = Command::new(binary)
+    };
+    let mut command = Command::new(binary);
+    // Nothing reads the reply, so it is discarded rather than piped: a full
+    // pipe would block a chatty probe until the timeout.
+    command
         .args(CODEX_RECOVERY_PROBE_ARGS)
-        .current_dir(&cwd)
+        .current_dir(cwd.path())
         .env(config_dir_var, config_dir)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
-    if let Ok(mut child) = spawned {
-        let start = Instant::now();
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) => {
-                    if start.elapsed() >= CODEX_RECOVERY_PROBE_TIMEOUT {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                Err(_) => break,
-            }
-        }
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Ok(child) = GroupChild::spawn(&mut command) {
+        let _ = child.finish(None, Limits::within(timeout));
     }
-    let _ = std::fs::remove_dir_all(&cwd);
 }
 
 /// Run one bounded Codex probe for a draining or stale low gauge, mirroring
@@ -602,7 +593,12 @@ pub fn sweep_tick_codex_probe_with(
     update_gauge(state_dir, |map| {
         record_probe(map.entry(account.pool.clone()).or_default(), now_stamp);
     });
-    run_codex_recovery_probe(binary, &account.config_dir_var, config_dir);
+    run_codex_recovery_probe(
+        binary,
+        &account.config_dir_var,
+        config_dir,
+        CODEX_RECOVERY_PROBE_TIMEOUT,
+    );
     read_and_record_codex_usage(Path::new(config_dir), state_dir, &account.pool);
     true
 }
@@ -2412,6 +2408,55 @@ mod tests {
             assert!(
                 gauges["chatgpt"].last_probe_at.is_some(),
                 "record_probe must stamp this pool's dedupe clock"
+            );
+        }
+
+        /// Finding B19: a reply larger than a pipe buffer used to block the
+        /// probe until its timeout, because nothing read it.
+        #[test]
+        fn a_chatty_probe_is_not_blocked_on_its_own_output() {
+            let root = mv_core::test_support::private_tempdir();
+            let binary = root.path().join("chatty-codex");
+            write_script(
+                &binary,
+                "#!/bin/sh\nhead -c 1048576 /dev/zero\nhead -c 1048576 /dev/zero >&2\n\
+                 pwd > \"$CODEX_HOME/finished\"\n",
+                0o755,
+            );
+            run_codex_recovery_probe(
+                &binary,
+                "CODEX_HOME",
+                root.path().to_str().unwrap(),
+                Duration::from_secs(60),
+            );
+            let cwd = std::fs::read_to_string(root.path().join("finished"))
+                .expect("the probe must reach its last line");
+            assert!(cwd.contains("multiverse-codex-probe-"), "{cwd}");
+            assert!(!Path::new(cwd.trim()).exists(), "{cwd} was left behind");
+        }
+
+        /// Finding B19: only the direct child was killed at the timeout.
+        #[test]
+        fn a_hung_probe_is_killed_with_everything_it_started() {
+            let root = mv_core::test_support::private_tempdir();
+            let binary = root.path().join("hung-codex");
+            write_script(
+                &binary,
+                "#!/bin/sh\n(sleep 8; echo leaked > \"$CODEX_HOME/leaked\") &\n\
+                 echo started > \"$CODEX_HOME/started\"\nwait\n",
+                0o755,
+            );
+            run_codex_recovery_probe(
+                &binary,
+                "CODEX_HOME",
+                root.path().to_str().unwrap(),
+                Duration::from_secs(4),
+            );
+            assert!(root.path().join("started").exists(), "fixture never ran");
+            std::thread::sleep(Duration::from_secs(6));
+            assert!(
+                !root.path().join("leaked").exists(),
+                "a probe's own child outlived its timeout"
             );
         }
 

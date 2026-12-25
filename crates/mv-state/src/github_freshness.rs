@@ -6,14 +6,12 @@
 //! than the TTL.
 
 use std::cmp::Ordering;
-use std::io::{self, Read};
-use std::os::unix::process::CommandExt;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use mv_config::load::{Config, ProjectGithub};
+use mv_core::proc::{self, Limits};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
@@ -23,7 +21,6 @@ pub const DEFAULT_TTL: Duration = Duration::from_secs(15 * 60);
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
 const CACHE_DIR: &str = "github-freshness";
-const POLL_INTERVAL: Duration = Duration::from_millis(5);
 const SSH_BATCH: &str = "ssh -o BatchMode=yes -o ConnectTimeout=5";
 
 /// Mirror against a remote branch, export against a source-tag marker, or
@@ -570,11 +567,11 @@ fn cmp_version(left: &[u64], right: &[u64]) -> Ordering {
         .unwrap_or(Ordering::Equal)
 }
 
-fn git(root: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
+pub(crate) fn git(root: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
     if timeout.is_zero() {
         return Err("timed out".into());
     }
-    let mut command = Command::new("git");
+    let mut command = proc::git_command();
     command
         .arg("-C")
         .arg(root)
@@ -582,62 +579,20 @@ fn git(root: &Path, args: &[&str], timeout: Duration) -> Result<String, String> 
         // Keep diagnostic matching for non-repositories independent of locale.
         .env("LC_ALL", "C")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_SSH_COMMAND", SSH_BATCH)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let _ = command.process_group(0);
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("could not run git: {error}"))?;
-    let mut stdout_pipe = child
-        .stdout
-        .take()
-        .ok_or_else(|| "piped stdout".to_string())?;
-    let mut stderr_pipe = child
-        .stderr
-        .take()
-        .ok_or_else(|| "piped stderr".to_string())?;
-    let stdout_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout_pipe.read_to_end(&mut buf);
-        buf
-    });
-    let stderr_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stderr_pipe.read_to_end(&mut buf);
-        buf
-    });
-    let start = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) | Err(_) => {
-                if start.elapsed() >= timeout {
-                    if mv_core::proc::kill_own_group(&mut child).is_err() {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                    }
-                    break None;
-                }
-                thread::sleep(POLL_INTERVAL);
-            }
-        }
-    };
-    let stdout = stdout_handle.join().unwrap_or_default();
-    let stderr = stderr_handle.join().unwrap_or_default();
-    let Some(status) = status else {
-        return Err("timed out".into());
-    };
-    if !status.success() {
-        let stderr = String::from_utf8_lossy(&stderr);
+        .env("GIT_SSH_COMMAND", SSH_BATCH);
+    let output = proc::run_bounded(&mut command, None, Limits::within(timeout))
+        .map_err(|error| format!("could not run git: {error}"))?
+        .finished()
+        .ok_or_else(|| "timed out".to_string())?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
         let msg = stderr.trim();
         if msg.is_empty() {
             return Err("git failed".into());
         }
         return Err(strip_userinfo(msg));
     }
-    Ok(String::from_utf8_lossy(&stdout).into_owned())
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -672,7 +627,7 @@ mod tests {
     use super::*;
     use mv_config::load::load_config_str;
     use std::os::unix::fs::PermissionsExt;
-    use std::process::Output;
+    use std::process::{Command, Output};
     use tempfile::TempDir;
     use time::macros::datetime;
 
