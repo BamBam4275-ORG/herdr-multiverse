@@ -3,9 +3,10 @@
 section, in stable filename order, and delete the fragments consumed.
 
 See changelog.d/README.md for the fragment naming convention this expects.
-Existing [Unreleased] text is never reordered or rewritten -- fragments are
+Existing [Unreleased] headings keep the order they are in -- fragments are
 only appended under the section heading they name, creating that heading
-(in Keep a Changelog order) if it doesn't exist yet.
+(in Keep a Changelog order) if it doesn't exist yet. The one exception is a
+repeated heading: its text joins the first one's.
 """
 
 import argparse
@@ -77,9 +78,19 @@ def _content(lines, heading_idx, boundary):
     return lines[start:boundary]
 
 
+def _insert_section(order, section):
+    """Adds a new section heading to order without moving the ones already
+    there: right after the last heading that Keep a Changelog puts before it,
+    or first if there is none."""
+    earlier = SECTIONS[: SECTIONS.index(section)]
+    after = [i for i, name in enumerate(order) if name in earlier]
+    order.insert(after[-1] + 1 if after else 0, section)
+
+
 def collect(changelog_text, new_by_section):
     """Returns CHANGELOG.md's text with new_by_section's lines appended
     under [Unreleased], creating any section heading that doesn't exist yet.
+    Headings already there keep their order, whatever it is.
     Text before the first heading stays there, and a repeated heading's text
     joins the first one's, in file order. Raises FragmentError if CHANGELOG.md has no [Unreleased] section."""
     lines = changelog_text.split("\n")
@@ -107,16 +118,13 @@ def collect(changelog_text, new_by_section):
         existing.setdefault(section, [])
         existing[section] = existing[section] + new_lines
         if section not in order:
-            order.append(section)
-
-    ordered_sections = [s for s in SECTIONS if s in existing]
-    ordered_sections += [s for s in order if s not in SECTIONS]
+            _insert_section(order, section)
 
     body = ["## [Unreleased]", ""]
     if any(line.strip() for line in preamble):
         body.extend(preamble)
         body.append("")
-    for section in ordered_sections:
+    for section in order:
         body.append(f"### {section}")
         body.append("")
         body.extend(existing[section])
