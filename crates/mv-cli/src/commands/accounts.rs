@@ -6756,6 +6756,7 @@ path = {:?}
         let latest = breaker::write_evidence(
             project.path(),
             "codex:solo",
+            "task",
             now - time::Duration::hours(2),
             "first",
         )
@@ -6763,6 +6764,7 @@ path = {:?}
         breaker::write_evidence(
             project.path(),
             "codex:solo",
+            "task",
             now - time::Duration::days(1),
             "second",
         )
@@ -6772,6 +6774,7 @@ path = {:?}
         breaker::write_evidence(
             project.path(),
             "codex:other",
+            "task",
             now - time::Duration::hours(1),
             "unrelated pool",
         )
@@ -6805,6 +6808,7 @@ path = {:?}
         breaker::write_evidence(
             project.path(),
             "codex:solo",
+            "task",
             now - time::Duration::days(8),
             "stale",
         )

@@ -2615,6 +2615,18 @@ field (`failed_to_start_reason`):
 - `blank-after-prompt` — the pane went blank after the prompt was typed
 - `start-error` — every other start failure
 
+**Breaker evidence.** When a limit banner fences a pool, or `sweep` marks
+a lane failed over a lost connection or a vendor error, the redacted pane
+text is saved as `.multiverse/evidence/<time>-<pool>+<task>+<n>.txt`
+(`write_evidence` in `crates/mv-engine/src/breaker.rs`). `<time>` is UTC to
+the second, such as `20261102T120304Z`. In `<pool>` and `<task>`, any
+character other than an ASCII letter, digit, `_`, `.` or `-` becomes `_`,
+and so does `..`. `<n>` starts at 1 and goes up when that name is taken, so
+two lanes fenced in the same second each keep their own file and no file is
+ever replaced. Files named `<time>-<pool>.txt` by an earlier version are
+still read: they count in the `accounts` escalation line and in deciding
+whether a banner has already been acted on.
+
 **Never-started retry.** A dispatch whose agent never started gets one
 retry; the plain `not-ready-timeout` above gets none. The retry works
 like this:

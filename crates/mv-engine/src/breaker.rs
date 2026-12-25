@@ -27,6 +27,7 @@
 //! that case out structurally.
 
 use std::fs;
+use std::io::{ErrorKind, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -759,7 +760,9 @@ pub fn escalated_cooldown_minutes(
 /// The filename-safe transform for a pool name, shared by
 /// [`write_evidence`] (which writes it into a filename) and
 /// [`recent_evidence`] (which matches it back out of a directory listing)
-/// — kept as one function so the two sides can never drift apart.
+/// — kept as one function so the two sides can never drift apart. The task
+/// id in an evidence filename goes through it too. Its output never holds
+/// [`EVIDENCE_FIELD_SEPARATOR`].
 fn safe_pool_component(pool: &str) -> String {
     let safe: String = pool
         .chars()
@@ -783,14 +786,27 @@ fn safe_pool_component(pool: &str) -> String {
 /// [`write_evidence`] stamps every evidence file with: `YYYYMMDDTHHMMSSZ`.
 const EVIDENCE_TIMESTAMP_LEN: usize = 16;
 
-/// Save redacted pane text as project-local diagnostic evidence.
-/// Matches Python's `.multiverse/evidence/<UTC timestamp>-<safe pool>.txt`
-/// layout and plain UTF-8 content, without adding a header or newline.
+/// What sets the pool apart from the task id and counter in an evidence
+/// filename. [`safe_pool_component`] never lets it through, so a pool name
+/// always ends at the first one.
+const EVIDENCE_FIELD_SEPARATOR: char = '+';
+
+/// How many names [`write_evidence`] tries for one task in one second.
+const EVIDENCE_NAME_ATTEMPTS: u32 = 100;
+
+/// Save redacted pane text as project-local diagnostic evidence, in
+/// `.multiverse/evidence/<UTC timestamp>-<safe pool>+<safe task>+<n>.txt`.
+/// The task id keeps two lanes fenced in the same second apart, and `n`
+/// counts up from 1 past any name already taken, so no call ever replaces
+/// another's file. Python, and this crate before the task id was added,
+/// wrote `<UTC timestamp>-<safe pool>.txt`; readers take both. The content
+/// is plain UTF-8, without a header or added newline.
 /// Evidence is best-effort: an I/O failure must never prevent a trip or
 /// stuck-lane escalation.
 pub fn write_evidence(
     project_root: &Path,
     pool: &str,
+    task_id: &str,
     now: OffsetDateTime,
     text: &str,
 ) -> Option<PathBuf> {
@@ -799,15 +815,24 @@ pub fn write_evidence(
         fs::create_dir_all(&directory)?;
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
         let safe_pool = safe_pool_component(pool);
+        let safe_task = safe_pool_component(task_id);
         let timestamp = format_seconds_utc(now)
             .replace("+00:00", "Z")
             .replace(['-', ':'], "");
-        let path = directory.join(format!("{timestamp}-{safe_pool}.txt"));
-        // Replaced by rename, never truncated in place: a reader of an
-        // earlier same-second file sees all of it or all of this, and a
-        // symlink planted at the leaf is replaced, never written through.
-        mv_core::atomic::write_atomic(&path, redact(text).as_bytes())?;
-        Ok(path)
+        let stem = format!("{timestamp}-{safe_pool}{EVIDENCE_FIELD_SEPARATOR}{safe_task}");
+        let text = redact(text);
+        for n in 1..=EVIDENCE_NAME_ATTEMPTS {
+            let path = directory.join(format!("{stem}{EVIDENCE_FIELD_SEPARATOR}{n}.txt"));
+            // Published whole and only under a free name: a reader never
+            // sees part of a file, and a symlink planted at the leaf counts
+            // as taken, so it is never written through.
+            match mv_core::atomic::write_atomic_new(&path, |file| file.write_all(text.as_bytes())) {
+                Ok(()) => return Ok(path),
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(ErrorKind::AlreadyExists.into())
     };
     write().ok()
 }
@@ -848,7 +873,8 @@ pub struct EvidenceSummary {
 }
 
 /// Every evidence file `project_root` holds for `pool`, with the time in its
-/// name, in directory order. Empty when there is no readable evidence
+/// name, in name order. Takes both the names [`write_evidence`] gives and
+/// the older ones without a task id. Empty when there is no readable evidence
 /// directory.
 fn pool_evidence(project_root: &Path, pool: &str) -> Vec<(PathBuf, OffsetDateTime)> {
     let safe_pool = safe_pool_component(pool);
@@ -888,7 +914,9 @@ fn pool_evidence(project_root: &Path, pool: &str) -> Vec<(PathBuf, OffsetDateTim
         {
             continue;
         }
-        if stem[EVIDENCE_TIMESTAMP_LEN + 1..] != safe_pool {
+        // An older name has no separator, so all of the rest is its pool.
+        let rest = &stem[EVIDENCE_TIMESTAMP_LEN + 1..];
+        if rest.split(EVIDENCE_FIELD_SEPARATOR).next() != Some(safe_pool.as_str()) {
             continue;
         }
         let Some(observed_at) = parse_evidence_timestamp(&stem[..EVIDENCE_TIMESTAMP_LEN]) else {
@@ -896,6 +924,9 @@ fn pool_evidence(project_root: &Path, pool: &str) -> Vec<(PathBuf, OffsetDateTim
         };
         found.push((path, observed_at));
     }
+    // Several files can share a second, so directory order would leave
+    // `recent_evidence` naming a different latest one from run to run.
+    found.sort();
     found
 }
 
@@ -948,6 +979,8 @@ pub struct TripRequest<'a> {
     /// A successful write supersedes any caller-supplied `evidence_path`.
     pub pane_text: Option<&'a str>,
     pub project_root: Option<&'a Path>,
+    /// The task whose pane this is, which goes into the evidence filename.
+    pub task_id: Option<&'a str>,
     pub manual: bool,
     /// The vendor's own stated reset time, when its text gave one. Held
     /// between [`MIN_STATED_RESET`] and `kind`'s flat cooldown, and ignored
@@ -1041,9 +1074,9 @@ fn same_banner_fence(
 /// only a human may lift is still on the pool. Evidence newer than the entry
 /// belongs to a trip that failed to reach the store, which must be retried.
 ///
-/// Evidence names a pool, not a task, so a caller must know by other means
-/// that this same pane was already reported (`tasks` reads its own
-/// `event=limit` line).
+/// Evidence of every task on the pool counts, and older evidence names no
+/// task, so a caller must know by other means that this same pane was
+/// already reported (`tasks` reads its own `event=limit` line).
 pub fn banner_already_tripped(
     config_dir: &Path,
     project_root: &Path,
@@ -1093,7 +1126,9 @@ fn trip_with_reset(
     let evidence_path = req
         .project_root
         .zip(req.pane_text.filter(|text| !text.is_empty()))
-        .and_then(|(root, text)| write_evidence(root, pool, now, text));
+        .and_then(|(root, text)| {
+            write_evidence(root, pool, req.task_id.unwrap_or_default(), now, text)
+        });
     let escalating = is_escalating_rule(req.rule);
     let status = breaker_store::with_locked(config_dir, |map| {
         let prior = map.get(pool);
@@ -1424,6 +1459,7 @@ pub fn manual_trip(
             evidence_path: None,
             pane_text: None,
             project_root: None,
+            task_id: None,
             manual: true,
             reset_at: None,
         },
@@ -2669,6 +2705,7 @@ mod tests {
                 evidence_path: None,
                 pane_text: None,
                 project_root: None,
+                task_id: None,
                 manual: false,
                 reset_at: None,
             },
@@ -2685,6 +2722,7 @@ mod tests {
             evidence_path: None,
             pane_text: text,
             project_root: root,
+            task_id: None,
             manual: false,
             reset_at: None,
         }
@@ -2700,12 +2738,16 @@ mod tests {
             config.path(),
             "chatgpt:codex",
             now,
-            evidence_request(Some(project.path()), Some(pane)),
+            TripRequest {
+                task_id: Some("20261102-scout-aaaaaa"),
+                ..evidence_request(Some(project.path()), Some(pane))
+            },
         )
         .unwrap();
         let path = project
             .path()
-            .join(".multiverse/evidence/20261102T120304Z-chatgpt_codex.txt");
+            .join(".multiverse/evidence")
+            .join("20261102T120304Z-chatgpt_codex+20261102-scout-aaaaaa+1.txt");
         assert_eq!(status.evidence_path.as_deref(), path.to_str());
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
@@ -2730,28 +2772,29 @@ mod tests {
             ("....", "__"),
             ("", "_"),
             ("pool_name-1.2", "pool_name-1.2"),
+            ("a+b", "a_b"),
         ] {
-            let path = write_evidence(project.path(), pool, now, "pane").unwrap();
+            let path = write_evidence(project.path(), pool, "task", now, "pane").unwrap();
             assert_eq!(
                 path.parent(),
                 Some(project.path().join(".multiverse/evidence").as_path())
             );
             assert_eq!(
                 path.file_name().unwrap().to_str().unwrap(),
-                format!("20261102T120000Z-{safe}.txt")
+                format!("20261102T120000Z-{safe}+task+1.txt")
             );
             assert_eq!(fs::read_to_string(path).unwrap(), "pane");
         }
     }
 
     #[test]
-    fn evidence_is_private_and_repeated_filenames_are_truncated() {
-        let project = tempfile::tempdir().unwrap();
+    fn evidence_is_private() {
+        let project = mv_core::test_support::private_tempdir();
         let directory = project.path().join(".multiverse/evidence");
         fs::create_dir_all(&directory).unwrap();
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).unwrap();
         let now = datetime!(2026-11-02 12:00:00 UTC);
-        let path = write_evidence(project.path(), "pool", now, "longer original pane").unwrap();
+        let path = write_evidence(project.path(), "pool", "task", now, "pane").unwrap();
         assert_eq!(
             fs::metadata(&directory).unwrap().permissions().mode() & 0o777,
             0o700
@@ -2760,51 +2803,33 @@ mod tests {
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        assert_eq!(
-            write_evidence(project.path(), "pool", now, "new"),
-            Some(path.clone())
-        );
-        assert_eq!(fs::read_to_string(path).unwrap(), "new");
     }
 
-    /// Card `20261206-b-c52281` (c): a same-second rewrite replaces the
-    /// evidence file by rename. A reader that opened the earlier file
-    /// still reads all of it, and a symlink planted at the leaf is replaced
-    /// rather than written through. Revert check: put back the
-    /// `truncate(true)` open and both the held reader and the symlink
-    /// target see the new text.
+    // Revert: publish with write_atomic under a fixed name and the second
+    // write replaces the first; follow the leaf and the victim is written.
     #[test]
-    fn evidence_rewrites_are_atomic_and_never_follow_a_leaf_symlink() {
-        use std::io::Read;
-
-        let project = tempfile::tempdir().unwrap();
+    fn evidence_never_replaces_a_file_or_follows_a_leaf_symlink() {
+        let project = mv_core::test_support::private_tempdir();
         let now = datetime!(2026-11-02 12:00:00 UTC);
-        let path = write_evidence(project.path(), "pool", now, "earlier pane").unwrap();
-        let mut held = fs::File::open(&path).unwrap();
-        assert_eq!(
-            write_evidence(project.path(), "pool", now, "later"),
-            Some(path.clone())
-        );
-        let mut seen = String::new();
-        held.read_to_string(&mut seen).unwrap();
-        assert_eq!(seen, "earlier pane");
-        assert_eq!(fs::read_to_string(&path).unwrap(), "later");
+        let save = |text: &str| write_evidence(project.path(), "pool", "task", now, text).unwrap();
+        let named = |n: u32| {
+            project
+                .path()
+                .join(".multiverse/evidence")
+                .join(format!("20261102T120000Z-pool+task+{n}.txt"))
+        };
+        assert_eq!(save("earlier pane"), named(1));
+        assert_eq!(save("later"), named(2));
+        assert_eq!(fs::read_to_string(named(1)).unwrap(), "earlier pane");
+        assert_eq!(fs::read_to_string(named(2)).unwrap(), "later");
 
-        let outside = tempfile::tempdir().unwrap();
+        let outside = mv_core::test_support::private_tempdir();
         let victim = outside.path().join("victim.txt");
         fs::write(&victim, "untouched").unwrap();
-        fs::remove_file(&path).unwrap();
-        std::os::unix::fs::symlink(&victim, &path).unwrap();
-        assert_eq!(
-            write_evidence(project.path(), "pool", now, "planted"),
-            Some(path.clone())
-        );
+        std::os::unix::fs::symlink(&victim, named(3)).unwrap();
+        assert_eq!(save("planted"), named(4));
         assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
-        assert!(!fs::symlink_metadata(&path)
-            .unwrap()
-            .file_type()
-            .is_symlink());
-        assert_eq!(fs::read_to_string(&path).unwrap(), "planted");
+        assert_eq!(fs::read_to_string(named(4)).unwrap(), "planted");
     }
 
     #[test]
@@ -2879,6 +2904,7 @@ mod tests {
                 evidence_path: None,
                 pane_text: None,
                 project_root: None,
+                task_id: None,
                 manual: false,
                 reset_at: None,
             },
@@ -2906,6 +2932,7 @@ mod tests {
                 evidence_path: None,
                 pane_text: None,
                 project_root: None,
+                task_id: None,
                 manual: true,
                 reset_at: None,
             },
@@ -2938,6 +2965,7 @@ mod tests {
                 evidence_path: None,
                 pane_text: None,
                 project_root: None,
+                task_id: None,
                 manual: false,
                 reset_at: None,
             },
@@ -2973,6 +3001,7 @@ mod tests {
                 evidence_path: None,
                 pane_text: None,
                 project_root: None,
+                task_id: None,
                 manual: true,
                 reset_at: None,
             },
@@ -3178,6 +3207,7 @@ mod tests {
                 evidence_path: None,
                 pane_text: None,
                 project_root: None,
+                task_id: None,
                 manual: true,
                 reset_at: None,
             },
@@ -3222,6 +3252,7 @@ mod tests {
                 evidence_path: None,
                 pane_text: None,
                 project_root: None,
+                task_id: None,
                 manual: true,
                 reset_at: None,
             },
@@ -3284,6 +3315,7 @@ mod tests {
                 evidence_path: None,
                 pane_text: None,
                 project_root: None,
+                task_id: None,
                 manual: false,
                 reset_at: None,
             },
@@ -3318,6 +3350,7 @@ mod tests {
         write_evidence(
             project.path(),
             "chatgpt:codex",
+            "task",
             now - time::Duration::days(1),
             "first",
         )
@@ -3325,6 +3358,7 @@ mod tests {
         let latest = write_evidence(
             project.path(),
             "chatgpt:codex",
+            "task",
             now - time::Duration::hours(1),
             "second",
         )
@@ -3333,6 +3367,7 @@ mod tests {
         write_evidence(
             project.path(),
             "chatgpt:codex",
+            "task",
             now - time::Duration::days(8),
             "stale",
         )
@@ -3341,6 +3376,7 @@ mod tests {
         write_evidence(
             project.path(),
             "chatgpt:other",
+            "task",
             now - time::Duration::hours(2),
             "unrelated pool",
         )
@@ -3368,6 +3404,7 @@ mod tests {
         write_evidence(
             project_a.path(),
             "pool",
+            "task",
             now - time::Duration::hours(3),
             "a",
         )
@@ -3375,6 +3412,7 @@ mod tests {
         write_evidence(
             project_b.path(),
             "pool",
+            "task",
             now - time::Duration::hours(1),
             "b",
         )
@@ -3401,6 +3439,7 @@ mod tests {
         write_evidence(
             outside.path(),
             "chatgpt:codex",
+            "task",
             now - time::Duration::hours(1),
             "outside",
         )
@@ -3434,6 +3473,7 @@ mod tests {
         let real = write_evidence(
             outside.path(),
             "chatgpt:codex",
+            "task",
             now - time::Duration::hours(1),
             "outside",
         )
@@ -3498,6 +3538,7 @@ mod tests {
                 evidence_path: None,
                 pane_text: None,
                 project_root: None,
+                task_id: None,
                 manual: true,
                 reset_at: None,
             },
@@ -4144,6 +4185,85 @@ mod tests {
         assert_eq!(status.reset_at, Some(expired + time::Duration::minutes(15)));
     }
 
+    // Revert: drop the task id and counter from the evidence filename and the
+    // second fence replaces the first lane's evidence, so its banner is news.
+    #[test]
+    fn two_lanes_fenced_in_the_same_second_each_keep_their_own_evidence() {
+        let dir = mv_core::test_support::private_tempdir();
+        let project = mv_core::test_support::private_tempdir();
+        let now = datetime!(2026-11-02 12:00:00 UTC);
+        let first = format!("First lane\n{RETRY_LIMIT_SCREEN}");
+        let second = format!("Second lane\n{RETRY_LIMIT_SCREEN}");
+        for (task, screen) in [("task-a", &first), ("task-b", &second)] {
+            let request = TripRequest {
+                task_id: Some(task),
+                ..retry_limit_request(project.path(), screen)
+            };
+            let status = trip(dir.path(), "pool", now, request).unwrap();
+            let evidence = status.evidence_path.unwrap();
+            assert!(
+                evidence.ends_with(&format!("/20261102T120000Z-pool+{task}+1.txt")),
+                "{evidence}"
+            );
+            assert_eq!(&fs::read_to_string(evidence).unwrap(), screen);
+        }
+        assert_eq!(pool_evidence(project.path(), "pool").len(), 2);
+        for screen in [&first, &second] {
+            assert!(
+                banner_already_tripped(
+                    dir.path(),
+                    project.path(),
+                    "pool",
+                    now,
+                    BreakerKind::Rolling,
+                    "codex_retry_limit_exceeded",
+                    screen,
+                ),
+                "{screen}"
+            );
+        }
+    }
+
+    // Revert: accept only names with a task id and every reader below loses
+    // the evidence an earlier version saved.
+    #[test]
+    fn evidence_under_an_old_name_is_still_read() {
+        let dir = mv_core::test_support::private_tempdir();
+        let project = mv_core::test_support::private_tempdir();
+        let now = datetime!(2026-11-02 12:00:00 UTC);
+        let later = now + time::Duration::minutes(2);
+        let request = || retry_limit_request(project.path(), RETRY_LIMIT_SCREEN);
+        let saved = trip(dir.path(), "pool", now, request()).unwrap();
+        let old = project
+            .path()
+            .join(".multiverse/evidence/20261102T120000Z-pool.txt");
+        fs::rename(saved.evidence_path.unwrap(), &old).unwrap();
+        breaker_store::with_locked(dir.path(), |map| {
+            map.get_mut("pool").unwrap().evidence_path = Some(old.display().to_string());
+        })
+        .unwrap();
+
+        // The store's own reference: the same banner is not a second hit.
+        let status = trip(dir.path(), "pool", later, request()).unwrap();
+        assert_eq!(status.evidence_path.as_deref(), old.to_str());
+        assert_eq!(status.reset_at, saved.reset_at);
+        // The directory listing behind `tasks` and `accounts`.
+        assert!(banner_already_tripped(
+            dir.path(),
+            project.path(),
+            "pool",
+            later,
+            BreakerKind::Rolling,
+            "codex_retry_limit_exceeded",
+            RETRY_LIMIT_SCREEN,
+        ));
+        let new = write_evidence(project.path(), "pool", "task", later, "pane").unwrap();
+        write_evidence(project.path(), "pool-b", "task", later, "pane").unwrap();
+        let summary = recent_evidence(&[project.path()], "pool", later).unwrap();
+        assert_eq!((summary.count, summary.earliest_at), (2, now));
+        assert_eq!(summary.latest_path, new);
+    }
+
     // Revert: ignore the entry's last change and evidence of a trip that
     // never reached the store reads as handled.
     #[test]
@@ -4163,7 +4283,7 @@ mod tests {
                 screen,
             )
         };
-        write_evidence(project.path(), "pool", now, RETRY_LIMIT_SCREEN).unwrap();
+        write_evidence(project.path(), "pool", "task", now, RETRY_LIMIT_SCREEN).unwrap();
         assert!(!handled(RETRY_LIMIT_SCREEN), "no entry at all");
         let earlier = now - time::Duration::hours(1);
         reset(dir.path(), "pool", earlier, "manual reset").unwrap();

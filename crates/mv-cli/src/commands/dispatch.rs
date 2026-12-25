@@ -9161,7 +9161,6 @@ impl DispatchStore for RealDispatchStore {
         pane_text: &str,
         now: time::OffsetDateTime,
     ) -> Result<bool, RunnerError> {
-        let _ = launch;
         breaker::trip(
             &self.config_dir,
             &self.account.pool,
@@ -9174,6 +9173,7 @@ impl DispatchStore for RealDispatchStore {
                 evidence_path: None,
                 pane_text: Some(pane_text),
                 project_root: Some(&self.project_root),
+                task_id: Some(&launch.task_id),
                 manual: false,
                 reset_at: verdict.reset_at,
             },
@@ -11734,6 +11734,10 @@ review_scope = "repo"
             .map(|e| e.unwrap().path())
             .collect();
         assert_eq!(entries.len(), 1, "{entries:?}");
+        assert!(
+            entries[0].to_string_lossy().ends_with("+task+1.txt"),
+            "{entries:?}"
+        );
         assert_eq!(
             std::fs::read_to_string(entries.remove(0)).unwrap(),
             "usage limit reached banner"
@@ -20492,6 +20496,7 @@ printf '%s' '{"result":{"agents":[]}}'"#,
                 evidence_path: None,
                 pane_text: None,
                 project_root: None,
+                task_id: None,
                 manual: false,
                 reset_at: None,
             },

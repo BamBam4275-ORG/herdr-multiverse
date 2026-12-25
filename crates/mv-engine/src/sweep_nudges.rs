@@ -1077,9 +1077,13 @@ pub fn resume_stuck_lanes(
                     "connection lost: {} persisted after resume",
                     mv_core::redact::redact(signal.as_str()),
                 );
-                if let Some(path) =
-                    crate::breaker::write_evidence(project_root, &account.pool, now, &text)
-                {
+                if let Some(path) = crate::breaker::write_evidence(
+                    project_root,
+                    &account.pool,
+                    &task.task_id,
+                    now,
+                    &text,
+                ) {
                     state.push_str(&format!(" (evidence: {})", path.display()));
                 }
                 failed = mv_state::tasks::record_stranded_closure(
@@ -1275,9 +1279,13 @@ pub fn cap_long_running_lanes(
             // breaker already classifies — never for a plain timeout, which
             // proves nothing about the account and must not trip its pool.
             if let Some(verdict) = crate::limits::classify(&text, &account.kind, Some(now)) {
-                if let Some(path) =
-                    crate::breaker::write_evidence(project_root, &account.pool, now, &text)
-                {
+                if let Some(path) = crate::breaker::write_evidence(
+                    project_root,
+                    &account.pool,
+                    &task.task_id,
+                    now,
+                    &text,
+                ) {
                     state.push_str(&format!(
                         " (evidence: {}, rule: {})",
                         path.display(),
@@ -3594,7 +3602,7 @@ mod tests {
                 .unwrap()
                 .to_str()
                 .unwrap()
-                .ends_with("-shared_pool.txt"));
+                .ends_with("-shared_pool+t1+1.txt"));
             assert!(log.contains(&format!("evidence: {}", path.display())));
             let text = std::fs::read_to_string(&path).unwrap();
             assert_eq!(text, mv_core::redact::redact(herdr.pane_text));

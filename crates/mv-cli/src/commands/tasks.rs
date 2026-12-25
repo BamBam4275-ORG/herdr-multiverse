@@ -2452,6 +2452,7 @@ fn probe_blocking_prompt(
             evidence_path: None,
             pane_text: Some(&text),
             project_root: Some(root),
+            task_id: Some(&row.task_id),
             manual: false,
             reset_at: verdict.reset_at,
         },
@@ -2559,6 +2560,7 @@ fn sync_seat_outages(config: &mv_config::load::Config, hub_root: &Path) -> Resul
                 evidence_path: None,
                 pane_text: None,
                 project_root: None,
+                task_id: None,
                 manual: false,
                 reset_at: None,
             },
@@ -6467,6 +6469,11 @@ mod tests {
         lane.list(RETRY_LIMIT_SCREEN);
         let first = lane.entry();
         assert_eq!(first.trip_count, Some(1));
+        let evidence = first.evidence_path.as_deref().unwrap();
+        assert!(
+            evidence.ends_with(&format!("+{}+1.txt", LimitedLane::TASK)),
+            "{evidence}"
+        );
         assert_eq!(lane.limit_lines(), 1);
 
         // A footer that moved is still the same banner.
