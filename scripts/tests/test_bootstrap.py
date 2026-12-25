@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import os
 import platform
+import shlex
 import shutil
 import subprocess
 import tarfile
@@ -452,6 +453,106 @@ class BootstrapTests(unittest.TestCase):
                 self.assertFalse(self.binary.exists())
                 self.assertEqual(list((self.work / "tmp").iterdir()), [])
                 self.assertIn("fixture: connection timed out", result.stderr)
+
+    def write_release(self, text):
+        """Replace the release fixture with a checksummed archive whose
+        `multiverse` is the script `text`."""
+        payload = self.work / "replacement-payload"
+        payload.write_text(text)
+        payload.chmod(0o755)
+        archive = self.releases / self.archive_name
+        with tarfile.open(archive, "w:gz") as bundle:
+            bundle.add(payload, arcname="multiverse")
+        checksum = subprocess.check_output(
+            ["shasum", "-a", "256", archive.name], cwd=self.releases, text=True,
+        )
+        (self.releases / "SHA256SUMS").write_text(checksum)
+
+    def install_stub_cargo(self):
+        """Install a fake cargo whose build output is a working binary."""
+        cargo = self.tools / "cargo"
+        cargo.write_text(
+            "#!/bin/sh\n"
+            "mkdir -p target/release\n"
+            "cp fallback-binary target/release/multiverse\n"
+        )
+        cargo.chmod(0o755)
+        (self.root / "fallback-binary").write_text(
+            f"#!/bin/sh\nprintf 'multiverse {self.version}\\n'\n"
+        )
+
+    def install_stale_binary(self):
+        """Put an older working bin/multiverse in place; return its bytes."""
+        self.binary.parent.mkdir(parents=True)
+        self.binary.write_text("#!/bin/sh\nprintf 'multiverse 0.0.0\\n'\n")
+        self.binary.chmod(0o755)
+        return self.binary.read_bytes()
+
+    def assert_only_binary_in_bin(self):
+        """No staged file is left beside bin/multiverse."""
+        self.assertEqual([p.name for p in self.binary.parent.iterdir()], ["multiverse"])
+
+    def test_release_binary_that_cannot_run_builds_from_source(self):
+        """A checksum-verified binary that fails `--version` here (a newer
+        glibc, say) is not installed; the source build is used instead."""
+        self.write_release("#!/bin/sh\necho 'GLIBC_2.39 not found' >&2\nexit 1\n")
+        self.install_stub_cargo()
+        result = self.bootstrap()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("does not run on this host", result.stderr)
+        self.assertIn("from source with cargo", result.stdout)
+        self.assertNotIn("from release", result.stdout)
+        self.assert_version()
+        self.assert_only_binary_in_bin()
+
+    def test_release_binary_that_cannot_run_without_cargo_keeps_old_binary(self):
+        """With no cargo either, bootstrap fails and says why, and the
+        binary already installed is untouched."""
+        self.write_release("#!/bin/sh\nexit 1\n")
+        stale = self.install_stale_binary()
+        result = self.bootstrap()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("does not run on this host and no cargo found on PATH", result.stderr)
+        self.assertNotIn("no release binary available", result.stderr)
+        self.assertEqual(self.binary.read_bytes(), stale)
+        self.assert_only_binary_in_bin()
+
+    def test_release_binary_is_renamed_from_inside_bin(self):
+        """The last move onto bin/multiverse starts in bin/ itself, so it is
+        a rename even when TMPDIR is on another filesystem."""
+        log = self.work / "mv.log"
+        mv = self.tools / "mv"
+        real = mv.resolve()
+        mv.unlink()
+        mv.write_text(
+            "#!/bin/sh\n"
+            f"printf '%s\\n' \"$@\" >> {shlex.quote(str(log))}\n"
+            f"exec {shlex.quote(str(real))} \"$@\"\n"
+        )
+        mv.chmod(0o755)
+        result = self.bootstrap()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("from release", result.stdout)
+        source, destination = map(Path, log.read_text().splitlines()[-2:])
+        self.assertEqual(destination.resolve(), self.binary.resolve())
+        self.assertEqual(source.parent.resolve(), self.binary.parent.resolve())
+        self.assert_version()
+        self.assert_only_binary_in_bin()
+
+    def test_source_build_never_writes_into_the_old_binary(self):
+        """The source build replaces bin/multiverse by rename: a process
+        still running the old file keeps the old bytes."""
+        self.remove_release()
+        self.install_stub_cargo()
+        stale = self.install_stale_binary()
+        running = self.work / "running-binary"
+        os.link(self.binary, running)
+        result = self.bootstrap()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("from source with cargo", result.stdout)
+        self.assertEqual(running.read_bytes(), stale)
+        self.assert_version()
+        self.assert_only_binary_in_bin()
 
     def test_archive_member_with_group_other_write_is_clamped(self):
         """A packed `multiverse` entry carrying group/other write (an

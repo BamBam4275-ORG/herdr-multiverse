@@ -10,12 +10,17 @@
 #      manifest's version (a previous download, or a dev `cargo build`) ->
 #      no-op, success.
 #   2. Download the checksum-verified release archive for this platform from
-#      the tagged GitHub Release, verify it against SHA256SUMS, extract, and
-#      install it to bin/multiverse.
+#      the tagged GitHub Release, verify it against SHA256SUMS, extract,
+#      check that the binary runs here (--version), and install it to
+#      bin/multiverse.
 #   3. Else, if cargo is on PATH, build from source (scripts/build.sh) and
 #      install the result to bin/multiverse.
 #   4. Else, fail with a clear message: install rustc, or use a tagged
 #      release.
+#
+# Steps 2 and 3 stage the new binary inside bin/ and rename it into place, so
+# a concurrent action never runs a partial file and a running binary is never
+# overwritten.
 #
 # POSIX sh only. Never executes anything from a downloaded archive before its
 # checksum is verified.
@@ -63,6 +68,7 @@ PLUGIN_ROOT=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)
 MANIFEST="$PLUGIN_ROOT/herdr-plugin.toml"
 BIN_DIR="$PLUGIN_ROOT/bin"
 BIN="$BIN_DIR/multiverse"
+STAGED="$BIN_DIR/.multiverse.new.$$"
 REPO="BamBam4275-ORG/herdr-multiverse"
 
 if [ ! -f "$MANIFEST" ]; then
@@ -123,6 +129,7 @@ RELEASE_ENDPOINT=${MULTIVERSE_RELEASE_ENDPOINT:-}
 DOWNLOAD_OK=0
 DOWNLOAD_ERROR=""
 DOWNLOAD_UNREACHABLE=0
+RUN_FAILURE=""
 SIGNED_FAILURE=""
 if [ -n "$RELEASE_ENDPOINT" ] && [ -z "${MULTIVERSE_RELEASE_BASE_URL:-}" ] && [ -z "$RELEASE_PUBLIC_KEY" ]; then
     SIGNED_FAILURE="a release endpoint is configured but no release public key is available; refusing unsigned archives"
@@ -141,7 +148,7 @@ elif [ -n "$TRIPLE" ]; then
 
     if [ -n "$DOWNLOADER" ]; then
         TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/multiverse-bootstrap.XXXXXX")
-        trap 'rm -rf "$TMP_DIR"' EXIT
+        trap 'rm -rf "$TMP_DIR"; rm -f "$STAGED"' EXIT
 
         ARCHIVE="multiverse-$TRIPLE.tar.gz"
         GITHUB_DEFAULT=0
@@ -200,8 +207,16 @@ elif [ -n "$TRIPLE" ]; then
             if tar -xzf "$TMP_DIR/$ARCHIVE" -C "$EXTRACT_DIR" && [ -f "$EXTRACT_DIR/multiverse" ]; then
                 mkdir -p "$BIN_DIR"
                 chmod 0755 "$EXTRACT_DIR/multiverse"
-                mv -f "$EXTRACT_DIR/multiverse" "$BIN"
-                DOWNLOAD_OK=1
+                mv -f "$EXTRACT_DIR/multiverse" "$STAGED"
+                # Run it from bin/, not the temp directory, which may be noexec.
+                if "$STAGED" --version >/dev/null 2>&1; then
+                    mv -f "$STAGED" "$BIN"
+                    DOWNLOAD_OK=1
+                else
+                    rm -f "$STAGED"
+                    RUN_FAILURE="the release binary from $ARCHIVE does not run on this host"
+                    echo "bootstrap-plugin: $RUN_FAILURE — not installing it" >&2
+                fi
             fi
         }
 
@@ -264,7 +279,7 @@ elif [ -n "$TRIPLE" ]; then
                 && fetch "$SUMS_URL.minisig" "$TMP_DIR/SHA256SUMS.minisig"; then
                 if verify_signed; then
                     install_archive
-                    if [ "$DOWNLOAD_OK" != "1" ]; then
+                    if [ "$DOWNLOAD_OK" != "1" ] && [ -z "$RUN_FAILURE" ]; then
                         SIGNED_FAILURE="$ARCHIVE has no multiverse executable"
                     fi
                 fi
@@ -343,8 +358,10 @@ if command -v cargo >/dev/null 2>&1; then
         [ -n "$BUILT" ] || BUILT="$PLUGIN_ROOT/target/release/multiverse"
         if [ -f "$BUILT" ]; then
             mkdir -p "$BIN_DIR"
-            cp -f "$BUILT" "$BIN"
-            chmod +x "$BIN"
+            trap 'rm -f "$STAGED"' EXIT
+            cp -f "$BUILT" "$STAGED"
+            chmod +x "$STAGED"
+            mv -f "$STAGED" "$BIN"
             echo "bootstrap-plugin: built bin/multiverse $VERSION from source with cargo"
             exit 0
         fi
@@ -357,6 +374,10 @@ fi
 
 if [ -n "$SIGNED_FAILURE" ]; then
     echo "bootstrap-plugin: refused the release archive ($SIGNED_FAILURE) and no cargo found on PATH; nothing was installed — check minisign, MULTIVERSE_RELEASE_PUBLIC_KEY and the release endpoint (docs/install.md), or install rustc (https://rustup.rs), then ${RETRY_HINT}" >&2
+    exit 1
+fi
+if [ -n "$RUN_FAILURE" ]; then
+    echo "bootstrap-plugin: $RUN_FAILURE and no cargo found on PATH; nothing was installed — install rustc (https://rustup.rs), then ${RETRY_HINT}" >&2
     exit 1
 fi
 if [ "$DOWNLOAD_UNREACHABLE" = "1" ]; then

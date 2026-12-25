@@ -87,9 +87,10 @@ on them.
 ## 3. CI and release workflows
 
 CI runs on standard GitHub-hosted runners (`ubuntu-latest` for Linux jobs,
-`macos-latest` for darwin jobs) on push to `main`, on pull requests, and
-on `v*` tags (plus `workflow_dispatch`). There is no `pull_request_target`
-trigger. Every job has
+`macos-latest` for darwin jobs) on push to `main` and on pull requests
+(plus `workflow_dispatch`). A `v*` tag starts only `release.yml`, which does
+not check that CI passed for the tagged commit. There is no
+`pull_request_target` trigger. Every job has
 `if: github.repository == 'BamBam4275-ORG/herdr-multiverse'` so scheduled and
 release jobs do not run on forks. Linux jobs use `runs-on: ubuntu-latest`;
 darwin jobs use `runs-on: macos-latest`. Jobs set `CARGO_BUILD_JOBS: 4`,
@@ -407,7 +408,7 @@ GitHub repository settings, set by hand, outside of version control.
   needed for release preparation.
 - **Parts that still apply regardless of visibility**: the CI workflow
   shape (`fmt`/`clippy`/`test`/`rustdoc`/`deny` on GitHub-hosted runners,
-  push to `main`, pull requests, and tags), the conformance-style regression
+  push to `main` and pull requests), the conformance-style regression
   workflow if the project has an equivalent oracle, `CHANGELOG.md`
   discipline, the PR template's required-checks and
   security/permission-review checklist, `CODEOWNERS`, and the

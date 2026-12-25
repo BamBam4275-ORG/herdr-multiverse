@@ -27,6 +27,7 @@ import unittest
 REPO = Path(__file__).resolve().parents[2]
 WORKFLOWS = REPO / ".github/workflows"
 DEPENDABOT = REPO / ".github/dependabot.yml"
+CHECKLIST = REPO / "docs/release/publishing-checklist.md"
 
 ALLOWED_EVENTS = frozenset({"push", "workflow_dispatch", "pull_request"})
 REPO_GUARD = "github.repository == 'BamBam4275-ORG/herdr-multiverse'"
@@ -523,6 +524,19 @@ jobs:
     def test_workflows_directory_has_yaml(self):
         self.assertTrue(WORKFLOWS.is_dir(), f"missing {WORKFLOWS}")
         self.assertGreater(len(workflow_files()), 0, "no workflow files found")
+
+    def test_checklist_names_ci_push_triggers(self):
+        """The checklist must not promise CI on tags that ci.yml and
+        conformance.yml do not run on: a releaser would trust it."""
+        for name in ("ci.yml", "conformance.yml"):
+            text = strip_yaml_comments((WORKFLOWS / name).read_text())
+            push = re.search(r"(?m)^  push:\n((?:    .*\n)+)", text)
+            self.assertIsNotNone(push, name)
+            self.assertEqual(push.group(1), "    branches: [main]\n", name)
+        section = CHECKLIST.read_text().split("## 3. CI and release workflows", 1)[1]
+        triggers = " ".join(section.split("There is no", 1)[0].split())
+        self.assertIn("on push to `main` and on pull requests (plus `workflow_dispatch`)", triggers)
+        self.assertIn("A `v*` tag starts only `release.yml`", triggers)
 
     def test_no_self_hosted_disallowed_triggers_or_nonstandard_runners(self):
         failures = []

@@ -428,6 +428,22 @@ class SignedBootstrapPolicyTests(_SignedMirrorBase):
         self.assertEqual(self.binary.read_bytes(), (self.root / "fallback-binary").read_bytes())
         self.assertFalse(self.tar_log.exists())
 
+    def test_verified_binary_that_cannot_run_is_not_a_signature_failure(self):
+        """A correctly signed binary that fails `--version` here is not
+        installed, and the message does not blame the signature."""
+        self.write_archive(self.archive(HOST_TARGET), "#!/bin/sh\nexit 1\n")
+        self.write_metadata(self.release)
+        result = self.bootstrap()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("does not run on this host and no cargo found on PATH", result.stderr)
+        self.assertNotIn("signed release verification failed", result.stderr)
+        self.assertFalse(self.binary.exists())
+        self.install_cargo()
+        result = self.bootstrap()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("from source with cargo", result.stdout)
+        self.assertEqual(self.binary.read_bytes(), (self.root / "fallback-binary").read_bytes())
+
     def test_no_cargo_message_names_recovery(self):
         """Without cargo, a refusal fails with the reason and the
         caller-appropriate retry hint."""

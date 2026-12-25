@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent))
 import collect_changelog  # noqa: E402
@@ -89,6 +90,38 @@ class CollectPure(unittest.TestCase):
     def test_missing_unreleased_section_refused(self):
         with self.assertRaises(collect_changelog.FragmentError):
             collect_changelog.collect("# Changelog\n\n## [0.1.0]\n", {"Added": ["- x"]})
+
+    def test_text_before_first_heading_is_kept(self):
+        with_preamble = CHANGELOG_BEFORE.replace(
+            "## [Unreleased]\n\n", "## [Unreleased]\n\n- loose bullet\n  continued.\n\n"
+        )
+        self.assertEqual(collect_changelog.collect(with_preamble, {}), with_preamble)
+        merged = collect_changelog.collect(with_preamble, {"Added": ["- new."]})
+        self.assertIn("## [Unreleased]\n\n- loose bullet\n  continued.\n\n### Added\n", merged)
+        # With no heading at all, everything under [Unreleased] is preamble.
+        merged = collect_changelog.collect(
+            "## [Unreleased]\n\n- loose bullet\n\n## [0.1.0]\n", {"Fixed": ["- a fix."]}
+        )
+        self.assertEqual(
+            merged, "## [Unreleased]\n\n- loose bullet\n\n### Fixed\n\n- a fix.\n\n## [0.1.0]\n"
+        )
+
+    def test_first_line_under_heading_without_blank_is_kept(self):
+        tight = CHANGELOG_BEFORE.replace("### Changed\n\n- existing", "### Changed\n- existing")
+        merged = collect_changelog.collect(tight, {"Changed": ["- new."]})
+        self.assertIn("### Changed\n\n- existing changed bullet.\n- new.\n\n## [0.1.0]", merged)
+
+    def test_repeated_headings_are_merged(self):
+        repeated = CHANGELOG_BEFORE.replace(
+            "## [0.1.0]", "### Added\n\n- second added block.\n\n## [0.1.0]"
+        )
+        merged = collect_changelog.collect(repeated, {"Added": ["- new."]})
+        self.assertIn(
+            "### Added\n\n- existing added bullet\n  continuation line.\n"
+            "- second added block.\n- new.\n\n### Changed\n\n- existing changed bullet.\n\n## [0.1.0]",
+            merged,
+        )
+        self.assertEqual(collect_changelog.unreleased_section(merged).count("### Added"), 1)
 
 
 class CollectFixtures(unittest.TestCase):
@@ -198,6 +231,24 @@ class CollectFixtures(unittest.TestCase):
         result = self.run_sh()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.root / "CHANGELOG.md").read_text(), before)
+
+    def test_failed_write_keeps_changelog_and_fragments(self):
+        self.write_fragment("20261117-a.added.md", "- not yet merged.\n")
+        changelog = self.root / "CHANGELOG.md"
+        with mock.patch("os.replace", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                collect_changelog.main([str(changelog), str(self.fragments)])
+        self.assertEqual(changelog.read_text(), CHANGELOG_BEFORE)
+        self.assertTrue((self.fragments / "20261117-a.added.md").exists())
+        self.assertEqual([p.name for p in self.root.glob(".CHANGELOG.md.*")], [])
+
+    def test_collected_changelog_keeps_its_mode(self):
+        self.write_fragment("20261117-a.added.md", "- mode bullet.\n")
+        changelog = self.root / "CHANGELOG.md"
+        changelog.chmod(0o644)
+        result = self.run_sh()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(changelog.stat().st_mode & 0o777, 0o644)
 
     def test_usage_error_on_unexpected_argument(self):
         result = self.run_sh("--bogus")
