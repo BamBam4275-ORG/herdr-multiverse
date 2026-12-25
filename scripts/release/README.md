@@ -145,6 +145,8 @@ permissions (for example, mode 0600). Symlinks are refused.
    files, independent of working-tree edits.
 3. On build hosts, use the pinned toolchains and lockfile to build the four
    targets below. Each archive contains the executable named `multiverse`.
+   Build the Linux targets in the image `release.yml` pins for `build-linux`;
+   a newer one raises the documented minimum of glibc 2.31.
    Gather the archives into a separate input directory. The packager hashes
    the copied bytes itself; existing per-archive `.sha256` files are ignored.
 4. Package locally, then revalidate and sign on the signing host, which has

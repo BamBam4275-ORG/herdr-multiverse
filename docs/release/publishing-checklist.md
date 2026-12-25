@@ -168,8 +168,13 @@ tags.
   [when the release is blocked](#when-the-release-is-blocked).
   `build-linux` cross-compiles `x86_64-unknown-linux-gnu` and
   `aarch64-unknown-linux-gnu` via `scripts/build.sh <target>` on
-  `ubuntu-latest`. The aarch64 Linux leg installs
-  `gcc-aarch64-linux-gnu` with `sudo apt-get`. `build-darwin`
+  `ubuntu-latest`, inside a `container:` of `ubuntu:20.04` pinned by
+  digest, so the binaries need only glibc 2.31. The job installs its build
+  tools with `apt-get`, and the aarch64 leg adds `gcc-aarch64-linux-gnu`.
+  Dependabot does not update this image pin. A newer image raises the
+  minimum glibc, so change it together with
+  [Supported platforms](../install.md#supported-platforms) and
+  `scripts/ci/test_workflows.py`. `build-darwin`
   cross-compiles `aarch64-apple-darwin` and `x86_64-apple-darwin` on
   `macos-latest` (`rustup target add` via dtolnay/rust-toolchain). Each
   leg packages a `.tar.gz` plus a `.sha256`. `provenance` and `release`

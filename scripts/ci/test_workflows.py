@@ -7,7 +7,8 @@ standard free set, uses pull_request_target, names a classic escape
 event, has a job without the repository guard, uses a runs-on
 expression, or if Dependabot's weekly grouped updates drift from policy.
 Also checks that release.yml gates every build on
-scripts/ci/verify-release-commit.sh, and drives that script with a fake `gh`
+scripts/ci/verify-release-commit.sh and builds Linux binaries in the pinned
+image whose glibc docs/install.md documents as the minimum, and drives that script with a fake `gh`
 and a throwaway git repository (needs git and jq; no network).
 Dependabot checks use the checked-in block layout and flow lists, also
 without a YAML library; validate YAML syntax separately when editing it.
@@ -36,6 +37,10 @@ REPO = Path(__file__).resolve().parents[2]
 WORKFLOWS = REPO / ".github/workflows"
 DEPENDABOT = REPO / ".github/dependabot.yml"
 CHECKLIST = REPO / "docs/release/publishing-checklist.md"
+INSTALL_DOC = REPO / "docs/install.md"
+# Ubuntu 20.04 ships glibc 2.31; the release binaries need at least that.
+LINUX_IMAGE_RE = r"(?m)^    container: ubuntu:20\.04@sha256:[0-9a-f]{64}$"
+LINUX_MIN_GLIBC = "2.31"
 RELEASE_GATE = REPO / "scripts/ci/verify-release-commit.sh"
 
 ALLOWED_EVENTS = frozenset({"push", "workflow_dispatch", "pull_request"})
@@ -623,6 +628,27 @@ jobs:
         gate = {job_id: body for job_id, _, body in collect_jobs(text)}["verify-version"]
         timeout = int(re.search(r"(?m)^    timeout-minutes: (\d+)$", gate).group(1))
         self.assertGreaterEqual(timeout, seconds * limit / 60 + 10)
+
+    def test_linux_release_builds_in_the_pinned_older_image(self):
+        text = strip_yaml_comments((WORKFLOWS / "release.yml").read_text())
+        jobs = {job_id: body for job_id, _, body in collect_jobs(text)}
+        build = jobs["build-linux"]
+        self.assertRegex(build, LINUX_IMAGE_RE)
+        self.assertRegex(build, r"(?m)^    runs-on: ubuntu-latest$")
+        for target in ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"):
+            self.assertRegex(build, rf"(?m)^          - {target}$")
+        # The bare image has no sudo, and checkout needs the tools first.
+        self.assertNotIn("sudo", build)
+        self.assertLess(build.index("apt-get update"), build.index("actions/checkout@"))
+        # Any other job that built a Linux target would escape the image.
+        for job_id, body in jobs.items():
+            if job_id != "build-linux":
+                self.assertNotIn("unknown-linux-gnu", body, job_id)
+
+    def test_minimum_glibc_is_documented(self):
+        for path in (INSTALL_DOC, CHECKLIST):
+            with self.subTest(path=path.name):
+                self.assertIn(f"glibc {LINUX_MIN_GLIBC}", " ".join(path.read_text().split()))
 
 
 FAKE_GH = r"""#!/bin/sh
