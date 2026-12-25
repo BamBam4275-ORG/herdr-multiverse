@@ -1915,6 +1915,49 @@ fi"#,
     assert!(waiting(&sandbox).is_empty());
 }
 
+/// A drain stopped right after it opened a workspace for a ticket. Revert
+/// `RealDispatchStore::hold_interrupts` and the `local` workspace is left
+/// behind with an idle pane.
+#[test]
+fn an_interrupted_drain_closes_the_workspace_it_opened() {
+    use std::os::unix::process::ExitStatusExt;
+    let sandbox = Sandbox::new();
+    configure(&sandbox, 1, "", "");
+    fill_fleet(&sandbox, 1);
+    let task = queued_task(&scout(&sandbox, "Inspect the local project"));
+    free_fleet(&sandbox);
+    // The wrapper's parent is the draining `multiverse`.
+    let herdr = herdr_wrapper(
+        &sandbox,
+        "interrupting-herdr.sh",
+        r#"if [ "$1" = workspace ] && [ "$2" = create ]; then
+  "$REAL" "$@"
+  kill -TERM $PPID
+  sleep 0.2
+  exit 0
+fi"#,
+    );
+
+    let output = sandbox
+        .command(env!("CARGO_BIN_EXE_multiverse"))
+        .env("HERDR_BIN_PATH", &herdr)
+        .args(["tasks", "--reconcile"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.signal(), Some(15), "{}", stderr(&output));
+    let labels = workspace_labels(&sandbox);
+    assert!(!labels.iter().any(|label| label == "local"), "{labels:?}");
+    let log = routing_log(&sandbox.project);
+    assert!(
+        log.lines()
+            .any(|line| line.contains(&format!("task={task}\t"))
+                && line.contains("state=failed-to-start")
+                && line.ends_with("reason=dispatch interrupted")),
+        "{log}"
+    );
+    assert!(started_pane(&sandbox.project, &task).is_none());
+}
+
 /// Finding 3: a pane listing Herdr cannot give is not "no project pane".
 /// Revert `drain_pane_placement`'s `?` on the listing and the ticket opens
 /// a new `local` workspace instead of waiting.

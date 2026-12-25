@@ -83,7 +83,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -92,7 +92,7 @@ use clap::ArgMatches;
 use rustix::io::Errno;
 use rustix::process::{kill_process_group, test_kill_process_group, Signal};
 use sha2::{Digest, Sha256};
-use signal_hook::consts::signal::{SIGINT, SIGTERM};
+use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM};
 
 use mv_config::load::{
     self, Account, Config, FallbackPolicy as ConfigFallbackPolicy, Project, RoleSettings,
@@ -113,7 +113,6 @@ use mv_engine::selector::{self, LocalLivenessProbe as _, Seat};
 
 use super::board_data::{bounded_git, parse_herdr_listing, HerdrListing, HerdrRecord, NeedsCwd};
 use super::doctor::state_dir_from_config;
-use super::heavy::SignalFlags;
 use crate::exit::{Failure, UNKNOWN};
 
 /// Python's `AUTH_VARS_TO_CLEAR` (`config.py:297-300`): auth tokens the
@@ -6548,6 +6547,9 @@ pub(super) struct RealDispatchStore {
     /// can record `state=lane-setup-failed` instead of the generic
     /// `state=failed-to-start` (critic finding 8).
     lane_setup_failed: bool,
+    /// Held from this dispatch's reservation until its outcome is recorded
+    /// ([`hold_interrupts`](DispatchStore::hold_interrupts)).
+    signal_hold: Option<SignalHold>,
     /// The pool and token [`RealEngine::resolve_with`]'s selection actually
     /// claimed a half-open breaker trial under, if any — carried so
     /// [`release_trial`](DispatchStore::release_trial) can release the
@@ -6708,6 +6710,7 @@ impl RealDispatchStore {
             isolated: false,
             branch: String::new(),
             lane_setup_failed: false,
+            signal_hold: None,
             no_reconcile: request.no_reconcile,
             trial: resolved
                 .selection
@@ -6852,6 +6855,7 @@ impl RealDispatchStore {
             isolated: false,
             branch: String::new(),
             lane_setup_failed: false,
+            signal_hold: None,
             trial: None,
             no_reconcile: false,
             reconcile_notes: Vec::new(),
@@ -9198,10 +9202,16 @@ impl DispatchStore for RealDispatchStore {
         let Some(command) = self.lane_setup.clone().filter(|c| !c.trim().is_empty()) else {
             return Ok(());
         };
-        let run = run_lane_setup(&command, &launch.cwd, LANE_SETUP_TIMEOUT).map_err(|e| {
-            self.lane_setup_failed = true;
-            RunnerError::Refused(format!("lane_setup: {e}"))
-        })?;
+        let run = match run_lane_setup(&command, &launch.cwd, LANE_SETUP_TIMEOUT) {
+            Ok(run) => run,
+            Err(_) if self.signal_hold.as_ref().is_some_and(SignalHold::is_set) => {
+                return Err(RunnerError::Interrupted)
+            }
+            Err(e) => {
+                self.lane_setup_failed = true;
+                return Err(RunnerError::Refused(format!("lane_setup: {e}")));
+            }
+        };
         let mut log = redact_text(&String::from_utf8_lossy(&run.stdout)).into_bytes();
         log.push(b'\n');
         log.extend_from_slice(redact_text(&String::from_utf8_lossy(&run.stderr)).as_bytes());
@@ -9243,8 +9253,30 @@ impl DispatchStore for RealDispatchStore {
         Ok(())
     }
 
+    fn hold_interrupts(&mut self) -> runner::Interrupt {
+        match SignalHold::acquire() {
+            Ok(hold) => {
+                let interrupt = hold.interrupt();
+                self.signal_hold = Some(hold);
+                interrupt
+            }
+            Err(error) => {
+                self.warn(&format!(
+                    "an interrupted dispatch will not clean up: {error}"
+                ));
+                runner::Interrupt::default()
+            }
+        }
+    }
+
+    fn release_interrupts(&mut self) {
+        self.signal_hold = None;
+    }
+
+    /// Not `eprintln!`, which panics when stderr is gone. After the SIGHUP
+    /// of a closed terminal it is, and cleanup still has work to do.
     fn warn(&mut self, message: &str) {
-        eprintln!("warning: {message}");
+        let _ = writeln!(std::io::stderr(), "warning: {message}");
     }
 }
 
@@ -9267,11 +9299,12 @@ struct LaneSetupRun {
 /// waited for once [`LANE_SETUP_DRAIN_GRACE`] is spent.
 ///
 /// That group is not the terminal's foreground group, so a Ctrl-C reaches
-/// only this process. A SIGINT or SIGTERM that arrives while the command runs
-/// is passed on to the group, and then ends this process as it would have
-/// without a handler; see [`LaneSetupSignals`].
+/// only this process. A signal that arrives while the command runs is passed
+/// on to the group and ends it; the run is then an `Interrupted` error, and
+/// the signal ends this process once the dispatch has cleaned up and drops
+/// the last [`SignalHold`].
 fn run_lane_setup(command: &str, cwd: &Path, timeout: Duration) -> std::io::Result<LaneSetupRun> {
-    let signals = LaneSetupSignals::install()?;
+    let signals = SignalHold::acquire()?;
     let mut child = std::process::Command::new("sh")
         .arg("-c")
         .arg(command)
@@ -9294,9 +9327,9 @@ fn run_lane_setup(command: &str, cwd: &Path, timeout: Duration) -> std::io::Resu
                 return Err(e);
             }
         }
-        if let Some(signal) = signals.flags.take() {
+        if let Some(signal) = signals.pending() {
             terminate_lane_setup(&mut child, signal);
-            die_by_signal(signal);
+            return Err(std::io::ErrorKind::Interrupted.into());
         }
         if start.elapsed() >= timeout {
             terminate_lane_setup(&mut child, Signal::TERM);
@@ -9314,55 +9347,120 @@ fn run_lane_setup(command: &str, cwd: &Path, timeout: Duration) -> std::io::Resu
     })
 }
 
-/// Holds SIGINT and SIGTERM as flags while a `lane_setup` command runs, and
-/// gives both their default action back when dropped.
+/// Keeps SIGHUP, SIGINT and SIGTERM from ending this process while it is
+/// held, following the flag pattern of `heavy`'s `SignalFlags`. When the last
+/// hold is dropped, the signals get their default action back, and one that
+/// arrived meanwhile ends the process as it would have without a handler.
 ///
-/// Dropping [`SignalFlags`] is not enough for that: `signal-hook` keeps its
-/// handler installed after the last action is unregistered, which leaves the
-/// signal ignored. One pair of default-action handlers therefore stays
-/// registered for the life of the process, switched off only during a run.
-/// It is shared, not per run, because a queue drain starts several lanes from
-/// one process and a leftover handler would end the next run at once.
-struct LaneSetupSignals {
-    flags: SignalFlags,
-    default_action: Arc<AtomicBool>,
+/// Holds are counted per process, because they overlap: `lane_setup` runs
+/// inside its dispatch's hold, and a council reserves several seats before it
+/// prompts the first. A signal stays pending for all of them, so each cleans
+/// up its own pane before the last one lets the process end.
+struct SignalHold {
+    pending: Arc<AtomicUsize>,
 }
 
-impl LaneSetupSignals {
-    fn install() -> std::io::Result<Self> {
-        let default_action = Self::default_action()?;
-        let flags = SignalFlags::install()?;
-        default_action.store(false, Ordering::SeqCst);
+/// The handlers behind every [`SignalHold`], registered on first use and for
+/// the life of the process: `signal-hook` leaves a signal ignored once its
+/// handlers are unregistered, so the default action has to be a handler too,
+/// switched off while anything holds.
+struct HeldSignals {
+    holds: usize,
+    default_action: Arc<AtomicBool>,
+    /// The number of the last signal that arrived during a hold, or 0.
+    pending: Arc<AtomicUsize>,
+}
+
+static HELD_SIGNALS: Mutex<Option<HeldSignals>> = Mutex::new(None);
+
+impl HeldSignals {
+    fn register() -> std::io::Result<Self> {
+        let default_action = Arc::new(AtomicBool::new(true));
+        let pending = Arc::new(AtomicUsize::new(0));
+        for signal in [SIGHUP, SIGINT, SIGTERM] {
+            if starts_ignored(signal) {
+                continue;
+            }
+            // In this order: a signal that takes its default action ends the
+            // process before it could be marked pending.
+            signal_hook::flag::register_conditional_default(signal, Arc::clone(&default_action))?;
+            signal_hook::flag::register_usize(signal, Arc::clone(&pending), signal as usize)?;
+        }
         Ok(Self {
-            flags,
+            holds: 0,
             default_action,
+            pending,
+        })
+    }
+}
+
+/// Whether this process was started with `signal` ignored, as `nohup` does
+/// with SIGHUP and a shell without job control does with SIGINT for a
+/// background command. Such a signal must stay ignored, and a handler would
+/// end that. Reading the disposition needs `unsafe`, which this workspace
+/// forbids, so ask a child: it inherits an ignored signal and survives
+/// sending itself one.
+fn starts_ignored(signal: i32) -> bool {
+    std::process::Command::new("/bin/sh")
+        .args(["-c", &format!("kill -{signal} $$")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+impl SignalHold {
+    fn acquire() -> std::io::Result<Self> {
+        let mut held = HELD_SIGNALS.lock().unwrap_or_else(PoisonError::into_inner);
+        if held.is_none() {
+            *held = Some(HeldSignals::register()?);
+        }
+        let signals = held.as_mut().expect("registered above");
+        signals.holds += 1;
+        signals.default_action.store(false, Ordering::SeqCst);
+        Ok(Self {
+            pending: Arc::clone(&signals.pending),
         })
     }
 
-    /// The switch for the default-action handlers, registered on first use.
-    fn default_action() -> std::io::Result<Arc<AtomicBool>> {
-        static DEFAULT_ACTION: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
-        let mut registered = DEFAULT_ACTION
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(enabled) = registered.as_ref() {
-            return Ok(Arc::clone(enabled));
-        }
-        let enabled = Arc::new(AtomicBool::new(true));
-        for signal in [SIGINT, SIGTERM] {
-            signal_hook::flag::register_conditional_default(signal, Arc::clone(&enabled))?;
-        }
-        *registered = Some(Arc::clone(&enabled));
-        Ok(enabled)
+    fn interrupt(&self) -> runner::Interrupt {
+        runner::Interrupt::new(Arc::clone(&self.pending))
+    }
+
+    fn is_set(&self) -> bool {
+        self.pending().is_some()
+    }
+
+    /// The signal that arrived, if any. It stays pending.
+    fn pending(&self) -> Option<Signal> {
+        pending_signal(&self.pending)
     }
 }
 
-impl Drop for LaneSetupSignals {
-    /// The default action comes back before the last look at the flags, so a
-    /// signal that arrived as the command ended still ends this process.
+fn pending_signal(pending: &AtomicUsize) -> Option<Signal> {
+    match i32::try_from(pending.load(Ordering::SeqCst)) {
+        Ok(SIGHUP) => Some(Signal::HUP),
+        Ok(SIGINT) => Some(Signal::INT),
+        Ok(SIGTERM) => Some(Signal::TERM),
+        _ => None,
+    }
+}
+
+impl Drop for SignalHold {
+    /// The default action comes back before the last look at `pending`, so a
+    /// signal that arrives in between still ends this process.
     fn drop(&mut self) {
-        self.default_action.store(true, Ordering::SeqCst);
-        if let Some(signal) = self.flags.take() {
+        let mut held = HELD_SIGNALS.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(signals) = held.as_mut() else {
+            return;
+        };
+        signals.holds -= 1;
+        if signals.holds > 0 {
+            return;
+        }
+        signals.default_action.store(true, Ordering::SeqCst);
+        if let Some(signal) = pending_signal(&signals.pending) {
             die_by_signal(signal);
         }
     }
