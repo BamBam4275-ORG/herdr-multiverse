@@ -543,14 +543,16 @@ pub fn claude_specialist_launch_args(
     args
 }
 
-/// Read-only commands a dispatched critic or scout runs without a prompt
-/// (task `20261225-builder-ee8c65`): those seats sat 18-40 minutes on
-/// prompts for reads such as `git grep x | head`. Both vendors check every
-/// segment of a pipe on its own, so a pipe made only of these needs no rule
-/// of its own.
+/// Read-only commands a dispatched Grok critic or scout runs without a
+/// prompt (task `20261225-builder-ee8c65`): those seats sat 18-40 minutes on
+/// prompts for reads such as `git grep x | head`. Grok checks every segment
+/// of a pipe on its own, so a pipe made only of these needs no rule of its
+/// own.
 ///
-/// Prefix rules cannot see options: `sed -n -i` and `git diff --output=<file>`
-/// match too. `docs/configuration.md` lists what each vendor still checks.
+/// An allow rule cannot see options, so a command belongs here only if every
+/// option of it that writes a file or runs a program is in
+/// [`READ_ONLY_OPTION_DENIES`]. `sed` is absent because its script can write
+/// (`w <file>`), which no rule can recognise.
 pub const READ_ONLY_COMMANDS: &[&str] = &[
     "grep",
     "rg",
@@ -565,53 +567,122 @@ pub const READ_ONLY_COMMANDS: &[&str] = &[
     "tail",
     "wc",
     "ls",
-    "sed -n",
 ];
 
-/// Claude's allow lever (`claude --help`: `--allowedTools <tools...>`),
-/// variadic like [`CLAUDE_DISALLOWED_TOOLS_FLAG`].
-pub const CLAUDE_ALLOWED_TOOLS_FLAG: &str = "--allowedTools";
+/// Denies for the options of [`READ_ONLY_COMMANDS`] that write a file or run
+/// a program, plus `tee` (task `20261225-builder-0651d4`). Both vendors
+/// apply a matching deny before any allow and in every permission mode.
+///
+/// - Git accepts no abbreviation of `--output`, but does accept `--op` for
+///   `git grep --open-files-in-pager`.
+/// - `-o` is matched only right after the subcommand. Git rejects it there
+///   and everywhere else, and Grok also matches a deny against the whole
+///   pipe, where a later `-o` is usually `| grep -o`.
+/// - `-i` is not here: with `sed` gone it only means "ignore case" (or
+///   "inode" for `ls`).
+pub const READ_ONLY_OPTION_DENIES: &[&str] = &[
+    "Bash(tee *)",
+    "Bash(git diff *--output*)",
+    "Bash(git show *--output*)",
+    "Bash(git log *--output*)",
+    "Bash(git diff -o*)",
+    "Bash(git show -o*)",
+    "Bash(git log -o*)",
+    "Bash(git grep* -O*)",
+    "Bash(git grep* --op*)",
+    "Bash(rg *--pre *)",
+    "Bash(rg *--pre=*)",
+    "Bash(rg *--hostname-bin*)",
+];
+
+/// `git grep -O<program>` behind one to three clustered short flags
+/// (`-inO<program>`). Grok only: Claude's Bash rules have no `[...]`.
+pub const GROK_CLUSTERED_PAGER_DENIES: &[&str] = &[
+    "Bash(git grep* -[!- ]O*)",
+    "Bash(git grep* -[!- ][!- ]O*)",
+    "Bash(git grep* -[!- ][!- ][!- ]O*)",
+];
+
+/// Top-level project entries a critic or scout may not write: all but
+/// `.multiverse` (more exactly, dot names starting `mu`), which holds its
+/// result and status files. Bash rules never see a redirect, but both
+/// vendors check its target against `Edit` denies.
+///
+/// Ranges rather than `[!m]`, which Claude reads as a literal `!` or `m`.
+/// Both cases are spelled out because Claude ignores case here and Grok
+/// does not.
+const READ_ONLY_PROTECTED_ENTRIES: &[&str] = &[
+    "[A-Za-z0-9_]*",
+    ".[A-LN-Za-ln-z0-9_]*",
+    ".[Mm][A-TV-Za-tv-z0-9_]*",
+];
 
 /// Grok's allow lever (`grok --help`: `--allow <RULE>`), one rule per flag
 /// like [`GROK_DENY_FLAG`].
 pub const GROK_ALLOW_FLAG: &str = "--allow";
 
-/// The [`READ_ONLY_COMMANDS`] allow arguments a dispatched seat's launch
-/// carries after its deny arguments. Cut on `role`, not `write_scope`:
-/// a council seat is a reader too and gets nothing, like every role but
-/// [`Role::Critic`] and [`Role::Scout`]. Both vendors evaluate a matching
-/// deny before any allow, whatever the order of the flags.
+/// The read-only rules a dispatched seat's launch carries after its other
+/// deny arguments. Cut on `role`, not `write_scope`: a council seat is a
+/// reader too and gets nothing, like every role but [`Role::Critic`] and
+/// [`Role::Scout`].
 ///
-/// - `claude`: `Bash(<command> *)`, which also matches the bare command.
-/// - `grok`: `Bash(<command> *)` needs an argument, so the bare command has
-///   its own rule. It is written as a glob (`Bash([l]s)`) because Grok
-///   documents a plain `Bash(ls)` as a prefix with no word boundary, which
-///   would allow `lsof`, and `Bash(git diff)` would allow `git difftool`.
+/// - `claude`: denies only. Claude's built-in read-only list already runs
+///   these reads unprompted and checks their options, while an allow rule
+///   skips that check, so `Bash(git diff *)` would let `--output` through.
+///   A repeated [`CLAUDE_DISALLOWED_TOOLS_FLAG`] adds to the first.
+/// - `grok`: allows, then denies. `Bash(<command> *)` needs an argument, so
+///   the bare command has its own rule. It is written as a glob
+///   (`Bash([l]s)`) because Grok documents a plain `Bash(ls)` as a prefix
+///   with no word boundary, which would allow `lsof`, and `Bash(git diff)`
+///   would allow `git difftool`.
 /// - Any other kind gets nothing. Codex has no per-launch command rule, and
-///   its `fleet` profile already runs a sandboxed read without asking.
-pub fn read_only_allow_launch_args(kind: &str, role: Role) -> Vec<String> {
+///   its `fleet` profile runs a sandboxed read without asking and blocks
+///   writes to the checkout.
+pub fn read_only_launch_args(kind: &str, role: Role, project_root: &Path) -> Vec<String> {
     if !matches!(role, Role::Critic | Role::Scout) {
         return Vec::new();
     }
+    let options = READ_ONLY_OPTION_DENIES.iter().map(|rule| rule.to_string());
+    let project = project_root.display();
     match kind {
-        "claude" => std::iter::once(CLAUDE_ALLOWED_TOOLS_FLAG.to_string())
+        "claude" => std::iter::once(CLAUDE_DISALLOWED_TOOLS_FLAG.to_string())
+            .chain(options)
             .chain(
-                READ_ONLY_COMMANDS
+                READ_ONLY_PROTECTED_ENTRIES
                     .iter()
-                    .map(|command| format!("Bash({command} *)")),
+                    .map(|entry| format!("Edit(/{project}/{entry})")),
             )
             .collect(),
-        "grok" => READ_ONLY_COMMANDS
-            .iter()
-            .flat_map(|command| {
+        "grok" => {
+            let allows = READ_ONLY_COMMANDS.iter().flat_map(|command| {
                 let (first, rest) = command.split_at(1);
                 [
                     format!("Bash({command} *)"),
                     format!("Bash([{first}]{rest})"),
                 ]
-            })
-            .flat_map(|rule| [GROK_ALLOW_FLAG.to_string(), rule])
-            .collect(),
+            });
+            let clustered = GROK_CLUSTERED_PAGER_DENIES
+                .iter()
+                .map(|rule| rule.to_string());
+            // Unlike Claude's, a Grok rule for a directory does not reach
+            // the files below it.
+            let entries = READ_ONLY_PROTECTED_ENTRIES.iter().flat_map(|entry| {
+                [
+                    format!("Edit({project}/{entry})"),
+                    format!("Edit({project}/{entry}/**)"),
+                ]
+            });
+            allows
+                .map(|rule| (GROK_ALLOW_FLAG, rule))
+                .chain(
+                    options
+                        .chain(clustered)
+                        .chain(entries)
+                        .map(|rule| (GROK_DENY_FLAG, rule)),
+                )
+                .flat_map(|(flag, rule)| [flag.to_string(), rule])
+                .collect()
+        }
         _ => Vec::new(),
     }
 }
@@ -620,28 +691,149 @@ pub fn read_only_allow_launch_args(kind: &str, role: Role) -> Vec<String> {
 mod tests {
     use super::*;
 
-    /// Task `20261225-builder-ee8c65`: the exact rules, spelled out so a
-    /// change to [`READ_ONLY_COMMANDS`] or to a vendor's syntax shows here.
+    const READ_ONLY_ROLES: [Role; 2] = [Role::Critic, Role::Scout];
+
+    /// The values following each `flag` up to the next `--` argument.
+    fn rules_after(args: &[String], flag: &str) -> Vec<String> {
+        let mut taking = false;
+        let mut rules = Vec::new();
+        for arg in args {
+            if arg.starts_with("--") {
+                taking = arg == flag;
+            } else if taking {
+                rules.push(arg.clone());
+            }
+        }
+        rules
+    }
+
+    fn read_only_denies(kind: &str, role: Role) -> Vec<String> {
+        let flag = if kind == "claude" {
+            CLAUDE_DISALLOWED_TOOLS_FLAG
+        } else {
+            GROK_DENY_FLAG
+        };
+        rules_after(
+            &read_only_launch_args(kind, role, Path::new("/projects/demo")),
+            flag,
+        )
+    }
+
+    /// `*`, `[...]` and `[!...]`, the glob forms the read-only rules use.
+    /// This models the rule grammar, not a vendor-runtime integration test.
+    fn glob(pattern: &str, text: &str) -> bool {
+        fn in_set(set: &[char], c: char) -> bool {
+            let mut i = 0;
+            while i < set.len() {
+                if i + 2 < set.len() && set[i + 1] == '-' {
+                    if (set[i]..=set[i + 2]).contains(&c) {
+                        return true;
+                    }
+                    i += 3;
+                } else {
+                    if set[i] == c {
+                        return true;
+                    }
+                    i += 1;
+                }
+            }
+            false
+        }
+        fn go(pattern: &[char], text: &[char]) -> bool {
+            let Some((&first, rest)) = pattern.split_first() else {
+                return text.is_empty();
+            };
+            if first == '*' {
+                return (0..=text.len()).any(|skip| go(rest, &text[skip..]));
+            }
+            let Some((&c, tail)) = text.split_first() else {
+                return false;
+            };
+            if first != '[' {
+                return first == c && go(rest, tail);
+            }
+            let end = rest.iter().position(|&c| c == ']').expect("closed set");
+            let (set, negated) = match rest[..end].split_first() {
+                Some((&'!', set)) => (set, true),
+                _ => (&rest[..end], false),
+            };
+            in_set(set, c) != negated && go(&rest[end + 1..], tail)
+        }
+        let pattern: Vec<char> = pattern.chars().collect();
+        let text: Vec<char> = text.chars().collect();
+        go(&pattern, &text)
+    }
+
+    fn bash_rule_matches(rules: &[String], command: &str) -> bool {
+        rules
+            .iter()
+            .filter_map(|rule| rule.strip_prefix("Bash(")?.strip_suffix(')'))
+            .any(|body| glob(body, command))
+    }
+
+    /// Both vendors match a deny against each segment of a pipe, and Grok
+    /// also against the whole command.
+    fn bash_denied(rules: &[String], command: &str) -> bool {
+        bash_rule_matches(rules, command)
+            || command
+                .split(" | ")
+                .any(|segment| bash_rule_matches(rules, segment))
+    }
+
+    /// Whether an `Edit` deny covers `path`, which is also how both vendors
+    /// check a redirect target. Claude's rule for a directory covers what is
+    /// below it, and ignores case; Grok's needs a trailing `**`.
+    fn edit_denied(kind: &str, rules: &[String], path: &str) -> bool {
+        let path: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+        rules
+            .iter()
+            .filter_map(|rule| rule.strip_prefix("Edit(")?.strip_suffix(')'))
+            .any(|body| {
+                let mut parts: Vec<&str> = body.trim_start_matches('/').split('/').collect();
+                let below = parts.last() == Some(&"**");
+                if below {
+                    parts.pop();
+                }
+                let reaches = if below {
+                    path.len() > parts.len()
+                } else if kind == "claude" {
+                    path.len() >= parts.len()
+                } else {
+                    path.len() == parts.len()
+                };
+                reaches
+                    && parts.iter().zip(&path).all(|(part, name)| {
+                        glob(part, name) || (kind == "claude" && glob(part, &name.to_uppercase()))
+                    })
+            })
+    }
+
+    /// Task `20261225-builder-0651d4`: the exact rules, spelled out so a
+    /// change to a list or to a vendor's syntax shows here.
     #[test]
-    fn critics_and_scouts_get_exactly_the_read_only_allow_rules() {
-        let claude = [
-            "--allowedTools",
-            "Bash(grep *)",
-            "Bash(rg *)",
-            "Bash(git grep *)",
-            "Bash(git show *)",
-            "Bash(git diff *)",
-            "Bash(git log *)",
-            "Bash(git status *)",
-            "Bash(git rev-parse *)",
-            "Bash(cat *)",
-            "Bash(head *)",
-            "Bash(tail *)",
-            "Bash(wc *)",
-            "Bash(ls *)",
-            "Bash(sed -n *)",
+    fn critics_and_scouts_get_exactly_the_read_only_rules() {
+        let options = [
+            "Bash(tee *)",
+            "Bash(git diff *--output*)",
+            "Bash(git show *--output*)",
+            "Bash(git log *--output*)",
+            "Bash(git diff -o*)",
+            "Bash(git show -o*)",
+            "Bash(git log -o*)",
+            "Bash(git grep* -O*)",
+            "Bash(git grep* --op*)",
+            "Bash(rg *--pre *)",
+            "Bash(rg *--pre=*)",
+            "Bash(rg *--hostname-bin*)",
         ];
-        let grok: Vec<&str> = [
+        let mut claude = vec!["--disallowedTools"];
+        claude.extend(options);
+        claude.extend([
+            "Edit(//projects/demo/[A-Za-z0-9_]*)",
+            "Edit(//projects/demo/.[A-LN-Za-ln-z0-9_]*)",
+            "Edit(//projects/demo/.[Mm][A-TV-Za-tv-z0-9_]*)",
+        ]);
+        let grok_allows = [
             "Bash(grep *)",
             "Bash([g]rep)",
             "Bash(rg *)",
@@ -668,32 +860,172 @@ mod tests {
             "Bash([w]c)",
             "Bash(ls *)",
             "Bash([l]s)",
-            "Bash(sed -n *)",
-            "Bash([s]ed -n)",
-        ]
-        .into_iter()
-        .flat_map(|rule| ["--allow", rule])
-        .collect();
-        for role in [Role::Critic, Role::Scout] {
-            assert_eq!(read_only_allow_launch_args("claude", role), claude);
-            assert_eq!(read_only_allow_launch_args("grok", role), grok);
+        ];
+        let grok_denies = options.into_iter().chain([
+            "Bash(git grep* -[!- ]O*)",
+            "Bash(git grep* -[!- ][!- ]O*)",
+            "Bash(git grep* -[!- ][!- ][!- ]O*)",
+            "Edit(/projects/demo/[A-Za-z0-9_]*)",
+            "Edit(/projects/demo/[A-Za-z0-9_]*/**)",
+            "Edit(/projects/demo/.[A-LN-Za-ln-z0-9_]*)",
+            "Edit(/projects/demo/.[A-LN-Za-ln-z0-9_]*/**)",
+            "Edit(/projects/demo/.[Mm][A-TV-Za-tv-z0-9_]*)",
+            "Edit(/projects/demo/.[Mm][A-TV-Za-tv-z0-9_]*/**)",
+        ]);
+        let grok: Vec<&str> = grok_allows
+            .into_iter()
+            .flat_map(|rule| ["--allow", rule])
+            .chain(grok_denies.flat_map(|rule| ["--deny", rule]))
+            .collect();
+        let project = Path::new("/projects/demo");
+        for role in READ_ONLY_ROLES {
+            assert_eq!(read_only_launch_args("claude", role, project), claude);
+            assert_eq!(read_only_launch_args("grok", role, project), grok);
             for kind in ["codex", "agy", "antigravity", "gemini"] {
-                assert!(read_only_allow_launch_args(kind, role).is_empty(), "{kind}");
+                assert!(
+                    read_only_launch_args(kind, role, project).is_empty(),
+                    "{kind}"
+                );
+            }
+        }
+    }
+
+    /// Falsifier: drop any rule from [`READ_ONLY_OPTION_DENIES`].
+    #[test]
+    fn read_only_rules_deny_every_writing_option() {
+        for role in READ_ONLY_ROLES {
+            for kind in ["claude", "grok"] {
+                let denies = read_only_denies(kind, role);
+                for command in [
+                    "git diff --output=out",
+                    "git diff HEAD~1 --output out",
+                    "git show --output=out",
+                    "git log -p --output out",
+                    "git diff -o out",
+                    "git show -oout",
+                    "git log -o out",
+                    "git grep -Ovim x",
+                    "git grep -n -Ovim x",
+                    "git grep --open-files-in-pager=vim x",
+                    "git grep -n --op=vim x",
+                    "rg --pre ./run x",
+                    "rg -n --pre=./run x",
+                    "rg --hostname-bin=./run x",
+                    "git diff | tee out",
+                    "cat f | tee -a out | wc -l",
+                ] {
+                    assert!(bash_denied(&denies, command), "{kind} {role:?}: {command}");
+                }
+            }
+            for command in [
+                "git grep -nOvim x",
+                "git grep -inOvim x",
+                "git grep -n -inwOvim x",
+            ] {
+                assert!(
+                    bash_denied(&read_only_denies("grok", role), command),
+                    "{role:?}: {command}"
+                );
+            }
+        }
+    }
+
+    /// A redirect into the project is denied by its target on both vendors,
+    /// while the seat's own result files and `/dev/null` stay writable.
+    /// Falsifier: write a range as `A-Z` and `.multiverse` is denied.
+    #[test]
+    fn read_only_rules_deny_a_redirect_to_any_project_file() {
+        for role in READ_ONLY_ROLES {
+            for kind in ["claude", "grok"] {
+                let denies = read_only_denies(kind, role);
+                for path in [
+                    "/projects/demo/README.md",
+                    "/projects/demo/crates/mv-cli/src/main.rs",
+                    "/projects/demo/_scratch",
+                    "/projects/demo/0",
+                    "/projects/demo/.gitignore",
+                    "/projects/demo/.github/workflows/ci.yml",
+                    "/projects/demo/.markdownlint.json",
+                ] {
+                    assert!(edit_denied(kind, &denies, path), "{kind} {role:?}: {path}");
+                }
+                for path in [
+                    "/dev/null",
+                    "/projects/demo/.multiverse/tasks/t/result.md",
+                    "/projects/demo/.multiverse/tasks/t/status",
+                    "/projects/other/README.md",
+                ] {
+                    assert!(!edit_denied(kind, &denies, path), "{kind} {role:?}: {path}");
+                }
+            }
+        }
+    }
+
+    /// Reads match no deny on either vendor, and on Grok every segment of
+    /// the pipe matches an allow. Claude must carry no allow rule at all.
+    #[test]
+    fn read_only_rules_leave_reads_allowed_and_never_allow_a_writer() {
+        let project = Path::new("/projects/demo");
+        for role in READ_ONLY_ROLES {
+            let claude = read_only_launch_args("claude", role, project);
+            assert!(!claude.iter().any(|arg| arg.starts_with("--allow")));
+            let allows = rules_after(
+                &read_only_launch_args("grok", role, project),
+                GROK_ALLOW_FLAG,
+            );
+            let allowed = |command: &str| {
+                command
+                    .split(" | ")
+                    .all(|segment| bash_rule_matches(&allows, segment))
+            };
+            for command in [
+                "git grep -n -i needle | head -20",
+                "git grep -in Option -- crates",
+                "git grep -c TODO",
+                "git log --oneline -5 | grep -o fix",
+                "git diff HEAD~1 --stat | tail -1",
+                "git diff | grep -io foo",
+                "git show HEAD:README.md | cat",
+                "git status",
+                "git rev-parse HEAD",
+                "rg -n -i -o pretty crates | wc -l",
+                "rg --pretty x",
+                "grep -rin needle docs",
+                "ls -i",
+            ] {
+                assert!(allowed(command), "{role:?}: {command}");
+                for kind in ["claude", "grok"] {
+                    assert!(
+                        !bash_denied(&read_only_denies(kind, role), command),
+                        "{kind} {role:?}: {command}"
+                    );
+                }
+            }
+            for command in [
+                "sed -n 1,5p f",
+                "sed -n -i p f",
+                "sed -n 'w out' f",
+                "cat f | tee out",
+                "git log | sort -o out",
+                "git difftool",
+                "lsof",
+            ] {
+                assert!(!allowed(command), "{role:?}: {command}");
             }
         }
     }
 
     /// Falsifier: cut on `write_scope` instead of role and the council,
-    /// a reader, gets the allow rules.
+    /// a reader, gets the rules.
     #[test]
-    fn no_other_role_gets_a_read_only_allow_rule() {
+    fn no_other_role_gets_a_read_only_rule() {
         for role in Role::ALL {
-            if matches!(role, Role::Critic | Role::Scout) {
+            if READ_ONLY_ROLES.contains(&role) {
                 continue;
             }
             for kind in ["claude", "grok", "codex"] {
                 assert!(
-                    read_only_allow_launch_args(kind, role).is_empty(),
+                    read_only_launch_args(kind, role, Path::new("/projects/demo")).is_empty(),
                     "{kind} {role:?}"
                 );
             }

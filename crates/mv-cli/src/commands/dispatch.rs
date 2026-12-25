@@ -8860,10 +8860,12 @@ impl DispatchStore for RealDispatchStore {
             ));
         }
         // Task 20261225-builder-ee8c65: critics and scouts run read-only
-        // commands without a prompt. Empty for every other role and vendor.
-        native_args.extend(mv_engine::trust::read_only_allow_launch_args(
+        // commands without a prompt, and are denied the forms of them that
+        // write. Empty for every other role and vendor.
+        native_args.extend(mv_engine::trust::read_only_launch_args(
             &self.account.kind,
             self.role,
+            &self.project_root,
         ));
         let short = self
             .config
@@ -16125,16 +16127,16 @@ review_scope = "repo"
         assert!(line.contains(" '--deny' 'Bash(sudo *)' "), "{line}");
     }
 
-    // --- task 20261225-builder-ee8c65: the read-only allowlist, from `prepare`
+    // --- task 20261225-builder-ee8c65: the read-only rules, from `prepare`
 
     /// Every vendor's whole prepared launch, for the two roles that get the
-    /// allowlist and two that must not: `council` is a reader too, and
+    /// read-only rules and two that must not: `council` is a reader too, and
     /// `builder` must stay byte-identical to the launch before this task
     /// (the vendor args plus the deny args, and nothing after them).
-    /// Falsifier: drop the `read_only_allow_launch_args` call in `prepare`,
+    /// Falsifier: drop the `read_only_launch_args` call in `prepare`,
     /// or cut it on `write_scope`.
     #[test]
-    fn prepare_allows_read_only_commands_for_critics_and_scouts_only() {
+    fn prepare_adds_read_only_rules_for_critics_and_scouts_only() {
         use mv_core::test_support::private_tempdir;
         use mv_engine::trust;
 
@@ -16209,28 +16211,34 @@ review_scope = "repo"
                     }
                     _ => Vec::new(),
                 });
-                let (before, allow) = launch
+                let (before, rules) = launch
                     .native_args
                     .split_at(expected.len().min(launch.native_args.len()));
                 assert_eq!(before, expected.as_slice(), "{kind} {role:?}");
 
                 let reads = matches!(role, Role::Critic | Role::Scout);
+                let has =
+                    |flag: &str, rule: &str| rules.windows(2).any(|pair| pair == [flag, rule]);
                 match kind {
                     "claude" if reads => {
-                        assert_eq!(allow[0], "--allowedTools", "{role:?}");
-                        assert_eq!(allow.len(), 15, "{allow:?}");
-                        for rule in ["Bash(git grep *)", "Bash(head *)", "Bash(sed -n *)"] {
-                            assert!(allow.iter().any(|a| a == rule), "{rule}: {allow:?}");
+                        assert_eq!(rules[0], "--disallowedTools", "{role:?}");
+                        assert_eq!(rules.len(), 16, "{rules:?}");
+                        let redirect = format!("Edit(/{}/[A-Za-z0-9_]*)", project.display());
+                        for rule in ["Bash(git diff *--output*)", "Bash(tee *)", &redirect] {
+                            assert!(rules.iter().any(|a| a == rule), "{rule}: {rules:?}");
                         }
                     }
                     "grok" if reads => {
-                        assert_eq!(allow.len(), 56, "{allow:?}");
-                        assert!(allow.chunks(2).all(|pair| pair[0] == "--allow"));
+                        assert_eq!(rules.len(), 94, "{rules:?}");
                         for rule in ["Bash(git grep *)", "Bash(head *)", "Bash([l]s)"] {
-                            assert!(allow.iter().any(|a| a == rule), "{rule}: {allow:?}");
+                            assert!(has("--allow", rule), "{rule}: {rules:?}");
+                        }
+                        let redirect = format!("Edit({}/[A-Za-z0-9_]*/**)", project.display());
+                        for rule in ["Bash(git diff *--output*)", "Bash(tee *)", &redirect] {
+                            assert!(has("--deny", rule), "{rule}: {rules:?}");
                         }
                     }
-                    _ => assert!(allow.is_empty(), "{kind} {role:?}: {allow:?}"),
+                    _ => assert!(rules.is_empty(), "{kind} {role:?}: {rules:?}"),
                 }
 
                 // Codex has no command rule: a critic or scout reads the
