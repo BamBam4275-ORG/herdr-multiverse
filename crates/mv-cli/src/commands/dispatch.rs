@@ -6821,7 +6821,12 @@ impl RealDispatchStore {
                                 &self.project_root,
                                 explicit_commits,
                                 policy.max_diff_lines,
-                            ),
+                            )
+                            .map_err(|e| {
+                                RunnerError::Refused(engine_dispatch::format_reviewing_lane_error(
+                                    &target, &e,
+                                ))
+                            })?,
                             "against `--commits`'s own explicit list",
                         )
                     } else {
@@ -6851,7 +6856,14 @@ impl RealDispatchStore {
                                         &self.project_root,
                                         &fix_commits,
                                         policy.max_diff_lines,
-                                    ),
+                                    )
+                                    .map_err(|e| {
+                                        RunnerError::Refused(
+                                            engine_dispatch::format_reviewing_lane_error(
+                                                &target, &e,
+                                            ),
+                                        )
+                                    })?,
                                     "against this lane's own fix-round commits since its last \
                                      review — not the whole lane again",
                                 )
@@ -16146,6 +16158,15 @@ review_scope = "repo"
         assert!(!out.contains("a.rs"));
         assert!(out.contains("+fn b() {}"));
         assert!(!out.contains("+fn a() {}"));
+
+        // Finding B12: a mistyped sha refuses the review instead of handing
+        // the Critic an empty diff to approve.
+        store.commits = vec!["deadbeef".into()];
+        let refused = store.review_scope().unwrap_err().to_string();
+        assert!(
+            refused.contains("\"deadbeef\" does not name a commit"),
+            "{refused}"
+        );
     }
 
     #[test]

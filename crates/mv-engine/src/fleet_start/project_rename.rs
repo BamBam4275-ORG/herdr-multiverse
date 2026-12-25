@@ -181,6 +181,8 @@ struct RenamePlan {
     workspace_rename: Option<WorkspaceRename>,
     agent_renames: Vec<AgentRename>,
     plan_lines: Vec<String>,
+    /// What the plan had to leave out; passed on in [`RenameOutcome`].
+    warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -272,7 +274,7 @@ fn execute_rename_inner(
             dry_run: true,
             plan_lines: plan.plan_lines,
             backup_dir: None,
-            warnings: Vec::new(),
+            warnings: plan.warnings,
         });
     }
 
@@ -390,7 +392,7 @@ fn execute_rename_inner(
 
     // Step 5: rename Herdr workspace label and live agents. Failure is a
     // warning, NEVER a rollback.
-    let mut warnings = Vec::new();
+    let mut warnings = plan.warnings.clone();
     if let Some(ws) = &plan.workspace_rename {
         if let Err(err) = rename_workspace(herdr, &ws.workspace_id, &ws.new_label) {
             warnings.push(format!(
@@ -1333,6 +1335,7 @@ fn build_plan(
     // 4. Herdr workspace label and live agent names from one FleetState
     // fetch. Agent names are reminted with `naming::agent_name`, never a
     // string replace on the old slug.
+    let mut warnings = Vec::new();
     let (workspace_rename, agent_renames) = match FleetState::fetch(herdr, true) {
         Ok(fleet) => {
             let workspace_rename = fleet.workspace_id_by_label(old).map(|workspace_id| {
@@ -1354,7 +1357,13 @@ fn build_plan(
             }
             (workspace_rename, agent_renames)
         }
-        Err(_) => (None, Vec::new()),
+        Err(error) => {
+            warnings.push(format!(
+                "Herdr fleet could not be listed ({error}); its workspace and live agents \
+                 keep their {old} names"
+            ));
+            (None, Vec::new())
+        }
     };
 
     plan_lines.push(format!(
@@ -1369,6 +1378,7 @@ fn build_plan(
         workspace_rename,
         agent_renames,
         plan_lines,
+        warnings,
     })
 }
 
@@ -1820,6 +1830,7 @@ mod tests {
         workspaces: Vec<Value>,
         agents: Vec<Value>,
         agent_list: AgentList,
+        fail_workspace_list: bool,
         fail_rename: bool,
         fail_agent_rename: bool,
         renamed: Vec<(String, String)>,
@@ -1832,6 +1843,7 @@ mod tests {
                 workspaces: Vec::new(),
                 agents: Vec::new(),
                 agent_list: AgentList::Ok,
+                fail_workspace_list: false,
                 fail_rename: false,
                 fail_agent_rename: false,
                 renamed: Vec::new(),
@@ -1858,6 +1870,9 @@ mod tests {
             let group = command.argv.get(1).map(String::as_str).unwrap_or("");
             let action = command.argv.get(2).map(String::as_str).unwrap_or("");
             match (group, action) {
+                ("workspace", "list") if self.fail_workspace_list => Err(RunnerError::Io(
+                    io::Error::new(io::ErrorKind::ConnectionRefused, "socket unavailable"),
+                )),
                 ("workspace", "list") => Ok(CommandResult {
                     argv: command.argv.clone(),
                     returncode: 0,
@@ -2872,6 +2887,30 @@ esac
         let reloaded = load::load_config(&req.config_path).unwrap();
         assert!(reloaded.projects.contains_key("beta"));
         assert_eq!(reloaded.renamed_to("alpha"), Some("beta"));
+    }
+
+    /// Finding B23. Revert: swallow the listing error and the rename says
+    /// nothing about the live names it left behind.
+    #[test]
+    fn an_unlistable_fleet_warns_that_live_names_were_not_renamed() {
+        let (_tmp, req) = lane_fixture();
+        let nexus_old = crate::fleet_start::nexus_agent_name("alpha", "", "").unwrap();
+        let mut herdr = FakeHerdr {
+            agents: vec![live_agent(&nexus_old, "w1:p1")],
+            fail_workspace_list: true,
+            ..FakeHerdr::empty()
+        };
+        let outcome = execute_rename(&req, &mut herdr).unwrap();
+        assert_eq!(outcome.warnings.len(), 1, "{:?}", outcome.warnings);
+        assert!(
+            outcome.warnings[0].contains("could not be listed")
+                && outcome.warnings[0].contains("alpha"),
+            "{:?}",
+            outcome.warnings
+        );
+        assert!(herdr.agent_renamed.is_empty(), "{:?}", herdr.agent_renamed);
+        let reloaded = load::load_config(&req.config_path).unwrap();
+        assert!(reloaded.projects.contains_key("beta"));
     }
 
     #[test]

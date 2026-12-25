@@ -2020,6 +2020,31 @@ pub fn plan_dispatch_checked_with_quota_and_grants(
     // dry-run) — it plans and renders only, so it always takes the
     // no-wait path regardless of `--wait-for-seat`.
     let (waited, ordinary_capacity_ok, grant_view) = if req.wait_for_capacity && !req.dry_run {
+        // Refuse a request no amount of waiting can fix before waiting for
+        // it. Every check runs again below, on what is true after the wait.
+        // The review budget is left to that second run: its rolling window
+        // can free up meanwhile.
+        check_reviewer_preconditions(
+            req.role,
+            req.reviewer_role,
+            req.project,
+            req.reviewing,
+            req.explicit_exclude_vendor,
+            &ReviewPolicy {
+                budget_per_window: 0,
+                ..req.review_policy
+            },
+            budget,
+            now,
+        )?;
+        author_exclusions(
+            req.project,
+            req.reviewing,
+            req.explicit_exclude_vendor,
+            routing,
+            accounts,
+        )?;
+        resolve_preferred_seats(req.dispatch_prefer, accounts)?;
         wait_for_fleet_capacity_with_grants(
             capacity,
             grants,
@@ -3581,6 +3606,79 @@ mod tests {
             occupied: OccupiedList::default(),
             batch_count: 1,
         }
+    }
+
+    /// Finding B21. Revert: check the request only after the capacity wait
+    /// and both refusals arrive as a timeout, after sleeping it out.
+    #[test]
+    fn plan_dispatch_refuses_bad_input_before_waiting_for_capacity() {
+        let chain = [plain_seat("a")];
+        let accounts = fake_accounts();
+        let routing = FakeRouting {
+            entries: HashMap::new(),
+        };
+        let halt = FakeHalt(Ok(None));
+        let unknown_seat = ["no-such-seat".to_string()];
+        let plan = |role: &str, prefer: &[String]| {
+            let req = DispatchRequest {
+                role,
+                reviewer_role: "critic",
+                nexus_role: "nexus",
+                project: "example",
+                task_id: "20261102-builder-abcdef",
+                task_len_chars: 10,
+                reviewing: &[],
+                explicit_exclude_vendor: &[],
+                dispatch_prefer: prefer,
+                fleet_prefer: &[],
+                pinned_vendor: None,
+                chain: &chain,
+                policy: FallbackPolicy::Degrade,
+                review_policy: ReviewPolicy::default(),
+                fleet_min_quota_percent: None,
+                wait_for_capacity: true,
+                capacity_timeout: Some(100.0),
+                already_waited: 0.0,
+                force: false,
+                dry_run: false,
+                quota_park: None,
+            };
+            let mut sleeper = FakeSleeper { calls: vec![] };
+            let refusal = plan_dispatch(
+                &req,
+                &routing,
+                &accounts,
+                &FakeBudget(0),
+                &mut full_capacity,
+                &mut || chain.to_vec(),
+                &halt,
+                &AlwaysOpenBreaker,
+                &mut sleeper,
+                Instant::now(),
+            )
+            .unwrap_err();
+            (refusal, sleeper.calls.len())
+        };
+
+        let (refusal, sleeps) = plan("critic", &[]);
+        assert!(
+            matches!(refusal, DispatchError::ReviewerVendorUnknown),
+            "{refusal}"
+        );
+        assert_eq!(sleeps, 0);
+        let (refusal, sleeps) = plan("builder", &unknown_seat);
+        assert!(
+            matches!(refusal, DispatchError::UnknownPreferredSeat { .. }),
+            "{refusal}"
+        );
+        assert_eq!(sleeps, 0);
+        // A sound request still waits.
+        let (refusal, sleeps) = plan("builder", &[]);
+        assert!(
+            matches!(refusal, DispatchError::CapacityWaitTimedOut { .. }),
+            "{refusal}"
+        );
+        assert!(sleeps > 0);
     }
 
     #[test]

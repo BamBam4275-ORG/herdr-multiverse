@@ -24,7 +24,7 @@
 
 use std::collections::HashSet;
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -465,8 +465,16 @@ fn quota_notes(chain: &[Seat], quota: &QuotaSnapshot) -> Vec<String> {
 /// seat is unreachable. Mirrors Python's `urllib.request.urlopen(...,
 /// timeout=...)`, which bounds each blocking socket call rather than the
 /// request as a whole — a slow trickle can still take longer than this in
-/// either implementation.
+/// either implementation, here up to `LOCAL_LIVENESS_TOTAL_TIMEOUTS` times it.
 pub const LOCAL_LIVENESS_TIMEOUT_SECS: f64 = 3.0;
+
+/// How many per-operation timeouts one whole probe may spend, so a server
+/// that trickles bytes without ever finishing cannot hang selection.
+const LOCAL_LIVENESS_TOTAL_TIMEOUTS: u32 = 5;
+
+/// The most of a health response that is read. A longer one is judged by
+/// its status line alone.
+const LOCAL_LIVENESS_MAX_RESPONSE: usize = 1024 * 1024;
 
 /// `_probe_ollama_liveness`'s injection seam (`accounts.py:521-566`,
 /// wired into `AccountSelector.__init__`'s `liveness_probe` parameter):
@@ -540,13 +548,60 @@ fn describe_io_error(error: &std::io::Error) -> String {
     }
 }
 
+/// The time one more socket operation may take: `timeout`, or what is left
+/// before `deadline`. A spent deadline is a timeout.
+fn operation_timeout(timeout: Duration, deadline: Instant) -> std::io::Result<Duration> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(std::io::ErrorKind::TimedOut.into());
+    }
+    Ok(timeout.min(left))
+}
+
+/// Connect to the first of `addrs` that accepts, or report the last error.
+fn connect_any(
+    addrs: &[SocketAddr],
+    timeout: Duration,
+    deadline: Instant,
+) -> std::io::Result<TcpStream> {
+    let mut last = std::io::Error::from(std::io::ErrorKind::AddrNotAvailable);
+    for addr in addrs {
+        match TcpStream::connect_timeout(addr, operation_timeout(timeout, deadline)?) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last = error,
+        }
+    }
+    Err(last)
+}
+
+/// Read `stream` to its end, or to [`LOCAL_LIVENESS_MAX_RESPONSE`].
+fn read_response(
+    stream: &mut TcpStream,
+    timeout: Duration,
+    deadline: Instant,
+) -> std::io::Result<Vec<u8>> {
+    let mut response = Vec::new();
+    let mut chunk = [0u8; 8192];
+    while response.len() < LOCAL_LIVENESS_MAX_RESPONSE {
+        let _ = stream.set_read_timeout(Some(operation_timeout(timeout, deadline)?));
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(count) => response.extend_from_slice(&chunk[..count]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(response)
+}
+
 /// `_probe_ollama_liveness` (`accounts.py:521-566`): a GET of `url`, not a
 /// cached flag or a bare TCP connect. The full body is read (not just
 /// headers) under the same bounded timeout, so a server that accepts a
 /// connection and sends headers but never completes the response is
 /// treated as unreachable exactly as Python's own `response.read()` would
 /// be — matching that function's own documented intent, not just its
-/// happy path.
+/// happy path. Every resolved address is tried in turn, so `localhost`
+/// resolving to `::1` first still finds a server on `127.0.0.1`.
 fn probe_local_http(account_name: &str, url: &str, timeout: Duration) -> Result<(), String> {
     let url = url.trim();
     if url.is_empty() {
@@ -559,16 +614,17 @@ fn probe_local_http(account_name: &str, url: &str, timeout: Duration) -> Result<
             "local seat health check failed at {url} (unsupported or invalid URL)"
         ));
     };
-    let addr = (host.as_str(), port)
+    let addrs: Vec<SocketAddr> = (host.as_str(), port)
         .to_socket_addrs()
-        .ok()
-        .and_then(|mut addrs| addrs.next());
-    let Some(addr) = addr else {
+        .map(Iterator::collect)
+        .unwrap_or_default();
+    if addrs.is_empty() {
         return Err(format!(
             "local seat health check failed at {url} (could not resolve host)"
         ));
-    };
-    let mut stream = match TcpStream::connect_timeout(&addr, timeout) {
+    }
+    let deadline = Instant::now() + timeout * LOCAL_LIVENESS_TOTAL_TIMEOUTS;
+    let mut stream = match connect_any(&addrs, timeout, deadline) {
         Ok(stream) => stream,
         Err(error) => {
             return Err(format!(
@@ -577,7 +633,6 @@ fn probe_local_http(account_name: &str, url: &str, timeout: Duration) -> Result<
             ))
         }
     };
-    let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
     let request =
         format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nUser-Agent: multiverse-health-probe/1\r\n\r\n");
@@ -587,13 +642,15 @@ fn probe_local_http(account_name: &str, url: &str, timeout: Duration) -> Result<
             describe_io_error(&error)
         ));
     }
-    let mut response = Vec::new();
-    if let Err(error) = stream.read_to_end(&mut response) {
-        return Err(format!(
-            "local seat health check failed at {url} ({})",
-            describe_io_error(&error)
-        ));
-    }
+    let response = match read_response(&mut stream, timeout, deadline) {
+        Ok(response) => response,
+        Err(error) => {
+            return Err(format!(
+                "local seat health check failed at {url} ({})",
+                describe_io_error(&error)
+            ))
+        }
+    };
     match parse_status_code(&response) {
         Some(status) if (200..300).contains(&status) => Ok(()),
         Some(status) => Err(format!(
@@ -3302,6 +3359,64 @@ mod tests {
         assert!(result
             .unwrap_err()
             .starts_with(&format!("local seat health check failed at {url} (")));
+    }
+
+    /// Finding B13. Revert: try only the first address and the server on
+    /// the second is never reached.
+    #[test]
+    fn connect_any_moves_past_an_address_that_refuses() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let refused = closed.local_addr().unwrap();
+        drop(closed);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let open = listener.local_addr().unwrap();
+        let timeout = Duration::from_secs(30);
+        let deadline = Instant::now() + timeout;
+        let stream = connect_any(&[refused, open], timeout, deadline).unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), open);
+        assert!(connect_any(std::slice::from_ref(&refused), timeout, deadline).is_err());
+    }
+
+    /// Finding B13. Revert: read to the end with only a per-read timeout
+    /// and the trickle is waited out, then reported healthy.
+    #[test]
+    fn a_response_that_trickles_past_the_overall_deadline_times_out() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+            // Six seconds of trickle against a two-second overall deadline.
+            for _ in 0..120 {
+                if stream.write_all(b"x").is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let url = format!("http://{addr}/v1/models");
+        assert_eq!(
+            probe_local_http("local", &url, Duration::from_millis(400)),
+            Err(format!(
+                "local seat health check failed at {url} (timed out)"
+            ))
+        );
+    }
+
+    /// Finding B13. Revert: read without a size cap and this never returns
+    /// before the deadline.
+    #[test]
+    fn an_endless_response_is_judged_by_its_status_line() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+            while stream.write_all(&[b'x'; 8192]).is_ok() {}
+        });
+        let url = format!("http://{addr}/v1/models");
+        let result = probe_local_http("local", &url, Duration::from_secs(6));
+        assert_eq!(result, Ok(()));
     }
 
     #[test]

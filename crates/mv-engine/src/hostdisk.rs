@@ -460,6 +460,10 @@ const STALE_TEMP_MAX_ENTRIES: usize = 50_000;
 /// A result younger than this is reused instead of rescanned
 /// (`cli.py`'s `STALE_TEMP_CACHE_SECONDS`).
 const STALE_TEMP_CACHE_SECONDS: i64 = 30 * 60;
+/// A partial scan last continued longer ago than this is dropped and
+/// started over: its pending verdicts describe a temp directory long gone.
+const STALE_TEMP_PARTIAL_SECONDS: i64 = 24 * 3600;
+const KB_PER_GB: f64 = 1024.0 * 1024.0;
 const STALE_TEMP_CACHE_FILENAME: &str = "stale-temp-cache.json";
 /// One cold scan's wall-clock deadline (`cli.py`'s
 /// `STALE_TEMP_SCAN_BUDGET_SECONDS`).
@@ -597,6 +601,22 @@ fn stale_temp_report_for_uid_with(
         .filter(|cache| cache.partial)
         .map(|cache| cache.pending.iter().cloned().collect())
         .unwrap_or_default();
+    // Deleted since the last sweep: nothing left to size or report.
+    stale_by_path.retain(|path, _| path.symlink_metadata().is_ok());
+    // A partial cache's `totals` holds one entry per directory already
+    // sized, keyed by its path, so a continued scan never sizes it again.
+    let mut sizes: BTreeMap<PathBuf, u64> = cached
+        .as_ref()
+        .filter(|cache| cache.partial)
+        .map(|cache| {
+            cache
+                .totals
+                .iter()
+                .map(|(path, total)| (PathBuf::from(path), (total.gb * KB_PER_GB).round() as u64))
+                .filter(|(path, _)| stale_by_path.contains_key(path))
+                .collect()
+        })
+        .unwrap_or_default();
 
     let deadline = Instant::now() + scan_budget;
     let mut partial = false;
@@ -695,28 +715,25 @@ fn stale_temp_report_for_uid_with(
         }
     }
 
-    let mut sizes: BTreeMap<PathBuf, u64> = BTreeMap::new();
-    if !partial && !stale_by_path.is_empty() {
-        if Instant::now() >= deadline {
-            partial = true;
-        } else {
-            for path in stale_by_path.keys() {
-                if Instant::now() >= deadline {
-                    partial = true;
-                    break;
+    if !partial {
+        let unsized_paths: Vec<PathBuf> = stale_by_path
+            .keys()
+            .filter(|path| !sizes.contains_key(*path))
+            .cloned()
+            .collect();
+        for path in unsized_paths {
+            if Instant::now() >= deadline {
+                partial = true;
+                break;
+            }
+            match size_kb(&path) {
+                Some(kb) => {
+                    sizes.insert(path, kb);
                 }
-                match size_kb(path) {
-                    Some(kb) => {
-                        sizes.insert(path.clone(), kb);
-                    }
-                    None => {
-                        partial = true;
-                        break;
-                    }
-                }
-                if Instant::now() >= deadline {
-                    partial = true;
-                    break;
+                // Unreadable, or deleted while we looked: skip this one
+                // rather than hold up every other directory's total.
+                None => {
+                    stale_by_path.remove(&path);
                 }
             }
         }
@@ -732,7 +749,7 @@ fn stale_temp_report_for_uid_with(
     }
     let mut totals: BTreeMap<String, StaleTempTotal> = BTreeMap::new();
     for (name, mut entries) in by_project {
-        let gb: f64 = entries.iter().map(|(kb, _)| *kb as f64).sum::<f64>() / (1024.0 * 1024.0);
+        let gb: f64 = entries.iter().map(|(kb, _)| *kb as f64).sum::<f64>() / KB_PER_GB;
         if gb < STALE_TEMP_WARN_GB {
             continue;
         }
@@ -754,10 +771,24 @@ fn stale_temp_report_for_uid_with(
     }
 
     if partial {
+        let sized: BTreeMap<String, StaleTempTotal> = sizes
+            .iter()
+            .map(|(path, kb)| {
+                let name = path.file_name().unwrap_or_default();
+                (
+                    path.to_string_lossy().into_owned(),
+                    StaleTempTotal {
+                        gb: *kb as f64 / KB_PER_GB,
+                        top_dirs: vec![name.to_string_lossy().into_owned()],
+                        paths: vec![path.clone()],
+                    },
+                )
+            })
+            .collect();
         save_stale_temp_cache(
             hub_path,
             now,
-            &BTreeMap::new(),
+            &sized,
             last_finished.as_deref(),
             true,
             &stale_by_path.into_iter().collect::<Vec<_>>(),
@@ -778,6 +809,7 @@ struct StaleTempTotal {
 
 struct StaleTempCache {
     scanned_at: OffsetDateTime,
+    /// Keyed by project, or by directory path while `partial`.
     totals: BTreeMap<String, StaleTempTotal>,
     cursor: Option<String>,
     partial: bool,
@@ -853,7 +885,12 @@ fn load_stale_temp_cache(hub_path: &Path, now: OffsetDateTime) -> Option<StaleTe
         Some(Value::String(value)) if !value.is_empty() => Some(value.clone()),
         Some(_) => return None,
     };
-    if (now - scanned_at).whole_seconds() > STALE_TEMP_CACHE_SECONDS && !partial {
+    let max_age = if partial {
+        STALE_TEMP_PARTIAL_SECONDS
+    } else {
+        STALE_TEMP_CACHE_SECONDS
+    };
+    if (now - scanned_at).whole_seconds() > max_age {
         return None;
     }
     let totals_raw = object.get("totals")?.as_object()?;
@@ -2147,5 +2184,192 @@ mod tests {
         );
         assert_eq!(size_calls.get(), 2, "a cache older than 30 min is rebuilt");
         assert_eq!(third, first);
+    }
+
+    fn stale_scan(
+        config: &Config,
+        now: OffsetDateTime,
+        private_tmp: &Path,
+        size_kb: &mut impl FnMut(&Path) -> Option<u64>,
+        scan_budget: Duration,
+    ) -> Vec<String> {
+        stale_temp_report_with(
+            config,
+            &BTreeMap::new(),
+            now,
+            None,
+            Some(private_tmp),
+            &[],
+            size_kb,
+            &mut |_| false,
+            scan_budget,
+        )
+    }
+
+    fn seed_partial_cache(
+        root: &Path,
+        scanned_at: OffsetDateTime,
+        cursor: &Path,
+        pending: &[&Path],
+    ) {
+        let pending: Vec<(PathBuf, String)> = pending
+            .iter()
+            .map(|path| (path.to_path_buf(), "sandbox".to_string()))
+            .collect();
+        save_stale_temp_cache(
+            &root.join("hub"),
+            scanned_at,
+            &BTreeMap::new(),
+            Some(&cursor.to_string_lossy()),
+            true,
+            &pending,
+        );
+    }
+
+    /// Finding B8. Revert: treat a failed `du` as a partial scan and the
+    /// readable directory's total never prints.
+    #[test]
+    fn a_directory_du_cannot_size_is_skipped_and_the_scan_completes() {
+        let dir = mv_core::test_support::private_tempdir();
+        let config = stale_config(dir.path());
+        std::fs::create_dir_all(dir.path().join("hub")).unwrap();
+        let private_tmp = dir.path().join("private_tmp");
+        let unreadable = plant_stale_go_cache(&private_tmp, "sandbox-a");
+        plant_stale_go_cache(&private_tmp, "sandbox-b");
+        let lines = stale_scan(
+            &config,
+            mv_core::time::now_utc(),
+            &private_tmp,
+            &mut |path| (path != unreadable).then_some(6_000_000),
+            STALE_TEMP_SCAN_BUDGET,
+        );
+        assert_eq!(
+            lines,
+            [format!(
+                "sandbox: stale temp {:.1} GB — sandbox-b",
+                6_000_000.0 / KB_PER_GB
+            )]
+        );
+    }
+
+    /// Finding B8. Revert: keep pending paths without checking them and the
+    /// deleted one is sized again on every sweep.
+    #[test]
+    fn a_pending_directory_deleted_between_sweeps_is_dropped() {
+        let dir = mv_core::test_support::private_tempdir();
+        let config = stale_config(dir.path());
+        let private_tmp = dir.path().join("private_tmp");
+        let kept = plant_stale_go_cache(&private_tmp, "sandbox-kept");
+        let deleted = private_tmp.join("sandbox-deleted");
+        let now = mv_core::time::now_utc();
+        seed_partial_cache(dir.path(), now, &kept, &[&deleted, &kept]);
+        let mut sized = Vec::new();
+        let lines = stale_scan(
+            &config,
+            now,
+            &private_tmp,
+            &mut |path| {
+                sized.push(path.to_path_buf());
+                Some(6_000_000)
+            },
+            STALE_TEMP_SCAN_BUDGET,
+        );
+        assert_eq!(sized, std::slice::from_ref(&kept));
+        assert_eq!(
+            lines,
+            [format!(
+                "sandbox: stale temp {:.1} GB — sandbox-kept",
+                6_000_000.0 / KB_PER_GB
+            )]
+        );
+    }
+
+    /// Finding B8. Revert: save a partial scan without its sizes and every
+    /// sweep sizes the same first directory, so the total never appears.
+    #[test]
+    fn sizes_measured_before_the_budget_ran_out_survive_to_the_next_sweep() {
+        let dir = mv_core::test_support::private_tempdir();
+        let config = stale_config(dir.path());
+        let private_tmp = dir.path().join("private_tmp");
+        let first = plant_stale_go_cache(&private_tmp, "sandbox-a");
+        let second = plant_stale_go_cache(&private_tmp, "sandbox-b");
+        let now = mv_core::time::now_utc();
+        // The scan itself is finished: only the sizing is left.
+        seed_partial_cache(dir.path(), now, &second, &[&first, &second]);
+        let budget = Duration::from_secs(2);
+        let mut sized = Vec::new();
+        let lines = stale_scan(
+            &config,
+            now,
+            &private_tmp,
+            &mut |path| {
+                sized.push(path.to_path_buf());
+                std::thread::sleep(budget);
+                Some(3_000_000)
+            },
+            budget,
+        );
+        assert_eq!(sized, std::slice::from_ref(&first));
+        assert!(
+            lines.iter().any(|line| line.contains("partial")),
+            "{lines:?}"
+        );
+
+        // One slow directory is left. Sizing it spends the whole budget
+        // too, but nothing remains after it, so the scan is complete.
+        sized.clear();
+        let lines = stale_scan(
+            &config,
+            now,
+            &private_tmp,
+            &mut |path| {
+                sized.push(path.to_path_buf());
+                std::thread::sleep(budget);
+                Some(4_000_000)
+            },
+            budget,
+        );
+        assert_eq!(sized, std::slice::from_ref(&second));
+        assert_eq!(
+            lines,
+            [format!(
+                "sandbox: stale temp {:.1} GB — sandbox-b, sandbox-a",
+                7_000_000.0 / KB_PER_GB
+            )]
+        );
+    }
+
+    /// Finding B8. Revert: exempt partial caches from expiry and the old
+    /// cursor hides the directory from this scan.
+    #[test]
+    fn a_partial_cache_nobody_continued_for_a_day_is_started_over() {
+        let dir = mv_core::test_support::private_tempdir();
+        let config = stale_config(dir.path());
+        let private_tmp = dir.path().join("private_tmp");
+        let cache_dir = plant_stale_go_cache(&private_tmp, "sandbox-gocache");
+        let now = mv_core::time::now_utc();
+        let mut size = |_: &Path| Some(6_000_000);
+        let old = now - time::Duration::seconds(STALE_TEMP_PARTIAL_SECONDS + 1);
+        seed_partial_cache(dir.path(), old, &cache_dir, &[]);
+        let lines = stale_scan(
+            &config,
+            now,
+            &private_tmp,
+            &mut size,
+            STALE_TEMP_SCAN_BUDGET,
+        );
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("sandbox-gocache"), "{lines:?}");
+
+        // A recent one still resumes after its cursor.
+        seed_partial_cache(dir.path(), now, &cache_dir, &[]);
+        let lines = stale_scan(
+            &config,
+            now,
+            &private_tmp,
+            &mut size,
+            STALE_TEMP_SCAN_BUDGET,
+        );
+        assert!(lines.is_empty(), "{lines:?}");
     }
 }
