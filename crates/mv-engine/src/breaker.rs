@@ -1549,6 +1549,7 @@ where
         PersistingStoreBreakerQuery {
             query: self,
             persist: true,
+            preview_claims: false,
         }
     }
 
@@ -1635,6 +1636,7 @@ where
 pub struct PersistingStoreBreakerQuery<'a, G, L> {
     query: StoreBreakerQuery<'a, G, L>,
     persist: bool,
+    preview_claims: bool,
 }
 
 impl<G, L> PersistingStoreBreakerQuery<'_, G, L> {
@@ -1642,6 +1644,14 @@ impl<G, L> PersistingStoreBreakerQuery<'_, G, L> {
     /// keeping the same query.
     pub fn with_persistence(mut self, persist: bool) -> Self {
         self.persist = persist;
+        self
+    }
+
+    /// Answer a trial claim without taking it, while automatic closes still
+    /// persist. For a queue drain's probe, which holds no lock: a claim it
+    /// took and gave back could refuse a concurrent drain's real one.
+    pub fn with_claim_preview(mut self, preview: bool) -> Self {
+        self.preview_claims = preview;
         self
     }
 }
@@ -1665,7 +1675,7 @@ where
         if std::env::var("MULTIVERSE_READ_ONLY").as_deref() == Ok("1") {
             return Ok(None);
         }
-        if !self.persist {
+        if !self.persist || self.preview_claims {
             return self.query.preview_claim_trial(pool, task_id, token);
         }
         selector::BreakerQuery::claim_trial(&self.query, pool, task_id, token)
@@ -3591,6 +3601,34 @@ mod tests {
         assert!(stored["chatgpt"].trial_task_id.is_none());
         assert!(stored["chatgpt"].trial_token.is_none());
         assert!(stored["chatgpt"].trial_claimed_at.is_none());
+    }
+
+    // Revert: ignore `preview_claims` in PersistingStoreBreakerQuery::claim_trial
+    // and a queue drain's unlocked probe takes the trial.
+    #[test]
+    fn a_claim_preview_answers_like_a_claim_without_taking_the_trial() {
+        use super::selector::BreakerQuery;
+        let config_dir = mv_core::test_support::private_tempdir();
+        let trip_time = datetime!(2026-12-25 06:00:00 UTC);
+        open_manual_pool_past_reset(config_dir.path(), "chatgpt", trip_time);
+        let wall_now = trip_time + time::Duration::hours(1);
+        let probe = persisting_query(config_dir.path(), wall_now).with_claim_preview(true);
+        assert!(probe
+            .claim_trial("chatgpt", "20261225-builder-aaaaaa", None)
+            .unwrap()
+            .is_some());
+        let stored = breaker_store::load(config_dir.path()).unwrap();
+        assert!(stored["chatgpt"].trial_task_id.is_none());
+
+        let real = persisting_query(config_dir.path(), wall_now);
+        assert!(real
+            .claim_trial("chatgpt", "20261225-builder-bbbbbb", None)
+            .unwrap()
+            .is_some());
+        assert!(probe
+            .claim_trial("chatgpt", "20261225-builder-aaaaaa", None)
+            .unwrap()
+            .is_none());
     }
 
     // Revert: persist=false claim_trial that always returns Some (or always None)

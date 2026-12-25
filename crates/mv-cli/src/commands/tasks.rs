@@ -780,7 +780,8 @@ pub fn run(args: &ArgMatches) -> Result<(), Failure> {
     }
     // Card `20261208-b-b9ced6` slice 3: a reconcile that settled a worker
     // starts the next queued dispatch into the room it freed (the drain
-    // takes `dispatch.lock`, then `queue.lock`). Never under `--read-only`
+    // takes `dispatch.lock`, then `queue.lock`, only to reserve a picked
+    // ticket's seat, never while it lists or probes). Never under `--read-only`
     // or `MULTIVERSE_READ_ONLY=1`, and never for a plain listing. An empty
     // queue is a no-op with no output. The drain is fleet-wide; only its
     // output is scoped to the projects this run reconciled (card
