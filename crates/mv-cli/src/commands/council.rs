@@ -2049,6 +2049,7 @@ pool = "codex:b"
                 evidence_path: None,
                 pane_text: None,
                 project_root: None,
+                task_id: None,
                 manual: true,
                 reset_at: None,
             },
