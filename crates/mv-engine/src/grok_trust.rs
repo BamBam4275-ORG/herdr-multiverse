@@ -31,12 +31,13 @@
 //! survives byte-for-byte.
 
 use std::fs;
-use std::io::{self, Read};
-use std::os::unix::fs::MetadataExt;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use toml_edit::{DocumentMut, Item, Table};
+
+use crate::codex_trust::{lock_trust_store, trusted_paths, TrustStore};
 
 /// Everything that can go wrong persisting Grok folder trust.
 #[derive(Debug, thiserror::Error)]
@@ -84,34 +85,8 @@ pub fn ensure_grok_trusted(
     project_root: &Path,
 ) -> Result<(), GrokTrustError> {
     fs::create_dir_all(grok_home)?;
-    let store_path = grok_home.join(STORE_FILENAME);
-    // Resolve before locking so aliases share the target's lock and an
-    // atomic write replaces the target, preserving the operator's link.
-    let (store_path, linked) = if store_path.is_symlink() {
-        let target = fs::read_link(&store_path)?;
-        let resolved = fs::canonicalize(&store_path).map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!(
-                    "cannot resolve symlink {} -> {}: {error}",
-                    store_path.display(),
-                    target.display()
-                ),
-            )
-        })?;
-        // Stat before any lock-file open or store read: a FIFO must never
-        // block a launch, and an invalid target must leave no sidecars.
-        let metadata = fs::symlink_metadata(&resolved)?;
-        validate_symlink_target(
-            &store_path,
-            &resolved,
-            &metadata,
-            mv_core::proc::current_uid(),
-        )?;
-        (resolved, true)
-    } else {
-        (fs::canonicalize(grok_home)?.join(STORE_FILENAME), false)
-    };
+    let store = TrustStore::resolve(grok_home, STORE_FILENAME)?;
+    let store_path = &store.path;
     let mut lock_path = store_path.as_os_str().to_os_string();
     lock_path.push(".lock");
     let lock_path = PathBuf::from(lock_path);
@@ -120,43 +95,12 @@ pub fn ensure_grok_trusted(
     // Always lock the seat path first, then the canonical target. This
     // excludes Grok whether it locks the seat path or resolves the link,
     // while aliases across seats serialize on the target lock.
-    let _seat_guard = mv_core::lock::acquire_with(
-        &seat_lock_path,
-        "grok-trust",
-        mv_core::lock::LOCK_ACQUIRE_TIMEOUT,
-        || mv_core::lock::open_lock_file(&seat_lock_path),
-    )?;
-    // The target's parent belongs to the operator; acquiring a lock must
-    // never change its permissions.
-    let _guard = mv_core::lock::acquire_with(
-        &lock_path,
-        "grok-trust",
-        mv_core::lock::LOCK_ACQUIRE_TIMEOUT,
-        || mv_core::lock::open_lock_file(&lock_path),
-    )?;
+    let _seat_guard = lock_trust_store(&seat_lock_path, "grok-trust")?;
+    let _guard = lock_trust_store(&lock_path, "grok-trust")?;
 
-    let mut paths: Vec<PathBuf> = Vec::new();
-    for path in [project_root, worktree] {
-        let resolved = fs::canonicalize(path)?;
-        if !paths.contains(&resolved) {
-            paths.push(resolved);
-        }
-    }
+    let paths = trusted_paths(project_root, worktree)?;
 
-    let (text, mode) = match mv_core::atomic::open_owned_regular(&store_path) {
-        Ok(mut file) => {
-            let mode = if linked {
-                file.metadata()?.mode() & 0o777
-            } else {
-                0o600
-            };
-            let mut text = String::new();
-            file.read_to_string(&mut text)?;
-            (text, mode)
-        }
-        Err(e) if !linked && e.kind() == io::ErrorKind::NotFound => (String::new(), 0o600),
-        Err(e) => return Err(e.into()),
-    };
+    let (text, mode) = store.read()?;
     let mut doc: DocumentMut = text.parse().map_err(|source| GrokTrustError::Parse {
         path: store_path.clone(),
         source,
@@ -212,33 +156,15 @@ pub fn ensure_grok_trusted(
         return Ok(());
     }
 
-    // Linked stores keep ordinary permission bits; seat-local stores use 0600.
-    mv_core::atomic::write_atomic_with_mode(&store_path, doc.to_string().as_bytes(), mode)?;
-    Ok(())
-}
-
-fn validate_symlink_target(
-    link: &Path,
-    target: &Path,
-    metadata: &fs::Metadata,
-    uid: u32,
-) -> io::Result<()> {
-    if !metadata.is_file() || metadata.uid() != uid {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "{} -> {}: trust store target must be a regular file you own",
-                link.display(),
-                target.display()
-            ),
-        ));
-    }
+    mv_core::atomic::write_atomic_with_mode(store_path, doc.to_string().as_bytes(), mode)?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codex_trust::validate_symlink_target;
+    use std::os::unix::fs::MetadataExt;
 
     fn folders(home: &Path) -> (String, DocumentMut) {
         let rendered = fs::read_to_string(home.join(STORE_FILENAME)).unwrap();

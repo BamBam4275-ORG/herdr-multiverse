@@ -209,6 +209,35 @@ pub fn classify(text: &str, kind: &str, now: Option<OffsetDateTime>) -> Option<V
     }
 }
 
+/// What tells one on-screen `rule` banner from another: everything the pane
+/// shows from its top down to the end of the last such banner. The same
+/// words above a banner mean the pane has not moved since it appeared; a
+/// lane that worked on and hit the limit again shows different ones. What
+/// sits below (a dialog's cursor, the composer, a footer) is left out, since
+/// it changes while the banner only waits. `None` when `text` shows no
+/// banner of that rule.
+pub(crate) fn banner_fingerprint(text: &str, rule: &str) -> Option<String> {
+    let banner = match rule {
+        "codex_usage_limit_reached" => codex_exhausted_re(),
+        "codex_retry_limit_exceeded" => codex_rolling_re(),
+        "grok_weekly_limit_reached" => grok_exhausted_re(),
+        "claude_rate_limit_error" => claude_rolling_re(),
+        _ => return None,
+    };
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !matches!(line.trim_start(), "" | "┃"))
+        .collect();
+    let mut shown = lines.join("\n");
+    let banner_end = banner.find_iter(&shown).last()?.end();
+    let line_end = shown[banner_end..]
+        .find('\n')
+        .map_or(shown.len(), |rest| banner_end + rest);
+    shown.truncate(line_end);
+    Some(shown)
+}
+
 /// Which of the two Codex-family pools a session log belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodexPool {
@@ -1430,6 +1459,27 @@ later session can diff against a new release rather than re-deriving).
             classify(CLAUDE_ROLLING, "claude", Some(now)),
             classify(CLAUDE_ROLLING, "claude", Some(now))
         );
+    }
+
+    // Revert: leave a rule out of banner_fingerprint and that vendor's idle
+    // banner is tripped again on every `tasks` listing.
+    #[test]
+    fn every_classified_banner_has_a_fingerprint_its_surroundings_decide() {
+        for (text, kind) in [
+            (CODEX_EXHAUSTED, "codex"),
+            (CODEX_ROLLING, "codex"),
+            (CLAUDE_ROLLING, "claude"),
+            (GROK_LIVE_PANE, "grok"),
+        ] {
+            let rule = classify(text, kind, None).unwrap().rule;
+            let shown = banner_fingerprint(text, &rule);
+            assert!(shown.is_some(), "{rule}");
+            let footer_moved = format!("{text}\n\n  footer 12:01\n");
+            assert_eq!(banner_fingerprint(&footer_moved, &rule), shown, "{rule}");
+            let worked_on = format!("{text}\nMore work\n{text}");
+            assert_ne!(banner_fingerprint(&worked_on, &rule), shown, "{rule}");
+            assert_eq!(banner_fingerprint("More work", &rule), None, "{rule}");
+        }
     }
 }
 
