@@ -161,6 +161,8 @@ pub fn read_status(status_path: &Path) -> Option<TaskStatus> {
 /// a task id that has a branch, a task directory or a routing-log record,
 /// and creates the new task directory exclusively, so it starts with no
 /// status file. The mtime check is a second line of defence behind that.
+/// `dispatch --wait` skips it while the directory is still the one it
+/// created; readers of recorded history cannot tell, so they rely on it.
 const STATUS_MTIME_TOLERANCE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Whether a file stamped `modified` is too old to belong to the run that
