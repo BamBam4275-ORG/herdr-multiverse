@@ -427,6 +427,46 @@ fn a_project_at_its_limit_yields_the_slot_to_another_project() {
         .any(|line| line["reason"] == "fairness"));
 }
 
+/// Card 20261225-b-7005f3. Revert: let `RealDrainHost::probe` report a
+/// ticket at its own project's `max_slots` as ready and `local`'s last skip
+/// reads "fairness" instead of its ceiling.
+#[test]
+fn a_head_at_its_project_ceiling_leaves_the_slot_to_another_project() {
+    let sandbox = Sandbox::new();
+    configure(&sandbox, 2, "", "max_slots = 1");
+    // `local` is at its ceiling; `shared` holds the other fleet slot.
+    running_lane(
+        &sandbox.project,
+        "local",
+        "20261208-scout-eeeee0",
+        "local-scou-eeeee0",
+    );
+    fill_fleet(&sandbox, 1);
+    let local = queued_task(&scout(&sandbox, "Inspect the local project"));
+    let shared = queued_task(&dispatch_in(
+        &sandbox,
+        &sandbox.recipient,
+        &["Inspect the shared project", "--role", "scout", "--yes"],
+    ));
+
+    free_fleet(&sandbox);
+    let output = reconcile(&sandbox);
+    let text = stdout(&output);
+    assert!(
+        text.contains(&format!("queue: started {shared} for shared")),
+        "{text}\n{}",
+        stderr(&output)
+    );
+    assert!(started_pane(&sandbox.project, &local).is_none(), "{text}");
+    let skips = telemetry_for(&sandbox, &local, "skip");
+    assert!(!skips.is_empty(), "{text}");
+    assert!(
+        skips.iter().all(|line| line["reason"] != "fairness"),
+        "{skips:?}"
+    );
+    assert_eq!(waiting(&sandbox), [local]);
+}
+
 /// Card 20261219-b-fffec3: the drain is fleet-wide, so a reconcile run
 /// inside `shared` also walks `local`'s ticket, which yields its slot.
 /// That skip must not print as `shared`'s own: revert the scope fold and

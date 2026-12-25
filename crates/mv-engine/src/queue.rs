@@ -1805,6 +1805,41 @@ mod tests {
         assert!(waiting(&store).is_empty());
     }
 
+    /// Card 20261225-b-7005f3. Revert: count a ticket skipped at its own
+    /// project's ceiling as ready and beta yields to it, so alpha is picked.
+    #[test]
+    fn a_head_at_its_project_ceiling_does_not_make_another_project_yield() {
+        let dir = mv_core::test_support::private_tempdir();
+        let store = QueueStore::new(dir.path());
+        let alpha = "20261225-builder-aaaaaa";
+        let beta = "20261225-builder-bbbbbb";
+        queued(&store, alpha, "alpha", "fleet");
+        queued(&store, beta, "beta", "fleet");
+        let ceiling = DispatchError::ProjectCeilingExceeded {
+            open: 2,
+            ceiling: 2,
+        }
+        .to_string();
+        // One fleet slot is free. Beta already holds `max_per_project`
+        // workers, so it would yield to any other ready project.
+        let mut host = FakeHost {
+            room: 1,
+            cap: Some(4),
+            workers: HashMap::from([("alpha".to_string(), 2), ("beta".to_string(), 1)]),
+            skip: HashMap::from([(alpha.to_string(), ceiling.clone())]),
+            ..FakeHost::default()
+        };
+        let report = drain(&store, settings(), &mut host).unwrap();
+        assert_eq!(host.started, vec![beta]);
+        assert_eq!(report.skipped.len(), 1, "{report:?}");
+        assert_eq!(report.skipped[0].task_id, alpha);
+        assert_eq!(report.skipped[0].reason, ceiling);
+        let snapshot = store.snapshot().unwrap();
+        assert_eq!(snapshot.waiting.len(), 1);
+        assert_eq!(snapshot.waiting[0].position, 1);
+        assert_eq!(snapshot.waiting[0].ticket.task_id, alpha);
+    }
+
     /// Revert: let an own-queue ticket yield (or count against fleet room)
     /// and it is not started while the fleet is full.
     #[test]
