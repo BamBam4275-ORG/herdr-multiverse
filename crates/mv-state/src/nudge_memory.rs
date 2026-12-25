@@ -15,7 +15,8 @@
 //! the per-pane fingerprint-plus-first-seen record that measures how long
 //! such a pane has sat unchanged. That clock is seeded only on an applying
 //! sweep pass (card `20261122-b-7378a4`); `--dry-run`, a halt, and
-//! `MULTIVERSE_READ_ONLY=1` read it and never write.
+//! `MULTIVERSE_READ_ONLY=1` read it and never write. The stuck signal's two
+//! passes are gated the same way (card `20261225-b-461e71`).
 //!
 //! One file per project under `.multiverse/`, mirroring Python's own
 //! `_finish_nudge_memory_path` & co (`tasks.py`) byte-for-byte: same
@@ -585,18 +586,31 @@ fn load_stuck_signal_map(
 /// just wrote; only a read whose `observed_at` differs is a genuinely new
 /// pass, and only that one may change the verdict. Mirrors Python's
 /// `_stuck_signal_confirmed`.
+///
+/// `apply` is the same real-sweep gate [`idle_pane_since`] has (card
+/// `20261225-b-461e71`). Under `apply=false` (`sweep --dry-run` or a halt)
+/// or `MULTIVERSE_READ_ONLY=1` the verdict this read would get is returned
+/// from the existing file, and the file is neither created nor rewritten,
+/// so a preview never counts as one of the two passes.
 pub fn stuck_signal_confirmed(
     project_root: &Path,
     pane: &str,
     text: &str,
     live_panes: &[String],
     now: OffsetDateTime,
+    apply: bool,
 ) -> bool {
     let path = memory_path(project_root, STUCK_SIGNAL_MEMORY_FILENAME);
-    let Ok(_guard) =
-        mv_core::lock::acquire_default(&lock_path(&path), STUCK_SIGNAL_MEMORY_FILENAME)
-    else {
-        return false;
+    let persist = apply && std::env::var("MULTIVERSE_READ_ONLY").as_deref() != Ok("1");
+    let _guard = if persist {
+        let Ok(guard) =
+            mv_core::lock::acquire_default(&lock_path(&path), STUCK_SIGNAL_MEMORY_FILENAME)
+        else {
+            return false;
+        };
+        Some(guard)
+    } else {
+        None
     };
     let mut memory = load_stuck_signal_map(&path, Some(live_panes), now);
     let fp = fingerprint(text);
@@ -609,6 +623,9 @@ pub fn stuck_signal_confirmed(
     let confirmed = memory
         .get(pane)
         .is_some_and(|previous| previous.fingerprint == fp);
+    if !persist {
+        return confirmed;
+    }
     memory.insert(
         pane.to_string(),
         StuckSignalEntry {
@@ -1081,7 +1098,8 @@ mod tests {
             "w1:p1",
             "connection lost",
             &live,
-            moment
+            moment,
+            true
         ));
     }
 
@@ -1096,14 +1114,16 @@ mod tests {
             "w1:p1",
             "connection lost",
             &live,
-            first
+            first,
+            true
         ));
         assert!(stuck_signal_confirmed(
             &root,
             "w1:p1",
             "connection lost",
             &live,
-            second
+            second,
+            true
         ));
     }
 
@@ -1118,14 +1138,16 @@ mod tests {
             "w1:p1",
             "connection lost",
             &live,
-            first
+            first,
+            true
         ));
         assert!(stuck_signal_confirmed(
             &root,
             "w1:p1",
             "connection lost",
             &live,
-            second
+            second,
+            true
         ));
         // Re-reading inside the pass stamped `second` must replay `true`,
         // not re-derive a fresh "not confirmed yet" from a seeded entry.
@@ -1134,8 +1156,78 @@ mod tests {
             "w1:p1",
             "connection lost",
             &live,
-            second
+            second,
+            true
         ));
+    }
+
+    /// Card `20261225-b-461e71`. Revert: drop the persist gate and the first
+    /// preview seeds the memory, so the first applying pass confirms.
+    #[test]
+    fn a_stuck_read_without_apply_writes_nothing_and_does_not_count() {
+        let root = temp_project();
+        let first = now();
+        let live = vec!["w1:p1".to_string()];
+        let read = |minute: i64, apply: bool| {
+            let at = first + time::Duration::minutes(minute);
+            stuck_signal_confirmed(&root, "w1:p1", "connection lost", &live, at, apply)
+        };
+        let path = memory_path(&root, STUCK_SIGNAL_MEMORY_FILENAME);
+        assert!(!read(0, false));
+        assert!(!read(1, false));
+        assert!(!path.exists());
+        assert!(!lock_path(&path).exists());
+
+        assert!(!read(2, true), "a preview must not count as a pass");
+        let after_one_pass = fs::read(&path).unwrap();
+        assert!(read(3, false), "a preview reports what a real pass would");
+        assert_eq!(fs::read(&path).unwrap(), after_one_pass);
+        assert!(read(4, true));
+    }
+
+    // Runs in a child with its own environment, like mv-engine's
+    // `persisting_query_honors_read_only_environment_with_persistence_enabled`:
+    // setting the variable here would race every other test that reads it.
+    #[test]
+    fn a_stuck_read_under_read_only_environment_writes_nothing() {
+        const CHILD: &str = "MULTIVERSE_TEST_STUCK_SIGNAL_READ_ONLY_CHILD";
+        if std::env::var(CHILD).as_deref() != Ok("1") {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "nudge_memory::tests::a_stuck_read_under_read_only_environment_writes_nothing",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, "1")
+                .env("MULTIVERSE_READ_ONLY", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "stdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        let root = temp_project();
+        let first = now();
+        let live = vec!["w1:p1".to_string()];
+        for minute in 0..2 {
+            let at = first + time::Duration::minutes(minute);
+            assert!(!stuck_signal_confirmed(
+                &root,
+                "w1:p1",
+                "connection lost",
+                &live,
+                at,
+                true
+            ));
+        }
+        let path = memory_path(&root, STUCK_SIGNAL_MEMORY_FILENAME);
+        assert!(!path.exists());
+        assert!(!lock_path(&path).exists());
     }
 
     /// Finding B10. Revert: answer the read-only query through
@@ -1164,7 +1256,8 @@ mod tests {
             "w1:p1",
             "connection lost",
             &live,
-            first
+            first,
+            true
         ));
         let after_one_pass = fs::read(&path).unwrap();
         let second = first + time::Duration::minutes(5);
@@ -1176,7 +1269,8 @@ mod tests {
             "w1:p1",
             "connection lost",
             &live,
-            second
+            second,
+            true
         ));
         assert!(query("connection lost", second));
         assert!(!query("working again", second));
@@ -1204,14 +1298,16 @@ mod tests {
             "w1:p1",
             "connection lost",
             &live,
-            first
+            first,
+            true
         ));
         assert!(!stuck_signal_confirmed(
             &root,
             "w1:p1",
             "a different banner",
             &live,
-            second
+            second,
+            true
         ));
     }
 
@@ -1225,7 +1321,8 @@ mod tests {
             "w1:p1",
             "connection lost",
             &["w1:p1".to_string()],
-            first
+            first,
+            true
         ));
         // Second pass: the pane dropped out of the live listing.
         assert!(!stuck_signal_confirmed(
@@ -1233,7 +1330,8 @@ mod tests {
             "w1:p1",
             "connection lost",
             &[],
-            second
+            second,
+            true
         ));
     }
 
@@ -1248,7 +1346,8 @@ mod tests {
             "w1:p1",
             "connection lost",
             &live,
-            first
+            first,
+            true
         ));
         // A stale entry cannot confirm a fresh read, even with the same text.
         assert!(!stuck_signal_confirmed(
@@ -1256,7 +1355,8 @@ mod tests {
             "w1:p1",
             "connection lost",
             &live,
-            second
+            second,
+            true
         ));
     }
 
