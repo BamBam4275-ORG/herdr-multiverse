@@ -596,26 +596,72 @@ pub const READ_ONLY_OPTION_DENIES: &[&str] = &[
 ];
 
 /// `git grep -O<program>` behind one to three clustered short flags
-/// (`-inO<program>`). Grok only: Claude's Bash rules have no `[...]`.
+/// (`-inO<program>`), for Grok. Claude's Bash rules have no `[...]`, so it
+/// gets [`CLAUDE_CLUSTERED_PAGER_FLAGS`] instead.
 pub const GROK_CLUSTERED_PAGER_DENIES: &[&str] = &[
     "Bash(git grep* -[!- ]O*)",
     "Bash(git grep* -[!- ][!- ]O*)",
     "Bash(git grep* -[!- ][!- ][!- ]O*)",
 ];
 
-/// Top-level project entries a critic or scout may not write: all but
-/// `.multiverse` (more exactly, dot names starting `mu`), which holds its
-/// result and status files. Bash rules never see a redirect, but both
-/// vendors check its target against `Edit` denies.
-///
-/// Ranges rather than `[!m]`, which Claude reads as a literal `!` or `m`.
-/// Both cases are spelled out because Claude ignores case here and Grok
-/// does not.
-const READ_ONLY_PROTECTED_ENTRIES: &[&str] = &[
-    "[A-Za-z0-9_]*",
-    ".[A-LN-Za-ln-z0-9_]*",
-    ".[Mm][A-TV-Za-tv-z0-9_]*",
-];
+/// Every `git grep` short option that can stand right before `O` in a
+/// cluster: the ones that take no value, and the digits of `-<num>`. Claude
+/// gets one `Bash(git grep* -*<flag>O*)` deny for each, which covers a
+/// cluster of any length (task `20261225-builder-038d97`). The `*` also
+/// spans spaces, so a search for `jsonObject` is denied too.
+pub const CLAUDE_CLUSTERED_PAGER_FLAGS: &str = "aIrviwEGFPnhHlLzcopWq0123456789";
+
+/// The one top-level project entry a critic or scout may write: it holds
+/// the seat's result and status files. Bash rules never see a redirect, but
+/// both vendors check its target against `Edit` denies.
+const READ_ONLY_WRITABLE_ENTRY: &str = ".multiverse";
+
+/// Globs that together match every top-level name but
+/// [`READ_ONLY_WRITABLE_ENTRY`]: each other length, then each position
+/// where a name of the same length can differ. `other_than` writes the set
+/// of characters that differ from the one given.
+fn read_only_protected_entries(other_than: fn(char) -> String) -> Vec<String> {
+    let length = READ_ONLY_WRITABLE_ENTRY.len();
+    let shorter = (1..length).map(|count| "?".repeat(count));
+    let longer = format!("{}*", "?".repeat(length + 1));
+    let differing = READ_ONLY_WRITABLE_ENTRY
+        .chars()
+        .enumerate()
+        .map(|(index, c)| {
+            format!(
+                "{}{}{}",
+                "?".repeat(index),
+                other_than(c),
+                "?".repeat(length - index - 1)
+            )
+        });
+    shorter
+        .chain(std::iter::once(longer))
+        .chain(differing)
+        .collect()
+}
+
+/// `other_than` for Claude, which reads `[!m]` and `[^m]` as a literal `!`
+/// or `^` and an `m`, so the set is spelled as ranges from space to U+FFFD.
+/// Claude also ignores case here, so a letter leaves out both its cases.
+fn claude_other_than(c: char) -> String {
+    if c == '.' {
+        // `/` follows `.` and never appears in a name.
+        return "[ --0-\u{fffd}]".to_string();
+    }
+    let around = |letter: char| {
+        let code = letter as u8;
+        (char::from(code - 1), char::from(code + 1))
+    };
+    let (before_upper, after_upper) = around(c.to_ascii_uppercase());
+    let (before_lower, after_lower) = around(c);
+    format!("[ -{before_upper}{after_upper}-{before_lower}{after_lower}-\u{fffd}]")
+}
+
+/// `other_than` for Grok.
+fn grok_other_than(c: char) -> String {
+    format!("[!{c}]")
+}
 
 /// Grok's allow lever (`grok --help`: `--allow <RULE>`), one rule per flag
 /// like [`GROK_DENY_FLAG`].
@@ -648,8 +694,13 @@ pub fn read_only_launch_args(kind: &str, role: Role, project_root: &Path) -> Vec
         "claude" => std::iter::once(CLAUDE_DISALLOWED_TOOLS_FLAG.to_string())
             .chain(options)
             .chain(
-                READ_ONLY_PROTECTED_ENTRIES
-                    .iter()
+                CLAUDE_CLUSTERED_PAGER_FLAGS
+                    .chars()
+                    .map(|flag| format!("Bash(git grep* -*{flag}O*)")),
+            )
+            .chain(
+                read_only_protected_entries(claude_other_than)
+                    .into_iter()
                     .map(|entry| format!("Edit(/{project}/{entry})")),
             )
             .collect(),
@@ -666,12 +717,14 @@ pub fn read_only_launch_args(kind: &str, role: Role, project_root: &Path) -> Vec
                 .map(|rule| rule.to_string());
             // Unlike Claude's, a Grok rule for a directory does not reach
             // the files below it.
-            let entries = READ_ONLY_PROTECTED_ENTRIES.iter().flat_map(|entry| {
-                [
-                    format!("Edit({project}/{entry})"),
-                    format!("Edit({project}/{entry}/**)"),
-                ]
-            });
+            let entries = read_only_protected_entries(grok_other_than)
+                .into_iter()
+                .flat_map(|entry| {
+                    [
+                        format!("Edit({project}/{entry})"),
+                        format!("Edit({project}/{entry}/**)"),
+                    ]
+                });
             allows
                 .map(|rule| (GROK_ALLOW_FLAG, rule))
                 .chain(
@@ -719,7 +772,7 @@ mod tests {
         )
     }
 
-    /// `*`, `[...]` and `[!...]`, the glob forms the read-only rules use.
+    /// `*`, `?`, `[...]` and `[!...]`, the glob forms the read-only rules use.
     /// This models the rule grammar, not a vendor-runtime integration test.
     fn glob(pattern: &str, text: &str) -> bool {
         fn in_set(set: &[char], c: char) -> bool {
@@ -750,7 +803,7 @@ mod tests {
                 return false;
             };
             if first != '[' {
-                return first == c && go(rest, tail);
+                return (first == '?' || first == c) && go(rest, tail);
             }
             let end = rest.iter().position(|&c| c == ']').expect("closed set");
             let (set, negated) = match rest[..end].split_first() {
@@ -829,9 +882,59 @@ mod tests {
         let mut claude = vec!["--disallowedTools"];
         claude.extend(options);
         claude.extend([
-            "Edit(//projects/demo/[A-Za-z0-9_]*)",
-            "Edit(//projects/demo/.[A-LN-Za-ln-z0-9_]*)",
-            "Edit(//projects/demo/.[Mm][A-TV-Za-tv-z0-9_]*)",
+            "Bash(git grep* -*aO*)",
+            "Bash(git grep* -*IO*)",
+            "Bash(git grep* -*rO*)",
+            "Bash(git grep* -*vO*)",
+            "Bash(git grep* -*iO*)",
+            "Bash(git grep* -*wO*)",
+            "Bash(git grep* -*EO*)",
+            "Bash(git grep* -*GO*)",
+            "Bash(git grep* -*FO*)",
+            "Bash(git grep* -*PO*)",
+            "Bash(git grep* -*nO*)",
+            "Bash(git grep* -*hO*)",
+            "Bash(git grep* -*HO*)",
+            "Bash(git grep* -*lO*)",
+            "Bash(git grep* -*LO*)",
+            "Bash(git grep* -*zO*)",
+            "Bash(git grep* -*cO*)",
+            "Bash(git grep* -*oO*)",
+            "Bash(git grep* -*pO*)",
+            "Bash(git grep* -*WO*)",
+            "Bash(git grep* -*qO*)",
+            "Bash(git grep* -*0O*)",
+            "Bash(git grep* -*1O*)",
+            "Bash(git grep* -*2O*)",
+            "Bash(git grep* -*3O*)",
+            "Bash(git grep* -*4O*)",
+            "Bash(git grep* -*5O*)",
+            "Bash(git grep* -*6O*)",
+            "Bash(git grep* -*7O*)",
+            "Bash(git grep* -*8O*)",
+            "Bash(git grep* -*9O*)",
+            "Edit(//projects/demo/?)",
+            "Edit(//projects/demo/??)",
+            "Edit(//projects/demo/???)",
+            "Edit(//projects/demo/????)",
+            "Edit(//projects/demo/?????)",
+            "Edit(//projects/demo/??????)",
+            "Edit(//projects/demo/???????)",
+            "Edit(//projects/demo/????????)",
+            "Edit(//projects/demo/?????????)",
+            "Edit(//projects/demo/??????????)",
+            "Edit(//projects/demo/????????????*)",
+            "Edit(//projects/demo/[ --0-\u{fffd}]??????????)",
+            "Edit(//projects/demo/?[ -LN-ln-\u{fffd}]?????????)",
+            "Edit(//projects/demo/??[ -TV-tv-\u{fffd}]????????)",
+            "Edit(//projects/demo/???[ -KM-km-\u{fffd}]???????)",
+            "Edit(//projects/demo/????[ -SU-su-\u{fffd}]??????)",
+            "Edit(//projects/demo/?????[ -HJ-hj-\u{fffd}]?????)",
+            "Edit(//projects/demo/??????[ -UW-uw-\u{fffd}]????)",
+            "Edit(//projects/demo/???????[ -DF-df-\u{fffd}]???)",
+            "Edit(//projects/demo/????????[ -QS-qs-\u{fffd}]??)",
+            "Edit(//projects/demo/?????????[ -RT-rt-\u{fffd}]?)",
+            "Edit(//projects/demo/??????????[ -DF-df-\u{fffd}])",
         ]);
         let grok_allows = [
             "Bash(grep *)",
@@ -865,12 +968,50 @@ mod tests {
             "Bash(git grep* -[!- ]O*)",
             "Bash(git grep* -[!- ][!- ]O*)",
             "Bash(git grep* -[!- ][!- ][!- ]O*)",
-            "Edit(/projects/demo/[A-Za-z0-9_]*)",
-            "Edit(/projects/demo/[A-Za-z0-9_]*/**)",
-            "Edit(/projects/demo/.[A-LN-Za-ln-z0-9_]*)",
-            "Edit(/projects/demo/.[A-LN-Za-ln-z0-9_]*/**)",
-            "Edit(/projects/demo/.[Mm][A-TV-Za-tv-z0-9_]*)",
-            "Edit(/projects/demo/.[Mm][A-TV-Za-tv-z0-9_]*/**)",
+            "Edit(/projects/demo/?)",
+            "Edit(/projects/demo/?/**)",
+            "Edit(/projects/demo/??)",
+            "Edit(/projects/demo/??/**)",
+            "Edit(/projects/demo/???)",
+            "Edit(/projects/demo/???/**)",
+            "Edit(/projects/demo/????)",
+            "Edit(/projects/demo/????/**)",
+            "Edit(/projects/demo/?????)",
+            "Edit(/projects/demo/?????/**)",
+            "Edit(/projects/demo/??????)",
+            "Edit(/projects/demo/??????/**)",
+            "Edit(/projects/demo/???????)",
+            "Edit(/projects/demo/???????/**)",
+            "Edit(/projects/demo/????????)",
+            "Edit(/projects/demo/????????/**)",
+            "Edit(/projects/demo/?????????)",
+            "Edit(/projects/demo/?????????/**)",
+            "Edit(/projects/demo/??????????)",
+            "Edit(/projects/demo/??????????/**)",
+            "Edit(/projects/demo/????????????*)",
+            "Edit(/projects/demo/????????????*/**)",
+            "Edit(/projects/demo/[!.]??????????)",
+            "Edit(/projects/demo/[!.]??????????/**)",
+            "Edit(/projects/demo/?[!m]?????????)",
+            "Edit(/projects/demo/?[!m]?????????/**)",
+            "Edit(/projects/demo/??[!u]????????)",
+            "Edit(/projects/demo/??[!u]????????/**)",
+            "Edit(/projects/demo/???[!l]???????)",
+            "Edit(/projects/demo/???[!l]???????/**)",
+            "Edit(/projects/demo/????[!t]??????)",
+            "Edit(/projects/demo/????[!t]??????/**)",
+            "Edit(/projects/demo/?????[!i]?????)",
+            "Edit(/projects/demo/?????[!i]?????/**)",
+            "Edit(/projects/demo/??????[!v]????)",
+            "Edit(/projects/demo/??????[!v]????/**)",
+            "Edit(/projects/demo/???????[!e]???)",
+            "Edit(/projects/demo/???????[!e]???/**)",
+            "Edit(/projects/demo/????????[!r]??)",
+            "Edit(/projects/demo/????????[!r]??/**)",
+            "Edit(/projects/demo/?????????[!s]?)",
+            "Edit(/projects/demo/?????????[!s]?/**)",
+            "Edit(/projects/demo/??????????[!e])",
+            "Edit(/projects/demo/??????????[!e]/**)",
         ]);
         let grok: Vec<&str> = grok_allows
             .into_iter()
@@ -908,6 +1049,10 @@ mod tests {
                     "git grep -n -Ovim x",
                     "git grep --open-files-in-pager=vim x",
                     "git grep -n --op=vim x",
+                    "git grep -nOvim x",
+                    "git grep -inOvim x",
+                    "git grep -3Ovim x",
+                    "git grep -n -inwOvim x",
                     "rg --pre ./run x",
                     "rg -n --pre=./run x",
                     "rg --hostname-bin=./run x",
@@ -917,22 +1062,24 @@ mod tests {
                     assert!(bash_denied(&denies, command), "{kind} {role:?}: {command}");
                 }
             }
-            for command in [
-                "git grep -nOvim x",
-                "git grep -inOvim x",
-                "git grep -n -inwOvim x",
-            ] {
-                assert!(
-                    bash_denied(&read_only_denies("grok", role), command),
-                    "{role:?}: {command}"
-                );
+            // Claude's rules take a cluster of any length, ending in any
+            // flag that `-O` can follow.
+            let claude = read_only_denies("claude", role);
+            for flag in "aIrviwEGFPnhHlLzcopWq0123456789".chars() {
+                for command in [
+                    format!("git grep -{flag}Ovim x"),
+                    format!("git grep -inwl{flag}Ovim x"),
+                ] {
+                    assert!(bash_denied(&claude, &command), "{role:?}: {command}");
+                }
             }
         }
     }
 
     /// A redirect into the project is denied by its target on both vendors,
     /// while the seat's own result files and `/dev/null` stay writable.
-    /// Falsifier: write a range as `A-Z` and `.multiverse` is denied.
+    /// Falsifier: write Claude's set for `m` as `[ -ln-\u{fffd}]` and
+    /// `.multiverse` is denied, since that set holds `M`.
     #[test]
     fn read_only_rules_deny_a_redirect_to_any_project_file() {
         for role in READ_ONLY_ROLES {
@@ -946,11 +1093,26 @@ mod tests {
                     "/projects/demo/.gitignore",
                     "/projects/demo/.github/workflows/ci.yml",
                     "/projects/demo/.markdownlint.json",
+                    "/projects/demo/.m",
+                    "/projects/demo/.mu",
+                    "/projects/demo/.mu-other",
+                    "/projects/demo/.mu-secret/key",
+                    "/projects/demo/.multivers",
+                    "/projects/demo/.multiversa",
+                    "/projects/demo/.multiverse-old/result.md",
+                    "/projects/demo/-scratch",
+                    "/projects/demo/+plus",
+                    "/projects/demo/ space",
+                    "/projects/demo/..dots",
+                    "/projects/demo/multiverse.",
+                    "/projects/demo/elevenchars",
+                    "/projects/demo/\u{e9}t\u{e9}",
                 ] {
                     assert!(edit_denied(kind, &denies, path), "{kind} {role:?}: {path}");
                 }
                 for path in [
                     "/dev/null",
+                    "/projects/demo/.multiverse",
                     "/projects/demo/.multiverse/tasks/t/result.md",
                     "/projects/demo/.multiverse/tasks/t/status",
                     "/projects/other/README.md",

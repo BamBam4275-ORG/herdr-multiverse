@@ -2526,8 +2526,8 @@ including Claude's `bypassPermissions` and Grok's `--always-approve`:
 
 - `--output` on `git diff`, `git show` and `git log`, and `-o` right after
   the subcommand (Git itself rejects `-o` on all three);
-- `git grep -O` and `--open-files-in-pager`, including its `--op`
-  abbreviations;
+- `git grep -O`, also behind other short flags (`git grep -inO<program>`),
+  and `--open-files-in-pager`, including its `--op` abbreviations;
 - `rg --pre` and `rg --hostname-bin`;
 - `tee`;
 - any write, by a redirect or by the vendor's own edit tool, to a top-level
@@ -2546,7 +2546,9 @@ How each vendor gets there:
   to the first. No allow rule is passed. Claude's built-in read-only list
   already runs these reads without a prompt and checks their options, while
   an allow rule skips that check: with `Bash(git diff *)` allowed, Claude
-  Code 2.1.358 ran `git diff --output=<file>` unprompted.
+  Code 2.1.358 ran `git diff --output=<file>` unprompted. `-O` behind other
+  short flags gets one deny for each flag that can stand right before it
+  (`Bash(git grep* -*nO*)`), which covers a cluster of any length.
 - **Grok:** one `--allow <rule>` per rule, two rules per command:
   `Bash(<command> *)` and an exact form for the bare command, written as a
   glob (`Bash([l]s)`). A plain `Bash(ls)` is documented as a prefix with no
@@ -2575,13 +2577,19 @@ Limits:
 - Claude treats some `sed` reads as edits, so `sed -n 's/a/b/p' <file>` is
   denied on a project file. `sed -n 1,5p <file>` is not.
 - The option denies match command text. `git -C <dir> diff --output=<file>`
-  is not matched, and on Claude neither is `-O` behind other short flags.
-  Neither is allowed by these rules either, so a seat that prompts still
-  prompts.
+  is not matched on either vendor. These rules do not allow it either, so a
+  seat that prompts still prompts.
+- On Grok, `-O` behind four or more other short flags in one cluster
+  (`git grep -inwlO<program>`) is not matched, and the `git grep` allow rule
+  lets it run.
 - An option deny can also catch a read whose search text looks like the
-  option, such as `git grep -e --option`. Use `rg` or `grep` for those.
-- The write deny covers project entries starting with a letter, digit, `_`
-  or `.`, except dot names starting `.mu`.
+  option, such as `git grep -e --option`. On Claude that includes text with
+  an `O` right after a digit or a `git grep` flag letter, once the command
+  has any option: `git grep -n jsonObject` is denied, `git grep -n TODO` is
+  not. Use `rg` or `grep` for those.
+- On Claude the write deny ignores case, so a separate `.Multiverse/` on a
+  case-sensitive disk stays writable. So does an eleven-character name that
+  differs from `.multiverse` only by control characters.
 
 ## Vendor folder trust
 

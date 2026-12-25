@@ -16222,18 +16222,23 @@ review_scope = "repo"
                 match kind {
                     "claude" if reads => {
                         assert_eq!(rules[0], "--disallowedTools", "{role:?}");
-                        assert_eq!(rules.len(), 16, "{rules:?}");
-                        let redirect = format!("Edit(/{}/[A-Za-z0-9_]*)", project.display());
-                        for rule in ["Bash(git diff *--output*)", "Bash(tee *)", &redirect] {
+                        assert_eq!(rules.len(), 66, "{rules:?}");
+                        let redirect = format!("Edit(/{}/????????????*)", project.display());
+                        for rule in [
+                            "Bash(git diff *--output*)",
+                            "Bash(git grep* -*nO*)",
+                            "Bash(tee *)",
+                            &redirect,
+                        ] {
                             assert!(rules.iter().any(|a| a == rule), "{rule}: {rules:?}");
                         }
                     }
                     "grok" if reads => {
-                        assert_eq!(rules.len(), 94, "{rules:?}");
+                        assert_eq!(rules.len(), 170, "{rules:?}");
                         for rule in ["Bash(git grep *)", "Bash(head *)", "Bash([l]s)"] {
                             assert!(has("--allow", rule), "{rule}: {rules:?}");
                         }
-                        let redirect = format!("Edit({}/[A-Za-z0-9_]*/**)", project.display());
+                        let redirect = format!("Edit({}/????????????*/**)", project.display());
                         for rule in ["Bash(git diff *--output*)", "Bash(tee *)", &redirect] {
                             assert!(has("--deny", rule), "{rule}: {rules:?}");
                         }
