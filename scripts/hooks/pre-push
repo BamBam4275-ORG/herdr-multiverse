@@ -5,7 +5,8 @@
 # being pushed (and an annotated tag's own message), not over the checked-out
 # files, against a local deny-list: MV_PRIVATE_NAMES if set, else
 # $HOME/.config/multiverse/private-names.txt when that file exists. If
-# neither is present, prints one skip line and continues. A hit refuses the
+# neither is present, prints one skip line and continues. A list that is set
+# but missing, or has no entries, refuses the push. A hit refuses the
 # push with the checker's own output; this hook never prints the list. When
 # MV_REQUIRE_GATE=1, each non-deletion local ref must have a
 # minisign-signed gate receipt that scripts/ci/verify-gate.sh accepts

@@ -4,9 +4,11 @@
 # a real deployment). The deny-list itself lives outside the repo — one name
 # or regex fragment per line, blank lines and '#' comments ignored — so this
 # script never ships the list it checks against. Point MV_PRIVATE_NAMES at
-# it to run the check; leaving it unset skips the check entirely. CI has no
-# list and does not run this. Run it locally before every push once
-# MV_PRIVATE_NAMES is set in your shell.
+# it to run the check; leaving it unset skips the check entirely. Once it is
+# set, a missing file or one with no entries exits 2, as scripts/ci/gate.sh
+# refuses it: a mistyped path must not read as clean. CI has no list and does
+# not run this. Run it locally before every push once MV_PRIVATE_NAMES is set
+# in your shell.
 #
 # With object ids as operands (scripts/hooks/pre-push passes every commit
 # being pushed, and the tag object of an annotated tag), it checks each
@@ -21,15 +23,15 @@ if [ -z "${MV_PRIVATE_NAMES:-}" ]; then
 fi
 
 if [ ! -f "$MV_PRIVATE_NAMES" ]; then
-    echo "check-private-names: $MV_PRIVATE_NAMES not found, skipping" >&2
-    exit 0
+    echo "check-private-names: MV_PRIVATE_NAMES file $MV_PRIVATE_NAMES not found -- refusing to report clean" >&2
+    exit 2
 fi
 
 PATTERN=$(grep -vE '^[[:space:]]*(#|$)' "$MV_PRIVATE_NAMES" | paste -sd '|' -)
 
 if [ -z "$PATTERN" ]; then
-    echo "check-private-names: $MV_PRIVATE_NAMES has no entries, skipping" >&2
-    exit 0
+    echo "check-private-names: MV_PRIVATE_NAMES file $MV_PRIVATE_NAMES has no entries -- refusing to report clean" >&2
+    exit 2
 fi
 
 REPO_ROOT=$(git rev-parse --show-toplevel)

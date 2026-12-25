@@ -78,10 +78,12 @@ on them.
   The direct-push hook does not infer a private-names list or run the old
   hook's `MV_REQUIRE_GATE` receipt checks automatically.
 - **Existing name checks**: `scripts/check-private-names.sh` accepts an
-  external `MV_PRIVATE_NAMES` list and skips with a notice when it is
-  unavailable. CI has no private-names job, because it has no copy of the
-  list. The signed local gate (`scripts/ci/gate.sh`) requires a non-empty
-  list, falling back to the operator's configured default. It is separate
+  external `MV_PRIVATE_NAMES` list. When the variable is set but the file is
+  missing or has no entries, it exits 2, and `scripts/hooks/pre-push`
+  refuses the push. It skips with a notice only when the variable is unset.
+  CI has no private-names job, because it has no copy of the list. The
+  signed local gate (`scripts/ci/gate.sh`) refuses in all three cases,
+  after falling back to the operator's configured default. It is separate
   from the optional direct-push gate command.
 
 ## 3. CI and release workflows
