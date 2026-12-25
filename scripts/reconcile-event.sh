@@ -128,15 +128,20 @@ esac
 # stamp, so this wake is covered either way. A lock whose pid is gone, or that
 # is minutes old (it is held only for this check, so its pid was reused), is
 # stale. Only the event that links the takeover file may replace it, and only
-# after re-reading it, so a second event cannot remove the replacement.
+# after re-reading it, so a second event cannot remove the replacement. A
+# takeover file goes stale the same way when its event is killed. It is not
+# removed on sight, since a second event could then remove the live one that
+# follows it: the next event links the next name instead, and whoever gets the
+# lock removes them all.
 debounce_secs=${MULTIVERSE_RECONCILE_DEBOUNCE_SECONDS:-5}
 case "$debounce_secs" in
     ''|*[!0-9]*) debounce_secs=5 ;;
 esac
-# False when the lock is already gone: its holder has just covered this wake.
+# Takes a lock or takeover file. False when it is already gone: its holder has
+# just covered this wake.
 lock_is_stale() {
-    [ -z "$(find "$lock_file" -mmin +2 2>/dev/null)" ] || return 0
-    holder=$(sed -n '1p' "$lock_file" 2>/dev/null || printf '')
+    [ -z "$(find "$1" -mmin +2 2>/dev/null)" ] || return 0
+    holder=$(sed -n '1p' "$1" 2>/dev/null || printf '')
     case "$holder" in
         ''|*[!0-9]*) return 1 ;;
     esac
@@ -153,17 +158,19 @@ if [ "$debounce_secs" -gt 0 ]; then
     trap 'exit 1' HUP INT TERM
     printf '%s\n' "$$" >"$lock_tmp"
     if ! ln "$lock_tmp" "$lock_file" 2>/dev/null; then
-        lock_is_stale || exit 0
+        lock_is_stale "$lock_file" || exit 0
         takeover_file="$lock_file.takeover"
-        ln "$lock_tmp" "$takeover_file" 2>/dev/null || exit 0
+        until ln "$lock_tmp" "$takeover_file" 2>/dev/null; do
+            lock_is_stale "$takeover_file" || exit 0
+            takeover_file="$takeover_file.next"
+        done
         trap 'rm -f "$lock_tmp" "$takeover_file"' EXIT
-        lock_is_stale || exit 0
+        lock_is_stale "$lock_file" || exit 0
         rm -f "$lock_file"
         ln "$lock_tmp" "$lock_file" 2>/dev/null || exit 0
-        rm -f "$takeover_file"
     fi
     trap 'rm -f "$lock_tmp" "$lock_file"' EXIT
-    rm -f "$lock_tmp"
+    rm -f "$lock_tmp" "$lock_file.takeover"*
     now=$(date +%s)
     if [ -r "$stamp_file" ]; then
         last=$(sed -n '1p' "$stamp_file" 2>/dev/null || printf '')

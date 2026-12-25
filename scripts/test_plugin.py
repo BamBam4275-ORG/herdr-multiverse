@@ -1023,6 +1023,52 @@ class PluginTests(unittest.TestCase):
                 self.assertEqual(takeover.exists(), in_progress)
         takeover.unlink()
 
+        # A takeover left by a killed event never blocks the task: the next
+        # event replaces the lock and clears the leftovers, however many
+        # events were killed. One without a pid is stale only once it is old.
+        next_takeover = stamp_dir / (takeover.name + ".next")
+        dead_pid, live_pid = f"{dead.pid}\n", f"{os.getpid()}\n"
+        for label, lock_pid, leftovers, recovers in (
+            ("dead", dead_pid, ((takeover, dead_pid, 0),), True),
+            (
+                "two dead",
+                dead_pid,
+                ((takeover, dead_pid, 0), (next_takeover, dead_pid, 0)),
+                True,
+            ),
+            ("reused pid", dead_pid, ((takeover, live_pid, 600),), True),
+            ("old without pid", dead_pid, ((takeover, "", 600),), True),
+            ("lock already gone", None, ((takeover, dead_pid, 0),), True),
+            ("recent without pid", dead_pid, ((takeover, "", 0),), False),
+            (
+                "dead, then live",
+                dead_pid,
+                ((takeover, dead_pid, 0), (next_takeover, live_pid, 0)),
+                False,
+            ),
+        ):
+            with self.subTest(leftover_takeover=label):
+                reset_stamp()
+                if lock_pid is not None:
+                    lock.write_text(lock_pid)
+                for path, pid, age in leftovers:
+                    path.write_text(pid)
+                    os.utime(path, (time.time() - age, time.time() - age))
+                result = fire("pane.agent_status_changed", status_idle, extra_env=slow)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(
+                    [c["argv"] for c in read_calls() if "--reconcile" in c["argv"]],
+                    [["tasks", "--reconcile", "--", "sandbox"]] if recovers else [],
+                )
+                self.assertEqual(
+                    sorted(p.name for p in stamp_dir.glob("*.lock*")),
+                    []
+                    if recovers
+                    else sorted(p.name for p in (lock, *(entry[0] for entry in leftovers))),
+                )
+            for path in (takeover, next_takeover):
+                path.unlink(missing_ok=True)
+
         # Writing a stamp removes other tasks' day-old ones, not recent ones.
         reset_stamp()
         expired = stamp_dir / "task-20261201-scout-ffffff.stamp"
@@ -1036,12 +1082,17 @@ class PluginTests(unittest.TestCase):
         self.assertTrue(recent.exists())
         self.assertTrue(stamp.exists())
 
-        # Concurrent events, with no lock and with one dead holder they all see.
-        for stale_lock in (False, True):
-            with self.subTest(race_with_stale_lock=stale_lock):
+        # Concurrent events, with no lock, with one dead holder they all see,
+        # and with a dead takeover as well.
+        for stale_lock, stale_takeover in ((False, False), (True, False), (True, True)):
+            with self.subTest(
+                race_with_stale_lock=stale_lock, stale_takeover=stale_takeover
+            ):
                 reset_stamp()
                 if stale_lock:
                     lock.write_text(f"{dead.pid}\n")
+                if stale_takeover:
+                    takeover.write_text(f"{dead.pid}\n")
                 procs = []
                 for i in range(6):
                     env = self.env.copy()
