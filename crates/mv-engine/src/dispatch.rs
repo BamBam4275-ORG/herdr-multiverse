@@ -2162,14 +2162,14 @@ pub fn plan_dispatch_checked_with_quota_and_grants(
 
 /// Historical routing records retain both the old and current role names.
 /// Missing logs are empty; unreadable logs (a directory, a symlink, a failed
-/// open: [`mv_state::log::read_history`]'s refusals) must not fabricate an
+/// open, or a hub mail directory that cannot be resolved:
+/// [`mv_state::log::read_history_for_root`]'s refusals) must not fabricate an
 /// unused budget. A damaged line is skipped, as every fold skips it.
 pub fn recent_reviewer_dispatch_count(
     root: &std::path::Path,
     now: time::OffsetDateTime,
 ) -> std::io::Result<usize> {
-    let path = mv_state::log::ProjectLog::new(root);
-    let snapshot = mv_state::log::read_history(path.path())
+    let (_, snapshot) = mv_state::log::read_history_for_root(root)
         .map_err(|error| std::io::Error::other(error.to_string()))?;
     let since = now - time::Duration::hours(24);
     Ok(snapshot
@@ -2391,6 +2391,40 @@ mod tests {
         std::fs::remove_file(log.path()).unwrap();
         std::fs::create_dir(log.path()).unwrap();
         assert!(recent_reviewer_dispatch_count(dir.path(), now).is_err());
+    }
+
+    /// Card `20261224-b-467ffc`: a hub whose mail directory cannot be
+    /// resolved is an error, never an unused review budget. Revert check:
+    /// read through `ProjectLog::new(root).path()` again and the tombstone
+    /// without `mail/` counts 0, the forked logs count 1.
+    #[test]
+    fn reviewer_budget_errors_when_the_mail_directory_cannot_be_resolved() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = mv_core::test_support::private_tempdir();
+        let root = dir.path().canonicalize().unwrap();
+        let now = mv_core::time::parse_flexible("2026-11-02T12:00:00+00:00").unwrap();
+        let state_dir = root.join(".multiverse");
+        std::fs::create_dir(&state_dir).unwrap();
+        let legacy = state_dir.join("routing.log");
+        std::fs::write(&legacy, b"").unwrap();
+        std::fs::set_permissions(&legacy, std::fs::Permissions::from_mode(0o400)).unwrap();
+
+        let error = recent_reviewer_dispatch_count(&root, now).unwrap_err();
+        assert!(error.to_string().contains("tombstone"), "{error}");
+
+        // With `mail/` restored, the same tombstone reads normally.
+        let mail = state_dir.join("mail");
+        std::fs::create_dir(&mail).unwrap();
+        let record = "2026-11-02T11:00:00+00:00\tevent=dispatch\trole=critic\n";
+        std::fs::write(mail.join("routing.log"), record).unwrap();
+        assert_eq!(recent_reviewer_dispatch_count(&root, now).unwrap(), 1);
+
+        // A non-empty legacy log beside `mail/` is a fork, refused too.
+        std::fs::remove_file(&legacy).unwrap();
+        std::fs::write(&legacy, record).unwrap();
+        let error = recent_reviewer_dispatch_count(&root, now).unwrap_err();
+        assert!(error.to_string().contains("forked"), "{error}");
     }
 
     /// Card `20261221-b-1996b4`: an unreadable routing log is an error on
