@@ -2369,9 +2369,16 @@ unsandboxed process running as the same user:
   without failing.
   On the command route, the first line of
   `launch.sh` sources `<guard>/lane-env.sh`, and the second line is the
-  launch line that the dispatch preview prints. On the native `agent start`
-  route, the same source command is appended to the setup line typed into
-  the pane. The setup prepends the guard to PATH and exports `ZDOTDIR` and
+  launch line that the dispatch preview prints. A seat with no `command`
+  takes the same route when its vendor args cannot safely be typed: the
+  fully quoted line is 1024 bytes or more, or an argument holds an
+  apostrophe or a control character. That covers a Codex permission table
+  and a Grok deny list. Herdr types `agent start` arguments into the pane,
+  and a terminal that cuts the line inside a quoted word leaves the shell
+  waiting at `quote>`. The dispatch preview does not include those run-time
+  arguments, so it still shows `agent start` for such a seat. On the native
+  `agent start` route, the same source command is appended to the setup line
+  typed into the pane. The setup prepends the guard to PATH and exports `ZDOTDIR` and
   `BASH_ENV`. Generated `.zshenv`, `.zprofile`, `.zshrc`, `.zlogin`, and
   `.zlogout` files chain the user's existing startup and logout files, then
   restore the guard prefix after system and user startup. The original

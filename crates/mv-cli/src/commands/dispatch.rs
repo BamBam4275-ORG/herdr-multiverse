@@ -3723,7 +3723,7 @@ fn render_card(
 }
 
 fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\"'\"'"))
+    argv::posix_quote(value)
 }
 
 fn resolved_title(title_override: Option<&str>, task_text: &str) -> Result<String, EngineError> {
@@ -18161,6 +18161,14 @@ review_scope = "repo"
                      ;;\n\
                    \"pane get\") printf '{{\"ok\":true,\"result\":{{\"pane\":{{\"pane_id\":\"%s\",\"workspace_id\":\"w1\"}}}}}}' \"${{3:-w1:p2}}\" ;;\n\
                    \"pane read\") printf '%s\\n' 'ready >' '› ' ;;\n\
+                   \"pane run\")\n\
+                     case \"$4\" in *launch.sh*) printf '%s' \"$3\" > \"$AGENTS_DIR/$3.pane\" ;; esac\n\
+                     printf '%s' '{{\"ok\":true,\"result\":{{}}}}'\n\
+                     ;;\n\
+                   \"agent rename\")\n\
+                     mv \"$AGENTS_DIR/$3.pane\" \"$AGENTS_DIR/$4.pane\"\n\
+                     printf '%s' '{{\"ok\":true,\"result\":{{}}}}'\n\
+                     ;;\n\
                    \"agent start\")\n\
                      PANE=\"w1:p$((COUNT + 1))\"\n\
                      printf '%s' \"$PANE\" > \"$AGENTS_DIR/$3.pane\"\n\

@@ -189,7 +189,7 @@ for a read-only role. Dispatch creates it exclusively and never reuses one.
 | `launch-id` | Dispatch, before the brief | Random id of the run that created the directory: 32 lowercase hex digits, no newline, mode 0600 |
 | `brief.md` | Dispatch | The assignment |
 | `cited/<task-id>.result.md` | Dispatch | Read-only copies of cited tasks' results, if any |
-| `launch.sh` | Dispatch | The launch line, for seats with a configured command |
+| `launch.sh` | Dispatch | The launch line, for seats with a configured command, or with vendor args Herdr cannot safely type |
 | `result.md` | The agent | Findings |
 | `status` | The agent, last | `done`, `blocked` or `failed`; no file means still running |
 | `revise`, `retire` | The agent, optional | Files it asks others to change; branches an assessment allows archiving |

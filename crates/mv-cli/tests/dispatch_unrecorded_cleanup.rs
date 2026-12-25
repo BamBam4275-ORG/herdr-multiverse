@@ -554,7 +554,7 @@ fn a_recorded_failed_start_keeps_its_lane() {
     let herdr = herdr_wrapper(
         &sandbox,
         "fail-start-herdr.sh",
-        "case \" $* \" in\n  *\" agent start \"*)\n    \
+        "case \" $* \" in\n  *\" agent start \"*|*\" pane run \"*launch.sh*)\n    \
          printf '%s\\n' '{\"id\":\"cli:agent:start\",\"error\":{\"code\":\"agent_not_ready\",\"message\":\"not ready\"}}' >&2\n    \
          exit 1\n    ;;\nesac",
     );

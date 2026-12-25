@@ -122,7 +122,7 @@ impl Lane {
                  export HERDR_PLUGIN_CONFIG_DIR={config}\n\
                  export HERDR_PLUGIN_STATE_DIR={runtime}\n\
                  case \" $* \" in\n\
-                   *\" agent start \"*)\n\
+                   *\" agent start \"*|*\" pane run \"*launch.sh*)\n\
                      printf '%s\\n' '{{\"id\":\"cli:agent:start\",\"error\":{{\"code\":\"agent_not_ready\",\"message\":\"agy not ready\"}}}}' >&2\n\
                      exit 1\n\
                      ;;\n\

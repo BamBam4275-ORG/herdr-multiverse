@@ -120,7 +120,7 @@
           "regex": "^(?![\\s\\S]*event=result\\t)(?=[\\s\\S]*event=dispatch\\ttask=<ID>\\t[^\\n]*role=builder\\taccount=builder-seat\\tpool=codex:test\\toutcome=chain-primary)(?=[\\s\\S]*event=started\\ttask=<ID>\\t[^\\n]*pane=w52:p100)"
         },
         "herdr-calls.jsonl": {
-          "regex": "\"pane\",\"split\"[\\s\\S]*\"agent\",\"start\"[\\s\\S]*\"agent\",\"prompt\""
+          "regex": "\"pane\",\"split\"[\\s\\S]*(?:\"agent\",\"start\"|\"pane\",\"run\"[^\\n]*launch\\.sh)[\\s\\S]*\"agent\",\"prompt\""
         }
       }
     }
