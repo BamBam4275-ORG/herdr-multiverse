@@ -178,6 +178,36 @@ opens the log once (`O_NOFOLLOW`, non-blocking), `fstat`s that descriptor,
 and reads the same descriptor, so a path swapped after the check is never
 followed. A missing `routing.log` is still a project with no history.
 
+### Task directory layout
+
+Each dispatched task has one directory, `.multiverse/tasks/<task-id>/`. It is
+in the lane's worktree for a role that writes, and in the project checkout
+for a read-only role. Dispatch creates it exclusively and never reuses one.
+
+| File | Written by | Contents |
+|---|---|---|
+| `launch-id` | Dispatch, before the brief | Random id of the run that created the directory: 32 lowercase hex digits, no newline, mode 0600 |
+| `brief.md` | Dispatch | The assignment |
+| `cited/<task-id>.result.md` | Dispatch | Read-only copies of cited tasks' results, if any |
+| `launch.sh` | Dispatch | The launch line, for seats with a configured command |
+| `result.md` | The agent | Findings |
+| `status` | The agent, last | `done`, `blocked` or `failed`; no file means still running |
+| `revise`, `retire` | The agent, optional | Files it asks others to change; branches an assessment allows archiving |
+
+The run's `event=dispatch` line in `routing.log` repeats the id as
+`launch_id=`. Commands that read recorded history (`tasks`, `sweep`, `board`,
+`status`) accept a `status` file as the current run's when either of these
+holds:
+
+- Its mtime is no more than two seconds before the run's `event=started`
+  time (or its `event=dispatch` time, if it never started).
+- The `launch-id` beside it matches the task's newest `event=dispatch` line.
+  This keeps a status written after the host clock stepped back.
+
+Without a matching id only the mtime counts. That covers a directory left by
+an earlier run of the same task id, and tasks dispatched by versions that
+wrote no id. Agents never need to read or write `launch-id`.
+
 ## Commands
 
 `multiverse` requires a subcommand. Global `--config PATH` is accepted on

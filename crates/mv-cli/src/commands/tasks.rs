@@ -81,6 +81,7 @@ struct TaskEvents {
     account: String,
     agent: String,
     branch: String,
+    launch_id: Option<String>,
     dispatched_at: Option<OffsetDateTime>,
     started_at: Option<OffsetDateTime>,
     started_pane: Option<String>,
@@ -168,6 +169,7 @@ fn gather_task_events(root: &Path) -> (HashMap<String, TaskEvents>, Vec<String>)
                         account: parsed.fields.get("account").cloned().unwrap_or_default(),
                         agent: parsed.fields.get("agent").cloned().unwrap_or_default(),
                         branch: parsed.fields.get("branch").cloned().unwrap_or_default(),
+                        launch_id: parsed.fields.get("launch_id").cloned(),
                         dispatched_at: mv_core::time::parse_flexible(&parsed.when).ok(),
                         started_at: None,
                         started_pane: None,
@@ -1299,6 +1301,7 @@ fn build_rows(
             TaskRef {
                 task_id,
                 lane_task_id: lane_id,
+                launch_id: events.and_then(|e| e.launch_id.as_deref()),
             },
             since,
         ) {
@@ -2909,6 +2912,44 @@ mod tests {
     ) -> (Vec<Row>, usize) {
         let (events, order) = gather_task_events(root);
         build_rows(root, args, live, &events, &order, None)
+    }
+
+    #[test]
+    fn a_launch_id_keeps_an_early_stamped_status_in_the_listing() {
+        // Revert mutation: pass `launch_id: None` in `build_rows`.
+        let id = "20261102-scout-aaaaaa";
+        for (logged, state) in [(true, "unrecorded"), (false, "awaiting")] {
+            let temp = mv_core::test_support::private_tempdir();
+            let root = temp.path();
+            let dir = root.join(".multiverse/tasks").join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            mv_state::tasks::write_launch_id(&dir).unwrap();
+            let launch_id = mv_state::tasks::read_launch_id(&dir).unwrap();
+            let field = if logged {
+                format!("\tlaunch_id={launch_id}")
+            } else {
+                String::new()
+            };
+            std::fs::write(
+                root.join(".multiverse/routing.log"),
+                format!(
+                    "2026-11-02T00:00:00Z\tevent=dispatch\ttask={id}\trole=scout\taccount=seat-a{field}\n\
+                     2026-11-02T00:00:01Z\tevent=started\ttask={id}\tpane=p:gone\n"
+                ),
+            )
+            .unwrap();
+            let status = dir.join("status");
+            std::fs::write(&status, "done").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&status)
+                .unwrap()
+                .set_modified(time::macros::datetime!(2026-11-01 23:59:51 UTC).into())
+                .unwrap();
+            let (rows, _) = listing_rows(root, &matches(&["tasks"]), Some(&[]));
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].state, state, "logged {logged}");
+        }
     }
 
     fn reset_listing_counters() {

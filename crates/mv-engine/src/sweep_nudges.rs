@@ -2006,6 +2006,7 @@ mod tests {
             recorded: false,
             agent: Some(format!("{task_id}-agent")),
             account: Some(account.to_string()),
+            launch_id: None,
             dispatched_at: Some(mv_core::time::now_utc() - time::Duration::minutes(age_minutes)),
             started_at: Some(mv_core::time::now_utc() - time::Duration::minutes(age_minutes)),
             dispatch_ordinal: 0,

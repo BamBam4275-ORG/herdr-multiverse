@@ -425,6 +425,11 @@ class SequenceRun:
     sandbox_root: Path | None = None
 
 
+# Rust-only: the dispatch runner's launch id, in the task directory and on the
+# matching `event=dispatch` line. Random per run, and absent from the reference.
+_LAUNCH_ID_FIELD_RE = re.compile(r"\tlaunch_id=[0-9a-f]{32}(?=[\t\n]|$)")
+
+
 # Only transient locks, private read caches, Git internals, and cosmetic
 # scaffolding are excluded. Task briefs/results/status and activity mail are
 # durable state and must be compared, including files inside task worktrees.
@@ -445,7 +450,7 @@ def _snapshot_tree(roots: dict[str, Path], paths) -> dict[str, str]:
             if (not path.is_file() or path.name in (".gitignore", ".git")
                     or ".git" in path.relative_to(root).parts
                     or "worktree-state" in path.relative_to(root).parts
-                    or path.name == "pane-watch.json"
+                    or path.name in ("pane-watch.json", "launch-id")
                     or path.name.endswith((".lock", ".index", ".index.fp"))):
                 continue
             rel = normalize_text(f"{label}/{path.relative_to(root)}", paths)
@@ -454,6 +459,8 @@ def _snapshot_tree(roots: dict[str, Path], paths) -> dict[str, str]:
             except UnicodeDecodeError:
                 out[rel] = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
                 continue
+            if path.name == "routing.log":
+                raw = _LAUNCH_ID_FIELD_RE.sub("", raw)
             out[rel] = normalize_text(raw, paths)
     return out
 

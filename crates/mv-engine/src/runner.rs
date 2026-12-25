@@ -162,6 +162,12 @@ pub trait DispatchStore {
     /// called with no exception guard there, so a real adapter should let
     /// this propagate. The default `Ok(())` only covers a store with no
     /// routing log wired in yet.
+    ///
+    /// The task directory already exists, with the brief and this run's
+    /// launch id in it. An adapter copies that id
+    /// ([`mv_state::tasks::read_launch_id`]) onto the line as `launch_id=`,
+    /// so readers in other processes can tell this run's directory from an
+    /// earlier one's.
     fn record_dispatch(&mut self, launch: &PreparedLaunch) -> Result<(), RunnerError> {
         let _ = launch;
         Ok(())
@@ -540,7 +546,8 @@ fn task_dir(launch: &PreparedLaunch) -> PathBuf {
 
 /// Fresh task directories prevent accidental overwrite on redispatch. The
 /// store must rebind collisions while holding its project lock. Fsync the
-/// brief and its directory before any pane or prompt can observe it.
+/// brief and its directory before any pane or prompt can observe it. The
+/// launch id goes in first, so a directory with a brief always has one.
 fn write_brief(launch: &PreparedLaunch) -> Result<(PathBuf, OwnTaskDir), RunnerError> {
     let state = launch.cwd.join(".multiverse");
     let tasks = state.join("tasks");
@@ -565,6 +572,7 @@ fn write_brief(launch: &PreparedLaunch) -> Result<(PathBuf, OwnTaskDir), RunnerE
     }
     let directory = task_dir(launch);
     DirBuilder::new().mode(0o700).create(&directory)?;
+    mv_state::tasks::write_launch_id(&directory)?;
     let brief = directory.join("brief.md");
     let mut file = OpenOptions::new()
         .write(true)
@@ -4985,6 +4993,8 @@ mod tests {
         keep_on_failure: bool,
         shell_retry: Duration,
         dispatched: Vec<String>,
+        /// The launch id on disk at each [`DispatchStore::record_dispatch`].
+        launch_ids: Vec<String>,
         started: Vec<String>,
         /// `(agent_name, pane)` for every [`DispatchStore::record_pane`]
         /// call this store received.
@@ -5049,6 +5059,8 @@ mod tests {
         fn record_dispatch(&mut self, launch: &PreparedLaunch) -> Result<(), RunnerError> {
             assert_eq!(self.locks.load(Ordering::SeqCst), 1);
             self.dispatched.push(launch.agent_name.clone());
+            self.launch_ids
+                .extend(mv_state::tasks::read_launch_id(&task_dir(launch)));
             Ok(())
         }
         fn check_halt_before_pane_creation(&mut self) -> Result<(), RunnerError> {
@@ -6387,6 +6399,7 @@ mod tests {
             // a test exercising the retry itself overrides this upward.
             shell_retry: Duration::ZERO,
             dispatched: Vec::new(),
+            launch_ids: Vec::new(),
             started: Vec::new(),
             panes: Vec::new(),
             panes_fails: false,
@@ -9244,6 +9257,26 @@ mod tests {
             "done\n"
         );
         assert!(!leftover.join("brief.md").exists());
+    }
+
+    #[test]
+    fn each_dispatch_writes_its_own_private_launch_id_before_it_is_recorded() {
+        // Revert mutation: drop write_launch_id from write_brief, or call it
+        // after record_dispatch.
+        let mut seen = HashSet::new();
+        for _ in 0..2 {
+            let (_sandbox, mut store, mut fake) = fixture();
+            let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+            let dir = task_dir(&task.launch);
+            let id = mv_state::tasks::read_launch_id(&dir).expect("launch id written");
+            assert_eq!(store.launch_ids, std::slice::from_ref(&id));
+            let mode = fs::metadata(dir.join(mv_state::tasks::LAUNCH_ID_FILE))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+            assert!(seen.insert(id), "two dispatches shared a launch id");
+        }
     }
 
     fn set_status_mtime(task: &Dispatched, modified: SystemTime) {
