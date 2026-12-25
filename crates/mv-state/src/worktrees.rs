@@ -745,24 +745,12 @@ fn write_atomic_keeping_mode(path: &Path, contents: &[u8]) -> io::Result<()> {
     write_atomic_with_mode(path, contents, mode)
 }
 
-/// Deadline for the `git` calls whose honest cost grows with the project: a
-/// merge or a worktree checkout, with the hooks they run, and `cherry`'s
-/// patch-ids over a long history.
-const LONG_GIT_TIMEOUT: Duration = Duration::from_secs(15 * 60);
-
 /// Deadline for one secrets scan: a lane's whole history, plus TruffleHog's
 /// own network checks. No lock is held while it runs.
 const SCANNER_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
-fn git_timeout(args: &[&str]) -> Duration {
-    match args.first() {
-        Some(&("merge" | "worktree" | "cherry")) => LONG_GIT_TIMEOUT,
-        _ => proc::GIT_TIMEOUT,
-    }
-}
-
 fn git_output(root: &Path, args: &[&str], input: Option<&str>) -> Result<Output> {
-    git_output_with("git", root, args, input, git_timeout(args))
+    git_output_with("git", root, args, input, proc::git_timeout(args))
 }
 
 /// [`git_output`] with the `git` program and its deadline named, so a test
@@ -12856,14 +12844,6 @@ pub(crate) mod tests {
             error.to_string().contains("did not finish within 1s"),
             "{error}"
         );
-    }
-
-    #[test]
-    fn merges_and_checkouts_get_a_longer_deadline_than_other_git_calls() {
-        for args in [&["merge", "--abort"], &["worktree", "add"]] {
-            assert_eq!(git_timeout(args), LONG_GIT_TIMEOUT, "{args:?}");
-        }
-        assert_eq!(git_timeout(&["rev-parse", "HEAD"]), proc::GIT_TIMEOUT);
     }
 
     /// Finding A9: a scan cut off at its deadline has not passed.

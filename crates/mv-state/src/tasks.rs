@@ -3428,14 +3428,28 @@ pub(crate) fn git_stdout(root: &Path, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// `git -C <root> <args>` within [`proc::GIT_TIMEOUT`], or `None` when it
+/// `git -C <root> <args>` within [`proc::git_timeout`], or `None` when it
 /// could not run or did not finish.
 fn git_output(root: &Path, args: &[&str]) -> Option<Output> {
     let mut command = proc::git_command();
     command.arg("-C").arg(root).args(args);
-    proc::run_bounded(&mut command, None, Limits::git(proc::GIT_TIMEOUT))
+    let limits = Limits::git(proc::git_timeout(args));
+    #[cfg(test)]
+    GIT_DEADLINES.with(|calls| {
+        let subcommand = args.first().copied().unwrap_or_default().to_string();
+        calls.borrow_mut().push((subcommand, limits.timeout));
+    });
+    proc::run_bounded(&mut command, None, limits)
         .ok()?
         .finished()
+}
+
+// Each [`git_output`] call's subcommand and deadline, thread-local for the
+// same reason as `LANE_GIT_PROBES`.
+#[cfg(test)]
+thread_local! {
+    static GIT_DEADLINES: std::cell::RefCell<Vec<(String, Option<Duration>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Whether a `git -C <root> <args>` call exits cleanly — used for the
@@ -7560,6 +7574,29 @@ mod tests {
         // A second pass sees the outcome it just wrote and leaves it alone.
         let again = close_stranded(&root, true, &mut agents);
         assert!(again.is_empty(), "a recorded task is no longer AWAITING");
+    }
+
+    /// A `git cherry` cut off early reads as unmerged work, so it needs the
+    /// same deadline as `worktrees`' own patch-id check.
+    #[test]
+    fn landed_by_patch_id_gives_git_cherry_the_long_deadline() {
+        let dir = mv_core::test_support::private_tempdir();
+        let root = dir.path();
+        let lane = "20260101-builder-cccccc";
+        let branch = format!("multiverse/{lane}");
+        init_main_repo(root);
+        create_lane_branch(root, lane);
+        commit_on_branch(root, &branch, "work.txt", "c\n");
+        // Moves `main` on first, so the picked commit gets a new sha.
+        commit_on_branch(root, "main", "other.txt", "o\n");
+        git(root, &["cherry-pick", &branch]);
+
+        GIT_DEADLINES.with(|calls| calls.borrow_mut().clear());
+        assert!(landed_by_patch_id(root, &branch));
+        assert_eq!(
+            GIT_DEADLINES.with(std::cell::RefCell::take),
+            [("cherry".to_string(), Some(proc::LONG_GIT_TIMEOUT))]
+        );
     }
 
     /// Finding A15: a pruned lane's landing is proven by the ref every merge

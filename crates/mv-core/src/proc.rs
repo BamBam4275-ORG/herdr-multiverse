@@ -506,6 +506,22 @@ impl Kept {
 /// so it only ever ends one that is stuck.
 pub const GIT_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Deadline for the `git` calls whose honest cost grows with the project: a
+/// merge or a worktree checkout, with the hooks they run, `cherry`'s
+/// patch-ids over a long history, and `diff`, `status` and `ls-files`, which
+/// can walk or read a whole tree through its filters.
+pub const LONG_GIT_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// The deadline for `git <args>`, where `args` starts at the subcommand.
+pub fn git_timeout(args: &[&str]) -> Duration {
+    match args.first() {
+        Some(&("merge" | "worktree" | "cherry" | "diff" | "status" | "ls-files")) => {
+            LONG_GIT_TIMEOUT
+        }
+        _ => GIT_TIMEOUT,
+    }
+}
+
 /// What a `git` past its deadline gets between `SIGTERM` and `SIGKILL`: it
 /// removes its own `*.lock` files on the first and cannot on the second.
 pub const GIT_TERM_GRACE: Duration = Duration::from_secs(5);
@@ -770,6 +786,23 @@ mod tests {
             let (bytes, truncated) = kept.take();
             assert_eq!(bytes, data[len.saturating_sub(max)..], "{len} bytes");
             assert!(!truncated);
+        }
+    }
+
+    #[test]
+    fn git_calls_that_grow_with_the_project_get_a_longer_deadline() {
+        for args in [
+            &["merge", "--abort"][..],
+            &["worktree", "add"],
+            &["cherry", "HEAD", "branch"],
+            &["diff", "--name-only", "HEAD", "branch"],
+            &["status", "--porcelain"],
+            &["ls-files", "--others", "--ignored"],
+        ] {
+            assert_eq!(git_timeout(args), LONG_GIT_TIMEOUT, "{args:?}");
+        }
+        for args in [&["rev-parse", "HEAD"][..], &["merge-base", "a", "b"], &[]] {
+            assert_eq!(git_timeout(args), GIT_TIMEOUT, "{args:?}");
         }
     }
 
