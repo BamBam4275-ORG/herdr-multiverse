@@ -679,6 +679,40 @@ it previews is the exact `toml_edit` output it commits, re-parsed through
 `mv_config::load` before the file is replaced, and it never writes an
 empty `[projects]` header.
 
+### When no seat takes a dispatch
+
+A dispatch whose whole chain is refused lists each seat's reason, then closes
+with one line that names every seat's real cause:
+
+```
+No seat was admitted: grok at its cap 6/6; codex at its quota ceiling 93%; claude excluded by --exclude-vendor
+```
+
+- `at its cap N/CAP` is the seat's open-agent cap: `accounts limit`,
+  `[seats.<seat>] max_lanes`, the project's `seat_caps`, or the quota soft
+  ceiling's `at_ceiling_limit`, whichever binds. `over its cap` means the cap
+  is now below the current count.
+- `at its quota ceiling P%` is `[dispatch_quota] hard_ceiling_percent`.
+- `excluded by --exclude-vendor` or `excluded by --reviewing` names the flag
+  that ruled out the seat's vendor.
+- Any other cause keeps its full reason (`codex: rate limited until ...`).
+
+`Multiverse will not route to an account outside the chain (route by path,
+never by quota).` follows only when a configured seat outside the chain would
+have taken the dispatch: it passes the same model, role, vendor, breaker, quota
+and cap checks. If its open-agent count cannot be read, the sentence is left
+out. Working this out never changes which seat is chosen. It can cost one
+extra `agent list` after the refusal is already decided.
+
+A `--wait-for-seat` dispatch prints one line on stderr before its first sleep,
+so a caller that gives up on it early still sees why nothing started:
+
+```
+dispatch: nothing started yet (--wait-for-seat, up to 1800s): waiting for fleet capacity: workers 6/6: ...
+```
+
+Exit codes are the same as before for every one of these refusals.
+
 ## Renaming a project (`multiverse projects rename`)
 
 `multiverse projects rename <old> <new> [--path <new-dir>] [--dry-run] [--wait <dur>]`

@@ -1981,6 +1981,7 @@ pub fn plan_dispatch_with_quota_and_grants(
         halt,
         breaker,
         sleeper,
+        &mut |_message: &str| {},
         now,
         quota,
         grants,
@@ -1989,6 +1990,9 @@ pub fn plan_dispatch_with_quota_and_grants(
 
 /// Dispatch planning with fallible capacity and live seat-chain reads.
 /// Unknown history refuses immediately, including during a wait poll.
+/// `on_wait` gets a message naming what is full before each sleep of a
+/// `--wait-for-seat` dispatch, for fleet capacity and for seats alike; the
+/// caller decides what to print.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_dispatch_checked_with_quota_and_grants(
     req: &DispatchRequest,
@@ -2000,6 +2004,7 @@ pub fn plan_dispatch_checked_with_quota_and_grants(
     halt: &dyn HaltQuery,
     breaker: &dyn BreakerQuery,
     sleeper: &mut dyn selector::Sleeper,
+    on_wait: &mut dyn FnMut(&str),
     now: Instant,
     quota: &dyn Fn() -> Option<selector::QuotaSnapshot>,
     grants: &dyn Fn() -> GrantCapacityView,
@@ -2053,7 +2058,7 @@ pub fn plan_dispatch_checked_with_quota_and_grants(
             req.already_waited,
             selector::DEFAULT_POLL_INTERVAL_SECS,
             sleeper,
-            &mut |_msg: &str| {},
+            on_wait,
         )?
     } else {
         let view = grants();
@@ -2122,7 +2127,7 @@ pub fn plan_dispatch_checked_with_quota_and_grants(
             timeout: req.capacity_timeout.map(|t| (t - waited).max(0.0)),
             poll_interval: selector::DEFAULT_POLL_INTERVAL_SECS,
             sleeper,
-            on_wait: &mut |_msg: &str| {},
+            on_wait,
         };
         // A timed-out seat wait reports the whole dispatch's wait (card
         // `20261123-b-853616`), not only the seat-level part of it — the
@@ -4150,6 +4155,7 @@ mod tests {
             entries: HashMap::new(),
         };
         let mut sleeper = FakeSleeper { calls: vec![] };
+        let mut messages = Vec::new();
         let mut polls = 0;
         let error = checked_history_error();
         let result = plan_dispatch_checked_with_quota_and_grants(
@@ -4169,6 +4175,7 @@ mod tests {
             &FakeHalt(Ok(None)),
             &AlwaysOpenBreaker,
             &mut sleeper,
+            &mut |message: &str| messages.push(message.to_string()),
             Instant::now(),
             &|| None,
             &|| GrantCapacityView::default(),
@@ -4178,6 +4185,12 @@ mod tests {
         );
         assert_eq!(polls, 2);
         assert_eq!(sleeper.calls.len(), 1);
+        // Revert: hand the seat wait a no-op `on_wait` and it waits in silence.
+        assert_eq!(messages.len(), 1);
+        assert!(
+            messages[0].contains("waiting on the selected seat (capped: at cap: 1/1 open agents"),
+            "{messages:?}"
+        );
     }
 
     fn checked_history_error() -> HistoryUnreadable {

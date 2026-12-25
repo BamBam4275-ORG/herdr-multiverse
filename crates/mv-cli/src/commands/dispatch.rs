@@ -3052,12 +3052,142 @@ fn chain_exhausted_skips_are_transient(skipped: &[selector::Skip]) -> bool {
     !skipped.is_empty() && skipped.iter().all(|s| s.transient)
 }
 
+/// Printed only when a seat outside the chain would have had room
+/// ([`RefusalContext::room_outside_chain`]): anywhere else it blames routing
+/// for a refusal that caps, quota, or flags caused. The selector ends its own
+/// generic refusal with this same sentence.
+const ROUTE_BY_PATH: &str =
+    "Multiverse will not route to an account outside the chain (route by path, never by quota).";
+
+/// What a chain-exhausted refusal can say beyond the skips themselves. The
+/// default claims nothing.
+#[derive(Debug, Default)]
+struct RefusalContext {
+    /// The flag that excluded each [`selector::Cause::VendorExcluded`] seat.
+    excluded_by: BTreeMap<String, &'static str>,
+    /// A configured seat the chain does not name would have taken this
+    /// dispatch.
+    room_outside_chain: bool,
+}
+
+/// The flag behind each vendor-excluded seat in `skipped`, read from the
+/// exclusion trail's notes ([`engine_dispatch::author_exclusions`]), which
+/// name the first source that excluded each vendor.
+fn excluding_flags(
+    skipped: &[selector::Skip],
+    config: &Config,
+    notes: &[String],
+) -> BTreeMap<String, &'static str> {
+    skipped
+        .iter()
+        .filter(|skip| skip.cause == selector::Cause::VendorExcluded)
+        .filter_map(|skip| {
+            let prefix = format!("{:?} ", config.accounts.get(&skip.seat)?.vendor);
+            let note = notes.iter().find(|note| note.starts_with(&prefix))?;
+            let flag = if note.ends_with("--reviewing)") {
+                "--reviewing"
+            } else {
+                "--exclude-vendor"
+            };
+            Some((skip.seat.clone(), flag))
+        })
+        .collect()
+}
+
+/// One seat's real cause in a few words: `grok at its cap 6/6`, `codex at its
+/// quota ceiling 93%`, `claude excluded by --exclude-vendor`. Any other skip
+/// keeps the selector's own reason.
+fn skip_cause(skip: &selector::Skip, context: &RefusalContext) -> String {
+    let seat = &skip.seat;
+    let reason = &skip.reason;
+    let cause = match skip.cause {
+        // `seatstate::cap_status`'s two shapes.
+        selector::Cause::AtCapacity => reason
+            .strip_prefix("at cap: ")
+            .and_then(|rest| rest.split_once(" open agents"))
+            .map(|(counts, _)| format!("at its cap {counts}"))
+            .or_else(|| {
+                let (open, rest) = reason.split_once(" counted, cap ")?;
+                let cap = rest.split(' ').next()?;
+                Some(format!("over its cap {open}/{cap}"))
+            }),
+        selector::Cause::Draining => reason
+            .strip_prefix("quota hard ceiling ")
+            .and_then(|rest| rest.split_once("% used"))
+            .map(|(percent, _)| format!("at its quota ceiling {percent}%")),
+        selector::Cause::VendorExcluded => context
+            .excluded_by
+            .get(seat)
+            .map(|flag| format!("excluded by {flag}")),
+        _ => None,
+    };
+    match cause {
+        Some(cause) => format!("{seat} {cause}"),
+        None => format!("{seat}: {reason}"),
+    }
+}
+
+/// How every chain-exhausted refusal ends: one line naming each seat's cause,
+/// then [`ROUTE_BY_PATH`] only where it is true.
+fn refusal_tail(skipped: &[selector::Skip], context: &RefusalContext) -> String {
+    let causes = skipped
+        .iter()
+        .map(|skip| skip_cause(skip, context))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let mut tail = format!("No seat was admitted: {causes}");
+    if context.room_outside_chain {
+        tail.push('\n');
+        tail.push_str(ROUTE_BY_PATH);
+    }
+    tail
+}
+
+/// The selector's exhaustion error inside `error`, when the seats are what
+/// refused.
+fn exhausted_chain(
+    error: &mut engine_dispatch::DispatchError,
+) -> Option<&mut selector::ChainExhaustedError> {
+    match error {
+        engine_dispatch::DispatchError::ChainExhausted(err)
+        | engine_dispatch::DispatchError::Wait(selector::WaitError::ChainExhausted(err))
+        | engine_dispatch::DispatchError::Wait(selector::WaitError::TimedOut {
+            error: err, ..
+        }) => Some(err),
+        _ => None,
+    }
+}
+
+/// Ends the selector's own message with [`refusal_tail`] in place of its
+/// unconditional [`ROUTE_BY_PATH`]. The messages without that sentence
+/// (every seat at its cap, a `queue`/`warn` policy stop) already name their
+/// causes on one line and stay as they are.
+fn retail_selector_message(err: &mut selector::ChainExhaustedError, context: &RefusalContext) {
+    if let Some(body) = err.message.strip_suffix(ROUTE_BY_PATH) {
+        err.message = format!("{body}{}", refusal_tail(&err.skipped, context));
+    }
+}
+
+/// The one line a `--wait-for-seat` dispatch prints on stderr before its
+/// first sleep. Without it a caller that gives up on the wait (a tool
+/// timeout, Ctrl-C) sees a dispatch that printed nothing and started nothing.
+fn wait_notice(message: &str, limit_seconds: f64) -> String {
+    let first = message.lines().next().unwrap_or(message);
+    format!("dispatch: nothing started yet (--wait-for-seat, up to {limit_seconds:.0}s): {first}")
+}
+
 fn render_chain_exhausted(
     err: &selector::ChainExhaustedError,
     role_display: &str,
     project: &str,
 ) -> String {
-    render_chain_exhausted_with_source(err, role_display, project, false)
+    render_chain_exhausted_with_source(
+        err,
+        role_display,
+        project,
+        false,
+        &RefusalContext::default(),
+    )
 }
 
 fn chain_source_note(locally_overridden: bool) -> &'static str {
@@ -3073,6 +3203,7 @@ fn render_chain_exhausted_with_source(
     role_display: &str,
     project: &str,
     locally_overridden: bool,
+    context: &RefusalContext,
 ) -> String {
     let bullets = err
         .skipped
@@ -3085,9 +3216,8 @@ fn render_chain_exhausted_with_source(
         chain_source_note(locally_overridden)
     );
     // When every skip is marked transient, the chain is fine and the
-    // seats will free; say so after the bullets and before the existing
-    // "route by path" sentence. Any configuration skip keeps today's
-    // text, byte for byte.
+    // seats will free; say so after the bullets and before the closing
+    // cause line. Any configuration skip gets no such hint.
     //
     // The fleet dispatch queue does not park chain-exhausted refusals
     // (`queue::is_capacity_refusal`), so this path still reaches the
@@ -3107,9 +3237,7 @@ fn render_chain_exhausted_with_source(
         ));
     }
     message.push('\n');
-    message.push_str(
-        "Multiverse will not route to an account outside the chain (route by path, never by quota).",
-    );
+    message.push_str(&refusal_tail(&err.skipped, context));
     // Python `cli.py:14929` prints AccountSelectionError as
     // `print(f"\n{exc}\n")`, which adds a trailing blank line after this
     // body. The leading `\n` is already in the message; this trailing `\n`
@@ -4210,6 +4338,7 @@ impl RealEngine {
         // when at least one chain entry is actually capped — see
         // `live_open_counts`/`seat_from_account`'s own doc comments.
         let last_quota = std::cell::RefCell::new(None::<selector::QuotaSnapshot>);
+        let last_counts = std::cell::RefCell::new(None::<HashMap<String, u32>>);
         let read_chain = |pin: bool| -> Result<Vec<Seat>, engine_dispatch::DispatchError> {
             mv_state::log::probe_history_for_root(&project_root)?;
             let quota = dispatch_quota_snapshot(&config, &config_dir)?;
@@ -4273,6 +4402,7 @@ impl RealEngine {
                 })
                 .collect::<Result<Vec<_>, mv_state::breaker_store::StoreError>>()?;
             *last_quota.borrow_mut() = Some(quota);
+            *last_counts.borrow_mut() = live_counts;
             Ok(seats)
         };
         let seats: Vec<Seat> = read_chain(true)
@@ -4514,6 +4644,133 @@ impl RealEngine {
                 view
             }
         };
+        // Whether a configured seat the chain does not name would have taken
+        // this dispatch. Asked only once the chain has refused, and only to
+        // word that refusal: it claims no breaker trial and writes nothing.
+        // Anything it cannot read answers no.
+        let room_outside_chain = |skipped: &[selector::Skip]| -> bool {
+            // A grant's seat target, or unreadable admission state, refuses
+            // every other seat too.
+            if skipped.iter().any(|skip| {
+                matches!(
+                    skip.cause,
+                    selector::Cause::GrantSeatMismatch | selector::Cause::AdmissionState
+                )
+            }) {
+                return false;
+            }
+            let quota = last_quota.borrow().clone();
+            let (Some(quota), Ok(seat_lanes)) = (quota, project_seat_lanes_now()) else {
+                return false;
+            };
+            let counts = last_counts.borrow().clone();
+            let vendors: Vec<String> = exclusions
+                .vendors
+                .iter()
+                .filter(|vendor| pinned_vendor.as_ref() != Some(*vendor))
+                .cloned()
+                .collect();
+            let params = selector::SelectParams {
+                role: req.role,
+                reviewer_role: req.reviewer_role,
+                nexus_role: req.nexus_role,
+                exclude_vendors: &vendors,
+                task_len_chars: req.task_len_chars,
+                floors: selector::QuotaFloors {
+                    reviewer_min_quota_percent: if req.role == req.reviewer_role {
+                        req.review_policy.min_quota_percent
+                    } else {
+                        None
+                    },
+                    fleet_min_quota_percent: req.fleet_min_quota_percent,
+                },
+                policy: req.policy,
+                task_id: req.task_id,
+                trial_token: None,
+                project: req.project,
+            };
+            let reader = real_breaker(&config_dir);
+            // The seats that pass every check, an unread count aside.
+            let willing: Vec<Seat> = config
+                .accounts
+                .values()
+                .filter(|account| {
+                    // What `mv-config` requires of a seat in this role's chain.
+                    !chain_names.contains(&account.name)
+                        && (!account.interactive || config.lend_interactive_to_workers)
+                        && role_settings.is_none_or(|r| r.models.contains_key(&account.kind))
+                        && model_for_account(account, role_settings, &role_display).is_ok()
+                })
+                .filter_map(|account| {
+                    let mut seat = seat_from_account(
+                        account,
+                        &config_dir,
+                        &counts,
+                        &quota,
+                        config.seat_max_lanes(&account.name),
+                    )
+                    .ok()?;
+                    if quota.effective_cap(&seat.pool, seat.cap).is_some() {
+                        seat.open_count = counts
+                            .as_ref()
+                            .map(|counts| counts.get(&account.short).copied().unwrap_or(0));
+                    }
+                    (seat.cap, seat.open_count) = engine_dispatch::bind_project_seat_cap(
+                        seat.cap,
+                        seat.open_count,
+                        placement.seat_caps.get(&account.name).copied(),
+                        seat_lanes.get(&account.name).copied().unwrap_or(0),
+                    );
+                    selector::check_seat_with_quota_and_grants(
+                        &seat,
+                        &params,
+                        &reader,
+                        Instant::now(),
+                        Some(&quota),
+                        None,
+                    )
+                    .is_ok()
+                    .then_some(seat)
+                })
+                .collect();
+            if willing.iter().any(|seat| {
+                seat.open_count.is_some() || quota.effective_cap(&seat.pool, seat.cap).is_none()
+            }) {
+                return true;
+            }
+            // Only capped seats with an unread count are left. One listing
+            // settles them; a drain round never takes a second one.
+            if willing.is_empty() || round_listing.is_some() {
+                return false;
+            }
+            let Some(counts) = live_agent_listing_fresh()
+                .ok()
+                .filter(|listing| checked_agent_statuses(listing).is_some())
+                .and_then(|listing| open_counts_from_listing(&config, &listing).ok())
+            else {
+                return false;
+            };
+            willing.iter().any(|seat| {
+                let open = counts
+                    .get(&config.accounts[&seat.name].short)
+                    .copied()
+                    .unwrap_or(0);
+                quota
+                    .effective_cap(&seat.pool, seat.cap)
+                    .is_none_or(|cap| open < cap)
+            })
+        };
+        // One line per dispatch: a re-plan that has already waited said it.
+        let wait_limit = request
+            .wait_for_seat_seconds
+            .unwrap_or(selector::DEFAULT_SEAT_WAIT_TIMEOUT_SECS);
+        let mut wait_noted = already_waited > 0.0;
+        let mut on_wait = |message: &str| {
+            if !wait_noted {
+                wait_noted = true;
+                eprintln!("{}", wait_notice(message, wait_limit));
+            }
+        };
         let mut sleeper = TallyingSleeper::default();
         let selection = engine_dispatch::plan_dispatch_checked_with_quota_and_grants(
             &req,
@@ -4525,11 +4782,20 @@ impl RealEngine {
             &halt,
             &breaker,
             &mut sleeper,
+            &mut on_wait,
             Instant::now(),
             &|| last_quota.borrow().clone(),
             &load_grant_view,
         )
-        .map_err(|e| {
+        .map_err(|mut e| {
+            let mut context = RefusalContext::default();
+            if let Some(err) = exhausted_chain(&mut e) {
+                context = RefusalContext {
+                    excluded_by: excluding_flags(&err.skipped, &config, &exclusions.notes),
+                    room_outside_chain: room_outside_chain(&err.skipped),
+                };
+                retail_selector_message(err, &context);
+            }
             let e = if placement.is_own_queue() {
                 engine_dispatch::own_queue_error(e, &project_name)
             } else {
@@ -4558,7 +4824,13 @@ impl RealEngine {
                     },
                     reason: match &e {
                         engine_dispatch::DispatchError::ChainExhausted(chain_err) => {
-                            render_chain_exhausted(chain_err, &role_display, &project_name)
+                            render_chain_exhausted_with_source(
+                                chain_err,
+                                &role_display,
+                                &project_name,
+                                false,
+                                &context,
+                            )
                         }
                         other => other.to_string(),
                     },
@@ -4566,12 +4838,19 @@ impl RealEngine {
                 (_, e) => e,
             };
             if let engine_dispatch::DispatchError::ChainExhausted(ref chain_err) = e {
-                if locally_overridden {
+                // Unreadable admission state keeps its own refusal and exit
+                // code in `to_engine_error`.
+                let unreadable = chain_err
+                    .skipped
+                    .iter()
+                    .any(|skip| skip.cause == selector::Cause::AdmissionState);
+                if locally_overridden || !unreadable {
                     return EngineError::NeedsConfig(render_chain_exhausted_with_source(
                         chain_err,
                         &role_display,
                         &project_name,
                         locally_overridden,
+                        &context,
                     ));
                 }
             }
@@ -4864,6 +5143,12 @@ impl Engine for RealEngine {
                 if !noted_fleet_wait {
                     noted_fleet_wait = true;
                     let summary = full.lines().next().unwrap_or(&full);
+                    // The note below prints only once this dispatch starts;
+                    // an earlier wait has already printed its own line.
+                    if waited == 0.0 {
+                        let message = format!("admission found the fleet full: {summary}");
+                        eprintln!("{}", wait_notice(&message, wait_budget));
+                    }
                     fallthrough_notes.push(format!(
                         "  admission found the fleet full ({summary}); waited for a free slot \
                          (--wait-for-seat)"
@@ -21077,11 +21362,10 @@ printf '%s' '{"result":{"agents":[]}}'"#,
         }
     }
 
-    const ROUTE_BY_PATH: &str = "Multiverse will not route to an account outside the chain (route by path, never by quota).";
     const BUSY_HINT: &str = "Every seat in the chain is busy or out of quota, not misconfigured: retry later, or add --wait-for-seat.";
 
     #[test]
-    fn chain_exhausted_all_at_cap_adds_busy_hint_before_route_by_path() {
+    fn chain_exhausted_all_at_cap_adds_busy_hint_before_the_cause_line() {
         let err = chain_exhausted(
             vec![
                 skip(
@@ -21100,23 +21384,23 @@ printf '%s' '{"result":{"agents":[]}}'"#,
         let text = render_chain_exhausted(&err, "Builder", "sandbox");
         assert!(text.contains(BUSY_HINT), "busy hint missing from {text:?}");
         let hint_at = text.find(BUSY_HINT).expect("hint");
-        let route_at = text.find(ROUTE_BY_PATH).expect("route-by-path sentence");
+        let causes_at = text.find("No seat was admitted").expect("cause line");
         assert!(
-            hint_at < route_at,
-            "hint must precede the existing sentence: {text:?}"
+            hint_at < causes_at,
+            "hint must precede the cause line: {text:?}"
         );
         assert_eq!(
             text,
             format!(
                 "\nevery account in the Builder chain for 'sandbox' is unavailable:\n  \
                  - seat-a: at cap: 1/1 open agents\n  - seat-b: at cap: 1/1 open agents\n\
-                 {BUSY_HINT}\n{ROUTE_BY_PATH}\n"
+                 {BUSY_HINT}\nNo seat was admitted: seat-a at its cap 1/1; seat-b at its cap 1/1\n"
             )
         );
     }
 
     #[test]
-    fn chain_exhausted_excluded_vendor_plus_at_cap_matches_today() {
+    fn chain_exhausted_excluded_vendor_plus_at_cap_gets_no_busy_hint() {
         let err = chain_exhausted(
             vec![
                 skip(
@@ -21137,7 +21421,7 @@ printf '%s' '{"result":{"agents":[]}}'"#,
             text,
             "\nevery account in the Builder chain for 'sandbox' is unavailable:\n  \
              - seat-a: vendor 'codex' excluded\n  - seat-b: at cap: 1/1 open agents\n\
-             Multiverse will not route to an account outside the chain (route by path, never by quota).\n"
+             No seat was admitted: seat-a: vendor 'codex' excluded; seat-b at its cap 1/1\n"
         );
     }
 
@@ -21158,11 +21442,11 @@ printf '%s' '{"result":{"agents":[]}}'"#,
              Builder's fallback policy is degrade_once, which accepts only one \
              step down the chain before refusing. That step is already spent on the seats \
              above, so any seat further down the chain was never tried.\n\
-             Multiverse will not route to an account outside the chain (route by path, never by quota).\n"
+             No seat was admitted: seat-a: outage a; seat-b: outage b\n"
         );
         assert!(
             !text.contains(BUSY_HINT),
-            "degrade_once config skips must keep today's text: {text:?}"
+            "degrade_once config skips get no busy hint: {text:?}"
         );
     }
 
@@ -21178,11 +21462,11 @@ printf '%s' '{"result":{"agents":[]}}'"#,
         );
         let text = render_chain_exhausted(&err, "Builder", "sandbox");
         assert!(text.contains(BUSY_HINT), "{text:?}");
-        assert!(text.contains(ROUTE_BY_PATH), "{text:?}");
+        assert!(!text.contains(ROUTE_BY_PATH), "{text:?}");
     }
 
     #[test]
-    fn chain_exhausted_all_unavailable_keeps_today_text() {
+    fn chain_exhausted_all_unavailable_names_each_reason() {
         let err = chain_exhausted(
             vec![
                 skip(
@@ -21199,7 +21483,7 @@ printf '%s' '{"result":{"agents":[]}}'"#,
             text,
             "\nevery account in the Builder chain for 'sandbox' is unavailable:\n  \
              - seat-a: codex quota exhausted\n  - seat-b: login expired\n\
-             Multiverse will not route to an account outside the chain (route by path, never by quota).\n"
+             No seat was admitted: seat-a: codex quota exhausted; seat-b: login expired\n"
         );
     }
 
@@ -21225,23 +21509,24 @@ printf '%s' '{"result":{"agents":[]}}'"#,
         let text = render_chain_exhausted(&err, "Builder", "sandbox");
         assert!(text.contains(BUSY_HINT), "busy hint missing from {text:?}");
         let hint_at = text.find(BUSY_HINT).expect("hint");
-        let route_at = text.find(ROUTE_BY_PATH).expect("route-by-path sentence");
+        let causes_at = text.find("No seat was admitted").expect("cause line");
         assert!(
-            hint_at < route_at,
-            "hint must precede the existing sentence: {text:?}"
+            hint_at < causes_at,
+            "hint must precede the cause line: {text:?}"
         );
         assert_eq!(
             text,
             format!(
                 "\nevery account in the Builder chain for 'sandbox' is unavailable:\n  \
                  - seat-a: breaker open for pool 'codex:a'\n  - seat-b: breaker open for pool 'codex:b'\n\
-                 {BUSY_HINT}\n{ROUTE_BY_PATH}\n"
+                 {BUSY_HINT}\nNo seat was admitted: seat-a: breaker open for pool 'codex:a'; \
+                 seat-b: breaker open for pool 'codex:b'\n"
             )
         );
     }
 
     #[test]
-    fn chain_exhausted_open_breaker_plus_config_unavailable_keeps_today_text() {
+    fn chain_exhausted_open_breaker_plus_config_unavailable_gets_no_busy_hint() {
         let err = chain_exhausted(
             vec![
                 skip_with_transient(
@@ -21263,7 +21548,8 @@ printf '%s' '{"result":{"agents":[]}}'"#,
             text,
             "\nevery account in the Builder chain for 'sandbox' is unavailable:\n  \
              - seat-a: breaker open for pool 'codex:a'\n  - seat-b: marked unavailable in config\n\
-             Multiverse will not route to an account outside the chain (route by path, never by quota).\n"
+             No seat was admitted: seat-a: breaker open for pool 'codex:a'; \
+             seat-b: marked unavailable in config\n"
         );
     }
 
@@ -21283,7 +21569,7 @@ printf '%s' '{"result":{"agents":[]}}'"#,
         );
         let text = render_chain_exhausted(&err, "Builder", "sandbox");
         assert!(text.contains(BUSY_HINT), "{text:?}");
-        assert!(text.contains(ROUTE_BY_PATH), "{text:?}");
+        assert!(!text.contains(ROUTE_BY_PATH), "{text:?}");
     }
 
     #[test]
@@ -21302,7 +21588,7 @@ printf '%s' '{"result":{"agents":[]}}'"#,
         );
         let text = render_chain_exhausted(&err, "Builder", "sandbox");
         assert!(text.contains(BUSY_HINT), "{text:?}");
-        assert!(text.contains(ROUTE_BY_PATH), "{text:?}");
+        assert!(!text.contains(ROUTE_BY_PATH), "{text:?}");
     }
 
     #[test]
@@ -21334,6 +21620,209 @@ printf '%s' '{"result":{"agents":[]}}'"#,
         );
         let hinted_without_hint = hinted.replace(&format!("{BUSY_HINT}\n"), "");
         assert_eq!(hinted_without_hint, plain);
+    }
+
+    /// A seat for [`refused_chain`]: usable, on its own pool.
+    fn refusal_seat(name: &str, vendor: &str) -> Seat {
+        Seat {
+            name: name.into(),
+            vendor: vendor.into(),
+            pool: format!("{vendor}:{name}"),
+            kind: "codex".into(),
+            available: true,
+            unavailable_reason: None,
+            unavailable_until: None,
+            lent: true,
+            has_model: true,
+            roles_allowed: None,
+            max_brief_chars: None,
+            has_command: true,
+            cap: None,
+            open_count: None,
+            quota_primary_percent: None,
+            quota_secondary_percent: None,
+            local_alive: None,
+        }
+    }
+
+    /// The selector's own refusal of a grok seat at its cap, a codex seat at
+    /// the hard quota ceiling, and an excluded claude seat.
+    fn refused_chain(grok_open: u32) -> selector::ChainExhaustedError {
+        let state = mv_core::test_support::private_tempdir();
+        let now = mv_core::time::now_utc();
+        let mut grok = refusal_seat("grok", "xai");
+        grok.cap = Some(6);
+        grok.open_count = Some(grok_open);
+        let codex = refusal_seat("codex", "openai");
+        let claude = refusal_seat("claude", "anthropic");
+        let mut quota = selector::QuotaSnapshot {
+            policy: mv_config::load::DispatchQuota::default(),
+            gauges: Default::default(),
+            breakers: Default::default(),
+            now,
+        };
+        quota.policy.enabled = true;
+        quota.policy.hard_ceiling_percent = 93;
+        quota.gauges.insert(
+            codex.pool.clone(),
+            mv_state::gauge::GaugeEntry {
+                percent_left: Some(2.0),
+                window_minutes: Some(300),
+                observed_at: Some(mv_core::time::format_seconds_utc(now)),
+                resets_at: Some(mv_core::time::format_seconds_utc(
+                    now + time::Duration::hours(2),
+                )),
+                ..Default::default()
+            },
+        );
+        let excluded = ["anthropic".to_string()];
+        let params = selector::SelectParams {
+            role: "builder",
+            reviewer_role: "critic",
+            nexus_role: "nexus",
+            exclude_vendors: &excluded,
+            task_len_chars: 10,
+            floors: selector::QuotaFloors::default(),
+            policy: selector::FallbackPolicy::Degrade,
+            task_id: "20261225-builder-aaaaaa",
+            trial_token: None,
+            project: "sandbox",
+        };
+        let breaker = real_breaker(state.path());
+        selector::select_with_quota(
+            &[grok, codex, claude],
+            &params,
+            &breaker,
+            Instant::now(),
+            Some(&quota),
+        )
+        .unwrap_err()
+    }
+
+    fn excluded_claude(room_outside_chain: bool) -> RefusalContext {
+        RefusalContext {
+            excluded_by: BTreeMap::from([("claude".to_string(), "--exclude-vendor")]),
+            room_outside_chain,
+        }
+    }
+
+    /// The skips come from the real selector, so a reworded cap or ceiling
+    /// reason fails here instead of silently losing its short form.
+    #[test]
+    fn a_refusal_names_the_cap_the_ceiling_and_the_flag_per_seat() {
+        let causes = "No seat was admitted: grok at its cap 6/6; codex at its quota ceiling 93%; \
+                      claude excluded by --exclude-vendor";
+        let err = refused_chain(6);
+        assert_eq!(refusal_tail(&err.skipped, &excluded_claude(false)), causes);
+        assert_eq!(
+            refusal_tail(&err.skipped, &excluded_claude(true)),
+            format!("{causes}\n{ROUTE_BY_PATH}")
+        );
+        let over = refusal_tail(&refused_chain(7).skipped, &excluded_claude(false));
+        assert!(over.contains("grok over its cap 7/6; "), "{over}");
+    }
+
+    /// A `--wait-for-seat` refusal prints the selector's own message. Revert:
+    /// leave that message alone and it ends with the route-by-path sentence
+    /// whatever the cause was.
+    #[test]
+    fn the_selectors_own_refusal_loses_an_untrue_route_by_path_sentence() {
+        let mut err = refused_chain(6);
+        assert!(err.message.ends_with(ROUTE_BY_PATH), "{}", err.message);
+        retail_selector_message(&mut err, &excluded_claude(false));
+        assert!(!err.message.contains(ROUTE_BY_PATH), "{}", err.message);
+        assert!(
+            err.message
+                .ends_with("\nNo seat was admitted: grok at its cap 6/6; codex at its quota ceiling 93%; claude excluded by --exclude-vendor"),
+            "{}",
+            err.message
+        );
+
+        let mut err = refused_chain(6);
+        retail_selector_message(&mut err, &excluded_claude(true));
+        assert!(err.message.ends_with(ROUTE_BY_PATH), "{}", err.message);
+        assert!(
+            err.message.contains("No seat was admitted: "),
+            "{}",
+            err.message
+        );
+    }
+
+    /// The route-by-path sentence follows a seat outside the chain that had
+    /// room, and only that. Revert: set `room_outside_chain` to a constant
+    /// and one of these cases fails.
+    #[test]
+    fn route_by_path_is_printed_only_when_a_seat_outside_the_chain_had_room() {
+        let script = write_fake_herdr_agents("[]");
+        let guard = StateDirEnvGuard::with_herdr(&script);
+        let ceiling = "[seats.seat-b]\nmax_lanes = 1\n";
+        for (seat_b_limit, seat_b_busy, exclude, cause, has_room) in [
+            ("", false, None, "seat-a at its cap 1/1", true),
+            (ceiling, false, None, "seat-a at its cap 1/1", true),
+            (ceiling, true, None, "seat-a at its cap 1/1", false),
+            (
+                "",
+                false,
+                Some("seat-a"),
+                "seat-a excluded by --exclude-vendor",
+                false,
+            ),
+        ] {
+            let repo = mv_core::test_support::private_tempdir();
+            let project = std::fs::canonicalize(repo.path()).unwrap();
+            init_git_project(&project);
+            let cfg = mv_core::test_support::private_tempdir();
+            let config_path = write_grant_test_config(
+                cfg.path(),
+                10,
+                &format!(
+                    "[projects.demo]\npath = '{}'\n[projects.demo.chains]\nscout = [\"seat-a\"]\n\
+                     [seats.seat-a]\nmax_lanes = 1\n{seat_b_limit}",
+                    project.display()
+                ),
+                &format!(
+                    "[accounts.seat-b]\nkind = \"codex\"\nshort = \"sb\"\n\
+                     config_dir_var = \"CODEX_HOME\"\nconfig_dir = '{}'\npool = \"codex:b\"\n",
+                    cfg.path().join("account-b").display()
+                ),
+            );
+            let lane = |id: &str, seat: &str, short: &str| {
+                format!(
+                    "{}\tevent=dispatch\ttask=20261225-scout-{id}\tproject=demo\trole=scout\t\
+                     account={seat}\tpool=codex:{short}\tagent=demo-scou-{id}-{short}\n",
+                    mv_core::time::now_stamp()
+                )
+            };
+            let mut log = lane("aaaaaa", "seat-a", "sa");
+            if seat_b_busy {
+                log.push_str(&lane("bbbbbb", "seat-b", "sb"));
+            }
+            write_routing_log(&project, &log);
+            let mut request = grant_dispatch_request(&project, &config_path, "scout", true);
+            request.exclude_vendor = exclude.map(str::to_string).into_iter().collect();
+
+            let error = RealEngine.plan(&request).unwrap_err();
+            assert!(matches!(error, EngineError::NeedsConfig(_)), "{error:?}");
+            let text = engine_error_text(error);
+            assert!(
+                text.contains(&format!("\nNo seat was admitted: {cause}\n")),
+                "{text}"
+            );
+            assert_eq!(text.contains(ROUTE_BY_PATH), has_room, "{text}");
+        }
+        drop(guard);
+    }
+
+    #[test]
+    fn the_wait_notice_is_one_line_naming_what_is_full() {
+        assert_eq!(
+            wait_notice(
+                "waiting for fleet capacity: workers 6/6: full\ncounted: a, b",
+                1800.0
+            ),
+            "dispatch: nothing started yet (--wait-for-seat, up to 1800s): \
+             waiting for fleet capacity: workers 6/6: full"
+        );
     }
 
     // --- card 20261221-b-31fddd: malformed Herdr records never place ---
