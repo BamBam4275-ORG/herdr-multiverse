@@ -67,7 +67,9 @@
 //! bootstrap that still fails rolls the new plist back (and any job this
 //! run already loaded), names the label, says whether the plist was
 //! rolled back, and tells the operator to run `multiverse timer install`
-//! again. Success stdout is unchanged.
+//! again. Rolling back a reinstall puts the files it replaced back and
+//! loads them again, on macOS and Linux alike, so a failed interval change
+//! keeps the working timer. Success stdout is unchanged.
 //!
 //! `install --status-interval-seconds N` (status feed slice 4,
 //! `docs/proposals/status-feed.md` §6) adds a second unit beside it that
@@ -1063,18 +1065,18 @@ fn install_launchd(
         .map(|(job, _)| host.job_plist_path(*job))
         .collect();
     refuse_foreign(&paths)?;
+    let previous = previous_contents(&paths)?;
     let domain = launchd_domain(runner)?;
     let mut files = Vec::new();
     let mut steps = Vec::new();
-    for ((job, interval), path) in jobs.iter().zip(&paths) {
-        let replacing = path.exists();
+    for (((job, interval), path), previous) in jobs.iter().zip(&paths).zip(&previous) {
         let bootout = launchd_bootout_argv(&domain, *job);
         let bootstrap = launchd_bootstrap_argv(&domain, path);
         files.push((
             path.clone(),
             render_job_plist(host, *job, plist_seconds(*job, *interval)),
         ));
-        steps.push((replacing.then_some(bootout), bootstrap));
+        steps.push((previous.is_some().then_some(bootout), bootstrap));
     }
     if dry_run {
         let commands: Vec<Vec<String>> = steps
@@ -1088,7 +1090,9 @@ fn install_launchd(
     // the rollback rather than an install it undid.
     let mut installed = Vec::new();
     let mut lines = String::new();
-    for (((job, interval), (path, contents)), (bootout, _)) in jobs.iter().zip(&files).zip(&steps) {
+    for ((((job, interval), (path, contents)), (bootout, _)), previous) in
+        jobs.iter().zip(&files).zip(&steps).zip(previous)
+    {
         if let Some(bootout) = bootout {
             // An already-loaded agent must be booted out before it can be
             // bootstrapped again; a not-loaded one just fails here, harmlessly.
@@ -1097,34 +1101,28 @@ fn install_launchd(
             let _ = runner.run(bootout);
             wait_until_launchd_label_gone(runner, &domain, *job);
         }
-        if let Err(error) = write_file(path, contents) {
+        let written = write_file(path, contents);
+        let wrote = written.is_ok();
+        if let Err(error) = written.and_then(|()| bootstrap_launchd(runner, &domain, path)) {
             // A plist left in LaunchAgents would load at the next login, so
-            // this job's file goes, and so does every job this run loaded.
-            if carries_marker(path) {
-                remove_file(path)?;
-            }
-            rollback_launchd(runner, out, &domain, &installed)
-                .map_err(|cleanup| Failure::Operation(format!("{error}\n{cleanup}")))?;
-            return Err(error);
-        }
-        if let Err(error) = bootstrap_launchd(runner, &domain, path) {
-            let rolled_back = if carries_marker(path) {
-                remove_file(path)?;
-                true
+            // this job's new file goes, and so does every job this run
+            // loaded. Whatever each one replaced comes back, loaded.
+            let restored = restore_launchd(runner, &domain, path, previous.as_deref());
+            let mut message = if wrote {
+                failed_install_bootstrap_message(job.launchd_label(), path, &restored, &error)
             } else {
-                false
+                error.to_string()
             };
-            let error = Failure::Operation(failed_install_bootstrap_message(
-                job.launchd_label(),
-                path,
-                rolled_back,
-                &error,
-            ));
-            rollback_launchd(runner, out, &domain, &installed)
-                .map_err(|cleanup| Failure::Operation(format!("{error}\n{cleanup}")))?;
-            return Err(error);
+            if let Err(cause) = &restored {
+                message.push('\n');
+                message.push_str(&failed_restore_message(*job, previous.is_some(), cause));
+            }
+            if let Err(cleanup) = rollback_launchd(runner, out, &domain, &installed) {
+                message.push_str(&format!("\n{cleanup}"));
+            }
+            return Err(Failure::Operation(message));
         }
-        installed.push((*job, path.clone()));
+        installed.push((*job, path.clone(), previous));
         lines.push_str(&format!(
             "timer: installed {} at {}\n\
              runs {} {} {}; log {}\n",
@@ -1140,19 +1138,78 @@ fn install_launchd(
     Ok(())
 }
 
+/// Each of `paths`' contents before `install` overwrites it; `None` for one
+/// that does not exist.
+fn previous_contents(paths: &[PathBuf]) -> Result<Vec<Option<String>>, Failure> {
+    paths
+        .iter()
+        .map(|path| match fs::read_to_string(path) {
+            Ok(text) => Ok(Some(text)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(Failure::Operation(format!(
+                "timer: cannot read {}: {e}",
+                path.display()
+            ))),
+        })
+        .collect()
+}
+
+/// What [`restore_launchd`] did with a plist a failed `install` wrote.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Restored {
+    /// The plist it replaced is back and loaded.
+    Reloaded,
+    /// It replaced nothing, so it is gone.
+    Removed,
+    /// It no longer carries the marker, so it is someone else's.
+    Kept,
+}
+
+/// Undo one job's plist, its new agent already booted out or never loaded:
+/// write `previous` back and load it, or remove the file when there was none.
+fn restore_launchd(
+    runner: &mut impl Runner,
+    domain: &str,
+    path: &Path,
+    previous: Option<&str>,
+) -> Result<Restored, Failure> {
+    if path.exists() && !carries_marker(path) {
+        return Ok(Restored::Kept);
+    }
+    let Some(previous) = previous else {
+        remove_file(path)?;
+        return Ok(Restored::Removed);
+    };
+    // A failed write left the previous plist in place; do not need a second
+    // write to succeed before loading it.
+    if !fs::read_to_string(path).is_ok_and(|text| text == previous) {
+        write_file(path, previous)?;
+    }
+    bootstrap_launchd(runner, domain, path)?;
+    Ok(Restored::Reloaded)
+}
+
+fn failed_restore_message(job: Job, replaced: bool, cause: &Failure) -> String {
+    if replaced {
+        unloaded_refresh_message(job.launchd_label(), cause)
+    } else {
+        cause.to_string()
+    }
+}
+
 /// Undo the jobs an `install` loaded before a later one failed: boot each
-/// out and remove its plist, only while that plist still carries the marker.
-/// A job whose bootout fails is still loaded, so its plist is kept for a
-/// later `timer uninstall`, the rest are still rolled back, and the error
-/// names every job left behind.
+/// out and [`restore_launchd`] its plist. A job whose bootout fails is still
+/// loaded, so its plist is kept for a later `timer uninstall`, the rest are
+/// still rolled back, and the error names every job left behind.
 fn rollback_launchd(
     runner: &mut impl Runner,
     out: &mut String,
     domain: &str,
-    installed: &[(Job, PathBuf)],
+    installed: &[(Job, PathBuf, Option<String>)],
 ) -> Result<(), Failure> {
     let mut left = Vec::new();
-    for (job, path) in installed {
+    let mut errors = Vec::new();
+    for (job, path, previous) in installed {
         let bootout = launchd_bootout_argv(domain, *job);
         if let Err(error) = must_run(runner, &bootout) {
             left.push(format!(
@@ -1162,8 +1219,12 @@ fn rollback_launchd(
             ));
             continue;
         }
-        if carries_marker(path) {
-            remove_file(path)?;
+        if previous.is_some() {
+            wait_until_launchd_label_gone(runner, domain, *job);
+        }
+        if let Err(cause) = restore_launchd(runner, domain, path, previous.as_deref()) {
+            errors.push(failed_restore_message(*job, previous.is_some(), &cause));
+            continue;
         }
         out.push_str(&format!(
             "timer: rolled back {} ({})\n",
@@ -1171,13 +1232,17 @@ fn rollback_launchd(
             path.display()
         ));
     }
-    if left.is_empty() {
-        return Ok(());
+    if !left.is_empty() {
+        errors.push(format!(
+            "timer: rollback incomplete: {}; run `multiverse timer uninstall` to finish",
+            left.join("; ")
+        ));
     }
-    Err(Failure::Operation(format!(
-        "timer: rollback incomplete: {}; run `multiverse timer uninstall` to finish",
-        left.join("; ")
-    )))
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(Failure::Operation(errors.join("\n")))
+    }
 }
 
 fn install_systemd(
@@ -1218,6 +1283,7 @@ fn install_systemd(
     }
     let paths: Vec<PathBuf> = files.iter().map(|(path, _)| path.clone()).collect();
     refuse_foreign(&paths)?;
+    let previous = previous_contents(&paths)?;
     let timer_units: Vec<String> = jobs
         .iter()
         .map(|(job, _)| format!("{}.timer", job.systemd_unit()))
@@ -1233,24 +1299,16 @@ fn install_systemd(
         return Ok(());
     }
     for (path, contents) in &files {
-        write_file(path, contents)?;
+        if let Err(error) = write_file(path, contents) {
+            // systemd has not re-read anything yet: the files are all there
+            // is to undo.
+            return Err(with_cleanup(error, restore_files(&paths, &previous)));
+        }
     }
     for command in &commands {
         if let Err(error) = must_run(runner, command) {
-            for timer_unit in &timer_units {
-                let _ = runner.run(&argv(&[
-                    "systemctl",
-                    "--user",
-                    "disable",
-                    "--now",
-                    timer_unit,
-                ]));
-            }
-            for path in &paths {
-                remove_file(path)?;
-            }
-            let _ = runner.run(&argv(&["systemctl", "--user", "daemon-reload"]));
-            return Err(error);
+            let cleanup = restore_systemd(runner, &timer_units, &paths, &previous);
+            return Err(with_cleanup(error, cleanup));
         }
     }
     for ((job, interval), timer_unit) in jobs.iter().zip(&timer_units) {
@@ -1266,6 +1324,86 @@ fn install_systemd(
         ));
     }
     Ok(())
+}
+
+/// `error`, followed by what its cleanup could not undo.
+fn with_cleanup(error: Failure, cleanup: Result<(), Failure>) -> Failure {
+    match cleanup {
+        Ok(()) => error,
+        Err(cleanup) => Failure::Operation(format!("{error}\n{cleanup}")),
+    }
+}
+
+/// Write each path's previous contents back, or remove it when it had none.
+/// Every path is tried; the error names each one that failed.
+fn restore_files(paths: &[PathBuf], previous: &[Option<String>]) -> Result<(), Failure> {
+    let errors: Vec<String> = paths
+        .iter()
+        .zip(previous)
+        .filter_map(|(path, previous)| {
+            match previous {
+                Some(text) => write_file(path, text),
+                None => remove_file(path),
+            }
+            .err()
+        })
+        .map(|error| error.to_string())
+        .collect();
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(Failure::Operation(errors.join("\n")))
+    }
+}
+
+/// Undo a systemd `install` whose `systemctl` calls failed part-way: a timer
+/// it added is disabled and removed; one it replaced gets its previous units
+/// back and is started from them again. `paths` and `previous` hold each
+/// unit's service, then its timer.
+fn restore_systemd(
+    runner: &mut impl Runner,
+    timer_units: &[String],
+    paths: &[PathBuf],
+    previous: &[Option<String>],
+) -> Result<(), Failure> {
+    let (replaced, added): (Vec<_>, Vec<_>) = timer_units
+        .iter()
+        .zip(previous.chunks(2))
+        .partition(|(_, files)| files.iter().all(Option::is_some));
+    for (timer_unit, _) in added {
+        let _ = runner.run(&argv(&[
+            "systemctl",
+            "--user",
+            "disable",
+            "--now",
+            timer_unit,
+        ]));
+    }
+    let mut errors = Vec::new();
+    if let Err(error) = restore_files(paths, previous) {
+        errors.push(error.to_string());
+    }
+    let reload = must_run(runner, &argv(&["systemctl", "--user", "daemon-reload"]));
+    if let (Err(error), false) = (reload, replaced.is_empty()) {
+        errors.push(error.to_string());
+    }
+    for (timer_unit, _) in replaced {
+        for verb in ["enable", "restart"] {
+            if let Err(error) = must_run(runner, &argv(&["systemctl", "--user", verb, timer_unit]))
+            {
+                errors.push(format!(
+                    "timer: could not load the previous {timer_unit} again; run \
+                     `multiverse timer install` again ({error})"
+                ));
+                break;
+            }
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(Failure::Operation(errors.join("\n")))
+    }
 }
 
 fn uninstall_launchd(
@@ -1512,13 +1650,16 @@ fn unloaded_refresh_message(label: &str, cause: &Failure) -> String {
 fn failed_install_bootstrap_message(
     label: &str,
     path: &Path,
-    rolled_back: bool,
+    restored: &Result<Restored, Failure>,
     cause: &Failure,
 ) -> String {
-    let plist = if rolled_back {
-        format!("rolled back {}", path.display())
-    } else {
-        format!("kept {}", path.display())
+    let plist = match restored {
+        Ok(Restored::Reloaded) => format!(
+            "rolled back {} to the previous timer, which is loaded again",
+            path.display()
+        ),
+        Ok(Restored::Removed) => format!("rolled back {}", path.display()),
+        Ok(Restored::Kept) | Err(_) => format!("kept {}", path.display()),
     };
     format!(
         "timer: failed to load {label}; {plist}; run `multiverse timer install` again ({cause})"
@@ -2341,6 +2482,211 @@ mod tests {
         assert_eq!(verbs, ["bootout", "bootstrap"]);
         let text = fs::read_to_string(f.host.plist_path()).unwrap();
         assert!(text.contains("<integer>900</integer>"), "{text}");
+    }
+
+    /// Revert: delete the plist when a reinstall's bootstrap fails, and the
+    /// working hourly timer is gone after a failed interval change.
+    #[test]
+    fn a_failed_macos_reinstall_restores_and_reloads_the_previous_plist() {
+        let f = fixture(Platform::MacOs);
+        exec(&f.host, &mut FakeRunner::default(), &["install"])
+            .0
+            .unwrap();
+        let plist = f.host.plist_path();
+        let before = fs::read_to_string(&plist).unwrap();
+        let mut runner = FakeRunner::default().failing_n(&["launchctl", "bootstrap"], 3);
+        let (result, out) = exec(
+            &f.host,
+            &mut runner,
+            &["install", "--interval-minutes", "15"],
+        );
+        let err = result.unwrap_err();
+        assert_eq!(err.code(), 1);
+        let message = err.to_string();
+        assert!(message.contains("boom"), "{message}");
+        assert!(
+            message.contains(&format!("rolled back {}", plist.display())),
+            "{message}"
+        );
+        assert!(!message.contains("UNLOADED"), "{message}");
+        assert_eq!(fs::read_to_string(&plist).unwrap(), before);
+        let verbs: Vec<&str> = runner
+            .mutating_calls()
+            .iter()
+            .map(|c| c[1].as_str())
+            .collect();
+        assert_eq!(
+            verbs,
+            [
+                "bootout",
+                "bootstrap",
+                "bootstrap",
+                "bootstrap",
+                "bootstrap"
+            ]
+        );
+        assert!(out.is_empty(), "{out}");
+    }
+
+    /// Revert: ignore a failed reload of the restored plist, and the error
+    /// claims a loaded timer that is not there.
+    #[test]
+    fn a_macos_reinstall_that_cannot_reload_the_previous_plist_says_so() {
+        let f = fixture(Platform::MacOs);
+        exec(&f.host, &mut FakeRunner::default(), &["install"])
+            .0
+            .unwrap();
+        let before = fs::read_to_string(f.host.plist_path()).unwrap();
+        let mut runner = FakeRunner::default().failing_n(&["launchctl", "bootstrap"], 6);
+        let message = exec(
+            &f.host,
+            &mut runner,
+            &["install", "--interval-minutes", "15"],
+        )
+        .0
+        .unwrap_err()
+        .to_string();
+        assert!(
+            message.contains("multiverse.sweep-tick is now UNLOADED"),
+            "{message}"
+        );
+        assert!(!message.contains("loaded again"), "{message}");
+        assert_eq!(fs::read_to_string(f.host.plist_path()).unwrap(), before);
+    }
+
+    /// Revert: have `rollback_launchd` remove a replaced plist, and a failed
+    /// status job takes the already-reinstalled sweep tick with it.
+    #[test]
+    fn a_failed_status_job_restores_the_sweep_tick_it_reinstalled() {
+        let f = fixture(Platform::MacOs);
+        exec(&f.host, &mut FakeRunner::default(), &["install"])
+            .0
+            .unwrap();
+        let plist = f.host.plist_path();
+        let before = fs::read_to_string(&plist).unwrap();
+        let status = f.host.job_plist_path(Job::StatusWrite);
+        let mut runner = FakeRunner::default().failing_n(
+            &[
+                "launchctl",
+                "bootstrap",
+                "gui/501",
+                &status.display().to_string(),
+            ],
+            3,
+        );
+        let (result, out) = exec(
+            &f.host,
+            &mut runner,
+            &[
+                "install",
+                "--interval-minutes",
+                "15",
+                "--status-interval-seconds",
+                "45",
+            ],
+        );
+        result.unwrap_err();
+        assert!(!status.exists());
+        assert_eq!(fs::read_to_string(&plist).unwrap(), before);
+        assert_eq!(
+            runner.mutating_calls().last().unwrap().as_slice(),
+            argv(&[
+                "launchctl",
+                "bootstrap",
+                "gui/501",
+                &plist.display().to_string()
+            ])
+        );
+        assert!(
+            out.contains("timer: rolled back multiverse.sweep-tick"),
+            "{out}"
+        );
+    }
+
+    /// Revert: remove every unit when `systemctl` fails, and a failed
+    /// interval change leaves no sweep timer.
+    #[test]
+    fn a_failed_linux_reinstall_restores_and_restarts_the_previous_units() {
+        let timer_unit = "multiverse-sweep-tick.timer";
+        for failing in [
+            ["systemctl", "--user", "daemon-reload"],
+            ["systemctl", "--user", "enable"],
+            ["systemctl", "--user", "restart"],
+        ] {
+            let f = fixture(Platform::Linux);
+            exec(&f.host, &mut FakeRunner::default(), &["install"])
+                .0
+                .unwrap();
+            let units = [f.host.service_path(), f.host.timer_path()];
+            let before = units.clone().map(|unit| fs::read_to_string(unit).unwrap());
+            let mut runner = FakeRunner::default().failing(&failing);
+            let (result, out) = exec(
+                &f.host,
+                &mut runner,
+                &["install", "--interval-minutes", "15"],
+            );
+            let message = result.unwrap_err().to_string();
+            assert!(message.contains("boom"), "{message}");
+            assert!(!message.contains("could not load"), "{message}");
+            let after = units.map(|unit| fs::read_to_string(unit).unwrap());
+            assert_eq!(after, before, "{failing:?}");
+            assert!(
+                !runner.ran(&["systemctl", "--user", "disable", "--now", timer_unit]),
+                "{:?}",
+                runner.calls
+            );
+            let calls = runner.mutating_calls();
+            let reloaded: Vec<&[String]> = calls[calls.len() - 3..]
+                .iter()
+                .map(|call| call.as_slice())
+                .collect();
+            assert_eq!(
+                reloaded,
+                [
+                    argv(&["systemctl", "--user", "daemon-reload"]),
+                    argv(&["systemctl", "--user", "enable", timer_unit]),
+                    argv(&["systemctl", "--user", "restart", timer_unit]),
+                ],
+                "{failing:?}"
+            );
+            assert!(out.is_empty(), "{out}");
+        }
+    }
+
+    /// A first install that fails still leaves nothing behind, and a status
+    /// job added beside a working sweep tick takes only itself away.
+    #[test]
+    fn a_failed_linux_install_removes_only_the_units_it_added() {
+        let f = fixture(Platform::Linux);
+        let mut runner = FakeRunner::default().failing(&["systemctl", "--user", "restart"]);
+        exec(&f.host, &mut runner, &["install"]).0.unwrap_err();
+        assert!(files_under(&f.host.home).is_empty());
+
+        exec(&f.host, &mut FakeRunner::default(), &["install"])
+            .0
+            .unwrap();
+        let before = fs::read_to_string(f.host.timer_path()).unwrap();
+        let status_timer = "multiverse-status-write.timer";
+        let mut runner =
+            FakeRunner::default().failing(&["systemctl", "--user", "restart", status_timer]);
+        exec(
+            &f.host,
+            &mut runner,
+            &[
+                "install",
+                "--interval-minutes",
+                "15",
+                "--status-interval-seconds",
+                "45",
+            ],
+        )
+        .0
+        .unwrap_err();
+        assert_eq!(fs::read_to_string(f.host.timer_path()).unwrap(), before);
+        assert!(f.host.service_path().exists());
+        assert!(!f.host.job_timer_path(Job::StatusWrite).exists());
+        assert!(!f.host.job_service_path(Job::StatusWrite).exists());
+        assert!(runner.ran(&["systemctl", "--user", "disable", "--now", status_timer]));
     }
 
     #[test]

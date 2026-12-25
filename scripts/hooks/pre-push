@@ -1,12 +1,14 @@
 #!/bin/sh
 # Refuses to push when gitleaks finds a secret in the commits being pushed,
 # or when gitleaks itself is unavailable -- never a silent skip. Also runs
-# scripts/check-private-names.sh against a local deny-list: MV_PRIVATE_NAMES
-# if set, else $HOME/.config/multiverse/private-names.txt when that file
-# exists. If neither is present, prints one skip line and continues. A hit
-# refuses the push with the checker's own output; this hook never prints
-# the list. When MV_REQUIRE_GATE=1, each non-deletion local ref must have
-# a minisign-signed gate receipt that scripts/ci/verify-gate.sh accepts
+# scripts/check-private-names.sh over the tree and message of every commit
+# being pushed (and an annotated tag's own message), not over the checked-out
+# files, against a local deny-list: MV_PRIVATE_NAMES if set, else
+# $HOME/.config/multiverse/private-names.txt when that file exists. If
+# neither is present, prints one skip line and continues. A hit refuses the
+# push with the checker's own output; this hook never prints the list. When
+# MV_REQUIRE_GATE=1, each non-deletion local ref must have a
+# minisign-signed gate receipt that scripts/ci/verify-gate.sh accepts
 # before the gitleaks scan. When multiverse.cutoverRoot is set, each
 # non-deletion local sha must be a descendant of that commit (no-op
 # when the key is unset). When multiverse.requireEmail is set, each
@@ -18,11 +20,14 @@
 # never printed. Commits checked: <remote sha>..<local sha> when the
 # remote sha is non-zero and present locally; otherwise `git rev-list
 # <local sha> --not --remotes`, or when multiverse.cutoverRoot is set,
-# $ROOT..<local sha> plus ROOT. Installed via scripts/hooks/install.sh
+# $ROOT..<local sha> plus ROOT. The private-names check uses the same
+# range, except that a new ref covers every commit this remote is not known
+# to have, whatever other remotes hold. Installed via scripts/hooks/install.sh
 # (opt-in; see CONTRIBUTING.md's dev setup).
 #
-# Git's pre-push protocol (githooks(5)) feeds one line per updated ref on
-# stdin: "<local ref> <local sha1> <remote ref> <remote sha1>".
+# Git's pre-push protocol (githooks(5)) passes the remote's name (its URL
+# when it has none) as $1 and feeds one line per updated ref on stdin:
+# "<local ref> <local sha1> <remote ref> <remote sha1>".
 #
 # POSIX sh only.
 set -eu
@@ -30,6 +35,7 @@ set -eu
 REPO_ROOT=$(git rev-parse --show-toplevel)
 CONFIG="$REPO_ROOT/.gitleaks.toml"
 ZERO=0000000000000000000000000000000000000000
+remote_name=${1:-}
 
 # $1=have $2=want, each "MAJOR.MINOR.PATCH" -- true if have >= want.
 # Pure parameter expansion, no external tools, so this never depends on
@@ -79,11 +85,7 @@ if [ -z "${MV_PRIVATE_NAMES:-}" ] && [ -n "${HOME:-}" ] \
     export MV_PRIVATE_NAMES
 fi
 
-if [ -n "${MV_PRIVATE_NAMES:-}" ]; then
-    if ! "$REPO_ROOT/scripts/check-private-names.sh" </dev/null; then
-        fail=1
-    fi
-else
+if [ -z "${MV_PRIVATE_NAMES:-}" ]; then
     echo "pre-push: private-names check skipped" >&2
 fi
 
@@ -99,6 +101,25 @@ while read -r local_ref local_sha remote_ref remote_sha; do
             echo "pre-push: this would upload history from before the squash cutover." >&2
             fail=1
             continue
+        fi
+    fi
+
+    if [ -n "${MV_PRIVATE_NAMES:-}" ]; then
+        if [ "$remote_sha" != "$ZERO" ] \
+                && git cat-file -e "${remote_sha}^{commit}" </dev/null 2>/dev/null; then
+            name_objects=$(git rev-list "${remote_sha}..${local_sha}" </dev/null)
+        else
+            name_objects=$(git rev-list "$local_sha" --not --remotes="$remote_name" </dev/null)
+        fi
+        if [ "$(git cat-file -t "$local_sha" </dev/null)" = tag ]; then
+            name_objects="$local_sha $name_objects"
+        fi
+        # Object ids only, so splitting on whitespace is exact.
+        # shellcheck disable=SC2086
+        if [ -n "$name_objects" ] \
+                && ! "$REPO_ROOT/scripts/check-private-names.sh" $name_objects </dev/null; then
+            echo "pre-push: private-names check refused $local_ref -- push refused." >&2
+            fail=1
         fi
     fi
 

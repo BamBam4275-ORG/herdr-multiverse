@@ -209,6 +209,80 @@ class PrePushPrivateNamesTests(unittest.TestCase):
         self.assertNotIn(LIST_ONLY, combined)
         self.assertNotIn(SKIP_LINE, result.stderr)
 
+    def push_refs(self, repo, *refspecs):
+        """Push `refspecs` to origin with a list holding SECRET and
+        LIST_ONLY configured."""
+        names = self.work / "private-names.txt"
+        names.write_text(f"{SECRET}\n{LIST_ONLY}\n")
+        return self.git(
+            repo, ["push", "origin", *refspecs],
+            extra={"MV_PRIVATE_NAMES": str(names)}, check=False,
+        )
+
+    def make_clean_pushed_repo(self):
+        """make_repo with SECRET amended away, already pushed to main."""
+        repo = self.make_repo()
+        (repo / "note.txt").write_text("nothing private\n")
+        self.git(repo, ["commit", "-q", "-a", "--amend", "-m", "clean start"])
+        first = self.push_refs(repo, "main:main")
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        return repo
+
+    def assert_names_refused(self, result):
+        """The push failed on SECRET without printing the rest of the list."""
+        combined = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, combined)
+        self.assertIn("private-names check refused", result.stderr)
+        self.assertIn(SECRET, result.stderr)
+        self.assertNotIn(LIST_ONLY, combined)
+
+    def test_name_on_another_pushed_branch_refused(self):
+        """Pushing a branch that is not checked out scans that branch."""
+        repo = self.make_clean_pushed_repo()
+        self.git(repo, ["checkout", "-q", "-b", "topic"])
+        (repo / "note.txt").write_text(f"{SECRET}\n")
+        self.git(repo, ["commit", "-q", "-a", "-m", "topic work"])
+        self.git(repo, ["checkout", "-q", "main"])
+        self.assert_names_refused(self.push_refs(repo, "topic:topic"))
+
+    def test_name_removed_by_a_later_pushed_commit_refused(self):
+        """A name one pushed commit adds and the next removes still ships."""
+        repo = self.make_clean_pushed_repo()
+        (repo / "note.txt").write_text(f"{SECRET}\n")
+        self.git(repo, ["commit", "-q", "-a", "-m", "add it"])
+        (repo / "note.txt").write_text("gone again\n")
+        self.git(repo, ["commit", "-q", "-a", "-m", "remove it"])
+        self.assert_names_refused(self.push_refs(repo, "main:main"))
+
+    def test_name_in_a_pushed_message_refused(self):
+        """Commit messages and annotated tag messages are pushed text too."""
+        repo = self.make_clean_pushed_repo()
+        self.git(repo, ["tag", "-a", "v1", "-m", f"release for {SECRET}"])
+        self.assert_names_refused(self.push_refs(repo, "v1"))
+        self.git(repo, ["commit", "-q", "--allow-empty", "-m", f"ask {SECRET}"])
+        result = self.push_refs(repo, "main:main")
+        self.assert_names_refused(result)
+        short = self.git(repo, ["rev-parse", "--short", "HEAD"]).stdout.strip()
+        self.assertIn(f"{short} message:1:", result.stderr)
+
+    def test_name_only_in_the_checkout_does_not_refuse(self):
+        """An uncommitted edit of a tracked file is not part of the push."""
+        repo = self.make_clean_pushed_repo()
+        self.git(repo, ["commit", "-q", "--allow-empty", "-m", "clean work"])
+        self.git(repo, ["tag", "-a", "v1", "-m", "clean tag"])
+        (repo / "note.txt").write_text(f"{SECRET} not committed\n")
+        result = self.push_refs(repo, "main:main", "v1")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_commits_another_remote_already_has_are_still_scanned(self):
+        """A private remote holding a commit says nothing about this one."""
+        repo = self.make_repo()
+        private = self.work / "private.git"
+        self.git(repo, ["init", "-q", "--bare", "-b", "main", str(private)])
+        self.git(repo, ["remote", "add", "private", str(private)])
+        self.git(repo, ["push", "-q", "--no-verify", "private", "main:main"])
+        self.assert_names_refused(self.push_refs(repo, "main:main"))
+
     def test_missing_gitleaks_still_refuses(self):
         """No `gitleaks` on PATH refuses the push -- never a silent skip of
         the secret scan."""
