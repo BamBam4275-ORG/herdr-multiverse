@@ -588,6 +588,8 @@ banner is not resumed on the first observation. `sweep` records that
 read in `.multiverse/stuck-signal-memory.json` and only confirms stuck
 on a later pass that sees the same fingerprint
 (`stuck_signal_confirmed` in `crates/mv-state/src/nudge_memory.rs`).
+`--dry-run`, a fleet halt, and `MULTIVERSE_READ_ONLY=1` read that file and
+never write it, so they do not count as one of the two passes.
 
 **Waiting on a shell.** A Claude lane back at its prompt while a
 background shell or monitor it started is still running shows a footer

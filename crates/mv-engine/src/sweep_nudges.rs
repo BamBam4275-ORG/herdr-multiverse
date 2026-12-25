@@ -79,7 +79,9 @@
 //!   always at the second. The board-facing `"stuck: <id> (<account>)"`
 //!   line Python prints on every confirmed-stuck pass (`cli.py:12730-12740`)
 //!   is now [`stuck_notes`], called from [`run`] independently of whether
-//!   the one-shot resume still has a claim left. The board itself calls
+//!   the one-shot resume still has a claim left. Only an applying pass
+//!   records the read as one of the two a confirmed signal needs (card
+//!   `20261225-b-461e71`). The board itself calls
 //!   [`confirmed_stuck_notes`], which writes nothing.
 //! - `resume_stuck_lanes`'s "already resumed once, connection loss
 //!   persisted" escalation (card `20261102-b-943ed3`, task
@@ -846,11 +848,25 @@ pub fn nudge_idle_lanes_to_finish(
 }
 
 /// Decides whether one pane read is a confirmed stuck signal:
-/// [`mv_state::nudge_memory::stuck_signal_confirmed`] for a sweep, which
-/// records the read, or
+/// [`sweep_verdict`] for a sweep, which records the read on an applying
+/// pass, or
 /// [`mv_state::nudge_memory::stuck_signal_already_confirmed`] for a
 /// renderer, which does not.
 type StuckVerdict = fn(&Path, &str, &str, &[String], OffsetDateTime) -> bool;
+
+/// [`mv_state::nudge_memory::stuck_signal_confirmed`] with this sweep's own
+/// `apply` bound in.
+fn sweep_verdict(apply: bool) -> StuckVerdict {
+    if apply {
+        |root, pane, text, live_panes, now| {
+            mv_state::nudge_memory::stuck_signal_confirmed(root, pane, text, live_panes, now, true)
+        }
+    } else {
+        |root, pane, text, live_panes, now| {
+            mv_state::nudge_memory::stuck_signal_confirmed(root, pane, text, live_panes, now, false)
+        }
+    }
+}
 
 /// Python's `find_stuck_signal`, narrowed to exactly what [`resume_stuck_lanes`]
 /// needs (see the module doc comment for the merged-read narrowing): `Some`
@@ -905,11 +921,15 @@ fn find_stuck_signal(
 /// `"stuck: <task_id> (<account>)"` for every task `find_stuck_signal`
 /// confirms this pass, whether or not [`resume_stuck_lanes`] still has a
 /// claim left to spend. Sorted by task id, matching Python's `sorted(found)`.
+/// Under `apply=false` the lines are a preview: nothing is recorded, so the
+/// pass does not count toward confirming a signal.
+#[allow(clippy::too_many_arguments)]
 pub fn stuck_notes(
     project_root: &Path,
     tasks: &[SweepTask],
     live: &[LiveAgentStatus],
     config: &Config,
+    apply: bool,
     now: OffsetDateTime,
     sleep_intervals: &[crate::hostsleep::SleepInterval],
     herdr: &mut impl Herdr,
@@ -922,7 +942,7 @@ pub fn stuck_notes(
         now,
         sleep_intervals,
         herdr,
-        mv_state::nudge_memory::stuck_signal_confirmed,
+        sweep_verdict(apply),
     )
 }
 
@@ -1021,7 +1041,7 @@ pub fn resume_stuck_lanes(
             now,
             sleep_intervals,
             herdr,
-            mv_state::nudge_memory::stuck_signal_confirmed,
+            sweep_verdict(apply),
         ) {
             continue;
         }
@@ -1841,6 +1861,7 @@ pub fn run(
         tasks,
         &live,
         config,
+        apply,
         now,
         sleep_intervals,
         herdr,
@@ -3230,6 +3251,62 @@ mod tests {
             "the one-shot resume must not fire again"
         );
         assert!(third.resume[0].failed);
+        assert_eq!(herdr.prompts.len(), 1);
+    }
+
+    /// Card `20261225-b-461e71`. `commands::sweep` maps both `--dry-run` and
+    /// a halt onto `apply=false`. Revert the persist gate on
+    /// [`mv_state::nudge_memory::stuck_signal_confirmed`] and the first
+    /// applying pass below already sends the resume.
+    #[test]
+    fn a_dry_run_or_halted_sweep_never_counts_toward_confirming_stuck() {
+        let root = temp_project();
+        let config = config_with_codex_account("");
+        let t = task("t1", "codex-main", "w1:p1", 45);
+        let live = vec![LiveAgentStatus {
+            pane_id: "w1:p1".to_string(),
+            name: Some("t1-agent".to_string()),
+            status: Some(AgentState::Idle),
+        }];
+        let now = mv_core::time::now_utc();
+        let mut herdr = FakeHerdr {
+            pane_text: "Connection lost, reconnecting...",
+            prompts: Vec::new(),
+        };
+        let mut pass = |minute: i64, apply: bool| {
+            run(
+                &root,
+                std::slice::from_ref(&t),
+                &config,
+                apply,
+                now + time::Duration::minutes(minute),
+                &[],
+                &mut FakeAgents { live: live.clone() },
+                &mut herdr,
+            )
+        };
+        let memory = root.join(".multiverse/stuck-signal-memory.json");
+        for minute in 0..2 {
+            let preview = pass(minute, false);
+            assert!(preview.stuck.is_empty());
+            assert!(preview.resume.is_empty());
+            assert!(!memory.exists(), "apply=false must not write the memory");
+        }
+
+        let first = pass(2, true);
+        assert!(first.stuck.is_empty(), "a preview must not count as a pass");
+        assert!(first.resume.is_empty());
+
+        let before = std::fs::read(&memory).unwrap();
+        let preview = pass(3, false);
+        assert_eq!(preview.stuck, ["stuck: t1 (codex-main)"]);
+        assert_eq!(preview.resume.len(), 1);
+        assert!(!preview.resume[0].sent);
+        assert_eq!(std::fs::read(&memory).unwrap(), before);
+
+        let second = pass(4, true);
+        assert_eq!(second.resume.len(), 1);
+        assert!(second.resume[0].sent);
         assert_eq!(herdr.prompts.len(), 1);
     }
 
