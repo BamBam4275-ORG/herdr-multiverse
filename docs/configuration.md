@@ -588,6 +588,8 @@ banner is not resumed on the first observation. `sweep` records that
 read in `.multiverse/stuck-signal-memory.json` and only confirms stuck
 on a later pass that sees the same fingerprint
 (`stuck_signal_confirmed` in `crates/mv-state/src/nudge_memory.rs`).
+`--dry-run`, a fleet halt, and `MULTIVERSE_READ_ONLY=1` read that file and
+never write it, so they do not count as one of the two passes.
 
 **Waiting on a shell.** A Claude lane back at its prompt while a
 background shell or monitor it started is still running shows a footer
@@ -2369,9 +2371,16 @@ unsandboxed process running as the same user:
   without failing.
   On the command route, the first line of
   `launch.sh` sources `<guard>/lane-env.sh`, and the second line is the
-  launch line that the dispatch preview prints. On the native `agent start`
-  route, the same source command is appended to the setup line typed into
-  the pane. The setup prepends the guard to PATH and exports `ZDOTDIR` and
+  launch line that the dispatch preview prints. A seat with no `command`
+  takes the same route when its vendor args cannot safely be typed: the
+  fully quoted line is 1024 bytes or more, or an argument holds an
+  apostrophe or a control character. That covers a Codex permission table
+  and a Grok deny list. Herdr types `agent start` arguments into the pane,
+  and a terminal that cuts the line inside a quoted word leaves the shell
+  waiting at `quote>`. The dispatch preview does not include those run-time
+  arguments, so it still shows `agent start` for such a seat. On the native
+  `agent start` route, the same source command is appended to the setup line
+  typed into the pane. The setup prepends the guard to PATH and exports `ZDOTDIR` and
   `BASH_ENV`. Generated `.zshenv`, `.zprofile`, `.zshrc`, `.zlogin`, and
   `.zlogout` files chain the user's existing startup and logout files, then
   restore the guard prefix after system and user startup. The original
@@ -2615,9 +2624,11 @@ like this:
    shows nothing.
 3. Under the fleet lock, the fleet halt is checked again and a fresh pane
    is opened, which writes a second `event=pane` line to `routing.log`.
-   The agent is then started there under the same name. `start_dispatch`
-   already holds that lock on a command-routed never-detected miss and
-   reuses it; `prompt_dispatch` has dropped it and takes it again.
+   The agent is then started there under the same name. A dispatch or
+   queue drain released that lock before its first agent start, so the
+   retry takes it again and releases it before this second start.
+   `council` holds the lock until every seat has started, so the retry of
+   a command-routed seat that Herdr never detected reuses it.
 
 If the second pane never starts either, the dispatch is recorded
 `failed-to-start` with `reason=never-started` and that pane is kept.

@@ -155,46 +155,120 @@ fn guarded_writes_refuse_without_changes_and_readers_remain_available() {
     assert!(stderr(&output).contains("nexus.claim"));
 }
 
+/// The vendor auth dispatch clears for a seat with no `command`.
+const INHERITED_AUTH: [&str; 3] = [
+    "CLAUDE_CODE_AUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+];
+
+/// Runs the one line a dispatch typed into its pane, in a real shell that
+/// holds a Nexus token and inherited vendor auth, with a fake `codex` that
+/// records its environment. Returns the variable names that agent received.
+/// Fails if the line never starts the agent.
+fn launched_agent_variables(sandbox: &Sandbox, typed: &str) -> Vec<String> {
+    let bin = sandbox.root.join("vendor-bin");
+    fs::create_dir(&bin).unwrap();
+    // A child writes the script, so no fork of this test process can hold it
+    // open for writing when it is executed (Linux ETXTBSY).
+    let written = sandbox
+        .command("/bin/sh")
+        .args([
+            "-c",
+            "printf '%s\\n' '#!/bin/sh' 'env > \"$AGENT_ENV_RECORD\"' > \"$1\" && chmod 700 \"$1\"",
+            "sh",
+        ])
+        .arg(bin.join("codex"))
+        .output()
+        .unwrap();
+    assert_code(&written, 0);
+    let record = sandbox.root.join("agent.env");
+    let launched = std::process::Command::new("/bin/sh")
+        .args(["-c", typed])
+        .env_clear()
+        .env("HOME", sandbox.root.join("home"))
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("AGENT_ENV_RECORD", &record)
+        .env("MULTIVERSE_NEXUS_TOKEN", "current-token")
+        .envs(INHERITED_AUTH.map(|name| (name, "inherited")))
+        .output()
+        .unwrap();
+    assert_code(&launched, 0);
+    fs::read_to_string(&record)
+        .unwrap_or_else(|error| panic!("no agent started by {typed:?}: {error}"))
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .map(|(name, _)| name.to_owned())
+        .collect()
+}
+
+/// The guarantee is about the agent's environment, not the typed text: the
+/// typed line only sources the task's `launch.sh`, which clears the token.
+/// Revert: drop `MULTIVERSE_NEXUS_TOKEN` from `start_agent_in_pane`'s `vars`
+/// (seat with no `command`) or from `command_launch_line_with_cd` (seat with
+/// one), and that seat's agent records the token.
 #[test]
 fn current_and_tokenless_dispatch_work_and_lanes_clear_the_token() {
-    let sandbox = Sandbox::new();
-    write_claim(&sandbox, "current-token");
-    for token in [Some("current-token"), None] {
-        let calls = sandbox.root.join("calls.jsonl");
-        let mut command = sandbox.command(env!("CARGO_BIN_EXE_multiverse"));
-        if let Some(token) = token {
-            command.env("MULTIVERSE_NEXUS_TOKEN", token);
+    for seat_command in [false, true] {
+        for token in [Some("current-token"), None] {
+            let sandbox = Sandbox::new();
+            write_claim(&sandbox, "current-token");
+            if seat_command {
+                let path = sandbox.root.join("config/config.toml");
+                let config = fs::read_to_string(&path).unwrap().replace(
+                    "pool = \"codex:integration\"",
+                    "pool = \"codex:integration\"\ncommand = \"codex\"",
+                );
+                fs::write(path, config).unwrap();
+            }
+            let calls = sandbox.root.join("calls.jsonl");
+            let mut command = sandbox.command(env!("CARGO_BIN_EXE_multiverse"));
+            if let Some(token) = token {
+                command.env("MULTIVERSE_NEXUS_TOKEN", token);
+            }
+            let output = command
+                .env("MV_FAKE_HERDR_CALLS", &calls)
+                .args([
+                    "dispatch",
+                    sandbox.project.to_str().unwrap(),
+                    "accepted",
+                    "--role",
+                    "scout",
+                    "--yes",
+                    "--timeout",
+                    "5",
+                ])
+                .output()
+                .unwrap();
+            assert_code(&output, 0);
+            let calls: Vec<Vec<String>> = fs::read_to_string(calls)
+                .unwrap()
+                .lines()
+                .map(|s| serde_json::from_str(s).unwrap())
+                .collect();
+            assert!(!calls
+                .iter()
+                .flatten()
+                .any(|s| s.starts_with("MULTIVERSE_NEXUS_TOKEN=")));
+            let typed: Vec<_> = calls
+                .iter()
+                .filter(|args| args.starts_with(&["pane".into(), "run".into()]))
+                .collect();
+            assert_eq!(typed.len(), 1, "{typed:?}");
+            let received = launched_agent_variables(&sandbox, typed[0].last().unwrap());
+            let has = |name: &str| received.iter().any(|variable| variable == name);
+            // The agent does inherit the pane shell's other variables.
+            assert!(has("AGENT_ENV_RECORD"), "{received:?}");
+            assert!(
+                !has("MULTIVERSE_NEXUS_TOKEN"),
+                "command seat {seat_command}: {received:?}"
+            );
+            if !seat_command {
+                for name in INHERITED_AUTH {
+                    assert!(!has(name), "{name}: {received:?}");
+                }
+            }
         }
-        let output = command
-            .env("MV_FAKE_HERDR_CALLS", &calls)
-            .args([
-                "dispatch",
-                sandbox.project.to_str().unwrap(),
-                "accepted",
-                "--role",
-                "scout",
-                "--yes",
-                "--timeout",
-                "5",
-            ])
-            .output()
-            .unwrap();
-        assert_code(&output, 0);
-        let calls: Vec<Vec<String>> = fs::read_to_string(calls)
-            .unwrap()
-            .lines()
-            .map(|s| serde_json::from_str(s).unwrap())
-            .collect();
-        assert!(calls
-            .iter()
-            .any(|args| args.starts_with(&["pane".into(), "run".into()])
-                && args
-                    .iter()
-                    .any(|s| s.contains("unset") && s.contains("MULTIVERSE_NEXUS_TOKEN"))));
-        assert!(!calls
-            .iter()
-            .flatten()
-            .any(|s| s.starts_with("MULTIVERSE_NEXUS_TOKEN=")));
     }
 }
 

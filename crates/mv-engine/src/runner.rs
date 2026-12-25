@@ -315,6 +315,13 @@ pub trait DispatchStore {
     fn shell_ready_retry(&self) -> Duration {
         Duration::from_secs(5)
     }
+    /// Whether Herdr may type this launch's native args into the pane
+    /// itself (`agent start ... -- <args>`) instead of sourcing them from
+    /// `launch.sh`. A store overrides this only for tests of the `agent
+    /// start` route; production has no reason to.
+    fn can_type_native_args(&self, launch: &PreparedLaunch) -> bool {
+        native_args_can_be_typed(&launch.kind, &launch.native_args)
+    }
 }
 
 /// Seam between this module and the Herdr CLI, so tests can swap in a fake
@@ -1040,7 +1047,7 @@ pub fn unique_agent_name(base: &str, taken: &HashSet<String>) -> Result<String, 
 }
 
 fn quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\"'\"'"))
+    argv::posix_quote(value)
 }
 
 /// Shell quote removal and escapes only: expansions, operators and comment
@@ -1192,6 +1199,60 @@ pub fn command_launch_line_with_env(
 ) -> Result<String, RunnerError> {
     let cd = format!("cd {}", quote(&cwd.to_string_lossy()));
     command_launch_line_with_cd(&cd, command, native_args, lane_env_file)
+}
+
+/// Whether `agent start ... -- <args>` is safe for these args (card
+/// `20261225-b-0d968f`). Herdr types the agent's command line into the pane
+/// itself, and a canonical-mode terminal drops everything past its line
+/// limit: a codex permission table or a grok `--deny` list, several KB
+/// long, is then cut inside a quoted word, and the shell waits at `quote>`
+/// for the rest. The line is measured fully quoted, the longest form Herdr
+/// could type. How Herdr quotes is not ours to check, so an apostrophe or a
+/// control character (a typed newline submits the line) never goes that way.
+fn native_args_can_be_typed(kind: &str, args: &[String]) -> bool {
+    let line = std::iter::once(argv::herdr_kind(kind))
+        .chain(args.iter().map(String::as_str))
+        .map(quote)
+        .collect::<Vec<_>>()
+        .join(" ");
+    argv::pane_run_fits(&line)
+        && !args
+            .iter()
+            .any(|arg| arg.chars().any(|c| c == '\'' || c.is_control()))
+}
+
+/// The program `agent start --kind <kind>` runs, for the vendors dispatch
+/// passes native args to. `None` for any other kind, which keeps `agent
+/// start`: its program name would be a guess.
+fn native_program(kind: &str) -> Option<&'static str> {
+    match argv::herdr_kind(kind) {
+        "claude" => Some("claude"),
+        "codex" => Some("codex"),
+        "grok" => Some("grok"),
+        "agy" => Some("agy"),
+        _ => None,
+    }
+}
+
+/// The `launch.sh` line for a seat with no `command` whose args Herdr must
+/// not type: the setup the `agent start` route types, then the program it
+/// would have started with the same args. `program` is a fixed name from
+/// [`native_program`], left bare so an alias in the pane's shell applies as
+/// it does to a typed command.
+fn native_launch_line(
+    cd: &str,
+    program: &str,
+    native_args: &[String],
+    clear: &[&str],
+    lane_env_file: Option<&Path>,
+) -> String {
+    let args = native_args
+        .iter()
+        .map(|s| quote(s))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let setup = environment_setup_line(cd, clear, lane_env_file);
+    format!("{setup} && {program} {args}")
 }
 
 /// Shell setup shared by command launches and Herdr's agent-start route.
@@ -4001,9 +4062,11 @@ fn open_dispatch_workspace(
         })
 }
 
-/// Run the launch line in `pane` and start (or, on the command route,
-/// detect and rename) the agent there. Never needs the fleet lock: the
-/// dispatch already holds its reservation, and this can wait minutes.
+/// Run the launch line in `pane` and start (or, on the `launch.sh` route,
+/// detect and rename) the agent there. A seat with a `command` always takes
+/// the `launch.sh` route; one without takes it when Herdr must not type its
+/// native args ([`native_args_can_be_typed`]). Never needs the fleet lock:
+/// the dispatch already holds its reservation, and this can wait minutes.
 fn start_agent_in_pane<S: DispatchStore>(
     store: &mut S,
     herdr: &mut impl Herdr,
@@ -4012,11 +4075,30 @@ fn start_agent_in_pane<S: DispatchStore>(
     timing: &Timing,
 ) -> Result<(), RunnerError> {
     let cd = format!("cd {}", quote(&launch.cwd.to_string_lossy()));
-    if let Some(command) = &launch.command {
-        let script = write_launch_script(
-            launch,
-            &command_launch_line_with_cd(&cd, command, &launch.native_args, store.lane_env_file())?,
-        )?;
+    let mut vars: Vec<_> = launch.clear_auth.iter().map(String::as_str).collect();
+    vars.push("MULTIVERSE_NEXUS_TOKEN");
+    let launch_line = if let Some(command) = &launch.command {
+        Some(command_launch_line_with_cd(
+            &cd,
+            command,
+            &launch.native_args,
+            store.lane_env_file(),
+        )?)
+    } else if store.can_type_native_args(launch) {
+        None
+    } else {
+        native_program(&launch.kind).map(|program| {
+            native_launch_line(
+                &cd,
+                program,
+                &launch.native_args,
+                &vars,
+                store.lane_env_file(),
+            )
+        })
+    };
+    if let Some(launch_line) = launch_line {
+        let script = write_launch_script(launch, &launch_line)?;
         let line = format!("{cd} && . {}", quote(&script.to_string_lossy()));
         checked(herdr, pane_run_checked(pane, &line)?, COMMAND_TIMEOUT)?;
         // Herdr has to *notice* the agent before it can be renamed; that
@@ -4031,13 +4113,7 @@ fn start_agent_in_pane<S: DispatchStore>(
             COMMAND_TIMEOUT,
         )?;
     } else {
-        let mut vars: Vec<_> = launch.clear_auth.iter().map(String::as_str).collect();
-        vars.push("MULTIVERSE_NEXUS_TOKEN");
-        let script = if vars.is_empty() {
-            cd
-        } else {
-            environment_setup_line(&cd, &vars, store.lane_env_file())
-        };
+        let script = environment_setup_line(&cd, &vars, store.lane_env_file());
         // Card `20261220-b-b69dd6`: this route has no `launch.sh`, so the
         // typed setup line sources the lane guard's environment file;
         // `agent start` runs in this same pane shell.
@@ -4836,17 +4912,17 @@ pub fn no_status_reason(task: &Dispatched) -> NoStatusReason {
 
 /// Python `_usable_result` (`tasks.py:744-747`) is applied only to DONE:
 /// a blocked/failed status file stands on its own. DONE also needs a
-/// nonempty result.md, otherwise `live.status` is cleared to None.
+/// nonempty result.md, otherwise `live.status` is cleared to None. The
+/// result is found the way sweep and tasks find it, nested copy included.
 fn usable_wait_status(
     task: &Dispatched,
     status: Option<crate::gateway::TaskStatus>,
 ) -> Option<crate::gateway::TaskStatus> {
     let status = status?;
-    if status == crate::gateway::TaskStatus::Done {
-        let text = fs::read_to_string(task_dir(&task.launch).join("result.md")).ok()?;
-        if text.trim().is_empty() {
-            return None;
-        }
+    if status == crate::gateway::TaskStatus::Done
+        && !mv_state::tasks::has_usable_result(&task.launch.cwd, &task.launch.task_id)
+    {
+        return None;
     }
     Some(status)
 }
@@ -5090,6 +5166,11 @@ mod tests {
         halt_failed: bool,
         keep_on_failure: bool,
         shell_retry: Duration,
+        /// Keep the `agent start` route whatever the native args look like.
+        /// `fixture()` sets it, since its codex permission table would
+        /// otherwise always select `launch.sh`; the route's own tests clear
+        /// it to use the production rule.
+        always_agent_start: bool,
         dispatched: Vec<String>,
         /// The launch id on disk at each [`DispatchStore::record_dispatch`].
         launch_ids: Vec<String>,
@@ -5246,6 +5327,9 @@ mod tests {
         }
         fn shell_ready_retry(&self) -> Duration {
             self.shell_retry
+        }
+        fn can_type_native_args(&self, launch: &PreparedLaunch) -> bool {
+            self.always_agent_start || native_args_can_be_typed(&launch.kind, &launch.native_args)
         }
     }
 
@@ -6532,6 +6616,7 @@ mod tests {
             // fast instead of spinning for Python's real 5-second budget;
             // a test exercising the retry itself overrides this upward.
             shell_retry: Duration::ZERO,
+            always_agent_start: true,
             dispatched: Vec::new(),
             launch_ids: Vec::new(),
             started: Vec::new(),
@@ -8153,6 +8238,195 @@ mod tests {
         assert_eq!(fake.called("agent", "start").len(), 1);
     }
 
+    /// A Herdr that records every call and lists one unnamed agent in
+    /// `w1:p9`, which is all `start_agent_in_pane` needs on either route.
+    #[derive(Default)]
+    struct LaunchRecorder {
+        calls: Vec<HerdrCommand>,
+    }
+    impl Herdr for LaunchRecorder {
+        fn call(
+            &mut self,
+            command: &HerdrCommand,
+            _: Duration,
+        ) -> Result<CommandResult, RunnerError> {
+            self.calls.push(command.clone());
+            Ok(CommandResult {
+                argv: command.argv.clone(),
+                returncode: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                payload: Some(json!({"result": {"agents": [
+                    {"pane_id": "w1:p9", "agent_status": "unknown"}
+                ]}})),
+                protocol_error: None,
+            })
+        }
+    }
+    impl LaunchRecorder {
+        fn called(&self, group: &str, action: &str) -> Vec<&HerdrCommand> {
+            self.calls
+                .iter()
+                .filter(|c| c.argv[1] == group && c.argv[2] == action)
+                .collect()
+        }
+    }
+
+    /// `fixture()` for `kind` under the production route rule, with the
+    /// lane directory `write_brief` needs.
+    fn vendor_fixture(kind: &str, command: Option<&str>) -> (Sandbox, Store) {
+        let (sandbox, mut store, _) = fixture();
+        store.always_agent_start = false;
+        fs::create_dir_all(&store.launch.cwd).unwrap();
+        store.launch.kind = kind.into();
+        store.launch.command = command.map(str::to_owned);
+        store.launch.native_args =
+            argv::native_args("test-model", kind, Some("high"), &store.launch.cwd);
+        (sandbox, store)
+    }
+
+    /// Card `20261225-b-0d968f`: for every vendor, hostile text in the brief
+    /// and in the vendor args leaves the typed line one short, complete
+    /// command. A real shell running that line starts the vendor with
+    /// exactly the prepared args, and `brief.md` holds the brief's own
+    /// bytes. Revert: make `native_args_can_be_typed` return true, and the
+    /// three seats without a `command` are typed by `agent start` instead.
+    #[test]
+    fn every_vendor_launch_survives_shell_metacharacters_in_brief_and_args() {
+        let hostile = format!(
+            "it's \"quoted\" `id` $HOME $(id) back\\slash \\\nsecond line\n{}",
+            "x".repeat(20_000)
+        );
+        for (kind, program, command) in [
+            ("claude", "claude", Some("claude")),
+            ("codex", "codex", None),
+            ("grok", "grok", None),
+            ("antigravity", "agy", None),
+        ] {
+            let (sandbox, mut store) = vendor_fixture(kind, command);
+            store.launch.brief = hostile.clone();
+            store
+                .launch
+                .native_args
+                .extend(["--title".to_string(), hostile.clone()]);
+            let launch = store.launch.clone();
+            let (brief, _own_dir) = write_brief(&launch).unwrap();
+            assert_eq!(fs::read(&brief).unwrap(), hostile.as_bytes(), "{kind}");
+
+            let mut herdr = LaunchRecorder::default();
+            start_agent_in_pane(&mut store, &mut herdr, &launch, "w1:p9", &timing()).unwrap();
+            assert!(herdr.called("agent", "start").is_empty(), "{kind}");
+            for call in &herdr.calls {
+                assert!(
+                    !call.argv.iter().any(|arg| arg.contains("second line")),
+                    "{kind}: brief or arg text reached Herdr"
+                );
+            }
+            let runs = herdr.called("pane", "run");
+            assert_eq!(runs.len(), 1, "{kind}");
+            let typed = &runs[0].argv[4];
+            assert!(!typed.contains('\n'), "{kind}: {typed}");
+            assert!(argv::pane_run_fits(typed), "{kind}: {typed}");
+
+            let script = task_dir(&launch).join("launch.sh");
+            for args in [
+                vec!["-n".to_string(), script.to_string_lossy().into_owned()],
+                vec!["-n".to_string(), "-c".to_string(), typed.to_string()],
+            ] {
+                let syntax = Command::new("/bin/sh").args(&args).output().unwrap();
+                assert!(syntax.status.success(), "{kind}: {syntax:?}");
+                assert!(syntax.stderr.is_empty(), "{kind}: {syntax:?}");
+            }
+
+            let bin = sandbox.0.join("vendor-bin");
+            fs::create_dir(&bin).unwrap();
+            crate::usage::test_scripts::write_script(
+                &bin.join(program),
+                "#!/bin/sh\nprintf '%s\\0' \"$@\"\n",
+                0o755,
+            );
+            let output = Command::new("/bin/sh")
+                .args(["-c", typed])
+                .env_clear()
+                .env("HOME", &sandbox.0)
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{kind}: {:?}", output.stderr);
+            let expected: Vec<u8> = launch
+                .native_args
+                .iter()
+                .flat_map(|arg| arg.bytes().chain([0]))
+                .collect();
+            assert_eq!(output.stdout, expected, "{kind}");
+        }
+    }
+
+    /// Card `20261225-b-0d968f`: the grok `--deny` list of a real seat is
+    /// far past what Herdr can type, so it goes to `launch.sh` with the auth
+    /// variables the `agent start` route clears. Short args keep `agent
+    /// start`, unchanged.
+    #[test]
+    fn only_native_args_herdr_can_type_use_agent_start() {
+        let (sandbox, mut store) = vendor_fixture("grok", None);
+        let project_root = store.launch.project_root.clone();
+        store
+            .launch
+            .native_args
+            .extend(crate::trust::grok_specialist_launch_args(
+                &sandbox.0,
+                "none",
+                &project_root,
+            ));
+        let launch = store.launch.clone();
+        write_brief(&launch).unwrap();
+        let mut herdr = LaunchRecorder::default();
+        start_agent_in_pane(&mut store, &mut herdr, &launch, "w1:p9", &timing()).unwrap();
+        assert!(herdr.called("agent", "start").is_empty());
+        let renamed = &herdr.called("agent", "rename")[0].argv;
+        assert_eq!(renamed[3..], ["w1:p9", "example-builder"]);
+        let args = launch
+            .native_args
+            .iter()
+            .map(|s| quote(s))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(
+            fs::read_to_string(task_dir(&launch).join("launch.sh")).unwrap(),
+            guarded_launch_script(
+                &launch,
+                &format!(
+                    "cd {} && unset OPENAI_API_KEY MULTIVERSE_NEXUS_TOKEN && grok {args}",
+                    quote(&launch.cwd.to_string_lossy())
+                )
+            )
+        );
+
+        let (_sandbox, mut store) = vendor_fixture("antigravity", None);
+        let launch = store.launch.clone();
+        write_brief(&launch).unwrap();
+        let mut herdr = LaunchRecorder::default();
+        start_agent_in_pane(&mut store, &mut herdr, &launch, "w1:p9", &timing()).unwrap();
+        let starts = herdr.called("agent", "start");
+        assert_eq!(starts.len(), 1);
+        assert!(starts[0].argv.ends_with(&launch.native_args));
+        assert!(!task_dir(&launch).join("launch.sh").exists());
+    }
+
+    #[test]
+    fn native_args_can_be_typed_only_when_short_and_free_of_quotes_and_controls() {
+        let typed = |arg: &str| native_args_can_be_typed("codex", &[arg.to_string()]);
+        assert!(typed("default_permissions=\"fleet\""));
+        assert!(typed("Bash(git push *)"));
+        for arg in ["it's", "one\ntwo", "tab\there", "\u{1b}[A"] {
+            assert!(!typed(arg), "{arg:?}");
+        }
+        // `'codex' '` + arg + `'` is one byte under the limit, then at it.
+        let room = argv::PANE_RUN_LINE_LIMIT - 1 - "'codex' ''".len();
+        assert!(typed(&"x".repeat(room)));
+        assert!(!typed(&"x".repeat(room + 1)));
+    }
+
     /// `launch.sh` exactly as `write_launch_script` writes it for `line`.
     fn guarded_launch_script(launch: &PreparedLaunch, line: &str) -> String {
         let guard = lane_guard_dir(launch).unwrap();
@@ -9621,6 +9895,42 @@ mod tests {
             "a settled turn with no status file must still return Herdr agent_status"
         );
         assert!(fake.called("pane", "close").is_empty());
+    }
+
+    #[test]
+    fn a_done_status_and_result_both_left_nested_are_accepted() {
+        // Revert mutation: read only the canonical result in usable_wait_status.
+        let (_sandbox, mut store, mut fake) = fixture();
+        let mut task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        // The fake agent already wrote both canonical files in the fixture's
+        // lane, so wait on a lane that holds neither.
+        let lane = mv_core::test_support::private_tempdir();
+        task.launch.cwd = lane.path().to_path_buf();
+        let dir = task_dir(&task.launch);
+        let nested = dir.join(".multiverse/tasks").join(&task.launch.task_id);
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("status"), "done\n").unwrap();
+        assert_eq!(
+            wait_for_result(&mut fake, &task, Duration::ZERO, Duration::ZERO).unwrap(),
+            (None, AgentState::Done),
+            "a nested done still needs a result"
+        );
+        assert_eq!(no_status_reason(&task), NoStatusReason::NoResult);
+
+        fs::write(nested.join("result.md"), "findings\n").unwrap();
+        assert!(!dir.join("status").exists());
+        assert!(!dir.join("result.md").exists());
+        assert_eq!(
+            wait_for_result(&mut fake, &task, Duration::ZERO, Duration::ZERO).unwrap(),
+            (Some(crate::gateway::TaskStatus::Done), AgentState::Done)
+        );
+
+        fs::write(dir.join("result.md"), " \n").unwrap();
+        assert_eq!(
+            wait_for_result(&mut fake, &task, Duration::ZERO, Duration::ZERO).unwrap(),
+            (None, AgentState::Done),
+            "an empty canonical result still wins over the nested copy"
+        );
     }
 
     #[test]

@@ -83,6 +83,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -91,11 +92,13 @@ use clap::ArgMatches;
 use rustix::io::Errno;
 use rustix::process::{kill_process_group, test_kill_process_group, Signal};
 use sha2::{Digest, Sha256};
+use signal_hook::consts::signal::{SIGINT, SIGTERM};
 
 use mv_config::load::{
     self, Account, Config, FallbackPolicy as ConfigFallbackPolicy, Project, RoleSettings,
 };
 use mv_config::roles::Role;
+use mv_core::proc::{self, Limits};
 use mv_core::redact::redact_text;
 use mv_engine::breaker;
 use mv_engine::dispatch as engine_dispatch;
@@ -108,8 +111,9 @@ use mv_engine::mv_herdr::{
 use mv_engine::runner::{self, DispatchStore, Herdr as _, PreparedLaunch, RunnerError};
 use mv_engine::selector::{self, LocalLivenessProbe as _, Seat};
 
-use super::board_data::{parse_herdr_listing, HerdrListing, HerdrRecord, NeedsCwd};
+use super::board_data::{bounded_git, parse_herdr_listing, HerdrListing, HerdrRecord, NeedsCwd};
 use super::doctor::state_dir_from_config;
+use super::heavy::SignalFlags;
 use crate::exit::{Failure, UNKNOWN};
 
 /// Python's `AUTH_VARS_TO_CLEAR` (`config.py:297-300`): auth tokens the
@@ -139,8 +143,8 @@ const FLEET_LOCK_FILENAME: &str = "dispatch.lock";
 /// constant.
 const LANE_SETUP_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// How long a timed-out `lane_setup`'s process group has between TERM and
-/// KILL to clean up after itself.
+/// How long a timed-out or interrupted `lane_setup`'s process group has
+/// between the first signal and KILL to clean up after itself.
 const LANE_SETUP_KILL_GRACE: Duration = Duration::from_secs(2);
 
 /// How long to wait for `lane_setup`'s output pipes to close once its shell
@@ -1010,14 +1014,15 @@ fn record_drained_backlog_links(
 /// Python's plumbing (a single `git status --porcelain` call, nothing
 /// lane-specific) rather than a new `mv-state::worktrees` export, the same
 /// choice `mv_engine::lane_diff` already made for its own minimal git
-/// reads — see that module's doc comment.
+/// reads — see that module's doc comment. A git still running at the quick
+/// deadline is one that cannot answer.
 fn tree_state(root: &Path) -> Option<HashSet<String>> {
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["status", "--porcelain"])
-        .output()
-        .ok()?;
+    let mut command = proc::git_command();
+    command.arg("-C").arg(root).args(["status", "--porcelain"]);
+    let limits = Limits::git(mv_state::worktrees::quick_git_timeout());
+    let output = proc::run_bounded(&mut command, None, limits)
+        .ok()?
+        .finished()?;
     if !output.status.success() {
         return None;
     }
@@ -3723,7 +3728,7 @@ fn render_card(
 }
 
 fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\"'\"'"))
+    argv::posix_quote(value)
 }
 
 fn resolved_title(title_override: Option<&str>, task_text: &str) -> Result<String, EngineError> {
@@ -5784,8 +5789,9 @@ fn discard_unrecorded_leftovers(
     let lane = state.join("worktrees").join(task_id);
     let worktrees = match mv_state::worktrees::Worktrees::new(project_root) {
         Ok(worktrees) => worktrees,
-        // Not a repository root: no lane of this id can exist either.
-        Err(_) if !lane.exists() => return Ok(()),
+        // Not a repository root: no lane of this id can exist either. A git
+        // that ran out of time has not said that.
+        Err(error) if !lane.exists() && !error.timed_out() => return Ok(()),
         Err(error) => return Err(format!("worktree: {error}")),
     };
     let branch = worktrees
@@ -5843,36 +5849,29 @@ fn lane_has_uncommitted_changes(
     lane: &Path,
     scaffold: &BTreeMap<PathBuf, Vec<u8>>,
 ) -> Result<bool, String> {
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(lane)
-        .args([
+    let output = bounded_git(
+        lane,
+        &[
             "status",
             "--porcelain=v1",
             "-z",
             "--untracked-files=all",
             "--ignored",
-        ])
-        .output()
-        .map_err(|error| format!("git: {error}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "git status in lane: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
+        ],
+    )?;
+    if !output.ok() {
+        return Err(format!("git status in lane: {}", output.stderr.trim()));
     }
-    for record in output
-        .stdout
-        .split(|byte| *byte == 0)
-        .filter(|r| !r.is_empty())
-    {
+    for record in output.stdout.split('\0').filter(|r| !r.is_empty()) {
         // All tracked/index changes count, including renames and copies.
-        if !record.starts_with(b"?? ") && !record.starts_with(b"!! ") {
+        if !record.starts_with("?? ") && !record.starts_with("!! ") {
             return Ok(true);
         }
-        let Ok(path) = std::str::from_utf8(&record[3..]) else {
+        let path = &record[3..];
+        // The runner decodes lossily: this path was not UTF-8, so not ours.
+        if path.contains(char::REPLACEMENT_CHARACTER) {
             return Ok(true);
-        };
+        }
         let Some(expected) = scaffold.get(Path::new(path)) else {
             return Ok(true);
         };
@@ -5898,22 +5897,13 @@ fn lane_has_uncommitted_changes(
 }
 
 /// One `git -C project_root` call for [`discard_unrecorded_leftovers`];
-/// `Err` carries git's own stderr.
+/// `Err` carries git's own stderr, or why git gave no answer.
 fn lane_git(project_root: &Path, args: &[&str]) -> Result<(), String> {
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(project_root)
-        .args(args)
-        .output()
-        .map_err(|error| format!("git: {error}"))?;
-    if output.status.success() {
+    let output = bounded_git(project_root, args)?;
+    if output.ok() {
         Ok(())
     } else {
-        Err(format!(
-            "git {}: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stderr).trim()
-        ))
+        Err(format!("git {}: {}", args.join(" "), output.stderr.trim()))
     }
 }
 
@@ -7275,7 +7265,8 @@ impl RealDispatchStore {
         match mv_state::worktrees::Worktrees::new(&self.project_root) {
             Ok(worktrees) => matches!(worktrees.branch_exists(candidate), Ok(false)),
             // Not a repository root: no lane or branch can exist under it.
-            Err(_) => true,
+            // A git that ran out of time has not said that.
+            Err(error) => !error.timed_out(),
         }
     }
 
@@ -9243,7 +9234,13 @@ struct LaneSetupRun {
 /// started and not just the shell. A process the command deliberately left
 /// running after exiting in time is not signalled; it only stops being
 /// waited for once [`LANE_SETUP_DRAIN_GRACE`] is spent.
+///
+/// That group is not the terminal's foreground group, so a Ctrl-C reaches
+/// only this process. A SIGINT or SIGTERM that arrives while the command runs
+/// is passed on to the group, and then ends this process as it would have
+/// without a handler; see [`LaneSetupSignals`].
 fn run_lane_setup(command: &str, cwd: &Path, timeout: Duration) -> std::io::Result<LaneSetupRun> {
+    let signals = LaneSetupSignals::install()?;
     let mut child = std::process::Command::new("sh")
         .arg("-c")
         .arg(command)
@@ -9262,16 +9259,21 @@ fn run_lane_setup(command: &str, cwd: &Path, timeout: Duration) -> std::io::Resu
             Ok(Some(status)) => break Some(status),
             Ok(None) => {}
             Err(e) => {
-                terminate_lane_setup(&mut child);
+                terminate_lane_setup(&mut child, Signal::TERM);
                 return Err(e);
             }
         }
+        if let Some(signal) = signals.flags.take() {
+            terminate_lane_setup(&mut child, signal);
+            die_by_signal(signal);
+        }
         if start.elapsed() >= timeout {
-            terminate_lane_setup(&mut child);
+            terminate_lane_setup(&mut child, Signal::TERM);
             break None;
         }
         thread::sleep(Duration::from_millis(100));
     };
+    drop(signals);
 
     let deadline = Instant::now() + LANE_SETUP_DRAIN_GRACE;
     Ok(LaneSetupRun {
@@ -9281,12 +9283,73 @@ fn run_lane_setup(command: &str, cwd: &Path, timeout: Duration) -> std::io::Resu
     })
 }
 
-/// TERM, then KILL, the process group `child` leads, and reap `child`. The
-/// child is not reaped before the KILL: its pid is what keeps the group id
-/// from being reused while descendants are still cleaning up.
-fn terminate_lane_setup(child: &mut Child) {
+/// Holds SIGINT and SIGTERM as flags while a `lane_setup` command runs, and
+/// gives both their default action back when dropped.
+///
+/// Dropping [`SignalFlags`] is not enough for that: `signal-hook` keeps its
+/// handler installed after the last action is unregistered, which leaves the
+/// signal ignored. One pair of default-action handlers therefore stays
+/// registered for the life of the process, switched off only during a run.
+/// It is shared, not per run, because a queue drain starts several lanes from
+/// one process and a leftover handler would end the next run at once.
+struct LaneSetupSignals {
+    flags: SignalFlags,
+    default_action: Arc<AtomicBool>,
+}
+
+impl LaneSetupSignals {
+    fn install() -> std::io::Result<Self> {
+        let default_action = Self::default_action()?;
+        let flags = SignalFlags::install()?;
+        default_action.store(false, Ordering::SeqCst);
+        Ok(Self {
+            flags,
+            default_action,
+        })
+    }
+
+    /// The switch for the default-action handlers, registered on first use.
+    fn default_action() -> std::io::Result<Arc<AtomicBool>> {
+        static DEFAULT_ACTION: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+        let mut registered = DEFAULT_ACTION
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(enabled) = registered.as_ref() {
+            return Ok(Arc::clone(enabled));
+        }
+        let enabled = Arc::new(AtomicBool::new(true));
+        for signal in [SIGINT, SIGTERM] {
+            signal_hook::flag::register_conditional_default(signal, Arc::clone(&enabled))?;
+        }
+        *registered = Some(Arc::clone(&enabled));
+        Ok(enabled)
+    }
+}
+
+impl Drop for LaneSetupSignals {
+    /// The default action comes back before the last look at the flags, so a
+    /// signal that arrived as the command ended still ends this process.
+    fn drop(&mut self) {
+        self.default_action.store(true, Ordering::SeqCst);
+        if let Some(signal) = self.flags.take() {
+            die_by_signal(signal);
+        }
+    }
+}
+
+/// End this process by `signal`'s default action, so whoever waits on it sees
+/// the same wait status as for a process that never handled the signal.
+fn die_by_signal(signal: Signal) -> ! {
+    let _ = signal_hook::low_level::emulate_default_handler(signal.as_raw());
+    std::process::exit(128 + signal.as_raw())
+}
+
+/// Send `first`, then KILL, to the process group `child` leads, and reap
+/// `child`. The child is not reaped before the KILL: its pid is what keeps
+/// the group id from being reused while descendants are still cleaning up.
+fn terminate_lane_setup(child: &mut Child, first: Signal) {
     if let Ok(group) = mv_core::proc::own_group_leader_pid(child.id()) {
-        let _ = kill_process_group(group, Signal::TERM);
+        let _ = kill_process_group(group, first);
         let deadline = Instant::now() + LANE_SETUP_KILL_GRACE;
         while Instant::now() < deadline && test_kill_process_group(group) != Err(Errno::SRCH) {
             thread::sleep(LANE_SETUP_GRACE_POLL);
@@ -10151,6 +10214,64 @@ mod tests {
         let state = tree_state(dir.path()).unwrap();
         assert_eq!(state.len(), 1);
         assert!(state.iter().next().unwrap().contains("untracked.txt"));
+    }
+
+    /// Card `20261225-b-e294eb`: a git that never answers must neither hold
+    /// `dispatch.lock` nor read as a clean tree, a free task id, or a lane
+    /// with nothing left in it.
+    #[test]
+    fn a_hung_git_never_reads_as_clean_unused_or_already_discarded() {
+        use mv_state::worktrees::test_support;
+        let Some(fake) = test_support::hangable_git_dir() else {
+            let dir = mv_core::test_support::private_tempdir();
+            let path = module_path!();
+            let name = format!(
+                "{}::a_hung_git_never_reads_as_clean_unused_or_already_discarded",
+                path.split_once("::").map_or(path, |(_, rest)| rest)
+            );
+            test_support::rerun_with_hangable_git(&name, dir.path());
+            return;
+        };
+        let root = fake.join("project");
+        std::fs::create_dir(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        git(&root, &["commit", "-q", "--allow-empty", "-m", "init"]);
+
+        assert_eq!(tree_state(&root), Some(HashSet::new()));
+        assert_eq!(
+            test_support::while_git_hangs(&fake, "*status --porcelain", || tree_state(&root)),
+            None
+        );
+
+        let task = "20261225-builder-aaaaaa";
+        let store = store_for(&root, &fake, Role::Builder, task);
+        assert!(store.task_id_unused(task));
+        for pattern in ["rev-parse --show-toplevel", "show-ref *"] {
+            assert!(
+                !test_support::while_git_hangs(&fake, pattern, || store.task_id_unused(task)),
+                "`git {pattern}` hung and the id read as unused"
+            );
+        }
+
+        // A commitless branch, all a crashed start left behind.
+        let branch = format!("multiverse/{task}");
+        let base = format!("refs/multiverse/base/{task}");
+        git(&root, &["branch", &branch]);
+        git(&root, &["update-ref", &base, "HEAD"]);
+        let discard = || discard_unrecorded_leftovers(&fake, &root, task, None, &BTreeMap::new());
+        for pattern in [
+            "rev-parse --show-toplevel",
+            "show-ref *",
+            "rev-parse --verify --quiet refs/multiverse/base/*",
+            "rev-parse --verify refs/heads/*",
+        ] {
+            let error = test_support::while_git_hangs(&fake, pattern, discard).unwrap_err();
+            assert!(error.contains("did not finish"), "{pattern}: {error}");
+            assert!(!store.task_id_unused(task), "{pattern}: branch deleted");
+        }
+        // The same leftovers go once git answers.
+        discard().unwrap();
+        assert!(store.task_id_unused(task));
     }
 
     #[test]
@@ -14473,6 +14594,101 @@ review_scope = "repo"
         );
     }
 
+    /// Card `20261225-b-a60e0f`: admission recounts under `dispatch.lock`,
+    /// so a `git status` that never answers must be cut off, and its `done`
+    /// lane must keep its slot. The same bound covers the two gits a drain
+    /// runs under that lock to clear an unrecorded start. Runs in a child
+    /// copy of this test binary: `PATH` is process-wide, and every parallel
+    /// test that runs git would otherwise find the fake. Revert: go back to
+    /// `Command::output()` and each call waits out the fake's sleep.
+    #[test]
+    fn a_hung_git_cannot_hold_the_admission_recount() {
+        const CHILD: &str = "MV_CLI_HUNG_GIT_CHILD";
+        let Some(fake) = std::env::var_os(CHILD).map(PathBuf::from) else {
+            let dir = mv_core::test_support::private_tempdir();
+            let git = dir.path().join("git");
+            // Answers "clean" at once until `git.hang` exists beside it.
+            std::fs::write(
+                &git,
+                "#!/bin/sh\nif [ -e \"$0.hang\" ]; then exec sleep 120; fi\nexit 0\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let path = module_path!();
+            let name = format!(
+                "{}::a_hung_git_cannot_hold_the_admission_recount",
+                path.split_once("::").map_or(path, |(_, rest)| rest)
+            );
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([name.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+                .env(CHILD, dir.path())
+                .env("HERDR_BIN_PATH", "/usr/bin/false")
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        dir.path().display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "child failed\nstdout:\n{stdout}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+
+        let root = fake.join("here");
+        let task = "20250101-builder-aaaaaa";
+        let task_dir = root.join(".multiverse/tasks").join(task);
+        let lane = root.join(".multiverse/worktrees").join(task);
+        std::fs::create_dir_all(&task_dir).unwrap();
+        std::fs::create_dir_all(&lane).unwrap();
+        std::fs::write(task_dir.join("status"), "done").unwrap();
+        std::fs::write(
+            root.join(".multiverse/routing.log"),
+            format!(
+                "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask={task}\tproject=here\trole=builder\taccount=seat\tagent=here-buil-st\tbranch=multiverse/{task}\n"
+            ),
+        )
+        .unwrap();
+        let toml = format!(
+            "[accounts.seat]\nkind = \"codex\"\nshort = \"st\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"{}\"\npool = \"codex:test\"\n\
+             [projects.here]\npath = \"{}\"\n",
+            fake.display(),
+            root.display(),
+        );
+        let config = load::load_config_str(&toml, &fake.join("config.toml")).unwrap();
+        let live = HashMap::from([("here-buil-st".into(), "done".into())]);
+        let recount = || {
+            fleet_capacity_snapshot(&config, "", Some(&live))
+                .unwrap()
+                .occupied
+                .total()
+        };
+        // The fake is the git being asked, and its clean answer frees the
+        // slot, so only the hang below can be what holds it.
+        assert_eq!(recount(), 0);
+
+        std::fs::write(fake.join("git.hang"), "").unwrap();
+        super::super::board_data::set_lane_git_timeout(Duration::from_millis(200));
+        let started = Instant::now();
+        assert_eq!(recount(), 1, "an unanswered lane must keep its slot");
+        let status = lane_has_uncommitted_changes(&lane, &BTreeMap::new()).unwrap_err();
+        assert!(status.contains("no answer within"), "{status}");
+        let remove = lane_git(&root, &["worktree", "remove", "--force", "gone"]).unwrap_err();
+        assert!(remove.contains("no answer within"), "{remove}");
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "three hung gits took {:?}",
+            started.elapsed()
+        );
+    }
+
     fn ok_result(payload: serde_json::Value) -> CommandResult {
         CommandResult {
             argv: Vec::new(),
@@ -18235,6 +18451,14 @@ review_scope = "repo"
                      ;;\n\
                    \"pane get\") printf '{{\"ok\":true,\"result\":{{\"pane\":{{\"pane_id\":\"%s\",\"workspace_id\":\"w1\"}}}}}}' \"${{3:-w1:p2}}\" ;;\n\
                    \"pane read\") printf '%s\\n' 'ready >' '› ' ;;\n\
+                   \"pane run\")\n\
+                     case \"$4\" in *launch.sh*) printf '%s' \"$3\" > \"$AGENTS_DIR/$3.pane\" ;; esac\n\
+                     printf '%s' '{{\"ok\":true,\"result\":{{}}}}'\n\
+                     ;;\n\
+                   \"agent rename\")\n\
+                     mv \"$AGENTS_DIR/$3.pane\" \"$AGENTS_DIR/$4.pane\"\n\
+                     printf '%s' '{{\"ok\":true,\"result\":{{}}}}'\n\
+                     ;;\n\
                    \"agent start\")\n\
                      PANE=\"w1:p$((COUNT + 1))\"\n\
                      printf '%s' \"$PANE\" > \"$AGENTS_DIR/$3.pane\"\n\

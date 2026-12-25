@@ -3,12 +3,11 @@
 //! at 8 MiB with a typed error past it, timeouts and a missing binary
 //! mapped to typed errors, never `sh -c`.
 
-use std::io::{Read, Write};
-use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use mv_core::proc::{Capture, GroupChild, Limits};
 use serde_json::Value;
 
 use crate::argv::{
@@ -17,10 +16,6 @@ use crate::argv::{
 };
 use crate::envelope::{try_json_object, CommandResult, EXIT_OK};
 use crate::error::HerdrError;
-
-/// How often the wait loop polls the child for exit, while still being
-/// responsive enough that a sub-30ms test timeout is observed promptly.
-const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 /// Whether the workspace `.cargo/config.toml` (forced on for every
 /// `cargo build`/`test`/`run`, card `20261103-b-1da16f`) forbids falling
@@ -46,83 +41,6 @@ fn tail_text(text: &str, max_bytes: usize) -> String {
         boundary += 1;
     }
     text[boundary..].to_string()
-}
-
-/// Read `pipe`, returning at most `max_bytes` of its newest data. The
-/// buffer is trimmed only once it reaches twice the cap, so each byte
-/// kept is moved at most about once however long the transcript is.
-/// Pane/agent reads must not `read_to_end` a huge transcript and only
-/// tail afterwards — that still O(n)s the whole buffer. Only a tailed
-/// read uses this: it is fine to silently drop the oldest bytes because
-/// the caller only ever wants the latest pane state, never the full
-/// transcript.
-fn read_bounded(pipe: &mut impl Read, max_bytes: usize) -> Vec<u8> {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 8192];
-    loop {
-        match pipe.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                buf.extend_from_slice(&chunk[..n]);
-                if buf.len() >= max_bytes.saturating_mul(2) {
-                    keep_newest(&mut buf, max_bytes);
-                }
-            }
-            Err(_) => break,
-        }
-    }
-    keep_newest(&mut buf, max_bytes);
-    buf
-}
-
-/// Drop the oldest bytes of `buf` past `max_bytes`.
-fn keep_newest(buf: &mut Vec<u8>, max_bytes: usize) {
-    let excess = buf.len().saturating_sub(max_bytes);
-    buf.drain(..excess);
-}
-
-/// Read `pipe` up to `max_bytes`, continuing to drain (and discard) any
-/// bytes past the cap so a hostile or runaway child cannot block forever
-/// on a full pipe waiting for us to catch up. The second element is
-/// `true` once the cap was exceeded. Card `20261103-b-57c876`: JSON
-/// listings and stderr must not be silently truncated like a tailed
-/// pane/agent read — truncating JSON at an arbitrary byte boundary
-/// produces invalid JSON, not a smaller valid one, so `run` turns a
-/// `true` here into a typed error instead of risking that.
-fn read_capped(pipe: &mut impl Read, max_bytes: usize) -> (Vec<u8>, bool) {
-    let mut buf = Vec::new();
-    let mut truncated = false;
-    let mut chunk = [0u8; 8192];
-    loop {
-        match pipe.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                let remaining = max_bytes.saturating_sub(buf.len());
-                if remaining > 0 {
-                    let take = remaining.min(n);
-                    buf.extend_from_slice(&chunk[..take]);
-                    if take < n {
-                        truncated = true;
-                    }
-                } else {
-                    truncated = true;
-                }
-            }
-            Err(_) => break,
-        }
-    }
-    (buf, truncated)
-}
-
-/// Kill the child's process group (the child is started with
-/// `process_group(0)`, so its pgid equals its pid) then reap it. Killing
-/// only the direct child leaves a `sleep`/pager grandchild running after
-/// a timeout; waiting after the group kill is what prevents a zombie.
-fn kill_and_reap(child: &mut std::process::Child) {
-    if mv_core::proc::kill_own_group(child).is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
 }
 
 /// Whether `argv[1..3]` names a tailed read: `agent read` or `pane read`.
@@ -260,7 +178,7 @@ fn release_held_until_spawn_retry(binary: &str) {
 
 /// Spawn via `spawn`, retrying a bounded number of times on
 /// `ExecutableFileBusy` (Linux ETXTBSY, see below) or a transient
-/// resource shortage ([`is_transient_spawn_error`]), and classifying
+/// resource shortage (`is_transient_spawn_error`), and classifying
 /// whatever error survives the retry budget. `binary` is still open for
 /// writing in another process at the instant of `exec` in the
 /// `ExecutableFileBusy` case: in this workspace that other process is
@@ -286,7 +204,7 @@ fn release_held_until_spawn_retry(binary: &str) {
 /// (`NotFound`, `PermissionDenied`, ...) returns `MissingBinary`
 /// immediately, with no retry: those are real install/PATH problems, not
 /// ones that clear on their own.
-fn spawn_with_retry(
+pub fn spawn_with_retry(
     mut spawn: impl FnMut() -> std::io::Result<std::process::Child>,
     binary: &str,
 ) -> Result<std::process::Child, HerdrError> {
@@ -372,82 +290,56 @@ pub fn run(command: &HerdrCommand, timeout: Option<Duration>) -> Result<CommandR
     });
     child_command.stdout(Stdio::piped());
     child_command.stderr(Stdio::piped());
-    // Own process group so a timeout can kill grandchildren (a hung
+    // Its own process group, so a timeout can kill grandchildren (a hung
     // `herdr` that exec'd a pager, or a test stub that `sleep`s) without
     // signalling this process's group.
-    let _ = child_command.process_group(0);
-
-    let mut child = spawn_with_retry(|| child_command.spawn(), &binary)?;
-
-    if let Some(input) = command.stdin.clone() {
-        if let Some(mut stdin) = child.stdin.take() {
-            thread::spawn(move || {
-                let _ = stdin.write_all(input.as_bytes());
-            });
-        }
-    }
-
-    let mut stdout_pipe = child.stdout.take().expect("stdout was piped");
-    let mut stderr_pipe = child.stderr.take().expect("stderr was piped");
-    let tailed = is_tailed_read(&command.argv);
-    let stdout_handle = thread::spawn(move || {
-        if tailed {
-            (read_bounded(&mut stdout_pipe, MAX_PANE_READ_BYTES), false)
-        } else {
-            read_capped(&mut stdout_pipe, MAX_OUTPUT_BYTES)
-        }
-    });
-    let stderr_handle = thread::spawn(move || read_capped(&mut stderr_pipe, MAX_OUTPUT_BYTES));
-
-    let start = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) => {
-                if let Some(limit) = timeout_budget {
-                    if start.elapsed() >= limit {
-                        kill_and_reap(&mut child);
-                        break None;
-                    }
-                }
-                thread::sleep(POLL_INTERVAL);
-            }
-            Err(_) => {
-                if let Some(limit) = timeout_budget {
-                    if start.elapsed() >= limit {
-                        kill_and_reap(&mut child);
-                        break None;
-                    }
-                }
-                break child.wait().ok();
-            }
-        }
-    };
-
-    let (stdout_bytes, stdout_truncated) = stdout_handle.join().unwrap_or_default();
-    let (stderr_bytes, stderr_truncated) = stderr_handle.join().unwrap_or_default();
+    let child = GroupChild::spawn_with(&mut child_command, |child_command| {
+        spawn_with_retry(|| child_command.spawn(), &binary)
+    })?;
+    // Pane/agent reads only ever want the latest state, so dropping their
+    // oldest bytes is fine. A JSON listing cut at an arbitrary byte is
+    // invalid JSON, not a smaller valid one, so everything else reports an
+    // overrun instead (card `20261103-b-57c876`).
+    let output = child
+        .finish(
+            command.stdin.clone().map(String::into_bytes),
+            Limits {
+                timeout: timeout_budget,
+                term_grace: Duration::ZERO,
+                stdout: if is_tailed_read(&command.argv) {
+                    Capture::Last(MAX_PANE_READ_BYTES)
+                } else {
+                    Capture::First(MAX_OUTPUT_BYTES)
+                },
+                stderr: Capture::First(MAX_OUTPUT_BYTES),
+            },
+        )
+        .map_err(|source| HerdrError::SpawnFailed {
+            binary: binary.clone(),
+            source,
+        })?;
 
     // A size overrun must win over a timeout: a slow-to-drain pipe under
     // load can let the timeout fire after the cap was already exceeded
-    // (`kill_and_reap` only stops the child, it doesn't undo the cap
+    // (the kill only stops the child, it doesn't undo the cap
     // having been hit), and that must still report `OutputTooLarge`, not
     // a `Timeout` that hides the real reason the child never finished.
-    if stdout_truncated || stderr_truncated {
+    if output.truncated {
         return Err(HerdrError::OutputTooLarge {
             purpose: purpose_or_default(command),
             limit_bytes: MAX_OUTPUT_BYTES,
         });
     }
 
-    let Some(status) = status else {
+    let Some(status) = output.status else {
         return Err(HerdrError::Timeout {
             purpose: purpose_or_default(command),
             timeout_secs: timeout_budget.unwrap_or_default().as_secs_f64(),
         });
     };
 
-    let mut stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
-    let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
+    let mut stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
 
     if is_tailed_read(&command.argv) {
         stdout = tail_text(&stdout, MAX_PANE_READ_BYTES);
@@ -647,6 +539,7 @@ mod tests {
         pane_rename, pane_resize, pane_run, pane_split, plugin_pane_open, tab_create, tab_list,
         workspace_close, workspace_create, workspace_list,
     };
+    use std::time::Instant;
 
     fn echo(text: &str) -> HerdrCommand {
         HerdrCommand::new(vec!["/bin/echo".to_string(), text.to_string()])
@@ -1433,30 +1326,6 @@ printf 'warning: optional feature unavailable\n' >&2"#,
         );
     }
 
-    #[test]
-    fn read_bounded_drops_the_oldest_bytes_while_reading() {
-        let data = [b'a'; 100];
-        let mut cursor = std::io::Cursor::new(data);
-        let out = read_bounded(&mut cursor, 16);
-        assert_eq!(out.len(), 16);
-        assert!(out.iter().all(|byte| *byte == b'a'));
-        let mut empty = std::io::Cursor::new([]);
-        assert!(read_bounded(&mut empty, 16).is_empty());
-    }
-
-    /// Trimming at twice the cap must still return exactly the newest
-    /// bytes, whether the last read lands under, at or past that point.
-    #[test]
-    fn read_bounded_keeps_exactly_the_newest_bytes_across_many_reads() {
-        let cap = 10_000;
-        for len in [9_999usize, 10_000, 10_001, 19_999, 20_000, 20_001, 100_003] {
-            let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
-            let mut cursor = std::io::Cursor::new(&data);
-            let out = read_bounded(&mut cursor, cap);
-            assert_eq!(out, data[len.saturating_sub(cap)..], "{len} bytes");
-        }
-    }
-
     /// Finding A11: `std::env::vars()` panics on the first variable whose
     /// value is not valid Unicode, which took every Herdr call down with it.
     #[test]
@@ -1471,19 +1340,20 @@ printf 'warning: optional feature unavailable\n' >&2"#,
         assert_eq!(result.stdout, "still runs\n");
     }
 
+    /// Finding A10: `herdr` answers and exits, but something it started
+    /// still holds its stdout. The answer is returned at the timeout; joining
+    /// the reader would wait out the leftover's 60 seconds.
     #[test]
-    fn read_capped_flags_truncation_instead_of_silently_tailing() {
-        let data = [b'a'; 100];
-        let mut cursor = std::io::Cursor::new(data);
-        let (out, truncated) = read_capped(&mut cursor, 16);
-        assert_eq!(out.len(), 16);
-        assert!(out.iter().all(|byte| *byte == b'a'));
-        assert!(truncated);
-
-        let mut small = std::io::Cursor::new([b'a'; 10]);
-        let (out, truncated) = read_capped(&mut small, 16);
-        assert_eq!(out.len(), 10);
-        assert!(!truncated);
+    fn a_leftover_child_holding_the_pipe_cannot_outlast_the_timeout() {
+        let script = fake_herdr_script("sleep 60 &\necho answered");
+        let command = HerdrCommand::new(vec![script.to_string_lossy().into_owned()]);
+        let started = Instant::now();
+        let result = run(&command, Some(Duration::from_secs(5)));
+        std::fs::remove_file(&script).ok();
+        assert!(started.elapsed() < Duration::from_secs(50));
+        let result = result.unwrap();
+        assert!(result.ok());
+        assert_eq!(result.stdout, "answered\n");
     }
 
     #[test]

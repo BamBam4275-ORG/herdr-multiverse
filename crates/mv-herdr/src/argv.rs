@@ -118,8 +118,17 @@ fn shlex_quote(value: &str) -> String {
     if is_safe {
         value.to_string()
     } else {
-        format!("'{}'", value.replace('\'', "'\"'\"'"))
+        posix_quote(value)
     }
+}
+
+/// `value` as exactly one POSIX shell word, always single-quoted. Every
+/// dispatch launch line quotes its paths and vendor args with this one
+/// helper (card `20261225-b-0d968f`): nothing inside single quotes is
+/// special to the shell, a newline included, and an embedded `'` closes the
+/// word, adds a double-quoted `'`, and reopens it.
+pub fn posix_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
 fn command(argv: Vec<String>, purpose: impl Into<String>) -> HerdrCommand {
@@ -1760,6 +1769,42 @@ mod tests {
         assert!(!pane_run_fits(&"x".repeat(PANE_RUN_LINE_LIMIT)));
         let lines = format!("short\n{}", "x".repeat(PANE_RUN_LINE_LIMIT));
         assert!(!pane_run_fits(&lines));
+    }
+
+    /// Card `20261225-b-0d968f`: a real shell reads each quoted value back
+    /// as one word with identical bytes.
+    #[test]
+    fn posix_quote_round_trips_hostile_text_through_sh() {
+        let long = "x".repeat(20_000);
+        let values = [
+            "",
+            "it's",
+            "'",
+            "say \"hi\"",
+            "`id`",
+            "$HOME $(id)",
+            "back\\slash \\",
+            "one\ntwo\n",
+            "-c; rm x & # !",
+            long.as_str(),
+        ];
+        let words = values
+            .iter()
+            .map(|value| posix_quote(value))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let output = std::process::Command::new("/bin/sh")
+            .env_clear()
+            .args(["-c", &format!("printf '%s\\0' {words}")])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty());
+        let expected: Vec<u8> = values
+            .iter()
+            .flat_map(|value| value.bytes().chain([0]))
+            .collect();
+        assert_eq!(output.stdout, expected);
     }
 
     #[test]

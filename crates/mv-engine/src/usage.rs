@@ -32,11 +32,13 @@
 //! task's `result.md`.
 
 use std::io::{Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use mv_core::proc::{Capture, GroupChild, Limits};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -214,7 +216,10 @@ fn run_usage_provider_process(
         .map_err(|_| UsageProviderError::Spawn)?;
     command.stdin(Stdio::from(OwnedFd::from(input_reader)));
     command.stdout(Stdio::from(OwnedFd::from(writer)));
-    let mut child = command.spawn().map_err(|_| UsageProviderError::Spawn)?;
+    let mut child = command
+        .process_group(0)
+        .spawn()
+        .map_err(|_| UsageProviderError::Spawn)?;
     // Command retains its stdout descriptor after spawn; close our copy so
     // EOF means the provider (including any descendants) closed stdout.
     drop(command);
@@ -262,8 +267,10 @@ fn run_usage_provider_process(
                 Err(_) => break Err(UsageProviderError::Parse),
             }
         }
-        match child.try_wait() {
-            Ok(Some(status)) if !status.success() || eof => break Ok((output, status)),
+        // Not `try_wait`: once reaped, the child's group could no longer be
+        // signalled safely.
+        match mv_core::proc::exit_success(&child) {
+            Ok(Some(success)) if !success || eof => break Ok(output),
             Ok(_) => {}
             Err(_) => break Err(UsageProviderError::Spawn),
         }
@@ -271,11 +278,13 @@ fn run_usage_provider_process(
             std::thread::sleep(Duration::from_millis(5));
         }
     };
-    if result.is_err() {
-        let _ = child.kill();
+    // Without an end of file, something the provider started may still hold
+    // its stdout, so the whole group goes, not only the direct child.
+    if result.is_err() || !eof {
+        mv_core::proc::kill_unreaped_group(&mut child);
     }
-    let _ = child.wait();
-    result
+    let status = child.wait().map_err(|_| UsageProviderError::Spawn);
+    result.and_then(|output| Ok((output, status?)))
 }
 
 fn run_usage_provider_command(
@@ -329,10 +338,32 @@ fn usage_provider_auth(
     Ok(format!("Authorization: Bearer {token}\n").into_bytes())
 }
 
+/// Whether `url` is plain `http://` to this machine: any 127.0.0.0/8 address,
+/// `::1` or `localhost`, the only hosts config loading lets a bearer token
+/// reach unencrypted.
+fn plain_http_to_loopback(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?']).next().unwrap_or_default();
+    if let Some(ipv6) = authority.strip_prefix('[') {
+        let host = ipv6.split(']').next().unwrap_or_default();
+        return host
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    }
+    let host = authority.split(':').next().unwrap_or_default();
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 fn usage_provider_http_command(
     provider: &mv_config::load::UsageProvider,
     curl: &Path,
 ) -> Result<Command, UsageProviderError> {
+    let url = provider.url.as_deref().ok_or(UsageProviderError::Parse)?;
     let mut command = Command::new(curl);
     // -q must be first: never let an ambient .curlrc enable verbose logging,
     // redirects, retries, or additional output files. No redirects are followed.
@@ -351,8 +382,14 @@ fn usage_provider_http_command(
         "--write-out",
         "\n%{http_code}",
         "--url",
-        provider.url.as_deref().ok_or(UsageProviderError::Parse)?,
+        url,
     ]);
+    // curl proxies even loopback http:// when http_proxy or ALL_PROXY is set,
+    // which would hand the unencrypted token to the proxy. Every other request
+    // keeps the user's proxy settings.
+    if plain_http_to_loopback(url) {
+        command.args(["--noproxy", "*"]);
+    }
     // The curl child needs the header only, not a second copy of its token in
     // the environment. Stderr is discarded even when curl fails noisily.
     if let Some(name) = &provider.auth_env {
@@ -1305,7 +1342,7 @@ pub const GROK_USAGE_TIMEOUT_OVERRIDE_ENV: &str = "MULTIVERSE_TEST_GROK_TIMEOUT_
 
 const GROK_MAX_AGE: time::Duration = time::Duration::hours(6);
 const GROK_USAGE_CMD_TIMEOUT: Duration = Duration::from_secs(2);
-const GROK_USAGE_STDOUT_LIMIT: u64 = 1 << 20;
+const GROK_USAGE_STDOUT_LIMIT: usize = 1 << 20;
 
 /// One parsed Grok seat-usage reading (before or after staleness filtering).
 #[derive(Debug, Clone, PartialEq)]
@@ -1636,8 +1673,8 @@ pub fn parse_grok_usage(
     (!usage.is_stale(now)).then_some(usage)
 }
 
-/// Run `<binary> usage --json` with a bounded timeout, killing only our own
-/// spawned child process if it exceeds `timeout`. Returns `Some(stdout)`
+/// Run `<binary> usage --json` with a bounded timeout, killing only the
+/// process group we spawned it in if it exceeds `timeout`. Returns `Some(stdout)`
 /// only on exit 0 with non-empty output.
 pub fn run_grok_usage_command(
     binary: &Path,
@@ -1655,40 +1692,20 @@ pub fn run_grok_usage_command(
             cmd.env(var, dir);
         }
     }
-    let spawned = cmd.spawn();
+    let spawned = GroupChild::spawn(&mut cmd);
     #[cfg(test)]
     if let Err(error) = &spawned {
         eprintln!("grok usage spawn failed for {}: {error}", binary.display());
     }
-    let mut child = spawned.ok()?;
-    let start = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(15));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
+    let limits = Limits {
+        stdout: Capture::First(GROK_USAGE_STDOUT_LIMIT),
+        ..Limits::within(timeout)
     };
-    if !status.success() {
+    let output = spawned.ok()?.finish(None, limits).ok()?.finished()?;
+    if !output.status.success() {
         return None;
     }
-    let mut stdout = String::new();
-    if let Some(pipe) = child.stdout.take() {
-        let _ = pipe
-            .take(GROK_USAGE_STDOUT_LIMIT)
-            .read_to_string(&mut stdout);
-    }
+    let stdout = String::from_utf8(output.stdout).ok()?;
     (!stdout.trim().is_empty()).then_some(stdout)
 }
 
@@ -2153,6 +2170,46 @@ cat stdin >&2
             fetch_usage_provider_with_curl(provider, curl)
         })
         .unwrap()
+    }
+
+    /// Card 20261225-b-9d4944: a loopback token never goes through a proxy.
+    #[test]
+    fn usage_provider_http_bypasses_proxies_only_for_plain_http_loopback() {
+        let mut provider = http_capacity_provider(Path::new("/unused"));
+        for (url, bypass) in [
+            ("http://127.0.0.1/capacity", true),
+            ("http://127.0.0.2/capacity", true),
+            ("http://127.255.255.254:8080?q=1", true),
+            ("http://[::1]/capacity", true),
+            ("http://[::1]:8080/capacity", true),
+            ("http://localhost", true),
+            ("http://LOCALHOST:8080/capacity", true),
+            ("https://example.invalid/capacity", false),
+            ("https://127.0.0.1/capacity", false),
+            ("https://[::1]:8443/capacity", false),
+            ("https://localhost/capacity", false),
+            ("http://example.invalid/capacity", false),
+            ("http://192.0.2.1/capacity", false),
+            ("http://[2001:db8::1]:8080/capacity", false),
+            ("http://localhost.example.invalid/", false),
+            ("http://127.0.0.1.example.invalid/", false),
+            ("http://example.invalid/?next=http://127.0.0.1/", false),
+        ] {
+            provider.url = Some(url.into());
+            let command = usage_provider_http_command(&provider, Path::new("curl")).unwrap();
+            let argv: Vec<&str> = command
+                .get_args()
+                .map(|arg| arg.to_str().unwrap())
+                .collect();
+            assert_eq!(argv[0], "-q", "{url}");
+            assert!(argv.windows(2).any(|pair| pair == ["--url", url]), "{url}");
+            assert_eq!(
+                argv.windows(2).any(|pair| pair == ["--noproxy", "*"]),
+                bypass,
+                "{url}: {argv:?}"
+            );
+            assert_eq!(argv.contains(&"--noproxy"), bypass, "{url}: {argv:?}");
+        }
     }
 
     /// Run the auth tests in a separate process so env auth and temporary
@@ -3291,6 +3348,52 @@ scale = "percent"
         // Just under the child's own 10s: only a kill at the 80ms timeout
         // returns this early, however loaded the host.
         assert!(start.elapsed() < Duration::from_secs(9));
+    }
+
+    /// Finding B19: output past a pipe buffer used to block the command
+    /// until its timeout, which lost the reading.
+    #[test]
+    fn run_grok_usage_command_drains_more_than_a_pipe_buffer() {
+        let dir = mv_core::test_support::private_tempdir();
+        let script = dir.path().join("fake-grok-chatty");
+        write_script(
+            &script,
+            "#!/bin/sh\nprintf '{\"left_pct\": 77}'\n\
+             dd if=/dev/zero bs=1024 count=512 2>/dev/null | tr '\\000' ' '\n",
+            0o755,
+        );
+        let out = run_grok_usage_command(&script, None, None, Duration::from_secs(60)).unwrap();
+        assert_eq!(out.trim_end(), r#"{"left_pct": 77}"#);
+        assert!(out.len() > 512 * 1024, "{} bytes", out.len());
+    }
+
+    /// Finding B19: a timeout used to kill only the direct child, leaving
+    /// what it had started running.
+    #[test]
+    fn usage_probe_timeouts_kill_what_the_child_started() {
+        let dir = mv_core::test_support::private_tempdir();
+        let script = dir.path().join("fake-provider");
+        write_script(
+            &script,
+            "#!/bin/sh\ncd \"$(dirname \"$0\")\" || exit 1\n\
+             (sleep 8; echo leaked > leaked) &\necho started > started\nwait\n",
+            0o755,
+        );
+        let marker = |name: &str| dir.path().join(name);
+        let assert_nothing_leaked = |what: &str| {
+            assert!(marker("started").exists(), "{what}: fixture never ran");
+            std::thread::sleep(Duration::from_secs(6));
+            assert!(!marker("leaked").exists(), "{what}: grandchild survived");
+            std::fs::remove_file(marker("started")).unwrap();
+        };
+
+        let timed_out = run_grok_usage_command(&script, None, None, Duration::from_secs(4));
+        assert_eq!(timed_out, None);
+        assert_nothing_leaked("grok");
+
+        let result = run_usage_provider_process(Command::new(&script), 4000, &[]);
+        assert!(matches!(result, Err(UsageProviderError::Timeout)));
+        assert_nothing_leaked("provider");
     }
 
     #[test]

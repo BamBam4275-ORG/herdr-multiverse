@@ -25,15 +25,14 @@ use std::fs::{self, File, OpenOptions};
 use std::hash::{Hash, Hasher};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::thread;
+use std::process::{Command, Output};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mv_config::load::{resolve_home_dir, ProjectMerge, SecretsScan};
 use mv_core::atomic::{fsync_dir, write_atomic, write_atomic_new, write_atomic_with_mode};
 use mv_core::lock::{self, LockGuard};
+use mv_core::proc::{self, Limits};
 use mv_core::redact::redact_text;
 
 use crate::tasks::is_failed_start;
@@ -50,9 +49,28 @@ pub enum WorktreeError {
     #[error("{0}")]
     Refused(String),
     #[error("git {args:?}: {message}")]
-    Git { args: Vec<String>, message: String },
+    Git {
+        args: Vec<String>,
+        message: String,
+        timed_out: bool,
+    },
     #[error(transparent)]
     Io(#[from] io::Error),
+}
+
+impl WorktreeError {
+    /// Whether `git` was stopped at its deadline. Such a call says nothing
+    /// about the repository, so a caller that reads any other failure as "no
+    /// repository" or "no branch" must not read this one that way.
+    pub fn timed_out(&self) -> bool {
+        matches!(
+            self,
+            Self::Git {
+                timed_out: true,
+                ..
+            }
+        )
+    }
 }
 
 type Result<T> = std::result::Result<T, WorktreeError>;
@@ -410,6 +428,7 @@ fn changed_paths(root: &Path, range: &str) -> Result<Vec<String>> {
         return Err(WorktreeError::Git {
             args: args.iter().map(|s| (*s).into()).collect(),
             message: String::from_utf8_lossy(&output.stderr).trim().into(),
+            timed_out: false,
         });
     }
     Ok(String::from_utf8_lossy(&output.stdout)
@@ -442,23 +461,20 @@ fn display_paths(paths: &[&str]) -> String {
 /// (one commit, not a diff).
 fn lane_base(project_root: &Path, task: &str, branch: &str) -> Result<String> {
     let base_ref = format!("refs/multiverse/base/{task}");
-    let base_recorded = git_output(
+    // A git that gave no answer is an error, not "no recorded base": the
+    // fallback puts a merged lane's base at its tip, which reads as no commits.
+    let base_recorded = quick_git_output(
         project_root,
         &["rev-parse", "--verify", "--quiet", &base_ref],
-        None,
-    )
-    .is_ok_and(|output| output.status.success());
-    if base_recorded {
-        Ok(
-            git(project_root, &["rev-parse", "--verify", &base_ref], None)?
-                .trim()
-                .to_string(),
-        )
+    )?
+    .status
+    .success();
+    let base = if base_recorded {
+        quick_git(project_root, &["rev-parse", "--verify", &base_ref])?
     } else {
-        Ok(git(project_root, &["merge-base", "HEAD", branch], None)?
-            .trim()
-            .to_string())
-    }
+        quick_git(project_root, &["merge-base", "HEAD", branch])?
+    };
+    Ok(base.trim().to_string())
 }
 
 /// Porcelain status of `lane_root`'s own working tree, trimmed — tells a
@@ -491,7 +507,7 @@ pub fn uncommitted_changes(lane_root: &Path) -> Option<String> {
 pub fn has_commits(project_root: &Path, task: &str) -> Result<bool> {
     let branch = branch_name(task)?;
     let base = lane_base(project_root, task, &branch)?;
-    let tip = git(project_root, &["rev-parse", "--verify", &branch], None)?
+    let tip = quick_git(project_root, &["rev-parse", "--verify", &branch])?
         .trim()
         .to_string();
     Ok(tip != base)
@@ -748,35 +764,89 @@ fn write_atomic_keeping_mode(path: &Path, contents: &[u8]) -> io::Result<()> {
     write_atomic_with_mode(path, contents, mode)
 }
 
+/// Deadline for one secrets scan: a lane's whole history, plus TruffleHog's
+/// own network checks. No lock is held while it runs.
+const SCANNER_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
 fn git_output(root: &Path, args: &[&str], input: Option<&str>) -> Result<Output> {
-    let mut command = Command::new("git");
-    command
-        .current_dir(root)
-        .args(args)
-        .stdin(if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = command.spawn()?;
-    if let Some(input) = input {
-        child
-            .stdin
-            .take()
-            .expect("piped stdin")
-            .write_all(input.as_bytes())?;
+    git_output_with("git", root, args, input, proc::git_timeout(args))
+}
+
+/// [`git_output`] with the `git` program and its deadline named, so a test
+/// can hang one without touching `PATH`. Many callers hold the worktree
+/// lock, so a `git` that never ends must become an error, not a wait.
+fn git_output_with(
+    program: &str,
+    root: &Path,
+    args: &[&str],
+    input: Option<&str>,
+    timeout: Duration,
+) -> Result<Output> {
+    let mut command = proc::git_command_at(program);
+    command.current_dir(root).args(args);
+    proc::run_bounded(
+        &mut command,
+        input.map(|input| input.as_bytes().to_vec()),
+        Limits::git(timeout),
+    )?
+    .finished()
+    .ok_or_else(|| WorktreeError::Git {
+        args: args.iter().map(|s| (*s).into()).collect(),
+        message: unfinished(timeout),
+        timed_out: true,
+    })
+}
+
+fn unfinished(timeout: Duration) -> String {
+    format!(
+        "did not finish within {}s and was stopped",
+        timeout.as_secs()
+    )
+}
+
+/// Deadline for a `git` query that only looks up a ref, a commit or the tree
+/// state. Dispatch makes these while it holds `dispatch.lock`, where
+/// [`proc::git_timeout`] would keep every other dispatch waiting too long.
+const QUICK_GIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+// Shortens [`QUICK_GIT_TIMEOUT`] on the calling test's own thread; see
+// `test_support::while_git_hangs`.
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static TEST_QUICK_GIT_TIMEOUT: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The deadline for one quick `git` query, shared with the ones `mv-cli`
+/// runs itself.
+pub fn quick_git_timeout() -> Duration {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(timeout) = TEST_QUICK_GIT_TIMEOUT.with(std::cell::Cell::get) {
+        return timeout;
     }
-    Ok(child.wait_with_output()?)
+    QUICK_GIT_TIMEOUT
+}
+
+/// [`git_output`] within [`quick_git_timeout`].
+fn quick_git_output(root: &Path, args: &[&str]) -> Result<Output> {
+    git_output_with("git", root, args, None, quick_git_timeout())
+}
+
+/// [`git`] within [`quick_git_timeout`].
+fn quick_git(root: &Path, args: &[&str]) -> Result<String> {
+    successful_stdout(args, quick_git_output(root, args)?)
 }
 
 fn git(root: &Path, args: &[&str], input: Option<&str>) -> Result<String> {
-    let output = git_output(root, args, input)?;
+    successful_stdout(args, git_output(root, args, input)?)
+}
+
+fn successful_stdout(args: &[&str], output: Output) -> Result<String> {
     if !output.status.success() {
         return Err(WorktreeError::Git {
             args: args.iter().map(|s| (*s).into()).collect(),
             message: String::from_utf8_lossy(&output.stderr).trim().into(),
+            timed_out: false,
         });
     }
     String::from_utf8(output.stdout)
@@ -844,20 +914,19 @@ fn conflicting_paths(root: &Path) -> Result<Vec<String>> {
 /// [`ScanError::Failed`], since this module cannot tell a real tool error
 /// from a findings exit code it was not told to expect. `fallback_config`
 /// pins Gitleaks' environment fallback to built-in rules; TruffleHog uses None.
+/// A scan still running at `timeout` is killed and [`ScanError::Failed`].
 fn run_scanner(
     cwd: &Path,
     program: &str,
     args: &[String],
     findings_code: i32,
     fallback_config: Option<&str>,
+    timeout: Duration,
 ) -> std::result::Result<Option<Vec<u8>>, ScanError> {
     let mut command = Command::new(program);
-    command
-        .args(args)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    command.args(args).current_dir(cwd);
+    // Both scanners read the history through their own `git`.
+    proc::clear_git_location(&mut command);
     if let Some(config) = fallback_config {
         // Gitleaks otherwise auto-loads environment or checkout configs even
         // without --config, which could replace the built-in rules.
@@ -865,8 +934,14 @@ fn run_scanner(
             .env_remove("GITLEAKS_CONFIG")
             .env("GITLEAKS_CONFIG_TOML", config);
     }
-    let output = match command.output() {
-        Ok(output) => output,
+    let output = match proc::run_bounded(&mut command, None, Limits::within(timeout)) {
+        Ok(output) => output.finished().ok_or_else(|| {
+            ScanError::Failed(format!(
+                "{program} {}: {}",
+                args.join(" "),
+                unfinished(timeout)
+            ))
+        })?,
         Err(e)
             if matches!(
                 e.kind(),
@@ -1561,8 +1636,7 @@ fn deep_prune_remove(path: &Path, root: &Path) -> Result<()> {
 }
 
 fn deep_prune_remove_at(parent: &std::os::fd::OwnedFd, name: &std::ffi::OsStr) -> io::Result<()> {
-    use rustix::fs::{openat, statat, unlinkat, AtFlags, Dir, FileType, Mode, OFlags};
-    use std::os::unix::ffi::OsStrExt;
+    use rustix::fs::{openat, statat, unlinkat, AtFlags, FileType, Mode, OFlags};
     let info = statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
     if FileType::from_raw_mode(info.st_mode) == FileType::Directory {
         let child = openat(
@@ -1571,28 +1645,113 @@ fn deep_prune_remove_at(parent: &std::os::fd::OwnedFd, name: &std::ffi::OsStr) -
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         )?;
-        for entry in Dir::read_from(&child)? {
-            let entry = entry?;
-            let name = entry.file_name().to_bytes();
-            if name != b"." && name != b".." {
-                deep_prune_remove_at(&child, std::ffi::OsStr::from_bytes(name))?;
-            }
-        }
-        unlinkat(parent, name, AtFlags::REMOVEDIR)?;
+        deep_prune_remove_opened(parent, name, &child)?;
     } else {
         unlinkat(parent, name, AtFlags::empty())?;
     }
     Ok(())
 }
 
+/// Empties the directory already open as `child`, then removes its `name`
+/// from `parent` with `rmdir` only: a file or symlink that has taken the
+/// name since the open is an error, never deleted.
+fn deep_prune_remove_opened(
+    parent: &std::os::fd::OwnedFd,
+    name: &std::ffi::OsStr,
+    child: &std::os::fd::OwnedFd,
+) -> io::Result<()> {
+    use rustix::fs::{unlinkat, AtFlags, Dir};
+    use std::os::unix::ffi::OsStrExt;
+    for entry in Dir::read_from(child)? {
+        let entry = entry?;
+        let name = entry.file_name().to_bytes();
+        if name != b"." && name != b".." {
+            deep_prune_remove_at(child, std::ffi::OsStr::from_bytes(name))?;
+        }
+    }
+    unlinkat(parent, name, AtFlags::REMOVEDIR)?;
+    Ok(())
+}
+
+/// [`deep_prune_newest_mtime`] of a directory already open, read through its
+/// handle so a swapped path cannot point the walk anywhere else.
+fn deep_prune_newest_mtime_at(directory: &std::os::fd::OwnedFd) -> io::Result<SystemTime> {
+    use rustix::fs::{openat, statat, AtFlags, Dir, FileType, Mode, OFlags};
+    let mut newest = File::from(directory.try_clone()?).metadata()?.modified()?;
+    for entry in Dir::read_from(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.to_bytes() == b"." || name.to_bytes() == b".." {
+            continue;
+        }
+        let info = statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        let modified = if FileType::from_raw_mode(info.st_mode) == FileType::Directory {
+            let child = openat(
+                directory,
+                name,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?;
+            deep_prune_newest_mtime_at(&child)?
+        } else {
+            // The integer types of these fields differ between platforms.
+            let seconds = u64::try_from(i128::from(info.st_mtime)).unwrap_or(0);
+            let nanos = u32::try_from(i128::from(info.st_mtime_nsec)).unwrap_or(0);
+            UNIX_EPOCH + Duration::new(seconds, nanos)
+        };
+        newest = newest.max(modified);
+    }
+    Ok(newest)
+}
+
+/// Which side of an open [`race_window`] stands on.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RaceWindow {
+    /// After the entry's lstat, before it is opened.
+    BeforeOpen,
+    /// After the entry is opened, before its handle is used.
+    AfterOpen,
+}
+
+/// What a test swaps in at one path, once, in one [`RaceWindow`].
+#[cfg(test)]
+struct RaceSwap {
+    window: RaceWindow,
+    path: PathBuf,
+    swap: Box<dyn FnOnce()>,
+}
+
+// A thread-local, as `LANE_CWD_PIDS` is, so parallel `#[test]` functions
+// never run each other's swap.
+#[cfg(test)]
+thread_local! {
+    static RACE_SWAP: std::cell::RefCell<Option<RaceSwap>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs this thread's [`RaceSwap`] if it is armed for `window` and `path`.
+#[cfg(test)]
+fn race_window(window: RaceWindow, path: &Path) {
+    let due = RACE_SWAP.with(|armed| {
+        armed
+            .borrow_mut()
+            .take_if(|swap| swap.window == window && swap.path == path)
+    });
+    if let Some(due) = due {
+        (due.swap)();
+    }
+}
+
 /// Removes every regenerable cache tree from the quarantine copy at `copy`,
-/// and nothing else: the directories (and symlinks, as links only) that
-/// [`rescue_skip`] calls `Regenerable`, the same list rescue skips. A
-/// regular file with a cache's name is not a cache tree, and rescue did not
-/// save it either, so it stays. Every step is relative to a directory handle
-/// opened without following symlinks, as in [`deep_prune_remove`]. One cache
-/// that cannot be removed does not stop the rest; the first error is
-/// returned.
+/// and nothing else: the directories that [`rescue_skip`] calls
+/// `Regenerable`, the same ones rescue skips. A regular file or symlink with
+/// a cache's name is not a cache tree, so it stays. Every step is relative
+/// to a directory handle opened without following symlinks, as in
+/// [`deep_prune_remove`], and a cache is emptied through the same handle that
+/// proved it is a directory: an entry swapped for a file or symlink after its
+/// lstat is left alone. One cache that cannot be removed does not stop the
+/// rest; the first error is returned.
 fn drop_quarantined_caches(copy: &Path) -> io::Result<()> {
     use rustix::fs::{open, Mode, OFlags};
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
@@ -1606,6 +1765,7 @@ fn drop_quarantined_caches_at(
     relative: &Path,
 ) -> io::Result<()> {
     use rustix::fs::{openat, statat, AtFlags, Dir, FileType, Mode, OFlags};
+    use rustix::io::Errno;
     use std::os::unix::ffi::OsStrExt;
     let mut names = Vec::new();
     for entry in Dir::read_from(directory)? {
@@ -1630,24 +1790,41 @@ fn drop_quarantined_caches_at(
                 continue;
             }
         };
+        if kind != FileType::Directory {
+            continue;
+        }
         let child = join_relative(relative, &name);
-        let result = match (rescue_skip(&name, &child), kind) {
-            (RescueSkip::Regenerable, FileType::Directory | FileType::Symlink) => {
-                newest = newest
-                    .zip(deep_prune_newest_mtime(&path.join(&name)))
-                    .map(|(a, b)| a.max(b));
-                dropped = true;
-                deep_prune_remove_at(directory, &name)
+        let regenerable = match rescue_skip(&name, &child, true) {
+            RescueSkip::Excluded => continue,
+            RescueSkip::Regenerable => true,
+            RescueSkip::None => false,
+        };
+        #[cfg(test)]
+        race_window(RaceWindow::BeforeOpen, &path.join(&name));
+        let opened = match openat(
+            directory,
+            name.as_os_str(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(opened) => opened,
+            // No longer a directory, so no longer a cache: leave it.
+            Err(Errno::NOTDIR | Errno::LOOP) => continue,
+            Err(error) => {
+                failed = failed.or(Some(io::Error::from(error)));
+                continue;
             }
-            (RescueSkip::None, FileType::Directory) => openat(
-                directory,
-                name.as_os_str(),
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(io::Error::from)
-            .and_then(|opened| drop_quarantined_caches_at(&opened, &path.join(&name), &child)),
-            _ => Ok(()),
+        };
+        #[cfg(test)]
+        race_window(RaceWindow::AfterOpen, &path.join(&name));
+        let result = if regenerable {
+            newest = newest
+                .zip(deep_prune_newest_mtime_at(&opened).ok())
+                .map(|(a, b)| a.max(b));
+            dropped = true;
+            deep_prune_remove_opened(directory, &name, &opened)
+        } else {
+            drop_quarantined_caches_at(&opened, &path.join(&name), &child)
         };
         if let Err(error) = result {
             failed = failed.or(Some(error));
@@ -3015,7 +3192,7 @@ impl Worktrees {
     /// happened to pass in.
     pub fn new(project: impl AsRef<Path>) -> Result<Self> {
         let project = fs::canonicalize(project)?;
-        let top = git(&project, &["rev-parse", "--show-toplevel"], None)?;
+        let top = quick_git(&project, &["rev-parse", "--show-toplevel"])?;
         if fs::canonicalize(top.trim())? != project {
             return Err(WorktreeError::Refused(
                 "expected the project repository root".into(),
@@ -3156,10 +3333,9 @@ impl Worktrees {
 
     fn owner_branch_exists(&self, branch: &str) -> Result<bool> {
         let full_ref = format!("refs/heads/{branch}");
-        let existing = git_output(
+        let existing = quick_git_output(
             &self.project,
             &["show-ref", "--verify", "--quiet", &full_ref],
-            None,
         )?;
         if existing.status.success() {
             return Ok(true);
@@ -3215,10 +3391,9 @@ impl Worktrees {
 
     fn tip(&self, task: &str) -> Result<String> {
         let branch = branch_name(task)?;
-        Ok(git(
+        Ok(quick_git(
             &self.project,
             &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
-            None,
         )?
         .trim()
         .into())
@@ -5287,7 +5462,9 @@ impl Worktrees {
         let merged = self
             .tip(&lane.task)
             .and_then(|tip| ancestor(&self.project, &tip))
-            .unwrap_or(true);
+            // No answer in time is not "nothing here": a human may delete
+            // the lane on this line's word.
+            .unwrap_or_else(|error| !error.timed_out());
         let holds = if merged
             && dirty.is_empty()
             && (allow_ignored || ignored.is_empty())
@@ -5537,6 +5714,7 @@ impl Worktrees {
             &args,
             1,
             Some("[extend]\nuseDefault = true\n"),
+            SCANNER_TIMEOUT,
         )
     }
 
@@ -5572,7 +5750,7 @@ impl Worktrees {
             "--fail".to_string(),
             "--json".to_string(),
         ];
-        run_scanner(&self.project, trufflehog, &args, 183, None)
+        run_scanner(&self.project, trufflehog, &args, 183, None, SCANNER_TIMEOUT)
             .map(|found| found.map(|raw| redact_trufflehog_output(&raw)))
     }
 
@@ -6086,15 +6264,15 @@ fn lane_pending_artifacts(project: &Path, lane: &Lane) -> usize {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let child = join_relative(relative, &name);
-            match rescue_skip(&name, &child) {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            match rescue_skip(&name, &child, file_type.is_dir()) {
                 RescueSkip::Excluded | RescueSkip::Regenerable => continue,
                 RescueSkip::None => {}
             }
             let src = entry.path();
             let dst = destination.join(&name);
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
             if file_type.is_dir() {
                 pending += count(&src, &dst, &child);
             } else if file_type.is_file() {
@@ -7167,11 +7345,11 @@ fn snapshot_state(root: &Path) -> Result<StateSnapshot> {
                 .strip_prefix(root)
                 .expect("snapshot root")
                 .to_path_buf();
-            match rescue_skip(&entry.file_name(), &relative) {
+            let kind = entry.file_type()?;
+            match rescue_skip(&entry.file_name(), &relative, kind.is_dir()) {
                 RescueSkip::Excluded | RescueSkip::Regenerable => continue,
                 RescueSkip::None => {}
             }
-            let kind = entry.file_type()?;
             if kind.is_dir() {
                 result.insert(relative, None);
                 collect(root, &path, result)?;
@@ -7223,43 +7401,57 @@ fn is_state_root_lock(name: &std::ffi::OsStr, relative: &Path) -> bool {
 /// `__pycache__`, `*.egg-info`, and the rest of the built-in list.
 /// Rescue skips these (never copies or follows them) rather than refusing
 /// the whole lane on the symlinks they contain (card `20261122-b-4961e4`).
-pub(crate) fn is_task_regenerable_cache(relative: &Path) -> bool {
+/// `is_dir` describes `relative` itself, as in [`is_regenerable_cache`];
+/// each of its ancestors is a directory already.
+pub(crate) fn is_task_regenerable_cache(relative: &Path, is_dir: bool) -> bool {
     let mut comps = relative.components();
     match (comps.next(), comps.next()) {
-        (Some(Component::Normal(tasks)), Some(Component::Normal(_id))) if tasks == "tasks" => comps
-            .any(|component| {
-                matches!(component, Component::Normal(name) if is_regenerable_cache_name(name))
-            }),
+        (Some(Component::Normal(tasks)), Some(Component::Normal(_id))) if tasks == "tasks" => {
+            let mut comps = comps.peekable();
+            while let Some(component) = comps.next() {
+                let is_dir = is_dir || comps.peek().is_some();
+                if matches!(component, Component::Normal(name) if is_regenerable_cache(name, is_dir))
+                {
+                    return true;
+                }
+            }
+            false
+        }
         _ => false,
     }
 }
 
-/// Basename of one regenerable cache directory: the same set the builder
-/// brief names (`venv`/`.venv`, `__pycache__`, `node_modules`,
-/// `*.egg-info`, `.pytest_cache`, `target`). Rescue applies it under
-/// `tasks/<id>/`; the unrescued-output walker applies it at any depth.
-pub(crate) fn is_regenerable_cache_name(name: &std::ffi::OsStr) -> bool {
-    name.to_str().is_some_and(|n| {
-        matches!(
-            n,
-            "venv" | ".venv" | "__pycache__" | "node_modules" | ".pytest_cache" | "target"
-        ) || n.ends_with(".egg-info")
-    })
+/// Whether an entry is one regenerable cache directory: a name from the set
+/// the builder brief names (`venv`/`.venv`, `__pycache__`, `node_modules`,
+/// `*.egg-info`, `.pytest_cache`, `target`) on a real directory. `is_dir`
+/// must come from an lstat, so a symlink is never a directory here: a
+/// regular file or symlink with one of these names is a writer's output like
+/// any other, and skipping it used to lose its only copy (card
+/// `20261225-b-dcfc47`). Rescue applies it under `tasks/<id>/`; the
+/// unrescued-output walker applies it at any depth.
+pub(crate) fn is_regenerable_cache(name: &std::ffi::OsStr, is_dir: bool) -> bool {
+    is_dir
+        && name.to_str().is_some_and(|n| {
+            matches!(
+                n,
+                "venv" | ".venv" | "__pycache__" | "node_modules" | ".pytest_cache" | "target"
+            ) || n.ends_with(".egg-info")
+        })
 }
 
 /// How [`check_copy`]/[`copy_without_overwrite`]/[`snapshot_state`] treat
-/// one directory entry, given its name and its path relative to the
-/// `.multiverse/` root.
+/// one directory entry, given its name, its path relative to the
+/// `.multiverse/` root, and whether an lstat calls it a directory.
 enum RescueSkip {
     None,
     Excluded,
     Regenerable,
 }
 
-fn rescue_skip(name: &std::ffi::OsStr, relative: &Path) -> RescueSkip {
+fn rescue_skip(name: &std::ffi::OsStr, relative: &Path, is_dir: bool) -> RescueSkip {
     if is_rescue_excluded(name) || is_state_root_lock(name, relative) {
         RescueSkip::Excluded
-    } else if is_task_regenerable_cache(relative) {
+    } else if is_task_regenerable_cache(relative, is_dir) {
         RescueSkip::Regenerable
     } else {
         RescueSkip::None
@@ -7371,13 +7563,13 @@ fn check_copy_from(source: &Path, destination: &Path, relative: &Path) -> Result
         let entry = entry?;
         let name = entry.file_name();
         let child = join_relative(relative, &name);
-        match rescue_skip(&name, &child) {
+        let meta = entry.file_type()?;
+        match rescue_skip(&name, &child, meta.is_dir()) {
             RescueSkip::Excluded | RescueSkip::Regenerable => continue,
             RescueSkip::None => {}
         }
         let src = entry.path();
         let dst = destination.join(&name);
-        let meta = entry.file_type()?;
         if meta.is_symlink() || (!meta.is_file() && !meta.is_dir()) {
             return Err(unsafe_state_artifact(&src, meta));
         }
@@ -7457,10 +7649,38 @@ fn unique_rescue_dest(path: &Path) -> Result<PathBuf> {
     )))
 }
 
+/// Opens a rescue source its caller's lstat called a file. A symlink swapped
+/// in since is refused, never followed, and so is anything else whose open
+/// handle is not a regular file; `NONBLOCK` keeps a FIFO from hanging the
+/// open.
+fn open_rescue_source(src: &Path) -> Result<File> {
+    use rustix::fs::{open, Mode, OFlags};
+    use rustix::io::Errno;
+    #[cfg(test)]
+    race_window(RaceWindow::BeforeOpen, src);
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = match open(src, flags, Mode::empty()) {
+        Ok(opened) => File::from(opened),
+        Err(Errno::LOOP) => {
+            let kind = fs::symlink_metadata(src)?.file_type();
+            return Err(unsafe_state_artifact(src, kind));
+        }
+        Err(error) => return Err(io::Error::from(error).into()),
+    };
+    #[cfg(test)]
+    race_window(RaceWindow::AfterOpen, src);
+    let kind = file.metadata()?.file_type();
+    if !kind.is_file() {
+        return Err(unsafe_state_artifact(src, kind));
+    }
+    Ok(file)
+}
+
 /// Copies `src` to a `dst` that does not exist yet. `dst` only ever appears
 /// complete ([`write_atomic_new`]): a crash or a full disk partway leaves no
 /// truncated artifact for a reader to trust, or for the next rescue to
-/// refuse as a conflict.
+/// refuse as a conflict. `src` is opened once ([`open_rescue_source`]) and
+/// every byte copied or compared comes from that handle.
 fn copy_rescue_file(
     src: &Path,
     dst: &Path,
@@ -7468,13 +7688,24 @@ fn copy_rescue_file(
     relative: &Path,
     copied: &mut Vec<PathBuf>,
 ) -> Result<()> {
-    let mut input = File::open(src)?;
+    copy_opened_rescue_file(&mut open_rescue_source(src)?, dst, name, relative, copied)
+}
+
+fn copy_opened_rescue_file(
+    input: &mut File,
+    dst: &Path,
+    name: &std::ffi::OsStr,
+    relative: &Path,
+    copied: &mut Vec<PathBuf>,
+) -> Result<()> {
+    use std::io::Seek;
+    input.rewind()?;
     let written: io::Result<()> = match fs::symlink_metadata(dst) {
         // Already there, usually from the rescue just before a removal:
         // skip the copy the final no-overwrite move would only refuse.
         Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => write_atomic_new(dst, |output| {
-            io::copy(&mut input, output)?;
+            io::copy(input, output)?;
             let meta = input.metadata()?;
             output.set_times(
                 std::fs::FileTimes::new()
@@ -7490,7 +7721,10 @@ fn copy_rescue_file(
             Ok(())
         }
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            if fs::read(src)? == fs::read(dst)? {
+            let mut bytes = Vec::new();
+            input.rewind()?;
+            input.read_to_end(&mut bytes)?;
+            if bytes == fs::read(dst)? {
                 return Ok(());
             }
             if !allows_rescue_suffix(name, relative) {
@@ -7500,7 +7734,7 @@ fn copy_rescue_file(
             if dest == dst {
                 return Err(WorktreeError::Refused("rescue conflict".into()));
             }
-            copy_rescue_file(src, &dest, name, relative, copied)
+            copy_opened_rescue_file(input, &dest, name, relative, copied)
         }
         Err(e) => Err(e.into()),
     }
@@ -7533,7 +7767,8 @@ fn copy_without_overwrite_from(
         let name = entry.file_name();
         let child = join_relative(relative, &name);
         let src = entry.path();
-        match rescue_skip(&name, &child) {
+        let is_dir = entry.file_type()?.is_dir();
+        match rescue_skip(&name, &child, is_dir) {
             RescueSkip::Excluded => continue,
             RescueSkip::Regenerable => {
                 skipped.push(src);
@@ -7542,7 +7777,7 @@ fn copy_without_overwrite_from(
             RescueSkip::None => {}
         }
         let dst = destination.join(&name);
-        if entry.file_type()?.is_dir() {
+        if is_dir {
             let nested = copy_without_overwrite_from(&src, &dst, &child)?;
             copied.extend(nested.copied);
             skipped.extend(nested.skipped);
@@ -7575,7 +7810,8 @@ fn would_copy_without_overwrite_from(
         let name = entry.file_name();
         let child = join_relative(relative, &name);
         let src = entry.path();
-        match rescue_skip(&name, &child) {
+        let is_dir = entry.file_type()?.is_dir();
+        match rescue_skip(&name, &child, is_dir) {
             RescueSkip::Excluded => continue,
             RescueSkip::Regenerable => {
                 skipped.push(src);
@@ -7584,7 +7820,7 @@ fn would_copy_without_overwrite_from(
             RescueSkip::None => {}
         }
         let dst = destination.join(&name);
-        if entry.file_type()?.is_dir() {
+        if is_dir {
             let nested = would_copy_without_overwrite_from(&src, &dst, &child)?;
             copied.extend(nested.copied);
             skipped.extend(nested.skipped);
@@ -7649,10 +7885,6 @@ fn cwd_lsof_timeout(base: Duration, pids: usize) -> Duration {
     per_pid.clamp(base, CWD_LSOF_MAX_TIMEOUT.max(base))
 }
 
-/// How often [`run_with_deadline`] polls the child. Matches `mv_herdr::run`'s
-/// 5ms poll so a sub-30ms test deadline is observed promptly.
-const CWD_PROBE_POLL: Duration = Duration::from_millis(5);
-
 /// A subprocess [`run_with_deadline`] either reaped, or killed because its
 /// bound elapsed. `TimedOut.pid` is the direct child, already sent SIGKILL
 /// (process group) and `wait`ed, so a caller can assert it is gone.
@@ -7666,77 +7898,15 @@ enum DeadlineRun {
     },
 }
 
-/// Spawn `command`, poll `try_wait` until it exits or `timeout` elapses,
-/// and kill the child's process group on expiry so a hung `lsof`/`ps`
-/// cannot hold a lock forever. Synchronous — no async runtime. Stdout and
-/// stderr are drained on their own threads so a chatty child cannot
-/// deadlock on a full pipe while this thread only polls for exit.
+/// Run `command` through the shared [`proc::run_bounded`], so a hung
+/// `lsof`/`ps`, or a helper it left holding the pipe, cannot hold a lock
+/// forever.
 fn run_with_deadline(command: &mut Command, timeout: Duration) -> io::Result<DeadlineRun> {
-    command.stdin(Stdio::null());
-    command.stdout(Stdio::piped());
-    command.stderr(Stdio::piped());
-    // Own process group so a timeout can kill grandchildren (`lsof` that
-    // exec'd a helper, or a test stub that `sleep`s) without signalling
-    // this process's group.
-    let _ = command.process_group(0);
-
-    let mut child = command.spawn()?;
-    let pid = child.id();
-    let mut stdout_pipe = child.stdout.take().expect("piped stdout");
-    let mut stderr_pipe = child.stderr.take().expect("piped stderr");
-    let stdout_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout_pipe.read_to_end(&mut buf);
-        buf
-    });
-    let stderr_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stderr_pipe.read_to_end(&mut buf);
-        buf
-    });
-
-    let start = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    kill_and_reap(&mut child);
-                    break None;
-                }
-                thread::sleep(CWD_PROBE_POLL);
-            }
-            Err(_) => {
-                if start.elapsed() >= timeout {
-                    kill_and_reap(&mut child);
-                    break None;
-                }
-                break child.wait().ok();
-            }
-        }
-    };
-
-    let stdout = stdout_handle.join().unwrap_or_default();
-    let stderr = stderr_handle.join().unwrap_or_default();
-    match status {
-        Some(status) => Ok(DeadlineRun::Finished(Output {
-            status,
-            stdout,
-            stderr,
-        })),
-        None => Ok(DeadlineRun::TimedOut { pid }),
-    }
-}
-
-/// Kill the child's process group (the child is started with
-/// `process_group(0)`, so its pgid equals its pid) then reap it. Killing
-/// only the direct child leaves a `sleep`/helper grandchild running after
-/// a timeout; waiting after the group kill is what prevents a zombie.
-fn kill_and_reap(child: &mut std::process::Child) {
-    if mv_core::proc::kill_own_group(child).is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
+    let output = proc::run_bounded(command, None, Limits::within(timeout))?;
+    let pid = output.pid;
+    Ok(output
+        .finished()
+        .map_or(DeadlineRun::TimedOut { pid }, DeadlineRun::Finished))
 }
 
 /// Map a probe subprocess's I/O error: a deadline is unknown (keep/refuse
@@ -8367,8 +8537,8 @@ fn process_command(pid: u32) -> String {
 /// release build never contains it.
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support {
-    use std::os::unix::fs::MetadataExt;
-    use std::path::Path;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::time::{Duration, Instant};
 
@@ -8395,6 +8565,71 @@ pub mod test_support {
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null");
         command
+    }
+
+    /// Set in the child [`rerun_with_hangable_git`] starts: the directory
+    /// holding its fake `git`.
+    const HANGABLE_GIT_ENV: &str = "MV_TEST_HANGABLE_GIT";
+
+    /// The fake `git`'s directory in a [`rerun_with_hangable_git`] child,
+    /// `None` in the test process that has to start one.
+    pub fn hangable_git_dir() -> Option<PathBuf> {
+        std::env::var_os(HANGABLE_GIT_ENV).map(PathBuf::from)
+    }
+
+    /// Runs `test`, a full test name, alone in a child copy of this test
+    /// binary whose `PATH` starts with a `git` written into `dir`. It hands
+    /// every call to the real one until [`while_git_hangs`] says otherwise.
+    /// A child, because `PATH` is process-wide and parallel tests run git.
+    pub fn rerun_with_hangable_git(test: &str, dir: &Path) {
+        let git = dir.join("git");
+        std::fs::write(
+            &git,
+            "#!/bin/sh\n\
+             if [ -e \"$0.hang\" ]; then\n\
+             pattern=$(cat \"$0.hang\")\n\
+             case \"$*\" in $pattern) exec sleep 120 ;; esac\n\
+             fi\n\
+             PATH=\"$MV_TEST_REAL_PATH\"\n\
+             export PATH\n\
+             exec git \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let real_path = std::env::var("PATH").unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([test, "--exact", "--nocapture", "--test-threads=1"])
+            .env(HANGABLE_GIT_ENV, dir)
+            .env("PATH", format!("{}:{real_path}", dir.display()))
+            .env("MV_TEST_REAL_PATH", &real_path)
+            .env("HERDR_BIN_PATH", "/usr/bin/false")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "child failed\nstdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// Runs `call` while the fake `git` in `dir` never answers a call whose
+    /// arguments match the shell `pattern`, with this thread's quick-query
+    /// deadline cut to half a second. Fails if `call` waited for that `git`.
+    pub fn while_git_hangs<T>(dir: &Path, pattern: &str, call: impl FnOnce() -> T) -> T {
+        let hang = dir.join("git.hang");
+        std::fs::write(&hang, pattern).unwrap();
+        super::TEST_QUICK_GIT_TIMEOUT.with(|slot| slot.set(Some(Duration::from_millis(500))));
+        let started = Instant::now();
+        let answer = call();
+        let elapsed = started.elapsed();
+        super::TEST_QUICK_GIT_TIMEOUT.with(|slot| slot.set(None));
+        std::fs::remove_file(&hang).unwrap();
+        assert!(
+            elapsed < Duration::from_secs(60),
+            "`git {pattern}` held its caller for {elapsed:?}"
+        );
+        answer
     }
 
     /// How many descriptors this process holds open on the file at `path`,
@@ -8444,6 +8679,7 @@ mod process_inspection;
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::thread;
     use std::time::Duration;
 
     pub(crate) struct TempRepo(pub PathBuf);
@@ -12908,6 +13144,201 @@ pub(crate) mod tests {
         }
     }
 
+    /// Finding A10: `lsof` answers and exits while a helper it started still
+    /// holds its stdout. The deadline bounds that wait too.
+    #[test]
+    fn run_with_deadline_does_not_wait_for_a_leftover_pipe_holder() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "sleep 60 & echo answered"]);
+        let started = Instant::now();
+        match run_with_deadline(&mut command, Duration::from_secs(5)).unwrap() {
+            DeadlineRun::Finished(output) => assert_eq!(output.stdout, b"answered\n"),
+            DeadlineRun::TimedOut { pid } => panic!("sh itself exited in time, pid {pid}"),
+        }
+        assert!(started.elapsed() < Duration::from_secs(50));
+    }
+
+    /// Finding A9: a stuck `git` used to be waited for without end, usually
+    /// under the worktree lock.
+    #[test]
+    fn a_git_that_never_finishes_is_an_error_at_its_deadline() {
+        let started = Instant::now();
+        let error = git_output_with(
+            "/bin/sh",
+            Path::new("/"),
+            &["-c", "sleep 60"],
+            None,
+            Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(50));
+        assert!(matches!(error, WorktreeError::Git { .. }), "{error:?}");
+        assert!(
+            error.to_string().contains("did not finish within 1s"),
+            "{error}"
+        );
+    }
+
+    /// Card `20261225-b-e294eb`: dispatch asks these under `dispatch.lock`.
+    /// Each must give up at the quick deadline, and none may turn "no answer"
+    /// into "no branch", "no commits" or "nothing here".
+    #[test]
+    fn a_hung_quick_git_query_is_an_error_and_never_an_answer() {
+        assert_eq!(quick_git_timeout(), Duration::from_secs(30));
+        let Some(fake) = test_support::hangable_git_dir() else {
+            let dir = mv_core::test_support::private_tempdir();
+            test_support::rerun_with_hangable_git(
+                "worktrees::tests::a_hung_quick_git_query_is_an_error_and_never_an_answer",
+                dir.path(),
+            );
+            return;
+        };
+        let repo = TempRepo::new();
+        let store = repo.store();
+        let task = "20261101-fixer-abcdef";
+        let lane = store.create(task, "HEAD").unwrap();
+        fs::write(lane.path.join("work.rs"), "done\n").unwrap();
+        git(&lane.path, &["add", "."], None).unwrap();
+        git(&lane.path, &["commit", "-m", "work"], None).unwrap();
+        // Merged, so `merge-base HEAD <branch>` is the lane's own tip and a
+        // wrong fallback to it would read as "no commits".
+        repo.fixture_git(&["merge", "--no-ff", "-m", "land", &lane.branch]);
+        assert!(has_commits(&repo.0, task).unwrap());
+
+        let timed_out = |pattern: &str, call: &dyn Fn() -> Option<WorktreeError>| {
+            let error = test_support::while_git_hangs(&fake, pattern, call)
+                .unwrap_or_else(|| panic!("`git {pattern}` hung and still gave an answer"));
+            assert!(error.timed_out(), "{pattern}: {error}");
+        };
+        timed_out("rev-parse --show-toplevel", &|| {
+            Worktrees::new(&repo.0).err()
+        });
+        timed_out("show-ref --verify *", &|| store.branch_exists(task).err());
+        for pattern in [
+            "rev-parse --verify --quiet refs/multiverse/base/*",
+            "rev-parse --verify refs/multiverse/base/*",
+            "rev-parse --verify multiverse/*",
+        ] {
+            timed_out(pattern, &|| has_commits(&repo.0, task).err());
+        }
+        timed_out("rev-parse --verify refs/heads/*", &|| {
+            store.reclaim(task).err()
+        });
+
+        let summary = || store.lane_summary(&lane, false, &[]);
+        assert_eq!(summary(), "[clean]  holds nothing");
+        assert_eq!(
+            test_support::while_git_hangs(&fake, "rev-parse --verify refs/heads/*", summary),
+            "[clean]  holds work"
+        );
+
+        // Without a recorded base the fallback is asked, and bounded too.
+        repo.fixture_git(&["update-ref", "-d", &format!("refs/multiverse/base/{task}")]);
+        timed_out("merge-base HEAD *", &|| has_commits(&repo.0, task).err());
+        assert!(store.branch_exists(task).unwrap());
+    }
+
+    /// Finding A9: a scan cut off at its deadline has not passed.
+    #[test]
+    fn a_scanner_that_never_finishes_fails_the_scan() {
+        let started = Instant::now();
+        let result = run_scanner(
+            Path::new("/"),
+            "/bin/sh",
+            &["-c".to_string(), "sleep 60".to_string()],
+            1,
+            None,
+            Duration::from_secs(1),
+        );
+        assert!(started.elapsed() < Duration::from_secs(50));
+        match result {
+            Err(ScanError::Failed(message)) => {
+                assert!(message.contains("did not finish within 1s"), "{message}");
+            }
+            Err(ScanError::Missing) => panic!("/bin/sh is not missing"),
+            Ok(found) => panic!("an unfinished scan passed: {found:?}"),
+        }
+    }
+
+    /// Finding A8: started from another repository's hook, every module's
+    /// `git` must still act on the project it was given. The environment is
+    /// process-wide, so the assertions run in a child test process.
+    #[test]
+    fn an_inherited_git_dir_never_redirects_a_git_call() {
+        const PROJECT: &str = "MV_TEST_GIT_DIR_PROJECT";
+        let Some(project) = std::env::var_os(PROJECT) else {
+            let project = TempRepo::new();
+            let other = TempRepo::with_initial_branch("other");
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "worktrees::tests::an_inherited_git_dir_never_redirects_a_git_call",
+                    "--nocapture",
+                ])
+                .env(PROJECT, &project.0)
+                .env("GIT_DIR", other.0.join(".git"))
+                .env("GIT_WORK_TREE", &other.0)
+                .env("GIT_INDEX_FILE", other.0.join(".git/index"))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+        let project = PathBuf::from(project);
+        let branch = ["symbolic-ref", "--short", "HEAD"];
+        assert_eq!(git(&project, &branch, None).unwrap().trim(), "main");
+        assert_eq!(
+            crate::tasks::git_stdout(&project, &branch)
+                .as_deref()
+                .map(str::trim),
+            Some("main")
+        );
+        assert_eq!(
+            crate::github_freshness::git(&project, &branch, Duration::from_secs(60))
+                .as_deref()
+                .map(str::trim),
+            Ok("main")
+        );
+        let scan = ["-c", "git symbolic-ref --short HEAD; exit 1"].map(String::from);
+        match run_scanner(&project, "/bin/sh", &scan, 1, None, Duration::from_secs(60)) {
+            Ok(Some(found)) => assert_eq!(found, b"main\n"),
+            Ok(None) => panic!("the scanner stand-in exits 1"),
+            Err(ScanError::Missing) => panic!("/bin/sh is not missing"),
+            Err(ScanError::Failed(message)) => panic!("{message}"),
+        }
+    }
+
+    /// Finding A8: no production `git` call in this crate may skip the shared
+    /// builder that drops an inherited repository location.
+    #[test]
+    fn every_git_call_in_this_crate_uses_the_shared_builder() {
+        let raw = format!("Command::new({:?})", "git");
+        for (name, source) in [
+            ("worktrees.rs", include_str!("worktrees.rs")),
+            ("tasks.rs", include_str!("tasks.rs")),
+            ("scratch.rs", include_str!("scratch.rs")),
+            ("github_freshness.rs", include_str!("github_freshness.rs")),
+        ] {
+            // Fixtures start at the first test-only module.
+            let end = ["\nmod tests {", "\npub mod test_support {"]
+                .iter()
+                .filter_map(|module| source.find(module))
+                .min()
+                .unwrap_or_else(|| panic!("{name} has no test module"));
+            let production = &source[..end];
+            assert!(
+                production.contains("proc::git_command"),
+                "{name}: the scan no longer reaches its git calls"
+            );
+            assert!(!production.contains(&raw), "{name} calls git directly");
+        }
+    }
+
     /// Direct child of a 5s `sleep` is killed at a 30ms deadline and
     /// reaped (not a zombie). Reverting the kill leaves the pid alive;
     /// reverting the deadline lets `sleep 5` finish and this asserts
@@ -13584,8 +14015,7 @@ pub(crate) mod tests {
         fs::write(task.join("work/note.md"), "note\n").unwrap();
         let large = "finding\n".repeat(256 * 1024);
         fs::write(task.join("result.md"), &large).unwrap();
-        // A file, not a cache tree: rescue skips it by name, so this copy is
-        // the only one left.
+        // A file, not a cache tree, so neither rescue nor the drop skips it.
         fs::write(task.join("target"), "a plain file\n").unwrap();
 
         let outcomes = store
@@ -13622,14 +14052,15 @@ pub(crate) mod tests {
         );
         assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
 
-        // Fresh and holding unsaved files, so `--deep` still keeps the copy.
+        // Fresh and holding an unsaved `.gitignore`, so `--deep` still keeps
+        // the copy.
         let outcomes = store.prune_quarantine(false).unwrap();
         assert!(matches!(&outcomes[0], QuarantineOutcome::Kept { .. }));
         assert!(kept.join("target").is_file());
     }
 
     #[test]
-    fn quarantined_cache_symlink_is_unlinked_and_its_target_survives() {
+    fn quarantined_symlink_with_a_cache_name_is_kept_and_never_followed() {
         use std::os::unix::fs::symlink;
         let temp = mv_core::test_support::private_tempdir();
         let outside = temp.path().join("outside");
@@ -13640,7 +14071,8 @@ pub(crate) mod tests {
         fs::create_dir_all(&task).unwrap();
         symlink(&outside, task.join("venv")).unwrap();
         symlink(temp.path().join("missing"), task.join(".venv")).unwrap();
-        // Not named like a cache: neither removed nor walked into.
+        fs::create_dir(task.join("target")).unwrap();
+        // Any other name: neither removed nor walked into either.
         symlink(&outside, task.join("linked")).unwrap();
         // Outside `tasks/<id>/`, and inside an excluded `input/`, the names
         // are not caches.
@@ -13649,8 +14081,12 @@ pub(crate) mod tests {
 
         drop_quarantined_caches(&copy).unwrap();
 
-        assert!(fs::symlink_metadata(task.join("venv")).is_err());
-        assert!(fs::symlink_metadata(task.join(".venv")).is_err());
+        assert!(!task.join("target").exists());
+        assert_eq!(fs::read_link(task.join("venv")).unwrap(), outside);
+        assert_eq!(
+            fs::read_link(task.join(".venv")).unwrap(),
+            temp.path().join("missing")
+        );
         assert_eq!(fs::read_link(task.join("linked")).unwrap(), outside);
         assert_eq!(
             fs::read_to_string(outside.join("node_modules/index.js")).unwrap(),
@@ -13658,6 +14094,121 @@ pub(crate) mod tests {
         );
         assert!(copy.join("target").is_dir());
         assert!(task.join("input/node_modules").is_dir());
+    }
+
+    /// Card `20261225-b-dcfc47`: rescue used to skip a regular file by its
+    /// cache name, and `--deep` then deleted the only copy with the
+    /// quarantine.
+    #[test]
+    fn files_with_cache_names_are_rescued_and_survive_deep() {
+        let temp = mv_core::test_support::private_tempdir();
+        let project = temp.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let repo = TempRepo::init(project, "main");
+        let store = repo.store();
+        let lane = store.create("owner", "HEAD").unwrap();
+        let task = lane.path.join(".multiverse/tasks/owner");
+        fs::create_dir_all(task.join("work/target/debug")).unwrap();
+        fs::write(task.join("work/target/debug/out"), "built\n").unwrap();
+        let files = [
+            ("status", "done\n"),
+            ("result.md", "findings\n"),
+            ("target", "a plain file\n"),
+            ("notes.egg-info", "notes\n"),
+        ];
+        for (file, text) in files {
+            fs::write(task.join(file), text).unwrap();
+        }
+
+        assert_eq!(lane_pending_artifacts(&repo.0, &lane), files.len());
+        let preview = store.rescue("owner", true).unwrap();
+        let report = store.rescue("owner", false).unwrap();
+        let rescued = repo.0.join(".multiverse/tasks/owner");
+        for (file, _) in files {
+            let path = rescued.join(file);
+            assert!(preview.copied.contains(&path), "{file}: {preview:?}");
+            assert!(report.copied.contains(&path), "{file}: {report:?}");
+        }
+        assert_eq!(report.skipped, [task.join("work/target")]);
+        assert_eq!(preview.skipped, report.skipped);
+        assert!(!rescued.join("work/target").exists());
+        assert_eq!(lane_pending_artifacts(&repo.0, &lane), 0);
+
+        let outcomes = store
+            .prune(&mut Observer::idle(), true, false, &[])
+            .unwrap();
+        let PruneOutcome::Removed {
+            retained_state: Some(retained),
+            ..
+        } = &outcomes[0]
+        else {
+            panic!("{outcomes:?}")
+        };
+        assert!(!retained.join("tasks/owner/work/target").exists());
+
+        // A copy an older version made holds the only copy of both files.
+        for file in ["target", "notes.egg-info"] {
+            fs::remove_file(rescued.join(file)).unwrap();
+        }
+        quarantine_old(retained);
+        let outcomes = store.prune_quarantine(false).unwrap();
+        assert!(
+            matches!(&outcomes[0], QuarantineOutcome::Removed { .. }),
+            "{outcomes:?}"
+        );
+        assert!(!retained.exists());
+        quarantine_old(&rescued);
+        store.deep_prune(&[], false, &mut Vec::new()).unwrap();
+        for (file, text) in files {
+            assert_eq!(
+                fs::read_to_string(rescued.join(file)).unwrap(),
+                text,
+                "{file}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_symlink_with_a_cache_name_refuses_rescue_and_keeps_the_lane() {
+        let temp = mv_core::test_support::private_tempdir();
+        let project = temp.path().join("project");
+        let outside = temp.path().join("outside");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("keep.txt"), "outside\n").unwrap();
+        let repo = TempRepo::init(project, "main");
+        let store = repo.store();
+        let lane = store.create("owner", "HEAD").unwrap();
+        let task = lane.path.join(".multiverse/tasks/owner");
+        fs::create_dir_all(&task).unwrap();
+        fs::write(task.join("status"), "done\n").unwrap();
+        let link = task.join("target");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        for dry_run in [true, false] {
+            let error = store.rescue("owner", dry_run).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("symlink at {}", link.display())),
+                "{error}"
+            );
+        }
+        assert!(snapshot_state(&lane.path.join(".multiverse")).is_err());
+        let outcomes = store
+            .prune(&mut Observer::idle(), true, false, &[])
+            .unwrap();
+        assert!(
+            matches!(&outcomes[0], PruneOutcome::Kept { .. }),
+            "{outcomes:?}"
+        );
+
+        assert_eq!(fs::read_link(&link).unwrap(), outside);
+        let rescued = repo.0.join(".multiverse/tasks/owner/target");
+        assert!(fs::symlink_metadata(rescued).is_err());
+        assert_eq!(
+            fs::read_to_string(outside.join("keep.txt")).unwrap(),
+            "outside\n"
+        );
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
     }
 
     /// Deleting an entry touches its parent directory, which would restart
@@ -13716,10 +14267,171 @@ pub(crate) mod tests {
         assert_ne!(snapshot_state(&state).unwrap(), before);
     }
 
-    /// A directory opens but fails on its first read, so it stands in for a
-    /// copy that dies after the destination would have been created.
+    /// Arms `swap` to run once at `path` in `window`, runs `body`, and checks
+    /// that the swap really happened.
+    fn with_race_swap<T>(
+        window: RaceWindow,
+        path: &Path,
+        swap: impl FnOnce() + 'static,
+        body: impl FnOnce() -> T,
+    ) -> T {
+        let armed = RaceSwap {
+            window,
+            path: path.to_path_buf(),
+            swap: Box::new(swap),
+        };
+        RACE_SWAP.with(|slot| *slot.borrow_mut() = Some(armed));
+        let result = body();
+        let unused = RACE_SWAP.with(|slot| slot.borrow_mut().take());
+        assert!(unused.is_none(), "{window:?} never reached for {path:?}");
+        result
+    }
+
+    /// Card `20261225-b-dcfc47`: the drop used to lstat a cache twice and
+    /// unlink whatever was no longer a directory the second time.
     #[test]
-    fn a_rescue_copy_that_fails_partway_leaves_nothing_and_a_retry_succeeds() {
+    fn an_entry_swapped_in_for_a_quarantined_cache_is_never_deleted() {
+        for window in [RaceWindow::BeforeOpen, RaceWindow::AfterOpen] {
+            for link in [false, true] {
+                let temp = mv_core::test_support::private_tempdir();
+                let outside = temp.path().join("outside");
+                fs::create_dir(&outside).unwrap();
+                fs::write(outside.join("keep.txt"), "outside\n").unwrap();
+                let copy = temp.path().join("copy");
+                let task = copy.join("tasks/owner");
+                let cache = task.join("venv");
+                fs::create_dir_all(&cache).unwrap();
+                fs::write(cache.join("pyvenv.cfg"), "home\n").unwrap();
+                fs::create_dir(task.join("node_modules")).unwrap();
+                let moved = temp.path().join("moved");
+
+                let swap = {
+                    let (cache, moved, outside) = (cache.clone(), moved.clone(), outside.clone());
+                    move || {
+                        fs::rename(&cache, &moved).unwrap();
+                        if link {
+                            std::os::unix::fs::symlink(&outside, &cache).unwrap();
+                        } else {
+                            fs::write(&cache, "only copy\n").unwrap();
+                        }
+                    }
+                };
+                let result =
+                    with_race_swap(window, &cache, swap, || drop_quarantined_caches(&copy));
+
+                let case = format!("{window:?}, link: {link}, {result:?}");
+                if link {
+                    assert_eq!(fs::read_link(&cache).unwrap(), outside, "{case}");
+                } else {
+                    assert_eq!(fs::read_to_string(&cache).unwrap(), "only copy\n", "{case}");
+                }
+                // Before the open there is no cache left to drop; after it,
+                // only the opened directory is emptied and its `rmdir` fails.
+                let before_open = window == RaceWindow::BeforeOpen;
+                assert_eq!(result.is_ok(), before_open, "{case}");
+                assert_eq!(moved.join("pyvenv.cfg").exists(), before_open, "{case}");
+                assert!(!task.join("node_modules").exists(), "{case}");
+                assert_eq!(
+                    fs::read_to_string(outside.join("keep.txt")).unwrap(),
+                    "outside\n",
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    /// Card `20261225-b-dcfc47`: rescue used to follow a symlink that
+    /// replaced a file after the pre-check.
+    #[test]
+    fn a_symlink_swapped_in_before_the_rescue_open_is_refused() {
+        let temp = mv_core::test_support::private_tempdir();
+        let secret = temp.path().join("secret");
+        fs::write(&secret, "outside\n").unwrap();
+        let state = temp.path().join("state");
+        let src = state.join("tasks/owner/target");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        fs::write(&src, "a plain file\n").unwrap();
+        let project = temp.path().join("project");
+
+        let swap = {
+            let (src, secret) = (src.clone(), secret.clone());
+            move || {
+                fs::remove_file(&src).unwrap();
+                std::os::unix::fs::symlink(&secret, &src).unwrap();
+            }
+        };
+        let error = with_race_swap(RaceWindow::BeforeOpen, &src, swap, || {
+            copy_without_overwrite(&state, &project)
+        })
+        .unwrap_err()
+        .to_string();
+
+        assert!(
+            error.contains(&format!("symlink at {}", src.display())),
+            "{error}"
+        );
+        assert_eq!(fs::read_link(&src).unwrap(), secret);
+        assert_eq!(
+            fs::read_dir(project.join("tasks/owner")).unwrap().count(),
+            0,
+            "nothing may be copied through the symlink"
+        );
+    }
+
+    /// Once the source is open, a symlink swapped in at its path is not read
+    /// for a fresh copy, for the comparison with an existing target, or for
+    /// the suffixed copy of a diagnostic capture.
+    #[test]
+    fn a_symlink_swapped_in_after_the_rescue_open_is_never_read() {
+        let name = std::ffi::OsStr::new("failed-start-pane.txt");
+        let relative = Path::new("tasks/owner/failed-start-pane.txt");
+        for (existing, written) in [
+            (None, Some("failed-start-pane.txt")),
+            (Some("findings\n"), None),
+            (Some("other\n"), Some("failed-start-pane-2.txt")),
+        ] {
+            let temp = mv_core::test_support::private_tempdir();
+            let secret = temp.path().join("secret");
+            fs::write(&secret, "outside\n").unwrap();
+            let src = temp.path().join("source.txt");
+            fs::write(&src, "findings\n").unwrap();
+            let project = temp.path().join("project");
+            fs::create_dir(&project).unwrap();
+            let dst = project.join(name);
+            if let Some(text) = existing {
+                fs::write(&dst, text).unwrap();
+            }
+
+            let swap = {
+                let (src, secret) = (src.clone(), secret.clone());
+                move || {
+                    fs::remove_file(&src).unwrap();
+                    std::os::unix::fs::symlink(&secret, &src).unwrap();
+                }
+            };
+            let mut copied = Vec::new();
+            with_race_swap(RaceWindow::AfterOpen, &src, swap, || {
+                copy_rescue_file(&src, &dst, name, relative, &mut copied)
+            })
+            .unwrap();
+
+            let expected: Vec<_> = written.iter().map(|file| project.join(file)).collect();
+            assert_eq!(copied, expected, "{existing:?}");
+            for path in &copied {
+                assert_eq!(fs::read_to_string(path).unwrap(), "findings\n");
+            }
+            if let Some(text) = existing {
+                assert_eq!(fs::read_to_string(&dst).unwrap(), text);
+            }
+            assert_eq!(fs::read_link(&src).unwrap(), secret);
+        }
+    }
+
+    /// A directory opens but is not a regular file, so it is refused before
+    /// the destination is created. `write_atomic_new`'s own tests cover a
+    /// copy that dies partway.
+    #[test]
+    fn a_refused_rescue_copy_leaves_nothing_and_a_retry_succeeds() {
         let dir = mv_core::test_support::private_tempdir();
         let root = fs::canonicalize(dir.path()).unwrap();
         let unreadable = root.join("unreadable");
@@ -13735,7 +14447,7 @@ pub(crate) mod tests {
         assert_eq!(
             fs::read_dir(&project).unwrap().count(),
             0,
-            "a failed copy must leave neither the artifact nor a temporary file"
+            "a refused copy must leave neither the artifact nor a temporary file"
         );
 
         let src = root.join("result.md");
@@ -18231,7 +18943,21 @@ regex = "unused"
             "tasks/owner/.pytest_cache",
             "tasks/owner/target",
         ] {
-            assert!(is_task_regenerable_cache(Path::new(relative)), "{relative}");
+            assert!(
+                is_task_regenerable_cache(Path::new(relative), true),
+                "{relative}"
+            );
+        }
+        for (relative, expected) in [
+            ("tasks/owner/target", false),
+            ("tasks/owner/notes.egg-info", false),
+            ("tasks/owner/venv/bin/python", true),
+        ] {
+            assert_eq!(
+                is_task_regenerable_cache(Path::new(relative), false),
+                expected,
+                "{relative} as a file"
+            );
         }
         for relative in [
             "tasks/owner/result.md",
@@ -18241,7 +18967,7 @@ regex = "unused"
             "worktree-state/owner/venv",
         ] {
             assert!(
-                !is_task_regenerable_cache(Path::new(relative)),
+                !is_task_regenerable_cache(Path::new(relative), true),
                 "{relative}"
             );
         }

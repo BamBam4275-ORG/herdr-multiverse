@@ -1789,6 +1789,10 @@ mod tests {
             Ok(())
         }
         fn warn(&mut self, _: &str) {}
+        // This fixture's `Fake` draws the ready composer on `agent start`.
+        fn can_type_native_args(&self, _: &runner::PreparedLaunch) -> bool {
+            true
+        }
     }
 
     struct Fake {

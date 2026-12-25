@@ -170,6 +170,19 @@ fn assert_sourced_released_snapshot(
     sourced.to_owned()
 }
 
+/// Every logged Herdr call, then every `launch.sh` the project's tasks hold:
+/// a seat with no `command` has its setup line typed, or written to
+/// `launch.sh` when its native args are too long to type.
+fn typed_and_sourced(sandbox: &Sandbox) -> String {
+    let mut text = fs::read_to_string(sandbox.root.join("calls.jsonl")).unwrap();
+    for directory in sandbox.task_dirs() {
+        if let Ok(script) = fs::read_to_string(directory.join("launch.sh")) {
+            text.push_str(&script);
+        }
+    }
+    text
+}
+
 #[test]
 fn valid_lane_env_preview_and_launch_contain_only_the_path() {
     let sandbox = Sandbox::new();
@@ -233,7 +246,7 @@ fn valid_lane_env_preview_and_launch_contain_only_the_path() {
 }
 
 #[test]
-fn default_agent_start_route_sources_the_path_after_clearing_nexus_token() {
+fn a_seat_without_a_command_sources_the_path_after_clearing_nexus_token() {
     let sandbox = Sandbox::new();
     let env_file = configure(&sandbox, format!("TOKEN={SECRET}\n").as_bytes(), 0o600);
     let dry = dispatch(&sandbox, "Inspect the layout", &["--dry-run"]);
@@ -241,7 +254,7 @@ fn default_agent_start_route_sources_the_path_after_clearing_nexus_token() {
     assert!(stdout(&dry).contains("MULTIVERSE_NEXUS_TOKEN"));
     let real = dispatch(&sandbox, "Inspect the layout", &["--yes", "--no-reconcile"]);
     assert_code(&real, 0);
-    let state = fs::read_to_string(sandbox.root.join("calls.jsonl")).unwrap();
+    let state = typed_and_sourced(&sandbox);
     assert!(state.contains("set -a && . "));
     assert!(!state.contains(SECRET));
     assert_sourced_released_snapshot(&sandbox, &state, &env_file);
@@ -394,7 +407,7 @@ fn queued_launch_revalidates_the_file_and_keeps_values_out_of_queue_records() {
         "{}",
         stdout(&started)
     );
-    let calls = fs::read_to_string(sandbox.root.join("calls.jsonl")).unwrap();
+    let calls = typed_and_sourced(&sandbox);
     assert!(calls.contains("set -a && . "));
     assert_sourced_released_snapshot(&sandbox, &calls, &env_file);
     assert_no_values(&sandbox, &env_file);

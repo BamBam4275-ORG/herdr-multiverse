@@ -47,10 +47,17 @@ const REQUIRE_ENV: &str = "MV_REQUIRE_HEAVY_SUITE_INTEGRATION";
 /// many children still hold inherited fds. Production uses 8 × 15 ms for a
 /// live Herdr binary; this suite copies a large `multiverse` binary per
 /// fixture and runs four threads, so the budget is larger, but still far
-/// under the 15 s fixture hang guard and it does not widen any other
-/// timeout. Other I/O errors return immediately.
+/// under `HANG_GUARD` and it does not widen any other timeout. Other I/O
+/// errors return immediately.
 const SPAWN_BUSY_ATTEMPTS: u32 = 50;
 const SPAWN_BUSY_DELAY: Duration = Duration::from_millis(10);
+
+/// Bounds one observation of a stuck fixture. No healthy outcome depends on
+/// its length, only how long a broken run takes to report.
+const HANG_GUARD: Duration = Duration::from_secs(60);
+/// Bounds the re-executed parent processes. It covers several `HANG_GUARD`
+/// observations, so the test reports a stuck step before its parent does.
+const PARENT_GUARD: Duration = Duration::from_secs(300);
 
 /// Retry `spawn` while it fails with `ExecutableFileBusy`, then return
 /// the first success or the last error once the budget is spent.
@@ -225,7 +232,13 @@ fn suite_operator_parent() {
     std::io::stdout().flush().unwrap();
     let mut child = command_spawn(&mut command);
     let config = PathBuf::from(std::env::var_os("MV_SUITE_CONFIG").unwrap());
+    let log = PathBuf::from(std::env::var_os("MV_SUITE_SERVE_LOG").unwrap());
     let serve = || {
+        let stderr = fs::File::options()
+            .create(true)
+            .append(true)
+            .open(&log)
+            .unwrap();
         let mut serve = Command::new(std::env::var_os("MV_SUITE_BROKER").unwrap());
         serve
             .env_clear()
@@ -247,13 +260,13 @@ fn suite_operator_parent() {
             .current_dir("/")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(stderr);
         command_spawn(&mut serve)
     };
     let mut server: Option<Child> = None;
     let serving = std::env::var_os("MV_SUITE_NO_SERVE").is_none();
     let mut next_serve = Instant::now();
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + PARENT_GUARD;
     loop {
         if let Some(status) = child.try_wait().unwrap() {
             // The supervisor publishes only after releasing its slot.
@@ -287,7 +300,10 @@ fn suite_operator_parent() {
                 let _ = server.kill();
                 let _ = server.wait();
             }
-            panic!("broker fixture exceeded hang guard");
+            panic!(
+                "broker fixture exceeded hang guard; supervisor stderr={}",
+                fs::read_to_string(&log).unwrap_or_default()
+            );
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -325,7 +341,7 @@ fn suite_codex_parent() {
         .unwrap();
     std::io::stdout().flush().unwrap();
     let mut child = command_spawn(&mut command);
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + PARENT_GUARD;
     loop {
         if let Some(status) = child.try_wait().unwrap() {
             std::process::exit(status.code().unwrap_or(99));
@@ -547,7 +563,7 @@ impl Fixture {
     }
     fn config(&self, extra: &str, script: &str) {
         fs::write(self.path("config/config.toml"), format!(
-            "[projects.fixture]\npath = {:?}\n[heavy]\nbuild_host = 'fixture-host'\nremote_slots = 1\nsuite_state_dir = {state:?}\n{wait}{extra}\n[heavy.suites.fixture]\nscript = {script:?}\n", self.path("main"), state = self.path("state"), wait = if extra.contains("default_wait") { "" } else { "default_wait = '1s'\n" })).unwrap();
+            "[projects.fixture]\npath = {:?}\n[heavy]\nbuild_host = 'fixture-host'\nremote_slots = 1\nsuite_state_dir = {state:?}\n{wait}{extra}\n[heavy.suites.fixture]\nscript = {script:?}\n", self.path("main"), state = self.path("state"), wait = if extra.contains("default_wait") { "" } else { QUEUED_WAIT })).unwrap();
     }
     fn script(&self, body: &str) {
         executable(&self.path("main/suite.sh"), body);
@@ -585,6 +601,7 @@ impl Fixture {
                 .env("MV_SUITE_CODEX", self.path("parent/codex"))
                 .env("MV_SUITE_CONFIG", config)
                 .env("MV_SUITE_SERVE_HOME", self.path("home"))
+                .env("MV_SUITE_SERVE_LOG", self.path("supervisor.log"))
                 .env("MV_SUITE_SERVICE_QUERY", self.path("service-query"))
                 .current_dir(self.lane("aaaaaa"));
         } else {
@@ -605,11 +622,7 @@ impl Fixture {
         broker_output(command_output(&mut self.command(&["heavy", "suite"])))
     }
     fn spawn(&self) -> Running {
-        Running(Some(command_spawn(
-            self.command(&["heavy", "suite"])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped()),
-        )))
+        Running::spawn(&mut self.command(&["heavy", "suite"]))
     }
     fn snapshot(&self) -> heavy_store::HeavySnapshot {
         heavy_store::snapshot(&self.path("state")).unwrap()
@@ -632,47 +645,142 @@ impl Fixture {
     }
 }
 
-struct Running(Option<Child>);
+struct Running {
+    child: Option<Child>,
+    /// Stdout that `wait_for_line` has already read.
+    seen: Vec<u8>,
+}
 impl Running {
-    fn pid(&self) -> Pid {
-        Pid::from_raw(self.0.as_ref().unwrap().id() as i32).unwrap()
+    fn spawn(command: &mut Command) -> Self {
+        Self {
+            child: Some(command_spawn(
+                command.stdout(Stdio::piped()).stderr(Stdio::piped()),
+            )),
+            seen: Vec::new(),
+        }
     }
+    fn pid(&self) -> Pid {
+        Pid::from_raw(self.child.as_ref().unwrap().id() as i32).unwrap()
+    }
+    fn exited(&mut self) -> bool {
+        self.child.as_mut().unwrap().try_wait().unwrap().is_some()
+    }
+    /// Block until the command prints `line`. A command that ends first
+    /// closes the pipe, and `PARENT_GUARD` ends one that is stuck.
+    #[track_caller]
+    fn wait_for_line(&mut self, line: &str) {
+        use std::io::Read;
+        let line = format!("{line}\n");
+        let stdout = self.child.as_mut().unwrap().stdout.as_mut().unwrap();
+        let mut buffer = [0; 4096];
+        while !self
+            .seen
+            .windows(line.len())
+            .any(|bytes| bytes == line.as_bytes())
+        {
+            let count = stdout.read(&mut buffer).unwrap();
+            assert!(count > 0, "stdout closed before {line:?}");
+            self.seen.extend_from_slice(&buffer[..count]);
+        }
+    }
+    #[track_caller]
     fn wait(&mut self) -> Output {
-        until(|| self.0.as_mut().unwrap().try_wait().unwrap().is_some());
-        broker_output(self.0.take().unwrap().wait_with_output().unwrap())
+        until(|| self.exited());
+        let mut output = self.child.take().unwrap().wait_with_output().unwrap();
+        let mut stdout = std::mem::take(&mut self.seen);
+        stdout.append(&mut output.stdout);
+        output.stdout = stdout;
+        broker_output(output)
     }
 }
 impl Drop for Running {
     fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
+        if let Some(mut child) = self.child.take() {
             let _ = kill_process(Pid::from_raw(child.id() as i32).unwrap(), Signal::TERM);
-            let guard = Instant::now() + Duration::from_secs(3);
+            let guard = Instant::now() + Duration::from_secs(10);
             while child.try_wait().ok().flatten().is_none() && Instant::now() < guard {
                 std::thread::sleep(Duration::from_millis(20));
             }
             let _ = child.kill();
             let _ = child.wait();
+            // A failed step never reached `wait`, so report what it printed.
+            if std::thread::panicking() {
+                eprintln!(
+                    "unfinished fixture command: stdout={}{} stderr={}",
+                    String::from_utf8_lossy(&self.seen),
+                    available(child.stdout.take()),
+                    available(child.stderr.take())
+                );
+            }
         }
     }
 }
-/// `default_wait` for a waiter that must stay queued until the test
-/// releases it, so expiry is never what ends it. Its wait spans
-/// `spawn` plus up to two `until` observations, each under the 15 s hang
-/// guard, which can outlast any short wait under load. 30m is the
-/// production default and exceeds the 30 s `suite_codex_parent` guard, so
-/// those guards, not this wait, bound a stuck waiter. Expiry itself is
-/// measured only with the Fixture's 1 s default.
+/// What a pipe holds now. A surviving descendant can keep it open, so this
+/// never waits for its end.
+fn available(pipe: Option<impl std::io::Read + std::os::fd::AsFd>) -> String {
+    use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
+    let mut bytes = Vec::new();
+    if let Some(mut pipe) = pipe {
+        if let Ok(flags) = fcntl_getfl(&pipe) {
+            if fcntl_setfl(&pipe, flags | OFlags::NONBLOCK).is_ok() {
+                let mut buffer = [0; 4096];
+                while let Ok(count @ 1..) = pipe.read(&mut buffer) {
+                    bytes.extend_from_slice(&buffer[..count]);
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+/// A suite script that stopped its supervisor and recorded that pid here.
+/// Dropping this resumes it, also when an assertion fails first.
+struct Frozen(PathBuf);
+impl Drop for Frozen {
+    fn drop(&mut self) {
+        let pid = fs::read_to_string(&self.0)
+            .ok()
+            .and_then(|text| text.trim().parse::<i32>().ok())
+            .and_then(Pid::from_raw);
+        if let Some(pid) = pid {
+            let _ = kill_process(pid, Signal::CONT);
+        }
+    }
+}
+/// The fixture's `default_wait`. It bounds both the supervisor's pickup of a
+/// request and the wait for a remote slot, so a short one lets a slow spawn
+/// turn any expected exit code into an expiry. 30m is the production default
+/// and exceeds `PARENT_GUARD`, so the guards bound a stuck waiter, not this.
 const QUEUED_WAIT: &str = "default_wait = '30m'\n";
+/// Only for a wait whose expiry is itself the measurement.
+const EXPIRING_WAIT: &str = "default_wait = '1s'\n";
 
+#[track_caller]
 fn until(mut condition: impl FnMut() -> bool) {
-    let guard = Instant::now() + Duration::from_secs(15);
+    let guard = Instant::now() + HANG_GUARD;
     while !condition() {
         assert!(Instant::now() < guard, "fixture hang guard");
         std::thread::sleep(Duration::from_millis(20));
     }
 }
+/// Write an executable script. Production children exec these stubs without a
+/// busy retry, so a child does the writing: this process never holds a write
+/// fd that a parallel test's fork could inherit and turn into ETXTBSY.
 fn executable(path: &Path, body: &str) {
-    fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    use std::io::Write;
+    let mut writer = Command::new("/bin/sh")
+        .env_clear()
+        .args(["-c", "exec /bin/cat > \"$1\"", "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writer
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("#!/bin/sh\n{body}\n").as_bytes())
+        .unwrap();
+    assert!(writer.wait().unwrap().success(), "{}", path.display());
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
 fn broker_output(mut output: Output) -> Output {
@@ -686,6 +794,7 @@ fn broker_output(mut output: Output) -> Output {
     }
     output
 }
+#[track_caller]
 fn code(output: &Output, expected: i32) {
     assert_eq!(
         output.status.code(),
@@ -963,13 +1072,28 @@ fn remote_queue_has_fifo_caps_default_wait_and_exit_passthrough() {
         return;
     };
     // default_wait expiry behind a held remote slot, with no --wait surface.
-    // Expiry is the measurement, so nothing has to be observed before it.
+    // The same setting bounds the pickup. Shorten it only once the broker has
+    // read its config and filed, so the slot wait is the one that expires.
     fixture.config("per_project_waiting = 2", "suite.sh");
     let mut gate =
         heavy_store::enqueue_capped(&fixture.path("state"), "remote", ticket(), 1, 2).unwrap();
     let slot = gate.try_admit(1).unwrap().unwrap();
+    let mut expiring = Running::spawn(
+        fixture
+            .command(&["heavy", "suite"])
+            .env("MV_SUITE_NO_SERVE", "1"),
+    );
+    let request = fixture
+        .lane("aaaaaa")
+        .join(".multiverse/heavy-suite/request");
+    until(|| request.exists());
+    fixture.config(
+        &format!("per_project_waiting = 2\n{EXPIRING_WAIT}"),
+        "suite.sh",
+    );
     let started = Instant::now();
-    let expired = fixture.spawn().wait();
+    code(&serve(&fixture), 0);
+    let expired = expiring.wait();
     code(&expired, 1);
     let stderr = String::from_utf8_lossy(&expired.stderr);
     assert!(
@@ -982,6 +1106,7 @@ fn remote_queue_has_fifo_caps_default_wait_and_exit_passthrough() {
     drop(slot);
     drop(gate);
     assert!(!fixture.path("main/ran").exists());
+    fixture.config("per_project_waiting = 2", "suite.sh");
     for exit in [0, 7, 42] {
         fixture.script(&format!("exit {exit}"));
         code(&fixture.suite(), exit);
@@ -997,11 +1122,11 @@ fn remote_queue_has_fifo_caps_default_wait_and_exit_passthrough() {
     let mut gate =
         heavy_store::enqueue_capped(&fixture.path("state"), "remote", ticket(), 1, 2).unwrap();
     let slot = gate.try_admit(1).unwrap().unwrap();
-    let mut first = Running(Some(command_spawn(
+    let mut first = Running::spawn(
         fixture
             .command(&["heavy", "suite"])
             .current_dir(fixture.lane("aaaaaa")),
-    )));
+    );
     until(|| {
         fixture
             .snapshot()
@@ -1009,11 +1134,11 @@ fn remote_queue_has_fifo_caps_default_wait_and_exit_passthrough() {
             .iter()
             .any(|p| p.waiting.len() == 1)
     });
-    let mut second = Running(Some(command_spawn(
+    let mut second = Running::spawn(
         fixture
             .command(&["heavy", "suite"])
             .current_dir(fixture.lane("bbbbbb")),
-    )));
+    );
     until(|| {
         fixture
             .snapshot()
@@ -1051,7 +1176,7 @@ fn forwards_both_signals_and_releases_remote_slot() {
     };
     for (signal, exit) in [(Signal::INT, 130), (Signal::TERM, 143)] {
         fixture.script(
-            "printf 'ready\\n' > \"$MULTIVERSE_HEAVY_MAIN_ROOT/ready\"; exec /bin/sleep 60",
+            "printf 'ready\\n' > \"$MULTIVERSE_HEAVY_MAIN_ROOT/ready\"; exec /bin/sleep 600",
         );
         let mut running = fixture.spawn();
         until(|| fixture.path("main/ready").exists());
@@ -1071,10 +1196,10 @@ fn remote_max_runtime_kills_the_suite_releases_the_slot_and_names_the_bound() {
     let Some(fixture) = Fixture::new() else {
         return;
     };
-    fixture.config(
-        &format!("remote_max_runtime = '1s'\n{QUEUED_WAIT}per_project_waiting = 2\n"),
-        "suite.sh",
-    );
+    let bounded = format!("remote_max_runtime = '1s'\n{QUEUED_WAIT}per_project_waiting = 2\n");
+    fixture.config(&bounded, "suite.sh");
+    // The holder stops its supervisor before anything else, so the bound
+    // cannot be enforced until every observation of the held slot is made.
     fixture.script(
         r#"
 if [ -f "$MULTIVERSE_HEAVY_MAIN_ROOT/admit-next" ]; then
@@ -1082,11 +1207,14 @@ if [ -f "$MULTIVERSE_HEAVY_MAIN_ROOT/admit-next" ]; then
   exit 0
 fi
 trap '' TERM
+printf '%s\n' "$PPID" > "$MULTIVERSE_HEAVY_MAIN_ROOT/supervisor"
+kill -STOP "$PPID"
 printf 'ready\n' > "$MULTIVERSE_HEAVY_MAIN_ROOT/ready"
-exec /bin/sleep 30
+exec /bin/sleep 600
 "#,
     );
     let mut holder = fixture.spawn();
+    let frozen = Frozen(fixture.path("main/supervisor"));
     until(|| fixture.path("main/ready").exists());
     assert_eq!(remote_pool_held(&fixture), 1);
     let status = command_output(&mut fixture.command(&["heavy", "status", "--json"]));
@@ -1106,14 +1234,19 @@ exec /bin/sleep 30
     let text = String::from_utf8(text.stdout).unwrap();
     assert!(text.contains("/ 1s"), "{text}");
     fs::write(fixture.path("main/admit-next"), "").unwrap();
-    let mut waiter = Running(Some(command_spawn(
+    // The waiter's own runtime is not under test, so its supervisor reads a
+    // config without the bound. A queued waiter has finished reading it.
+    fixture.config(
+        &format!("{QUEUED_WAIT}per_project_waiting = 2\n"),
+        "suite.sh",
+    );
+    let mut waiter = Running::spawn(
         fixture
             .command(&["heavy", "suite"])
-            .current_dir(fixture.lane("bbbbbb"))
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped()),
-    )));
+            .current_dir(fixture.lane("bbbbbb")),
+    );
     until(|| remote_pool_waiting(&fixture) == 1);
+    fixture.config(&bounded, "suite.sh");
     until(|| {
         spawn_with_busy_retry(|| fixture.command(&["heavy", "status", "--json"]).output())
             .ok()
@@ -1133,6 +1266,7 @@ exec /bin/sleep 30
     code(&over_text, 0);
     let over_text = String::from_utf8(over_text.stdout).unwrap();
     assert!(over_text.contains("over bound"), "{over_text}");
+    drop(frozen);
     let holder_output = holder.wait();
     code(&holder_output, 1);
     let stderr = String::from_utf8_lossy(&holder_output.stderr);
@@ -1154,10 +1288,11 @@ fn remote_probe_refuses_a_closed_port_without_taking_a_slot() {
     let Some(fixture) = Fixture::new() else {
         return;
     };
-    let port = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap().port()
-    };
+    // The local port of a live connection has no listener, so it refuses, and
+    // no parallel test can be given it while the connection stays open.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let connection = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let port = connection.local_addr().unwrap().port();
     fixture.config("remote_probe = true\n", "suite.sh");
     let stub = stub_ssh_g(&fixture, "127.0.0.1", port);
     let started = Instant::now();
@@ -1178,11 +1313,13 @@ fn remote_probe_refuses_a_closed_port_without_taking_a_slot() {
     );
     assert!(!fixture.path("main/ran").exists());
     assert!(!fixture.path("state/heavy").exists());
+    // Far below the 30m default_wait that a queued request would sit out.
     assert!(
-        started.elapsed() < Duration::from_secs(8),
+        started.elapsed() < HANG_GUARD,
         "probe did not refuse fast: {:?}",
         started.elapsed()
     );
+    drop(connection);
 }
 
 #[test]
@@ -1910,7 +2047,7 @@ fn forged_request(dir: &Path, content: &str) -> fs::File {
     // The previous loop iteration dropped its File and serve() joined its
     // child. A parallel test's fork can still retain that File until exec,
     // though, so wait for release before reusing the exchange directory.
-    wait_for_forged_broker_lock(Duration::from_secs(15), || {
+    wait_for_forged_broker_lock(HANG_GUARD, || {
         rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
     })
     .unwrap_or_else(|error| {
@@ -2003,8 +2140,52 @@ fn forged_broker_lock_returns_errno_at_deadline_or_on_other_errors() {
     }
 }
 
-fn serve(fixture: &Fixture) -> Output {
+fn serve_once(fixture: &Fixture) -> Output {
     command_output(&mut fixture.command(&["heavy", "suite-serve"]))
+}
+
+/// The supervisor gives its service query 2 s. Under load the fake can miss
+/// that, and the supervisor then refuses before it reads config or state.
+fn identity_unconfirmed(output: &Output) -> bool {
+    output.status.code() == Some(1)
+        && String::from_utf8_lossy(&output.stderr)
+            .contains("requires the fixed host service job's main PID")
+}
+
+/// One supervisor run that got past its identity check, as the host job's
+/// next start would. Tests of that refusal itself use `serve_once`.
+fn serve(fixture: &Fixture) -> Output {
+    serve_after(fixture, || {})
+}
+
+/// `serve`, calling `before` ahead of every attempt.
+fn serve_after(fixture: &Fixture, mut before: impl FnMut()) -> Output {
+    let guard = Instant::now() + HANG_GUARD;
+    loop {
+        before();
+        let output = serve_once(fixture);
+        if !identity_unconfirmed(&output) || Instant::now() >= guard {
+            return output;
+        }
+    }
+}
+
+/// A supervisor still running a suite that has written `main/ready`.
+fn serve_until_ready(fixture: &Fixture) -> Running {
+    let ready = fixture.path("main/ready");
+    let guard = Instant::now() + HANG_GUARD;
+    loop {
+        let mut server = Running::spawn(&mut fixture.command(&["heavy", "suite-serve"]));
+        until(|| ready.exists() || server.exited());
+        if ready.exists() {
+            return server;
+        }
+        let output = server.wait();
+        assert!(
+            identity_unconfirmed(&output) && Instant::now() < guard,
+            "supervisor ended before its suite was ready: {output:?}"
+        );
+    }
 }
 
 fn exit_record(dir: &Path, id: &str) -> serde_json::Value {
@@ -2221,7 +2402,7 @@ if os.fork():
 os.setsid()
 if os.fork():
     os._exit(0)
-end = time.monotonic() + 5
+end = time.monotonic() + 60
 while os.getppid() != 1 and time.monotonic() < end:
     time.sleep(.01)
 if os.getppid() != 1:
@@ -2266,6 +2447,18 @@ os.execv(sys.argv[1], [sys.argv[1], '--config', sys.argv[3], 'heavy', 'suite-ser
     }
 }
 
+/// Return once the waiting broker has checked for a result after this call.
+/// Each poll relays suite output and then makes that check. The suite prints
+/// `poll-2` only after `poll-1` was relayed, so relaying `poll-2` proves the
+/// check in between ran and did not end the broker.
+#[track_caller]
+fn observe_a_full_poll(fixture: &Fixture, broker: &mut Running) {
+    for step in ["poll-1", "poll-2"] {
+        fs::write(fixture.path("main").join(step), "").unwrap();
+        broker.wait_for_line(step);
+    }
+}
+
 #[test]
 fn waiting_broker_rejects_planted_success_when_staging_is_removed() {
     let Some(fixture) = Fixture::new() else {
@@ -2275,7 +2468,10 @@ fn waiting_broker_rejects_planted_success_when_staging_is_removed() {
     fixture.script(
         r#"
 printf ready > "$MULTIVERSE_HEAVY_MAIN_ROOT/ready"
-while [ ! -f "$MULTIVERSE_HEAVY_MAIN_ROOT/continue" ]; do /bin/sleep 0.01; done
+for step in poll-1 poll-2 continue; do
+  while [ ! -f "$MULTIVERSE_HEAVY_MAIN_ROOT/$step" ]; do /bin/sleep 0.01; done
+  printf '%s\n' "$step"
+done
 exit 7
 "#,
     );
@@ -2285,8 +2481,8 @@ exit 7
     let id = fs::read_to_string(dir.join("request")).unwrap();
     fs::remove_file(dir.join(format!(".{}.exit", id.trim()))).unwrap();
     fs::write(dir.join(format!("{}.exit", id.trim())), r#"{"code":0}"#).unwrap();
-    std::thread::sleep(Duration::from_millis(200));
-    assert!(broker.0.as_mut().unwrap().try_wait().unwrap().is_none());
+    observe_a_full_poll(&fixture, &mut broker);
+    assert!(!broker.exited());
     fs::write(fixture.path("main/continue"), "").unwrap();
     let output = broker.wait();
     code(&output, 1);
@@ -2304,7 +2500,10 @@ fn waiting_broker_ignores_planted_success_until_failing_suite_publishes() {
         fixture.script(
             r#"
 printf ready > "$MULTIVERSE_HEAVY_MAIN_ROOT/ready"
-while [ ! -f "$MULTIVERSE_HEAVY_MAIN_ROOT/continue" ]; do /bin/sleep 0.01; done
+for step in poll-1 poll-2 continue; do
+  while [ ! -f "$MULTIVERSE_HEAVY_MAIN_ROOT/$step" ]; do /bin/sleep 0.01; done
+  printf '%s\n' "$step"
+done
 exit 7
 "#,
         );
@@ -2320,9 +2519,8 @@ exit 7
         } else {
             fs::write(&final_name, r#"{"code":0}"#).unwrap();
         }
-        // Give the broker several polling intervals to observe the forgery.
-        std::thread::sleep(Duration::from_millis(200));
-        assert!(broker.0.as_mut().unwrap().try_wait().unwrap().is_none());
+        observe_a_full_poll(&fixture, &mut broker);
+        assert!(!broker.exited());
         fs::write(fixture.path("main/continue"), "").unwrap();
         code(&broker.wait(), 7);
         assert_eq!(fs::read_to_string(victim).unwrap(), r#"{"code":0}"#);
@@ -2419,13 +2617,7 @@ esac
         let _second_lock = forged_request(&second, "abc-2\n");
         let victim = fixture.path("untouched");
         fs::write(&victim, "unchanged").unwrap();
-        let mut server = Running(Some(command_spawn(
-            fixture
-                .command(&["heavy", "suite-serve"])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped()),
-        )));
-        until(|| fixture.path("main/ready").exists());
+        let mut server = serve_until_ready(&fixture);
         let staged = first.join(".abc-1.exit");
         let final_name = first.join("abc-1.exit");
         match attack {
@@ -2511,6 +2703,7 @@ fn broker_without_a_supervisor_times_out_and_withdraws() {
     let Some(fixture) = Fixture::new() else {
         return;
     };
+    fixture.config(EXPIRING_WAIT, "suite.sh");
     let output = broker_output(command_output(
         fixture
             .command(&["heavy", "suite"])
@@ -2745,7 +2938,7 @@ fn supervisor_refuses_a_job_running_another_program_config_or_definition() {
             &fixture.path("service-query"),
             &fake_service_job(home, program, argv),
         );
-        let output = serve(&fixture);
+        let output = serve_once(&fixture);
         code(&output, 1);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
@@ -2780,7 +2973,10 @@ fn supervisor_refuses_a_matching_systemd_job_with_another_main_pid_before_config
         );
     };
     query(&valid);
-    let control = serve(&fixture);
+    // Each attempt starts a fresh log, so it still shows exactly one query.
+    let control = serve_after(&fixture, || {
+        let _ = fs::remove_file(&log);
+    });
     code(&control, 3);
     assert!(
         !String::from_utf8_lossy(&control.stderr).contains("requires the fixed host service job")
@@ -2789,7 +2985,7 @@ fn supervisor_refuses_a_matching_systemd_job_with_another_main_pid_before_config
     let wrong_pid = valid.replacen("\\n' \"$PPID\"", "\\n' \"$((PPID+1))\"", 1);
     assert_ne!(wrong_pid, valid);
     query(&wrong_pid);
-    let output = serve(&fixture);
+    let output = serve_once(&fixture);
     code(&output, 1);
     assert!(String::from_utf8_lossy(&output.stderr)
         .contains("requires the fixed host service job's main PID"));

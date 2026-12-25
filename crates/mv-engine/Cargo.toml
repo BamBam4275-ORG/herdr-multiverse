@@ -22,6 +22,7 @@ thiserror = { workspace = true }
 time = { workspace = true }
 regex = { workspace = true }
 toml_edit = { workspace = true }
+tempfile = { workspace = true }
 
 [features]
 # Test-only (card 20261207-b-5f828f): honour MULTIVERSE_TEST_GROK_TIMEOUT_MS
@@ -31,7 +32,6 @@ test-support = []
 
 [dev-dependencies]
 mv-core = { workspace = true, features = ["test-support"] }
-tempfile = { workspace = true }
 # Card 20261212-b-dd1ba7: unit tests share mv-state's isolated fixture git
 # and lock-waiter signal (mv_state::worktrees::test_support).
 mv-state = { workspace = true, features = ["test-support"] }

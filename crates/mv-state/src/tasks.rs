@@ -11,11 +11,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::process::{Output, Stdio};
 use std::time::Duration;
 
+use mv_core::proc::{self, Capture, GroupChild, Limits};
 use mv_core::time::{format_seconds_utc, now_utc};
 use mv_herdr::envelope::AgentState;
-use mv_herdr::error::HerdrError;
 use mv_herdr::listing::{parse_herdr_listing, HerdrListing, NeedsCwd};
 use mv_herdr::{argv, run};
 use time::OffsetDateTime;
@@ -898,10 +899,11 @@ pub struct LiveAgentStatus {
 /// `cwd` and `terminal_id` (card `20261106-b-9d70c7`) exist for the same
 /// reason: a reissued deterministic name occupying a *recycled* pane id
 /// (after a Herdr restart) still matches on name, pane id, and even
-/// readiness — `unfinished_agent_names` is empty in this port, so
-/// uniqueness at mint time is only the live `agent list`. `cwd` is the
-/// one field here that is actually dispatch-unique for a task with its
-/// own worktree (`occupant_cwd_confirms_lane`'s own caller requires it to
+/// readiness — `unfinished_agent_names` reserves a name only until its
+/// agent has started, so after that uniqueness at mint time is only the
+/// live `agent list`. `cwd` is the one field here that is actually
+/// dispatch-unique for a task with its own worktree
+/// (`occupant_cwd_confirms_lane`'s own caller requires it to
 /// canonicalize to that lane). `terminal_id` is carried for the same
 /// "can't tell" posture but is not itself a gate: this port has no
 /// evidence it survives a Herdr restart, only that `fake-herdr` derives
@@ -1770,22 +1772,36 @@ fn lane_porcelain_with(
     }
     #[cfg(test)]
     LANE_GIT_PROBES.with(|count| count.set(count.get() + 1));
-    let command = argv::HerdrCommand {
-        purpose: "lane git status".into(),
-        ..argv::HerdrCommand::new(vec![
-            git.into(),
-            "-C".into(),
-            lane_root.to_str()?.into(),
-            "status".into(),
-            "--porcelain".into(),
-        ])
+    let mut command = proc::git_command_at(git);
+    command
+        .arg("-C")
+        .arg(&lane_root)
+        .args(["status", "--porcelain"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let limits = Limits {
+        stdout: Capture::First(argv::MAX_OUTPUT_BYTES),
+        stderr: Capture::First(argv::MAX_OUTPUT_BYTES),
+        ..Limits::git(timeout)
     };
-    match run::run(&command, Some(timeout)) {
-        Ok(output) if output.ok() => Some(output.stdout),
-        Err(HerdrError::Timeout { .. } | HerdrError::OutputTooLarge { .. }) => {
-            Some(LANE_STATUS_UNFINISHED.to_string())
+    // Retried like a Herdr call: a spawn lost to a brief resource shortage
+    // would otherwise answer `None`, which reconcile takes as not dirty.
+    let output = GroupChild::spawn_with(&mut command, |command| {
+        run::spawn_with_retry(|| command.spawn(), git)
+    })
+    .ok()?
+    .finish(None, limits)
+    .ok()?;
+    if output.truncated {
+        return Some(LANE_STATUS_UNFINISHED.to_string());
+    }
+    match output.finished() {
+        None => Some(LANE_STATUS_UNFINISHED.to_string()),
+        Some(output) if output.status.success() => {
+            Some(String::from_utf8_lossy(&output.stdout).into_owned())
         }
-        _ => None,
+        Some(_) => None,
     }
 }
 
@@ -3623,33 +3639,46 @@ fn has_git(root: &Path) -> bool {
 /// One `git -C <root> <args>` call, succeeding stdout only on a clean
 /// exit — the same fail-closed posture every other git read in this
 /// module already takes for an unreadable repository.
-fn git_stdout(root: &Path, args: &[&str]) -> Option<String> {
+pub(crate) fn git_stdout(root: &Path, args: &[&str]) -> Option<String> {
     if !has_git(root) {
         return None;
     }
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .output()
-        .ok()?;
+    let output = git_output(root, args)?;
     if !output.status.success() {
         return None;
     }
     Some(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// `git -C <root> <args>` within [`proc::git_timeout`], or `None` when it
+/// could not run or did not finish.
+fn git_output(root: &Path, args: &[&str]) -> Option<Output> {
+    let mut command = proc::git_command();
+    command.arg("-C").arg(root).args(args);
+    let limits = Limits::git(proc::git_timeout(args));
+    #[cfg(test)]
+    GIT_DEADLINES.with(|calls| {
+        let subcommand = args.first().copied().unwrap_or_default().to_string();
+        calls.borrow_mut().push((subcommand, limits.timeout));
+    });
+    proc::run_bounded(&mut command, None, limits)
+        .ok()?
+        .finished()
+}
+
+// Each [`git_output`] call's subcommand and deadline, thread-local for the
+// same reason as `LANE_GIT_PROBES`.
+#[cfg(test)]
+thread_local! {
+    static GIT_DEADLINES: std::cell::RefCell<Vec<(String, Option<Duration>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Whether a `git -C <root> <args>` call exits cleanly — used for the
 /// existence/ancestry probes `branch_disposition` needs only a yes/no
 /// answer from.
 fn git_ok(root: &Path, args: &[&str]) -> bool {
-    has_git(root)
-        && std::process::Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(args)
-            .output()
-            .is_ok_and(|output| output.status.success())
+    has_git(root) && git_output(root, args).is_some_and(|output| output.status.success())
 }
 
 /// Whether `text` contains `needle` as a whole token — delimited by
@@ -4823,13 +4852,13 @@ fn collect_lane_artifacts(
         if matches!(name.to_str(), Some(".gitignore" | "worktrees" | "input")) {
             continue;
         }
+        let kind = entry.file_type()?;
         // Skip regenerable caches at any depth under `.multiverse/`, not
         // only under `tasks/<id>/` — a top-level `venv` is still cache.
-        if crate::worktrees::is_regenerable_cache_name(&name) {
+        if crate::worktrees::is_regenerable_cache(&name, kind.is_dir()) {
             continue;
         }
         let path = relative.join(name);
-        let kind = entry.file_type()?;
         if kind.is_dir() {
             if !collect_lane_artifacts(root, &path, artifacts)? {
                 return Ok(false);
@@ -4960,8 +4989,9 @@ pub fn reclaimable_panes(
         // Card 20261106-b-9d70c7: same pane id + same dispatched agent
         // name, even both still live, is not durable identity across a
         // Herdr restart that reissues this exact deterministic name into
-        // a recycled pane (`unfinished_agent_names` is empty in this
-        // port; uniqueness at mint time is only the live `agent list`).
+        // a recycled pane (`unfinished_agent_names` reserves a name only
+        // until its agent has started; after that uniqueness at mint time
+        // is only the live `agent list`).
         // The pane's own label (always ending in the dispatching task's
         // id, `runner::pane_rename`) and, for a task with its own
         // worktree, the live cwd (`agent get`) are both dispatch-unique
@@ -5441,6 +5471,27 @@ mod tests {
                     "logged {logged:?}, on disk {on_disk:?}, stamped {age:?} before the start"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_status_is_current_up_to_exactly_the_mtime_tolerance() {
+        // Revert mutation: compare `modified < since` in
+        // has_current_status_file, or make predates_run's `>` a `>=`.
+        let step = Duration::from_millis(1);
+        for (age, current) in [
+            (STATUS_MTIME_TOLERANCE - step, true),
+            (STATUS_MTIME_TOLERANCE, true),
+            (STATUS_MTIME_TOLERANCE + step, false),
+        ] {
+            let dir = mv_core::test_support::private_tempdir();
+            let lane = launched_lane(dir.path());
+            let task = launched_task(dir.path(), &lane, &[None], None, age);
+            assert_eq!(
+                status_is_current(dir.path(), &task),
+                [current; 3],
+                "stamped {age:?} before the start"
+            );
         }
     }
 
@@ -7984,6 +8035,29 @@ mod tests {
         assert!(again.is_empty(), "a recorded task is no longer AWAITING");
     }
 
+    /// A `git cherry` cut off early reads as unmerged work, so it needs the
+    /// same deadline as `worktrees`' own patch-id check.
+    #[test]
+    fn landed_by_patch_id_gives_git_cherry_the_long_deadline() {
+        let dir = mv_core::test_support::private_tempdir();
+        let root = dir.path();
+        let lane = "20260101-builder-cccccc";
+        let branch = format!("multiverse/{lane}");
+        init_main_repo(root);
+        create_lane_branch(root, lane);
+        commit_on_branch(root, &branch, "work.txt", "c\n");
+        // Moves `main` on first, so the picked commit gets a new sha.
+        commit_on_branch(root, "main", "other.txt", "o\n");
+        git(root, &["cherry-pick", &branch]);
+
+        GIT_DEADLINES.with(|calls| calls.borrow_mut().clear());
+        assert!(landed_by_patch_id(root, &branch));
+        assert_eq!(
+            GIT_DEADLINES.with(std::cell::RefCell::take),
+            [("cherry".to_string(), Some(proc::LONG_GIT_TIMEOUT))]
+        );
+    }
+
     /// Finding A15: a pruned lane's landing is proven by the ref every merge
     /// records, or by our own merge subject, on a trunk of any name.
     #[test]
@@ -8858,6 +8932,31 @@ mod tests {
         assert!(
             lanes_holding_unrescued_output(&root).unwrap().is_empty(),
             "top-level __pycache__ and node_modules must not count as unrescued output"
+        );
+    }
+
+    /// Rescue copies a regular file with a cache's name and refuses a
+    /// symlink with one, so the gate must hold the lane for both.
+    #[test]
+    fn stop_artifact_gate_holds_a_file_or_symlink_with_a_cache_name() {
+        let temp = mv_core::test_support::private_tempdir();
+        let root = temp.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        let lane = artifact_lane_fixture(&root);
+        let relative = Path::new(".multiverse/tasks/20260101-builder-bbbbbb/target");
+        write(&lane.join(relative), "a plain file\n");
+        assert_eq!(
+            lanes_holding_unrescued_output(&root).unwrap(),
+            ["20260101-builder-aaaaaa"]
+        );
+        write(&root.join(relative), "a plain file\n");
+        assert!(lanes_holding_unrescued_output(&root).unwrap().is_empty());
+
+        std::fs::remove_file(lane.join(relative)).unwrap();
+        std::os::unix::fs::symlink("somewhere", lane.join(relative)).unwrap();
+        assert_eq!(
+            lanes_holding_unrescued_output(&root).unwrap(),
+            ["20260101-builder-aaaaaa"]
         );
     }
 

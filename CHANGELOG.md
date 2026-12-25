@@ -9,6 +9,88 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.82] - 2026-12-25
+
+### Changed
+
+- `worktrees --prune`: removing a lane now drops the regenerable caches
+  (`venv`, `.venv`, `__pycache__`, `node_modules`, `.pytest_cache`, `target`,
+  `*.egg-info` under `tasks/<id>/`) from its `.multiverse/worktree-state/`
+  copy at once, without `--deep` or `--yes`. Every other file is kept for
+  the same 14 days as before. Symlinks are removed as links and never
+  followed.
+
+### Fixed
+
+- Dispatch: a Codex or Grok lane no longer hangs at a shell `quote>` prompt
+  with its brief undelivered. Herdr typed the whole vendor command line into
+  the pane, and a permission table or deny list of several KB could be cut
+  inside a quoted argument. When the arguments of a seat with no `command`
+  are too long to type, or hold an apostrophe or control character, dispatch
+  now writes the launch line to the task's `launch.sh` and types only a short
+  line that sources it. The agent starts with the same arguments.
+- Dispatch queue: a project at its `max_slots` ceiling no longer gets another
+  lane while one of its lanes has written its status file but is still
+  working, or is `done` with uncommitted changes. The project count now
+  treats such a lane as the fleet count already did. A live dispatch and a
+  council convene use the same count. Own queues (`max_lanes`) are unchanged.
+- Worktrees, tasks, scratch and GitHub freshness: `git` calls, and the
+  secrets scanners' own `git`, no longer follow a `GIT_DIR`, `GIT_WORK_TREE`
+  or `GIT_INDEX_FILE` inherited from an enclosing hook or alias, which could
+  point a merge or a branch delete at another repository.
+- Worktrees and tasks: a `git` or secrets scan that never finishes is stopped
+  and counts as failed instead of holding the worktree lock forever: 2
+  minutes for an ordinary call, 15 for one whose cost grows with the project
+  (a merge, a worktree checkout, `git cherry`, `diff`, `status` or
+  `ls-files`), 30 for a scan. An unfinished scan never passes.
+- Herdr, `lsof` and `git` calls: a timeout now also covers a leftover
+  background process that keeps the finished command's output open.
+- `heavy suite-serve`: once a suite's own process exits, a leftover process
+  holding its output no longer blocks cancellation, signals and
+  `remote_max_runtime`, and is stopped after 30 seconds so the remote slot is
+  released.
+- Usage and quota probes: a probe that prints a lot no longer blocks until its
+  timeout, a timeout stops everything the probe started, and the Codex
+  recovery probe runs in an unpredictable private temporary directory.
+- Install: a downloaded release binary is run with `--version` before it is
+  installed. One that cannot run on the host, for example because its glibc
+  is too old, is no longer reported as installed; the Cargo source build is
+  tried instead.
+- Install: `bin/multiverse` is now replaced by a rename inside `bin/`, so an
+  action started during an install never runs a partial file and a running
+  binary is not overwritten.
+- Release tooling: collecting changelog fragments no longer drops text above
+  the first `[Unreleased]` heading, a line directly under a heading, or the
+  earlier of two headings with the same name. `CHANGELOG.md` is replaced
+  atomically before any fragment is deleted.
+- Docs: the publishing checklist no longer says CI runs on `v*` tags.
+- Dispatch queue: a Builder ticket whose start crashed before it was recorded
+  is started again on the next drain. Its half-made lane used to read as
+  "uncommitted changes" because of Multiverse's own files, so the ticket was
+  skipped until someone removed the lane by hand. A lane with anything else
+  in it is still kept.
+- `timer install`: when a reinstall fails to load, the timer it replaced is put
+  back and loaded again on macOS and Linux, instead of being deleted.
+- `scripts/hooks/pre-push`: the private-names check reads the tree and message
+  of every commit being pushed, and an annotated tag's message, instead of the
+  checked-out files.
+- Release tooling: `scripts/release/install-local.sh` keeps the install the link
+  pointed at before the run. After a rolled-back install, the next successful
+  one used to delete the last good install and keep the failed one.
+
+### Security
+
+- Usage providers: an `http-json` request over plain `http://` to a loopback
+  host (127.0.0.0/8, `::1` or `localhost`) now bypasses any configured proxy.
+  With `http_proxy` or `ALL_PROXY` set, `curl` sent the request, including its
+  `auth_env` or `auth_file` token, to the proxy unencrypted. Requests over
+  `https://` or to other hosts still use the proxy settings.
+- Redaction: credentials are now masked in three more log shapes: a
+  command-line option (`--password=…`, `--api-token=…`), JSON escaped inside a
+  JSON string (`{\"password\":\"…\"}`), and the rest of a quoted value after an
+  escaped quote. Options follow the same key rules as bare keys, so
+  `--token-limit=5` is masked as `token-limit=5` already was.
+
 ## [0.1.81] - 2026-12-25
 
 ### Fixed

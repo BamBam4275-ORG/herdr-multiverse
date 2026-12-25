@@ -8,6 +8,7 @@ use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+use mv_core::proc::{self, Limits};
 use mv_herdr::{argv, run};
 use serde::{Deserialize, Serialize};
 
@@ -170,10 +171,15 @@ pub fn resolve_context(pane: Option<&str>, cwd: &Path) -> Result<ScratchContext>
         .and_then(|name| name.to_str())
         .ok_or_else(|| ScratchError::Refused("invalid lane id".into()))?;
     let branch = crate::worktrees::branch_name(lane_id)?;
-    let listing = std::process::Command::new("git")
+    let mut command = proc::git_command();
+    command
         .args(["worktree", "list", "--porcelain", "-z"])
-        .current_dir(project)
-        .output()?;
+        .current_dir(project);
+    let listing = proc::run_bounded(&mut command, None, Limits::git(proc::GIT_TIMEOUT))?
+        .finished()
+        .ok_or_else(|| {
+            ScratchError::Refused("refusing scratch: git worktree list did not finish".into())
+        })?;
     let output = String::from_utf8_lossy(&listing.stdout);
     let mut registered_path = None;
     let mut registered = false;
