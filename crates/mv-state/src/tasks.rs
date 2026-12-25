@@ -1029,6 +1029,13 @@ pub trait AgentPanes {
         None
     }
 
+    /// Visible text of `pane_id` whether or not Herdr detected an agent in
+    /// it, which [`AgentPanes::read_visible`] needs. `None` when Herdr did
+    /// not answer with the screen: that is not an empty pane.
+    fn read_pane(&mut self, pane_id: &str) -> Option<String> {
+        self.read_visible(pane_id)
+    }
+
     /// Every pane Herdr has open, including one with no agent in it, which
     /// [`AgentPanes::list_checked`] never names. `None` means "can't tell"
     /// and must never be read as "no panes". The default is `None`, so a
@@ -1121,6 +1128,11 @@ impl AgentPanes for HerdrAgents {
             Ok(result) => Some(result.stdout),
             Err(_) => None,
         }
+    }
+
+    fn read_pane(&mut self, pane_id: &str) -> Option<String> {
+        let result = run::run(&argv::pane_read(pane_id, Some("visible"), None), None).ok()?;
+        result.ok().then_some(result.stdout)
     }
 
     /// `agent get <name>` directly, rather than `agent list` plus a
@@ -2084,8 +2096,9 @@ fn on_its_brief(occupant: &LiveAgentStatus, own_status: Option<&Path>) -> bool {
 /// `None` when nothing Herdr lists in it (`live`) needs it. The match is the
 /// one that adopts such a lane ([`reconcile_project`]): the task's own agent
 /// name in its own pane, working or with this run's status file behind it.
-/// It errs towards keeping the pane: an agent under another name, and a
-/// working agent whose launch id could not be matched, keep it too.
+/// It errs towards keeping the pane: an agent under another name, a working
+/// agent whose launch id could not be matched, and a blocked agent, which is
+/// waiting for a human, keep it too.
 ///
 /// `own_status` is the run's status path once its launch id has matched, or
 /// `None` when it did not. The caller must also have matched the pane's
@@ -2104,7 +2117,11 @@ pub fn failed_start_pane_in_use(
     {
         return Some("another agent is in it");
     }
-    on_its_brief(occupant, own_status).then_some("its agent is alive and on this task's brief")
+    if on_its_brief(occupant, own_status) {
+        return Some("its agent is alive and on this task's brief");
+    }
+    (occupant.status == Some(AgentState::Blocked))
+        .then_some("needs a human: unrecognised dialog (its agent is blocked)")
 }
 
 /// Adopt every lane recorded [`FAILED_TO_START`] that is in fact running
@@ -6366,7 +6383,10 @@ mod tests {
         );
         assert_eq!(
             keep(root, &mut failed_start_agents(AgentState::Blocked)),
-            (true, Some("its agent is not idle or done"))
+            (
+                true,
+                Some("needs a human: unrecognised dialog (its agent is blocked)")
+            )
         );
         let on_brief = (true, Some("its agent is alive and on this task's brief"));
         assert_eq!(

@@ -91,13 +91,10 @@ fn reclaimable_prints_would_close_for_a_live_pane_whose_label_still_names_its_ta
     );
 }
 
-/// Task `20261225-builder-d41830`: a lane recorded failed-to-start whose
-/// pane is still open, with no agent in it, is listed by `--reclaimable` and
-/// closed by `--yes`, through the real `pane list` and `pane close`.
-#[test]
-fn reclaimable_lists_and_closes_an_agentless_failed_start_pane() {
-    let sandbox = Sandbox::new();
-    let task_id = seed_live_labelled_builder_task(&sandbox);
+/// [`seed_live_labelled_builder_task`], recorded failed-to-start instead, with
+/// `screen` on its pane and no agent Herdr detected in it.
+fn seed_agentless_failed_start(sandbox: &Sandbox, screen: &str) -> String {
+    let task_id = seed_live_labelled_builder_task(sandbox);
     let log_path = sandbox.project.join(".multiverse/routing.log");
     let log = fs::read_to_string(&log_path).unwrap();
     let log: String = log
@@ -122,8 +119,92 @@ fn reclaimable_lists_and_closes_an_agentless_failed_start_pane() {
         .as_str()
         .unwrap()
         .to_string();
+    fake["text"][&pane] = screen.into();
     fs::write(&state_path, serde_json::to_vec(&fake).unwrap()).unwrap();
     fs::write(&log_path, log.replace("PANE", &pane)).unwrap();
+    task_id
+}
+
+/// Task `20261225-builder-f9a816`: a pane on a usage-limit dialog is waiting
+/// for a human, so it is listed with the dialog's name and `--yes` keeps it.
+/// The dialog is read from the pane, since Herdr lists no agent in it.
+#[test]
+fn reclaimable_keeps_a_failed_start_pane_on_a_usage_limit_dialog() {
+    let sandbox = Sandbox::new();
+    let dialog = include_str!("../../../tests/fixtures/rate-limit/codex-out-of-credits.txt");
+    let task_id = seed_agentless_failed_start(&sandbox, dialog);
+    for apply in [false, true] {
+        let mut args = vec!["tasks", "sandbox", "--no-reconcile", "--reclaimable"];
+        if apply {
+            args.push("--yes");
+        }
+        let output = sandbox.cli(&args);
+        assert_code(&output, 0);
+        let text = stdout(&output);
+        assert!(
+            text.lines()
+                .any(|line| line.contains(&format!("kept {task_id} "))
+                    && line.ends_with("needs a human: usage-limit prompt")),
+            "{text}"
+        );
+        assert!(stdout(&sandbox.herdr(&["pane", "list"])).contains(&task_id));
+    }
+}
+
+/// A lane whose pane is still on a trust dialog was never recorded failed,
+/// and is listed all the same.
+#[test]
+fn reclaimable_lists_an_unrecorded_lane_parked_on_a_trust_dialog() {
+    let sandbox = Sandbox::new();
+    let dialog =
+        include_str!("../../../tests/fixtures/sandbox-dialog/codex-directory-trust-prompt.txt");
+    let task_id = seed_agentless_failed_start(&sandbox, dialog);
+    let state = sandbox.project.join(".multiverse");
+    let log_path = state.join("routing.log");
+    let log = fs::read_to_string(&log_path).unwrap();
+    let log: String = log
+        .lines()
+        .map(|line| {
+            let line = line
+                .replace("event=result", "event=pane")
+                .replace("\tstatus=failed\tstate=failed-to-start\trevisions=0", "");
+            format!("{line}\n")
+        })
+        .collect();
+    fs::write(&log_path, log).unwrap();
+    fs::create_dir_all(state.join("evidence")).unwrap();
+    fs::write(
+        state.join(format!("evidence/{task_id}-failed-to-start.txt")),
+        "reason: needs-attention:trust-dialog\n",
+    )
+    .unwrap();
+
+    let output = sandbox.cli(&[
+        "tasks",
+        "sandbox",
+        "--no-reconcile",
+        "--reclaimable",
+        "--yes",
+    ]);
+    assert_code(&output, 0);
+    let text = stdout(&output);
+    assert!(
+        text.lines()
+            .any(|line| line.contains(&format!("kept {task_id} "))
+                && line.ends_with("needs a human: trust dialog")),
+        "{text}"
+    );
+    assert!(stdout(&sandbox.herdr(&["pane", "list"])).contains(&task_id));
+}
+
+/// Task `20261225-builder-d41830`: a lane recorded failed-to-start whose
+/// pane is still open, with no agent in it, is listed by `--reclaimable` and
+/// closed by `--yes`, through the real `pane list` and `pane close`.
+#[test]
+fn reclaimable_lists_and_closes_an_agentless_failed_start_pane() {
+    let sandbox = Sandbox::new();
+    let task_id =
+        seed_agentless_failed_start(&sandbox, "host % codex --sandbox 'workspace-wri\nquote> ");
 
     let reclaim = ["tasks", "sandbox", "--no-reconcile", "--reclaimable"];
     let preview = sandbox.cli(&reclaim);

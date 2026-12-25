@@ -1580,6 +1580,10 @@ impl<A: AgentPanes> AgentPanes for ObservedAgents<'_, A> {
         self.agents.pane_label(pane_id)
     }
 
+    fn read_pane(&mut self, pane_id: &str) -> Option<String> {
+        self.agents.read_pane(pane_id)
+    }
+
     fn open_panes(&mut self) -> Option<Vec<mv_state::tasks::OpenPane>> {
         self.agents.open_panes()
     }
@@ -1832,7 +1836,9 @@ fn close_stranded_and_report(
 /// Task `20261225-builder-d41830`: a lane recorded failed-to-start whose
 /// pane is still open is listed on its own, after the rest
 /// ([`failed_starts_and_report`]). It is taken out of the two lists above:
-/// with no agent in its pane it would read there as already gone.
+/// with no agent in its pane it would read there as already gone. A lane
+/// still parked on a trust dialog is listed last, and never closed
+/// ([`parked_on_dialog_and_report`]).
 fn reclaimable_and_report(
     root: &Path,
     args: &ArgMatches,
@@ -1992,6 +1998,72 @@ fn reclaimable_and_report(
         config,
         apply,
     );
+    parked_on_dialog_and_report(root, task_filter, agents, config);
+}
+
+/// `--reclaimable`'s list of lanes whose pane still shows the trust dialog
+/// that kept dispatch from sending their brief. Dispatch does not record
+/// those failed-to-start, so [`failed_starts_and_report`] never sees them.
+fn parked_on_dialog_and_report(
+    root: &Path,
+    task_filter: Option<&str>,
+    agents: &mut impl AgentPanes,
+    config: Option<&mv_config::load::Config>,
+) {
+    let mut parked = mv_state::tasks::sweep_tasks(root);
+    parked.retain(|task| {
+        !task.recorded
+            && task.started_at.is_none()
+            && task.file_status.is_none()
+            && task_filter.is_none_or(|only| only == task.task_id)
+            && super::sweep::trust_dialog_evidence(root, &task.task_id)
+    });
+    if parked.is_empty() {
+        return;
+    }
+    let Some(open) = agents.open_panes() else {
+        println!("  panes waiting on a dialog: unknown (Herdr pane listing unavailable)");
+        return;
+    };
+    let mut heading = Some("  brief not sent, pane waiting on a dialog:");
+    for task in &parked {
+        let Some(pane) = task.pane.as_deref() else {
+            continue;
+        };
+        if !open.iter().any(|current| {
+            current.pane_id == pane
+                && mv_state::tasks::label_names_task(current.label.as_deref(), &task.task_id)
+        }) {
+            continue;
+        }
+        let kind = super::sweep::account_kind(config, task.account.as_deref());
+        let Some(dialog) = agents
+            .read_pane(pane)
+            .and_then(|text| mv_engine::runner::human_dialog(&text, kind))
+        else {
+            continue;
+        };
+        if let Some(heading) = heading.take() {
+            println!("{heading}");
+        }
+        println!(
+            "    kept {} ({}, agent={}, pane={}) — needs a human: {dialog}",
+            sanitize_field(&task.task_id),
+            sanitize_field(&display_role(&task.role)),
+            python_repr(task.agent.as_deref().unwrap_or("")),
+            python_repr(pane)
+        );
+    }
+}
+
+/// Why a failed start's open `pane` is left for a human: the vendor dialog on
+/// its screen, or a screen that could not be read to rule one out.
+fn dialog_kept_because(agents: &mut impl AgentPanes, pane: &str, kind: &str) -> Option<String> {
+    match agents.read_pane(pane) {
+        Some(text) => mv_engine::runner::human_dialog(&text, kind)
+            .map(|dialog| format!("needs a human: {dialog}")),
+        None => Some("its screen could not be read to rule out a waiting dialog".to_string()),
+    }
 }
 
 /// Why a pane [`super::dispatch::reclaim_shell_check`] did not clear is kept.
@@ -2012,10 +2084,12 @@ fn shell_kept_because(check: ReclaimShellCheck) -> Option<&'static str> {
 
 /// `--reclaimable`'s failed-to-start list: each lane recorded that way whose
 /// pane is still open, and with `apply` the close of every one that nothing
-/// alive needs. Just before each close the lane, its pane and the agent in
-/// it are read again, and just after it Herdr is asked whether the pane is
-/// gone. A pane with an agent in it gets the same background-work check as
-/// any other candidate; one with none has no such work to find.
+/// alive needs and that shows no dialog waiting for a human
+/// ([`dialog_kept_because`]). Just before each close the lane, its pane, its
+/// screen and the agent in it are read again, and just after it Herdr is
+/// asked whether the pane is gone. A pane with an agent in it gets the same
+/// background-work check as any other candidate; one with none has no such
+/// work to find.
 fn failed_starts_and_report(
     root: &Path,
     failed_starts: &[mv_state::tasks::FailedStartPane],
@@ -2032,18 +2106,26 @@ fn failed_starts_and_report(
     let mut closable = 0;
     for failed in failed_starts {
         let candidate = &failed.candidate;
-        let kept_because = failed.keep.or_else(|| {
-            let config = config.filter(|_| failed.occupied)?;
-            shell_kept_because(super::dispatch::reclaim_shell_check(
-                config, lane_tasks, candidate, agents,
-            ))
-        });
+        let account = lane_tasks
+            .iter()
+            .find(|task| task.task_id == candidate.task_id)
+            .and_then(|task| task.account.as_deref());
+        let kind = super::sweep::account_kind(config, account);
+        let kept_because = dialog_kept_because(agents, &candidate.pane, kind)
+            .or_else(|| failed.keep.map(str::to_string))
+            .or_else(|| {
+                let config = config.filter(|_| failed.occupied)?;
+                shell_kept_because(super::dispatch::reclaim_shell_check(
+                    config, lane_tasks, candidate, agents,
+                ))
+                .map(str::to_string)
+            });
         let (verb, detail) = if let Some(reason) = kept_because {
             ("kept", format!(" — {reason}"))
         } else {
             closable += 1;
             if apply {
-                close_failed_start(root, candidate, agents)
+                close_failed_start(root, candidate, kind, agents)
             } else {
                 ("would close", String::new())
             }
@@ -2071,6 +2153,7 @@ fn failed_starts_and_report(
 fn close_failed_start(
     root: &Path,
     candidate: &mv_state::tasks::ReclaimCandidate,
+    kind: &str,
     agents: &mut impl AgentPanes,
 ) -> (&'static str, String) {
     let still_closable = mv_state::tasks::failed_start_panes(root, agents).is_some_and(|fresh| {
@@ -2079,7 +2162,7 @@ fn close_failed_start(
                 && failed.candidate.pane == candidate.pane
                 && failed.keep.is_none()
         })
-    });
+    }) && dialog_kept_because(agents, &candidate.pane, kind).is_none();
     if !still_closable {
         return (
             "NOT closed",
@@ -4461,19 +4544,28 @@ mod tests {
 
     /// Task `20261225-builder-d41830`: a failed start's pane with no agent
     /// in it is still open, so it is closed with `--yes`, never recorded as
-    /// a stale pane. One whose agent is working is left alone.
+    /// a stale pane. One whose agent is working is left alone, and so is one
+    /// that shows a usage-limit dialog or could not be read (task
+    /// `20261225-builder-f9a816`).
     #[test]
     fn reclaimable_closes_an_open_failed_start_pane_only_with_yes() {
         // Revert mutation: drop the `failed_start_panes` call in
         // `reclaimable_and_report`.
         const TASK: &str = "20261220-scout-aaaaaa";
-        let cases: [(&[&str], bool, bool); 4] = [
-            (&["--yes"], false, true),
-            (&[], false, false),
-            (&["--yes", "--read-only"], false, false),
-            (&["--yes"], true, false),
+        const DEAD: Option<&str> = Some("host % codex --sandbox 'workspace-wri\nquote> ");
+        let dialog = Some(include_str!(
+            "../../../../tests/fixtures/rate-limit/codex-out-of-credits.txt"
+        ));
+        let cases: [(&[&str], bool, Option<&str>, bool); 7] = [
+            (&["--yes"], false, DEAD, true),
+            (&["--yes"], false, Some(""), true),
+            (&[], false, DEAD, false),
+            (&["--yes", "--read-only"], false, DEAD, false),
+            (&["--yes"], true, DEAD, false),
+            (&["--yes"], false, dialog, false),
+            (&["--yes"], false, None, false),
         ];
-        for (flags, working, closes) in cases {
+        for (flags, working, screen, closes) in cases {
             let dir = mv_core::test_support::private_tempdir();
             let root = dir.path();
             let log = mv_state::log::ProjectLog::new(root);
@@ -4490,6 +4582,9 @@ mod tests {
             }
             let before = std::fs::read(log.path()).unwrap();
             let mut agents = FakeAgents::new(&[]).with_label("w1:p1", &format!("scout {TASK}"));
+            if let Some(screen) = screen {
+                agents = agents.with_visible("w1:p1", screen);
+            }
             if working {
                 agents.panes.push(LiveAgentStatus {
                     pane_id: "w1:p1".to_string(),
@@ -4503,7 +4598,7 @@ mod tests {
             assert_eq!(
                 agents.labels.is_empty(),
                 closes,
-                "{flags:?}, working: {working}"
+                "{flags:?}, working: {working}, screen: {screen:?}"
             );
             assert_eq!(
                 std::fs::read(log.path()).unwrap(),
