@@ -154,8 +154,8 @@ impl Dispatch {
 }
 
 /// The signals dispatch cleans up after. One this test run itself ignores
-/// (SIGHUP under `nohup`) is left out: dispatch inherits that, and then
-/// rightly ignores it too.
+/// (SIGHUP under `nohup`, SIGINT in a background job of a script) is left
+/// out: dispatch inherits that, and then rightly ignores it too.
 fn signals() -> Vec<(Signal, &'static str)> {
     let mut signals = vec![
         (Signal::HUP, "HUP"),
@@ -358,26 +358,28 @@ fn a_signal_during_lane_setup_ends_its_whole_group_and_dispatch() {
 /// wait for it: whoever sent the signal may follow it with a KILL.
 #[test]
 fn a_signal_during_a_slow_herdr_call_after_lane_setup_still_ends_dispatch() {
-    let sandbox = Sandbox::new();
-    let dir = private_tempdir();
-    let done = dir.path().join("setup-done");
-    let release = dir.path().join("release");
-    configure(&sandbox, &format!(": > '{}'", done.display()));
-    let herdr = herdr_that(
-        &sandbox,
-        dir.path(),
-        &format!("[ -e '{}' ]", done.display()),
-        &format!(
-            "i=0; while [ ! -e '{}' ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i + 1)); done",
-            release.display()
-        ),
-    );
+    for (signal, name) in signals() {
+        let sandbox = Sandbox::new();
+        let dir = private_tempdir();
+        let done = dir.path().join("setup-done");
+        let release = dir.path().join("release");
+        configure(&sandbox, &format!(": > '{}'", done.display()));
+        let herdr = herdr_that(
+            &sandbox,
+            dir.path(),
+            &format!("[ -e '{}' ]", done.display()),
+            &format!(
+                "i=0; while [ ! -e '{}' ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i + 1)); done",
+                release.display()
+            ),
+        );
 
-    let mut dispatch = Dispatch::spawn(&sandbox, Some(&herdr));
-    dispatch.wait_for(&dir.path().join("once"));
-    let ended_by = dispatch.interrupt(Signal::INT);
-    fs::write(&release, "").unwrap();
+        let mut dispatch = Dispatch::spawn(&sandbox, Some(&herdr));
+        dispatch.wait_for(&dir.path().join("once"));
+        let ended_by = dispatch.interrupt(signal);
+        fs::write(&release, "").unwrap();
 
-    assert_eq!(ended_by, Some(Signal::INT.as_raw()));
-    assert_cleaned_up(&sandbox, "slow call");
+        assert_eq!(ended_by, Some(signal.as_raw()), "{name}");
+        assert_cleaned_up(&sandbox, &format!("{name}, slow call"));
+    }
 }
