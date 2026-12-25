@@ -83,6 +83,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -91,6 +92,7 @@ use clap::ArgMatches;
 use rustix::io::Errno;
 use rustix::process::{kill_process_group, test_kill_process_group, Signal};
 use sha2::{Digest, Sha256};
+use signal_hook::consts::signal::{SIGINT, SIGTERM};
 
 use mv_config::load::{
     self, Account, Config, FallbackPolicy as ConfigFallbackPolicy, Project, RoleSettings,
@@ -110,6 +112,7 @@ use mv_engine::selector::{self, LocalLivenessProbe as _, Seat};
 
 use super::board_data::{parse_herdr_listing, HerdrListing, HerdrRecord, NeedsCwd};
 use super::doctor::state_dir_from_config;
+use super::heavy::SignalFlags;
 use crate::exit::{Failure, UNKNOWN};
 
 /// Python's `AUTH_VARS_TO_CLEAR` (`config.py:297-300`): auth tokens the
@@ -139,8 +142,8 @@ const FLEET_LOCK_FILENAME: &str = "dispatch.lock";
 /// constant.
 const LANE_SETUP_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// How long a timed-out `lane_setup`'s process group has between TERM and
-/// KILL to clean up after itself.
+/// How long a timed-out or interrupted `lane_setup`'s process group has
+/// between the first signal and KILL to clean up after itself.
 const LANE_SETUP_KILL_GRACE: Duration = Duration::from_secs(2);
 
 /// How long to wait for `lane_setup`'s output pipes to close once its shell
@@ -9236,7 +9239,13 @@ struct LaneSetupRun {
 /// started and not just the shell. A process the command deliberately left
 /// running after exiting in time is not signalled; it only stops being
 /// waited for once [`LANE_SETUP_DRAIN_GRACE`] is spent.
+///
+/// That group is not the terminal's foreground group, so a Ctrl-C reaches
+/// only this process. A SIGINT or SIGTERM that arrives while the command runs
+/// is passed on to the group, and then ends this process as it would have
+/// without a handler; see [`LaneSetupSignals`].
 fn run_lane_setup(command: &str, cwd: &Path, timeout: Duration) -> std::io::Result<LaneSetupRun> {
+    let signals = LaneSetupSignals::install()?;
     let mut child = std::process::Command::new("sh")
         .arg("-c")
         .arg(command)
@@ -9255,16 +9264,21 @@ fn run_lane_setup(command: &str, cwd: &Path, timeout: Duration) -> std::io::Resu
             Ok(Some(status)) => break Some(status),
             Ok(None) => {}
             Err(e) => {
-                terminate_lane_setup(&mut child);
+                terminate_lane_setup(&mut child, Signal::TERM);
                 return Err(e);
             }
         }
+        if let Some(signal) = signals.flags.take() {
+            terminate_lane_setup(&mut child, signal);
+            die_by_signal(signal);
+        }
         if start.elapsed() >= timeout {
-            terminate_lane_setup(&mut child);
+            terminate_lane_setup(&mut child, Signal::TERM);
             break None;
         }
         thread::sleep(Duration::from_millis(100));
     };
+    drop(signals);
 
     let deadline = Instant::now() + LANE_SETUP_DRAIN_GRACE;
     Ok(LaneSetupRun {
@@ -9274,12 +9288,73 @@ fn run_lane_setup(command: &str, cwd: &Path, timeout: Duration) -> std::io::Resu
     })
 }
 
-/// TERM, then KILL, the process group `child` leads, and reap `child`. The
-/// child is not reaped before the KILL: its pid is what keeps the group id
-/// from being reused while descendants are still cleaning up.
-fn terminate_lane_setup(child: &mut Child) {
+/// Holds SIGINT and SIGTERM as flags while a `lane_setup` command runs, and
+/// gives both their default action back when dropped.
+///
+/// Dropping [`SignalFlags`] is not enough for that: `signal-hook` keeps its
+/// handler installed after the last action is unregistered, which leaves the
+/// signal ignored. One pair of default-action handlers therefore stays
+/// registered for the life of the process, switched off only during a run.
+/// It is shared, not per run, because a queue drain starts several lanes from
+/// one process and a leftover handler would end the next run at once.
+struct LaneSetupSignals {
+    flags: SignalFlags,
+    default_action: Arc<AtomicBool>,
+}
+
+impl LaneSetupSignals {
+    fn install() -> std::io::Result<Self> {
+        let default_action = Self::default_action()?;
+        let flags = SignalFlags::install()?;
+        default_action.store(false, Ordering::SeqCst);
+        Ok(Self {
+            flags,
+            default_action,
+        })
+    }
+
+    /// The switch for the default-action handlers, registered on first use.
+    fn default_action() -> std::io::Result<Arc<AtomicBool>> {
+        static DEFAULT_ACTION: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+        let mut registered = DEFAULT_ACTION
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(enabled) = registered.as_ref() {
+            return Ok(Arc::clone(enabled));
+        }
+        let enabled = Arc::new(AtomicBool::new(true));
+        for signal in [SIGINT, SIGTERM] {
+            signal_hook::flag::register_conditional_default(signal, Arc::clone(&enabled))?;
+        }
+        *registered = Some(Arc::clone(&enabled));
+        Ok(enabled)
+    }
+}
+
+impl Drop for LaneSetupSignals {
+    /// The default action comes back before the last look at the flags, so a
+    /// signal that arrived as the command ended still ends this process.
+    fn drop(&mut self) {
+        self.default_action.store(true, Ordering::SeqCst);
+        if let Some(signal) = self.flags.take() {
+            die_by_signal(signal);
+        }
+    }
+}
+
+/// End this process by `signal`'s default action, so whoever waits on it sees
+/// the same wait status as for a process that never handled the signal.
+fn die_by_signal(signal: Signal) -> ! {
+    let _ = signal_hook::low_level::emulate_default_handler(signal.as_raw());
+    std::process::exit(128 + signal.as_raw())
+}
+
+/// Send `first`, then KILL, to the process group `child` leads, and reap
+/// `child`. The child is not reaped before the KILL: its pid is what keeps
+/// the group id from being reused while descendants are still cleaning up.
+fn terminate_lane_setup(child: &mut Child, first: Signal) {
     if let Ok(group) = mv_core::proc::own_group_leader_pid(child.id()) {
-        let _ = kill_process_group(group, Signal::TERM);
+        let _ = kill_process_group(group, first);
         let deadline = Instant::now() + LANE_SETUP_KILL_GRACE;
         while Instant::now() < deadline && test_kill_process_group(group) != Err(Errno::SRCH) {
             thread::sleep(LANE_SETUP_GRACE_POLL);
