@@ -1440,6 +1440,43 @@ fn a_drained_ticket_with_no_project_pane_opens_a_new_workspace() {
     assert!(!pane.starts_with("w52:"), "{pane} opened beside the caller");
 }
 
+/// Card 20261225-b-244a2f: a start that fails closes the workspace it
+/// opened, so no other ticket may be placed there while it can still fail.
+/// Revert the `round_workspace_panes` check in `RealDrainHost::start` and
+/// the second ticket is dispatched into that workspace before the first has
+/// started.
+#[test]
+fn a_second_ticket_waits_for_the_new_workspace_its_project_just_got() {
+    let sandbox = Sandbox::new();
+    configure(&sandbox, 2, "", "");
+    fill_fleet(&sandbox, 2);
+    let first = queued_task(&scout(&sandbox, "Inspect the local project"));
+    let second = queued_task(&scout(&sandbox, "Inspect the local project"));
+    free_fleet(&sandbox);
+
+    let output = reconcile(&sandbox);
+    let log = routing_log(&sandbox.project);
+    let context = format!("{}\n{}\n{log}", stdout(&output), stderr(&output));
+    let pane = |task: &str| {
+        started_pane(&sandbox.project, task).unwrap_or_else(|| panic!("{task}: {context}"))
+    };
+    let (first_pane, second_pane) = (pane(&first), pane(&second));
+    assert_eq!(
+        first_pane.split(':').next(),
+        second_pane.split(':').next(),
+        "one workspace for both: {context}"
+    );
+    let started = log.find(&format!("event=started\ttask={first}\t"));
+    let dispatched = log.find(&format!("event=dispatch\ttask={second}\t"));
+    assert!(started.is_some() && started < dispatched, "{context}");
+    assert!(
+        !telemetry(&sandbox)
+            .iter()
+            .any(|line| line["event"] == "skip"),
+        "waiting for the next round is not a skip: {context}"
+    );
+}
+
 /// Revert: make `start_dispatch` place an empty pane id the way
 /// `NewWorkspace` does and this live dispatch starts without a pane.
 #[test]

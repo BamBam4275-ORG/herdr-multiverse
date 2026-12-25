@@ -3706,6 +3706,16 @@ pub enum FleetLock {
 /// releases the reservation.
 pub struct ReservedDispatch(StartedDispatch);
 
+impl ReservedDispatch {
+    /// The pane of the workspace this dispatch opened for itself
+    /// ([`PanePlacement::NewWorkspace`]), if it did. Until the dispatch has
+    /// its prompt, a failure closes that whole workspace, so nothing else
+    /// may be placed beside this pane.
+    pub fn own_workspace_pane(&self) -> Option<&str> {
+        self.0.workspace.as_ref().map(|_| self.0.pane.as_str())
+    }
+}
+
 /// Agent started and countable, but not yet prompted — the state Python
 /// has once `_start_agent` returns and `_fleet_lock` has released
 /// (`runner.py:2724-2731`).
