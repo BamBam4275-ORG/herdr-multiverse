@@ -47,9 +47,28 @@ pub enum WorktreeError {
     #[error("{0}")]
     Refused(String),
     #[error("git {args:?}: {message}")]
-    Git { args: Vec<String>, message: String },
+    Git {
+        args: Vec<String>,
+        message: String,
+        timed_out: bool,
+    },
     #[error(transparent)]
     Io(#[from] io::Error),
+}
+
+impl WorktreeError {
+    /// Whether `git` was stopped at its deadline. Such a call says nothing
+    /// about the repository, so a caller that reads any other failure as "no
+    /// repository" or "no branch" must not read this one that way.
+    pub fn timed_out(&self) -> bool {
+        matches!(
+            self,
+            Self::Git {
+                timed_out: true,
+                ..
+            }
+        )
+    }
 }
 
 type Result<T> = std::result::Result<T, WorktreeError>;
@@ -407,6 +426,7 @@ fn changed_paths(root: &Path, range: &str) -> Result<Vec<String>> {
         return Err(WorktreeError::Git {
             args: args.iter().map(|s| (*s).into()).collect(),
             message: String::from_utf8_lossy(&output.stderr).trim().into(),
+            timed_out: false,
         });
     }
     Ok(String::from_utf8_lossy(&output.stdout)
@@ -439,23 +459,20 @@ fn display_paths(paths: &[&str]) -> String {
 /// (one commit, not a diff).
 fn lane_base(project_root: &Path, task: &str, branch: &str) -> Result<String> {
     let base_ref = format!("refs/multiverse/base/{task}");
-    let base_recorded = git_output(
+    // A git that gave no answer is an error, not "no recorded base": the
+    // fallback puts a merged lane's base at its tip, which reads as no commits.
+    let base_recorded = quick_git_output(
         project_root,
         &["rev-parse", "--verify", "--quiet", &base_ref],
-        None,
-    )
-    .is_ok_and(|output| output.status.success());
-    if base_recorded {
-        Ok(
-            git(project_root, &["rev-parse", "--verify", &base_ref], None)?
-                .trim()
-                .to_string(),
-        )
+    )?
+    .status
+    .success();
+    let base = if base_recorded {
+        quick_git(project_root, &["rev-parse", "--verify", &base_ref])?
     } else {
-        Ok(git(project_root, &["merge-base", "HEAD", branch], None)?
-            .trim()
-            .to_string())
-    }
+        quick_git(project_root, &["merge-base", "HEAD", branch])?
+    };
+    Ok(base.trim().to_string())
 }
 
 /// Porcelain status of `lane_root`'s own working tree, trimmed — tells a
@@ -488,7 +505,7 @@ pub fn uncommitted_changes(lane_root: &Path) -> Option<String> {
 pub fn has_commits(project_root: &Path, task: &str) -> Result<bool> {
     let branch = branch_name(task)?;
     let base = lane_base(project_root, task, &branch)?;
-    let tip = git(project_root, &["rev-parse", "--verify", &branch], None)?
+    let tip = quick_git(project_root, &["rev-parse", "--verify", &branch])?
         .trim()
         .to_string();
     Ok(tip != base)
@@ -774,6 +791,7 @@ fn git_output_with(
     .ok_or_else(|| WorktreeError::Git {
         args: args.iter().map(|s| (*s).into()).collect(),
         message: unfinished(timeout),
+        timed_out: true,
     })
 }
 
@@ -784,12 +802,49 @@ fn unfinished(timeout: Duration) -> String {
     )
 }
 
+/// Deadline for a `git` query that only looks up a ref, a commit or the tree
+/// state. Dispatch makes these while it holds `dispatch.lock`, where
+/// [`proc::git_timeout`] would keep every other dispatch waiting too long.
+const QUICK_GIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+// Shortens [`QUICK_GIT_TIMEOUT`] on the calling test's own thread; see
+// `test_support::while_git_hangs`.
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static TEST_QUICK_GIT_TIMEOUT: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The deadline for one quick `git` query, shared with the ones `mv-cli`
+/// runs itself.
+pub fn quick_git_timeout() -> Duration {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(timeout) = TEST_QUICK_GIT_TIMEOUT.with(std::cell::Cell::get) {
+        return timeout;
+    }
+    QUICK_GIT_TIMEOUT
+}
+
+/// [`git_output`] within [`quick_git_timeout`].
+fn quick_git_output(root: &Path, args: &[&str]) -> Result<Output> {
+    git_output_with("git", root, args, None, quick_git_timeout())
+}
+
+/// [`git`] within [`quick_git_timeout`].
+fn quick_git(root: &Path, args: &[&str]) -> Result<String> {
+    successful_stdout(args, quick_git_output(root, args)?)
+}
+
 fn git(root: &Path, args: &[&str], input: Option<&str>) -> Result<String> {
-    let output = git_output(root, args, input)?;
+    successful_stdout(args, git_output(root, args, input)?)
+}
+
+fn successful_stdout(args: &[&str], output: Output) -> Result<String> {
     if !output.status.success() {
         return Err(WorktreeError::Git {
             args: args.iter().map(|s| (*s).into()).collect(),
             message: String::from_utf8_lossy(&output.stderr).trim().into(),
+            timed_out: false,
         });
     }
     String::from_utf8(output.stdout)
@@ -3025,7 +3080,7 @@ impl Worktrees {
     /// happened to pass in.
     pub fn new(project: impl AsRef<Path>) -> Result<Self> {
         let project = fs::canonicalize(project)?;
-        let top = git(&project, &["rev-parse", "--show-toplevel"], None)?;
+        let top = quick_git(&project, &["rev-parse", "--show-toplevel"])?;
         if fs::canonicalize(top.trim())? != project {
             return Err(WorktreeError::Refused(
                 "expected the project repository root".into(),
@@ -3166,10 +3221,9 @@ impl Worktrees {
 
     fn owner_branch_exists(&self, branch: &str) -> Result<bool> {
         let full_ref = format!("refs/heads/{branch}");
-        let existing = git_output(
+        let existing = quick_git_output(
             &self.project,
             &["show-ref", "--verify", "--quiet", &full_ref],
-            None,
         )?;
         if existing.status.success() {
             return Ok(true);
@@ -3225,10 +3279,9 @@ impl Worktrees {
 
     fn tip(&self, task: &str) -> Result<String> {
         let branch = branch_name(task)?;
-        Ok(git(
+        Ok(quick_git(
             &self.project,
             &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
-            None,
         )?
         .trim()
         .into())
@@ -5297,7 +5350,9 @@ impl Worktrees {
         let merged = self
             .tip(&lane.task)
             .and_then(|tip| ancestor(&self.project, &tip))
-            .unwrap_or(true);
+            // No answer in time is not "nothing here": a human may delete
+            // the lane on this line's word.
+            .unwrap_or_else(|error| !error.timed_out());
         let holds = if merged
             && dirty.is_empty()
             && (allow_ignored || ignored.is_empty())
@@ -8269,8 +8324,8 @@ fn process_command(pid: u32) -> String {
 /// release build never contains it.
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support {
-    use std::os::unix::fs::MetadataExt;
-    use std::path::Path;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::time::{Duration, Instant};
 
@@ -8297,6 +8352,71 @@ pub mod test_support {
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null");
         command
+    }
+
+    /// Set in the child [`rerun_with_hangable_git`] starts: the directory
+    /// holding its fake `git`.
+    const HANGABLE_GIT_ENV: &str = "MV_TEST_HANGABLE_GIT";
+
+    /// The fake `git`'s directory in a [`rerun_with_hangable_git`] child,
+    /// `None` in the test process that has to start one.
+    pub fn hangable_git_dir() -> Option<PathBuf> {
+        std::env::var_os(HANGABLE_GIT_ENV).map(PathBuf::from)
+    }
+
+    /// Runs `test`, a full test name, alone in a child copy of this test
+    /// binary whose `PATH` starts with a `git` written into `dir`. It hands
+    /// every call to the real one until [`while_git_hangs`] says otherwise.
+    /// A child, because `PATH` is process-wide and parallel tests run git.
+    pub fn rerun_with_hangable_git(test: &str, dir: &Path) {
+        let git = dir.join("git");
+        std::fs::write(
+            &git,
+            "#!/bin/sh\n\
+             if [ -e \"$0.hang\" ]; then\n\
+             pattern=$(cat \"$0.hang\")\n\
+             case \"$*\" in $pattern) exec sleep 120 ;; esac\n\
+             fi\n\
+             PATH=\"$MV_TEST_REAL_PATH\"\n\
+             export PATH\n\
+             exec git \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let real_path = std::env::var("PATH").unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([test, "--exact", "--nocapture", "--test-threads=1"])
+            .env(HANGABLE_GIT_ENV, dir)
+            .env("PATH", format!("{}:{real_path}", dir.display()))
+            .env("MV_TEST_REAL_PATH", &real_path)
+            .env("HERDR_BIN_PATH", "/usr/bin/false")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "child failed\nstdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// Runs `call` while the fake `git` in `dir` never answers a call whose
+    /// arguments match the shell `pattern`, with this thread's quick-query
+    /// deadline cut to half a second. Fails if `call` waited for that `git`.
+    pub fn while_git_hangs<T>(dir: &Path, pattern: &str, call: impl FnOnce() -> T) -> T {
+        let hang = dir.join("git.hang");
+        std::fs::write(&hang, pattern).unwrap();
+        super::TEST_QUICK_GIT_TIMEOUT.with(|slot| slot.set(Some(Duration::from_millis(500))));
+        let started = Instant::now();
+        let answer = call();
+        let elapsed = started.elapsed();
+        super::TEST_QUICK_GIT_TIMEOUT.with(|slot| slot.set(None));
+        std::fs::remove_file(&hang).unwrap();
+        assert!(
+            elapsed < Duration::from_secs(60),
+            "`git {pattern}` held its caller for {elapsed:?}"
+        );
+        answer
     }
 
     /// How many descriptors this process holds open on the file at `path`,
@@ -12844,6 +12964,65 @@ pub(crate) mod tests {
             error.to_string().contains("did not finish within 1s"),
             "{error}"
         );
+    }
+
+    /// Card `20261225-b-e294eb`: dispatch asks these under `dispatch.lock`.
+    /// Each must give up at the quick deadline, and none may turn "no answer"
+    /// into "no branch", "no commits" or "nothing here".
+    #[test]
+    fn a_hung_quick_git_query_is_an_error_and_never_an_answer() {
+        assert_eq!(quick_git_timeout(), Duration::from_secs(30));
+        let Some(fake) = test_support::hangable_git_dir() else {
+            let dir = mv_core::test_support::private_tempdir();
+            test_support::rerun_with_hangable_git(
+                "worktrees::tests::a_hung_quick_git_query_is_an_error_and_never_an_answer",
+                dir.path(),
+            );
+            return;
+        };
+        let repo = TempRepo::new();
+        let store = repo.store();
+        let task = "20261101-fixer-abcdef";
+        let lane = store.create(task, "HEAD").unwrap();
+        fs::write(lane.path.join("work.rs"), "done\n").unwrap();
+        git(&lane.path, &["add", "."], None).unwrap();
+        git(&lane.path, &["commit", "-m", "work"], None).unwrap();
+        // Merged, so `merge-base HEAD <branch>` is the lane's own tip and a
+        // wrong fallback to it would read as "no commits".
+        repo.fixture_git(&["merge", "--no-ff", "-m", "land", &lane.branch]);
+        assert!(has_commits(&repo.0, task).unwrap());
+
+        let timed_out = |pattern: &str, call: &dyn Fn() -> Option<WorktreeError>| {
+            let error = test_support::while_git_hangs(&fake, pattern, call)
+                .unwrap_or_else(|| panic!("`git {pattern}` hung and still gave an answer"));
+            assert!(error.timed_out(), "{pattern}: {error}");
+        };
+        timed_out("rev-parse --show-toplevel", &|| {
+            Worktrees::new(&repo.0).err()
+        });
+        timed_out("show-ref --verify *", &|| store.branch_exists(task).err());
+        for pattern in [
+            "rev-parse --verify --quiet refs/multiverse/base/*",
+            "rev-parse --verify refs/multiverse/base/*",
+            "rev-parse --verify multiverse/*",
+        ] {
+            timed_out(pattern, &|| has_commits(&repo.0, task).err());
+        }
+        timed_out("rev-parse --verify refs/heads/*", &|| {
+            store.reclaim(task).err()
+        });
+
+        let summary = || store.lane_summary(&lane, false, &[]);
+        assert_eq!(summary(), "[clean]  holds nothing");
+        assert_eq!(
+            test_support::while_git_hangs(&fake, "rev-parse --verify refs/heads/*", summary),
+            "[clean]  holds work"
+        );
+
+        // Without a recorded base the fallback is asked, and bounded too.
+        repo.fixture_git(&["update-ref", "-d", &format!("refs/multiverse/base/{task}")]);
+        timed_out("merge-base HEAD *", &|| has_commits(&repo.0, task).err());
+        assert!(store.branch_exists(task).unwrap());
     }
 
     /// Finding A9: a scan cut off at its deadline has not passed.
