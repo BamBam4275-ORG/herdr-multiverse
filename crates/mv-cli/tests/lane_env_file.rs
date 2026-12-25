@@ -56,6 +56,7 @@ fn invalid_lane_env_refuses_before_any_sandbox_changes() {
         "symlink",
         "key",
         "reserved",
+        "reserved_git",
         "value",
         "entries",
         "size",
@@ -67,6 +68,7 @@ fn invalid_lane_env_refuses_before_any_sandbox_changes() {
         let content = match case {
             "key" => format!("bad={SECRET}\n"),
             "reserved" => format!("PATH={SECRET}\n"),
+            "reserved_git" => format!("GIT_SSH_COMMAND={SECRET}\n"),
             "value" => format!("TOKEN={SECRET};echo\n"),
             "entries" => (0..65).map(|i| format!("KEY_{i}={SECRET}\n")).collect(),
             "size" => format!("TOKEN={SECRET}{}\n", "a".repeat(65536)),

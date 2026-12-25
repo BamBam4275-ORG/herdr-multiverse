@@ -48,7 +48,9 @@ fn tail_text(text: &str, max_bytes: usize) -> String {
     text[boundary..].to_string()
 }
 
-/// Read `pipe`, keeping at most `max_bytes` of the newest data in memory.
+/// Read `pipe`, returning at most `max_bytes` of its newest data. The
+/// buffer is trimmed only once it reaches twice the cap, so each byte
+/// kept is moved at most about once however long the transcript is.
 /// Pane/agent reads must not `read_to_end` a huge transcript and only
 /// tail afterwards — that still O(n)s the whole buffer. Only a tailed
 /// read uses this: it is fine to silently drop the oldest bytes because
@@ -62,15 +64,21 @@ fn read_bounded(pipe: &mut impl Read, max_bytes: usize) -> Vec<u8> {
             Ok(0) => break,
             Ok(n) => {
                 buf.extend_from_slice(&chunk[..n]);
-                if buf.len() > max_bytes {
-                    let drain = buf.len() - max_bytes;
-                    buf.drain(..drain);
+                if buf.len() >= max_bytes.saturating_mul(2) {
+                    keep_newest(&mut buf, max_bytes);
                 }
             }
             Err(_) => break,
         }
     }
+    keep_newest(&mut buf, max_bytes);
     buf
+}
+
+/// Drop the oldest bytes of `buf` past `max_bytes`.
+fn keep_newest(buf: &mut Vec<u8>, max_bytes: usize) {
+    let excess = buf.len().saturating_sub(max_bytes);
+    buf.drain(..excess);
 }
 
 /// Read `pipe` up to `max_bytes`, continuing to drain (and discard) any
@@ -349,8 +357,11 @@ pub fn run(command: &HerdrCommand, timeout: Option<Duration>) -> Result<CommandR
     if command.argv.len() > 1 {
         child_command.args(&command.argv[1..]);
     }
-    for (key, _) in std::env::vars() {
-        if should_strip_env_var(&key, is_herdr) {
+    // `vars_os`, not `vars`: the latter panics on any variable that is not
+    // valid Unicode, however unrelated to Herdr. A lossy name still has its
+    // `HERDR_` prefix, and never equals an exact name it did not have.
+    for (key, _) in std::env::vars_os() {
+        if should_strip_env_var(&key.to_string_lossy(), is_herdr) {
             child_command.env_remove(key);
         }
     }
@@ -1431,6 +1442,33 @@ printf 'warning: optional feature unavailable\n' >&2"#,
         assert!(out.iter().all(|byte| *byte == b'a'));
         let mut empty = std::io::Cursor::new([]);
         assert!(read_bounded(&mut empty, 16).is_empty());
+    }
+
+    /// Trimming at twice the cap must still return exactly the newest
+    /// bytes, whether the last read lands under, at or past that point.
+    #[test]
+    fn read_bounded_keeps_exactly_the_newest_bytes_across_many_reads() {
+        let cap = 10_000;
+        for len in [9_999usize, 10_000, 10_001, 19_999, 20_000, 20_001, 100_003] {
+            let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let mut cursor = std::io::Cursor::new(&data);
+            let out = read_bounded(&mut cursor, cap);
+            assert_eq!(out, data[len.saturating_sub(cap)..], "{len} bytes");
+        }
+    }
+
+    /// Finding A11: `std::env::vars()` panics on the first variable whose
+    /// value is not valid Unicode, which took every Herdr call down with it.
+    #[test]
+    fn run_survives_a_non_unicode_environment_variable() {
+        use std::os::unix::ffi::OsStrExt;
+        const NAME: &str = "MV_TEST_NON_UNICODE_VALUE";
+        let _guard = HerdrBinPathGuard::unset();
+        std::env::set_var(NAME, std::ffi::OsStr::from_bytes(b"caf\xe9"));
+        let result = std::panic::catch_unwind(|| run(&echo("still runs"), None));
+        std::env::remove_var(NAME);
+        let result = result.expect("run must not panic").unwrap();
+        assert_eq!(result.stdout, "still runs\n");
     }
 
     #[test]

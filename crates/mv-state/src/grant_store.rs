@@ -369,7 +369,9 @@ impl LockedGrants {
         grant.released_unused = grant.remaining_lanes;
         grant.remaining_lanes = 0;
         grant.status = status;
-        grant.finished_at = Some(now);
+        // A clock stepped back past `created_at` must not fail validation and
+        // leave the grant impossible to revoke until the clock catches up.
+        grant.finished_at = Some(now.max(grant.created_at));
         self.state.history.push(grant.clone());
         self.state
             .history
@@ -901,6 +903,19 @@ mod tests {
         })
         .unwrap();
         assert_eq!(load(dir.path()).unwrap().history, vec![revoked]);
+    }
+
+    /// Finding A29: `now` before `created_at` made the store refuse to save.
+    #[test]
+    fn revoke_after_a_backward_clock_step_finishes_at_creation_time() {
+        let dir = mv_core::test_support::private_tempdir();
+        create(dir.path(), "g", 4);
+        let revoked = with_locked(dir.path(), |store| Ok(store.revoke("g", 5).unwrap())).unwrap();
+        assert_eq!(revoked.status, GrantStatus::Revoked);
+        assert_eq!(revoked.finished_at, Some(revoked.created_at));
+        let state = load(dir.path()).unwrap();
+        assert!(state.active.is_empty());
+        assert_eq!(state.history, std::slice::from_ref(&revoked));
     }
 
     #[test]

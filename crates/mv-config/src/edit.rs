@@ -9,7 +9,7 @@
 //! does not touch, so round-tripping a hand-commented `config.toml`
 //! through this module changes only the lines this module adds.
 
-use toml_edit::{Array, DocumentMut, Item, Key, Table, Value};
+use toml_edit::{Array, DocumentMut, InlineTable, Item, Key, Table, Value};
 
 use crate::error::ConfigError;
 
@@ -95,7 +95,9 @@ fn append_subtable(
 /// - `previous_names` on `[projects.<new>]` (adds `old`; drops `new` if the
 ///   project is being renamed back to a prior alias)
 /// - `path` on `[projects.<new>]` when `new_path` is `Some`
-/// - `[activity.pairs]` and `[mail.pairs]` keys and recipient arrays
+/// - `[activity.pairs]` and `[mail.pairs]` keys and recipient arrays, whether
+///   `pairs` is a table or an inline table
+/// - the `[heavy.suites.<old>]` key, in either form
 /// - `[board].dashboard_tab` when written as a project-name array
 ///
 /// Every other key moves with the table unchanged, including the
@@ -200,16 +202,17 @@ pub fn rename_project(
 
     // 4. Update `[activity.pairs]` and `[mail.pairs]`.
     for section in ["activity", "mail"] {
-        if let Some(pairs) = doc
+        if let Some(pairs_item) = doc
             .get_mut(section)
-            .and_then(Item::as_table_mut)
+            .and_then(Item::as_table_like_mut)
             .and_then(|t| t.get_mut("pairs"))
-            .and_then(Item::as_table_mut)
         {
-            if pairs.contains_key(old) && !pairs.contains_key(new) {
-                rename_table_key_in_place(pairs, old, new);
+            if rename_key_in_place(pairs_item, old, new) {
                 changes.push(format!("config.toml: [{section}.pairs] key {old} -> {new}"));
             }
+            let Some(pairs) = pairs_item.as_table_like_mut() else {
+                continue;
+            };
             let senders: Vec<String> = pairs.iter().map(|(k, _)| k.to_string()).collect();
             for sender in senders {
                 if let Some(recipients) = pairs.get_mut(&sender).and_then(Item::as_array_mut) {
@@ -223,7 +226,20 @@ pub fn rename_project(
         }
     }
 
-    // 5. Update `[board].dashboard_tab` when configured as an array.
+    // 5. Rename `[heavy.suites.<old>]`, which must name a configured project.
+    if let Some(suites) = doc
+        .get_mut("heavy")
+        .and_then(Item::as_table_like_mut)
+        .and_then(|t| t.get_mut("suites"))
+    {
+        if rename_key_in_place(suites, old, new) {
+            changes.push(format!(
+                "config.toml: [heavy.suites.{old}] -> [heavy.suites.{new}]"
+            ));
+        }
+    }
+
+    // 6. Update `[board].dashboard_tab` when configured as an array.
     if let Some(tabs) = doc
         .get_mut("board")
         .and_then(Item::as_table_mut)
@@ -238,6 +254,43 @@ pub fn rename_project(
     }
 
     Ok(changes)
+}
+
+/// Rename key `old` to `new` in `item`, a table or an inline table. Returns
+/// whether it did: not when `old` is absent or `new` is already taken.
+fn rename_key_in_place(item: &mut Item, old: &str, new: &str) -> bool {
+    match item {
+        Item::Table(table) if table.contains_key(old) && !table.contains_key(new) => {
+            rename_table_key_in_place(table, old, new);
+            true
+        }
+        Item::Value(Value::InlineTable(table))
+            if table.contains_key(old) && !table.contains_key(new) =>
+        {
+            rename_inline_key_in_place(table, old, new);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn rename_inline_key_in_place(table: &mut InlineTable, old: &str, new: &str) {
+    let entries: Vec<(Key, Value)> = table
+        .iter()
+        .map(|(k, value)| {
+            let key = table.key(k).expect("key was just listed by iter()");
+            (key.clone(), value.clone())
+        })
+        .collect();
+    table.clear();
+    for (old_key, value) in entries {
+        if old_key.get() == old {
+            let new_key = Key::new(new).with_leaf_decor(old_key.leaf_decor().clone());
+            table.insert_formatted(&new_key, value);
+        } else {
+            table.insert_formatted(&old_key, value);
+        }
+    }
 }
 
 fn rename_table_key_in_place(table: &mut Table, old: &str, new: &str) {
@@ -424,6 +477,70 @@ borrow_critic = true
         // A lookup by the old name resolves through `previous_names`.
         assert_eq!(after.placement("alpha"), placement);
         assert!(after.has_seat_placement());
+    }
+
+    /// Load `raw`, rename `alpha` to `beta`, and require the edited config to
+    /// load too — `projects rename` refuses the rename when it does not.
+    fn rename_and_reload(raw: &str) -> (String, crate::load::Config) {
+        let path = std::path::Path::new("config.toml");
+        crate::load::load_config_str(raw, path).unwrap();
+        let mut doc: DocumentMut = raw.parse().unwrap();
+        rename_project(&mut doc, "alpha", "beta", None).unwrap();
+        let rendered = doc.to_string();
+        let config = crate::load::load_config_str(&rendered, path)
+            .unwrap_or_else(|error| panic!("{error}\n{rendered}"));
+        (rendered, config)
+    }
+
+    /// Finding A16: a suite key naming the old project fails validation, so
+    /// the rename was refused for every project with a heavy suite.
+    #[test]
+    fn rename_project_renames_the_heavy_suite_key_in_every_form() {
+        let projects = "[projects.alpha]\npath = \"/tmp/alpha\"\n\n\
+                        [projects.gamma]\npath = \"/tmp/gamma\"\n\n";
+        for suites in [
+            "[heavy.suites.alpha]\n# Suite comment\nscript = \"scripts/a.sh\"\n\n\
+             [heavy.suites.gamma]\nscript = \"scripts/g.sh\"\n",
+            "[heavy.suites]\n# Suite comment\nalpha = { script = \"scripts/a.sh\" }\n\
+             gamma = { script = \"scripts/g.sh\" }\n",
+            "[heavy]\n# Suite comment\nsuites = { alpha = { script = \"scripts/a.sh\" }, \
+             gamma = { script = \"scripts/g.sh\" } }\n",
+        ] {
+            let (rendered, config) = rename_and_reload(&format!("{projects}{suites}"));
+            assert!(rendered.contains("# Suite comment"), "{rendered}");
+            assert_eq!(
+                config.heavy.suites.keys().collect::<Vec<_>>(),
+                ["beta", "gamma"],
+                "{rendered}"
+            );
+            assert_eq!(
+                config.heavy.suites["beta"],
+                std::path::Path::new("scripts/a.sh")
+            );
+        }
+    }
+
+    /// Finding A16: `pairs` written inline was skipped, so the edited config
+    /// named an unknown project and the rename was refused.
+    #[test]
+    fn rename_project_updates_pairs_written_as_an_inline_table() {
+        let (rendered, config) = rename_and_reload(
+            "[projects.alpha]\npath = \"/tmp/alpha\"\n\n\
+             [projects.gamma]\npath = \"/tmp/gamma\"\n\n\
+             [activity]\npairs = { alpha = [\"gamma\"], gamma = [\"alpha\"] }\n\n\
+             [mail]\npairs = { gamma = [\"alpha\"] }\n",
+        );
+        assert!(
+            rendered.contains("pairs = { beta = [\"gamma\"], gamma = [\"beta\"] }"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("pairs = { gamma = [\"beta\"] }"),
+            "{rendered}"
+        );
+        assert_eq!(config.activity_pairs["beta"], ["gamma"]);
+        assert_eq!(config.activity_pairs["gamma"], ["beta"]);
+        assert_eq!(config.mail_pairs["gamma"], ["beta"]);
     }
 
     #[test]

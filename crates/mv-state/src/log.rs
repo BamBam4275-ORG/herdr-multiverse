@@ -1183,6 +1183,26 @@ impl Drop for ProjectLock {
     }
 }
 
+/// The highest `seq` a damaged line can hold against reuse. A damaged line
+/// normally still reserves its number, but one past this is corruption, not
+/// history: honouring a number at or near `u64::MAX` would leave none to
+/// assign and block every later append.
+const MAX_DAMAGED_SEQ: u64 = u64::MAX / 2;
+
+/// Whether a line carrying `seq` keeps that number from being assigned
+/// again. `line` is parsed only for a `seq` past `MAX_DAMAGED_SEQ`, where
+/// just an intact record (or one from a newer schema) still counts.
+pub(crate) fn line_reserves_seq(
+    seq: u64,
+    line: impl FnOnce() -> Result<LogRecord, DamagedRecord>,
+) -> bool {
+    seq <= MAX_DAMAGED_SEQ
+        || match line() {
+            Ok(_) => true,
+            Err(damaged) => damaged.future_version,
+        }
+}
+
 impl ProjectLock {
     /// Exposes read/check/append under one lock for idempotent higher layers.
     pub fn path(&self) -> &Path {
@@ -1210,6 +1230,20 @@ impl ProjectLock {
             None => index::records(&self.path, Selector::All)?
                 .last()
                 .map_or(0, |record| record.entry.high_water_seq),
+        };
+        // The index folds every line's `seq`, damaged or not. Past the point
+        // where a damaged one is implausible, recompute without those.
+        let high_water_seq = if high_water_seq > MAX_DAMAGED_SEQ {
+            index::records(&self.path, Selector::All)?
+                .iter()
+                .filter_map(|record| {
+                    let seq = record.entry.seq?;
+                    line_reserves_seq(seq, || record.parse()).then_some(seq)
+                })
+                .max()
+                .unwrap_or(0)
+        } else {
+            high_water_seq
         };
         let seq = high_water_seq
             .checked_add(1)
@@ -1686,6 +1720,37 @@ pub(crate) mod tests {
         .unwrap();
         assert!(line.ends_with("\tcrc32=00fbbb8f"));
         assert_eq!(parse(&line).unwrap().seq, Some(42));
+    }
+
+    /// Finding A27: one damaged line holding the maximum `seq` made every
+    /// later append fail. An intact record holding it still does.
+    #[test]
+    fn a_damaged_maximum_sequence_does_not_block_appends_but_an_intact_one_does() {
+        let project = TempProject::new();
+        let log = project.log();
+        log.append_versioned(WHEN, "message", &[("body", "\"one\"")])
+            .unwrap();
+        for seq in [u64::MAX, u64::MAX - 1] {
+            let mut file = OpenOptions::new().append(true).open(log.path()).unwrap();
+            writeln!(
+                file,
+                "{WHEN}\tv=1\tseq={seq}\tevent=message\tbody=\"x\"\tcrc32=00000000"
+            )
+            .unwrap();
+        }
+        for expected in [2, 3] {
+            let record = log
+                .append_versioned(WHEN, "message", &[("body", "\"next\"")])
+                .unwrap();
+            assert_eq!(record.seq, Some(expected));
+        }
+
+        let intact = encode_versioned(WHEN, u64::MAX, "message", &[("body", "\"x\"")]).unwrap();
+        log.append(&intact).unwrap();
+        assert!(matches!(
+            log.append_versioned(WHEN, "message", &[("body", "\"no\"")]),
+            Err(LogError::SequenceExhausted)
+        ));
     }
 
     #[test]

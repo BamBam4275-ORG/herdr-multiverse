@@ -9,7 +9,8 @@
 //! into the project's own `.multiverse/` is dropped regardless of age, and
 //! the rest once past a 14-day retention window. Like the rest of `--deep`,
 //! never part of a plain `--prune`.
-//! Audit records, logs and small text survive the task sweep. A plain
+//! Audit records (`status` and every `*.md` file, of any size), logs and
+//! small text survive the task sweep. A plain
 //! `--prune` (no `--deep`) also frees a *kept* lane's own lane-root
 //! `target/` once that lane's occupants are all finished and nothing is
 //! still live in it, reporting the bytes freed. A lane that is actually

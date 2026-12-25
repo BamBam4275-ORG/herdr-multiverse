@@ -150,8 +150,10 @@ intended fleet-wide schema:
   An optional `[accounts.<name>.usage]` table configures a usage provider
   for that seat in place of its builtin vendor reader: `kind = "file"`
   (`path`), `"command"` (`argv`), or `"http-json"` (`url`, optional
-  `auth_env` or `auth_file`), plus `timeout_ms` (default `5000`, integer
-  `1`–`20000`; above that is a load-time config error, exit code 3),
+  `auth_env` or `auth_file`, which need an `https://` `url` unless the host
+  is a loopback address (`127.0.0.0/8`, `::1` or `localhost`); otherwise a
+  load-time config error, exit code 3), plus `timeout_ms` (default `5000`,
+  integer `1`–`20000`; above that is a load-time config error, exit code 3),
   `min_interval_s` (default `300`, minimum `0`), and an
   `[accounts.<name>.usage.map]` of JSON Pointers (`pct_used` or `pct_left`,
   `scale`, `resets_at`, `window`, `rows`, `aggregate`). See
@@ -335,8 +337,9 @@ intended fleet-wide schema:
   empty values allowed. Spaces, quotes, `$`, backticks, backslashes, tilde,
   glob characters, and other shell punctuation are refused. `PATH`, `HOME`,
   `SHELL`, `USER`, `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `GROK_HOME`,
-  `ANTIGRAVITY_HOME`, and keys beginning with `MULTIVERSE_`, `HERDR_`,
-  `DYLD_`, or `LD_` are reserved. At actual launch time, including `--into`
+  `ANTIGRAVITY_HOME`, `BASH_ENV`, `ENV`, `ZDOTDIR`, `NODE_OPTIONS`,
+  `PYTHONPATH`, and keys beginning with `MULTIVERSE_`, `HERDR_`, `DYLD_`,
+  `LD_`, or `GIT_` are reserved: a file that sets one is refused. At actual launch time, including `--into`
   and queued launches, dispatch validates the file again and copies exactly
   the bytes it validated, read once from the checked descriptor, into a fresh
   per-launch snapshot. The snapshot has mode 0600 and is created with
