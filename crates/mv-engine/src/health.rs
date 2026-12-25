@@ -365,20 +365,33 @@ fn quote_is_open(command: &str) -> bool {
 }
 
 /// `typed` starts at the command's own line; bash prints `> ` before each
-/// line of the body.
+/// line of the body. The body starts at the first such line below a heredoc
+/// operator, so an operator on a wrapped line is found too. Bash reads one
+/// body per operator, in order, and prompts until the last one is closed.
 fn heredoc_is_open(typed: &[&str]) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
+    // A here-string (`<<<`) is matched first, without a delimiter.
     let re = RE.get_or_init(|| {
-        Regex::new(r#"(?:^|[^<])<<-?\s*['"\\]?([A-Za-z_]\w*)"#).expect("static regex compiles")
+        Regex::new(r#"<<<|<<-?\s*['"\\]?([A-Za-z_]\w*)"#).expect("static regex compiles")
     });
-    let Some((command, body)) = typed.split_first() else {
-        return false;
-    };
-    re.captures(command).is_some_and(|found| {
-        !body
-            .iter()
-            .any(|line| line.trim_start_matches('>').trim() == &found[1])
-    })
+    let mut command = String::new();
+    let mut body = typed;
+    while let Some((line, rest)) = body.split_first() {
+        if line.starts_with('>') && re.captures_iter(&command).any(|c| c.get(1).is_some()) {
+            break;
+        }
+        command.push_str(line);
+        body = rest;
+    }
+    let mut body = body
+        .iter()
+        .filter_map(|line| line.strip_prefix('>'))
+        .map(str::trim);
+    let all_closed = re
+        .captures_iter(&command)
+        .filter_map(|c| c.get(1))
+        .all(|delimiter| body.any(|line| line == delimiter.as_str()));
+    !all_closed
 }
 
 /// Vendor prompts the dispatch-side classifiers do not name on their own:
@@ -1394,6 +1407,67 @@ mod tests {
             assert_eq!(
                 classify_lane_screen("Ready\n> \n", kind, false),
                 LaneScreen::Working
+            );
+        }
+    }
+
+    #[test]
+    fn a_heredoc_on_a_wrapped_launch_line_is_tracked() {
+        for (text, expected) in [
+            (
+                "agent@host:~/project$ 'codex' 'exec'\n'-' <<EOF\n> ",
+                LaneScreen::Continuation,
+            ),
+            (
+                "agent@host:~/project$ 'codex' 'exec'\n'-' <<EOF\n> one\n> ",
+                LaneScreen::Continuation,
+            ),
+            (
+                "agent@host:~/project$ 'codex' 'exec'\n'-' <<EOF\n> one\n> EOF\nReady\n> ",
+                LaneScreen::Working,
+            ),
+            // The delimiter itself wraps.
+            (
+                "agent@host:~/project$ 'codex' 'exec' <<EO\nF\n> one\n> EOF\nReady\n> ",
+                LaneScreen::Working,
+            ),
+        ] {
+            assert_eq!(
+                classify_lane_screen(text, "codex", false),
+                expected,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_heredoc_must_close_in_order() {
+        for (text, expected) in [
+            (
+                "agent@host:~/project$ cat <<A <<B\n> one\n> A\n> ",
+                LaneScreen::Continuation,
+            ),
+            // A `B` line inside the first body closes nothing.
+            (
+                "agent@host:~/project$ cat <<A <<B\n> B\n> A\n> ",
+                LaneScreen::Continuation,
+            ),
+            // The second operator wraps.
+            (
+                "agent@host:~/project$ cat <<A\n<<B\n> one\n> A\n> ",
+                LaneScreen::Continuation,
+            ),
+            (
+                "agent@host:~/project$ cat <<A <<B\n> one\n> A\n> two\n> B\ntwo\n> ",
+                LaneScreen::Working,
+            ),
+            // A here-string has no body.
+            ("agent@host:~/project$ cat <<<A\nA\n> ", LaneScreen::Working),
+        ] {
+            assert_eq!(
+                classify_lane_screen(text, "codex", false),
+                expected,
+                "{text}"
             );
         }
     }
