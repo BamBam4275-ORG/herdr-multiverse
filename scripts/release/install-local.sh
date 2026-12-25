@@ -14,8 +14,10 @@
 # `herdr plugin install BamBam4275-ORG/herdr-multiverse --ref vX.Y.Z --yes`
 # (up to 3 attempts on transient git fetch errors), verifies the newest
 # github-installations checkout reports that version, atomically re-points
-# --link, runs `timer refresh`, and keeps two install directories (the new
-# one and the previous, for rollback). Never deletes the current link target.
+# --link, runs `timer refresh`, and keeps two install directories: the new one
+# and the one --link pointed at before (for rollback), or the newest other one
+# when --link had no previous install here. Never deletes the current link
+# target.
 #
 # A version mismatch fails before --link is touched. If `timer refresh` fails
 # after the re-point, --link goes back to its previous target (when it had one
@@ -283,6 +285,15 @@ point_link() {
     swap_link "$bin"
 }
 
+# Path of a symlink text read from $LINK; a relative one is relative to its
+# directory.
+link_text_path() {
+    case "$1" in
+        /*) printf '%s\n' "$1" ;;
+        *) printf '%s/%s\n' "$(dirname -- "$LINK")" "$1" ;;
+    esac
+}
+
 # Undo point_link after a failed step, then exit 1. $1 is the failure, $2 the
 # new bin, $3 the link text from before the re-point (empty if there was none).
 roll_back() {
@@ -292,10 +303,7 @@ roll_back() {
     if [ -z "$3" ]; then
         die "cannot roll back: $LINK had no previous target; $kept"
     fi
-    case "$3" in
-        /*) previous=$3 ;;
-        *) previous=$(dirname -- "$LINK")/$3 ;;
-    esac
+    previous=$(link_text_path "$3")
     if [ ! -e "$previous" ]; then
         die "cannot roll back: previous target $3 no longer exists; $kept"
     fi
@@ -310,43 +318,36 @@ roll_back() {
     exit 1
 }
 
+# Keep the install $LINK points at and one more: the install it pointed at
+# before this run ($1 is that link text, empty if there was none), else the
+# newest other one. Newest alone is not enough: an install that was rolled back
+# is newer than the last good one.
 prune_old() {
+    previous=
+    if [ -n "$1" ]; then
+        previous=$(link_text_path "$1")
+    fi
+    keep_previous=
     keep_newest=
-    keep_prev=
     for bin in "$INSTALL_ROOT"/multiverse-*/*/checkout/bin/multiverse; do
         [ -e "$bin" ] || continue
-        if [ -d "$bin" ]; then
+        if [ -d "$bin" ] || [ "$bin" -ef "$LINK" ]; then
             continue
+        fi
+        if [ -n "$previous" ] && [ "$bin" -ef "$previous" ]; then
+            keep_previous=$bin
         fi
         if [ -z "$keep_newest" ] || [ "$bin" -nt "$keep_newest" ]; then
-            keep_prev=$keep_newest
             keep_newest=$bin
-        elif [ -z "$keep_prev" ] || [ "$bin" -nt "$keep_prev" ]; then
-            keep_prev=$bin
         fi
     done
-    protected=
-    if [ -e "$LINK" ] || [ -L "$LINK" ]; then
-        for bin in "$INSTALL_ROOT"/multiverse-*/*/checkout/bin/multiverse; do
-            [ -e "$bin" ] || continue
-            if [ "$LINK" -ef "$bin" ]; then
-                protected=$bin
-                break
-            fi
-        done
-    fi
+    keep_other=${keep_previous:-$keep_newest}
     for bin in "$INSTALL_ROOT"/multiverse-*/*/checkout/bin/multiverse; do
         [ -e "$bin" ] || continue
-        if [ -d "$bin" ]; then
+        if [ -d "$bin" ] || [ "$bin" -ef "$LINK" ]; then
             continue
         fi
-        if [ -n "$keep_newest" ] && [ "$bin" -ef "$keep_newest" ]; then
-            continue
-        fi
-        if [ -n "$keep_prev" ] && [ "$bin" -ef "$keep_prev" ]; then
-            continue
-        fi
-        if [ -n "$protected" ] && [ "$bin" -ef "$protected" ]; then
+        if [ -n "$keep_other" ] && [ "$bin" -ef "$keep_other" ]; then
             continue
         fi
         dir=$(install_dir_of "$bin") || die "cannot resolve install directory for $bin"
@@ -427,7 +428,7 @@ if [ "$refresh_status" -ne 0 ]; then
     roll_back "timer refresh failed (exit $refresh_status)" "$newest" "$previous_target"
 fi
 
-prune_old
+prune_old "$previous_target"
 
 printf 'installed %s -> %s\n' "$VERSION" "$LINK"
 exit 0

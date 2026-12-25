@@ -401,6 +401,44 @@ class InstallLocalTests(unittest.TestCase):
             "multiverse 1.2.3",
         )
 
+    def test_prune_after_rollback_keeps_last_good(self):
+        self.run_script(["--link", str(self.link), "1.2.2"])
+        good = os.readlink(self.link)
+        failed = self.run_script(
+            ["--link", str(self.link), "1.2.3"],
+            check=False,
+            extra_env={"FAKE_MV_REFRESH_EXIT": "7"},
+        )
+        self.assertEqual(failed.returncode, 1)
+        self.assertIn(f"rolled back to {good}", failed.stdout.splitlines())
+        self.assertEqual(len(self.install_dirs()), 2)
+        result = self.run_script(["--link", str(self.link), "1.2.4"])
+        # install-1 is 1.2.2 (last good), install-2 is 1.2.3 (rolled back).
+        self.assertEqual(
+            [path.name for path in self.install_dirs()], ["install-1", "install-3"]
+        )
+        self.assertEqual(result.stdout.count("removed "), 1)
+        self.assertEqual(
+            subprocess.check_output([good, "--version"], text=True).strip(),
+            "multiverse 1.2.2",
+        )
+        self.assertEqual(
+            subprocess.check_output([str(self.link), "--version"], text=True).strip(),
+            "multiverse 1.2.4",
+        )
+
+    def test_prune_without_rollback_keeps_new_and_previous(self):
+        for version in ("1.2.2", "1.2.3", "1.2.4"):
+            result = self.run_script(["--link", str(self.link), version])
+        self.assertEqual(
+            [path.name for path in self.install_dirs()], ["install-2", "install-3"]
+        )
+        self.assertEqual(result.stdout.count("removed "), 1)
+        self.assertEqual(
+            subprocess.check_output([str(self.link), "--version"], text=True).strip(),
+            "multiverse 1.2.4",
+        )
+
     def test_replaces_existing_symlink(self):
         pinned = self.plant_install("pinned", "0.0.1", 1_000_000_000)
         self.plant_install("old-b", "0.1.1", 1_000_000_100)
