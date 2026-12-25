@@ -77,11 +77,12 @@ pub struct PreparedLaunch {
 
 /// State integration boundary, with no permissive production default.
 /// Guards must own their locks and unlock on drop. All callbacks up through
-/// `record_pane` run with the fleet lock held; `prepare` also holds the
-/// project lock. The agent itself starts after that lock is released, so
-/// `record_dispatch` is what reserves the seat, the fleet slot, and the
-/// agent name for it until an outcome is recorded. `prepare` must recheck
-/// admission/halt/seat limits, preserve review/exclusion decisions, bind a
+/// `record_pane` run with the fleet lock held, except
+/// `converge_before_admission`, which runs before it is taken; `prepare`
+/// also holds the project lock. The agent itself starts after that lock is
+/// released, so `record_dispatch` is what reserves the seat, the fleet slot,
+/// and the agent name for it until an outcome is recorded. `prepare` must
+/// recheck admission/halt/seat limits, preserve review/exclusion decisions, bind a
 /// free task id, verify the lane, copy inputs, and prepare Codex
 /// trust/permissions before returning. Policy and Git lifecycle stay in
 /// their owning modules rather than being guessed here.
@@ -93,6 +94,16 @@ pub trait DispatchStore {
     fn lock_fleet(&mut self) -> Result<Self::Guard, RunnerError>;
     /// Acquire the per-project lock, held until the returned guard drops.
     fn lock_project(&mut self) -> Result<Self::Guard, RunnerError>;
+    /// Slow, fleet-wide work owed before admission, run without the fleet
+    /// lock: a pass over every configured project can take minutes, and
+    /// every other dispatch gives up on that lock after 30 seconds (card
+    /// `20261225-b-e067c8`). Nothing it learns may be trusted by
+    /// [`recheck_admission`](Self::recheck_admission), which counts again
+    /// under the lock. Only [`FleetLock::Acquire`] calls it. An `Err`
+    /// refuses the dispatch as an admission refusal does.
+    fn converge_before_admission(&mut self) -> Result<(), RunnerError> {
+        Ok(())
+    }
     /// Re-verify concurrency, project floors/ceilings, and the selected
     /// seat's own cap against *current* fleet state — a fresh chain walk,
     /// not the plan-time answer — while the fleet lock is held and before
@@ -3594,6 +3605,9 @@ pub fn reserve_dispatch_at(
                 ));
             }
         }
+        if matches!(lock, FleetLock::Acquire) {
+            store.converge_before_admission()?;
+        }
         // Held to the end of this closure, and no longer.
         let _fleet = match lock {
             FleetLock::Acquire => Some(store.lock_fleet()?),
@@ -4969,6 +4983,10 @@ mod tests {
                 locks: self.locks.clone(),
                 bit: 2,
             })
+        }
+        fn converge_before_admission(&mut self) -> Result<(), RunnerError> {
+            assert_eq!(self.locks.load(Ordering::SeqCst), 0);
+            Ok(())
         }
         fn recheck_admission(&mut self) -> Result<(), RunnerError> {
             assert_eq!(self.locks.load(Ordering::SeqCst), 1);
