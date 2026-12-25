@@ -2614,6 +2614,19 @@ field (`failed_to_start_reason`):
 - `blank-after-prompt` — the pane went blank after the prompt was typed
 - `start-error` — every other start failure
 
+`worktrees --prune --deep --yes` removes
+`.multiverse/evidence/<task>-failed-to-start.txt` files older than 30 days
+(`prune_failed_start_evidence` in `crates/mv-state/src/worktrees.rs`).
+Without `--yes` it only lists them. At any age, it keeps:
+
+- a file that a breaker entry names. If the breaker state cannot be read,
+  every file stays;
+- the file of a task with no `done`, `blocked` or `failed` outcome in the
+  routing log;
+- every other file in `.multiverse/evidence/`, including
+  `<task>-secrets.txt`, `<task>-never-started-first-pane.txt` and the pane
+  text saved by a breaker trip.
+
 **Never-started retry.** A dispatch whose agent never started gets one
 retry; the plain `not-ready-timeout` above gets none. The retry works
 like this:

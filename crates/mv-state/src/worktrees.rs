@@ -35,6 +35,8 @@ use mv_core::lock::{self, LockGuard};
 use mv_core::proc::{self, Limits};
 use mv_core::redact::redact_text;
 
+use crate::breaker_store::BreakerMap;
+
 /// This module's own error type: a deliberate refusal to act
 /// (`Refused`, e.g. a dirty lane, a missing archive authority, an
 /// invalid task id), a `git` subprocess that exited nonzero (`Git`,
@@ -1576,18 +1578,17 @@ fn deep_prune_records(project: &Path) -> BTreeMap<String, DeepPruneRecord> {
     tasks
 }
 
+/// Whether the routing log records a terminal outcome for `task`'s latest
+/// dispatch.
+fn deep_prune_recorded(task: &str, records: &BTreeMap<String, DeepPruneRecord>) -> bool {
+    records.get(task).is_some_and(|record| {
+        deep_prune_terminal(&record.status) && record.outcome >= record.dispatch
+    })
+}
+
 fn deep_prune_finished(task: &Path, records: &BTreeMap<String, DeepPruneRecord>) -> bool {
-    if records
-        .get(
-            task.file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .as_ref(),
-        )
-        .is_some_and(|record| {
-            deep_prune_terminal(&record.status) && record.outcome >= record.dispatch
-        })
-    {
+    let name = task.file_name().unwrap_or_default().to_string_lossy();
+    if deep_prune_recorded(&name, records) {
         return true;
     }
     fs::read_to_string(task.join("status")).is_ok_and(|text| {
@@ -4590,6 +4591,78 @@ impl Worktrees {
         Ok(outcomes)
     }
 
+    /// Removes `.multiverse/evidence/<task>-failed-to-start.txt` captures
+    /// older than `FAILED_START_EVIDENCE_RETENTION`. A capture stays at any
+    /// age while an entry in `breakers` names it, or while the routing log
+    /// has no outcome for its task: `sweep` still reads that one to
+    /// re-deliver a brief. Breaker entries are matched by file name alone, so
+    /// a project reached through another path cannot hide a match. Every
+    /// other file in the directory is left alone, `<task>-secrets.txt`
+    /// included. Run it after [`Self::prune_quarantine`], which compares
+    /// quarantined copies with these files. `dry_run` only reports.
+    pub fn prune_failed_start_evidence(
+        &self,
+        breakers: &BreakerMap,
+        dry_run: bool,
+        out: &mut impl Write,
+    ) -> Result<()> {
+        let Ok(root) = guarded_path(&self.project, Path::new(".multiverse/evidence"), false) else {
+            return Ok(());
+        };
+        let _lock = if dry_run {
+            None
+        } else {
+            Some(lock(&self.project)?)
+        };
+        let cutoff = SystemTime::now() - FAILED_START_EVIDENCE_RETENTION;
+        let named: BTreeSet<_> = breakers
+            .values()
+            .filter_map(|entry| Path::new(entry.evidence_path.as_deref()?).file_name())
+            .collect();
+        let records = deep_prune_records(&self.project);
+        let mut cleanup = DeepPrune {
+            dry_run,
+            out,
+            bytes: 0,
+            removed: 0,
+        };
+        for path in deep_prune_entries(&root)? {
+            let name = path.file_name().unwrap_or_default();
+            let Some(task) = name
+                .to_str()
+                .and_then(|name| name.strip_suffix(FAILED_START_EVIDENCE_SUFFIX))
+            else {
+                continue;
+            };
+            let expired = fs::symlink_metadata(&path).is_ok_and(|meta| {
+                meta.is_file() && meta.modified().is_ok_and(|modified| modified < cutoff)
+            });
+            if !expired {
+                continue;
+            }
+            let kept = if named.contains(name) {
+                "named by a breaker entry"
+            } else if !deep_prune_recorded(task, &records) {
+                "task has no recorded outcome"
+            } else {
+                cleanup.remove(&path, &self.project, "")?;
+                continue;
+            };
+            writeln!(cleanup.out, "  deep kept {} — {kept}", path.display())?;
+        }
+        let (action, suffix) = if dry_run {
+            ("would free", " — nothing was changed")
+        } else {
+            ("freed", "")
+        };
+        writeln!(
+            cleanup.out,
+            "\nevidence cleanup: {action} {} bytes in {} path(s){suffix}",
+            cleanup.bytes, cleanup.removed
+        )?;
+        Ok(())
+    }
+
     /// Every full workspace hash dir under the shared build root whose own
     /// build evidence names only workspace roots that no longer exist on
     /// disk (see `OrphanVerdict::orphaned`) — card `20261115-b-673528`'s own
@@ -7438,6 +7511,14 @@ fn unsafe_state_artifact(src: &Path, kind: fs::FileType) -> WorktreeError {
 /// cannot otherwise account for keep accumulating unexamined.
 const WORKTREE_STATE_RETENTION: Duration = Duration::from_secs(14 * 86400);
 
+/// How long `Worktrees::prune_failed_start_evidence` keeps a capture whose
+/// task has a recorded outcome.
+const FAILED_START_EVIDENCE_RETENTION: Duration = Duration::from_secs(30 * 86400);
+
+/// What `mv-engine`'s `capture_failed_to_start_evidence` puts after the task
+/// id in the name of a failed start's final capture.
+const FAILED_START_EVIDENCE_SUFFIX: &str = "-failed-to-start.txt";
+
 /// Whether every file under `quarantine` is byte-identical to its mirror at
 /// the same relative path under `project_state` — meaning rescue already
 /// placed everything this copy holds into the project's own live
@@ -7561,7 +7642,7 @@ fn allows_rescue_suffix(name: &std::ffi::OsStr, relative: &Path) -> bool {
     };
     n == "failed-start-pane.txt"
         || (n.starts_with("failed-start-pane-") && n.ends_with(".txt"))
-        || n.ends_with("-failed-to-start.txt")
+        || n.ends_with(FAILED_START_EVIDENCE_SUFFIX)
         || n.ends_with("-failed-start-pane.txt")
         || n.ends_with("-never-started-first-pane.txt")
 }
@@ -9108,6 +9189,113 @@ pub(crate) mod tests {
         for task in [&redispatched, &malformed, &missing] {
             assert!(task.join("binary").exists());
         }
+    }
+
+    /// Finding B24. The fixture directory holds one file per rule, so each
+    /// file still there names the rule that kept it.
+    #[test]
+    fn failed_start_evidence_past_retention_goes_only_when_recorded_and_unnamed() {
+        let dir = mv_core::test_support::private_tempdir();
+        let project = dir.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let repo = TempRepo::init(project, "main");
+        let evidence = repo.0.join(".multiverse/evidence");
+        fs::create_dir_all(&evidence).unwrap();
+        let history = [
+            "event=dispatch\ttask=expired",
+            "event=result\ttask=expired\tstatus=failed\tstate=failed-to-start",
+            "event=result\ttask=young\tstatus=failed\tstate=failed-to-start",
+            "event=result\ttask=named\tstatus=failed\tstate=failed-to-start",
+            "event=result\ttask=again\tstatus=failed\tstate=failed-to-start",
+            "event=dispatch\ttask=again",
+            "event=dispatch\ttask=open",
+        ]
+        .map(|line| format!("2026-01-01T00:00:00Z\t{line}\n"))
+        .concat();
+        fs::write(repo.0.join(".multiverse/routing.log"), history).unwrap();
+        let day = Duration::from_secs(86400);
+        let write = |name: &str, age: Duration| {
+            let path = evidence.join(name);
+            fs::write(&path, "reason: start-error\n").unwrap();
+            File::open(&path)
+                .unwrap()
+                .set_modified(SystemTime::now() - age)
+                .unwrap();
+        };
+        write("young-failed-to-start.txt", day * 29);
+        for name in [
+            "expired-failed-to-start.txt",
+            "named-failed-to-start.txt",
+            "again-failed-to-start.txt",
+            "open-failed-to-start.txt",
+            "unknown-failed-to-start.txt",
+            "expired-secrets.txt",
+            "expired-never-started-first-pane.txt",
+            "20260101T000000Z-claude.txt",
+        ] {
+            write(name, day * 31);
+        }
+        std::os::unix::fs::symlink(
+            repo.0.join("README.md"),
+            evidence.join("expired-2-failed-to-start.txt"),
+        )
+        .unwrap();
+        let names = || -> BTreeSet<String> {
+            fs::read_dir(&evidence)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect()
+        };
+        let before = names();
+        // The same file reached through another spelling of the project path.
+        let breakers = BreakerMap::from([(
+            "claude".to_string(),
+            crate::breaker_store::BreakerEntry {
+                evidence_path: Some(
+                    "/elsewhere/.multiverse/evidence/named-failed-to-start.txt".into(),
+                ),
+                ..Default::default()
+            },
+        )]);
+        let store = repo.store();
+
+        let mut out = Vec::new();
+        store
+            .prune_failed_start_evidence(&breakers, true, &mut out)
+            .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(names(), before, "a preview must not delete");
+        assert!(
+            out.ends_with(
+                "\nevidence cleanup: would free 20 bytes in 1 path(s) — nothing was changed\n"
+            ),
+            "{out}"
+        );
+
+        let mut out = Vec::new();
+        store
+            .prune_failed_start_evidence(&breakers, false, &mut out)
+            .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        let mut expected = before;
+        assert!(expected.remove("expired-failed-to-start.txt"));
+        assert_eq!(names(), expected);
+        assert!(
+            out.contains("named-failed-to-start.txt — named by a breaker entry"),
+            "{out}"
+        );
+        for task in ["again", "open", "unknown"] {
+            assert!(
+                out.contains(&format!(
+                    "{task}-failed-to-start.txt — task has no recorded outcome"
+                )),
+                "{out}"
+            );
+        }
+        assert!(
+            out.ends_with("\nevidence cleanup: freed 20 bytes in 1 path(s)\n"),
+            "{out}"
+        );
     }
 
     #[test]

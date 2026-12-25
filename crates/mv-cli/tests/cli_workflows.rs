@@ -3653,6 +3653,59 @@ fn worktrees_prune_deep_removes_a_quarantine_copy_only_with_yes() {
     assert!(!copy.exists(), "--deep --yes must remove the copy");
 }
 
+/// Finding B24: `--prune --deep` drops an expired failed-to-start capture
+/// only with `--yes`, and only once the breaker state could be read.
+#[test]
+fn worktrees_prune_deep_removes_expired_start_evidence_only_with_yes_and_breaker_state() {
+    let sandbox = Sandbox::new();
+    let state = sandbox.project.join(".multiverse");
+    let file = state.join("evidence/20260101-builder-aaaaaa-failed-to-start.txt");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, "reason: start-error\n").unwrap();
+    fs::File::open(&file)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(31 * 86400))
+        .unwrap();
+    fs::write(
+        state.join("routing.log"),
+        "2026-01-01T00:00:00Z\tevent=result\ttask=20260101-builder-aaaaaa\tstatus=failed\n",
+    )
+    .unwrap();
+    let path = sandbox.project.to_str().unwrap();
+
+    let unconfirmed = sandbox.cli(&["worktrees", path, "--prune", "--deep"]);
+    assert_code(&unconfirmed, 0);
+    let out = stdout(&unconfirmed);
+    assert!(
+        out.contains("evidence cleanup: would free 20 bytes in 1 path(s)"),
+        "{out}"
+    );
+    assert!(file.exists(), "--deep without --yes must keep the file");
+
+    let runtime = sandbox.root.join("runtime");
+    fs::create_dir_all(&runtime).unwrap();
+    let breakers = runtime.join("breaker-state.json");
+    fs::write(&breakers, "{damaged").unwrap();
+    let unreadable = sandbox.cli(&["worktrees", path, "--prune", "--deep", "--yes"]);
+    assert_code(&unreadable, 0);
+    let out = stdout(&unreadable);
+    assert!(
+        out.contains("deep kept failed-to-start evidence — "),
+        "{out}"
+    );
+    assert!(file.exists(), "unknown breaker entries must keep the file");
+
+    fs::remove_file(&breakers).unwrap();
+    let confirmed = sandbox.cli(&["worktrees", path, "--prune", "--deep", "--yes"]);
+    assert_code(&confirmed, 0);
+    let out = stdout(&confirmed);
+    assert!(
+        out.contains("evidence cleanup: freed 20 bytes in 1 path(s)"),
+        "{out}"
+    );
+    assert!(!file.exists(), "--deep --yes must remove the file");
+}
+
 #[test]
 fn backlog_uses_configured_project_from_subdirectories_and_lanes() {
     let sandbox = Sandbox::new();
