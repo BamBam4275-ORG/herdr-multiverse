@@ -1576,13 +1576,12 @@ fn deep_prune_remove_at(parent: &std::os::fd::OwnedFd, name: &std::ffi::OsStr) -
 }
 
 /// Removes every regenerable cache tree from the quarantine copy at `copy`,
-/// and nothing else: the directories (and symlinks, as links only) that
-/// [`rescue_skip`] calls `Regenerable`, the same list rescue skips. A
-/// regular file with a cache's name is not a cache tree, and rescue did not
-/// save it either, so it stays. Every step is relative to a directory handle
-/// opened without following symlinks, as in [`deep_prune_remove`]. One cache
-/// that cannot be removed does not stop the rest; the first error is
-/// returned.
+/// and nothing else: the directories that [`rescue_skip`] calls
+/// `Regenerable`, the same ones rescue skips. A regular file or symlink with
+/// a cache's name is not a cache tree, so it stays. Every step is relative
+/// to a directory handle opened without following symlinks, as in
+/// [`deep_prune_remove`]. One cache that cannot be removed does not stop the
+/// rest; the first error is returned.
 fn drop_quarantined_caches(copy: &Path) -> io::Result<()> {
     use rustix::fs::{open, Mode, OFlags};
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
@@ -1621,8 +1620,9 @@ fn drop_quarantined_caches_at(
             }
         };
         let child = join_relative(relative, &name);
-        let result = match (rescue_skip(&name, &child), kind) {
-            (RescueSkip::Regenerable, FileType::Directory | FileType::Symlink) => {
+        let skip = rescue_skip(&name, &child, kind == FileType::Directory);
+        let result = match (skip, kind) {
+            (RescueSkip::Regenerable, _) => {
                 newest = newest
                     .zip(deep_prune_newest_mtime(&path.join(&name)))
                     .map(|(a, b)| a.max(b));
@@ -6061,15 +6061,15 @@ fn lane_pending_artifacts(project: &Path, lane: &Lane) -> usize {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let child = join_relative(relative, &name);
-            match rescue_skip(&name, &child) {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            match rescue_skip(&name, &child, file_type.is_dir()) {
                 RescueSkip::Excluded | RescueSkip::Regenerable => continue,
                 RescueSkip::None => {}
             }
             let src = entry.path();
             let dst = destination.join(&name);
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
             if file_type.is_dir() {
                 pending += count(&src, &dst, &child);
             } else if file_type.is_file() {
@@ -7114,11 +7114,11 @@ fn snapshot_state(root: &Path) -> Result<StateSnapshot> {
                 .strip_prefix(root)
                 .expect("snapshot root")
                 .to_path_buf();
-            match rescue_skip(&entry.file_name(), &relative) {
+            let kind = entry.file_type()?;
+            match rescue_skip(&entry.file_name(), &relative, kind.is_dir()) {
                 RescueSkip::Excluded | RescueSkip::Regenerable => continue,
                 RescueSkip::None => {}
             }
-            let kind = entry.file_type()?;
             if kind.is_dir() {
                 result.insert(relative, None);
                 collect(root, &path, result)?;
@@ -7170,43 +7170,57 @@ fn is_state_root_lock(name: &std::ffi::OsStr, relative: &Path) -> bool {
 /// `__pycache__`, `*.egg-info`, and the rest of the built-in list.
 /// Rescue skips these (never copies or follows them) rather than refusing
 /// the whole lane on the symlinks they contain (card `20261122-b-4961e4`).
-pub(crate) fn is_task_regenerable_cache(relative: &Path) -> bool {
+/// `is_dir` describes `relative` itself, as in [`is_regenerable_cache`];
+/// each of its ancestors is a directory already.
+pub(crate) fn is_task_regenerable_cache(relative: &Path, is_dir: bool) -> bool {
     let mut comps = relative.components();
     match (comps.next(), comps.next()) {
-        (Some(Component::Normal(tasks)), Some(Component::Normal(_id))) if tasks == "tasks" => comps
-            .any(|component| {
-                matches!(component, Component::Normal(name) if is_regenerable_cache_name(name))
-            }),
+        (Some(Component::Normal(tasks)), Some(Component::Normal(_id))) if tasks == "tasks" => {
+            let mut comps = comps.peekable();
+            while let Some(component) = comps.next() {
+                let is_dir = is_dir || comps.peek().is_some();
+                if matches!(component, Component::Normal(name) if is_regenerable_cache(name, is_dir))
+                {
+                    return true;
+                }
+            }
+            false
+        }
         _ => false,
     }
 }
 
-/// Basename of one regenerable cache directory: the same set the builder
-/// brief names (`venv`/`.venv`, `__pycache__`, `node_modules`,
-/// `*.egg-info`, `.pytest_cache`, `target`). Rescue applies it under
-/// `tasks/<id>/`; the unrescued-output walker applies it at any depth.
-pub(crate) fn is_regenerable_cache_name(name: &std::ffi::OsStr) -> bool {
-    name.to_str().is_some_and(|n| {
-        matches!(
-            n,
-            "venv" | ".venv" | "__pycache__" | "node_modules" | ".pytest_cache" | "target"
-        ) || n.ends_with(".egg-info")
-    })
+/// Whether an entry is one regenerable cache directory: a name from the set
+/// the builder brief names (`venv`/`.venv`, `__pycache__`, `node_modules`,
+/// `*.egg-info`, `.pytest_cache`, `target`) on a real directory. `is_dir`
+/// must come from an lstat, so a symlink is never a directory here: a
+/// regular file or symlink with one of these names is a writer's output like
+/// any other, and skipping it used to lose its only copy (card
+/// `20261225-b-dcfc47`). Rescue applies it under `tasks/<id>/`; the
+/// unrescued-output walker applies it at any depth.
+pub(crate) fn is_regenerable_cache(name: &std::ffi::OsStr, is_dir: bool) -> bool {
+    is_dir
+        && name.to_str().is_some_and(|n| {
+            matches!(
+                n,
+                "venv" | ".venv" | "__pycache__" | "node_modules" | ".pytest_cache" | "target"
+            ) || n.ends_with(".egg-info")
+        })
 }
 
 /// How [`check_copy`]/[`copy_without_overwrite`]/[`snapshot_state`] treat
-/// one directory entry, given its name and its path relative to the
-/// `.multiverse/` root.
+/// one directory entry, given its name, its path relative to the
+/// `.multiverse/` root, and whether an lstat calls it a directory.
 enum RescueSkip {
     None,
     Excluded,
     Regenerable,
 }
 
-fn rescue_skip(name: &std::ffi::OsStr, relative: &Path) -> RescueSkip {
+fn rescue_skip(name: &std::ffi::OsStr, relative: &Path, is_dir: bool) -> RescueSkip {
     if is_rescue_excluded(name) || is_state_root_lock(name, relative) {
         RescueSkip::Excluded
-    } else if is_task_regenerable_cache(relative) {
+    } else if is_task_regenerable_cache(relative, is_dir) {
         RescueSkip::Regenerable
     } else {
         RescueSkip::None
@@ -7318,13 +7332,13 @@ fn check_copy_from(source: &Path, destination: &Path, relative: &Path) -> Result
         let entry = entry?;
         let name = entry.file_name();
         let child = join_relative(relative, &name);
-        match rescue_skip(&name, &child) {
+        let meta = entry.file_type()?;
+        match rescue_skip(&name, &child, meta.is_dir()) {
             RescueSkip::Excluded | RescueSkip::Regenerable => continue,
             RescueSkip::None => {}
         }
         let src = entry.path();
         let dst = destination.join(&name);
-        let meta = entry.file_type()?;
         if meta.is_symlink() || (!meta.is_file() && !meta.is_dir()) {
             return Err(unsafe_state_artifact(&src, meta));
         }
@@ -7480,7 +7494,8 @@ fn copy_without_overwrite_from(
         let name = entry.file_name();
         let child = join_relative(relative, &name);
         let src = entry.path();
-        match rescue_skip(&name, &child) {
+        let is_dir = entry.file_type()?.is_dir();
+        match rescue_skip(&name, &child, is_dir) {
             RescueSkip::Excluded => continue,
             RescueSkip::Regenerable => {
                 skipped.push(src);
@@ -7489,7 +7504,7 @@ fn copy_without_overwrite_from(
             RescueSkip::None => {}
         }
         let dst = destination.join(&name);
-        if entry.file_type()?.is_dir() {
+        if is_dir {
             let nested = copy_without_overwrite_from(&src, &dst, &child)?;
             copied.extend(nested.copied);
             skipped.extend(nested.skipped);
@@ -7522,7 +7537,8 @@ fn would_copy_without_overwrite_from(
         let name = entry.file_name();
         let child = join_relative(relative, &name);
         let src = entry.path();
-        match rescue_skip(&name, &child) {
+        let is_dir = entry.file_type()?.is_dir();
+        match rescue_skip(&name, &child, is_dir) {
             RescueSkip::Excluded => continue,
             RescueSkip::Regenerable => {
                 skipped.push(src);
@@ -7531,7 +7547,7 @@ fn would_copy_without_overwrite_from(
             RescueSkip::None => {}
         }
         let dst = destination.join(&name);
-        if entry.file_type()?.is_dir() {
+        if is_dir {
             let nested = would_copy_without_overwrite_from(&src, &dst, &child)?;
             copied.extend(nested.copied);
             skipped.extend(nested.skipped);
@@ -13531,8 +13547,7 @@ pub(crate) mod tests {
         fs::write(task.join("work/note.md"), "note\n").unwrap();
         let large = "finding\n".repeat(256 * 1024);
         fs::write(task.join("result.md"), &large).unwrap();
-        // A file, not a cache tree: rescue skips it by name, so this copy is
-        // the only one left.
+        // A file, not a cache tree, so neither rescue nor the drop skips it.
         fs::write(task.join("target"), "a plain file\n").unwrap();
 
         let outcomes = store
@@ -13569,14 +13584,15 @@ pub(crate) mod tests {
         );
         assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
 
-        // Fresh and holding unsaved files, so `--deep` still keeps the copy.
+        // Fresh and holding an unsaved `.gitignore`, so `--deep` still keeps
+        // the copy.
         let outcomes = store.prune_quarantine(false).unwrap();
         assert!(matches!(&outcomes[0], QuarantineOutcome::Kept { .. }));
         assert!(kept.join("target").is_file());
     }
 
     #[test]
-    fn quarantined_cache_symlink_is_unlinked_and_its_target_survives() {
+    fn quarantined_symlink_with_a_cache_name_is_kept_and_never_followed() {
         use std::os::unix::fs::symlink;
         let temp = mv_core::test_support::private_tempdir();
         let outside = temp.path().join("outside");
@@ -13587,7 +13603,8 @@ pub(crate) mod tests {
         fs::create_dir_all(&task).unwrap();
         symlink(&outside, task.join("venv")).unwrap();
         symlink(temp.path().join("missing"), task.join(".venv")).unwrap();
-        // Not named like a cache: neither removed nor walked into.
+        fs::create_dir(task.join("target")).unwrap();
+        // Any other name: neither removed nor walked into either.
         symlink(&outside, task.join("linked")).unwrap();
         // Outside `tasks/<id>/`, and inside an excluded `input/`, the names
         // are not caches.
@@ -13596,8 +13613,12 @@ pub(crate) mod tests {
 
         drop_quarantined_caches(&copy).unwrap();
 
-        assert!(fs::symlink_metadata(task.join("venv")).is_err());
-        assert!(fs::symlink_metadata(task.join(".venv")).is_err());
+        assert!(!task.join("target").exists());
+        assert_eq!(fs::read_link(task.join("venv")).unwrap(), outside);
+        assert_eq!(
+            fs::read_link(task.join(".venv")).unwrap(),
+            temp.path().join("missing")
+        );
         assert_eq!(fs::read_link(task.join("linked")).unwrap(), outside);
         assert_eq!(
             fs::read_to_string(outside.join("node_modules/index.js")).unwrap(),
@@ -13605,6 +13626,121 @@ pub(crate) mod tests {
         );
         assert!(copy.join("target").is_dir());
         assert!(task.join("input/node_modules").is_dir());
+    }
+
+    /// Card `20261225-b-dcfc47`: rescue used to skip a regular file by its
+    /// cache name, and `--deep` then deleted the only copy with the
+    /// quarantine.
+    #[test]
+    fn files_with_cache_names_are_rescued_and_survive_deep() {
+        let temp = mv_core::test_support::private_tempdir();
+        let project = temp.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let repo = TempRepo::init(project, "main");
+        let store = repo.store();
+        let lane = store.create("owner", "HEAD").unwrap();
+        let task = lane.path.join(".multiverse/tasks/owner");
+        fs::create_dir_all(task.join("work/target/debug")).unwrap();
+        fs::write(task.join("work/target/debug/out"), "built\n").unwrap();
+        let files = [
+            ("status", "done\n"),
+            ("result.md", "findings\n"),
+            ("target", "a plain file\n"),
+            ("notes.egg-info", "notes\n"),
+        ];
+        for (file, text) in files {
+            fs::write(task.join(file), text).unwrap();
+        }
+
+        assert_eq!(lane_pending_artifacts(&repo.0, &lane), files.len());
+        let preview = store.rescue("owner", true).unwrap();
+        let report = store.rescue("owner", false).unwrap();
+        let rescued = repo.0.join(".multiverse/tasks/owner");
+        for (file, _) in files {
+            let path = rescued.join(file);
+            assert!(preview.copied.contains(&path), "{file}: {preview:?}");
+            assert!(report.copied.contains(&path), "{file}: {report:?}");
+        }
+        assert_eq!(report.skipped, [task.join("work/target")]);
+        assert_eq!(preview.skipped, report.skipped);
+        assert!(!rescued.join("work/target").exists());
+        assert_eq!(lane_pending_artifacts(&repo.0, &lane), 0);
+
+        let outcomes = store
+            .prune(&mut Observer::idle(), true, false, &[])
+            .unwrap();
+        let PruneOutcome::Removed {
+            retained_state: Some(retained),
+            ..
+        } = &outcomes[0]
+        else {
+            panic!("{outcomes:?}")
+        };
+        assert!(!retained.join("tasks/owner/work/target").exists());
+
+        // A copy an older version made holds the only copy of both files.
+        for file in ["target", "notes.egg-info"] {
+            fs::remove_file(rescued.join(file)).unwrap();
+        }
+        quarantine_old(retained);
+        let outcomes = store.prune_quarantine(false).unwrap();
+        assert!(
+            matches!(&outcomes[0], QuarantineOutcome::Removed { .. }),
+            "{outcomes:?}"
+        );
+        assert!(!retained.exists());
+        quarantine_old(&rescued);
+        store.deep_prune(&[], false, &mut Vec::new()).unwrap();
+        for (file, text) in files {
+            assert_eq!(
+                fs::read_to_string(rescued.join(file)).unwrap(),
+                text,
+                "{file}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_symlink_with_a_cache_name_refuses_rescue_and_keeps_the_lane() {
+        let temp = mv_core::test_support::private_tempdir();
+        let project = temp.path().join("project");
+        let outside = temp.path().join("outside");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("keep.txt"), "outside\n").unwrap();
+        let repo = TempRepo::init(project, "main");
+        let store = repo.store();
+        let lane = store.create("owner", "HEAD").unwrap();
+        let task = lane.path.join(".multiverse/tasks/owner");
+        fs::create_dir_all(&task).unwrap();
+        fs::write(task.join("status"), "done\n").unwrap();
+        let link = task.join("target");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        for dry_run in [true, false] {
+            let error = store.rescue("owner", dry_run).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("symlink at {}", link.display())),
+                "{error}"
+            );
+        }
+        assert!(snapshot_state(&lane.path.join(".multiverse")).is_err());
+        let outcomes = store
+            .prune(&mut Observer::idle(), true, false, &[])
+            .unwrap();
+        assert!(
+            matches!(&outcomes[0], PruneOutcome::Kept { .. }),
+            "{outcomes:?}"
+        );
+
+        assert_eq!(fs::read_link(&link).unwrap(), outside);
+        let rescued = repo.0.join(".multiverse/tasks/owner/target");
+        assert!(fs::symlink_metadata(rescued).is_err());
+        assert_eq!(
+            fs::read_to_string(outside.join("keep.txt")).unwrap(),
+            "outside\n"
+        );
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
     }
 
     /// Deleting an entry touches its parent directory, which would restart
@@ -18124,7 +18260,21 @@ regex = "unused"
             "tasks/owner/.pytest_cache",
             "tasks/owner/target",
         ] {
-            assert!(is_task_regenerable_cache(Path::new(relative)), "{relative}");
+            assert!(
+                is_task_regenerable_cache(Path::new(relative), true),
+                "{relative}"
+            );
+        }
+        for (relative, expected) in [
+            ("tasks/owner/target", false),
+            ("tasks/owner/notes.egg-info", false),
+            ("tasks/owner/venv/bin/python", true),
+        ] {
+            assert_eq!(
+                is_task_regenerable_cache(Path::new(relative), false),
+                expected,
+                "{relative} as a file"
+            );
         }
         for relative in [
             "tasks/owner/result.md",
@@ -18134,7 +18284,7 @@ regex = "unused"
             "worktree-state/owner/venv",
         ] {
             assert!(
-                !is_task_regenerable_cache(Path::new(relative)),
+                !is_task_regenerable_cache(Path::new(relative), true),
                 "{relative}"
             );
         }

@@ -4602,13 +4602,13 @@ fn collect_lane_artifacts(
         if matches!(name.to_str(), Some(".gitignore" | "worktrees" | "input")) {
             continue;
         }
+        let kind = entry.file_type()?;
         // Skip regenerable caches at any depth under `.multiverse/`, not
         // only under `tasks/<id>/` — a top-level `venv` is still cache.
-        if crate::worktrees::is_regenerable_cache_name(&name) {
+        if crate::worktrees::is_regenerable_cache(&name, kind.is_dir()) {
             continue;
         }
         let path = relative.join(name);
-        let kind = entry.file_type()?;
         if kind.is_dir() {
             if !collect_lane_artifacts(root, &path, artifacts)? {
                 return Ok(false);
@@ -8422,6 +8422,31 @@ mod tests {
         assert!(
             lanes_holding_unrescued_output(&root).unwrap().is_empty(),
             "top-level __pycache__ and node_modules must not count as unrescued output"
+        );
+    }
+
+    /// Rescue copies a regular file with a cache's name and refuses a
+    /// symlink with one, so the gate must hold the lane for both.
+    #[test]
+    fn stop_artifact_gate_holds_a_file_or_symlink_with_a_cache_name() {
+        let temp = mv_core::test_support::private_tempdir();
+        let root = temp.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        let lane = artifact_lane_fixture(&root);
+        let relative = Path::new(".multiverse/tasks/20260101-builder-bbbbbb/target");
+        write(&lane.join(relative), "a plain file\n");
+        assert_eq!(
+            lanes_holding_unrescued_output(&root).unwrap(),
+            ["20260101-builder-aaaaaa"]
+        );
+        write(&root.join(relative), "a plain file\n");
+        assert!(lanes_holding_unrescued_output(&root).unwrap().is_empty());
+
+        std::fs::remove_file(lane.join(relative)).unwrap();
+        std::os::unix::fs::symlink("somewhere", lane.join(relative)).unwrap();
+        assert_eq!(
+            lanes_holding_unrescued_output(&root).unwrap(),
+            ["20260101-builder-aaaaaa"]
         );
     }
 
