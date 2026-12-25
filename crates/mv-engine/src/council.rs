@@ -1853,7 +1853,20 @@ mod tests {
                     .any(|s| s.starts_with("MULTIVERSE_NEXUS_TOKEN=")));
             }
             if action == "run" {
-                assert!(command.argv[4].contains("MULTIVERSE_NEXUS_TOKEN"));
+                // A launch too long to type only sources the seat's
+                // `launch.sh`, so that script has to clear the token.
+                let typed = &command.argv[4];
+                let script = self.task_dir.join("launch.sh");
+                let sources = format!(" && . {}", quote(&script.to_string_lossy()));
+                let launched = if typed.ends_with(&sources) {
+                    fs::read_to_string(&script).unwrap()
+                } else {
+                    typed.clone()
+                };
+                assert!(
+                    launched.contains(" && unset OPENAI_API_KEY MULTIVERSE_NEXUS_TOKEN && "),
+                    "{launched}"
+                );
             }
             if action == "get" {
                 self.get_calls_seen.set(self.get_calls_seen.get() + 1);
@@ -2278,6 +2291,8 @@ mod tests {
     }
 
     /// [`Store`] on a real fleet lock, recording its reservation and release.
+    /// Unlike `Store` it keeps the default `can_type_native_args`, so its
+    /// codex seats start from `launch.sh`, as real ones do.
     struct TimedStore {
         seat: &'static str,
         inner: Store,
@@ -2332,7 +2347,8 @@ mod tests {
         }
     }
 
-    /// [`Fake`], recording its pane split, agent start and prompt.
+    /// [`Fake`], recording its pane split, the `pane run` that starts the
+    /// agent, and its prompt.
     struct TimedHerdr {
         seat: &'static str,
         inner: Fake,
@@ -2345,7 +2361,7 @@ mod tests {
             timeout: Duration,
         ) -> Result<CommandResult, RunnerError> {
             let step = format!("{} {}", command.argv[1], command.argv[2]);
-            if matches!(step.as_str(), "pane split" | "agent start" | "agent prompt") {
+            if matches!(step.as_str(), "pane split" | "pane run" | "agent prompt") {
                 self.timeline.record(self.seat, &step);
             }
             self.inner.call(command, timeout)
@@ -2386,7 +2402,7 @@ mod tests {
     /// reservation, so nothing outside this council can spend capacity
     /// between its admission check and its last seat, and that lock is
     /// free again before the first agent starts. Revert: start each seat
-    /// under the lock, and `a agent start` is locked and comes before
+    /// under the lock, and `a pane run` is locked and comes before
     /// `b event=dispatch`; lock per seat, and a second `lock_fleet` shows.
     #[test]
     fn convene_reserves_every_seat_under_one_lock_then_starts_them_with_it_free() {
@@ -2419,8 +2435,8 @@ mod tests {
                 "a pane split: locked",
                 "b event=dispatch: locked",
                 "b pane split: locked",
-                "a agent start: free",
-                "b agent start: free",
+                "a pane run: free",
+                "b pane run: free",
                 "a agent prompt: free",
                 "b agent prompt: free",
             ]
@@ -2462,8 +2478,9 @@ mod tests {
                 "a pane split: locked",
                 "b event=dispatch: locked",
                 "b pane split: locked",
+                "a pane run: free",
                 "a failed-to-start: free",
-                "b agent start: free",
+                "b pane run: free",
                 "b agent prompt: free",
             ]
         );
