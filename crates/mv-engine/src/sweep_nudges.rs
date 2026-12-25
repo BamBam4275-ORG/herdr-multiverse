@@ -1467,11 +1467,19 @@ fn composer_enter_already_sent(project_root: &Path, task_id: &str) -> bool {
     load_composer_enter_map(&composer_enter_memory_path(project_root)).contains_key(task_id)
 }
 
-/// Atomically reserve `task_id`'s one composer Enter, the same
+/// Atomically reserve `key`'s one composer Enter, the same
 /// claim-then-act contract every map in this module's companion
 /// [`mv_state::nudge_memory`] already uses: `true` only for the call that
-/// wins the reservation.
-fn claim_composer_enter(project_root: &Path, task_id: &str, now: OffsetDateTime) -> bool {
+/// wins the reservation. `key` is a task id or a [`followup_composer_key`].
+/// Like those maps, a claim also drops every entry of a task in `recorded`:
+/// [`base_running_candidate`] never looks at such a task again, and one
+/// lane can leave a follow-up key per composer text it ever showed.
+fn claim_composer_enter(
+    project_root: &Path,
+    key: &str,
+    recorded: &BTreeSet<&str>,
+    now: OffsetDateTime,
+) -> bool {
     let path = composer_enter_memory_path(project_root);
     let Ok(_guard) = mv_core::lock::acquire_default(
         &composer_enter_lock_path(&path),
@@ -1480,12 +1488,23 @@ fn claim_composer_enter(project_root: &Path, task_id: &str, now: OffsetDateTime)
         return false;
     };
     let mut map = load_composer_enter_map(&path);
-    if map.contains_key(task_id) {
+    if map.contains_key(key) {
         return false;
     }
-    map.insert(task_id.to_string(), mv_core::time::format_seconds_utc(now));
+    map.retain(|key, _| !recorded.contains(composer_key_task(key)));
+    map.insert(key.to_string(), mv_core::time::format_seconds_utc(now));
     let bytes = serde_json::to_vec(&map).expect("claim map always serializes");
     mv_core::atomic::write_atomic(&path, &bytes).is_ok()
+}
+
+/// The task a composer-memory key belongs to: a bare task id,
+/// `followup:<task>:…` ([`followup_composer_key`]) or `pending:<task>:…`
+/// ([`observe_followup_composer`]).
+fn composer_key_task(key: &str) -> &str {
+    key.strip_prefix("followup:")
+        .or_else(|| key.strip_prefix("pending:"))
+        .and_then(|rest| rest.split(':').next())
+        .unwrap_or(key)
 }
 
 /// Short follow-ups cannot use dispatch's distinctive-prompt match. Only
@@ -1608,6 +1627,7 @@ fn submit_unsubmitted_composers(
     herdr: &mut impl Herdr,
 ) -> ComposerCheck {
     let mut check = ComposerCheck::default();
+    let recorded = recorded_task_ids(tasks);
     for task in tasks {
         if !finish_nudge_base_eligible(task, config, project_root, now, sleep_intervals) {
             observe_followup_composer(project_root, &task.task_id, None, apply, now);
@@ -1665,7 +1685,7 @@ fn submit_unsubmitted_composers(
                 });
                 continue;
             }
-            if !claim_composer_enter(project_root, claim_key, now) {
+            if !claim_composer_enter(project_root, claim_key, &recorded, now) {
                 continue;
             }
             let name = task.agent.as_deref().expect("base_eligible checked agent");
@@ -4349,7 +4369,7 @@ mod tests {
         let config = config_with_claude_account("startup_grace_seconds = 30");
         let t = task("t1", "claude-main", "w1:p1", 5);
         let now = mv_core::time::now_utc();
-        assert!(claim_composer_enter(&root, "t1", now));
+        assert!(claim_composer_enter(&root, "t1", &BTreeSet::new(), now));
         let mut agents = FakeAgents {
             live: vec![LiveAgentStatus {
                 pane_id: "w1:p1".into(),
@@ -4388,6 +4408,65 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn a_composer_claim_drops_the_keys_of_recorded_tasks_only() {
+        let root = temp_project();
+        let config = config_with_claude_account("startup_grace_seconds = 30");
+        let t = task("t1", "claude-main", "w1:p1", 5);
+        let finished = SweepTask {
+            recorded: true,
+            ..task("t2", "claude-main", "w1:p2", 5)
+        };
+        let still_running = task("t20", "claude-main", "w1:p3", 5);
+        let now = mv_core::time::now_utc();
+        let none = BTreeSet::new();
+        for key in [
+            "t2",
+            "followup:t2:w1:p2:aaaa",
+            "followup:t2:w1:p2:bbbb",
+            "t20",
+            "followup:t20:w1:p3:cccc",
+        ] {
+            assert!(claim_composer_enter(&root, key, &none, now));
+        }
+        let mut agents = FakeAgents {
+            live: vec![LiveAgentStatus {
+                pane_id: "w1:p1".into(),
+                name: Some("t1-agent".into()),
+                status: Some(AgentState::Idle),
+            }],
+        };
+        let mut herdr = FakeHerdr {
+            pane_text: DONE_FOLLOWUP,
+            prompts: Vec::new(),
+        };
+        let tasks = [t, finished, still_running];
+        for pass in 0..3 {
+            run(
+                &root,
+                &tasks,
+                &config,
+                true,
+                now + time::Duration::minutes(pass),
+                &[],
+                &mut agents,
+                &mut herdr,
+            );
+        }
+        // The running task's own claim still holds: one Enter in three passes.
+        assert_eq!(herdr.prompts, ["Enter:t1-agent"]);
+        let memory = load_composer_enter_map(&composer_enter_memory_path(&root));
+        let count = |task: &str| {
+            memory
+                .keys()
+                .filter(|key| !key.starts_with("pending:") && composer_key_task(key) == task)
+                .count()
+        };
+        assert_eq!(count("t1"), 1);
+        assert_eq!(count("t2"), 0, "{memory:?}");
+        assert_eq!(count("t20"), 2, "{memory:?}");
     }
 
     #[test]
