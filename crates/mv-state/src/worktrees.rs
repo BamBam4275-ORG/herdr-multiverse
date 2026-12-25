@@ -1551,8 +1551,7 @@ fn deep_prune_remove(path: &Path, root: &Path) -> Result<()> {
 }
 
 fn deep_prune_remove_at(parent: &std::os::fd::OwnedFd, name: &std::ffi::OsStr) -> io::Result<()> {
-    use rustix::fs::{openat, statat, unlinkat, AtFlags, Dir, FileType, Mode, OFlags};
-    use std::os::unix::ffi::OsStrExt;
+    use rustix::fs::{openat, statat, unlinkat, AtFlags, FileType, Mode, OFlags};
     let info = statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
     if FileType::from_raw_mode(info.st_mode) == FileType::Directory {
         let child = openat(
@@ -1561,18 +1560,102 @@ fn deep_prune_remove_at(parent: &std::os::fd::OwnedFd, name: &std::ffi::OsStr) -
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         )?;
-        for entry in Dir::read_from(&child)? {
-            let entry = entry?;
-            let name = entry.file_name().to_bytes();
-            if name != b"." && name != b".." {
-                deep_prune_remove_at(&child, std::ffi::OsStr::from_bytes(name))?;
-            }
-        }
-        unlinkat(parent, name, AtFlags::REMOVEDIR)?;
+        deep_prune_remove_opened(parent, name, &child)?;
     } else {
         unlinkat(parent, name, AtFlags::empty())?;
     }
     Ok(())
+}
+
+/// Empties the directory already open as `child`, then removes its `name`
+/// from `parent` with `rmdir` only: a file or symlink that has taken the
+/// name since the open is an error, never deleted.
+fn deep_prune_remove_opened(
+    parent: &std::os::fd::OwnedFd,
+    name: &std::ffi::OsStr,
+    child: &std::os::fd::OwnedFd,
+) -> io::Result<()> {
+    use rustix::fs::{unlinkat, AtFlags, Dir};
+    use std::os::unix::ffi::OsStrExt;
+    for entry in Dir::read_from(child)? {
+        let entry = entry?;
+        let name = entry.file_name().to_bytes();
+        if name != b"." && name != b".." {
+            deep_prune_remove_at(child, std::ffi::OsStr::from_bytes(name))?;
+        }
+    }
+    unlinkat(parent, name, AtFlags::REMOVEDIR)?;
+    Ok(())
+}
+
+/// [`deep_prune_newest_mtime`] of a directory already open, read through its
+/// handle so a swapped path cannot point the walk anywhere else.
+fn deep_prune_newest_mtime_at(directory: &std::os::fd::OwnedFd) -> io::Result<SystemTime> {
+    use rustix::fs::{openat, statat, AtFlags, Dir, FileType, Mode, OFlags};
+    let mut newest = File::from(directory.try_clone()?).metadata()?.modified()?;
+    for entry in Dir::read_from(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.to_bytes() == b"." || name.to_bytes() == b".." {
+            continue;
+        }
+        let info = statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        let modified = if FileType::from_raw_mode(info.st_mode) == FileType::Directory {
+            let child = openat(
+                directory,
+                name,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?;
+            deep_prune_newest_mtime_at(&child)?
+        } else {
+            // The integer types of these fields differ between platforms.
+            let seconds = u64::try_from(i128::from(info.st_mtime)).unwrap_or(0);
+            let nanos = u32::try_from(i128::from(info.st_mtime_nsec)).unwrap_or(0);
+            UNIX_EPOCH + Duration::new(seconds, nanos)
+        };
+        newest = newest.max(modified);
+    }
+    Ok(newest)
+}
+
+/// Which side of an open [`race_window`] stands on.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RaceWindow {
+    /// After the entry's lstat, before it is opened.
+    BeforeOpen,
+    /// After the entry is opened, before its handle is used.
+    AfterOpen,
+}
+
+/// What a test swaps in at one path, once, in one [`RaceWindow`].
+#[cfg(test)]
+struct RaceSwap {
+    window: RaceWindow,
+    path: PathBuf,
+    swap: Box<dyn FnOnce()>,
+}
+
+// A thread-local, as `LANE_CWD_PIDS` is, so parallel `#[test]` functions
+// never run each other's swap.
+#[cfg(test)]
+thread_local! {
+    static RACE_SWAP: std::cell::RefCell<Option<RaceSwap>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs this thread's [`RaceSwap`] if it is armed for `window` and `path`.
+#[cfg(test)]
+fn race_window(window: RaceWindow, path: &Path) {
+    let due = RACE_SWAP.with(|armed| {
+        armed
+            .borrow_mut()
+            .take_if(|swap| swap.window == window && swap.path == path)
+    });
+    if let Some(due) = due {
+        (due.swap)();
+    }
 }
 
 /// Removes every regenerable cache tree from the quarantine copy at `copy`,
@@ -1580,7 +1663,9 @@ fn deep_prune_remove_at(parent: &std::os::fd::OwnedFd, name: &std::ffi::OsStr) -
 /// `Regenerable`, the same ones rescue skips. A regular file or symlink with
 /// a cache's name is not a cache tree, so it stays. Every step is relative
 /// to a directory handle opened without following symlinks, as in
-/// [`deep_prune_remove`]. One cache that cannot be removed does not stop the
+/// [`deep_prune_remove`], and a cache is emptied through the same handle that
+/// proved it is a directory: an entry swapped for a file or symlink after its
+/// lstat is left alone. One cache that cannot be removed does not stop the
 /// rest; the first error is returned.
 fn drop_quarantined_caches(copy: &Path) -> io::Result<()> {
     use rustix::fs::{open, Mode, OFlags};
@@ -1595,6 +1680,7 @@ fn drop_quarantined_caches_at(
     relative: &Path,
 ) -> io::Result<()> {
     use rustix::fs::{openat, statat, AtFlags, Dir, FileType, Mode, OFlags};
+    use rustix::io::Errno;
     use std::os::unix::ffi::OsStrExt;
     let mut names = Vec::new();
     for entry in Dir::read_from(directory)? {
@@ -1619,25 +1705,41 @@ fn drop_quarantined_caches_at(
                 continue;
             }
         };
+        if kind != FileType::Directory {
+            continue;
+        }
         let child = join_relative(relative, &name);
-        let skip = rescue_skip(&name, &child, kind == FileType::Directory);
-        let result = match (skip, kind) {
-            (RescueSkip::Regenerable, _) => {
-                newest = newest
-                    .zip(deep_prune_newest_mtime(&path.join(&name)))
-                    .map(|(a, b)| a.max(b));
-                dropped = true;
-                deep_prune_remove_at(directory, &name)
+        let regenerable = match rescue_skip(&name, &child, true) {
+            RescueSkip::Excluded => continue,
+            RescueSkip::Regenerable => true,
+            RescueSkip::None => false,
+        };
+        #[cfg(test)]
+        race_window(RaceWindow::BeforeOpen, &path.join(&name));
+        let opened = match openat(
+            directory,
+            name.as_os_str(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(opened) => opened,
+            // No longer a directory, so no longer a cache: leave it.
+            Err(Errno::NOTDIR | Errno::LOOP) => continue,
+            Err(error) => {
+                failed = failed.or(Some(io::Error::from(error)));
+                continue;
             }
-            (RescueSkip::None, FileType::Directory) => openat(
-                directory,
-                name.as_os_str(),
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(io::Error::from)
-            .and_then(|opened| drop_quarantined_caches_at(&opened, &path.join(&name), &child)),
-            _ => Ok(()),
+        };
+        #[cfg(test)]
+        race_window(RaceWindow::AfterOpen, &path.join(&name));
+        let result = if regenerable {
+            newest = newest
+                .zip(deep_prune_newest_mtime_at(&opened).ok())
+                .map(|(a, b)| a.max(b));
+            dropped = true;
+            deep_prune_remove_opened(directory, &name, &opened)
+        } else {
+            drop_quarantined_caches_at(&opened, &path.join(&name), &child)
         };
         if let Err(error) = result {
             failed = failed.or(Some(error));
@@ -7418,10 +7520,38 @@ fn unique_rescue_dest(path: &Path) -> Result<PathBuf> {
     )))
 }
 
+/// Opens a rescue source its caller's lstat called a file. A symlink swapped
+/// in since is refused, never followed, and so is anything else whose open
+/// handle is not a regular file; `NONBLOCK` keeps a FIFO from hanging the
+/// open.
+fn open_rescue_source(src: &Path) -> Result<File> {
+    use rustix::fs::{open, Mode, OFlags};
+    use rustix::io::Errno;
+    #[cfg(test)]
+    race_window(RaceWindow::BeforeOpen, src);
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = match open(src, flags, Mode::empty()) {
+        Ok(opened) => File::from(opened),
+        Err(Errno::LOOP) => {
+            let kind = fs::symlink_metadata(src)?.file_type();
+            return Err(unsafe_state_artifact(src, kind));
+        }
+        Err(error) => return Err(io::Error::from(error).into()),
+    };
+    #[cfg(test)]
+    race_window(RaceWindow::AfterOpen, src);
+    let kind = file.metadata()?.file_type();
+    if !kind.is_file() {
+        return Err(unsafe_state_artifact(src, kind));
+    }
+    Ok(file)
+}
+
 /// Copies `src` to a `dst` that does not exist yet. `dst` only ever appears
 /// complete ([`write_atomic_new`]): a crash or a full disk partway leaves no
 /// truncated artifact for a reader to trust, or for the next rescue to
-/// refuse as a conflict.
+/// refuse as a conflict. `src` is opened once ([`open_rescue_source`]) and
+/// every byte copied or compared comes from that handle.
 fn copy_rescue_file(
     src: &Path,
     dst: &Path,
@@ -7429,13 +7559,24 @@ fn copy_rescue_file(
     relative: &Path,
     copied: &mut Vec<PathBuf>,
 ) -> Result<()> {
-    let mut input = File::open(src)?;
+    copy_opened_rescue_file(&mut open_rescue_source(src)?, dst, name, relative, copied)
+}
+
+fn copy_opened_rescue_file(
+    input: &mut File,
+    dst: &Path,
+    name: &std::ffi::OsStr,
+    relative: &Path,
+    copied: &mut Vec<PathBuf>,
+) -> Result<()> {
+    use std::io::Seek;
+    input.rewind()?;
     let written: io::Result<()> = match fs::symlink_metadata(dst) {
         // Already there, usually from the rescue just before a removal:
         // skip the copy the final no-overwrite move would only refuse.
         Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => write_atomic_new(dst, |output| {
-            io::copy(&mut input, output)?;
+            io::copy(input, output)?;
             let meta = input.metadata()?;
             output.set_times(
                 std::fs::FileTimes::new()
@@ -7451,7 +7592,10 @@ fn copy_rescue_file(
             Ok(())
         }
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            if fs::read(src)? == fs::read(dst)? {
+            let mut bytes = Vec::new();
+            input.rewind()?;
+            input.read_to_end(&mut bytes)?;
+            if bytes == fs::read(dst)? {
                 return Ok(());
             }
             if !allows_rescue_suffix(name, relative) {
@@ -7461,7 +7605,7 @@ fn copy_rescue_file(
             if dest == dst {
                 return Err(WorktreeError::Refused("rescue conflict".into()));
             }
-            copy_rescue_file(src, &dest, name, relative, copied)
+            copy_opened_rescue_file(input, &dest, name, relative, copied)
         }
         Err(e) => Err(e.into()),
     }
@@ -13799,10 +13943,171 @@ pub(crate) mod tests {
         assert_ne!(snapshot_state(&state).unwrap(), before);
     }
 
-    /// A directory opens but fails on its first read, so it stands in for a
-    /// copy that dies after the destination would have been created.
+    /// Arms `swap` to run once at `path` in `window`, runs `body`, and checks
+    /// that the swap really happened.
+    fn with_race_swap<T>(
+        window: RaceWindow,
+        path: &Path,
+        swap: impl FnOnce() + 'static,
+        body: impl FnOnce() -> T,
+    ) -> T {
+        let armed = RaceSwap {
+            window,
+            path: path.to_path_buf(),
+            swap: Box::new(swap),
+        };
+        RACE_SWAP.with(|slot| *slot.borrow_mut() = Some(armed));
+        let result = body();
+        let unused = RACE_SWAP.with(|slot| slot.borrow_mut().take());
+        assert!(unused.is_none(), "{window:?} never reached for {path:?}");
+        result
+    }
+
+    /// Card `20261225-b-dcfc47`: the drop used to lstat a cache twice and
+    /// unlink whatever was no longer a directory the second time.
     #[test]
-    fn a_rescue_copy_that_fails_partway_leaves_nothing_and_a_retry_succeeds() {
+    fn an_entry_swapped_in_for_a_quarantined_cache_is_never_deleted() {
+        for window in [RaceWindow::BeforeOpen, RaceWindow::AfterOpen] {
+            for link in [false, true] {
+                let temp = mv_core::test_support::private_tempdir();
+                let outside = temp.path().join("outside");
+                fs::create_dir(&outside).unwrap();
+                fs::write(outside.join("keep.txt"), "outside\n").unwrap();
+                let copy = temp.path().join("copy");
+                let task = copy.join("tasks/owner");
+                let cache = task.join("venv");
+                fs::create_dir_all(&cache).unwrap();
+                fs::write(cache.join("pyvenv.cfg"), "home\n").unwrap();
+                fs::create_dir(task.join("node_modules")).unwrap();
+                let moved = temp.path().join("moved");
+
+                let swap = {
+                    let (cache, moved, outside) = (cache.clone(), moved.clone(), outside.clone());
+                    move || {
+                        fs::rename(&cache, &moved).unwrap();
+                        if link {
+                            std::os::unix::fs::symlink(&outside, &cache).unwrap();
+                        } else {
+                            fs::write(&cache, "only copy\n").unwrap();
+                        }
+                    }
+                };
+                let result =
+                    with_race_swap(window, &cache, swap, || drop_quarantined_caches(&copy));
+
+                let case = format!("{window:?}, link: {link}, {result:?}");
+                if link {
+                    assert_eq!(fs::read_link(&cache).unwrap(), outside, "{case}");
+                } else {
+                    assert_eq!(fs::read_to_string(&cache).unwrap(), "only copy\n", "{case}");
+                }
+                // Before the open there is no cache left to drop; after it,
+                // only the opened directory is emptied and its `rmdir` fails.
+                let before_open = window == RaceWindow::BeforeOpen;
+                assert_eq!(result.is_ok(), before_open, "{case}");
+                assert_eq!(moved.join("pyvenv.cfg").exists(), before_open, "{case}");
+                assert!(!task.join("node_modules").exists(), "{case}");
+                assert_eq!(
+                    fs::read_to_string(outside.join("keep.txt")).unwrap(),
+                    "outside\n",
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    /// Card `20261225-b-dcfc47`: rescue used to follow a symlink that
+    /// replaced a file after the pre-check.
+    #[test]
+    fn a_symlink_swapped_in_before_the_rescue_open_is_refused() {
+        let temp = mv_core::test_support::private_tempdir();
+        let secret = temp.path().join("secret");
+        fs::write(&secret, "outside\n").unwrap();
+        let state = temp.path().join("state");
+        let src = state.join("tasks/owner/target");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        fs::write(&src, "a plain file\n").unwrap();
+        let project = temp.path().join("project");
+
+        let swap = {
+            let (src, secret) = (src.clone(), secret.clone());
+            move || {
+                fs::remove_file(&src).unwrap();
+                std::os::unix::fs::symlink(&secret, &src).unwrap();
+            }
+        };
+        let error = with_race_swap(RaceWindow::BeforeOpen, &src, swap, || {
+            copy_without_overwrite(&state, &project)
+        })
+        .unwrap_err()
+        .to_string();
+
+        assert!(
+            error.contains(&format!("symlink at {}", src.display())),
+            "{error}"
+        );
+        assert_eq!(fs::read_link(&src).unwrap(), secret);
+        assert_eq!(
+            fs::read_dir(project.join("tasks/owner")).unwrap().count(),
+            0,
+            "nothing may be copied through the symlink"
+        );
+    }
+
+    /// Once the source is open, a symlink swapped in at its path is not read
+    /// for a fresh copy, for the comparison with an existing target, or for
+    /// the suffixed copy of a diagnostic capture.
+    #[test]
+    fn a_symlink_swapped_in_after_the_rescue_open_is_never_read() {
+        let name = std::ffi::OsStr::new("failed-start-pane.txt");
+        let relative = Path::new("tasks/owner/failed-start-pane.txt");
+        for (existing, written) in [
+            (None, Some("failed-start-pane.txt")),
+            (Some("findings\n"), None),
+            (Some("other\n"), Some("failed-start-pane-2.txt")),
+        ] {
+            let temp = mv_core::test_support::private_tempdir();
+            let secret = temp.path().join("secret");
+            fs::write(&secret, "outside\n").unwrap();
+            let src = temp.path().join("source.txt");
+            fs::write(&src, "findings\n").unwrap();
+            let project = temp.path().join("project");
+            fs::create_dir(&project).unwrap();
+            let dst = project.join(name);
+            if let Some(text) = existing {
+                fs::write(&dst, text).unwrap();
+            }
+
+            let swap = {
+                let (src, secret) = (src.clone(), secret.clone());
+                move || {
+                    fs::remove_file(&src).unwrap();
+                    std::os::unix::fs::symlink(&secret, &src).unwrap();
+                }
+            };
+            let mut copied = Vec::new();
+            with_race_swap(RaceWindow::AfterOpen, &src, swap, || {
+                copy_rescue_file(&src, &dst, name, relative, &mut copied)
+            })
+            .unwrap();
+
+            let expected: Vec<_> = written.iter().map(|file| project.join(file)).collect();
+            assert_eq!(copied, expected, "{existing:?}");
+            for path in &copied {
+                assert_eq!(fs::read_to_string(path).unwrap(), "findings\n");
+            }
+            if let Some(text) = existing {
+                assert_eq!(fs::read_to_string(&dst).unwrap(), text);
+            }
+            assert_eq!(fs::read_link(&src).unwrap(), secret);
+        }
+    }
+
+    /// A directory opens but is not a regular file, so it is refused before
+    /// the destination is created. `write_atomic_new`'s own tests cover a
+    /// copy that dies partway.
+    #[test]
+    fn a_refused_rescue_copy_leaves_nothing_and_a_retry_succeeds() {
         let dir = mv_core::test_support::private_tempdir();
         let root = fs::canonicalize(dir.path()).unwrap();
         let unreadable = root.join("unreadable");
@@ -13818,7 +14123,7 @@ pub(crate) mod tests {
         assert_eq!(
             fs::read_dir(&project).unwrap().count(),
             0,
-            "a failed copy must leave neither the artifact nor a temporary file"
+            "a refused copy must leave neither the artifact nor a temporary file"
         );
 
         let src = root.join("result.md");
