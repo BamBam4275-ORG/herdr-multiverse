@@ -5254,6 +5254,27 @@ mod tests {
     }
 
     #[test]
+    fn a_status_is_current_up_to_exactly_the_mtime_tolerance() {
+        // Revert mutation: compare `modified < since` in
+        // has_current_status_file, or make predates_run's `>` a `>=`.
+        let step = Duration::from_millis(1);
+        for (age, current) in [
+            (STATUS_MTIME_TOLERANCE - step, true),
+            (STATUS_MTIME_TOLERANCE, true),
+            (STATUS_MTIME_TOLERANCE + step, false),
+        ] {
+            let dir = mv_core::test_support::private_tempdir();
+            let lane = launched_lane(dir.path());
+            let task = launched_task(dir.path(), &lane, &[None], None, age);
+            assert_eq!(
+                status_is_current(dir.path(), &task),
+                [current; 3],
+                "stamped {age:?} before the start"
+            );
+        }
+    }
+
+    #[test]
     fn an_earlier_run_s_status_in_a_re_dispatched_id_is_rejected() {
         // Revert mutation: keep the first dispatch's launch_id in
         // task_events_from.
