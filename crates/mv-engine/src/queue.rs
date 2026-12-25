@@ -648,6 +648,10 @@ fn read_previous(
     Ok(previous)
 }
 
+/// How [`start_next`] leaves a round: over, with the ticket it reserved if
+/// any, or in need of another survey.
+type Step<H> = ControlFlow<Option<(Ticket, <H as DrainHost>::Reserved)>>;
+
 /// The short part of a round, under both locks: record what `survey` found
 /// about its tickets, all still queued, pick one by [`choose`], reserve its
 /// seat, and remove it from the queue. `Break` ends the round with that
@@ -663,7 +667,7 @@ fn start_next<H: DrainHost>(
     report: &mut DrainReport,
     previous: &mut Vec<TelemetryEvent>,
     survey: Survey,
-) -> Result<ControlFlow<Option<(Ticket, H::Reserved)>>, StoreError> {
+) -> Result<Step<H>, StoreError> {
     let mut ready: Vec<Ticket> = Vec::new();
     for (ticket, answer) in survey.tickets {
         match answer {
