@@ -36,6 +36,8 @@ use mv_core::atomic::{fsync_dir, write_atomic, write_atomic_new, write_atomic_wi
 use mv_core::lock::{self, LockGuard};
 use mv_core::redact::redact_text;
 
+use crate::tasks::is_failed_start;
+
 /// This module's own error type: a deliberate refusal to act
 /// (`Refused`, e.g. a dirty lane, a missing archive authority, an
 /// invalid task id), a `git` subprocess that exited nonzero (`Git`,
@@ -1449,6 +1451,7 @@ struct DeepPruneRecord {
     status: String,
     dispatch: u64,
     outcome: u64,
+    failed_start: bool,
     lane: String,
 }
 
@@ -1494,6 +1497,13 @@ fn deep_prune_records(project: &Path) -> BTreeMap<String, DeepPruneRecord> {
                 }
                 entry.status = status.to_string();
                 entry.outcome = record.entry.ordinal + 1;
+                entry.failed_start = is_failed_start(&parsed);
+            }
+            // The lane was adopted: it is running, not failed.
+            "started" if entry.failed_start => {
+                entry.status.clear();
+                entry.outcome = 0;
+                entry.failed_start = false;
             }
             _ => {}
         }
@@ -5837,6 +5847,9 @@ impl Worktrees {
         // every round — what a supersede must target to decide for an
         // outcome-less newer round.
         let mut latest_outcome: Option<(String, u64)> = None;
+        // The line of the newest failed-to-start outcome, which a later
+        // `event=started` for the same task clears.
+        let mut failed_start: Option<u64> = None;
         for record in &self.task_records() {
             let Ok(parsed) = record.parse() else {
                 continue;
@@ -5853,7 +5866,19 @@ impl Worktrees {
                         outcome: None,
                     })
                 }
+                "started" => {
+                    if let Some(round) = newest.as_mut().filter(|round| {
+                        round.task == *task
+                            && failed_start.is_some()
+                            && round.outcome.as_ref().map(|(_, l)| *l) == failed_start
+                    }) {
+                        round.outcome = None;
+                    }
+                }
                 "result" if status != "none" => {
+                    if is_failed_start(&parsed) {
+                        failed_start = Some(line);
+                    }
                     latest_outcome = Some((task.clone(), line));
                     newest = Some(Round {
                         task: task.clone(),
@@ -6750,11 +6775,14 @@ fn has_terminal_outcome(project: &Path, task: &str) -> bool {
 /// already fetched. Scanned from the log's end: a `dispatch` record for
 /// `task` reached before any matching `result` means the run now occupying
 /// this task id has not finished yet, even if an earlier run's result for
-/// the same id sits further back in the log. Deliberately looser than
+/// the same id sits further back in the log. A `started` record reached
+/// before a failed-to-start `result` says the same: that lane was adopted
+/// ([`is_failed_start`]). Deliberately looser than
 /// [`recorded_task_outcomes`]'s own per-task bookkeeping, which does not
 /// reset `result_status` on a later `dispatch` and so cannot answer this
 /// question on its own.
 fn has_terminal_outcome_in(records: &[crate::index::IndexedRecord], task: &str) -> bool {
+    let mut started_since = false;
     for record in records.iter().rev() {
         let Ok(parsed) = record.parse() else {
             continue;
@@ -6764,7 +6792,11 @@ fn has_terminal_outcome_in(records: &[crate::index::IndexedRecord], task: &str) 
         }
         match parsed.event() {
             "dispatch" => return false,
+            "started" => started_since = true,
             "result" => {
+                if started_since && is_failed_start(&parsed) {
+                    return false;
+                }
                 if matches!(
                     parsed.fields.get("status").map(String::as_str),
                     Some("done" | "blocked" | "failed")
@@ -6844,7 +6876,8 @@ impl TaskLedger {
     /// task's *last* `dispatch` or terminal `result` record — the first of
     /// either that function's end-to-start scan reaches — so walking the
     /// records forward and letting the later one overwrite gives the same
-    /// answer for every task at once. An appended result is later than
+    /// answer for every task at once. A `started` after a failed-to-start
+    /// result clears it, as there. An appended result is later than
     /// every record, and a pass appends no `dispatch`, so a terminal one
     /// decides its task outright.
     fn has_terminal_outcome(&self, task: &str) -> bool {
@@ -6859,6 +6892,7 @@ impl TaskLedger {
         self.terminal
             .get_or_init(|| {
                 let mut latest: BTreeMap<String, bool> = BTreeMap::new();
+                let mut failed_starts: BTreeSet<String> = BTreeSet::new();
                 for record in &self.records {
                     let Ok(parsed) = record.parse() else {
                         continue;
@@ -6869,6 +6903,12 @@ impl TaskLedger {
                     match parsed.event() {
                         "dispatch" => {
                             latest.insert(task.clone(), false);
+                            failed_starts.remove(task);
+                        }
+                        "started" => {
+                            if failed_starts.remove(task) {
+                                latest.insert(task.clone(), false);
+                            }
                         }
                         "result"
                             if matches!(
@@ -6877,6 +6917,11 @@ impl TaskLedger {
                             ) =>
                         {
                             latest.insert(task.clone(), true);
+                            if is_failed_start(&parsed) {
+                                failed_starts.insert(task.clone());
+                            } else {
+                                failed_starts.remove(task);
+                            }
                         }
                         _ => {}
                     }
@@ -6950,6 +6995,9 @@ enum PendingArchiveStep {
 struct TaskOutcome {
     role: String,
     result_status: Option<String>,
+    /// Whether [`Self::result_status`] is a failed-to-start outcome, which
+    /// a later `event=started` clears.
+    failed_start: bool,
 }
 
 /// Fetches and validates `log_path` itself, then runs
@@ -6987,6 +7035,11 @@ fn recorded_task_outcomes_in(
             }
             "result" => {
                 entry.result_status = parsed.fields.get("status").cloned();
+                entry.failed_start = is_failed_start(&parsed);
+            }
+            "started" if entry.failed_start => {
+                entry.result_status = None;
+                entry.failed_start = false;
             }
             _ => {}
         }
@@ -15049,6 +15102,18 @@ pub(crate) mod tests {
             "event=result\ttask=settled\tstatus=blocked",
             "event=result\ttask=settled\tstatus=working",
             "event=started\ttask=started-only\tpane=p1",
+            "event=dispatch\ttask=adopted",
+            "event=result\ttask=adopted\tstatus=failed\tstate=failed-to-start",
+            "event=started\ttask=adopted\tpane=p2",
+            "event=dispatch\ttask=adopted-done",
+            "event=result\ttask=adopted-done\tstatus=failed\tstate=failed-to-start",
+            "event=started\ttask=adopted-done\tpane=p3",
+            "event=result\ttask=adopted-done\tstatus=done\tstate=reconciled",
+            "event=dispatch\ttask=failed-start",
+            "event=started\ttask=failed-start\tpane=p4",
+            "event=result\ttask=failed-start\tstatus=failed\tstate=failed-to-start",
+            "event=result\ttask=otherwise-failed\tstatus=failed\tstate=lease-expired",
+            "event=started\ttask=otherwise-failed\tpane=p5",
             "v=1\tseq=9\tevent=dispatch\ttask=damaged",
         ];
         let log: String = lines
@@ -15065,6 +15130,10 @@ pub(crate) mod tests {
             ("running", false),
             ("settled", true),
             ("started-only", false),
+            ("adopted", false),
+            ("adopted-done", true),
+            ("failed-start", true),
+            ("otherwise-failed", true),
             ("damaged", false),
             ("absent", false),
         ];
@@ -15085,6 +15154,19 @@ pub(crate) mod tests {
         }
         assert!(ledger.has_dispatch_record("finished"));
         assert!(!ledger.has_dispatch_record("settled"));
+
+        // The other two folds reopen an adopted lane the same way.
+        let outcomes = recorded_task_outcomes_in(&ledger.records);
+        let pruned = deep_prune_records(&repo.0);
+        for (task, status) in [
+            ("adopted", None),
+            ("adopted-done", Some("done")),
+            ("failed-start", Some("failed")),
+            ("otherwise-failed", Some("failed")),
+        ] {
+            assert_eq!(outcomes[task].result_status.as_deref(), status, "{task}");
+            assert_eq!(pruned[task].status, status.unwrap_or_default(), "{task}");
+        }
     }
 
     /// Card `20261219-b-70848d`: a warm [`RoutingLogMemo`] must answer what
@@ -17796,6 +17878,31 @@ regex = "unused"
             .merge("task", &secrets_scan_with(&script), &[])
             .unwrap();
         fs::remove_file(&script).ok();
+    }
+
+    /// Card `20261225-b-d9cf34`: a lane recorded failed-to-start and then
+    /// adopted by an `event=started` has no recorded outcome, so its own
+    /// `done` status file decides. Without the `started`, the failure does.
+    #[test]
+    fn merge_reads_the_status_file_of_an_adopted_failed_start() {
+        let repo = TempRepo::new();
+        let store = repo.store();
+        let lane = done_lane(&store, "task");
+        write_lane_task(&lane, "task", "done");
+        let failed = [
+            "2026-12-20T01:00:00+00:00\tevent=dispatch\ttask=task\tbranch=multiverse/task",
+            "2026-12-20T01:06:00+00:00\tevent=result\ttask=task\tstatus=failed\tstate=failed-to-start\trevisions=0\tpane=p1",
+        ];
+        write_routing_log(&repo.0, &failed);
+        let error = store.newest_outcome_done(&lane).unwrap_err();
+        assert!(
+            error.to_string().contains("\"failed\", not done"),
+            "{error}"
+        );
+
+        let started = "2026-12-20T01:00:00+00:00\tevent=started\ttask=task\tpane=p1";
+        write_routing_log(&repo.0, &[failed[0], failed[1], started]);
+        store.newest_outcome_done(&lane).unwrap();
     }
 
     /// A supersede that corrects an *older* round's line never overrides

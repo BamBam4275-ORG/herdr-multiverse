@@ -2269,6 +2269,9 @@ fn pause(start: Instant, budget: Duration, poll: Duration) -> bool {
     true
 }
 
+/// [`visible`]'s error for a pane read that came back blank.
+const PANE_UNREADABLE: &str = "pane is unreadable";
+
 /// `pub(crate)` (card `20261102-b-b4ede0`) so `crate::sweep_nudges` can
 /// reuse this exact dialog-or-unreadable gate — the same read, the same
 /// [`attention_reason_for`] classification — before it ever sends a canned
@@ -2288,7 +2291,7 @@ pub(crate) fn visible(
         return Err(attention(agent, pane, reason));
     }
     if result.stdout.trim().is_empty() {
-        return Err(RunnerError::Refused("pane is unreadable".into()));
+        return Err(RunnerError::Refused(PANE_UNREADABLE.into()));
     }
     Ok(result.stdout)
 }
@@ -2403,6 +2406,24 @@ fn wait_ready_for(
             }));
         }
     }
+}
+
+/// One last look at a start check that ran out of budget, before the start
+/// is given up on (card `20261225-b-d9cf34`): on a loaded host an agent can
+/// come up just after the deadline. Sleeps one `timing.poll`, then runs
+/// `check` with a zero budget, which is a single probe. Anything but success
+/// keeps `timeout`, the check's own error, so a real failure reads as before.
+fn reprobe_once<T>(
+    timing: &Timing,
+    timeout: RunnerError,
+    check: impl FnOnce(&Timing) -> Result<T, RunnerError>,
+) -> Result<T, RunnerError> {
+    thread::sleep(timing.poll);
+    let once = Timing {
+        readiness: Duration::ZERO,
+        ..timing.clone()
+    };
+    check(&once).map_err(|_| timeout)
 }
 
 /// The phrase [`wait_ready`] puts in its error for a pane whose agent never
@@ -2803,8 +2824,7 @@ fn deliver_prompt(
     brief: &Path,
     timing: &Timing,
 ) -> Result<(), RunnerError> {
-    let prompt = format!("Read `{}` and execute it. Follow its write scope exactly. Write your findings to `{}` and then write `done`, `blocked`, or `failed` to `{}`.",
-        brief.display(), brief.with_file_name("result.md").display(), brief.with_file_name("status").display());
+    let prompt = brief_prompt(brief);
     deliver_prompt_to(
         herdr,
         &task.launch.agent_name,
@@ -2814,6 +2834,64 @@ fn deliver_prompt(
         task.baseline_seq,
         timing,
     )
+    .or_else(|error| {
+        if brief_landed_late(herdr, task, &prompt, &error, timing) {
+            Ok(())
+        } else {
+            Err(error)
+        }
+    })
+}
+
+/// The one-line first prompt that points an agent at its `brief`.
+fn brief_prompt(brief: &Path) -> String {
+    format!("Read `{}` and execute it. Follow its write scope exactly. Write your findings to `{}` and then write `done`, `blocked`, or `failed` to `{}`.",
+        brief.display(), brief.with_file_name("result.md").display(), brief.with_file_name("status").display())
+}
+
+/// One last look, a poll after [`deliver_prompt_to`] gave up, at whether the
+/// brief landed after all (card `20261225-b-d9cf34`): on a loaded host the
+/// agent can take it just after the prompt budget, and a lane recorded
+/// failed then runs on uncounted. Never sends anything.
+///
+/// The brief landed when the agent is `Working` and its composer does not
+/// hold the brief, or when it is idle/done with the brief on screen outside
+/// the composer. A moved `state_change_seq` alone is not evidence, since
+/// keystrokes or an answered dialog move it too. A pane that needs a human
+/// keeps its own error, as does one that was unreadable before the send.
+fn brief_landed_late(
+    herdr: &mut impl Herdr,
+    task: &Dispatched,
+    prompt: &str,
+    error: &RunnerError,
+    timing: &Timing,
+) -> bool {
+    match error {
+        RunnerError::NeedsAttention { .. } if !is_brief_not_delivered(error) => return false,
+        RunnerError::Refused(message) if message == PANE_UNREADABLE => return false,
+        _ => {}
+    }
+    let kind = task.launch.kind.as_str();
+    thread::sleep(timing.poll);
+    let Some((state, _)) = agent_snapshot(herdr, &task.launch.agent_name, &task.pane) else {
+        return false;
+    };
+    let Some(text) = read_for_classification(herdr, &task.pane) else {
+        return false;
+    };
+    if dialog_or_menu_reason(&text, kind).is_some() {
+        return false;
+    }
+    let shown = agy_prompt_accepted(&text, prompt);
+    if is_antigravity_kind(kind) {
+        return state == AgentState::Working || (state.is_ready_for_input() && shown);
+    }
+    match prompt_still_in_composer(&text, prompt, kind, false) {
+        ComposerState::HoldsPrompt => false,
+        _ if state == AgentState::Working => true,
+        ComposerState::Clear => state.is_ready_for_input() && shown,
+        ComposerState::Unknown => false,
+    }
 }
 
 /// First-dispatch brief for Antigravity (card `20261204-b-5c4414`): send
@@ -3944,7 +4022,9 @@ fn start_agent_in_pane<S: DispatchStore>(
         // Herdr has to *notice* the agent before it can be renamed; that
         // is not immediate for a command run in a pane's own shell
         // (finding 2).
-        wait_detected(herdr, pane, timing)?;
+        wait_detected(herdr, pane, timing).or_else(|timeout| {
+            reprobe_once(timing, timeout, |once| wait_detected(herdr, pane, once))
+        })?;
         checked(
             herdr,
             argv::agent_rename(pane, &launch.agent_name),
@@ -3994,13 +4074,27 @@ fn start_agent_in_pane<S: DispatchStore>(
             if let Err(error @ RunnerError::NeedsAttention { .. }) = screen {
                 return Err(error);
             }
-            if matches!(
-                result.error_code(),
+            let code = result.error_code();
+            let error = if matches!(
+                code,
                 Some(HerdrErrorCode::AgentNotReady | HerdrErrorCode::AgentBlocked)
             ) {
-                return Err(attention(&launch.agent_name, pane, result.message()));
+                attention(&launch.agent_name, pane, result.message())
+            } else {
+                RunnerError::Refused(result.message())
+            };
+            // `agent start` has its own startup deadline; the agent may be
+            // up by now.
+            if matches!(
+                code,
+                Some(HerdrErrorCode::AgentNotReady | HerdrErrorCode::Timeout)
+            ) {
+                return reprobe_once(timing, error, |once| {
+                    wait_ready_for(herdr, &launch.agent_name, pane, &launch.kind, once)
+                })
+                .map(|_| ());
             }
-            return Err(RunnerError::Refused(result.message()));
+            return Err(error);
         }
     }
     Ok(())
@@ -4012,6 +4106,8 @@ fn start_agent_in_pane<S: DispatchStore>(
 /// It is never answered here. If it does not clear in time,
 /// `finalize_dispatch_attempt` keeps the pane and does not record it
 /// failed.
+///
+/// A check that times out gets one more probe ([`reprobe_once`]) first.
 ///
 /// Card `20261204-b-5c4414`: an Antigravity pane is not ready for the
 /// brief just because Herdr lists it idle — its TUI has to show the idle
@@ -4027,6 +4123,9 @@ fn wait_ready_or_trust_cleared(
         Err(dialog) if is_trust_dialog(&dialog) => {
             wait_for_trust_dialog_to_clear(herdr, agent, pane, kind, timing, dialog)?
         }
+        Err(timeout @ RunnerError::Refused(_)) => reprobe_once(timing, timeout, |once| {
+            wait_ready_for(herdr, agent, pane, kind, once)
+        })?,
         other => other?,
     };
     if is_antigravity_kind(kind) {
@@ -4035,6 +4134,9 @@ fn wait_ready_or_trust_cleared(
                 wait_for_trust_dialog_to_clear(herdr, agent, pane, kind, timing, dialog)?;
                 wait_agy_interactive_ready(herdr, agent, pane, timing)?;
             }
+            Err(timeout @ RunnerError::Refused(_)) => reprobe_once(timing, timeout, |once| {
+                wait_agy_interactive_ready(herdr, agent, pane, once)
+            })?,
             other => other?,
         }
     }
@@ -5233,6 +5335,13 @@ mod tests {
         /// readable but never reports ready — exercising [`wait_ready`]'s
         /// own timeout rather than [`wait_detected`]'s or a startup error.
         never_ready: bool,
+        /// Card `20261225-b-d9cf34`: with `never_ready`, how many `agent
+        /// list` reads after `agent start` still miss before the next one
+        /// finds the agent idle.
+        ready_after_lists: Option<usize>,
+        /// Card `20261225-b-d9cf34`: the `agent get` since the last prompt
+        /// (1-based) at which a stuck paste turns out to have submitted.
+        submits_on_get: Option<usize>,
         /// How many leading `agent start` calls fail with a generic,
         /// uncoded "shell not ready" error before succeeding (finding 9).
         start_failures: usize,
@@ -5538,8 +5647,37 @@ mod tests {
                     protocol_error: None,
                 });
             }
+            if command.argv[1] == "agent"
+                && action == "list"
+                && !self.called("agent", "start").is_empty()
+            {
+                match self.ready_after_lists {
+                    Some(0) => {
+                        self.ready_after_lists = None;
+                        self.edit(|state| {
+                            state["agents"].as_array_mut().unwrap().last_mut().unwrap()
+                                ["agent_status"] = json!("idle");
+                        });
+                    }
+                    Some(left) => self.ready_after_lists = Some(left - 1),
+                    None => {}
+                }
+            }
             if action == "get" {
                 self.gets_since_prompt += 1;
+                if self.submits_on_get == Some(self.gets_since_prompt) {
+                    let pane = self.agent_pane(&command.argv[3]);
+                    self.edit(|state| {
+                        let agent = state["agents"]
+                            .as_array_mut()
+                            .unwrap()
+                            .iter_mut()
+                            .find(|a| a["pane_id"] == pane)
+                            .expect("agent must exist");
+                        agent["agent_status"] = json!("working");
+                        state["text"][&pane] = json!("Reading the brief\n› \n");
+                    });
+                }
                 if self.gets_since_prompt == 2 {
                     if let Some(override_) = self.second_get_override.take() {
                         let name = command.argv[3].clone();
@@ -6419,6 +6557,8 @@ mod tests {
             stalled_prompts: 0,
             start_not_ready: false,
             never_ready: false,
+            ready_after_lists: None,
+            submits_on_get: None,
             start_failures: 0,
             blank_starts: 0,
             entryless_starts: 0,
@@ -7675,6 +7815,88 @@ mod tests {
         assert_eq!(store.panes.len(), 1);
     }
 
+    /// Card `20261225-b-d9cf34`: an agent that comes up just after the
+    /// readiness deadline is found by the one re-probe, in the pane it
+    /// already had, and the dispatch is recorded started.
+    #[test]
+    fn a_slow_start_that_comes_up_just_after_the_deadline_is_recorded_started() {
+        // Revert mutation: drop the `reprobe_once` arm in
+        // `wait_ready_or_trust_cleared`.
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.never_ready = true;
+        // `timing()`'s zero budget allows one probe, which misses.
+        fake.ready_after_lists = Some(1);
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        assert_eq!(store.started, ["example-builder"]);
+        assert!(store.failed_to_start.is_empty());
+        assert_eq!(fake.called("pane", "split").len(), 1);
+        assert_eq!(fake.called("agent", "prompt").len(), 1);
+        assert_eq!(task.pane, store.panes[0].1);
+        assert!(evidence(&store, "failed-to-start").is_none());
+        assert_eq!(store.released, 0);
+    }
+
+    /// Card `20261225-b-d9cf34`: the re-probe is a single one. An agent that
+    /// needs a third look is still `not-ready-timeout`, never prompted.
+    #[test]
+    fn a_start_still_not_ready_at_the_re_probe_fails_as_before() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.never_ready = true;
+        fake.ready_after_lists = Some(2);
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("did not become readable and ready"),
+            "{error}"
+        );
+        assert!(store.started.is_empty());
+        assert!(fake.called("agent", "prompt").is_empty());
+        assert_eq!(store.failed_to_start.len(), 1);
+        assert_eq!(store.failed_to_start[0].2, "not-ready-timeout");
+        assert!(evidence(&store, "failed-to-start").is_some());
+        assert!(task_dir(&store.launch)
+            .join(FAILED_START_PANE_FILE)
+            .is_file());
+    }
+
+    /// Card `20261225-b-d9cf34`: a command-routed pane Herdr detects just
+    /// after the deadline keeps its agent instead of being closed for a
+    /// fresh one.
+    #[test]
+    fn a_command_route_pane_detected_just_after_the_deadline_is_kept() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        store.launch.kind = "claude".into();
+        store.launch.command = Some("wrapper".into());
+        fake.command_route = true;
+        fake.claude_detect_delay = 1;
+        dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        assert_eq!(store.started, ["example-builder"]);
+        assert!(store.failed_to_start.is_empty());
+        assert_eq!(fake.called("pane", "split").len(), 1);
+        assert!(fake.called("pane", "close").is_empty());
+    }
+
+    /// Card `20261225-b-d9cf34`: the prompt budget ran out with the brief
+    /// still in the composer, then the agent took it. The dispatch is
+    /// recorded started and nothing further is sent.
+    #[test]
+    fn a_brief_that_lands_just_after_the_prompt_budget_is_recorded_started() {
+        // Revert mutation: drop `brief_landed_late` from `deliver_prompt`.
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.stuck_pastes = 1;
+        fake.enter_submits = false;
+        // Gets 1-3 are the submission checks around the one bare Enter; the
+        // fourth is the re-probe.
+        fake.submits_on_get = Some(4);
+        dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        assert_eq!(store.started, ["example-builder"]);
+        assert!(store.failed_to_start.is_empty());
+        assert_eq!(fake.called("agent", "prompt").len(), 1);
+        assert_eq!(fake.called("agent", "send-keys").len(), 1);
+        assert!(evidence(&store, "failed-to-start").is_none());
+    }
+
     /// Card `20261122-b-b8c4b7`: readiness and prompt budgets stretch with
     /// an injected load per CPU, never below 1x or above the cap, and the
     /// poll interval is left alone. The real host load is never read here.
@@ -8662,9 +8884,10 @@ mod tests {
         store.launch.native_args =
             argv::native_args("test-model", "claude", Some("high"), &store.launch.cwd);
         fake.command_route = true;
-        // One intercepted miss exhausts `timing()`'s zero readiness budget;
-        // the retry's `wait_detected` then sees the fresh pane.
-        fake.claude_detect_delay = 1;
+        // Two intercepted misses exhaust `timing()`'s zero readiness budget
+        // and its one re-probe; the retry's `wait_detected` then sees the
+        // fresh pane.
+        fake.claude_detect_delay = 2;
         let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
         assert_eq!(fake.called("pane", "split").len(), 2);
         assert!(fake.called("agent", "start").is_empty());
@@ -9054,7 +9277,8 @@ mod tests {
         store.launch.kind = "claude".into();
         store.launch.command = Some("wrapper".into());
         fake.command_route = true;
-        fake.claude_detect_delay = 1;
+        // The first wait's one probe and its re-probe both miss.
+        fake.claude_detect_delay = 2;
         dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
         assert_eq!(fake.called("pane", "split").len(), 2);
         let first_line = fake

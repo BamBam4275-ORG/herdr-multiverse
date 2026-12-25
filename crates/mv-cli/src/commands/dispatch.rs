@@ -7665,6 +7665,13 @@ fn reconcile_and_reclaim_fleet(
     // superseded, then lease-expired — in that order, each only when its
     // own count is nonzero.
     let mut notes = Vec::new();
+    if !outcome.adopted.is_empty() {
+        notes.push(format!(
+            "  adopted {} running lane(s) recorded failed-to-start in {dispatching_project} \
+             before dispatching",
+            outcome.adopted.len()
+        ));
+    }
     if !outcome.recorded.is_empty() {
         notes.push(format!(
             "  reconciled {} outcome(s) in {dispatching_project} before dispatching",
@@ -12443,6 +12450,73 @@ review_scope = "repo"
         )
         .unwrap();
         assert_eq!(open(&fleet, Some(&listed("working"))), 1, "reissued name");
+    }
+
+    /// Card `20261225-b-d9cf34`: a lane recorded failed-to-start whose agent
+    /// is working costs no slot until reconcile adopts it, then costs one.
+    #[test]
+    fn a_running_lane_recorded_failed_to_start_counts_again_once_adopted() {
+        let dir = mv_core::test_support::private_tempdir();
+        let root = dir.path();
+        let task = "20261220-builder-aaaaaa";
+        let launch_id = "0123456789abcdef0123456789abcdef";
+        let task_dir = root.join(".multiverse/tasks").join(task);
+        std::fs::create_dir_all(&task_dir).unwrap();
+        std::fs::write(task_dir.join(mv_state::tasks::LAUNCH_ID_FILE), launch_id).unwrap();
+        std::fs::write(
+            root.join(".multiverse/routing.log"),
+            format!(
+                "2026-12-20T00:00:00+00:00\tevent=dispatch\ttask={task}\tproject=sandbox\t\
+                 role=builder\taccount=seat\tagent=sandbox-buil-st\t\
+                 branch=multiverse/{task}\tlaunch_id={launch_id}\n\
+                 2026-12-20T00:06:00+00:00\tevent=result\ttask={task}\tstatus=failed\t\
+                 state=failed-to-start\trevisions=0\tpane=w1:p1\treason=not-ready-timeout\n"
+            ),
+        )
+        .unwrap();
+        let toml = format!(
+            "[projects.sandbox]\npath = '{}'\n\
+             [accounts.seat]\nkind = \"codex\"\nshort = \"st\"\n\
+             config_dir_var = \"CODEX_HOME\"\nconfig_dir = '{}'\npool = \"codex:test\"\n",
+            root.display(),
+            root.display(),
+        );
+        let config = load::load_config_str(&toml, &root.join("config.toml")).unwrap();
+        let statuses = HashMap::from([("sandbox-buil-st".to_string(), "working".to_string())]);
+        assert_eq!(
+            live_project_open(root, &config, Some(&statuses)).unwrap(),
+            0
+        );
+
+        let mut agents = FakeFleetAgents {
+            live: vec![mv_state::tasks::LiveAgentStatus {
+                pane_id: "w1:p1".to_string(),
+                name: Some("sandbox-buil-st".to_string()),
+                status: Some(mv_engine::mv_herdr::envelope::AgentState::Working),
+            }],
+            closed: Vec::new(),
+            labels: HashMap::new(),
+            visible: HashMap::new(),
+        }
+        .with_label("w1:p1", &format!("builder seat {task}"));
+        let outcome = mv_state::tasks::reconcile_project(
+            root,
+            mv_state::tasks::ReconcileRequest {
+                only_task: None,
+                close_panes: false,
+                expire_stale: true,
+                lease_minutes: 60,
+                lease_overrides: &HashMap::new(),
+                now: mv_core::time::now_utc(),
+                require_live: true,
+            },
+            &mut agents,
+        );
+        assert_eq!(outcome.adopted, [task]);
+        assert_eq!(
+            live_project_open(root, &config, Some(&statuses)).unwrap(),
+            1
+        );
     }
 
     #[test]

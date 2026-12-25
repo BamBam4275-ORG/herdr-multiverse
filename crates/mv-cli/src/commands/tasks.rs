@@ -52,8 +52,8 @@ use mv_engine::runner::naming;
 use mv_state::activity::{self, ProjectLog as ActivityLog};
 use mv_state::index::{records as index_records, Selector};
 use mv_state::tasks::{
-    read_writer_status_verbose, tasks_reconcile_skip, AgentPanes, HerdrAgents, LaneProbeCache,
-    LiveAgentStatus, ReconcileRequest, StatusRead, SweepTask, TaskRef, TaskStatus,
+    is_failed_start, read_writer_status_verbose, tasks_reconcile_skip, AgentPanes, HerdrAgents,
+    LaneProbeCache, LiveAgentStatus, ReconcileRequest, StatusRead, SweepTask, TaskRef, TaskStatus,
     TasksReconcileSkip,
 };
 use time::OffsetDateTime;
@@ -96,6 +96,9 @@ struct TaskEvents {
     /// `recorded` task so a human can jump straight to the record. Stale
     /// convergence retains the prior ordinal (or None) until the next read.
     result_line: Option<usize>,
+    /// Whether the outcome above is a failed-to-start one, which a later
+    /// `started` clears ([`is_failed_start`]).
+    failed_start: bool,
     corrected: bool,
     acknowledged: Vec<usize>,
     /// The `rule=` of every `event=limit` recorded since this task's current
@@ -179,6 +182,7 @@ fn gather_task_events(root: &Path) -> (HashMap<String, TaskEvents>, Vec<String>)
                         pane_event_pane: None,
                         result_status: None,
                         result_line: None,
+                        failed_start: false,
                         corrected: false,
                         acknowledged: Vec::new(),
                         limit_rules: Vec::new(),
@@ -195,6 +199,10 @@ fn gather_task_events(root: &Path) -> (HashMap<String, TaskEvents>, Vec<String>)
                 entry.started_pane = parsed.fields.get("pane").cloned();
                 entry.started_at = mv_core::time::parse_flexible(&parsed.when).ok();
                 entry.limit_rules.clear();
+                if std::mem::take(&mut entry.failed_start) {
+                    entry.result_status = None;
+                    entry.result_line = None;
+                }
             }
             "limit" => {
                 if let Some(rule) = parsed.fields.get("rule") {
@@ -206,11 +214,13 @@ fn gather_task_events(root: &Path) -> (HashMap<String, TaskEvents>, Vec<String>)
                 let entry = by_task.entry(task_id).or_default();
                 entry.result_status = parsed.fields.get("status").cloned();
                 entry.result_line = Some(record.entry.ordinal as usize + 1);
+                entry.failed_start = is_failed_start(&parsed);
             }
             "supersede" => {
                 let entry = by_task.entry(task_id).or_default();
                 entry.result_status = parsed.fields.get("status").cloned();
                 entry.result_line = Some(record.entry.ordinal as usize + 1);
+                entry.failed_start = false;
                 entry.corrected = true;
             }
             "acknowledged" => {
@@ -2159,6 +2169,13 @@ fn reconcile_and_report(
 /// was a stderr warning while sweep and board both reported it.
 fn reconcile_report_lines(outcome: &mv_state::tasks::ReconcileOutcome) -> Vec<String> {
     let mut lines = Vec::new();
+    if !outcome.adopted.is_empty() {
+        lines.push(format!(
+            "  adopted {} lane(s) recorded failed-to-start but running: {}",
+            outcome.adopted.len(),
+            outcome.adopted.join(", "),
+        ));
+    }
     if !outcome.recorded.is_empty() {
         lines.push(format!(
             "  recorded {} outcome(s) that were finished but unlogged",
@@ -4737,6 +4754,29 @@ mod tests {
         assert!(note.is_none());
     }
 
+    /// Card `20261225-b-d9cf34`: the listing shows an adopted lane as running.
+    #[test]
+    fn a_started_after_a_failed_start_reads_as_running_not_recorded() {
+        let dir = mv_core::test_support::private_tempdir();
+        let task = "20261220-builder-aaaaaa";
+        write(
+            &dir.path().join(".multiverse/routing.log"),
+            &format!(
+                "2026-12-20T00:00:00+00:00\tevent=dispatch\ttask={task}\trole=builder\taccount=seat\n\
+                 2026-12-20T00:06:00+00:00\tevent=result\ttask={task}\tstatus=failed\tstate=failed-to-start\n\
+                 2026-12-20T00:00:00+00:00\tevent=started\ttask={task}\tpane=w1:p1\n"
+            ),
+        );
+        let (events, _order) = gather_task_events(dir.path());
+        let live = [LiveAgentStatus {
+            pane_id: "w1:p1".into(),
+            name: None,
+            status: Some(AgentState::Working),
+        }];
+        let (state, ..) = classify(events.get(task), None, None, None, Some(&live));
+        assert_eq!(state, "running");
+    }
+
     /// Card `20261118-b-c328a3` M2: the same crash window
     /// `close_stranded_leaves_a_live_pane_alone_when_only_event_pane_was_recorded`
     /// (`mv_state::tasks`) covers for `close_stranded` — a kill between
@@ -5561,6 +5601,14 @@ mod tests {
                  retry pending"
                     .to_string()
             ]
+        );
+        let adopted = mv_state::tasks::ReconcileOutcome {
+            adopted: vec!["task-a".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(
+            reconcile_report_lines(&adopted),
+            ["  adopted 1 lane(s) recorded failed-to-start but running: task-a"]
         );
         let recorded = mv_state::tasks::ReconcileOutcome {
             recorded: vec!["task-c".to_string()],
