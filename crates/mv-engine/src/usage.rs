@@ -32,11 +32,13 @@
 //! task's `result.md`.
 
 use std::io::{Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use mv_core::proc::{Capture, GroupChild, Limits};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -214,7 +216,10 @@ fn run_usage_provider_process(
         .map_err(|_| UsageProviderError::Spawn)?;
     command.stdin(Stdio::from(OwnedFd::from(input_reader)));
     command.stdout(Stdio::from(OwnedFd::from(writer)));
-    let mut child = command.spawn().map_err(|_| UsageProviderError::Spawn)?;
+    let mut child = command
+        .process_group(0)
+        .spawn()
+        .map_err(|_| UsageProviderError::Spawn)?;
     // Command retains its stdout descriptor after spawn; close our copy so
     // EOF means the provider (including any descendants) closed stdout.
     drop(command);
@@ -262,8 +267,10 @@ fn run_usage_provider_process(
                 Err(_) => break Err(UsageProviderError::Parse),
             }
         }
-        match child.try_wait() {
-            Ok(Some(status)) if !status.success() || eof => break Ok((output, status)),
+        // Not `try_wait`: once reaped, the child's group could no longer be
+        // signalled safely.
+        match mv_core::proc::exit_success(&child) {
+            Ok(Some(success)) if !success || eof => break Ok(output),
             Ok(_) => {}
             Err(_) => break Err(UsageProviderError::Spawn),
         }
@@ -271,11 +278,13 @@ fn run_usage_provider_process(
             std::thread::sleep(Duration::from_millis(5));
         }
     };
-    if result.is_err() {
-        let _ = child.kill();
+    // Without an end of file, something the provider started may still hold
+    // its stdout, so the whole group goes, not only the direct child.
+    if result.is_err() || !eof {
+        mv_core::proc::kill_unreaped_group(&mut child);
     }
-    let _ = child.wait();
-    result
+    let status = child.wait().map_err(|_| UsageProviderError::Spawn);
+    result.and_then(|output| Ok((output, status?)))
 }
 
 fn run_usage_provider_command(
@@ -1305,7 +1314,7 @@ pub const GROK_USAGE_TIMEOUT_OVERRIDE_ENV: &str = "MULTIVERSE_TEST_GROK_TIMEOUT_
 
 const GROK_MAX_AGE: time::Duration = time::Duration::hours(6);
 const GROK_USAGE_CMD_TIMEOUT: Duration = Duration::from_secs(2);
-const GROK_USAGE_STDOUT_LIMIT: u64 = 1 << 20;
+const GROK_USAGE_STDOUT_LIMIT: usize = 1 << 20;
 
 /// One parsed Grok seat-usage reading (before or after staleness filtering).
 #[derive(Debug, Clone, PartialEq)]
@@ -1636,8 +1645,8 @@ pub fn parse_grok_usage(
     (!usage.is_stale(now)).then_some(usage)
 }
 
-/// Run `<binary> usage --json` with a bounded timeout, killing only our own
-/// spawned child process if it exceeds `timeout`. Returns `Some(stdout)`
+/// Run `<binary> usage --json` with a bounded timeout, killing only the
+/// process group we spawned it in if it exceeds `timeout`. Returns `Some(stdout)`
 /// only on exit 0 with non-empty output.
 pub fn run_grok_usage_command(
     binary: &Path,
@@ -1655,40 +1664,20 @@ pub fn run_grok_usage_command(
             cmd.env(var, dir);
         }
     }
-    let spawned = cmd.spawn();
+    let spawned = GroupChild::spawn(&mut cmd);
     #[cfg(test)]
     if let Err(error) = &spawned {
         eprintln!("grok usage spawn failed for {}: {error}", binary.display());
     }
-    let mut child = spawned.ok()?;
-    let start = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(15));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
+    let limits = Limits {
+        stdout: Capture::First(GROK_USAGE_STDOUT_LIMIT),
+        ..Limits::within(timeout)
     };
-    if !status.success() {
+    let output = spawned.ok()?.finish(None, limits).ok()?.finished()?;
+    if !output.status.success() {
         return None;
     }
-    let mut stdout = String::new();
-    if let Some(pipe) = child.stdout.take() {
-        let _ = pipe
-            .take(GROK_USAGE_STDOUT_LIMIT)
-            .read_to_string(&mut stdout);
-    }
+    let stdout = String::from_utf8(output.stdout).ok()?;
     (!stdout.trim().is_empty()).then_some(stdout)
 }
 
@@ -3291,6 +3280,52 @@ scale = "percent"
         // Just under the child's own 10s: only a kill at the 80ms timeout
         // returns this early, however loaded the host.
         assert!(start.elapsed() < Duration::from_secs(9));
+    }
+
+    /// Finding B19: output past a pipe buffer used to block the command
+    /// until its timeout, which lost the reading.
+    #[test]
+    fn run_grok_usage_command_drains_more_than_a_pipe_buffer() {
+        let dir = mv_core::test_support::private_tempdir();
+        let script = dir.path().join("fake-grok-chatty");
+        write_script(
+            &script,
+            "#!/bin/sh\nprintf '{\"left_pct\": 77}'\n\
+             dd if=/dev/zero bs=1024 count=512 2>/dev/null | tr '\\000' ' '\n",
+            0o755,
+        );
+        let out = run_grok_usage_command(&script, None, None, Duration::from_secs(60)).unwrap();
+        assert_eq!(out.trim_end(), r#"{"left_pct": 77}"#);
+        assert!(out.len() > 512 * 1024, "{} bytes", out.len());
+    }
+
+    /// Finding B19: a timeout used to kill only the direct child, leaving
+    /// what it had started running.
+    #[test]
+    fn usage_probe_timeouts_kill_what_the_child_started() {
+        let dir = mv_core::test_support::private_tempdir();
+        let script = dir.path().join("fake-provider");
+        write_script(
+            &script,
+            "#!/bin/sh\ncd \"$(dirname \"$0\")\" || exit 1\n\
+             (sleep 8; echo leaked > leaked) &\necho started > started\nwait\n",
+            0o755,
+        );
+        let marker = |name: &str| dir.path().join(name);
+        let assert_nothing_leaked = |what: &str| {
+            assert!(marker("started").exists(), "{what}: fixture never ran");
+            std::thread::sleep(Duration::from_secs(6));
+            assert!(!marker("leaked").exists(), "{what}: grandchild survived");
+            std::fs::remove_file(marker("started")).unwrap();
+        };
+
+        let timed_out = run_grok_usage_command(&script, None, None, Duration::from_secs(4));
+        assert_eq!(timed_out, None);
+        assert_nothing_leaked("grok");
+
+        let result = run_usage_provider_process(Command::new(&script), 4000, &[]);
+        assert!(matches!(result, Err(UsageProviderError::Timeout)));
+        assert_nothing_leaked("provider");
     }
 
     #[test]

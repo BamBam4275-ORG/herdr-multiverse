@@ -25,15 +25,14 @@ use std::fs::{self, File, OpenOptions};
 use std::hash::{Hash, Hasher};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::thread;
+use std::process::{Command, Output};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mv_config::load::{resolve_home_dir, ProjectMerge, SecretsScan};
 use mv_core::atomic::{fsync_dir, write_atomic, write_atomic_new, write_atomic_with_mode};
 use mv_core::lock::{self, LockGuard};
+use mv_core::proc::{self, Limits};
 use mv_core::redact::redact_text;
 
 /// This module's own error type: a deliberate refusal to act
@@ -746,27 +745,55 @@ fn write_atomic_keeping_mode(path: &Path, contents: &[u8]) -> io::Result<()> {
     write_atomic_with_mode(path, contents, mode)
 }
 
-fn git_output(root: &Path, args: &[&str], input: Option<&str>) -> Result<Output> {
-    let mut command = Command::new("git");
-    command
-        .current_dir(root)
-        .args(args)
-        .stdin(if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = command.spawn()?;
-    if let Some(input) = input {
-        child
-            .stdin
-            .take()
-            .expect("piped stdin")
-            .write_all(input.as_bytes())?;
+/// Deadline for the `git` calls whose honest cost grows with the project: a
+/// merge or a worktree checkout, with the hooks they run, and `cherry`'s
+/// patch-ids over a long history.
+const LONG_GIT_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// Deadline for one secrets scan: a lane's whole history, plus TruffleHog's
+/// own network checks. No lock is held while it runs.
+const SCANNER_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+fn git_timeout(args: &[&str]) -> Duration {
+    match args.first() {
+        Some(&("merge" | "worktree" | "cherry")) => LONG_GIT_TIMEOUT,
+        _ => proc::GIT_TIMEOUT,
     }
-    Ok(child.wait_with_output()?)
+}
+
+fn git_output(root: &Path, args: &[&str], input: Option<&str>) -> Result<Output> {
+    git_output_with("git", root, args, input, git_timeout(args))
+}
+
+/// [`git_output`] with the `git` program and its deadline named, so a test
+/// can hang one without touching `PATH`. Many callers hold the worktree
+/// lock, so a `git` that never ends must become an error, not a wait.
+fn git_output_with(
+    program: &str,
+    root: &Path,
+    args: &[&str],
+    input: Option<&str>,
+    timeout: Duration,
+) -> Result<Output> {
+    let mut command = proc::git_command_at(program);
+    command.current_dir(root).args(args);
+    proc::run_bounded(
+        &mut command,
+        input.map(|input| input.as_bytes().to_vec()),
+        Limits::git(timeout),
+    )?
+    .finished()
+    .ok_or_else(|| WorktreeError::Git {
+        args: args.iter().map(|s| (*s).into()).collect(),
+        message: unfinished(timeout),
+    })
+}
+
+fn unfinished(timeout: Duration) -> String {
+    format!(
+        "did not finish within {}s and was stopped",
+        timeout.as_secs()
+    )
 }
 
 fn git(root: &Path, args: &[&str], input: Option<&str>) -> Result<String> {
@@ -842,20 +869,19 @@ fn conflicting_paths(root: &Path) -> Result<Vec<String>> {
 /// [`ScanError::Failed`], since this module cannot tell a real tool error
 /// from a findings exit code it was not told to expect. `fallback_config`
 /// pins Gitleaks' environment fallback to built-in rules; TruffleHog uses None.
+/// A scan still running at `timeout` is killed and [`ScanError::Failed`].
 fn run_scanner(
     cwd: &Path,
     program: &str,
     args: &[String],
     findings_code: i32,
     fallback_config: Option<&str>,
+    timeout: Duration,
 ) -> std::result::Result<Option<Vec<u8>>, ScanError> {
     let mut command = Command::new(program);
-    command
-        .args(args)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    command.args(args).current_dir(cwd);
+    // Both scanners read the history through their own `git`.
+    proc::clear_git_location(&mut command);
     if let Some(config) = fallback_config {
         // Gitleaks otherwise auto-loads environment or checkout configs even
         // without --config, which could replace the built-in rules.
@@ -863,8 +889,14 @@ fn run_scanner(
             .env_remove("GITLEAKS_CONFIG")
             .env("GITLEAKS_CONFIG_TOML", config);
     }
-    let output = match command.output() {
-        Ok(output) => output,
+    let output = match proc::run_bounded(&mut command, None, Limits::within(timeout)) {
+        Ok(output) => output.finished().ok_or_else(|| {
+            ScanError::Failed(format!(
+                "{program} {}: {}",
+                args.join(" "),
+                unfinished(timeout)
+            ))
+        })?,
         Err(e)
             if matches!(
                 e.kind(),
@@ -5527,6 +5559,7 @@ impl Worktrees {
             &args,
             1,
             Some("[extend]\nuseDefault = true\n"),
+            SCANNER_TIMEOUT,
         )
     }
 
@@ -5562,7 +5595,7 @@ impl Worktrees {
             "--fail".to_string(),
             "--json".to_string(),
         ];
-        run_scanner(&self.project, trufflehog, &args, 183, None)
+        run_scanner(&self.project, trufflehog, &args, 183, None, SCANNER_TIMEOUT)
             .map(|found| found.map(|raw| redact_trufflehog_output(&raw)))
     }
 
@@ -7596,10 +7629,6 @@ fn cwd_lsof_timeout(base: Duration, pids: usize) -> Duration {
     per_pid.clamp(base, CWD_LSOF_MAX_TIMEOUT.max(base))
 }
 
-/// How often [`run_with_deadline`] polls the child. Matches `mv_herdr::run`'s
-/// 5ms poll so a sub-30ms test deadline is observed promptly.
-const CWD_PROBE_POLL: Duration = Duration::from_millis(5);
-
 /// A subprocess [`run_with_deadline`] either reaped, or killed because its
 /// bound elapsed. `TimedOut.pid` is the direct child, already sent SIGKILL
 /// (process group) and `wait`ed, so a caller can assert it is gone.
@@ -7613,77 +7642,15 @@ enum DeadlineRun {
     },
 }
 
-/// Spawn `command`, poll `try_wait` until it exits or `timeout` elapses,
-/// and kill the child's process group on expiry so a hung `lsof`/`ps`
-/// cannot hold a lock forever. Synchronous — no async runtime. Stdout and
-/// stderr are drained on their own threads so a chatty child cannot
-/// deadlock on a full pipe while this thread only polls for exit.
+/// Run `command` through the shared [`proc::run_bounded`], so a hung
+/// `lsof`/`ps`, or a helper it left holding the pipe, cannot hold a lock
+/// forever.
 fn run_with_deadline(command: &mut Command, timeout: Duration) -> io::Result<DeadlineRun> {
-    command.stdin(Stdio::null());
-    command.stdout(Stdio::piped());
-    command.stderr(Stdio::piped());
-    // Own process group so a timeout can kill grandchildren (`lsof` that
-    // exec'd a helper, or a test stub that `sleep`s) without signalling
-    // this process's group.
-    let _ = command.process_group(0);
-
-    let mut child = command.spawn()?;
-    let pid = child.id();
-    let mut stdout_pipe = child.stdout.take().expect("piped stdout");
-    let mut stderr_pipe = child.stderr.take().expect("piped stderr");
-    let stdout_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout_pipe.read_to_end(&mut buf);
-        buf
-    });
-    let stderr_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stderr_pipe.read_to_end(&mut buf);
-        buf
-    });
-
-    let start = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    kill_and_reap(&mut child);
-                    break None;
-                }
-                thread::sleep(CWD_PROBE_POLL);
-            }
-            Err(_) => {
-                if start.elapsed() >= timeout {
-                    kill_and_reap(&mut child);
-                    break None;
-                }
-                break child.wait().ok();
-            }
-        }
-    };
-
-    let stdout = stdout_handle.join().unwrap_or_default();
-    let stderr = stderr_handle.join().unwrap_or_default();
-    match status {
-        Some(status) => Ok(DeadlineRun::Finished(Output {
-            status,
-            stdout,
-            stderr,
-        })),
-        None => Ok(DeadlineRun::TimedOut { pid }),
-    }
-}
-
-/// Kill the child's process group (the child is started with
-/// `process_group(0)`, so its pgid equals its pid) then reap it. Killing
-/// only the direct child leaves a `sleep`/helper grandchild running after
-/// a timeout; waiting after the group kill is what prevents a zombie.
-fn kill_and_reap(child: &mut std::process::Child) {
-    if mv_core::proc::kill_own_group(child).is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
+    let output = proc::run_bounded(command, None, Limits::within(timeout))?;
+    let pid = output.pid;
+    Ok(output
+        .finished()
+        .map_or(DeadlineRun::TimedOut { pid }, DeadlineRun::Finished))
 }
 
 /// Map a probe subprocess's I/O error: a deadline is unknown (keep/refuse
@@ -8391,6 +8358,7 @@ mod process_inspection;
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::thread;
     use std::time::Duration;
 
     pub(crate) struct TempRepo(pub PathBuf);
@@ -12852,6 +12820,150 @@ pub(crate) mod tests {
                 assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "cwd-probe");
             }
             DeadlineRun::TimedOut { pid } => panic!("echo timed out, pid {pid}"),
+        }
+    }
+
+    /// Finding A10: `lsof` answers and exits while a helper it started still
+    /// holds its stdout. The deadline bounds that wait too.
+    #[test]
+    fn run_with_deadline_does_not_wait_for_a_leftover_pipe_holder() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "sleep 60 & echo answered"]);
+        let started = Instant::now();
+        match run_with_deadline(&mut command, Duration::from_secs(5)).unwrap() {
+            DeadlineRun::Finished(output) => assert_eq!(output.stdout, b"answered\n"),
+            DeadlineRun::TimedOut { pid } => panic!("sh itself exited in time, pid {pid}"),
+        }
+        assert!(started.elapsed() < Duration::from_secs(50));
+    }
+
+    /// Finding A9: a stuck `git` used to be waited for without end, usually
+    /// under the worktree lock.
+    #[test]
+    fn a_git_that_never_finishes_is_an_error_at_its_deadline() {
+        let started = Instant::now();
+        let error = git_output_with(
+            "/bin/sh",
+            Path::new("/"),
+            &["-c", "sleep 60"],
+            None,
+            Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(50));
+        assert!(matches!(error, WorktreeError::Git { .. }), "{error:?}");
+        assert!(
+            error.to_string().contains("did not finish within 1s"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn merges_and_checkouts_get_a_longer_deadline_than_other_git_calls() {
+        for args in [&["merge", "--abort"], &["worktree", "add"]] {
+            assert_eq!(git_timeout(args), LONG_GIT_TIMEOUT, "{args:?}");
+        }
+        assert_eq!(git_timeout(&["rev-parse", "HEAD"]), proc::GIT_TIMEOUT);
+    }
+
+    /// Finding A9: a scan cut off at its deadline has not passed.
+    #[test]
+    fn a_scanner_that_never_finishes_fails_the_scan() {
+        let started = Instant::now();
+        let result = run_scanner(
+            Path::new("/"),
+            "/bin/sh",
+            &["-c".to_string(), "sleep 60".to_string()],
+            1,
+            None,
+            Duration::from_secs(1),
+        );
+        assert!(started.elapsed() < Duration::from_secs(50));
+        match result {
+            Err(ScanError::Failed(message)) => {
+                assert!(message.contains("did not finish within 1s"), "{message}");
+            }
+            Err(ScanError::Missing) => panic!("/bin/sh is not missing"),
+            Ok(found) => panic!("an unfinished scan passed: {found:?}"),
+        }
+    }
+
+    /// Finding A8: started from another repository's hook, every module's
+    /// `git` must still act on the project it was given. The environment is
+    /// process-wide, so the assertions run in a child test process.
+    #[test]
+    fn an_inherited_git_dir_never_redirects_a_git_call() {
+        const PROJECT: &str = "MV_TEST_GIT_DIR_PROJECT";
+        let Some(project) = std::env::var_os(PROJECT) else {
+            let project = TempRepo::new();
+            let other = TempRepo::with_initial_branch("other");
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "worktrees::tests::an_inherited_git_dir_never_redirects_a_git_call",
+                    "--nocapture",
+                ])
+                .env(PROJECT, &project.0)
+                .env("GIT_DIR", other.0.join(".git"))
+                .env("GIT_WORK_TREE", &other.0)
+                .env("GIT_INDEX_FILE", other.0.join(".git/index"))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+        let project = PathBuf::from(project);
+        let branch = ["symbolic-ref", "--short", "HEAD"];
+        assert_eq!(git(&project, &branch, None).unwrap().trim(), "main");
+        assert_eq!(
+            crate::tasks::git_stdout(&project, &branch)
+                .as_deref()
+                .map(str::trim),
+            Some("main")
+        );
+        assert_eq!(
+            crate::github_freshness::git(&project, &branch, Duration::from_secs(60))
+                .as_deref()
+                .map(str::trim),
+            Ok("main")
+        );
+        let scan = ["-c", "git symbolic-ref --short HEAD; exit 1"].map(String::from);
+        match run_scanner(&project, "/bin/sh", &scan, 1, None, Duration::from_secs(60)) {
+            Ok(Some(found)) => assert_eq!(found, b"main\n"),
+            Ok(None) => panic!("the scanner stand-in exits 1"),
+            Err(ScanError::Missing) => panic!("/bin/sh is not missing"),
+            Err(ScanError::Failed(message)) => panic!("{message}"),
+        }
+    }
+
+    /// Finding A8: no production `git` call in this crate may skip the shared
+    /// builder that drops an inherited repository location.
+    #[test]
+    fn every_git_call_in_this_crate_uses_the_shared_builder() {
+        let raw = format!("Command::new({:?})", "git");
+        for (name, source) in [
+            ("worktrees.rs", include_str!("worktrees.rs")),
+            ("tasks.rs", include_str!("tasks.rs")),
+            ("scratch.rs", include_str!("scratch.rs")),
+            ("github_freshness.rs", include_str!("github_freshness.rs")),
+        ] {
+            // Fixtures start at the first test-only module.
+            let end = ["\nmod tests {", "\npub mod test_support {"]
+                .iter()
+                .filter_map(|module| source.find(module))
+                .min()
+                .unwrap_or_else(|| panic!("{name} has no test module"));
+            let production = &source[..end];
+            assert!(
+                production.contains("proc::git_command"),
+                "{name}: the scan no longer reaches its git calls"
+            );
+            assert!(!production.contains(&raw), "{name} calls git directly");
         }
     }
 

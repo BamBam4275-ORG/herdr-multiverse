@@ -32,6 +32,9 @@ use crate::exit::Failure;
 const POLL: Duration = Duration::from_millis(100);
 const WAIT_STEP: Duration = Duration::from_millis(20);
 const REMOTE_KILL_GRACE: Duration = Duration::from_secs(5);
+/// How long a finished suite's leftover processes may keep its output open
+/// before they are stopped. The slot is held meanwhile.
+const SUITE_DRAIN_GRACE: Duration = Duration::from_secs(30);
 
 struct SignalFlags {
     sigint: Arc<AtomicBool>,
@@ -1208,29 +1211,68 @@ impl SuiteChild {
         Ok(guard)
     }
 
-    /// `cancel` reports the lane broker's forwarded INT/TERM once.
+    /// `cancel` reports the lane broker's forwarded INT/TERM once. `drained`
+    /// says whether both output readers have ended.
+    ///
+    /// The leader's exit does not end the wait: a descendant can still hold
+    /// the output pipes. Until they close, signals, cancellation and the
+    /// runtime bound keep being served, for at most `drain_grace`; then the
+    /// rest of the group is stopped. The leader's own status is the result
+    /// either way.
     fn wait_forwarding(
         &mut self,
         signals: &SignalFlags,
         cancel: &mut dyn FnMut() -> Option<Signal>,
         runtime_bound: Option<(Instant, Duration)>,
+        drained: &dyn Fn() -> bool,
+        drain_grace: Duration,
     ) -> Result<ExitStatus, Failure> {
+        // Set once the leader has exited: when to stop its leftovers.
+        let mut stop_at: Option<Instant> = None;
         loop {
-            if let Some(status) = self.child.try_wait().map_err(operation)? {
-                self.complete = true;
-                return Ok(status);
+            // Not `try_wait`: an unreaped leader keeps the group id ours.
+            if stop_at.is_none() && mv_core::proc::has_exited(&self.child).map_err(operation)? {
+                stop_at = Some(Instant::now() + drain_grace);
+            }
+            if stop_at.is_some() && drained() {
+                return self.reap();
             }
             while let Some(signal) = signals.take().or_else(&mut *cancel) {
-                if let Some(pid) = i32::try_from(self.child.id()).ok().and_then(Pid::from_raw) {
-                    let _ = rustix::process::kill_process_group(pid, signal);
-                }
+                mv_core::proc::signal_unreaped_group(&self.child, signal);
+                stop_at = stop_at.map(|at| at.min(Instant::now() + REMOTE_KILL_GRACE));
             }
-            if let Err(error) = poll_runtime_bound(&mut self.child, runtime_bound) {
+            if let Some(at) = stop_at {
+                let now = Instant::now();
+                let out_of_time = runtime_bound.is_some_and(|(started, bound)| {
+                    heavy_store::remote_runtime_exceeded(started, now, bound)
+                });
+                if now >= at || out_of_time {
+                    self.stop_leftovers(drained);
+                    return self.reap();
+                }
+                std::thread::sleep(WAIT_STEP);
+            } else if let Err(error) = poll_runtime_bound(&mut self.child, runtime_bound) {
                 // terminate_own_group already reaped; Drop must not signal that pid.
                 self.complete = true;
                 return Err(error);
             }
         }
+    }
+
+    /// TERM, then KILL, what the exited but unreaped leader left behind.
+    fn stop_leftovers(&mut self, drained: &dyn Fn() -> bool) {
+        mv_core::proc::signal_unreaped_group(&self.child, Signal::TERM);
+        let deadline = Instant::now() + REMOTE_KILL_GRACE;
+        while !drained() && Instant::now() < deadline {
+            std::thread::sleep(WAIT_STEP);
+        }
+        mv_core::proc::kill_unreaped_group(&mut self.child);
+    }
+
+    fn reap(&mut self) -> Result<ExitStatus, Failure> {
+        let status = self.child.wait().map_err(operation)?;
+        self.complete = true;
+        Ok(status)
     }
 }
 impl Drop for SuiteChild {
@@ -1323,6 +1365,42 @@ impl SuiteRedaction {
             },
         }
     }
+}
+
+/// A suite output pipe that reads as ended once the broker gave up on it, so
+/// a descendant outside the suite's group cannot write into a finished run.
+struct SuitePipe<R> {
+    pipe: R,
+    abandoned: Arc<AtomicBool>,
+}
+
+impl<R: Read> Read for SuitePipe<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.pipe.read(buffer)?;
+        Ok(if self.abandoned.load(Ordering::SeqCst) {
+            0
+        } else {
+            count
+        })
+    }
+}
+
+/// Join one [`suite_output`] reader, or abandon it at `deadline`: only a
+/// process outside the suite's group can hold its pipe by then. Whatever it
+/// still had to say is lost, so that counts as truncated.
+fn join_suite_output(
+    reader: std::thread::JoinHandle<bool>,
+    abandoned: &AtomicBool,
+    deadline: Instant,
+) -> bool {
+    while !reader.is_finished() {
+        if Instant::now() >= deadline {
+            abandoned.store(true, Ordering::SeqCst);
+            return true;
+        }
+        std::thread::sleep(WAIT_STEP);
+    }
+    reader.join().unwrap_or(false)
 }
 
 /// Drain after truncation so output cannot wedge the slot holder. Return one
@@ -3667,6 +3745,15 @@ fn serve_suite(
         let err_file = claim.err.try_clone().map_err(operation)?;
         let out_redaction = redaction.clone();
         let err_redaction = redaction.clone();
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let stdout = SuitePipe {
+            pipe: stdout,
+            abandoned: Arc::clone(&abandoned),
+        };
+        let stderr = SuitePipe {
+            pipe: stderr,
+            abandoned: Arc::clone(&abandoned),
+        };
         let out = std::thread::spawn(move || suite_output(stdout, out_file, &out_redaction));
         let err = std::thread::spawn(move || suite_output(stderr, err_file, &err_redaction));
         let spawned = Instant::now();
@@ -3686,8 +3773,12 @@ fn serve_suite(
                 .heavy
                 .remote_max_runtime
                 .map(|bound| (spawned, bound)),
+            &|| out.is_finished() && err.is_finished(),
+            SUITE_DRAIN_GRACE,
         );
-        truncated = out.join().unwrap_or(false) | err.join().unwrap_or(false);
+        let deadline = Instant::now() + REMOTE_KILL_GRACE;
+        truncated = join_suite_output(out, &abandoned, deadline)
+            | join_suite_output(err, &abandoned, deadline);
         let status = status?;
         let code = status
             .code()
@@ -6057,6 +6148,127 @@ FragmentPath=/home/op/.config/systemd/user/multiverse-heavy-suite.service
         assert!(super::SuiteChild::restored(child, Err(rustix::io::Errno::IO)).is_err());
         assert!(ready.exists(), "fixture never started");
         assert!(cleaned.exists(), "TERM trap had no opportunity to clean up");
+    }
+
+    /// A suite whose leader exits 7 at once while a TERM-resistant (or not)
+    /// descendant holds its stdout, waited for as `serve_suite` does. Returns
+    /// the exit code, whether the pipe closed, and how long that took.
+    fn wait_for_leftover_suite(
+        trap: &str,
+        signals: &super::SignalFlags,
+        cancel: Option<rustix::process::Signal>,
+        runtime_bound: Option<Duration>,
+        drain_grace: Duration,
+    ) -> (Option<i32>, bool, Duration) {
+        use std::io::Read;
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        use std::time::Instant;
+        let mut child = Command::new("/bin/sh")
+            .env_clear()
+            .args([
+                "-c",
+                &format!("{trap} (while :; do /bin/sleep 1; done) & exit 7"),
+            ])
+            .process_group(0)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let reader = std::thread::spawn(move || {
+            let _ = stdout.read_to_end(&mut Vec::new());
+        });
+        let mut suite = super::SuiteChild::restored(child, Ok(())).unwrap();
+        let started = Instant::now();
+        // Reported only after the leader is gone, as in the finding.
+        let mut cancel = cancel;
+        let status = suite.wait_forwarding(
+            signals,
+            &mut || {
+                (started.elapsed() > Duration::from_secs(2))
+                    .then(|| cancel.take())
+                    .flatten()
+            },
+            runtime_bound.map(|bound| (started, bound)),
+            &|| reader.is_finished(),
+            drain_grace,
+        );
+        let elapsed = started.elapsed();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !reader.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        (
+            status.ok().and_then(|status| status.code()),
+            reader.is_finished(),
+            elapsed,
+        )
+    }
+
+    /// Finding C2: every way the drain after the leader's exit must end.
+    /// Before, each of these waited for the descendant itself, which never
+    /// exits.
+    #[test]
+    fn a_leftover_descendant_cannot_hold_a_finished_suite() {
+        use rustix::process::Signal;
+        let signals = super::SignalFlags::install().unwrap();
+        let long = Duration::from_secs(600);
+        for (name, trap, cancel, bound, grace) in [
+            ("cancel", "", Some(Signal::TERM), None, long),
+            (
+                "ignored cancel",
+                "trap '' TERM;",
+                Some(Signal::TERM),
+                None,
+                long,
+            ),
+            ("bound", "", None, Some(Duration::from_secs(2)), long),
+            ("grace", "", None, None, Duration::from_secs(1)),
+        ] {
+            let (code, closed, elapsed) =
+                wait_for_leftover_suite(trap, &signals, cancel, bound, grace);
+            assert_eq!(code, Some(7), "{name}: the leader's own status is kept");
+            assert!(closed, "{name}: the descendant still holds the pipe");
+            assert!(
+                elapsed < Duration::from_secs(120),
+                "{name}: took {elapsed:?}"
+            );
+        }
+    }
+
+    /// Finding C2: a descendant that left the suite's group survives its
+    /// kill, so the reader is abandoned rather than joined.
+    #[test]
+    fn an_unreachable_pipe_holder_is_abandoned_at_the_deadline() {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let (pipe, mut holder) = std::os::unix::net::UnixStream::pair().unwrap();
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let pipe = super::SuitePipe {
+            pipe,
+            abandoned: Arc::clone(&abandoned),
+        };
+        let output = suite_test_temp();
+        let path = output.path().join("out");
+        let file = std::fs::File::create(&path).unwrap();
+        let reader = std::thread::spawn(move || {
+            super::suite_output(pipe, file, &super::SuiteRedaction::default())
+        });
+        assert!(super::join_suite_output(
+            reader,
+            &abandoned,
+            std::time::Instant::now() + Duration::from_millis(100)
+        ));
+        assert!(abandoned.load(Ordering::SeqCst));
+        // The reader hangs up on the late write instead of recording it.
+        holder.write_all(b"too late\n").unwrap();
+        holder
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let closed = std::io::Read::read(&mut holder, &mut [0u8; 1]);
+        assert_eq!(closed.expect("reader never hung up"), 0);
+        assert_eq!(std::fs::read(&path).unwrap(), b"");
     }
 
     #[test]
