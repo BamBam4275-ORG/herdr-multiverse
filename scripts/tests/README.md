@@ -15,8 +15,8 @@ fake-release fixture, so it is covered by the fast, required check too.
 The bootstrap tests use local `file://` assets, a fixed tool allowlist without
 cargo, and temporary plugin roots containing spaces and apostrophes. They
 cover verified installation, repeat installation, bad/missing checksums,
-source fallback, recovery instructions when neither release nor cargo is
-available, and stub-`gh` provenance cases on the default GitHub URL (too
+source fallback, a verified binary that cannot run on the host, replacement
+by rename, recovery instructions when neither release nor cargo is available, and stub-`gh` provenance cases on the default GitHub URL (too
 old, unauthenticated, offline, missing attestation, mismatch, success).
 Cargo is a fixture in this fast check.
 
@@ -55,8 +55,10 @@ on PATH. Builds use two cargo jobs by default (`CARGO_BUILD_JOBS` can override).
 
 The test installs each archive through the real bootstrap hook using a local
 `file://` release directory and compares the installed binary byte for byte.
-The native binary must run `--version`; other architectures are checked
-without execution, so Rosetta is unnecessary. It corrupts checksums and
+The native binary must run `--version`. The hook installs only a binary that
+runs on the host, so for another architecture the test expects an install
+where the host can execute it (Rosetta) and a refusal naming that archive
+where it cannot; Rosetta is unnecessary. It corrupts checksums and
 requires refusal with no installed binary. It removes the release directory
 and performs a real cargo fallback from a fresh source copy without build
 artifacts, then checks the clear error when cargo is unavailable as well.

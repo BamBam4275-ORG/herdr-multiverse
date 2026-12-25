@@ -9,9 +9,12 @@ only appended under the section heading they name, creating that heading
 """
 
 import argparse
+import os
 from pathlib import Path
 import re
+import shutil
 import sys
+import tempfile
 
 SECTIONS = ["Added", "Changed", "Deprecated", "Removed", "Fixed", "Security"]
 SECTION_BY_LOWER = {name.lower(): name for name in SECTIONS}
@@ -61,19 +64,24 @@ def load_fragments(fragments_dir):
     return by_section, paths
 
 
-def _content_end(lines, content_start, boundary):
-    """boundary is the index right after a content block; a single blank
-    separator line sits at boundary - 1 in every real fragment this expects,
-    but this stays correct if that line is absent (e.g. end of file)."""
-    if boundary - 1 >= content_start and lines[boundary - 1].strip() == "":
-        return boundary - 1
-    return boundary
+def _content(lines, heading_idx, boundary):
+    """Returns the lines between a heading and boundary (the index right
+    after its block), without the one blank separator line expected at each
+    end. A separator that is absent (text directly under the heading, or end
+    of file) costs no text."""
+    start = heading_idx + 1
+    if start < boundary and lines[start].strip() == "":
+        start += 1
+    if start < boundary and lines[boundary - 1].strip() == "":
+        boundary -= 1
+    return lines[start:boundary]
 
 
 def collect(changelog_text, new_by_section):
     """Returns CHANGELOG.md's text with new_by_section's lines appended
     under [Unreleased], creating any section heading that doesn't exist yet.
-    Raises FragmentError if CHANGELOG.md has no [Unreleased] section."""
+    Text before the first heading stays there, and a repeated heading's text
+    joins the first one's, in file order. Raises FragmentError if CHANGELOG.md has no [Unreleased] section."""
     lines = changelog_text.split("\n")
     start = next((i for i, line in enumerate(lines) if UNRELEASED_RE.match(line)), None)
     if start is None:
@@ -84,16 +92,16 @@ def collect(changelog_text, new_by_section):
     )
 
     headers = [i for i in range(start + 1, end) if HEADER_RE.match(lines[i])]
+    preamble = _content(lines, start, headers[0] if headers else end)
     existing = {}
     order = []
     for idx, header_idx in enumerate(headers):
         name = HEADER_RE.match(lines[header_idx]).group(1)
         canonical = SECTION_BY_LOWER.get(name.lower(), name)
-        content_start = header_idx + 2
         boundary = headers[idx + 1] if idx + 1 < len(headers) else end
-        content_end = _content_end(lines, content_start, boundary)
-        existing[canonical] = lines[content_start:content_end]
-        order.append(canonical)
+        existing.setdefault(canonical, []).extend(_content(lines, header_idx, boundary))
+        if canonical not in order:
+            order.append(canonical)
 
     for section, new_lines in new_by_section.items():
         existing.setdefault(section, [])
@@ -105,6 +113,9 @@ def collect(changelog_text, new_by_section):
     ordered_sections += [s for s in order if s not in SECTIONS]
 
     body = ["## [Unreleased]", ""]
+    if any(line.strip() for line in preamble):
+        body.extend(preamble)
+        body.append("")
     for section in ordered_sections:
         body.append(f"### {section}")
         body.append("")
@@ -123,6 +134,23 @@ def unreleased_section(changelog_text):
         len(lines),
     )
     return "\n".join(lines[start:end]).rstrip("\n")
+
+
+def write_atomic(path, text):
+    """Replaces path's text by renaming a synced temporary file over it, so
+    a failed write leaves the old file whole."""
+    path = path.resolve()
+    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as temp:
+            temp.write(text)
+            temp.flush()
+            os.fsync(temp.fileno())
+        shutil.copymode(path, temp_name)
+        os.replace(temp_name, path)
+    except BaseException:
+        os.unlink(temp_name)
+        raise
 
 
 def main(argv):
@@ -155,7 +183,8 @@ def main(argv):
         print(unreleased_section(merged))
         return 0
 
-    args.changelog.write_text(merged)
+    # Fragments go only once the merged text is safely in place.
+    write_atomic(args.changelog, merged)
     for path in paths:
         path.unlink()
     print(f"collect-changelog: merged {len(paths)} fragment(s) into {args.changelog}")

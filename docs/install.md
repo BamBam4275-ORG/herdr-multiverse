@@ -40,7 +40,10 @@ the hook then runs `gh attestation verify`. Checksums already passed, so
 an old, unauthenticated, or offline `gh`, or a release with no
 attestation, prints a warning and keeps the prebuilt; the hook refuses
 that archive only when `gh` reports the artifact does not match its
-attestation. If download or a matching-attestation check fails, it tries
+attestation. Before installing a verified binary, the hook runs it with
+`--version`; one that cannot run on this host (for example, because the
+host's glibc is too old) is not installed. If download, a
+matching-attestation check, or that run fails, it tries
 a locked Cargo source build; without Cargo it exits with an error.
 The hook needs POSIX shell utilities, `tar`, curl or wget for downloads,
 and `sha256sum` or `shasum` for verification. Rust is unnecessary for a
@@ -282,14 +285,16 @@ operation (the `multiverse-dashboard` action, or `plugin pane open` on the
 ```sh
 scripts/build.sh
 mkdir -p bin
-cp target/release/multiverse bin/multiverse
-chmod +x bin/multiverse
+cp target/release/multiverse bin/.multiverse.new
+chmod +x bin/.multiverse.new
+mv -f bin/.multiverse.new bin/multiverse
 herdr plugin link /absolute/path/to/herdr-multiverse
 ```
 
 Linking skips build hooks. The wrapper can bootstrap a missing executable,
 but build and copy it explicitly for development so you use your local
-changes. Repeat those build/copy commands after source changes; plain
+changes. The rename keeps a running `bin/multiverse` intact; never `cp`
+over it. Repeat those build/copy commands after source changes; plain
 `cargo build --release` updates `target/release/`, not `bin/`.
 After manifest changes, relink, then compare `plugin list --json` and
 `plugin action list` with the checkout manifest. `plugin update` does not

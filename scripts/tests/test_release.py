@@ -50,9 +50,9 @@ class RealReleaseTests(BootstrapTests):
     def test_each_packaged_target_installs_exact_binary(self):
         """For every real packaged archive, spoof `uname` to that target's
         platform and verify bootstrap selects it and installs its exact
-        bytes."""
-        # Verify platform selection and bytes for every archive. Only the native
-        # architecture is executed; Intel translation is not required on ARM CI.
+        bytes, or refuses it by name when this host cannot execute it."""
+        # Bootstrap runs each binary before installing it. The native one must
+        # run; Intel translation is not required on ARM CI.
         for target, built in self.built_binaries.items():
             with self.subTest(target=target):
                 self.binary.unlink(missing_ok=True)
@@ -69,11 +69,26 @@ class RealReleaseTests(BootstrapTests):
                 )
                 uname.chmod(0o755)
                 result = self.bootstrap()
+                if target != self.target and not can_run(built):
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn(
+                        f"multiverse-{target}.tar.gz does not run on this host", result.stderr
+                    )
+                    self.assertFalse(self.binary.exists())
+                    continue
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn(f"({target}) from release", result.stdout)
                 self.assertEqual(self.binary.read_bytes(), built.read_bytes())
                 if target == self.target:
                     self.assert_version()
+
+
+def can_run(binary):
+    """True when this host can execute `binary --version`."""
+    try:
+        return subprocess.run([str(binary), "--version"], capture_output=True, check=False).returncode == 0
+    except OSError:
+        return False
 
 
 def run(command, env, cwd=REPO):
