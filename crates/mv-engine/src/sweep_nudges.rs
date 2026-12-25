@@ -79,7 +79,8 @@
 //!   always at the second. The board-facing `"stuck: <id> (<account>)"`
 //!   line Python prints on every confirmed-stuck pass (`cli.py:12730-12740`)
 //!   is now [`stuck_notes`], called from [`run`] independently of whether
-//!   the one-shot resume still has a claim left.
+//!   the one-shot resume still has a claim left. The board itself calls
+//!   [`confirmed_stuck_notes`], which writes nothing.
 //! - `resume_stuck_lanes`'s "already resumed once, connection loss
 //!   persisted" escalation (card `20261102-b-943ed3`, task
 //!   `20261102-fixer-c628da`) now records the task `failed` via
@@ -96,9 +97,8 @@
 //! - `cap_long_running_lanes`'s one-shot runtime-cap prompt now gets the
 //!   same escalation follow-up (Scout `20261117-scout-342332` rank 6, task
 //!   `20261117-builder-66c21a`, reworked by task `20261117-builder-f4e16e`):
-//!   a lane still running `STUCK_AFTER_MINUTES` past its own
-//!   `max_runtime_minutes` cap, with the cap prompt already claimed,
-//!   records `failed` through the same
+//!   a lane still running `STUCK_AFTER_MINUTES` after its one cap prompt
+//!   was claimed records `failed` through the same
 //!   [`mv_state::tasks::record_stranded_closure`]/[`crate::breaker::
 //!   write_evidence`] pair `resume_stuck_lanes`'s escalation uses, rather
 //!   than leaving the lane with one spent, unconsumed prompt and zero
@@ -145,7 +145,7 @@
 //!   the older lane's own sleep lasted. Passing the raw intervals all the
 //!   way down and letting `elapsed_since` compute its own task-scoped
 //!   overlap removes that cross-task leakage entirely. A caller with no
-//!   sleep record of its own (`board_data`'s own read-only [`stuck_notes`]
+//!   sleep record of its own (`board_data`'s [`confirmed_stuck_notes`]
 //!   call) passes `&[]`, the same "nothing to discount" default
 //!   [`crate::hostsleep::sleep_minutes_overlapping`] already returns `0`
 //!   for.
@@ -477,9 +477,9 @@ pub struct StuckResume {
 /// One task's outcome from [`cap_long_running_lanes`]. `failed` (Scout
 /// `20261117-scout-342332` rank 6) is `true` only for the escalation leg,
 /// mirroring [`StuckResume::failed`]: a lane still running
-/// `STUCK_AFTER_MINUTES` past its own runtime cap after the one-shot cap
-/// prompt was already sent, recorded `failed` instead of prompted again,
-/// `sent` staying `false` on that outcome.
+/// `STUCK_AFTER_MINUTES` after its one-shot cap prompt was sent, recorded
+/// `failed` instead of prompted again, `sent` staying `false` on that
+/// outcome.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeCap {
     pub task_id: String,
@@ -845,9 +845,17 @@ pub fn nudge_idle_lanes_to_finish(
     results
 }
 
+/// Decides whether one pane read is a confirmed stuck signal:
+/// [`mv_state::nudge_memory::stuck_signal_confirmed`] for a sweep, which
+/// records the read, or
+/// [`mv_state::nudge_memory::stuck_signal_already_confirmed`] for a
+/// renderer, which does not.
+type StuckVerdict = fn(&Path, &str, &str, &[String], OffsetDateTime) -> bool;
+
 /// Python's `find_stuck_signal`, narrowed to exactly what [`resume_stuck_lanes`]
 /// needs (see the module doc comment for the merged-read narrowing): `Some`
 /// once a confirmed-stuck pane/task is found, `None` otherwise.
+#[allow(clippy::too_many_arguments)]
 fn find_stuck_signal(
     project_root: &Path,
     task: &SweepTask,
@@ -856,6 +864,7 @@ fn find_stuck_signal(
     now: OffsetDateTime,
     sleep_intervals: &[crate::hostsleep::SleepInterval],
     herdr: &mut impl Herdr,
+    verdict: StuckVerdict,
 ) -> bool {
     if !base_running_candidate(task) {
         return false;
@@ -889,7 +898,7 @@ fn find_stuck_signal(
         return false;
     }
     let live_panes: Vec<String> = live.iter().map(|agent| agent.pane_id.clone()).collect();
-    mv_state::nudge_memory::stuck_signal_confirmed(project_root, pane, &text, &live_panes, now)
+    verdict(project_root, pane, &text, &live_panes, now)
 }
 
 /// Python's standalone stuck visibility line (`cli.py:12730-12740`):
@@ -904,6 +913,53 @@ pub fn stuck_notes(
     now: OffsetDateTime,
     sleep_intervals: &[crate::hostsleep::SleepInterval],
     herdr: &mut impl Herdr,
+) -> Vec<String> {
+    stuck_notes_with(
+        project_root,
+        tasks,
+        live,
+        config,
+        now,
+        sleep_intervals,
+        herdr,
+        mv_state::nudge_memory::stuck_signal_confirmed,
+    )
+}
+
+/// [`stuck_notes`] for a renderer: the same lines, but only for a signal
+/// sweeps have already confirmed on two passes. Writes nothing, so a board
+/// polling every second neither counts as a pass nor breaks read-only mode.
+pub fn confirmed_stuck_notes(
+    project_root: &Path,
+    tasks: &[SweepTask],
+    live: &[LiveAgentStatus],
+    config: &Config,
+    now: OffsetDateTime,
+    sleep_intervals: &[crate::hostsleep::SleepInterval],
+    herdr: &mut impl Herdr,
+) -> Vec<String> {
+    stuck_notes_with(
+        project_root,
+        tasks,
+        live,
+        config,
+        now,
+        sleep_intervals,
+        herdr,
+        mv_state::nudge_memory::stuck_signal_already_confirmed,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stuck_notes_with(
+    project_root: &Path,
+    tasks: &[SweepTask],
+    live: &[LiveAgentStatus],
+    config: &Config,
+    now: OffsetDateTime,
+    sleep_intervals: &[crate::hostsleep::SleepInterval],
+    herdr: &mut impl Herdr,
+    verdict: StuckVerdict,
 ) -> Vec<String> {
     let mut tasks: Vec<&SweepTask> = tasks.iter().collect();
     tasks.sort_by(|a, b| a.task_id.cmp(&b.task_id));
@@ -920,6 +976,7 @@ pub fn stuck_notes(
             now,
             sleep_intervals,
             herdr,
+            verdict,
         ) {
             notes.push(format!(
                 "stuck: {} ({})",
@@ -964,6 +1021,7 @@ pub fn resume_stuck_lanes(
             now,
             sleep_intervals,
             herdr,
+            mv_state::nudge_memory::stuck_signal_confirmed,
         ) {
             continue;
         }
@@ -1105,12 +1163,12 @@ pub fn resume_stuck_lanes(
 /// Send [`RUNTIME_CAP_PROMPT`] to every RUNNING/STALLED task whose
 /// account's `max_runtime_minutes` it has exceeded — or, for one already
 /// sent its one cap prompt, still running `STUCK_AFTER_MINUTES` past that
-/// cap, AND corroborated per the module doc comment's rework note,
-/// escalate to a recorded `failed` outcome instead of leaving it with no
+/// prompt (however late it went out), AND corroborated per the module doc
+/// comment's rework note, escalate to a recorded `failed` outcome instead of leaving it with no
 /// further automated signal (Scout `20261117-scout-342332` rank 6, reworked
 /// task `20261117-builder-f4e16e`; see the module doc comment for the
 /// claim-then-act/`apply` contract and what this escalation mirrors from
-/// [`resume_stuck_lanes`]'s own). Time past the cap plus grace, alone, is
+/// [`resume_stuck_lanes`]'s own). Time past that grace, alone, is
 /// never enough: a healthy lane still `Working` with ordinary pane text
 /// gets no further action beyond the one cap prompt already sent — real
 /// configs set caps as low as 40 minutes, and healthy agents routinely run
@@ -1156,11 +1214,11 @@ pub fn cap_long_running_lanes(
         if startup_grace_active(task, account, now, sleep_intervals) {
             continue;
         }
-        if mv_state::nudge_memory::runtime_cap_already_sent(project_root, &task.task_id, &recorded)
+        if let Some(prompted_at) =
+            mv_state::nudge_memory::runtime_cap_sent_at(project_root, &task.task_id, &recorded)
         {
-            if !apply
-                || elapsed < time::Duration::minutes(i64::from(cap_minutes) + STUCK_AFTER_MINUTES)
-            {
+            let since_prompt = idle_elapsed(prompted_at, now, sleep_intervals);
+            if !apply || since_prompt < time::Duration::minutes(STUCK_AFTER_MINUTES) {
                 continue;
             }
             let Some(text) = safe_pane_text(herdr, task, pane, &account.kind) else {
@@ -1189,7 +1247,7 @@ pub fn cap_long_running_lanes(
                 } else {
                     "agent idle with no result"
                 },
-                elapsed.whole_minutes(),
+                since_prompt.whole_minutes(),
                 cap_minutes,
             );
             // Evidence (and the breaker lookup it feeds) is written only
@@ -1622,9 +1680,9 @@ fn submit_unsubmitted_composers(
     check
 }
 
-/// Unchanged-pane time since `first_seen`, discounting the slice of
-/// `sleep_intervals` that overlaps it — the same floor-at-zero arithmetic
-/// [`elapsed_since`] applies to a task's own window.
+/// Time since `first_seen` (an unchanged pane, or a sent cap prompt),
+/// discounting the slice of `sleep_intervals` that overlaps it — the same
+/// floor-at-zero arithmetic [`elapsed_since`] applies to a task's own window.
 fn idle_elapsed(
     first_seen: OffsetDateTime,
     now: OffsetDateTime,
@@ -3992,11 +4050,59 @@ mod tests {
         );
     }
 
+    /// Finding B9. Revert: measure the grace from the lane's own start and
+    /// the pass five minutes after a delayed prompt records `failed`.
+    #[test]
+    fn a_delayed_cap_prompt_still_gets_its_whole_grace_period() {
+        let root = temp_project();
+        let config = config_with_codex_account("max_runtime_minutes = 60");
+        // Already 140 minutes past its cap when the prompt goes out.
+        let t = task("t1", "codex-main", "w1:p1", 200);
+        let live = vec![LiveAgentStatus {
+            pane_id: "w1:p1".to_string(),
+            name: Some("t1-agent".to_string()),
+            status: Some(AgentState::Idle),
+        }];
+        let now = mv_core::time::now_utc();
+        let mut herdr = FakeHerdr {
+            pane_text: "still going",
+            prompts: Vec::new(),
+        };
+        let mut pass = |at: OffsetDateTime| {
+            cap_long_running_lanes(
+                &root,
+                std::slice::from_ref(&t),
+                &live,
+                &config,
+                true,
+                at,
+                &[],
+                &mut FakeAgents { live: live.clone() },
+                &mut herdr,
+            )
+        };
+
+        let first = pass(now);
+        assert_eq!(first.len(), 1);
+        assert!(first[0].sent);
+        assert!(pass(now + time::Duration::minutes(5)).is_empty());
+        assert!(!root.join(".multiverse/routing.log").exists());
+
+        let last = pass(now + time::Duration::minutes(31));
+        assert_eq!(last.len(), 1);
+        assert!(last[0].failed);
+        let log = std::fs::read_to_string(root.join(".multiverse/routing.log")).unwrap();
+        assert!(
+            log.contains("31 minutes after the cap prompt (60m cap)"),
+            "{log}"
+        );
+    }
+
     /// Scout `20261117-scout-342332` rank 1's own sleep discount applies to
-    /// the escalation grace too: `t1`'s raw wall-clock gap since it started
-    /// (121 minutes) is well past the 90-minute cap-plus-grace threshold,
-    /// but 40 of those minutes were host sleep. With that discounted, the
-    /// effective gap (81 minutes) stays under the threshold, so the lane
+    /// the escalation grace too: the raw wall-clock gap since `t1`'s cap
+    /// prompt (61 minutes) is well past the 30-minute grace, but 40 of
+    /// those minutes were host sleep. With that discounted, the effective
+    /// gap (21 minutes) stays under the grace, so the lane
     /// must not be recorded `failed` just because the host was briefly
     /// asleep.
     #[test]
@@ -4029,9 +4135,9 @@ mod tests {
         assert_eq!(first.len(), 1);
         assert!(first[0].sent);
 
-        // Raw gap since start is 121 minutes (past the 90-minute
-        // cap-plus-grace threshold), but 40 of those were host sleep: the
-        // effective gap (81) stays under it.
+        // Raw gap since the prompt is 61 minutes (past the 30-minute
+        // grace), but 40 of those were host sleep: the effective gap (21)
+        // stays under it.
         let sleep_intervals = vec![crate::hostsleep::SleepInterval {
             start: Some(now),
             end: now + time::Duration::minutes(40),

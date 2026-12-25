@@ -153,16 +153,20 @@ fn parse_line(line: &str) -> Option<(OffsetDateTime, &str, &str)> {
     Some((instant, event, message))
 }
 
+/// The last [`MAX_LOG_LINES`] lines of `log_text`: `pmset` prints oldest
+/// first, so the recent sleeps are at the end.
+fn capped_lines(log_text: &str) -> impl Iterator<Item = &str> {
+    let skipped = log_text.lines().count().saturating_sub(MAX_LOG_LINES);
+    log_text.lines().skip(skipped)
+}
+
 /// The first parsed timestamp in `log_text`, regardless of event type —
 /// the earliest instant the [`MAX_LOG_LINES`] cap kept. Used to tell a
 /// capped window (its earliest line postdates the sweep watermark) from
 /// one that already reaches back far enough that nothing relevant could
 /// have been cut off (`hostsleep.py::report`'s own `earliest`).
 pub fn earliest_timestamp(log_text: &str) -> Option<OffsetDateTime> {
-    log_text
-        .lines()
-        .take(MAX_LOG_LINES)
-        .find_map(|line| parse_line(line).map(|(instant, _, _)| instant))
+    capped_lines(log_text).find_map(|line| parse_line(line).map(|(instant, _, _)| instant))
 }
 
 fn parse_pmset_timestamp(segment: &str) -> Option<OffsetDateTime> {
@@ -197,8 +201,8 @@ fn parse_pmset_timestamp(segment: &str) -> Option<OffsetDateTime> {
     Some(time::PrimitiveDateTime::new(date, time).assume_offset(offset))
 }
 
-/// Build Sleep→Wake intervals from already-capped log text (callers pass at
-/// most the last [`MAX_LOG_LINES`] lines). A bare `DarkWake`, or a second
+/// Build Sleep→Wake intervals from the last [`MAX_LOG_LINES`] lines of the
+/// log text. A bare `DarkWake`, or a second
 /// `Sleep` while one is already open, never opens/closes an interval on its
 /// own. Anything under [`MIN_INTERVAL_MINUTES`] is dropped. A `Wake` with
 /// no matching prior `Sleep` in this text means the sleep started before
@@ -208,7 +212,7 @@ pub fn parse_intervals(log_text: &str) -> Vec<SleepInterval> {
     let mut open: Option<OffsetDateTime> = None;
     let mut out = Vec::new();
 
-    for line in log_text.lines().take(MAX_LOG_LINES) {
+    for line in capped_lines(log_text) {
         let Some((instant, event, message)) = parse_line(line) else {
             continue;
         };
@@ -519,12 +523,16 @@ pub fn report_with(
     let persisted = if apply {
         // Publish before advancing the watermark: another full sweep may
         // win notify's lock after this one has already consumed the log.
+        // A failed publish leaves the watermark alone, so the next sweep
+        // reads and reports the same sleeps again.
         let queued = mv_state::hostsleep_store::queue_pending(project_root, lines.clone()).is_ok();
-        let _ = mv_state::hostsleep_store::write_timestamp(
-            project_root,
-            mv_state::hostsleep_store::STATE_FILENAME,
-            advance_watermark(None, since, now),
-        );
+        if queued {
+            let _ = mv_state::hostsleep_store::write_timestamp(
+                project_root,
+                mv_state::hostsleep_store::STATE_FILENAME,
+                advance_watermark(None, since, now),
+            );
+        }
         let _ = mv_state::hostsleep_store::write_timestamp(
             project_root,
             mv_state::hostsleep_store::PMSET_STATE_FILENAME,
@@ -1004,5 +1012,65 @@ mod tests {
             report.lines,
             vec!["host: slept from before 2026-11-02T11:00:00Z-2026-11-02T11:30:00Z (30+ min, battery)"]
         );
+    }
+
+    /// Finding B14. Revert: keep the first `MAX_LOG_LINES` lines and the
+    /// recent sleep at the end of a long log is never seen.
+    #[test]
+    fn a_log_over_the_cap_keeps_its_last_lines() {
+        let mut log = vec![line("2026-11-01 01:00:00 +0000", "DarkWake", "old"); MAX_LOG_LINES];
+        log.push(line("2026-11-02 01:00:00 +0000", "DarkWake", "x"));
+        log.push(line("2026-11-02 06:00:00 +0000", "Sleep", "start"));
+        log.push(line("2026-11-02 07:00:00 +0000", "Wake", "Using AC"));
+        let intervals = parse_intervals(&log.join("\n"));
+        assert_eq!(intervals.len(), 1);
+        assert_eq!(intervals[0].start, Some(datetime!(2026-11-02 06:00:00 UTC)));
+
+        // Exactly the cap is left once the old lines fall off the front.
+        let mut log = vec![line("2026-11-01 01:00:00 +0000", "DarkWake", "old"); 5];
+        log.extend(vec![
+            line("2026-11-02 01:00:00 +0000", "DarkWake", "x");
+            MAX_LOG_LINES
+        ]);
+        assert_eq!(
+            earliest_timestamp(&log.join("\n")),
+            Some(datetime!(2026-11-02 01:00:00 UTC))
+        );
+    }
+
+    /// Finding B14. Revert: advance the watermark regardless of the queue
+    /// write and the second sweep reports nothing.
+    #[test]
+    fn a_failed_queue_write_leaves_the_watermark_so_the_next_sweep_reports_again() {
+        let dir = mv_core::test_support::private_tempdir();
+        let root = dir.path();
+        // A pending queue that cannot be read back cannot be appended to.
+        let pending = root
+            .join(".multiverse")
+            .join(mv_state::hostsleep_store::PENDING_FILENAME);
+        std::fs::create_dir_all(&pending).unwrap();
+        let now = datetime!(2026-11-02 07:30:00 UTC);
+        let log = [
+            line("2026-11-02 06:00:00 +0000", "Sleep", "start"),
+            line("2026-11-02 07:00:00 +0000", "Wake", "Using AC"),
+        ]
+        .join("\n");
+        let first = report_with(root, now, true, || Ok(log.clone()));
+        assert_eq!(first.lines.len(), 1);
+        assert!(!first.persisted);
+        assert_eq!(
+            mv_state::hostsleep_store::read_timestamp(
+                root,
+                mv_state::hostsleep_store::STATE_FILENAME
+            ),
+            None
+        );
+
+        std::fs::remove_dir(&pending).unwrap();
+        let second = report_with(root, now + time::Duration::minutes(5), true, || {
+            Ok(log.clone())
+        });
+        assert_eq!(second.lines, first.lines);
+        assert!(second.persisted);
     }
 }

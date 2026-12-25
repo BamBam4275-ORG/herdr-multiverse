@@ -1856,7 +1856,7 @@ impl LiveSource {
             (tasks, sweep_tasks, backlog)
         };
         let stuck = if let Some(live) = agents {
-            mv_engine::sweep_nudges::stuck_notes(
+            mv_engine::sweep_nudges::confirmed_stuck_notes(
                 &root,
                 &sweep_tasks,
                 &agent_statuses(live),
@@ -6087,7 +6087,7 @@ esac"#,
     }
 
     #[test]
-    fn row38_stuck_requires_two_passes_and_nudged_reads_existing_memory() {
+    fn row38_stuck_needs_two_sweeps_and_board_renders_never_write() {
         let root = temp_project("board-stuck");
         let task = "20000101-scout-aaaaaa";
         task_dir(&root, task);
@@ -6111,6 +6111,36 @@ cat "$(dirname "$0")/pane-text""#,
         );
         let live = parse_live_agents(r#"{"result":{"agents":[{"pane_id":"w1:p1","name":"mv-scout-cx","agent_status":"unknown"}]}}"#).unwrap();
         let project = source.config.projects.get("demo").unwrap();
+        // Finding B10. Revert: render through the sweep's own `stuck_notes`
+        // and the second render confirms, writing the project's memory.
+        let project_state = root.join(".multiverse");
+        let before = snapshot_tree(&project_state);
+        for second in 0..3 {
+            let polled = source.project_snapshot(
+                project,
+                Some(&live),
+                now + time::Duration::seconds(second),
+                fake.to_str().unwrap(),
+            );
+            assert!(!polled.tasks[0]
+                .state_note
+                .as_deref()
+                .unwrap_or_default()
+                .contains("stuck:"));
+        }
+        assert_eq!(snapshot_tree(&project_state), before);
+        let sweep_pass = |at: OffsetDateTime| {
+            mv_engine::sweep_nudges::stuck_notes(
+                &root,
+                &mv_state::tasks::sweep_tasks(&root),
+                &agent_statuses(&live),
+                &source.config,
+                at,
+                &[],
+                &mut BoardReads(fake.to_str().unwrap()),
+            )
+        };
+        assert!(sweep_pass(now - time::Duration::minutes(5)).is_empty());
         let first = source.project_snapshot(project, Some(&live), now, fake.to_str().unwrap());
         assert!(first.tasks[0]
             .state_note
@@ -6122,6 +6152,7 @@ cat "$(dirname "$0")/pane-text""#,
             .as_deref()
             .unwrap_or_default()
             .contains("stuck:"));
+        assert_eq!(sweep_pass(now).len(), 1);
         let second = source.project_snapshot(
             project,
             Some(&live),

@@ -41,6 +41,13 @@ pub enum LaneDiffError {
     /// would classify a risky lane as low risk.
     #[error("could not list the files {task_id:?} changed: git diff {range} failed")]
     ChangedFilesUnreadable { task_id: String, range: String },
+    /// Git could not read a commit or range the review needs. Never
+    /// reported as an empty diff: a reviewer would approve it unseen.
+    #[error("could not read what changed in {range}: git failed")]
+    DiffUnreadable { range: String },
+    /// A `--commits` value (or a fix-round sha) this repo cannot resolve.
+    #[error("{commit:?} does not name a commit in this repository")]
+    UnknownCommit { commit: String },
 }
 
 /// Port of Python's `worktrees.LaneDiff` — see this module's doc comment.
@@ -72,6 +79,31 @@ fn git(root: &Path, args: &[&str]) -> Option<String> {
         .status
         .success()
         .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// `git diff` as a reviewer needs it, whatever the user's own git config
+/// says: no external diff tool, no colour codes, and every path taken as a
+/// file name rather than a pathspec pattern.
+fn git_diff(root: &Path, args: &[&str]) -> Option<String> {
+    let mut full = vec!["--literal-pathspecs", "diff", "--no-ext-diff", "--no-color"];
+    full.extend(args);
+    git(root, &full)
+}
+
+/// The full sha `revision` names.
+fn resolve_commit(root: &Path, revision: &str) -> Option<String> {
+    git(
+        root,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &format!("{revision}^{{commit}}"),
+        ],
+    )
+    .map(|sha| sha.trim().to_owned())
+    .filter(|sha| !sha.is_empty())
 }
 
 /// The paths in `-z --name-only` output, which git never quotes.
@@ -219,20 +251,23 @@ pub fn lane_diff(root: &Path, task_id: &str, max_lines: u32) -> Result<LaneDiff,
     };
 
     let range = format!("{base}..{tip}");
-    let stat_text = git(root, &["diff", "--stat", &range])
-        .unwrap_or_default()
-        .trim()
-        .to_owned();
     // `--no-renames` lists a renamed file's old name as well as its new one.
     let names =
-        git(root, &["diff", "--name-only", "--no-renames", "-z", &range]).ok_or_else(|| {
+        git_diff(root, &["--name-only", "--no-renames", "-z", &range]).ok_or_else(|| {
             LaneDiffError::ChangedFilesUnreadable {
                 task_id: task_id.to_owned(),
                 range: range.clone(),
             }
         })?;
     let touched_files = nul_separated_paths(&names).collect();
-    let body_full = git(root, &["diff", &range]).unwrap_or_default();
+    let unreadable = || LaneDiffError::DiffUnreadable {
+        range: range.clone(),
+    };
+    let stat_text = git_diff(root, &["--stat", &range])
+        .ok_or_else(unreadable)?
+        .trim()
+        .to_owned();
+    let body_full = git_diff(root, &[&range]).ok_or_else(unreadable)?;
     let body_lines: Vec<&str> = body_full.lines().collect();
     let truncated = body_lines.len() > max_lines as usize;
     let body_text = body_lines[..body_lines.len().min(max_lines as usize)].join("\n");
@@ -252,10 +287,13 @@ pub fn lane_diff(root: &Path, task_id: &str, max_lines: u32) -> Result<LaneDiff,
 
 /// Every path any of `commits` touches, sorted and de-duplicated — port of
 /// Python's `worktrees._touched_paths_for_commits` (`worktrees.py:1089-1095`).
-fn touched_paths_for_commits(root: &Path, commits: &[String]) -> Vec<String> {
+fn touched_paths_for_commits(
+    root: &Path,
+    commits: &[String],
+) -> Result<Vec<String>, LaneDiffError> {
     let mut paths: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for sha in commits {
-        if let Some(output) = git(
+        let output = git(
             root,
             &[
                 "diff-tree",
@@ -266,11 +304,11 @@ fn touched_paths_for_commits(root: &Path, commits: &[String]) -> Vec<String> {
                 "-r",
                 sha.as_str(),
             ],
-        ) {
-            paths.extend(nul_separated_paths(&output));
-        }
+        )
+        .ok_or_else(|| LaneDiffError::DiffUnreadable { range: sha.clone() })?;
+        paths.extend(nul_separated_paths(&output));
     }
-    paths.into_iter().collect()
+    Ok(paths.into_iter().collect())
 }
 
 /// The diff for exactly `commits` — a fix round's own commits
@@ -288,37 +326,55 @@ fn touched_paths_for_commits(root: &Path, commits: &[String]) -> Vec<String> {
 ///
 /// `commits` is trusted to be given oldest-first, on the lane's own
 /// branch — the caller is responsible for that ordering; this does not
-/// re-sort or validate it. Never fails: an unreadable `commits[0]^` or an
-/// empty touched set falls back to `commits[0]` itself / an empty diff,
-/// same as Python's own best-effort git calls.
-pub fn commit_set_diff(root: &Path, commits: &[String], max_lines: u32) -> LaneDiff {
+/// re-sort or validate it. A root commit (no `commits[0]^`) or an empty
+/// touched set falls back to `commits[0]` itself / an empty diff, same as
+/// Python. Unlike Python, a commit this repo does not have, or a diff git
+/// cannot produce, is an error: an empty diff there would read as "nothing
+/// changed".
+pub fn commit_set_diff(
+    root: &Path,
+    commits: &[String],
+    max_lines: u32,
+) -> Result<LaneDiff, LaneDiffError> {
     if commits.is_empty() {
-        return LaneDiff {
+        return Ok(LaneDiff {
             base: "(none)".to_string(),
             stat_text: String::new(),
             touched_files: Vec::new(),
             body_text: String::new(),
             truncated: false,
-        };
+        });
     }
 
-    let touched = touched_paths_for_commits(root, commits);
-    let since = git(root, &["rev-parse", &format!("{}^", commits[0])])
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| commits[0].clone());
+    let commits = commits
+        .iter()
+        .map(|commit| {
+            resolve_commit(root, commit).ok_or_else(|| LaneDiffError::UnknownCommit {
+                commit: commit.clone(),
+            })
+        })
+        .collect::<Result<Vec<String>, _>>()?;
+    let touched = touched_paths_for_commits(root, &commits)?;
+    let since =
+        resolve_commit(root, &format!("{}^", commits[0])).unwrap_or_else(|| commits[0].clone());
     let until = &commits[commits.len() - 1];
 
     let (stat_text, body_text, truncated) = if touched.is_empty() {
         (String::new(), String::new(), false)
     } else {
-        let mut stat_args = vec!["diff", "--stat", since.as_str(), until.as_str(), "--"];
+        let unreadable = || LaneDiffError::DiffUnreadable {
+            range: format!("{since}..{until}"),
+        };
+        let mut stat_args = vec!["--stat", since.as_str(), until.as_str(), "--"];
         stat_args.extend(touched.iter().map(String::as_str));
-        let stat_text = git(root, &stat_args).unwrap_or_default().trim().to_owned();
+        let stat_text = git_diff(root, &stat_args)
+            .ok_or_else(unreadable)?
+            .trim()
+            .to_owned();
 
-        let mut diff_args = vec!["diff", since.as_str(), until.as_str(), "--"];
+        let mut diff_args = vec![since.as_str(), until.as_str(), "--"];
         diff_args.extend(touched.iter().map(String::as_str));
-        let body_full = git(root, &diff_args).unwrap_or_default();
+        let body_full = git_diff(root, &diff_args).ok_or_else(unreadable)?;
         let body_lines: Vec<&str> = body_full.lines().collect();
         let truncated = body_lines.len() > max_lines as usize;
         let body_text = body_lines[..body_lines.len().min(max_lines as usize)].join("\n");
@@ -329,13 +385,13 @@ pub fn commit_set_diff(root: &Path, commits: &[String], max_lines: u32) -> LaneD
         .map(|s| s.trim().to_owned())
         .unwrap_or(since);
 
-    LaneDiff {
+    Ok(LaneDiff {
         base: base_display,
         stat_text,
         touched_files: touched,
         body_text,
         truncated,
-    }
+    })
 }
 
 /// `task_id`'s own commits after `since`, oldest first, excluding merges —
@@ -347,16 +403,20 @@ pub fn commit_set_diff(root: &Path, commits: &[String], max_lines: u32) -> LaneD
 /// otherwise sweep in the moment the lane merges `main` in to catch up;
 /// `--no-merges` on top of that then drops the merge commit itself too,
 /// leaving exactly the commits the fixer authored directly on the lane
-/// after `since`.
+/// after `since`. A branch that is gone, or a range git cannot walk, is an
+/// error rather than "no commits since".
 pub fn fix_round_commits(
     root: &Path,
     task_id: &str,
     since: &str,
 ) -> Result<Vec<String>, LaneDiffError> {
-    let branch =
-        mv_state::worktrees::branch_name(task_id).map_err(|_| LaneDiffError::NoLaneDiff {
-            task_id: task_id.to_owned(),
-        })?;
+    let no_lane_diff = || LaneDiffError::NoLaneDiff {
+        task_id: task_id.to_owned(),
+    };
+    let branch = mv_state::worktrees::branch_name(task_id).map_err(|_| no_lane_diff())?;
+    if !ref_exists(root, &format!("refs/heads/{branch}")) {
+        return Err(no_lane_diff());
+    }
     let range = format!("{since}..{branch}");
     Ok(git(
         root,
@@ -368,7 +428,7 @@ pub fn fix_round_commits(
             &range,
         ],
     )
-    .unwrap_or_default()
+    .ok_or(LaneDiffError::DiffUnreadable { range })?
     .lines()
     .filter(|line| !line.is_empty())
     .map(str::to_owned)
@@ -492,7 +552,7 @@ mod tests {
         ];
         let diff = lane_diff(repo.path(), task, 1500).unwrap();
         assert_eq!(diff.touched_files, expected);
-        let diff = commit_set_diff(repo.path(), &[repo.head()], 1500);
+        let diff = commit_set_diff(repo.path(), &[repo.head()], 1500).unwrap();
         assert_eq!(diff.touched_files, expected);
         assert!(diff.body_text.contains("+fn x() {}"), "{}", diff.body_text);
     }
@@ -519,6 +579,81 @@ mod tests {
             matches!(error, LaneDiffError::ChangedFilesUnreadable { .. }),
             "{error}"
         );
+    }
+
+    /// Finding B11. Revert: drop `-z` and the quoted name comes back
+    /// escaped; drop `--literal-pathspecs` and git reads the leading colon
+    /// as pathspec magic and fails.
+    #[test]
+    fn a_quoted_name_and_a_pathspec_like_name_reach_the_diff() {
+        let repo = Repo::new();
+        repo.write_commit("a \"quoted\" name.rs", "fn quoted() {}\n", "seed");
+        let first = repo.head();
+        repo.write_commit(":odd.rs", "fn odd() {}\n", "work");
+        let diff = commit_set_diff(repo.path(), &[first, repo.head()], 1500).unwrap();
+        assert_eq!(diff.touched_files, [":odd.rs", "a \"quoted\" name.rs"]);
+        assert!(diff.body_text.contains("+fn quoted() {}"));
+        assert!(diff.body_text.contains("+fn odd() {}"));
+    }
+
+    /// Finding B12. Revert: fold a failed git call into an empty string and
+    /// a mistyped sha reviews as an empty diff.
+    #[test]
+    fn an_unknown_commit_is_an_error_not_an_empty_diff() {
+        let repo = Repo::new();
+        repo.write_commit("a.rs", "fn a() {}\n", "work");
+        for unknown in ["deadbeef", "--stat", ""] {
+            assert_eq!(
+                commit_set_diff(repo.path(), &[repo.head(), unknown.to_string()], 1500),
+                Err(LaneDiffError::UnknownCommit {
+                    commit: unknown.to_string()
+                })
+            );
+        }
+    }
+
+    /// Finding B12: the same for a fix round git cannot list.
+    #[test]
+    fn an_unreadable_fix_round_is_an_error_not_an_empty_list() {
+        let repo = Repo::new();
+        let task = "20261101-builder-abcdef";
+        assert_eq!(
+            fix_round_commits(repo.path(), task, "HEAD"),
+            Err(LaneDiffError::NoLaneDiff {
+                task_id: task.to_string()
+            })
+        );
+        git_ok(repo.path(), &["branch", &format!("multiverse/{task}")]);
+        assert_eq!(
+            fix_round_commits(repo.path(), task, "deadbeef"),
+            Err(LaneDiffError::DiffUnreadable {
+                range: format!("deadbeef..multiverse/{task}")
+            })
+        );
+    }
+
+    /// Finding B12. Revert: drop `--no-ext-diff` and the body is whatever
+    /// the user's diff tool prints; drop `--no-color` and it holds escapes.
+    #[test]
+    fn a_users_own_diff_config_never_changes_the_review_diff() {
+        let repo = Repo::new();
+        let task = "20261101-builder-abcdef";
+        repo.record_base(task);
+        git_ok(
+            repo.path(),
+            &["checkout", "-q", "-b", &format!("multiverse/{task}")],
+        );
+        repo.write_commit("a.rs", "fn a() {}\n", "work");
+        git_ok(repo.path(), &["config", "diff.external", "true"]);
+        git_ok(repo.path(), &["config", "color.ui", "always"]);
+        for diff in [
+            lane_diff(repo.path(), task, 1500).unwrap(),
+            commit_set_diff(repo.path(), &[repo.head()], 1500).unwrap(),
+        ] {
+            assert!(diff.body_text.contains("+fn a() {}"), "{}", diff.body_text);
+            assert!(!diff.body_text.contains('\u{1b}'), "{}", diff.body_text);
+            assert!(!diff.stat_text.contains('\u{1b}'), "{}", diff.stat_text);
+        }
     }
 
     #[test]
@@ -878,7 +1013,7 @@ mod tests {
         repo.write_commit("b.rs", "fn b() {}\n", "commit B");
         let commit_b = repo.head();
 
-        let diff = commit_set_diff(repo.path(), &[commit_b], 1500);
+        let diff = commit_set_diff(repo.path(), &[commit_b], 1500).unwrap();
         assert_eq!(diff.touched_files, vec!["b.rs".to_string()]);
         assert!(diff.body_text.contains("+fn b() {}"));
         assert!(!diff.body_text.contains("+fn a() {}"));
@@ -935,7 +1070,7 @@ mod tests {
         .unwrap();
         assert!(unscoped.contains("main.rs"));
 
-        let diff = commit_set_diff(repo.path(), &[commit_1, commit_2], 1500);
+        let diff = commit_set_diff(repo.path(), &[commit_1, commit_2], 1500).unwrap();
         assert_eq!(
             diff.touched_files,
             vec!["fixer1.rs".to_string(), "fixer2.rs".to_string()]
@@ -948,7 +1083,7 @@ mod tests {
     #[test]
     fn commit_set_diff_is_empty_for_an_empty_commit_list() {
         let repo = Repo::new();
-        let diff = commit_set_diff(repo.path(), &[], 1500);
+        let diff = commit_set_diff(repo.path(), &[], 1500).unwrap();
         assert_eq!(diff.base, "(none)");
         assert!(diff.touched_files.is_empty());
         assert!(diff.body_text.is_empty());

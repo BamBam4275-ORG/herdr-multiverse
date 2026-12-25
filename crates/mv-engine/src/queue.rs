@@ -369,7 +369,9 @@ pub struct DrainReport {
     pub dropped: Vec<DrainedTicket>,
     /// Left queued.
     pub skipped: Vec<DrainedTicket>,
-    /// Telemetry that could not be read or appended. Never a reason to fail.
+    /// Telemetry that could not be read or appended, a ticket that could
+    /// not be removed, or the error that ended a drain which had already
+    /// started or dropped tickets. Never a reason to fail.
     pub warnings: Vec<String>,
 }
 
@@ -404,6 +406,10 @@ pub struct DrainReport {
 /// [`DrainHost::begin_round`] blocks. A ticket skipped or dropped once is
 /// not retried in the same drain, so the walk is bounded by the queue's
 /// length.
+///
+/// An error once a ticket has been started or dropped ends the drain with
+/// that report, the error among its warnings: what this drain already did
+/// is never discarded.
 pub fn drain<H: DrainHost>(
     store: &QueueStore,
     settings: DrainSettings,
@@ -424,25 +430,24 @@ pub fn drain<H: DrainHost>(
     let mut settled: HashSet<String> = HashSet::new();
     let mut last_started: Option<String> = None;
     loop {
-        let picked = {
-            let _fleet = mv_core::lock::acquire(
-                &mv_state::grant_store::lock_path(store.state_dir()),
-                "fleet",
-                mv_core::lock::LOCK_ACQUIRE_TIMEOUT,
-            )?;
-            store.with_lock(|| {
-                start_next(
-                    store,
-                    settings,
-                    host,
-                    &mut settled,
-                    last_started.as_deref(),
-                    &mut report,
-                )
-            })?
-        };
-        let Some((ticket, reserved)) = picked else {
-            return Ok(report);
+        let picked = locked_round(
+            store,
+            settings,
+            host,
+            &mut settled,
+            last_started.as_deref(),
+            &mut report,
+        );
+        let (ticket, reserved) = match picked {
+            Ok(Some(picked)) => picked,
+            Ok(None) => return Ok(report),
+            Err(error) if report.started.is_empty() && report.dropped.is_empty() => {
+                return Err(error)
+            }
+            Err(error) => {
+                report.warnings.push(format!("dispatch queue: {error}"));
+                return Ok(report);
+            }
         };
         let started = match host.launch(&ticket, reserved) {
             Ok(started) => started,
@@ -467,6 +472,23 @@ pub fn drain<H: DrainHost>(
             outcome,
         });
     }
+}
+
+/// [`start_next`] with `dispatch.lock`, then `queue.lock`, held around it.
+fn locked_round<H: DrainHost>(
+    store: &QueueStore,
+    settings: DrainSettings,
+    host: &mut H,
+    settled: &mut HashSet<String>,
+    last_started: Option<&str>,
+    report: &mut DrainReport,
+) -> Result<Option<(Ticket, H::Reserved)>, StoreError> {
+    let _fleet = mv_core::lock::acquire(
+        &mv_state::grant_store::lock_path(store.state_dir()),
+        "fleet",
+        mv_core::lock::LOCK_ACQUIRE_TIMEOUT,
+    )?;
+    store.with_lock(|| start_next(store, settings, host, settled, last_started, report))
 }
 
 /// One drain round, under both locks: [`DrainHost::begin_round`], probe
@@ -542,7 +564,7 @@ fn start_next<H: DrainHost>(
                         report,
                         &ticket,
                         ALREADY_STARTED.to_string(),
-                    )?;
+                    );
                     continue;
                 }
                 Err(reason) => {
@@ -555,7 +577,7 @@ fn start_next<H: DrainHost>(
                 Probe::Ready => ready.push(ticket),
                 Probe::Skip(reason) => skip(store, &mut previous, settled, report, &ticket, reason),
                 Probe::Drop(reason) => {
-                    remove(store, &mut previous, settled, report, &ticket, reason)?
+                    remove(store, &mut previous, settled, report, &ticket, reason)
                 }
             }
         }
@@ -614,7 +636,7 @@ fn start_next<H: DrainHost>(
                 skip(store, &mut previous, settled, report, &ticket, reason)
             }
             StartOutcome::Drop(reason) => {
-                remove(store, &mut previous, settled, report, &ticket, reason)?
+                remove(store, &mut previous, settled, report, &ticket, reason)
             }
         }
     }
@@ -669,6 +691,9 @@ fn skip(
     report.skipped.push(DrainedTicket::new(ticket, reason));
 }
 
+/// Drop `ticket` from the queue. One that cannot be removed is a warning,
+/// not an error: the round goes on to the other tickets, and the next drain
+/// tries this one again.
 fn remove(
     store: &QueueStore,
     previous: &mut Vec<TelemetryEvent>,
@@ -676,9 +701,15 @@ fn remove(
     report: &mut DrainReport,
     ticket: &Ticket,
     reason: String,
-) -> Result<(), StoreError> {
+) {
     settled.insert(ticket.task_id.clone());
-    store.cancel(&ticket.task_id)?;
+    if let Err(error) = store.cancel(&ticket.task_id) {
+        report.warnings.push(format!(
+            "dispatch queue: could not remove {} ({reason}): {error}",
+            ticket.task_id
+        ));
+        return;
+    }
     telemetry(
         store,
         previous,
@@ -688,7 +719,6 @@ fn remove(
         Some(&reason),
     );
     report.dropped.push(DrainedTicket::new(ticket, reason));
-    Ok(())
 }
 
 /// Append one telemetry line for `ticket`, best effort. A skip records
@@ -1252,6 +1282,8 @@ mod tests {
         /// [`DrainHost::finish`] probes into `locks_free`.
         probe_locks: Option<std::path::PathBuf>,
         locks_free: Vec<bool>,
+        /// Written as an unparsable ticket once an agent has launched.
+        corrupt_ticket: Option<std::path::PathBuf>,
     }
 
     impl FakeHost {
@@ -1323,6 +1355,9 @@ mod tests {
         }
         fn launch(&mut self, ticket: &Ticket, reserved: String) -> Result<String, String> {
             self.probe_locks();
+            if let Some(path) = &self.corrupt_ticket {
+                std::fs::write(path, "not a ticket").unwrap();
+            }
             match self.launch_failures.get(&ticket.task_id) {
                 Some(reason) => Err(reason.clone()),
                 None => Ok(reserved),
@@ -1455,6 +1490,68 @@ mod tests {
             std::fs::read_to_string(mv_state::queue_store::telemetry_path(dir.path())).unwrap();
         assert!(telemetry.contains("\"event\":\"start\""), "{telemetry}");
         assert!(telemetry.contains("\"event\":\"skip\""), "{telemetry}");
+    }
+
+    /// Finding B22. Revert: return the removal's error from the round and
+    /// the later ticket never starts, nor is anything reported.
+    #[test]
+    fn a_ticket_that_cannot_be_removed_is_a_warning_and_the_rest_still_start() {
+        let dir = mv_core::test_support::private_tempdir();
+        let store = QueueStore::new(dir.path());
+        queued(&store, "20261209-builder-aaaaaa", "alpha", "fleet");
+        queued(&store, "20261209-builder-bbbbbb", "beta", "fleet");
+        // A directory where the frozen brief was: removing it as a file fails.
+        let brief = mv_state::queue_store::brief_path(dir.path(), "20261209-builder-aaaaaa");
+        std::fs::remove_file(&brief).unwrap();
+        std::fs::create_dir(&brief).unwrap();
+        let mut host = FakeHost {
+            room: 1,
+            drop: HashMap::from([(
+                "20261209-builder-aaaaaa".to_string(),
+                "card closed".to_string(),
+            )]),
+            ..FakeHost::default()
+        };
+        let report = drain(&store, settings(), &mut host).unwrap();
+        assert_eq!(host.started, vec!["20261209-builder-bbbbbb"]);
+        assert_eq!(report.started.len(), 1);
+        assert!(report.dropped.is_empty(), "{report:?}");
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("could not remove 20261209-builder-aaaaaa")),
+            "{report:?}"
+        );
+    }
+
+    /// Finding B22. Revert: propagate every round's error and the started
+    /// ticket is missing from what the caller prints.
+    #[test]
+    fn an_error_after_a_start_still_reports_the_start() {
+        let dir = mv_core::test_support::private_tempdir();
+        let store = QueueStore::new(dir.path());
+        queued(&store, "20261209-builder-aaaaaa", "alpha", "fleet");
+        let corrupt = mv_state::queue_store::tickets_dir(dir.path())
+            .join("000000000099-20261209-builder-cccccc.json");
+        let mut host = FakeHost {
+            room: 2,
+            corrupt_ticket: Some(corrupt),
+            ..FakeHost::default()
+        };
+        let report = drain(&store, settings(), &mut host).unwrap();
+        assert_eq!(report.started.len(), 1);
+        assert_eq!(report.started[0].task_id, "20261209-builder-aaaaaa");
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("20261209-builder-cccccc")),
+            "{report:?}"
+        );
+
+        // With nothing done yet the same error still fails the drain.
+        assert!(drain(&store, settings(), &mut host).is_err());
     }
 
     /// Revert: stop the walk at the first skipped ticket and the tail never

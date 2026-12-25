@@ -211,6 +211,22 @@ pub fn runtime_cap_already_sent(
     already_claimed(project_root, RUNTIME_CAP_MEMORY_FILENAME, task_id, recorded)
 }
 
+/// When `task_id`'s one runtime-cap nudge was claimed, or `None` if it has
+/// not been. Read-only; `mv_engine::sweep_nudges::cap_long_running_lanes`
+/// measures its escalation grace from this.
+pub fn runtime_cap_sent_at(
+    project_root: &Path,
+    task_id: &str,
+    recorded: &BTreeSet<&str>,
+) -> Option<OffsetDateTime> {
+    let claims = load_claim_map(
+        &memory_path(project_root, RUNTIME_CAP_MEMORY_FILENAME),
+        recorded,
+        mv_core::time::now_utc(),
+    );
+    mv_core::time::parse_flexible(claims.get(task_id)?).ok()
+}
+
 /// Atomically reserve `task_id`'s one runtime-cap nudge.
 pub fn claim_runtime_cap(
     project_root: &Path,
@@ -609,6 +625,26 @@ pub fn stuck_signal_confirmed(
         return false;
     }
     confirmed
+}
+
+/// Whether sweeps have already confirmed exactly this `text` as `pane`'s
+/// stuck signal. For a renderer such as the board: it takes no lock and
+/// writes nothing, so rendering never counts as one of the two passes
+/// [`stuck_signal_confirmed`] requires.
+pub fn stuck_signal_already_confirmed(
+    project_root: &Path,
+    pane: &str,
+    text: &str,
+    live_panes: &[String],
+    now: OffsetDateTime,
+) -> bool {
+    load_stuck_signal_map(
+        &memory_path(project_root, STUCK_SIGNAL_MEMORY_FILENAME),
+        Some(live_panes),
+        now,
+    )
+    .get(pane)
+    .is_some_and(|entry| entry.confirmed && entry.fingerprint == fingerprint(text))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1100,6 +1136,61 @@ mod tests {
             &live,
             second
         ));
+    }
+
+    /// Finding B10. Revert: answer the read-only query through
+    /// `stuck_signal_confirmed` and the reads below confirm by themselves.
+    #[test]
+    fn a_read_only_stuck_query_reports_the_sweep_verdict_and_never_writes() {
+        let root = temp_project();
+        let first = now();
+        let live = vec!["w1:p1".to_string()];
+        let query = |text: &str, at: OffsetDateTime| {
+            stuck_signal_already_confirmed(&root, "w1:p1", text, &live, at)
+        };
+        let path = memory_path(&root, STUCK_SIGNAL_MEMORY_FILENAME);
+        for second in 0..3 {
+            assert!(!query(
+                "connection lost",
+                first + time::Duration::seconds(second)
+            ));
+        }
+        assert!(!path.exists());
+        assert!(!lock_path(&path).exists());
+
+        // One sweep pass is still not enough, however often it is queried.
+        assert!(!stuck_signal_confirmed(
+            &root,
+            "w1:p1",
+            "connection lost",
+            &live,
+            first
+        ));
+        let after_one_pass = fs::read(&path).unwrap();
+        let second = first + time::Duration::minutes(5);
+        assert!(!query("connection lost", second));
+        assert_eq!(fs::read(&path).unwrap(), after_one_pass);
+
+        assert!(stuck_signal_confirmed(
+            &root,
+            "w1:p1",
+            "connection lost",
+            &live,
+            second
+        ));
+        assert!(query("connection lost", second));
+        assert!(!query("working again", second));
+    }
+
+    /// Finding B9: the escalation grace is measured from this stamp.
+    #[test]
+    fn a_runtime_cap_claim_reports_when_it_was_made() {
+        let root = temp_project();
+        let at = now() - time::Duration::minutes(7);
+        assert_eq!(runtime_cap_sent_at(&root, "t1", &none()), None);
+        assert!(claim_runtime_cap(&root, "t1", &none(), at));
+        let sent_at = runtime_cap_sent_at(&root, "t1", &none()).unwrap();
+        assert_eq!(sent_at.unix_timestamp(), at.unix_timestamp());
     }
 
     #[test]
