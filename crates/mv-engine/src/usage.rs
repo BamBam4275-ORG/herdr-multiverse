@@ -329,10 +329,32 @@ fn usage_provider_auth(
     Ok(format!("Authorization: Bearer {token}\n").into_bytes())
 }
 
+/// Whether `url` is plain `http://` to this machine: any 127.0.0.0/8 address,
+/// `::1` or `localhost`, the only hosts config loading lets a bearer token
+/// reach unencrypted.
+fn plain_http_to_loopback(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?']).next().unwrap_or_default();
+    if let Some(ipv6) = authority.strip_prefix('[') {
+        let host = ipv6.split(']').next().unwrap_or_default();
+        return host
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    }
+    let host = authority.split(':').next().unwrap_or_default();
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 fn usage_provider_http_command(
     provider: &mv_config::load::UsageProvider,
     curl: &Path,
 ) -> Result<Command, UsageProviderError> {
+    let url = provider.url.as_deref().ok_or(UsageProviderError::Parse)?;
     let mut command = Command::new(curl);
     // -q must be first: never let an ambient .curlrc enable verbose logging,
     // redirects, retries, or additional output files. No redirects are followed.
@@ -351,8 +373,14 @@ fn usage_provider_http_command(
         "--write-out",
         "\n%{http_code}",
         "--url",
-        provider.url.as_deref().ok_or(UsageProviderError::Parse)?,
+        url,
     ]);
+    // curl proxies even loopback http:// when http_proxy or ALL_PROXY is set,
+    // which would hand the unencrypted token to the proxy. Every other request
+    // keeps the user's proxy settings.
+    if plain_http_to_loopback(url) {
+        command.args(["--noproxy", "*"]);
+    }
     // The curl child needs the header only, not a second copy of its token in
     // the environment. Stderr is discarded even when curl fails noisily.
     if let Some(name) = &provider.auth_env {
@@ -2153,6 +2181,46 @@ cat stdin >&2
             fetch_usage_provider_with_curl(provider, curl)
         })
         .unwrap()
+    }
+
+    /// Card 20261225-b-9d4944: a loopback token never goes through a proxy.
+    #[test]
+    fn usage_provider_http_bypasses_proxies_only_for_plain_http_loopback() {
+        let mut provider = http_capacity_provider(Path::new("/unused"));
+        for (url, bypass) in [
+            ("http://127.0.0.1/capacity", true),
+            ("http://127.0.0.2/capacity", true),
+            ("http://127.255.255.254:8080?q=1", true),
+            ("http://[::1]/capacity", true),
+            ("http://[::1]:8080/capacity", true),
+            ("http://localhost", true),
+            ("http://LOCALHOST:8080/capacity", true),
+            ("https://example.invalid/capacity", false),
+            ("https://127.0.0.1/capacity", false),
+            ("https://[::1]:8443/capacity", false),
+            ("https://localhost/capacity", false),
+            ("http://example.invalid/capacity", false),
+            ("http://192.0.2.1/capacity", false),
+            ("http://[2001:db8::1]:8080/capacity", false),
+            ("http://localhost.example.invalid/", false),
+            ("http://127.0.0.1.example.invalid/", false),
+            ("http://example.invalid/?next=http://127.0.0.1/", false),
+        ] {
+            provider.url = Some(url.into());
+            let command = usage_provider_http_command(&provider, Path::new("curl")).unwrap();
+            let argv: Vec<&str> = command
+                .get_args()
+                .map(|arg| arg.to_str().unwrap())
+                .collect();
+            assert_eq!(argv[0], "-q", "{url}");
+            assert!(argv.windows(2).any(|pair| pair == ["--url", url]), "{url}");
+            assert_eq!(
+                argv.windows(2).any(|pair| pair == ["--noproxy", "*"]),
+                bypass,
+                "{url}: {argv:?}"
+            );
+            assert_eq!(argv.contains(&"--noproxy"), bypass, "{url}: {argv:?}");
+        }
     }
 
     /// Run the auth tests in a separate process so env auth and temporary
