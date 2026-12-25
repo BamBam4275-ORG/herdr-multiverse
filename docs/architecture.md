@@ -356,6 +356,18 @@ unknown fields. Sources: [heavy format][heavy-format], [manifest format][manifes
 [seat entries][seat-read], [telemetry][telemetry-read], [mail events][mail-read],
 and [dispatch tickets][ticket-format].
 
+`notify --flush` replays the notify outbox, including claims a killed flush
+left behind, within two bounds. Records queued more than 24 hours ago, or with
+an unreadable `queued_at`, are not sent one by one: each flush sends one
+default-priority summary giving their count, time span, number of projects and
+highest priority, and appends the records to `<state_dir>/notify-digested.jsonl`
+(`0600`, same line format, never trimmed). Every replayed delivery, the summary
+included, counts against the fleet cap of 20 sends an hour, urgent or not. A
+record over the cap stays queued, in order, for a later flush and prints
+`queued`. A record whose original send attempt is still inside the hour is
+already counted and is not counted again. A summary that cannot be delivered
+leaves its records in the outbox and out of the digest file.
+
 | File | Missing | Damaged or unreadable | Non-regular (symlink or directory) | Decision readers | Display | Exit code | Recovery text |
 |---|---|---|---|---|---|---|---|
 | [`routing.log`][routing-read] (including hub `mail/routing.log`) | No history | Skip damaged and newer-schema lines; failed file read is unknown history | Refuse symlink without following it, directory, or other non-regular file | Dispatch and council admission, queue cancel (ticket's configured project only, damaged lines skipped; unconfigured project tickets are removed with a note that history was not checked and exit 0), grant, reset, scratch, task correction, and review lookups refuse required unknown history; pinned own-queue exception described above | [Board][routing-board] skips reconcile and names history failures; [status][routing-status] gives a project error and null history fields | Refusing commands and `tasks --reconcile`: 1; fleet reconcile continues healthy projects first. [Sweep][sweep-routing] skips that project and leaves tickets waiting, 0 for routing damage alone; board/status still render | `inspect <path>; damaged lines are skipped, so an unreadable FILE needs its permissions or file type fixed (do not delete history)` |
@@ -390,8 +402,8 @@ and [dispatch tickets][ticket-format].
 [fleet-status]: ../crates/mv-cli/src/commands/status.rs#L687
 [telemetry-read]: ../crates/mv-state/src/queue_store.rs#L403
 [queue-display]: ../crates/mv-cli/src/commands/queue.rs#L31
-[outbox-read]: ../crates/mv-state/src/notify.rs#L436
-[outbox-claims]: ../crates/mv-state/src/notify.rs#L1416
+[outbox-read]: ../crates/mv-state/src/notify.rs#L549
+[outbox-claims]: ../crates/mv-state/src/notify.rs#L1477
 [notify-cli]: ../crates/mv-cli/src/commands/notify.rs#L344
 [heavy-read]: ../crates/mv-state/src/heavy_store.rs#L1063
 [heavy-format]: ../crates/mv-state/src/heavy_store.rs#L1529
