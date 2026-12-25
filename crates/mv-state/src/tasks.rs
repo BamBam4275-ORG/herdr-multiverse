@@ -5277,18 +5277,26 @@ mod tests {
     #[test]
     fn an_earlier_run_s_status_in_a_re_dispatched_id_is_rejected() {
         // Revert mutation: keep the first dispatch's launch_id in
-        // task_events_from.
-        let dir = mv_core::test_support::private_tempdir();
-        let task = launched_task(
-            dir.path(),
-            &launched_lane(dir.path()),
-            &[Some(LAUNCH_A), Some(LAUNCH_B)],
-            Some(LAUNCH_A),
-            Duration::from_secs(10),
-        );
-        assert_eq!(task.launch_id.as_deref(), Some(LAUNCH_B));
-        assert_eq!(status_is_current(dir.path(), &task), [false; 3]);
-        assert_eq!(task.file_status, None);
+        // task_events_from, or make in_run_task_dir always return false. The
+        // mtime check alone rejects both statuses, so only the newest run's
+        // own id shows that the launch id decided.
+        for (on_disk, current) in [(LAUNCH_A, false), (LAUNCH_B, true)] {
+            let dir = mv_core::test_support::private_tempdir();
+            let task = launched_task(
+                dir.path(),
+                &launched_lane(dir.path()),
+                &[Some(LAUNCH_A), Some(LAUNCH_B)],
+                Some(on_disk),
+                Duration::from_secs(10),
+            );
+            assert_eq!(task.launch_id.as_deref(), Some(LAUNCH_B));
+            assert_eq!(
+                status_is_current(dir.path(), &task),
+                [current; 3],
+                "launch id on disk {on_disk}"
+            );
+            assert_eq!(task.file_status, current.then_some(TaskStatus::Done));
+        }
     }
 
     #[test]

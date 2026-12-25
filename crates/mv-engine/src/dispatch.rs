@@ -2264,6 +2264,81 @@ mod tests {
     }
 
     #[test]
+    fn reclaim_into_lane_matches_a_status_stamped_before_the_start_by_launch_id() {
+        // Revert mutation: pass `launch_id: None` in reclaim_into_lane's
+        // TaskRef. The outcome is already recorded, so only that read
+        // decides whether the pane closes.
+        use mv_state::tasks::{LiveAgent, LiveAgentStatus, LAUNCH_ID_FILE};
+        use std::time::{Duration, UNIX_EPOCH};
+
+        const LANE: &str = "20200101-builder-aaaaaa";
+        const LAUNCH: &str = "0123456789abcdef0123456789abcdef";
+        const EARLIER_LAUNCH: &str = "fedcba9876543210fedcba9876543210";
+        /// `event=started` in the log below: 2020-01-01T00:01:00Z.
+        const STARTED_AT: u64 = 1_577_836_860;
+
+        struct Panes {
+            closed: Vec<String>,
+        }
+        impl mv_state::tasks::AgentPanes for Panes {
+            fn list(&mut self) -> Vec<LiveAgent> {
+                unreachable!("reclaim uses list_checked")
+            }
+            fn list_checked(&mut self) -> Option<Vec<LiveAgentStatus>> {
+                Some(vec![LiveAgentStatus {
+                    pane_id: "w1:p1".to_string(),
+                    name: Some("lane-agent".to_string()),
+                    status: Some(mv_herdr::envelope::AgentState::Idle),
+                }])
+            }
+            fn pane_label(&mut self, _: &str) -> Option<String> {
+                Some(format!("builder {LANE}"))
+            }
+            fn close(&mut self, pane: &str) -> bool {
+                self.closed.push(pane.to_string());
+                true
+            }
+        }
+
+        for (on_disk, reclaimed) in [(LAUNCH, true), (EARLIER_LAUNCH, false)] {
+            let root = mv_core::test_support::private_tempdir();
+            let task_dir = root.path().join(".multiverse/tasks").join(LANE);
+            std::fs::create_dir_all(&task_dir).unwrap();
+            std::fs::write(
+                root.path().join(".multiverse/routing.log"),
+                format!(
+                    "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask={LANE}\trole=builder\t\
+                     agent=lane-agent\tbranch=multiverse/{LANE}\tlaunch_id={LAUNCH}\n\
+                     2020-01-01T00:01:00+00:00\tevent=started\ttask={LANE}\tpane=w1:p1\n\
+                     2020-01-01T00:02:00+00:00\tevent=result\ttask={LANE}\tstatus=done\t\
+                     state=done\trevisions=0\n"
+                ),
+            )
+            .unwrap();
+            std::fs::write(task_dir.join(LAUNCH_ID_FILE), on_disk).unwrap();
+            let status = task_dir.join("status");
+            std::fs::write(&status, "done\n").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&status)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_secs(STARTED_AT - 10))
+                .unwrap();
+
+            let mut panes = Panes { closed: Vec::new() };
+            let outcome = reclaim_into_lane(root.path(), LANE, &mut panes, |_, _| true);
+            if reclaimed {
+                assert_eq!(outcome, Ok(1));
+                assert_eq!(panes.closed, ["w1:p1"]);
+            } else {
+                let error = outcome.unwrap_err();
+                assert!(error.contains("has no terminal status"), "{error}");
+                assert!(panes.closed.is_empty(), "{:?}", panes.closed);
+            }
+        }
+    }
+
+    #[test]
     fn answered_items_refuse_unreadable_history() {
         let root = tempfile::tempdir().unwrap();
         assert!(unclosed_answered_items(root.path()).unwrap().is_empty());
