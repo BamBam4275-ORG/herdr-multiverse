@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Fast bootstrap regressions; also reused with real release artifacts."""
 
+import json
 from pathlib import Path
 import os
 import platform
@@ -335,7 +336,7 @@ class BootstrapTests(unittest.TestCase):
         cargo = self.tools / "cargo"
         cargo.write_text(
             "#!/bin/sh\n"
-            "printf '%s\\n' \"$*\" > cargo-args\n"
+            "printf '%s\\n' \"$*\" >> cargo-args\n"
             "mkdir -p target/release\n"
             "cp fallback-binary target/release/multiverse\n"
         )
@@ -374,7 +375,7 @@ class BootstrapTests(unittest.TestCase):
         cargo = self.tools / "cargo"
         cargo.write_text(
             "#!/bin/sh\n"
-            "printf '%s\\n' \"$*\" > cargo-args\n"
+            "printf '%s\\n' \"$*\" >> cargo-args\n"
             "mkdir -p target/release\n"
             "cp fallback-binary target/release/multiverse\n"
         )
@@ -386,10 +387,71 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("from source with cargo", result.stdout)
         self.assertEqual(
-            (self.root / "cargo-args").read_text().strip(),
+            (self.root / "cargo-args").read_text().splitlines()[0],
             "build --release --locked -p mv-cli",
         )
         self.assert_version()
+
+    def test_source_build_uses_the_executable_cargo_reports(self):
+        """With a target directory outside the checkout, the binary cargo
+        reports is installed, not a stale one left in target/release."""
+        self.remove_release()
+        built = self.work / "shared target/release/multiverse"
+        built.parent.mkdir(parents=True)
+        built.write_text(f"#!/bin/sh\nprintf 'multiverse {self.version}\\n'\n")
+        stale = self.root / "target/release/multiverse"
+        stale.parent.mkdir(parents=True)
+        stale.write_text("#!/bin/sh\nprintf 'multiverse 0.0.0\\n'\n")
+        messages = self.work / "messages.json"
+        messages.write_text(
+            json.dumps({"reason": "compiler-artifact", "target": {"name": "mv_core"},
+                        "executable": None}, separators=(",", ":")) + "\n"
+            + json.dumps({"reason": "compiler-artifact", "target": {"name": "multiverse"},
+                          "executable": str(built), "fresh": True}, separators=(",", ":")) + "\n"
+            + json.dumps({"reason": "build-finished", "success": True}, separators=(",", ":")) + "\n"
+        )
+        cargo = self.tools / "cargo"
+        cargo.write_text(
+            "#!/bin/sh\n"
+            "case \"$*\" in\n"
+            f"*--message-format=json*) while IFS= read -r line; do printf '%s\\n' \"$line\"; done < '{messages}' ;;\n"
+            "esac\n"
+        )
+        cargo.chmod(0o755)
+        result = self.bootstrap()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("from source with cargo", result.stdout)
+        self.assert_version()
+
+    def test_download_failure_reports_the_network_error(self):
+        """A download that never got an answer is reported as one, with the
+        downloader's own error, and every transfer has time limits."""
+        for tool, status, limits in (
+            ("curl", 28, ("--connect-timeout", "--speed-time", "--max-time")),
+            ("wget", 4, ("--timeout=", "--tries=")),
+        ):
+            with self.subTest(tool=tool):
+                (self.tools / "curl").unlink(missing_ok=True)
+                log = self.work / f"{tool}.log"
+                fake = self.tools / tool
+                fake.write_text(
+                    "#!/bin/sh\n"
+                    f"printf '%s\\n' \"$*\" >> '{log}'\n"
+                    "echo 'fixture: connection timed out' >&2\n"
+                    "echo 'Giving up.' >&2\n"
+                    f"exit {status}\n"
+                )
+                fake.chmod(0o755)
+                result = self.bootstrap()
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("release download failed: ", result.stderr)
+                self.assertIn("could not download the release binary", result.stderr)
+                self.assertNotIn("no release binary available", result.stderr)
+                for limit in limits:
+                    self.assertIn(limit, log.read_text())
+                self.assertFalse(self.binary.exists())
+                self.assertEqual(list((self.work / "tmp").iterdir()), [])
+                self.assertIn("fixture: connection timed out", result.stderr)
 
     def test_archive_member_with_group_other_write_is_clamped(self):
         """A packed `multiverse` entry carrying group/other write (an

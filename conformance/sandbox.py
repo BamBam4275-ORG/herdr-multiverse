@@ -130,15 +130,24 @@ class Sandbox:
         return text
 
 
+def _git_env() -> dict[str, str]:
+    """The environment without the developer's own git config, so commit
+    signing or global hooks cannot break or change a fixture repo."""
+    return {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+
+
 def _run_git(args: list[str], *, cwd: Path) -> None:
     """Run a git command in `cwd`, raising on a non-zero exit."""
-    subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
+    subprocess.run(
+        ["git", *args], cwd=cwd, check=True, capture_output=True, env=_git_env()
+    )
 
 
 def _run_git_capture(args: list[str], *, cwd: Path) -> str:
     """Like `_run_git`, but return the command's stdout."""
     result = subprocess.run(
-        ["git", *args], cwd=cwd, check=True, capture_output=True, text=True
+        ["git", *args], cwd=cwd, check=True, capture_output=True, text=True,
+        env=_git_env(),
     )
     return result.stdout
 

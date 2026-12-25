@@ -18,6 +18,7 @@ import run_all
 from fake_herdr import argv_matches
 import run_scenario as run_scenario_module
 from run_scenario import run_scenario
+from sandbox import make_sandbox
 
 
 class NexusTokenArgumentTests(unittest.TestCase):
@@ -54,6 +55,10 @@ class ReplayTests(unittest.TestCase):
         environ.start()
         self.addCleanup(environ.stop)
         os.environ.pop(process_inspection.REQUIRE_ENV, None)
+        # `run_all.main` runs this after building Rust; never run cargo here.
+        runner_tests = patch.object(run_all, 'run_history_runner_tests', return_value=True)
+        self.runner_tests = runner_tests.start()
+        self.addCleanup(runner_tests.stop)
         self.root = Path(self.temp.name)
         self.binary = self.root / "test cli"
         self.scenario = {
@@ -346,7 +351,91 @@ class ReplayTests(unittest.TestCase):
              contextlib.redirect_stdout(io.StringIO()):
             status = run_all.main(['--rust-bin', os.path.relpath(self.binary)])
         build.assert_not_called()
+        self.runner_tests.assert_not_called()
         self.assertEqual(status, 0)
+
+    def test_history_runner_test_failure_fails_the_batch(self):
+        self.cli("print('recorded')\n")
+        (self.root / 'regression.json').write_text(json.dumps(self.scenario))
+        for passed, expected in ((True, 0), (False, 1)):
+            with self.subTest(passed=passed):
+                self.runner_tests.reset_mock()
+                self.runner_tests.return_value = passed
+                with patch.object(run_all, 'SCENARIOS_DIR', self.root), \
+                     patch.object(run_all, 'build_rust_binary', return_value=str(self.binary)), \
+                     contextlib.redirect_stdout(io.StringIO()):
+                    status = run_all.main([])
+                self.runner_tests.assert_called_once_with()
+                self.assertEqual(status, expected)
+
+
+class NestedWorkspaceTests(unittest.TestCase):
+    """The two crates outside the root workspace: `run_all.py`'s lockfile
+    checks and the history runner's own test run."""
+
+    def test_committed_nested_locks_match_the_workspace(self):
+        for check in (run_all.check_history_runner_lock, run_all.check_seed_check_lock):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                self.assertTrue(check(), output.getvalue())
+
+    def test_stale_seed_check_lock_is_reported(self):
+        with tempfile.TemporaryDirectory(prefix="conformance-test-") as temp:
+            root = Path(temp)
+            (root / "crates/mv-core").mkdir(parents=True)
+            (root / "crates/mv-core/Cargo.toml").write_text(
+                '[package]\nname = "mv-core"\nversion.workspace = true\n'
+            )
+            (root / "Cargo.toml").write_text(
+                '[workspace]\nmembers = ["crates/mv-core"]\n'
+                '[workspace.package]\nversion = "0.2.0"\n'
+            )
+            crate = root / run_all.SEED_CHECK
+            crate.mkdir(parents=True)
+            (crate / "Cargo.toml").write_text(
+                '[dependencies]\nmv-core = { path = "../../../crates/mv-core" }\n'
+            )
+            (crate / "Cargo.lock").write_text(
+                'version = 4\n[[package]]\nname = "mv-core"\nversion = "0.1.0"\n'
+            )
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                self.assertFalse(run_all.check_seed_check_lock(root))
+        self.assertIn("seed-check lock: FAIL (mv-core (0.1.0 != 0.2.0))", output.getvalue())
+        self.assertIn(f"--manifest-path {run_all.SEED_CHECK}/Cargo.toml -p mv-core", output.getvalue())
+
+    def test_history_runner_tests_use_the_lock_and_the_ignored_target(self):
+        for code in (0, 101):
+            with self.subTest(code=code), \
+                 patch.object(run_all.subprocess, 'run') as run, \
+                 contextlib.redirect_stdout(io.StringIO()):
+                run.return_value.returncode = code
+                self.assertEqual(run_all.run_history_runner_tests(), code == 0)
+            argv = run.call_args.args[0]
+            self.assertEqual(argv[:3], ["cargo", "test", "--locked"])
+            self.assertIn(f"{run_all.HISTORY_RUNNER}/Cargo.toml", argv)
+            self.assertIn("target/history-runner", argv)
+
+
+class SandboxGitTests(unittest.TestCase):
+    def test_fixture_git_ignores_the_developer_config(self):
+        """Commit signing and hooks from the global config stay out."""
+        with tempfile.TemporaryDirectory(prefix="conformance-test-") as temp:
+            root = Path(temp).resolve()
+            hooks = root / "hooks"
+            hooks.mkdir()
+            (hooks / "pre-commit").write_text("#!/bin/sh\nexit 1\n")
+            (hooks / "pre-commit").chmod(0o755)
+            config = root / "gitconfig"
+            config.write_text(
+                f'[core]\n\thooksPath = "{hooks}"\n'
+                '[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = /nonexistent/gpg\n'
+            )
+            with patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(config)}):
+                path = make_sandbox(root).add_project(
+                    "sandbox", {"git": True, "files": {"input": "keep\n"}}
+                )
+            self.assertTrue((path / ".git/refs/heads/main").is_file())
 
 
 if __name__ == '__main__':

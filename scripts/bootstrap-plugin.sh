@@ -121,6 +121,8 @@ fi
 RELEASE_ENDPOINT=${MULTIVERSE_RELEASE_ENDPOINT:-}
 
 DOWNLOAD_OK=0
+DOWNLOAD_ERROR=""
+DOWNLOAD_UNREACHABLE=0
 SIGNED_FAILURE=""
 if [ -n "$RELEASE_ENDPOINT" ] && [ -z "${MULTIVERSE_RELEASE_BASE_URL:-}" ] && [ -z "$RELEASE_PUBLIC_KEY" ]; then
     SIGNED_FAILURE="a release endpoint is configured but no release public key is available; refusing unsigned archives"
@@ -156,11 +158,29 @@ elif [ -n "$TRIPLE" ]; then
         SUMS_URL="$BASE_URL/SHA256SUMS"
 
         fetch() {
-            # fetch <url> <dest>
+            # fetch <url> <dest>: on failure, DOWNLOAD_ERROR says why. The
+            # limits stop a dead connection from hanging the install; a slow
+            # one that still makes progress has 15 minutes per file.
+            FETCH_STATUS=0
             if [ "$DOWNLOADER" = "curl" ]; then
-                curl --fail --location --silent --show-error --output "$2" "$1"
+                curl --fail --location --silent --show-error \
+                    --connect-timeout 20 --speed-limit 1 --speed-time 60 --max-time 900 \
+                    --output "$2" "$1" 2>"$TMP_DIR/fetch.log" || FETCH_STATUS=$?
             else
-                wget --quiet --output-document="$2" "$1"
+                # No --quiet: it would hide the reason. wget has no total
+                # limit, so bound each stall and the number of attempts.
+                wget --timeout=60 --tries=2 --output-document="$2" "$1" 2>"$TMP_DIR/fetch.log" || FETCH_STATUS=$?
+            fi
+            if [ "$FETCH_STATUS" -ne 0 ]; then
+                DOWNLOAD_ERROR=$(awk 'NF && !/^(Giving up|Retrying)/ { line = $0 } END { print line }' "$TMP_DIR/fetch.log")
+                DOWNLOAD_ERROR="$1: ${DOWNLOAD_ERROR:-$DOWNLOADER exited $FETCH_STATUS}"
+                # Only an answer that the file is not there (an HTTP error,
+                # or a missing file:// path) means there is no such release.
+                case "$DOWNLOADER:$FETCH_STATUS" in
+                curl:22|curl:37|wget:8) ;;
+                *) DOWNLOAD_UNREACHABLE=1 ;;
+                esac
+                return 1
             fi
         }
 
@@ -237,11 +257,11 @@ elif [ -n "$TRIPLE" ]; then
         }
 
         if [ -n "$RELEASE_PUBLIC_KEY" ]; then
-            if fetch "$ARCHIVE_URL" "$TMP_DIR/$ARCHIVE" 2>/dev/null \
-                && fetch "$SUMS_URL" "$TMP_DIR/SHA256SUMS" 2>/dev/null \
-                && fetch "$BASE_URL/RELEASE.json" "$TMP_DIR/RELEASE.json" 2>/dev/null \
-                && fetch "$BASE_URL/RELEASE.json.minisig" "$TMP_DIR/RELEASE.json.minisig" 2>/dev/null \
-                && fetch "$SUMS_URL.minisig" "$TMP_DIR/SHA256SUMS.minisig" 2>/dev/null; then
+            if fetch "$ARCHIVE_URL" "$TMP_DIR/$ARCHIVE" \
+                && fetch "$SUMS_URL" "$TMP_DIR/SHA256SUMS" \
+                && fetch "$BASE_URL/RELEASE.json" "$TMP_DIR/RELEASE.json" \
+                && fetch "$BASE_URL/RELEASE.json.minisig" "$TMP_DIR/RELEASE.json.minisig" \
+                && fetch "$SUMS_URL.minisig" "$TMP_DIR/SHA256SUMS.minisig"; then
                 if verify_signed; then
                     install_archive
                     if [ "$DOWNLOAD_OK" != "1" ]; then
@@ -256,8 +276,8 @@ elif [ -n "$TRIPLE" ]; then
             fi
         else
             echo "bootstrap-plugin: signed release verification is not configured (no release public key); using checksum verification only" >&2
-            if fetch "$ARCHIVE_URL" "$TMP_DIR/$ARCHIVE" 2>/dev/null \
-                && fetch "$SUMS_URL" "$TMP_DIR/SHA256SUMS" 2>/dev/null; then
+            if fetch "$ARCHIVE_URL" "$TMP_DIR/$ARCHIVE" \
+                && fetch "$SUMS_URL" "$TMP_DIR/SHA256SUMS"; then
                 EXPECTED=$(awk -v f="$ARCHIVE" '{ name = $2; sub(/^\*/, "", name); if (name == f) print $1 }' "$TMP_DIR/SHA256SUMS" 2>/dev/null | head -n1)
                 if [ -n "$EXPECTED" ]; then
                     ACTUAL=$(sha256_of "$TMP_DIR/$ARCHIVE")
@@ -298,6 +318,10 @@ elif [ -n "$TRIPLE" ]; then
             fi
         fi
 
+        if [ -n "$DOWNLOAD_ERROR" ]; then
+            echo "bootstrap-plugin: release download failed: $DOWNLOAD_ERROR" >&2
+        fi
+
         rm -rf "$TMP_DIR"
         trap - EXIT
     fi
@@ -311,7 +335,12 @@ fi
 # Step 3: build from source.
 if command -v cargo >/dev/null 2>&1; then
     if "$SCRIPT_DIR/build.sh"; then
-        BUILT="$PLUGIN_ROOT/target/release/multiverse"
+        # Cargo names the executable it built, wherever CARGO_TARGET_DIR or a
+        # configured target directory put it. Everything is already compiled,
+        # so this second call only reports.
+        BUILT=$(cd "$PLUGIN_ROOT" && cargo build --release --locked -p mv-cli --message-format=json 2>/dev/null \
+            | sed -n 's/.*"executable":"\([^"]*\/multiverse\)".*/\1/p' | awk '{ line = $0 } END { print line }') || BUILT=""
+        [ -n "$BUILT" ] || BUILT="$PLUGIN_ROOT/target/release/multiverse"
         if [ -f "$BUILT" ]; then
             mkdir -p "$BIN_DIR"
             cp -f "$BUILT" "$BIN"
@@ -328,6 +357,10 @@ fi
 
 if [ -n "$SIGNED_FAILURE" ]; then
     echo "bootstrap-plugin: refused the release archive ($SIGNED_FAILURE) and no cargo found on PATH; nothing was installed — check minisign, MULTIVERSE_RELEASE_PUBLIC_KEY and the release endpoint (docs/install.md), or install rustc (https://rustup.rs), then ${RETRY_HINT}" >&2
+    exit 1
+fi
+if [ "$DOWNLOAD_UNREACHABLE" = "1" ]; then
+    echo "bootstrap-plugin: could not download the release binary for $TRIPLE and no cargo found on PATH — check the network and the release URL, install rustc (https://rustup.rs) or use a tagged release, then ${RETRY_HINT}" >&2
     exit 1
 fi
 echo "bootstrap-plugin: no release binary available for this platform and no cargo found on PATH — install rustc (https://rustup.rs) or use a tagged release, then ${RETRY_HINT}" >&2

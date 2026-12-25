@@ -201,12 +201,15 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
     if !target.join(".git").is_dir() {
         run_git(&target, &["init", "-q", "-b", "main"])?;
     }
-    let gitignore = target.join(".gitignore");
-    if !gitignore.exists() {
-        std::fs::write(&gitignore, "/target/\n")
-            .map_err(|error| Failure::Operation(format!("could not write .gitignore: {error}")))?;
-    }
+    // Only scaffolding for a repository with no commits yet, as the plan
+    // above says: an established project may have no `.gitignore` on purpose.
     if !has_commits(&target) {
+        let gitignore = target.join(".gitignore");
+        if !gitignore.exists() {
+            std::fs::write(&gitignore, "/target/\n").map_err(|error| {
+                Failure::Operation(format!("could not write .gitignore: {error}"))
+            })?;
+        }
         run_git(&target, &["add", ".gitignore"])?;
         run_git(&target, &["commit", "-q", "-m", "Initial commit"])?;
     }
@@ -446,6 +449,54 @@ codex = \"m\"
             .status()
             .unwrap()
             .success());
+    }
+
+    /// `new` on a registered project that already has commits must not add a
+    /// `.gitignore` to it; one with no commits yet still gets the scaffold.
+    #[test]
+    fn new_leaves_a_registered_project_with_commits_untouched() {
+        let _herdr = crate::commands::worktrees::herdr_env::HerdrEnvGuard::unreachable();
+        for committed in [true, false] {
+            let dir = mv_core::test_support::private_tempdir();
+            let root = dir.path().canonicalize().unwrap();
+            let config = root.join("config.toml");
+            let project = root.join("demo");
+            init_git_repo(&project);
+            std::fs::write(project.join("README.md"), "hi\n").unwrap();
+            if committed {
+                run_git(&project, &["add", "README.md"]).unwrap();
+                run_git(&project, &["commit", "-q", "-m", "existing"]).unwrap();
+            }
+            std::fs::write(
+                &config,
+                format!(
+                    "{SEAT_AND_ROLE}\n[projects.demo]\npath = '{}'\n",
+                    project.display()
+                ),
+            )
+            .unwrap();
+            let args = crate::args::command()
+                .try_get_matches_from([
+                    "multiverse",
+                    "--config",
+                    config.to_str().unwrap(),
+                    "new",
+                    "demo",
+                    "--path",
+                    project.to_str().unwrap(),
+                    "--yes",
+                ])
+                .unwrap();
+
+            run(args.subcommand_matches("new").unwrap()).unwrap();
+
+            assert!(has_commits(&project), "committed: {committed}");
+            assert_eq!(
+                project.join(".gitignore").exists(),
+                !committed,
+                "committed: {committed}"
+            );
+        }
     }
 
     /// Card `20261207-b-9c74c0`: a writing `new` takes `add`'s own

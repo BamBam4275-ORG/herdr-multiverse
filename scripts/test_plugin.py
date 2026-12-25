@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import termios
+import time
 import tomllib
 import unittest
 from unittest import mock
@@ -391,6 +392,22 @@ class PluginTests(unittest.TestCase):
         self.assertIn("preview second project", result.stdout)
         for script in ("inspect-task.sh", "reclaim-preview.sh"):
             self.assertNotIn("--yes", (REPO / "scripts" / script).read_text())
+
+    def test_reclaim_preview_continues_past_a_failing_project(self):
+        """One project that cannot be previewed does not hide the others,
+        and its exit status is still the script's."""
+        self.binary.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "if sys.argv[1:] == ['projects', '--names']: print('first\\nbroken\\nlast')\n"
+            "elif sys.argv[-1] == 'broken': sys.exit(3)\n"
+            "else: print('preview ' + sys.argv[-1])\n"
+        )
+        result = self.run_entry(self._action("multiverse-reclaim-preview"))
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertIn("preview first", result.stdout)
+        self.assertIn("preview last", result.stdout)
+        self.assertIn("reclaim-preview: broken failed (exit 3)", result.stderr)
 
     def _require_multiverse_bin(self, purpose, env=None, repo=REPO):
         cli, searched = resolve_multiverse_bin(env=env, repo=repo)
@@ -985,36 +1002,126 @@ class PluginTests(unittest.TestCase):
         self.assertFalse(lock.exists())
         self.assertTrue(stamp.exists())
 
+        # A lock minutes old belongs to a reused pid, even a live one. A
+        # takeover already in progress is left to finish.
+        takeover = stamp_dir / (lock.name + ".takeover")
+        for in_progress in (False, True):
+            with self.subTest(old_lock_takeover_in_progress=in_progress):
+                reset_stamp()
+                lock.write_text(f"{os.getpid()}\n")
+                old = time.time() - 600
+                os.utime(lock, (old, old))
+                if in_progress:
+                    takeover.write_text(f"{os.getpid()}\n")
+                result = fire("pane.agent_status_changed", status_idle, extra_env=slow)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(
+                    [c["argv"] for c in read_calls() if "--reconcile" in c["argv"]],
+                    [] if in_progress else [["tasks", "--reconcile", "--", "sandbox"]],
+                )
+                self.assertEqual(lock.exists(), in_progress)
+                self.assertEqual(takeover.exists(), in_progress)
+        takeover.unlink()
+
+        # A takeover left by a killed event never blocks the task: the next
+        # event replaces the lock and clears the leftovers, however many
+        # events were killed. One without a pid is stale only once it is old.
+        next_takeover = stamp_dir / (takeover.name + ".next")
+        dead_pid, live_pid = f"{dead.pid}\n", f"{os.getpid()}\n"
+        for label, lock_pid, leftovers, recovers in (
+            ("dead", dead_pid, ((takeover, dead_pid, 0),), True),
+            (
+                "two dead",
+                dead_pid,
+                ((takeover, dead_pid, 0), (next_takeover, dead_pid, 0)),
+                True,
+            ),
+            ("reused pid", dead_pid, ((takeover, live_pid, 600),), True),
+            ("old without pid", dead_pid, ((takeover, "", 600),), True),
+            ("lock already gone", None, ((takeover, dead_pid, 0),), True),
+            ("recent without pid", dead_pid, ((takeover, "", 0),), False),
+            (
+                "dead, then live",
+                dead_pid,
+                ((takeover, dead_pid, 0), (next_takeover, live_pid, 0)),
+                False,
+            ),
+        ):
+            with self.subTest(leftover_takeover=label):
+                reset_stamp()
+                if lock_pid is not None:
+                    lock.write_text(lock_pid)
+                for path, pid, age in leftovers:
+                    path.write_text(pid)
+                    os.utime(path, (time.time() - age, time.time() - age))
+                result = fire("pane.agent_status_changed", status_idle, extra_env=slow)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(
+                    [c["argv"] for c in read_calls() if "--reconcile" in c["argv"]],
+                    [["tasks", "--reconcile", "--", "sandbox"]] if recovers else [],
+                )
+                self.assertEqual(
+                    sorted(p.name for p in stamp_dir.glob("*.lock*")),
+                    []
+                    if recovers
+                    else sorted(p.name for p in (lock, *(entry[0] for entry in leftovers))),
+                )
+            for path in (takeover, next_takeover):
+                path.unlink(missing_ok=True)
+
+        # Writing a stamp removes other tasks' day-old ones, not recent ones.
         reset_stamp()
-        procs = []
-        for i in range(6):
-            env = self.env.copy()
-            env.pop("HERDR_PLUGIN_CONTEXT_JSON", None)
-            event_name = "pane.exited" if i % 2 else "pane.agent_status_changed"
-            payload = (
-                {"event": "pane.exited", "data": {"pane_id": "w1:p7"}}
-                if i % 2
-                else status_idle
-            )
-            env["HERDR_PLUGIN_EVENT"] = event_name
-            env["HERDR_PLUGIN_EVENT_JSON"] = json.dumps(payload)
-            env.update(slow)
-            procs.append(subprocess.Popen(
-                self._event(event_name)["command"], cwd=self.root, env=env,
-                text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            ))
-        for proc in procs:
-            _, err = proc.communicate(timeout=60)
-            self.assertEqual(proc.returncode, 0, err)
-        self.assertEqual(
-            [c["argv"] for c in read_calls() if "--reconcile" in c["argv"]],
-            [["tasks", "--reconcile", "--", "sandbox"]],
-        )
-        self.assertEqual(
-            len([c for c in read_calls() if "--write" in c["argv"]]), 1
-        )
-        self.assertFalse(lock.exists())
-        self.assertEqual(sorted(p.name for p in stamp_dir.glob("*.lock*")), [])
+        expired = stamp_dir / "task-20261201-scout-ffffff.stamp"
+        recent = stamp_dir / "task-20261203-scout-ffffff.stamp"
+        for path, age in ((expired, 3 * 86400), (recent, 3600)):
+            path.write_text("1\n")
+            os.utime(path, (time.time() - age, time.time() - age))
+        result = fire("pane.agent_status_changed", status_idle, extra_env=slow)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(expired.exists())
+        self.assertTrue(recent.exists())
+        self.assertTrue(stamp.exists())
+
+        # Concurrent events, with no lock, with one dead holder they all see,
+        # and with a dead takeover as well.
+        for stale_lock, stale_takeover in ((False, False), (True, False), (True, True)):
+            with self.subTest(
+                race_with_stale_lock=stale_lock, stale_takeover=stale_takeover
+            ):
+                reset_stamp()
+                if stale_lock:
+                    lock.write_text(f"{dead.pid}\n")
+                if stale_takeover:
+                    takeover.write_text(f"{dead.pid}\n")
+                procs = []
+                for i in range(6):
+                    env = self.env.copy()
+                    env.pop("HERDR_PLUGIN_CONTEXT_JSON", None)
+                    event_name = "pane.exited" if i % 2 else "pane.agent_status_changed"
+                    payload = (
+                        {"event": "pane.exited", "data": {"pane_id": "w1:p7"}}
+                        if i % 2
+                        else status_idle
+                    )
+                    env["HERDR_PLUGIN_EVENT"] = event_name
+                    env["HERDR_PLUGIN_EVENT_JSON"] = json.dumps(payload)
+                    env.update(slow)
+                    procs.append(subprocess.Popen(
+                        self._event(event_name)["command"], cwd=self.root, env=env,
+                        text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    ))
+                for proc in procs:
+                    _, err = proc.communicate(timeout=60)
+                    self.assertEqual(proc.returncode, 0, err)
+                self.assertEqual(
+                    [c["argv"] for c in read_calls() if "--reconcile" in c["argv"]],
+                    [["tasks", "--reconcile", "--", "sandbox"]],
+                )
+                self.assertEqual(
+                    len([c for c in read_calls() if "--write" in c["argv"]]), 1
+                )
+                self.assertFalse(lock.exists())
+                self.assertEqual(sorted(p.name for p in stamp_dir.glob("*.lock*")), [])
 
         # 5. Missing config/binary is a quiet no-op (never bootstraps);
         #    invalid plugin dir env exits 3; script never passes --yes.

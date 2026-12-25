@@ -218,7 +218,7 @@ class _SignedMirrorBase(unittest.TestCase):
         cargo = self.tools / "cargo"
         cargo.write_text(
             "#!/bin/sh\n"
-            "printf '%s\\n' \"$*\" > cargo-args\n"
+            "printf '%s\\n' \"$*\" >> cargo-args\n"
             "mkdir -p target/release\n"
             "cp fallback-binary target/release/multiverse\n"
         )
@@ -412,7 +412,7 @@ class SignedBootstrapPolicyTests(_SignedMirrorBase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("could not download the signed release files", result.stderr)
         self.assertIn("from source with cargo", result.stdout)
-        self.assertEqual((self.root / "cargo-args").read_text().strip(), "build --release --locked -p mv-cli")
+        self.assertEqual((self.root / "cargo-args").read_text().splitlines()[0], "build --release --locked -p mv-cli")
         self.assertEqual(self.binary.read_bytes(), (self.root / "fallback-binary").read_bytes())
         self.assertFalse(self.tar_log.exists())
 
@@ -525,7 +525,7 @@ class SignedBootstrapPolicyTests(_SignedMirrorBase):
         self.assertIn(reason, result.stderr)
         self.assertIn("from source with cargo", result.stdout)
         self.assertNotIn("from release", result.stdout)
-        self.assertEqual((self.root / "cargo-args").read_text().strip(), "build --release --locked -p mv-cli")
+        self.assertEqual((self.root / "cargo-args").read_text().splitlines()[0], "build --release --locked -p mv-cli")
         self.assertEqual(self.binary.read_bytes(), (self.root / "fallback-binary").read_bytes())
         self.assertFalse(self.tar_log.exists())
         self.assertEqual(requests, [])

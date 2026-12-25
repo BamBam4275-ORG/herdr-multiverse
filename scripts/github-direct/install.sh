@@ -104,6 +104,22 @@ fi
 hooks_path=$(git -C "$repo" config --get core.hooksPath) || hooks_path=
 
 if [ -n "$hooks_path" ]; then
+    # `git config --get` also reads global and system settings. A hooks
+    # directory named there is shared with other repositories, and the hook
+    # refuses every push from one with no multiverse.cutoverRoot.
+    scope=$(git -C "$repo" config --show-scope --get core.hooksPath 2>/dev/null) || scope=
+    case $scope in
+        local*|worktree*) ;;
+        *)
+            echo "github-direct-install: core.hooksPath is $hooks_path, set outside this repository's own config; installing there would add the hook to every repository that uses it." >&2
+            echo "github-direct-install: set core.hooksPath in this repository (git config --local core.hooksPath <dir>), then run this again." >&2
+            echo "github-direct-install: multiverse.cutoverRoot is set to $root_full." >&2
+            if [ -n "${gate_arg:-}" ]; then
+                echo "github-direct-install: multiverse.prePushGate is set." >&2
+            fi
+            exit 2
+            ;;
+    esac
     dest_dir=$(git -C "$repo" rev-parse --git-path hooks)
     case $dest_dir in
         /*) ;;
