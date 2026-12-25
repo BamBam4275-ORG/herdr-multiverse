@@ -28,6 +28,13 @@ max_concurrent = 3
 # one.
 # awaiting_lease_minutes = 60
 
+# A new agent can stop at its vendor's folder-trust screen or a permission
+# prompt. If one is still up when the start check's own wait ends, dispatch
+# prints `waiting at <screen>` and waits this many seconds more, once, for
+# someone to answer it in the pane. Nothing is ever answered for you. Zero
+# turns the extra wait off.
+# start_screen_wait_seconds = 120
+
 # Host-wide disk thresholds used by `multiverse sweep`; the critical
 # threshold must stay below the warning threshold. `check` remains read-only
 # and skips slower advisory scans unless you pass `multiverse check

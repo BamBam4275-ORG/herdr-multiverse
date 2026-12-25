@@ -9253,6 +9253,10 @@ impl DispatchStore for RealDispatchStore {
     fn warn(&mut self, message: &str) {
         eprintln!("warning: {message}");
     }
+
+    fn start_screen_wait(&self) -> Duration {
+        Duration::from_secs(self.config.start_screen_wait_seconds.into())
+    }
 }
 
 /// What one `lane_setup` command did: its exit status, or `None` when it
