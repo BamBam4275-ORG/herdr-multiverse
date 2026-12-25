@@ -198,6 +198,23 @@ Printed after the table by `render_text` in
 | `seats: <account> N` | Open worker panes on that seat (working/blocked, plus startup grace). `?` means Herdr was unreachable |
 | `projects: <name> N open, ceiling C` | Live panes attributed to that project, against that project's ceiling. `(home hub)` marks `[projects.multiverse]` |
 | `nexus sessions N (excluded from workers; they do not count against max_concurrent)` | Live Nexus panes, counted separately from workers |
+| `dispatch health (last 24 h): failed to start N (<seat> N, ...); retries N (<seat> N, ...)` | Lanes recorded in the last 24 hours, across every project, by seat. See below |
+
+The dispatch-health line reads only the projects' routing logs, so it
+prints even when Herdr is unreachable, and nothing in dispatch acts on it:
+
+- `failed to start` counts lanes with a `state=failed-to-start` result, even
+  if a later record corrected the outcome. A lane whose `lane_setup` command
+  failed (`lane-setup-failed`) did start and is not counted. A pane still
+  waiting at a trust dialog has no such record and is not counted either.
+- `retries` counts lanes dispatched under a `-N` task id. Dispatch adds `-N`
+  whenever the same task for the same role and project was already dispatched
+  that day, so a deliberate second dispatch counts too.
+- `unknown` stands for a seat the log does not name.
+- `N project log(s) unreadable` is added when a log could not be read; the
+  other numbers then leave that project out.
+- With no dispatch or failed start in the window, the line is not printed.
+  `workers --json` always carries the same counts as `dispatch_health`.
 
 STATUS `stalled` / `waiting-on-shell` are display-only overlays on the
 table (see `workers.rs` module docs). `done` on STATUS is Herdr's idle
