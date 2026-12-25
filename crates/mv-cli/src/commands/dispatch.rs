@@ -108,7 +108,7 @@ use mv_engine::mv_herdr::{
 use mv_engine::runner::{self, DispatchStore, Herdr as _, PreparedLaunch, RunnerError};
 use mv_engine::selector::{self, LocalLivenessProbe as _, Seat};
 
-use super::board_data::{parse_herdr_listing, HerdrListing, HerdrRecord, NeedsCwd};
+use super::board_data::{bounded_git, parse_herdr_listing, HerdrListing, HerdrRecord, NeedsCwd};
 use super::doctor::state_dir_from_config;
 use crate::exit::{Failure, UNKNOWN};
 
@@ -5843,36 +5843,29 @@ fn lane_has_uncommitted_changes(
     lane: &Path,
     scaffold: &BTreeMap<PathBuf, Vec<u8>>,
 ) -> Result<bool, String> {
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(lane)
-        .args([
+    let output = bounded_git(
+        lane,
+        &[
             "status",
             "--porcelain=v1",
             "-z",
             "--untracked-files=all",
             "--ignored",
-        ])
-        .output()
-        .map_err(|error| format!("git: {error}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "git status in lane: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
+        ],
+    )?;
+    if !output.ok() {
+        return Err(format!("git status in lane: {}", output.stderr.trim()));
     }
-    for record in output
-        .stdout
-        .split(|byte| *byte == 0)
-        .filter(|r| !r.is_empty())
-    {
+    for record in output.stdout.split('\0').filter(|r| !r.is_empty()) {
         // All tracked/index changes count, including renames and copies.
-        if !record.starts_with(b"?? ") && !record.starts_with(b"!! ") {
+        if !record.starts_with("?? ") && !record.starts_with("!! ") {
             return Ok(true);
         }
-        let Ok(path) = std::str::from_utf8(&record[3..]) else {
+        let path = &record[3..];
+        // The runner decodes lossily: this path was not UTF-8, so not ours.
+        if path.contains(char::REPLACEMENT_CHARACTER) {
             return Ok(true);
-        };
+        }
         let Some(expected) = scaffold.get(Path::new(path)) else {
             return Ok(true);
         };
@@ -5898,22 +5891,13 @@ fn lane_has_uncommitted_changes(
 }
 
 /// One `git -C project_root` call for [`discard_unrecorded_leftovers`];
-/// `Err` carries git's own stderr.
+/// `Err` carries git's own stderr, or why git gave no answer.
 fn lane_git(project_root: &Path, args: &[&str]) -> Result<(), String> {
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(project_root)
-        .args(args)
-        .output()
-        .map_err(|error| format!("git: {error}"))?;
-    if output.status.success() {
+    let output = bounded_git(project_root, args)?;
+    if output.ok() {
         Ok(())
     } else {
-        Err(format!(
-            "git {}: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stderr).trim()
-        ))
+        Err(format!("git {}: {}", args.join(" "), output.stderr.trim()))
     }
 }
 
@@ -14396,6 +14380,101 @@ review_scope = "repo"
             fleet_open_counts(&config, "", Some(&live)).unwrap().0,
             0,
             "a gone worktree is never dirty by omission"
+        );
+    }
+
+    /// Card `20261225-b-a60e0f`: admission recounts under `dispatch.lock`,
+    /// so a `git status` that never answers must be cut off, and its `done`
+    /// lane must keep its slot. The same bound covers the two gits a drain
+    /// runs under that lock to clear an unrecorded start. Runs in a child
+    /// copy of this test binary: `PATH` is process-wide, and every parallel
+    /// test that runs git would otherwise find the fake. Revert: go back to
+    /// `Command::output()` and each call waits out the fake's sleep.
+    #[test]
+    fn a_hung_git_cannot_hold_the_admission_recount() {
+        const CHILD: &str = "MV_CLI_HUNG_GIT_CHILD";
+        let Some(fake) = std::env::var_os(CHILD).map(PathBuf::from) else {
+            let dir = mv_core::test_support::private_tempdir();
+            let git = dir.path().join("git");
+            // Answers "clean" at once until `git.hang` exists beside it.
+            std::fs::write(
+                &git,
+                "#!/bin/sh\nif [ -e \"$0.hang\" ]; then exec sleep 120; fi\nexit 0\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let path = module_path!();
+            let name = format!(
+                "{}::a_hung_git_cannot_hold_the_admission_recount",
+                path.split_once("::").map_or(path, |(_, rest)| rest)
+            );
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([name.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+                .env(CHILD, dir.path())
+                .env("HERDR_BIN_PATH", "/usr/bin/false")
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        dir.path().display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "child failed\nstdout:\n{stdout}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+
+        let root = fake.join("here");
+        let task = "20250101-builder-aaaaaa";
+        let task_dir = root.join(".multiverse/tasks").join(task);
+        let lane = root.join(".multiverse/worktrees").join(task);
+        std::fs::create_dir_all(&task_dir).unwrap();
+        std::fs::create_dir_all(&lane).unwrap();
+        std::fs::write(task_dir.join("status"), "done").unwrap();
+        std::fs::write(
+            root.join(".multiverse/routing.log"),
+            format!(
+                "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask={task}\tproject=here\trole=builder\taccount=seat\tagent=here-buil-st\tbranch=multiverse/{task}\n"
+            ),
+        )
+        .unwrap();
+        let toml = format!(
+            "[accounts.seat]\nkind = \"codex\"\nshort = \"st\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"{}\"\npool = \"codex:test\"\n\
+             [projects.here]\npath = \"{}\"\n",
+            fake.display(),
+            root.display(),
+        );
+        let config = load::load_config_str(&toml, &fake.join("config.toml")).unwrap();
+        let live = HashMap::from([("here-buil-st".into(), "done".into())]);
+        let recount = || {
+            fleet_capacity_snapshot(&config, "", Some(&live))
+                .unwrap()
+                .occupied
+                .total()
+        };
+        // The fake is the git being asked, and its clean answer frees the
+        // slot, so only the hang below can be what holds it.
+        assert_eq!(recount(), 0);
+
+        std::fs::write(fake.join("git.hang"), "").unwrap();
+        super::super::board_data::set_lane_git_timeout(Duration::from_millis(200));
+        let started = Instant::now();
+        assert_eq!(recount(), 1, "an unanswered lane must keep its slot");
+        let status = lane_has_uncommitted_changes(&lane, &BTreeMap::new()).unwrap_err();
+        assert!(status.contains("no answer within"), "{status}");
+        let remove = lane_git(&root, &["worktree", "remove", "--force", "gone"]).unwrap_err();
+        assert!(remove.contains("no answer within"), "{remove}");
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "three hung gits took {:?}",
+            started.elapsed()
         );
     }
 
