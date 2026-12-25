@@ -230,20 +230,6 @@ jobs:
         if: always()
         run: rm -f -- multiverse-*.tar.gz multiverse-*.tar.gz.sha256
 
-  private-names:
-    name: private names
-    timeout-minutes: 5
-    if: github.repository == 'BamBam4275-ORG/herdr-multiverse'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: scripts/check-private-names.sh
-      - name: Clean workspace temp artifacts
-        if: always()
-        run: rm -f -- multiverse-*.tar.gz multiverse-*.tar.gz.sha256
-
   secrets:
     name: secrets scan
     timeout-minutes: 5
@@ -340,7 +326,7 @@ jobs:
   # left alone (skipped, not failed); a human reruns those.
   runnerless-rerun:
     name: request runnerless rerun
-    needs: [fmt, clippy, rustdoc, test, release-scale-budgets, release-build, msrv, deny, private-names, secrets, release-tests, darwin]
+    needs: [fmt, clippy, rustdoc, test, release-scale-budgets, release-build, msrv, deny, secrets, release-tests, darwin]
     timeout-minutes: 5
     if: always() && github.repository == 'BamBam4275-ORG/herdr-multiverse' && github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]'))
     runs-on: ubuntu-latest

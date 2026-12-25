@@ -4,8 +4,8 @@
 # a real deployment). The deny-list itself lives outside the repo — one name
 # or regex fragment per line, blank lines and '#' comments ignored — so this
 # script never ships the list it checks against. Point MV_PRIVATE_NAMES at
-# it to run the check; leaving it unset skips the check entirely, which is
-# what CI does by default. Run this locally before every push once
+# it to run the check; leaving it unset skips the check entirely. CI has no
+# list and does not run this. Run it locally before every push once
 # MV_PRIVATE_NAMES is set in your shell.
 #
 # With object ids as operands (scripts/hooks/pre-push passes every commit

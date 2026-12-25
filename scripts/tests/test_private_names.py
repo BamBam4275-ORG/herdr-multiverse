@@ -124,8 +124,8 @@ class CheckPrivateNamesTests(unittest.TestCase):
         self.assertIn("skipping", result.stderr)
 
     def test_unset_env_skips(self):
-        """With MV_PRIVATE_NAMES unset entirely, the check skips -- this is
-        CI's default (and every push without the var set locally)."""
+        """With MV_PRIVATE_NAMES unset entirely, the check skips -- the
+        case for a contributor who has no list."""
         result = subprocess.run(
             ["sh", str(SCRIPT)],
             cwd=self.repo,
