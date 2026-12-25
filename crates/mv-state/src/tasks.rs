@@ -11,9 +11,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use mv_core::time::{format_seconds_utc, now_utc};
 use mv_herdr::envelope::AgentState;
+use mv_herdr::error::HerdrError;
 use mv_herdr::listing::{parse_herdr_listing, HerdrListing, NeedsCwd};
 use mv_herdr::{argv, run};
 use time::OffsetDateTime;
@@ -1596,6 +1598,9 @@ pub fn dirty_done_detail_cached(
 /// example paths. Drops the trailing "N commits ahead" clause, matching
 /// `board_data::describe_dirty`.
 fn describe_dirty(porcelain: &str) -> String {
+    if porcelain.trim_end() == LANE_STATUS_UNFINISHED {
+        return "git status did not finish, so uncommitted work cannot be ruled out".to_string();
+    }
     let mut lines: Vec<String> = porcelain.lines().map(str::to_string).collect();
     if let Some(first) = lines.first_mut() {
         if first.len() > 2 && first.as_bytes().get(2) != Some(&b' ') {
@@ -1621,13 +1626,24 @@ fn describe_dirty(porcelain: &str) -> String {
     format!("{counts}: {named}")
 }
 
+/// Bound on one lane's `git status`: a hung one (a stuck filesystem, an
+/// fsmonitor that never answers) must not hang the sweep, reconcile or
+/// dispatch that asked.
+const LANE_STATUS_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// What [`lane_porcelain`] answers for a `git status` cut off before it
+/// finished. It reads as a dirty lane, not as `None`: `None` lets
+/// reconcile record a `done`, and nothing here proved the lane clean.
+const LANE_STATUS_UNFINISHED: &str = "?? git status did not finish";
+
 /// `git status --porcelain` for `lane_task_id`'s own worktree directory —
 /// shared by [`lane_is_dirty`] (reconcile's "done but dirty" refusal) and
 /// `close_stranded`'s own uncommitted-work check below. `None` when the
 /// lane directory is simply gone (never dirty by omission) or git could
 /// not be read; a caller that needs "unreadable" to mean something other
 /// than "clean" (`--reclaimable`'s own gate) checks the directory itself
-/// first rather than trusting this return alone.
+/// first rather than trusting this return alone. A `git` that ran past
+/// [`LANE_STATUS_TIMEOUT`] answers [`LANE_STATUS_UNFINISHED`].
 ///
 /// Spawns `git` every time it is called; callers that may ask about the
 /// same lane more than once in a single sweep/reconcile/close-stranded
@@ -1639,20 +1655,37 @@ fn describe_dirty(porcelain: &str) -> String {
 /// repeat ask of the *same* worktree is the only spawn this file can avoid
 /// (card `20261115-b-ca59eb`, mirroring `board_data`'s `LaneProbeCache`).
 fn lane_porcelain(root: &Path, lane_task_id: &str) -> Option<String> {
+    lane_porcelain_with("git", root, lane_task_id, LANE_STATUS_TIMEOUT)
+}
+
+/// [`lane_porcelain`] with the `git` program and its bound named, so a test
+/// can hang one without touching `PATH`.
+fn lane_porcelain_with(
+    git: &str,
+    root: &Path,
+    lane_task_id: &str,
+    timeout: Duration,
+) -> Option<String> {
     let lane_root = root.join(".multiverse/worktrees").join(lane_task_id);
     if !lane_root.is_dir() {
         return None;
     }
     #[cfg(test)]
     LANE_GIT_PROBES.with(|count| count.set(count.get() + 1));
-    match std::process::Command::new("git")
-        .arg("-C")
-        .arg(&lane_root)
-        .args(["status", "--porcelain"])
-        .output()
-    {
-        Ok(output) if output.status.success() => {
-            Some(String::from_utf8_lossy(&output.stdout).into_owned())
+    let command = argv::HerdrCommand {
+        purpose: "lane git status".into(),
+        ..argv::HerdrCommand::new(vec![
+            git.into(),
+            "-C".into(),
+            lane_root.to_str()?.into(),
+            "status".into(),
+            "--porcelain".into(),
+        ])
+    };
+    match run::run(&command, Some(timeout)) {
+        Ok(output) if output.ok() => Some(output.stdout),
+        Err(HerdrError::Timeout { .. } | HerdrError::OutputTooLarge { .. }) => {
+            Some(LANE_STATUS_UNFINISHED.to_string())
         }
         _ => None,
     }
@@ -5995,6 +6028,40 @@ mod tests {
             tasks_reconcile_skip(&root, &tasks[0], &[], &mut LaneProbeCache::new()),
             Some(TasksReconcileSkip::DirtyLane(detail))
         );
+    }
+
+    /// Card `20261225-b-e067c8`: a `git status` that never answers is cut
+    /// off, and its `done` lane is left unrecorded. Revert: answer `None`
+    /// for it and reconcile records a `done` nobody checked.
+    #[test]
+    fn a_git_status_that_never_finishes_leaves_a_done_lane_unrecorded() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_dir("lane-status-hangs");
+        let task = "20261225-builder-5ta7e1";
+        done_builder_lane_with_its_own_state(&root, task);
+        let git = root.join("hung-git");
+        write(&git, "#!/bin/sh\nexec sleep 60\n");
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let started = std::time::Instant::now();
+        let probed = lane_porcelain_with(
+            git.to_str().unwrap(),
+            &root,
+            task,
+            Duration::from_millis(50),
+        );
+        assert!(started.elapsed() < Duration::from_secs(30));
+        assert_eq!(probed.as_deref(), Some(LANE_STATUS_UNFINISHED));
+
+        let mut cache = LaneProbeCache::from([(task.to_string(), probed)]);
+        let tasks = sweep_tasks(&root);
+        match tasks_reconcile_skip(&root, &tasks[0], &[], &mut cache) {
+            Some(TasksReconcileSkip::DirtyLane(detail)) => {
+                assert!(detail.contains("git status did not finish"), "{detail}");
+            }
+            other => panic!("an unanswered lane must not be recorded: {other:?}"),
+        }
     }
 
     /// Card `20261115-b-1ba758`: `is_reconcile_candidate`'s own `lane_is_dirty`

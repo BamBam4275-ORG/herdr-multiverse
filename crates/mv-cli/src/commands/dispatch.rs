@@ -286,6 +286,10 @@ pub struct Plan {
     /// [`RealDispatchStore::recheck_admission`] do not print a duplicate
     /// warning after [`RealEngine::plan`].
     pub grant_state_warned: bool,
+    /// Seconds [`RealEngine::plan`] slept under `--wait-for-seat`, so
+    /// [`RealEngine::dispatch`] waits only for what is left of the budget
+    /// (card `20261225-b-fa2b4b`).
+    pub waited: f64,
     /// Whether `plan` already ran the write-path usage-provider refresh for
     /// this invocation so `dispatch` avoids repeating it when `min_interval_s`
     /// is 0.
@@ -3889,7 +3893,7 @@ impl RealEngine {
     /// `already_waited` is how long this dispatch has already spent
     /// waiting under `--wait-for-seat` (card `20261122-b-4c82c5`): `0.0`
     /// on a first resolve, the elapsed wait when [`RealEngine::dispatch`]
-    /// re-plans after admission found the fleet full, so the
+    /// re-plans after `plan` or after admission found the fleet full, so the
     /// `--wait-for-seat-seconds` budget bounds the whole dispatch.
     fn resolve_with(
         &self,
@@ -4642,6 +4646,7 @@ impl Engine for RealEngine {
             status_path: String::new(),
             wait_outcome: None,
             grant_state_warned: resolved.grant_state_warned,
+            waited: resolved.waited,
             refreshed_usage_providers: resolved.refreshed_usage_providers,
         })
     }
@@ -4668,8 +4673,9 @@ impl Engine for RealEngine {
         }
 
         // Card `20261122-b-4c82c5`: `--wait-for-seat`'s budget covers every
-        // wait this dispatch makes — plan-time waits (`Resolved::waited`)
-        // and any wait after admission finds the fleet full.
+        // wait this dispatch makes — `plan`'s own (`Plan::waited`), this
+        // re-plan's (`Resolved::waited`), and any wait after admission
+        // finds the fleet full.
         let waiting =
             !request.dry_run && (request.wait_for_seat || request.wait_for_seat_seconds.is_some());
         let wait_budget = request
@@ -4680,7 +4686,7 @@ impl Engine for RealEngine {
         let resolved = self.resolve_with(
             request,
             &[],
-            0.0,
+            plan.waited,
             &grant_state_warned,
             !plan.refreshed_usage_providers,
         )?;
@@ -5037,6 +5043,7 @@ impl Engine for RealEngine {
                         .to_string(),
                     wait_outcome,
                     grant_state_warned: grant_state_warned.get(),
+                    waited,
                     refreshed_usage_providers: true,
                 })
             }
@@ -6458,7 +6465,7 @@ pub(super) struct RealDispatchStore {
     /// `20261102-b-02df4c`).
     trial: Option<(String, String)>,
     /// `--no-reconcile`: skip the pre-admission fleet-wide convergence pass
-    /// [`DispatchStore::recheck_admission`] otherwise runs — Python
+    /// [`DispatchStore::converge_before_admission`] otherwise runs — Python
     /// `cli.py:3539` (`args.no_reconcile`). `false` (reconcile runs) for a
     /// council seat, which has no such flag of its own.
     no_reconcile: bool,
@@ -6468,8 +6475,8 @@ pub(super) struct RealDispatchStore {
     /// council seat, which has no `--commits` of its own.
     commits: Vec<String>,
     /// Pre-dispatch "reconciled"/"reclaimed"/"superseded"/"lease-expired"
-    /// lines [`recheck_admission`](DispatchStore::recheck_admission) fills
-    /// in — Python `cli.py:3547-3692`, printed by `cmd_dispatch` before its
+    /// lines [`converge_before_admission`](DispatchStore::converge_before_admission)
+    /// fills in — Python `cli.py:3547-3692`, printed by `cmd_dispatch` before its
     /// own `_run_dispatch` call. Always empty for a council seat, which
     /// skips the pass entirely (`FleetLock::AlreadyHeld`).
     reconcile_notes: Vec<String>,
@@ -6508,6 +6515,10 @@ pub(super) struct RealDispatchStore {
     /// than rebinding, and [`Self::task_id_taken`] does not count the
     /// ticket itself as a holder. `None` for every live dispatch.
     queued_task: Option<String>,
+    /// The collision-suffixed task id whose predecessor
+    /// [`Self::settle_own_lane`] already settled, so admission does not ask
+    /// Herdr about it a second time under `dispatch.lock`.
+    settled_redispatch: Option<String>,
     /// Card `20261220-b-9f452d`: the task id [`prepare`](DispatchStore::prepare)
     /// found wholly unused — no task or input directory, lane, or branch
     /// under it — before creating anything. Forced lane removal still
@@ -6617,6 +6628,7 @@ impl RealDispatchStore {
             borrowed_critic: resolved.borrowed_critic,
             pinned_seat: resolved.pinned_seat,
             queued_task: None,
+            settled_redispatch: None,
             claimed_task: None,
             unrecorded_scaffold: BTreeMap::new(),
             frozen_brief: None,
@@ -6755,6 +6767,7 @@ impl RealDispatchStore {
             borrowed_critic: false,
             pinned_seat: None,
             queued_task: None,
+            settled_redispatch: None,
             claimed_task: None,
             unrecorded_scaffold: BTreeMap::new(),
             frozen_brief: None,
@@ -7358,19 +7371,21 @@ fn reclaim_stale_panes(
             return (0, 0);
         }
     };
+    // The candidate's own agent is in its recorded pane, ready for input.
+    let still_its_own = |candidate: &mv_state::tasks::ReclaimCandidate,
+                         live: &[mv_state::tasks::LiveAgentStatus]| {
+        live.iter().any(|current| {
+            current.pane_id == candidate.pane
+                && candidate.agent.as_deref().unwrap_or("") == current.name.as_deref().unwrap_or("")
+                && current
+                    .status
+                    .is_some_and(mv_engine::mv_herdr::envelope::AgentState::is_ready_for_input)
+        })
+    };
     let mut reclaimed = 0;
     let mut kept_waiting = 0;
     for candidate in &candidates {
-        let Some(current) = live_now.iter().find(|a| a.pane_id == candidate.pane) else {
-            continue;
-        };
-        if candidate.agent.as_deref().unwrap_or("") != current.name.as_deref().unwrap_or("") {
-            continue;
-        }
-        if !current
-            .status
-            .is_some_and(mv_engine::mv_herdr::envelope::AgentState::is_ready_for_input)
-        {
+        if !still_its_own(candidate, &live_now) {
             continue;
         }
         match reclaim_shell_check(config, &tasks, candidate, agents) {
@@ -7380,6 +7395,15 @@ fn reclaim_stale_panes(
                 continue;
             }
             ReclaimShellCheck::Unreadable => continue,
+        }
+        // Card `20261225-b-e067c8`: this pass runs without `dispatch.lock`,
+        // so another dispatch may have closed this pane, and a new agent
+        // taken its reusable id, since `live_now` was read. Ask again.
+        if !agents
+            .list_checked()
+            .is_some_and(|live| still_its_own(candidate, &live))
+        {
+            continue;
         }
         if agents.close(&candidate.pane) {
             reclaimed += 1;
@@ -7470,7 +7494,7 @@ fn lease_overrides(config: &Config) -> HashMap<String, u32> {
 /// The collision-suffixed-retry predecessor supersede
 /// (`supersede_open_redispatch`) Python runs even under `--no-reconcile` is
 /// deliberately not folded into this function — it runs from
-/// [`DispatchStore::recheck_admission`] directly, before this function is
+/// [`RealDispatchStore::settle_own_lane`] directly, before this function is
 /// even called, via [`supersede_collision_predecessor`] (card
 /// `20261105-b-28cb36`), since it needs the rebound `task_id` and must run
 /// unconditionally on `--no-reconcile`, which this function's own caller
@@ -8007,30 +8031,15 @@ impl mv_state::worktrees::LaneObserver for AlreadyCheckedLaneObserver {
     }
 }
 
-impl DispatchStore for RealDispatchStore {
-    type Guard = StoreGuard;
-
-    fn lock_fleet(&mut self) -> Result<StoreGuard, RunnerError> {
-        let path = self.config_dir.join(FLEET_LOCK_FILENAME);
-        let guard = mv_core::lock::acquire(&path, "fleet", mv_core::lock::LOCK_ACQUIRE_TIMEOUT)
-            .map_err(|e| RunnerError::Refused(format!("fleet lock: {e}")))?;
-        Ok(StoreGuard::Fleet(guard))
-    }
-
-    fn lock_project(&mut self) -> Result<StoreGuard, RunnerError> {
-        let guard = mv_state::log::ProjectLog::new(&self.project_root)
-            .lock()
-            .map_err(|e| RunnerError::Refused(format!("project lock: {e}")))?;
-        Ok(StoreGuard::Project(guard))
-    }
-
-    /// Finding 5's fresh recheck: current fleet/project capacity, then —
-    /// only for a capped seat — a fresh live open-count probe for that one
-    /// seat, warning and failing open when Herdr cannot be asked. Also runs
-    /// the pre-admission fleet-wide reconcile/reclaim pass first (Python
-    /// `cli.py:3452-3543`), unless `--no-reconcile` was given.
+impl RealDispatchStore {
+    /// What must hold for this dispatch's own task before any fleet count:
+    /// readable history, no project halt, a valid `lane_env_file`, a free
+    /// task id, and an adoptable `--into` lane. The caller holds the fleet
+    /// lock. [`DispatchStore::converge_before_admission`] runs it ahead of
+    /// the reconcile pass and [`DispatchStore::recheck_admission`] runs it
+    /// again, because the lock was free in between.
     ///
-    /// Before any of that: finding 5's remainder (card `20261105-b-28cb36`).
+    /// Finding 5's remainder (card `20261105-b-28cb36`).
     /// `prepare` is the only place that ever rebinds a colliding `task_id`,
     /// and it only runs later, under the project lock `runner::dispatch`
     /// takes around it — too late to know, here, whether *this* dispatch is
@@ -8043,9 +8052,9 @@ impl DispatchStore for RealDispatchStore {
     /// an earlier suffix (or the bare base) is settled and its pane closed
     /// — [`supersede_collision_predecessor`] — before this new pane is ever
     /// admitted. Runs even under `--no-reconcile`, matching Python's own
-    /// `cli.py:3502-3525`, which this port's broader reconcile/reclaim pass
-    /// below still skips under that flag.
-    fn recheck_admission(&mut self) -> Result<(), RunnerError> {
+    /// `cli.py:3502-3525`; only the broader reconcile/reclaim pass is
+    /// skipped under that flag.
+    fn settle_own_lane(&mut self) -> Result<(), RunnerError> {
         mv_state::log::check_history(&self.project_root).map_err(|error| {
             RunnerError::Refused(format!("project {:?}: {error}", self.project_name))
         })?;
@@ -8059,7 +8068,9 @@ impl DispatchStore for RealDispatchStore {
         match &self.into {
             None => {
                 self.task_id = self.collision_rebind(&self.task_id_base)?;
-                if self.task_id != self.task_id_base {
+                if self.task_id != self.task_id_base
+                    && self.settled_redispatch.as_ref() != Some(&self.task_id)
+                {
                     let mut agents = mv_state::tasks::HerdrAgents;
                     supersede_collision_predecessor(
                         &self.project_root,
@@ -8067,6 +8078,7 @@ impl DispatchStore for RealDispatchStore {
                         &self.task_id_base,
                         &mut agents,
                     )?;
+                    self.settled_redispatch = Some(self.task_id.clone());
                 }
             }
             // `--into`'s own liveness probe. `prepare` (which still has to
@@ -8105,16 +8117,65 @@ impl DispatchStore for RealDispatchStore {
                 self.task_id = self.collision_rebind(&self.task_id_base)?;
             }
         }
+        Ok(())
+    }
+}
 
-        if !self.no_reconcile {
-            let mut agents = mv_state::tasks::HerdrAgents;
-            self.reconcile_notes = reconcile_and_reclaim_fleet(
-                &self.config,
-                &self.project_name,
-                &self.project_root,
-                &mut agents,
-            );
+impl DispatchStore for RealDispatchStore {
+    type Guard = StoreGuard;
+
+    fn lock_fleet(&mut self) -> Result<StoreGuard, RunnerError> {
+        let path = self.config_dir.join(FLEET_LOCK_FILENAME);
+        let guard = mv_core::lock::acquire(&path, "fleet", mv_core::lock::LOCK_ACQUIRE_TIMEOUT)
+            .map_err(|e| RunnerError::Refused(format!("fleet lock: {e}")))?;
+        Ok(StoreGuard::Fleet(guard))
+    }
+
+    fn lock_project(&mut self) -> Result<StoreGuard, RunnerError> {
+        let guard = mv_state::log::ProjectLog::new(&self.project_root)
+            .lock()
+            .map_err(|e| RunnerError::Refused(format!("project lock: {e}")))?;
+        Ok(StoreGuard::Project(guard))
+    }
+
+    /// The fleet-wide reconcile/reclaim pass (Python `cli.py:3452-3543`),
+    /// unless `--no-reconcile` was given. It lists agents at least once per
+    /// configured project, so it must not hold `dispatch.lock`: ten projects
+    /// against a slow Herdr held it for 40 seconds, past every other
+    /// dispatch's 30-second acquire (card `20261225-b-e067c8`). The pass
+    /// takes the project locks its own writes need, as `sweep`'s does.
+    ///
+    /// [`Self::settle_own_lane`] still comes first, so a refused dispatch
+    /// reclaims nothing and a superseded predecessor is recorded as such
+    /// rather than reconciled. It closes panes, so it keeps the fleet lock,
+    /// released again before the pass starts.
+    fn converge_before_admission(&mut self) -> Result<(), RunnerError> {
+        if self.no_reconcile {
+            return Ok(());
         }
+        {
+            let _fleet = self.lock_fleet()?;
+            self.settle_own_lane()?;
+        }
+        let mut agents = mv_state::tasks::HerdrAgents;
+        self.reconcile_notes = reconcile_and_reclaim_fleet(
+            &self.config,
+            &self.project_name,
+            &self.project_root,
+            &mut agents,
+        );
+        Ok(())
+    }
+
+    /// Finding 5's fresh recheck: current fleet/project capacity, then —
+    /// only for a capped seat — a fresh live open-count probe for that one
+    /// seat, warning and failing open when Herdr cannot be asked. Counts
+    /// from its own single listing, never from what
+    /// [`converge_before_admission`](DispatchStore::converge_before_admission)
+    /// saw before the lock was held: another dispatch may have taken the
+    /// last slot since.
+    fn recheck_admission(&mut self) -> Result<(), RunnerError> {
+        self.settle_own_lane()?;
         // Non-Council dispatch rechecks fleet halt and quota park before
         // admitting or committing any grant (same boundary as
         // `check_halt_before_pane_creation`).
@@ -9183,6 +9244,7 @@ mod tests {
             status_path: "/repo/.multiverse/tasks/20261102-builder-abc123/status".into(),
             wait_outcome: None,
             grant_state_warned: false,
+            waited: 0.0,
             refreshed_usage_providers: false,
         }
     }
@@ -10267,6 +10329,48 @@ mod tests {
         let config = load::load_config_str("", &dir.path().join("config.toml")).unwrap();
         reclaim_stale_panes(&config, &root, &mut agents);
         assert_eq!(agents.closed, vec!["w1:p1".to_string()]);
+    }
+
+    /// Card `20261225-b-e067c8`: the pass runs without `dispatch.lock`, so
+    /// another dispatch can close a candidate's pane, and a new agent take
+    /// its id, after this pass listed it. Revert: drop the listing right
+    /// before the close and the new agent's pane is closed.
+    #[test]
+    fn reclaim_stale_panes_keeps_a_pane_reused_since_its_first_listing() {
+        struct ReusedAgents {
+            listings: usize,
+        }
+        impl mv_state::tasks::AgentPanes for ReusedAgents {
+            fn list(&mut self) -> Vec<mv_state::tasks::LiveAgent> {
+                panic!("checked listing only")
+            }
+            fn list_checked(&mut self) -> Option<Vec<mv_state::tasks::LiveAgentStatus>> {
+                self.listings += 1;
+                let name = if self.listings <= 2 {
+                    "mv-builder-a"
+                } else {
+                    "mv-builder-b"
+                };
+                Some(vec![FakeFleetAgents::idle("w1:p1", name)])
+            }
+            fn close(&mut self, _: &str) -> bool {
+                panic!("closed another agent's pane")
+            }
+            fn pane_label(&mut self, _: &str) -> Option<String> {
+                Some("builder · 20260101-builder-aaaaaa".into())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        write_routing_log(
+            &root,
+            "2026-01-01T00:00:00Z\tevent=dispatch\ttask=20260101-builder-aaaaaa\tagent=mv-builder-a\tbranch=main\trole=builder\n\
+             2026-01-01T00:01:00Z\tevent=result\ttask=20260101-builder-aaaaaa\tstatus=done\tstate=done\trevisions=0\tpane=w1:p1\n",
+        );
+        let config = load::load_config_str("", &root.join("config.toml")).unwrap();
+        let mut agents = ReusedAgents { listings: 0 };
+        assert_eq!(reclaim_stale_panes(&config, &root, &mut agents), (0, 0));
+        assert_eq!(agents.listings, 3);
     }
 
     /// Card `20261122-b-4ad223`: a recorded, otherwise reclaimable Claude
@@ -18940,6 +19044,271 @@ review_scope = "repo"
             assert_eq!(project_worker_lanes(&project).unwrap(), 1, "{placement}");
         }
         drop(guard);
+    }
+
+    /// A store admitting into `project` ("demo"), its reconcile pass on.
+    fn reconciling_scout_store(
+        config_path: &Path,
+        state_dir: &Path,
+        project: &Path,
+    ) -> RealDispatchStore {
+        let config = load_config(Some(config_path.to_str().unwrap())).unwrap();
+        let account = config.accounts["seat-a"].clone();
+        RealDispatchStore::for_seat(
+            config,
+            state_dir.to_path_buf(),
+            "demo".into(),
+            project.to_path_buf(),
+            Role::Scout,
+            account,
+            "gpt-test".into(),
+            "20261225-scout-bbbbbb".into(),
+            "work".into(),
+            "test".into(),
+            false,
+        )
+    }
+
+    /// Card `20261225-b-e067c8`: another dispatch can take `dispatch.lock`
+    /// while this one's reconcile pass waits on a slow Herdr. Revert: run
+    /// the pass under the lock and the probe finds it held.
+    #[test]
+    fn a_slow_reconcile_listing_does_not_hold_the_fleet_lock() {
+        let herdr_dir = tempfile::tempdir().unwrap();
+        let started = herdr_dir.path().join("started");
+        let release = herdr_dir.path().join("release");
+        // The first listing waits for `release`, for at most 20 seconds.
+        let script = counting_fake_herdr(
+            herdr_dir.path(),
+            &format!(
+                ": > '{}'\n\
+                 tries=0\n\
+                 while [ ! -f '{}' ] && [ \"$tries\" -lt 400 ]; do\n\
+                 sleep 0.05\n\
+                 tries=$((tries + 1))\n\
+                 done\n\
+                 printf '%s' '{{\"result\":{{\"agents\":[]}}}}'",
+                started.display(),
+                release.display(),
+            ),
+            r#"printf '%s' '{"result":{"agents":[]}}'"#,
+        );
+        let guard = StateDirEnvGuard::with_herdr(&script);
+        let repo = tempfile::tempdir().unwrap();
+        let project = std::fs::canonicalize(repo.path()).unwrap();
+        init_git_project(&project);
+        // One running lane fills the fleet, so admission refuses before it
+        // could open a pane.
+        write_routing_log(
+            &project,
+            &format!(
+                "{}\tevent=dispatch\ttask=20261225-scout-aaaaaa\tproject=demo\trole=scout\t\
+                 account=seat-a\tpool=codex:a\tagent=demo-scou-aaaaaa-sa\n",
+                mv_core::time::now_stamp()
+            ),
+        );
+        let cfg = tempfile::tempdir().unwrap();
+        let config_path = write_grant_test_config(
+            cfg.path(),
+            1,
+            &format!(
+                "[projects.demo]\npath = '{}'\n[projects.demo.chains]\nscout = [\"seat-a\"]\n",
+                project.display()
+            ),
+            "",
+        );
+        let mut store = reconciling_scout_store(&config_path, guard._dir.path(), &project);
+
+        let dispatching = std::thread::spawn(move || {
+            runner::reserve_dispatch_at(
+                &mut store,
+                &mut runner::ProcessHerdr,
+                &runner::PanePlacement::Beside("w1:p0".into()),
+                runner::FleetLock::Acquire,
+            )
+            .err()
+            .map(|error| error.to_string())
+        });
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !started.exists() && !dispatching.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let listing_began = started.exists();
+        let lock_was_free = mv_core::lock::acquire(
+            &guard._dir.path().join(FLEET_LOCK_FILENAME),
+            "fleet",
+            Duration::ZERO,
+        )
+        .is_ok();
+        std::fs::write(&release, "").unwrap();
+        let refusal = dispatching.join().unwrap();
+
+        assert!(listing_began, "the pass never listed agents: {refusal:?}");
+        assert!(lock_was_free, "the pass held dispatch.lock");
+        assert!(
+            refusal
+                .as_deref()
+                .is_some_and(|text| text.contains("max_concurrent is 1")),
+            "admission still counts under the lock: {refusal:?}"
+        );
+    }
+
+    /// Card `20261225-b-e067c8`: under the lock, admission makes one listing
+    /// of its own however many projects are configured. Revert: run the
+    /// pass there too and the count grows with them.
+    #[test]
+    fn admission_under_the_fleet_lock_makes_one_listing_whatever_the_project_count() {
+        let herdr_dir = tempfile::tempdir().unwrap();
+        let listing = r#"printf '%s' '{"result":{"agents":[]}}'"#;
+        let script = counting_fake_herdr(herdr_dir.path(), listing, listing);
+        let guard = StateDirEnvGuard::with_herdr(&script);
+        let repo = tempfile::tempdir().unwrap();
+        let project = std::fs::canonicalize(repo.path()).unwrap();
+        init_git_project(&project);
+        let others = tempfile::tempdir().unwrap();
+        let mut projects = format!("[projects.demo]\npath = '{}'\n", project.display());
+        for name in ["other-a", "other-b"] {
+            let root = others.path().join(name);
+            std::fs::create_dir_all(&root).unwrap();
+            projects.push_str(&format!("[projects.{name}]\npath = '{}'\n", root.display()));
+        }
+        let cfg = tempfile::tempdir().unwrap();
+        let config_path = write_grant_test_config(cfg.path(), 10, &projects, "");
+        let mut store = reconciling_scout_store(&config_path, guard._dir.path(), &project);
+        let calls = || -> u32 {
+            std::fs::read_to_string(herdr_dir.path().join("count"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap()
+        };
+
+        store.converge_before_admission().unwrap();
+        let before_lock = calls();
+        assert!(
+            before_lock >= 3,
+            "the pass lists once per project: {before_lock}"
+        );
+        let _lock = store.lock_fleet().unwrap();
+        store.recheck_admission().unwrap();
+        assert_eq!(calls(), before_lock + 1);
+    }
+
+    /// Card `20261225-b-e067c8`: two dispatches into different projects both
+    /// finish their pass while the fleet's only slot is free; the count
+    /// under the lock lets one through. Revert: trust what the pass saw
+    /// instead of recounting and both start.
+    #[test]
+    fn two_dispatchers_past_their_reconcile_pass_cannot_both_take_the_last_seat() {
+        let script = write_fake_herdr_agents("[]");
+        let guard = StateDirEnvGuard::with_herdr(&script);
+        let repos = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(repos.path()).unwrap();
+        let mut projects = String::new();
+        for name in ["one", "two"] {
+            init_git_project(&root.join(name));
+            projects.push_str(&format!(
+                "[projects.{name}]\npath = '{}'\n[projects.{name}.chains]\nscout = [\"seat-a\"]\n",
+                root.join(name).display()
+            ));
+        }
+        let cfg = tempfile::tempdir().unwrap();
+        let config_path = write_grant_test_config(cfg.path(), 1, &projects, "");
+        let stores: Vec<_> = ["one", "two"]
+            .iter()
+            .map(|name| {
+                let mut request =
+                    grant_dispatch_request(&root.join(name), &config_path, "scout", false);
+                request.no_reconcile = false;
+                RealDispatchStore::new(RealEngine.resolve(&request).unwrap(), &request)
+            })
+            .collect();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = stores
+            .into_iter()
+            .map(|mut store| {
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let converged = store.converge_before_admission();
+                    barrier.wait();
+                    converged.unwrap();
+                    let _fleet = store.lock_fleet().unwrap();
+                    if let Err(error) = store.recheck_admission() {
+                        assert!(store.admission_fleet_full.is_some(), "{error}");
+                        return 0_u32;
+                    }
+                    let launch = {
+                        let _project = store.lock_project().unwrap();
+                        store.prepare().unwrap()
+                    };
+                    store.record_dispatch(&launch).unwrap();
+                    1_u32
+                })
+            })
+            .collect();
+        let admitted: u32 = handles.into_iter().map(|h| h.join().unwrap()).sum();
+        assert_eq!(admitted, 1);
+        drop(guard);
+    }
+
+    /// Card `20261225-b-fa2b4b`: `plan` waits out the whole
+    /// `--wait-for-seat-seconds` budget, then the fleet fills again before
+    /// `dispatch`, which must refuse at once. Revert: start `dispatch` from
+    /// `0.0` and it waits the same budget a second time.
+    #[test]
+    fn dispatch_does_not_wait_again_for_seconds_plan_already_waited() {
+        const BUDGET: f64 = 5.0;
+        let herdr_dir = tempfile::tempdir().unwrap();
+        // The first poll's listing and its one retry fail, so the stranded
+        // lane below keeps its slot; every later listing frees it.
+        let script = counting_fake_herdr(
+            herdr_dir.path(),
+            "exit 1",
+            r#"[ "$n" -eq 2 ] && exit 1
+printf '%s' '{"result":{"agents":[]}}'"#,
+        );
+        let _guard = StateDirEnvGuard::with_herdr(&script);
+        let repo = tempfile::tempdir().unwrap();
+        let project = std::fs::canonicalize(repo.path()).unwrap();
+        init_git_project(&project);
+        let lane = |when: &str, id: &str| {
+            format!(
+                "{when}\tevent=dispatch\ttask=20250101-scout-{id}\tproject=demo\trole=scout\t\
+                 account=seat-a\tpool=codex:a\tagent=demo-scou-{id}-sa\n"
+            )
+        };
+        let stranded = lane("2020-01-01T00:00:00+00:00", "aaaaaa");
+        write_routing_log(&project, &stranded);
+        let cfg = tempfile::tempdir().unwrap();
+        let config_path = write_grant_test_config(
+            cfg.path(),
+            1,
+            &format!(
+                "[projects.demo]\npath = '{}'\n[projects.demo.chains]\nscout = [\"seat-a\"]\n",
+                project.display()
+            ),
+            "",
+        );
+        let mut request = grant_dispatch_request(&project, &config_path, "scout", false);
+        request.wait_for_seat = true;
+        request.wait_for_seat_seconds = Some(BUDGET);
+
+        let plan = RealEngine.plan(&request).unwrap();
+        assert!((plan.waited - BUDGET).abs() < 0.01, "{}", plan.waited);
+        let running = lane(&mv_core::time::now_stamp(), "bbbbbb");
+        write_routing_log(&project, &format!("{stranded}{running}"));
+        let started = Instant::now();
+        let refusal = engine_error_text(RealEngine.dispatch(&request, plan).unwrap_err());
+        let waited_again = started.elapsed();
+
+        assert!(
+            refusal.contains("gave up after waiting 5s with --wait-for-seat"),
+            "{refusal}"
+        );
+        assert!(
+            waited_again < Duration::from_secs_f64(BUDGET),
+            "dispatch waited {waited_again:?} on a spent budget"
+        );
     }
 
     /// Critic `20261207-critic-9972a2` gap 1: a matching grant with a lane
