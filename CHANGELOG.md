@@ -9,6 +9,71 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.81] - 2026-12-25
+
+### Fixed
+
+- Sweep: the stale-temp scan no longer stalls on a directory that was deleted
+  or that `du` cannot read. Sizes already measured carry over to the next
+  sweep, and a partial scan nobody continued for a day starts over.
+- Sweep: the 30-minute grace before a runtime-capped lane is recorded `failed`
+  now starts when the cap prompt is sent, and the recorded text gives the
+  minutes since that prompt.
+- Board: rendering no longer counts as one of the two passes that confirm a
+  stuck lane, and no longer writes to the project's `.multiverse/`. The board
+  shows `stuck:` once two sweeps have confirmed it.
+- Dispatch: a review is refused, rather than sent with an empty diff, when
+  `--commits` names an unknown commit or git cannot produce the diff. The
+  user's own external diff tool and colour settings no longer apply, and a
+  file name that looks like a pathspec is no longer left out.
+- Dispatch: `--wait-for-seat` checks the `--prefer` seat and the reviewer
+  inputs before it waits for capacity as well as after.
+- Local seats: the health check tries every address the host resolves to, and
+  its total time and response size are bounded.
+- Host sleep: a log over 20,000 lines keeps its newest lines, and a sleep
+  report that could not be queued is reported again by the next sweep.
+- Dispatch queue: a ticket that cannot be removed is a warning, and an error
+  after tickets were started no longer hides them from the drain's report.
+- `projects rename` warns when the Herdr fleet cannot be listed, so its
+  workspace and live agents keep their old names.
+- Tasks: `tasks`, `sweep`, `board` and `status` no longer ignore a finished
+  task's status file when the host clock stepped back by more than two
+  seconds during the run, and `sweep` no longer records such a task as
+  `failed`. Dispatch now writes a random `launch-id` file into each new task
+  directory and records it as `launch_id=` on the `event=dispatch` line. A
+  status beside a matching id counts whatever its timestamp. Tasks without an
+  id are read as before.
+- CLI: `new` on a registered project that already has commits no longer
+  writes a `.gitignore` into it, and a dispatch started from the queue now
+  warns when linking its backlog card fails, as a live dispatch does.
+- Plugin: `bootstrap-plugin.sh` limits how long a download may hang, reports
+  the download error instead of blaming the platform, and installs the binary
+  cargo reports when a custom target directory is set. The reclaim preview
+  continues past a failing project and exits nonzero at the end.
+  `reconcile-event.sh` replaces a stale lock exactly once, and deletes stamps
+  more than a day old.
+- `scripts/github-direct/install.sh` refuses a `core.hooksPath` that comes
+  from outside the repository's own config, where the hook would have blocked
+  pushes from unrelated repositories.
+- CI: runs on `main` are no longer cancelled by the next push, `cargo-deny` is
+  a pinned, checksum-verified download, and it also checks the two lockfiles
+  outside the workspace.
+- Conformance: `run_all.py` runs the history runner's own tests and checks the
+  `seed-check` lockfile, which was stale and is refreshed. Fixture
+  repositories ignore the developer's git config.
+- Dispatch: `dispatch --wait` no longer ignores the agent's status file when
+  the host clock steps backwards during the run. Any status in the task
+  directory the run created now counts as that run's, whatever its
+  timestamp. If that directory has been replaced, an older status is still
+  ignored.
+- Tasks: listing tasks no longer counts a limit banner again each time it
+  sees the same idle pane. Looking at `tasks` used to push the pool's reset
+  back, climb the Codex retry ladder, undo a manual reset, and add another
+  evidence file and `event=limit` line. A new banner, or a relaunched pane,
+  still fences the pool.
+- Breaker: every reader of a pool's state now takes its decision from one
+  shared function, so a listing and dispatch cannot disagree about a fence.
+
 ## [0.1.80] - 2026-12-25
 
 ### Changed
