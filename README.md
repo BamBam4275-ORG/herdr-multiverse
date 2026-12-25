@@ -436,7 +436,8 @@ shape.
   it can still inherit environment variables and reach any repository,
   process, or network resource available to your user. Configured
   `[accounts.<name>.usage]` HTTP providers accept only `auth_env` or
-  owner-only `auth_file` references (never inline secrets) and pass bearer
+  owner-only `auth_file` references (never inline secrets), refuse to send
+  them over plain `http://` except to this machine, and pass bearer
   tokens only on `curl`'s stdin, never on argv or in logs.
 - Read-only actions (`multiverse-doctor`, `multiverse-board`, status
   inspection) only inspect config, task records, and pane state.

@@ -1421,7 +1421,7 @@ fn deep_prune_keep_reason(path: &Path) -> Option<&'static str> {
         return None;
     }
     let name = path.file_name()?.to_string_lossy();
-    if matches!(name.as_ref(), "brief.md" | "result.md" | "status") {
+    if name == "status" || name.ends_with(".md") {
         Some("task audit record")
     } else if name.ends_with(".log") {
         Some("log file")
@@ -2782,8 +2782,9 @@ fn free_orphaned_build_dir(
 }
 
 impl Worktrees {
-    /// Sweep finished tasks older than two days, preserving audit records,
-    /// `*.log` files and UTF-8 text files of at most 8192 bytes. A task's and
+    /// Sweep finished tasks older than two days, preserving audit records
+    /// (`status` and every `*.md` file, of any size), `*.log` files and other
+    /// UTF-8 text files of at most 8192 bytes. A task's and
     /// project scratch's age is its newest descendant's, since editing a file
     /// in place leaves its directory's time alone; finished, clean lanes'
     /// named scratch caches are eligible immediately. Preview only reports.
@@ -8321,6 +8322,32 @@ pub(crate) mod tests {
         assert!(out.ends_with(&format!(
             "\ndeep cleanup: freed {expected} bytes in 3 path(s)\n"
         )));
+    }
+
+    /// Finding A32: a task's Markdown files are its audit record, so none is
+    /// swept for its size or encoding. Other text keeps the 8192-byte limit.
+    #[test]
+    fn deep_prune_keeps_every_task_markdown_file_of_any_size() {
+        let repo = TempRepo::new();
+        let task = deep_task(&repo.0, "finished", "done\n", true);
+        fs::write(task.join("findings.md"), vec![b'a'; 100_000]).unwrap();
+        fs::write(task.join("latin1.md"), vec![0xe9; 8193]).unwrap();
+        fs::write(task.join("findings.md.bin"), [0xff]).unwrap();
+        fs::create_dir(task.join("directory.md")).unwrap();
+        deep_old_tree(&task);
+        let mut out = Vec::new();
+        repo.store().deep_prune(&[], false, &mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        for (name, size) in [("findings.md", 100_000u64), ("latin1.md", 8193)] {
+            assert_eq!(fs::metadata(task.join(name)).unwrap().len(), size);
+            assert!(
+                out.contains(&format!("{name} ({size} bytes) — task audit record")),
+                "{out}"
+            );
+        }
+        for name in ["findings.md.bin", "directory.md", "large.txt"] {
+            assert!(!task.join(name).exists(), "retained {name}");
+        }
     }
 
     /// Finding A32: editing a file in place leaves its directory's time

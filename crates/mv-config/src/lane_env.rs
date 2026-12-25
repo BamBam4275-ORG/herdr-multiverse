@@ -37,7 +37,13 @@ fn reserved(key: &str) -> bool {
             | "CLAUDE_CONFIG_DIR"
             | "GROK_HOME"
             | "ANTIGRAVITY_HOME"
-    ) || ["MULTIVERSE_", "HERDR_", "DYLD_", "LD_"]
+            // Each names code that a shell, Node or Python loads at startup.
+            | "BASH_ENV"
+            | "ENV"
+            | "ZDOTDIR"
+            | "NODE_OPTIONS"
+            | "PYTHONPATH"
+    ) || ["MULTIVERSE_", "HERDR_", "DYLD_", "LD_", "GIT_"]
         .iter()
         .any(|prefix| key.starts_with(prefix))
 }
@@ -202,6 +208,33 @@ mod tests {
             "LD_TEST",
         ] {
             check(format!("{key}={CANARY}\n").as_bytes(), 0o600, false).unwrap_err();
+        }
+    }
+
+    /// Finding A22: these make a shell, Node, Python or git run or load
+    /// something else, so a lane env file must not set them.
+    #[test]
+    fn rejects_startup_loader_and_git_keys_but_not_similar_names() {
+        for key in [
+            "BASH_ENV",
+            "ENV",
+            "ZDOTDIR",
+            "NODE_OPTIONS",
+            "PYTHONPATH",
+            "GIT_DIR",
+            "GIT_SSH_COMMAND",
+            "GIT_CONFIG_COUNT",
+        ] {
+            let error = check(format!("OK=1\n{key}={CANARY}\n").as_bytes(), 0o600, false)
+                .unwrap_err()
+                .to_string();
+            assert!(error.ends_with("line 2: reserved key"), "{key}: {error}");
+        }
+        for key in ["ENVIRONMENT", "NODE_ENV", "PYTHONUTF8", "GITHUB_ORG", "GIT"] {
+            assert_eq!(
+                check(format!("{key}={CANARY}\n").as_bytes(), 0o600, false).unwrap(),
+                [key]
+            );
         }
     }
 

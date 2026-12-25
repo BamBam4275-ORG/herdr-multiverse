@@ -249,7 +249,9 @@ An account table may declare `[accounts.<name>.usage]` (validated by
   Optional bearer auth uses either `auth_env` (environment variable name)
   or `auth_file` (absolute path to an owner-only regular file,
   `mode & 0o077 == 0`, checked at config load and re-checked on the opened
-  file at refresh time); the two are mutually exclusive. The
+  file at refresh time); the two are mutually exclusive. Either one needs
+  an `https://` `url`: over plain `http://` the config fails to load
+  (exit 3), unless the host is `127.0.0.1`, `::1`, or `localhost`. The
   `Authorization: Bearer <token>` header is passed **only** on `curl`'s
   stdin (`--header @-`), never on argv, and `auth_env` is removed from
   `curl`'s environment.

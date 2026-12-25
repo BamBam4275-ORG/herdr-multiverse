@@ -665,3 +665,48 @@ fn shared_pool_provider_and_builtin_seats_agree_across_check_and_accounts_in_bot
         );
     }
 }
+
+/// Finding A18: a usage provider that would send its token over plain http to
+/// another host is a config error (exit 3) naming the key and the fix. The
+/// same provider pointed at this machine loads.
+#[test]
+fn provider_auth_over_plain_http_exits_3_unless_the_host_is_loopback() {
+    let sandbox = Sandbox::new();
+    let path = sandbox.root.join("config/config.toml");
+    let base = fs::read_to_string(&path).unwrap();
+    for (url, code) in [
+        ("http://example.invalid/capacity", 3),
+        ("http://127.0.0.1:1/capacity", 0),
+    ] {
+        fs::write(
+            &path,
+            format!(
+                "{base}\n\
+                 [accounts.http_env]\n\
+                 kind = \"local\"\n\
+                 short = \"he\"\n\
+                 config_dir_var = \"LOCAL_HOME\"\n\
+                 config_dir = \"/tmp\"\n\
+                 pool = \"http:env\"\n\
+                 [accounts.http_env.usage]\n\
+                 kind = \"http-json\"\n\
+                 url = \"{url}\"\n\
+                 auth_env = \"TEST_MV_DIAG_TOKEN\"\n\
+                 [accounts.http_env.usage.map]\n\
+                 pct_left = \"/left\"\n\
+                 scale = \"percent\"\n"
+            ),
+        )
+        .unwrap();
+        let output = sandbox.cli(&["accounts"]);
+        assert_code(&output, code);
+        if code == 3 {
+            let error = stderr(&output);
+            assert!(
+                error.contains("accounts.http_env.usage: \"auth_env\"")
+                    && error.contains("use https://"),
+                "{error}"
+            );
+        }
+    }
+}

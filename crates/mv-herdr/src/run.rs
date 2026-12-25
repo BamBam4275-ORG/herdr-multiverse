@@ -1449,7 +1449,7 @@ printf 'warning: optional feature unavailable\n' >&2"#,
     #[test]
     fn read_bounded_keeps_exactly_the_newest_bytes_across_many_reads() {
         let cap = 10_000;
-        for len in [9_999, 10_000, 10_001, 19_999, 20_000, 20_001, 100_003] {
+        for len in [9_999usize, 10_000, 10_001, 19_999, 20_000, 20_001, 100_003] {
             let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
             let mut cursor = std::io::Cursor::new(&data);
             let out = read_bounded(&mut cursor, cap);

@@ -735,6 +735,23 @@ fn valid_usage_url(url: &str) -> bool {
                 .is_some_and(|p| p.parse::<u16>().is_ok_and(|port| port > 0)))
 }
 
+/// Whether `url` is plain `http://` to a host other than this machine, where
+/// a bearer token would cross the network unencrypted.
+fn plain_http_beyond_loopback(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?']).next().unwrap_or_default();
+    if let Some(ipv6) = authority.strip_prefix('[') {
+        let host = ipv6.split(']').next().unwrap_or_default();
+        return !host
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    }
+    let host = authority.split(':').next().unwrap_or_default();
+    host != "127.0.0.1" && !host.eq_ignore_ascii_case("localhost")
+}
+
 /// Maximum allowed `[accounts.<name>.usage] timeout_ms` (20 seconds).
 pub const MAX_USAGE_PROVIDER_TIMEOUT_MS: u32 = 20_000;
 
@@ -749,6 +766,24 @@ fn parse_usage_provider(value: &Value, account_scope: &str) -> Result<UsageProvi
         if !valid {
             return Err(ConfigError::new(format!(
                 "{scope}: \"timeout_ms\" must be an integer in 1..={MAX_USAGE_PROVIDER_TIMEOUT_MS}"
+            )));
+        }
+    }
+    // Checked here so the message can name the key and the fix, which the
+    // fixed error below would hide.
+    if let Some(table) = value.as_table() {
+        let auth_key = ["auth_env", "auth_file"]
+            .into_iter()
+            .find(|key| table.contains_key(*key));
+        let plain_http = table
+            .get("url")
+            .and_then(Value::as_str)
+            .is_some_and(plain_http_beyond_loopback);
+        if let (Some(key), true) = (auth_key, plain_http) {
+            return Err(ConfigError::new(format!(
+                "{scope}: \"{key}\" would send its token unencrypted over a plain http:// \
+                 \"url\"; use https:// (plain http:// with auth is allowed only for \
+                 127.0.0.1, ::1 and localhost)"
             )));
         }
     }
@@ -3833,6 +3868,53 @@ scale = "percent"
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         let parsed = usage_config(&config).unwrap();
         assert!(!format!("{parsed:?}").contains("credential-canary"));
+    }
+
+    /// Finding A18: a bearer token goes over plain http only to this machine.
+    #[test]
+    fn usage_http_auth_over_plain_http_is_refused_unless_the_host_is_loopback() {
+        let config = |url: &str, auth: &str| {
+            usage_config(&format!(
+                "kind = \"http-json\"\nurl = \"{url}\"\n{auth}\n[map]\n\
+                 pct_left = \"/left\"\nscale = \"percent\""
+            ))
+        };
+        // Never opened: config load only stats a token file, and tolerates a
+        // missing one.
+        for (key, auth) in [
+            ("auth_env", "auth_env = \"TOKEN\""),
+            ("auth_file", "auth_file = \"/does-not-exist/token\""),
+        ] {
+            for url in [
+                "http://host-canary.invalid/capacity",
+                "http://host-canary.invalid:8080",
+                "http://192.0.2.1/capacity",
+                "http://127.0.0.2/capacity",
+                "http://localhost.host-canary.invalid/",
+                "http://127.0.0.1.host-canary.invalid/",
+                "http://[2001:db8::1]:8080/capacity",
+            ] {
+                let error = config(url, auth).unwrap_err().to_string();
+                assert!(
+                    error.contains(&format!("accounts.sample.usage: \"{key}\"")),
+                    "{url}: {error}"
+                );
+                assert!(error.contains("use https://"), "{url}: {error}");
+                assert!(!error.contains("canary"), "{url}: {error}");
+            }
+            for url in [
+                "https://host-canary.invalid/capacity",
+                "http://127.0.0.1/capacity",
+                "http://127.0.0.1:8080?q=1",
+                "http://[::1]:8080/capacity",
+                "http://localhost",
+                "http://LOCALHOST:8080/capacity",
+            ] {
+                assert!(config(url, auth).is_ok(), "{url} with {key}");
+            }
+        }
+        // Without auth there is no token to expose.
+        assert!(config("http://host-canary.invalid/capacity", "").is_ok());
     }
 
     #[test]
