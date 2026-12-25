@@ -1579,6 +1579,10 @@ impl<A: AgentPanes> AgentPanes for ObservedAgents<'_, A> {
     fn pane_label(&mut self, pane_id: &str) -> Option<String> {
         self.agents.pane_label(pane_id)
     }
+
+    fn open_panes(&mut self) -> Option<Vec<mv_state::tasks::OpenPane>> {
+        self.agents.open_panes()
+    }
 }
 
 /// Fail with exit 1 naming `root`'s routing log when it exists but cannot
@@ -1824,6 +1828,11 @@ fn close_stranded_and_report(
 /// candidates are filtered here, by the same
 /// [`super::dispatch::reclaim_shell_check`] the pre-dispatch reclaim uses.
 /// `config` of `None` (no loadable config) skips the check.
+///
+/// Task `20261225-builder-d41830`: a lane recorded failed-to-start whose
+/// pane is still open is listed on its own, after the rest
+/// ([`failed_starts_and_report`]). It is taken out of the two lists above:
+/// with no agent in its pane it would read there as already gone.
 fn reclaimable_and_report(
     root: &Path,
     args: &ArgMatches,
@@ -1837,12 +1846,23 @@ fn reclaimable_and_report(
         return;
     }
     let apply = args.get_flag("yes") && !read_only_mode(args) && task_filter.is_none();
+    let failed_starts = mv_state::tasks::failed_start_panes(root, agents);
+    let failed_starts_unknown = failed_starts.is_none();
+    let mut failed_starts = failed_starts.unwrap_or_default();
     let mut observed = ObservedAgents::new(agents, live);
     let (mut candidates, mut stale) = mv_state::tasks::reclaimable_panes(root, &mut observed);
+    let is_failed_start = |task: &mv_state::tasks::ReclaimCandidate| {
+        failed_starts
+            .iter()
+            .any(|failed| failed.candidate.task_id == task.task_id)
+    };
+    candidates.retain(|task| !is_failed_start(task));
+    stale.retain(|task| !is_failed_start(task));
     if let Some(task_id) = task_filter {
         candidates.retain(|task| task.task_id == task_id);
         stale.retain(|task| task.task_id == task_id);
-        if candidates.is_empty() {
+        failed_starts.retain(|failed| failed.candidate.task_id == task_id);
+        if candidates.is_empty() && failed_starts.is_empty() {
             println!("  reclaimable: no (not a close candidate)");
         }
     }
@@ -1851,7 +1871,7 @@ fn reclaimable_and_report(
     // leftovers once its pane closes (or, without `--yes`, previewed), so
     // the task snapshot is needed whenever there is any candidate or stale
     // entry at all.
-    let lane_tasks = if !candidates.is_empty() || !stale.is_empty() {
+    let lane_tasks = if !candidates.is_empty() || !stale.is_empty() || !failed_starts.is_empty() {
         match mv_state::tasks::sweep_tasks_checked(root) {
             Ok(tasks) => tasks,
             Err(error) => {
@@ -1881,25 +1901,13 @@ fn reclaimable_and_report(
     } else {
         None
     };
-    let ancestors = if !candidates.is_empty() || !stale.is_empty() {
+    let ancestors = if !candidates.is_empty() || !stale.is_empty() || !failed_starts.is_empty() {
         mv_engine::dockerreport::own_ancestor_pids()
     } else {
         Vec::new()
     };
     for (candidate, shell_check) in candidates.iter().zip(&shell_checks) {
-        let kept_because = match shell_check {
-            ReclaimShellCheck::Clear => None,
-            ReclaimShellCheck::WaitingOnShell => {
-                Some("waiting-on-shell: a background shell is still running")
-            }
-            ReclaimShellCheck::WaitingOnTask => {
-                Some("waiting-on-task: a background task is still running")
-            }
-            ReclaimShellCheck::Unreadable => {
-                Some("pane could not be read to rule out running background work")
-            }
-        };
-        if let Some(reason) = kept_because {
+        if let Some(reason) = shell_kept_because(*shell_check) {
             println!(
                 "  kept {} ({}, agent={}, pane={}) — {reason}",
                 sanitize_field(&candidate.task_id),
@@ -1971,6 +1979,122 @@ fn reclaimable_and_report(
             }
         }
     }
+
+    if failed_starts_unknown {
+        println!("  failed-to-start panes: unknown (Herdr pane listing unavailable)");
+    }
+    failed_starts_and_report(
+        root,
+        &failed_starts,
+        &lane_tasks,
+        &ancestors,
+        agents,
+        config,
+        apply,
+    );
+}
+
+/// Why a pane [`super::dispatch::reclaim_shell_check`] did not clear is kept.
+fn shell_kept_because(check: ReclaimShellCheck) -> Option<&'static str> {
+    match check {
+        ReclaimShellCheck::Clear => None,
+        ReclaimShellCheck::WaitingOnShell => {
+            Some("waiting-on-shell: a background shell is still running")
+        }
+        ReclaimShellCheck::WaitingOnTask => {
+            Some("waiting-on-task: a background task is still running")
+        }
+        ReclaimShellCheck::Unreadable => {
+            Some("pane could not be read to rule out running background work")
+        }
+    }
+}
+
+/// `--reclaimable`'s failed-to-start list: each lane recorded that way whose
+/// pane is still open, and with `apply` the close of every one that nothing
+/// alive needs. Just before each close the lane, its pane and the agent in
+/// it are read again, and just after it Herdr is asked whether the pane is
+/// gone. A pane with an agent in it gets the same background-work check as
+/// any other candidate; one with none has no such work to find.
+fn failed_starts_and_report(
+    root: &Path,
+    failed_starts: &[mv_state::tasks::FailedStartPane],
+    lane_tasks: &[SweepTask],
+    ancestors: &[u32],
+    agents: &mut impl AgentPanes,
+    config: Option<&mv_config::load::Config>,
+    apply: bool,
+) {
+    if failed_starts.is_empty() {
+        return;
+    }
+    println!("  failed to start, pane still open:");
+    let mut closable = 0;
+    for failed in failed_starts {
+        let candidate = &failed.candidate;
+        let kept_because = failed.keep.or_else(|| {
+            let config = config.filter(|_| failed.occupied)?;
+            shell_kept_because(super::dispatch::reclaim_shell_check(
+                config, lane_tasks, candidate, agents,
+            ))
+        });
+        let (verb, detail) = if let Some(reason) = kept_because {
+            ("kept", format!(" — {reason}"))
+        } else {
+            closable += 1;
+            if apply {
+                close_failed_start(root, candidate, agents)
+            } else {
+                ("would close", String::new())
+            }
+        };
+        println!(
+            "    {verb} {} ({}, agent={}, pane={}){detail}",
+            sanitize_field(&candidate.task_id),
+            sanitize_field(&display_role(&candidate.role)),
+            python_repr(candidate.agent.as_deref().unwrap_or("")),
+            python_repr(&candidate.pane)
+        );
+        if matches!(verb, "closed" | "would close") {
+            for note in reap_lane_notes(root, lane_tasks, &candidate.task_id, ancestors) {
+                println!("  {note}", note = sanitize_field(&note));
+            }
+        }
+    }
+    if closable > 0 && !apply {
+        println!("  dry run: nothing was closed. Add --yes to close these panes.");
+    }
+}
+
+/// Close one failed start's pane, if a fresh read still says it can be, and
+/// return the verb and detail to print.
+fn close_failed_start(
+    root: &Path,
+    candidate: &mv_state::tasks::ReclaimCandidate,
+    agents: &mut impl AgentPanes,
+) -> (&'static str, String) {
+    let still_closable = mv_state::tasks::failed_start_panes(root, agents).is_some_and(|fresh| {
+        fresh.iter().any(|failed| {
+            failed.candidate.task_id == candidate.task_id
+                && failed.candidate.pane == candidate.pane
+                && failed.keep.is_none()
+        })
+    });
+    if !still_closable {
+        return (
+            "NOT closed",
+            " — a second look could not confirm it is safe to close".to_string(),
+        );
+    }
+    if !agents.close(&candidate.pane) {
+        return ("NOT closed", " — Herdr refused the close".to_string());
+    }
+    let detail = match agents.open_panes() {
+        Some(open) if open.iter().all(|pane| pane.pane_id != candidate.pane) => ", confirmed gone",
+        Some(_) => ", but Herdr still lists the pane",
+        None => ", but could not confirm it is gone",
+    };
+    ("closed", detail.to_string())
 }
 
 /// `candidate`'s own lane's lingering host processes: leftover listing
@@ -3102,7 +3226,20 @@ mod tests {
         }
         fn close(&mut self, pane_id: &str) -> bool {
             self.panes.retain(|agent| agent.pane_id != pane_id);
+            self.labels.remove(pane_id);
             true
+        }
+        /// A labelled pane is open, with or without an agent in `panes`.
+        fn open_panes(&mut self) -> Option<Vec<mv_state::tasks::OpenPane>> {
+            Some(
+                self.labels
+                    .iter()
+                    .map(|(pane_id, label)| mv_state::tasks::OpenPane {
+                        pane_id: pane_id.clone(),
+                        label: Some(label.clone()),
+                    })
+                    .collect(),
+            )
         }
         fn list_checked(&mut self) -> Option<Vec<LiveAgentStatus>> {
             self.probes += 1;
@@ -4320,6 +4457,60 @@ mod tests {
             }],
             "a dry run must never close a pane"
         );
+    }
+
+    /// Task `20261225-builder-d41830`: a failed start's pane with no agent
+    /// in it is still open, so it is closed with `--yes`, never recorded as
+    /// a stale pane. One whose agent is working is left alone.
+    #[test]
+    fn reclaimable_closes_an_open_failed_start_pane_only_with_yes() {
+        // Revert mutation: drop the `failed_start_panes` call in
+        // `reclaimable_and_report`.
+        const TASK: &str = "20261220-scout-aaaaaa";
+        let cases: [(&[&str], bool, bool); 4] = [
+            (&["--yes"], false, true),
+            (&[], false, false),
+            (&["--yes", "--read-only"], false, false),
+            (&["--yes"], true, false),
+        ];
+        for (flags, working, closes) in cases {
+            let dir = mv_core::test_support::private_tempdir();
+            let root = dir.path();
+            let log = mv_state::log::ProjectLog::new(root);
+            for line in [
+                format!("event=dispatch\ttask={TASK}\trole=scout\tagent=demo-scou-gk"),
+                format!("event=pane\ttask={TASK}\tpane=w1:p1"),
+                format!(
+                    "event=result\ttask={TASK}\tstatus=failed\tstate=failed-to-start\t\
+                     revisions=0\tpane=w1:p1\treason=never-started"
+                ),
+            ] {
+                log.append(&format!("2026-12-20T00:00:00+00:00\t{line}"))
+                    .unwrap();
+            }
+            let before = std::fs::read(log.path()).unwrap();
+            let mut agents = FakeAgents::new(&[]).with_label("w1:p1", &format!("scout {TASK}"));
+            if working {
+                agents.panes.push(LiveAgentStatus {
+                    pane_id: "w1:p1".to_string(),
+                    name: Some("demo-scou-gk".to_string()),
+                    status: Some(AgentState::Working),
+                });
+            }
+            let mut argv = vec!["tasks", "--no-reconcile", "--reclaimable"];
+            argv.extend(flags);
+            assert!(list(root, None, &matches(&argv), &mut agents, None).is_ok());
+            assert_eq!(
+                agents.labels.is_empty(),
+                closes,
+                "{flags:?}, working: {working}"
+            );
+            assert_eq!(
+                std::fs::read(log.path()).unwrap(),
+                before,
+                "{flags:?}: no stale-pane line for a pane that is open"
+            );
+        }
     }
 
     #[test]

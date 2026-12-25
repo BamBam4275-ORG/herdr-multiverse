@@ -91,6 +91,59 @@ fn reclaimable_prints_would_close_for_a_live_pane_whose_label_still_names_its_ta
     );
 }
 
+/// Task `20261225-builder-d41830`: a lane recorded failed-to-start whose
+/// pane is still open, with no agent in it, is listed by `--reclaimable` and
+/// closed by `--yes`, through the real `pane list` and `pane close`.
+#[test]
+fn reclaimable_lists_and_closes_an_agentless_failed_start_pane() {
+    let sandbox = Sandbox::new();
+    let task_id = seed_live_labelled_builder_task(&sandbox);
+    let log_path = sandbox.project.join(".multiverse/routing.log");
+    let log = fs::read_to_string(&log_path).unwrap();
+    let log: String = log
+        .lines()
+        .filter(|line| !line.contains("event=started"))
+        .map(|line| {
+            let line = line.replace(
+                "status=done\tstate=done\trevisions=0",
+                "status=failed\tstate=failed-to-start\trevisions=0\tpane=PANE",
+            );
+            format!("{line}\n")
+        })
+        .collect();
+    let state_path = sandbox.root.join("fake-herdr.json");
+    let mut fake: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    let agents = fake["agents"].as_array_mut().unwrap();
+    let index = agents
+        .iter()
+        .position(|agent| agent["name"] == "x-build-cl")
+        .unwrap();
+    let pane = agents.remove(index)["pane_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    fs::write(&state_path, serde_json::to_vec(&fake).unwrap()).unwrap();
+    fs::write(&log_path, log.replace("PANE", &pane)).unwrap();
+
+    let reclaim = ["tasks", "sandbox", "--no-reconcile", "--reclaimable"];
+    let preview = sandbox.cli(&reclaim);
+    assert_code(&preview, 0);
+    let text = stdout(&preview);
+    assert!(text.contains("failed to start, pane still open:"), "{text}");
+    assert!(text.contains(&format!("would close {task_id} ")), "{text}");
+    assert!(!text.contains("stale bookkeeping"), "{text}");
+    assert!(stdout(&sandbox.herdr(&["pane", "list"])).contains(&task_id));
+
+    let mut apply = reclaim.to_vec();
+    apply.push("--yes");
+    let closed = sandbox.cli(&apply);
+    assert_code(&closed, 0);
+    let text = stdout(&closed);
+    assert!(text.contains(&format!("closed {task_id} ")), "{text}");
+    assert!(text.contains(", confirmed gone"), "{text}");
+    assert!(!stdout(&sandbox.herdr(&["pane", "list"])).contains(&task_id));
+}
+
 /// Card 20261204-b-c175d7: a recorded outcome is not permission to close
 /// a pane still running its own background work, even when Herdr says done.
 #[test]

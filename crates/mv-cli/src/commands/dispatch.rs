@@ -9253,6 +9253,10 @@ impl DispatchStore for RealDispatchStore {
     fn warn(&mut self, message: &str) {
         eprintln!("warning: {message}");
     }
+
+    fn note(&mut self, message: &str) {
+        eprintln!("{message}");
+    }
 }
 
 /// What one `lane_setup` command did: its exit status, or `None` when it

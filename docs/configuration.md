@@ -2615,6 +2615,39 @@ field (`failed_to_start_reason`):
 - `blank-after-prompt` — the pane went blank after the prompt was typed
 - `start-error` — every other start failure
 
+**A failed start's pane is closed.** Once a dispatch is recorded
+`failed-to-start` and its screen is saved, that pane is closed. The screen is
+in `failed-start-pane.txt` in the task directory, or in the evidence file
+above. If the dispatch opened a workspace for the pane, the workspace closes
+with it, unless another pane has been opened there since. The dispatch then
+asks Herdr whether the pane is gone and prints
+`closed failed-to-start pane <pane>, confirmed gone` with the path of the
+saved screen (`close_failed_start_pane` in `crates/mv-engine/src/runner.rs`).
+
+The pane is left open, with a warning that says why, when:
+
+- its agent is alive and on this task's brief. This is the same match that
+  lets `tasks`, `sweep` and dispatch adopt a failed start as running: the
+  task's own agent name in its own pane, either working or with a status file
+  in the task directory that carries this run's launch id
+- its agent is blocked and the brief had already been sent
+- another agent is in the pane, or the pane's label does not name the task
+- no screen could be saved, the outcome could not be recorded, or Herdr could
+  not list its panes or agents
+
+A dialog other than a still-up trust dialog, such as a login or usage-limit
+prompt shown before the brief is sent, is recorded `failed-to-start`, so its
+pane closes too. A pane still on a trust dialog is not recorded, and a
+failed `lane_setup` is recorded `lane-setup-failed`: both stay open.
+
+`tasks --reclaimable` lists every failed-to-start lane whose pane is still
+open, under `failed to start, pane still open:`, including lanes from before
+panes were closed this way. Each is printed as `would close`, or as `kept`
+with the reason. `--yes` checks each one again, closes it and prints
+`confirmed gone`. An agent still in the pane must also be idle or done, with
+no uncommitted work in its lane. An older pane with no agent in it is closed
+only this way, never by `sweep` or by the reclaim pass a dispatch runs first.
+
 **Breaker evidence.** When a limit banner fences a pool, or `sweep` marks
 a lane failed over a lost connection or a vendor error, the redacted pane
 text is saved as `.multiverse/evidence/<time>-<pool>+<task>+<n>.txt`
@@ -2644,7 +2677,8 @@ like this:
    a command-routed seat that Herdr never detected reuses it.
 
 If the second pane never starts either, the dispatch is recorded
-`failed-to-start` with `reason=never-started` and that pane is kept.
+`failed-to-start` with `reason=never-started`, and that pane is closed like
+any other failed start's.
 A command-routed seat that Herdr never detects (`Herdr never detected
 an agent`) is this same class: one retry in a fresh pane. A trust
 dialog or other dialog, an agent that was detected but stayed busy, a
