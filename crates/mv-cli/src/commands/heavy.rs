@@ -36,14 +36,14 @@ const REMOTE_KILL_GRACE: Duration = Duration::from_secs(5);
 /// before they are stopped. The slot is held meanwhile.
 const SUITE_DRAIN_GRACE: Duration = Duration::from_secs(30);
 
-struct SignalFlags {
+pub(super) struct SignalFlags {
     sigint: Arc<AtomicBool>,
     sigterm: Arc<AtomicBool>,
     ids: [signal_hook::SigId; 2],
 }
 
 impl SignalFlags {
-    fn install() -> std::io::Result<Self> {
+    pub(super) fn install() -> std::io::Result<Self> {
         let sigint = Arc::new(AtomicBool::new(false));
         let sigterm = Arc::new(AtomicBool::new(false));
         let int_id = signal_hook::flag::register(SIGINT, Arc::clone(&sigint))?;
@@ -61,7 +61,7 @@ impl SignalFlags {
         })
     }
 
-    fn take(&self) -> Option<Signal> {
+    pub(super) fn take(&self) -> Option<Signal> {
         if self.sigterm.swap(false, Ordering::SeqCst) {
             Some(Signal::TERM)
         } else if self.sigint.swap(false, Ordering::SeqCst) {
