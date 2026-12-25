@@ -861,7 +861,7 @@ Rust about: Queue or flush operator notifications
 |---|---|---|---|
 | `--episode-key` | KEY | KEY |  |
 | `--episode-state` | PATH | PATH | JSON episode file; only used together with `--episode-key`. |
-| `--flush` | flag | flag |  |
+| `--flush` | flag | flag | Rust-only bounds: records over 24 hours old are sent as one summary and logged to `notify-digested.jsonl`, and replays count against the fleet hourly cap. |
 | `--message` | MESSAGE | TEXT |  |
 | `--priority` | VAL {default, high, low, urgent} | PRIORITY |  |
 | `--project` | NAME | PROJECT |  |
