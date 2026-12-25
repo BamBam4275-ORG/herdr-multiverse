@@ -9,7 +9,18 @@ if [ -z "$projects" ]; then
     echo "reclaim-preview: no projects configured"
     exit 0
 fi
-printf '%s\n' "$projects" | while IFS= read -r project; do
-    printf '\nReclaim preview: %s\n' "$project"
-    "$SCRIPT_DIR/plugin-action.sh" tasks --read-only --reclaimable -- "$project"
-done
+# One failing project must not hide the rest: finish the list, then exit with
+# the first failure. The braces keep `status` in the pipeline's subshell.
+printf '%s\n' "$projects" | {
+    status=0
+    while IFS= read -r project; do
+        printf '\nReclaim preview: %s\n' "$project"
+        code=0
+        "$SCRIPT_DIR/plugin-action.sh" tasks --read-only --reclaimable -- "$project" || code=$?
+        if [ "$code" -ne 0 ]; then
+            echo "reclaim-preview: $project failed (exit $code)" >&2
+            [ "$status" -ne 0 ] || status=$code
+        fi
+    done
+    exit "$status"
+}

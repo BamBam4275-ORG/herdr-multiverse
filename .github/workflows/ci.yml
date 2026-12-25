@@ -9,8 +9,11 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request replaces its older run. Every other run gets a
+# group of its own: in a shared one GitHub also drops a queued run when a newer
+# one arrives, so some commits on main would never finish CI.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
 
 env:
@@ -196,15 +199,33 @@ jobs:
         with:
           toolchain: "1.99.1"
       - name: Install cargo-deny
+        env:
+          DENY_VERSION: "0.20.2"
+          # Computed from a direct download and cross-checked against the
+          # release's own .sha256 file. Update it together with the version.
+          DENY_LINUX_X64_SHA256: 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
         run: |
           set -eu
-          if cargo deny --version 2>/dev/null | grep -qx 'cargo-deny 0.20.2'; then
-            echo "cargo-deny 0.20.2 already present"
+          if cargo deny --version 2>/dev/null | grep -qx "cargo-deny $DENY_VERSION"; then
+            echo "cargo-deny $DENY_VERSION already present"
           else
-            cargo install --locked --force --root "$RUNNER_TEMP/deny" cargo-deny@0.20.2
-            echo "$RUNNER_TEMP/deny/bin" >> "$GITHUB_PATH"
+            cd "$RUNNER_TEMP"
+            name="cargo-deny-${DENY_VERSION}-x86_64-unknown-linux-musl"
+            curl -fsSLO "https://github.com/EmbarkStudios/cargo-deny/releases/download/${DENY_VERSION}/${name}.tar.gz"
+            echo "${DENY_LINUX_X64_SHA256}  ${name}.tar.gz" | sha256sum -c -
+            tar -xzf "${name}.tar.gz" "${name}/cargo-deny"
+            echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
           fi
       - run: cargo deny check
+      # The crates outside the workspace have lockfiles of their own. Their
+      # path dependencies carry no version, which `bans` rejects as wildcards,
+      # so check what the lockfiles can get wrong.
+      - name: Check advisories and licenses of the nested lockfiles
+        run: |
+          set -eu
+          for crate in conformance/history/runner scripts/rehearsal/seed-check; do
+            cargo deny --manifest-path "$crate/Cargo.toml" --config deny.toml check advisories licenses
+          done
       - name: Clean workspace temp artifacts
         if: always()
         run: rm -f -- multiverse-*.tar.gz multiverse-*.tar.gz.sha256

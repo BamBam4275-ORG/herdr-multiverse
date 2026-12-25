@@ -2,9 +2,11 @@
 """Replay every recorded scenario against Rust (default), Python, or both.
 
 Also runs the diff_fuzz normalizer unit tests, which need no frozen Python
-reference, and verifies that conformance/history/runner/Cargo.lock pins its
-workspace crates at the workspace version. Rust is built from this checkout
-unless --rust-bin explicitly overrides it.
+reference, and verifies that the lockfiles of the two crates outside the
+workspace (conformance/history/runner and scripts/rehearsal/seed-check) pin
+its crates at the workspace version. Rust is built from this checkout unless
+--rust-bin explicitly overrides it; that build also runs the history runner's
+own tests.
 Exit status: 0 all non-skipped selected implementations, unit tests, and lock
 checks pass, 1 parity, unit test, or lock check failure, 2 setup error.
 MV_REQUIRE_CAPABILITIES turns a capability SKIP into a FAIL (see
@@ -31,13 +33,26 @@ from rust_binary import build_rust_binary  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCENARIOS_DIR = Path(__file__).resolve().parent / "scenarios"
+HISTORY_RUNNER = "conformance/history/runner"
+SEED_CHECK = "scripts/rehearsal/seed-check"
 
 
 def check_history_runner_lock(repo_root: Path = REPO_ROOT) -> bool:
     """Verify conformance/history/runner/Cargo.lock matches workspace crate versions."""
+    return _check_nested_lock("history runner lock", HISTORY_RUNNER, repo_root)
+
+
+def check_seed_check_lock(repo_root: Path = REPO_ROOT) -> bool:
+    """Verify scripts/rehearsal/seed-check/Cargo.lock matches workspace crate versions."""
+    return _check_nested_lock("seed-check lock", SEED_CHECK, repo_root)
+
+
+def _check_nested_lock(label: str, crate: str, repo_root: Path) -> bool:
+    """Verify `<crate>/Cargo.lock`, a workspace of its own that path-depends on
+    this one's crates, matches workspace crate versions."""
     workspace_manifest = repo_root / "Cargo.toml"
-    runner_manifest = repo_root / "conformance" / "history" / "runner" / "Cargo.toml"
-    runner_lock = repo_root / "conformance" / "history" / "runner" / "Cargo.lock"
+    nested_manifest = repo_root / crate / "Cargo.toml"
+    nested_lock = repo_root / crate / "Cargo.lock"
     try:
         workspace = tomllib.loads(workspace_manifest.read_text(encoding="utf-8"))
         workspace_version = workspace["workspace"]["package"]["version"]
@@ -51,11 +66,11 @@ def check_history_runner_lock(repo_root: Path = REPO_ROOT) -> bool:
                 workspace_versions[pkg["name"]] = ver
             else:
                 raise ValueError(f"unsupported version spec for {pkg['name']}: {ver!r}")
-        runner_deps = tomllib.loads(runner_manifest.read_text(encoding="utf-8")).get("dependencies", {})
-        expected_direct = sorted(name for name in runner_deps if name in workspace_versions)
-        lock = tomllib.loads(runner_lock.read_text(encoding="utf-8"))
+        nested_deps = tomllib.loads(nested_manifest.read_text(encoding="utf-8")).get("dependencies", {})
+        expected_direct = sorted(name for name in nested_deps if name in workspace_versions)
+        lock = tomllib.loads(nested_lock.read_text(encoding="utf-8"))
     except (OSError, KeyError, TypeError, ValueError) as exc:
-        print(f"history runner lock: FAIL ({exc})")
+        print(f"{label}: FAIL ({exc})")
         return False
 
     matched: dict[str, list[str]] = {}
@@ -76,7 +91,7 @@ def check_history_runner_lock(repo_root: Path = REPO_ROOT) -> bool:
             if missing_direct
             else "no workspace crates found in lockfile"
         )
-        print(f"history runner lock: FAIL ({detail})")
+        print(f"{label}: FAIL ({detail})")
         return False
 
     if mismatches:
@@ -86,12 +101,39 @@ def check_history_runner_lock(repo_root: Path = REPO_ROOT) -> bool:
         )
         update_flags = " ".join(f"-p {name}" for name in sorted({name for name, _, _ in mismatches}))
         print(
-            f"history runner lock: FAIL ({details}); refresh with: "
-            f"cargo update --manifest-path conformance/history/runner/Cargo.toml {update_flags}"
+            f"{label}: FAIL ({details}); refresh with: "
+            f"cargo update --manifest-path {crate}/Cargo.toml {update_flags}"
         )
         return False
 
-    print(f"history runner lock: PASS ({len(matched)} workspace crates match {workspace_version})")
+    print(f"{label}: PASS ({len(matched)} workspace crates match {workspace_version})")
+    return True
+
+
+def run_history_runner_tests(repo_root: Path = REPO_ROOT) -> bool:
+    """Run the history runner's own tests: old on-disk history still reads.
+
+    The crate is its own workspace, so `cargo test --workspace` never reaches
+    it. It builds under the ignored root `target/`, keeping the checkout clean
+    for `scripts/ci/gate.sh`.
+    """
+    result = subprocess.run(
+        [
+            "cargo", "test", "--locked",
+            "--manifest-path", f"{HISTORY_RUNNER}/Cargo.toml",
+            "--target-dir", "target/history-runner",
+        ],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        print(result.stdout)
+        print(result.stderr)
+        print(f"history runner tests: FAIL (exit {result.returncode})")
+        return False
+    print("history runner tests: PASS")
     return True
 
 
@@ -121,7 +163,8 @@ def main(argv: list[str] | None = None) -> int:
         print(exc)
         return 2
     unit_tests_ok = run_diff_fuzz_unit_tests()
-    runner_lock_ok = check_history_runner_lock()
+    locks_ok = all([check_history_runner_lock(), check_seed_check_lock()])
+    runner_tests_ok = True
     implementations = ["python", "rust"] if args.impl == "both" else [args.impl]
     if "python" in implementations and not args.python_repo:
         print("Python replay requires --python-repo or MV_CONFORMANCE_PYTHON_REPO")
@@ -129,9 +172,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if "rust" in implementations:
         try:
-            args.rust_bin = (
-                str(Path(args.rust_bin).resolve()) if args.rust_bin else build_rust_binary()
-            )
+            if args.rust_bin:
+                args.rust_bin = str(Path(args.rust_bin).resolve())
+            else:
+                args.rust_bin = build_rust_binary()
+                runner_tests_ok = run_history_runner_tests()
         except (OSError, subprocess.CalledProcessError, RuntimeError) as exc:
             print(f"Rust build failed: {exc}", file=sys.stderr)
             if isinstance(exc, subprocess.CalledProcessError):
@@ -172,7 +217,8 @@ def main(argv: list[str] | None = None) -> int:
         format_impl_summary(impl, len(scenarios), failed[impl], skipped[impl])
         for impl in implementations
     ))
-    return 1 if any(failed.values()) or not unit_tests_ok or not runner_lock_ok else 0
+    checks_ok = unit_tests_ok and locks_ok and runner_tests_ok
+    return 1 if any(failed.values()) or not checks_ok else 0
 
 
 def format_impl_summary(impl: str, total: int, failed: int, skipped: int) -> str:

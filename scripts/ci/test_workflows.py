@@ -485,6 +485,41 @@ jobs:
             ("github-actions", "/"),
         ])
 
+    def test_ci_cancels_only_superseded_pull_request_runs(self):
+        text = strip_yaml_comments((WORKFLOWS / "ci.yml").read_text())
+        self.assertRegex(
+            text,
+            r"(?m)^concurrency:\n"
+            r"  group: .+-\$\{\{ github\.event_name == 'pull_request' "
+            r"&& github\.ref \|\| github\.run_id \}\}\n"
+            r"  cancel-in-progress: true$",
+        )
+
+    def test_deny_job_downloads_a_pinned_binary_and_covers_every_lockfile(self):
+        text = strip_yaml_comments((WORKFLOWS / "ci.yml").read_text())
+        job = re.search(r"(?ms)^  deny:\n(.*?)(?=^  \S)", text).group(1)
+        self.assertNotIn("cargo install", job)
+        self.assertRegex(job, r"(?m)^ +DENY_LINUX_X64_SHA256: [0-9a-f]{64}$")
+        self.assertIn("sha256sum -c -", job)
+        self.assertRegex(job, r"(?m)^      - run: cargo deny check$")
+        nested = sorted(
+            str(path.parent.relative_to(REPO))
+            for top in ("conformance", "crates", "scripts")
+            for path in (REPO / top).rglob("Cargo.lock")
+            if "target" not in path.relative_to(REPO).parts
+        )
+        loop = re.search(r"(?m)^ +for crate in (.+); do$", job)
+        self.assertIsNotNone(loop, "missing nested lockfile loop")
+        self.assertEqual(sorted(loop.group(1).split()), nested)
+        # --config is a global option: cargo-deny rejects it after `check`.
+        self.assertIn(
+            'cargo deny --manifest-path "$crate/Cargo.toml" --config deny.toml '
+            "check advisories licenses",
+            job,
+        )
+        for crate in nested:
+            self.assertRegex((REPO / crate / "Cargo.toml").read_text(), r"(?m)^license = ")
+
     def test_workflows_directory_has_yaml(self):
         self.assertTrue(WORKFLOWS.is_dir(), f"missing {WORKFLOWS}")
         self.assertGreater(len(workflow_files()), 0, "no workflow files found")

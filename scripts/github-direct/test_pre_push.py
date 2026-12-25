@@ -434,6 +434,29 @@ class GithubDirectPrePushTests(unittest.TestCase):
         self.assertEqual(dest.read_text(), HOOK.read_text())
         self.assertTrue(dest.stat().st_mode & stat.S_IXUSR)
 
+    def test_install_refuses_global_hooks_path(self):
+        """A core.hooksPath from the global config is shared by every
+        repository: nothing is written there, and a repository-local
+        setting still wins over it."""
+        repo, root = self.make_repo(cutover=False)
+        shared = self.work / "shared-hooks"
+        shared.mkdir()
+        global_config = self.work / "global.gitconfig"
+        global_config.write_text(f'[core]\n\thooksPath = "{shared}"\n')
+        extra = {"GIT_CONFIG_GLOBAL": str(global_config)}
+        result = self.install(repo, root, extra=extra)
+        combined = self.combined(result)
+        self.assertEqual(result.returncode, 2, combined)
+        self.assertIn("outside this repository's own config", result.stderr)
+        self.assertEqual(list(shared.iterdir()), [])
+
+        (repo / "my-hooks").mkdir()
+        self.git(repo, ["config", "core.hooksPath", "my-hooks"])
+        result = self.install(repo, root, extra=extra)
+        self.assertEqual(result.returncode, 0, self.combined(result))
+        self.assertTrue((repo / "my-hooks/pre-push").is_file())
+        self.assertEqual(list(shared.iterdir()), [])
+
     def test_install_hooks_path_tracked_exits_2(self):
         """core.hooksPath pointing at a tracked directory exits 2 and does
         not write a hook into that directory. Config is still set."""

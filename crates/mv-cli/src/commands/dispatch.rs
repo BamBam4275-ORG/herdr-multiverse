@@ -978,6 +978,29 @@ fn record_dispatch_backlog_links(
     (linked, failures)
 }
 
+/// The one wording for a backlog link that failed, shared by a live dispatch
+/// and a queue drain.
+fn backlog_link_failure(item_id: &str, failure: &str) -> String {
+    format!("backlog {item_id} link failed ({failure}); follow-up remains")
+}
+
+/// [`record_dispatch_backlog_links`] for a drained ticket. A drain has no
+/// [`Plan`] to carry failures in, so each goes to `warn`.
+fn record_drained_backlog_links(
+    project_root: &Path,
+    goal: &str,
+    task_id: &str,
+    mut warn: impl FnMut(&str),
+) {
+    let (_, failures) = record_dispatch_backlog_links(project_root, goal, task_id);
+    for (item_id, failure) in &failures {
+        warn(&format!(
+            "warning: dispatch queue: {task_id}: {}",
+            backlog_link_failure(item_id, failure)
+        ));
+    }
+}
+
 /// What `git status --porcelain` says about `root`, as a set of lines — port
 /// of Python's `worktrees.tree_state` (`worktrees.py:2658-2675`). `None`
 /// when git cannot answer (not a repository, or unreadable), which the
@@ -1194,10 +1217,7 @@ pub fn run(args: &ArgMatches, engine: &dyn Engine, out: &mut dyn Write) -> Resul
         );
     }
     for (item_id, failure) in &outcome.backlog_link_failures {
-        let _ = writeln!(
-            out,
-            "  backlog {item_id} link failed ({failure}); follow-up remains"
-        );
+        let _ = writeln!(out, "  {}", backlog_link_failure(item_id, failure));
     }
     // Python `cli.py:3778-3780`: printed unconditionally, not only under
     // `--wait` — a writer's output that nobody can find is the same as no
@@ -6320,10 +6340,11 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
         let dispatched = runner::prompt_dispatch(&mut store, &mut herdr, started, &timing)
             .map_err(|error| error.to_string())?;
         // What a live dispatch records once its agent has started.
-        let _ = record_dispatch_backlog_links(
+        record_drained_backlog_links(
             &store.project_root,
             &store.task_text,
             &dispatched.launch.task_id,
+            |warning| eprintln!("{warning}"),
         );
         if should_record_reviewed(
             store.role,
@@ -9918,6 +9939,58 @@ mod tests {
         assert_eq!(failures[0].0, "20261221-b-aaaaaa");
         assert!(failures[0].1.contains(&log.display().to_string()));
         assert!(log.is_dir());
+    }
+
+    /// A queued dispatch used to discard the failures a live one prints.
+    #[test]
+    fn drained_dispatch_reports_backlog_link_failures() {
+        let dir = mv_core::test_support::private_tempdir();
+        let root = dir.path().canonicalize().unwrap();
+        let log = root.join(".multiverse/routing.log");
+        std::fs::create_dir_all(&log).unwrap();
+        let mut warnings = Vec::new();
+        record_drained_backlog_links(
+            &root,
+            "20261221-b-aaaaaa",
+            "20261221-builder-bbbbbb",
+            |warning| warnings.push(warning.to_owned()),
+        );
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with(
+                "warning: dispatch queue: 20261221-builder-bbbbbb: \
+                 backlog 20261221-b-aaaaaa link failed ("
+            ),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings[0].ends_with("); follow-up remains"),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn drained_dispatch_links_a_known_backlog_item_without_warning() {
+        let dir = mv_core::test_support::private_tempdir();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join(".multiverse")).unwrap();
+        let item = mv_state::backlog::add(
+            &root,
+            "a finding",
+            "sandbox",
+            "because",
+            None,
+            None,
+            None,
+            "P2",
+            None,
+        )
+        .unwrap();
+        record_drained_backlog_links(&root, &item.item, "20261221-builder-bbbbbb", |warning| {
+            panic!("unexpected warning: {warning}")
+        });
+        let items = mv_state::backlog::read_items_checked(&root, false).unwrap();
+        assert_eq!(items[0].task_id, "20261221-builder-bbbbbb");
     }
 
     #[test]
