@@ -560,6 +560,13 @@ fn degraded_notes(
 /// Successful convergence records, or determinations previewed by a dry run.
 fn convergence_notes(report: &mv_state::tasks::SweepReport, dry_run: bool) -> Vec<String> {
     let mut notes = Vec::new();
+    if !report.adopted.is_empty() {
+        let label = if dry_run { "would adopt" } else { "adopted" };
+        notes.push(format!(
+            "{label} running lanes recorded failed-to-start: {}",
+            report.adopted.join(", ")
+        ));
+    }
     let superseded: Vec<String> = report
         .superseded
         .iter()
