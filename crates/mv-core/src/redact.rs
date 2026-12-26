@@ -162,11 +162,13 @@ fn assignment_key_re() -> &'static Regex {
     })
 }
 
-/// A command-line option and the blanks before the value it may take.
+/// A command-line option and its value separator: blanks (possibly with shell
+/// continuations), or a quoted argv element's closing quote and comma.
 fn option_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"-([A-Za-z][A-Za-z0-9_-]{0,63})[ \t]+").expect("static regex compiles")
+        Regex::new(r#"-([A-Za-z][A-Za-z0-9_-]{0,63})(?:[ \t]+(?:\\\r?\n[ \t]*)*|(\\*")\s*,\s*)"#)
+            .expect("static regex compiles")
     })
 }
 
@@ -227,8 +229,8 @@ fn inside_string(before: &str, quote: &str) -> bool {
 /// The length of the quoted value at the start of `text`, quotes included,
 /// and its opening quote with any backslashes before it. `None` when the
 /// value is bare, or starts with the closing quote of the text around it.
-/// A blank after the quote may also be the start of the value, so the quote
-/// then only closes a string that `before`, the text ahead of it, opened.
+/// A blank or punctuation after the quote may also start the value, so the
+/// quote only closes a string that `before`, the text ahead of it, opened.
 /// The value may contain the other quote character. `escaped` says that the
 /// key's quotes have backslashes too.
 ///
@@ -250,10 +252,7 @@ fn quoted_value<'a>(before: &str, text: &'a str, escaped: bool) -> Option<(usize
     let depth = text.len() - text.trim_start_matches('\\').len();
     let quote = char_after(text, depth).filter(|c| matches!(c, '"' | '\''))?;
     let (open, body) = text.split_at(depth + 1);
-    let closes_text = || {
-        follows_closing_quote(body)
-            && (!body.starts_with(char::is_whitespace) || inside_string(before, open))
-    };
+    let closes_text = || follows_closing_quote(body) && inside_string(before, open);
     if depth > 0 && !escaped && closes_text() {
         return None;
     }
@@ -298,7 +297,23 @@ fn quoted_value<'a>(before: &str, text: &'a str, escaped: bool) -> Option<(usize
 fn value_span<'a>(before: &str, text: &'a str, escaped: bool) -> (usize, &'a str) {
     match quoted_value(before, text, escaped) {
         Some((len, open)) if escaped || !open.starts_with('\\') => (len, open),
-        Some((len, _)) => (len + bare_value_len(&text[len..]), ""),
+        Some((len, _)) => {
+            let tail = &text[len..];
+            // A shallower quote can open a separate credential key rather
+            // than close the string around this value. Leave it searchable.
+            let next_key = assignment_key_re().captures(tail).is_some_and(|caps| {
+                caps.get(0).is_some_and(|m| m.start() == 0)
+                    && caps
+                        .get(1)
+                        .or_else(|| caps.get(3))
+                        .is_some_and(|key| is_credential_key(key.as_str()))
+            });
+            if next_key {
+                (text[..len].trim_end().len(), "")
+            } else {
+                (len + bare_value_len(tail), "")
+            }
+        }
         None => (bare_value_len(text), ""),
     }
 }
@@ -350,12 +365,15 @@ fn is_credential_key(key: &str) -> bool {
     camel_credential_suffix_re().is_match(&normalized)
 }
 
-/// The bare `key` at `start` without the letter a `-D` flag or an escaped
-/// newline, return, or tab puts in front of it (`-Dpassword`, `\npassword`).
+/// The bare `key` at `start` without the letter a single-letter flag or an
+/// escaped newline, return, or tab puts in front of it (`-Ppassword`, `\npassword`).
 fn unprefixed_key<'a>(text: &str, start: usize, key: &'a str) -> Option<&'a str> {
     let before = &text[..start];
     if before.ends_with('-') {
-        key.strip_prefix('D')
+        key.strip_prefix('D').or_else(|| {
+            key.strip_prefix(|c: char| c.is_ascii_alphabetic())
+                .filter(|key| key.starts_with(|c: char| c.is_ascii_lowercase()))
+        })
     } else if before.ends_with('\\') {
         key.strip_prefix(['n', 'r', 't'])
     } else {
@@ -568,8 +586,8 @@ fn is_path_component(text: &str, start: usize) -> bool {
 /// search resumes at the start of its value, so `error: password=…` and
 /// `url=https://host/?token=…` are still examined.
 ///
-/// `glued` also accepts a key right after a `-D` flag or an escape. That takes
-/// a second pass over the output of the first: in `\npassword: token: x` the
+/// `glued` also accepts a key right after a single-letter flag or an escape.
+/// That takes a second pass over the output of the first: in `\npassword: token: x` the
 /// value of the outer key ends before `x`, which only `token` masks.
 fn redact_assignments(text: &str, glued: bool) -> String {
     let mut out = String::with_capacity(text.len());
@@ -634,9 +652,10 @@ fn is_option_value(text: &str) -> bool {
         && !masked_token_re().is_match(text)
 }
 
-/// Mask the value of every credential-shaped option that a blank separates
-/// from it (`--password hunter2`). Runs after [`redact_assignments`], so it
-/// only ever adds to what that masks. `--no-…` and `--…-stdin` take no value.
+/// Mask the value of every credential-shaped option separated by blanks,
+/// shell continuations, or a JSON argv element boundary. Runs after
+/// [`redact_assignments`], so it only adds to what that masks. `--no-…` and
+/// `--…-stdin` take no value.
 /// A masked value that starts with a dash is still searched, because it may be
 /// an option with a credential of its own (`--password --token hunter2`).
 fn redact_option_values(text: &str) -> String {
@@ -647,17 +666,34 @@ fn redact_option_values(text: &str) -> String {
         let key = caps.get(1).expect("option regex always has a key group");
         let name = key.as_str();
         let value_at = caps.get(0).expect("match always has group 0").end();
+        let argv_quote = caps.get(2).map(|quote| quote.as_str());
+        if let Some(quote) = argv_quote {
+            let before = text[..key.start() - 1].trim_end_matches('-');
+            if !before
+                .strip_suffix(quote)
+                .is_some_and(|head| head.trim_end().ends_with(['[', ',']))
+                || !text[value_at..].starts_with(quote)
+            {
+                search_at = key.start();
+                continue;
+            }
+        }
         if !(leading_ident_ok(text, key.start()) || follows_escape(text, key.start()))
             || !is_credential_key(name)
             || name.starts_with("no-")
             || name.ends_with("-stdin")
             || is_path_component(text, key.start())
-            || !is_option_value(&text[value_at..])
+            || (argv_quote.is_none() && !is_option_value(&text[value_at..]))
+            || (argv_quote.is_some() && masked_token_re().is_match(&text[value_at..]))
         {
             search_at = key.start();
             continue;
         }
-        let (len, quote) = value_span(&text[..value_at], &text[value_at..], false);
+        let (len, quote) = value_span(
+            &text[..value_at],
+            &text[value_at..],
+            argv_quote.is_some_and(|quote| quote.starts_with('\\')),
+        );
         out.push_str(&text[last..value_at]);
         out.push_str(&format!("{quote}{REDACTED_MARKER}{quote}"));
         last = value_at + len;
@@ -679,7 +715,7 @@ fn redact_option_values(text: &str) -> String {
 /// JSON), and compound (`SECRET_TOKEN=`, `X-Api-Key:`, `client_secret=`,
 /// `clientSecret=`) when a credential stem is delimited or ends a camelCase
 /// key, may be a command-line option (`--api-token=`, `--api-token …`), follow
-/// a `-D` flag or an escaped newline (`-Dpassword=`), or sit inside another
+/// a single-letter flag or an escaped newline (`-Ppassword=`), or sit inside another
 /// key's value, including JSON escaped into a string, but not when they name
 /// part of a path or URL (`/tmp/token:…`). Private keys that were cut short are
 /// masked as far as they go. Applying this function again is safe: its own
@@ -1422,6 +1458,88 @@ mod tests {
         }
     }
 
+    /// Card `20261225-b-c1b376`: logged argv keeps options and values in
+    /// separate JSON array elements, including JSON escaped into a string.
+    #[test]
+    fn masks_option_values_in_json_argv() {
+        for (text, expected) in [
+            (
+                r#"["run", "--password", "two words", "--user", "bob"]"#,
+                r#"["run", "--password", "…[redacted]", "--user", "bob"]"#,
+            ),
+            (
+                r#"{"argv":["--api-key","a, b; c","--token","-value"]}"#,
+                r#"{"argv":["--api-key","…[redacted]","--token","…[redacted]"]}"#,
+            ),
+            (
+                r#"[\"--password\", \"two words\", \"--user\", \"bob\"]"#,
+                r#"[\"--password\", \"…[redacted]\", \"--user\", \"bob\"]"#,
+            ),
+            (
+                r#"[\\\"--client-secret\\\",\\\"two words\\\"]"#,
+                r#"[\\\"--client-secret\\\",\\\"…[redacted]\\\"]"#,
+            ),
+            (
+                "[\"--password\",\n  \"two words\", \"bob\"]",
+                "[\"--password\",\n  \"…[redacted]\", \"bob\"]",
+            ),
+            (
+                r#"["--token", "ghp_fake1234567890", "bob"]"#,
+                r#"["--token", "ghp_…[redacted]", "bob"]"#,
+            ),
+            (
+                r#"["--password", "|", "--user", "bob"]"#,
+                r#"["--password", "…[redacted]", "--user", "bob"]"#,
+            ),
+        ] {
+            let redacted = redact_text(text);
+            assert_eq!(redacted, expected);
+            assert_eq!(redact_text(&redacted), redacted);
+        }
+        for text in [
+            r#"["--user", "bob", "--passwords-file", "path"]"#,
+            r#"["--password-stdin", "host", "--no-token", "true"]"#,
+            r#"["--password"]"#,
+            r#"["9--password", "two words"]"#,
+            r#"the "--password", "field" is required"#,
+        ] {
+            assert_eq!(redact_text(text), text);
+        }
+    }
+
+    #[test]
+    fn masks_option_values_after_shell_continuations() {
+        for (text, expected) in [
+            (
+                "run --password \\\n  hunter2 --user bob",
+                "run --password \\\n  …[redacted] --user bob",
+            ),
+            (
+                "run --token \t\\\r\n\t\"two words\" --user bob",
+                "run --token \t\\\r\n\t\"…[redacted]\" --user bob",
+            ),
+            (
+                "run --api-key \\\n \\\n value next",
+                "run --api-key \\\n \\\n …[redacted] next",
+            ),
+            (
+                "run --password \\\n --token value next",
+                "run --password \\\n …[redacted] …[redacted] next",
+            ),
+        ] {
+            let redacted = redact_text(text);
+            assert_eq!(redacted, expected);
+            assert_eq!(redact_text(&redacted), redacted);
+        }
+        for text in [
+            "run --user \\\n bob",
+            r"run --password \",
+            "run --password \\\n | next",
+        ] {
+            assert_eq!(redact_text(text), text);
+        }
+    }
+
     /// Neither a leading dash nor an ordinary word shows that the value is not
     /// the credential.
     #[test]
@@ -1645,6 +1763,85 @@ mod tests {
             ),
         ] {
             assert_eq!(redact_text(text), expected);
+        }
+    }
+
+    #[test]
+    fn masks_quoted_values_that_start_with_punctuation() {
+        for prefix in [",", ";", ")", "]", "}", ">", "'"] {
+            for text in [
+                format!(r#"password=\"{prefix}two words\" next"#),
+                format!(r#"password=\"{prefix}two words"#),
+                format!(r#"password="{prefix}two words"#),
+            ] {
+                let expected = if text.ends_with(" next") {
+                    "password=…[redacted] next"
+                } else {
+                    "password=…[redacted]"
+                };
+                let redacted = redact_text(&text);
+                assert_eq!(redacted, expected, "prefix={prefix:?}");
+                assert_eq!(redact_text(&redacted), redacted);
+            }
+        }
+        for (text, expected) in [
+            (r#"token=\'"two words\' next"#, "token=…[redacted] next"),
+            (r#"token='"two words"#, "token=…[redacted]"),
+            (r#"print("token: ", x)"#, r#"print("token: …[redacted], x)"#),
+            (
+                r#"print(\"token: \"; next)"#,
+                r#"print(\"token: …[redacted]; next)"#,
+            ),
+        ] {
+            let redacted = redact_text(text);
+            assert_eq!(redacted, expected);
+            assert_eq!(redact_text(&redacted), redacted);
+        }
+    }
+
+    #[test]
+    fn masks_quoted_keys_after_an_unclosed_escaped_value() {
+        for prefix in ["", ",", ";", "]", "'", "é"] {
+            let text = format!(r#"token=\"{prefix} "password": "two words", "user": "bob""#);
+            let redacted = redact_text(&text);
+            assert_eq!(
+                redacted, r#"token=…[redacted] "password": "…[redacted]", "user": "bob""#,
+                "prefix={prefix:?}"
+            );
+            assert_eq!(redact_text(&redacted), redacted);
+        }
+        let text = r#"token=\' 'api_key': 'two words' next"#;
+        let redacted = redact_text(text);
+        assert_eq!(redacted, "token=…[redacted] 'api_key': '…[redacted]' next");
+        assert_eq!(redact_text(&redacted), redacted);
+    }
+
+    #[test]
+    fn masks_lowercase_keys_glued_to_other_single_letter_flags() {
+        for (text, expected) in [
+            (
+                "gradle -Ppassword=hunter2 build",
+                "gradle -Ppassword=…[redacted] build",
+            ),
+            (
+                r#"gradle -Ptoken="two words" -Puser=bob"#,
+                r#"gradle -Ptoken="…[redacted]" -Puser=bob"#,
+            ),
+            ("run -xapikey=value next", "run -xapikey=…[redacted] next"),
+            (
+                "-Ppassword: token: hunter2",
+                "-Ppassword: …[redacted] …[redacted]",
+            ),
+        ] {
+            let redacted = redact_text(text);
+            assert_eq!(redacted, expected);
+            assert_eq!(redact_text(&redacted), redacted);
+        }
+        for text in [
+            "gradle -Puser=bob -PpasswordPolicy=strict -Ptokens=5",
+            "Ppassword=x xapikey=x foo-Ppassword=x",
+        ] {
+            assert_eq!(redact_text(text), text);
         }
     }
 
