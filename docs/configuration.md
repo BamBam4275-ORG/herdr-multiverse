@@ -2564,6 +2564,96 @@ Limits:
   `systemd-run --user --scope` is how lanes cap build memory on Linux
   hosts.
 
+## Read-only command allowlist
+
+A dispatched **Critic** or **Scout** runs these commands without a
+permission prompt, alone or piped into each other:
+
+`grep`, `rg`, `git grep`, `git show`, `git diff`, `git log`, `git status`,
+`git rev-parse`, `cat`, `head`, `tail`, `wc`, `ls`
+
+The list is fixed (`mv_engine::trust::READ_ONLY_COMMANDS`) and depends on
+the role, not on `write_scope`: Council seats are readers too and do not get
+it. No other role's launch changes. Every deny rule above stays.
+
+`sed` is not on the list, because its script can write a file
+(`sed -n 'w <file>'`) and no rule can recognise that.
+
+The same seats are denied the forms of these commands that write a file or
+run a program. A deny beats any allow and holds in every permission mode,
+including Claude's `bypassPermissions` and Grok's `--always-approve`:
+
+- `--output` on `git diff`, `git show` and `git log`, and `-o` right after
+  the subcommand (Git itself rejects `-o` on all three);
+- `git grep -O`, also behind other short flags (`git grep -inO<program>`),
+  and `--open-files-in-pager`, including its `--op` abbreviations;
+- `rg --pre` and `rg --hostname-bin`;
+- `tee`;
+- any write, by a redirect or by the vendor's own edit tool, to a top-level
+  project entry other than `.multiverse/`, or below one, except as listed
+  under "Limits" below. Bash rules do not
+  see redirects, but both vendors check a redirect's target against `Edit`
+  denies, and the files that commands such as `sed -i` and `cp` write.
+  `2>/dev/null` and `2>&1` still work, and so does writing the task's own
+  result and status files.
+
+`-i` is not denied. Without `sed` it only means "ignore case", or "inode"
+for `ls`.
+
+How each vendor gets there:
+
+- **Claude:** denies only, in a second `--disallowedTools` flag, which adds
+  to the first. No allow rule is passed. Claude's built-in read-only list
+  already runs these reads without a prompt and checks their options, while
+  an allow rule skips that check: with `Bash(git diff *)` allowed, Claude
+  Code 2.1.358 ran `git diff --output=<file>` unprompted. `-O` behind other
+  short flags gets one deny for each flag that can stand right before it
+  (`Bash(git grep* -*nO*)`), which covers a cluster of any length.
+- **Grok:** one `--allow <rule>` per rule, two rules per command:
+  `Bash(<command> *)` and an exact form for the bare command, written as a
+  glob (`Bash([l]s)`). A plain `Bash(ls)` is documented as a prefix with no
+  word boundary, so it would also allow `lsof`. Then one `--deny <rule>` per
+  deny. Grok also gets denies for `-O` behind one to three other short
+  flags (`git grep -inO<program>`).
+- **Codex:** no rule. Codex reads command rules only from `rules/`
+  directories, and the one in `CODEX_HOME` is shared by every role on that
+  account. With its default `on-request` approval policy, Codex 0.179.0 runs
+  any command inside the `fleet` profile without asking, except those it
+  flags as dangerous, and the profile gives a critic or scout only read
+  access to the checkout. It still asks when the model requests to run a
+  command outside the sandbox, including a read.
+- **Antigravity** already launches with `--dangerously-skip-permissions`
+  and gets none of these denies.
+
+Limits:
+
+- In a pipe or chain, every command must be on the list. `git log | sort` is
+  not covered by these rules, though a vendor's own read-only list may still
+  allow it.
+- These rules do not cover every way to write. In a mode that approves
+  everything, which is how dispatched Claude seats run, a program whose
+  writes the vendor cannot see (`python3`, a build tool) still runs without
+  a prompt.
+- Claude treats some `sed` reads as edits, so `sed -n 's/a/b/p' <file>` is
+  denied on a project file. `sed -n 1,5p <file>` is not.
+- The option denies match command text. `git -C <dir> diff --output=<file>`
+  is not matched on either vendor. These rules do not allow it either, so a
+  seat that prompts still prompts.
+- On Grok, `-O` behind four or more other short flags in one cluster
+  (`git grep -inwlO<program>`) is not matched, and the `git grep` allow rule
+  lets it run.
+- An option deny can also catch a read whose search text looks like the
+  option, such as `git grep -e --option`. On Claude that includes text with
+  an `O` right after a digit or a `git grep` flag letter, once the command
+  has any option: `git grep -n jsonObject` is denied, `git grep -n TODO` is
+  not. Use `rg` or `grep` for those.
+- Claude and Grok both ignore case in path rules, so on a case-sensitive disk
+  a separate directory whose name differs from `.multiverse` only by case,
+  such as `.Multiverse/`, stays writable. No path rule can close this: one
+  that denied `.Multiverse/` would deny `.multiverse/` too.
+- Claude does not see every redirect target. One it cannot work out from the
+  command text, such as `> $D.md` or `> $'NOTES\x2emd'`, is not denied.
+
 ## Vendor folder trust
 
 Codex and Grok both ask, the first time they open a folder, whether to
