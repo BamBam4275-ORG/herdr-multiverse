@@ -101,10 +101,7 @@ pub(super) fn ensure_trusted_with_warning(
         return Ok(false);
     }
     // Serialize dispatches sharing this HOME, then re-read the trust decision.
-    let _guard = mv_core::lock::acquire_default(
-        &settings.with_file_name(".settings.json.multiverse.lock"),
-        "agy-trust",
-    )?;
+    let _guard = lock_settings(&settings)?;
     skipped_hub_rule = false;
     let doc = eligible_settings(
         &settings,
@@ -123,6 +120,44 @@ pub(super) fn ensure_trusted_with_warning(
     bytes.push(b'\n');
     mv_core::atomic::write_atomic(&settings, &bytes)?;
     Ok(true)
+}
+
+/// Remove `lane`, a canonical path whose worktree this dispatch created and
+/// is now taking back, from the trusted workspaces. The hub mail rule is
+/// shared by every lane, so it stays.
+pub(super) fn forget_lane(home: &Path, lane: &Path) -> Result<(), TrustError> {
+    let settings = home.join(".gemini/antigravity-cli/settings.json");
+    match fs::symlink_metadata(&settings) {
+        Ok(meta) if meta.is_file() => {}
+        // `ensure_trusted` writes through neither of these.
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    }
+    let _guard = lock_settings(&settings)?;
+    let mut doc: Value = serde_json::from_slice(&fs::read(&settings)?)?;
+    let Some(folders) = doc
+        .get_mut("trustedWorkspaces")
+        .and_then(Value::as_array_mut)
+    else {
+        return Ok(());
+    };
+    let before = folders.len();
+    folders.retain(|folder| folder.as_str().map(Path::new) != Some(lane));
+    if folders.len() == before {
+        return Ok(());
+    }
+    let mut bytes = serde_json::to_vec_pretty(&doc)?;
+    bytes.push(b'\n');
+    mv_core::atomic::write_atomic(&settings, &bytes)?;
+    Ok(())
+}
+
+fn lock_settings(settings: &Path) -> Result<mv_core::lock::LockGuard, TrustError> {
+    Ok(mv_core::lock::acquire_default(
+        &settings.with_file_name(".settings.json.multiverse.lock"),
+        "agy-trust",
+    )?)
 }
 
 fn eligible_settings(
@@ -273,6 +308,23 @@ mod tests {
         assert_eq!(fs::read(&f.settings).unwrap(), bytes);
         // Equality above proves no mount/trust was added for HOME, state,
         // the hub root, hub `.multiverse`, tune scripts, HEAVY queue, or another lane.
+    }
+
+    #[test]
+    fn forgetting_a_lane_keeps_every_other_workspace_and_setting() {
+        let f = Fixture::new();
+        // No settings file: nothing to forget, and none is created.
+        forget_lane(&f.home, &f.lane).unwrap();
+        assert!(!f.settings.exists());
+
+        let before = json!({"trustedWorkspaces": [f.root, "/elsewhere"], "model": "kept"});
+        f.seed(before.clone());
+        assert!(f.trust().unwrap());
+        forget_lane(&f.home, &f.lane).unwrap();
+        let bytes = fs::read(&f.settings).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), before);
+        forget_lane(&f.home, &f.lane).unwrap();
+        assert_eq!(fs::read(&f.settings).unwrap(), bytes);
     }
 
     // Revert note: emitting a rule for an unresolved hub breaks the no-policy assertion.

@@ -414,6 +414,7 @@ impl State {
                     Ok(Reply::Text(format!("/fake-herdr-plugin-config/{id}\n")))
                 }
                 (Some("pane"), Some("open")) => self.plugin_pane_open(&args[3..]),
+                (Some("pane"), Some("focus")) => self.pane_focus(&args[3..]),
                 (Some(action), _) => Err(format!("unsupported command: plugin {action}")),
                 _ => Err("missing plugin subcommand".into()),
             };
@@ -492,6 +493,9 @@ impl State {
                 self.panes[index]["label"] = json!(positionals[1]);
                 Ok(Reply::Text(String::new()))
             }
+            ("pane", "focus") => Err(
+                "pane focus requires --direction left|right|up|down [--pane ID|--current]".into(),
+            ),
             ("pane", "close") => {
                 exact_len(tail, 1)?;
                 let id = arg(tail, 0)?;
@@ -519,6 +523,7 @@ impl State {
                 Ok(Reply::Text(String::new()))
             }
             ("agent", "start") => self.start(tail),
+            ("agent", "focus") => self.agent_focus(tail),
             ("agent", "rename") => self.rename_agent(tail),
             ("agent", "get") => {
                 exact_len(tail, 1)?;
@@ -1062,6 +1067,36 @@ impl State {
             "create",
             json!({"tab": tab, "root_pane": pane}),
         )))
+    }
+
+    /// Focus the pane hosting a live agent. `target` is a unique live
+    /// agent name or the pane id currently hosting that agent, matching
+    /// real Herdr's `agent focus`. Never types, never dismisses a picker.
+    fn agent_focus(&mut self, args: &[String]) -> FakeResult<Reply> {
+        let positionals = positionals_skipping_end_of_options(args, 1)?;
+        let target = positionals[0];
+        let index = self.agent_index(target)?;
+        let pane_id = self.agents[index]["pane_id"]
+            .as_str()
+            .ok_or("agent has no pane_id")?
+            .to_owned();
+        self.pane_focus(&[pane_id])
+    }
+
+    /// Focus one pane. Never types, never dismisses a picker, never prompts.
+    fn pane_focus(&mut self, args: &[String]) -> FakeResult<Reply> {
+        let positionals = positionals_skipping_end_of_options(args, 1)?;
+        let id = positionals[0];
+        let index = self.pane_index(id)?;
+        for pane in &mut self.panes {
+            pane["focused"] = json!(false);
+        }
+        self.panes[index]["focused"] = json!(true);
+        for agent in &mut self.agents {
+            let same = agent["pane_id"].as_str() == Some(id);
+            agent["focused"] = json!(same);
+        }
+        Ok(Reply::Text(String::new()))
     }
 
     fn plugin_pane_open(&mut self, args: &[String]) -> FakeResult<Reply> {
@@ -2640,6 +2675,61 @@ mod tests {
             stacked.iter().any(|p| p["pane_id"] == pane_id),
             "plugin pane must appear in the origin tab layout: {stacked:?}"
         );
+    }
+
+    #[test]
+    fn pane_focus_with_a_positional_id_is_refused() {
+        let sandbox = Sandbox::new();
+        let (_workspace, origin) = create_workspace(&sandbox);
+        assert!(
+            sandbox.call(&["pane", "focus", &origin]).is_err(),
+            "real Herdr pane focus is directional and takes no positional pane id"
+        );
+        sandbox.call(&["plugin", "pane", "focus", &origin]).unwrap();
+        let listed = payload(sandbox.call(&["pane", "list"]).unwrap());
+        let pane = listed["result"]["panes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["pane_id"] == origin)
+            .unwrap();
+        assert_eq!(pane["focused"], true);
+    }
+
+    #[test]
+    fn agent_focus_marks_the_agent_pane_and_never_prompts() {
+        let sandbox = Sandbox::new();
+        let (_workspace, origin) = create_workspace(&sandbox);
+        sandbox
+            .call(&[
+                "agent",
+                "start",
+                "demo-agent",
+                "--kind",
+                "codex",
+                "--pane",
+                &origin,
+            ])
+            .unwrap();
+        sandbox.call(&["agent", "focus", &origin]).unwrap();
+        let listed = payload(sandbox.call(&["pane", "list"]).unwrap());
+        let pane = listed["result"]["panes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["pane_id"] == origin)
+            .unwrap();
+        assert_eq!(pane["focused"], true);
+        sandbox.call(&["agent", "focus", "demo-agent"]).unwrap();
+        let agents = payload(sandbox.call(&["agent", "list"]).unwrap());
+        let agent = agents["result"]["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == "demo-agent")
+            .unwrap();
+        assert_eq!(agent["focused"], true);
+        assert_eq!(agent["pane_id"], origin);
     }
 
     #[test]

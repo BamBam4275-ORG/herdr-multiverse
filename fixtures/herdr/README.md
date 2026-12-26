@@ -68,6 +68,7 @@ Supported commands:
 - `agent start NAME --kind KIND --pane ID [--timeout MS] -- NATIVE_ARGS`.
 - `agent rename TARGET NAME`, including command-routed pane targets.
 - `agent get NAME`, `agent prompt NAME TEXT [--wait] [--timeout MS]`.
+- `agent focus TARGET` focuses the pane hosting that agent (live name or pane id).
 - `agent wait NAME [--until STATE ...] [--timeout MS]` returns the agent
   when its current status is already in `--until` (or `--until` is
   omitted); otherwise it fails immediately rather than blocking.
@@ -83,6 +84,7 @@ Supported commands:
 - `plugin pane open --plugin ID --entrypoint NAME [--workspace ID]` with
   `--focus` or `--no-focus` splits a pane in the target workspace (down)
   and returns `result.pane`.
+- `plugin pane focus ID` focuses an existing pane without typing into it.
 - `--version` returns the capture version, `herdr 0.9.3`.
 
 Lists preserve the captured JSON envelopes; split/start/get/prompt/layout/

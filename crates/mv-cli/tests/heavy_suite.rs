@@ -827,6 +827,28 @@ fn stub_ssh_g(fixture: &Fixture, host: &str, port: u16) -> PathBuf {
     stub_bin
 }
 
+/// A fake `ssh` that logs its arguments and answers with `load`'s content, or
+/// fails like a dropped connection while that file does not exist.
+fn stub_ssh_load(fixture: &Fixture) -> PathBuf {
+    let stub_bin = fixture.path("stub-bin");
+    private_directory(&stub_bin);
+    let ssh = stub_bin.join("ssh");
+    executable(
+        &ssh,
+        &format!(
+            "printf '%s\\n' \"$*\" >> '{}'\ncat '{}' 2>/dev/null || exit 255",
+            fixture.path("ssh-calls").display(),
+            fixture.path("load").display()
+        ),
+    );
+    stub_bin
+}
+
+fn set_load(fixture: &Fixture, load: &str) {
+    fs::write(fixture.path("load.new"), load).unwrap();
+    fs::rename(fixture.path("load.new"), fixture.path("load")).unwrap();
+}
+
 fn path_with_stub(stub_bin: &Path) -> String {
     format!("{stub}:/usr/bin:/bin", stub = stub_bin.display())
 }
@@ -1320,6 +1342,60 @@ fn remote_probe_refuses_a_closed_port_without_taking_a_slot() {
         started.elapsed()
     );
     drop(connection);
+}
+
+#[test]
+fn a_loaded_build_host_holds_a_registered_suite_without_taking_a_slot() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    fixture.config(
+        &format!("remote_max_load = 48\n{EXPIRING_WAIT}"),
+        "suite.sh",
+    );
+    let stub = stub_ssh_load(&fixture);
+    set_load(&fixture, "60.12 53.90 40.01 3/912 4242\n");
+    let started = Instant::now();
+    let output = command_output(
+        fixture
+            .command(&["heavy", "suite"])
+            .env("MV_SUITE_SERVE_PATH", path_with_stub(&stub)),
+    );
+    let output = broker_output(output);
+    code(&output, 1);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("timed out after 1s waiting for build host load")
+            && stderr.contains("5-minute load 53.90, limit 48"),
+        "{stderr}"
+    );
+    assert!(!fixture.path("main/ran").exists());
+    assert_eq!(remote_pool_held(&fixture), 0);
+    assert!(
+        started.elapsed() >= Duration::from_secs(1),
+        "suite did not wait out default_wait: {:?}",
+        started.elapsed()
+    );
+    let calls = fs::read_to_string(fixture.path("ssh-calls")).unwrap();
+    assert!(
+        calls
+            .lines()
+            .all(|call| call.contains("BatchMode=yes") && call.contains(" fixture-host ")),
+        "{calls}"
+    );
+
+    set_load(&fixture, "9.00 12.00 30.00 1/900 4300\n");
+    fixture.config("remote_max_load = 48\n", "suite.sh");
+    let output = command_output(
+        fixture
+            .command(&["heavy", "suite"])
+            .env("MV_SUITE_SERVE_PATH", path_with_stub(&stub)),
+    );
+    code(&broker_output(output), 0);
+    assert_eq!(
+        fs::read_to_string(fixture.path("main/ran")).unwrap(),
+        "main\n"
+    );
 }
 
 #[test]
