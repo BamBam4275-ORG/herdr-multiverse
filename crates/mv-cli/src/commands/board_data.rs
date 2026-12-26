@@ -5875,7 +5875,7 @@ esac"#,
         for (kind, config_dir_var) in [("claude", "CLAUDE_CONFIG_DIR"), ("codex", "CODEX_HOME")] {
             let config = mv_config::load::load_config_str(
                 &format!(
-                    "[accounts.seat]\nkind = {kind:?}\nconfig_dir_var = {config_dir_var:?}\nconfig_dir = {:?}\nshort = 'ts'\ninteractive = true\n[projects.demo]\npath = {:?}\n",
+                    "[accounts.seat]\nkind = {kind:?}\ncommand = {kind:?}\nconfig_dir_var = {config_dir_var:?}\nconfig_dir = {:?}\nshort = 'ts'\ninteractive = true\n[projects.demo]\npath = {:?}\n",
                     root.join("vendor").to_str().unwrap(),
                     root.to_str().unwrap(),
                 ),
