@@ -59,7 +59,7 @@ Supported commands:
 - `pane resize --pane ID --direction left|right|up|down --amount N` moves
   the innermost matching divider by a signed fraction of that split and
   returns `result.resize.{changed, layout}` with the same pane-rect shape.
-- `pane get ID`, `pane rename ID LABEL`, `pane close ID`.
+- `pane get ID`, `pane rename ID LABEL`, `pane close ID`, `pane focus ID`.
 - `tab create --workspace ID --cwd PATH --label LABEL` with repeated
   `--env` and `--focus` or `--no-focus`. Returns `result.root_pane` (and
   `result.tab`) so a tab's opener (`start`'s dashboard and board tabs) can
@@ -83,6 +83,7 @@ Supported commands:
 - `plugin pane open --plugin ID --entrypoint NAME [--workspace ID]` with
   `--focus` or `--no-focus` splits a pane in the target workspace (down)
   and returns `result.pane`.
+- `plugin pane focus ID` focuses an existing pane without typing into it.
 - `--version` returns the capture version, `herdr 0.9.3`.
 
 Lists preserve the captured JSON envelopes; split/start/get/prompt/layout/

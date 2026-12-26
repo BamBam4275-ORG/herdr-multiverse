@@ -29,7 +29,7 @@ Role names on Rust **write** surfaces (config keys, `--role`, help text) use the
 
 ## Command inventory
 
-Python top-level subcommands: 27. Rust top-level subcommands: 38 (`config`, `down`, `grant`, `heavy`, `import-python`, `onboard`, `queue`, `status`, `timer`, `up`, and `upgrade-prep` are Rust-only). Counts exclude clap's generated `help` command. Nested Rust-only leaves: `accounts statusline`, `activity show`, `backlog retitle`, `config migrate`, `heavy run`, `heavy status`, `heavy suite`, `heavy suite-rule`, `heavy suite-serve`, `heavy suite-service install`, `heavy suite-service uninstall`, `heavy suite-service status`, `projects rename`, `queue list`, `queue cancel`, `timer install`, `timer status`, `timer refresh`, and `timer uninstall`.
+Python top-level subcommands: 27. Rust top-level subcommands: 39 (`config`, `down`, `grant`, `heavy`, `import-python`, `onboard`, `pickers`, `queue`, `status`, `timer`, `up`, and `upgrade-prep` are Rust-only). Counts exclude clap's generated `help` command. Nested Rust-only leaves: `accounts statusline`, `activity show`, `backlog retitle`, `config migrate`, `heavy run`, `heavy status`, `heavy suite`, `heavy suite-rule`, `heavy suite-serve`, `heavy suite-service install`, `heavy suite-service uninstall`, `heavy suite-service status`, `projects rename`, `queue list`, `queue cancel`, `timer install`, `timer status`, `timer refresh`, and `timer uninstall`.
 
 | Command | Python | Rust |
 |---|---|---|
@@ -92,6 +92,7 @@ Python top-level subcommands: 27. Rust top-level subcommands: 38 (`config`, `dow
 | `new` | yes | yes |
 | `notify` | yes | yes |
 | `onboard` | — | yes (Rust-only) |
+| `pickers` | — | yes (Rust-only) |
 | `presence` | yes | yes |
 | `projects` | yes | yes |
 | `projects rename` | — | yes (Rust-only) |
@@ -1184,6 +1185,27 @@ Rust about: Halt dispatch, wrap each open Nexus hub-last, and write the upgrade-
 | `--timeout` | SECONDS, default `1800` | Seconds to wait for each project to wrap (`0` means forever) |
 | `--dry-run` | flag | Show the plan without performing the operation |
 | `--project` | repeat NAME | Project name to prepare; repeatable |
+
+### `pickers`
+
+Rust-only. Python has no matching subcommand.
+
+Rust about: List panes with an open picker; --focus jumps to one without typing into it
+
+No positionals.
+
+| Flag | Shape | Help |
+|---|---|---|
+| `--json` | flag | Emit machine-readable JSON |
+| `--focus` | N\|PANE | Focus picker N (1-based) or this pane id; never types into the pane. Conflicts with `--json`. |
+
+Read-only. One `herdr agent list`, then one `pane read --source visible` per live agent. A pane is listed when its Herdr status is `blocked` or its visible tail matches `pane_has_open_menu` / `parse_orchestrator_picker` (the `done`+menu case). Empty prints `no open pickers` and exits 0. `--focus` runs `herdr pane focus` only — never `agent prompt`, never send-keys, never dismisses the picker. `--watch` is not implemented yet.
+
+`--json` shape (stable script surface). One JSON object, alphabetical keys:
+
+```json
+{"pickers":[{"agent":"sandbox-buil-ts","options":2,"pane":"w1:p1","project":"sandbox","question":"Which fix should ship first?","status":"blocked"}]}
+```
 
 ### `workers`
 

@@ -407,6 +407,20 @@ pub fn command() -> Command {
         .subcommand(Command::new("workers").about("List worker sessions; auto-reconciles unrecorded outcomes unless --read-only")
             .after_help("A failed or malformed Herdr `agent list` reply renders unknown (`?`) counts, never zero.")
             .arg(json()).arg(read_only()))
+        .subcommand(
+            Command::new("pickers")
+                .about("List panes with an open picker; --focus jumps to one without typing into it")
+                .after_help("Read-only. Lists Herdr-blocked panes and panes whose visible tail is an AskUserQuestion / menu footer, including done+menu. --focus N (1-based) or --focus PANE runs herdr pane focus only — it never sends keystrokes, never dismisses the picker, and never calls agent prompt. --watch is not implemented yet.")
+                .arg(json())
+                .arg(
+                    value(
+                        "focus",
+                        "N|PANE",
+                        "Focus picker N (1-based) or this pane id; never types into the pane",
+                    )
+                    .conflicts_with("json"),
+                ),
+        )
         .subcommand(queue())
         .subcommand(heavy())
         .subcommand(grant())
@@ -1450,6 +1464,9 @@ mod tests {
         ],
         &["directives", "show", "one", "two"],
         &["workers", "--json", "--read-only"],
+        &["pickers"],
+        &["pickers", "--json"],
+        &["pickers", "--focus", "1"],
         &["queue"],
         &["queue", "--json"],
         &["queue", "list", "--json"],
@@ -1561,6 +1578,7 @@ mod tests {
         "activity",
         "backlog",
         "workers",
+        "pickers",
         "notify",
         "inspect",
         "directives",
@@ -1706,7 +1724,7 @@ mod tests {
                 .collect::<std::collections::BTreeSet<_>>(),
             expected
         );
-        assert_eq!(expected.len(), 38);
+        assert_eq!(expected.len(), 39);
     }
 
     /// Card `20261110-b-d73da7`: council takes the same global `--config

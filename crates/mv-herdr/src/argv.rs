@@ -803,6 +803,29 @@ pub fn pane_close(pane_id: &str) -> HerdrCommand {
     command(argv, "tear the pane down (the only way to end an agent)")
 }
 
+/// Focus an existing pane without sending keystrokes into it. Used by
+/// `multiverse pickers --focus` to jump to an open in-pane menu. Distinct
+/// from [`plugin_pane_focus`], which targets a plugin-owned pane.
+pub fn pane_focus(pane_id: &str) -> HerdrCommand {
+    let mut argv = vec![herdr_binary(), "pane".into(), "focus".into()];
+    push_positionals(&mut argv, &[pane_id]);
+    command(argv, format!("focus pane {pane_id}"))
+}
+
+/// Focus a plugin-owned pane (`herdr plugin pane focus`), the same argv
+/// `scripts/open-dashboard.sh` already shells out. Does not type into the
+/// pane.
+pub fn plugin_pane_focus(pane_id: &str) -> HerdrCommand {
+    let mut argv = vec![
+        herdr_binary(),
+        "plugin".into(),
+        "pane".into(),
+        "focus".into(),
+    ];
+    push_positionals(&mut argv, &[pane_id]);
+    command(argv, format!("focus plugin pane {pane_id}"))
+}
+
 /// The `HERDR_ENV` guardrail, confirmed by the bundled skill. Prevents
 /// an agent in an ordinary terminal from controlling a session it does
 /// not own.
@@ -1041,6 +1064,31 @@ mod tests {
         assert_eq!(
             pane_rename("w1:p2", "scratch-task").argv,
             ["herdr", "pane", "rename", "w1:p2", "scratch-task"]
+        );
+    }
+
+    #[test]
+    fn pane_focus_targets_the_pane_and_never_prompts() {
+        let _guard = HerdrBinPathGuard::unset();
+        assert_eq!(
+            pane_focus("w1:p2").argv,
+            ["herdr", "pane", "focus", "w1:p2"]
+        );
+        assert!(!pane_focus("w1:p2")
+            .argv
+            .iter()
+            .any(|part| part.contains("prompt") || part.contains("send-keys")));
+        assert_eq!(
+            pane_focus("--help").argv,
+            ["herdr", "pane", "focus", "--", "--help"]
+        );
+        assert_eq!(
+            plugin_pane_focus("w52:p99").argv,
+            ["herdr", "plugin", "pane", "focus", "w52:p99"]
+        );
+        assert_eq!(
+            plugin_pane_focus("--help").argv,
+            ["herdr", "plugin", "pane", "focus", "--", "--help"]
         );
     }
 

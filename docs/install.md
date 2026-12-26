@@ -171,8 +171,10 @@ herdr plugin list --plugin multiverse --json
 herdr plugin action list --plugin multiverse
 herdr plugin action invoke multiverse-doctor --plugin multiverse
 herdr plugin action invoke multiverse-dashboard --plugin multiverse
+herdr plugin action invoke multiverse-pickers --plugin multiverse
 herdr plugin action invoke multiverse-reclaim-preview --plugin multiverse
 herdr plugin pane open --plugin multiverse --entrypoint dashboard
+herdr plugin pane open --plugin multiverse --entrypoint pickers
 ```
 
 `multiverse-dashboard` ("Multiverse: Open board") focuses a board pane already
@@ -198,6 +200,24 @@ The `type = "plugin_action"` / `command = "<plugin-id>.<action-id>"` shape is
 the one in [Herdr's plugin keybindings docs](https://herdr.dev/docs/plugins/).
 Reload with `herdr server reload-config` after pasting.
 
+`multiverse-pickers` ("Multiverse: Open pickers") focuses a pickers pane
+already open in the current workspace, or elsewhere in this session, and
+opens the `pickers` pane if none is open. A new pane prints `pickers` once,
+offers a numbered focus prompt on a tty (`Select 1-9, or q to quit`), and
+then leaves an interactive shell, even if the report fails. `--focus N` or
+`--focus PANE` (from that prompt, or from `multiverse pickers --focus`)
+runs `herdr pane focus` on the chosen agent pane and never types into it.
+It never closes or kills a pane. Bind it the same way as the dashboard
+action:
+
+```toml
+[[keys.command]]
+key = "prefix+p"
+type = "plugin_action"
+command = "multiverse.multiverse-pickers"
+description = "open Multiverse pickers"
+```
+
 `multiverse-inspect-task` ("Multiverse: Inspect pane task") is a pane-context
 action. It reads `HERDR_PLUGIN_CONTEXT_JSON` for the focused pane ID (or
 agent name), then uses `tasks --for-pane` to show its task ID, role, status,
@@ -214,8 +234,8 @@ snapshot at invocation time. Read stdout/stderr for either action with
 `herdr plugin log list --plugin multiverse`; action invocation is asynchronous.
 
 The report actions (`doctor`, `check`, `accounts`, `tasks`, `board`,
-`workers`, `inspect-task`, `reclaim-preview`) and dashboard set
-`MULTIVERSE_READ_ONLY=1`. Once built, reports
+`workers`, `inspect-task`, `reclaim-preview`, `pickers`) and dashboard
+set `MULTIVERSE_READ_ONLY=1`. Once built, reports
 should not persist fleet/project changes. A linked checkout's first action
 can still bootstrap a missing binary; Herdr also records command logs.
 `start` deliberately clears the read-only marker: it opens project
@@ -276,9 +296,10 @@ When either event fires, the hook:
 
 The manifest omits automatic `[[startup]]` and `[[link_handlers]]` hooks and
 quota-consuming `dispatch`/`council` shortcuts. Other CLI reports remain
-CLI-only to keep the action menu small. Opening the dashboard is an explicit
-operation (the `multiverse-dashboard` action, or `plugin pane open` on the
-`dashboard` entrypoint).
+CLI-only to keep the action menu small. Opening the dashboard or pickers
+list is an explicit operation (the `multiverse-dashboard` /
+`multiverse-pickers` action, or `plugin pane open` on the `dashboard` /
+`pickers` entrypoint).
 
 ## Local development
 

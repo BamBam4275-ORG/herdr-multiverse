@@ -414,6 +414,7 @@ impl State {
                     Ok(Reply::Text(format!("/fake-herdr-plugin-config/{id}\n")))
                 }
                 (Some("pane"), Some("open")) => self.plugin_pane_open(&args[3..]),
+                (Some("pane"), Some("focus")) => self.pane_focus(&args[3..]),
                 (Some(action), _) => Err(format!("unsupported command: plugin {action}")),
                 _ => Err("missing plugin subcommand".into()),
             };
@@ -492,6 +493,7 @@ impl State {
                 self.panes[index]["label"] = json!(positionals[1]);
                 Ok(Reply::Text(String::new()))
             }
+            ("pane", "focus") => self.pane_focus(tail),
             ("pane", "close") => {
                 exact_len(tail, 1)?;
                 let id = arg(tail, 0)?;
@@ -1062,6 +1064,22 @@ impl State {
             "create",
             json!({"tab": tab, "root_pane": pane}),
         )))
+    }
+
+    /// Focus one pane. Never types, never dismisses a picker, never prompts.
+    fn pane_focus(&mut self, args: &[String]) -> FakeResult<Reply> {
+        let positionals = positionals_skipping_end_of_options(args, 1)?;
+        let id = positionals[0];
+        let index = self.pane_index(id)?;
+        for pane in &mut self.panes {
+            pane["focused"] = json!(false);
+        }
+        self.panes[index]["focused"] = json!(true);
+        for agent in &mut self.agents {
+            let same = agent["pane_id"].as_str() == Some(id);
+            agent["focused"] = json!(same);
+        }
+        Ok(Reply::Text(String::new()))
     }
 
     fn plugin_pane_open(&mut self, args: &[String]) -> FakeResult<Reply> {
@@ -2640,6 +2658,22 @@ mod tests {
             stacked.iter().any(|p| p["pane_id"] == pane_id),
             "plugin pane must appear in the origin tab layout: {stacked:?}"
         );
+    }
+
+    #[test]
+    fn pane_focus_marks_the_pane_and_never_prompts() {
+        let sandbox = Sandbox::new();
+        let (_workspace, origin) = create_workspace(&sandbox);
+        sandbox.call(&["pane", "focus", &origin]).unwrap();
+        let listed = payload(sandbox.call(&["pane", "list"]).unwrap());
+        let pane = listed["result"]["panes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["pane_id"] == origin)
+            .unwrap();
+        assert_eq!(pane["focused"], true);
+        sandbox.call(&["plugin", "pane", "focus", &origin]).unwrap();
     }
 
     #[test]
