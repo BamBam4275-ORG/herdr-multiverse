@@ -6372,7 +6372,7 @@ struct RealDrainHost {
     /// sibling of one of these is not a failover: closing that pane would
     /// drop a reservation this round still holds. Cleared at end of round
     /// (every reservation has launched or been released) so a later-round
-    /// retry runs [`settle_retry_originals`], including
+    /// retry runs [`RealDispatchStore::settle_retry_originals`], including
     /// [`mv_state::tasks::adopt_failed_start`].
     /// [`mv_engine::queue::DrainHost::release`] also removes a reservation
     /// whose agent never started.
