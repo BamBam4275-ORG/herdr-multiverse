@@ -256,8 +256,11 @@ for installer behavior, configuration, and scan ranges.
    `herdr-plugin.toml`'s top-level version, the README Status version, and
    `CHANGELOG.md`'s dated version section and link reference. Commit on
    `main` as `release: vX.Y.Z`.
-2. Run the required checks for that release commit. If preparing host-held
-   signed packages, also produce and verify its signed gate receipt as
+2. On the configured build host, run that release commit's full gate through
+   `multiverse heavy run --pool local -- sh scripts/gate.sh`. See
+   [Full suite gate](../../scripts/release/README.md#full-suite-gate) for
+   cache environment and private fixture-root requirements. If preparing
+   host-held signed packages, also produce and verify its signed gate receipt as
    described in [the release scripts guide](../../scripts/release/README.md#host-held-release-signing).
    Receipt signing and artifact endpoint publication remain separate from
    the direct-push hook's optional project gate.
@@ -279,11 +282,14 @@ for installer behavior, configuration, and scan ranges.
    the GitHub Release with assets and `SHA256SUMS`. Wait for it to finish
    before installing from the tag. Both pushes use the same ancestry,
    gitleaks, and optional project gate checks.
-5. Reinstall the plugin from the published tag, then update any symlink or
-   `PATH` entry that points at its installed binary with an atomic rename.
-   Run `multiverse timer refresh` after a new signature so launchd
-   refreshes its launch constraint, and confirm the tool's `--version`.
-   See [Upgrade to the latest release](../install.md#upgrade-to-the-latest-release).
+5. After the Release workflow succeeds, the Nexus runs
+   `sh scripts/release/install-local.sh --link <absolute-symlink> vX.Y.Z`
+   on the operator Mac. The script verifies the version, atomically updates
+   the link, refreshes the timer, and restores a usable previous link if
+   refresh fails. It supports cold starts and idempotent reruns. See
+   [Post-release local install](../../scripts/release/README.md#post-release-local-install)
+   for rollback limits and recovery. GitHub Actions uses hosted runners;
+   no self-hosted deployment job is needed for this local install.
 
 The release tag marks the source commit in this repository. A separate
 public clone and a `v<version>-source` marker are no longer used.
