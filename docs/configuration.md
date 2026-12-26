@@ -36,8 +36,10 @@ directories to be absolute, points `MULTIVERSE_CONFIG` at
 missing (exit 3). It does not silently select a standalone global fleet
 config.
 
-`dispatch` and `council` also export both variables into every worker
-or council pane they launch (`RealDispatchStore::prepare`; council
+`dispatch` and `council` export `MULTIVERSE_CONFIG`, `MULTIVERSE_STATE_DIR`,
+`HERDR_PLUGIN_CONFIG_DIR`, and `HERDR_PLUGIN_STATE_DIR` into every worker
+or council pane they launch, on both the native and command launch routes
+(`RealDispatchStore::prepare`; council
 builds that store with `RealDispatchStore::for_seat`, and the same
 values appear on the `--dry-run` card via `render_card`). The values
 are the dispatching process's already-resolved absolute paths:
@@ -46,13 +48,24 @@ are the dispatching process's already-resolved absolute paths:
 directory from `mv_config::load::config_state_dir_from_env`. A worker's
 own `multiverse` therefore uses the dispatcher's config and state,
 including when the dispatcher resolved those paths via `--config` or
-the environment.
+the environment. `HERDR_PLUGIN_CONFIG_DIR` is the parent of that resolved
+config file, and `HERDR_PLUGIN_STATE_DIR` is the same resolved fleet state
+directory. Stale inherited plugin directory values are replaced.
 
 When you invoke `bin/multiverse` directly (local development and the
 conformance test harness), `MULTIVERSE_CONFIG` and
 `MULTIVERSE_STATE_DIR` override the default locations the same way.
 In a Herdr-managed install the plugin wrapper and dispatch already
 export them.
+
+Without `--config` or `MULTIVERSE_CONFIG`, a standalone invocation refuses
+to fall back to `~/.config/multiverse/config.toml` when that file and the
+default Herdr plugin config directory, `~/.config/herdr/plugins/config/multiverse`,
+both exist. It exits 3 with an error naming both paths and asks for an
+explicit `--config` or `MULTIVERSE_CONFIG`. The plugin directory need not
+contain a config file for this refusal. A standalone legacy config still
+works when that plugin directory is absent; explicit overrides keep their
+existing precedence.
 
 Each project's own task history — briefs, results, status files, the
 routing log, worktrees, backlog, and the Nexus seed
@@ -1593,8 +1606,9 @@ environment variables, including `MULTIVERSE_STATE_DIR`,
 before touching any queue. Set it to the same state directory ordinary fleet
 commands use, even when plugin config and state directories are separate. FIFO,
 project held/waiting caps, active grants and `default_wait` use the same heavy
-store as `heavy run`. `[heavy] remote_probe` and `remote_max_runtime` apply
-before and during execution respectively. When `remote_probe` is true the
+store as `heavy run`. `[heavy] remote_probe`, `remote_max_runtime` and
+`remote_max_load` apply before enqueue, during an admitted run, and at
+admission respectively. When `remote_probe` is true the
 supervisor probes before enqueueing (`ssh -G`, then a 3s TCP connect); an
 unreachable host exits 1 with
 `registered build host unreachable; no command was run` and takes no slot.
@@ -1603,7 +1617,10 @@ When `remote_max_runtime` is set, an admitted suite past the bound is sent TERM
 to the process group the broker already starts, then KILL after a 5s grace,
 exits 1 with `remote run exceeded remote_max_runtime <bound>s after <elapsed>s`,
 and releases the slot. `heavy status` shows a suite holder's age against the
-bound. Unset settings leave suite behaviour unchanged.
+bound. When `remote_max_load` is set, a suite whose turn it is reads the build
+host's 5-minute load the same way as a remote `heavy run`, bounded by
+`default_wait`, and keeps its FIFO place without a slot while the load is over
+the limit or unreadable. Unset settings leave suite behaviour unchanged.
 Queue failure/timeout and spawn/transport failure exit 1;
 script exits pass through, including `128 + signal`. INT/TERM are forwarded to
 the script's own local process group and the child is reaped before releasing
@@ -1674,6 +1691,7 @@ default_wait = "30m"            # queue wait when --wait is not given
 # remote_slots = 1              # 0..=8; only used with build_host
 # remote_max_runtime = "2h"     # TERM then KILL an admitted remote run or suite past this; default off
 # remote_probe = true           # refuse remote runs and suites if build_host is unreachable; default false
+# remote_max_load = 48          # hold a remote run or suite while build_host's 5-minute load is above this; default off
 # host_lock = "<<PLACEHOLDER: absolute path shared by every state dir on this host>>"
 ```
 
@@ -1690,10 +1708,11 @@ default_wait = "30m"            # queue wait when --wait is not given
 | `local_min_free` | positive 1024-based size with a `B`/`K`/`M`/`G`/`T` suffix, such as `20G`; `off` disables | unset (off) | Floor of unprivileged free space on the volume of `heavy run`'s working directory. Below the floor a **local** run waits in its FIFO position without taking a slot; remote runs ignore it. |
 | `remote_max_runtime` | same duration grammar as `default_wait`; `off` disables | unset (off) | Wall-clock bound for an **admitted** remote run or registered suite, starting at spawn. When exceeded, the wrapper sends TERM to the process group it started, then KILL after a 5s grace, exits 1, and names the bound and elapsed time. Local runs ignore it. Unset/`off` leaves remote runs unbounded and leaves registered suites in their own process group without a wall-clock bound. |
 | `remote_probe` | boolean | `false` | When true, `heavy run --pool remote` (or `auto` when `build_host` is set) and `heavy suite` check reachability **before enqueueing**. It runs `ssh -G <alias>` locally to print SSH config without connecting, then TCP-connects to the resolved host and port with a 3s timeout. Failure exits 1 with `build_host <alias> unreachable (<host>:<port>: <error>)` and takes no slot. |
+| `remote_max_load` | positive whole number, such as `48`; `off` disables | unset (off) | Limit on the build host's 5-minute load average, checked when a remote `heavy run` or registered suite would otherwise take its slot. Above the limit, or when the load cannot be read, the waiter stays in its FIFO position without taking a slot. Local runs ignore it. |
 
 A pool capacity or project cap outside `0`..=`8`, a relative `host_lock`, a
 malformed `build_host`, `default_wait`, `local_min_free`, `remote_max_runtime`,
-or `remote_probe`, or a value of the wrong type is a load-time config error
+`remote_probe`, or `remote_max_load`, or a value of the wrong type is a load-time config error
 (exit code 3). An unknown key in `[heavy]` is a warning, like other unknown
 keys. With capacity N, the first N eligible waiters in FIFO order hold slots
 concurrently. A waiter whose project has reached its held cap keeps its
@@ -1704,14 +1723,15 @@ queue position while other projects can use available capacity.
 `build_host`; without it the run exits 3 and never falls back to running
 locally. `--pool auto` picks `remote` when `build_host` is set, otherwise
 `local`. A remote run exports `MULTIVERSE_HEAVY_HOST=<build_host>` to the
-wrapped command and never opens an SSH session: the command is expected to
-use that alias. When `remote_probe` is true, the wrapper runs `ssh -G
-<alias>` locally (prints config, never connects) and a TCP connect; that is
-the only `ssh` invocation the wrapper makes, and it is not a session. A local
+wrapped command and never opens an SSH session for it: the command is
+expected to use that alias. The wrapper runs `ssh` itself in two opt-in cases
+only. When `remote_probe` is true, it runs `ssh -G <alias>` locally (prints
+config, never connects) and a TCP connect. When `remote_max_load` is set, it
+reads the host's load average over one short SSH command. A local
 run removes `MULTIVERSE_HEAVY_HOST` from the child's environment. Only the
 `local` pool takes `host_lock`. Only the `local` pool honours
-`local_min_free`. Only the `remote` pool honours `remote_max_runtime` and
-`remote_probe`.
+`local_min_free`. Only the `remote` pool honours `remote_max_runtime`,
+`remote_probe` and `remote_max_load`.
 
 **Local free space.** When `local_min_free` is set, admission measures
 unprivileged free space (`statvfs` `f_bavail * f_frsize`) on the volume
@@ -1746,6 +1766,25 @@ exits 1 with `build_host <alias> unreachable (<host>:<port>: <error>)`, creates
 no queue state, and takes no slot. `ssh -G` is a local config lookup, not
 an SSH session; the wrapped command still owns any session it opens with
 `MULTIVERSE_HEAVY_HOST`. Unset or `false` skips the check.
+
+**Build host load.** When `remote_max_load` is set, a remote `heavy run` or
+registered suite whose turn it is reads the build host's 5-minute load average
+before it takes the slot: `ssh` in batch mode, running `cat /proc/loadavg`, or
+`sysctl -n vm.loadavg` where that file is missing. Each probe is bounded by the
+time left in `--wait` / `default_wait`, and is not started once that budget is
+zero, so a stalled SSH cannot make `--no-wait` sit for seconds or overrun a
+shorter remaining wait. The run or suite starts when the load is at or below
+the limit. Above it, it keeps its place at the head of the queue without taking
+a slot, and reads the load again every 15 seconds. Later waiters stay behind
+it, so the order in which jobs start does not change. A load that cannot be
+read counts as over the limit, because an overloaded host often refuses SSH
+first; set `remote_probe` too to refuse an unreachable host before queueing.
+The wait message names the load, the limit, and the position. `--wait` /
+`default_wait` still applies: if it expires first, the job exits 1 with the
+usual wait-timeout and that same reason. The check cannot stop the load from
+rising afterwards, so set the limit no higher than the one your build
+script's own preflight uses. Unset or `off` makes no SSH connection and leaves
+remote admission unchanged.
 
 **Project caps.** Counts apply separately to `local` and `remote`. A project
 holding a local slot can still enqueue a remote run. The working directory
@@ -2266,6 +2305,26 @@ there is a hard error, not a warning or a silently ignored key. A
 worker chain may not name an `interactive = true` account unless
 `lend_interactive_to_workers` is true; the Nexus chain may.
 
+A retired role key in a roster's `[chains]` (for example `fixer = [...]`)
+blocks that project only; the rest of the fleet loads and works as usual.
+While a project is blocked, none of its roster is applied, and:
+
+- `check` prints `project "<name>" is blocked: <roster path>: ...` with the
+  key and the migration command, leaves out that project's `chains:` rows,
+  and exits 3.
+- `dispatch` and `council` (with `--dry-run` or `--yes`) refuse the project
+  with the same message and exit 3. Its queued tickets stay queued with that
+  reason.
+- `board` adds a line above the board when the project is in view:
+  ``<name>: blocked: roster.toml: retired role key "<key>"; run `multiverse check` ``.
+- `worktrees --merge` and `worktrees --prune` refuse that project, because
+  they read the same file for `[lane_setup] regenerable`.
+
+`doctor` and `start` do not check for this. Run `multiverse config migrate`
+to fix it (see [Migrations](#migrations)). Every other roster error,
+such as malformed TOML, an unknown table or role, an empty chain or an
+unknown account, still refuses the whole config.
+
 `config.toml`'s own `[accounts.<name>]` / `[roles.<key>]` split (above)
 is what lets two roles safely share or avoid sharing the same
 underlying vendor account; a project's `roster.toml` only overrides
@@ -2275,8 +2334,8 @@ which accounts a role's chain draws from, per project.
 
 | Variable | Purpose | Used by |
 |---|---|---|
-| `HERDR_PLUGIN_CONFIG_DIR` | Herdr-provided directory for `config.toml` | `scripts/plugin-action.sh` |
-| `HERDR_PLUGIN_STATE_DIR` | Herdr-provided directory for runtime state | `scripts/plugin-action.sh` |
+| `HERDR_PLUGIN_CONFIG_DIR` | Herdr-provided directory for `config.toml`; dispatch and council export the parent of their resolved config file on both launch routes | `scripts/plugin-action.sh`; `RealDispatchStore::prepare` / `render_card` |
+| `HERDR_PLUGIN_STATE_DIR` | Herdr-provided directory for runtime state; dispatch and council export their resolved fleet state directory on both launch routes | `scripts/plugin-action.sh`; `RealDispatchStore::prepare` / `render_card` |
 | `HERDR_PLUGIN_ROOT` | Root of the installed plugin checkout (binary, scripts) | prompt/template resolution |
 | `MULTIVERSE_CONFIG` | Absolute config-file path. Plugin wrapper sets it from `$HERDR_PLUGIN_CONFIG_DIR/config.toml`; `dispatch`/`council` set it on every worker or council pane to the dispatcher's already-resolved path, so a worker's own `multiverse` uses the dispatcher's config. Direct `bin/multiverse` invocations also use it as a development/testing override. | plugin wrapper; `RealDispatchStore::prepare` / `render_card`; `mv_config::load::resolve_config_path_from_env` |
 | `MULTIVERSE_STATE_DIR` | Absolute fleet state directory. Plugin wrapper sets it from `$HERDR_PLUGIN_STATE_DIR`; `dispatch`/`council` set it on every worker or council pane to the dispatcher's already-resolved state dir, so a worker's own `multiverse` uses the dispatcher's state. Direct `bin/multiverse` invocations also use it as a development/testing override. | plugin wrapper; `RealDispatchStore::prepare` / `render_card`; `mv_config::load::config_state_dir_from_env` |
@@ -2907,6 +2966,50 @@ up. The lane's worktree is kept, as for any failed start.
   it can be closed. SIGKILL cannot be caught: give the caller's time limit
   a grace period between its TERM and its KILL, or the pane stays open.
 
+**A failed start's dead pane is closed.** Once a dispatch is recorded
+`failed-to-start` and its screen is saved, its pane is closed if nothing in it
+can go on: a launch line cut at `quote>` or `>`, a bare shell, an empty pane,
+or an agent that never came up. The screen is in `failed-start-pane.txt` in
+the task directory, or in the evidence file above. If the dispatch opened a workspace for the pane, the workspace closes
+with it, unless another pane has been opened there since. The dispatch then
+asks Herdr whether the pane is gone and prints
+`closed failed-to-start pane <pane>, confirmed gone` with the path of the
+saved screen (`close_failed_start_pane` in `crates/mv-engine/src/runner.rs`).
+
+The pane is left open, with a warning that says why, when:
+
+- it shows a vendor dialog waiting for a human: a usage-limit prompt such as
+  `Request increase?`, a login prompt, a trust or permission dialog, or any
+  other dialog or menu dispatch recognises (`human_dialog` in
+  `crates/mv-engine/src/runner.rs`). The warning names it, as in
+  `needs a human: usage-limit prompt`. The screen is read again just before
+  the close
+- its agent is blocked, reported as `needs a human: unrecognised dialog`
+- its agent is alive and on this task's brief. This is the same match that
+  lets `tasks`, `sweep` and dispatch adopt a failed start as running: the
+  task's own agent name in its own pane, either working or with a status file
+  in the task directory that carries this run's launch id
+- another agent is in the pane, or the pane's label does not name the task
+- no screen could be saved, the outcome could not be recorded, or Herdr could
+  not list its panes or agents, or read the pane
+
+A pane on a dialog is still recorded `failed-to-start`, except one still on a
+trust dialog, which is not recorded. A failed `lane_setup` is recorded
+`lane-setup-failed`. Both of those panes stay open too. A plain limit banner
+that asks nothing is not a dialog: its pane is closed when the breaker trips.
+
+`tasks --reclaimable` lists every failed-to-start lane whose pane is still
+open, under `failed to start, pane still open:`, including lanes from before
+panes were closed this way. Each is printed as `would close`, or as `kept`
+with the reason. A pane waiting on a dialog is always `kept`, as
+`needs a human: <dialog>`, and so is one whose screen cannot be read. `--yes`
+checks each one again, closes it and prints `confirmed gone`. An agent still
+in the pane must also be idle or done, with no uncommitted work in its lane.
+An older pane with no agent in it is closed
+only this way, never by `sweep` or by the reclaim pass a dispatch runs first.
+A lane still parked on a trust dialog is listed after these, under `brief not
+sent, pane waiting on a dialog:`, and is never closed.
+
 **Breaker evidence.** When a limit banner fences a pool, or `sweep` marks
 a lane failed over a lost connection or a vendor error, the redacted pane
 text is saved as `.multiverse/evidence/<time>-<pool>+<task>+<n>.txt`
@@ -2936,7 +3039,8 @@ like this:
    a command-routed seat that Herdr never detected reuses it.
 
 If the second pane never starts either, the dispatch is recorded
-`failed-to-start` with `reason=never-started` and that pane is kept.
+`failed-to-start` with `reason=never-started`, and that pane is closed like
+any other failed start's.
 A command-routed seat that Herdr never detects (`Herdr never detected
 an agent`) is this same class: one retry in a fresh pane. A trust
 dialog or other dialog, an agent that was detected but stayed busy, a
@@ -3052,7 +3156,9 @@ rename — loading an old-format file is refused, not auto-migrated: every
 retired role key, wherever it appears (`[roles.<old>]`, a chain entry,
 or a `roles_allowed` value), fails config loading with a message naming
 the key and pointing at `multiverse config migrate`
-(`crates/mv-config/src/load.rs`). Migration itself is always the
+(`crates/mv-config/src/load.rs`). The one exception is a retired key in a
+project's own `.multiverse/roster.toml`, which blocks only that project
+(see [Roster files](#roster-files)). Migration itself is always the
 explicit, manual step below — a human decides when to rewrite the live
 file, keeping comments and a backup. No alias is accepted on new input
 after migration; history (existing task directories, routing logs) is

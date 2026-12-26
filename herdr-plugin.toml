@@ -102,6 +102,15 @@ contexts = ["global"]
 command = ["scripts/open-dashboard.sh"]
 
 [[actions]]
+id = "multiverse-pickers"
+title = "Multiverse: Open pickers"
+description = "Focus the pickers pane if it is already open in this workspace or session; otherwise list panes with an open picker and leave a shell prompt. Selecting a row focuses that pane. Never types into the target, never answers, never mails."
+contexts = ["global"]
+# Idempotent wrapper around the pickers [[panes]] entrypoint: list, then
+# plugin pane focus or plugin pane open. Never closes or kills a pane.
+command = ["scripts/open-pickers.sh"]
+
+[[actions]]
 id = "multiverse-inspect-task"
 title = "Multiverse: Inspect pane task"
 description = "Show the focused pane's task, role, status, card, worktree, and reclaim preview. Read-only. Output is in the plugin command log."
@@ -121,6 +130,13 @@ title = "Multiverse Board"
 description = "Print the read-only board once, then leave an interactive shell prompt to run it again. Open explicitly via `multiverse-dashboard` or `plugin pane open`."
 placement = "tab"
 command = ["scripts/dashboard-pane.sh"]
+
+[[panes]]
+id = "pickers"
+title = "Multiverse Pickers"
+description = "Print panes with an open picker once, offer a numbered focus prompt on a tty, then leave an interactive shell. Open explicitly via `multiverse-pickers` or `plugin pane open`. Focusing a listed pane never types into it."
+placement = "tab"
+command = ["scripts/pickers-pane.sh"]
 
 [[events]]
 # Herdr 0.9.5 has no interval event; wake a debounced, status-file-gated

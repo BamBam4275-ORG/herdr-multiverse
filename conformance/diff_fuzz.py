@@ -850,14 +850,20 @@ _LINE_COUNT_RE = re.compile(r"\(\d+ lines\)")
 _SECTION_HEADER_RE = re.compile(r"(?m)^([A-Z][^\n]*)\n─+$")
 # Card 20261116-b-9dbf0d class D, stdout half: `render_card`'s ACCOUNT
 # SELECTION section (dispatch.rs) prints the same dispatcher-resolved
-# MULTIVERSE_CONFIG/MULTIVERSE_STATE_DIR pair the real `pane split --env`
-# now carries (commit d2eedc5); Python's `--dry-run` report predates it.
-# The `WOULD RUN` section's own copy of these two lines is already inside
-# that section's wholesale `_section_span` normalization above, so only
-# this ACCOUNT SELECTION pair needs its own rule. Anchored to both exact
-# keys together so a single extra/changed env line still diverges.
+# MULTIVERSE_CONFIG/MULTIVERSE_STATE_DIR/HERDR_PLUGIN_CONFIG_DIR/
+# HERDR_PLUGIN_STATE_DIR block the real `pane split --env` now carries
+# (commit d2eedc5, plus the two plugin-dir keys); Python's `--dry-run`
+# report predates it. The `WOULD RUN` section's own copy of these lines
+# is already inside that section's wholesale `_section_span`
+# normalization above, so only this ACCOUNT SELECTION block needs its
+# own rule. Anchored to all four exact keys together so a single
+# extra/changed env line still diverges.
 _RESOLVED_ENV_LINES_RE = re.compile(
-    r"^  env {2,}MULTIVERSE_CONFIG=.*\n  env {2,}MULTIVERSE_STATE_DIR=.*\n", re.MULTILINE
+    r"^  env {2,}MULTIVERSE_CONFIG=.*\n"
+    r"  env {2,}MULTIVERSE_STATE_DIR=.*\n"
+    r"  env {2,}HERDR_PLUGIN_CONFIG_DIR=.*\n"
+    r"  env {2,}HERDR_PLUGIN_STATE_DIR=.*\n",
+    re.MULTILINE,
 )
 # The reseed prompt intentionally replaced the oracle's human name with "the human".
 _SEED_PROMPT_HUMAN_RE = re.compile(
@@ -983,18 +989,23 @@ _CD_PATH_RE = re.compile(
 )
 
 # Card 20261116-b-9dbf0d class D: commit d2eedc5 made a dispatched/council
-# pane inherit the dispatcher's own resolved config/state dir via two extra
-# `--env` entries on `pane split`; Python's oracle predates that fix and
-# never sends them. Narrow to these two exact keys so a third, unrelated
-# `--env` entry (or either of these two with a different value shape) still
-# diverges.
-_RESOLVED_ENV_KEY_RE = re.compile(r"^(?:MULTIVERSE_CONFIG|MULTIVERSE_STATE_DIR)=")
+# pane inherit the dispatcher's own resolved config/state dir via extra
+# `--env` entries on `pane split`; the plugin-dir keys follow the same
+# rule. Python's oracle predates that fix and never sends them. Narrow
+# to these four exact keys so an unrelated `--env` entry (or any of
+# these four with a different value shape) still diverges.
+_RESOLVED_ENV_KEY_RE = re.compile(
+    r"^(?:MULTIVERSE_CONFIG|MULTIVERSE_STATE_DIR|"
+    r"HERDR_PLUGIN_CONFIG_DIR|HERDR_PLUGIN_STATE_DIR)="
+)
 
 
 def _drop_resolved_env(call: list[str]) -> list[str]:
-    """Remove `call`'s `--env MULTIVERSE_CONFIG=...`/`--env
-    MULTIVERSE_STATE_DIR=...` pair if it is a `pane split` call (see the
-    class D comment above); any other call is returned unchanged."""
+    """Remove `call`'s `--env MULTIVERSE_CONFIG=...` /
+    `--env MULTIVERSE_STATE_DIR=...` / `--env HERDR_PLUGIN_CONFIG_DIR=...` /
+    `--env HERDR_PLUGIN_STATE_DIR=...` entries if it is a `pane split`
+    call (see the class D comment above); any other call is returned
+    unchanged."""
     if call[:2] != ["pane", "split"]:
         return call
     out: list[str] = []

@@ -612,12 +612,9 @@ fn round<H: DrainHost>(
         let mut found = survey(store, host, settled)?;
         // One try: whoever holds the lock is changing what was just
         // surveyed, and waiting for it only piles up drains.
-        let _fleet = match mv_core::lock::acquire(
-            &mv_state::grant_store::lock_path(store.state_dir()),
-            "fleet",
-            Duration::ZERO,
-        ) {
-            Ok(guard) => guard,
+        let fleet_lock = mv_state::grant_store::lock_path(store.state_dir());
+        let _fleet = match mv_core::lock::acquire(&fleet_lock, "fleet", Duration::ZERO) {
+            Ok(guard) => mv_core::lock::time_hold(guard, &fleet_lock, "drain"),
             Err(LockError::Timeout(_)) => {
                 report.blocked = Some(LOCK_BUSY.to_string());
                 return Ok(None);

@@ -11,6 +11,29 @@ set -eu
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 SRC="$SCRIPT_DIR/pre-push"
 
+# Print absolute path $1 with symlinks and ".." resolved. Components that do
+# not exist yet are kept as written. The root directory prints as "".
+canonical_path() {
+    rest=$1/
+    canonical=
+    while [ -n "$rest" ]; do
+        part=${rest%%/*}
+        rest=${rest#*/}
+        case $part in
+            ''|.) ;;
+            ..) canonical=${canonical%/*} ;;
+            *)
+                canonical=$canonical/$part
+                if [ -d "$canonical" ]; then
+                    canonical=$(CDPATH='' cd -P -- "$canonical" && pwd -P) || return 1
+                    canonical=${canonical%/}
+                fi
+                ;;
+        esac
+    done
+    printf '%s\n' "$canonical"
+}
+
 usage() {
     echo "usage: install.sh [--force] <repo-path> <root-sha> [gate-command]" >&2
 }
@@ -142,6 +165,36 @@ if [ -n "$hooks_path" ]; then
     tracked=
     if [ -n "$rel" ]; then
         tracked=$(git -C "$repo" ls-files -- "$rel")
+    fi
+    if [ -z "$tracked" ]; then
+        # The text comparison above misses a path that goes through a symlink
+        # or into another worktree of this repository.
+        real_dest=$(canonical_path "$dest_dir") || die "cannot resolve $dest_dir"
+        # Keep NUL-delimited records out of shell variables and line readers:
+        # Git otherwise quotes paths containing newlines and other bytes.
+        tracked=$(git -C "$repo" worktree list --porcelain -z |
+            xargs -0 sh -eu -c '
+                real_dest=$1
+                shift
+                for entry do
+                    case $entry in
+                        "worktree "*) top=${entry#worktree } ;;
+                        *) continue ;;
+                    esac
+                    # Removed worktrees and bare repositories have no files.
+                    [ "$(git -C "$top" rev-parse --is-inside-work-tree 2>/dev/null)" = true ] || continue
+                    # The slash keeps trailing newlines in the physical path.
+                    real_top=$(CDPATH="" cd -P -- "$top" && printf "%s/" "$PWD") || exit 1
+                    real_top=${real_top%/}
+                    case $real_dest/ in
+                        "$real_top"/*) ;;
+                        *) continue ;;
+                    esac
+                    rel=${real_dest#"$real_top"}
+                    rel=${rel#/}
+                    git -C "$top" ls-files -- "${rel:-.}"
+                done
+            ' sh "$real_dest") || die "cannot check worktree hooks paths"
     fi
     if [ -n "$tracked" ]; then
         echo "github-direct-install: core.hooksPath is $hooks_path, which is tracked in this repository." >&2

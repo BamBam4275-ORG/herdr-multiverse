@@ -47,6 +47,7 @@ Day-one cheat sheet (see docs/cheat-sheet.md):
   multiverse start [<project>...] [--all]   open home + each project's Nexus
   multiverse board [--all]                  BLOCKED / IN PROGRESS / BACKLOG
   multiverse workers                        live worker panes (auto-reconciles)
+  multiverse pickers [--focus N|PANE]       panes with an open picker; focus one
   multiverse tasks <project> --reconcile    record outcomes dispatch gave up on
   multiverse backlog list                   open and asked cards
   multiverse backlog add \"<title>\" --why \"<evidence>\"
