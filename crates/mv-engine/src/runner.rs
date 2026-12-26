@@ -769,6 +769,9 @@ fn write_launch_script(launch: &PreparedLaunch, line: &str) -> Result<PathBuf, R
 /// `20261220-b-b69dd6`).
 pub const LANE_GUARD_DIR: &str = "guard-bin";
 
+/// Read-only Herdr forwarding wrapper, outside the lane's writable tree.
+const LANE_HERDR_FILE: &str = "herdr-proxy";
+
 /// Exit status of every refused guard call: "found but not executable",
 /// so a script can tell a refusal from a missing command (127).
 pub const LANE_GUARD_REFUSED_EXIT: i32 = 126;
@@ -1081,6 +1084,42 @@ fn install_lane_guard(launch: &PreparedLaunch) -> Result<PathBuf, RunnerError> {
     Ok(dir)
 }
 
+/// Keep lane-side CLI calls working without exposing the original Herdr path
+/// as a writable test-stub destination. The fleet-state guard is read-only in
+/// the lane sandbox; mode 0555 also refuses an ordinary same-user redirect.
+fn write_lane_herdr_proxy(launch: &PreparedLaunch) -> Result<(), RunnerError> {
+    let guard = lane_guard_dir(launch)?;
+    if guard.starts_with(fs::canonicalize(&launch.cwd)?) {
+        return Err(RunnerError::Refused(
+            "lane Herdr wrapper must be outside the worktree".into(),
+        ));
+    }
+    let binary = launch
+        .environment
+        .iter()
+        .find(|(key, _)| key == "HERDR_BIN_PATH")
+        .map(|(_, value)| value.clone())
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(argv::herdr_binary);
+    // A relative executable path was relative to dispatch's cwd, not the
+    // lane's. Bare command names keep the usual PATH lookup; the proxy has
+    // a different name, so prepending the guard cannot recurse into it.
+    let binary = if !Path::new(&binary).is_absolute() && binary.contains('/') {
+        std::env::current_dir()?.join(binary)
+    } else {
+        PathBuf::from(binary)
+    };
+    let script = format!(
+        "#!/bin/sh\nexec {} \"$@\"\n",
+        quote(&binary.to_string_lossy())
+    );
+    mv_core::atomic::write_atomic_files_nofollow(
+        &guard,
+        &[(LANE_HERDR_FILE, script.as_bytes(), 0o555)],
+    )?;
+    Ok(())
+}
+
 /// The shell words that put `guard` first on `PATH` and export it. An
 /// empty or unset `PATH` gains no trailing `:`, which would otherwise add
 /// the current directory to the search.
@@ -1104,6 +1143,10 @@ fn lane_guard_startup_scripts(guard: &Path) -> Vec<(&'static str, String, u32)> 
     let directory = quote(&guard.to_string_lossy());
     let bash_env = quote(&guard.join("bash-env.sh").to_string_lossy());
     let path = lane_guard_path_line(guard);
+    let herdr = format!(
+        "HERDR_BIN_PATH={}\nexport HERDR_BIN_PATH",
+        quote(&guard.join(LANE_HERDR_FILE).to_string_lossy())
+    );
     let mut scripts = vec![
         (
             "lane-env.sh",
@@ -1114,7 +1157,7 @@ fn lane_guard_startup_scripts(guard: &Path) -> Vec<(&'static str, String, u32)> 
                  MULTIVERSE_LANE_BASH_ENV=\"${{BASH_ENV-}}\"\nfi\n\
                  ZDOTDIR={directory}\nBASH_ENV={bash_env}\n\
                  export MULTIVERSE_LANE_ZDOTDIR MULTIVERSE_LANE_BASH_ENV ZDOTDIR BASH_ENV\n\
-                 {path}\n"
+                 {herdr}\n{path}\n"
             ),
             0o600,
         ),
@@ -1125,7 +1168,7 @@ fn lane_guard_startup_scripts(guard: &Path) -> Vec<(&'static str, String, u32)> 
                  [ \"$MULTIVERSE_LANE_BASH_ENV\" != {bash_env} ] && \
                  [ -r \"$MULTIVERSE_LANE_BASH_ENV\" ]; then\n\
                  . \"$MULTIVERSE_LANE_BASH_ENV\"\nfi\n\
-                 BASH_ENV={bash_env}\nexport BASH_ENV\n{path}\n"
+                 BASH_ENV={bash_env}\nexport BASH_ENV\n{herdr}\n{path}\n"
             ),
             0o600,
         ),
@@ -1148,7 +1191,7 @@ fn lane_guard_startup_scripts(guard: &Path) -> Vec<(&'static str, String, u32)> 
                  {history}if [ \"$ZDOTDIR\" != {directory} ] && [ -r \"$ZDOTDIR/{name}\" ]; then\n\
                  . \"$ZDOTDIR/{name}\"\nfi\n\
                  MULTIVERSE_LANE_ZDOTDIR=\"${{ZDOTDIR-$HOME}}\"\n\
-                 ZDOTDIR={directory}\nexport MULTIVERSE_LANE_ZDOTDIR ZDOTDIR\n{path}\n"
+                 ZDOTDIR={directory}\nexport MULTIVERSE_LANE_ZDOTDIR ZDOTDIR\n{herdr}\n{path}\n"
             ),
             0o600,
         ));
@@ -3902,6 +3945,7 @@ pub fn reserve_dispatch_at(
         launch
             .environment
             .push(("MULTIVERSE_TASK_ID".into(), launch.task_id.clone()));
+        write_lane_herdr_proxy(&launch)?;
         let mut taken = store.unfinished_agent_names()?;
         if let Ok(result) = checked(herdr, argv::agent_list(), COMMAND_TIMEOUT) {
             if let Some(agents) = result
@@ -4051,12 +4095,17 @@ fn create_pane<S: DispatchStore>(
     owned_agent: &mut Option<String>,
     owned_workspace: &mut Option<String>,
 ) -> Result<String, RunnerError> {
-    let env: Vec<_> = launch
+    // Keep the override out of account state: reader_sandbox treats
+    // absolute account environment values as writable seat directories.
+    let herdr_path = lane_guard_dir(launch)?.join(LANE_HERDR_FILE);
+    let herdr_path = herdr_path.to_string_lossy();
+    let mut env: Vec<_> = launch
         .environment
         .iter()
-        .filter(|(key, _)| key != "MULTIVERSE_NEXUS_TOKEN")
+        .filter(|(key, _)| key != "MULTIVERSE_NEXUS_TOKEN" && key != "HERDR_BIN_PATH")
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
+    env.push(("HERDR_BIN_PATH", herdr_path.as_ref()));
     let current_pane = match pane_placement {
         PanePlacement::Beside(current_pane) => current_pane.as_str(),
         PanePlacement::NewWorkspace { label } => {
@@ -6854,6 +6903,10 @@ mod tests {
                 (
                     "MULTIVERSE_STATE_DIR".into(),
                     runtime.to_string_lossy().into_owned(),
+                ),
+                (
+                    "HERDR_BIN_PATH".into(),
+                    script.to_string_lossy().into_owned(),
                 ),
             ],
             clear_auth: vec!["OPENAI_API_KEY".into()],
@@ -9946,6 +9999,196 @@ mod tests {
             let none = find_systemctl(&own_guard, Some(other_guard.as_os_str()));
             assert_eq!(none, PathBuf::from(SYSTEMCTL_PATH));
         }
+    }
+
+    /// The accidental stub write must fail before any byte of the fake
+    /// target changes; the wrapper must preserve argv and the exit code.
+    #[test]
+    fn lane_herdr_proxy_is_read_only_and_forwards_arguments_and_status() {
+        let (sandbox, mut store, _fake) = fixture();
+        fs::create_dir_all(&store.launch.cwd).unwrap();
+        let binary = sandbox.0.join("fake herdr's binary");
+        let source = "#!/bin/sh\nfor arg in \"$@\"; do printf '<%s>\\n' \"$arg\"; done\nexit 23\n";
+        crate::usage::test_scripts::write_script(&binary, source, 0o700);
+        store
+            .launch
+            .environment
+            .retain(|(key, _)| key != "HERDR_BIN_PATH");
+        store.launch.environment.push((
+            "HERDR_BIN_PATH".into(),
+            binary.to_string_lossy().into_owned(),
+        ));
+        write_lane_herdr_proxy(&store.launch).unwrap();
+        let guard = install_lane_guard(&store.launch).unwrap();
+        let wrapper = guard.join(LANE_HERDR_FILE);
+        assert!(!wrapper.starts_with(&store.launch.cwd));
+        assert_eq!(
+            fs::symlink_metadata(&wrapper).unwrap().permissions().mode() & 0o777,
+            0o555
+        );
+        let original = fs::read(&wrapper).unwrap();
+        // Root bypasses Unix mode bits. The mode assertion above still
+        // applies when the build host runs tests as root.
+        if mv_core::proc::current_uid() != 0 {
+            let error = OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&wrapper)
+                .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+        assert_eq!(fs::read(&wrapper).unwrap(), original);
+        let output = Command::new(&wrapper)
+            .args(["agent", "list", "two words", "it's", "", "$(false); *"])
+            .env_clear()
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(23));
+        assert_eq!(
+            output.stdout,
+            b"<agent>\n<list>\n<two words>\n<it's>\n<>\n<$(false); *>\n"
+        );
+        assert_eq!(fs::read_to_string(&binary).unwrap(), source);
+        // A bare Herdr token keeps PATH lookup with the guard prepended.
+        let bin = sandbox.0.join("path-bin");
+        fs::create_dir(&bin).unwrap();
+        crate::usage::test_scripts::write_script(&bin.join("herdr"), source, 0o700);
+        store
+            .launch
+            .environment
+            .retain(|(key, _)| key != "HERDR_BIN_PATH");
+        store
+            .launch
+            .environment
+            .push(("HERDR_BIN_PATH".into(), "herdr".into()));
+        write_lane_herdr_proxy(&store.launch).unwrap();
+        let output = Command::new(&wrapper)
+            .arg("from-PATH")
+            .env_clear()
+            .env("PATH", std::env::join_paths([&guard, &bin]).unwrap())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(23));
+        assert_eq!(output.stdout, b"<from-PATH>\n");
+    }
+
+    #[test]
+    fn dispatch_binds_the_herdr_proxy_in_both_launch_routes() {
+        for command_route in [false, true] {
+            let (sandbox, mut store, mut fake) = fixture();
+            let binary = sandbox.0.join("isolated-herdr");
+            if command_route {
+                store.launch.command = Some("wrapper".into());
+                fake.command_route = true;
+            }
+            let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+            let guard = lane_guard_dir(&task.launch).unwrap();
+            let wrapper = guard.join(LANE_HERDR_FILE);
+            let binding = format!("HERDR_BIN_PATH={}", wrapper.display());
+            assert_eq!(
+                task.launch.environment,
+                store
+                    .launch
+                    .environment
+                    .iter()
+                    .filter(|(key, _)| key != "MULTIVERSE_TASK_ID")
+                    .cloned()
+                    .chain([("MULTIVERSE_TASK_ID".into(), task.launch.task_id.clone())])
+                    .collect::<Vec<_>>()
+            );
+            let profile: toml_edit::DocumentMut = task
+                .launch
+                .native_args
+                .iter()
+                .find(|arg| arg.starts_with("permissions.fleet.filesystem="))
+                .unwrap()
+                .parse()
+                .unwrap();
+            let state = sandbox.0.join("runtime");
+            assert!(guard.starts_with(&state));
+            assert_eq!(
+                profile["permissions"]["fleet"]["filesystem"][state.to_str().unwrap()].as_str(),
+                Some("read")
+            );
+            let splits = fake.called("pane", "split");
+            assert!(splits[0].argv.contains(&binding));
+            assert!(!splits[0]
+                .argv
+                .iter()
+                .any(|arg| arg.contains(binary.to_str().unwrap())));
+            if command_route {
+                let line =
+                    command_launch_line(&task.launch.cwd, "wrapper", &task.launch.native_args)
+                        .unwrap();
+                let script = fs::read_to_string(task_dir(&task.launch).join("launch.sh")).unwrap();
+                assert_eq!(script, guarded_launch_script(&task.launch, &line));
+                assert!(!script.contains(binary.to_str().unwrap()));
+            }
+            // Restore the wrapper even when pane/user startup inherited
+            // the original path. No fake or real Herdr is executed here.
+            let output = Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    &format!(
+                        "{} && printf '%s' \"$HERDR_BIN_PATH\"",
+                        lane_guard_setup_line(&guard)
+                    ),
+                ])
+                .env_clear()
+                .env("HOME", &sandbox.0)
+                .env("HERDR_BIN_PATH", &binary)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(output.stdout, wrapper.to_string_lossy().as_bytes());
+            for (name, script, _) in lane_guard_startup_scripts(&guard) {
+                assert!(
+                    script.contains(&format!(
+                        "HERDR_BIN_PATH={}\n",
+                        quote(&wrapper.to_string_lossy())
+                    )),
+                    "{name}"
+                );
+                assert!(!script.contains(binary.to_str().unwrap()), "{name}");
+            }
+            // Reinstalling startup guards on a retry leaves the proxy's
+            // read-only mode and original target intact. Prune removes it.
+            let original = fs::read(&wrapper).unwrap();
+            install_lane_guard(&task.launch).unwrap();
+            assert_eq!(fs::read(&wrapper).unwrap(), original);
+            assert_eq!(
+                fs::metadata(&wrapper).unwrap().permissions().mode() & 0o777,
+                0o555
+            );
+            assert!(remove_lane_guard(
+                &sandbox.0.join("runtime"),
+                &task.launch.project_root,
+                &task.launch.task_id
+            )
+            .unwrap());
+            assert!(!wrapper.exists());
+        }
+    }
+
+    #[test]
+    fn lane_herdr_proxy_refuses_a_guard_inside_the_worktree() {
+        let (_sandbox, mut store, _fake) = fixture();
+        let state = store.launch.cwd.join("state");
+        fs::create_dir_all(&state).unwrap();
+        store
+            .launch
+            .environment
+            .retain(|(key, _)| key != "MULTIVERSE_STATE_DIR");
+        store.launch.environment.push((
+            "MULTIVERSE_STATE_DIR".into(),
+            state.to_string_lossy().into_owned(),
+        ));
+        let error = write_lane_herdr_proxy(&store.launch).unwrap_err();
+        assert!(
+            error.to_string().contains("outside the worktree"),
+            "{error}"
+        );
+        assert!(!state.join("lane-guard").exists());
     }
 
     /// Card `20261220-b-b69dd6`: both launch routes write the guard
