@@ -2531,7 +2531,8 @@ including Claude's `bypassPermissions` and Grok's `--always-approve`:
 - `rg --pre` and `rg --hostname-bin`;
 - `tee`;
 - any write, by a redirect or by the vendor's own edit tool, to a top-level
-  project entry other than `.multiverse/`, or below one. Bash rules do not
+  project entry other than `.multiverse/`, or below one, except as listed
+  under "Limits" below. Bash rules do not
   see redirects, but both vendors check a redirect's target against `Edit`
   denies, and the files that commands such as `sed -i` and `cp` write.
   `2>/dev/null` and `2>&1` still work, and so does writing the task's own
@@ -2587,9 +2588,12 @@ Limits:
   an `O` right after a digit or a `git grep` flag letter, once the command
   has any option: `git grep -n jsonObject` is denied, `git grep -n TODO` is
   not. Use `rg` or `grep` for those.
-- On Claude the write deny ignores case, so a separate `.Multiverse/` on a
-  case-sensitive disk stays writable. So does an eleven-character name that
-  differs from `.multiverse` only by control characters.
+- Claude and Grok both ignore case in path rules, so on a case-sensitive disk
+  a separate directory whose name differs from `.multiverse` only by case,
+  such as `.Multiverse/`, stays writable. No path rule can close this: one
+  that denied `.Multiverse/` would deny `.multiverse/` too.
+- Claude does not see every redirect target. One it cannot work out from the
+  command text, such as `> $D.md` or `> $'NOTES\x2emd'`, is not denied.
 
 ## Vendor folder trust
 

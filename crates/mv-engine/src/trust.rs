@@ -620,6 +620,10 @@ const READ_ONLY_WRITABLE_ENTRY: &str = ".multiverse";
 /// [`READ_ONLY_WRITABLE_ENTRY`]: each other length, then each position
 /// where a name of the same length can differ. `other_than` writes the set
 /// of characters that differ from the one given.
+///
+/// Both vendors ignore case in `Edit` rules, so a case variant such as
+/// `.Multiverse` cannot be told apart here: a rule that denies it also
+/// denies `.multiverse`, and with it the seat's own result file.
 fn read_only_protected_entries(other_than: fn(char) -> String) -> Vec<String> {
     let length = READ_ONLY_WRITABLE_ENTRY.len();
     let shorter = (1..length).map(|count| "?".repeat(count));
@@ -642,12 +646,12 @@ fn read_only_protected_entries(other_than: fn(char) -> String) -> Vec<String> {
 }
 
 /// `other_than` for Claude, which reads `[!m]` and `[^m]` as a literal `!`
-/// or `^` and an `m`, so the set is spelled as ranges from space to U+FFFD.
+/// or `^` and an `m`, so the set is spelled as ranges from U+0001 to U+FFFF.
 /// Claude also ignores case here, so a letter leaves out both its cases.
 fn claude_other_than(c: char) -> String {
     if c == '.' {
         // `/` follows `.` and never appears in a name.
-        return "[ --0-\u{fffd}]".to_string();
+        return "[\u{1}--0-\u{ffff}]".to_string();
     }
     let around = |letter: char| {
         let code = letter as u8;
@@ -655,7 +659,7 @@ fn claude_other_than(c: char) -> String {
     };
     let (before_upper, after_upper) = around(c.to_ascii_uppercase());
     let (before_lower, after_lower) = around(c);
-    format!("[ -{before_upper}{after_upper}-{before_lower}{after_lower}-\u{fffd}]")
+    format!("[\u{1}-{before_upper}{after_upper}-{before_lower}{after_lower}-\u{ffff}]")
 }
 
 /// `other_than` for Grok.
@@ -835,7 +839,8 @@ mod tests {
 
     /// Whether an `Edit` deny covers `path`, which is also how both vendors
     /// check a redirect target. Claude's rule for a directory covers what is
-    /// below it, and ignores case; Grok's needs a trailing `**`.
+    /// below it; Grok's needs a trailing `**`. Both ignore case. Grok's rules
+    /// hold no capitals, so folding the name alone models that.
     fn edit_denied(kind: &str, rules: &[String], path: &str) -> bool {
         let path: Vec<&str> = path.trim_start_matches('/').split('/').collect();
         rules
@@ -856,7 +861,11 @@ mod tests {
                 };
                 reaches
                     && parts.iter().zip(&path).all(|(part, name)| {
-                        glob(part, name) || (kind == "claude" && glob(part, &name.to_uppercase()))
+                        if kind == "claude" {
+                            glob(part, name) || glob(part, &name.to_uppercase())
+                        } else {
+                            glob(part, &name.to_lowercase())
+                        }
                     })
             })
     }
@@ -924,17 +933,17 @@ mod tests {
             "Edit(//projects/demo/?????????)",
             "Edit(//projects/demo/??????????)",
             "Edit(//projects/demo/????????????*)",
-            "Edit(//projects/demo/[ --0-\u{fffd}]??????????)",
-            "Edit(//projects/demo/?[ -LN-ln-\u{fffd}]?????????)",
-            "Edit(//projects/demo/??[ -TV-tv-\u{fffd}]????????)",
-            "Edit(//projects/demo/???[ -KM-km-\u{fffd}]???????)",
-            "Edit(//projects/demo/????[ -SU-su-\u{fffd}]??????)",
-            "Edit(//projects/demo/?????[ -HJ-hj-\u{fffd}]?????)",
-            "Edit(//projects/demo/??????[ -UW-uw-\u{fffd}]????)",
-            "Edit(//projects/demo/???????[ -DF-df-\u{fffd}]???)",
-            "Edit(//projects/demo/????????[ -QS-qs-\u{fffd}]??)",
-            "Edit(//projects/demo/?????????[ -RT-rt-\u{fffd}]?)",
-            "Edit(//projects/demo/??????????[ -DF-df-\u{fffd}])",
+            "Edit(//projects/demo/[\u{1}--0-\u{ffff}]??????????)",
+            "Edit(//projects/demo/?[\u{1}-LN-ln-\u{ffff}]?????????)",
+            "Edit(//projects/demo/??[\u{1}-TV-tv-\u{ffff}]????????)",
+            "Edit(//projects/demo/???[\u{1}-KM-km-\u{ffff}]???????)",
+            "Edit(//projects/demo/????[\u{1}-SU-su-\u{ffff}]??????)",
+            "Edit(//projects/demo/?????[\u{1}-HJ-hj-\u{ffff}]?????)",
+            "Edit(//projects/demo/??????[\u{1}-UW-uw-\u{ffff}]????)",
+            "Edit(//projects/demo/???????[\u{1}-DF-df-\u{ffff}]???)",
+            "Edit(//projects/demo/????????[\u{1}-QS-qs-\u{ffff}]??)",
+            "Edit(//projects/demo/?????????[\u{1}-RT-rt-\u{ffff}]?)",
+            "Edit(//projects/demo/??????????[\u{1}-DF-df-\u{ffff}])",
         ]);
         let grok_allows = [
             "Bash(grep *)",
@@ -1078,8 +1087,9 @@ mod tests {
 
     /// A redirect into the project is denied by its target on both vendors,
     /// while the seat's own result files and `/dev/null` stay writable.
-    /// Falsifier: write Claude's set for `m` as `[ -ln-\u{fffd}]` and
-    /// `.multiverse` is denied, since that set holds `M`.
+    /// Falsifier: write Claude's set for `m` as `[\u{1}-ln-\u{ffff}]` and
+    /// `.multiverse` is denied, since that set holds `M`. Start a set at a
+    /// space and `.mult\tverse` is missed.
     #[test]
     fn read_only_rules_deny_a_redirect_to_any_project_file() {
         for role in READ_ONLY_ROLES {
@@ -1106,6 +1116,13 @@ mod tests {
                     "/projects/demo/..dots",
                     "/projects/demo/multiverse.",
                     "/projects/demo/elevenchars",
+                    "/projects/demo/.mult\tverse",
+                    "/projects/demo/.mult\tverse/x",
+                    "/projects/demo/.multi\tverse",
+                    "/projects/demo/\u{1}multiverse",
+                    "/projects/demo/.multivers\u{1f}",
+                    "/projects/demo/.multivers\u{7f}",
+                    "/projects/demo/.multivers\u{ffff}",
                     "/projects/demo/\u{e9}t\u{e9}",
                 ] {
                     assert!(edit_denied(kind, &denies, path), "{kind} {role:?}: {path}");
@@ -1116,6 +1133,26 @@ mod tests {
                     "/projects/demo/.multiverse/tasks/t/result.md",
                     "/projects/demo/.multiverse/tasks/t/status",
                     "/projects/other/README.md",
+                ] {
+                    assert!(!edit_denied(kind, &denies, path), "{kind} {role:?}: {path}");
+                }
+            }
+        }
+    }
+
+    /// A known gap, not a goal: both vendors ignore case in `Edit` rules, so
+    /// on a case-sensitive disk these separate directories stay writable. A
+    /// rule that denied them would also deny `.multiverse/`.
+    #[test]
+    fn read_only_rules_cannot_deny_a_case_variant_of_the_writable_entry() {
+        for role in READ_ONLY_ROLES {
+            for kind in ["claude", "grok"] {
+                let denies = read_only_denies(kind, role);
+                for path in [
+                    "/projects/demo/.Multiverse/x",
+                    "/projects/demo/.MULTIVERSE/x",
+                    "/projects/demo/.multiversE/x",
+                    "/projects/demo/.multiverse/x",
                 ] {
                     assert!(!edit_denied(kind, &denies, path), "{kind} {role:?}: {path}");
                 }
