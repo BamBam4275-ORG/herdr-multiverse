@@ -1195,7 +1195,8 @@ admission does, and walks tickets oldest first:
 - A ticket with no room in its own frozen seat chain or pin (every seat at
   its cap, fenced, unavailable, below a quota floor, or vendor-excluded), or
   whose pool is full, is skipped and stays queued; later tickets may still
-  start. A Critic whose non-author seats are all below
+  start. So is a `-N` ticket whose original run is still alive (see **`-N`
+  retries** below). A Critic whose non-author seats are all below
   `[review_policy] min_quota_percent` waits with reason
   `critic-quota-floor`; the floor is never lowered for it.
 - A `fleet` ticket yields while another project has a ticket ready and its
@@ -2938,6 +2939,39 @@ an agent`) is this same class: one retry in a fresh pane. A trust
 dialog or other dialog, an agent that was detected but stayed busy, a
 brief that never submitted, and a command-routed bad command or spawn
 failure all fail on their one pane.
+
+**`-N` retries.** Dispatching the same goal, role and project again on the
+same UTC day gives the new task the first id with a `-2`, `-3`, ... suffix.
+Two lanes never run on one task, so before a `-N` dispatch starts, every
+earlier run under that id is checked. The check also runs with
+`--no-reconcile` and when the queue drain starts a ticket whose id has the
+suffix.
+
+1. **The original is alive: no retry starts.** The dispatch is refused with
+   `no retry <task>-2 was started: ...` and exits 1; a queued ticket stays
+   queued with that reason. If the original was recorded `failed-to-start`
+   but its agent is alive and on its brief, it is first adopted, exactly as
+   `tasks --reconcile` and `sweep` adopt it: `event=started` is appended and
+   the lane counts against the cap again. The retry is also refused when
+   - the original's agent is working, blocked or in an unknown state,
+   - the original was dispatched or started within the last 10 minutes and
+     has no outcome and no status file yet, or
+   - Herdr cannot say what is in the original's pane.
+2. **The original is not running: its pane is closed first.** This covers a
+   pane with no agent left in it and one whose agent is idle. The pane must
+   carry the original's own label. A pane id that now belongs to something
+   else is left alone. The retry starts only after `pane list` no longer
+   shows the closed pane; otherwise it is refused. An idle agent's pane, or
+   the pane of a run with no recorded outcome, is not closed while the lane
+   has uncommitted changes or unrescued output, and the retry is refused.
+3. **The reason is recorded and printed.** The retry's `event=dispatch` line
+   ends with `retry_of=<task>` and `retry_reason="..."`, and dispatch prints
+   `dispatch: <task>-2 is a retry of <task>: <reason>` on stderr. For
+   example: `<task> was recorded failed, failed-to-start (never-started); its
+   pane w1:p1 was closed first`.
+
+An agent stuck on a dialog counts as alive. Answer it, or close its pane by
+hand, and dispatch again. `council` seats do not go through this check.
 
 **Load-scaled budgets.** `dispatch` and `council` stretch the 120 s
 readiness and prompt budgets when the host is overloaded. The
