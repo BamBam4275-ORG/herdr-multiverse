@@ -34,6 +34,7 @@ use toml::Value;
 use crate::error::ConfigError;
 use crate::placeholder::MaybePlaceholder;
 use crate::roles::Role;
+use crate::roster::{BlockedRoster, ProjectRoster};
 
 type Table = toml::value::Table;
 
@@ -2924,6 +2925,11 @@ pub struct Config {
     pub accounts: BTreeMap<String, Account>,
     pub roles: BTreeMap<Role, RoleSettings>,
     pub projects: BTreeMap<String, Project>,
+    /// Projects whose own `.multiverse/roster.toml` still names a retired
+    /// role key, keyed by project name. Such a project's `chains` hold only
+    /// what `config.toml` says, without its unread overrides, so nothing may
+    /// be dispatched on them — see [`Config::blocked_project_refusal`].
+    pub blocked_projects: BTreeMap<String, BlockedRoster>,
     /// `projects`' keys in the order `[projects.<name>]` tables were
     /// declared in `config.toml`, not `projects`' own alphabetical
     /// `BTreeMap` order. Python iterates `config.projects` in
@@ -3001,7 +3007,10 @@ pub fn load_config(path: &Path) -> Result<Config, ConfigError> {
     load_config_str(&content, path)
 }
 
-fn is_retired_role_key(key: &str) -> bool {
+/// Whether `key` is a retired spelling only. `council`'s key is both legacy
+/// and current (the rename left it unchanged), so `is_legacy_key` alone
+/// would wrongly read it as retired.
+pub(crate) fn is_retired_role_key(key: &str) -> bool {
     Role::is_legacy_key(key) && Role::from_config_key(key).is_err()
 }
 
@@ -3253,6 +3262,7 @@ pub fn load_config_str(content: &str, path: &Path) -> Result<Config, ConfigError
         accounts,
         roles,
         projects,
+        blocked_projects: BTreeMap::new(),
         project_order,
         lane_env_files,
         lend_interactive_to_workers,
@@ -3348,7 +3358,10 @@ fn merge_hub_activity_pairs(config: &mut Config) {
 /// ([`crate::roster`]'s module docs). A project with a placeholder
 /// path is skipped — there is no real directory to read a roster
 /// from — and a project with no roster file, or no override for a
-/// given role, is unaffected for that role.
+/// given role, is unaffected for that role. A roster with a retired role
+/// key blocks its own project ([`Config::blocked_projects`]) and leaves the
+/// rest of the fleet loadable; any other roster error refuses the config,
+/// including when the same file also names a retired key.
 fn merge_project_rosters(config: &mut Config) -> Result<(), ConfigError> {
     let names: Vec<String> = config.projects.keys().cloned().collect();
     for name in names {
@@ -3357,13 +3370,17 @@ fn merge_project_rosters(config: &mut Config) -> Result<(), ConfigError> {
             None => continue,
         };
         let roster_path = Path::new(&raw).join(".multiverse").join("roster.toml");
-        if let Some(roster) = crate::roster::load_roster(&roster_path)? {
-            config
+        match crate::roster::load_project_roster(&roster_path, config, &name)? {
+            ProjectRoster::Absent => {}
+            ProjectRoster::Loaded(roster) => config
                 .projects
                 .get_mut(&name)
                 .expect("name was just read from this map's own keys")
                 .chains
-                .extend(roster.chains);
+                .extend(roster.chains),
+            ProjectRoster::Blocked(blocked) => {
+                config.blocked_projects.insert(name, blocked);
+            }
         }
     }
     Ok(())
@@ -3642,6 +3659,14 @@ fn validate_dashboard_tab_projects(config: &Config, _path: &Path) -> Result<(), 
 }
 
 impl Config {
+    /// The refusal for starting any agent in `project` while its roster
+    /// still names a retired role key, or `None` when it is not blocked.
+    pub fn blocked_project_refusal(&self, project: &str) -> Option<String> {
+        self.blocked_projects
+            .get(project)
+            .map(|blocked| format!("project {project:?} is blocked: {}", blocked.error))
+    }
+
     /// If `old_name` is recorded in some configured project's `previous_names`
     /// (and is not itself an active project name), returns that project's
     /// current name.
@@ -6172,29 +6197,113 @@ scout = ["claude-personal"]
         );
     }
 
+    /// Two projects, `alpha` and `bravo`, each with its own roster.toml,
+    /// loaded as one config.
+    fn load_two_rosters(alpha: &str, bravo: &str) -> Result<Config, ConfigError> {
+        let dir = mv_core::test_support::private_tempdir();
+        let mut content = String::from(
+            r#"
+[accounts.codex-seat]
+kind = "codex"
+config_dir_var = "CODEX_HOME"
+config_dir = "<<PLACEHOLDER: x>>"
+
+[accounts.grok-seat]
+kind = "grok"
+config_dir_var = "GROK_HOME"
+config_dir = "<<PLACEHOLDER: x>>"
+"#,
+        );
+        for (name, roster) in [("alpha", alpha), ("bravo", bravo)] {
+            let root = dir.path().join(name);
+            fs::create_dir_all(root.join(".multiverse")).unwrap();
+            fs::write(root.join(".multiverse/roster.toml"), roster).unwrap();
+            content.push_str(&format!(
+                "\n[projects.{name}]\npath = '{}'\n[projects.{name}.chains]\nscout = [\"codex-seat\"]\n",
+                root.display()
+            ));
+        }
+        load_config_str(&content, &dir.path().join("config.toml"))
+    }
+
+    /// Finding A17: one project's retired key used to refuse every project.
     #[test]
-    fn a_retired_role_key_in_a_projects_roster_toml_is_refused_naming_the_migrator() {
-        let dir = tempdir().unwrap();
-        let project_root = dir.path().join("example-project");
-        let multiverse_dir = project_root.join(".multiverse");
-        fs::create_dir_all(&multiverse_dir).unwrap();
-        fs::write(
-            multiverse_dir.join("roster.toml"),
-            "[chains]\nfixer = [\"claude-work\"]\n",
+    fn a_retired_role_key_in_one_roster_blocks_only_that_project() {
+        let config = load_two_rosters(
+            "[chains]\nfixer = [\"grok-seat\"]\nscout = [\"grok-seat\"]\n",
+            "[chains]\nscout = [\"grok-seat\"]\n",
         )
         .unwrap();
 
-        let content = format!(
-            r#"
-[projects.example]
-path = "{path}"
-"#,
-            path = project_root.display()
+        let blocked: Vec<&str> = config.blocked_projects.keys().map(String::as_str).collect();
+        assert_eq!(blocked, ["alpha"]);
+        assert_eq!(config.blocked_projects["alpha"].key, "fixer");
+        let refusal = config.blocked_project_refusal("alpha").unwrap();
+        for needle in [
+            "project \"alpha\" is blocked",
+            "alpha/.multiverse/roster.toml",
+            "\"fixer\" is a retired role key",
+            "multiverse config migrate",
+        ] {
+            assert!(refusal.contains(needle), "{needle}: {refusal}");
+        }
+
+        assert_eq!(config.blocked_project_refusal("bravo"), None);
+        assert_eq!(config.projects["bravo"].chains[&Role::Scout], ["grok-seat"]);
+        // No part of the blocked roster is applied.
+        assert_eq!(
+            config.projects["alpha"].chains[&Role::Scout],
+            ["codex-seat"]
         );
-        let config_path = dir.path().join("config.toml");
-        let err = load_config_str(&content, &config_path).unwrap_err();
-        assert!(err.message().contains("fixer"));
-        assert!(err.message().contains("multiverse config migrate"));
+    }
+
+    /// A retired key used to short-circuit the roster parse, so an
+    /// unknown table, empty current-role chain, unknown current role, or
+    /// unknown account in the same file blocked only that project.
+    #[test]
+    fn a_retired_role_key_does_not_mask_other_roster_errors() {
+        for (alpha, needle) in [
+            (
+                "[chains]\ncritic = []\nfixer = [\"codex-seat\"]\n",
+                "empty chain",
+            ),
+            (
+                "[accounts.sneaky]\n[chains]\nfixer = [\"codex-seat\"]\n",
+                "not permitted",
+            ),
+            (
+                "[chains]\nfixer = [\"codex-seat\"]\nscuot = [\"codex-seat\"]\n",
+                "unknown role",
+            ),
+            (
+                "[chains]\nfixer = [\"codex-seat\"]\nscout = [\"no-such-seat\"]\n",
+                "unknown account",
+            ),
+        ] {
+            let error = load_two_rosters(alpha, "[chains]\n").unwrap_err();
+            assert!(error.message().contains(needle), "{alpha}: {error}");
+        }
+    }
+
+    #[test]
+    fn any_other_roster_error_still_refuses_the_whole_config() {
+        for (alpha, needle) in [
+            ("[chains\n", "malformed TOML"),
+            ("[accounts.sneaky]\n", "not permitted"),
+            ("[chains]\nscuot = [\"codex-seat\"]\n", "unknown role"),
+            ("[chains]\nscout = []\n", "empty chain"),
+            ("[chains]\nscout = [\"no-such-seat\"]\n", "unknown account"),
+        ] {
+            let error = load_two_rosters(alpha, "[chains]\n").unwrap_err();
+            assert!(error.message().contains(needle), "{alpha}: {error}");
+        }
+    }
+
+    #[test]
+    fn council_in_a_roster_is_a_current_key_and_blocks_nothing() {
+        let config =
+            load_two_rosters("[chains]\ncouncil = [\"codex-seat\"]\n", "[chains]\n").unwrap();
+        assert!(config.blocked_projects.is_empty());
     }
 
     // -- finding 6: `~` expansion / abspath on env var overrides ------

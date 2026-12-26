@@ -2099,9 +2099,10 @@ impl LiveSource {
 
 impl LiveSource {
     /// Card `20261218-b-79595e`: one header line per degraded condition per
-    /// project in view, in view order — this frame's own reconcile append
-    /// failure (else a pending sweep retry marker), then the count of
-    /// damaged routing lines the folds skipped. Empty for a healthy fleet,
+    /// project in view, in view order — a retired role key that blocks the
+    /// project, then this frame's own reconcile append failure (else a
+    /// pending sweep retry marker), then the count of damaged routing lines
+    /// the folds skipped. Empty for a healthy fleet,
     /// so its board is byte-identical to before.
     fn degraded_lines(
         &self,
@@ -2110,6 +2111,14 @@ impl LiveSource {
     ) -> Vec<String> {
         let mut lines = Vec::new();
         for project in projects {
+            // Short on purpose: the header is clipped to the terminal width,
+            // and the full refusal leads with the roster's path.
+            if let Some(blocked) = self.config.blocked_projects.get(&project.name) {
+                lines.push(format!(
+                    "{}: blocked: roster.toml: retired role key {:?}; run `multiverse check`",
+                    project.name, blocked.key,
+                ));
+            }
             let Some(root) = project.path.value().map(PathBuf::from) else {
                 continue;
             };

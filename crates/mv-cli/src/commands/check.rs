@@ -857,6 +857,11 @@ fn check_chain_rows(
     let mut rows = Vec::new();
     let mut unresolved_chain = false;
     for project in config.projects.values() {
+        // Its own block names the roster error; rows built from the
+        // `config.toml` chains alone would describe routing it does not have.
+        if config.blocked_projects.contains_key(&project.name) {
+            continue;
+        }
         let roster = project_path(project).and_then(|path| {
             mv_config::roster::load_roster(&path.join(".multiverse").join("roster.toml"))
                 .ok()
@@ -1849,6 +1854,13 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
     }
     blocks.push(project_lines.join("\n"));
     for project in &projects {
+        if let Some(refusal) = config.blocked_project_refusal(&project.name) {
+            blocks.push(format!(
+                "{}\n{MIGRATE_FIX_LINE}",
+                sanitize_multiline(&refusal)
+            ));
+            unresolved = true;
+        }
         let Some(root) = project_path(project) else {
             continue;
         };

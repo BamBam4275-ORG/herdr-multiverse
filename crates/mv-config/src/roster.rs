@@ -36,6 +36,74 @@ pub struct RosterOverride {
     pub lane_setup_regenerable: Vec<String>,
 }
 
+/// Why one project is blocked while the rest of the fleet loads: its
+/// roster still names a role by a retired key, so its real chains are
+/// unknown until the file is migrated. Every other roster error still
+/// refuses the whole config.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockedRoster {
+    /// The first retired key found in the roster's `[chains]`.
+    pub key: String,
+    /// The full refusal, naming the roster file, the key and the migrator.
+    pub error: ConfigError,
+}
+
+/// One project's roster as the config load sees it.
+pub(crate) enum ProjectRoster {
+    Absent,
+    Loaded(RosterOverride),
+    Blocked(BlockedRoster),
+}
+
+/// [`load_roster`] for the fleet config load: a retired role key blocks
+/// the roster's own project instead of failing the load. The rest of the
+/// file is still validated; an independent error (unknown table or role,
+/// empty chain, unknown account, malformed TOML) still refuses the fleet.
+pub(crate) fn load_project_roster(
+    path: &Path,
+    config: &Config,
+    project_name: &str,
+) -> Result<ProjectRoster, ConfigError> {
+    match fs::read_to_string(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Ok(ProjectRoster::Absent),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ProjectRoster::Absent),
+        Err(e) => Err(ConfigError::at(
+            path,
+            format!("could not read roster.toml: {e}"),
+        )),
+        Ok(content) => {
+            let parsed = parse_roster_content(&content, path)?;
+            if let Some(key) = parsed.first_retired_key {
+                validate_roster(config, project_name, &parsed.roster)?;
+                Ok(ProjectRoster::Blocked(BlockedRoster {
+                    key: key.clone(),
+                    error: retired_key_error(path, &key),
+                }))
+            } else {
+                Ok(ProjectRoster::Loaded(parsed.roster))
+            }
+        }
+    }
+}
+
+/// A parsed roster plus the first retired `[chains]` key, if any. Other
+/// errors have already been refused; the retired key is recorded so the
+/// fleet load can downgrade it to a per-project block.
+struct ParsedRoster {
+    roster: RosterOverride,
+    first_retired_key: Option<String>,
+}
+
+fn retired_key_error(path: &Path, key: &str) -> ConfigError {
+    ConfigError::at(
+        path,
+        format!(
+            "chains: {key:?} is a retired role key; run the config migrator \
+             (`multiverse config migrate`) before adding new chains"
+        ),
+    )
+}
+
 /// Loads `<project>/.multiverse/roster.toml`, or `Ok(None)` if the
 /// project has no local override at all — distinct from a present but
 /// empty `[chains]` table, which parses to `Some` with an empty map.
@@ -46,7 +114,15 @@ pub struct RosterOverride {
 /// project's roster (card `20261122-b-9b2612`). The cost is that a
 /// mis-permissioned roster is ignored silently, for the Nexus too.
 pub fn load_roster(path: &Path) -> Result<Option<RosterOverride>, ConfigError> {
-    match fs::read_to_string(path) {
+    parse_readable_roster(fs::read_to_string(path), path)
+}
+
+/// [`parse_read_roster`], with a permission refusal also read as absent.
+fn parse_readable_roster(
+    read: std::io::Result<String>,
+    path: &Path,
+) -> Result<Option<RosterOverride>, ConfigError> {
+    match read {
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Ok(None),
         read => parse_read_roster(read, path),
     }
@@ -69,6 +145,17 @@ fn parse_read_roster(
 
 /// `load_roster`'s parse core, given the file's contents directly.
 pub fn load_roster_str(content: &str, path: &Path) -> Result<RosterOverride, ConfigError> {
+    let parsed = parse_roster_content(content, path)?;
+    if let Some(key) = parsed.first_retired_key {
+        return Err(retired_key_error(path, &key));
+    }
+    Ok(parsed.roster)
+}
+
+/// Parses `content` and validates every current-role chain, unknown
+/// table, and `[lane_setup]` entry. Retired keys are skipped rather than
+/// returned immediately, so they cannot hide an independent error.
+fn parse_roster_content(content: &str, path: &Path) -> Result<ParsedRoster, ConfigError> {
     let root: toml::value::Table = content
         .parse()
         .map_err(|e| ConfigError::at(path, format!("malformed TOML: {e}")))?;
@@ -85,23 +172,17 @@ pub fn load_roster_str(content: &str, path: &Path) -> Result<RosterOverride, Con
     }
 
     let mut chains = std::collections::BTreeMap::new();
+    let mut first_retired_key = None;
     if let Some(chains_value) = root.get("chains") {
         let chains_table = chains_value
             .as_table()
             .ok_or_else(|| ConfigError::at(path, "chains must be a table"))?;
         for (key, list_value) in chains_table {
-            // `council`'s key is both legacy and current (the rename left
-            // it unchanged), so testing is_legacy_key alone would wrongly
-            // reject it as retired; only reject when the key is legacy
-            // *and* is not also a valid current key.
-            if Role::is_legacy_key(key) && Role::from_config_key(key).is_err() {
-                return Err(ConfigError::at(
-                    path,
-                    format!(
-                        "chains: {key:?} is a retired role key; run the config migrator \
-                         (`multiverse config migrate`) before adding new chains"
-                    ),
-                ));
+            if load::is_retired_role_key(key) {
+                if first_retired_key.is_none() {
+                    first_retired_key = Some(key.clone());
+                }
+                continue;
             }
             let role = Role::from_config_key(key)
                 .map_err(|e| ConfigError::at(path, format!("chains: {e}")))?;
@@ -145,9 +226,12 @@ pub fn load_roster_str(content: &str, path: &Path) -> Result<RosterOverride, Con
         None => Vec::new(),
     };
 
-    Ok(RosterOverride {
-        chains,
-        lane_setup_regenerable,
+    Ok(ParsedRoster {
+        roster: RosterOverride {
+            chains,
+            lane_setup_regenerable,
+        },
+        first_retired_key,
     })
 }
 
