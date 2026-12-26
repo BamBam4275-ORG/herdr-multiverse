@@ -35,6 +35,12 @@ max_concurrent = 3
 # turns the extra wait off.
 # start_screen_wait_seconds = 120
 
+# How long after launch `multiverse sweep` starts checking a running lane's
+# screen. A lane sitting at a permission or trust prompt, a bare shell, an
+# unfinished shell line or an empty pane is mailed to its Nexus once per
+# screen. Report only: nothing is typed, closed, retried or recorded.
+# liveness_check_after_minutes = 5
+
 # Host-wide disk thresholds used by `multiverse sweep`; the critical
 # threshold must stay below the warning threshold. `check` remains read-only
 # and skips slower advisory scans unless you pass `multiverse check
@@ -570,6 +576,12 @@ path = "<<PLACEHOLDER: absolute path to the project root>>"
 # Every successful merge records the lane tip at
 # refs/multiverse/merged/<task-id>.
 # merge = "no-ff"
+
+# macOS only: run Critic and Scout lanes under `sandbox-exec`, so the project
+# is read-only to them except `.multiverse/`. A launch that cannot be
+# sandboxed (another OS, a Codex seat) is refused, never run without it.
+# See "Reader sandbox (macOS)" in docs/configuration.md.
+# reader_sandbox = false
 
 [projects.example.chains]
 # Ordered by preference; first available wins.

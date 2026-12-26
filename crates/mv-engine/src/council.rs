@@ -469,7 +469,7 @@ pub fn plan(
 /// whole-batch shape Python's two separate functions each insisted on.
 /// Every other field (fleet/project open counts, floors, other
 /// projects' gaps) is a Herdr/config-listing concern that belongs to the
-/// caller, read under the same fleet lock the per-seat starts in
+/// caller, read under the same fleet lock the per-seat reservations in
 /// [`convene`] will use.
 pub fn capacity_or_raise(
     council: &Council,
@@ -670,19 +670,21 @@ fn error_kind(error: &RunnerError) -> &'static str {
 /// product; the failure is recorded on that seat and reported alongside
 /// (§3.6).
 ///
-/// Two phases, not one, and that split is scout2-gaps.md #23
-/// (`council.py:581-705`'s `_fleet_lock` span): every seat is *started*
-/// — [`runner::start_dispatch`] through pane creation, until the agent
-/// is countable — on this one thread, under one fleet lock taken once
-/// via the first store. Inner [`runner::dispatch`] must not re-enter
-/// that lock (Python `DispatchRunner(config=None)`): a reentrant
-/// `held: None` guard would leave this outer acquisition held through
-/// `setup_lane` / `wait_ready` / `deliver_prompt` (critic-grok3 row 4).
-/// Each seat's start therefore uses [`runner::FleetLock::AlreadyHeld`].
-/// The lock is dropped the moment every seat has started, *before* any
-/// councillor is prompted (`council.py:701-702`). Only *then* does the
-/// prompt phase run, then every started seat's wait for an actual
-/// answer, concurrently, via `std::thread::scope`.
+/// Every seat is *reserved* first — [`runner::reserve_dispatch_at`]: its
+/// `event=dispatch` line and its pane — on this one thread, under one
+/// fleet lock taken once via the first store, so no other dispatch can
+/// take capacity between the admission check and the last seat
+/// (scout2-gaps.md #23). The inner reservations must not re-enter that
+/// lock, so each uses [`runner::FleetLock::AlreadyHeld`].
+///
+/// The lock is dropped the moment every seat is reserved, *before* any
+/// agent starts: Herdr can take minutes to detect one, and every other
+/// dispatch and queue drain gives up on the lock after 30 seconds (card
+/// `20261224-b-fdb766`). Each reserved seat is then started in order
+/// ([`runner::launch_reserved`]), a failed start releasing only its own
+/// reservation. Once all have started the prompt phase runs, then every
+/// started seat's wait for an actual answer, concurrently, via
+/// `std::thread::scope`.
 ///
 /// Each councillor's `S: DispatchStore` must already be bound to its own
 /// brief/task directory/worktree (the dispatch planner's job, not this
@@ -756,20 +758,20 @@ where
     assert_eq!(store_for.len(), stores.len(), "one store per active seat");
     assert_eq!(store_for.len(), herdrs.len(), "one herdr per active seat");
 
-    let (mut stores, mut herdrs, started) = {
+    let (mut stores, mut herdrs, reserved) = {
         let fleet_lock = stores.first_mut().map(DispatchStore::lock_fleet);
         match fleet_lock {
             Some(Err(error)) => {
                 let message = error.to_string();
-                let started = stores
+                let reserved = stores
                     .iter()
                     .map(|_| Err(RunnerError::Refused(format!("fleet lock: {message}"))))
                     .collect();
-                (stores, herdrs, started)
+                (stores, herdrs, reserved)
             }
             held => {
                 // Keep the fleet-lock guard alive for the rest of this
-                // block: `admit`'s recheck and every seat's dispatch start
+                // block: `admit`'s recheck and every seat's reservation
                 // must happen under the same lock acquisition, never a
                 // fresh one.
                 let _held = held;
@@ -783,23 +785,34 @@ where
                     kept_stores.push(store);
                     kept_herdrs.push(herdr);
                 }
-                let started: Vec<Result<runner::StartedDispatch, RunnerError>> = kept_stores
+                let placement = runner::PanePlacement::Beside(current_pane.to_owned());
+                let reserved: Vec<Result<runner::ReservedDispatch, RunnerError>> = kept_stores
                     .iter_mut()
                     .zip(kept_herdrs.iter_mut())
                     .map(|(store, herdr)| {
-                        runner::start_dispatch(
+                        runner::reserve_dispatch_at(
                             store,
                             herdr,
-                            current_pane,
-                            timing,
+                            &placement,
                             runner::FleetLock::AlreadyHeld,
                         )
                     })
                     .collect();
-                (kept_stores, kept_herdrs, started)
+                (kept_stores, kept_herdrs, reserved)
             }
         }
     };
+
+    // The fleet lock is free from here on. `Acquire` lets a never-started
+    // seat's retry take it again, only to open its fresh pane.
+    let started: Vec<Result<runner::StartedDispatch, RunnerError>> = reserved
+        .into_iter()
+        .zip(stores.iter_mut())
+        .zip(herdrs.iter_mut())
+        .map(|((reserved, store), herdr)| {
+            runner::launch_reserved(store, herdr, reserved?, timing, runner::FleetLock::Acquire)
+        })
+        .collect();
 
     let started: Vec<Result<runner::Dispatched, RunnerError>> = started
         .into_iter()
@@ -1814,11 +1827,11 @@ mod tests {
         // Triggered on each seat's *second* `agent get` call, not its
         // first: scout2-gaps.md #23 made every seat's own `runner::
         // dispatch` (pane creation through prompt delivery) run in chain
-        // order on one thread, under one held fleet lock, so the first
-        // `agent get` — `deliver_prompt_to`'s own landing-confirmation poll,
-        // still inside `dispatch` — no longer overlaps across seats by
-        // design, and gating on it here deadlocks the very property this
-        // fixture exists to prove (seat 2 never starts dispatching until
+        // order on one thread, so the first `agent get` —
+        // `deliver_prompt_to`'s own landing-confirmation poll, still
+        // inside `dispatch` — no longer overlaps across seats by design,
+        // and gating on it here deadlocks the very property this fixture
+        // exists to prove (seat 2 never starts dispatching until
         // seat 1's `dispatch` call returns). The *second* `agent get` per
         // seat is `wait_for_result`'s own first poll, made only once every
         // seat has already been dispatched — the one phase still
@@ -1840,7 +1853,20 @@ mod tests {
                     .any(|s| s.starts_with("MULTIVERSE_NEXUS_TOKEN=")));
             }
             if action == "run" {
-                assert!(command.argv[4].contains("MULTIVERSE_NEXUS_TOKEN"));
+                // A launch too long to type only sources the seat's
+                // `launch.sh`, so that script has to clear the token.
+                let typed = &command.argv[4];
+                let script = self.task_dir.join("launch.sh");
+                let sources = format!(" && . {}", quote(&script.to_string_lossy()));
+                let launched = if typed.ends_with(&sources) {
+                    fs::read_to_string(&script).unwrap()
+                } else {
+                    typed.clone()
+                };
+                assert!(
+                    launched.contains(" && unset OPENAI_API_KEY MULTIVERSE_NEXUS_TOKEN && "),
+                    "{launched}"
+                );
             }
             if action == "get" {
                 self.get_calls_seen.set(self.get_calls_seen.get() + 1);
@@ -2150,12 +2176,12 @@ mod tests {
     #[test]
     fn councillors_wait_for_their_result_concurrently_rather_than_one_after_another() {
         // Scout2-gaps.md #23 made every seat's *start* (pane creation
-        // through prompt delivery) run in chain order on one thread, under
-        // one held fleet lock — so seats are no longer expected to overlap
-        // there. The wait phase, which only begins once every seat has
-        // started, is the one phase still guaranteed to run concurrently;
-        // this test proves that phase, not the (now intentionally
-        // sequential) start phase a version of this test proved before #23.
+        // through prompt delivery) run in chain order on one thread — so
+        // seats are no longer expected to overlap there. The wait phase,
+        // which only begins once every seat has started, is the one phase
+        // still guaranteed to run concurrently; this test proves that
+        // phase, not the (now intentionally sequential) start phase a
+        // version of this test proved before #23.
         let in_flight = Arc::new(AtomicUsize::new(0));
         let max_in_flight = Arc::new(AtomicUsize::new(0));
         // A rendezvous, not a sleep: each seat blocks on its first `agent
@@ -2229,93 +2255,161 @@ mod tests {
         assert!(council.is_quorate());
     }
 
-    /// Scout2-gaps.md #23's actual claim: the fleet lock spans the whole
-    /// batch, not just one seat, so nothing outside this council can spend
-    /// capacity between its capacity check and its last seat starting.
-    /// Proved directly rather than through timing: at each checkpoint a
-    /// seat's store hands the probe thread an ack and blocks until the
-    /// probe's independent attempt to acquire the *same* fleet lock path
-    /// has finished, so every attempt lands exactly where the checkpoint
-    /// is. Each seat's `prepare` is a checkpoint, as is the entry to the
-    /// second seat's own `lock_fleet` — which convene never calls when it
-    /// holds one lock for the batch, but which the per-seat shape calls
-    /// right after the first seat's guard dropped. Every attempt must be
-    /// refused; a per-seat lock lets the probe in at that gap.
+    /// What a council's seats did, in order, and whether the fleet lock
+    /// was held at the time.
+    struct Timeline {
+        lock_path: PathBuf,
+        seen: Mutex<Vec<String>>,
+    }
+    impl Timeline {
+        fn new(dir: &Path) -> Arc<Self> {
+            Arc::new(Self {
+                lock_path: dir.join("fleet.lock"),
+                seen: Mutex::new(Vec::new()),
+            })
+        }
+
+        /// Try the lock from another thread, as another dispatch would: on
+        /// convene's own thread the acquire is reentrant and always wins.
+        fn record(&self, seat: &str, step: &str) {
+            let path = self.lock_path.clone();
+            let locked = std::thread::spawn(move || {
+                mv_core::lock::acquire(&path, "foreign", Duration::ZERO).is_err()
+            })
+            .join()
+            .unwrap();
+            let lock = if locked { "locked" } else { "free" };
+            self.seen
+                .lock()
+                .unwrap()
+                .push(format!("{seat} {step}: {lock}"));
+        }
+
+        fn seen(&self) -> Vec<String> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
+    /// [`Store`] on a real fleet lock, recording its reservation and release.
+    /// Unlike `Store` it keeps the default `can_type_native_args`, so its
+    /// codex seats start from `launch.sh`, as real ones do.
+    struct TimedStore {
+        seat: &'static str,
+        inner: Store,
+        timeline: Arc<Timeline>,
+    }
+    impl DispatchStore for TimedStore {
+        type Guard = mv_core::lock::LockGuard;
+        fn lock_fleet(&mut self) -> Result<Self::Guard, RunnerError> {
+            self.timeline.record(self.seat, "lock_fleet");
+            mv_core::lock::acquire(&self.timeline.lock_path, "fleet", Duration::from_secs(5))
+                .map_err(|e| RunnerError::Refused(e.to_string()))
+        }
+        fn lock_project(&mut self) -> Result<Self::Guard, RunnerError> {
+            let path = self.timeline.lock_path.with_file_name("project.lock");
+            mv_core::lock::acquire(&path, "project", Duration::from_secs(5))
+                .map_err(|e| RunnerError::Refused(e.to_string()))
+        }
+        fn prepare(&mut self) -> Result<runner::PreparedLaunch, RunnerError> {
+            self.inner.prepare()
+        }
+        fn unfinished_agent_names(&mut self) -> Result<HashSet<String>, RunnerError> {
+            self.inner.unfinished_agent_names()
+        }
+        fn record_dispatch(&mut self, _: &runner::PreparedLaunch) -> Result<(), RunnerError> {
+            self.timeline.record(self.seat, "event=dispatch");
+            Ok(())
+        }
+        fn record_failed_to_start(
+            &mut self,
+            _: &runner::PreparedLaunch,
+            _: &str,
+        ) -> Result<(), RunnerError> {
+            self.timeline.record(self.seat, "failed-to-start");
+            Ok(())
+        }
+        fn record_started(
+            &mut self,
+            launch: &runner::PreparedLaunch,
+            pane: &str,
+            started_at: SystemTime,
+        ) -> Result<(), RunnerError> {
+            self.inner.record_started(launch, pane, started_at)
+        }
+        fn setup_lane(&mut self, launch: &runner::PreparedLaunch) -> Result<(), RunnerError> {
+            self.inner.setup_lane(launch)
+        }
+        fn release_trial(&mut self) -> Result<(), RunnerError> {
+            self.inner.release_trial()
+        }
+        fn warn(&mut self, message: &str) {
+            self.inner.warn(message);
+        }
+    }
+
+    /// [`Fake`], recording its pane split, the `pane run` that starts the
+    /// agent, and its prompt.
+    struct TimedHerdr {
+        seat: &'static str,
+        inner: Fake,
+        timeline: Arc<Timeline>,
+    }
+    impl Herdr for TimedHerdr {
+        fn call(
+            &mut self,
+            command: &HerdrCommand,
+            timeout: Duration,
+        ) -> Result<CommandResult, RunnerError> {
+            let step = format!("{} {}", command.argv[1], command.argv[2]);
+            if matches!(step.as_str(), "pane split" | "pane run" | "agent prompt") {
+                self.timeline.record(self.seat, &step);
+            }
+            self.inner.call(command, timeout)
+        }
+    }
+
+    fn timed_seat(
+        seat: &'static str,
+        vendor: &str,
+        fail: Option<&'static str>,
+        timeline: &Arc<Timeline>,
+    ) -> (Sandbox, TimedStore, TimedHerdr) {
+        let (sandbox, store, fake) = seat_fixture(
+            seat,
+            vendor,
+            fail,
+            false,
+            false,
+            Duration::ZERO,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            None,
+        );
+        let store = TimedStore {
+            seat,
+            inner: store,
+            timeline: timeline.clone(),
+        };
+        let herdr = TimedHerdr {
+            seat,
+            inner: fake,
+            timeline: timeline.clone(),
+        };
+        (sandbox, store, herdr)
+    }
+
+    /// Card `20261224-b-fdb766`: one fleet lock covers every seat's
+    /// reservation, so nothing outside this council can spend capacity
+    /// between its admission check and its last seat, and that lock is
+    /// free again before the first agent starts. Revert: start each seat
+    /// under the lock, and `a pane run` is locked and comes before
+    /// `b event=dispatch`; lock per seat, and a second `lock_fleet` shows.
     #[test]
-    fn convene_holds_one_fleet_lock_across_every_seats_start() {
-        struct LockingStore {
-            lock_path: PathBuf,
-            project_lock_path: PathBuf,
-            checkpoint: std::sync::mpsc::Sender<std::sync::mpsc::Sender<()>>,
-            checkpoint_before_fleet_lock: bool,
-        }
-        impl LockingStore {
-            /// Let the probe make one attempt now, and wait until it has.
-            fn checkpoint(&self) {
-                let (ack_tx, ack_rx) = std::sync::mpsc::channel();
-                self.checkpoint.send(ack_tx).unwrap();
-                ack_rx.recv().unwrap();
-            }
-        }
-        impl DispatchStore for LockingStore {
-            type Guard = mv_core::lock::LockGuard;
-            fn lock_fleet(&mut self) -> Result<Self::Guard, RunnerError> {
-                if self.checkpoint_before_fleet_lock {
-                    self.checkpoint();
-                }
-                mv_core::lock::acquire(&self.lock_path, "fleet", Duration::from_secs(5))
-                    .map_err(|e| RunnerError::Refused(e.to_string()))
-            }
-            fn lock_project(&mut self) -> Result<Self::Guard, RunnerError> {
-                mv_core::lock::acquire(&self.project_lock_path, "project", Duration::from_secs(5))
-                    .map_err(|e| RunnerError::Refused(e.to_string()))
-            }
-            fn prepare(&mut self) -> Result<runner::PreparedLaunch, RunnerError> {
-                // Stand in for real pane-creation work: this seat (and so
-                // the whole batch) is inside the held fleet lock while the
-                // probe makes its attempt.
-                self.checkpoint();
-                Err(RunnerError::Refused(
-                    "stop before any real pane work".into(),
-                ))
-            }
-            fn unfinished_agent_names(&mut self) -> Result<HashSet<String>, RunnerError> {
-                unreachable!("prepare always fails first")
-            }
-            fn record_started(
-                &mut self,
-                _: &runner::PreparedLaunch,
-                _: &str,
-                _: SystemTime,
-            ) -> Result<(), RunnerError> {
-                unreachable!("prepare always fails first")
-            }
-            fn setup_lane(&mut self, _: &runner::PreparedLaunch) -> Result<(), RunnerError> {
-                unreachable!("prepare always fails first")
-            }
-            fn release_trial(&mut self) -> Result<(), RunnerError> {
-                Ok(())
-            }
-            fn warn(&mut self, _: &str) {}
-        }
-
-        struct NeverCalled;
-        impl Herdr for NeverCalled {
-            fn call(
-                &mut self,
-                _command: &HerdrCommand,
-                _timeout: Duration,
-            ) -> Result<CommandResult, RunnerError> {
-                panic!(
-                    "herdr must never be reached — `prepare` fails before `dispatch` \
-                     touches it"
-                )
-            }
-        }
-
+    fn convene_reserves_every_seat_under_one_lock_then_starts_them_with_it_free() {
         let dir = tempfile::tempdir().unwrap();
-        let lock_path = dir.path().join("fleet.lock");
-
+        let timeline = Timeline::new(dir.path());
+        let (_s1, store1, herdr1) = timed_seat("a", "claude", None, &timeline);
+        let (_s2, store2, herdr2) = timed_seat("b", "chatgpt", None, &timeline);
         let mut council = Council {
             question: "q".into(),
             councillors: vec![
@@ -2323,77 +2417,114 @@ mod tests {
                 councillor("chatgpt", "openai"),
             ],
         };
-        let (checkpoint_tx, checkpoint_rx) = std::sync::mpsc::channel();
-        let stores = vec![
-            LockingStore {
-                lock_path: lock_path.clone(),
-                project_lock_path: dir.path().join("project-a.lock"),
-                checkpoint: checkpoint_tx.clone(),
-                checkpoint_before_fleet_lock: false,
-            },
-            LockingStore {
-                lock_path: lock_path.clone(),
-                project_lock_path: dir.path().join("project-b.lock"),
-                checkpoint: checkpoint_tx,
-                checkpoint_before_fleet_lock: true,
-            },
-        ];
-        let herdrs = vec![NeverCalled, NeverCalled];
-
-        // One attempt per checkpoint, until convene has dropped every
-        // store (and with it every sender). A guard that is won is dropped
-        // at once so the seat it interrupted can carry on.
-        let probe_path = lock_path.clone();
-        let probe = std::thread::spawn(move || {
-            let mut attempts = Vec::new();
-            for ack in checkpoint_rx {
-                let attempt =
-                    mv_core::lock::acquire(&probe_path, "foreign", Duration::from_millis(50))
-                        .map(drop);
-                attempts.push(attempt);
-                ack.send(()).unwrap();
-            }
-            attempts
-        });
 
         convene(
             &mut council,
-            stores,
-            herdrs,
+            vec![store1, store2],
+            vec![herdr1, herdr2],
             "w52:p1",
             &timing(),
             Duration::from_secs(5),
         );
 
-        let attempts = probe.join().unwrap();
-        assert!(
-            attempts.len() >= 2,
-            "the probe must have attempted inside both seats' starts: {} attempts",
-            attempts.len()
+        assert_eq!(
+            timeline.seen(),
+            [
+                "a lock_fleet: free",
+                "a event=dispatch: locked",
+                "a pane split: locked",
+                "b event=dispatch: locked",
+                "b pane split: locked",
+                "a pane run: free",
+                "b pane run: free",
+                "a agent prompt: free",
+                "b agent prompt: free",
+            ]
         );
-        for (i, attempt) in attempts.iter().enumerate() {
-            assert!(
-                matches!(attempt, Err(mv_core::lock::LockError::Timeout(_))),
-                "a foreign acquire of this council's own fleet lock must be refused \
-                 while convene is still starting its batch, not merely while one seat \
-                 is mid-dispatch: attempt {i} of {} acquired = {}",
-                attempts.len(),
-                attempt.is_ok()
-            );
-        }
-        // Both seats failed at `prepare` (by design, to keep this test fast
-        // and Herdr-free) — never skipped, never answered.
-        assert_eq!(council.failed().count(), 2);
-        assert_eq!(council.answered().count(), 0);
+        assert_eq!(council.answered().count(), 2);
     }
 
-    /// Critic-grok3 row 4: inner start must not call `lock_fleet` again.
-    /// A reentrant acquire (`held: None`) would leave the outer guard as
-    /// the one that actually unlocks, and that guard used to live across
-    /// prompt delivery. Python's `DispatchRunner(config=None)` skips the
-    /// inner lock entirely (`council.py:591-606`).
+    /// A seat whose launch line is refused after every seat was reserved
+    /// records `failed-to-start`, which releases its reservation, and the
+    /// next seat still starts and answers.
     #[test]
-    fn convene_does_not_reenter_the_fleet_lock_for_inner_starts() {
+    fn a_reserved_seat_that_fails_to_start_is_released_and_the_rest_still_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let timeline = Timeline::new(dir.path());
+        let (_s1, store1, herdr1) = timed_seat("a", "claude", Some("run"), &timeline);
+        let (_s2, store2, herdr2) = timed_seat("b", "chatgpt", None, &timeline);
+        let mut council = Council {
+            question: "q".into(),
+            councillors: vec![
+                councillor("claude", "anthropic"),
+                councillor("chatgpt", "openai"),
+            ],
+        };
+
+        convene(
+            &mut council,
+            vec![store1, store2],
+            vec![herdr1, herdr2],
+            "w52:p1",
+            &timing(),
+            Duration::from_secs(5),
+        );
+
+        assert_eq!(
+            timeline.seen(),
+            [
+                "a lock_fleet: free",
+                "a event=dispatch: locked",
+                "a pane split: locked",
+                "b event=dispatch: locked",
+                "b pane split: locked",
+                "a pane run: free",
+                "a failed-to-start: free",
+                "b pane run: free",
+                "b agent prompt: free",
+            ]
+        );
+        assert!(!council.councillors[0].error.is_empty());
+        assert_eq!(council.failed().count(), 1);
+        assert_eq!(council.councillors[1].status, Some(TaskStatus::Done));
+    }
+
+    /// A refused admission reserves no seat at all.
+    #[test]
+    fn a_refused_admission_reserves_no_seat() {
+        let dir = tempfile::tempdir().unwrap();
+        let timeline = Timeline::new(dir.path());
+        let (_s1, store1, herdr1) = timed_seat("a", "claude", None, &timeline);
+        let (_s2, store2, herdr2) = timed_seat("b", "chatgpt", None, &timeline);
+        let mut council = Council {
+            question: "q".into(),
+            councillors: vec![
+                councillor("claude", "anthropic"),
+                councillor("chatgpt", "openai"),
+            ],
+        };
+
+        let refused = convene_with_admission(
+            &mut council,
+            vec![store1, store2],
+            vec![herdr1, herdr2],
+            "w52:p1",
+            &timing(),
+            Duration::from_secs(5),
+            |_| Err("fleet at capacity"),
+        );
+
+        assert_eq!(refused, Err("fleet at capacity"));
+        assert_eq!(timeline.seen(), ["a lock_fleet: free"]);
+    }
+
+    /// Critic-grok3 row 4: an inner reservation must not call `lock_fleet`
+    /// again. A reentrant acquire (`held: None`) would leave the outer
+    /// guard as the one that actually unlocks. Python's
+    /// `DispatchRunner(config=None)` skips the inner lock entirely
+    /// (`council.py:591-606`).
+    #[test]
+    fn convene_does_not_reenter_the_fleet_lock_for_inner_reservations() {
         struct CountingLockStore {
             lock_path: PathBuf,
             project_lock_path: PathBuf,
@@ -2481,14 +2612,14 @@ mod tests {
         assert_eq!(
             lock_count.load(Ordering::SeqCst),
             1,
-            "only the outer convene acquire should call lock_fleet; inner starts must use AlreadyHeld"
+            "only the outer convene acquire should call lock_fleet; inner reservations must use AlreadyHeld"
         );
         assert_eq!(council.failed().count(), 2);
     }
 
     /// Critic-grok3 row 3: Python holds `_fleet_lock` across
-    /// `recheck_seat_caps` / `recheck_seat_availability` / capacity, then
-    /// start (`council.py:650-657`). `admit` runs inside that same
+    /// `recheck_seat_caps` / `recheck_seat_availability` / capacity
+    /// (`council.py:650-657`). `admit` runs inside that same
     /// acquisition, so a foreign lock attempt mid-admit must time out.
     #[test]
     fn convene_holds_fleet_lock_across_admission_rechecks() {

@@ -28,6 +28,9 @@ use crate::grok_trust;
 use crate::limits;
 
 mod agy_trust;
+mod reader_sandbox;
+
+pub use reader_sandbox::{applies as reader_sandbox_applies, SANDBOX_EXEC_PATH};
 
 /// Errors produced while preparing, starting, or driving a dispatch.
 #[derive(Debug, thiserror::Error)]
@@ -156,6 +159,12 @@ pub trait DispatchStore {
     /// live configured path (card `20261218-b-ff0aed`). Other launchers
     /// leave it unset.
     fn lane_env_file(&self) -> Option<&Path> {
+        None
+    }
+    /// The `sandbox-exec` that critic and scout launches must run under, or
+    /// `None` when the project's `reader_sandbox` switch is off. With one
+    /// set, a launch that cannot be sandboxed is refused.
+    fn reader_sandbox(&self) -> Option<&Path> {
         None
     }
     /// Remove the [`lane_env_file`](Self::lane_env_file) snapshot. Called
@@ -469,7 +478,8 @@ impl<H: Herdr> Herdr for Watched<'_, H> {
     }
 
     fn interrupted(&self) -> bool {
-        self.interrupt.is_set()
+        // The wrapped Herdr may report an interrupt of its own.
+        self.interrupt.is_set() || self.herdr.interrupted()
     }
 }
 
@@ -2687,9 +2697,10 @@ fn wait_ready_for(
 
 /// One last look at a start check that ran out of budget, before the start
 /// is given up on (card `20261225-b-d9cf34`): on a loaded host an agent can
-/// come up just after the deadline. Sleeps one `timing.poll`, then runs
+/// come up just after the deadline. Waits one `timing.poll`, then runs
 /// `check` with a zero budget, which is a single probe. Anything but success
 /// keeps `timeout`, the check's own error, so a real failure reads as before.
+/// An interrupt ends the wait at once, and then nothing is probed.
 ///
 /// Only for detection and start checks that ran out of time. A brief that was
 /// not submitted, a refused Enter included, is never looked at again here.
@@ -2699,7 +2710,11 @@ fn reprobe_once<H: Herdr, T>(
     timeout: RunnerError,
     check: impl FnOnce(&mut H, &Timing) -> Result<T, RunnerError>,
 ) -> Result<T, RunnerError> {
+    // Its result is no use here: a zero poll reads as a spent budget.
     pause(&*herdr, Instant::now(), timing.poll, timing.poll);
+    if herdr.interrupted() {
+        return Err(timeout);
+    }
     let once = Timing {
         readiness: Duration::ZERO,
         ..timing.clone()
@@ -4035,12 +4050,16 @@ pub fn reserve_dispatch_at(
             store.recheck_admission()?;
         }
         let started_at = SystemTime::now();
-        let (mut launch, brief, own_dir) = {
+        let (mut launch, brief, own_dir, sandboxed) = {
             let _project = store.lock_project()?;
             let launch = store.prepare()?;
             validate(&launch)?;
+            // A sandbox that cannot start refuses here, before any task
+            // file, record or pane exists.
+            let sandboxed =
+                reader_sandbox::prepare(store.reader_sandbox(), &launch, None)?.is_some();
             let (brief, own_dir) = write_brief(&launch)?;
-            (launch, brief, own_dir)
+            (launch, brief, own_dir, sandboxed)
         };
         launch
             .environment
@@ -4085,6 +4104,11 @@ pub fn reserve_dispatch_at(
         ensure_grok_trust(&launch)?;
         ensure_agy_trust(store, &launch);
         apply_codex_worktree_permissions(store, &mut launch)?;
+        if sandboxed {
+            // The sandbox can write the hub's mail directory, not create it.
+            let hub_root = resolve_dispatch_hub_root(store);
+            prepare_dispatch_hub_mail(store, hub_root);
+        }
         Ok(ReservedDispatch(StartedDispatch {
             launch,
             pane,
@@ -4132,9 +4156,9 @@ pub fn launch_reserved(
     let owned_agent = Some(started.launch.agent_name.clone());
     let mut owned_workspace = started.workspace.clone();
     let dispatched = Some(started.launch.clone());
-    // No start-screen extension while the caller holds the fleet lock
-    // (`council`): every other dispatch would wait on it too. The seat still
-    // has its extension in `prompt_dispatch`, after the lock is dropped.
+    // No start-screen extension while the caller holds the fleet lock:
+    // every other dispatch would wait on it too. The seat still has its
+    // extension in `prompt_dispatch`, after the lock is dropped.
     let lock_held = matches!(lock, FleetLock::AlreadyHeld);
     let mut extended = lock_held;
     let interrupt = started.interrupt.clone();
@@ -4152,7 +4176,7 @@ pub fn launch_reserved(
             timing,
             &mut extended,
         ) {
-            Err(first) if is_never_started(&first) && !interrupt.is_set() => {
+            Err(first) if is_never_started(&first) && !herdr.interrupted() => {
                 started.pane = restart_never_started(
                     store,
                     herdr,
@@ -4343,8 +4367,11 @@ fn open_dispatch_workspace(
 /// Run the launch line in `pane` and start (or, on the `launch.sh` route,
 /// detect and rename) the agent there. A seat with a `command` always takes
 /// the `launch.sh` route; one without takes it when Herdr must not type its
-/// native args ([`native_args_can_be_typed`]). Never needs the fleet lock:
-/// the dispatch already holds its reservation, and this can wait minutes.
+/// native args ([`native_args_can_be_typed`]). A sandboxed reader always
+/// takes it, and the pane sources a script that runs `launch.sh` inside the
+/// sandbox ([`reader_sandbox`]): Herdr's own `agent start` cannot be
+/// wrapped. Never needs the fleet lock: the dispatch already holds its
+/// reservation, and this can wait minutes.
 /// A start that ends at a trust or permission screen gets the dispatch's one
 /// extension ([`wait_at_start_screen`]) unless `extended` says it is spent.
 fn start_agent_in_pane<S: DispatchStore, H: Herdr>(
@@ -4355,6 +4382,11 @@ fn start_agent_in_pane<S: DispatchStore, H: Herdr>(
     timing: &Timing,
     extended: &mut bool,
 ) -> Result<(), RunnerError> {
+    // Checked again at every start, the never-started retry included. It
+    // refuses a kind with no launch line below, so a sandboxed launch never
+    // reaches the `agent start` route.
+    let hub_root = store.hub_root().ok().flatten();
+    let sandbox = reader_sandbox::prepare(store.reader_sandbox(), launch, hub_root.as_deref())?;
     let cd = format!("cd {}", quote(&launch.cwd.to_string_lossy()));
     let mut vars: Vec<_> = launch.clear_auth.iter().map(String::as_str).collect();
     vars.push("MULTIVERSE_NEXUS_TOKEN");
@@ -4365,7 +4397,7 @@ fn start_agent_in_pane<S: DispatchStore, H: Herdr>(
             &launch.native_args,
             store.lane_env_file(),
         )?)
-    } else if store.can_type_native_args(launch) {
+    } else if sandbox.is_none() && store.can_type_native_args(launch) {
         None
     } else {
         native_program(&launch.kind).map(|program| {
@@ -4379,7 +4411,10 @@ fn start_agent_in_pane<S: DispatchStore, H: Herdr>(
         })
     };
     if let Some(launch_line) = launch_line {
-        let script = write_launch_script(launch, &launch_line)?;
+        let mut script = write_launch_script(launch, &launch_line)?;
+        if let Some(sandbox) = &sandbox {
+            script = reader_sandbox::write_launcher(&lane_guard_dir(launch)?, sandbox, &script)?;
+        }
         let line = format!("{cd} && . {}", quote(&script.to_string_lossy()));
         checked(herdr, pane_run_checked(pane, &line)?, COMMAND_TIMEOUT)?;
         // Herdr has to *notice* the agent before it can be renamed; that
@@ -4623,7 +4658,9 @@ fn wait_agy_interactive_ready(
 ///
 /// The steps, in order:
 /// 1. Save the dead pane's evidence as `<task>-never-started-first-pane.txt`,
-///    so the final failed-to-start capture cannot overwrite it.
+///    so the final failed-to-start capture cannot overwrite it. If the
+///    dispatch was interrupted by the end of that, `first` is returned
+///    unchanged and the pane is left as it is.
 /// 2. Close that pane. This departs from `keep_pane_on_failure`: the
 ///    pane is blank or agentless, so it holds nothing a human needs, and
 ///    closing it frees the agent name for the restart. If the close
@@ -4664,6 +4701,10 @@ fn restart_never_started<S: DispatchStore>(
         "never-started",
         "never-started-first-pane",
     );
+    // The caller checked before the capture, whose Herdr calls take time.
+    if herdr.interrupted() {
+        return Err(first);
+    }
     let close = match owned_workspace.as_deref() {
         Some(workspace) => argv::workspace_close(workspace),
         None => argv::pane_close(dead_pane),
@@ -4740,7 +4781,7 @@ pub fn prompt_dispatch(
         store.setup_lane(&launch)?;
         let mut pane = pane;
         let baseline_seq = match start_check(store, herdr, &launch, &pane, timing, &mut extended) {
-            Err(first) if is_never_started(&first) && !interrupt.is_set() => {
+            Err(first) if is_never_started(&first) && !herdr.interrupted() => {
                 pane = restart_never_started(
                     store,
                     herdr,
@@ -5605,6 +5646,8 @@ mod tests {
     struct Store {
         launch: PreparedLaunch,
         lane_env_file: Option<PathBuf>,
+        /// [`DispatchStore::reader_sandbox`]; `None` is the switch off.
+        reader_sandbox: Option<PathBuf>,
         /// [`DispatchStore::release_lane_env`] calls this store received.
         lane_env_released: usize,
         hub_root: Result<Option<PathBuf>, String>,
@@ -5668,6 +5711,9 @@ mod tests {
         }
         fn lane_env_file(&self) -> Option<&Path> {
             self.lane_env_file.as_deref()
+        }
+        fn reader_sandbox(&self) -> Option<&Path> {
+            self.reader_sandbox.as_deref()
         }
         fn release_lane_env(&mut self) {
             self.lane_env_released += 1;
@@ -7075,6 +7121,7 @@ mod tests {
         let store = Store {
             launch,
             lane_env_file: None,
+            reader_sandbox: None,
             lane_env_released: 0,
             hub_root: Ok(None),
             locks: locks.clone(),
@@ -8657,6 +8704,312 @@ mod tests {
             .is_file());
     }
 
+    /// Listed idle in `w1:p1` when `listed`, but its screen never shows a
+    /// composer. Keeps when each call was made. Interrupted for good once
+    /// `interrupt_at` has passed.
+    struct NeverUpFake {
+        listed: bool,
+        interrupt_at: Option<Instant>,
+        calls: Vec<(String, Instant)>,
+    }
+    impl NeverUpFake {
+        fn new(listed: bool) -> Self {
+            Self {
+                listed,
+                interrupt_at: None,
+                calls: Vec::new(),
+            }
+        }
+        /// The `group action` of every call.
+        fn made(&self) -> Vec<&str> {
+            self.calls.iter().map(|(call, _)| call.as_str()).collect()
+        }
+    }
+    impl Herdr for NeverUpFake {
+        fn call(
+            &mut self,
+            command: &HerdrCommand,
+            _timeout: Duration,
+        ) -> Result<CommandResult, RunnerError> {
+            let call = command.argv[1..3].join(" ");
+            let (stdout, payload) = match call.as_str() {
+                "pane read" => ("Starting Antigravity...", None),
+                "agent list" if self.listed => (
+                    "",
+                    Some(json!({"result": {"agents": [{
+                        "name": "demo",
+                        "pane_id": "w1:p1",
+                        "agent_status": "idle",
+                        "state_change_seq": 1,
+                    }]}})),
+                ),
+                "agent list" => ("", Some(json!({"result": {"agents": []}}))),
+                other => panic!("unexpected call {other:?}"),
+            };
+            self.calls.push((call, Instant::now()));
+            Ok(CommandResult {
+                argv: command.argv.clone(),
+                returncode: 0,
+                stdout: stdout.into(),
+                stderr: String::new(),
+                payload,
+                protocol_error: None,
+            })
+        }
+
+        fn interrupted(&self) -> bool {
+            self.interrupt_at.is_some_and(|at| Instant::now() >= at)
+        }
+    }
+
+    /// The re-probe waits out one poll and then looks once, whichever check
+    /// it repeats. `timing()`'s zero poll cannot tell that from a check that
+    /// looks at once, waits, and looks again.
+    #[test]
+    fn a_re_probe_waits_one_poll_and_then_looks_once() {
+        // Revert mutation: `readiness: timing.poll` in `reprobe_once`, or no
+        // `pause` there.
+        let polled = Timing {
+            poll: Duration::from_millis(50),
+            ..timing()
+        };
+
+        let mut fake = NeverUpFake::new(false);
+        wait_ready_or_trust_cleared(&mut fake, "demo", "w1:p1", &polled, "codex").unwrap_err();
+        assert_eq!(
+            fake.made(),
+            ["pane read", "agent list", "pane read", "agent list"]
+        );
+        assert!(fake.calls[2].1 - fake.calls[1].1 >= polled.poll);
+
+        // The first two calls are the readiness wait, which succeeds.
+        let mut fake = NeverUpFake::new(true);
+        wait_ready_or_trust_cleared(&mut fake, "demo", "w1:p1", &polled, "antigravity")
+            .unwrap_err();
+        assert_eq!(
+            fake.made(),
+            ["pane read", "agent list", "pane read", "pane read"]
+        );
+        assert!(fake.calls[3].1 - fake.calls[2].1 >= polled.poll);
+
+        // Detection: a pane that needs a third look is given up on for a
+        // fresh one.
+        let (_sandbox, mut store, mut fake) = fixture();
+        store.launch.kind = "claude".into();
+        store.launch.command = Some("wrapper".into());
+        fake.command_route = true;
+        fake.claude_detect_delay = 2;
+        dispatch(&mut store, &mut fake, "w52:p1", &polled).unwrap();
+        assert_eq!(fake.called("pane", "split").len(), 2);
+    }
+
+    /// An interrupt that arrives while a start check sleeps between two
+    /// probes ends it there, in its own loop (a long budget) and in the
+    /// re-probe after it (none). The 10-minute poll only runs out if the
+    /// sleep does not notice.
+    #[test]
+    fn an_interrupt_during_a_start_check_ends_its_sleep_without_another_probe() {
+        // Revert mutation: one `thread::sleep` of the whole poll in `pause`,
+        // or no `interrupted` check in `reprobe_once`.
+        let long = Duration::from_secs(600);
+        for readiness in [long, Duration::ZERO] {
+            let slow = Timing {
+                readiness,
+                prompt: Duration::ZERO,
+                poll: long,
+            };
+            let start = Instant::now();
+            let interrupted = |listed| NeverUpFake {
+                interrupt_at: Some(Instant::now() + Duration::from_millis(250)),
+                ..NeverUpFake::new(listed)
+            };
+
+            let mut fake = interrupted(false);
+            let error = wait_ready_or_trust_cleared(&mut fake, "demo", "w1:p1", &slow, "codex")
+                .unwrap_err();
+            assert!(is_never_started(&error), "{error}");
+            assert_eq!(fake.made(), ["pane read", "agent list"], "{readiness:?}");
+
+            let mut fake = interrupted(true);
+            wait_ready_or_trust_cleared(&mut fake, "demo", "w1:p1", &slow, "antigravity")
+                .unwrap_err();
+            assert_eq!(
+                fake.made(),
+                ["pane read", "agent list", "pane read"],
+                "{readiness:?}"
+            );
+
+            let mut fake = interrupted(false);
+            let error = wait_detected(&mut fake, "w1:p1", &slow)
+                .or_else(|timeout| {
+                    reprobe_once(&mut fake, &slow, timeout, |herdr, once| {
+                        wait_detected(herdr, "w1:p1", once)
+                    })
+                })
+                .unwrap_err();
+            assert!(is_never_started(&error), "{error}");
+            assert_eq!(fake.made(), ["agent list"], "{readiness:?}");
+
+            assert!(start.elapsed() < Duration::from_secs(300), "{readiness:?}");
+        }
+    }
+
+    #[test]
+    fn an_interrupted_undetected_dispatch_keeps_its_original_pane() {
+        struct InterruptAfterStartProbe {
+            inner: Fake,
+            interrupted_after: Option<usize>,
+        }
+        impl Herdr for InterruptAfterStartProbe {
+            fn call(
+                &mut self,
+                command: &HerdrCommand,
+                timeout: Duration,
+            ) -> Result<CommandResult, RunnerError> {
+                let result = self.inner.call(command, timeout);
+                // Skip reservation's name lookup. Interrupt only once the
+                // new pane's first start probe has missed.
+                if self.interrupted_after.is_none()
+                    && self.inner.split_done
+                    && command.argv[1] == "agent"
+                    && command.argv[2] == "list"
+                {
+                    self.interrupted_after = Some(self.inner.calls.len());
+                }
+                result
+            }
+
+            fn interrupted(&self) -> bool {
+                self.interrupted_after.is_some()
+            }
+        }
+
+        // Zero budget exercises the re-probe; a long one exercises the
+        // start wait itself. Both callers must decline their fresh-pane retry.
+        for readiness in [Duration::ZERO, Duration::from_secs(600)] {
+            for command_route in [false, true] {
+                let (_sandbox, mut store, mut inner) = fixture();
+                if command_route {
+                    store.launch.kind = "claude".into();
+                    store.launch.command = Some("wrapper".into());
+                    inner.command_route = true;
+                    inner.claude_detect_delay = usize::MAX;
+                } else {
+                    inner.entryless_starts = usize::MAX;
+                }
+                let mut fake = InterruptAfterStartProbe {
+                    inner,
+                    interrupted_after: None,
+                };
+                let slow = Timing {
+                    readiness,
+                    prompt: Duration::ZERO,
+                    poll: Duration::from_secs(600),
+                };
+                let error = dispatch(&mut store, &mut fake, "w52:p1", &slow).unwrap_err();
+                assert!(is_never_started(&error), "{error}");
+                let interrupted_after = fake.interrupted_after.expect("start probe interrupted");
+                for call in &fake.inner.calls[interrupted_after..] {
+                    assert!(
+                        !matches!(
+                            (call.argv[1].as_str(), call.argv[2].as_str()),
+                            ("pane", "close" | "split") | ("workspace", "close" | "create")
+                        ),
+                        "pane mutation after interrupt: {:?}",
+                        call.argv
+                    );
+                }
+                assert_eq!(fake.inner.called("pane", "split").len(), 1);
+                assert!(fake.inner.called("pane", "close").is_empty());
+                assert!(fake.inner.called("agent", "prompt").is_empty());
+                assert_eq!(store.panes.len(), 1);
+                assert!(store.started.is_empty());
+                assert_eq!(store.failed_to_start.len(), 1);
+                assert_eq!(store.failed_to_start[0].1, store.panes[0].1);
+                assert_eq!(store.released, 1);
+                assert!(evidence(&store, "never-started-first-pane").is_none());
+            }
+        }
+    }
+
+    /// An interrupt that arrives after a caller chose the fresh-pane retry,
+    /// while the first pane's evidence is still being saved, stops the retry
+    /// before it closes or opens anything.
+    #[test]
+    fn an_interrupt_during_the_first_pane_capture_keeps_the_original_pane() {
+        // Revert mutation: drop the `interrupted` check in
+        // `restart_never_started`, or move it above the capture.
+        struct InterruptDuringCapture {
+            inner: Fake,
+            interrupted_after: Option<usize>,
+        }
+        impl Herdr for InterruptDuringCapture {
+            fn call(
+                &mut self,
+                command: &HerdrCommand,
+                timeout: Duration,
+            ) -> Result<CommandResult, RunnerError> {
+                let result = self.inner.call(command, timeout);
+                // Only an evidence capture reads the recent scrollback, and
+                // that read is its last call.
+                if self.interrupted_after.is_none()
+                    && command.argv[1] == "pane"
+                    && command.argv[2] == "read"
+                    && command.argv.iter().any(|arg| arg == "recent")
+                {
+                    self.interrupted_after = Some(self.inner.calls.len());
+                }
+                result
+            }
+
+            fn interrupted(&self) -> bool {
+                self.interrupted_after.is_some()
+            }
+        }
+
+        // The command route retries in `launch_reserved`, the other one in
+        // `prompt_dispatch`.
+        for command_route in [false, true] {
+            let (_sandbox, mut store, mut inner) = fixture();
+            if command_route {
+                store.launch.kind = "claude".into();
+                store.launch.command = Some("wrapper".into());
+                inner.command_route = true;
+                inner.claude_detect_delay = usize::MAX;
+            } else {
+                inner.entryless_starts = usize::MAX;
+            }
+            let mut fake = InterruptDuringCapture {
+                inner,
+                interrupted_after: None,
+            };
+            let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+            assert!(is_never_started(&error), "{error}");
+            // Written only by the retry, so the caller's own check passed.
+            assert!(evidence(&store, "never-started-first-pane").is_some());
+            let interrupted_after = fake.interrupted_after.expect("capture interrupted");
+            for call in &fake.inner.calls[interrupted_after..] {
+                assert!(
+                    !matches!(
+                        (call.argv[1].as_str(), call.argv[2].as_str()),
+                        ("pane", "close" | "split") | ("workspace", "close" | "create")
+                    ),
+                    "pane mutation after interrupt: {:?}",
+                    call.argv
+                );
+            }
+            assert_eq!(fake.inner.called("pane", "split").len(), 1);
+            assert!(fake.inner.called("pane", "close").is_empty());
+            assert!(fake.inner.called("agent", "prompt").is_empty());
+            assert_eq!(store.panes.len(), 1);
+            assert!(store.started.is_empty());
+            assert_eq!(store.failed_to_start.len(), 1);
+            assert_eq!(store.failed_to_start[0].1, store.panes[0].1);
+            assert_eq!(store.failed_to_start[0].2, "never-started");
+            assert_eq!(store.released, 1);
+        }
+    }
+
     /// Card `20261225-b-d9cf34`: a command-routed pane Herdr detects just
     /// after the deadline keeps its agent instead of being closed for a
     /// fresh one.
@@ -9412,6 +9765,276 @@ mod tests {
         assert_eq!(starts.len(), 1);
         assert!(starts[0].argv.ends_with(&launch.native_args));
         assert!(!task_dir(&launch).join("launch.sh").exists());
+    }
+
+    /// Point `store` at an otherwise empty project of its own, with the
+    /// seat's state beside it, as a critic on `kind`.
+    fn make_reader(sandbox: &Sandbox, store: &mut Store, kind: &str) -> PathBuf {
+        let project = sandbox.0.join("reader's project");
+        fs::create_dir(&project).unwrap();
+        fs::write(project.join("README.md"), "original\n").unwrap();
+        store.launch.role = "critic".into();
+        store.launch.kind = kind.into();
+        store.launch.project_root.clone_from(&project);
+        store.launch.cwd.clone_from(&project);
+        project
+    }
+
+    /// With the switch on, a `sandbox-exec` that is missing or cannot start
+    /// refuses the launch on both routes. Nothing reaches Herdr, nothing is
+    /// recorded, and no task file is written. A host with no backend refuses
+    /// the same way. Falsifier: return `Ok(None)` when the preflight fails,
+    /// and the vendor is started unsandboxed.
+    #[test]
+    fn a_reader_is_refused_when_its_sandbox_cannot_start() {
+        for (kind, command) in [("claude", Some("claude")), ("grok", None)] {
+            for broken in ["missing", "refusing"] {
+                let (sandbox, mut store, mut fake) = fixture();
+                let project = make_reader(&sandbox, &mut store, kind);
+                store.launch.command = command.map(str::to_owned);
+                let exec = sandbox.0.join(broken);
+                if broken == "refusing" {
+                    crate::usage::test_scripts::write_script(
+                        &exec,
+                        "#!/bin/sh\necho 'sandbox_apply: Operation not permitted' >&2\nexit 71\n",
+                        0o755,
+                    );
+                }
+                store.reader_sandbox = Some(exec.clone());
+
+                let error = dispatch(&mut store, &mut fake, "w52:p1", &timing())
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.starts_with("reader_sandbox is on"), "{error}");
+                if cfg!(target_os = "macos") {
+                    assert!(error.contains(&*exec.to_string_lossy()), "{error}");
+                }
+                assert!(fake.calls.is_empty(), "{kind} {broken}: reached Herdr");
+                assert!(store.dispatched.is_empty(), "{kind} {broken}");
+                assert!(!project.join(".multiverse").exists(), "{kind} {broken}");
+
+                // It can also break after the pane is open.
+                let launch = store.launch.clone();
+                write_brief(&launch).unwrap();
+                let mut herdr = LaunchRecorder::default();
+                let error = start_agent_in_pane(
+                    &mut store,
+                    &mut herdr,
+                    &launch,
+                    "w1:p9",
+                    &timing(),
+                    &mut false,
+                )
+                .unwrap_err()
+                .to_string();
+                assert!(error.starts_with("reader_sandbox is on"), "{error}");
+                assert!(herdr.calls.is_empty(), "{kind} {broken}: reached Herdr");
+            }
+        }
+    }
+
+    /// The switch changes no other role: a builder never even runs the
+    /// configured `sandbox-exec`, which does not exist here.
+    #[test]
+    fn a_writer_ignores_the_reader_sandbox() {
+        let (sandbox, mut store) = vendor_fixture("antigravity", None);
+        store.reader_sandbox = Some(sandbox.0.join("missing"));
+        let launch = store.launch.clone();
+        write_brief(&launch).unwrap();
+        let mut herdr = LaunchRecorder::default();
+        start_agent_in_pane(
+            &mut store,
+            &mut herdr,
+            &launch,
+            "w1:p9",
+            &timing(),
+            &mut false,
+        )
+        .unwrap();
+        assert_eq!(herdr.called("agent", "start").len(), 1);
+    }
+
+    /// What one fake vendor did under the real `sandbox-exec`.
+    #[cfg(target_os = "macos")]
+    struct SandboxedRun {
+        project: PathBuf,
+        seat: PathBuf,
+        outside: PathBuf,
+        /// One `<label>=wrote` or `<label>=refused` line per `try`.
+        report: String,
+        _dirs: (Sandbox, tempfile::TempDir),
+    }
+
+    /// Launch a fake vendor as a sandboxed critic and run the typed line in
+    /// a real shell. `body` is the vendor's script; `try <label> <command>`
+    /// reports whether `command` succeeded. `.multiverse/link` points at
+    /// `outside`, which is kept out of the writable temp directories.
+    #[cfg(target_os = "macos")]
+    fn run_sandboxed_vendor(kind: &str, command: Option<&str>, body: &str) -> SandboxedRun {
+        let (sandbox, mut store) = vendor_fixture(kind, command);
+        let project = make_reader(&sandbox, &mut store, kind);
+        let seat = sandbox.0.join("seat");
+        fs::create_dir(&seat).unwrap();
+        store.launch.environment[0] = ("SEAT_HOME".into(), seat.to_string_lossy().into_owned());
+        store.reader_sandbox = Some(SANDBOX_EXEC_PATH.into());
+        let outside_dir = transport_fixture();
+        let outside = fs::canonicalize(outside_dir.path())
+            .unwrap()
+            .join("outside.txt");
+        assert!(
+            !outside.starts_with("/private"),
+            "this test needs a checkout outside the temp directories: {}",
+            outside.display()
+        );
+        fs::write(&outside, "original\n").unwrap();
+        let launch = store.launch.clone();
+        write_brief(&launch).unwrap();
+        std::os::unix::fs::symlink(&outside, project.join(".multiverse/link")).unwrap();
+
+        let mut herdr = LaunchRecorder::default();
+        start_agent_in_pane(
+            &mut store,
+            &mut herdr,
+            &launch,
+            "w1:p9",
+            &timing(),
+            &mut false,
+        )
+        .unwrap();
+        assert!(herdr.called("agent", "start").is_empty(), "{kind}");
+        let runs = herdr.called("pane", "run");
+        assert_eq!(runs.len(), 1, "{kind}");
+
+        let bin = sandbox.0.join("vendor-bin");
+        fs::create_dir(&bin).unwrap();
+        crate::usage::test_scripts::write_script(
+            &bin.join(kind),
+            format!(
+                "#!/bin/sh\ntry() {{ if (eval \"$2\") 2>/dev/null; then echo \"$1=wrote\"; \
+                 else echo \"$1=refused\"; fi; }}\n{body}\n"
+            ),
+            0o755,
+        );
+        // Stands in for the user's interactive shell. A real one would take
+        // over the terminal the tests run in.
+        let shell = sandbox.0.join("pane-shell");
+        crate::usage::test_scripts::write_script(
+            &shell,
+            "#!/bin/sh\n[ \"$1\" = -i ] || exit 64\nshift\nexec /bin/sh \"$@\"\n",
+            0o755,
+        );
+        let output = Command::new("/bin/sh")
+            .args(["-c", &runs[0].argv[4]])
+            .env_clear()
+            .env("HOME", &sandbox.0)
+            .env("SHELL", &shell)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("SEAT", &seat)
+            .env("OUTSIDE", &outside)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{kind}: {output:?}");
+        SandboxedRun {
+            project,
+            seat,
+            outside,
+            report: String::from_utf8(output.stdout).unwrap(),
+            _dirs: (sandbox, outside_dir),
+        }
+    }
+
+    /// The two launch routes: a seat with a `command`, and one whose args
+    /// Herdr would otherwise type through `agent start`.
+    #[cfg(target_os = "macos")]
+    const SANDBOXED_ROUTES: [(&str, Option<&str>); 2] =
+        [("claude", Some("claude")), ("grok", None)];
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_sandboxed_reader_writes_project_state_and_its_own_seat_state() {
+        for (kind, command) in SANDBOXED_ROUTES {
+            let run = run_sandboxed_vendor(
+                kind,
+                command,
+                "try state 'echo new > .multiverse/x'\ntry seat 'echo new > \"$SEAT/x\"'",
+            );
+            assert_eq!(run.report, "state=wrote\nseat=wrote\n", "{kind}");
+            for written in [run.project.join(".multiverse/x"), run.seat.join("x")] {
+                assert_eq!(fs::read_to_string(&written).unwrap(), "new\n", "{kind}");
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_sandboxed_reader_cannot_write_a_project_file_or_a_computed_path() {
+        for (kind, command) in SANDBOXED_ROUTES {
+            let run = run_sandboxed_vendor(
+                kind,
+                command,
+                "try plain 'echo new > README.md'\n\
+                 try computed 'D=README; echo new > $D.md'\n\
+                 try created 'echo new > NOTES.md'\n\
+                 try renamed 'mv README.md .multiverse/README.md'",
+            );
+            assert_eq!(
+                run.report, "plain=refused\ncomputed=refused\ncreated=refused\nrenamed=refused\n",
+                "{kind}"
+            );
+            assert_eq!(
+                fs::read_to_string(run.project.join("README.md")).unwrap(),
+                "original\n",
+                "{kind}"
+            );
+            assert!(!run.project.join("NOTES.md").exists(), "{kind}");
+        }
+    }
+
+    /// `.Multiverse/x` is `.multiverse/x` itself, because a project on a
+    /// volume where the two differ is refused. The project gains no entry,
+    /// and another spelling of a project file stays refused.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_sandboxed_reader_gains_nothing_from_a_case_variant() {
+        for (kind, command) in SANDBOXED_ROUTES {
+            let run = run_sandboxed_vendor(
+                kind,
+                command,
+                "try state 'mkdir -p .Multiverse && echo new > .Multiverse/x'\n\
+                 try file 'echo new > readme.MD'",
+            );
+            assert_eq!(run.report, "state=wrote\nfile=refused\n", "{kind}");
+            assert!(run.project.join(".multiverse/x").exists(), "{kind}");
+            let mut entries: Vec<_> = fs::read_dir(&run.project)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            entries.sort();
+            assert_eq!(entries, [".multiverse", "README.md"], "{kind}");
+            assert_eq!(
+                fs::read_to_string(run.project.join("README.md")).unwrap(),
+                "original\n",
+                "{kind}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_sandboxed_reader_cannot_rewrite_an_outside_file_through_a_symlink() {
+        for (kind, command) in SANDBOXED_ROUTES {
+            let run = run_sandboxed_vendor(
+                kind,
+                command,
+                "try link 'echo new > .multiverse/link'\ntry direct 'echo new > \"$OUTSIDE\"'",
+            );
+            assert_eq!(run.report, "link=refused\ndirect=refused\n", "{kind}");
+            assert_eq!(
+                fs::read_to_string(&run.outside).unwrap(),
+                "original\n",
+                "{kind}"
+            );
+        }
     }
 
     #[test]
