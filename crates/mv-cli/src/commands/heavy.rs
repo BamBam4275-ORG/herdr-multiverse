@@ -3783,8 +3783,8 @@ fn serve_suite(
         let mut last_position = None;
         let mut last_hold_notice = None;
         let mut load_reading = None;
-        let mut hold = None;
-        let mut position = 1;
+        let mut hold;
+        let mut position;
         let mut slot = loop {
             if let Some(signal) = signals.take().or_else(|| claim.cancel()) {
                 return Err(Failure::Reported(signal_exit_code(signal)));
