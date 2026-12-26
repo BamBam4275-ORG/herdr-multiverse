@@ -2317,11 +2317,16 @@ While a project is blocked, none of its roster is applied, and:
   ``<name>: blocked: roster.toml: retired role key "<key>"; run `multiverse check` ``.
 - `worktrees --merge` and `worktrees --prune` refuse that project, because
   they read the same file for `[lane_setup] regenerable`.
+- `doctor` still reports that the fleet config parses, then names each
+  blocked project and exits 1.
+- `start` and `up` print a skip line for that project (with the migrate
+  command) and leave its Nexus unopened; other requested projects still
+  start. Naming the blocked project explicitly still skips it.
 
-`doctor` and `start` do not check for this. Run `multiverse config migrate`
-to fix it (see [Migrations](#migrations)). Every other roster error,
-such as malformed TOML, an unknown table or role, an empty chain or an
-unknown account, still refuses the whole config.
+Run `multiverse config migrate` to fix it (see [Migrations](#migrations)).
+Every other roster error, such as malformed TOML, an unknown table or
+role, an empty chain or an unknown account, still refuses the whole
+config.
 
 `config.toml`'s own `[accounts.<name>]` / `[roles.<key>]` split (above)
 is what lets two roles safely share or avoid sharing the same
