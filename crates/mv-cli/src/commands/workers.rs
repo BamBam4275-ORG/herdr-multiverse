@@ -972,10 +972,11 @@ struct PlacementReport {
 
 /// Builds [`PlacementReport`] from the same per-project histories the rest
 /// of the report used; per-project lanes are counted the way dispatch
-/// enforces `seat_caps` and `max_lanes`.
+/// enforces `seat_caps` and `max_lanes`, on the same listing (`agents`).
 fn placement_report(
     config: &Config,
     state_dir: Option<&Path>,
+    agents: Option<&[LiveAgent]>,
     seats: &[(String, Option<u32>)],
     histories: &[ProjectHistory<'_>],
 ) -> Option<PlacementReport> {
@@ -1006,15 +1007,16 @@ fn placement_report(
             report.seat_caps.push((name.clone(), *open, cap));
         }
     }
+    let statuses = agents.map(occupancy_statuses);
     let mut names: Vec<&String> = config.projects.keys().collect();
     names.sort();
     for name in names {
         let placement = config.placement(name);
-        let tasks: &[mv_state::tasks::SweepTask] = histories
-            .iter()
-            .find(|entry| &entry.project.name == name)
-            .map_or(&[], |entry| entry.tasks.as_slice());
-        let lanes = super::dispatch::project_seat_lanes(config, tasks);
+        let history = histories.iter().find(|entry| &entry.project.name == name);
+        let root = history.map_or(Path::new(""), |entry| entry.root);
+        let tasks: &[mv_state::tasks::SweepTask] =
+            history.map_or(&[], |entry| entry.tasks.as_slice());
+        let lanes = super::dispatch::project_seat_lanes(root, config, tasks, statuses.as_ref());
         let mut seats: Vec<&String> = placement.seat_caps.keys().collect();
         if let Some(pinned) = &placement.seat {
             if !seats.contains(&pinned) {
@@ -1034,7 +1036,7 @@ fn placement_report(
         if let Some(max_lanes) = placement.max_lanes {
             report.own_queues.push((
                 name.clone(),
-                super::dispatch::worker_lane_count(tasks),
+                super::dispatch::worker_lane_count(root, config, tasks, statuses.as_ref()),
                 max_lanes,
                 placement.seat.clone(),
             ));
@@ -2080,7 +2082,13 @@ fn render_output_with_loader(
         &histories,
     );
     report.grants = req.grants;
-    report.placement = placement_report(req.config, req.state_dir, &report.seats, &histories);
+    report.placement = placement_report(
+        req.config,
+        req.state_dir,
+        req.agents,
+        &report.seats,
+        &histories,
+    );
     if let Some(state_dir) = req.state_dir {
         let now = mv_core::time::now_utc();
         report.github = github_labels(state_dir, &report.projects, now);

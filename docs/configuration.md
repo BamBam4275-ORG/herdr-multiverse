@@ -1002,8 +1002,19 @@ other seat. `--wait-for-seat` waits for that same seat instead. An unpinned
 project with `seat_caps` falls through its chain past a seat at its project
 cap, the same way it already does for a seat at its `accounts limit`.
 
-Project lanes are counted from the project's routing log: unrecorded worker
-tasks with no status file yet. A Nexus never takes a lane.
+Project lanes (`max_lanes` and `seat_caps`) are counted from the project's
+routing log: unrecorded worker tasks with no status file yet, plus those that
+wrote `done`, `blocked` or `failed` but have not settled. Such a lane keeps
+its place while its agent is still working, or while a writing role's `done`
+worktree has uncommitted changes or cannot be read. It gives the place up once
+that ends, or once its pane is gone and its startup grace has passed. This
+second part needs a live Herdr listing: planning a dispatch or a council does
+not ask for one, so final admission can refuse a lane that planning allowed.
+If final admission asks Herdr and gets no usable answer, every unrecorded lane
+keeps its place, finished or not. `multiverse tasks <project> --reconcile`
+records finished lanes without Herdr and so frees them; commit or discard a
+`done` lane's uncommitted changes first. Everywhere else, without a listing,
+only tasks with no status file count. A Nexus never takes a lane.
 Account cap counts use the same fleet snapshot in `accounts`, dispatch,
 council, `check`, and board account cards. They count routed workers reported
 `working` or `blocked`, plus unrecorded workers within their account's startup
