@@ -55,7 +55,7 @@ use mv_engine::runner;
 use mv_engine::selector;
 use mv_engine::selector::LocalLivenessProbe as _;
 
-use super::dispatch::RealDispatchStore;
+use super::dispatch::{LaneListing, RealDispatchStore};
 use super::doctor::state_dir_from_config;
 use crate::exit::{Failure, UNKNOWN};
 
@@ -585,7 +585,7 @@ fn any_seat_limited<'a>(
 /// A pinned project's council still seats every vendor in its council
 /// chain: the pin restricts dispatch, while a council is cross-vendor by
 /// design and only ever convened explicitly — each foreign seat is bound
-/// by its own limits here all the same. `live_statuses` is the listing
+/// by its own limits here all the same. `listing` is the listing
 /// [`super::dispatch::project_seat_lanes`] reads `seat_caps` lanes on.
 fn limited_seats(
     config: &Config,
@@ -594,7 +594,7 @@ fn limited_seats(
     project_root: &Path,
     names: &[String],
     live_counts: &Option<HashMap<String, u32>>,
-    live_statuses: Option<&HashMap<String, String>>,
+    listing: LaneListing<'_>,
 ) -> Result<Vec<selector::Seat>, EngineError> {
     let placement = config.placement(project_name);
     let project_lanes = if placement.seat_caps.is_empty() {
@@ -605,7 +605,7 @@ fn limited_seats(
             config,
             &mv_state::tasks::sweep_tasks_checked(project_root)
                 .map_err(|error| history_error(project_name, error))?,
-            live_statuses,
+            listing,
         )
     };
     names
@@ -914,7 +914,7 @@ impl RealEngine {
             &live_counts,
             // Like dispatch's plan, no listing just for `seat_caps`: the
             // convene-time recheck re-counts them on a live one.
-            None,
+            LaneListing::NotAsked,
         )?;
 
         let role_settings = config.roles.get(&Role::Council);
@@ -1033,7 +1033,7 @@ impl RealEngine {
 /// the same live count `commands::dispatch`'s own admission recheck
 /// (`RealDispatchStore::recheck_admission`) enforces and `workers N/CAP`
 /// prints: one [`super::dispatch::live_agent_statuses`] reading
-/// (`live_statuses`), asked unconditionally by the admission closure, fed
+/// (`listing`), asked unconditionally by the admission closure, fed
 /// to [`super::dispatch::fleet_capacity_snapshot`] and
 /// [`super::dispatch::live_project_open`] (card `20261210-b-7777ca`). This
 /// runs only from `convene`'s admission closure, under the fleet lock, so
@@ -1054,15 +1054,19 @@ fn fleet_capacity_inputs(
     config: &Config,
     project_name: &str,
     project_root: &Path,
-    live_statuses: Option<&HashMap<String, String>>,
+    listing: LaneListing<'_>,
 ) -> Result<engine_dispatch::FleetCapacityInputs, EngineError> {
+    let live_statuses = match listing {
+        LaneListing::Listed(statuses) => Some(statuses),
+        LaneListing::NotAsked | LaneListing::Unknown => None,
+    };
     let snapshot = super::dispatch::fleet_capacity_snapshot(config, project_name, live_statuses)
         .map_err(|error| history_error(project_name, error))?;
     let project = &config.projects[project_name];
     Ok(engine_dispatch::FleetCapacityInputs {
         max_concurrent: config.max_concurrent,
         fleet_open: snapshot.occupied.total(),
-        project_open: super::dispatch::live_project_open(project_root, config, live_statuses)
+        project_open: super::dispatch::live_project_open(project_root, config, listing)
             .map_err(|error| history_error(project_name, error))?,
         project_min_slots: project.min_slots,
         project_max_slots: project.max_slots,
@@ -1088,10 +1092,9 @@ fn check_council_capacity(
     config: &Config,
     project_name: &str,
     project_root: &Path,
-    live_statuses: Option<&HashMap<String, String>>,
+    listing: LaneListing<'_>,
 ) -> Result<(), EngineError> {
-    let capacity =
-        fleet_capacity_inputs(council, config, project_name, project_root, live_statuses)?;
+    let capacity = fleet_capacity_inputs(council, config, project_name, project_root, listing)?;
     let placement = config.placement(project_name);
     let Some(max_lanes) = placement.max_lanes else {
         return council::capacity_or_raise(council, capacity)
@@ -1099,7 +1102,7 @@ fn check_council_capacity(
     };
     let own = engine_dispatch::own_queue_capacity_inputs(
         &capacity,
-        super::dispatch::project_worker_lanes(project_root, config, live_statuses)
+        super::dispatch::project_worker_lanes(project_root, config, listing)
             .map_err(|error| history_error(project_name, error))?,
         max_lanes,
     );
@@ -1222,6 +1225,11 @@ impl Engine for RealEngine {
                 // listing fails closed for a fleet-wide limit, the same
                 // posture `recheck_seat_caps` takes for the state cap.
                 let live_statuses = super::dispatch::live_agent_statuses();
+                // Admission asked: an unusable roster must not free a
+                // terminal, unrecorded lane at any of the project limits.
+                let listing = live_statuses
+                    .as_ref()
+                    .map_or(LaneListing::Unknown, LaneListing::Listed);
                 let mut seats = limited_seats(
                     config,
                     config_dir,
@@ -1229,7 +1237,7 @@ impl Engine for RealEngine {
                     project_root,
                     &active,
                     &live_counts,
-                    live_statuses.as_ref(),
+                    listing,
                 )?;
                 if live_counts.is_none() {
                     for seat in &mut seats {
@@ -1254,13 +1262,7 @@ impl Engine for RealEngine {
                     return Err(EngineError::Refused(error.to_string()));
                 }
                 rechecked.map_err(|e| EngineError::TooSmallRoster(e.to_string()))?;
-                check_council_capacity(
-                    council,
-                    config,
-                    project_name,
-                    project_root,
-                    live_statuses.as_ref(),
-                )?;
+                check_council_capacity(council, config, project_name, project_root, listing)?;
                 Ok(())
             },
         )?;
@@ -1309,7 +1311,7 @@ mod tests {
             root.path(),
             &["seat".to_string()],
             &None,
-            None,
+            LaneListing::NotAsked,
         )
         .unwrap_err();
         let message = match error {
@@ -1500,6 +1502,134 @@ mod tests {
             project = project.display(),
             account_dir = account_dir.display(),
         )
+    }
+
+    /// A failed listing must keep a terminal, unrecorded lane occupied at
+    /// admission, even though planning deliberately uses status files alone.
+    /// Reading the missing convene-time roster as `NotAsked` at either check
+    /// admits the corresponding council past its limit instead of refusing.
+    #[test]
+    fn council_convene_keeps_terminal_lanes_when_listing_is_unusable() {
+        let state_dir = StateDirEnvGuard::new();
+        struct RestoreEnv(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                for (name, previous) in self.0.drain(..) {
+                    match previous {
+                        Some(value) => std::env::set_var(name, value),
+                        None => std::env::remove_var(name),
+                    }
+                }
+            }
+        }
+        let _restore = RestoreEnv(
+            ["HOME", "HERDR_PLUGIN_CONFIG_DIR", "HERDR_PANE_ID"]
+                .into_iter()
+                .map(|name| (name, std::env::var_os(name)))
+                .collect(),
+        );
+        let home = state_dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+        std::env::remove_var("HERDR_PANE_ID");
+
+        for reply in ["failed", "malformed"] {
+            for (limit, placement, expected) in [
+                (
+                    "seat_caps",
+                    "seat_caps = { claude-a = 1 }",
+                    "Seat(s) unavailable by convene time: claude-a",
+                ),
+                (
+                    "max_lanes",
+                    "queue = 'own'\nmax_lanes = 2",
+                    "own queue p 1/2:",
+                ),
+                (
+                    "max_slots",
+                    "max_slots = 2",
+                    "project already has 1 agent(s) running and its ceiling is 2",
+                ),
+                (
+                    "own_max_slots",
+                    "queue = 'own'\nmax_lanes = 10\nmax_slots = 2",
+                    "project already has 1 agent(s) running and its ceiling is 2",
+                ),
+            ] {
+                let dir = state_dir.path().join(format!("{reply}-{limit}"));
+                let project = dir.join("project");
+                let account_dir = dir.join("accounts");
+                let config_dir = dir.join("config");
+                std::fs::create_dir_all(&config_dir).unwrap();
+                std::fs::create_dir_all(account_dir.join("claude")).unwrap();
+                std::fs::create_dir_all(account_dir.join("codex")).unwrap();
+                std::env::set_var("HERDR_PLUGIN_CONFIG_DIR", &config_dir);
+                let task = "20250101-builder-aaaaaa";
+                let task_dir = project.join(".multiverse/tasks").join(task);
+                std::fs::create_dir_all(&task_dir).unwrap();
+                std::fs::write(task_dir.join("status"), "done").unwrap();
+                let log = format!(
+                    "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask={task}\tproject=p\t\
+                     role=builder\taccount=claude-a\tpool=claude:a\tagent=p-buil-ca\t\
+                     branch=multiverse/{task}\n"
+                );
+                std::fs::write(project.join(".multiverse/routing.log"), &log).unwrap();
+                let toml = two_vendor_council_toml(&project, &account_dir, "claude-a", "codex-b")
+                    .replacen("[projects.p]\n", &format!("[projects.p]\n{placement}\n"), 1);
+                let config_path = config_dir.join("config.toml");
+                std::fs::write(&config_path, format!("max_concurrent = 10\n{toml}")).unwrap();
+
+                let script = dir.join("herdr");
+                let list_calls = dir.join("list-calls");
+                let other_calls = dir.join("other-calls");
+                let answer = if reply == "failed" {
+                    "exit 1"
+                } else {
+                    "printf '%s' '{\"result\": {}}'; exit 0"
+                };
+                std::fs::write(
+                    &script,
+                    format!(
+                        "#!/bin/sh\nif [ \"$1 $2\" = 'agent list' ]; then\n\
+                         printf 'list\\n' >> '{}'\n{answer}\nfi\n\
+                         printf '%s\\n' \"$*\" >> '{}'\nexit 1\n",
+                        list_calls.display(),
+                        other_calls.display(),
+                    ),
+                )
+                .unwrap();
+                std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+                std::env::set_var("HERDR_BIN_PATH", &script);
+
+                let request = Request {
+                    project_path: project.display().to_string(),
+                    question: "should we ship?".into(),
+                    dry_run: false,
+                    timeout_seconds: 1.0,
+                    config_override: Some(config_path.display().to_string()),
+                };
+                let roster = RealEngine.plan(&request).unwrap();
+                assert_eq!(roster.seats.len(), 2, "{reply}, {limit}: plan");
+                assert!(!list_calls.exists(), "planning must not ask Herdr");
+                let error = RealEngine.convene(&request, roster).unwrap_err();
+                let message = match (limit, error) {
+                    ("seat_caps", EngineError::TooSmallRoster(message))
+                    | (
+                        "max_lanes" | "max_slots" | "own_max_slots",
+                        EngineError::Refused(message),
+                    ) => message,
+                    (_, other) => panic!("{reply}, {limit}: unexpected refusal {other:?}"),
+                };
+                assert!(message.contains(expected), "{reply}, {limit}: {message}");
+                assert!(list_calls.exists(), "admission must ask Herdr");
+                assert!(!other_calls.exists(), "no councillor may be started");
+                assert_eq!(
+                    std::fs::read_to_string(project.join(".multiverse/routing.log")).unwrap(),
+                    log,
+                    "admission must refuse before recording any new dispatch"
+                );
+            }
+        }
     }
 
     /// Card `20261110-b-d73da7`: `load_config` used to call
@@ -3011,7 +3141,7 @@ pool = "codex:b"
         let council = one_seat_council();
         let live = crate::commands::dispatch::live_agent_statuses();
         let inputs =
-            fleet_capacity_inputs(&council, &config, "here", &root, live.as_ref()).unwrap();
+            fleet_capacity_inputs(&council, &config, "here", &root, live.as_ref().into()).unwrap();
         assert_eq!(
             inputs.fleet_open, 0,
             "a live listing that says nothing about the stranded task's account must free its slot"
@@ -3036,7 +3166,7 @@ pool = "codex:b"
         let council = one_seat_council();
         let live = crate::commands::dispatch::live_agent_statuses();
         let inputs =
-            fleet_capacity_inputs(&council, &config, "here", &root, live.as_ref()).unwrap();
+            fleet_capacity_inputs(&council, &config, "here", &root, live.as_ref().into()).unwrap();
         assert_eq!(
             inputs.fleet_open, 1,
             "a failed live listing must keep counting the stranded task conservatively"
@@ -3062,7 +3192,7 @@ pool = "codex:b"
         let council = one_seat_council();
         let live = crate::commands::dispatch::live_agent_statuses();
         let _inputs =
-            fleet_capacity_inputs(&council, &config, "here", &root, live.as_ref()).unwrap();
+            fleet_capacity_inputs(&council, &config, "here", &root, live.as_ref().into()).unwrap();
         assert_eq!(
             crate::commands::dispatch::fleet_histories_reads(),
             1,
