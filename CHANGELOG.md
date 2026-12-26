@@ -9,6 +9,85 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.85] - 2026-12-26
+
+### Added
+
+- CLI: `sweep` now reads each running lane's pane once per pass, starting
+  `liveness_check_after_minutes` (new top-level key, default 5) after launch,
+  and mails the project's Nexus once per screen when the lane sits at a
+  permission, tool-approval or trust prompt, a bare shell, an unfinished
+  shell line (`quote>`, `>`) or an empty pane. The mail names the lane, the
+  seat and the last three lines, redacted. Report only: nothing is typed,
+  closed, retried or recorded.
+- CLI: `workers` STATUS shows such a lane as `parked-on-prompt` or
+  `dead-launch` instead of `stalled`. Seat and project counts are unchanged.
+- CLI: `workers` prints a `dispatch health (last 24 h)` line: lanes recorded
+  failed to start and lanes dispatched as `-N` retries, across every project,
+  by seat. `workers --json` always carries the same counts as
+  `dispatch_health`. The line is left out when nothing was dispatched in the
+  last 24 hours.
+
+### Changed
+
+- Dispatch: a `dispatch --yes` that no seat can take because its seats are at
+  their open-agent cap or quota ceiling is now queued (exit 0, `queued <task>
+  position <N>`), as at a full fleet. `multiverse queue` shows each seat's
+  cause under LAST SKIP, such as `grok at its cap 6/6; codex at its quota
+  ceiling 93%; claude excluded by --exclude-vendor`, and the drain starts the
+  ticket on its own chain and exclusions when a seat frees. `--no-queue`
+  still refuses.
+- Dispatch: Critic and Scout seats run read-only commands (`grep`, `rg`,
+  `git grep`, `git show`, `git diff`, `git log`, `git status`,
+  `git rev-parse`, `cat`, `head`, `tail`, `wc`, `ls`, and pipes of these)
+  without waiting on a prompt. Grok gets allow rules for them; Claude and
+  Codex need none. Other roles launch exactly as before.
+- Heavy slots: `[heavy] local_slots`, `remote_slots`, `per_project_held` and
+  `per_project_waiting`, and `heavy grant --slots`, now accept up to `8`
+  instead of `4`. Defaults are unchanged.
+
+### Fixed
+
+- Dispatch: a refusal with no seat admitted now ends with one line naming each
+  seat's real cause, such as `grok at its cap 6/6; codex at its quota ceiling
+  93%; claude excluded by --exclude-vendor`. The "will not route to an account
+  outside the chain" sentence prints only when a seat outside the chain would
+  have had room. Exit codes are unchanged.
+- Dispatch: `--wait-for-seat` prints one line on stderr before its first
+  sleep, naming what is full. It used to wait in silence, so a caller that
+  gave up early saw no output and nothing started.
+- `dispatch`: Ctrl-C, SIGTERM or SIGHUP before the lane is recorded as started
+  now closes the pane (or the workspace a queue drain opened), records the lane
+  `failed-to-start` with `reason=dispatch interrupted`, and releases its seat.
+  It used to leave an idle pane with no brief and a seat still counted as busy.
+  A lane already recorded as started is left alone.
+- Board: a card stamped slightly ahead of the host clock (the clock stepped
+  back after the write) keeps its corner clock and shows a `0m` age, instead
+  of dropping both from the card's top border.
+- Release tooling: `scripts/release/install-local.sh` links the install whose
+  binary reports the requested version instead of the one with the newest
+  mtime, so rolling back to an older release works. Re-running after a rollback
+  is a no-op, and no matching install fails without touching the link.
+
+### Security
+
+- Dispatch: Critic and Scout seats on Claude and Grok are now denied the
+  forms of their read-only commands that write a file or run a program
+  (`git diff --output`, `git grep -O`, `rg --pre`, `tee`, ...), and edits
+  and redirects to project files outside `.multiverse/`. Two cases are not
+  denied: a separate directory whose name differs from `.multiverse` only by
+  case, on a case-sensitive disk, and on Claude a redirect target it cannot
+  work out from the command text (`> $D.md`). `git grep -O` is also denied
+  behind other short flags (`-inO<program>`): any number of them on Claude,
+  up to three on Grok. The denies hold even where the vendor approves
+  everything else.
+- Redaction: credentials are now masked in four more log shapes: an option
+  whose value follows a blank (`--password …`), an escaped-quoted value of a
+  bare key (`password=\"…\"`), a quoted value cut off before its closing
+  quote (masked to the end of the line), and a key right after an escaped
+  newline or a `-D` flag (`\npassword=…`, `-Dpassword=…`). The word after
+  such an option is masked even when it starts with a dash or reads as prose.
+
 ## [0.1.84] - 2026-12-26
 
 ### Fixed

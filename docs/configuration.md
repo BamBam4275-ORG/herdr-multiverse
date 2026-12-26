@@ -71,6 +71,8 @@ intended fleet-wide schema:
 
 - Top-level knobs: `max_concurrent` (integer >= 1, default `3`),
   `awaiting_lease_minutes` (integer >= 1, default `60`),
+  `liveness_check_after_minutes` (integer >= 1, default `5`; see
+  [Lane screen check](#lane-screen-check)),
   `dispatch_min_quota_percent` (integer 0–100, default `5`),
   `lend_interactive_to_workers` (boolean, default `false`),
   `quota_wrap_percent_used` (integer 1–100, default `90`),
@@ -321,6 +323,8 @@ intended fleet-wide schema:
   key (`"no-ff"` (default) or `"ff"`; any other value is a load-time
   config error, exit code 3) that selects how `worktrees --merge` lands
   a lane — see [Merge commit, fast-forward, and the merged-tip ref](#merge-commit-fast-forward-and-the-merged-tip-ref) —
+  the optional boolean `reader_sandbox` (default `false`; see
+  [Reader sandbox](#reader-sandbox-macos)),
   and the top level takes `[seats.<seat>]` tables; see
   [Single-seat projects](#single-seat-projects).
   `lane_env_file = "/absolute/private/lane.env"` supplies extra environment
@@ -573,7 +577,7 @@ damaged file and the project's `passdown.state` unchanged. Unknown
 `key=value` fields in valid records survive rewrites. Sources:
 [record reader/writer](../crates/mv-cli/src/commands/sweep.rs#L2058),
 [hold](../crates/mv-cli/src/commands/sweep.rs#L2452), and
-[final sweep result](../crates/mv-cli/src/commands/sweep.rs#L3735).
+[final sweep result](../crates/mv-cli/src/commands/sweep.rs#L3758).
 
 Moving the record aside releases this read-error hold. If `passdown.state`
 still says `quota-wrapped`, the next tick treats it as a legacy park from
@@ -590,6 +594,43 @@ on a later pass that sees the same fingerprint
 (`stuck_signal_confirmed` in `crates/mv-state/src/nudge_memory.rs`).
 `--dry-run`, a fleet halt, and `MULTIVERSE_READ_ONLY=1` read that file and
 never write it, so they do not count as one of the two passes.
+
+<a id="lane-screen-check"></a>
+**Lane screen check.** Every `sweep` reads the pane of each running lane
+(no result recorded, no status file) launched more than
+`liveness_check_after_minutes` ago once and classifies what it shows:
+
+| Screen | Label |
+|---|---|
+| A working or idle agent, or anything not recognised | none |
+| A permission, tool-approval, trust or other question prompt of Claude, Codex or Grok | `parked-on-prompt` |
+| A bare shell prompt | `dead-launch` |
+| An unfinished shell line (`quote>`, `dquote>`, or bash's `>` below a typed command with an open quote or heredoc; `>` is never counted for Claude or Antigravity, whose composer it is) | `dead-launch` |
+| Nothing at all | `dead-launch` |
+
+For a labelled lane, `sweep` sends one message from `multiverse` to the
+lane's project (`multiverse inbox`), naming the lane, its seat, the screen
+and its last three lines, redacted. The same screen is not mailed again;
+timers, spinners and re-wrapped text do not make it a new one. A different
+prompt is mailed, and so is the same prompt after the lane has worked in
+between. What was mailed is kept in `.multiverse/lane-screen-memory.json`.
+The project's `sweep` line names the lane on every pass
+(`parked-on-prompt: <ids>`, `dead-launch: <ids>`).
+
+The check only reports. It never types into, closes, retries or records a
+lane, so it also runs while the fleet is halted. `--dry-run` and
+`MULTIVERSE_READ_ONLY=1` print the line but send and write nothing. A lane
+is skipped when Herdr gives no listing, when its pane now holds another
+agent or a later task, or when the pane cannot be read. While Herdr reports
+the agent `working`, only a recognised prompt is reported. The launch time
+is the `started` record, or the `dispatch` record when the brief never
+landed; host sleep is not subtracted.
+
+`multiverse workers` shows the same label as the lane's STATUS, in place of
+`stalled`, from the pane text it already reads. A lane whose agent has
+exited has no row there, because Herdr no longer lists it; look for it in
+the `sweep` line or the mail. Known gap: a themed shell prompt that is only
+`❯` looks like Claude's composer and is not reported.
 
 **Waiting on a shell.** A Claude lane back at its prompt while a
 background shell or monitor it started is still running shows a footer
@@ -1154,7 +1195,8 @@ admission does, and walks tickets oldest first:
 - A ticket with no room in its own frozen seat chain or pin (every seat at
   its cap, fenced, unavailable, below a quota floor, or vendor-excluded), or
   whose pool is full, is skipped and stays queued; later tickets may still
-  start. A Critic whose non-author seats are all below
+  start. So is a `-N` ticket whose original run is still alive (see **`-N`
+  retries** below). A Critic whose non-author seats are all below
   `[review_policy] min_quota_percent` waits with reason
   `critic-quota-floor`; the floor is never lowered for it.
 - A `fleet` ticket yields while another project has a ticket ready and its
@@ -2404,6 +2446,79 @@ config load. The profile is never combined with
 `--sandbox`/`sandbox_mode`, which cannot deny reads. The builder is
 `crates/mv-engine/src/codex_worktree_permissions.rs`.
 
+## Reader sandbox (macOS)
+
+A Critic or Scout runs in the shared checkout. The vendors' path rules do
+not stop every shell write there: `D=README; echo x > $D.md` gets past
+Claude's. With this switch on, macOS itself refuses the write:
+
+```toml
+[projects.example]
+reader_sandbox = true   # default false
+```
+
+Dispatch then runs the whole vendor process, and every shell it starts,
+under `/usr/bin/sandbox-exec`
+(`crates/mv-engine/src/runner/reader_sandbox.rs`). Other roles, Council
+seats included, are not affected. Inside the sandbox every file can be read,
+subject to the usual permissions, but only these can be written:
+
+- the project's `.multiverse/`; the rest of the project, `.git` included,
+  is read-only
+- the seat's own config directory and, for Claude, `~/.cache/claude`,
+  `~/.local/state/claude` and `~/Library/Caches/claude-cli-nodejs`; for
+  Antigravity, `~/.gemini`
+- `/tmp`, `/var/tmp`, the per-user temp and cache directories under
+  `/var/folders`, and `/dev`
+- `<state dir>/heavy` and the hub's `.multiverse/mail`, for lane-side
+  `multiverse` commands
+
+A symlink is judged by the file it leads to, so one inside `.multiverse/`
+does not open a file elsewhere. A seat directory that is itself a link
+works; a link inside it to somewhere else is read-only.
+
+**It never falls back to an unsandboxed launch.** Dispatch first applies
+the profile to a harmless command. The launch is refused with an error
+starting `reader_sandbox is on for this project`, before any pane opens,
+when:
+
+- `sandbox-exec` is missing or cannot apply the profile, which includes a
+  dispatch run from inside another sandbox
+- the host is not macOS; there is no Linux backend yet
+- the seat is a Codex seat. Codex sandboxes each of its own commands, and
+  macOS does not allow one sandbox inside another. Dispatch does not skip
+  to the next seat in the chain, so put a seat of another vendor first in
+  the project's `critic` and `scout` chains
+- the project is on a case-sensitive volume. macOS ignores case in sandbox
+  rules even there, so a `.Multiverse` created next to `.multiverse` at any
+  time would be writable
+- the project holds another spelling of `.multiverse`, such as
+  `.Multiverse`
+- the seat's config directory is inside the project but outside
+  `.multiverse/`, or contains the whole home directory
+
+With a sandboxed seat, dispatch always uses `launch.sh`. The pane sources
+`reader-launch.sh` from the lane guard directory in fleet state, which the
+sandbox cannot write; it starts a new interactive `$SHELL` inside the
+sandbox, which reads the usual startup files and then sources `launch.sh`.
+
+Limits:
+
+- All of `.multiverse/` is writable, including other lanes' checkouts in
+  `.multiverse/worktrees/`. Only the vendors' path rules protect those.
+- `~/Library/Keychains` is read-only, because it holds more than the seat's
+  login. A Claude login that is refreshed inside the sandbox may not be
+  saved.
+- Commits, in-tree builds and vendor self-updates fail inside it. So do
+  setuid programs such as `ps`, which macOS does not run in a sandbox.
+- It limits file writes only. A process outside the sandbox that acts on
+  the lane's request, such as Herdr or the Docker daemon, is not covered,
+  and neither is the network.
+- On a volume that ignores case, a file or directory can still be renamed
+  to another spelling of its own name. Its contents cannot be changed.
+- Apple marks `sandbox-exec` as deprecated. If a macOS release removes it,
+  these launches are refused until the switch is turned off.
+
 ## Lane service-manager guard
 
 A lane never needs to change a service manager, and one bad call can do
@@ -2869,6 +2984,39 @@ an agent`) is this same class: one retry in a fresh pane. A trust
 dialog or other dialog, an agent that was detected but stayed busy, a
 brief that never submitted, and a command-routed bad command or spawn
 failure all fail on their one pane.
+
+**`-N` retries.** Dispatching the same goal, role and project again on the
+same UTC day gives the new task the first id with a `-2`, `-3`, ... suffix.
+Two lanes never run on one task, so before a `-N` dispatch starts, every
+earlier run under that id is checked. The check also runs with
+`--no-reconcile` and when the queue drain starts a ticket whose id has the
+suffix.
+
+1. **The original is alive: no retry starts.** The dispatch is refused with
+   `no retry <task>-2 was started: ...` and exits 1; a queued ticket stays
+   queued with that reason. If the original was recorded `failed-to-start`
+   but its agent is alive and on its brief, it is first adopted, exactly as
+   `tasks --reconcile` and `sweep` adopt it: `event=started` is appended and
+   the lane counts against the cap again. The retry is also refused when
+   - the original's agent is working, blocked or in an unknown state,
+   - the original was dispatched or started within the last 10 minutes and
+     has no outcome and no status file yet, or
+   - Herdr cannot say what is in the original's pane.
+2. **The original is not running: its pane is closed first.** This covers a
+   pane with no agent left in it and one whose agent is idle. The pane must
+   carry the original's own label. A pane id that now belongs to something
+   else is left alone. The retry starts only after `pane list` no longer
+   shows the closed pane; otherwise it is refused. An idle agent's pane, or
+   the pane of a run with no recorded outcome, is not closed while the lane
+   has uncommitted changes or unrescued output, and the retry is refused.
+3. **The reason is recorded and printed.** The retry's `event=dispatch` line
+   ends with `retry_of=<task>` and `retry_reason="..."`, and dispatch prints
+   `dispatch: <task>-2 is a retry of <task>: <reason>` on stderr. For
+   example: `<task> was recorded failed, failed-to-start (never-started); its
+   pane w1:p1 was closed first`.
+
+An agent stuck on a dialog counts as alive. Answer it, or close its pane by
+hand, and dispatch again. `council` seats do not go through this check.
 
 **Load-scaled budgets.** `dispatch` and `council` stretch the 120 s
 readiness and prompt budgets when the host is overloaded. The

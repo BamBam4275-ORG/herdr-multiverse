@@ -1043,6 +1043,38 @@ pub trait AgentPanes {
     fn open_panes(&mut self) -> Option<Vec<OpenPane>> {
         None
     }
+
+    /// Whether `pane_id` is still open, agent or no agent. Unlike
+    /// [`AgentPanes::list_checked`] this sees a pane whose agent never came
+    /// up or has exited, and unlike [`AgentPanes::pane_label`] it tells a
+    /// pane that is gone from a read that failed. Dispatch needs both before
+    /// it starts a retry of the task that pane belonged to.
+    ///
+    /// Default answers from [`AgentPanes::list_checked`], so an existing fake
+    /// has only the panes its agents are in.
+    fn probe_pane(&mut self, pane_id: &str) -> PaneProbe {
+        match self.list_checked() {
+            None => PaneProbe::Unknown,
+            Some(live) if live.iter().any(|agent| agent.pane_id == pane_id) => PaneProbe::Open {
+                label: self.pane_label(pane_id),
+            },
+            Some(_) => PaneProbe::Gone,
+        }
+    }
+}
+
+/// [`AgentPanes::probe_pane`]'s answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaneProbe {
+    /// Herdr listed its panes and this one is not among them.
+    Gone,
+    /// The pane is open, under this label if it has one.
+    Open {
+        /// The pane record's own `label`.
+        label: Option<String>,
+    },
+    /// Herdr could not be asked, or its reply was malformed.
+    Unknown,
 }
 
 /// An `agent list` reply's records through mv-herdr's strict
@@ -1202,6 +1234,32 @@ impl AgentPanes for HerdrAgents {
                 None
             }
         }
+    }
+
+    /// `pane list`, read through the same strict [`parse_herdr_listing`] as
+    /// the agent listing, so a malformed reply is never "the pane is gone".
+    fn probe_pane(&mut self, pane_id: &str) -> PaneProbe {
+        let Ok(result) = run::run(&argv::pane_list(None), None) else {
+            return PaneProbe::Unknown;
+        };
+        if !result.ok()
+            || parse_herdr_listing(&result.stdout, HerdrListing::Panes, NeedsCwd::Never).is_err()
+        {
+            return PaneProbe::Unknown;
+        }
+        let Some(panes) = result
+            .payload
+            .as_ref()
+            .and_then(|payload| payload["result"]["panes"].as_array())
+        else {
+            return PaneProbe::Unknown;
+        };
+        panes
+            .iter()
+            .find(|pane| pane["pane_id"].as_str() == Some(pane_id))
+            .map_or(PaneProbe::Gone, |pane| PaneProbe::Open {
+                label: pane["label"].as_str().map(str::to_owned),
+            })
     }
 }
 
@@ -2180,6 +2238,42 @@ fn adopt_failed_starts(
         adopted.push(task.task_id.clone());
     }
     adopted
+}
+
+/// What [`adopt_failed_start`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailedStart {
+    /// Not a lane recorded [`FAILED_TO_START`] that is in fact running.
+    NotRunning,
+    /// It is running, and is now recorded as started.
+    Adopted,
+    /// It is running, but this call recorded nothing: the append failed (a
+    /// warning said why), or another pass changed the outcome first.
+    RunningNotRecorded,
+}
+
+/// The adoption [`reconcile_project`] makes, for one task: dispatch asks this
+/// before it starts a retry of `task_id`. `tasks` is the whole project's snapshot, since a later
+/// dispatch under the same agent name rules the adoption out, and `live` a
+/// listing Herdr has just answered.
+pub fn adopt_failed_start(
+    root: &Path,
+    tasks: &mut [SweepTask],
+    live: &[LiveAgentStatus],
+    task_id: &str,
+    agents: &mut impl AgentPanes,
+) -> FailedStart {
+    let mut adopt = |apply| {
+        let adopted = adopt_failed_starts(root, tasks, live, Some(task_id), apply, agents);
+        !adopted.is_empty()
+    };
+    if !adopt(false) {
+        FailedStart::NotRunning
+    } else if adopt(true) {
+        FailedStart::Adopted
+    } else {
+        FailedStart::RunningNotRecorded
+    }
 }
 
 /// The append behind [`adopt_failed_starts`], under the project lock and only
