@@ -7,7 +7,7 @@
 //! agent. A pane is listed when its status is `blocked` **or** its tail
 //! matches [`mv_engine::runner::pane_has_open_menu`] /
 //! [`super::sweep::parse_orchestrator_picker`] (the `done`+menu case).
-//! `--focus N` / `--focus PANE` runs [`mv_engine::mv_herdr::argv::pane_focus`]
+//! `--focus N` / `--focus PANE` runs [`mv_engine::mv_herdr::argv::agent_focus`]
 //! only. `--watch` is not implemented yet.
 
 use std::collections::HashMap;
@@ -135,7 +135,7 @@ fn project_for_agent(config: &Config, name: &str, cwd: &str) -> String {
     }
     let path = Path::new(cwd);
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    super::project_for_path(config, &canonical)
+    project_for_path(config, &canonical)
         .map(|(name, _)| name.to_owned())
         .unwrap_or_default()
 }
@@ -221,11 +221,11 @@ fn render_json(rows: &[PickerRow]) -> String {
 }
 
 fn focus_pane(binary: &str, pane_id: &str) -> Result<(), Failure> {
-    let output = run_herdr(mv_engine::mv_herdr::argv::pane_focus(pane_id), binary)
-        .map_err(|error| Failure::Operation(format!("herdr pane focus failed: {error}")))?;
+    let output = run_herdr(mv_engine::mv_herdr::argv::agent_focus(pane_id), binary)
+        .map_err(|error| Failure::Operation(format!("herdr agent focus failed: {error}")))?;
     if output.returncode != 0 {
         return Err(Failure::Operation(format!(
-            "herdr pane focus exited {}",
+            "herdr agent focus exited {}",
             output.returncode
         )));
     }

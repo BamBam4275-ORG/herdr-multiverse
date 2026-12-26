@@ -1,6 +1,6 @@
 //! Card `20261226-b-a5a25c` Step 1: `multiverse pickers` lists panes with
 //! an open picker (Herdr `blocked`, or a visible AskUserQuestion / menu
-//! footer including `done`+menu) and `--focus` runs `herdr pane focus`
+//! footer including `done`+menu) and `--focus` runs `herdr agent focus`
 //! only. Never `agent prompt`, never send-keys, never dismisses the
 //! picker. Driven against the repository's `fake-herdr`.
 //!
@@ -130,7 +130,7 @@ fn non_menu_working_pane_is_omitted() {
 }
 
 #[test]
-fn focus_runs_pane_focus_and_never_prompts() {
+fn focus_runs_agent_focus_and_never_prompts() {
     let sandbox = Sandbox::new();
     let pane = start_agent(&sandbox, "lane-builder", "sandbox-buil-ts");
     set_agent_status(&sandbox, "sandbox-buil-ts", "blocked");
@@ -150,11 +150,18 @@ fn focus_runs_pane_focus_and_never_prompts() {
     let calls = read_calls(&calls_path);
     assert!(
         calls.iter().any(|call| {
-            call.first().map(String::as_str) == Some("pane")
+            call.first().map(String::as_str) == Some("agent")
                 && call.get(1).map(String::as_str) == Some("focus")
                 && call.get(2).map(String::as_str) == Some(pane.as_str())
         }),
-        "expected pane focus {pane}: {calls:?}"
+        "expected agent focus {pane}: {calls:?}"
+    );
+    assert!(
+        calls.iter().all(|call| {
+            !(call.first().map(String::as_str) == Some("pane")
+                && call.get(1).map(String::as_str) == Some("focus"))
+        }),
+        "focus must not use directional pane focus: {calls:?}"
     );
     assert!(
         calls.iter().all(|call| {

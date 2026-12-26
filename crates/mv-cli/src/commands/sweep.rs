@@ -1090,10 +1090,6 @@ const PICKER_TAIL_LINES: usize = 30;
 /// `cli._PICKER_POINTERS`, verbatim.
 const PICKER_POINTERS: [&str; 4] = ["❯", "›", ">", "»"];
 
-/// `cli._PICKER_FOOTER_MARKERS`, verbatim — the same fixed vocabulary
-/// [`DIALOG_MENU_MARKERS`] already ports for the menu-tail scan. Shared
-/// so `pickers` and sweep classify the same footer.
-
 fn starts_with_any(text: &str, prefixes: &[&str]) -> bool {
     prefixes.iter().any(|prefix| text.starts_with(prefix))
 }

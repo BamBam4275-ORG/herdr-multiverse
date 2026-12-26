@@ -206,7 +206,7 @@ opens the `pickers` pane if none is open. A new pane prints `pickers` once,
 offers a numbered focus prompt on a tty (`Select 1-9, or q to quit`), and
 then leaves an interactive shell, even if the report fails. `--focus N` or
 `--focus PANE` (from that prompt, or from `multiverse pickers --focus`)
-runs `herdr pane focus` on the chosen agent pane and never types into it.
+runs `herdr agent focus` on the chosen agent pane and never types into it.
 It never closes or kills a pane. Bind it the same way as the dashboard
 action:
 

@@ -1199,7 +1199,7 @@ No positionals.
 | `--json` | flag | Emit machine-readable JSON |
 | `--focus` | N\|PANE | Focus picker N (1-based) or this pane id; never types into the pane. Conflicts with `--json`. |
 
-Read-only. One `herdr agent list`, then one `pane read --source visible` per live agent. A pane is listed when its Herdr status is `blocked` or its visible tail matches `pane_has_open_menu` / `parse_orchestrator_picker` (the `done`+menu case). Empty prints `no open pickers` and exits 0. `--focus` runs `herdr pane focus` only — never `agent prompt`, never send-keys, never dismisses the picker. `--watch` is not implemented yet.
+Read-only. One `herdr agent list`, then one `pane read --source visible` per live agent. A pane is listed when its Herdr status is `blocked` or its visible tail matches `pane_has_open_menu` / `parse_orchestrator_picker` (the `done`+menu case). Empty prints `no open pickers` and exits 0. `--focus` runs `herdr agent focus` only — never `agent prompt`, never send-keys, never dismisses the picker. `--watch` is not implemented yet.
 
 `--json` shape (stable script surface). One JSON object, alphabetical keys:
 

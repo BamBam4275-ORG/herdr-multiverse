@@ -410,7 +410,7 @@ pub fn command() -> Command {
         .subcommand(
             Command::new("pickers")
                 .about("List panes with an open picker; --focus jumps to one without typing into it")
-                .after_help("Read-only. Lists Herdr-blocked panes and panes whose visible tail is an AskUserQuestion / menu footer, including done+menu. --focus N (1-based) or --focus PANE runs herdr pane focus only — it never sends keystrokes, never dismisses the picker, and never calls agent prompt. --watch is not implemented yet.")
+                .after_help("Read-only. Lists Herdr-blocked panes and panes whose visible tail is an AskUserQuestion / menu footer, including done+menu. --focus N (1-based) or --focus PANE runs herdr agent focus only — it never sends keystrokes, never dismisses the picker, and never calls agent prompt. --watch is not implemented yet.")
                 .arg(json())
                 .arg(
                     value(

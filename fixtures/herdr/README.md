@@ -59,7 +59,7 @@ Supported commands:
 - `pane resize --pane ID --direction left|right|up|down --amount N` moves
   the innermost matching divider by a signed fraction of that split and
   returns `result.resize.{changed, layout}` with the same pane-rect shape.
-- `pane get ID`, `pane rename ID LABEL`, `pane close ID`, `pane focus ID`.
+- `pane get ID`, `pane rename ID LABEL`, `pane close ID`.
 - `tab create --workspace ID --cwd PATH --label LABEL` with repeated
   `--env` and `--focus` or `--no-focus`. Returns `result.root_pane` (and
   `result.tab`) so a tab's opener (`start`'s dashboard and board tabs) can
@@ -68,6 +68,7 @@ Supported commands:
 - `agent start NAME --kind KIND --pane ID [--timeout MS] -- NATIVE_ARGS`.
 - `agent rename TARGET NAME`, including command-routed pane targets.
 - `agent get NAME`, `agent prompt NAME TEXT [--wait] [--timeout MS]`.
+- `agent focus TARGET` focuses the pane hosting that agent (live name or pane id).
 - `agent wait NAME [--until STATE ...] [--timeout MS]` returns the agent
   when its current status is already in `--until` (or `--until` is
   omitted); otherwise it fails immediately rather than blocking.

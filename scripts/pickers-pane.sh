@@ -1,7 +1,7 @@
 #!/bin/sh
 # Print the open-picker list once, then leave a prompt even if the report fails.
 # On a tty, a numbered prompt focuses the chosen pane via `pickers --focus`
-# (herdr pane focus only — never agent prompt, never keystrokes into the
+# (herdr agent focus only — never agent prompt, never keystrokes into the
 # target). Resolve the number against this printed snapshot (column 3 is the
 # pane id), never a later rescan, so a picker that opens, closes, or reorders
 # while the prompt is open cannot steal the selection. Run plugin-action as
