@@ -12,17 +12,20 @@
 #
 # Waits until no `multiverse sweep --tick` is running, runs
 # `herdr plugin install BamBam4275-ORG/herdr-multiverse --ref vX.Y.Z --yes`
-# (up to 3 attempts on transient git fetch errors), verifies the newest
-# github-installations checkout reports that version, atomically re-points
+# (up to 3 attempts on transient git fetch errors), selects the
+# github-installations checkout whose binary reports that version (never by
+# mtime alone: a rollback installs an older binary), atomically re-points
 # --link, runs `timer refresh`, and keeps two install directories: the new one
 # and the one --link pointed at before (for rollback), or the newest other one
 # when --link had no previous install here. Never deletes the current link
 # target.
 #
-# A version mismatch fails before --link is touched. If `timer refresh` fails
-# after the re-point, --link goes back to its previous target (when it had one
-# that still exists), `timer refresh` is retried there best effort, nothing is
-# pruned, and the exit code is 1.
+# If no checkout reports the version, it fails before --link is touched. If
+# `timer refresh` fails after the re-point, --link goes back to its previous
+# target (when it had one that still exists), `timer refresh` is retried there
+# best effort, nothing is pruned, and the exit code is 1. A recovery marker
+# under the install root forces the next run to reinstall through Herdr, whose
+# plugin still uses the failed upgrade. Success clears the marker.
 #
 # HERDR_BIN_PATH overrides `herdr`. MULTIVERSE_INSTALL_ROOT overrides the
 # github-installations directory (default
@@ -36,6 +39,8 @@ set -eu
 REPO='BamBam4275-ORG/herdr-multiverse'
 WAIT_SECONDS=${MULTIVERSE_SWEEP_WAIT_SECONDS:-120}
 POLL_SECONDS=${MULTIVERSE_SWEEP_POLL_SECONDS:-1}
+NL='
+'
 
 usage() {
     printf '%s\n' "usage: install-local.sh [--dry-run] [--link PATH] VERSION" >&2
@@ -103,14 +108,73 @@ find_newest() {
         fi
     done
     if [ -n "$newest" ]; then
-        newest_dir=$(CDPATH='' cd -- "$(dirname -- "$newest")" && pwd -P) || return 1
-        printf '%s/%s\n' "$newest_dir" "$(basename -- "$newest")"
+        resolve_bin "$newest"
     fi
+}
+
+resolve_bin() {
+    real_dir=$(CDPATH='' cd -- "$(dirname -- "$1")" && pwd -P) || return 1
+    printf '%s/%s\n' "$real_dir" "$(basename -- "$1")"
 }
 
 reported_version() {
     ver=$("$1" --version 2>/dev/null) || return 1
     printf '%s\n' "$ver"
+}
+
+is_requested() {
+    [ "$(reported_version "$1" || true)" = "multiverse $VERSION" ]
+}
+
+# Every installed bin, one per line.
+list_installs() {
+    for bin in "$INSTALL_ROOT"/multiverse-*/*/checkout/bin/multiverse; do
+        if [ -e "$bin" ] && [ ! -d "$bin" ]; then
+            printf '%s\n' "$bin"
+        fi
+    done
+}
+
+# The install that reports VERSION, or nothing. $1 is list_installs from before
+# `herdr plugin install`: an install it does not name wins, because that is the
+# one herdr now runs and an older copy of VERSION may have the same mtime. The
+# newest breaks any other tie.
+find_requested() {
+    fresh=
+    known=
+    for bin in "$INSTALL_ROOT"/multiverse-*/*/checkout/bin/multiverse; do
+        if [ ! -e "$bin" ] || [ -d "$bin" ] || ! is_requested "$bin"; then
+            continue
+        fi
+        case "$NL$1$NL" in
+            *"$NL$bin$NL"*)
+                if [ -z "$known" ] || [ "$bin" -nt "$known" ]; then
+                    known=$bin
+                fi
+                ;;
+            *)
+                if [ -z "$fresh" ] || [ "$bin" -nt "$fresh" ]; then
+                    fresh=$bin
+                fi
+                ;;
+        esac
+    done
+    requested=${fresh:-$known}
+    if [ -n "$requested" ]; then
+        resolve_bin "$requested"
+    fi
+}
+
+# True when $LINK already points at an install that reports VERSION.
+link_is_requested() {
+    [ -e "$LINK" ] || return 1
+    for bin in "$INSTALL_ROOT"/multiverse-*/*/checkout/bin/multiverse; do
+        if [ "$bin" -ef "$LINK" ]; then
+            is_requested "$bin"
+            return
+        fi
+    done
+    return 1
 }
 
 DRY_RUN=0
@@ -310,6 +374,8 @@ roll_back() {
     if [ "$previous" -ef "$2" ]; then
         die "cannot roll back: the previous target is the new install; $kept"
     fi
+    # Restoring the link does not restore Herdr's installed plugin.
+    : > "$INSTALL_ROOT/.install-local-recovery"
     swap_link "$3" || die "rollback failed: could not re-point $LINK at $3"
     if ! "$LINK" timer refresh; then
         printf 'install-local: timer refresh also failed on the restored link\n' >&2
@@ -364,38 +430,37 @@ prune_old() {
 
 wait_for_sweep
 
-newest=$(find_newest || true)
-if [ -n "$newest" ]; then
-    current=$(reported_version "$newest" || true)
-    if [ "$current" = "multiverse $VERSION" ] && [ -e "$LINK" ] && [ "$LINK" -ef "$newest" ]; then
-        if [ "$DRY_RUN" -eq 1 ]; then
-            printf 'would no-op: already at %s -> %s\n' "$VERSION" "$LINK"
-        fi
-        printf 'installed %s -> %s\n' "$VERSION" "$LINK"
-        exit 0
+if [ ! -e "$INSTALL_ROOT/.install-local-recovery" ] && link_is_requested; then
+    if [ "$DRY_RUN" -eq 1 ]; then
+        printf 'would no-op: already at %s -> %s\n' "$VERSION" "$LINK"
     fi
+    printf 'installed %s -> %s\n' "$VERSION" "$LINK"
+    exit 0
 fi
 
+# Skip herdr only when the newest install is VERSION. An older kept copy is not
+# enough: herdr itself would keep running the newer install. A failed refresh
+# that restored the link also requires reinstalling, regardless of mtime.
 need_install=1
-if [ -n "$newest" ]; then
-    current=$(reported_version "$newest" || true)
-    if [ "$current" = "multiverse $VERSION" ]; then
-        need_install=0
-    fi
+newest=$(find_newest || true)
+if [ ! -e "$INSTALL_ROOT/.install-local-recovery" ] && [ -n "$newest" ] && is_requested "$newest"; then
+    need_install=0
 fi
 
 if [ "$DRY_RUN" -eq 1 ]; then
     if [ "$need_install" -eq 1 ]; then
         printf 'would run: %s plugin install %s --ref %s --yes\n' "$HERDR" "$REPO" "$REF"
     fi
-    printf 'would point %s at the newest %s/multiverse-*/*/checkout/bin/multiverse\n' "$LINK" "$INSTALL_ROOT"
+    printf 'would point %s at the %s/multiverse-*/*/checkout/bin/multiverse that reports %s\n' "$LINK" "$INSTALL_ROOT" "$VERSION"
     printf 'would run: %s timer refresh\n' "$LINK"
     printf 'would remove older install directories, keeping two\n'
     printf 'would install %s -> %s\n' "$VERSION" "$LINK"
     exit 0
 fi
 
+installs_before=
 if [ "$need_install" -eq 1 ]; then
+    installs_before=$(list_installs)
     if [ ! -x "$HERDR" ] && ! command -v "$HERDR" >/dev/null 2>&1; then
         die "herdr not found: $HERDR (set HERDR_BIN_PATH)"
     fi
@@ -409,26 +474,28 @@ fi
 if [ -z "$newest" ]; then
     die "no checkout found under $INSTALL_ROOT/multiverse-*/*/checkout/bin/multiverse"
 fi
-current=$(reported_version "$newest" || true)
-if [ "$current" != "multiverse $VERSION" ]; then
-    die "installed binary reported '$current'; expected 'multiverse $VERSION' ($newest)"
+target=$(find_requested "$installs_before" || true)
+if [ -z "$target" ]; then
+    current=$(reported_version "$newest" || true)
+    die "no install reports the requested version; expected 'multiverse $VERSION' (newest is $newest, which reported '$current')"
 fi
 
 previous_target=
 if [ -L "$LINK" ]; then
     previous_target=$(readlink "$LINK") || die "cannot read symlink $LINK"
 fi
-point_link "$newest"
+point_link "$target"
 
 set +e
 "$LINK" timer refresh
 refresh_status=$?
 set -e
 if [ "$refresh_status" -ne 0 ]; then
-    roll_back "timer refresh failed (exit $refresh_status)" "$newest" "$previous_target"
+    roll_back "timer refresh failed (exit $refresh_status)" "$target" "$previous_target"
 fi
 
 prune_old "$previous_target"
+rm -f "$INSTALL_ROOT/.install-local-recovery"
 
 printf 'installed %s -> %s\n' "$VERSION" "$LINK"
 exit 0

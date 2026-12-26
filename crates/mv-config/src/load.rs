@@ -2527,10 +2527,11 @@ fn parse_dispatch_quota(
     Ok(policy)
 }
 
-/// Inclusive upper bound for `[heavy] local_slots` and `remote_slots`.
-const HEAVY_SLOT_CAPACITY_MAX: u32 = 4;
+/// Inclusive upper bound for `[heavy]` pool capacities, per-project caps, and
+/// the extra slots of a `heavy grant`.
+pub const HEAVY_SLOT_CAPACITY_MAX: u32 = 8;
 
-/// Heavy command admission. Capacity per pool is `0..=4`; `0` disables the pool.
+/// Heavy command admission. Capacity per pool is `0..=8`; `0` disables the pool.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Heavy {
     pub local_slots: u32,
@@ -6398,8 +6399,8 @@ mod heavy_tests {
         assert!(config.warnings.is_empty());
         let remote_disabled = parse("[heavy]\nbuild_host = 'build-alias'\nremote_slots = 0\n");
         assert_eq!(remote_disabled.heavy.remote_slots, 0);
-        assert_eq!(parse("[heavy]\nlocal_slots = 4\n").heavy.local_slots, 4);
-        assert_eq!(parse("[heavy]\nremote_slots = 4\n").heavy.remote_slots, 4);
+        assert_eq!(parse("[heavy]\nlocal_slots = 8\n").heavy.local_slots, 8);
+        assert_eq!(parse("[heavy]\nremote_slots = 8\n").heavy.remote_slots, 8);
         assert_eq!(parse("[heavy]\nlocal_slots = 2\n").heavy.local_slots, 2);
         assert_eq!(parse("").heavy.local_min_free, None);
         assert_eq!(
@@ -6543,7 +6544,7 @@ mod heavy_tests {
         assert_eq!(defaults.heavy.per_project_held, 1);
         assert_eq!(defaults.heavy.per_project_waiting, 1);
         for key in ["per_project_held", "per_project_waiting"] {
-            for value in ["0", "4"] {
+            for value in ["0", "8"] {
                 let config = load_config_str(
                     &format!("[heavy]\n{key} = {value}\n"),
                     Path::new("config.toml"),
@@ -6557,7 +6558,7 @@ mod heavy_tests {
                 };
                 assert_eq!(actual, value.parse::<u32>().unwrap());
             }
-            for value in ["5", "-1", "true", "'1'", "1.5"] {
+            for value in ["9", "-1", "true", "'1'", "1.5"] {
                 assert!(
                     load_config_str(
                         &format!("[heavy]\n{key} = {value}\n"),
@@ -6573,8 +6574,8 @@ mod heavy_tests {
     #[test]
     fn heavy_rejects_bad_types_capacities_and_waits() {
         for setting in [
-            "local_slots = 5",
-            "remote_slots = 5",
+            "local_slots = 9",
+            "remote_slots = 9",
             "remote_slots = -1",
             "local_slots = true",
             "build_host = ''",
@@ -6590,8 +6591,8 @@ mod heavy_tests {
         ] {
             let err = load_config_str(&format!("[heavy]\n{setting}\n"), Path::new("config.toml"))
                 .expect_err(setting);
-            if setting.contains("= 5") {
-                assert!(err.to_string().contains("0..=4"), "{setting}: {err}");
+            if setting.contains("= 9") {
+                assert!(err.to_string().contains("0..=8"), "{setting}: {err}");
             }
         }
         for raw in [
