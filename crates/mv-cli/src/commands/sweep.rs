@@ -8815,8 +8815,11 @@ vendor = "grok"
             }
         }
 
+        /// One pass, then the clock moves on a second. A mail's id includes
+        /// the pass's `now`, so two passes at one instant would share an id
+        /// and the log would drop the second mail as already sent.
         fn check(&mut self, apply: bool) -> Vec<String> {
-            lane_screen_notes(&report_lane_screens(
+            let notes = lane_screen_notes(&report_lane_screens(
                 &self.config.projects["sandbox"],
                 &self.root,
                 &mv_state::tasks::sweep_tasks(&self.root),
@@ -8826,7 +8829,9 @@ vendor = "grok"
                 apply,
                 self.now,
                 &mut self.herdr,
-            ))
+            ));
+            self.now += time::Duration::seconds(1);
+            notes
         }
 
         fn mail(&self) -> Vec<String> {
