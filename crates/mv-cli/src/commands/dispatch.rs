@@ -6368,12 +6368,14 @@ struct RealDrainHost {
     /// when a fresh Herdr listing has not caught up yet — the live path's
     /// post-start grace window, held in the drain itself.
     started_this_drain: Vec<(String, String)>,
-    /// Task ids reserved in this drain, including own-queue tickets and
-    /// those whose agent has since started. A `-N` sibling of one of these
-    /// is not a failover. Not cleared at end of round: later rounds of this
-    /// drain still skip the close. [`mv_engine::queue::DrainHost::release`]
-    /// removes a reservation whose agent never started, so a true failover
-    /// can close that dead original.
+    /// Task ids reserved in this drain that have not yet launched. A `-N`
+    /// sibling of one of these is not a failover: closing that pane would
+    /// drop a reservation this round still holds. Cleared at end of round
+    /// (every reservation has launched or been released) so a later-round
+    /// retry runs [`settle_retry_originals`], including
+    /// [`mv_state::tasks::adopt_failed_start`].
+    /// [`mv_engine::queue::DrainHost::release`] also removes a reservation
+    /// whose agent never started.
     reserved_this_drain: HashSet<String>,
     /// Panes of the workspaces this round's reservations opened for
     /// themselves ([`runner::ReservedDispatch::own_workspace_pane`]). Kept
@@ -6453,9 +6455,9 @@ impl RealDrainHost {
         }
     }
 
-    /// A `-N` ticket whose original (or an earlier suffix) was reserved in
-    /// this drain is a sibling start, not a failover: closing that pane
-    /// would drop a reservation this round still holds.
+    /// A `-N` ticket whose original (or an earlier suffix) is still reserved
+    /// and not yet launched is a sibling start, not a failover: closing that
+    /// pane would drop a reservation this round still holds.
     fn skip_retry_close_for_reserved_original(&self, task_id: &str) -> bool {
         let base = queued_retry_base(task_id);
         base != task_id
@@ -6751,12 +6753,12 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
                 }
             }
         }
-        // A `-N` sibling queued in this drain is not a failover of the
-        // original this drain just reserved. Closing that pane would open a
-        // second workspace and wake `pane.exited` again. Mark the retry
-        // settled so `settle_retry_originals` is a no-op; the new-workspace
-        // wait below then holds the sibling for the next round, where it
-        // starts beside the original.
+        // A `-N` sibling of an original this drain still holds reserved
+        // (not yet launched) is not a failover. Closing that pane would
+        // drop the reservation. Mark the retry settled so
+        // `settle_retry_originals` is a no-op. After this round launches,
+        // the marker is gone and a later-round retry uses the merged
+        // safety path, including `adopt_failed_start`.
         if self.skip_retry_close_for_reserved_original(&ticket.task_id) {
             store.settled_redispatch = Some(ticket.task_id.clone());
         }
@@ -6915,6 +6917,7 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
 
     fn end_round(&mut self) {
         self.round_workspace_panes.clear();
+        self.reserved_this_drain.clear();
     }
 }
 
@@ -19694,6 +19697,112 @@ review_scope = "repo"
                 "{calls}"
             );
         }
+    }
+
+    /// Revert: leave `reserved_this_drain` populated across `end_round` (or
+    /// skip clearing it after a successful / prompt-failed launch) and the
+    /// later-round `-N` ticket sets `settled_redispatch`, bypasses
+    /// `adopt_failed_start`, and starts beside the live original.
+    #[test]
+    fn a_later_round_queued_retry_adopts_a_live_failed_start_instead_of_starting() {
+        use mv_engine::queue::StartOutcome;
+        let dir = mv_core::test_support::private_tempdir();
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        git(&project, &["init", "-q", "-b", "main"]);
+        git(
+            &project,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t.invalid",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "init",
+            ],
+        );
+        write_failed_original(&project);
+        let calls = dir.path().join("calls");
+        let script = dir.path().join("herdr");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$1 $2\" in\n  \
+                 \"agent list\") printf '%s' '{{\"result\": {{\"agents\": \
+                 [{{\"pane_id\": \"w1:p1\", \"agent_status\": \"working\", \
+                 \"name\": \"a1\"}}]}}}}' ;;\n  \
+                 \"pane get\") printf '%s' '{{\"result\": {{\"pane\": \
+                 {{\"pane_id\": \"w1:p1\", \"label\": \"builder {ORIGINAL}\"}}}}}}' ;;\n  \
+                 *) printf '%s' '{{\"result\": {{}}}}' ;;\nesac\n",
+                calls.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let guard = StateDirEnvGuard::with_herdr(&script);
+        let state_dir = guard._dir.path().to_path_buf();
+        let cfg = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(cfg.path().join("account-a")).unwrap();
+        let config_path = write_grant_test_config(
+            cfg.path(),
+            10,
+            &format!(
+                "[projects.demo]\npath = '{}'\n[projects.demo.chains]\nscout = [\"seat-a\"]\n",
+                project.display(),
+            ),
+            "",
+        );
+        let config = load_config(Some(config_path.to_str().unwrap())).unwrap();
+        let store = mv_state::queue_store::QueueStore::new(&state_dir);
+        enqueue_fleet_scout(&store, RETRY, &project, &config_path);
+        let ticket = store.snapshot().unwrap().waiting.remove(0).ticket;
+        let mut host = RealDrainHost {
+            check_history: false,
+            config,
+            config_path,
+            state_dir,
+            started_this_drain: Vec::new(),
+            reserved_this_drain: HashSet::new(),
+            round_workspace_panes: Vec::new(),
+            round_listing: None,
+            round_histories: None,
+            history_warnings: BTreeSet::new(),
+        };
+        host.reserved_this_drain.insert(ORIGINAL.to_string());
+        assert!(
+            host.skip_retry_close_for_reserved_original(RETRY),
+            "same-round sibling must still skip close of a held reservation"
+        );
+
+        host.end_round();
+
+        assert!(
+            !host.skip_retry_close_for_reserved_original(RETRY),
+            "later round must not treat a launched original as still reserved"
+        );
+        let reason = match host.start(&ticket) {
+            StartOutcome::Skip(reason) => reason,
+            StartOutcome::Drop(reason) => {
+                panic!("queued retry must stay queued after adopt, dropped: {reason}")
+            }
+            StartOutcome::Reserved(_) => {
+                panic!("queued retry started beside the live failed-to-start original")
+            }
+        };
+        assert!(
+            reason.contains("alive and on its brief") && reason.contains("adopted"),
+            "{reason}"
+        );
+        let log = log_text(&project);
+        assert!(!log.contains(RETRY), "{log}");
+        assert!(log.contains("\tevent=started\t"), "{log}");
+        let calls = std::fs::read_to_string(&calls).unwrap();
+        assert!(
+            !calls.contains("pane close") && !calls.contains("pane split"),
+            "{calls}"
+        );
     }
 
     /// Revert: skip `close_dead_original` and the failed start's kept pane
