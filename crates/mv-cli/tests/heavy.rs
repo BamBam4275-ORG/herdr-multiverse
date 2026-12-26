@@ -1383,7 +1383,7 @@ fn heavy_grant_and_cap_validation_preserve_usage_and_config_exit_codes() {
         vec!["heavy", "grant", "sandbox", "--slots", "1"],
         vec!["heavy", "grant", "sandbox", "--slots", "1", "--for", "25h"],
         vec!["heavy", "grant", "sandbox", "--slots", "1", "--for", "0s"],
-        vec!["heavy", "grant", "sandbox", "--slots", "5", "--for", "1h"],
+        vec!["heavy", "grant", "sandbox", "--slots", "9", "--for", "1h"],
         vec!["heavy", "grant", "sandbox", "--slots", "-1", "--for", "1h"],
         vec!["heavy", "grant", "sandbox", "--revoke", "--slots", "1"],
         vec!["heavy", "grant", "sandbox", "--for", "1h"],
@@ -1391,8 +1391,12 @@ fn heavy_grant_and_cap_validation_preserve_usage_and_config_exit_codes() {
         code(&sandbox.cli(&args), 2);
         assert!(!sandbox.path("state").exists());
     }
+    code(
+        &sandbox.cli(&["heavy", "grant", "sandbox", "--slots", "8", "--for", "1h"]),
+        0,
+    );
     for key in ["per_project_held", "per_project_waiting"] {
-        for value in ["5", "-1", "true"] {
+        for value in ["9", "-1", "true"] {
             let config = Sandbox::new(&format!("[heavy]\n{key} = {value}\n"));
             code(&config.cli(&["heavy", "run", "--", "true"]), 3);
             assert!(!config.path("state").exists());

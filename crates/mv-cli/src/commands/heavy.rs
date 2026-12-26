@@ -952,7 +952,7 @@ fn grant_command(args: &ArgMatches, config: &Config, state: &Path) -> Result<(),
             .and_then(|raw| heavy_wait_duration(raw).ok())
             .filter(|duration| duration.as_secs() <= 86_400)
             .ok_or_else(|| {
-                eprintln!("heavy: --for is required with --slots 1..=4 and must be a positive duration at most 24h");
+                eprintln!("heavy: --for is required with --slots 1..=8 and must be a positive duration at most 24h");
                 Failure::Reported(2)
             })?;
         let local = if pool == "local" || pool == "all" {
