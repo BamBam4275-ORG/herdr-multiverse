@@ -648,6 +648,13 @@ fn read_only_protected_entries(other_than: fn(char) -> String) -> Vec<String> {
 /// `other_than` for Claude, which reads `[!m]` and `[^m]` as a literal `!`
 /// or `^` and an `m`, so the set is spelled as ranges from U+0001 to U+FFFF.
 /// Claude also ignores case here, so a letter leaves out both its cases.
+///
+/// U+FFFF is the widest end that works, and it leaves no gap: Claude matches
+/// UTF-16 units, so a character above it counts as two, each inside the
+/// range. `.multivers\u{10000}` is twelve units long and meets the rule for
+/// longer names. Ending a set at U+10FFFF instead ends its range at the
+/// first half of that pair and leaves U+E000 to U+FFFF writable (task
+/// `20261226-builder-681301`).
 fn claude_other_than(c: char) -> String {
     if c == '.' {
         // `/` follows `.` and never appears in a name.
@@ -778,11 +785,12 @@ mod tests {
 
     /// `*`, `?`, `[...]` and `[!...]`, the glob forms the read-only rules use.
     /// This models the rule grammar, not a vendor-runtime integration test.
-    fn glob(pattern: &str, text: &str) -> bool {
-        fn in_set(set: &[char], c: char) -> bool {
+    /// `T` is what the vendor counts as one character.
+    fn glob_units<T: Copy + PartialOrd + From<u8>>(pattern: &[T], text: &[T]) -> bool {
+        fn in_set<T: Copy + PartialOrd + From<u8>>(set: &[T], c: T) -> bool {
             let mut i = 0;
             while i < set.len() {
-                if i + 2 < set.len() && set[i + 1] == '-' {
+                if i + 2 < set.len() && set[i + 1] == T::from(b'-') {
                     if (set[i]..=set[i + 2]).contains(&c) {
                         return true;
                     }
@@ -796,29 +804,40 @@ mod tests {
             }
             false
         }
-        fn go(pattern: &[char], text: &[char]) -> bool {
-            let Some((&first, rest)) = pattern.split_first() else {
-                return text.is_empty();
-            };
-            if first == '*' {
-                return (0..=text.len()).any(|skip| go(rest, &text[skip..]));
-            }
-            let Some((&c, tail)) = text.split_first() else {
-                return false;
-            };
-            if first != '[' {
-                return (first == '?' || first == c) && go(rest, tail);
-            }
-            let end = rest.iter().position(|&c| c == ']').expect("closed set");
-            let (set, negated) = match rest[..end].split_first() {
-                Some((&'!', set)) => (set, true),
-                _ => (&rest[..end], false),
-            };
-            in_set(set, c) != negated && go(&rest[end + 1..], tail)
+        let Some((&first, rest)) = pattern.split_first() else {
+            return text.is_empty();
+        };
+        if first == T::from(b'*') {
+            return (0..=text.len()).any(|skip| glob_units(rest, &text[skip..]));
         }
+        let Some((&c, tail)) = text.split_first() else {
+            return false;
+        };
+        if first != T::from(b'[') {
+            return (first == T::from(b'?') || first == c) && glob_units(rest, tail);
+        }
+        let end = rest
+            .iter()
+            .position(|&c| c == T::from(b']'))
+            .expect("closed set");
+        let (set, negated) = match rest[..end].split_first() {
+            Some((&mark, set)) if mark == T::from(b'!') => (set, true),
+            _ => (&rest[..end], false),
+        };
+        in_set(set, c) != negated && glob_units(&rest[end + 1..], tail)
+    }
+
+    fn glob(pattern: &str, text: &str) -> bool {
         let pattern: Vec<char> = pattern.chars().collect();
         let text: Vec<char> = text.chars().collect();
-        go(&pattern, &text)
+        glob_units(&pattern, &text)
+    }
+
+    /// Claude matches UTF-16 units, so a character above U+FFFF is two.
+    fn claude_glob(pattern: &str, text: &str) -> bool {
+        let pattern: Vec<u16> = pattern.encode_utf16().collect();
+        let text: Vec<u16> = text.encode_utf16().collect();
+        glob_units(&pattern, &text)
     }
 
     fn bash_rule_matches(rules: &[String], command: &str) -> bool {
@@ -862,7 +881,7 @@ mod tests {
                 reaches
                     && parts.iter().zip(&path).all(|(part, name)| {
                         if kind == "claude" {
-                            glob(part, name) || glob(part, &name.to_uppercase())
+                            claude_glob(part, name) || claude_glob(part, &name.to_uppercase())
                         } else {
                             glob(part, &name.to_lowercase())
                         }
@@ -1089,7 +1108,8 @@ mod tests {
     /// while the seat's own result files and `/dev/null` stay writable.
     /// Falsifier: write Claude's set for `m` as `[\u{1}-ln-\u{ffff}]` and
     /// `.multiverse` is denied, since that set holds `M`. Start a set at a
-    /// space and `.mult\tverse` is missed.
+    /// space and `.mult\tverse` is missed. End one at `\u{10ffff}` and
+    /// `.multivers\u{e000}` is missed.
     #[test]
     fn read_only_rules_deny_a_redirect_to_any_project_file() {
         for role in READ_ONLY_ROLES {
@@ -1122,7 +1142,14 @@ mod tests {
                     "/projects/demo/\u{1}multiverse",
                     "/projects/demo/.multivers\u{1f}",
                     "/projects/demo/.multivers\u{7f}",
+                    "/projects/demo/.multivers\u{e000}",
                     "/projects/demo/.multivers\u{ffff}",
+                    "/projects/demo/.multivers\u{10000}",
+                    "/projects/demo/.multivers\u{10000}/x",
+                    "/projects/demo/.multivers\u{10ffff}",
+                    "/projects/demo/.multiver\u{10000}",
+                    "/projects/demo/.multiver\u{10ffff}",
+                    "/projects/demo/\u{10000}multiverse",
                     "/projects/demo/\u{e9}t\u{e9}",
                 ] {
                     assert!(edit_denied(kind, &denies, path), "{kind} {role:?}: {path}");
