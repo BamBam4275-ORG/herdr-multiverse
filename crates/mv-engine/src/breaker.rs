@@ -5,6 +5,8 @@
 //! half-open state machine"):
 //! 1. No store/entry/unparseable `reset_at` → closed.
 //! 2. A manual fence past its own `reset_at` → open, half-open.
+//!    An automatic fence past its reset re-trips until the latest fresh
+//!    exhausted window's reset, or closes if no fresh window is exhausted.
 //! 3. Still within `reset_at`: a fresh gauge reading that would reopen the
 //!    pool surfaces as `gauge_would_reopen` on a **manual** trip (a human's
 //!    fence is never silently overridden) but actually closes an
@@ -477,7 +479,7 @@ fn recovered_window(
 enum Correction {
     /// The stored entry already says what was decided.
     None,
-    /// Step 4: record the fence an exhausted gauge opened.
+    /// Record a fence an exhausted gauge opened or renewed.
     OpenFromGauge,
     /// Close an automatic fence. `resets_at` is the reset the recovered
     /// gauge window states, if a gauge is what closed it.
@@ -523,10 +525,30 @@ fn decide(
             status.half_open = true;
             return (status, Correction::None);
         }
-        // A spent quota window still fences the pool after an automatic
-        // trip's cooldown, even when the primary window has recovered.
-        if gauge.is_some_and(|gauge| any_fresh_window_exhausted(gauge, now)) {
-            return (status, Correction::None);
+        // Re-trip until the latest exhausted window resets, so the fence
+        // outlives the reading even if no further gauge observations arrive.
+        if let Some(window) = gauge.and_then(|gauge| {
+            std::iter::once(gauge.primary())
+                .chain(gauge.secondary)
+                .filter(|window| {
+                    window.percent_left <= 0.0
+                        && !gauge_is_stale(
+                            window.resets_at,
+                            Some(window.observed_at),
+                            window.window_minutes,
+                            now,
+                        )
+                })
+                .max_by_key(|window| window.resets_at.unwrap_or(now + DEFAULT_COOLDOWN))
+        }) {
+            status.reset_at = Some(window.resets_at.unwrap_or(now + DEFAULT_COOLDOWN));
+            status.kind = Some(window.window_kind.as_str().to_string());
+            status.rule = None;
+            // Plain "gauge exhausted" entries recover by primary; this
+            // re-trip must recover by the selected window's kind instead.
+            status.caller = Some("gauge window exhausted".to_string());
+            status.evidence_path = None;
+            return (status, Correction::OpenFromGauge);
         }
         // An automatic trip past its own reset_at otherwise closes.
         return unfenced(Correction::Close {
@@ -1318,7 +1340,9 @@ pub fn pool_status(
 /// `breaker.read_status(..., read_only=False)` — persists the two
 /// corrections `read_status` only computes: closing an **automatic** fence
 /// after its cooldown or when a fresh gauge shows recovery, and opening a
-/// pool straight from a fresh exhausted gauge with no prior trip (step 4). A **manual** fence is never corrected this
+/// pool straight from a fresh exhausted gauge with no prior trip (step 4),
+/// or re-tripping an elapsed automatic fence until its exhausted windows reset.
+/// A **manual** fence is never corrected this
 /// way — it only ever surfaces `gauge_would_reopen` for a human to act on,
 /// same as [`read_status`]. A legacy bare entry stays open until its
 /// cooldown expires. Callers that must leave the store untouched (a `--read-only`/`MULTIVERSE_READ_ONLY`
@@ -1397,7 +1421,7 @@ fn close_automatic(
     Ok(BreakerStatus::closed())
 }
 
-/// Persist `status`, the fence [`trip_from_gauge`] opened (step 4) over
+/// Persist `status`, the fence an exhausted gauge opened or renewed over
 /// `expected`. Mirrors Python's `_trip_from_gauge`'s own read-decide-write,
 /// including its same-race fallback.
 fn open_from_gauge(
@@ -4138,7 +4162,14 @@ mod tests {
             let (status, correction) = decide(Some(&entry), Some(&reading), now);
             assert!(status.open, "{seconds_from_reset}");
             assert!(!status.half_open);
-            assert_eq!(correction, Correction::None);
+            assert_eq!(
+                correction,
+                if seconds_from_reset < 0 {
+                    Correction::None
+                } else {
+                    Correction::OpenFromGauge
+                }
+            );
 
             let mut recovered = reading;
             recovered.secondary.as_mut().unwrap().percent_left = 40.0;
@@ -4147,6 +4178,153 @@ mod tests {
             let mut stale = reading;
             stale.secondary.as_mut().unwrap().observed_at = now - time::Duration::hours(7);
             assert!(!read_status(Some(&entry), Some(&stale), now).open);
+        }
+    }
+
+    // Revert: hold the expired entry without OpenFromGauge and the primary's
+    // real reset is lost as soon as its six-hour observation ages out.
+    #[test]
+    fn elapsed_automatic_fence_persists_the_exhausted_primary_reset() {
+        let dir = mv_core::test_support::private_tempdir();
+        let now = parse_stored_timestamp(&format_seconds_utc(OffsetDateTime::now_utc())).unwrap();
+        let reset_at = now + time::Duration::days(3);
+        let entry = BreakerEntry {
+            tripped_at: Some(format_seconds_utc(now - time::Duration::minutes(2))),
+            reset_at: Some(format_seconds_utc(now - time::Duration::minutes(1))),
+            vendor: Some("claude".into()),
+            kind: Some("rolling".into()),
+            ..Default::default()
+        };
+        breaker_store::save(
+            dir.path(),
+            &BreakerMap::from([("pool".into(), entry.clone())]),
+        )
+        .unwrap();
+        let gauge = GaugeEntry {
+            vendor: Some("claude".into()),
+            percent_left: Some(0.0),
+            observed_at: Some(format_seconds_utc(now - time::Duration::seconds(30))),
+            resets_at: Some(format_seconds_utc(reset_at)),
+            label: Some("weekly limit".into()),
+            ..Default::default()
+        };
+        mv_state::gauge::save(
+            dir.path(),
+            &mv_state::gauge::GaugeMap::from([("pool".into(), gauge.clone())]),
+        )
+        .unwrap();
+        let reading = gauge_reading_from_entry_at(&gauge, now).unwrap();
+        let (status, correction) = decide(Some(&entry), Some(&reading), now);
+        assert!(status.open);
+        assert_eq!(status.reset_at, Some(reset_at));
+        assert_eq!(correction, Correction::OpenFromGauge);
+        assert_eq!(pool_status_persisting(dir.path(), "pool").unwrap(), status);
+
+        let stored = breaker_store::load(dir.path()).unwrap();
+        assert_eq!(stored["pool"].reset_at, Some(format_seconds_utc(reset_at)));
+        let later = now + time::Duration::hours(7);
+        assert!(gauge_reading_from_entry_at(&gauge, later).is_none());
+        let status = read_status(stored.get("pool"), Some(&reading), later);
+        assert!(
+            status.open,
+            "the stored reset must outlive the gauge reading"
+        );
+        assert_eq!(status.reset_at, Some(reset_at));
+        assert!(!read_status(stored.get("pool"), None, reset_at).open);
+    }
+
+    // Revert: omit the persisted secondary reset, or use the primary-only
+    // "gauge exhausted" caller, and the weekly fence below is lost early.
+    #[test]
+    fn elapsed_automatic_fence_persists_and_recovers_by_the_exhausted_secondary() {
+        let dir = mv_core::test_support::private_tempdir();
+        let now = parse_stored_timestamp(&format_seconds_utc(OffsetDateTime::now_utc())).unwrap();
+        let reset_at = now + time::Duration::days(3);
+        let entry = BreakerEntry {
+            tripped_at: Some(format_seconds_utc(now - DEFAULT_COOLDOWN)),
+            reset_at: Some(format_seconds_utc(now - time::Duration::seconds(1))),
+            vendor: Some("codex".into()),
+            kind: Some("rolling".into()),
+            ..Default::default()
+        };
+        breaker_store::save(
+            dir.path(),
+            &BreakerMap::from([("pool".into(), entry.clone())]),
+        )
+        .unwrap();
+        let mut gauge = two_window_gauge(
+            "codex",
+            (80.0, Some("primary window")),
+            Some((0.0, Some("secondary window"))),
+            now,
+        );
+        // An idle seat may have no observation newer than its original trip.
+        gauge.observed_at = entry.tripped_at.clone();
+        gauge.resets_at_secondary = Some(format_seconds_utc(reset_at));
+        mv_state::gauge::save(
+            dir.path(),
+            &mv_state::gauge::GaugeMap::from([("pool".into(), gauge.clone())]),
+        )
+        .unwrap();
+        let reading = gauge_reading_from_entry_at(&gauge, now).unwrap();
+        let (status, correction) = decide(Some(&entry), Some(&reading), now);
+        assert!(status.open);
+        assert_eq!(status.reset_at, Some(reset_at));
+        assert_eq!(status.kind.as_deref(), Some("weekly"));
+        assert_ne!(status.caller.as_deref(), Some(GAUGE_EXHAUSTED_CALLER));
+        assert_eq!(correction, Correction::OpenFromGauge);
+        assert_eq!(pool_status_persisting(dir.path(), "pool").unwrap(), status);
+
+        let stored = breaker_store::load(dir.path()).unwrap();
+        assert_eq!(stored["pool"].reset_at, Some(format_seconds_utc(reset_at)));
+        assert_eq!(stored["pool"].kind.as_deref(), Some("weekly"));
+        assert_eq!(stored["pool"].caller, status.caller);
+        let later = now + time::Duration::hours(7);
+        assert!(gauge_reading_from_entry_at(&gauge, later).is_none());
+        assert!(read_status(stored.get("pool"), Some(&reading), later).open);
+
+        let mut newer = reading;
+        newer.observed_at = later;
+        // A fresh healthy primary cannot answer for the now-stale secondary.
+        assert!(read_status(stored.get("pool"), Some(&newer), later).open);
+        let secondary = newer.secondary.as_mut().unwrap();
+        secondary.observed_at = later;
+        secondary.percent_left = 40.0;
+        assert!(!read_status(stored.get("pool"), Some(&newer), later).open);
+        assert!(!read_status(stored.get("pool"), None, reset_at).open);
+    }
+
+    // Revert: choose the primary or secondary unconditionally and one of
+    // these reset orders lets an exhausted pool reopen too soon.
+    #[test]
+    fn elapsed_automatic_fence_uses_the_latest_exhausted_window_reset() {
+        let now = datetime!(2026-11-02 12:00:00 UTC);
+        let entry = BreakerEntry {
+            tripped_at: Some(format_seconds_utc(now - time::Duration::minutes(2))),
+            reset_at: Some(format_seconds_utc(now - time::Duration::minutes(1))),
+            kind: Some("rolling".into()),
+            ..Default::default()
+        };
+        for (primary_days, kind) in [(2, "weekly"), (4, "rolling")] {
+            let reading = GaugeReading {
+                resets_at: Some(now + time::Duration::days(primary_days)),
+                secondary: Some(GaugeWindow {
+                    percent_left: 0.0,
+                    observed_at: now,
+                    resets_at: Some(now + time::Duration::days(3)),
+                    window_minutes: None,
+                    window_kind: BreakerKind::Weekly,
+                }),
+                ..gauge(0.0, now)
+            };
+            let (status, correction) = decide(Some(&entry), Some(&reading), now);
+            assert!(status.open);
+            assert_eq!(
+                status.reset_at,
+                Some(now + time::Duration::days(primary_days.max(3)))
+            );
+            assert_eq!(status.kind.as_deref(), Some(kind));
+            assert_eq!(correction, Correction::OpenFromGauge);
         }
     }
 
