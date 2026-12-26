@@ -371,6 +371,63 @@ fn trip_from_gauge(
     })
 }
 
+/// Whether any of `gauge`'s windows currently reads 0% and is not stale.
+/// A Codex pool with a spent weekly window and a healthy 5-hour window
+/// still cannot admit work.
+fn any_fresh_window_exhausted(gauge: &GaugeReading, now: OffsetDateTime) -> bool {
+    std::iter::once(gauge.primary())
+        .chain(gauge.secondary)
+        .any(|window| {
+            window.percent_left <= 0.0
+                && !gauge_is_stale(
+                    window.resets_at,
+                    Some(window.observed_at),
+                    window.window_minutes,
+                    now,
+                )
+        })
+}
+
+/// The kind a `codex_usage_limit_reached` trip should record: the
+/// exhausted window's own kind, preferring weekly when that window reads
+/// 0% so a healthy 5-hour reading cannot close the fence. The banner does
+/// not name a window, so [`crate::limits::classify`] still returns
+/// [`BreakerKind::Rolling`] as the no-gauge default.
+fn kind_from_exhausted_gauge(
+    gauge: Option<&GaugeReading>,
+    fallback: BreakerKind,
+    now: OffsetDateTime,
+) -> BreakerKind {
+    let Some(gauge) = gauge else {
+        return fallback;
+    };
+    let exhausted: Vec<GaugeWindow> = std::iter::once(gauge.primary())
+        .chain(gauge.secondary)
+        .filter(|window| {
+            window.percent_left <= 0.0
+                && !gauge_is_stale(
+                    window.resets_at,
+                    Some(window.observed_at),
+                    window.window_minutes,
+                    now,
+                )
+        })
+        .collect();
+    if exhausted
+        .iter()
+        .any(|window| window.window_kind == BreakerKind::Weekly)
+    {
+        BreakerKind::Weekly
+    } else if exhausted
+        .iter()
+        .any(|window| window.window_kind == BreakerKind::Rolling)
+    {
+        BreakerKind::Rolling
+    } else {
+        fallback
+    }
+}
+
 /// The `caller` recorded on a trip that came from the gauge itself.
 const GAUGE_EXHAUSTED_CALLER: &str = "gauge exhausted";
 
@@ -380,7 +437,9 @@ const GAUGE_EXHAUSTED_CALLER: &str = "gauge exhausted";
 /// needs its own window, except one the gauge's primary window made
 /// ([`trip_from_gauge`] always records `rolling`), which that same window
 /// answers. A manual fence is only ever told what the primary shows, and an
-/// entry with no recorded kind has nothing better to go by.
+/// entry with no recorded kind has nothing better to go by. Any fresh
+/// window at 0% blocks reopen: a Codex rolling trip with a spent weekly
+/// window must not close on the healthy 5-hour reading.
 fn recovered_window(
     entry: &BreakerEntry,
     gauge: &GaugeReading,
@@ -388,7 +447,7 @@ fn recovered_window(
 ) -> Option<GaugeWindow> {
     let primary = gauge.primary();
     // A reading that would itself trip the pool never reopens it.
-    if primary.percent_left <= 0.0 {
+    if any_fresh_window_exhausted(gauge, now) {
         return None;
     }
     let by_primary =
@@ -1114,6 +1173,18 @@ fn trip_with_reset(
     if req.vendor == "local" {
         return Err(TripError::LocalVendor);
     }
+    // The Codex usage-limit banner does not name a window. Overlay the
+    // kind from a fresh exhausted gauge window so a spent weekly quota
+    // fences for a week instead of reopening on the 5-hour reading.
+    let kind = if !req.manual && req.rule == "codex_usage_limit_reached" {
+        let gauges = mv_state::gauge::load(config_dir);
+        let reading = gauges
+            .get(pool)
+            .and_then(|entry| gauge_reading_from_entry_at(entry, now));
+        kind_from_exhausted_gauge(reading.as_ref(), req.kind, now)
+    } else {
+        req.kind
+    };
     // Asked before any evidence is saved, and again under the lock in case a
     // concurrent reader of the same pane got there first. A store that will
     // not load is left for the locked write below to report.
@@ -1137,7 +1208,7 @@ fn trip_with_reset(
         }
         if let Some((prior, reset_at)) = prior
             .filter(|_| !req.manual)
-            .and_then(|prior| Some((prior, standing_human_fence(prior, req.kind, now)?)))
+            .and_then(|prior| Some((prior, standing_human_fence(prior, kind, now)?)))
         {
             return open_status_from_entry(prior, reset_at);
         }
@@ -1153,7 +1224,7 @@ fn trip_with_reset(
                 Some(now),
             )
         } else {
-            let flat = reset_for_kind(req.kind, now);
+            let flat = reset_for_kind(kind, now);
             let reset_at = req.reset_at.map_or(flat, |stated| {
                 // A brief throttle does not cut short a longer fence that is
                 // already running.
@@ -1177,7 +1248,7 @@ fn trip_with_reset(
             tripped_at: Some(format_seconds_utc(now)),
             reset_at: Some(format_seconds_utc(reset_at)),
             vendor: Some(req.vendor.to_string()),
-            kind: Some(req.kind.as_str().to_string()),
+            kind: Some(kind.as_str().to_string()),
             rule,
             caller: Some(req.caller.to_string()),
             manual: req.manual.then_some(true),
@@ -4006,6 +4077,101 @@ mod tests {
         );
         let reading = gauge_reading_from_entry_at(&gauge, now).unwrap();
         assert!(read_status(Some(&entry), Some(&reading), now).open);
+    }
+
+    // Revert: drop the secondary 0% arm of any_fresh_window_exhausted and
+    // a rolling Codex trip closes on a healthy 5-hour window.
+    #[test]
+    fn a_rolling_codex_trip_stays_open_while_the_weekly_window_is_exhausted() {
+        let now = datetime!(2026-11-02 12:00:00 UTC);
+        let entry = BreakerEntry {
+            rule: Some("codex_usage_limit_reached".into()),
+            vendor: Some("codex".into()),
+            ..stored_entry(Some("rolling"), now)
+        };
+        let gauge = two_window_gauge(
+            "codex",
+            (80.0, Some("primary window")),
+            Some((0.0, Some("secondary window"))),
+            now,
+        );
+        let reading = gauge_reading_from_entry_at(&gauge, now).unwrap();
+        assert!(read_status(Some(&entry), Some(&reading), now).open);
+        let recovered = two_window_gauge(
+            "codex",
+            (80.0, Some("primary window")),
+            Some((40.0, Some("secondary window"))),
+            now,
+        );
+        let recovered = gauge_reading_from_entry_at(&recovered, now).unwrap();
+        assert!(!read_status(Some(&entry), Some(&recovered), now).open);
+    }
+
+    // Revert: store req.kind unchanged and a usage-limit trip with a 0%
+    // weekly gauge still fences for five hours as rolling.
+    #[test]
+    fn a_codex_usage_limit_trip_takes_weekly_kind_from_an_exhausted_gauge() {
+        let dir = mv_core::test_support::private_tempdir();
+        let now = datetime!(2026-11-02 12:00:00 UTC);
+        mv_state::gauge::save(
+            dir.path(),
+            &mv_state::gauge::GaugeMap::from([(
+                "chatgpt".into(),
+                two_window_gauge(
+                    "codex",
+                    (50.0, Some("primary window")),
+                    Some((0.0, Some("secondary window"))),
+                    now,
+                ),
+            )]),
+        )
+        .unwrap();
+        let status = trip(dir.path(), "chatgpt", now, evidence_request(None, None)).unwrap();
+        assert_eq!(status.kind.as_deref(), Some("weekly"));
+        assert_eq!(status.reset_at, Some(now + WEEKLY_COOLDOWN));
+        let stored = &breaker_store::load(dir.path()).unwrap()["chatgpt"];
+        assert_eq!(stored.kind.as_deref(), Some("weekly"));
+        assert!(
+            read_status(
+                Some(stored),
+                Some(
+                    &gauge_reading_from_entry_at(
+                        &two_window_gauge(
+                            "codex",
+                            (50.0, Some("primary window")),
+                            Some((0.0, Some("secondary window"))),
+                            now,
+                        ),
+                        now
+                    )
+                    .unwrap()
+                ),
+                now
+            )
+            .open
+        );
+    }
+
+    #[test]
+    fn a_codex_usage_limit_trip_stays_rolling_when_only_the_five_hour_window_is_exhausted() {
+        let dir = mv_core::test_support::private_tempdir();
+        let now = datetime!(2026-11-02 12:00:00 UTC);
+        mv_state::gauge::save(
+            dir.path(),
+            &mv_state::gauge::GaugeMap::from([(
+                "chatgpt".into(),
+                two_window_gauge(
+                    "codex",
+                    (0.0, Some("primary window")),
+                    Some((40.0, Some("secondary window"))),
+                    now,
+                ),
+            )]),
+        )
+        .unwrap();
+        let status = trip(dir.path(), "chatgpt", now, evidence_request(None, None)).unwrap();
+        assert_eq!(status.kind.as_deref(), Some("rolling"));
+        assert_eq!(status.reset_at, Some(now + DEFAULT_COOLDOWN));
     }
 
     // Revert: drop the "gauge exhausted" case from recovered_window. The

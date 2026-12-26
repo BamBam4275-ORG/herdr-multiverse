@@ -2142,9 +2142,9 @@ pub enum WaitError {
     /// The chain ran out for a reason waiting cannot fix.
     #[error(transparent)]
     ChainExhausted(#[from] ChainExhaustedError),
-    /// The timeout elapsed while every remaining skip was still at
-    /// capacity (card `20261123-b-853616`): the same exhaustion, plus how
-    /// long was waited for it to clear, so a refusal after a 30-minute
+    /// The timeout elapsed while waitable seats were still at a cap or a
+    /// quota ceiling (card `20261123-b-853616`): the same exhaustion, plus
+    /// how long was waited for it to clear, so a refusal after a 30-minute
     /// wait does not read like one raised at once.
     #[error("{error}{}", crate::dispatch::waited_note(*.waited_secs))]
     TimedOut {
@@ -2153,29 +2153,30 @@ pub enum WaitError {
     },
 }
 
-/// The entries [`select_or_wait`] is willing to keep waiting on: for
-/// `Queue`, only the final skip (its whole point is "wait for the one
-/// seat it would have chosen"); for every other policy, every skip from
-/// this attempt.
-fn wait_entries(err: &ChainExhaustedError) -> &[Skip] {
-    if err.policy == Some(FallbackPolicy::Queue) {
-        let len = err.skipped.len();
-        &err.skipped[len.saturating_sub(1)..]
-    } else {
-        &err.skipped[..]
+/// The seats [`select_or_wait`] will wait for: each one at its open-agent
+/// cap ([`Cause::AtCapacity`]) or a quota ceiling ([`Cause::Draining`]),
+/// matching [`crate::queue::seats_to_wait_for`]. Empty when waiting cannot
+/// help: a `warn` policy stop (capacity waits are disabled), or admission
+/// state that could not be read. By-design skips (excluded vendors, a role
+/// allow-list) are ignored so a mixed chain still waits on the seats that
+/// can free.
+fn wait_entries(err: &ChainExhaustedError) -> Vec<&Skip> {
+    if err.policy == Some(FallbackPolicy::Warn)
+        || err
+            .skipped
+            .iter()
+            .any(|skip| skip.cause == Cause::AdmissionState)
+    {
+        return Vec::new();
     }
+    err.skipped
+        .iter()
+        .filter(|skip| matches!(skip.cause, Cause::AtCapacity | Cause::Draining))
+        .collect()
 }
 
 fn should_keep_waiting(err: &ChainExhaustedError) -> bool {
-    if err.policy == Some(FallbackPolicy::Warn) {
-        return false;
-    }
-    let entries = wait_entries(err);
-    !entries.is_empty()
-        && entries.iter().any(|s| s.cause == Cause::AtCapacity)
-        && entries
-            .iter()
-            .all(|s| matches!(s.cause, Cause::AtCapacity | Cause::GrantSeatMismatch))
+    !wait_entries(err).is_empty()
 }
 
 /// Knobs for [`select_or_wait`] beyond the chain-walk request itself.
@@ -4018,11 +4019,11 @@ mod tests {
     }
 
     #[test]
-    fn select_or_wait_raises_immediately_when_only_some_skips_are_at_capacity() {
-        let exclude = vec![];
+    fn select_or_wait_raises_immediately_when_no_seat_can_ever_admit() {
+        let exclude = vec!["claude".to_string()];
         let breaker = FakeBreaker::new();
         let mut sleeper = FakeSleeper { calls: vec![] };
-        let mut on_wait = |_: &str| {};
+        let mut on_wait = |_: &str| panic!("must not wait");
         let opts = WaitOptions {
             timeout: Some(100.0),
             poll_interval: 1.0,
@@ -4030,18 +4031,173 @@ mod tests {
             on_wait: &mut on_wait,
         };
         let chain = || {
-            let mut unavailable_seat = seat("a", "pool-a");
-            unavailable_seat.available = false;
-            let mut capped = seat("b", "pool-b");
-            capped.cap = Some(1);
-            capped.open_count = Some(1);
-            vec![unavailable_seat, capped]
+            let mut disabled = seat("grok", "grok");
+            disabled.available = false;
+            vec![disabled, seat("claude", "claude")]
         };
-        // DEGRADE walks both and the final skip set is {UNAVAILABLE,
-        // AT_CAPACITY} — not every entry is AT_CAPACITY, so there is
-        // nothing to wait on.
         let err = select_or_wait(
             &params(&exclude, FallbackPolicy::Degrade),
+            &breaker,
+            chain,
+            opts,
+            Instant::now,
+        )
+        .unwrap_err();
+        assert!(matches!(err, WaitError::ChainExhausted(_)));
+        assert!(sleeper.calls.is_empty());
+    }
+
+    // Revert: restore the all-AtCapacity-or-GrantSeatMismatch guard on
+    // should_keep_waiting and this mixed chain refuses on the first poll.
+    #[test]
+    fn select_or_wait_keeps_waiting_when_a_capped_seat_shares_the_chain_with_a_disabled_one() {
+        let open_count = std::cell::Cell::new(Some(1_u32));
+        let exclude = vec![];
+        let breaker = FakeBreaker::new();
+        let mut sleeper = FakeSleeper { calls: vec![] };
+        let mut polls = 0;
+        let mut on_wait = |_: &str| {
+            polls += 1;
+            open_count.set(Some(0));
+        };
+        let opts = WaitOptions {
+            timeout: Some(100.0),
+            poll_interval: 1.0,
+            sleeper: &mut sleeper,
+            on_wait: &mut on_wait,
+        };
+        let chain = || {
+            let mut disabled = seat("a", "pool-a");
+            disabled.available = false;
+            let mut capped = seat("b", "pool-b");
+            capped.cap = Some(1);
+            capped.open_count = open_count.get();
+            vec![disabled, capped]
+        };
+        let selection = select_or_wait(
+            &params(&exclude, FallbackPolicy::Degrade),
+            &breaker,
+            chain,
+            opts,
+            Instant::now,
+        )
+        .expect("the capped seat freed on the second poll");
+        assert_eq!(selection.seat.name, "b");
+        assert_eq!(polls, 1);
+        assert_eq!(sleeper.calls.len(), 1);
+    }
+
+    // Revert: drop VendorExcluded (or Draining) from wait_entries and the
+    // wait gives up on the first poll with "retry on a later tick".
+    #[test]
+    fn select_or_wait_keeps_waiting_when_capped_and_quota_seats_share_the_chain_with_excluded_vendors(
+    ) {
+        let grok_open = std::cell::Cell::new(Some(5_u32));
+        let exclude = vec!["claude".to_string(), "agy".to_string()];
+        let breaker = FakeBreaker::new();
+        let mut sleeper = FakeSleeper { calls: vec![] };
+        let mut polls = 0;
+        let mut on_wait = |_: &str| {
+            polls += 1;
+            grok_open.set(Some(0));
+        };
+        let opts = WaitOptions {
+            timeout: Some(100.0),
+            poll_interval: 1.0,
+            sleeper: &mut sleeper,
+            on_wait: &mut on_wait,
+        };
+        let chain = || {
+            let mut grok = seat("grok", "grok");
+            grok.cap = Some(5);
+            grok.open_count = grok_open.get();
+            vec![
+                grok,
+                seat("codex", "codex"),
+                seat("claude", "claude"),
+                seat("agy", "agy"),
+            ]
+        };
+        let selection = select_or_wait_with_quota(
+            &params(&exclude, FallbackPolicy::Degrade),
+            &breaker,
+            chain,
+            opts,
+            Instant::now,
+            &|| {
+                let mut quota = quota_snapshot();
+                quota
+                    .gauges
+                    .insert("codex".into(), quota_gauge(&quota, 93.0, 300, 150));
+                Some(quota)
+            },
+        )
+        .expect("grok freed on the second poll");
+        assert_eq!(selection.seat.name, "grok");
+        assert_eq!(polls, 1);
+        assert_eq!(sleeper.calls.len(), 1);
+    }
+
+    // Revert: require an AtCapacity skip and a quota-ceiling-only chain
+    // refuses on the first poll.
+    #[test]
+    fn select_or_wait_keeps_waiting_when_every_allowed_seat_is_at_a_quota_ceiling() {
+        let used = std::cell::Cell::new(93.0_f64);
+        let exclude = vec!["claude".to_string()];
+        let breaker = FakeBreaker::new();
+        let mut sleeper = FakeSleeper { calls: vec![] };
+        let mut polls = 0;
+        let mut on_wait = |_: &str| {
+            polls += 1;
+            used.set(10.0);
+        };
+        let opts = WaitOptions {
+            timeout: Some(100.0),
+            poll_interval: 1.0,
+            sleeper: &mut sleeper,
+            on_wait: &mut on_wait,
+        };
+        let chain = || vec![seat("codex", "codex"), seat("claude", "claude")];
+        let selection = select_or_wait_with_quota(
+            &params(&exclude, FallbackPolicy::Degrade),
+            &breaker,
+            chain,
+            opts,
+            Instant::now,
+            &|| {
+                let mut quota = quota_snapshot();
+                quota
+                    .gauges
+                    .insert("codex".into(), quota_gauge(&quota, used.get(), 300, 150));
+                Some(quota)
+            },
+        )
+        .expect("the quota ceiling cleared on the second poll");
+        assert_eq!(selection.seat.name, "codex");
+        assert_eq!(polls, 1);
+        assert_eq!(sleeper.calls.len(), 1);
+    }
+
+    #[test]
+    fn select_or_wait_raises_immediately_under_warn_even_when_a_seat_is_at_capacity() {
+        let exclude = vec![];
+        let breaker = FakeBreaker::new();
+        let mut sleeper = FakeSleeper { calls: vec![] };
+        let mut on_wait = |_: &str| panic!("warn disables capacity waits");
+        let opts = WaitOptions {
+            timeout: Some(100.0),
+            poll_interval: 1.0,
+            sleeper: &mut sleeper,
+            on_wait: &mut on_wait,
+        };
+        let chain = || {
+            let mut capped = seat("capped", "pool");
+            capped.cap = Some(1);
+            capped.open_count = Some(1);
+            vec![capped]
+        };
+        let err = select_or_wait(
+            &params(&exclude, FallbackPolicy::Warn),
             &breaker,
             chain,
             opts,
