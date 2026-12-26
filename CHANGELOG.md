@@ -9,6 +9,18 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.84] - 2026-12-26
+
+### Fixed
+
+- `tasks --reconcile` and `sweep`: many reconciles draining the dispatch queue
+  at once no longer list and probe it again without end. Each used to start
+  its round over whenever any queued ticket had changed; one reconcile ran for
+  690 seconds, and finished lanes could not be recorded. A round now checks
+  only the ticket it picked, and if that one is gone it decides once more under
+  the locks. A drain that finds `dispatch.lock` held no longer waits for it: it
+  ends with `dispatch.lock is held; the next reconcile continues`.
+
 ## [0.1.83] - 2026-12-25
 
 ### Changed

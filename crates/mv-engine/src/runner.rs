@@ -11,6 +11,8 @@ use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -48,6 +50,34 @@ pub enum RunnerError {
         pane: String,
         reason: String,
     },
+    /// A signal told this process to stop before the lane was recorded as
+    /// started. See [`DispatchStore::hold_interrupts`].
+    #[error("dispatch interrupted")]
+    Interrupted,
+}
+
+/// Whether this process was told to stop while a dispatch held its signals
+/// ([`DispatchStore::hold_interrupts`]). The default never is.
+#[derive(Debug, Clone, Default)]
+pub struct Interrupt(Arc<AtomicUsize>);
+
+impl Interrupt {
+    /// An interrupt that is set once `signal` holds a signal number.
+    pub fn new(signal: Arc<AtomicUsize>) -> Self {
+        Self(signal)
+    }
+
+    /// Whether a signal has arrived.
+    pub fn is_set(&self) -> bool {
+        self.0.load(Ordering::SeqCst) != 0
+    }
+
+    fn check(&self) -> Result<(), RunnerError> {
+        if self.is_set() {
+            return Err(RunnerError::Interrupted);
+        }
+        Ok(())
+    }
 }
 
 /// Fully bound launch, returned by `DispatchStore::prepare` while both locks
@@ -154,6 +184,21 @@ pub trait DispatchStore {
     ) -> Result<String, RunnerError> {
         unique_agent_name(base, taken)
     }
+    /// Hold the signals that would end this process, and return what tells
+    /// the runner one arrived. Called right before
+    /// [`record_dispatch`](Self::record_dispatch): from there until
+    /// [`record_started`](Self::record_started), dying on the spot would
+    /// leave a reservation, and soon an idle pane, that nobody owns. The
+    /// runner instead closes the pane, records the failure, and calls
+    /// [`release_interrupts`](Self::release_interrupts). The default holds
+    /// nothing.
+    fn hold_interrupts(&mut self) -> Interrupt {
+        Interrupt::default()
+    }
+    /// Give the held signals their default action back, and let one that
+    /// arrived meanwhile end this process. Called once the dispatch has an
+    /// outcome, started or failed, and also when nothing was held.
+    fn release_interrupts(&mut self) {}
     /// Append the `event=dispatch` routing-log line before any pane exists
     /// — Python's `append_routing_log` (`runner.py:2628-2635`), called
     /// right after the agent's name is minted so the record names the
@@ -333,6 +378,17 @@ pub trait Herdr {
         command: &HerdrCommand,
         timeout: Duration,
     ) -> Result<CommandResult, RunnerError>;
+    /// [`call`](Self::call), given up on once `interrupt` is set. The
+    /// default runs the command to its end.
+    fn call_until(
+        &mut self,
+        command: &HerdrCommand,
+        timeout: Duration,
+        interrupt: &Interrupt,
+    ) -> Result<CommandResult, RunnerError> {
+        let _ = interrupt;
+        self.call(command, timeout)
+    }
     /// Whether the dispatch making these calls was interrupted, so a wait
     /// loop that ignores failed calls ends at once.
     fn interrupted(&self) -> bool {
@@ -355,6 +411,73 @@ impl Herdr for ProcessHerdr {
     ) -> Result<CommandResult, RunnerError> {
         Ok(mv_herdr::run::run(command, Some(timeout))?)
     }
+
+    /// `agent start` alone can take 65 seconds, longer than whoever sent the
+    /// signal is likely to wait before a KILL. The abandoned command is left
+    /// to end by itself; its pane is about to be closed.
+    fn call_until(
+        &mut self,
+        command: &HerdrCommand,
+        timeout: Duration,
+        interrupt: &Interrupt,
+    ) -> Result<CommandResult, RunnerError> {
+        let (reply, replied) = mpsc::channel();
+        let command = command.clone();
+        thread::spawn(move || {
+            let _ = reply.send(mv_herdr::run::run(&command, Some(timeout)));
+        });
+        loop {
+            match replied.recv_timeout(INTERRUPT_POLL) {
+                Ok(result) => return Ok(result?),
+                Err(mpsc::RecvTimeoutError::Timeout) => interrupt.check()?,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(RunnerError::Refused(
+                        "the Herdr call ended without a reply".into(),
+                    ))
+                }
+            }
+        }
+    }
+}
+
+/// A dispatch's Herdr while its signals are held: once `interrupt` is set,
+/// every call fails with [`RunnerError::Interrupted`]. Cleanup uses the
+/// wrapped Herdr directly.
+struct Watched<'a, H> {
+    herdr: &'a mut H,
+    interrupt: &'a Interrupt,
+}
+
+impl<H: Herdr> Herdr for Watched<'_, H> {
+    fn call(
+        &mut self,
+        command: &HerdrCommand,
+        timeout: Duration,
+    ) -> Result<CommandResult, RunnerError> {
+        self.interrupt.check()?;
+        if opens_or_closes(command) {
+            return self.herdr.call(command, timeout);
+        }
+        self.herdr.call_until(command, timeout, self.interrupt)
+    }
+
+    fn interrupted(&self) -> bool {
+        // The wrapped Herdr may report an interrupt of its own.
+        self.interrupt.is_set() || self.herdr.interrupted()
+    }
+}
+
+/// Whether `command` opens or closes a pane or workspace. Such a call is
+/// never abandoned halfway: its reply is the only thing that says what
+/// there is to clean up.
+fn opens_or_closes(command: &HerdrCommand) -> bool {
+    matches!(
+        (
+            command.argv.get(1).map(String::as_str),
+            command.argv.get(2).map(String::as_str),
+        ),
+        (Some("pane"), Some("split" | "close")) | (Some("workspace"), Some("create" | "close"))
+    )
 }
 
 /// Poll cadence and budgets for the readiness/prompt-confirmation waits
@@ -3627,6 +3750,8 @@ pub struct StartedDispatch {
     /// dispatch, if any: still owned by it, so a failed prompt closes it
     /// with its pane.
     workspace: Option<String>,
+    /// Set once a held signal arrived ([`DispatchStore::hold_interrupts`]).
+    interrupt: Interrupt,
 }
 
 /// Where [`start_dispatch_at`] opens a dispatch's pane.
@@ -3725,6 +3850,7 @@ pub fn reserve_dispatch_at(
     // routing-log line naming it, so any later failure in this closure owes
     // it a matching `failed-to-start` record (finding 4).
     let mut dispatched: Option<PreparedLaunch> = None;
+    let mut interrupt = Interrupt::default();
     let attempt = (|| {
         if let PanePlacement::Beside(current_pane) = placement {
             if current_pane.trim().is_empty() {
@@ -3778,13 +3904,18 @@ pub fn reserve_dispatch_at(
             }
         }
         launch.agent_name = store.unique_agent_name(&launch.agent_name, &taken)?;
+        interrupt = store.hold_interrupts();
+        interrupt.check()?;
         // Before the agent exists, so anything that appears afterwards is
         // its doing (finding 4; Python's `append_routing_log`).
         store.record_dispatch(&launch)?;
         dispatched = Some(launch.clone());
         let pane = create_pane(
             store,
-            herdr,
+            &mut Watched {
+                herdr: &mut *herdr,
+                interrupt: &interrupt,
+            },
             &launch,
             placement,
             &mut owned_pane,
@@ -3803,8 +3934,10 @@ pub fn reserve_dispatch_at(
             own_dir,
             placement: placement.clone(),
             workspace: owned_workspace.clone(),
+            interrupt: interrupt.clone(),
         }))
     })();
+    let attempt = or_interrupted(attempt, &interrupt);
     if attempt.is_err() {
         store.release_lane_env();
     }
@@ -3839,7 +3972,13 @@ pub fn launch_reserved(
     let owned_agent = Some(started.launch.agent_name.clone());
     let mut owned_workspace = started.workspace.clone();
     let dispatched = Some(started.launch.clone());
+    let interrupt = started.interrupt.clone();
     let attempt: Result<StartedDispatch, RunnerError> = (|| {
+        let herdr = &mut Watched {
+            herdr: &mut *herdr,
+            interrupt: &interrupt,
+        };
+        interrupt.check()?;
         match start_agent_in_pane(store, herdr, &started.launch, &started.pane, timing) {
             Err(first) if is_never_started(&first) && !herdr.interrupted() => {
                 started.pane = restart_never_started(
@@ -3860,6 +3999,7 @@ pub fn launch_reserved(
         }
         Ok(started)
     })();
+    let attempt = or_interrupted(attempt, &interrupt);
     // A started agent keeps the snapshot: `prompt_dispatch` can still
     // relaunch it in a fresh pane, whose launch line sources it again.
     if attempt.is_err() {
@@ -4298,6 +4438,9 @@ fn restart_never_started<S: DispatchStore>(
         "task {:?}: {first}; closed it and retrying once in a fresh pane",
         launch.task_id
     ));
+    if herdr.interrupted() {
+        return Err(RunnerError::Interrupted);
+    }
     let fleet = match lock {
         FleetLock::Acquire => Some(store.lock_fleet()?),
         FleetLock::AlreadyHeld => None,
@@ -4339,12 +4482,18 @@ pub fn prompt_dispatch(
         own_dir,
         placement,
         workspace,
+        interrupt,
     } = started;
     let mut owned_pane = Some(pane.clone());
     let owned_agent = Some(launch.agent_name.clone());
     let mut owned_workspace = workspace;
     let dispatched = Some(launch.clone());
     let attempt = (|| {
+        let herdr = &mut Watched {
+            herdr: &mut *herdr,
+            interrupt: &interrupt,
+        };
+        interrupt.check()?;
         store.setup_lane(&launch)?;
         let mut pane = pane;
         let baseline_seq = match wait_ready_or_trust_cleared(
@@ -4381,6 +4530,9 @@ pub fn prompt_dispatch(
             own_dir,
         };
         deliver_prompt(herdr, &task, &brief, timing)?;
+        // The last look: once the lane is recorded as started, an interrupt
+        // must leave it alone.
+        interrupt.check()?;
         // The prompt landing is what "started" means (finding 4; Python's
         // `_append_started_record`, written only after `_prompt_once`
         // returns without raising).
@@ -4389,10 +4541,11 @@ pub fn prompt_dispatch(
         }
         Ok(task)
     })();
+    let attempt = or_interrupted(attempt, &interrupt);
     // Nothing relaunches this dispatch's agent from here on, so no launch
     // line sources the snapshot again (card `20261218-b-ff0aed`).
     store.release_lane_env();
-    finalize_dispatch_attempt(
+    let settled = finalize_dispatch_attempt(
         store,
         herdr,
         owned_pane,
@@ -4400,7 +4553,11 @@ pub fn prompt_dispatch(
         owned_workspace,
         dispatched,
         attempt,
-    )
+    );
+    if settled.is_ok() {
+        store.release_interrupts();
+    }
+    settled
 }
 
 /// Short, sanitized tag for routing.log's own `reason=` field — cheap
@@ -4581,6 +4738,77 @@ fn write_failed_start_pane(
     }
 }
 
+/// The routing log's `reason=` for an interrupted dispatch.
+const INTERRUPTED_REASON: &str = "dispatch interrupted";
+
+/// `attempt`, with any failure after an interrupt read as that interrupt:
+/// the calls and waits it cut short fail in ways that say nothing about the
+/// agent.
+fn or_interrupted<T>(
+    attempt: Result<T, RunnerError>,
+    interrupt: &Interrupt,
+) -> Result<T, RunnerError> {
+    match attempt {
+        Err(_) if interrupt.is_set() => Err(RunnerError::Interrupted),
+        other => other,
+    }
+}
+
+/// Undo a dispatch interrupted before it was recorded as started: close its
+/// pane, or the workspace it opened, whatever `keep_pane_on_failure` says,
+/// then record it `failed-to-start`, which releases its reservation.
+///
+/// Whoever sent the signal may follow it with a KILL, so this makes one
+/// Herdr call and no evidence reads. The pane goes first: a later sweep can
+/// settle an unrecorded dispatch whose pane is gone, but nothing closes an
+/// idle pane whose dispatch is already recorded failed.
+fn clean_up_interrupted(
+    store: &mut impl DispatchStore,
+    herdr: &mut impl Herdr,
+    owned_pane: Option<&str>,
+    owned_workspace: Option<&str>,
+    dispatched: Option<&PreparedLaunch>,
+) {
+    let close = match (owned_workspace, owned_pane) {
+        (Some(workspace), _) => Some((
+            format!("workspace {workspace}"),
+            argv::workspace_close(workspace),
+        )),
+        (None, Some(pane)) => Some((format!("pane {pane}"), argv::pane_close(pane))),
+        (None, None) => None,
+    };
+    let closed = close.map(|(what, command)| {
+        let result = checked(herdr, command, COMMAND_TIMEOUT);
+        (what, result)
+    });
+    let recorded = dispatched.map(|launch| {
+        store.record_failed_to_start_reason(launch, owned_pane.unwrap_or(""), INTERRUPTED_REASON)
+    });
+    if let Err(cleanup) = store.release_trial() {
+        store.warn(&format!("could not release trial: {cleanup}"));
+    }
+    let task = dispatched.map_or("", |launch| launch.task_id.as_str());
+    match closed {
+        Some((what, Ok(_))) => store.warn(&format!(
+            "task {task:?}: dispatch interrupted before it started; closed {what}"
+        )),
+        Some((what, Err(cleanup))) => store.warn(&format!(
+            "task {task:?}: dispatch interrupted before it started; could not close {what}: \
+             {cleanup}"
+        )),
+        None => {}
+    }
+    if let Some(Err(cleanup)) = recorded {
+        store.warn(&format!(
+            "could not record failed-to-start for task {task:?}: {cleanup}"
+        ));
+    }
+}
+
+/// Clean up after a failed `attempt` and record its outcome; a successful
+/// one passes through. Every failure ends with
+/// [`DispatchStore::release_interrupts`], which does not return if a held
+/// signal arrived.
 fn finalize_dispatch_attempt<T>(
     store: &mut impl DispatchStore,
     herdr: &mut impl Herdr,
@@ -4590,6 +4818,17 @@ fn finalize_dispatch_attempt<T>(
     dispatched: Option<PreparedLaunch>,
     attempt: Result<T, RunnerError>,
 ) -> Result<T, RunnerError> {
+    if matches!(attempt, Err(RunnerError::Interrupted)) {
+        clean_up_interrupted(
+            store,
+            herdr,
+            owned_pane.as_deref(),
+            owned_workspace.as_deref(),
+            dispatched.as_ref(),
+        );
+        store.release_interrupts();
+        return attempt;
+    }
     let attempt = match attempt {
         Err(error) if !matches!(error, RunnerError::NeedsAttention { .. }) => {
             if let (Some(agent), Some(pane)) = (&owned_agent, &owned_pane) {
@@ -4770,6 +5009,7 @@ fn finalize_dispatch_attempt<T>(
         if let Err(cleanup) = store.release_trial() {
             store.warn(&format!("could not release trial: {cleanup}"));
         }
+        store.release_interrupts();
     }
     attempt
 }
@@ -5164,9 +5404,29 @@ mod tests {
         /// [`DispatchStore::trip_breaker`] call this store received.
         trips: Vec<(String, String, bool)>,
         trip_fails: bool,
+        /// Nonzero once this dispatch is interrupted.
+        signal: Arc<AtomicUsize>,
+        /// [`DispatchStore::release_interrupts`] calls after a hold.
+        holds_released: usize,
+        holding: bool,
+        /// Interrupt the dispatch during [`DispatchStore::setup_lane`].
+        interrupt_setup: bool,
+        /// Interrupt the dispatch as [`DispatchStore::record_started`]
+        /// writes its record.
+        interrupt_started: bool,
     }
     impl DispatchStore for Store {
         type Guard = Guard;
+        fn hold_interrupts(&mut self) -> Interrupt {
+            assert!(self.dispatched.is_empty(), "held before the reservation");
+            self.holding = true;
+            Interrupt::new(self.signal.clone())
+        }
+        fn release_interrupts(&mut self) {
+            if std::mem::take(&mut self.holding) {
+                self.holds_released += 1;
+            }
+        }
         fn lane_env_file(&self) -> Option<&Path> {
             self.lane_env_file.as_deref()
         }
@@ -5243,6 +5503,9 @@ mod tests {
             assert_eq!(self.locks.load(Ordering::SeqCst), 0);
             assert!(task_dir(launch).join("brief.md").is_file());
             self.started.push(launch.agent_name.clone());
+            if self.interrupt_started {
+                self.signal.store(15, Ordering::SeqCst);
+            }
             if self.routing_failed {
                 return Err(RunnerError::Refused("routing unavailable".into()));
             }
@@ -5285,6 +5548,9 @@ mod tests {
             assert_eq!(self.locks.load(Ordering::SeqCst), 0);
             if self.setup_failed {
                 return Err(RunnerError::Refused("lane-setup-failed".into()));
+            }
+            if self.interrupt_setup {
+                self.signal.store(15, Ordering::SeqCst);
             }
             Ok(())
         }
@@ -6588,6 +6854,11 @@ mod tests {
             failed_to_start_fails: false,
             trips: Vec::new(),
             trip_fails: false,
+            signal: Arc::new(AtomicUsize::new(0)),
+            holds_released: 0,
+            holding: false,
+            interrupt_setup: false,
+            interrupt_started: false,
         };
         let fake = Fake {
             script,
@@ -7760,6 +8031,236 @@ mod tests {
         assert!(first.starts_with("reason: never-started\n"), "{first}");
         let last = evidence(&store, "failed-to-start").expect("final evidence");
         assert!(last.starts_with("reason: never-started\n"), "{last}");
+    }
+
+    /// [`Fake`], with the dispatch interrupted right after the first call
+    /// of `at` returns.
+    struct InterruptAfter {
+        fake: Fake,
+        at: (&'static str, &'static str),
+        signal: Arc<AtomicUsize>,
+        /// How many calls had been made once it was interrupted.
+        interrupted_at: Option<usize>,
+    }
+    impl InterruptAfter {
+        fn new(store: &Store, fake: Fake, at: (&'static str, &'static str)) -> Self {
+            Self {
+                fake,
+                at,
+                signal: store.signal.clone(),
+                interrupted_at: None,
+            }
+        }
+        /// `group action target` of every call after the interrupt.
+        fn calls_after(&self) -> Vec<String> {
+            let from = self.interrupted_at.expect("the interrupt was never sent");
+            self.fake.calls[from..]
+                .iter()
+                .map(|call| call.argv[1..].join(" "))
+                .collect()
+        }
+    }
+    impl Herdr for InterruptAfter {
+        fn call(
+            &mut self,
+            command: &HerdrCommand,
+            timeout: Duration,
+        ) -> Result<CommandResult, RunnerError> {
+            let result = self.fake.call(command, timeout);
+            if self.interrupted_at.is_none()
+                && command.argv[1] == self.at.0
+                && command.argv[2] == self.at.1
+            {
+                self.signal.store(15, Ordering::SeqCst);
+                self.interrupted_at = Some(self.fake.calls.len());
+            }
+            result
+        }
+    }
+
+    fn assert_interrupted(store: &Store, error: &RunnerError, pane: &str) {
+        assert!(matches!(error, RunnerError::Interrupted), "{error:?}");
+        assert!(store.started.is_empty());
+        assert_eq!(store.failed_to_start.len(), 1);
+        let (_, recorded_pane, reason) = &store.failed_to_start[0];
+        assert_eq!(recorded_pane, pane);
+        assert_eq!(reason, "dispatch interrupted");
+        assert_eq!(store.released, 1);
+        assert_eq!(store.holds_released, 1);
+        assert_eq!(store.locks.load(Ordering::SeqCst), 0);
+    }
+
+    /// Every phase that has a pane but no started record. The one Herdr call
+    /// after the interrupt closes that pane, although the store keeps failed
+    /// panes. Revert the interrupted branch of `finalize_dispatch_attempt`
+    /// and the pane stays open.
+    #[test]
+    fn an_interrupt_in_any_phase_before_started_closes_the_pane_and_records_it() {
+        for at in [
+            ("pane", "split"),
+            ("pane", "rename"),
+            ("pane", "run"),
+            ("agent", "start"),
+            ("pane", "read"),
+            ("agent", "prompt"),
+        ] {
+            let (_sandbox, mut store, fake) = fixture();
+            assert!(store.keep_on_failure);
+            let mut herdr = InterruptAfter::new(&store, fake, at);
+            let error = dispatch(&mut store, &mut herdr, "w52:p1", &timing()).unwrap_err();
+            let pane = store.panes[0].1.clone();
+            assert_interrupted(&store, &error, &pane);
+            assert_eq!(
+                herdr.calls_after(),
+                [format!("pane close {pane}")],
+                "{at:?}"
+            );
+            assert_eq!(store.lane_env_released, 1, "{at:?}");
+            assert!(evidence(&store, "failed-to-start").is_none(), "{at:?}");
+        }
+    }
+
+    #[test]
+    fn an_interrupt_during_lane_setup_closes_the_pane_before_any_prompt() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        store.interrupt_setup = true;
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        let pane = store.panes[0].1.clone();
+        assert_interrupted(&store, &error, &pane);
+        assert_eq!(fake.called("pane", "close")[0].argv[3], pane);
+        assert!(fake.called("agent", "prompt").is_empty());
+    }
+
+    /// The listing before the reservation: nothing exists yet, so nothing is
+    /// opened, closed, or recorded.
+    #[test]
+    fn an_interrupt_before_the_reservation_opens_and_records_nothing() {
+        let (_sandbox, mut store, fake) = fixture();
+        let mut herdr = InterruptAfter::new(&store, fake, ("agent", "list"));
+        let error = dispatch(&mut store, &mut herdr, "w52:p1", &timing()).unwrap_err();
+        assert!(matches!(error, RunnerError::Interrupted), "{error:?}");
+        assert!(herdr.calls_after().is_empty());
+        assert!(store.dispatched.is_empty());
+        assert!(store.failed_to_start.is_empty());
+        assert_eq!(store.holds_released, 1);
+    }
+
+    /// Revert the last `interrupt.check` to after `record_started`, or map a
+    /// success to an interrupt, and a started lane loses its pane.
+    #[test]
+    fn an_interrupt_once_the_lane_is_recorded_started_leaves_it_alone() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        store.interrupt_started = true;
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        assert_eq!(store.started, ["example-builder"]);
+        assert_eq!(fake.agent_pane("example-builder"), task.pane);
+        assert!(fake.called("pane", "close").is_empty());
+        assert!(store.failed_to_start.is_empty());
+        assert_eq!(store.released, 0);
+        assert_eq!(store.holds_released, 1);
+    }
+
+    /// The first pane is already closed for the never-started retry. The
+    /// retry opens no second pane, and there is none left to close.
+    #[test]
+    fn an_interrupt_between_the_two_panes_of_a_retry_opens_no_second_pane() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.blank_starts = 1;
+        let mut herdr = InterruptAfter::new(&store, fake, ("pane", "close"));
+        let error = dispatch(&mut store, &mut herdr, "w52:p1", &timing()).unwrap_err();
+        assert_interrupted(&store, &error, "");
+        assert!(herdr.calls_after().is_empty());
+        assert_eq!(store.panes.len(), 1);
+    }
+
+    /// Both for a workspace whose pane is not recorded yet and for one whose
+    /// pane already runs the launch line.
+    #[test]
+    fn an_interrupt_closes_the_workspace_the_dispatch_opened() {
+        for at in [("workspace", "create"), ("pane", "run")] {
+            let (_sandbox, mut store, mut fake) = fixture();
+            fake.subprocess = true;
+            let mut herdr = InterruptAfter::new(&store, fake, at);
+            let placement = PanePlacement::NewWorkspace {
+                label: "example".into(),
+            };
+            let error = start_dispatch_at(
+                &mut store,
+                &mut herdr,
+                &placement,
+                &timing(),
+                FleetLock::Acquire,
+            )
+            .err()
+            .expect("an interrupted start must fail");
+            let pane = store.panes[0].1.clone();
+            assert_interrupted(&store, &error, &pane);
+            let workspace = pane.split(':').next().unwrap();
+            assert_eq!(
+                herdr.calls_after(),
+                [format!("workspace close {workspace}")],
+                "{at:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_interrupted_dispatch_whose_pane_will_not_close_is_still_recorded() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.fail = Some("close");
+        let mut herdr = InterruptAfter::new(&store, fake, ("agent", "start"));
+        let error = dispatch(&mut store, &mut herdr, "w52:p1", &timing()).unwrap_err();
+        let pane = store.panes[0].1.clone();
+        assert_interrupted(&store, &error, &pane);
+        assert!(
+            store
+                .warnings
+                .iter()
+                .any(|warning| warning.contains(&format!("could not close pane {pane}"))),
+            "{:?}",
+            store.warnings
+        );
+    }
+
+    /// A wait loop ignores failed calls, so it has to see the interrupt
+    /// itself. The 10-minute budget only runs out if it does not.
+    #[test]
+    fn an_interrupt_ends_a_readiness_wait_at_once() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.never_ready = true;
+        let mut herdr = InterruptAfter::new(&store, fake, ("pane", "read"));
+        let slow = Timing {
+            readiness: Duration::from_secs(600),
+            prompt: Duration::from_secs(600),
+            poll: Duration::from_secs(600),
+        };
+        let start = Instant::now();
+        let error = dispatch(&mut store, &mut herdr, "w52:p1", &slow).unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(300));
+        let pane = store.panes[0].1.clone();
+        assert_interrupted(&store, &error, &pane);
+    }
+
+    #[test]
+    fn an_interrupt_abandons_a_herdr_call_that_does_not_return() {
+        let dir = transport_fixture();
+        let command = transport_command(&dir.path().join("herdr"), "sleep 60");
+        let signal = Arc::new(AtomicUsize::new(0));
+        let interrupt = Interrupt::new(signal.clone());
+        let sender = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            signal.store(15, Ordering::SeqCst);
+        });
+        let start = Instant::now();
+        let error = Watched {
+            herdr: &mut ProcessHerdr,
+            interrupt: &interrupt,
+        }
+        .call(&command, Duration::from_secs(60))
+        .unwrap_err();
+        assert!(matches!(error, RunnerError::Interrupted), "{error:?}");
+        assert!(start.elapsed() < Duration::from_secs(45));
+        sender.join().unwrap();
     }
 
     /// Card `20261122-b-b8c4b7`: the first pane comes up blank, the retry

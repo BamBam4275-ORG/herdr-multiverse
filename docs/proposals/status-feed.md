@@ -415,7 +415,7 @@ On unreadable grant state (corrupt JSON, unsupported schema version, or I/O erro
 | Field | Meaning |
 |---|---|
 | `pool` | `local` always; `remote` only when `[heavy] build_host` is set. The build-host alias itself is never emitted |
-| `capacity` | `[heavy] local_slots` / `remote_slots` (`0`..=`4`; `0` means that pool admits nothing) |
+| `capacity` | `[heavy] local_slots` / `remote_slots` (`0`..=`8`; `0` means that pool admits nothing) |
 | `held` | Count of locked slots, or `1` when (local only) the configured `host_lock` is held while every slot is free; otherwise `0` |
 | `orphaned` | At least one slot is held with no live admitted ticket: a descendant that outlived its `heavy run` wrapper. The operator stops it by hand; the plugin never signals it |
 | `external` | Local only: the configured `[heavy] host_lock` is held by something outside this fleet's queue (a manual `flock` user or another state dir) while every slot is free. Such a holder is reported here, never as `orphaned` |

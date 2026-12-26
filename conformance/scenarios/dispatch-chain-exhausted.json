@@ -21,7 +21,7 @@
       "transcript": [],
       "expect": {
         "exit": 3,
-        "stderr": "\nevery account in the Explorer chain for 'sandbox' is unavailable:\n  - seat-a: codex quota exhausted\n  - seat-b: login expired\nMultiverse will not route to an account outside the chain (route by path, never by quota)."
+        "stderr": "\nevery account in the Explorer chain for 'sandbox' is unavailable:\n  - seat-a: codex quota exhausted\n  - seat-b: login expired\nNo seat was admitted: seat-a: codex quota exhausted; seat-b: login expired"
       }
     }
   ],
