@@ -60,7 +60,7 @@ export them.
 
 Without `--config` or `MULTIVERSE_CONFIG`, a standalone invocation refuses
 to fall back to `~/.config/multiverse/config.toml` when that file and the
-default Herdr plugin config directory, `~/.config/herdr/plugins/multiverse`,
+default Herdr plugin config directory, `~/.config/herdr/plugins/config/multiverse`,
 both exist. It exits 3 with an error naming both paths and asks for an
 explicit `--config` or `MULTIVERSE_CONFIG`. The plugin directory need not
 contain a config file for this refusal. A standalone legacy config still

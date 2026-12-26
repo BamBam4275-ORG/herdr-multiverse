@@ -277,7 +277,7 @@ pub fn resolve_config_path_from_env(cli_override: Option<&Path>) -> io::Result<P
 
 fn check_default_config_fallback(home: &Path) -> io::Result<()> {
     let legacy = default_config_path(home);
-    let plugin_dir = home.join(".config/herdr/plugins/multiverse");
+    let plugin_dir = home.join(".config/herdr/plugins/config/multiverse");
     if legacy.is_file() && plugin_dir.is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -4202,7 +4202,7 @@ scale = "percent"
     fn default_config_fallback_refuses_only_a_legacy_file_with_a_plugin_directory() {
         let home = tempdir().unwrap();
         let legacy = default_config_path(home.path());
-        let plugin_dir = home.path().join(".config/herdr/plugins/multiverse");
+        let plugin_dir = home.path().join(".config/herdr/plugins/config/multiverse");
         check_default_config_fallback(home.path()).unwrap();
 
         fs::create_dir_all(legacy.parent().unwrap()).unwrap();
@@ -4221,6 +4221,17 @@ scale = "percent"
         assert!(err.to_string().contains(&plugin_dir.display().to_string()));
 
         fs::remove_file(&legacy).unwrap();
+        check_default_config_fallback(home.path()).unwrap();
+    }
+
+    #[test]
+    fn default_config_fallback_ignores_the_plugin_state_dir_tail() {
+        let home = tempdir().unwrap();
+        let legacy = default_config_path(home.path());
+        let state_tail = home.path().join(".config/herdr/plugins/multiverse");
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        fs::write(&legacy, "legacy config").unwrap();
+        fs::create_dir_all(&state_tail).unwrap();
         check_default_config_fallback(home.path()).unwrap();
     }
 
