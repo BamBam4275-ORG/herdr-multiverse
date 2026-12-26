@@ -2673,6 +2673,31 @@ field (`failed_to_start_reason`):
 - `unreadable-pane` — the pane is unreadable
 - `blank-after-prompt` — the pane went blank after the prompt was typed
 - `start-error` — every other start failure
+- `dispatch interrupted` — a signal stopped the dispatch first (see
+  below). No evidence file is written for this one
+
+**Interrupted dispatch.** SIGINT, SIGTERM or SIGHUP can reach a dispatch
+after it has reserved its seat and before the lane is recorded as started:
+a Ctrl-C, a closed terminal, or a caller's time limit. The dispatch then
+does not deliver the brief. It closes the pane it opened, or the workspace
+a queue drain opened for it, even though a failed dispatch otherwise keeps
+its pane. It records the lane `failed-to-start` with
+`reason=dispatch interrupted`, which releases the seat, and then ends by
+that same signal. A running `lane_setup` is ended first, with 2 s to clean
+up. The lane's worktree is kept, as for any failed start.
+
+- Once `event=started` is recorded, a signal ends only the `multiverse`
+  process. The lane and its pane are left alone.
+- Before the seat is reserved there is no pane, and a signal ends the
+  process at once.
+- A queue drain stops the same way. Its other tickets stay queued.
+  `council` closes the panes of the seats it has not prompted yet.
+- A signal that was already ignored when `multiverse` started stays
+  ignored, so `nohup multiverse dispatch ...` survives a closed terminal.
+- Cleanup needs one Herdr call, at most 30 s. A pane that is being opened
+  when the signal arrives is waited for first, for up to 30 s more, so that
+  it can be closed. SIGKILL cannot be caught: give the caller's time limit
+  a grace period between its TERM and its KILL, or the pane stays open.
 
 **Breaker evidence.** When a limit banner fences a pool, or `sweep` marks
 a lane failed over a lost connection or a vendor error, the redacted pane
