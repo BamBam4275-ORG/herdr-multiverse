@@ -963,6 +963,48 @@ fn local_and_remote_hold_slots_concurrently_and_both_appear_in_status() {
     assert_eq!(after["pools"][1]["held"], 0);
 }
 
+/// A waiter that queued under `remote_slots = 1` must take a slot added by
+/// raising the setting, instead of sitting idle until `--wait` expires.
+#[test]
+fn a_queued_remote_waiter_uses_slots_added_by_raising_capacity() {
+    let sandbox = Sandbox::new(
+        "[heavy]\nbuild_host = 'fixture-host'\nremote_slots = 1\nper_project_held = 2\n",
+    );
+    let mut holder = sandbox.hold_pool("remote", "holder");
+    let mut waiter = sandbox.spawn(&[
+        "heavy", "run", "--pool", "remote", "--wait", "2m", "--label", "waiter", "--", "touch",
+        "admitted",
+    ]);
+    until(|| {
+        remote_pool(&sandbox.status())["waiting"]
+            .as_array()
+            .unwrap()
+            .len()
+            == 1
+    });
+    assert!(
+        !sandbox.path("project/admitted").exists(),
+        "waiter started before capacity rose"
+    );
+
+    let config_path = sandbox.path("config/config.toml");
+    let text = fs::read_to_string(&config_path).unwrap();
+    let raised = text.replace("remote_slots = 1", "remote_slots = 2");
+    assert_ne!(text, raised, "fixture must contain remote_slots = 1");
+    fs::write(sandbox.path("config/config.toml.new"), raised).unwrap();
+    fs::rename(sandbox.path("config/config.toml.new"), &config_path).unwrap();
+
+    until(|| sandbox.path("project/admitted").exists());
+    assert_eq!(waiter.wait().code(), Some(0));
+    let snapshot = sandbox.status();
+    let pool = remote_pool(&snapshot);
+    assert_eq!(pool["capacity"], 2);
+    assert_eq!(pool["held"], 1);
+    assert!(pool["waiting"].as_array().unwrap().is_empty());
+    holder.release();
+    assert!(holder.running.wait().success());
+}
+
 #[test]
 fn ctrl_c_and_sigterm_to_wrapper_stop_child_and_release_slot() {
     use rustix::process::{kill_process, test_kill_process, Pid, Signal};

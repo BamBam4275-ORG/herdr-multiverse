@@ -252,6 +252,17 @@ fn read_build_host_load(alias: &str, remaining: Duration) -> LoadReading {
     }
 }
 
+/// Live `[heavy] remote_slots` from the process's config file.
+///
+/// A waiter that queued under a smaller cap can take slots added while it
+/// waits. An unreadable or invalid file keeps the value this process started
+/// with, so a mid-edit cannot strand the queue.
+fn live_remote_slots(config: &Config) -> u32 {
+    mv_config::load::load_config(&config.source_path)
+        .map(|reloaded| reloaded.heavy.remote_slots)
+        .unwrap_or(config.heavy.remote_slots)
+}
+
 /// One remote admission attempt under `[heavy] remote_max_load`. `read` runs
 /// only when it is this ticket's turn and `last` is unset or older than
 /// [`LOAD_RECHECK`], and never while the queue lock is held.
@@ -738,11 +749,6 @@ fn run_command(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), F
         }
         _ => unreachable!("clap validates pool values"),
     };
-    let capacity = match pool {
-        "local" => config.heavy.local_slots,
-        "remote" => config.heavy.remote_slots,
-        _ => unreachable!("clap validates pool values"),
-    };
     let no_wait = args.get_flag("no-wait");
     let wait = args
         .get_one::<String>("wait")
@@ -816,6 +822,11 @@ fn run_command(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), F
             return Err(Failure::Reported(signal_exit_code(signal)));
         }
         if slot.is_none() {
+            let capacity = match pool {
+                "local" => config.heavy.local_slots,
+                "remote" => live_remote_slots(config),
+                _ => unreachable!("clap validates pool values"),
+            };
             let remaining = limit.saturating_sub(started.elapsed());
             let attempt = if let (Some(floor), Some(path)) =
                 (config.heavy.local_min_free, disk_path.as_deref())
@@ -6266,6 +6277,23 @@ FragmentPath=/home/op/.config/systemd/user/multiverse-heavy-suite.service
             started.elapsed()
         );
         assert_eq!(reading.unwrap_err(), "ssh timed out after 0s");
+    }
+
+    #[test]
+    fn live_remote_slots_rereads_the_config_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[heavy]\nbuild_host = 'h'\nremote_slots = 4\n").unwrap();
+        let config = mv_config::load::load_config(&path).unwrap();
+        assert_eq!(super::live_remote_slots(&config), 4);
+        std::fs::write(&path, "[heavy]\nbuild_host = 'h'\nremote_slots = 6\n").unwrap();
+        assert_eq!(super::live_remote_slots(&config), 6);
+        std::fs::write(&path, "not = [valid\n").unwrap();
+        assert_eq!(
+            super::live_remote_slots(&config),
+            4,
+            "an unreadable edit must keep the process's original cap"
+        );
     }
 
     /// The load is read only at the head of the queue, once per recheck
