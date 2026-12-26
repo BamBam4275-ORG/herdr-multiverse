@@ -926,13 +926,6 @@ fn write_cited_copies(task_dir: &Path, cited: &[CitedResult]) -> std::io::Result
     std::fs::File::open(&dir)?.sync_all()
 }
 
-/// The one shape a minted backlog item id ever has (`backlog._mint_item_id`
-/// / `cli.py:14047-14055`'s own `_ITEM_ID_SHAPE_RE`): an 8-digit date,
-/// `-b-`, six lowercase hex digits.
-fn is_backlog_item_id_shape(s: &str) -> bool {
-    is_backlog_item_id_bytes(s.as_bytes())
-}
-
 fn is_backlog_item_id_bytes(bytes: &[u8]) -> bool {
     // Indexed as bytes throughout, never sliced as `str`, so an input with
     // multi-byte characters can never land this on a non-char-boundary split.
