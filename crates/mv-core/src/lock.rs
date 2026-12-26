@@ -133,8 +133,9 @@ pub fn acquire(path: &Path, lock_name: &str, timeout: Duration) -> Result<LockGu
 
 /// [`acquire`], but callers waiting through this function get the lock in
 /// the order they asked for it. The wait is otherwise the same: the same
-/// deadline, the same timeout error, and always one try at the lock before
-/// giving up.
+/// deadline and the same timeout error. A waiter that reaches its deadline
+/// behind a live one times out, even if the lock is free by then: the lock
+/// is the earlier waiter's to take.
 ///
 /// Each waiter queues a ticket file in `<path>.queue/`, a directory that
 /// exists only while somebody waits. Order is a courtesy between callers of
@@ -254,31 +255,28 @@ fn flock_file(
     let deadline = Instant::now() + timeout;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        // The last try ignores the queue: a free lock is never a timeout.
-        if !remaining.is_zero() && ticket.is_some_and(|ticket| !ticket.is_first()) {
-            thread::sleep(POLL_INTERVAL.min(remaining));
-            continue;
-        }
-        match flock(&file, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => return Ok(file),
-            // `EWOULDBLOCK` and `EAGAIN` are the same value on every target
-            // this workspace builds for, so matching both is a redundant
-            // pattern the compiler rejects; `EAGAIN` alone covers both.
-            // `EACCES` is included because some systems with mandatory
-            // locking enabled can also report a held `flock` that way.
-            Err(Errno::AGAIN) | Err(Errno::ACCESS) => {
-                if remaining.is_zero() {
-                    return Err(LockAcquireTimeoutError {
-                        lock_name: lock_name.to_string(),
-                        path: path.to_path_buf(),
-                        timeout,
-                    }
-                    .into());
-                }
-                thread::sleep(POLL_INTERVAL.min(remaining));
+        // Past the deadline too: a free lock is an earlier waiter's to take.
+        if ticket.is_none_or(Ticket::is_first) {
+            match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => return Ok(file),
+                // `EWOULDBLOCK` and `EAGAIN` are the same value on every target
+                // this workspace builds for, so matching both is a redundant
+                // pattern the compiler rejects; `EAGAIN` alone covers both.
+                // `EACCES` is included because some systems with mandatory
+                // locking enabled can also report a held `flock` that way.
+                Err(Errno::AGAIN) | Err(Errno::ACCESS) => {}
+                Err(errno) => return Err(io::Error::from(errno).into()),
             }
-            Err(errno) => return Err(io::Error::from(errno).into()),
         }
+        if remaining.is_zero() {
+            return Err(LockAcquireTimeoutError {
+                lock_name: lock_name.to_string(),
+                path: path.to_path_buf(),
+                timeout,
+            }
+            .into());
+        }
+        thread::sleep(POLL_INTERVAL.min(remaining));
     }
 }
 
@@ -1123,19 +1121,29 @@ mod tests {
         assert!(stopped.exists(), "a stopped waiter keeps its ticket");
     }
 
-    /// A free lock is still given to whoever is at its deadline, and not
-    /// before while a live waiter is ahead.
+    /// Revert: skip the queue check once the deadline has passed and the
+    /// later waiter takes the free lock from the live one ahead of it.
     #[test]
-    fn a_live_waiter_ahead_is_waited_for_until_the_deadline_only() {
+    fn a_waiter_at_its_deadline_never_overtakes_a_live_one_ahead() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("fleet.lock");
-        let (_file, ahead) = ticket_ahead(&path, Duration::ZERO, true);
-        let timeout = Duration::from_millis(300);
-        let started = Instant::now();
-        let guard = acquire_fair(&path, "test", timeout).unwrap();
-        assert!(started.elapsed() >= timeout, "{:?}", started.elapsed());
+        let (file, ahead) = ticket_ahead(&path, Duration::ZERO, true);
+        for timeout in [Duration::ZERO, Duration::from_millis(300)] {
+            let started = Instant::now();
+            match acquire_fair(&path, "test", timeout) {
+                Err(LockError::Timeout(error)) => assert_eq!(error.timeout, timeout),
+                Ok(_guard) => panic!("took the lock from the waiter ahead"),
+                Err(other) => panic!("expected a timeout error, got {other:?}"),
+            }
+            assert!(started.elapsed() >= timeout, "{:?}", started.elapsed());
+            assert!(ahead.exists());
+        }
+
+        // The lock was free all along: only the ticket was in the way.
+        fs::remove_file(&ahead).unwrap();
+        drop(file);
+        let guard = acquire_fair(&path, "test", Duration::ZERO).unwrap();
         assert!(guard.file().is_some());
-        assert!(ahead.exists());
     }
 
     #[test]

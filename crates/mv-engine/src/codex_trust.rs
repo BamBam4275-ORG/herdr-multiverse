@@ -64,11 +64,14 @@ const CONFIG_FILENAME: &str = "config.toml";
 /// Holds an exclusive `.<target filename>.lock` beside the target for the duration
 /// (`.config.toml.lock` for a regular config), so concurrent launches
 /// through aliases share the same lock.
+///
+/// Returns whether either path had no entry before and was given one, so a
+/// caller can take back only what it added.
 pub fn ensure_codex_trusted(
     config_dir: &Path,
     worktree: &Path,
     project_root: &Path,
-) -> Result<(), CodexTrustError> {
+) -> Result<bool, CodexTrustError> {
     fs::create_dir_all(config_dir)?;
     let store = TrustStore::resolve(config_dir, CONFIG_FILENAME)?;
     let config_path = &store.path;
@@ -89,6 +92,7 @@ pub fn ensure_codex_trusted(
         .ok_or_else(|| CodexTrustError::NotATable(config_path.clone()))?;
 
     let mut changed = false;
+    let mut created = false;
     for path in &paths {
         let key = path.to_string_lossy().into_owned();
         match projects.get_mut(&key) {
@@ -112,16 +116,17 @@ pub fn ensure_codex_trusted(
                 table.insert("trust_level", Item::Value("trusted".into()));
                 projects.insert(&key, Item::Table(table));
                 changed = true;
+                created = true;
             }
         }
     }
 
     if !changed {
-        return Ok(());
+        return Ok(false);
     }
 
     mv_core::atomic::write_atomic_with_mode(config_path, doc.to_string().as_bytes(), mode)?;
-    Ok(())
+    Ok(created)
 }
 
 /// Remove the entry [`ensure_codex_trusted`] added for `lane`, a canonical

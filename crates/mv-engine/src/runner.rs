@@ -1492,12 +1492,14 @@ fn ensure_codex_trust(launch: &PreparedLaunch) -> Result<(), RunnerError> {
                 launch.cwd
             ))
         })?;
-    codex_trust::ensure_codex_trusted(&config_dir, &launch.cwd, &launch.project_root).map_err(|e| {
-        RunnerError::Refused(format!(
-            "could not ensure Codex trust for {}: {e}",
-            launch.cwd.display()
-        ))
-    })
+    codex_trust::ensure_codex_trusted(&config_dir, &launch.cwd, &launch.project_root)
+        .map(|_| ())
+        .map_err(|e| {
+            RunnerError::Refused(format!(
+                "could not ensure Codex trust for {}: {e}",
+                launch.cwd.display()
+            ))
+        })
 }
 
 /// The Grok counterpart of [`ensure_codex_trust`] (card
@@ -1523,12 +1525,14 @@ fn ensure_grok_trust(launch: &PreparedLaunch) -> Result<(), RunnerError> {
     else {
         return Ok(());
     };
-    grok_trust::ensure_grok_trusted(&grok_home, &launch.cwd, &launch.project_root).map_err(|e| {
-        RunnerError::Refused(format!(
-            "could not ensure Grok folder trust for {}: {e}",
-            launch.cwd.display()
-        ))
-    })
+    grok_trust::ensure_grok_trusted(&grok_home, &launch.cwd, &launch.project_root)
+        .map(|_| ())
+        .map_err(|e| {
+            RunnerError::Refused(format!(
+                "could not ensure Grok folder trust for {}: {e}",
+                launch.cwd.display()
+            ))
+        })
 }
 
 /// The HOME whose settings an Antigravity launch reads, when this module may
@@ -1593,9 +1597,11 @@ enum TrustKind {
 }
 
 impl TentativeTrust {
-    /// Pre-trust `launch`'s lane, or `None` when there is no entry of its
-    /// own to write. A failure is left for [`trust_launch_directories`],
-    /// which meets it again once the dispatch is admitted and reports it.
+    /// Pre-trust `launch`'s lane, or `None` when this call added no entry
+    /// for it: there is none of its own to write, or the store already had
+    /// one, which is not this attempt's to withdraw. A failure is left for
+    /// [`trust_launch_directories`], which meets it again once the dispatch
+    /// is admitted and reports it.
     fn write(launch: &PreparedLaunch) -> Option<Self> {
         let lane = fs::canonicalize(&launch.cwd).ok()?;
         let root = fs::canonicalize(&launch.project_root).ok()?;
@@ -1614,9 +1620,14 @@ impl TentativeTrust {
             "grok" => (TrustKind::Grok, environment("GROK_HOME")?),
             _ => (TrustKind::Agy, agy_trust_home(launch)?),
         };
-        let written = match kind {
-            TrustKind::Codex => codex_trust::ensure_codex_trusted(&store, &lane, &lane).is_ok(),
-            TrustKind::Grok => grok_trust::ensure_grok_trusted(&store, &lane, &lane).is_ok(),
+        let added = match kind {
+            TrustKind::Codex => {
+                codex_trust::ensure_codex_trusted(&store, &lane, &lane).unwrap_or(false)
+            }
+            TrustKind::Grok => {
+                grok_trust::ensure_grok_trusted(&store, &lane, &lane).unwrap_or(false)
+            }
+            // With no hub rule to add, a write is always the lane's entry.
             TrustKind::Agy => agy_trust::ensure_trusted_with_warning(
                 &store,
                 &lane,
@@ -1627,7 +1638,7 @@ impl TentativeTrust {
             )
             .unwrap_or(false),
         };
-        written.then_some(Self { kind, store, lane })
+        added.then_some(Self { kind, store, lane })
     }
 
     /// Take the entry back.
@@ -10515,6 +10526,55 @@ mod tests {
             assert!(store.dispatched.is_empty());
             assert!(store.failed_to_start.is_empty());
             assert_eq!(store.released, 1);
+            assert!(store.warnings.is_empty(), "{:?}", store.warnings);
+        }
+    }
+
+    /// Revert: withdraw after every successful trust write, not only one that
+    /// added the lane, and the Codex and Grok entries are gone.
+    #[test]
+    fn a_refused_admission_keeps_a_trust_entry_the_lane_already_had() {
+        for kind in ["codex", "grok", "antigravity"] {
+            let (sandbox, mut store, mut fake) = agy_fixture();
+            store.launch.kind = kind.into();
+            let lane = store.launch.cwd.clone();
+            let config = sandbox.0.join("config");
+            let seed = |variable: &str, file: &str, entry: String| {
+                let path = config.join(file);
+                fs::write(&path, &entry).unwrap();
+                let home = (variable.to_owned(), config.display().to_string());
+                (vec![home], path, entry.into_bytes())
+            };
+            let (environment, path, before) = match kind {
+                "codex" => seed(
+                    "CODEX_HOME",
+                    "config.toml",
+                    format!(
+                        "[projects.\"{}\"]\ntrust_level = \"trusted\"\n",
+                        lane.display()
+                    ),
+                ),
+                "grok" => seed(
+                    "GROK_HOME",
+                    "trusted_folders.toml",
+                    format!(
+                        "[folders.\"{}\"]\ntrusted = true\ndecided_at = 1\n",
+                        lane.display()
+                    ),
+                ),
+                _ => {
+                    let folders = json!([store.launch.project_root, lane]);
+                    let (path, before) = seed_agy_settings(&sandbox, folders);
+                    (Vec::new(), path, before)
+                }
+            };
+            store.launch.environment.extend(environment);
+            store.admission_failed = true;
+            let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+            assert!(error.to_string().contains("admission"), "{kind}: {error}");
+            assert_eq!(store.prepared_under_fleet, [false]);
+            assert!(!lane.exists(), "{kind}: the lane must be gone");
+            assert_eq!(fs::read(&path).unwrap(), before, "{kind}");
             assert!(store.warnings.is_empty(), "{:?}", store.warnings);
         }
     }
