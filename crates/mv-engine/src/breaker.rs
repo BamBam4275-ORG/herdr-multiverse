@@ -523,7 +523,12 @@ fn decide(
             status.half_open = true;
             return (status, Correction::None);
         }
-        // An automatic trip past its own reset_at closes.
+        // A spent quota window still fences the pool after an automatic
+        // trip's cooldown, even when the primary window has recovered.
+        if gauge.is_some_and(|gauge| any_fresh_window_exhausted(gauge, now)) {
+            return (status, Correction::None);
+        }
+        // An automatic trip past its own reset_at otherwise closes.
         return unfenced(Correction::Close {
             reason: "cooldown elapsed",
             resets_at: None,
@@ -4105,6 +4110,44 @@ mod tests {
         );
         let recovered = gauge_reading_from_entry_at(&recovered, now).unwrap();
         assert!(!read_status(Some(&entry), Some(&recovered), now).open);
+    }
+
+    // Revert: close on cooldown expiry before checking weekly exhaustion
+    // and the fence closes at the reset boundary despite a fresh 0% window.
+    #[test]
+    fn a_rolling_codex_trip_stays_open_past_reset_while_the_weekly_window_is_exhausted() {
+        let tripped_at = datetime!(2026-11-02 12:00:00 UTC);
+        let reset_at = tripped_at + DEFAULT_COOLDOWN;
+        let entry = BreakerEntry {
+            tripped_at: Some(format_seconds_utc(tripped_at)),
+            reset_at: Some(format_seconds_utc(reset_at)),
+            rule: Some("codex_usage_limit_reached".into()),
+            vendor: Some("codex".into()),
+            kind: Some("rolling".into()),
+            ..Default::default()
+        };
+        for seconds_from_reset in [-1, 0, 1] {
+            let now = reset_at + time::Duration::seconds(seconds_from_reset);
+            let gauge = two_window_gauge(
+                "codex",
+                (80.0, Some("primary window")),
+                Some((0.0, Some("secondary window"))),
+                now,
+            );
+            let reading = gauge_reading_from_entry_at(&gauge, now).unwrap();
+            let (status, correction) = decide(Some(&entry), Some(&reading), now);
+            assert!(status.open, "{seconds_from_reset}");
+            assert!(!status.half_open);
+            assert_eq!(correction, Correction::None);
+
+            let mut recovered = reading;
+            recovered.secondary.as_mut().unwrap().percent_left = 40.0;
+            assert!(!read_status(Some(&entry), Some(&recovered), now).open);
+
+            let mut stale = reading;
+            stale.secondary.as_mut().unwrap().observed_at = now - time::Duration::hours(7);
+            assert!(!read_status(Some(&entry), Some(&stale), now).open);
+        }
     }
 
     // Revert: store req.kind unchanged and a usage-limit trip with a 0%

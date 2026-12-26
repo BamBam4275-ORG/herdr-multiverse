@@ -2175,8 +2175,9 @@ fn wait_entries(err: &ChainExhaustedError) -> Vec<&Skip> {
         .collect()
 }
 
-fn should_keep_waiting(err: &ChainExhaustedError) -> bool {
-    !wait_entries(err).is_empty()
+fn should_keep_waiting(err: &ChainExhaustedError, policy: FallbackPolicy) -> bool {
+    // Quota skips can exhaust the chain without recording an early policy stop.
+    policy != FallbackPolicy::Warn && !wait_entries(err).is_empty()
 }
 
 /// Knobs for [`select_or_wait`] beyond the chain-walk request itself.
@@ -2338,7 +2339,7 @@ pub fn select_or_wait_checked_with_quota_preference_and_grants<E>(
         ) {
             Ok(selection) => return Ok(selection),
             Err(err) => {
-                if !should_keep_waiting(&err) {
+                if !should_keep_waiting(&err, params.policy) {
                     return Err(WaitError::ChainExhausted(err).into());
                 }
                 if let Some(timeout) = opts.timeout {
@@ -4205,6 +4206,53 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, WaitError::ChainExhausted(_)));
+        assert!(sleeper.calls.is_empty());
+    }
+
+    // Revert: infer Warn only from an early policy stop and a chain of
+    // quota-only Draining skips enters the wait loop.
+    #[test]
+    fn select_or_wait_raises_immediately_under_warn_when_every_seat_is_at_a_quota_ceiling() {
+        let exclude = vec![];
+        let breaker = FakeBreaker::new();
+        let mut sleeper = FakeSleeper { calls: vec![] };
+        let mut polls = 0;
+        let mut on_wait = |_: &str| panic!("warn disables quota waits");
+        let opts = WaitOptions {
+            timeout: Some(100.0),
+            poll_interval: 1.0,
+            sleeper: &mut sleeper,
+            on_wait: &mut on_wait,
+        };
+        let error = select_or_wait_with_quota(
+            &params(&exclude, FallbackPolicy::Warn),
+            &breaker,
+            || {
+                polls += 1;
+                vec![seat("codex", "codex"), seat("grok", "grok")]
+            },
+            opts,
+            Instant::now,
+            &|| {
+                let mut quota = quota_snapshot();
+                for pool in ["codex", "grok"] {
+                    quota
+                        .gauges
+                        .insert(pool.into(), quota_gauge(&quota, 93.0, 300, 150));
+                }
+                Some(quota)
+            },
+        )
+        .unwrap_err();
+        let WaitError::ChainExhausted(error) = error else {
+            panic!("expected an immediate chain exhaustion, got {error:?}");
+        };
+        assert_eq!(error.skipped.len(), 2);
+        assert!(error
+            .skipped
+            .iter()
+            .all(|skip| skip.cause == Cause::Draining));
+        assert_eq!(polls, 1);
         assert!(sleeper.calls.is_empty());
     }
 
