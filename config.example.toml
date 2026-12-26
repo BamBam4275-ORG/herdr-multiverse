@@ -831,7 +831,7 @@ scout = ["claude-personal"]
 # remote_max_runtime = "off"
 # Remote reachability check before enqueueing: boolean; default false.
 # remote_probe = false
-# Build host 5-minute load limit for `heavy run`: positive whole number, or "off"; default unset (off).
+# Build host 5-minute load limit for a remote `heavy run` or registered suite: positive whole number, or "off"; default unset (off).
 # remote_max_load = "off"
 
 # Optional Codex remote-suite broker. Off unless a registered project's name

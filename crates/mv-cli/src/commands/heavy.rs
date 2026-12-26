@@ -207,21 +207,46 @@ fn refuse_unreachable_build_host(alias: &str) -> Result<(), Failure> {
     .map_err(|error: ProbeError| operation(error.message()))
 }
 
+/// Cap one load probe at [`LOAD_READ_TIMEOUT`] and at the time left in `--wait`.
+/// `None` means the deadline has already expired: do not start SSH.
+fn load_probe_timeout(remaining: Duration) -> Option<Duration> {
+    if remaining.is_zero() {
+        None
+    } else {
+        Some(remaining.min(LOAD_READ_TIMEOUT))
+    }
+}
+
+fn load_probe_timeout_secs(timeout: Duration) -> u64 {
+    timeout
+        .as_secs()
+        .saturating_add(u64::from(timeout.subsec_nanos() > 0))
+        .max(1)
+}
+
 /// The build host's 5-minute load over one short non-interactive SSH session.
-fn read_build_host_load(alias: &str) -> LoadReading {
+/// `remaining` is the time left in the queue-wait deadline; a zero remaining
+/// does not spawn `ssh`.
+fn read_build_host_load(alias: &str, remaining: Duration) -> LoadReading {
+    let Some(timeout) = load_probe_timeout(remaining) else {
+        return Err("ssh timed out after 0s".into());
+    };
     let mut command = Command::new("ssh");
     // ControlMaster=no reuses a running master but never leaves a new one behind.
     command
         .args(["-o", "BatchMode=yes", "-o", "ControlMaster=no", "-o"])
-        .arg(format!("ConnectTimeout={}", LOAD_READ_TIMEOUT.as_secs()))
+        .arg(format!(
+            "ConnectTimeout={}",
+            load_probe_timeout_secs(timeout)
+        ))
         .arg(alias)
         .arg("cat /proc/loadavg 2>/dev/null || LC_ALL=C sysctl -n vm.loadavg");
-    match query_service_output(command, LOAD_READ_TIMEOUT) {
+    match query_service_output(command, timeout) {
         Ok(Some(output)) => heavy_store::parse_load5(&output),
         Ok(None) => Err("ssh failed".into()),
         Err(error) if error.kind() == std::io::ErrorKind::TimedOut => Err(format!(
             "ssh timed out after {}s",
-            LOAD_READ_TIMEOUT.as_secs()
+            load_probe_timeout_secs(timeout)
         )),
         Err(error) => Err(format!("ssh: {error}")),
     }
@@ -791,6 +816,7 @@ fn run_command(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), F
             return Err(Failure::Reported(signal_exit_code(signal)));
         }
         if slot.is_none() {
+            let remaining = limit.saturating_sub(started.elapsed());
             let attempt = if let (Some(floor), Some(path)) =
                 (config.heavy.local_min_free, disk_path.as_deref())
             {
@@ -804,14 +830,16 @@ fn run_command(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), F
                         }),
                     )
                     .map_err(|error| store_operation(state, error))?
-            } else if let (Some(alias), Some(limit)) = (build_host, config.heavy.remote_max_load) {
+            } else if let (Some(alias), Some(load_limit)) =
+                (build_host, config.heavy.remote_max_load)
+            {
                 admit_under_load(
                     &mut ticket,
                     capacity,
-                    limit,
+                    load_limit,
                     &mut load_reading,
                     Instant::now(),
-                    || read_build_host_load(alias),
+                    || read_build_host_load(alias, remaining),
                 )
                 .map_err(|error| store_operation(state, error))?
             } else {
@@ -3742,33 +3770,73 @@ fn serve_suite(
         )
         .map_err(|e| store_operation(state, e))?;
         let mut last_position = None;
+        let mut last_hold_notice = None;
+        let mut load_reading = None;
+        let mut hold = None;
+        let mut position = 1;
         let mut slot = loop {
             if let Some(signal) = signals.take().or_else(|| claim.cancel()) {
                 return Err(Failure::Reported(signal_exit_code(signal)));
             }
-            if let Some(slot) = ticket
-                .try_admit(config.heavy.remote_slots)
+            let remaining = limit.saturating_sub(started.elapsed());
+            let attempt = if let Some(load_limit) = config.heavy.remote_max_load {
+                admit_under_load(
+                    &mut ticket,
+                    config.heavy.remote_slots,
+                    load_limit,
+                    &mut load_reading,
+                    Instant::now(),
+                    || read_build_host_load(host, remaining),
+                )
                 .map_err(|e| store_operation(state, e))?
-            {
-                break slot;
+            } else {
+                match ticket
+                    .try_admit(config.heavy.remote_slots)
+                    .map_err(|e| store_operation(state, e))?
+                {
+                    Some(guard) => AdmitAttempt::Admitted(guard),
+                    None => AdmitAttempt::Waiting(WaitReason::Queue),
+                }
+            };
+            match attempt {
+                AdmitAttempt::Admitted(guard) => break guard,
+                AdmitAttempt::Waiting(reason) => hold = Some(reason),
             }
             let snapshot = heavy_store::snapshot(state).map_err(|e| store_operation(state, e))?;
-            let (position, holder) = queue_position(&snapshot, "remote", ticket.request_id());
-            if last_position != Some(position) {
+            let (current, holder) = queue_position(&snapshot, "remote", ticket.request_id());
+            position = current;
+            if let Some(detail) = hold.as_ref().and_then(|hold| hold_detail(hold, current)) {
+                let notice = match &hold {
+                    Some(WaitReason::Load { reading, .. }) => {
+                        format!("load {} {current}", reading.is_ok())
+                    }
+                    _ => detail.clone(),
+                };
+                if last_hold_notice.as_deref() != Some(notice.as_str()) {
+                    let text = redaction
+                        .text(&format!("heavy: waiting for {detail}"), SUITE_MESSAGE_LIMIT);
+                    let _ = writeln!(claim.err, "{text}");
+                    last_hold_notice = Some(notice);
+                }
+            } else if last_position != Some(current) {
                 let notice = redaction.text(
                     &format!(
-                        "heavy: waiting for remote slot (position {position}; holder {holder})"
+                        "heavy: waiting for remote slot (position {current}; holder {holder})"
                     ),
                     SUITE_MESSAGE_LIMIT,
                 );
                 let _ = writeln!(claim.err, "{notice}");
-                last_position = Some(position);
+                last_position = Some(current);
             }
             let remaining = limit.saturating_sub(started.elapsed());
             if remaining.is_zero() {
-                return Err(operation(format!(
-                    "timed out after {}s waiting for remote slot (position {position})",
-                    limit.as_secs()
+                return Err(operation(wait_timeout_message(
+                    false,
+                    limit,
+                    "remote",
+                    position,
+                    hold.as_ref(),
+                    false,
                 )));
             }
             std::thread::sleep(WAIT_STEP.min(remaining));
@@ -3938,7 +4006,7 @@ mod tests {
     };
     use std::io::{Error, ErrorKind};
     use std::path::{Path, PathBuf};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use mv_state::heavy_store::WaitReason;
 
@@ -6168,6 +6236,36 @@ FragmentPath=/home/op/.config/systemd/user/multiverse-heavy-suite.service
             hold_detail(&hold, 2).as_deref(),
             Some("build host load (load unread: ssh failed, limit 48; position 2)")
         );
+    }
+
+    #[test]
+    fn load_probe_timeout_is_the_remaining_wait_capped_at_five_seconds() {
+        use super::{load_probe_timeout, LOAD_READ_TIMEOUT};
+        assert_eq!(load_probe_timeout(Duration::ZERO), None);
+        assert_eq!(
+            load_probe_timeout(Duration::from_millis(250)),
+            Some(Duration::from_millis(250))
+        );
+        assert_eq!(
+            load_probe_timeout(Duration::from_secs(1)),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            load_probe_timeout(Duration::from_secs(30)),
+            Some(LOAD_READ_TIMEOUT)
+        );
+    }
+
+    #[test]
+    fn a_load_read_is_not_started_after_the_wait_deadline() {
+        let started = Instant::now();
+        let reading = super::read_build_host_load("fixture-host", Duration::ZERO);
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "zero-budget probe started ssh: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(reading.unwrap_err(), "ssh timed out after 0s");
     }
 
     /// The load is read only at the head of the queue, once per recheck

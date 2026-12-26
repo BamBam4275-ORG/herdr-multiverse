@@ -276,6 +276,24 @@ fn stub_ssh_load(sandbox: &Sandbox) -> PathBuf {
     stub_bin
 }
 
+/// A fake `ssh` that never returns a load reading. `query_service_output` kills
+/// it when the remaining `--wait` budget expires.
+fn stub_ssh_hang(sandbox: &Sandbox) -> PathBuf {
+    let stub_bin = sandbox.path("stub-bin");
+    fs::create_dir_all(&stub_bin).unwrap();
+    let ssh = stub_bin.join("ssh");
+    fs::write(
+        &ssh,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec sleep 30\n",
+            sandbox.path("ssh-calls").display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
+    stub_bin
+}
+
 /// Replace the fake build host's load atomically, so no reader sees half of it.
 fn set_load(sandbox: &Sandbox, load: &str) {
     fs::write(sandbox.path("load.new"), load).unwrap();
@@ -1765,24 +1783,14 @@ fn a_loaded_build_host_keeps_the_remote_queue_in_order_until_the_load_drops() {
 fn an_over_limit_or_unreadable_load_refuses_no_wait_without_taking_a_slot() {
     let sandbox = Sandbox::new("[heavy]\nbuild_host = 'fixture-host'\nremote_max_load = 48\n");
     let path = path_with_stub(&stub_ssh_load(&sandbox));
-    let run = |pool: &str| {
-        sandbox
-            .command(&[
-                "heavy",
-                "run",
-                "--pool",
-                pool,
-                "--no-wait",
-                "--",
-                "touch",
-                pool,
-            ])
-            .env("PATH", &path)
-            .output()
-            .unwrap()
+    let run = |pool: &str, wait: &[&str]| {
+        let mut args = vec!["heavy", "run", "--pool", pool];
+        args.extend_from_slice(wait);
+        args.extend_from_slice(&["--", "touch", pool]);
+        sandbox.command(&args).env("PATH", &path).output().unwrap()
     };
-    let refused = |reason: &str| {
-        let output = run("remote");
+    let refused = |wait: &[&str], reason: &str| {
+        let output = run("remote", wait);
         code(&output, 1);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains(reason), "{stderr}");
@@ -1790,22 +1798,101 @@ fn an_over_limit_or_unreadable_load_refuses_no_wait_without_taking_a_slot() {
         assert_eq!(remote_pool(&sandbox.status())["held"], 0);
     };
     // A local run never reads the build host's load.
-    code(&run("local"), 0);
+    code(&run("local", &["--no-wait"]), 0);
     assert!(!sandbox.path("ssh-calls").exists());
 
-    refused("build host load (load unread: ssh failed, limit 48; position 1)");
+    // --no-wait's remaining budget is already zero, so the probe is not started.
+    refused(
+        &["--no-wait"],
+        "build host load (load unread: ssh timed out after 0s, limit 48; position 1)",
+    );
+    assert!(!sandbox.path("ssh-calls").exists());
     set_load(&sandbox, "60.12 48.01 40.01 3/912 4242\n");
-    refused("build host load (5-minute load 48.01, limit 48; position 1)");
+    refused(
+        &["--wait", "1s"],
+        "build host load (5-minute load 48.01, limit 48; position 1)",
+    );
     set_load(&sandbox, "60.12 48.00 40.01 3/912 4242\n");
-    code(&run("remote"), 0);
+    code(&run("remote", &["--wait", "1s"]), 0);
     assert!(sandbox.path("project/remote").exists());
     let calls = fs::read_to_string(sandbox.path("ssh-calls")).unwrap();
-    assert_eq!(calls.lines().count(), 3, "{calls}");
+    assert_eq!(calls.lines().count(), 2, "{calls}");
     assert!(
         calls
             .lines()
             .all(|call| call.contains("BatchMode=yes") && call.contains(" fixture-host ")),
         "{calls}"
+    );
+}
+
+#[test]
+fn a_stalled_load_probe_does_not_overrun_the_wait_deadline() {
+    let sandbox = Sandbox::new("[heavy]\nbuild_host = 'fixture-host'\nremote_max_load = 48\n");
+    let path = path_with_stub(&stub_ssh_hang(&sandbox));
+    let started = Instant::now();
+    let output = sandbox
+        .command(&[
+            "heavy",
+            "run",
+            "--pool",
+            "remote",
+            "--wait",
+            "1s",
+            "--",
+            "touch",
+            "must-not-exist",
+        ])
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    let elapsed = started.elapsed();
+    code(&output, 1);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("timed out after 1s waiting for build host load")
+            && stderr.contains("ssh timed out"),
+        "{stderr}"
+    );
+    assert!(!sandbox.path("project/must-not-exist").exists());
+    assert_eq!(remote_pool(&sandbox.status())["held"], 0);
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "stalled probe overran --wait 1s: {elapsed:?}"
+    );
+}
+
+#[test]
+fn a_stalled_load_probe_does_not_delay_no_wait() {
+    let sandbox = Sandbox::new("[heavy]\nbuild_host = 'fixture-host'\nremote_max_load = 48\n");
+    let path = path_with_stub(&stub_ssh_hang(&sandbox));
+    let started = Instant::now();
+    let output = sandbox
+        .command(&[
+            "heavy",
+            "run",
+            "--pool",
+            "remote",
+            "--no-wait",
+            "--",
+            "touch",
+            "must-not-exist",
+        ])
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    let elapsed = started.elapsed();
+    code(&output, 1);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("timed out after 0s (--no-wait) waiting for build host load")
+            && stderr.contains("ssh timed out after 0s"),
+        "{stderr}"
+    );
+    assert!(!sandbox.path("project/must-not-exist").exists());
+    assert_eq!(remote_pool(&sandbox.status())["held"], 0);
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "stalled probe delayed --no-wait: {elapsed:?}"
     );
 }
 
