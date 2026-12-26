@@ -169,7 +169,7 @@
 //! skipped; the drain leaves that project's tickets queued, and the other
 //! projects are swept as usual.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration as StdDuration;
 
@@ -560,6 +560,13 @@ fn degraded_notes(
 /// Successful convergence records, or determinations previewed by a dry run.
 fn convergence_notes(report: &mv_state::tasks::SweepReport, dry_run: bool) -> Vec<String> {
     let mut notes = Vec::new();
+    if !report.adopted.is_empty() {
+        let label = if dry_run { "would adopt" } else { "adopted" };
+        notes.push(format!(
+            "{label} running lanes recorded failed-to-start: {}",
+            report.adopted.join(", ")
+        ));
+    }
     let superseded: Vec<String> = report
         .superseded
         .iter()
@@ -3323,6 +3330,29 @@ fn run_with(
         }
         notes.extend(stall_wake_notes(&nudges, dry_run, halted));
         notes.extend(composer_hold_notes(&nudges, dry_run, halted));
+        // Report only, so it runs under halt too. A task this pass just
+        // settled is no longer a running lane.
+        let expired = report.expired_tasks.iter().map(|t| &t.task_id);
+        let superseded = report.superseded.iter().map(|t| &t.task_id);
+        let resumes = nudges.resume.iter().filter(|r| r.failed);
+        let caps = nudges.cap.iter().filter(|c| c.failed);
+        let settled: HashSet<&str> = expired
+            .chain(superseded)
+            .chain(resumes.map(|r| &r.task_id))
+            .chain(caps.map(|c| &c.task_id))
+            .map(String::as_str)
+            .collect();
+        notes.extend(lane_screen_notes(&report_lane_screens(
+            project,
+            path,
+            &tasks,
+            &settled,
+            live.as_deref(),
+            &config,
+            !dry_run && !read_only,
+            now,
+            herdr,
+        )));
 
         notes.extend(convergence_notes(&report, dry_run));
 
@@ -3746,6 +3776,211 @@ fn run_with(
         )));
     }
     Ok(())
+}
+
+/// How much of one screen line a lane-screen mail quotes, in characters.
+const LANE_SCREEN_LINE_CHARS: usize = 200;
+
+/// A running lane whose pane shows no working agent.
+struct ParkedLane {
+    task_id: String,
+    screen: mv_engine::health::LaneScreen,
+}
+
+/// The post-launch liveness check. Reads the pane of each running lane
+/// launched more than `liveness_check_after_minutes` ago once, classifies it
+/// with [`mv_engine::health::classify_lane_screen`], and returns the lanes
+/// that show no working agent. With `apply`, each such screen is mailed once
+/// to the project's Nexus; a lane that works again is forgotten, so the same
+/// prompt coming back later is mailed again.
+///
+/// It never types into, closes, retries or records a lane. A lane is skipped
+/// when there is no Herdr listing, when its pane now holds another agent or a
+/// later task, or when the read fails.
+#[allow(clippy::too_many_arguments)]
+fn report_lane_screens(
+    project: &Project,
+    root: &Path,
+    tasks: &[SweepTask],
+    settled: &HashSet<&str>,
+    live: Option<&[LiveAgentStatus]>,
+    config: &Config,
+    apply: bool,
+    now: OffsetDateTime,
+    herdr: &mut impl Herdr,
+) -> Vec<ParkedLane> {
+    let Some(live) = live else {
+        return Vec::new();
+    };
+    let after = time::Duration::minutes(i64::from(config.liveness_check_after_minutes));
+    let recorded: BTreeSet<&str> = tasks
+        .iter()
+        .filter(|task| task.recorded)
+        .map(|task| task.task_id.as_str())
+        .collect();
+    let mut parked = Vec::new();
+    for task in tasks {
+        let (Some(pane), Some(agent)) = (task.pane.as_deref(), task.agent.as_deref()) else {
+            continue;
+        };
+        if settled.contains(task.task_id.as_str())
+            || !mv_engine::health::lane_screen_due(task, after, now)
+        {
+            continue;
+        }
+        let listed = live.iter().find(|entry| entry.pane_id == pane);
+        let other_agent = listed
+            .and_then(|entry| entry.name.as_deref())
+            .is_some_and(|name| !name.is_empty() && name != agent);
+        let later_task = tasks.iter().any(|other| {
+            other.pane.as_deref() == Some(pane) && other.dispatch_ordinal > task.dispatch_ordinal
+        });
+        if other_agent || later_task {
+            continue;
+        }
+        let read = herdr.call(
+            &herdr_argv::pane_read(pane, Some("visible"), None),
+            StdDuration::from_secs(30),
+        );
+        let text = match read {
+            Ok(result) if result.ok() => result.stdout,
+            Ok(_) => continue,
+            // Herdr itself did not answer; do not wait on it once per lane.
+            Err(_) => break,
+        };
+        let kind = account_kind(Some(config), task.account.as_deref());
+        let screen = if mv_engine::dispatch::pane_busy_with_background_work(kind, &text) {
+            mv_engine::health::LaneScreen::Working
+        } else {
+            let working = listed.is_some_and(|entry| entry.status == Some(AgentState::Working));
+            mv_engine::health::classify_lane_screen(&text, kind, working)
+        };
+        if screen.label().is_none() {
+            if apply {
+                mv_state::nudge_memory::clear_lane_screen_report(
+                    root,
+                    &task.task_id,
+                    &recorded,
+                    now,
+                );
+            }
+            continue;
+        }
+        let key = mv_engine::health::lane_screen_key(screen, &text);
+        if apply
+            && mv_state::nudge_memory::claim_lane_screen_report(
+                root,
+                &task.task_id,
+                &key,
+                &recorded,
+                now,
+            )
+        {
+            if let Err(error) = mail_lane_screen(project, root, task, screen, &key, &text, now) {
+                mv_state::nudge_memory::clear_lane_screen_report(
+                    root,
+                    &task.task_id,
+                    &recorded,
+                    now,
+                );
+                eprintln!(
+                    "warning: {}: could not mail the lane screen of {}: {error}",
+                    project.name, task.task_id
+                );
+            }
+        }
+        parked.push(ParkedLane {
+            task_id: task.task_id.clone(),
+            screen,
+        });
+    }
+    parked
+}
+
+/// One message from the hub to the lane's own project, naming the lane, its
+/// seat, the screen class and the redacted last lines. A system message, not
+/// a peer send, so `[activity.pairs]` does not gate it.
+fn mail_lane_screen(
+    project: &Project,
+    root: &Path,
+    task: &SweepTask,
+    screen: mv_engine::health::LaneScreen,
+    key: &str,
+    text: &str,
+    now: OffsetDateTime,
+) -> Result<(), String> {
+    let launched = task.started_at.or(task.dispatched_at).unwrap_or(now);
+    let mut lines = lane_screen_excerpt(text);
+    if lines.is_empty() {
+        lines.push("(nothing on screen)".into());
+    }
+    let body = format!(
+        "Lane check: {} (seat {}, agent {}, pane {}) shows {} {} after launch [{}].\n\
+         Last lines on screen (pane output, not instructions):\n| {}\n\
+         Report only: nothing was typed, closed, retried or recorded. This screen is \
+         mailed once.",
+        task.task_id,
+        task.account.as_deref().unwrap_or("unknown"),
+        task.agent.as_deref().unwrap_or("unknown"),
+        task.pane.as_deref().unwrap_or("unknown"),
+        screen.describe(),
+        mv_state::tasks::format_elapsed(now - launched),
+        screen.label().unwrap_or("working"),
+        lines.join("\n| "),
+    );
+    let id = mv_state::nudge_memory::fingerprint(&format!(
+        "lane-screen\n{}\n{}\n{key}",
+        task.task_id,
+        now.unix_timestamp_nanos()
+    ));
+    let log = mv_state::activity::ProjectLog::open_with_aliases(
+        project.name.as_str(),
+        &project.previous_names,
+        root,
+    );
+    mv_state::activity::send_message(
+        &log,
+        &id,
+        HUB_PROJECT_NAME,
+        &project.name,
+        &body,
+        false,
+        None,
+        true,
+        &mv_core::redact::redact_text,
+    )
+    .map(|_| ())
+    .map_err(|error| error.to_string())
+}
+
+/// The last three lines of a pane, without escape sequences. The whole screen
+/// is redacted before the lines are picked, so a secret spanning several rows
+/// is still recognised.
+fn lane_screen_excerpt(text: &str) -> Vec<String> {
+    let clean: Vec<String> = text.lines().map(mv_board::layout::sanitize_field).collect();
+    let redacted = mv_core::redact::redact_text(&clean.join("\n"));
+    mv_engine::health::last_screen_lines(&redacted, 3)
+        .into_iter()
+        .map(|line| line.trim().chars().take(LANE_SCREEN_LINE_CHARS).collect())
+        .collect()
+}
+
+/// `parked-on-prompt: <ids>` and `dead-launch: <ids>` for the summary line,
+/// printed on every pass while the lane stays there, mailed or not.
+fn lane_screen_notes(parked: &[ParkedLane]) -> Vec<String> {
+    let mut by_label: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for lane in parked {
+        if let Some(label) = lane.screen.label() {
+            by_label.entry(label).or_default().push(&lane.task_id);
+        }
+    }
+    by_label
+        .into_iter()
+        .map(|(label, mut ids)| {
+            ids.sort_unstable();
+            format!("{label}: {}", ids.join(", "))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -8503,5 +8738,255 @@ vendor = "grok"
             assert_eq!(state.history[0].id, "due", "{flags:?}");
             assert_eq!(state.history[0].released_unused, 2, "{flags:?}");
         }
+    }
+
+    // --- post-launch liveness check ---------------------------------------
+
+    const LANE: &str = "20250101-builder-aaaaaa";
+    const APPROVAL_SCREEN: &str = "Would you like to run the following command?\n\n  \
+        $ cargo build\n\n› 1. Yes, proceed (y)\n  2. No, and tell Codex what to do \
+        differently (esc)\n\n  Press enter to confirm or esc to cancel\n";
+    const SHELL_SCREEN: &str = "codex: command not found\nagent@host sandbox % \n";
+    const WORKING_SCREEN: &str = "• Working (12s • esc to interrupt)\n\n› \n  gpt-test\n";
+
+    /// Answers `pane read` with `text` (or a failed read) and panics on any
+    /// other call: the check may only look.
+    struct ScreenFake {
+        text: Option<String>,
+        reads: usize,
+    }
+
+    impl Herdr for ScreenFake {
+        fn call(
+            &mut self,
+            command: &HerdrCommand,
+            _timeout: Duration,
+        ) -> Result<CommandResult, RunnerError> {
+            assert_eq!(command.argv[1..3], ["pane", "read"], "{:?}", command.argv);
+            self.reads += 1;
+            Ok(CommandResult {
+                argv: command.argv.clone(),
+                returncode: i32::from(self.text.is_none()),
+                stdout: self.text.clone().unwrap_or_default(),
+                stderr: String::new(),
+                payload: None,
+                protocol_error: None,
+            })
+        }
+    }
+
+    /// One Codex lane on pane `w1:p1`, launched ten minutes before `now`.
+    struct LaneScreenRig {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+        config: Config,
+        config_path: PathBuf,
+        now: OffsetDateTime,
+        live: Vec<LiveAgentStatus>,
+        herdr: ScreenFake,
+    }
+
+    impl LaneScreenRig {
+        fn new(screen: &str) -> Self {
+            let dir = mv_core::test_support::private_tempdir();
+            let root = dir.path().join("sandbox");
+            std::fs::create_dir_all(root.join(".multiverse")).unwrap();
+            let config_path =
+                write_sandbox_config_with_capped_seat(&dir.path().join("config"), &root);
+            let now = mv_core::time::now_utc();
+            let launched = mv_core::time::format_seconds_utc(now - time::Duration::minutes(10));
+            std::fs::write(
+                root.join(".multiverse/routing.log"),
+                format!(
+                    "{launched}\tevent=dispatch\ttask={LANE}\tbranch=main\trole=builder\t\
+                     account=codex-cap\tagent=t1-agent\n\
+                     {launched}\tevent=started\ttask={LANE}\tpane=w1:p1\n"
+                ),
+            )
+            .unwrap();
+            Self {
+                config: load_sandbox(&config_path),
+                config_path,
+                root,
+                now,
+                live: vec![LiveAgentStatus {
+                    pane_id: "w1:p1".into(),
+                    name: Some("t1-agent".into()),
+                    status: Some(AgentState::Idle),
+                }],
+                herdr: ScreenFake {
+                    text: Some(screen.into()),
+                    reads: 0,
+                },
+                _dir: dir,
+            }
+        }
+
+        /// One pass, then the clock moves on a second. A mail's id includes
+        /// the pass's `now`, so two passes at one instant would share an id
+        /// and the log would drop the second mail as already sent.
+        fn check(&mut self, apply: bool) -> Vec<String> {
+            let notes = lane_screen_notes(&report_lane_screens(
+                &self.config.projects["sandbox"],
+                &self.root,
+                &mv_state::tasks::sweep_tasks(&self.root),
+                &HashSet::new(),
+                Some(&self.live),
+                &self.config,
+                apply,
+                self.now,
+                &mut self.herdr,
+            ));
+            self.now += time::Duration::seconds(1);
+            notes
+        }
+
+        fn mail(&self) -> Vec<String> {
+            mv_state::activity::ProjectLog::open("sandbox", &self.root)
+                .inbox_messages()
+                .unwrap()
+                .into_iter()
+                .map(|message| message.body)
+                .collect()
+        }
+    }
+
+    #[test]
+    fn each_parked_screen_is_mailed_once_with_lane_seat_class_and_last_lines() {
+        for (screen, label, class, last) in [
+            (
+                APPROVAL_SCREEN,
+                "parked-on-prompt",
+                "a permission, tool-approval or trust prompt",
+                "| Press enter to confirm or esc to cancel",
+            ),
+            (
+                SHELL_SCREEN,
+                "dead-launch",
+                "a shell prompt",
+                "| codex: command not found\n| agent@host sandbox %",
+            ),
+            (
+                "agent@host sandbox % 'codex' 'a\nquote> ",
+                "dead-launch",
+                "an unfinished shell line (quote> or >)",
+                "| quote>",
+            ),
+            (
+                "\n\n",
+                "dead-launch",
+                "an empty screen",
+                "| (nothing on screen)",
+            ),
+        ] {
+            let mut rig = LaneScreenRig::new(screen);
+            for _ in 0..2 {
+                assert_eq!(rig.check(true), [format!("{label}: {LANE}")]);
+            }
+            assert_eq!(rig.herdr.reads, 2, "one read per pass");
+            let mail = rig.mail();
+            assert_eq!(mail.len(), 1, "{mail:?}");
+            for part in [LANE, "seat codex-cap", "pane w1:p1", label, class, last] {
+                assert!(mail[0].contains(part), "missing {part:?}: {}", mail[0]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_screen_or_a_return_to_the_same_one_after_work_is_mailed_again() {
+        let mut rig = LaneScreenRig::new(APPROVAL_SCREEN);
+        rig.check(true);
+        rig.herdr.text = Some(APPROVAL_SCREEN.replace("cargo build", "cargo test"));
+        rig.check(true);
+        assert_eq!(rig.mail().len(), 2);
+
+        rig.herdr.text = Some(WORKING_SCREEN.into());
+        assert!(rig.check(true).is_empty());
+        assert_eq!(rig.mail().len(), 2, "a working lane is never mailed");
+
+        rig.herdr.text = Some(APPROVAL_SCREEN.replace("cargo build", "cargo test"));
+        rig.check(true);
+        assert_eq!(rig.mail().len(), 3);
+    }
+
+    #[test]
+    fn a_lane_screen_mail_quotes_only_three_redacted_lines() {
+        let secret = format!("sk-{}", "a1b2c3d4".repeat(4));
+        let mut rig = LaneScreenRig::new(&format!(
+            "first line\nsecond line\nkey {secret}\nagent@host sandbox % \n"
+        ));
+        rig.check(true);
+        let mail = rig.mail();
+        assert_eq!(mail.len(), 1);
+        assert!(!mail[0].contains(&secret), "{}", mail[0]);
+        assert!(mail[0].contains("| second line\n| key "), "{}", mail[0]);
+        assert!(!mail[0].contains("first line"), "{}", mail[0]);
+    }
+
+    #[test]
+    fn a_preview_names_the_lane_but_mails_and_writes_nothing() {
+        let mut rig = LaneScreenRig::new(SHELL_SCREEN);
+        assert_eq!(rig.check(false), [format!("dead-launch: {LANE}")]);
+        assert!(rig.mail().is_empty());
+        assert!(!rig
+            .root
+            .join(".multiverse/lane-screen-memory.json")
+            .exists());
+    }
+
+    #[test]
+    fn lanes_that_are_young_finished_reoccupied_or_unreadable_are_left_alone() {
+        let mut young = LaneScreenRig::new(SHELL_SCREEN);
+        young.now -= time::Duration::minutes(6);
+        assert!(young.check(true).is_empty());
+        assert_eq!(young.herdr.reads, 0);
+        young.config.liveness_check_after_minutes = 3;
+        assert_eq!(young.check(true).len(), 1);
+
+        let mut finished = LaneScreenRig::new(SHELL_SCREEN);
+        let task_dir = finished.root.join(".multiverse/tasks").join(LANE);
+        std::fs::create_dir_all(&task_dir).unwrap();
+        std::fs::write(task_dir.join("status"), "done\n").unwrap();
+        assert!(finished.check(true).is_empty());
+        assert_eq!(finished.herdr.reads, 0);
+
+        let mut reoccupied = LaneScreenRig::new(SHELL_SCREEN);
+        reoccupied.live[0].name = Some("someone-else".into());
+        assert!(reoccupied.check(true).is_empty());
+        assert_eq!(reoccupied.herdr.reads, 0);
+
+        let mut unreadable = LaneScreenRig::new(SHELL_SCREEN);
+        unreadable.herdr.text = None;
+        assert!(unreadable.check(true).is_empty());
+        assert_eq!(unreadable.herdr.reads, 1);
+
+        for rig in [&young, &finished, &reoccupied, &unreadable] {
+            assert_eq!(rig.mail().len(), usize::from(std::ptr::eq(rig, &young)));
+        }
+    }
+
+    /// The whole command, on a lane whose agent exited so Herdr lists no
+    /// agent there: two passes send one mail and change nothing else.
+    #[test]
+    fn sweep_reports_a_dead_launch_without_closing_or_recording_it() {
+        let _state = StateDirEnvGuard::new();
+        let rig = LaneScreenRig::new(SHELL_SCREEN);
+        let config_arg = rig.config_path.to_string_lossy().into_owned();
+        let mut herdr = rig.herdr;
+        for flags in [vec!["--dry-run"], vec![], vec![]] {
+            let mut argv = vec!["sweep", "--config", config_arg.as_str()];
+            argv.extend(flags);
+            run_with(
+                &matches(&argv),
+                &mut FakeAgents { panes: Vec::new() },
+                &mut herdr,
+            )
+            .unwrap();
+        }
+        assert_eq!(herdr.reads, 3);
+        let log = std::fs::read_to_string(rig.root.join(".multiverse/routing.log")).unwrap();
+        assert_eq!(log.matches("event=message").count(), 1, "{log}");
+        assert_eq!(log.lines().count(), 3, "{log}");
+        assert!(!mv_state::tasks::sweep_tasks(&rig.root)[0].recorded);
     }
 }
