@@ -82,9 +82,11 @@ case "\$1" in
 esac
 EOF
 chmod 0755 "$dest/multiverse"
-# Distinct mtimes so prune can rank this checkout newest.
-stamp=$((1000000000 + n * 10))
-touch -t "$(date -u -r "$stamp" '+%Y%m%d%H%M.%S' 2>/dev/null || date -u -d "@$stamp" '+%Y%m%d%H%M.%S')" "$dest/multiverse" 2>/dev/null || true
+# Distinct mtimes so prune can rank this checkout newest, unless the test
+# pins one (a release binary keeps its build time, so a rollback is older).
+stamp=${FAKE_HERDR_STAMP:-$((1000000000 + n * 10))}
+TZ=UTC0 touch -t "$(date -u -r "$stamp" '+%Y%m%d%H%M.%S' 2>/dev/null || date -u -d "@$stamp" '+%Y%m%d%H%M.%S')" "$dest/multiverse" 2>/dev/null || true
+printf '%s\n' "$version" > "$FAKE_HERDR_DIR/installed-version"
 printf 'fake-herdr: installed %s at %s\n' "$version" "$dest/multiverse"
 '''
 
@@ -308,6 +310,38 @@ class InstallLocalTests(unittest.TestCase):
         self.assertNotIn("removed ", result.stdout)
         self.assertEqual([p.name for p in self.link_dir.iterdir()], ["multiverse"])
 
+    def test_failed_upgrade_then_retry_old_version_repairs_herdr(self):
+        args = ["--link", str(self.link), "1.2.2"]
+        self.run_script(args)
+        old = self.link.resolve()
+        installed_version = self.herdr_dir / "installed-version"
+        self.assertEqual(installed_version.read_text().strip(), "1.2.2")
+
+        failed = self.run_script(
+            ["--link", str(self.link), "1.2.3"],
+            check=False,
+            extra_env={"FAKE_MV_REFRESH_EXIT": "7"},
+        )
+        self.assertEqual(failed.returncode, 1)
+        self.assertIn("timer refresh failed (exit 7)", failed.stderr)
+        self.assert_linked(old, "1.2.2")
+        self.assertEqual(installed_version.read_text().strip(), "1.2.3")
+
+        # The restored link alone does not mean Herdr was rolled back. Keep
+        # the old binary's mtime older than the failed upgrade, as in a release.
+        self.run_script(args, extra_env={"FAKE_HERDR_STAMP": "1000000010"})
+        self.assertEqual(installed_version.read_text().strip(), "1.2.2")
+        self.assertEqual(len(self.herdr_calls()), 3)
+        self.assertIn("--ref v1.2.2 --yes", self.herdr_calls()[-1])
+        fresh = self.install_root / "multiverse-plugin/install-3/checkout/bin/multiverse"
+        self.assert_linked(fresh, "1.2.2")
+        self.assertEqual(self.refresh_calls(), 4)
+
+        self.run_script(args)
+        self.assertEqual(len(self.herdr_calls()), 3)
+        self.assertEqual(self.refresh_calls(), 4)
+        self.assert_linked(fresh, "1.2.2")
+
     def test_rollback_restores_relative_link_when_its_refresh_fails_too(self):
         old = self.plant_install("old-a", "0.1.0", 1_000_000_000, refresh_exit=5)
         relative = os.path.relpath(old, self.link_dir)
@@ -438,6 +472,83 @@ class InstallLocalTests(unittest.TestCase):
             subprocess.check_output([str(self.link), "--version"], text=True).strip(),
             "multiverse 1.2.4",
         )
+
+    def assert_linked(self, bin_path, version):
+        self.assertEqual(os.path.realpath(self.link), os.path.realpath(bin_path))
+        self.assertEqual(
+            subprocess.check_output([str(self.link), "--version"], text=True).strip(),
+            f"multiverse {version}",
+        )
+
+    def test_rollback_to_older_version_with_older_mtime(self):
+        self.plant_install("old-a", "0.1.81", 1_000_000_100)
+        current = self.plant_install("current", "0.1.83", 1_000_000_300)
+        self.link.symlink_to(current)
+        args = ["--link", str(self.link), "0.1.82"]
+        result = self.run_script(args, extra_env={"FAKE_HERDR_STAMP": "1000000200"})
+        self.assertIn("installed 0.1.82 -> " + str(self.link), result.stdout.splitlines())
+        self.assertEqual(len(self.herdr_calls()), 1)
+        fresh = self.install_root / "multiverse-plugin/install-1/checkout/bin/multiverse"
+        self.assertLess(fresh.stat().st_mtime, current.stat().st_mtime)
+        self.assert_linked(fresh, "0.1.82")
+        # Both the version just installed and the one linked before survive.
+        self.assertEqual(
+            [path.name for path in self.install_dirs()], ["current", "install-1"]
+        )
+        # The newer 0.1.83 on disk must not undo the no-op on a re-run.
+        again = self.run_script(args)
+        self.assertIn("installed 0.1.82 -> " + str(self.link), again.stdout.splitlines())
+        self.assertEqual(len(self.herdr_calls()), 1)
+        self.assertEqual(self.refresh_calls(), 1)
+        self.assert_linked(fresh, "0.1.82")
+
+    def test_rollback_prefers_the_new_install_over_a_kept_copy(self):
+        # Both 0.1.82 copies carry the same mtime, and "a-kept" sorts first.
+        self.plant_install("a-kept", "0.1.82", 1_000_000_200)
+        current = self.plant_install("current", "0.1.83", 1_000_000_300)
+        self.link.symlink_to(current)
+        self.run_script(
+            ["--link", str(self.link), "0.1.82"],
+            extra_env={"FAKE_HERDR_STAMP": "1000000200"},
+        )
+        self.assertEqual(len(self.herdr_calls()), 1)
+        fresh = self.install_root / "multiverse-plugin/install-1/checkout/bin/multiverse"
+        self.assert_linked(fresh, "0.1.82")
+        self.assertEqual(
+            [path.name for path in self.install_dirs()], ["current", "install-1"]
+        )
+
+    def test_upgrade_links_new_version_and_keeps_previous(self):
+        self.plant_install("old-a", "0.1.82", 1_000_000_100)
+        current = self.plant_install("current", "0.1.83", 1_000_000_200)
+        self.link.symlink_to(current)
+        self.run_script(
+            ["--link", str(self.link), "0.1.84"],
+            extra_env={"FAKE_HERDR_STAMP": "1000000300"},
+        )
+        fresh = self.install_root / "multiverse-plugin/install-1/checkout/bin/multiverse"
+        self.assert_linked(fresh, "0.1.84")
+        self.assertEqual(
+            [path.name for path in self.install_dirs()], ["current", "install-1"]
+        )
+
+    def test_rollback_with_no_matching_install_fails_without_relinking(self):
+        self.plant_install("old-a", "0.1.81", 1_000_000_100)
+        current = self.plant_install("current", "0.1.83", 1_000_000_300)
+        self.link.symlink_to(current)
+        inode_before = self.link.lstat().st_ino
+        # 0.1.8 is a prefix of every version here: only an exact match counts.
+        result = self.run_script(
+            ["--link", str(self.link), "0.1.8"],
+            check=False,
+            extra_env={"FAKE_HERDR_STAMP": "1000000200", "FAKE_HERDR_VERSION": "0.1.80"},
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("expected 'multiverse 0.1.8'", result.stderr)
+        self.assertEqual(os.readlink(self.link), str(current))
+        self.assertEqual(self.link.lstat().st_ino, inode_before)
+        self.assertEqual(self.refresh_calls(), 0)
+        self.assertEqual(len(self.install_dirs()), 3)
 
     def test_replaces_existing_symlink(self):
         pinned = self.plant_install("pinned", "0.0.1", 1_000_000_000)

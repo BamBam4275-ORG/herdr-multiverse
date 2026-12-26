@@ -37,6 +37,11 @@
 //! already fetched for the table is reused (`CachedAgents`); this command
 //! does not make a second `agent list` call. Panes are not closed and
 //! stale AWAITING tasks are not expired here.
+//!
+//! The dispatch-health line ([`DispatchHealth`]) counts failed starts and
+//! `-N` retries recorded in the last 24 hours, by seat, from the same one
+//! read of each project's routing log. It is a report only: nothing about
+//! admission, retry, or queueing reads it.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -50,6 +55,7 @@ use super::board_data::{parse_herdr_listing, HerdrListing, NeedsCwd};
 use super::doctor::{project_path, resolve_config_path, state_dir_from_config};
 use super::{herdr_command, run_herdr};
 use crate::exit::Failure;
+use mv_state::index::{IndexedRecord, Selector};
 use mv_state::tasks::{AgentPanes, ReconcileRequest};
 
 // --- Herdr access -----------------------------------------------------
@@ -936,6 +942,8 @@ struct WorkersReport {
     placement: Option<PlacementReport>,
     /// Short GitHub freshness label per project, from the cache only.
     github: BTreeMap<String, String>,
+    /// Failed starts and retries over [`HEALTH_WINDOW`], fleet-wide.
+    dispatch_health: DispatchHealth,
 }
 
 /// `workers`' seat-cap and own-queue sections (card `20261207-b-540d0a`).
@@ -1147,24 +1155,239 @@ struct ProjectHistory<'c> {
     project: &'c Project,
     root: &'c Path,
     tasks: Vec<mv_state::tasks::SweepTask>,
+    health: DispatchHealth,
+}
+
+/// What one read of a project's routing log yields: the folded tasks, and
+/// the dispatch-health counts taken from the raw records, which the fold
+/// does not keep (a later `supersede` or re-dispatch replaces an outcome).
+#[derive(Default)]
+struct HistoryFold {
+    tasks: Vec<mv_state::tasks::SweepTask>,
+    health: DispatchHealth,
+}
+
+/// The production history loader. Like `mv_state::tasks::sweep_tasks`, an
+/// unreadable log yields no tasks, but it is counted in
+/// [`DispatchHealth::unreadable_logs`] so the health line never passes a
+/// log it could not read off as a clean one.
+fn load_history(root: &Path) -> HistoryFold {
+    let Ok((_, snapshot)) = mv_state::log::read_history_for_root(root) else {
+        return HistoryFold {
+            tasks: Vec::new(),
+            health: DispatchHealth {
+                unreadable_logs: u32::from(root.is_dir()),
+                ..Default::default()
+            },
+        };
+    };
+    let records = snapshot.records(Selector::Tasks);
+    HistoryFold {
+        tasks: mv_state::tasks::sweep_tasks_from(root, &records),
+        health: DispatchHealth::from_records(&records, mv_core::time::now_utc()),
+    }
 }
 
 fn load_project_histories<'c>(
     config: &'c Config,
-    load: &mut impl FnMut(&Path) -> Vec<mv_state::tasks::SweepTask>,
+    load: &mut impl FnMut(&Path) -> HistoryFold,
 ) -> Vec<ProjectHistory<'c>> {
     config
         .projects
         .values()
         .filter_map(|project| {
             let root = project_path(project)?;
+            let HistoryFold { tasks, health } = load(root);
             Some(ProjectHistory {
                 project,
                 root,
-                tasks: load(root),
+                tasks,
+                health,
             })
         })
         .collect()
+}
+
+/// How far back the dispatch-health line looks.
+const HEALTH_WINDOW: time::Duration = time::Duration::hours(24);
+
+/// Seat shown for a failed start whose log has no dispatch record naming
+/// one.
+const UNKNOWN_SEAT: &str = "unknown";
+
+/// One seat's dispatch-health counts. Each lane counts once per column.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SeatHealth {
+    /// Lanes with a `state=failed-to-start` result record.
+    failed_to_start: u32,
+    /// Lanes dispatched under a `-N` task id ([`is_retry_id`]).
+    retries: u32,
+}
+
+/// Failed starts and retries recorded within [`HEALTH_WINDOW`], by seat.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct DispatchHealth {
+    /// Whether the window holds any dispatch or failed start. A quiet
+    /// window prints no text line, so output without recent history reads
+    /// as it always has.
+    active: bool,
+    /// Only seats with a nonzero count, named as the log recorded them.
+    seats: BTreeMap<String, SeatHealth>,
+    /// Project logs that exist but could not be read.
+    unreadable_logs: u32,
+}
+
+impl DispatchHealth {
+    /// Counts one project's records. Each record is placed by its own
+    /// timestamp, so a lane dispatched before the window whose start
+    /// failed inside it still counts. A failed start stays counted when a
+    /// later record corrects that lane's outcome. Damaged records and
+    /// unreadable timestamps are skipped, as every history fold does.
+    fn from_records(records: &[IndexedRecord], now: time::OffsetDateTime) -> Self {
+        let mut health = Self::default();
+        let mut seat_of: HashMap<String, String> = HashMap::new();
+        let mut failed: HashSet<String> = HashSet::new();
+        let mut retried: HashSet<String> = HashSet::new();
+        for record in records {
+            if !matches!(record.entry.event.as_str(), "dispatch" | "result") {
+                continue;
+            }
+            let Ok(parsed) = record.parse() else {
+                continue;
+            };
+            let Some(task) = parsed.fields.get("task") else {
+                continue;
+            };
+            let recent = mv_core::time::parse_flexible(&parsed.when)
+                .is_ok_and(|when| now - when <= HEALTH_WINDOW);
+            if parsed.event() == "dispatch" {
+                let seat = parsed
+                    .fields
+                    .get("account")
+                    .filter(|seat| !seat.is_empty())
+                    .map_or(UNKNOWN_SEAT, String::as_str);
+                seat_of.insert(task.clone(), seat.to_owned());
+                if recent {
+                    health.active = true;
+                    if is_retry_id(task) && retried.insert(task.clone()) {
+                        health.seats.entry(seat.to_owned()).or_default().retries += 1;
+                    }
+                }
+            } else if recent
+                && parsed
+                    .fields
+                    .get("state")
+                    .is_some_and(|state| state == "failed-to-start")
+            {
+                health.active = true;
+                if failed.insert(task.clone()) {
+                    let seat = seat_of.get(task).map_or(UNKNOWN_SEAT, String::as_str);
+                    health
+                        .seats
+                        .entry(seat.to_owned())
+                        .or_default()
+                        .failed_to_start += 1;
+                }
+            }
+        }
+        health
+    }
+
+    /// Sums every project's counts. Config loading refuses two projects
+    /// that resolve to one path, so no log is summed twice.
+    fn fleet(histories: &[ProjectHistory<'_>]) -> Self {
+        let mut fleet = Self::default();
+        for entry in histories {
+            fleet.active |= entry.health.active;
+            fleet.unreadable_logs += entry.health.unreadable_logs;
+            for (seat, counts) in &entry.health.seats {
+                let total = fleet.seats.entry(seat.clone()).or_default();
+                total.failed_to_start += counts.failed_to_start;
+                total.retries += counts.retries;
+            }
+        }
+        fleet
+    }
+
+    /// The text line, or `None` when the window is quiet and every log
+    /// was readable.
+    fn text_line(&self) -> Option<String> {
+        if !self.active && self.unreadable_logs == 0 {
+            return None;
+        }
+        let column = |label: &str, count: fn(&SeatHealth) -> u32| {
+            let total: u32 = self.seats.values().map(count).sum();
+            let by_seat: Vec<String> = self
+                .seats
+                .iter()
+                .filter(|(_, counts)| count(counts) > 0)
+                .map(|(seat, counts)| format!("{seat} {}", count(counts)))
+                .collect();
+            if by_seat.is_empty() {
+                format!("{label} {total}")
+            } else {
+                format!("{label} {total} ({})", by_seat.join(", "))
+            }
+        };
+        let mut line = format!(
+            "dispatch health (last {} h): {}; {}",
+            HEALTH_WINDOW.whole_hours(),
+            column("failed to start", |counts| counts.failed_to_start),
+            column("retries", |counts| counts.retries),
+        );
+        if self.unreadable_logs > 0 {
+            line.push_str(&format!(
+                "; {} project log(s) unreadable",
+                self.unreadable_logs
+            ));
+        }
+        Some(line)
+    }
+
+    /// The `dispatch_health` value in `--json`, always present there.
+    fn json(&self) -> String {
+        let seats: Vec<String> = self
+            .seats
+            .iter()
+            .map(|(seat, counts)| {
+                format!(
+                    "{{\"failed_to_start\": {}, \"name\": {}, \"retries\": {}}}",
+                    counts.failed_to_start,
+                    json_escape(seat),
+                    counts.retries
+                )
+            })
+            .collect();
+        format!(
+            "{{\"failed_to_start\": {}, \"retries\": {}, \"seats\": [{}], \"unreadable_logs\": {}, \"window_hours\": {}}}",
+            self.seats
+                .values()
+                .map(|counts| counts.failed_to_start)
+                .sum::<u32>(),
+            self.seats.values().map(|counts| counts.retries).sum::<u32>(),
+            seats.join(", "),
+            self.unreadable_logs,
+            HEALTH_WINDOW.whole_hours()
+        )
+    }
+}
+
+/// Whether `task_id` is a `<base>-N` id minted because `<base>` was already
+/// taken: `N` is 2 to 99, the range dispatch tries, and `<base>` ends in the
+/// usual six-hex digest. The digest check keeps an all-digit digest
+/// (`...-builder-123456`) from reading as a suffix.
+fn is_retry_id(task_id: &str) -> bool {
+    let Some((base, suffix)) = task_id.rsplit_once('-') else {
+        return false;
+    };
+    let numbered = matches!(
+        suffix.as_bytes(),
+        [b'2'..=b'9'] | [b'1'..=b'9', b'0'..=b'9']
+    );
+    numbered
+        && base.rsplit_once('-').is_some_and(|(_, digest)| {
+            digest.len() == 6 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
 }
 
 /// Builds the full `workers` report. Takes already-fetched live agents
@@ -1189,7 +1412,7 @@ fn build_report(
     stalled_panes: &HashSet<String>,
     pane_texts: &HashMap<String, Option<String>>,
 ) -> WorkersReport {
-    let histories = load_project_histories(config, &mut mv_state::tasks::sweep_tasks);
+    let histories = load_project_histories(config, &mut load_history);
     build_report_with_histories(config, agents, stalled_panes, pane_texts, &histories)
 }
 
@@ -1409,6 +1632,7 @@ fn build_report_with_histories(
         grants: GrantReservations::default(),
         placement: None,
         github: BTreeMap::new(),
+        dispatch_health: DispatchHealth::fleet(histories),
     }
 }
 
@@ -1417,7 +1641,8 @@ fn build_report_with_histories(
 /// a blank line, then the four `workers`/`seats`/`projects`/`nexus
 /// sessions` summary lines, each number a bare `?` for "unknown" (Herdr
 /// unreachable) — never the `--json` renderer's `null`. Active grants append
-/// a separate section, leaving the historical output unchanged when absent.
+/// a separate section, leaving the historical output unchanged when absent;
+/// so does the dispatch-health line after `nexus sessions`.
 fn render_text(report: &WorkersReport) -> String {
     let mut sections = Vec::new();
     if let Some(rows) = &report.rows {
@@ -1483,11 +1708,16 @@ fn render_text(report: &WorkersReport) -> String {
             .map_or("?".to_string(), |n| n.to_string())
     );
 
-    sections.push(format!(
+    let mut summary = format!(
         "{worker_line}\n{}\n{}\n{orchestrator_line}",
         mv_board::layout::sanitize_field(&seat_line),
         mv_board::layout::sanitize_field(&project_line),
-    ));
+    );
+    if let Some(line) = report.dispatch_health.text_line() {
+        summary.push('\n');
+        summary.push_str(&mv_board::layout::sanitize_field(&line));
+    }
+    sections.push(summary);
     if let Some(placement) = &report.placement {
         let lines = placement_lines(placement);
         if !lines.is_empty() {
@@ -1644,7 +1874,8 @@ fn render_json(report: &WorkersReport, halt: &mv_state::halt::HaltState) -> Stri
         .map(placement_json)
         .unwrap_or_default();
     format!(
-        "{{\"grants\": {}, \"halted\": {halted}, \"max_concurrent\": {}, \"nexus_sessions\": {}{own_queues}{project_seat_caps}, \"projects\": [{}]{seat_caps}, \"seats\": [{}], \"worker_count\": {}, \"workers\": {workers}}}",
+        "{{\"dispatch_health\": {}, \"grants\": {}, \"halted\": {halted}, \"max_concurrent\": {}, \"nexus_sessions\": {}{own_queues}{project_seat_caps}, \"projects\": [{}]{seat_caps}, \"seats\": [{}], \"worker_count\": {}, \"workers\": {workers}}}",
+        report.dispatch_health.json(),
         report.grants.json(),
         report.max_concurrent,
         json_opt_u32(report.orchestrator_count),
@@ -1802,12 +2033,12 @@ struct WorkersOutputRequest<'a> {
 
 /// Executes the post-Herdr `workers` pipeline (optional auto-reconcile,
 /// report construction, `last_activity` for `--json`, and plain-text
-/// unrecorded-outcomes note) from one `load_history` fold per project.
+/// unrecorded-outcomes note) from one `load` call per project.
 fn render_output_with_loader(
     req: WorkersOutputRequest<'_>,
-    load_history: &mut impl FnMut(&Path) -> Vec<mv_state::tasks::SweepTask>,
+    load: &mut impl FnMut(&Path) -> HistoryFold,
 ) -> String {
-    let mut histories = load_project_histories(req.config, load_history);
+    let mut histories = load_project_histories(req.config, load);
     if !req.read_only {
         auto_reconcile_unrecorded(req.config, req.agents, &mut histories);
     }
@@ -1899,7 +2130,7 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
             json: args.get_flag("json"),
             ascii: mv_board::layout::ascii_requested(),
         },
-        &mut mv_state::tasks::sweep_tasks,
+        &mut load_history,
     );
     println!("{output}");
     Ok(())
@@ -3822,7 +4053,7 @@ nexus sessions ? (excluded from workers; they do not count against max_concurren
                 json: false,
                 ascii: false,
             },
-            &mut mv_state::tasks::sweep_tasks,
+            &mut load_history,
         )
     }
 
@@ -3841,7 +4072,7 @@ nexus sessions ? (excluded from workers; they do not count against max_concurren
             !output.contains("needs --reconcile"),
             "auto-reconcile must clear the unrecorded note: {output}"
         );
-        let fresh = load_project_histories(&config, &mut mv_state::tasks::sweep_tasks);
+        let fresh = load_project_histories(&config, &mut load_history);
         assert_eq!(remaining_unrecorded(&fresh), 0);
     }
 
@@ -4028,6 +4259,7 @@ nexus sessions ? (excluded from workers; they do not count against max_concurren
             grants: GrantReservations::default(),
             placement: None,
             github: BTreeMap::new(),
+            dispatch_health: DispatchHealth::default(),
         };
         fill_last_activity(&mut report);
         let halt = mv_state::halt::HaltState {
@@ -4113,6 +4345,7 @@ nexus sessions ? (excluded from workers; they do not count against max_concurren
                 grants: GrantReservations::default(),
                 placement: None,
                 github,
+                dispatch_health: DispatchHealth::default(),
             };
             let text = render_text(&report);
             assert!(
@@ -4133,6 +4366,7 @@ nexus sessions ? (excluded from workers; they do not count against max_concurren
             grants: GrantReservations::default(),
             placement: None,
             github: BTreeMap::new(),
+            dispatch_health: DispatchHealth::default(),
         };
         let text = render_text(&report);
         assert!(text.contains("sandbox 0 open, ceiling 3"), "{text}");
@@ -4302,7 +4536,7 @@ nexus sessions ? (excluded from workers; they do not count against max_concurren
             },
             &mut |root| {
                 *counts.entry(root.to_path_buf()).or_default() += 1;
-                mv_state::tasks::sweep_tasks(root)
+                load_history(root)
             },
         );
         (output, counts)
@@ -4466,7 +4700,7 @@ nexus sessions ? (excluded from workers; they do not count against max_concurren
             },
             &mut |root| {
                 *counts.entry(root.to_path_buf()).or_default() += 1;
-                if root == alpha_root {
+                let tasks = if root == alpha_root {
                     vec![mv_state::tasks::SweepTask {
                         task_id: alpha_task.into(),
                         branch: String::new(),
@@ -4533,6 +4767,10 @@ nexus sessions ? (excluded from workers; they do not count against max_concurren
                     ]
                 } else {
                     Vec::new()
+                };
+                HistoryFold {
+                    tasks,
+                    ..Default::default()
                 }
             },
         );
@@ -4576,6 +4814,214 @@ nexus sessions ? (excluded from workers; they do not count against max_concurren
             output.contains("1 unrecorded outcome(s), needs --reconcile"),
             "{output}"
         );
+    }
+
+    // --- dispatch health (task 20261225-builder-ebcfb7) -------------------
+
+    /// One routing-log line stamped `hours` before now.
+    fn health_line(hours: i64, rest: &str) -> String {
+        let when = mv_core::time::format_seconds_utc(
+            mv_core::time::now_utc() - time::Duration::hours(hours),
+        );
+        format!("{when}\t{rest}\n")
+    }
+
+    fn health_dispatch(hours: i64, task: &str, seat: &str) -> String {
+        health_line(
+            hours,
+            &format!("event=dispatch\ttask={task}\tproject=p\trole=builder\taccount={seat}\tagent=p-buil-x"),
+        )
+    }
+
+    fn health_result(hours: i64, task: &str, status: &str, state: &str) -> String {
+        health_line(
+            hours,
+            &format!("event=result\ttask={task}\tstatus={status}\tstate={state}\trevisions=0"),
+        )
+    }
+
+    fn write_routing_log(root: &Path, lines: &[String]) {
+        mv_core::test_support::private_dir_all(root.join(".multiverse")).unwrap();
+        std::fs::write(root.join(".multiverse/routing.log"), lines.concat()).unwrap();
+    }
+
+    /// `alpha`: one failed grok start and its `-2` retry; a claude lane
+    /// that failed in the window but was dispatched before it; a lane-setup
+    /// failure and a plain failure, neither a failed start; an all-digit
+    /// digest, not a retry; and a failure and retry older than the window.
+    /// `bravo`: one failed grok start later superseded, plus a `-3` retry.
+    fn seed_health_logs(alpha: &Path, bravo: &Path) {
+        write_routing_log(
+            alpha,
+            &[
+                health_dispatch(50, "20261223-builder-0ld001", "grok"),
+                health_dispatch(49, "20261223-builder-aa0001", "grok"),
+                health_result(49, "20261223-builder-aa0001", "failed", "failed-to-start"),
+                health_dispatch(48, "20261223-builder-aa0001-2", "grok"),
+                health_dispatch(25, "20261224-builder-aa0002", "claude"),
+                health_result(23, "20261224-builder-aa0002", "failed", "failed-to-start"),
+                health_dispatch(5, "20261225-builder-aa0003", "grok"),
+                health_result(5, "20261225-builder-aa0003", "failed", "failed-to-start"),
+                health_dispatch(4, "20261225-builder-aa0003-2", "grok"),
+                health_result(3, "20261225-builder-aa0003-2", "done", "done"),
+                health_dispatch(3, "20261225-builder-aa0004", "claude"),
+                health_result(3, "20261225-builder-aa0004", "failed", "lane-setup-failed"),
+                health_dispatch(2, "20261225-builder-123456", "claude"),
+                health_result(1, "20261225-builder-123456", "failed", "failed"),
+            ],
+        );
+        write_routing_log(
+            bravo,
+            &[
+                health_dispatch(6, "20261225-builder-bb0001", "grok"),
+                health_result(6, "20261225-builder-bb0001", "failed", "failed-to-start"),
+                health_line(
+                    5,
+                    "event=supersede\ttask=20261225-builder-bb0001\tstatus=done\tstate=superseded-merged\trevisions=0",
+                ),
+                health_dispatch(2, "20261225-scout-bb0002-3", "claude"),
+            ],
+        );
+    }
+
+    #[test]
+    fn dispatch_health_counts_the_last_day_across_the_fleet_by_seat() {
+        let alpha = mv_core::test_support::private_tempdir();
+        let bravo = mv_core::test_support::private_tempdir();
+        let charlie = mv_core::test_support::private_tempdir();
+        seed_health_logs(alpha.path(), bravo.path());
+        let config = three_project_config(alpha.path(), bravo.path(), charlie.path());
+
+        let (text, _) = run_counted(&config, Some(&[]), true, false);
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|line| line.starts_with("dispatch health"))
+            .collect();
+        assert_eq!(
+            lines,
+            ["dispatch health (last 24 h): failed to start 3 (claude 1, grok 2); retries 2 (claude 1, grok 1)"],
+            "{text}"
+        );
+
+        let (json, _) = run_counted(&config, Some(&[]), true, true);
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            value["dispatch_health"],
+            serde_json::json!({
+                "failed_to_start": 3,
+                "retries": 2,
+                "seats": [
+                    {"failed_to_start": 1, "name": "claude", "retries": 1},
+                    {"failed_to_start": 2, "name": "grok", "retries": 1},
+                ],
+                "unreadable_logs": 0,
+                "window_hours": 24,
+            }),
+            "{json}"
+        );
+        // Additive: every key the schema had before is still there.
+        for key in [
+            "grants",
+            "halted",
+            "max_concurrent",
+            "nexus_sessions",
+            "projects",
+            "seats",
+            "worker_count",
+            "workers",
+        ] {
+            assert!(value.get(key).is_some(), "{key}: {json}");
+        }
+
+        // The counts come from the logs, so an unreachable Herdr keeps them.
+        let (unreachable, _) = run_counted(&config, None, true, false);
+        assert!(unreachable.contains(lines[0]), "{unreachable}");
+    }
+
+    #[test]
+    fn dispatch_health_is_silent_without_recent_dispatches_and_zero_with_clean_ones() {
+        let alpha = mv_core::test_support::private_tempdir();
+        let bravo = mv_core::test_support::private_tempdir();
+        let charlie = mv_core::test_support::private_tempdir();
+        let config = three_project_config(alpha.path(), bravo.path(), charlie.path());
+
+        write_routing_log(
+            alpha.path(),
+            &[
+                health_dispatch(30, "20261224-builder-dd0001", "grok"),
+                health_result(30, "20261224-builder-dd0001", "failed", "failed-to-start"),
+            ],
+        );
+        let (quiet, _) = run_counted(&config, Some(&[]), true, false);
+        assert!(!quiet.contains("dispatch health"), "{quiet}");
+        let (json, _) = run_counted(&config, Some(&[]), true, true);
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["dispatch_health"]["failed_to_start"], 0, "{json}");
+        assert_eq!(
+            value["dispatch_health"]["seats"],
+            serde_json::json!([]),
+            "{json}"
+        );
+
+        write_routing_log(
+            bravo.path(),
+            &[health_dispatch(1, "20261225-builder-dd0002", "grok")],
+        );
+        let (clean, _) = run_counted(&config, Some(&[]), true, false);
+        assert!(
+            clean
+                .lines()
+                .any(|line| line == "dispatch health (last 24 h): failed to start 0; retries 0"),
+            "{clean}"
+        );
+    }
+
+    #[test]
+    fn dispatch_health_names_an_unreadable_log_and_an_unattributed_failure() {
+        let alpha = mv_core::test_support::private_tempdir();
+        let bravo = mv_core::test_support::private_tempdir();
+        let charlie = mv_core::test_support::private_tempdir();
+        // A directory where the log should be: present, but not readable.
+        mv_core::test_support::private_dir_all(alpha.path().join(".multiverse/routing.log"))
+            .unwrap();
+        write_routing_log(
+            bravo.path(),
+            &[health_result(
+                1,
+                "20261225-builder-ee0001",
+                "failed",
+                "failed-to-start",
+            )],
+        );
+        let config = three_project_config(alpha.path(), bravo.path(), charlie.path());
+        let (text, _) = run_counted(&config, Some(&[]), true, false);
+        assert!(
+            text.contains("failed to start 1 (unknown 1); retries 0; 1 project log(s) unreadable"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn retry_ids_are_numbered_two_to_ninety_nine_after_a_digest() {
+        for id in [
+            "20261225-builder-ebcfb7-2",
+            "20261225-builder-123456-10",
+            "20261225-council-cl-1bee5f-99",
+        ] {
+            assert!(is_retry_id(id), "{id}");
+        }
+        for id in [
+            "20261225-builder-ebcfb7",
+            "20261225-builder-123456",
+            "20261225-builder-ebcfb7-0",
+            "20261225-builder-ebcfb7-1",
+            "20261225-builder-ebcfb7-02",
+            "20261225-builder-ebcfb7-100",
+            "20261225-council-1bee5f-cl",
+            "plain",
+        ] {
+            assert!(!is_retry_id(id), "{id}");
+        }
     }
 
     /// Same `demo` / `demo-nexu-cx` fixture as the board and check

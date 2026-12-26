@@ -660,6 +660,7 @@ fn error_kind(error: &RunnerError) -> &'static str {
         RunnerError::Herdr(_) => "Herdr",
         RunnerError::Io(_) => "Io",
         RunnerError::NeedsAttention { .. } => "NeedsAttention",
+        RunnerError::Interrupted => "Interrupted",
     }
 }
 

@@ -7,6 +7,7 @@ mod support;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Output;
 
 use support::{assert_code, stderr, stdout, Sandbox};
 
@@ -769,12 +770,10 @@ fn a_seat_filled_between_selection_and_admission_falls_through_the_chain() {
     );
 }
 
-/// Card `20261122-b-e78b3b`: when every seat the chain falls through to is
-/// also full by admission, dispatch still refuses with the same exit code
-/// an admission-time seat-cap refusal always had, starts nothing, and
-/// names every seat it tried.
-#[test]
-fn every_seat_filled_before_admission_still_refuses_and_names_each_seat_tried() {
+/// A dispatch whose two chain seats each lose their last slot to a rival
+/// between selection and admission. Asserts that no pane, task directory, or
+/// dispatch record was left behind, whatever the dispatch answered.
+fn dispatch_with_every_seat_filled_at_admission(extra: &[&str]) -> (Sandbox, Output) {
     let sandbox = Sandbox::new();
     enable_fallback_chain(&sandbox);
     assert_code(&sandbox.cli(&["accounts", "limit", "test-seat", "1"]), 0);
@@ -801,8 +800,24 @@ fn every_seat_filled_before_admission_still_refuses_and_names_each_seat_tried() 
             "--no-reconcile",
             "--yes",
         ])
+        .args(extra)
         .output()
         .unwrap();
+    assert_eq!(stdout(&sandbox.herdr(&["pane", "list"])), panes);
+    assert!(!sandbox.project.join(".multiverse/tasks").exists());
+    let log =
+        fs::read_to_string(sandbox.project.join(".multiverse/routing.log")).unwrap_or_default();
+    assert!(!log.contains("event=dispatch"), "{log}");
+    (sandbox, output)
+}
+
+/// Card `20261122-b-e78b3b`: when every seat the chain falls through to is
+/// also full by admission, a `--no-queue` dispatch still refuses with the
+/// same exit code an admission-time seat-cap refusal always had, and names
+/// every seat it tried.
+#[test]
+fn every_seat_filled_before_admission_still_refuses_and_names_each_seat_tried() {
+    let (sandbox, output) = dispatch_with_every_seat_filled_at_admission(&["--no-queue"]);
     assert_code(&output, 1);
     let diagnostic = stderr(&output);
     assert!(
@@ -813,11 +828,26 @@ fn every_seat_filled_before_admission_still_refuses_and_names_each_seat_tried() 
         diagnostic.contains("test-seat (1/1 open), fallback-seat (1/1 open)"),
         "{diagnostic}"
     );
-    assert_eq!(stdout(&sandbox.herdr(&["pane", "list"])), panes);
-    assert!(!sandbox.project.join(".multiverse/tasks").exists());
-    let log =
-        fs::read_to_string(sandbox.project.join(".multiverse/routing.log")).unwrap_or_default();
-    assert!(!log.contains("event=dispatch"), "{log}");
+    assert!(!sandbox.root.join("runtime/dispatch-queue").exists());
+}
+
+/// Without `--no-queue` the same dispatch is queued, naming both seats.
+/// Revert: return `no_seat_admitted` without the `AtCapacity` wrap and it
+/// exits 1.
+#[test]
+fn every_seat_filled_before_admission_queues_and_names_each_seats_cap() {
+    let (sandbox, output) = dispatch_with_every_seat_filled_at_admission(&[]);
+    assert_code(&output, 0);
+    let text = stdout(&output);
+    assert!(
+        text.starts_with("queued ") && text.ends_with(" position 1\n"),
+        "{text}"
+    );
+    let queue = stdout(&sandbox.cli(&["queue"]));
+    assert!(
+        queue.contains("test-seat at its cap 1/1; fallback-seat at its cap 1/1"),
+        "{queue}"
+    );
 }
 
 /// Sets the sandbox's top-level `max_concurrent`, in both config copies.
@@ -943,11 +973,7 @@ fn fleet_shifting_herdr(
     script
 }
 
-fn dispatch_waiting_for_seat(
-    sandbox: &Sandbox,
-    herdr: &Path,
-    seconds: &str,
-) -> std::process::Output {
+fn dispatch_waiting_for_seat(sandbox: &Sandbox, herdr: &Path, seconds: &str) -> Output {
     sandbox
         .command(env!("CARGO_BIN_EXE_multiverse"))
         .env("HERDR_BIN_PATH", herdr)
@@ -968,6 +994,18 @@ fn dispatch_waiting_for_seat(
         .unwrap()
 }
 
+/// A waiting dispatch says so once, on stderr, before its first sleep: a
+/// caller that gives up mid-wait must not be left with no output at all.
+/// Revert: drop either wait's notice and its count is zero.
+fn assert_one_wait_notice(diagnostic: &str, waiting_on: &str) {
+    let notices: Vec<&str> = diagnostic
+        .lines()
+        .filter(|line| line.starts_with("dispatch: nothing started yet (--wait-for-seat, up to "))
+        .collect();
+    assert_eq!(notices.len(), 1, "{diagnostic}");
+    assert!(notices[0].contains(waiting_on), "{diagnostic}");
+}
+
 /// Card `20261122-b-4c82c5`: selection sees a free fleet slot, but by
 /// admission (under the fleet lock) a rival has taken it. A
 /// `--wait-for-seat` dispatch used to exit 1 at once with "max_concurrent
@@ -985,6 +1023,10 @@ fn wait_for_seat_waits_when_admission_finds_the_fleet_full_then_starts() {
     assert!(
         text.contains("admission found the fleet full (workers 1/1:"),
         "{text}"
+    );
+    assert_one_wait_notice(
+        &stderr(&output),
+        "admission found the fleet full: workers 1/1:",
     );
     assert!(text.contains("Dispatched scout on test-seat"), "{text}");
     assert!(
@@ -1075,6 +1117,7 @@ fn wait_for_seat_on_a_fleet_over_its_cap_with_a_short_limit_reports_the_wait() {
         ),
         "{diagnostic}"
     );
+    assert_one_wait_notice(&diagnostic, "waiting for fleet capacity: workers 3/2:");
     assert!(!sandbox.project.join(".multiverse/tasks").exists());
 }
 
@@ -1339,6 +1382,7 @@ fn wait_for_seat_on_a_seat_that_stays_full_refuses_saying_how_long_it_waited() {
     assert_code(&output, 3);
     let diagnostic = stderr(&output);
     assert!(diagnostic.contains("test-seat: at cap"), "{diagnostic}");
+    assert_one_wait_notice(&diagnostic, "(test-seat: at cap: 1/1 open agents");
     assert!(
         diagnostic.contains("(gave up after waiting 1s with --wait-for-seat)"),
         "{diagnostic}"

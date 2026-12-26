@@ -68,6 +68,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use mv_config::load::HEAVY_SLOT_CAPACITY_MAX;
 use mv_config::roles::Role;
 use rustix::fs::{flock, statvfs, FlockOperation};
 use rustix::io::{fcntl_getfd, fcntl_setfd, Errno, FdFlags};
@@ -103,7 +104,7 @@ pub enum StoreError {
     CorruptRecord { path: PathBuf, reason: String },
     #[error("invalid heavy-slot state: {0}")]
     Invalid(String),
-    #[error("project {project} pool {pool} is busy: held {held}/{held_cap}, waiting {waiting}/{waiting_cap} (per-project cap); adjust it with `multiverse heavy grant {project} --slots N --pool {pool} --for 1h` (N=1..=4, replaces any active grant)")]
+    #[error("project {project} pool {pool} is busy: held {held}/{held_cap}, waiting {waiting}/{waiting_cap} (per-project cap); adjust it with `multiverse heavy grant {project} --slots N --pool {pool} --for 1h` (N=1..=8, replaces any active grant)")]
     ProjectBusy {
         project: String,
         pool: String,
@@ -1256,7 +1257,7 @@ fn grant_path(state_dir: &Path, project: &str) -> Result<PathBuf, StoreError> {
 }
 
 /// Atomically replace a project's grant under the queue mutex. Duration must
-/// be positive and at most 24 hours; extras in either pool must be 0..=4.
+/// be positive and at most 24 hours; extras in either pool must be 0..=8.
 pub fn set_grant(
     state_dir: &Path,
     project: &str,
@@ -1265,14 +1266,14 @@ pub fn set_grant(
     duration: std::time::Duration,
 ) -> Result<ProjectGrant, StoreError> {
     let name = grant_name(project)?;
-    if local_slots > 4
-        || remote_slots > 4
+    if local_slots > HEAVY_SLOT_CAPACITY_MAX
+        || remote_slots > HEAVY_SLOT_CAPACITY_MAX
         || (local_slots == 0 && remote_slots == 0)
         || duration.is_zero()
         || duration > std::time::Duration::from_secs(86_400)
     {
         return Err(invalid(
-            "grant needs 1..=4 extra slots and a positive duration at most 24h",
+            "grant needs 1..=8 extra slots and a positive duration at most 24h",
         ));
     }
     let grant = ProjectGrant {
@@ -1321,7 +1322,10 @@ fn read_grant_locked(
         return Ok(None);
     };
     let grant: ProjectGrant = serde_json::from_slice(&bytes)?;
-    if grant.project != project || grant.local_slots > 4 || grant.remote_slots > 4 {
+    if grant.project != project
+        || grant.local_slots > HEAVY_SLOT_CAPACITY_MAX
+        || grant.remote_slots > HEAVY_SLOT_CAPACITY_MAX
+    {
         return Err(invalid("invalid project grant"));
     }
     let expires = mv_core::time::parse_flexible(&grant.expires_at)
@@ -2429,7 +2433,7 @@ mod tests {
         assert!(!heavy_dir(dir.path()).exists());
         for (project, slots, seconds) in [
             ("../alpha", 1, 60),
-            ("alpha", 5, 60),
+            ("alpha", 9, 60),
             ("alpha", 0, 60),
             ("alpha", 1, 0),
             ("alpha", 1, 86_401),
@@ -2438,10 +2442,21 @@ mod tests {
                 set_grant(dir.path(), project, slots, 0, Duration::from_secs(seconds)).is_err()
             );
         }
+        assert!(set_grant(dir.path(), "alpha", 0, 9, Duration::from_secs(60)).is_err());
         assert!(!heavy_dir(dir.path()).exists());
-        let mut grant = set_grant(dir.path(), "alpha", 4, 4, Duration::from_secs(86_400)).unwrap();
-        grant.expires_at = "2000-01-01T00:00:00Z".into();
+        let mut grant = set_grant(dir.path(), "alpha", 8, 8, Duration::from_secs(86_400)).unwrap();
+        assert_eq!(active_grants(dir.path()).unwrap()["alpha"], grant);
         let path = grant_path(dir.path(), "alpha").unwrap();
+        for (local_slots, remote_slots) in [(9, 0), (0, 9)] {
+            let oversized = ProjectGrant {
+                local_slots,
+                remote_slots,
+                ..grant.clone()
+            };
+            fs::write(&path, serde_json::to_vec(&oversized).unwrap()).unwrap();
+            assert!(active_grants(dir.path()).is_err());
+        }
+        grant.expires_at = "2000-01-01T00:00:00Z".into();
         fs::write(&path, serde_json::to_vec(&grant).unwrap()).unwrap();
         assert!(active_grants(dir.path()).unwrap().is_empty());
         assert!(!path.exists());
