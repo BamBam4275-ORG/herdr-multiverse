@@ -17,12 +17,15 @@
 //! - The last matching rule wins, on the path a symlink resolves to.
 //! - `subpath`, `literal` and `regex` all ignore case, on a case-sensitive
 //!   volume too. No rule can allow `.multiverse/` and deny a separate
-//!   `.Multiverse/`, so creating one is denied and one that already exists
-//!   refuses the launch ([`refuse_case_variants`]).
+//!   `.Multiverse/`, which any other process could create after the launch,
+//!   so a project on such a volume is refused
+//!   ([`refuse_case_sensitive_volume`]).
 //! - A sandboxed process cannot apply a second profile, which is how Codex
 //!   runs every command, so a Codex seat is refused ([`applies`]).
 
 use std::fs;
+use std::io::ErrorKind;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -107,6 +110,7 @@ pub(super) fn prepare(
             launch.kind
         )));
     }
+    refuse_case_sensitive_volume(&launch.project_root)?;
     let home = mv_config::load::resolve_home_dir();
     let profile = profile(launch, home.as_deref(), hub_root)?;
     preflight(exec, &profile)?;
@@ -249,13 +253,12 @@ fn environment(launch: &PreparedLaunch, name: &str) -> Option<PathBuf> {
 /// program planted there would later run outside the sandbox.
 fn seat_dirs(launch: &PreparedLaunch, home: Option<&Path>) -> Vec<PathBuf> {
     let below_home: &[&str] = match launch.kind.as_str() {
-        // Claude keeps its login in the keychain. A refreshed token that
-        // cannot be saved would log the whole seat out.
+        // Not `Library/Keychains`, where Claude keeps its login: the same
+        // files hold credentials that are not this seat's.
         "claude" => &[
             ".cache/claude",
             ".local/state/claude",
             "Library/Caches/claude-cli-nodejs",
-            "Library/Keychains",
         ],
         "antigravity" | "agy" => &[".gemini"],
         _ => &[],
@@ -302,6 +305,67 @@ fn sbpl_string(path: &Path) -> Result<String, RunnerError> {
         "\"{}\"",
         text.replace('\\', "\\\\").replace('"', "\\\"")
     ))
+}
+
+/// Refuse a project whose volume tells `.multiverse` and `.Multiverse`
+/// apart: the profile cannot, and looking for a second one before the launch
+/// says nothing about later. Whether a volume ignores case never changes, so
+/// this answer still holds while the lane runs.
+///
+/// Judged by looking up one entry of the project under its swapped-case
+/// name. A file with several links is passed over, because the other
+/// spelling could be a link to the same file. With nothing to judge by, the
+/// launch is refused.
+fn refuse_case_sensitive_volume(project: &Path) -> Result<(), RunnerError> {
+    for entry in fs::read_dir(project)? {
+        let name = entry?.file_name();
+        let Some(swapped) = name.to_str().map(swap_case) else {
+            continue;
+        };
+        if name == *swapped {
+            continue;
+        }
+        // An entry deleted since the listing says nothing either way.
+        let Ok(entry) = fs::symlink_metadata(project.join(&name)) else {
+            continue;
+        };
+        if !entry.is_dir() && entry.nlink() != 1 {
+            continue;
+        }
+        let ignores_case = match fs::symlink_metadata(project.join(&swapped)) {
+            Ok(found) => {
+                (found.dev(), found.ino()) == (entry.dev(), entry.ino())
+                    && (found.is_dir() || found.nlink() == 1)
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
+        if ignores_case {
+            return Ok(());
+        }
+        return Err(refused(format!(
+            "{} is on a case-sensitive volume, where macOS would also let the lane write to any \
+             other spelling of .multiverse; move the project to a volume that ignores case",
+            project.display()
+        )));
+    }
+    Err(refused(format!(
+        "cannot tell whether the volume of {} ignores case, because the project holds no entry \
+         to judge by",
+        project.display()
+    )))
+}
+
+fn swap_case(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_uppercase() {
+                c.to_ascii_lowercase()
+            } else {
+                c.to_ascii_uppercase()
+            }
+        })
+        .collect()
 }
 
 /// Refuse a project holding another spelling of `.multiverse`: the profile
@@ -381,7 +445,6 @@ mod tests {
              (allow file-write* (subpath \"{shown}/home/.cache/claude\"))\n\
              (allow file-write* (subpath \"{shown}/home/.local/state/claude\"))\n\
              (allow file-write* (subpath \"{shown}/home/Library/Caches/claude-cli-nodejs\"))\n\
-             (allow file-write* (subpath \"{shown}/home/Library/Keychains\"))\n\
              (allow file-write* (subpath \"{shown}/fleet/heavy\"))\n\
              (allow file-write* (subpath \"{shown}/hub/.multiverse/mail\"))\n\
              (deny file-write* (subpath \"{shown}/a\\\"b\\\\c\"))\n\
@@ -393,6 +456,23 @@ mod tests {
             profile(&launch, Some(&root.join("home")), Some(&root.join("hub"))).unwrap(),
             expected
         );
+    }
+
+    /// The user's keychains hold far more than this seat's login, so no
+    /// Claude grant may name them, a directory above them or a file in them.
+    #[test]
+    fn a_claude_reader_is_not_granted_the_user_keychains() {
+        let (_dir, root) = root();
+        let home = root.join("home");
+        let keychains = home.join("Library/Keychains");
+        let dirs = seat_dirs(&launch(&root, "claude"), Some(&home));
+        assert!(dirs.contains(&home.join(".cache/claude")), "{dirs:?}");
+        for dir in dirs {
+            assert!(
+                !dir.starts_with(&keychains) && !keychains.starts_with(&dir),
+                "{dir:?}"
+            );
+        }
     }
 
     #[test]
@@ -435,6 +515,45 @@ mod tests {
         fs::create_dir(root.join("project/.Multiverse")).unwrap();
         let error = profile(&launch, None, None).unwrap_err().to_string();
         assert!(error.contains("differs from .multiverse only by case"));
+    }
+
+    /// On a case-sensitive volume another process can create `.Multiverse/`
+    /// after every check has passed, and the profile would leave it
+    /// writable. No such directory exists here, so only the volume can be
+    /// the reason to refuse. `/dev` is the one case-sensitive volume every
+    /// Mac has mounted; nothing is written to it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_project_on_a_case_sensitive_volume_is_refused_before_any_variant_exists() {
+        let (_dir, root) = root();
+        let mut launch = launch(&root, "grok");
+        launch.project_root = "/dev".into();
+        let error = prepare(Some(Path::new(SANDBOX_EXEC_PATH)), &launch, None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("is on a case-sensitive volume"), "{error}");
+    }
+
+    /// The answer follows the volume the tests run on, so a case-sensitive
+    /// host covers the refusal and a normal Mac the acceptance.
+    #[test]
+    fn the_volume_is_judged_by_an_entry_with_one_link() {
+        let (_dir, root) = root();
+        let project = root.join("project");
+        let error = refuse_case_sensitive_volume(&project)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("no entry to judge by"), "{error}");
+
+        fs::write(project.join("README.md"), "original\n").unwrap();
+        let ignores_case = project.join("readme.MD").exists();
+        let judged = refuse_case_sensitive_volume(&project);
+        assert_eq!(judged.is_ok(), ignores_case, "{judged:?}");
+        if !ignores_case {
+            // Both spellings now lead to one file, as if case were ignored.
+            fs::hard_link(project.join("README.md"), project.join("readme.MD")).unwrap();
+            assert!(refuse_case_sensitive_volume(&project).is_err());
+        }
     }
 
     #[test]

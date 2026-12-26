@@ -2367,8 +2367,8 @@ subject to the usual permissions, but only these can be written:
 - the project's `.multiverse/`; the rest of the project, `.git` included,
   is read-only
 - the seat's own config directory and, for Claude, `~/.cache/claude`,
-  `~/.local/state/claude`, `~/Library/Caches/claude-cli-nodejs` and
-  `~/Library/Keychains` (its login); for Antigravity, `~/.gemini`
+  `~/.local/state/claude` and `~/Library/Caches/claude-cli-nodejs`; for
+  Antigravity, `~/.gemini`
 - `/tmp`, `/var/tmp`, the per-user temp and cache directories under
   `/var/folders`, and `/dev`
 - `<state dir>/heavy` and the hub's `.multiverse/mail`, for lane-side
@@ -2390,9 +2390,11 @@ when:
   macOS does not allow one sandbox inside another. Dispatch does not skip
   to the next seat in the chain, so put a seat of another vendor first in
   the project's `critic` and `scout` chains
+- the project is on a case-sensitive volume. macOS ignores case in sandbox
+  rules even there, so a `.Multiverse` created next to `.multiverse` at any
+  time would be writable
 - the project holds another spelling of `.multiverse`, such as
-  `.Multiverse`. macOS ignores case in sandbox rules even on a
-  case-sensitive volume, so that directory would be writable
+  `.Multiverse`
 - the seat's config directory is inside the project but outside
   `.multiverse/`, or contains the whole home directory
 
@@ -2405,6 +2407,9 @@ Limits:
 
 - All of `.multiverse/` is writable, including other lanes' checkouts in
   `.multiverse/worktrees/`. Only the vendors' path rules protect those.
+- `~/Library/Keychains` is read-only, because it holds more than the seat's
+  login. A Claude login that is refreshed inside the sandbox may not be
+  saved.
 - Commits, in-tree builds and vendor self-updates fail inside it. So do
   setuid programs such as `ps`, which macOS does not run in a sandbox.
 - It limits file writes only. A process outside the sandbox that acts on

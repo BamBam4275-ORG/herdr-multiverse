@@ -17,3 +17,4 @@ test && target_os = "macos"	crates/mv-engine/src/runner.rs	tests::a_sandboxed_re
 test && target_os = "macos"	crates/mv-engine/src/runner.rs	tests::a_sandboxed_reader_cannot_write_a_project_file_or_a_computed_path
 test && target_os = "macos"	crates/mv-engine/src/runner.rs	tests::a_sandboxed_reader_gains_nothing_from_a_case_variant
 test && target_os = "macos"	crates/mv-engine/src/runner.rs	tests::a_sandboxed_reader_writes_project_state_and_its_own_seat_state
+test && target_os = "macos"	crates/mv-engine/src/runner/reader_sandbox.rs	tests::a_project_on_a_case_sensitive_volume_is_refused_before_any_variant_exists

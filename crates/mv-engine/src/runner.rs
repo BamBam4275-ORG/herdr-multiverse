@@ -8427,10 +8427,9 @@ mod tests {
         }
     }
 
-    /// On a volume that ignores case `.Multiverse/x` is `.multiverse/x`
-    /// itself, so there is nothing else to refuse. Where the two differ,
-    /// the second directory cannot be created. Either way the project gains
-    /// no entry, and another spelling of a project file stays refused.
+    /// `.Multiverse/x` is `.multiverse/x` itself, because a project on a
+    /// volume where the two differ is refused. The project gains no entry,
+    /// and another spelling of a project file stays refused.
     #[cfg(target_os = "macos")]
     #[test]
     fn a_sandboxed_reader_gains_nothing_from_a_case_variant() {
@@ -8441,10 +8440,8 @@ mod tests {
                 "try state 'mkdir -p .Multiverse && echo new > .Multiverse/x'\n\
                  try file 'echo new > readme.MD'",
             );
-            let ignores_case = run.project.join("ReadMe.md").exists();
-            let state = if ignores_case { "wrote" } else { "refused" };
-            assert_eq!(run.report, format!("state={state}\nfile=refused\n"));
-            assert_eq!(run.project.join(".multiverse/x").exists(), ignores_case);
+            assert_eq!(run.report, "state=wrote\nfile=refused\n", "{kind}");
+            assert!(run.project.join(".multiverse/x").exists(), "{kind}");
             let mut entries: Vec<_> = fs::read_dir(&run.project)
                 .unwrap()
                 .map(|entry| entry.unwrap().file_name().into_string().unwrap())
