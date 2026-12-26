@@ -481,6 +481,45 @@ class GithubDirectPrePushTests(unittest.TestCase):
         gate = self.git(repo, ["config", "--get", "multiverse.prePushGate"]).stdout.strip()
         self.assertEqual(gate, "true")
 
+    def test_install_hooks_path_tracked_by_another_spelling_exits_2(self):
+        """A tracked directory is refused however core.hooksPath reaches it:
+        through a symlink, or from another worktree of the repository. An
+        untracked directory reached the same way still gets the hook."""
+        repo, root = self.make_repo(cutover=False)
+        (repo / "tracked-hooks").mkdir()
+        (repo / "tracked-hooks/placeholder").write_text("tracked\n")
+        self.git(repo, ["add", "tracked-hooks/placeholder"])
+        self.git(repo, ["commit", "-q", "-m", "track hooks dir"])
+        lane = self.work / "lane"
+        self.git(repo, ["worktree", "add", "-q", str(lane)])
+        alias = self.work / "alias"
+        alias.symlink_to(repo)
+        lane_alias = self.work / "lane-alias"
+        lane_alias.symlink_to(lane)
+        (repo / "link").symlink_to("tracked-hooks")
+        cases = {
+            "symlink to the repository": (repo, alias / "tracked-hooks", repo),
+            "symlink inside the repository": (repo, "link", repo),
+            "parent of a missing directory": (repo, f"{alias}/new/../tracked-hooks", repo),
+            "main worktree from a linked one": (lane, repo / "tracked-hooks", repo),
+            "symlink to the main worktree": (lane, alias / "tracked-hooks", repo),
+            "linked worktree from the main one": (repo, lane / "tracked-hooks", lane),
+            "symlink to a linked worktree": (repo, lane_alias / "tracked-hooks", lane),
+        }
+        for name, (target, value, owner) in cases.items():
+            with self.subTest(name):
+                self.git(repo, ["config", "core.hooksPath", str(value)])
+                result = self.install(target, root)
+                self.assertEqual(result.returncode, 2, self.combined(result))
+                self.assertIn("multiverse.cutoverRoot is set to", result.stderr)
+                self.assertFalse((owner / "tracked-hooks/pre-push").exists())
+                self.assertFalse((repo / "new").exists())
+
+        self.git(repo, ["config", "core.hooksPath", str(alias / "my-hooks")])
+        result = self.install(repo, root)
+        self.assertEqual(result.returncode, 0, self.combined(result))
+        self.assertTrue((repo / "my-hooks/pre-push").is_file())
+
 
 if __name__ == "__main__":
     sys.dont_write_bytecode = True

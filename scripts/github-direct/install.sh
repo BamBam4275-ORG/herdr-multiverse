@@ -11,6 +11,29 @@ set -eu
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 SRC="$SCRIPT_DIR/pre-push"
 
+# Print absolute path $1 with symlinks and ".." resolved. Components that do
+# not exist yet are kept as written. The root directory prints as "".
+canonical_path() {
+    rest=$1/
+    canonical=
+    while [ -n "$rest" ]; do
+        part=${rest%%/*}
+        rest=${rest#*/}
+        case $part in
+            ''|.) ;;
+            ..) canonical=${canonical%/*} ;;
+            *)
+                canonical=$canonical/$part
+                if [ -d "$canonical" ]; then
+                    canonical=$(CDPATH='' cd -P -- "$canonical" && pwd -P) || return 1
+                    canonical=${canonical%/}
+                fi
+                ;;
+        esac
+    done
+    printf '%s\n' "$canonical"
+}
+
 usage() {
     echo "usage: install.sh [--force] <repo-path> <root-sha> [gate-command]" >&2
 }
@@ -142,6 +165,29 @@ if [ -n "$hooks_path" ]; then
     tracked=
     if [ -n "$rel" ]; then
         tracked=$(git -C "$repo" ls-files -- "$rel")
+    fi
+    if [ -z "$tracked" ]; then
+        # The text comparison above misses a path that goes through a symlink
+        # or into another worktree of this repository.
+        real_dest=$(canonical_path "$dest_dir") || die "cannot resolve $dest_dir"
+        worktrees=$(git -C "$repo" worktree list --porcelain | sed -n 's/^worktree //p')
+        while IFS= read -r top; do
+            [ -n "$top" ] || continue
+            # A removed worktree or a bare repository has no files to check.
+            [ "$(git -C "$top" rev-parse --is-inside-work-tree 2>/dev/null)" = true ] || continue
+            real_top=$(canonical_path "$top") || die "cannot resolve $top"
+            case $real_dest/ in
+                "$real_top"/*) ;;
+                *) continue ;;
+            esac
+            rel=${real_dest#"$real_top"}
+            rel=${rel#/}
+            tracked=$(git -C "$top" ls-files -- "${rel:-.}")
+            [ -z "$tracked" ] || break
+        done <<EOF
+$toplevel
+$worktrees
+EOF
     fi
     if [ -n "$tracked" ]; then
         echo "github-direct-install: core.hooksPath is $hooks_path, which is tracked in this repository." >&2
