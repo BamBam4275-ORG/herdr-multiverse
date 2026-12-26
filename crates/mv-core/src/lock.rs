@@ -13,12 +13,12 @@
 //! still block on each other for real.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use rustix::fs::{flock, FlockOperation};
 use rustix::io::Errno;
@@ -29,6 +29,23 @@ use rustix::io::Errno;
 pub const LOCK_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// A waiter whose [`Ticket`] nobody holds open any more has died. Its
+/// ticket keeps its place this long, so that one created an instant ago,
+/// but not flocked yet, is never taken for a dead one.
+const TICKET_DEAD_AFTER: Duration = Duration::from_secs(1);
+
+/// A live waiter refreshes its [`Ticket`] every [`POLL_INTERVAL`]. One that
+/// has not for this long is stopped, and is passed over until it resumes.
+const TICKET_STOPPED_AFTER: Duration = Duration::from_secs(10);
+
+/// How often [`Ticket::take`] retries a number, or a directory, another
+/// process just took or removed.
+const TICKET_ATTEMPTS: usize = 100;
+
+/// A hold longer than this is worth a warning ([`time_hold`]): it is a
+/// third of what every other caller waits before giving up.
+pub const LONG_HOLD: Duration = Duration::from_secs(10);
 
 /// A named lock could not be acquired before its bounded deadline.
 ///
@@ -54,6 +71,8 @@ pub enum LockError {
 
 thread_local! {
     static HELD_LOCKS: RefCell<HashSet<PathBuf>> = RefCell::new(HashSet::new());
+    /// The phases of each hold [`time_hold`] is timing on this thread.
+    static HOLD_TIMERS: RefCell<HashMap<PathBuf, HoldTimer>> = RefCell::new(HashMap::new());
 }
 
 /// An acquired lock. Dropping it releases the OS-level flock — unless this
@@ -112,6 +131,28 @@ pub fn acquire(path: &Path, lock_name: &str, timeout: Duration) -> Result<LockGu
     acquire_with(path, lock_name, timeout, || open_lock_file(path))
 }
 
+/// [`acquire`], but callers waiting through this function get the lock in
+/// the order they asked for it. The wait is otherwise the same: the same
+/// deadline, the same timeout error, and always one try at the lock before
+/// giving up.
+///
+/// Each waiter queues a ticket file in `<path>.queue/`, a directory that
+/// exists only while somebody waits. Order is a courtesy between callers of
+/// this function, never part of the exclusion: a plain [`acquire`] neither
+/// queues nor yields, and a waiter that cannot create a ticket just polls.
+pub fn acquire_fair(
+    path: &Path,
+    lock_name: &str,
+    timeout: Duration,
+) -> Result<LockGuard, LockError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+        set_owner_only(parent)?;
+    }
+
+    acquire_inner(path, lock_name, timeout, true, || open_lock_file(path))
+}
+
 /// Acquire an exclusive, reentrant lock keyed by `path`, delegating how the
 /// underlying lock file descriptor is opened to `open` instead of creating
 /// missing parent directories or the lock file itself.
@@ -131,6 +172,19 @@ pub fn acquire_with<F>(
 where
     F: FnOnce() -> io::Result<File>,
 {
+    acquire_inner(path, lock_name, timeout, false, open)
+}
+
+fn acquire_inner<F>(
+    path: &Path,
+    lock_name: &str,
+    timeout: Duration,
+    fair: bool,
+    open: F,
+) -> Result<LockGuard, LockError>
+where
+    F: FnOnce() -> io::Result<File>,
+{
     let path = path.to_path_buf();
     let already_held = HELD_LOCKS.with(|locks| locks.borrow().contains(&path));
     if already_held {
@@ -143,7 +197,9 @@ where
         locks.borrow_mut().insert(path.clone());
     });
 
-    match flock_file(file, &path, lock_name, timeout) {
+    // Dropped on return, whether the lock was acquired or not.
+    let ticket = if fair { Ticket::take(&path) } else { None };
+    match flock_file(file, &path, lock_name, timeout, ticket.as_ref()) {
         Ok(file) => Ok(LockGuard {
             held: Some(HeldLock { file, path }),
         }),
@@ -193,9 +249,16 @@ fn flock_file(
     path: &Path,
     lock_name: &str,
     timeout: Duration,
+    ticket: Option<&Ticket>,
 ) -> Result<File, LockError> {
     let deadline = Instant::now() + timeout;
     loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        // The last try ignores the queue: a free lock is never a timeout.
+        if !remaining.is_zero() && ticket.is_some_and(|ticket| !ticket.is_first()) {
+            thread::sleep(POLL_INTERVAL.min(remaining));
+            continue;
+        }
         match flock(&file, FlockOperation::NonBlockingLockExclusive) {
             Ok(()) => return Ok(file),
             // `EWOULDBLOCK` and `EAGAIN` are the same value on every target
@@ -204,7 +267,6 @@ fn flock_file(
             // `EACCES` is included because some systems with mandatory
             // locking enabled can also report a held `flock` that way.
             Err(Errno::AGAIN) | Err(Errno::ACCESS) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     return Err(LockAcquireTimeoutError {
                         lock_name: lock_name.to_string(),
@@ -218,6 +280,187 @@ fn flock_file(
             Err(errno) => return Err(io::Error::from(errno).into()),
         }
     }
+}
+
+/// One waiter's place in [`acquire_fair`]'s queue: an empty file named by
+/// its number, flocked and touched for as long as the waiter waits.
+struct Ticket {
+    file: File,
+    dir: PathBuf,
+    path: PathBuf,
+    number: u64,
+}
+
+impl Ticket {
+    /// Queue behind every ticket there is, or `None` when one cannot be
+    /// created.
+    fn take(lock_path: &Path) -> Option<Self> {
+        let mut dir = lock_path.as_os_str().to_owned();
+        dir.push(".queue");
+        let dir = PathBuf::from(dir);
+        for _ in 0..TICKET_ATTEMPTS {
+            match create_private_dir(&dir) {
+                Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return None,
+                _ => {}
+            }
+            let last = tickets(&dir).map(|(number, _)| number).max().unwrap_or(0);
+            let number = last.checked_add(1)?;
+            let path = dir.join(format!("{number:020}"));
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(file) => {
+                    let _ = flock(&file, FlockOperation::NonBlockingLockExclusive);
+                    return Some(Self {
+                        file,
+                        dir,
+                        path,
+                        number,
+                    });
+                }
+                // Another waiter took the number, or the last one to leave
+                // removed the directory.
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::AlreadyExists | io::ErrorKind::NotFound
+                    ) => {}
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
+    /// Whether no live waiter is ahead. Refreshes this ticket, and removes
+    /// those of dead waiters.
+    fn is_first(&self) -> bool {
+        let now = SystemTime::now();
+        let _ = self.file.set_modified(now);
+        let mut first = true;
+        for (number, path) in tickets(&self.dir) {
+            if number >= self.number {
+                continue;
+            }
+            // One that is gone, or cannot be inspected, holds nobody up.
+            let Ok(ticket) = File::open(&path) else {
+                continue;
+            };
+            let Ok(touched) = ticket.metadata().and_then(|meta| meta.modified()) else {
+                continue;
+            };
+            // Either way round: the clock may have been set back.
+            let idle = now
+                .duration_since(touched)
+                .unwrap_or_else(|early| early.duration());
+            if idle > TICKET_DEAD_AFTER
+                && flock(&ticket, FlockOperation::NonBlockingLockShared).is_ok()
+            {
+                let _ = fs::remove_file(&path);
+            } else if idle <= TICKET_STOPPED_AFTER {
+                first = false;
+            }
+        }
+        first
+    }
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+        // Fails, as it should, while anybody else is queued.
+        let _ = fs::remove_dir(&self.dir);
+    }
+}
+
+/// The numbered tickets in `dir`, in no particular order.
+fn tickets(dir: &Path) -> impl Iterator<Item = (u64, PathBuf)> {
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| Some((entry.file_name().to_str()?.parse().ok()?, entry.path())))
+}
+
+/// How long a lock has been held, split into named phases.
+struct HoldTimer {
+    /// Each phase and when it began, in order.
+    phases: Vec<(&'static str, Instant)>,
+}
+
+impl HoldTimer {
+    /// What a hold that ends at `end` spent its time on, when it lasted
+    /// longer than `over`.
+    fn report(&self, path: &Path, end: Instant, over: Duration) -> Option<String> {
+        let held = end.saturating_duration_since(self.phases.first()?.1);
+        if held <= over {
+            return None;
+        }
+        let ends = self.phases.iter().skip(1).map(|(_, began)| *began);
+        let spent: Vec<(&str, Duration)> = self
+            .phases
+            .iter()
+            .zip(ends.chain(std::iter::once(end)))
+            .map(|((phase, began), ended)| (*phase, ended.saturating_duration_since(*began)))
+            .collect();
+        let (longest, _) = spent.iter().max_by_key(|(_, time)| *time)?;
+        let phases: Vec<String> = spent
+            .iter()
+            .map(|(phase, time)| format!("{phase} {:.1}s", time.as_secs_f64()))
+            .collect();
+        Some(format!(
+            "{} was held for {:.1}s, longest in {longest} ({})",
+            path.display(),
+            held.as_secs_f64(),
+            phases.join(", ")
+        ))
+    }
+}
+
+/// A [`LockGuard`] whose hold is timed; see [`time_hold`].
+pub struct TimedGuard {
+    guard: Option<LockGuard>,
+    /// `None` for a reentrant guard: the outermost one times the hold.
+    path: Option<PathBuf>,
+}
+
+impl Drop for TimedGuard {
+    fn drop(&mut self) {
+        let end = Instant::now();
+        // Unlock first, so that nobody waits for the warning.
+        drop(self.guard.take());
+        let Some(path) = self.path.take() else {
+            return;
+        };
+        let timer = HOLD_TIMERS.with(|timers| timers.borrow_mut().remove(&path));
+        if let Some(report) = timer.and_then(|timer| timer.report(&path, end, LONG_HOLD)) {
+            eprintln!("warning: {report}");
+        }
+    }
+}
+
+/// Time the hold `guard` has just begun on `path`, starting in `phase`. When
+/// it ends after more than [`LONG_HOLD`], stderr gets one warning naming how
+/// long each phase took. [`enter_hold_phase`] starts the next phase.
+pub fn time_hold(guard: LockGuard, path: &Path, phase: &'static str) -> TimedGuard {
+    let path = guard.file().is_some().then(|| path.to_path_buf());
+    if let Some(path) = &path {
+        let timer = HoldTimer {
+            phases: vec![(phase, Instant::now())],
+        };
+        HOLD_TIMERS.with(|timers| timers.borrow_mut().insert(path.clone(), timer));
+    }
+    TimedGuard {
+        guard: Some(guard),
+        path,
+    }
+}
+
+/// Start the next phase of the hold [`time_hold`] is timing on `path`. Does
+/// nothing when this thread has no such hold.
+pub fn enter_hold_phase(path: &Path, phase: &'static str) {
+    HOLD_TIMERS.with(|timers| {
+        if let Some(timer) = timers.borrow_mut().get_mut(path) {
+            timer.phases.push((phase, Instant::now()));
+        }
+    });
 }
 
 /// Open (creating if needed) the lock file itself, refusing to follow a
@@ -268,6 +511,16 @@ fn set_owner_only(dir: &Path) -> io::Result<()> {
 #[cfg(not(unix))]
 fn set_owner_only(_dir: &Path) -> io::Result<()> {
     Ok(())
+}
+
+fn create_private_dir(dir: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
 }
 
 #[cfg(test)]
@@ -755,5 +1008,178 @@ mod tests {
         fs::remove_dir(&path).unwrap();
         let guard = acquire(&path, "test", Duration::from_secs(5)).unwrap();
         assert!(guard.file().is_some());
+    }
+
+    /// Wait until `count` waiters are queued on `path`.
+    fn wait_for_tickets(path: &Path, count: usize) {
+        let dir = path.with_extension("lock.queue");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while tickets(&dir).count() < count {
+            assert!(Instant::now() < deadline, "waiter {count} never queued");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Revert: have `acquire_fair` take no ticket and whichever waiter polls
+    /// first after the release gets the lock.
+    #[test]
+    fn fair_waiters_get_the_lock_in_the_order_they_asked() {
+        const WAITERS: usize = 6;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fleet.lock");
+        let order = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        let held = acquire_fair(&path, "test", Duration::from_secs(5)).unwrap();
+        let mut waiters = Vec::new();
+        for waiter in 0..WAITERS {
+            let (path_for_thread, order) = (path.clone(), std::sync::Arc::clone(&order));
+            waiters.push(thread::spawn(move || {
+                let _guard =
+                    acquire_fair(&path_for_thread, "test", Duration::from_secs(60)).unwrap();
+                order.lock().unwrap().push(waiter);
+            }));
+            wait_for_tickets(&path, waiter + 1);
+        }
+        drop(held);
+        for waiter in waiters {
+            waiter.join().unwrap();
+        }
+
+        assert_eq!(*order.lock().unwrap(), (0..WAITERS).collect::<Vec<_>>());
+        let left: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["fleet.lock"], "no queue is left behind");
+    }
+
+    #[test]
+    fn a_fair_waiter_times_out_like_any_other_and_leaves_the_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fleet.lock");
+        let _held = acquire(&path, "test", Duration::from_secs(5)).unwrap();
+
+        for timeout in [Duration::ZERO, Duration::from_millis(120)] {
+            let path_for_thread = path.clone();
+            let (result, waited) = thread::spawn(move || {
+                let started = Instant::now();
+                let result = acquire_fair(&path_for_thread, "test", timeout).map(drop);
+                (result, started.elapsed())
+            })
+            .join()
+            .unwrap();
+            match result {
+                Err(LockError::Timeout(error)) => {
+                    assert_eq!(error.path, path);
+                    assert_eq!(error.timeout, timeout);
+                }
+                other => panic!("expected a timeout error, got {other:?}"),
+            }
+            assert!(waited >= timeout, "{waited:?}");
+        }
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_fair_acquire_is_reentrant_and_queues_no_ticket() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fleet.lock");
+        let outer = acquire(&path, "test", Duration::from_secs(5)).unwrap();
+        let inner = acquire_fair(&path, "test", Duration::ZERO).unwrap();
+        assert!(inner.file().is_none());
+        drop(inner);
+        drop(outer);
+    }
+
+    /// A ticket ahead of every other, last touched `idle` ago, and flocked
+    /// as a live waiter's is when `held`.
+    fn ticket_ahead(path: &Path, idle: Duration, held: bool) -> (File, PathBuf) {
+        let queue = path.with_extension("lock.queue");
+        fs::create_dir_all(&queue).unwrap();
+        let ticket = queue.join("1");
+        let file = File::create(&ticket).unwrap();
+        file.set_modified(SystemTime::now() - idle).unwrap();
+        if held {
+            flock(&file, FlockOperation::NonBlockingLockExclusive).unwrap();
+        }
+        (file, ticket)
+    }
+
+    /// Revert: count every ticket as live and a killed or stopped waiter
+    /// holds up everybody behind it until they time out.
+    #[test]
+    fn a_dead_or_stopped_waiter_holds_nobody_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fleet.lock");
+        // Long enough that only skipping the ticket explains an early return.
+        let patient = Duration::from_secs(600);
+
+        let (_file, dead) = ticket_ahead(&path, Duration::from_secs(2), false);
+        drop(acquire_fair(&path, "test", patient).unwrap());
+        assert!(!dead.exists(), "a dead waiter's ticket is removed");
+
+        let (_file, stopped) = ticket_ahead(&path, Duration::from_secs(3600), true);
+        drop(acquire_fair(&path, "test", patient).unwrap());
+        assert!(stopped.exists(), "a stopped waiter keeps its ticket");
+    }
+
+    /// A free lock is still given to whoever is at its deadline, and not
+    /// before while a live waiter is ahead.
+    #[test]
+    fn a_live_waiter_ahead_is_waited_for_until_the_deadline_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fleet.lock");
+        let (_file, ahead) = ticket_ahead(&path, Duration::ZERO, true);
+        let timeout = Duration::from_millis(300);
+        let started = Instant::now();
+        let guard = acquire_fair(&path, "test", timeout).unwrap();
+        assert!(started.elapsed() >= timeout, "{:?}", started.elapsed());
+        assert!(guard.file().is_some());
+        assert!(ahead.exists());
+    }
+
+    #[test]
+    fn a_long_hold_reports_its_phases_and_a_short_one_nothing() {
+        let began = Instant::now();
+        let at = |seconds| began + Duration::from_secs(seconds);
+        let timer = HoldTimer {
+            phases: vec![("admission", at(0)), ("record", at(2)), ("pane", at(3))],
+        };
+        let path = Path::new("/state/dispatch.lock");
+        assert_eq!(timer.report(path, at(10), LONG_HOLD), None);
+        assert_eq!(
+            timer.report(path, at(14), LONG_HOLD).as_deref(),
+            Some(
+                "/state/dispatch.lock was held for 14.0s, longest in pane \
+                 (admission 2.0s, record 1.0s, pane 11.0s)"
+            )
+        );
+    }
+
+    #[test]
+    fn only_the_outermost_timed_hold_collects_phases() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fleet.lock");
+        let phases = || {
+            HOLD_TIMERS.with(|timers| {
+                timers.borrow().get(&path).map(|timer| {
+                    let names = timer.phases.iter().map(|(phase, _)| *phase);
+                    names.collect::<Vec<_>>()
+                })
+            })
+        };
+        enter_hold_phase(&path, "not held");
+        assert_eq!(phases(), None);
+
+        let lock = || acquire(&path, "test", Duration::from_secs(5)).unwrap();
+        let outer = time_hold(lock(), &path, "admission");
+        let inner = time_hold(lock(), &path, "inner");
+        enter_hold_phase(&path, "pane");
+        drop(inner);
+        assert_eq!(phases(), Some(vec!["admission", "pane"]));
+        drop(outer);
+        assert_eq!(phases(), None);
+        // The lock itself is free again.
+        assert!(lock().file().is_some());
     }
 }
