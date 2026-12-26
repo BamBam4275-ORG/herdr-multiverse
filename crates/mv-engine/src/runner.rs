@@ -1132,7 +1132,10 @@ fn install_lane_guard(launch: &PreparedLaunch) -> Result<PathBuf, RunnerError> {
 /// the lane sandbox; mode 0555 also refuses an ordinary same-user redirect.
 fn write_lane_herdr_proxy(launch: &PreparedLaunch) -> Result<(), RunnerError> {
     let guard = lane_guard_dir(launch)?;
-    if guard.starts_with(fs::canonicalize(&launch.cwd)?) {
+    let cwd = fs::canonicalize(&launch.cwd)?;
+    // A shared-checkout reader has no lane worktree. Its fleet state can
+    // live below the project root without being inside a writable lane.
+    if cwd != fs::canonicalize(&launch.project_root)? && guard.starts_with(&cwd) {
         return Err(RunnerError::Refused(
             "lane Herdr wrapper must be outside the worktree".into(),
         ));
@@ -10976,6 +10979,7 @@ mod tests {
         let binary = sandbox.0.join("fake herdr's binary");
         let source = "#!/bin/sh\nfor arg in \"$@\"; do printf '<%s>\\n' \"$arg\"; done\nexit 23\n";
         crate::usage::test_scripts::write_script(&binary, source, 0o700);
+        let original_binary = fs::read(&binary).unwrap();
         store
             .launch
             .environment
@@ -11014,7 +11018,7 @@ mod tests {
             output.stdout,
             b"<agent>\n<list>\n<two words>\n<it's>\n<>\n<$(false); *>\n"
         );
-        assert_eq!(fs::read_to_string(&binary).unwrap(), source);
+        assert_eq!(fs::read(&binary).unwrap(), original_binary);
         // A bare Herdr token keeps PATH lookup with the guard prepended.
         let bin = sandbox.0.join("path-bin");
         fs::create_dir(&bin).unwrap();
@@ -11046,6 +11050,7 @@ mod tests {
             if command_route {
                 store.launch.command = Some("wrapper".into());
                 fake.command_route = true;
+                fake.composer_kind = Some("codex");
             }
             let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
             let guard = lane_guard_dir(&task.launch).unwrap();
