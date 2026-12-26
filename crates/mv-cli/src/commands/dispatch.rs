@@ -5905,6 +5905,7 @@ fn drain_queue_checked_with_history_warnings(
         config_path: config_path.to_path_buf(),
         state_dir,
         started_this_drain: Vec::new(),
+        reserved_this_drain: HashSet::new(),
         round_workspace_panes: Vec::new(),
         round_listing: None,
         round_histories: None,
@@ -6367,6 +6368,13 @@ struct RealDrainHost {
     /// when a fresh Herdr listing has not caught up yet — the live path's
     /// post-start grace window, held in the drain itself.
     started_this_drain: Vec<(String, String)>,
+    /// Task ids reserved in this drain, including own-queue tickets and
+    /// those whose agent has since started. A `-N` sibling of one of these
+    /// is not a failover. Not cleared at end of round: later rounds of this
+    /// drain still skip the close. [`mv_engine::queue::DrainHost::release`]
+    /// removes a reservation whose agent never started, so a true failover
+    /// can close that dead original.
+    reserved_this_drain: HashSet<String>,
     /// Panes of the workspaces this round's reservations opened for
     /// themselves ([`runner::ReservedDispatch::own_workspace_pane`]). Kept
     /// when a stale pick lists again: those starts can still fail.
@@ -6443,6 +6451,18 @@ impl RealDrainHost {
             ids.extend(extra);
             Ok(engine_dispatch::OccupiedList::new(ids, occupied.untagged))
         }
+    }
+
+    /// A `-N` ticket whose original (or an earlier suffix) was reserved in
+    /// this drain is a sibling start, not a failover: closing that pane
+    /// would drop a reservation this round still holds.
+    fn skip_retry_close_for_reserved_original(&self, task_id: &str) -> bool {
+        let base = queued_retry_base(task_id);
+        base != task_id
+            && self
+                .reserved_this_drain
+                .iter()
+                .any(|id| queued_retry_base(id) == base)
     }
 
     /// Why a fleet ticket must wait: the fleet is at `max_concurrent`,
@@ -6731,6 +6751,15 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
                 }
             }
         }
+        // A `-N` sibling queued in this drain is not a failover of the
+        // original this drain just reserved. Closing that pane would open a
+        // second workspace and wake `pane.exited` again. Mark the retry
+        // settled so `settle_retry_originals` is a no-op; the new-workspace
+        // wait below then holds the sibling for the next round, where it
+        // starts beside the original.
+        if self.skip_retry_close_for_reserved_original(&ticket.task_id) {
+            store.settled_redispatch = Some(ticket.task_id.clone());
+        }
         // `FleetLock::AlreadyHeld` skips admission; run it here, under the
         // drain's own `dispatch.lock`, re-counting as a live dispatch does.
         if let Err(error) = store.recheck_admission() {
@@ -6774,6 +6803,7 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
                     self.started_this_drain
                         .push((ticket.task_id.clone(), ticket.project.clone()));
                 }
+                self.reserved_this_drain.insert(ticket.task_id.clone());
                 self.round_workspace_panes
                     .extend(dispatch.own_workspace_pane().map(str::to_owned));
                 StartOutcome::Reserved(DrainPending {
@@ -6880,6 +6910,7 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
     fn release(&mut self, ticket: &mv_state::queue_store::Ticket) {
         self.started_this_drain
             .retain(|(id, _)| *id != ticket.task_id);
+        self.reserved_this_drain.remove(&ticket.task_id);
     }
 
     fn end_round(&mut self) {
@@ -14291,6 +14322,7 @@ review_scope = "repo"
             config_path,
             state_dir,
             started_this_drain: Vec::new(),
+            reserved_this_drain: HashSet::new(),
             round_workspace_panes: Vec::new(),
             round_listing: None,
             round_histories: None,
@@ -14786,6 +14818,7 @@ review_scope = "repo"
             config_path: config_path.clone(),
             state_dir: state_dir.clone(),
             started_this_drain: Vec::new(),
+            reserved_this_drain: HashSet::new(),
             round_workspace_panes: Vec::new(),
             round_listing: None,
             round_histories: None,
@@ -14893,6 +14926,7 @@ review_scope = "repo"
             config_path,
             state_dir,
             started_this_drain: Vec::new(),
+            reserved_this_drain: HashSet::new(),
             round_workspace_panes: Vec::new(),
             round_listing: None,
             round_histories: None,
@@ -21104,6 +21138,7 @@ review_scope = "repo"
             config_path,
             state_dir: state.path().to_path_buf(),
             started_this_drain: vec![],
+            reserved_this_drain: HashSet::new(),
             round_workspace_panes: vec![],
             round_listing: None,
             round_histories: None,
