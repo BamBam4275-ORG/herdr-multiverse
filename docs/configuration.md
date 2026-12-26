@@ -321,6 +321,8 @@ intended fleet-wide schema:
   key (`"no-ff"` (default) or `"ff"`; any other value is a load-time
   config error, exit code 3) that selects how `worktrees --merge` lands
   a lane — see [Merge commit, fast-forward, and the merged-tip ref](#merge-commit-fast-forward-and-the-merged-tip-ref) —
+  the optional boolean `reader_sandbox` (default `false`; see
+  [Reader sandbox](#reader-sandbox-macos)),
   and the top level takes `[seats.<seat>]` tables; see
   [Single-seat projects](#single-seat-projects).
   `lane_env_file = "/absolute/private/lane.env"` supplies extra environment
@@ -2344,6 +2346,74 @@ absent, so a denied sibling project's roster does not break a lane's
 config load. The profile is never combined with
 `--sandbox`/`sandbox_mode`, which cannot deny reads. The builder is
 `crates/mv-engine/src/codex_worktree_permissions.rs`.
+
+## Reader sandbox (macOS)
+
+A Critic or Scout runs in the shared checkout. The vendors' path rules do
+not stop every shell write there: `D=README; echo x > $D.md` gets past
+Claude's. With this switch on, macOS itself refuses the write:
+
+```toml
+[projects.example]
+reader_sandbox = true   # default false
+```
+
+Dispatch then runs the whole vendor process, and every shell it starts,
+under `/usr/bin/sandbox-exec`
+(`crates/mv-engine/src/runner/reader_sandbox.rs`). Other roles, Council
+seats included, are not affected. Inside the sandbox every file can be read,
+subject to the usual permissions, but only these can be written:
+
+- the project's `.multiverse/`; the rest of the project, `.git` included,
+  is read-only
+- the seat's own config directory and, for Claude, `~/.cache/claude`,
+  `~/.local/state/claude`, `~/Library/Caches/claude-cli-nodejs` and
+  `~/Library/Keychains` (its login); for Antigravity, `~/.gemini`
+- `/tmp`, `/var/tmp`, the per-user temp and cache directories under
+  `/var/folders`, and `/dev`
+- `<state dir>/heavy` and the hub's `.multiverse/mail`, for lane-side
+  `multiverse` commands
+
+A symlink is judged by the file it leads to, so one inside `.multiverse/`
+does not open a file elsewhere. A seat directory that is itself a link
+works; a link inside it to somewhere else is read-only.
+
+**It never falls back to an unsandboxed launch.** Dispatch first applies
+the profile to a harmless command. The launch is refused with an error
+starting `reader_sandbox is on for this project`, before any pane opens,
+when:
+
+- `sandbox-exec` is missing or cannot apply the profile, which includes a
+  dispatch run from inside another sandbox
+- the host is not macOS; there is no Linux backend yet
+- the seat is a Codex seat. Codex sandboxes each of its own commands, and
+  macOS does not allow one sandbox inside another. Dispatch does not skip
+  to the next seat in the chain, so put a seat of another vendor first in
+  the project's `critic` and `scout` chains
+- the project holds another spelling of `.multiverse`, such as
+  `.Multiverse`. macOS ignores case in sandbox rules even on a
+  case-sensitive volume, so that directory would be writable
+- the seat's config directory is inside the project but outside
+  `.multiverse/`, or contains the whole home directory
+
+With a sandboxed seat, dispatch always uses `launch.sh`. The pane sources
+`reader-launch.sh` from the lane guard directory in fleet state, which the
+sandbox cannot write; it starts a new interactive `$SHELL` inside the
+sandbox, which reads the usual startup files and then sources `launch.sh`.
+
+Limits:
+
+- All of `.multiverse/` is writable, including other lanes' checkouts in
+  `.multiverse/worktrees/`. Only the vendors' path rules protect those.
+- Commits, in-tree builds and vendor self-updates fail inside it. So do
+  setuid programs such as `ps`, which macOS does not run in a sandbox.
+- It limits file writes only. A process outside the sandbox that acts on
+  the lane's request, such as Herdr or the Docker daemon, is not covered,
+  and neither is the network.
+- On a volume that ignores case, a file or directory can still be renamed
+  to another spelling of its own name. Its contents cannot be changed.
+- Apple marks `sandbox-exec` as deprecated. If a macOS release removes it,
+  these launches are refused until the switch is turned off.
 
 ## Lane service-manager guard
 

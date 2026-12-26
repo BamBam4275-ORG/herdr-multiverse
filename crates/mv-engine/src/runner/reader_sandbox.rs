@@ -1,0 +1,459 @@
+//! The macOS sandbox around a critic or scout launch, off unless the
+//! project sets `reader_sandbox = true` (card `20261226-b-60cb37`).
+//!
+//! A reader runs in the shared checkout, and the vendors' own path rules
+//! cannot stop a redirect to a computed path (`D=README; echo > $D.md`).
+//! This runs the whole vendor process, its shells included, under
+//! `sandbox-exec` with a profile that denies every file write except to the
+//! project's `.multiverse/`, the seat's own state, and temp directories.
+//! The vendor rules stay in place as defence in depth.
+//!
+//! `sandbox-exec` is deprecated by Apple but has no unprivileged
+//! replacement. When it is missing or refuses the profile the launch is
+//! refused; nothing here ever falls back to an unsandboxed launch.
+//!
+//! Observed on macOS 26 and relied on below:
+//!
+//! - The last matching rule wins, on the path a symlink resolves to.
+//! - `subpath`, `literal` and `regex` all ignore case, on a case-sensitive
+//!   volume too. No rule can allow `.multiverse/` and deny a separate
+//!   `.Multiverse/`, so creating one is denied and one that already exists
+//!   refuses the launch ([`refuse_case_variants`]).
+//! - A sandboxed process cannot apply a second profile, which is how Codex
+//!   runs every command, so a Codex seat is refused ([`applies`]).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use mv_config::roles::Role;
+use mv_core::proc::{run_bounded, Limits};
+
+use super::{native_program, quote, PreparedLaunch, RunnerError};
+
+/// The only `sandbox-exec` a real dispatch uses.
+pub const SANDBOX_EXEC_PATH: &str = "/usr/bin/sandbox-exec";
+
+/// The generated profile and the script that applies it, in the lane guard
+/// directory: fleet state, which the sandbox itself cannot write.
+const PROFILE_FILE: &str = "reader.sb";
+const LAUNCHER_FILE: &str = "reader-launch.sh";
+
+const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Writable for every sandboxed launch: terminals and `/dev/null`, the
+/// shared temp directories, and the per-user `T` and `C` directories
+/// `$TMPDIR` lives in.
+const SHARED_WRITABLE: &str = r#"(allow file-write*
+  (subpath "/dev")
+  (subpath "/private/tmp")
+  (subpath "/private/var/tmp")
+  (regex "^/private/var/folders/[^/]+/[^/]+/[TC](/|$)"))
+"#;
+
+/// A profile `sandbox-exec` has already accepted, and the binary to run it.
+#[derive(Debug)]
+pub(super) struct ReaderSandbox {
+    exec: PathBuf,
+    profile: String,
+}
+
+fn refused(reason: impl std::fmt::Display) -> RunnerError {
+    RunnerError::Refused(format!(
+        "reader_sandbox is on for this project, so this launch was refused: {reason}"
+    ))
+}
+
+/// Whether a project with the switch on sandboxes this role. An error is a
+/// role that must be sandboxed but cannot be here.
+pub fn applies(role: &str, kind: &str) -> Result<bool, RunnerError> {
+    if ![Role::Critic, Role::Scout]
+        .iter()
+        .any(|reader| reader.config_key() == role)
+    {
+        return Ok(false);
+    }
+    if kind == "codex" {
+        return Err(refused(
+            "a Codex seat cannot run in it, because Codex sandboxes each of its own commands and \
+             macOS does not allow one sandbox inside another; use a seat of another vendor",
+        ));
+    }
+    if !cfg!(target_os = "macos") {
+        return Err(refused("only macOS has a sandbox backend so far"));
+    }
+    Ok(true)
+}
+
+/// The sandbox `launch` must run in, or `None` when the switch is off
+/// (`exec` is `None`) or the role is not a reader. The profile is applied to
+/// a harmless command first, so a missing or refusing `sandbox-exec` is an
+/// error here, before anything runs.
+pub(super) fn prepare(
+    exec: Option<&Path>,
+    launch: &PreparedLaunch,
+    hub_root: Option<&Path>,
+) -> Result<Option<ReaderSandbox>, RunnerError> {
+    let Some(exec) = exec else {
+        return Ok(None);
+    };
+    if !applies(&launch.role, &launch.kind)? {
+        return Ok(None);
+    }
+    if launch.command.is_none() && native_program(&launch.kind).is_none() {
+        return Err(refused(format!(
+            "seat kind {:?} has no `command`, and its program is not known",
+            launch.kind
+        )));
+    }
+    let home = mv_config::load::resolve_home_dir();
+    let profile = profile(launch, home.as_deref(), hub_root)?;
+    preflight(exec, &profile)?;
+    Ok(Some(ReaderSandbox {
+        exec: exec.to_path_buf(),
+        profile,
+    }))
+}
+
+fn preflight(exec: &Path, profile: &str) -> Result<(), RunnerError> {
+    let output = run_bounded(
+        Command::new(exec)
+            .arg("-p")
+            .arg(profile)
+            .arg("/usr/bin/true"),
+        None,
+        Limits::within(PREFLIGHT_TIMEOUT),
+    )
+    .map_err(|error| refused(format!("cannot run {}: {error}", exec.display())))?;
+    match output.status {
+        Some(status) if status.success() => Ok(()),
+        Some(status) => Err(refused(format!(
+            "{} could not apply the profile ({status}): {}",
+            exec.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))),
+        None => Err(refused(format!(
+            "{} did not finish within {} s",
+            exec.display(),
+            PREFLIGHT_TIMEOUT.as_secs()
+        ))),
+    }
+}
+
+/// Write the profile and a script that sources `launch_script` inside it,
+/// and return that script for the pane to source in its place.
+///
+/// The sandbox starts a fresh interactive shell because a seat's `command`
+/// may be a function or alias from the user's startup files, which
+/// `sandbox-exec` could not find. Everything `launch.sh` does, clearing auth
+/// variables included, happens in that shell after its startup files, as it
+/// does in the pane's own shell without the sandbox.
+pub(super) fn write_launcher(
+    guard: &Path,
+    sandbox: &ReaderSandbox,
+    launch_script: &Path,
+) -> Result<PathBuf, RunnerError> {
+    let source = format!(". {}", quote(&launch_script.to_string_lossy()));
+    let launcher = format!(
+        "{} -f {} \"${{SHELL:-/bin/sh}}\" -i -c {}\n",
+        quote(&sandbox.exec.to_string_lossy()),
+        quote(&guard.join(PROFILE_FILE).to_string_lossy()),
+        quote(&source),
+    );
+    mv_core::atomic::write_atomic_files_nofollow(
+        guard,
+        &[
+            (PROFILE_FILE, sandbox.profile.as_bytes(), 0o600),
+            (LAUNCHER_FILE, launcher.as_bytes(), 0o600),
+        ],
+    )?;
+    Ok(guard.join(LAUNCHER_FILE))
+}
+
+/// The Seatbelt profile for `launch`. The project rules come last, so no
+/// writable directory around the checkout can reopen it.
+fn profile(
+    launch: &PreparedLaunch,
+    home: Option<&Path>,
+    hub_root: Option<&Path>,
+) -> Result<String, RunnerError> {
+    let project = fs::canonicalize(&launch.project_root).map_err(|error| {
+        refused(format!(
+            "cannot resolve {}: {error}",
+            launch.project_root.display()
+        ))
+    })?;
+    refuse_case_variants(&project)?;
+    let state = project.join(".multiverse");
+    let home = home.map(resolve);
+
+    let mut profile =
+        format!("(version 1)\n(allow default)\n(deny file-write*)\n{SHARED_WRITABLE}");
+    for dir in seat_dirs(launch, home.as_deref()) {
+        let dir = resolve(&dir);
+        if home.as_ref().is_some_and(|home| home.starts_with(&dir)) {
+            return Err(refused(format!(
+                "the seat's state directory {} holds the whole home directory",
+                dir.display()
+            )));
+        }
+        if dir.starts_with(&project) && !dir.starts_with(&state) {
+            return Err(refused(format!(
+                "the seat's state directory {} is inside the read-only project",
+                dir.display()
+            )));
+        }
+        profile.push_str(&allow(&dir)?);
+    }
+    // What the lane-side `multiverse` commands write outside the project,
+    // the same two directories a Codex reader is granted.
+    if let Some(fleet_state) = environment(launch, "MULTIVERSE_STATE_DIR") {
+        profile.push_str(&allow(&resolve(&fleet_state).join("heavy"))?);
+    }
+    if let Some(hub) = hub_root {
+        let mail = resolve(hub)
+            .join(".multiverse")
+            .join(mv_state::log::HUB_MAIL_SUBDIR);
+        profile.push_str(&allow(&mail)?);
+    }
+    let quoted_state = sbpl_string(&state)?;
+    profile.push_str(&format!(
+        "(deny file-write* (subpath {}))\n\
+         (allow file-write* (subpath {quoted_state}))\n\
+         (deny file-write-create file-write-unlink (literal {quoted_state}))\n",
+        sbpl_string(&project)?
+    ));
+    Ok(profile)
+}
+
+fn allow(dir: &Path) -> Result<String, RunnerError> {
+    Ok(format!(
+        "(allow file-write* (subpath {}))\n",
+        sbpl_string(dir)?
+    ))
+}
+
+fn environment(launch: &PreparedLaunch, name: &str) -> Option<PathBuf> {
+    launch
+        .environment
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| PathBuf::from(value))
+        .filter(|path| path.is_absolute())
+}
+
+/// The seat's own state and cache directories: the account's config
+/// directory, plus what the vendor keeps below the home directory whatever
+/// that is. The directories vendors install themselves into are left out: a
+/// program planted there would later run outside the sandbox.
+fn seat_dirs(launch: &PreparedLaunch, home: Option<&Path>) -> Vec<PathBuf> {
+    let below_home: &[&str] = match launch.kind.as_str() {
+        // Claude keeps its login in the keychain. A refreshed token that
+        // cannot be saved would log the whole seat out.
+        "claude" => &[
+            ".cache/claude",
+            ".local/state/claude",
+            "Library/Caches/claude-cli-nodejs",
+            "Library/Keychains",
+        ],
+        "antigravity" | "agy" => &[".gemini"],
+        _ => &[],
+    };
+    // Beside its config directory, `prepare` sets only `MULTIVERSE_*`.
+    let config_dirs = launch
+        .environment
+        .iter()
+        .filter(|(key, _)| key != "HOME" && !key.starts_with("MULTIVERSE_"))
+        .map(|(_, value)| PathBuf::from(value))
+        .filter(|path| path.is_absolute());
+    config_dirs
+        .chain(
+            home.into_iter()
+                .flat_map(|home| below_home.iter().map(move |name| home.join(name))),
+        )
+        .collect()
+}
+
+/// `path` as Seatbelt will see it: symlinks resolved as far as the path
+/// exists, since a vendor may only create the rest on its first run.
+fn resolve(path: &Path) -> PathBuf {
+    if let Ok(real) = fs::canonicalize(path) {
+        return real;
+    }
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => resolve(parent).join(name),
+        _ => path.to_path_buf(),
+    }
+}
+
+/// A Seatbelt string literal. A control character has no form checked
+/// against the real parser, so such a path is refused, not guessed at.
+fn sbpl_string(path: &Path) -> Result<String, RunnerError> {
+    let text = path
+        .to_str()
+        .filter(|text| !text.chars().any(char::is_control))
+        .ok_or_else(|| {
+            refused(format!(
+                "the profile cannot name {path:?}: not UTF-8, or it holds a control character"
+            ))
+        })?;
+    Ok(format!(
+        "\"{}\"",
+        text.replace('\\', "\\\\").replace('"', "\\\"")
+    ))
+}
+
+/// Refuse a project holding another spelling of `.multiverse`: the profile
+/// would leave it writable. On a volume that ignores case there can only be
+/// one such entry, and this refuses it when it is not spelled exactly.
+fn refuse_case_variants(project: &Path) -> Result<(), RunnerError> {
+    for entry in fs::read_dir(project)? {
+        let name = entry?.file_name();
+        if is_case_variant(&name.to_string_lossy()) {
+            return Err(refused(format!(
+                "{} differs from .multiverse only by case, and macOS cannot tell them apart in \
+                 a sandbox rule; rename or remove it",
+                project.join(&name).display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Folded through upper case, as file systems do, so that `ſ` equals `s`.
+fn is_case_variant(name: &str) -> bool {
+    name != ".multiverse" && name.to_uppercase() == ".MULTIVERSE"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn launch(root: &Path, kind: &str) -> PreparedLaunch {
+        PreparedLaunch {
+            project_root: root.join("project"),
+            cwd: root.join("project"),
+            task_id: "20261226-critic-abcdef".into(),
+            agent_name: "example-critic".into(),
+            role: "critic".into(),
+            kind: kind.into(),
+            model: "test-model".into(),
+            seat: "test-seat".into(),
+            brief: "review\n".into(),
+            native_args: Vec::new(),
+            environment: vec![
+                (
+                    "SEAT_HOME".into(),
+                    root.join("seat").to_string_lossy().into_owned(),
+                ),
+                (
+                    "MULTIVERSE_STATE_DIR".into(),
+                    root.join("fleet").to_string_lossy().into_owned(),
+                ),
+            ],
+            clear_auth: Vec::new(),
+            command: None,
+        }
+    }
+
+    /// A canonical temp root with an empty `project/` in it.
+    fn root() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir(root.join("project")).unwrap();
+        (dir, root)
+    }
+
+    /// The exact profile. The project rules come after every other grant,
+    /// and neither a quote nor a backslash in a path ends its string.
+    #[test]
+    fn the_profile_denies_the_project_last_and_escapes_its_paths() {
+        let (_dir, root) = root();
+        let project = root.join("a\"b\\c");
+        fs::create_dir(&project).unwrap();
+        let mut launch = launch(&root, "claude");
+        launch.project_root.clone_from(&project);
+        let shown = root.display();
+        let expected = format!(
+            "(version 1)\n(allow default)\n(deny file-write*)\n{SHARED_WRITABLE}\
+             (allow file-write* (subpath \"{shown}/seat\"))\n\
+             (allow file-write* (subpath \"{shown}/home/.cache/claude\"))\n\
+             (allow file-write* (subpath \"{shown}/home/.local/state/claude\"))\n\
+             (allow file-write* (subpath \"{shown}/home/Library/Caches/claude-cli-nodejs\"))\n\
+             (allow file-write* (subpath \"{shown}/home/Library/Keychains\"))\n\
+             (allow file-write* (subpath \"{shown}/fleet/heavy\"))\n\
+             (allow file-write* (subpath \"{shown}/hub/.multiverse/mail\"))\n\
+             (deny file-write* (subpath \"{shown}/a\\\"b\\\\c\"))\n\
+             (allow file-write* (subpath \"{shown}/a\\\"b\\\\c/.multiverse\"))\n\
+             (deny file-write-create file-write-unlink \
+             (literal \"{shown}/a\\\"b\\\\c/.multiverse\"))\n"
+        );
+        assert_eq!(
+            profile(&launch, Some(&root.join("home")), Some(&root.join("hub"))).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn a_seat_directory_that_would_undo_the_sandbox_is_refused() {
+        let (_dir, root) = root();
+        let home = root.join("users/me");
+        for (seat, reason) in [
+            (root.join("project/.seat"), "inside the read-only project"),
+            (root.join("users"), "holds the whole home directory"),
+            (home.clone(), "holds the whole home directory"),
+            (root.join("seat\nhome"), "control character"),
+        ] {
+            let mut launch = launch(&root, "grok");
+            launch.environment[0].1 = seat.to_string_lossy().into_owned();
+            let error = profile(&launch, Some(&home), None).unwrap_err().to_string();
+            assert!(error.contains(reason), "{seat:?}: {error}");
+        }
+        let mut launch = launch(&root, "grok");
+        launch.environment[0].1 = root
+            .join("project/.multiverse/seat")
+            .to_string_lossy()
+            .into_owned();
+        assert!(profile(&launch, Some(&home), None).is_ok());
+    }
+
+    /// A rule cannot tell `.Multiverse/` from `.multiverse/`, so a project
+    /// that already holds one is refused. This entry stands alone, which any
+    /// volume allows.
+    #[test]
+    fn a_project_with_another_spelling_of_the_state_directory_is_refused() {
+        for name in [".Multiverse", ".MULTIVERSE", ".multiverſe"] {
+            assert!(is_case_variant(name), "{name}");
+        }
+        for name in [".multiverse", ".multiverse2", "multiverse", "README.md"] {
+            assert!(!is_case_variant(name), "{name}");
+        }
+        let (_dir, root) = root();
+        let launch = launch(&root, "grok");
+        assert!(profile(&launch, None, None).is_ok());
+        fs::create_dir(root.join("project/.Multiverse")).unwrap();
+        let error = profile(&launch, None, None).unwrap_err().to_string();
+        assert!(error.contains("differs from .multiverse only by case"));
+    }
+
+    #[test]
+    fn only_critics_and_scouts_are_sandboxed_and_never_on_codex() {
+        for role in ["builder", "seer", "council", "archivist", "nexus"] {
+            assert!(!applies(role, "codex").unwrap(), "{role}");
+        }
+        for role in ["critic", "scout"] {
+            let error = applies(role, "codex").unwrap_err().to_string();
+            assert!(error.contains("Codex seat cannot run in it"), "{error}");
+            assert_eq!(
+                applies(role, "claude").is_ok_and(|sandboxed| sandboxed),
+                cfg!(target_os = "macos"),
+                "{role}"
+            );
+        }
+        let (_dir, root) = root();
+        assert!(prepare(None, &launch(&root, "codex"), None)
+            .unwrap()
+            .is_none());
+    }
+}
