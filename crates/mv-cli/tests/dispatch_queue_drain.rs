@@ -386,6 +386,149 @@ fn a_head_with_no_seat_is_skipped_and_the_tail_starts() {
     assert!(!telemetry_for(&sandbox, &head, "skip").is_empty());
 }
 
+/// The Critic of the seat-limit tests: `seat-b` is excluded by the flag, so
+/// `seat-a` is the only seat it may ever run on.
+fn critic_on_seat_a(sandbox: &Sandbox, extra: &[&str]) -> Output {
+    let mut args = vec![
+        "Review the local project",
+        "--role",
+        "critic",
+        "--exclude-vendor",
+        "seat-b",
+        "--yes",
+    ];
+    args.extend_from_slice(extra);
+    dispatch(sandbox, &args)
+}
+
+/// The reasons `task`'s telemetry records it was skipped for, in order.
+fn skip_reasons(sandbox: &Sandbox, task: &str) -> Vec<String> {
+    telemetry_for(sandbox, task, "skip")
+        .iter()
+        .map(|line| line["reason"].as_str().unwrap().to_string())
+        .collect()
+}
+
+const SEAT_A_FULL: &str = "[seats.seat-a]\nmax_lanes = 1";
+
+/// Leave `seat-a`'s pool with `percent_left` of its five-hour window.
+fn set_seat_a_quota(sandbox: &Sandbox, percent_left: f64) {
+    let now = mv_core::time::now_utc();
+    mv_state::gauge::with_locked(&sandbox.root.join("runtime"), |map| {
+        map.insert(
+            "vendor-a:1".into(),
+            mv_state::gauge::GaugeEntry {
+                vendor: Some("vendor-a".into()),
+                percent_left: Some(percent_left),
+                observed_at: Some(mv_core::time::format_seconds_utc(now)),
+                resets_at: Some(mv_core::time::format_seconds_utc(
+                    now + time::Duration::hours(2),
+                )),
+                window_minutes: Some(300),
+                ..Default::default()
+            },
+        );
+    })
+    .unwrap();
+}
+
+/// The fleet has room, the only seat the dispatch may use does not. Revert:
+/// drop the `SeatsFull` wrap in `resolve_planned` and the dispatch exits 3;
+/// drop `record_wait` and the ticket has no reason before the first drain;
+/// lose `exclude_vendor` on the way and it starts on the free `seat-b`.
+#[test]
+fn a_dispatch_at_its_seats_cap_queues_with_the_cause_and_starts_when_the_seat_frees() {
+    let sandbox = Sandbox::new();
+    configure(&sandbox, 10, SEAT_A_FULL, "");
+    fill_fleet(&sandbox, 1);
+    let task = queued_task(&critic_on_seat_a(&sandbox, &[]));
+    let cause = "seat-b excluded by --exclude-vendor; seat-a at its cap 1/1";
+    assert_eq!(skip_reasons(&sandbox, &task), [cause]);
+    let listed = stdout(&sandbox.cli(&["queue"]));
+    assert!(listed.contains(cause), "{listed}");
+    assert!(started_pane(&sandbox.project, &task).is_none());
+
+    // Still full: the drain gives the same reason and records it once.
+    let text = stdout(&reconcile(&sandbox));
+    assert!(
+        text.contains(&format!("queue: still queued {task} for local ({cause})")),
+        "{text}"
+    );
+    assert_eq!(skip_reasons(&sandbox, &task), [cause]);
+
+    free_fleet(&sandbox);
+    let output = reconcile(&sandbox);
+    let text = stdout(&output);
+    assert!(
+        text.contains(&format!("queue: started {task} for local")),
+        "{text}\n{}",
+        stderr(&output)
+    );
+    assert!(waiting(&sandbox).is_empty());
+    let log = routing_log(&sandbox.project);
+    assert!(log.contains("account=seat-a"), "{log}");
+    assert!(!log.contains("account=seat-b"), "{log}");
+}
+
+/// Revert: drop `Cause::Draining` from `seats_to_wait_for`, or re-plan the
+/// ticket with the quota snapshot still in force, and the dispatch exits 3.
+#[test]
+fn a_dispatch_at_its_seats_quota_ceiling_queues_and_starts_when_quota_returns() {
+    let sandbox = Sandbox::new();
+    configure(&sandbox, 10, "", "");
+    set_seat_a_quota(&sandbox, 2.0);
+    let task = queued_task(&scout(&sandbox, "Inspect the local project"));
+    assert_eq!(
+        skip_reasons(&sandbox, &task),
+        ["seat-a at its quota ceiling 93%"]
+    );
+
+    set_seat_a_quota(&sandbox, 80.0);
+    let output = reconcile(&sandbox);
+    assert!(
+        stdout(&output).contains(&format!("queue: started {task} for local")),
+        "{}\n{}",
+        stdout(&output),
+        stderr(&output)
+    );
+}
+
+/// Revert: return `Ok(None)` from `enqueue` when the capacity-blind re-plan
+/// finds the seats full and this dispatch refuses at the fleet cap instead.
+#[test]
+fn a_full_fleet_whose_seat_is_also_full_queues_naming_the_seat() {
+    let sandbox = Sandbox::new();
+    configure(&sandbox, 1, SEAT_A_FULL, "");
+    fill_fleet(&sandbox, 1);
+    let task = queued_task(&scout(&sandbox, "Inspect the local project"));
+    assert_eq!(skip_reasons(&sandbox, &task), ["seat-a at its cap 1/1"]);
+}
+
+/// What still refuses. Revert: ignore `no_queue` in the seat gate, or park
+/// every exhausted chain, and one of these leaves a ticket.
+#[test]
+fn no_queue_and_an_all_excluded_chain_still_refuse_at_the_seats() {
+    let sandbox = Sandbox::new();
+    configure(&sandbox, 10, SEAT_A_FULL, "");
+    fill_fleet(&sandbox, 1);
+
+    let refused = critic_on_seat_a(&sandbox, &["--no-queue"]);
+    assert_code(&refused, 3);
+    let error = stderr(&refused);
+    assert!(
+        error.contains(
+            "No seat was admitted: seat-b excluded by --exclude-vendor; seat-a at its cap 1/1\n"
+        ),
+        "{error}"
+    );
+    // Both configured seats are in the chain, so none outside it had room.
+    assert!(!error.contains("route by path"), "{error}");
+
+    let excluded = critic_on_seat_a(&sandbox, &["--exclude-vendor", "seat-a"]);
+    assert_code(&excluded, 3);
+    assert!(waiting(&sandbox).is_empty());
+}
+
 /// Revert: drop the `max_per_project` check from `choose` and the older
 /// `local` ticket takes the slot while `local` already holds a worker.
 #[test]

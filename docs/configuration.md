@@ -681,6 +681,13 @@ empty `[projects]` header.
 
 ### When no seat takes a dispatch
 
+When a seat in the chain is only at its open-agent cap or out of quota, a real
+`dispatch --yes` is [queued](#queue-the-fleet-dispatch-queue), not refused, and
+the line below (without its `No seat was admitted:` prefix) is the ticket's
+LAST SKIP in `multiverse queue`. The rest of this section is about the
+dispatches that still refuse: `--no-queue`, `--dry-run`, `--wait-for-seat`, a
+disabled queue, or a chain with no seat worth waiting for.
+
 A dispatch whose whole chain is refused lists each seat's reason, then closes
 with one line that names every seat's real cause:
 
@@ -1094,7 +1101,23 @@ or an own queue's `max_lanes` is parked in the fleet state directory
 (`<state dir>/dispatch-queue/`) instead, and started later once there is
 room. `dispatch --no-queue`, or `enabled = false`, restores the refusal.
 The design is in [the dispatch-queue proposal](proposals/dispatch-queue.md).
-The table is optional; a config without it gets the defaults below.
+
+**Full seats queue too.** A dispatch that no seat in its chain can take is
+parked the same way when at least one of those seats is only full: at its
+open-agent cap, or out of quota (`[dispatch_quota] hard_ceiling_percent`, a
+rate limit, or `dispatch_min_quota_percent`). The ticket records each seat's
+cause at once, so `multiverse queue` shows it under LAST SKIP before any drain
+has run:
+
+```
+grok at its cap 6/6; codex at its quota ceiling 93%; claude excluded by --exclude-vendor
+```
+
+The drain starts the ticket when one of its seats frees. It keeps the ticket's
+own chain, `--exclude-vendor`, `--reviewing`, and seat pin, and re-checks every
+cap and quota limit; a queued ticket never bypasses one.
+
+The `[queue]` table is optional; a config without it gets the defaults below.
 
 ```toml
 [queue]
@@ -1106,7 +1129,7 @@ tie_order = "fifo"      # the only accepted value
 
 | Key | Values | Default | Meaning |
 |---|---|---|---|
-| `enabled` | boolean | `true` | Park a dispatch refused at fleet, project, or own-queue cap instead of refusing it. `false` restores the refusal. |
+| `enabled` | boolean | `true` | Park a dispatch refused at fleet, project, own-queue, or seat cap, or at a quota ceiling, instead of refusing it. `false` restores the refusal. |
 | `max_per_project` | integer >= 0 | `1` | Running fleet workers one project may hold before its later fleet tickets yield to another project's. `0` turns that skip off. |
 | `round_robin` | boolean | `true` | After starting one project's ticket, prefer another project's next. |
 | `tie_order` | `"fifo"` | `"fifo"` | Ticket order. Any other value is a load-time config error (exit code 3). |
@@ -1179,10 +1202,12 @@ It also records the seat pin as `unpinned`, `pinned:<seat>`, or
 **What still refuses.** `--no-queue` keeps today's refusal and exit code.
 `--dry-run` never parks. `--wait-for-seat` and `--wait-for-seat-seconds`
 keep their in-process wait, and a timed-out wait still refuses. A
-`multiverse council` convene still refuses at cap. A dispatch whose seats
-could not take it even with room (every seat exhausted, fenced, or below its
-quota floor) is not parked either: its cap refusal stands. The role's
-`on_exhausted = "queue"` setting is unrelated and keeps its meaning.
+`multiverse council` convene still refuses at cap. A dispatch none of whose
+seats is merely full (each one disabled, lent off, fenced, excluded, or below
+the Critic's `min_quota_percent` floor) is not parked either: its refusal
+stands. Nor is one stopped at a full seat by `on_exhausted = "warn"`, which
+rules out capacity waits. The role's `on_exhausted = "queue"` setting still
+only decides which seats are tried.
 
 ## `[heavy]`: heavy-job slots
 

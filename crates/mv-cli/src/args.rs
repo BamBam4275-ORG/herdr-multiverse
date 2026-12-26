@@ -126,7 +126,7 @@ pub fn command() -> Command {
                 .arg(flag("wait", "Wait for the task to finish"))
                 .arg(flag("wait-for-seat", "Wait for an eligible seat (does not take a value)"))
                 .arg(value("wait-for-seat-seconds", "SECONDS", "Finite, non-negative seat wait limit").allow_hyphen_values(true))
-                .arg(flag("no-queue", "Refuse at fleet, project, or own-queue cap instead of queuing ([queue] enabled)"))
+                .arg(flag("no-queue", "Refuse at a fleet, project, own-queue, or seat cap, or a quota ceiling, instead of queuing ([queue] enabled)"))
                 .arg(role())
                 .arg(value("column", "COLUMN", "Task board column").value_parser(["Explore", "Execute", "Review"]))
                 .arg(flag("full", "Include full context in the brief"))
