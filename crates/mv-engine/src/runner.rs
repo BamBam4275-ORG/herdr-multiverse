@@ -2204,7 +2204,7 @@ pub fn teardown(herdr: &mut impl Herdr, pane: &str, anchor: &str) {
 /// pane's `agent_status` (card `20261102-b-5b1325` — such a pane reads
 /// `done`, not `blocked`, so the trust/approval needles in
 /// [`attention_reason`] never catch it on their own).
-const DIALOG_MENU_MARKERS: &[&str] = &[
+pub const DIALOG_MENU_MARKERS: &[&str] = &[
     "enter to select",
     "esc to cancel",
     "enter confirm",
@@ -2337,6 +2337,14 @@ fn menu_reason_for(text: &str, kind: &str) -> bool {
             }
         })
     })
+}
+
+/// Whether `text`'s last few non-blank lines show an open question-menu
+/// footer ([`DIALOG_MENU_MARKERS`]). `kind` is the vendor (`"antigravity"` /
+/// `"agy"` suppress Antigravity's generating `esc to cancel` footer).
+/// Read-only: never a reason to type into the pane.
+pub fn pane_has_open_menu(text: &str, kind: &str) -> bool {
+    menu_reason_for(text, kind)
 }
 
 #[cfg(test)]
@@ -15205,8 +15213,10 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
         let menu = "earlier scrollback\n\n? Pick one\n> option a\n  option b\n\n\
                     Enter to select · Esc to cancel";
         assert!(menu_reason(menu));
+        assert!(pane_has_open_menu(menu, ""));
         assert_eq!(attention_reason(menu), Some("menu"));
         assert!(!menu_reason("just some ordinary working output"));
+        assert!(!pane_has_open_menu("just some ordinary working output", ""));
         assert_eq!(attention_reason("just some ordinary working output"), None);
     }
 

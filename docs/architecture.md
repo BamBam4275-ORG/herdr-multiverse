@@ -269,6 +269,7 @@ binding — see each one's own module doc for the complete list.
 | `directives set\|show` | Standing project directives | Real |
 | `heavy run\|status` | Serialize heavy commands through FIFO job slots | Real, Rust-only: `run [--pool local\|remote\|auto] [--wait DURATION\|--no-wait] [--task ID] [--label TEXT] -- <command>...` queues on `mv_state::heavy_store` and holds the pool's slot until the command and every descendant that inherited it exit; busy or timed out exits 1, usage 2, configuration 3, otherwise the child's exit code (signal deaths as 128+n); `SIGINT`/`SIGTERM` are forwarded to the child. `--pool remote` (or `auto` with `[heavy] build_host`) admits against the remote pool and exports `MULTIVERSE_HEAVY_HOST`. The wrapper never opens an SSH session for the command; when `[heavy] remote_max_load` is set, a remote waiter whose turn it is reads the build host's 5-minute load over one short `ssh` command bounded by the remaining `--wait`, outside the queue lock, and keeps its FIFO position without a slot while the load is over the limit or unreadable. When `[heavy] remote_probe` is true it runs `ssh -G <alias>` locally (config dump, no connect), then TCP-connects to the resolved host:port with a 3s timeout before enqueueing. When `[heavy] remote_max_runtime` is set, an admitted remote run past the bound is sent TERM, then KILL after a 5s grace, and exits 1; `heavy status` shows each remote holder's age against the bound. `heavy suite` applies those three settings the same way: it probes before enqueue when `remote_probe` is true, holds admission under `remote_max_load` without taking a slot, and bounds an admitted suite with TERM, a 5s grace, KILL and exit 1 when `remote_max_runtime` is set. `run` still joins the FIFO queue under `MULTIVERSE_READ_ONLY=1`; `status [--json] [--pool local\|remote]` creates no state and still works there (`commands::heavy`; config in [`[heavy]`](configuration.md#heavy-heavy-job-slots)) |
 | `workers` | List worker sessions | Real: auto-reconciles unrecorded outcomes through `mv_state::tasks::reconcile_project` unless `--read-only` (`commands::workers`'s own module doc) |
+| `pickers` | List panes with an open picker; `--focus N\|PANE` jumps to one | Real, Rust-only: one `herdr agent list` plus one `pane read --source visible` per live agent; lists Herdr-`blocked` panes and panes whose visible tail matches `pane_has_open_menu` / `parse_orchestrator_picker` (the `done`+menu case). `--focus` runs `herdr agent focus` only — never `agent prompt`, never keystrokes into the target (`commands::pickers`) |
 | `queue` | List or cancel fleet dispatch-queue tickets (`list`, `cancel <task>`, `--json`) | Real, Rust-only: lock-free snapshot of `<state>/dispatch-queue/`; wait/ETA/JSON roll-up in `mv_engine::queue`; cancel takes `dispatch.lock` then `queue.lock`. Empty and missing queues exit 0 and create nothing. Unknown id exits 3; already-started exits 1; `MULTIVERSE_READ_ONLY=1` refuses cancel with exit 1 (`commands::queue`) |
 | `grant` | Reserve fleet lanes for a project and notify its Nexus (`--list`, `--revoke`, `--notify`) | Real, Rust-only: persists time-limited reservations in `<state>/grant-state.json` under `dispatch.lock` (`--lanes`, `--seat`, `--for`, `--role`, `--reason`, `--card`, `--brief`) and delivers hub mail + a safe Nexus nudge whose text follows `--card` (+ optional `--brief`), `--brief` alone, custom `--reason`, or the project's top READY card fallback; enforced in `dispatch` admission and displayed in `workers`, `accounts`, `board`, and `status --json` (`commands::grant`) |
 | `config migrate` | One-shot role-key rewrite, dry-run or in place with backup | Real |
@@ -287,11 +288,13 @@ Plugin actions in `herdr-plugin.toml` invoke the same binary:
 `multiverse-doctor`, `multiverse-check`, `multiverse-accounts`,
 `multiverse-tasks`, `multiverse-board`, `multiverse-start`,
 `multiverse-workers`, `multiverse-import-python`, `multiverse-dashboard`
-(opens or focuses the `dashboard` pane), `multiverse-inspect-task` (runs
+(opens or focuses the `dashboard` pane), `multiverse-pickers` (opens or
+focuses the `pickers` pane), `multiverse-inspect-task` (runs
 `tasks --read-only --for-pane` for the focused pane),
 `multiverse-reclaim-preview` (runs `tasks --read-only --reclaimable`),
-and the `dashboard` pane (`board --all --read-only` once, followed by an
-interactive shell prompt).
+the `dashboard` pane (`board --all --read-only` once, followed by an
+interactive shell prompt), and the `pickers` pane (`pickers` once, a
+numbered focus prompt on a tty, then an interactive shell).
 `multiverse-start` runs the same `start` handler as the CLI.
 `dispatch` and `council` are deliberately absent from the action list.
 See [`docs/install.md`](install.md) for the install path.
