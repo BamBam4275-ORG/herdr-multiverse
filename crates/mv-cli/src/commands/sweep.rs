@@ -120,11 +120,13 @@
 //!   `expire_awaiting`, so a task it claims is never also lease-expired
 //!   in the same pass — see that function's own doc comment.
 //! - `closed backlog: ...` — [`mv_state::tasks::close_merged_backlog_links`]
-//!   mirrors `cli._close_merged_backlog_links`: a backlog item linked to a
-//!   task now recorded `done` (and not itself an `auto_supersede` rewrite —
-//!   `SUPERSEDED_MERGED`/`SUPERSEDED_REDISPATCHED` are the task-log's own
-//!   correction, not this task's outcome) whose branch has independently
-//!   landed is closed with that commit as evidence.
+//!   a backlog item linked to a task now recorded `done` (and not itself an
+//!   `auto_supersede` rewrite — `SUPERSEDED_MERGED`/`SUPERSEDED_REDISPATCHED`
+//!   are the task-log's own correction, not this task's outcome) whose
+//!   branch has independently landed is closed with that commit as evidence
+//!   only when the dispatch covered the whole card (`--covers-card` or the
+//!   `covers-card` brief marker). Otherwise the card is annotated with the
+//!   merge commit and left open.
 //! - `closed: ...` / `possibly answered by ...` —
 //!   [`mv_state::activity::find_unlinked_replies`] (`cli.py:12900-12936`):
 //!   an open ask this project holds that a later, unlinked ordinary
@@ -7257,7 +7259,8 @@ vendor = "grok"
             None,
         )
         .unwrap();
-        mv_state::backlog::link_task(&root, &item.item, "20260101-fixer-aaaaaa", None).unwrap();
+        mv_state::backlog::link_task(&root, &item.item, "20260101-fixer-aaaaaa", true, None)
+            .unwrap();
 
         let tasks = mv_state::tasks::sweep_tasks(&root);
         let closed = close_merged_backlog_links(&root, &tasks, true);
@@ -7298,7 +7301,8 @@ vendor = "grok"
             None,
         )
         .unwrap();
-        mv_state::backlog::link_task(&root, &item.item, "20260101-fixer-bbbbbb", None).unwrap();
+        mv_state::backlog::link_task(&root, &item.item, "20260101-fixer-bbbbbb", true, None)
+            .unwrap();
 
         let tasks = mv_state::tasks::sweep_tasks(&root);
         let closed = close_merged_backlog_links(&root, &tasks, true);
@@ -7532,8 +7536,14 @@ vendor = "grok"
             None,
         )
         .unwrap();
-        mv_state::backlog::link_task(&project_root, &item.item, "20260101-fixer-aaaaaa", None)
-            .unwrap();
+        mv_state::backlog::link_task(
+            &project_root,
+            &item.item,
+            "20260101-fixer-aaaaaa",
+            true,
+            None,
+        )
+        .unwrap();
         let config_path = write_sandbox_config(&dir.join("config"), &project_root);
 
         let mut agents = FakeAgents { panes: Vec::new() };

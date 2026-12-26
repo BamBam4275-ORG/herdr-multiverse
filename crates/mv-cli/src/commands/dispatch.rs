@@ -179,7 +179,7 @@ pub struct Queued {
 /// `--role`, `--into`, `--from-revise`, `--input`, `--scope`, `--exclude-vendor`, `--force`,
 /// `--title`, `--reviewing`, `--full`, `--column`, `--timeout`,
 /// `--wait-for-seat`, `--wait-for-seat-seconds`, `--dry-run`, `--commits`,
-/// `--no-queue`.
+/// `--no-queue`, `--covers-card`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Request {
     pub project_path: String,
@@ -223,6 +223,11 @@ pub struct Request {
     /// `--no-queue`: refuse at fleet, project, own-queue, or seat cap as before
     /// the dispatch queue existed, even with `[queue] enabled = true`.
     pub no_queue: bool,
+    /// `--covers-card`: this lane covers every backlog card it links, so a
+    /// merge closes those cards. The same token in the title or goal also
+    /// counts. Without it, a merge annotates each linked card and leaves
+    /// it open.
+    pub covers_card: bool,
 }
 
 /// A planned dispatch, rendered by `--dry-run` and, once started, returned
@@ -254,10 +259,12 @@ pub struct Plan {
     /// prints this and `branch` unconditionally, not only under `--wait`.
     pub worktree: Option<String>,
     pub branch: Option<String>,
-    /// Backlog ids the goal named and this dispatch linked/failed to link —
-    /// Python's `_record_dispatch_backlog_links` (`cli.py:14118-14144`),
-    /// called only at a real dispatch. Always empty on the `--dry-run`
-    /// preview, which creates nothing to link.
+    /// Backlog ids the title or goal named and this dispatch linked/failed
+    /// to link — `record_dispatch_backlog_links`, called only at a real
+    /// dispatch. Always empty on the `--dry-run` preview, which creates
+    /// nothing to link. Frozen Python's `_record_dispatch_backlog_links`
+    /// (`cli.py:14118-14144`) still matches only a title that is exactly a
+    /// card id.
     pub linked_backlog: Vec<String>,
     pub backlog_link_failures: Vec<(String, String)>,
     /// The selected account's vendor and model, for the `Dispatched … (harness/model)`
@@ -923,9 +930,12 @@ fn write_cited_copies(task_dir: &Path, cited: &[CitedResult]) -> std::io::Result
 /// / `cli.py:14047-14055`'s own `_ITEM_ID_SHAPE_RE`): an 8-digit date,
 /// `-b-`, six lowercase hex digits.
 fn is_backlog_item_id_shape(s: &str) -> bool {
+    is_backlog_item_id_bytes(s.as_bytes())
+}
+
+fn is_backlog_item_id_bytes(bytes: &[u8]) -> bool {
     // Indexed as bytes throughout, never sliced as `str`, so an input with
     // multi-byte characters can never land this on a non-char-boundary split.
-    let bytes = s.as_bytes();
     bytes.len() == 17
         && bytes[..8].iter().all(u8::is_ascii_digit)
         && &bytes[8..11] == b"-b-"
@@ -934,39 +944,87 @@ fn is_backlog_item_id_shape(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
 }
 
-/// Backlog ids `goal` names — Python's `_ITEM_ID_SHAPE_RE.findall(goal)`
-/// (`cli.py:14123`). That regex is compiled **without** `re.MULTILINE`, so
-/// `^`/`$` anchor to the start/end of the whole string (allowing at most one
-/// trailing newline), not to any embedded line — against free-form goal
-/// prose, `findall` therefore only ever matches when the *entire* goal is a
-/// single backlog id, never when one is merely mentioned inside it.
-/// Confirmed directly against the frozen reference rather than assumed, and
-/// ported as this exact quirk rather than the more generally useful "find
-/// any id anywhere in the text": this task's charter is behavioral parity,
-/// not improving on it.
-fn item_id_candidates(goal: &str) -> Vec<String> {
-    let trimmed = goal.strip_suffix('\n').unwrap_or(goal);
-    if is_backlog_item_id_shape(trimmed) {
-        vec![trimmed.to_string()]
-    } else {
-        Vec::new()
+fn is_hex_digit(b: u8) -> bool {
+    b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
+}
+
+/// Backlog ids named anywhere in `text` (title or goal). First-seen order,
+/// each id once. A window matches only when it is a complete id: the byte
+/// before is not a digit (so a longer number cannot swallow the date) and
+/// the byte after is not a hex digit (so a longer suffix cannot swallow
+/// the six hex digits).
+fn item_id_candidates(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut i = 0;
+    while i + 17 <= bytes.len() {
+        let window = &bytes[i..i + 17];
+        let before_ok = i == 0 || !bytes[i - 1].is_ascii_digit();
+        let after_ok = i + 17 == bytes.len() || !is_hex_digit(bytes[i + 17]);
+        if before_ok && after_ok && is_backlog_item_id_bytes(window) {
+            let id = std::str::from_utf8(window)
+                .expect("backlog id shape is ASCII")
+                .to_string();
+            if seen.insert(id.clone()) {
+                out.push(id);
+            }
+            i += 17;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Title and goal concatenated for id/marker scans. Title first so an
+/// operator `--title` is searched even when the positional goal is a
+/// longer brief.
+fn dispatch_link_haystack(goal: &str, title: Option<&str>) -> String {
+    match title {
+        Some(title) if !title.is_empty() => format!("{title}\n{goal}"),
+        _ => goal.to_string(),
     }
 }
 
-/// Links every known backlog id named in a dispatch brief's goal — Python's
-/// `_record_dispatch_backlog_links` (`cli.py:14118-14144`). Called only at a
-/// real (non-dry-run) dispatch, after the agent has actually started
-/// (mirroring `record_reviewed`'s own "only once a slot is granted" rule —
-/// a dry-run preview creates nothing to link).
+/// Standalone `covers-card` token in title or goal: `--covers-card` in
+/// the brief, or the same marker with a non-alphanumeric neighbour.
+fn text_covers_card(text: &str) -> bool {
+    const MARKER: &[u8] = b"covers-card";
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i + MARKER.len() <= bytes.len() {
+        if &bytes[i..i + MARKER.len()] == MARKER {
+            let before_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            let after = i + MARKER.len();
+            let after_ok = after == bytes.len() || !bytes[after].is_ascii_alphanumeric();
+            if before_ok && after_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Links every known backlog id named in a dispatch title or goal. Called
+/// only at a real (non-dry-run) dispatch, after the agent has actually
+/// started (mirroring `record_reviewed`'s own "only once a slot is granted"
+/// rule — a dry-run preview creates nothing to link). `covers_card` is the
+/// CLI `--covers-card` flag; the same token in the haystack also counts.
 fn record_dispatch_backlog_links(
     project_root: &Path,
     goal: &str,
+    title: Option<&str>,
     task_id: &str,
+    covers_card: bool,
 ) -> (Vec<String>, Vec<(String, String)>) {
-    let candidates = item_id_candidates(goal);
+    let haystack = dispatch_link_haystack(goal, title);
+    let candidates = item_id_candidates(&haystack);
     if candidates.is_empty() {
         return (Vec::new(), Vec::new());
     }
+    let covers_card = covers_card || text_covers_card(&haystack);
     let items = match mv_state::backlog::read_items_checked(project_root, false) {
         Ok(items) => items,
         Err(error) => {
@@ -986,7 +1044,7 @@ fn record_dispatch_backlog_links(
         if !known.contains(item_id.as_str()) {
             continue;
         }
-        match mv_state::backlog::link_task(project_root, &item_id, task_id, None) {
+        match mv_state::backlog::link_task(project_root, &item_id, task_id, covers_card, None) {
             Ok(true) => linked.push(item_id),
             Ok(false) => {}
             Err(error) => failures.push((item_id, error.to_string())),
@@ -1006,10 +1064,13 @@ fn backlog_link_failure(item_id: &str, failure: &str) -> String {
 fn record_drained_backlog_links(
     project_root: &Path,
     goal: &str,
+    title: Option<&str>,
     task_id: &str,
+    covers_card: bool,
     mut warn: impl FnMut(&str),
 ) {
-    let (_, failures) = record_dispatch_backlog_links(project_root, goal, task_id);
+    let (_, failures) =
+        record_dispatch_backlog_links(project_root, goal, title, task_id, covers_card);
     for (item_id, failure) in &failures {
         warn(&format!(
             "warning: dispatch queue: {task_id}: {}",
@@ -1136,6 +1197,7 @@ fn request_from(args: &ArgMatches) -> Request {
         no_reconcile: args.get_flag("no-reconcile"),
         config_override: one(args, "config"),
         no_queue: args.get_flag("no-queue"),
+        covers_card: args.get_flag("covers-card"),
     }
 }
 
@@ -5387,7 +5449,9 @@ impl Engine for RealEngine {
                 let (linked_backlog, backlog_link_failures) = record_dispatch_backlog_links(
                     &store.project_root,
                     &store.task_text,
+                    store.title.as_deref(),
                     &dispatched.launch.task_id,
+                    store.covers_card,
                 );
                 // Scout-gaps #27, card `20261105-b-5e4d10`: Python's own
                 // placement — after the agent has actually started, never
@@ -5708,7 +5772,8 @@ impl Engine for RealEngine {
         });
         let backlog = mv_state::backlog::read_items_checked(&project_root, false)
             .map_err(|error| EngineError::Refused(error.to_string()))?;
-        let card = item_id_candidates(&task_text)
+        let haystack = dispatch_link_haystack(&task_text, request.title.as_deref());
+        let card = item_id_candidates(&haystack)
             .into_iter()
             .find(|id| backlog.iter().any(|item| &item.item == id))
             .unwrap_or_default();
@@ -5757,6 +5822,7 @@ impl Engine for RealEngine {
             title: request.title.clone(),
             wait: request.wait,
             no_reconcile: request.no_reconcile,
+            covers_card: request.covers_card,
         };
         let enqueued = mv_engine::queue::enqueue(&queue, &ticket, &brief, &frozen)
             .map_err(|e| EngineError::Refused(format!("dispatch queue: {e}")))?;
@@ -6079,6 +6145,7 @@ fn drain_request(frozen: &mv_engine::queue::FrozenRequest, config_path: &Path) -
         no_reconcile: true,
         config_override: Some(config_path.display().to_string()),
         no_queue: true,
+        covers_card: frozen.covers_card,
     }
 }
 
@@ -6836,7 +6903,9 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
         record_drained_backlog_links(
             &store.project_root,
             &store.task_text,
+            store.title.as_deref(),
             &dispatched.launch.task_id,
+            store.covers_card,
             |warning| eprintln!("{warning}"),
         );
         if should_record_reviewed(
@@ -6955,6 +7024,8 @@ pub(super) struct RealDispatchStore {
     /// worktree or task dir ever exists (critic finding 9) and carried as
     /// the routing log's optional `title=` field.
     title: Option<String>,
+    /// `--covers-card`: a merge closes linked backlog cards.
+    covers_card: bool,
     /// `--into <TASK_ID>`: adopt that lane's already-existing worktree
     /// instead of carving a fresh one from HEAD (critic finding 1, card
     /// `20261102-b-0a4062`). Refused at [`RealEngine::dispatch`] before
@@ -7140,6 +7211,7 @@ impl RealDispatchStore {
             outcome,
             reason,
             title,
+            covers_card: request.covers_card,
             into: resolved.into,
             isolated: false,
             branch: String::new(),
@@ -7287,6 +7359,7 @@ impl RealDispatchStore {
             },
             reason,
             title: None,
+            covers_card: false,
             into: None,
             isolated: false,
             branch: String::new(),
@@ -10803,6 +10876,7 @@ mod tests {
         assert_eq!(request.wait_for_seat_seconds, Some(12.5));
         assert!(request.wait);
         assert!(!request.dry_run);
+        assert!(!request.covers_card);
     }
 
     #[test]
@@ -10984,6 +11058,7 @@ mod tests {
             no_reconcile: false,
             config_override: None,
             no_queue: false,
+            covers_card: false,
         };
         for role in ["Scout", "Seer", "Archivist", "Critic"] {
             assert_eq!(check_read_only_flags(&request, role, "none").unwrap(), None);
@@ -11058,23 +11133,53 @@ mod tests {
     }
 
     #[test]
-    fn item_id_candidates_only_matches_a_goal_that_is_exactly_one_id() {
+    fn item_id_candidates_finds_ids_embedded_in_title_or_goal() {
         assert_eq!(
             item_id_candidates("20261105-b-1cb911"),
             vec!["20261105-b-1cb911".to_string()]
         );
-        // A single trailing newline is tolerated, same as Python's `$`.
         assert_eq!(
             item_id_candidates("20261105-b-1cb911\n"),
             vec!["20261105-b-1cb911".to_string()]
         );
-        // Embedded in prose — the common case for a real dispatch goal —
-        // never matches: Python's regex has no `re.MULTILINE`, so `^`/`$`
-        // anchor the whole string, not a line within it.
-        assert!(item_id_candidates("Card 20261105-b-1cb911 — fix the gap").is_empty());
-        assert!(item_id_candidates("20261105-b-1cb911\nmore text").is_empty());
+        assert_eq!(
+            item_id_candidates("Card 20261105-b-1cb911 — fix the gap"),
+            vec!["20261105-b-1cb911".to_string()]
+        );
+        assert_eq!(
+            item_id_candidates("20261105-b-1cb911\nmore text"),
+            vec!["20261105-b-1cb911".to_string()]
+        );
+        assert_eq!(
+            item_id_candidates("see 20261105-b-1cb911 and 20261106-b-abcdef"),
+            vec![
+                "20261105-b-1cb911".to_string(),
+                "20261106-b-abcdef".to_string()
+            ]
+        );
         assert!(item_id_candidates("20261105-b-zzzzzz").is_empty());
         assert!(item_id_candidates("").is_empty());
+        assert!(item_id_candidates("120261105-b-1cb911").is_empty());
+        assert!(item_id_candidates("20261105-b-1cb9110").is_empty());
+    }
+
+    #[test]
+    fn text_covers_card_matches_a_standalone_token() {
+        assert!(text_covers_card("covers-card"));
+        assert!(text_covers_card("--covers-card"));
+        assert!(text_covers_card(
+            "Card 20261105-b-1cb911 covers-card: ship it"
+        ));
+        assert!(!text_covers_card(""));
+        assert!(!text_covers_card("this card covers card work"));
+        assert!(!text_covers_card("uncovers-cardinal"));
+    }
+
+    #[test]
+    fn request_from_captures_covers_card() {
+        let args = matches(&["dispatch", "proj", "task", "--covers-card"]);
+        let request = request_from(&args);
+        assert!(request.covers_card);
     }
 
     #[test]
@@ -11083,8 +11188,13 @@ mod tests {
         let root = dir.path().canonicalize().unwrap();
         let log = root.join(".multiverse/routing.log");
         std::fs::create_dir_all(&log).unwrap();
-        let (linked, failures) =
-            record_dispatch_backlog_links(&root, "20261221-b-aaaaaa", "20261221-builder-bbbbbb");
+        let (linked, failures) = record_dispatch_backlog_links(
+            &root,
+            "20261221-b-aaaaaa",
+            None,
+            "20261221-builder-bbbbbb",
+            false,
+        );
         assert!(linked.is_empty());
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0].0, "20261221-b-aaaaaa");
@@ -11103,7 +11213,9 @@ mod tests {
         record_drained_backlog_links(
             &root,
             "20261221-b-aaaaaa",
+            None,
             "20261221-builder-bbbbbb",
+            false,
             |warning| warnings.push(warning.to_owned()),
         );
         assert_eq!(warnings.len(), 1, "{warnings:?}");
@@ -11137,15 +11249,20 @@ mod tests {
             None,
         )
         .unwrap();
-        record_drained_backlog_links(&root, &item.item, "20261221-builder-bbbbbb", |warning| {
-            panic!("unexpected warning: {warning}")
-        });
+        record_drained_backlog_links(
+            &root,
+            &item.item,
+            None,
+            "20261221-builder-bbbbbb",
+            false,
+            |warning| panic!("unexpected warning: {warning}"),
+        );
         let items = mv_state::backlog::read_items_checked(&root, false).unwrap();
         assert_eq!(items[0].task_id, "20261221-builder-bbbbbb");
     }
 
     #[test]
-    fn record_dispatch_backlog_links_only_links_a_goal_that_is_exactly_a_known_id() {
+    fn record_dispatch_backlog_links_links_an_id_embedded_in_title_or_goal() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join(".multiverse")).unwrap();
         let item = mv_state::backlog::add(
@@ -11161,22 +11278,63 @@ mod tests {
         )
         .unwrap();
 
+        let (linked, failures) = record_dispatch_backlog_links(
+            dir.path(),
+            &item.item,
+            None,
+            "20261102-fixer-abc123",
+            false,
+        );
+        assert_eq!(linked, vec![item.item.clone()]);
+        assert!(failures.is_empty());
+        let items = mv_state::backlog::read_items_checked(dir.path(), false).unwrap();
+        assert_eq!(items[0].task_id, "20261102-fixer-abc123");
+        assert!(!items[0].covers_card);
+
+        let goal = format!("see {} for context", item.item);
         let (linked, failures) =
-            record_dispatch_backlog_links(dir.path(), &item.item, "20261102-fixer-abc123");
+            record_dispatch_backlog_links(dir.path(), &goal, None, "20261102-fixer-def456", false);
         assert_eq!(linked, vec![item.item.clone()]);
         assert!(failures.is_empty());
 
-        // Mentioned inside prose, the same id links nothing — ported quirk.
-        let goal = format!("see {} for context", item.item);
-        let (linked, failures) =
-            record_dispatch_backlog_links(dir.path(), &goal, "20261102-fixer-def456");
-        assert!(linked.is_empty());
+        let title = format!("Card {} step b", item.item);
+        let (linked, failures) = record_dispatch_backlog_links(
+            dir.path(),
+            "implement the remaining slice",
+            Some(&title),
+            "20261102-fixer-title1",
+            false,
+        );
+        assert_eq!(linked, vec![item.item.clone()]);
         assert!(failures.is_empty());
 
-        // Id-shaped but naming nothing in this project's backlog: no-op,
-        // not a failure.
         let (linked, failures) =
-            record_dispatch_backlog_links(dir.path(), "20261102-b-ffffff", "20261102-fixer-ghijkl");
+            record_dispatch_backlog_links(dir.path(), &goal, None, "20261102-fixer-cover1", true);
+        assert_eq!(linked, vec![item.item.clone()]);
+        assert!(failures.is_empty());
+        let items = mv_state::backlog::read_items_checked(dir.path(), false).unwrap();
+        assert!(items[0].covers_card);
+
+        let marked = format!("{} covers-card: ship the rest", item.item);
+        let (linked, failures) = record_dispatch_backlog_links(
+            dir.path(),
+            &marked,
+            None,
+            "20261102-fixer-cover2",
+            false,
+        );
+        assert_eq!(linked, vec![item.item.clone()]);
+        assert!(failures.is_empty());
+        let items = mv_state::backlog::read_items_checked(dir.path(), false).unwrap();
+        assert!(items[0].covers_card);
+
+        let (linked, failures) = record_dispatch_backlog_links(
+            dir.path(),
+            "20261102-b-ffffff",
+            None,
+            "20261102-fixer-ghijkl",
+            false,
+        );
         assert!(linked.is_empty());
         assert!(failures.is_empty());
     }
@@ -13313,6 +13471,7 @@ review_scope = "repo"
                 no_reconcile: false,
                 config_override: None,
                 no_queue: false,
+                covers_card: false,
             };
             let error = RealEngine.dispatch(&request, plan()).unwrap_err();
             assert!(matches!(error, EngineError::Refused(_)), "{bad:?}");
@@ -14186,6 +14345,7 @@ review_scope = "repo"
             title: None,
             wait: false,
             no_reconcile: true,
+            covers_card: false,
         };
         mv_engine::queue::enqueue(store, &ticket, "# brief\n", &frozen).unwrap();
     }
@@ -16447,6 +16607,7 @@ review_scope = "repo"
             no_reconcile: false,
             config_override: Some(config_path.display().to_string()),
             no_queue: false,
+            covers_card: false,
         };
         let error = RealEngine.plan(&request).unwrap_err();
         match error {
@@ -18348,6 +18509,7 @@ review_scope = "repo"
             no_reconcile: false,
             config_override: Some(config_path.display().to_string()),
             no_queue: false,
+            covers_card: false,
         };
         // A fully resolvable chain proves this is the `--into`/write-scope
         // refusal specifically, not a side effect of some other failure
@@ -18465,6 +18627,7 @@ review_scope = "repo"
             no_reconcile: false,
             config_override: Some(config_path.display().to_string()),
             no_queue: false,
+            covers_card: false,
         };
         let error = RealEngine.plan(&request).unwrap_err();
         match &error {
@@ -20926,6 +21089,7 @@ review_scope = "repo"
             dry_run,
             config_override: Some(config_path.display().to_string()),
             no_queue: false,
+            covers_card: false,
         }
     }
 

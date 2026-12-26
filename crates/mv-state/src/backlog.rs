@@ -234,6 +234,10 @@ pub struct BacklogItem {
     /// The dispatched task currently working this item, when a dispatch
     /// goal named the item id. Empty when never linked.
     pub task_id: String,
+    /// Whether the linked dispatch covers this whole card. A merge closes
+    /// the card only when this is true; otherwise it annotates and leaves
+    /// the card open. Last-wins with `task_id`. False when never set.
+    pub covers_card: bool,
 }
 
 impl BacklogItem {
@@ -469,6 +473,7 @@ struct DecodedBacklog {
     source: Option<String>,
     by: Option<String>,
     task: Option<String>,
+    covers_card: Option<bool>,
     options: Option<Vec<String>>,
     recommendation: Option<u32>,
 }
@@ -496,6 +501,7 @@ fn classify_backlog(record: &LogRecord) -> Option<DecodedBacklog> {
         source: None,
         by: None,
         task: None,
+        covers_card: None,
         options: None,
         recommendation: None,
     };
@@ -544,6 +550,13 @@ fn classify_backlog(record: &LogRecord) -> Option<DecodedBacklog> {
             }
             *slot = Some(raw.clone());
         }
+    }
+    if let Some(raw) = fields.get("covers_card") {
+        decoded.covers_card = match raw.as_str() {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        };
     }
     if let Some(raw) = fields.get("options") {
         decoded.options = Some(json_decode_str_list(raw).ok()?);
@@ -606,6 +619,7 @@ struct FoldedEntry {
     by: Option<String>,
     evidence: Option<String>,
     task: Option<String>,
+    covers_card: bool,
     options: Option<Vec<String>>,
     recommendation: Option<u32>,
     created_at: String,
@@ -664,6 +678,9 @@ fn fold(records: &[LogRecord]) -> (Vec<String>, HashMap<String, FoldedEntry>) {
             if decoded.task.is_some() {
                 entry.task = decoded.task;
             }
+            if let Some(v) = decoded.covers_card {
+                entry.covers_card = v;
+            }
             if decoded.options.is_some() {
                 entry.options = decoded.options;
             }
@@ -707,6 +724,7 @@ fn item_from_entry(item_id: String, entry: &FoldedEntry) -> BacklogItem {
         options: entry.options.clone().unwrap_or_default(),
         recommendation: entry.recommendation,
         task_id: entry.task.clone().unwrap_or_default(),
+        covers_card: entry.covers_card,
     }
 }
 
@@ -941,16 +959,18 @@ pub fn add(
             options: Vec::new(),
             recommendation: None,
             task_id: String::new(),
+            covers_card: false,
         })
     })
 }
 
 /// Record that a dispatched task is working a backlog item. Idempotent for
-/// the same `(item, task)` pair.
+/// the same `(item, task, covers_card)` triple.
 pub fn link_task(
     project_root: &Path,
     item_id: &str,
     task_id: &str,
+    covers_card: bool,
     when: Option<OffsetDateTime>,
 ) -> Result<bool, BacklogError> {
     if !is_valid_identifier(item_id) {
@@ -960,17 +980,22 @@ pub fn link_task(
         return Err(invalid_identifier("task id", task_id));
     }
     let stamp = format_seconds_utc(when.unwrap_or_else(now_utc));
+    let covers_value = if covers_card { "true" } else { "false" };
 
     with_project_lock(project_root, |lock, records| {
         let (_order, folded) = fold(records);
         let (resolved_id, entry) = lookup_folded(&folded, item_id)?;
-        if entry.task.as_deref() == Some(task_id) {
+        if entry.task.as_deref() == Some(task_id) && entry.covers_card == covers_card {
             return Ok(false);
         }
         lock.append_versioned(
             &stamp,
             "backlog",
-            &[("item", &resolved_id), ("task", task_id)],
+            &[
+                ("item", &resolved_id),
+                ("task", task_id),
+                ("covers_card", covers_value),
+            ],
         )?;
         Ok(true)
     })
@@ -1310,6 +1335,7 @@ pub fn ask(
             options: options_r.clone(),
             recommendation: Some(recommendation),
             task_id: String::new(),
+            covers_card: false,
         })
     })
 }
@@ -1945,10 +1971,14 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(link_task(&project.0, &item.item, "20261021-fixer-abc123", None).unwrap());
-        assert!(!link_task(&project.0, &item.item, "20261021-fixer-abc123", None).unwrap());
+        assert!(link_task(&project.0, &item.item, "20261021-fixer-abc123", false, None).unwrap());
+        assert!(!link_task(&project.0, &item.item, "20261021-fixer-abc123", false, None).unwrap());
         let items = read_items(&project.0, false);
         assert_eq!(items[0].task_id, "20261021-fixer-abc123");
+        assert!(!items[0].covers_card);
+        assert!(link_task(&project.0, &item.item, "20261021-fixer-abc123", true, None).unwrap());
+        let items = read_items(&project.0, false);
+        assert!(items[0].covers_card);
     }
 
     #[test]
@@ -2188,6 +2218,7 @@ mod tests {
             options: Vec::new(),
             recommendation: None,
             task_id: String::new(),
+            covers_card: false,
         };
         let open_past = base.clone();
         let mut open_today = base.clone();

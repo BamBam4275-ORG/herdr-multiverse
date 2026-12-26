@@ -1186,6 +1186,7 @@ mod tests {
             options: Vec::new(),
             recommendation: None,
             task_id: String::new(),
+            covers_card: false,
         }
     }
 
@@ -1510,7 +1511,7 @@ mod tests {
         };
         let low = add("low", "P3");
         let linked = add("linked", "P1");
-        backlog::link_task(root, &linked.item, "20260101-builder-aaaaaa", None).unwrap();
+        backlog::link_task(root, &linked.item, "20260101-builder-aaaaaa", false, None).unwrap();
         let top = add("top", "P2");
         assert_eq!(top_ready_card(root).unwrap().unwrap().item, top.item);
         backlog::done(root, &top.item, "test", None).unwrap();

@@ -4041,12 +4041,21 @@ pub fn merged_evidence(root: &Path, lane_task_id: &str) -> Option<String> {
     }
 }
 
-/// Close backlog items whose linked writer is genuinely `done` and whose
-/// branch has independently landed. Mirrors `cli._close_merged_backlog_links`
-/// so `tasks` listing (and, next, board) share one implementation.
+/// Who writes the merge annotation when a linked lane did not cover the
+/// whole card. A valid routing-log identifier, not a role name.
+const MERGED_BACKLOG_ANNOTATOR: &str = "multiverse";
+
+/// Close, or annotate, backlog items whose linked writer is genuinely
+/// `done` and whose branch has independently landed.
 ///
-/// Returns `(item id, evidence sha, recorded)` for every item closed (or,
-/// under `apply=false`, that would be).
+/// A merge **closes** a linked card only when the dispatch recorded
+/// `covers_card` (CLI `--covers-card`, or a `covers-card` brief marker).
+/// Otherwise it annotates the card with the merge commit and leaves it
+/// open.
+///
+/// Returns `(item id, evidence sha, recorded)` for every item **closed**
+/// (or, under `apply=false`, that would be). Annotations are a side
+/// effect and are not in this list.
 pub fn close_merged_backlog_links(
     root: &Path,
     tasks: &[SweepTask],
@@ -4091,6 +4100,19 @@ pub fn close_merged_backlog_links_from_items(
         let Some(evidence) = merged_evidence(root, lane_task_id(task)) else {
             continue;
         };
+        if !item.covers_card {
+            if apply {
+                let note = format!("merged {evidence}; lane did not cover the whole card");
+                let _ = backlog::append_annotation_if_absent(
+                    root,
+                    &item.item,
+                    MERGED_BACKLOG_ANNOTATOR,
+                    &note,
+                    None,
+                );
+            }
+            continue;
+        }
         let mut recorded = false;
         if apply {
             match backlog::done(root, &item.item, &evidence, None) {
@@ -10548,5 +10570,129 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(state.join("sweep.lock")).unwrap())
                 .unwrap();
         assert_eq!(marker["pid"].as_u64(), Some(u64::from(std::process::id())));
+    }
+
+    fn landed_writer_root(tag: &str) -> (TempDir, String) {
+        let root = temp_dir(tag);
+        git(&root, &["init", "-q", "-b", "main"]);
+        git(&root, &["config", "user.email", "main@example.invalid"]);
+        git(&root, &["config", "user.name", "Main Test"]);
+        std::fs::write(root.join("README"), "seed\n").unwrap();
+        git(&root, &["add", "README"]);
+        git(&root, &["commit", "-q", "-m", "seed"]);
+        let base = crate::worktrees::test_support::git()
+            .arg("-C")
+            .arg(&*root)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        let base = String::from_utf8_lossy(&base.stdout).trim().to_string();
+        git(
+            &root,
+            &["branch", "multiverse/20260101-fixer-aaaaaa", &base],
+        );
+        git(
+            &root,
+            &[
+                "update-ref",
+                "refs/multiverse/base/20260101-fixer-aaaaaa",
+                &base,
+            ],
+        );
+        git(
+            &root,
+            &["checkout", "-q", "multiverse/20260101-fixer-aaaaaa"],
+        );
+        std::fs::write(root.join("work.txt"), "a\n").unwrap();
+        git(&root, &["add", "work.txt"]);
+        git(&root, &["commit", "-q", "-m", "work"]);
+        git(&root, &["checkout", "-q", "main"]);
+        git(
+            &root,
+            &[
+                "merge",
+                "--no-ff",
+                "-q",
+                "-m",
+                "merge lane",
+                "multiverse/20260101-fixer-aaaaaa",
+            ],
+        );
+        std::fs::create_dir_all(root.join(".multiverse")).unwrap();
+        std::fs::write(
+            root.join(".multiverse/routing.log"),
+            "2026-01-01T00:00:00+00:00\tevent=dispatch\ttask=20260101-fixer-aaaaaa\tbranch=multiverse/20260101-fixer-aaaaaa\trole=fixer\n\
+             2026-01-01T00:05:00+00:00\tevent=result\ttask=20260101-fixer-aaaaaa\tstatus=done\tstate=done\trevisions=0\tpane=w1:p1\n",
+        )
+        .unwrap();
+        (root, "20260101-fixer-aaaaaa".to_string())
+    }
+
+    #[test]
+    fn close_merged_backlog_links_closes_only_when_the_lane_covers_the_card() {
+        let (root, task) = landed_writer_root("covers-card-close");
+        let item = crate::backlog::add(
+            &root,
+            "port auto_supersede",
+            "nexus",
+            "tracked",
+            None,
+            None,
+            None,
+            "P2",
+            None,
+        )
+        .unwrap();
+        crate::backlog::link_task(&root, &item.item, &task, true, None).unwrap();
+
+        let tasks = sweep_tasks(&root);
+        let closed = close_merged_backlog_links(&root, &tasks, true);
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].0, item.item);
+        assert!(closed[0].2);
+
+        let items = crate::backlog::read_items(&root, false);
+        let reread = items.iter().find(|i| i.item == item.item).unwrap();
+        assert_eq!(reread.state, "done");
+        assert_eq!(reread.evidence, closed[0].1);
+    }
+
+    #[test]
+    fn close_merged_backlog_links_annotates_when_the_lane_does_not_cover_the_card() {
+        let (root, task) = landed_writer_root("covers-card-annotate");
+        let item = crate::backlog::add(
+            &root,
+            "port auto_supersede",
+            "nexus",
+            "tracked",
+            None,
+            None,
+            None,
+            "P2",
+            None,
+        )
+        .unwrap();
+        crate::backlog::link_task(&root, &item.item, &task, false, None).unwrap();
+
+        let tasks = sweep_tasks(&root);
+        let closed = close_merged_backlog_links(&root, &tasks, true);
+        assert!(
+            closed.is_empty(),
+            "without covers_card a merge must not close"
+        );
+
+        let items = crate::backlog::read_items(&root, false);
+        let reread = items.iter().find(|i| i.item == item.item).unwrap();
+        assert_eq!(reread.state, "open");
+        assert_eq!(reread.annotations.len(), 1);
+        assert_eq!(reread.annotations[0].by, "multiverse");
+        assert!(
+            reread.annotations[0].note.starts_with("merged ")
+                && reread.annotations[0]
+                    .note
+                    .ends_with("; lane did not cover the whole card"),
+            "{}",
+            reread.annotations[0].note
+        );
     }
 }

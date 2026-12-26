@@ -197,6 +197,10 @@ pub struct FrozenRequest {
     pub title: Option<String>,
     pub wait: bool,
     pub no_reconcile: bool,
+    /// `--covers-card`: a merge closes linked cards. Default false so an
+    /// older frozen ticket still deserializes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub covers_card: bool,
 }
 
 /// What [`enqueue`] did.
@@ -1265,6 +1269,7 @@ mod tests {
             title: None,
             wait: false,
             no_reconcile: false,
+            covers_card: false,
         }
     }
 
