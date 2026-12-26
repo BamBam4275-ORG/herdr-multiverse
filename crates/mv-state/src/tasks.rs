@@ -4022,23 +4022,36 @@ fn branch_disposition(root: &Path, lane_task_id: &str) -> (BranchVerdict, String
     )
 }
 
-/// A short main-branch sha when `lane_task_id`'s own branch has landed —
-/// the concrete commit evidence a linked backlog item can carry. Mirrors
+/// A short sha identifying `lane_task_id`'s own landing — the concrete
+/// commit evidence a linked backlog item can carry. Mirrors
 /// `tasks.merged_evidence`: `branch_disposition` stays the one authority
-/// for *whether* the branch landed; this only supplies `HEAD`'s own sha,
-/// read by the same sweep that made that determination.
+/// for *whether* the branch landed; this supplies the lane's landed tip
+/// (`refs/multiverse/merged/<id>`, else the still-present branch, else
+/// `HEAD` as a last resort), so a delayed sweep after trunk has moved
+/// still names the landing rather than an unrelated later commit.
 pub fn merged_evidence(root: &Path, lane_task_id: &str) -> Option<String> {
     let (verdict, _evidence) = branch_disposition(root, lane_task_id);
     if verdict != BranchVerdict::Landed {
         return None;
     }
-    let tip = git_stdout(root, &["rev-parse", "--short", "HEAD"])?;
-    let tip = tip.trim();
-    if tip.is_empty() {
-        None
-    } else {
-        Some(tip.to_string())
-    }
+    landing_sha(root, lane_task_id)
+}
+
+/// Short sha of the lane's own landed tip. Independent of the moving
+/// trunk: a later commit on `main` must not change this value.
+fn landing_sha(root: &Path, lane_task_id: &str) -> Option<String> {
+    let short = |spec: &str| -> Option<String> {
+        let tip = git_stdout(root, &["rev-parse", "--verify", "--quiet", "--short", spec])?;
+        let tip = tip.trim();
+        if tip.is_empty() {
+            None
+        } else {
+            Some(tip.to_string())
+        }
+    };
+    short(&format!("refs/multiverse/merged/{lane_task_id}"))
+        .or_else(|| short(&format!("refs/heads/multiverse/{lane_task_id}")))
+        .or_else(|| short("HEAD"))
 }
 
 /// Who writes the merge annotation when a linked lane did not cover the
@@ -4050,8 +4063,9 @@ const MERGED_BACKLOG_ANNOTATOR: &str = "multiverse";
 ///
 /// A merge **closes** a linked card only when the dispatch recorded
 /// `covers_card` (CLI `--covers-card`, or a `covers-card` brief marker).
-/// Otherwise it annotates the card with the merge commit and leaves it
-/// open.
+/// Otherwise it annotates the card with the lane's landed tip, clears
+/// the finished `task=`, and leaves the card open so the next lane can
+/// pick it up.
 ///
 /// Returns `(item id, evidence sha, recorded)` for every item **closed**
 /// (or, under `apply=false`, that would be). Annotations are a side
@@ -4102,12 +4116,12 @@ pub fn close_merged_backlog_links_from_items(
         };
         if !item.covers_card {
             if apply {
-                let note = format!("merged {evidence}; lane did not cover the whole card");
-                let _ = backlog::append_annotation_if_absent(
+                let _ = backlog::record_uncovered_merge(
                     root,
                     &item.item,
                     MERGED_BACKLOG_ANNOTATOR,
-                    &note,
+                    lane_task_id(task),
+                    &evidence,
                     None,
                 );
             }
@@ -10684,15 +10698,123 @@ mod tests {
         let items = crate::backlog::read_items(&root, false);
         let reread = items.iter().find(|i| i.item == item.item).unwrap();
         assert_eq!(reread.state, "open");
+        assert!(
+            reread.task_id.is_empty(),
+            "partial merge must clear the finished task_id so grant can select the card"
+        );
         assert_eq!(reread.annotations.len(), 1);
         assert_eq!(reread.annotations[0].by, "multiverse");
         assert!(
             reread.annotations[0].note.starts_with("merged ")
+                && reread.annotations[0].note.contains(&format!("({task})"))
                 && reread.annotations[0]
                     .note
                     .ends_with("; lane did not cover the whole card"),
             "{}",
             reread.annotations[0].note
         );
+    }
+
+    fn git_short(root: &Path, spec: &str) -> String {
+        let output = crate::worktrees::test_support::git()
+            .arg("-C")
+            .arg(root)
+            .args(["rev-parse", "--verify", "--quiet", "--short", spec])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git rev-parse --short {spec} failed"
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn close_merged_backlog_links_leaves_an_uncovered_card_ready_for_the_next_lane() {
+        let (root, task) = landed_writer_root("covers-card-ready");
+        let item = crate::backlog::add(
+            &root,
+            "port auto_supersede",
+            "nexus",
+            "tracked",
+            None,
+            None,
+            None,
+            "P2",
+            None,
+        )
+        .unwrap();
+        crate::backlog::link_task(&root, &item.item, &task, false, None).unwrap();
+        let before = crate::backlog::read_items(&root, false)
+            .into_iter()
+            .find(|i| i.item == item.item)
+            .unwrap();
+        assert!(before.is_open());
+        assert_eq!(before.task_id, task);
+
+        let closed = close_merged_backlog_links(&root, &sweep_tasks(&root), true);
+        assert!(closed.is_empty());
+
+        let after = crate::backlog::read_items(&root, false)
+            .into_iter()
+            .find(|i| i.item == item.item)
+            .unwrap();
+        assert!(after.is_open());
+        assert!(
+            after.task_id.is_empty(),
+            "grant top_ready_card selects open cards with an empty task_id"
+        );
+        assert_eq!(after.annotations.len(), 1);
+    }
+
+    #[test]
+    fn close_merged_backlog_links_does_not_reannotate_after_another_commit_reaches_main() {
+        let (root, task) = landed_writer_root("covers-card-resweep");
+        let item = crate::backlog::add(
+            &root,
+            "port auto_supersede",
+            "nexus",
+            "tracked",
+            None,
+            None,
+            None,
+            "P2",
+            None,
+        )
+        .unwrap();
+        crate::backlog::link_task(&root, &item.item, &task, false, None).unwrap();
+
+        let merge_head = git_short(&root, "HEAD");
+        let landing = git_short(&root, &format!("refs/heads/multiverse/{task}"));
+        std::fs::write(root.join("later.txt"), "later\n").unwrap();
+        git(&root, &["add", "later.txt"]);
+        git(&root, &["commit", "-q", "-m", "later on main"]);
+        let delayed_head = git_short(&root, "HEAD");
+        assert_ne!(delayed_head, landing);
+        assert_ne!(delayed_head, merge_head);
+
+        let closed = close_merged_backlog_links(&root, &sweep_tasks(&root), true);
+        assert!(closed.is_empty());
+        let first = crate::backlog::read_items(&root, false)
+            .into_iter()
+            .find(|i| i.item == item.item)
+            .unwrap();
+        assert_eq!(first.annotations.len(), 1);
+        let expected = format!("merged {landing} ({task}); lane did not cover the whole card");
+        assert_eq!(first.annotations[0].note, expected);
+        assert_ne!(landing, delayed_head);
+
+        std::fs::write(root.join("later2.txt"), "again\n").unwrap();
+        git(&root, &["add", "later2.txt"]);
+        git(&root, &["commit", "-q", "-m", "another on main"]);
+        let closed = close_merged_backlog_links(&root, &sweep_tasks(&root), true);
+        assert!(closed.is_empty());
+        let second = crate::backlog::read_items(&root, false)
+            .into_iter()
+            .find(|i| i.item == item.item)
+            .unwrap();
+        assert_eq!(second.annotations.len(), 1);
+        assert_eq!(second.annotations[0].note, first.annotations[0].note);
+        assert!(second.task_id.is_empty());
     }
 }
