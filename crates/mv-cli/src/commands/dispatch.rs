@@ -5167,7 +5167,7 @@ impl Engine for RealEngine {
                 .roles
                 .get(&resolved.role)
                 .is_none_or(|r| r.on_exhausted != ConfigFallbackPolicy::Warn);
-        let mut admission_capped = false;
+        let admission_capped: bool;
 
         let mut store = RealDispatchStore::new(resolved, request);
         let mut herdr = runner::ProcessHerdr;
