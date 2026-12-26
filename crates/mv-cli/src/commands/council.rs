@@ -1033,7 +1033,8 @@ impl RealEngine {
 /// the same live count `commands::dispatch`'s own admission recheck
 /// (`RealDispatchStore::recheck_admission`) enforces and `workers N/CAP`
 /// prints: one [`super::dispatch::live_agent_statuses`] reading
-/// (`listing`), asked unconditionally by the admission closure, fed
+/// (`listing`), asked by the admission closure after the availability
+/// recheck (or before it when project seat caps need the listing), fed
 /// to [`super::dispatch::fleet_capacity_snapshot`] and
 /// [`super::dispatch::live_project_open`] (card `20261210-b-7777ca`). This
 /// runs only from `convene`'s admission closure, under the fleet lock, so
@@ -1224,12 +1225,19 @@ impl Engine for RealEngine {
                 // filled since seating skips that seat here. An unreadable
                 // listing fails closed for a fleet-wide limit, the same
                 // posture `recheck_seat_caps` takes for the state cap.
-                let live_statuses = super::dispatch::live_agent_statuses();
-                // Admission asked: an unusable roster must not free a
-                // terminal, unrecorded lane at any of the project limits.
-                let listing = live_statuses
-                    .as_ref()
-                    .map_or(LaneListing::Unknown, LaneListing::Listed);
+                // Only project seat caps need this listing before the
+                // availability recheck. Otherwise refuse below quorum
+                // before asking for the capacity listing. Keep a failed
+                // early attempt as Some(None), so capacity never retries
+                // it or reads it as a listing we never asked for.
+                let live_statuses = (!config.placement(project_name).seat_caps.is_empty())
+                    .then(super::dispatch::live_agent_statuses);
+                let listing = match &live_statuses {
+                    None => LaneListing::NotAsked,
+                    Some(statuses) => statuses
+                        .as_ref()
+                        .map_or(LaneListing::Unknown, LaneListing::Listed),
+                };
                 let mut seats = limited_seats(
                     config,
                     config_dir,
@@ -1262,6 +1270,13 @@ impl Engine for RealEngine {
                     return Err(EngineError::Refused(error.to_string()));
                 }
                 rechecked.map_err(|e| EngineError::TooSmallRoster(e.to_string()))?;
+                let live_statuses =
+                    live_statuses.unwrap_or_else(super::dispatch::live_agent_statuses);
+                // Admission asked: an unusable roster must not free a
+                // terminal, unrecorded lane at any of the project limits.
+                let listing = live_statuses
+                    .as_ref()
+                    .map_or(LaneListing::Unknown, LaneListing::Listed);
                 check_council_capacity(council, config, project_name, project_root, listing)?;
                 Ok(())
             },
