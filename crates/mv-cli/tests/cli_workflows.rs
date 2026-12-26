@@ -968,6 +968,18 @@ fn dispatch_waiting_for_seat(
         .unwrap()
 }
 
+/// A waiting dispatch says so once, on stderr, before its first sleep: a
+/// caller that gives up mid-wait must not be left with no output at all.
+/// Revert: drop either wait's notice and its count is zero.
+fn assert_one_wait_notice(diagnostic: &str, waiting_on: &str) {
+    let notices: Vec<&str> = diagnostic
+        .lines()
+        .filter(|line| line.starts_with("dispatch: nothing started yet (--wait-for-seat, up to "))
+        .collect();
+    assert_eq!(notices.len(), 1, "{diagnostic}");
+    assert!(notices[0].contains(waiting_on), "{diagnostic}");
+}
+
 /// Card `20261122-b-4c82c5`: selection sees a free fleet slot, but by
 /// admission (under the fleet lock) a rival has taken it. A
 /// `--wait-for-seat` dispatch used to exit 1 at once with "max_concurrent
@@ -985,6 +997,10 @@ fn wait_for_seat_waits_when_admission_finds_the_fleet_full_then_starts() {
     assert!(
         text.contains("admission found the fleet full (workers 1/1:"),
         "{text}"
+    );
+    assert_one_wait_notice(
+        &stderr(&output),
+        "admission found the fleet full: workers 1/1:",
     );
     assert!(text.contains("Dispatched scout on test-seat"), "{text}");
     assert!(
@@ -1075,6 +1091,7 @@ fn wait_for_seat_on_a_fleet_over_its_cap_with_a_short_limit_reports_the_wait() {
         ),
         "{diagnostic}"
     );
+    assert_one_wait_notice(&diagnostic, "waiting for fleet capacity: workers 3/2:");
     assert!(!sandbox.project.join(".multiverse/tasks").exists());
 }
 
@@ -1339,6 +1356,7 @@ fn wait_for_seat_on_a_seat_that_stays_full_refuses_saying_how_long_it_waited() {
     assert_code(&output, 3);
     let diagnostic = stderr(&output);
     assert!(diagnostic.contains("test-seat: at cap"), "{diagnostic}");
+    assert_one_wait_notice(&diagnostic, "(test-seat: at cap: 1/1 open agents");
     assert!(
         diagnostic.contains("(gave up after waiting 1s with --wait-for-seat)"),
         "{diagnostic}"
