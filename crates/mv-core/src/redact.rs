@@ -162,17 +162,56 @@ fn assignment_key_re() -> &'static Regex {
     })
 }
 
+/// A command-line option and the blanks before the value it may take.
+fn option_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"-([A-Za-z][A-Za-z0-9_-]{0,63})[ \t]+").expect("static regex compiles")
+    })
+}
+
+/// A value an earlier pass already masked down to its known prefix.
+fn masked_token_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        let token = format!(
+            "(?:Bearer |sk-ant-|sk-|gh[pousr]_|github_pat_|glpat-|xox[bpas]-|xapp-|AIza|npm_|xai-|AKIA|ASIA|eyJ){}",
+            regex::escape(REDACTED_MARKER)
+        );
+        Regex::new(&format!(r#"^(?:{token}|\\*["']{token}\\*["'])"#))
+            .expect("static regex compiles")
+    })
+}
+
+/// Words that follow an option when a sentence names it (`pass --password on
+/// the command line`), and shell operators that end its command. None is a
+/// plausible credential.
+const NOT_OPTION_VALUES: &[&str] = &[
+    "a", "an", "and", "are", "argument", "as", "at", "be", "but", "by", "can", "cannot", "does",
+    "flag", "flags", "for", "from", "has", "if", "in", "instead", "into", "is", "it", "may",
+    "must", "not", "of", "on", "option", "options", "or", "should", "so", "than", "that", "the",
+    "then", "this", "to", "was", "when", "which", "will", "with", "without", "|", "||", "&&", "\\",
+];
+
 /// The length of the unquoted value at the start of `text`.
 fn bare_value_len(text: &str) -> usize {
     text.find(|c: char| c.is_whitespace() || matches!(c, ',' | ';'))
         .unwrap_or(text.len())
 }
 
+/// Whether `rest`, the text after a quote, shows that the quote closed a
+/// string (`"password=" + x`, `grep 'token="' file`) instead of opening one.
+fn follows_closing_quote(rest: &str) -> bool {
+    rest.starts_with(|c: char| {
+        c.is_whitespace() || matches!(c, ',' | ';' | ')' | ']' | '}' | '>' | '"' | '\'')
+    })
+}
+
 /// The length of the quoted value at the start of `text`, quotes included,
 /// and its opening quote with any backslashes before it. `None` when the
-/// value is bare, or its quote never recurs on the line. The value may
-/// contain the other quote character. Backslashes before the opening quote
-/// count only when `escaped`, that is when the key's quotes have them too.
+/// value is bare, or starts with the closing quote of the text around it.
+/// The value may contain the other quote character. `escaped` says that the
+/// key's quotes have backslashes too.
 ///
 /// Where quotes are written with `n` backslashes, each further level of
 /// escaping turns a run of `r` into `2r + 1` for a quote inside the value,
@@ -183,14 +222,18 @@ fn bare_value_len(text: &str) -> usize {
 ///
 /// If every later quote is escaped, the value was cut short or ends in a
 /// literal backslash. It then runs through the last of them and whatever
-/// is attached to it.
+/// is attached to it, or to the end of the line when what is attached shows
+/// that quote to be inside the value.
+///
+/// If its quote never recurs, the value was cut short and runs to the end of
+/// the line. It is then masked like a bare one, with no quote to return.
 fn quoted_value(text: &str, escaped: bool) -> Option<(usize, &str)> {
     let depth = text.len() - text.trim_start_matches('\\').len();
-    if depth > 0 && !escaped {
-        return None;
-    }
     let quote = char_after(text, depth).filter(|c| matches!(c, '"' | '\''))?;
     let (open, body) = text.split_at(depth + 1);
+    if depth > 0 && !escaped && follows_closing_quote(body) {
+        return None;
+    }
     let mut run = 0;
     let mut last = None;
     for (at, c) in body.char_indices() {
@@ -214,7 +257,27 @@ fn quoted_value(text: &str, escaped: bool) -> Option<(usize, &str)> {
         }
         run = 0;
     }
-    last.map(|end| (end + bare_value_len(&text[end..]), open))
+    let line = text.split(['\r', '\n']).next().unwrap_or(text).trim_end();
+    match last {
+        Some(end) if follows_closing_quote(&text[end..]) => {
+            Some((end + bare_value_len(&text[end..]), open))
+        }
+        Some(_) => Some((line.len(), open)),
+        None if follows_closing_quote(body) => None,
+        None => Some((line.len(), "")),
+    }
+}
+
+/// The length of the value at the start of `text`, and the quote to keep on
+/// both sides of its marker. An escaped quote is kept only when the key's
+/// quotes are `escaped` too; otherwise it is masked with the value, along with
+/// whatever is attached to it, as in any bare value.
+fn value_span(text: &str, escaped: bool) -> (usize, &str) {
+    match quoted_value(text, escaped) {
+        Some((len, open)) if escaped || !open.starts_with('\\') => (len, open),
+        Some((len, _)) => (len + bare_value_len(&text[len..]), ""),
+        None => (bare_value_len(text), ""),
+    }
 }
 
 /// Insert `_` at the camelCase word boundaries the previous
@@ -264,6 +327,19 @@ fn is_credential_key(key: &str) -> bool {
     camel_credential_suffix_re().is_match(&normalized)
 }
 
+/// The bare `key` at `start` without the letter a `-D` flag or an escaped
+/// newline, return, or tab puts in front of it (`-Dpassword`, `\npassword`).
+fn unprefixed_key<'a>(text: &str, start: usize, key: &'a str) -> Option<&'a str> {
+    let before = &text[..start];
+    if before.ends_with('-') {
+        key.strip_prefix('D')
+    } else if before.ends_with('\\') {
+        key.strip_prefix(['n', 'r', 't'])
+    } else {
+        None
+    }
+}
+
 fn char_before(text: &str, index: usize) -> Option<char> {
     text.get(..index)?.chars().next_back()
 }
@@ -307,6 +383,15 @@ fn leading_ident_ok(text: &str, start: usize) -> bool {
     !text[..start]
         .trim_end_matches('-')
         .ends_with(is_ascii_ident)
+}
+
+/// Whether an escaped newline, return, or tab, whose letter is not part of a
+/// name, comes before the key at `start` and any dashes in front of it.
+fn follows_escape(text: &str, start: usize) -> bool {
+    let before = text[..start].trim_end_matches('-');
+    [r"\n", r"\r", r"\t"]
+        .iter()
+        .any(|escape| before.ends_with(escape))
 }
 
 /// Replace matches of `re` that pass `boundary_ok`. Matches that fail
@@ -459,7 +544,11 @@ fn is_path_component(text: &str, start: usize) -> bool {
 /// Mask the value of every credential-shaped key. After any other key the
 /// search resumes at the start of its value, so `error: password=…` and
 /// `url=https://host/?token=…` are still examined.
-fn redact_assignments(text: &str) -> String {
+///
+/// `glued` also accepts a key right after a `-D` flag or an escape. That takes
+/// a second pass over the output of the first: in `\npassword: token: x` the
+/// value of the outer key ends before `x`, which only `token` masks.
+fn redact_assignments(text: &str, glued: bool) -> String {
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
     let mut search_at = 0;
@@ -475,7 +564,7 @@ fn redact_assignments(text: &str) -> String {
         // An escaped quote is its own boundary: the letter before it may
         // belong to another escape, as in `\n\"password\"`.
         let boundary_ok = if escape.is_empty() {
-            leading_ident_ok(text, m.start())
+            leading_ident_ok(text, m.start()) || (glued && follows_escape(text, m.start()))
         } else {
             text[..m.start()].ends_with(escape)
         };
@@ -489,14 +578,60 @@ fn redact_assignments(text: &str) -> String {
             .or_else(|| caps.get(5))
             .expect("assignment regex always has a key group")
             .as_str();
+        let is_credential = is_credential_key(key)
+            || caps
+                .get(5)
+                .filter(|_| glued)
+                .and_then(|bare| unprefixed_key(text, bare.start(), bare.as_str()))
+                .is_some_and(is_credential_key);
         let value_at = m.end();
-        if !is_credential_key(key) || is_path_segment(text, m.start(), &caps[6], value_at) {
+        if !is_credential || is_path_segment(text, m.start(), &caps[6], value_at) {
             search_at = value_at;
             continue;
         }
-        let value = &text[value_at..];
-        let (len, quote) =
-            quoted_value(value, !escape.is_empty()).unwrap_or_else(|| (bare_value_len(value), ""));
+        let (len, quote) = value_span(&text[value_at..], !escape.is_empty());
+        out.push_str(&text[last..value_at]);
+        out.push_str(&format!("{quote}{REDACTED_MARKER}{quote}"));
+        last = value_at + len;
+        search_at = last;
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+/// Whether `text`, which follows an option and a blank, starts with a value to
+/// mask: not another option, a separator, a token masked down to its prefix, or
+/// the rest of a sentence that names the option.
+fn is_option_value(text: &str) -> bool {
+    let word = text[..bare_value_len(text)].trim_end_matches(['.', ':', '!', '?', ')']);
+    !word.is_empty()
+        && !text.starts_with(['-', '=', ':'])
+        && !NOT_OPTION_VALUES.contains(&word)
+        && !masked_token_re().is_match(text)
+}
+
+/// Mask the value of every credential-shaped option that a blank separates
+/// from it (`--password hunter2`). Runs after [`redact_assignments`], so it
+/// only ever adds to what that masks. `--no-…` and `--…-stdin` take no value.
+fn redact_option_values(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    let mut search_at = 0;
+    while let Some(caps) = option_re().captures_at(text, search_at) {
+        let key = caps.get(1).expect("option regex always has a key group");
+        let name = key.as_str();
+        let value_at = caps.get(0).expect("match always has group 0").end();
+        if !(leading_ident_ok(text, key.start()) || follows_escape(text, key.start()))
+            || !is_credential_key(name)
+            || name.starts_with("no-")
+            || name.ends_with("-stdin")
+            || is_path_component(text, key.start())
+            || !is_option_value(&text[value_at..])
+        {
+            search_at = key.start();
+            continue;
+        }
+        let (len, quote) = value_span(&text[value_at..], false);
         out.push_str(&text[last..value_at]);
         out.push_str(&format!("{quote}{REDACTED_MARKER}{quote}"));
         last = value_at + len;
@@ -513,7 +648,8 @@ fn redact_assignments(text: &str) -> String {
 /// secrets. Key names may be bare, colon- or equals-separated, quoted (as in
 /// JSON), and compound (`SECRET_TOKEN=`, `X-Api-Key:`, `client_secret=`,
 /// `clientSecret=`) when a credential stem is delimited or ends a camelCase
-/// key, may be a command-line option (`--api-token=`) or sit inside another
+/// key, may be a command-line option (`--api-token=`, `--api-token …`), follow
+/// a `-D` flag or an escaped newline (`-Dpassword=`), or sit inside another
 /// key's value, including JSON escaped into a string, but not when they name
 /// part of a path or URL (`/tmp/token:…`). Private keys that were cut short are
 /// masked as far as they go. Applying this function again is safe: its own
@@ -544,7 +680,9 @@ pub fn redact_text(text: &str) -> String {
     let text = replace_bounded(&text, jwt_re(), leading_ascii_alnum_ok, |_: &Captures| {
         format!("eyJ{REDACTED_MARKER}")
     });
-    redact_assignments(&text)
+    let text = redact_assignments(&text, false);
+    let text = redact_assignments(&text, true);
+    redact_option_values(&text)
 }
 
 /// Alias matching the Python module's `redact = redact_text`.
@@ -1208,6 +1346,236 @@ mod tests {
             let redacted = redact_text(text);
             assert_eq!(redacted, expected);
             assert_eq!(redact_text(&redacted), redacted);
+        }
+    }
+
+    /// Card `20261225-b-c1b376`, shape 1: an option and a blank before the
+    /// value.
+    #[test]
+    fn masks_option_values_that_follow_a_blank() {
+        for (text, expected) in [
+            (
+                "run --password hunter2 --verbose",
+                "run --password …[redacted] --verbose",
+            ),
+            ("--password VALUE", "--password …[redacted]"),
+            ("--api-key \t abc123", "--api-key \t …[redacted]"),
+            (
+                "run -password hunter2; next",
+                "run -password …[redacted]; next",
+            ),
+            (
+                r#"run --client-secret "two words" --user bob"#,
+                r#"run --client-secret "…[redacted]" --user bob"#,
+            ),
+            (
+                r#"{"cmd":"run --token \"two words\" --user bob"}"#,
+                r#"{"cmd":"run --token …[redacted] --user bob"}"#,
+            ),
+            (
+                "run --password 'two words\nnext line",
+                "run --password …[redacted]\nnext line",
+            ),
+            (
+                r"usage:\n--password hunter2 --verbose",
+                r"usage:\n--password …[redacted] --verbose",
+            ),
+            // The value holds an assignment of its own.
+            (
+                r#"--password token="two words" next"#,
+                "--password …[redacted] next",
+            ),
+        ] {
+            let redacted = redact_text(text);
+            assert_eq!(redacted, expected);
+            assert_eq!(redact_text(&redacted), redacted);
+        }
+    }
+
+    #[test]
+    fn preserves_options_without_a_credential_value() {
+        for text in [
+            "pass --password on the command line",
+            "the --token option is required; --api-key is not.",
+            "run --password --verbose",
+            "run --password",
+            "run --password | tee log",
+            "docker login --password-stdin ghcr.io",
+            "run --no-password now",
+            "run --passwords-file path --tokenizer-count 5 --sort-key name",
+            "a well-known-token value and a 9--password x",
+            "ls /tmp/x/--token now",
+        ] {
+            assert_eq!(redact_text(text), text);
+        }
+    }
+
+    /// An option value an earlier pass masks keeps the prefix it always had.
+    #[test]
+    fn option_values_with_a_known_prefix_keep_their_format() {
+        let token = concat!("ghp_", "fake1234567890");
+        for (text, expected) in [
+            (
+                format!("--token {token} next"),
+                "--token ghp_…[redacted] next",
+            ),
+            (
+                format!(r#"{{"cmd":"run --token {token}"}}"#),
+                r#"{"cmd":"run --token ghp_…[redacted]"}"#,
+            ),
+            (
+                format!("--token '{token}' next"),
+                "--token 'ghp_…[redacted]' next",
+            ),
+            (
+                concat!("--token Bearer ", "fake-bearer-token next").to_owned(),
+                "--token Bearer …[redacted] next",
+            ),
+            (
+                format!(r#"--password "my {token} words" next"#),
+                r#"--password "…[redacted]" next"#,
+            ),
+        ] {
+            let redacted = redact_text(&text);
+            assert_eq!(redacted, expected);
+            assert_eq!(redact_text(&redacted), redacted);
+        }
+    }
+
+    /// Card `20261225-b-c1b376`, shape 2: a bare key whose quoted value is
+    /// escaped.
+    #[test]
+    fn masks_escaped_quoted_values_of_bare_keys() {
+        for (text, expected) in [
+            (
+                r#"{"cmd":"password=\"two words\" run"}"#,
+                r#"{"cmd":"password=…[redacted] run"}"#,
+            ),
+            (
+                r"echo token: \'a, b; c\' done",
+                r"echo token: …[redacted] done",
+            ),
+            (
+                r#"{\"cmd\":\"password=\\\"two words\\\" run\"}"#,
+                r#"{\"cmd\":\"password=…[redacted] run\"}"#,
+            ),
+            // The outer string ends before the value does.
+            (
+                r#"{"cmd":"password=\"two words","n":1}"#,
+                r#"{"cmd":"password=…[redacted],"n":1}"#,
+            ),
+            // One word: the format is the one it already had.
+            (
+                r#"{"cmd":"password=\"hunter2\" run"}"#,
+                r#"{"cmd":"password=…[redacted] run"}"#,
+            ),
+        ] {
+            let redacted = redact_text(text);
+            assert_eq!(redacted, expected);
+            assert_eq!(redact_text(&redacted), redacted);
+        }
+        // Here the escaped quote closes the text around the key.
+        assert_eq!(
+            redact_text(r#"the \"password=\" field and the "user" field"#),
+            r#"the \"password=…[redacted] field and the "user" field"#
+        );
+    }
+
+    /// Card `20261225-b-c1b376`, shape 3: no closing quote on the line.
+    #[test]
+    fn masks_cut_off_quoted_values_to_the_end_of_the_line() {
+        for (text, expected) in [
+            (r#"password="two words"#, "password=…[redacted]"),
+            (
+                "password=\"two, more; words  \r\nnext line stays",
+                "password=…[redacted]  \r\nnext line stays",
+            ),
+            (
+                r#"{"n": 1, "token": "two words"#,
+                r#"{"n": 1, "token": …[redacted]"#,
+            ),
+            (r#"{\"token\":\"two words"#, r#"{\"token\":…[redacted]"#),
+            (r#"password=\"two words"#, "password=…[redacted]"),
+            // Cut off after an escaped quote inside the value.
+            (r#"password="ab\"cd ef"#, r#"password="…[redacted]""#),
+            // One word: the format is the one it already had.
+            (
+                "password='hunter2\nnext line stays",
+                "password=…[redacted]\nnext line stays",
+            ),
+        ] {
+            let redacted = redact_text(text);
+            assert_eq!(redacted, expected);
+            assert_eq!(redact_text(&redacted), redacted);
+        }
+        // A quote that closes the text around the key opens no value.
+        for (text, expected) in [
+            (
+                "grep 'password=' notes.txt",
+                "grep 'password=…[redacted] notes.txt",
+            ),
+            (
+                "grep 'password=\"' notes.txt",
+                "grep 'password=…[redacted] notes.txt",
+            ),
+            (r#"print("token: ", x)"#, r#"print("token: …[redacted], x)"#),
+        ] {
+            assert_eq!(redact_text(text), expected);
+        }
+        let ordinary = "note=\"two words\nsummary='it is cut off";
+        assert_eq!(redact_text(ordinary), ordinary);
+    }
+
+    /// Card `20261225-b-c1b376`, shape 4: a letter that belongs to a `-D` flag
+    /// or an escape, not to the key.
+    #[test]
+    fn masks_keys_after_an_escaped_newline_or_a_define_flag() {
+        for (text, expected) in [
+            (
+                r"user=bob\npassword=hunter2 next",
+                r"user=bob\npassword=…[redacted] next",
+            ),
+            (
+                r"a\r\n\ttoken: hunter2 next",
+                r"a\r\n\ttoken: …[redacted] next",
+            ),
+            (
+                r"a\n--password=hunter2 next",
+                r"a\n--password=…[redacted] next",
+            ),
+            (
+                r#"'{\n"password": "two words"}'"#,
+                r#"'{\n"password": "…[redacted]"}'"#,
+            ),
+            (
+                "java -Dpassword=hunter2 -jar x.jar",
+                "java -Dpassword=…[redacted] -jar x.jar",
+            ),
+            (
+                r#"mvn -DPASSWORD="two words" test"#,
+                r#"mvn -DPASSWORD="…[redacted]" test"#,
+            ),
+            // The value names a key of its own, whose value stays masked.
+            (
+                r"\npassword: token: hunter2",
+                r"\npassword: …[redacted] …[redacted]",
+            ),
+            // Masked before this card too, and still.
+            ("-DdbPassword=x", "-DdbPassword=…[redacted]"),
+            (r"\ndb_password=x", r"\ndb_password=…[redacted]"),
+        ] {
+            let redacted = redact_text(text);
+            assert_eq!(redacted, expected);
+            assert_eq!(redact_text(&redacted), redacted);
+        }
+        for text in [
+            r"a\nuser=bob\npasswordless=true\ntokenizer_count=5",
+            "java -Duser=bob -DpasswordPolicy=strict -Dtokens=5",
+            // No escape or flag: the letter is part of the name.
+            "npassword=x Dpassword=x foo-Dpassword=x",
+            r#"{\"nkey\":\"x\"}"#,
+        ] {
+            assert_eq!(redact_text(text), text);
         }
     }
 
