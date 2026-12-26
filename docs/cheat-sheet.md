@@ -198,9 +198,27 @@ Printed after the table by `render_text` in
 | `seats: <account> N` | Open worker panes on that seat (working/blocked, plus startup grace). `?` means Herdr was unreachable |
 | `projects: <name> N open, ceiling C` | Live panes attributed to that project, against that project's ceiling. `(home hub)` marks `[projects.multiverse]` |
 | `nexus sessions N (excluded from workers; they do not count against max_concurrent)` | Live Nexus panes, counted separately from workers |
+| `dispatch health (last 24 h): failed to start N (<seat> N, ...); retries N (<seat> N, ...)` | Lanes recorded in the last 24 hours, across every project, by seat. See below |
 
-STATUS `stalled` / `waiting-on-shell` are display-only overlays on the
-table (see `workers.rs` module docs). `done` on STATUS is Herdr's idle
+The dispatch-health line reads only the projects' routing logs, so it
+prints even when Herdr is unreachable, and nothing in dispatch acts on it:
+
+- `failed to start` counts lanes with a `state=failed-to-start` result, even
+  if a later record corrected the outcome. A lane whose `lane_setup` command
+  failed (`lane-setup-failed`) did start and is not counted. A pane still
+  waiting at a trust dialog has no such record and is not counted either.
+- `retries` counts lanes dispatched under a `-N` task id. Dispatch adds `-N`
+  whenever the same task for the same role and project was already dispatched
+  that day, so a deliberate second dispatch counts too.
+- `unknown` stands for a seat the log does not name.
+- `N project log(s) unreadable` is added when a log could not be read; the
+  other numbers then leave that project out.
+- With no dispatch or failed start in the window, the line is not printed.
+  `workers --json` always carries the same counts as `dispatch_health`.
+
+STATUS `stalled` / `waiting-on-shell` / `parked-on-prompt` / `dead-launch`
+are display-only overlays on the table (see `workers.rs` module docs and
+[Lane screen check](configuration.md#lane-screen-check)). `done` on STATUS is Herdr's idle
 state, not "the session ended".
 
 `workers --json` rows also carry `last_activity`: the newest of the lane
@@ -289,8 +307,8 @@ seat state. Sweep finishes other work and exits 1 for unreadable breaker
 state (including dry-run/read-only passes) or a quota tick's damaged park
 record. A routing-history skip alone still leaves sweep at exit 0. Sources:
 [check](../crates/mv-cli/src/commands/check.rs#L1617),
-[sweep store checks](../crates/mv-cli/src/commands/sweep.rs#L3566),
-[final sweep result](../crates/mv-cli/src/commands/sweep.rs#L3738), and
+[sweep store checks](../crates/mv-cli/src/commands/sweep.rs#L3589),
+[final sweep result](../crates/mv-cli/src/commands/sweep.rs#L3761), and
 [routing skips](../crates/mv-cli/src/commands/sweep.rs#L165).
 The [reader-policy table](architecture.md#damaged-state-reader-policy) also
 covers heavy, notification outbox, and lifecycle files and their recovery.

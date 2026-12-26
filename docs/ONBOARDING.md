@@ -687,6 +687,8 @@ live pane is **awaiting**. `sweep` records it `failed` once its lease
 | STATUS `working` | Herdr reports the agent busy | Nothing |
 | STATUS `idle` / `done` | Ready for input; the same state in Herdr. `done` does not mean the session ended | Look at the outcome column |
 | STATUS `stalled` | Idle with no status file | Prompt the agent, or `dispatch --into <task>` |
+| STATUS `parked-on-prompt` | A running lane is waiting at a permission, tool-approval, trust or question prompt | Look at the pane and answer it there |
+| STATUS `dead-launch` | A running lane's pane shows a bare shell, an unfinished shell line (`quote>`), or nothing: the agent never started or has exited | Look at the pane, then close it and dispatch again |
 | STATUS `waiting-on-shell` | A Claude pane is waiting on its own background shell | Nothing; do not reclaim it |
 | STATUS `blocked` | Waiting at a prompt | Answer it in the pane |
 | outcome `running` | No status file yet | Nothing |

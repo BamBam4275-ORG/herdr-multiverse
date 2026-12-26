@@ -2,7 +2,8 @@
 //! slice 2; `docs/proposals/dispatch-queue.md` §2.5, §2.7, §2.10).
 //!
 //! With `[queue] enabled = true`, a real `dispatch --yes` refused at fleet,
-//! project, or own-queue cap parks a ticket in
+//! project, or own-queue cap, or because its seats are at their open-agent
+//! caps or quota ceilings ([`seats_to_wait_for`]), parks a ticket in
 //! [`mv_state::queue_store`] instead: the task id is minted as for a live
 //! dispatch, the brief is rendered by the same builder, and both are frozen
 //! beside a [`FrozenRequest`]. Nothing else is written. There is no
@@ -14,15 +15,18 @@
 //! What never enqueues, so its behaviour is unchanged: `--dry-run`,
 //! `--wait-for-seat`/`--wait-for-seat-seconds` (the in-process wait and its
 //! timeout stay), `--no-queue`, a council (`multiverse council` refuses at
-//! cap, operator decision 2), and seat-chain exhaustion
-//! (`on_exhausted = "queue"` keeps its meaning; it is not a cap). The cap
-//! is the only trigger: a ticket gets no quota-floor bypass (decision 3).
+//! cap, operator decision 2), and a seat chain exhausted for any other reason
+//! (disabled, fenced, or excluded seats, a Critic's quota floor alone).
+//! `on_exhausted = "queue"` keeps its meaning. A ticket gets no quota bypass
+//! (decision 3): it starts only once a seat passes every check.
 //!
 //! [`drain`] (slice 3, §2.2-§2.4, §2.6) is the only thing that starts a
 //! queued ticket. It runs from `multiverse sweep` (bare and `--tick`,
 //! under `sweep.lock`) and `multiverse tasks --reconcile` — never from a
-//! read-only command — and holds the fleet `dispatch.lock`, then
-//! `queue.lock`, while it re-counts, picks, and reserves the ticket's seat.
+//! read-only command. It lists agents and probes every ticket with no lock
+//! held, then holds the fleet `dispatch.lock`, then `queue.lock`, while it
+//! re-checks, picks, and reserves one ticket's seat. It lists and probes
+//! again under those locks only when the ticket it picked is gone by then.
 //! The agent starts after both are released. The rules it applies live
 //! here; the start itself, which needs the dispatch command's own store, is
 //! a [`DrainHost`].
@@ -34,15 +38,19 @@
 //! `status --json` `fleet.dispatch_queue`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::path::Path;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use mv_core::lock::LockError;
 use mv_state::queue_store::{
     QueueSnapshot, QueueStore, StoreError, TelemetryEvent, TelemetryKind, Ticket,
 };
 
 use crate::dispatch::{DispatchError, FleetCapacityInputs, OccupiedList, SeatPin};
+use crate::selector::{Cause, ChainExhaustedError, FallbackPolicy};
 
 /// Current schema of a frozen request (`dispatch-queue/requests/<task>.json`).
 pub const REQUEST_SCHEMA_VERSION: u32 = 1;
@@ -51,7 +59,7 @@ pub const REQUEST_SCHEMA_VERSION: u32 = 1;
 /// `max_concurrent` (with or without grant reservations), the project's
 /// slot ceiling, another project's unmet floor, or an own queue's
 /// `max_lanes`. Every other refusal, including a `--wait-for-seat`
-/// timeout and seat-chain exhaustion, is not.
+/// timeout, is not; [`seats_to_wait_for`] judges seat-chain exhaustion.
 pub fn is_capacity_refusal(error: &DispatchError) -> bool {
     matches!(
         error,
@@ -61,6 +69,29 @@ pub fn is_capacity_refusal(error: &DispatchError) -> bool {
             | DispatchError::ProjectFloorBorrowRefused { .. }
             | DispatchError::OwnQueueFull { .. }
     )
+}
+
+/// The seats a chain-exhausted dispatch may wait in the queue for: each one
+/// at its open-agent cap ([`Cause::AtCapacity`]) or out of quota
+/// ([`Cause::Draining`]: the hard ceiling, a rate limit, or the fleet floor).
+/// Both clear without a config change. Empty means the refusal stands: no
+/// such seat, a `warn` policy stop (which rules out capacity waits), or
+/// admission state that could not be read.
+pub fn seats_to_wait_for(error: &ChainExhaustedError) -> Vec<String> {
+    if error.policy == Some(FallbackPolicy::Warn)
+        || error
+            .skipped
+            .iter()
+            .any(|skip| skip.cause == Cause::AdmissionState)
+    {
+        return Vec::new();
+    }
+    error
+        .skipped
+        .iter()
+        .filter(|skip| matches!(skip.cause, Cause::AtCapacity | Cause::Draining))
+        .map(|skip| skip.seat.clone())
+        .collect()
 }
 
 /// The inputs that decide whether a dispatch refused at cap may enqueue.
@@ -86,7 +117,7 @@ impl EnqueueGate {
 /// Capacity inputs that never refuse, for re-planning a dispatch already
 /// refused at cap: the selection that follows names the seat its frozen
 /// brief is rendered for. Seat-level checks (caps, breakers, quota floors,
-/// vendor exclusions, pins) still apply in full.
+/// vendor exclusions, pins) are not these inputs' to lift.
 pub fn unbounded_capacity_inputs() -> FleetCapacityInputs {
     FleetCapacityInputs {
         max_concurrent: u32::MAX,
@@ -206,6 +237,25 @@ pub fn enqueue(
     })
 }
 
+/// Record why a just-queued `ticket` waits as its first `skip` line, so
+/// `multiverse queue` names the cause before any drain has looked at it.
+/// Best effort, like [`enqueue`]'s own line: `Some` is a warning to print.
+/// The caller still holds the fleet `dispatch.lock`, so no drain can have
+/// recorded a newer reason first.
+pub fn record_wait(store: &QueueStore, ticket: &Ticket, reason: &str) -> Option<String> {
+    store
+        .append_telemetry(&TelemetryEvent {
+            at: ticket.enqueued_at.clone(),
+            task_id: ticket.task_id.clone(),
+            project: ticket.project.clone(),
+            event: TelemetryKind::Skip,
+            wait_seconds: 0,
+            reason: Some(first_line(reason).to_string()),
+        })
+        .err()
+        .map(|error| error.to_string())
+}
+
 /// A queued ticket's frozen brief and request, exactly as [`enqueue`]
 /// wrote them, for a drain to start from.
 pub fn read_frozen(state_dir: &Path, task_id: &str) -> Result<(String, FrozenRequest), StoreError> {
@@ -241,6 +291,11 @@ pub const PLACEMENT_UNKNOWN: &str = "placement-unknown";
 /// as dispatched or started: an earlier drain started it but could not
 /// remove its ticket.
 pub const ALREADY_STARTED: &str = "already-started";
+
+/// [`DrainReport::blocked`] when another drain or dispatch holds
+/// `dispatch.lock`: this drain tried it once and left the rest of the queue
+/// to the next one.
+pub const LOCK_BUSY: &str = "dispatch.lock is held; the next reconcile continues";
 
 /// `[queue]`'s drain settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -279,9 +334,12 @@ pub enum StartOutcome<S> {
 
 /// The fleet the drain starts work on: the dispatch command's own start
 /// path, its live counts, and its config. [`drain`] calls
-/// [`DrainHost::blocked`] before any lock, [`DrainHost::launch`] and
-/// [`DrainHost::finish`] after both are released, and every other method
-/// while holding `dispatch.lock` then `queue.lock`.
+/// [`DrainHost::start`], and [`DrainHost::already_started`] once more for
+/// the ticket it is about to start, while holding `dispatch.lock` then
+/// `queue.lock`. Every other call is normally made with neither held, so its
+/// answer can be stale by the time a ticket is picked: `start` must admit
+/// again. After a stale pick, [`DrainHost::begin_round`] and the probes and
+/// counts are repeated once with both held.
 pub trait DrainHost {
     /// A ticket whose seat is reserved, waiting for its agent to start.
     type Reserved;
@@ -290,9 +348,10 @@ pub trait DrainHost {
     /// Why nothing may start at all right now (a fleet halt, Herdr
     /// unreachable), checked once before any lock is taken.
     fn blocked(&mut self) -> Option<String>;
-    /// Start of one `start_next` round, under both locks. `Some` ends
-    /// that round as blocked without probing (a live listing that failed
-    /// after [`Self::blocked`]). The default does nothing.
+    /// Start of one round, before any lock, and again under both when the
+    /// round's pick was stale. `Some` ends that round as blocked without
+    /// probing (a live listing that failed after [`Self::blocked`]). The
+    /// default does nothing.
     fn begin_round(&mut self) -> Option<String> {
         None
     }
@@ -301,7 +360,8 @@ pub trait DrainHost {
     /// before probing it, never starting it a second time. An unreadable
     /// history returns `Err` with the visible reason to keep it queued.
     fn already_started(&mut self, ticket: &Ticket) -> Result<bool, String>;
-    /// Whether `ticket` could start now, from its frozen request.
+    /// Whether `ticket` could start now, from its frozen request. Runs
+    /// beside other drains' starts, so it must claim nothing.
     fn probe(&mut self, ticket: &Ticket) -> Probe;
     /// Running fleet workers attributed to `project`, counted as admission
     /// counts them (an own queue's on-pin lanes are not fleet workers).
@@ -360,9 +420,9 @@ impl DrainedTicket {
 /// What one [`drain`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DrainReport {
-    /// Set when a round starts nothing: read-only mode, a fleet halt, or
+    /// Set when a round starts nothing: read-only mode, a fleet halt,
     /// Herdr unreachable (including a listing that failed after the
-    /// pre-lock [`DrainHost::blocked`] check).
+    /// pre-lock [`DrainHost::blocked`] check), or [`LOCK_BUSY`].
     pub blocked: Option<String>,
     pub started: Vec<DrainedStart>,
     /// Removed without starting, or because the agent never started.
@@ -379,8 +439,13 @@ pub struct DrainReport {
 ///
 /// Takes no lock and touches nothing when the queue is empty. Otherwise
 /// does nothing under `MULTIVERSE_READ_ONLY=1` or while
-/// [`DrainHost::blocked`]. Each round holds `dispatch.lock` (30s), then
-/// `queue.lock`, walks the queue in `seq` order, and:
+/// [`DrainHost::blocked`]. Each round walks the queue in `seq` order with
+/// no lock held (card `20261225-b-6f856c`: the listing and the probes can
+/// outlast every other dispatch's 30-second acquire), then takes
+/// `dispatch.lock` and `queue.lock` to act on what it found, after checking
+/// that the ticket it picked is still queued. It tries `dispatch.lock` once:
+/// while another drain or dispatch holds it, this drain ends as
+/// [`LOCK_BUSY`]. It:
 ///
 /// - drops a ticket whose id the routing log already names as dispatched
 ///   or started ([`DrainHost::already_started`], [`ALREADY_STARTED`]);
@@ -397,15 +462,21 @@ pub struct DrainReport {
 ///   (workers started earlier in this drain count), without blocking
 ///   `own:` tickets.
 ///
-/// The picked ticket's seat is reserved and the ticket removed before the
-/// locks are released; its agent is then started and prompted with neither
-/// held. An agent that never starts is reported as a dropped ticket. A
-/// failed removal is retried once, and a ticket still left behind is
-/// dropped as [`ALREADY_STARTED`] by the next drain rather than started
-/// twice. Rounds repeat until nothing is ready, the fleet is at cap, or
-/// [`DrainHost::begin_round`] blocks. A ticket skipped or dropped once is
-/// not retried in the same drain, so the walk is bounded by the queue's
-/// length.
+/// When another drain started or removed a ticket since the walk, this one
+/// records nothing for it. If that was the picked ticket, this one walks the
+/// queue again before releasing the locks, so a changing queue costs a round
+/// at most one extra walk per pick (card `20261225-b-51b546`). The picked
+/// ticket's seat is reserved and the ticket removed before the locks are
+/// released; its agent is then started and prompted with neither held. When
+/// the host refuses the picked ticket, the locks are released before the
+/// next walk.
+/// An agent that never starts is reported as a dropped ticket. A failed
+/// removal is retried once, and a ticket still left behind is dropped as
+/// [`ALREADY_STARTED`] by the next drain rather than started twice. Rounds
+/// repeat until nothing is ready, the fleet is at cap, `dispatch.lock` is
+/// held, or [`DrainHost::begin_round`] blocks. A ticket skipped or dropped
+/// once is not retried in the same drain, so the walk is bounded by the
+/// queue's length.
 ///
 /// An error once a ticket has been started or dropped ends the drain with
 /// that report, the error among its warnings: what this drain already did
@@ -430,7 +501,7 @@ pub fn drain<H: DrainHost>(
     let mut settled: HashSet<String> = HashSet::new();
     let mut last_started: Option<String> = None;
     loop {
-        let picked = locked_round(
+        let picked = round(
             store,
             settings,
             host,
@@ -474,28 +545,55 @@ pub fn drain<H: DrainHost>(
     }
 }
 
-/// [`start_next`] with `dispatch.lock`, then `queue.lock`, held around it.
-fn locked_round<H: DrainHost>(
-    store: &QueueStore,
-    settings: DrainSettings,
-    host: &mut H,
-    settled: &mut HashSet<String>,
-    last_started: Option<&str>,
-    report: &mut DrainReport,
-) -> Result<Option<(Ticket, H::Reserved)>, StoreError> {
-    let _fleet = mv_core::lock::acquire(
-        &mv_state::grant_store::lock_path(store.state_dir()),
-        "fleet",
-        mv_core::lock::LOCK_ACQUIRE_TIMEOUT,
-    )?;
-    store.with_lock(|| start_next(store, settings, host, settled, last_started, report))
+/// What a walk of the queue found. Made with no lock held, any of it can be
+/// stale once the locks are taken: [`round`] re-checks the queue, and
+/// [`start_next`] the ticket it starts.
+struct Survey {
+    /// Every unsettled ticket, in `seq` order.
+    tickets: Vec<(Ticket, Probe)>,
+    /// [`DrainHost::at_fleet_capacity`].
+    at_capacity: bool,
+    /// [`DrainHost::fleet_workers`] per project with a ready fleet ticket,
+    /// filled only when more than one project has one ([`choose`] needs it
+    /// for nothing else).
+    workers: HashMap<String, u32>,
 }
 
-/// One drain round, under both locks: [`DrainHost::begin_round`], probe
-/// every unsettled ticket, pick one by [`choose`], reserve its seat, and
-/// remove it from the queue. `None` when nothing is ready or the round is
-/// blocked.
-fn start_next<H: DrainHost>(
+impl Survey {
+    /// The ticket [`start_next`] would start from this survey as it stands.
+    fn pick(&self, settings: DrainSettings, last_started: Option<&str>) -> Option<Ticket> {
+        let mut ready: Vec<Ticket> = self
+            .tickets
+            .iter()
+            .filter(|(ticket, answer)| {
+                *answer == Probe::Ready && !(self.at_capacity && ticket.pool == "fleet")
+            })
+            .map(|(ticket, _)| ticket.clone())
+            .collect();
+        choose(&ready, settings, &self.workers, last_started).map(|index| ready.remove(index))
+    }
+}
+
+/// Whether `ticket` is in `now`, unchanged.
+fn still_queued(ticket: &Ticket, now: &QueueSnapshot) -> bool {
+    now.waiting.iter().any(|entry| entry.ticket == *ticket)
+}
+
+/// One drain round: [`DrainHost::begin_round`], then [`survey`] with no lock
+/// held and [`start_next`] with `dispatch.lock`, then `queue.lock`, until a
+/// ticket is reserved. `None` when nothing is ready, the round is blocked,
+/// or `dispatch.lock` is held elsewhere ([`LOCK_BUSY`]). Each lock hold
+/// covers at most one [`DrainHost::start`].
+///
+/// A surveyed ticket that is gone or rewritten once the locks are held means
+/// another drain (or a cancel) got there first: it is passed over, recording
+/// nothing. When it is the very ticket this round picked, the survey's
+/// counts are stale too, so the round lists and surveys once more under the
+/// locks, where the queue can no longer change, and decides on that.
+///
+/// Every pass of the loop settles a ticket or returns, so other drains
+/// changing the queue cannot keep a round going (card `20261225-b-51b546`).
+fn round<H: DrainHost>(
     store: &QueueStore,
     settings: DrainSettings,
     host: &mut H,
@@ -503,20 +601,118 @@ fn start_next<H: DrainHost>(
     last_started: Option<&str>,
     report: &mut DrainReport,
 ) -> Result<Option<(Ticket, H::Reserved)>, StoreError> {
-    // Once per `start_next` call (one round / one lock hold), not each
-    // inner Skip/Drop retry: occupancy did not change, and a second
-    // listing would hold `dispatch.lock` for another Herdr round trip.
+    // Not once per survey: a refused ticket changes no occupancy, and
+    // admission makes its own fresh listing.
     if let Some(reason) = host.begin_round() {
         report.blocked = Some(reason);
         return Ok(None);
     }
-    // Read under both locks so repeat skips compare against committed events.
-    // Keep successful appends here too: fairness can skip a ticket more than
-    // once while this round retries other tickets.
+    let mut warn = true;
+    loop {
+        let mut found = survey(store, host, settled)?;
+        // One try: whoever holds the lock is changing what was just
+        // surveyed, and waiting for it only piles up drains.
+        let _fleet = match mv_core::lock::acquire(
+            &mv_state::grant_store::lock_path(store.state_dir()),
+            "fleet",
+            Duration::ZERO,
+        ) {
+            Ok(guard) => guard,
+            Err(LockError::Timeout(_)) => {
+                report.blocked = Some(LOCK_BUSY.to_string());
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let step = store.with_lock(|| -> Result<Step<H>, StoreError> {
+            let now = store.snapshot()?;
+            let stale = found
+                .pick(settings, last_started)
+                .is_some_and(|picked| !still_queued(&picked, &now));
+            if stale {
+                if let Some(reason) = host.begin_round() {
+                    report.blocked = Some(reason);
+                    return Ok(ControlFlow::Break(None));
+                }
+                found = survey(store, host, settled)?;
+            } else {
+                found
+                    .tickets
+                    .retain(|(ticket, _)| still_queued(ticket, &now));
+            }
+            let mut previous = read_previous(store, report, warn)?;
+            start_next(
+                store,
+                settings,
+                host,
+                settled,
+                last_started,
+                report,
+                &mut previous,
+                found,
+            )
+        })?;
+        match step {
+            ControlFlow::Break(picked) => return Ok(picked),
+            ControlFlow::Continue(()) => warn = false,
+        }
+    }
+}
+
+/// Probe every unsettled ticket, starting and recording nothing. Takes no
+/// lock: this is the slow part of a round, so [`round`] calls it with none
+/// held except after a stale pick.
+fn survey<H: DrainHost>(
+    store: &QueueStore,
+    host: &mut H,
+    settled: &HashSet<String>,
+) -> Result<Survey, StoreError> {
+    let mut tickets = Vec::new();
+    for entry in store.snapshot()?.waiting {
+        let ticket = entry.ticket;
+        if settled.contains(&ticket.task_id) {
+            continue;
+        }
+        let answer = match host.already_started(&ticket) {
+            Ok(true) => Probe::Drop(ALREADY_STARTED.to_string()),
+            Err(reason) => Probe::Skip(reason),
+            Ok(false) => host.probe(&ticket),
+        };
+        tickets.push((ticket, answer));
+    }
+    let at_capacity = host.at_fleet_capacity();
+    let projects: HashSet<String> = tickets
+        .iter()
+        .filter(|(ticket, answer)| *answer == Probe::Ready && ticket.pool == "fleet")
+        .map(|(ticket, _)| ticket.project.clone())
+        .collect();
+    let mut workers = HashMap::new();
+    if projects.len() > 1 {
+        for project in projects {
+            let running = host.fleet_workers(&project);
+            workers.insert(project, running);
+        }
+    }
+    Ok(Survey {
+        tickets,
+        at_capacity,
+        workers,
+    })
+}
+
+/// The telemetry a skip is compared against, read under both locks so
+/// repeat skips compare against committed events. `warn` reports what could
+/// not be read; only a round's first read does.
+fn read_previous(
+    store: &QueueStore,
+    report: &mut DrainReport,
+    warn: bool,
+) -> Result<Vec<TelemetryEvent>, StoreError> {
+    let mut warnings = Vec::new();
     let mut previous = match store.read_telemetry_checked() {
         Ok(read) => {
             if let Some(warning) = read.warning() {
-                report.warnings.push(
+                warnings.push(
                     warning
                         .strip_prefix("warning: ")
                         .unwrap_or(&warning)
@@ -526,16 +722,14 @@ fn start_next<H: DrainHost>(
             read.events
         }
         Err(error) => {
-            report
-                .warnings
-                .push(format!("dispatch queue telemetry: {error}"));
+            warnings.push(format!("dispatch queue telemetry: {error}"));
             Vec::new()
         }
     };
     match store.read_waiting_skips_checked(&store.snapshot()?, &previous) {
         Ok(read) => {
             if let Some(warning) = read.warning() {
-                report.warnings.push(
+                warnings.push(
                     warning
                         .strip_prefix("warning: ")
                         .unwrap_or(&warning)
@@ -544,114 +738,127 @@ fn start_next<H: DrainHost>(
             }
             previous.extend(read.events);
         }
-        Err(error) => report
-            .warnings
-            .push(format!("dispatch queue telemetry: {error}")),
+        Err(error) => warnings.push(format!("dispatch queue telemetry: {error}")),
     }
-    loop {
-        let mut ready: Vec<Ticket> = Vec::new();
-        for entry in store.snapshot()?.waiting {
-            let ticket = entry.ticket;
-            if settled.contains(&ticket.task_id) {
-                continue;
-            }
-            match host.already_started(&ticket) {
-                Ok(true) => {
-                    remove(
-                        store,
-                        &mut previous,
-                        settled,
-                        report,
-                        &ticket,
-                        ALREADY_STARTED.to_string(),
-                    );
-                    continue;
-                }
-                Err(reason) => {
-                    skip(store, &mut previous, settled, report, &ticket, reason);
-                    continue;
-                }
-                Ok(false) => {}
-            }
-            match host.probe(&ticket) {
-                Probe::Ready => ready.push(ticket),
-                Probe::Skip(reason) => skip(store, &mut previous, settled, report, &ticket, reason),
-                Probe::Drop(reason) => {
-                    remove(store, &mut previous, settled, report, &ticket, reason)
-                }
-            }
+    if warn {
+        report.warnings.extend(warnings);
+    }
+    Ok(previous)
+}
+
+/// How [`start_next`] leaves a round: over, with the ticket it reserved if
+/// any, or in need of another survey.
+type Step<H> = ControlFlow<Option<(Ticket, <H as DrainHost>::Reserved)>>;
+
+/// The short part of a round, under both locks: record what `survey` found
+/// about its tickets, all still queued, pick one by [`choose`], reserve its
+/// seat, and remove it from the queue. `Break` ends the round with that
+/// ticket, or with none when nothing is ready; `Continue` means the picked
+/// ticket was skipped or dropped, so the rest need another survey.
+#[allow(clippy::too_many_arguments)]
+fn start_next<H: DrainHost>(
+    store: &QueueStore,
+    settings: DrainSettings,
+    host: &mut H,
+    settled: &mut HashSet<String>,
+    last_started: Option<&str>,
+    report: &mut DrainReport,
+    previous: &mut Vec<TelemetryEvent>,
+    survey: Survey,
+) -> Result<Step<H>, StoreError> {
+    let mut ready: Vec<Ticket> = Vec::new();
+    for (ticket, answer) in survey.tickets {
+        match answer {
+            Probe::Ready => ready.push(ticket),
+            Probe::Skip(reason) => skip(store, previous, settled, report, &ticket, reason),
+            Probe::Drop(reason) => remove(store, previous, settled, report, &ticket, reason),
         }
-        if host.at_fleet_capacity() {
-            let (fleet, rest): (Vec<_>, Vec<_>) =
-                ready.into_iter().partition(|ticket| ticket.pool == "fleet");
-            for ticket in fleet {
-                skip(
-                    store,
-                    &mut previous,
-                    settled,
-                    report,
-                    &ticket,
-                    WORKERS_FULL.to_string(),
-                );
-            }
-            ready = rest;
-        }
-        let Some(index) = choose(&ready, settings, host, last_started) else {
-            return Ok(None);
-        };
-        for ticket in &ready[..index] {
-            // Older tickets that yielded this round: recorded, still queued,
-            // and probed afresh next round.
-            report
-                .skipped
-                .push(DrainedTicket::new(ticket, FAIRNESS.to_string()));
-            telemetry(
+    }
+    if survey.at_capacity {
+        let (fleet, rest): (Vec<_>, Vec<_>) =
+            ready.into_iter().partition(|ticket| ticket.pool == "fleet");
+        for ticket in fleet {
+            skip(
                 store,
-                &mut previous,
+                previous,
+                settled,
                 report,
-                ticket,
-                TelemetryKind::Skip,
-                Some(FAIRNESS),
+                &ticket,
+                WORKERS_FULL.to_string(),
             );
         }
-        let ticket = ready.remove(index);
-        match host.start(&ticket) {
-            StartOutcome::Reserved(reserved) => {
-                settled.insert(ticket.task_id.clone());
-                // The seat is taken whatever happens here, so its agent is
-                // still started: never return early and strand it.
-                if let Err(error) = store
-                    .cancel(&ticket.task_id)
-                    .or_else(|_| store.cancel(&ticket.task_id))
-                {
-                    report.warnings.push(format!(
-                        "dispatch queue: started {} but could not remove its ticket ({error}); \
-                         the next drain drops it as {ALREADY_STARTED}",
-                        ticket.task_id
-                    ));
-                }
-                return Ok(Some((ticket, reserved)));
+        ready = rest;
+    }
+    let Some(index) = choose(&ready, settings, &survey.workers, last_started) else {
+        return Ok(ControlFlow::Break(None));
+    };
+    for ticket in &ready[..index] {
+        // Older tickets that yielded this time: recorded, still queued,
+        // and probed afresh next time.
+        report
+            .skipped
+            .push(DrainedTicket::new(ticket, FAIRNESS.to_string()));
+        telemetry(
+            store,
+            previous,
+            report,
+            ticket,
+            TelemetryKind::Skip,
+            Some(FAIRNESS),
+        );
+    }
+    let ticket = ready.remove(index);
+    // Another drain can have started this ticket since the survey and
+    // failed to remove it; the log, read again here, says so.
+    match host.already_started(&ticket) {
+        Ok(false) => {}
+        Ok(true) => {
+            let reason = ALREADY_STARTED.to_string();
+            remove(store, previous, settled, report, &ticket, reason);
+            return Ok(ControlFlow::Continue(()));
+        }
+        Err(reason) => {
+            skip(store, previous, settled, report, &ticket, reason);
+            return Ok(ControlFlow::Continue(()));
+        }
+    }
+    match host.start(&ticket) {
+        StartOutcome::Reserved(reserved) => {
+            settled.insert(ticket.task_id.clone());
+            // The seat is taken whatever happens here, so its agent is
+            // still started: never return early and strand it.
+            if let Err(error) = store
+                .cancel(&ticket.task_id)
+                .or_else(|_| store.cancel(&ticket.task_id))
+            {
+                report.warnings.push(format!(
+                    "dispatch queue: started {} but could not remove its ticket ({error}); \
+                     the next drain drops it as {ALREADY_STARTED}",
+                    ticket.task_id
+                ));
             }
-            StartOutcome::Skip(reason) => {
-                skip(store, &mut previous, settled, report, &ticket, reason)
-            }
-            StartOutcome::Drop(reason) => {
-                remove(store, &mut previous, settled, report, &ticket, reason)
-            }
+            Ok(ControlFlow::Break(Some((ticket, reserved))))
+        }
+        StartOutcome::Skip(reason) => {
+            skip(store, previous, settled, report, &ticket, reason);
+            Ok(ControlFlow::Continue(()))
+        }
+        StartOutcome::Drop(reason) => {
+            remove(store, previous, settled, report, &ticket, reason);
+            Ok(ControlFlow::Continue(()))
         }
     }
 }
 
 /// The index in `ready` (seq order) of the ticket to start, per the
 /// fairness rules on [`drain`]; `None` only when `ready` is empty.
-fn choose<H: DrainHost>(
+fn choose(
     ready: &[Ticket],
     settings: DrainSettings,
-    host: &mut H,
+    workers: &HashMap<String, u32>,
     last_started: Option<&str>,
 ) -> Option<usize> {
     let is_fleet = |ticket: &Ticket| ticket.pool == "fleet";
-    let mut workers: HashMap<&str, u32> = HashMap::new();
     for (index, ticket) in ready.iter().enumerate() {
         let others_ready = ready
             .iter()
@@ -659,9 +866,7 @@ fn choose<H: DrainHost>(
         if !is_fleet(ticket) || !others_ready {
             return Some(index);
         }
-        let running = *workers
-            .entry(ticket.project.as_str())
-            .or_insert_with(|| host.fleet_workers(&ticket.project));
+        let running = workers.get(&ticket.project).copied().unwrap_or(0);
         let at_limit = settings.max_per_project > 0 && running >= settings.max_per_project;
         let just_started = settings.round_robin && last_started == Some(ticket.project.as_str());
         if !at_limit && !just_started {
@@ -1007,6 +1212,9 @@ pub fn status_view(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+    use std::sync::{mpsc, Arc, Condvar, Mutex};
+
     use super::*;
 
     fn ticket(task_id: &str) -> Ticket {
@@ -1227,6 +1435,79 @@ mod tests {
         assert!(!telemetry.contains("# brief"), "{telemetry}");
     }
 
+    fn exhausted(causes: &[(&str, Cause)], policy: Option<FallbackPolicy>) -> ChainExhaustedError {
+        ChainExhaustedError {
+            role: "builder".to_string(),
+            skipped: causes
+                .iter()
+                .map(|(seat, cause)| crate::selector::Skip {
+                    seat: seat.to_string(),
+                    cause: *cause,
+                    reason: "r".to_string(),
+                    returns_soon: false,
+                    transient: false,
+                })
+                .collect(),
+            exclude_vendors: Vec::new(),
+            policy,
+            message: String::new(),
+        }
+    }
+
+    /// Revert: drop `Draining` (or the `Warn`/`AdmissionState` guard) from
+    /// `seats_to_wait_for` and one of these cases fails.
+    #[test]
+    fn a_dispatch_waits_only_for_seats_at_a_cap_or_a_quota_ceiling() {
+        let mixed = [
+            ("grok", Cause::AtCapacity),
+            ("codex", Cause::Draining),
+            ("claude", Cause::VendorExcluded),
+        ];
+        assert_eq!(
+            seats_to_wait_for(&exhausted(&mixed, None)),
+            ["grok", "codex"]
+        );
+        for policy in [FallbackPolicy::Queue, FallbackPolicy::DegradeOnce] {
+            assert_eq!(
+                seats_to_wait_for(&exhausted(&[("grok", Cause::AtCapacity)], Some(policy))),
+                ["grok"]
+            );
+        }
+        assert!(seats_to_wait_for(&exhausted(&mixed, Some(FallbackPolicy::Warn))).is_empty());
+        for cause in [
+            Cause::VendorExcluded,
+            Cause::Unavailable,
+            Cause::NoCommand,
+            Cause::LowQuota,
+        ] {
+            assert!(
+                seats_to_wait_for(&exhausted(&[("grok", cause)], None)).is_empty(),
+                "{cause:?}"
+            );
+        }
+        let unreadable = [
+            ("grok", Cause::AtCapacity),
+            ("codex", Cause::AdmissionState),
+        ];
+        assert!(seats_to_wait_for(&exhausted(&unreadable, None)).is_empty());
+    }
+
+    /// Revert: record the wait as anything but a `skip` line and the listing
+    /// has no reason until a drain runs.
+    #[test]
+    fn a_recorded_wait_is_the_tickets_last_skip_reason() {
+        let dir = mv_core::test_support::private_tempdir();
+        let store = QueueStore::new(dir.path());
+        let waiting = ticket("20261225-builder-aaaaaa");
+        enqueue(&store, &waiting, "# brief\n", &request()).unwrap();
+        assert_eq!(record_wait(&store, &waiting, "grok at its cap 6/6"), None);
+        let events = store.read_telemetry_checked().unwrap().events;
+        assert_eq!(
+            last_skip_reason(&events, &waiting.task_id).as_deref(),
+            Some("grok at its cap 6/6")
+        );
+    }
+
     #[test]
     fn enqueue_keeps_the_ticket_and_warns_when_telemetry_fails() {
         let dir = tempfile::tempdir().unwrap();
@@ -1284,28 +1565,48 @@ mod tests {
         locks_free: Vec<bool>,
         /// Written as an unparsable ticket once an agent has launched.
         corrupt_ticket: Option<std::path::PathBuf>,
+        /// A slow listing: [`DrainHost::begin_round`] sends on the first
+        /// channel, then waits for the second.
+        slow_listing: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+        /// State directory whose locks each [`DrainHost::probe`],
+        /// [`DrainHost::at_fleet_capacity`] and
+        /// [`DrainHost::fleet_workers`] probes into `survey_locks_free`.
+        probe_survey_locks: Option<std::path::PathBuf>,
+        survey_locks_free: Vec<bool>,
+        /// Calls to [`DrainHost::begin_round`].
+        listings: usize,
+        /// Tickets another command removes, one at the end of each survey
+        /// ([`DrainHost::at_fleet_capacity`] is its last question).
+        cancel_after_survey: Option<(QueueStore, VecDeque<String>)>,
+    }
+
+    /// Whether another process could take both drain locks right now.
+    /// Probed from a second thread: the lock is reentrant within one.
+    fn locks_are_free(state_dir: &Path) -> bool {
+        let paths = [
+            mv_state::grant_store::lock_path(state_dir),
+            mv_state::queue_store::lock_path(state_dir),
+        ];
+        std::thread::spawn(move || {
+            paths.iter().all(|path| {
+                mv_core::lock::acquire(path, "probe", std::time::Duration::ZERO).is_ok()
+            })
+        })
+        .join()
+        .unwrap()
     }
 
     impl FakeHost {
-        /// Whether another process could take both drain locks right now.
-        /// Probed from a second thread: the lock is reentrant within one.
         fn probe_locks(&mut self) {
-            let Some(state_dir) = self.probe_locks.clone() else {
-                return;
-            };
-            let free = std::thread::spawn(move || {
-                [
-                    mv_state::grant_store::lock_path(&state_dir),
-                    mv_state::queue_store::lock_path(&state_dir),
-                ]
-                .iter()
-                .all(|path| {
-                    mv_core::lock::acquire(path, "probe", std::time::Duration::ZERO).is_ok()
-                })
-            })
-            .join()
-            .unwrap();
-            self.locks_free.push(free);
+            if let Some(state_dir) = &self.probe_locks {
+                self.locks_free.push(locks_are_free(state_dir));
+            }
+        }
+
+        fn probe_survey_locks(&mut self) {
+            if let Some(state_dir) = &self.probe_survey_locks {
+                self.survey_locks_free.push(locks_are_free(state_dir));
+            }
         }
     }
 
@@ -1316,6 +1617,13 @@ mod tests {
             self.blocked.clone()
         }
         fn begin_round(&mut self) -> Option<String> {
+            self.listings += 1;
+            if let Some((listing, release)) = &self.slow_listing {
+                listing.send(()).unwrap();
+                release
+                    .recv_timeout(std::time::Duration::from_secs(20))
+                    .unwrap();
+            }
             self.begin_round.clone()
         }
         fn already_started(&mut self, ticket: &Ticket) -> Result<bool, String> {
@@ -1325,6 +1633,7 @@ mod tests {
             Ok(self.recorded.contains(&ticket.task_id))
         }
         fn probe(&mut self, ticket: &Ticket) -> Probe {
+            self.probe_survey_locks();
             if let Some(reason) = self.drop.get(&ticket.task_id) {
                 return Probe::Drop(reason.clone());
             }
@@ -1337,9 +1646,16 @@ mod tests {
             Probe::Ready
         }
         fn fleet_workers(&mut self, project: &str) -> u32 {
+            self.probe_survey_locks();
             self.workers.get(project).copied().unwrap_or(0)
         }
         fn at_fleet_capacity(&mut self) -> bool {
+            self.probe_survey_locks();
+            if let Some((store, tasks)) = &mut self.cancel_after_survey {
+                if let Some(task) = tasks.pop_front() {
+                    store.cancel(&task).unwrap();
+                }
+            }
             self.cap
                 .is_some_and(|cap| self.workers.values().copied().sum::<u32>() >= cap)
         }
@@ -1863,7 +2179,7 @@ mod tests {
         assert_eq!(waiting(&store), vec!["20261209-builder-aaaaaa"]);
     }
 
-    /// Revert: drop the `already_started` check from `start_next` and the
+    /// Revert: drop the `already_started` checks (`survey`, `start_next`) and the
     /// recorded ticket is started a second time (and stays queued).
     #[test]
     fn a_ticket_already_recorded_as_started_is_dropped_not_started_again() {
@@ -1931,6 +2247,492 @@ mod tests {
             }),
             "{telemetry}"
         );
+    }
+
+    /// Card `20261225-b-6f856c`: `tasks --reconcile`'s drain waits on a slow
+    /// Herdr listing with neither lock held, so a dispatch gets
+    /// `dispatch.lock` meanwhile. Revert: take the locks before
+    /// [`DrainHost::begin_round`] and the acquire times out.
+    #[test]
+    fn a_slow_round_listing_does_not_hold_the_drain_locks() {
+        let dir = mv_core::test_support::private_tempdir();
+        let store = QueueStore::new(dir.path());
+        queued(&store, "20261225-builder-aaaaaa", "alpha", "fleet");
+        let (listing, listing_began) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let mut host = FakeHost {
+            room: 1,
+            skip: HashMap::from([(
+                "20261225-builder-aaaaaa".to_string(),
+                "workers full".to_string(),
+            )]),
+            slow_listing: Some((listing, released)),
+            ..FakeHost::default()
+        };
+        let draining = {
+            let store = store.clone();
+            std::thread::spawn(move || drain(&store, settings(), &mut host).unwrap())
+        };
+        listing_began
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .unwrap();
+        let free = locks_are_free(dir.path());
+        release.send(()).unwrap();
+        let report = draining.join().unwrap();
+        assert!(free, "the drain held its locks across the listing");
+        assert_eq!(report.skipped.len(), 1, "{report:?}");
+        assert_eq!(waiting(&store), ["20261225-builder-aaaaaa"]);
+    }
+
+    /// Card `20261225-b-6f856c`. Revert: probe the tickets, or count the
+    /// fleet, inside the locked part of a round and a lock is found held.
+    #[test]
+    fn tickets_are_probed_and_the_fleet_counted_with_neither_lock_held() {
+        let dir = mv_core::test_support::private_tempdir();
+        let store = QueueStore::new(dir.path());
+        queued(&store, "20261225-builder-aaaaaa", "alpha", "fleet");
+        queued(&store, "20261225-builder-bbbbbb", "beta", "fleet");
+        let mut host = FakeHost {
+            room: 1,
+            probe_survey_locks: Some(dir.path().to_path_buf()),
+            ..FakeHost::default()
+        };
+        let report = drain(&store, settings(), &mut host).unwrap();
+        assert_eq!(report.started.len(), 1, "{report:?}");
+        // Two probes, one capacity count and two worker counts in the first
+        // round; one probe and one capacity count in the second.
+        assert_eq!(host.survey_locks_free, [true; 7]);
+    }
+
+    /// One of two drains over a shared fleet with room for every ticket.
+    /// `surveyed` holds each drain's first survey open until both have one.
+    struct RacingHost {
+        surveyed: Arc<Mutex<usize>>,
+        met: bool,
+        fleet: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl DrainHost for RacingHost {
+        type Reserved = ();
+        type Started = ();
+        fn blocked(&mut self) -> Option<String> {
+            None
+        }
+        fn already_started(&mut self, ticket: &Ticket) -> Result<bool, String> {
+            Ok(self.fleet.lock().unwrap().contains(&ticket.task_id))
+        }
+        fn probe(&mut self, _: &Ticket) -> Probe {
+            Probe::Ready
+        }
+        fn fleet_workers(&mut self, _: &str) -> u32 {
+            0
+        }
+        /// The last question of a survey. Bounded, so a drain that surveys
+        /// under its locks fails the test instead of hanging it.
+        fn at_fleet_capacity(&mut self) -> bool {
+            if !self.met {
+                self.met = true;
+                *self.surveyed.lock().unwrap() += 1;
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while *self.surveyed.lock().unwrap() < 2 && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+            false
+        }
+        fn start(&mut self, ticket: &Ticket) -> StartOutcome<()> {
+            self.fleet.lock().unwrap().push(ticket.task_id.clone());
+            StartOutcome::Reserved(())
+        }
+        fn launch(&mut self, _: &Ticket, (): ()) -> Result<(), String> {
+            Ok(())
+        }
+        fn finish(&mut self, (): ()) -> Result<String, String> {
+            Ok("prompted".to_string())
+        }
+    }
+
+    /// Card `20261225-b-6f856c`: two reconciles both find the same tickets
+    /// ready before either takes the locks. Each ticket is started and
+    /// recorded once, and neither drain reports the other's. Revert: skip
+    /// [`still_queued`] in [`round`] and the second drain records a drop for
+    /// a ticket the first one started.
+    #[test]
+    fn two_concurrent_drains_record_each_ticket_once() {
+        let dir = mv_core::test_support::private_tempdir();
+        let store = QueueStore::new(dir.path());
+        let tasks = ["20261225-builder-aaaaaa", "20261225-builder-bbbbbb"];
+        for task in tasks {
+            queued(&store, task, "alpha", "fleet");
+        }
+        let surveyed = Arc::new(Mutex::new(0));
+        let fleet = Arc::new(Mutex::new(Vec::new()));
+        let drains: Vec<_> = (0..2)
+            .map(|_| {
+                let store = store.clone();
+                let mut host = RacingHost {
+                    surveyed: Arc::clone(&surveyed),
+                    met: false,
+                    fleet: Arc::clone(&fleet),
+                };
+                std::thread::spawn(move || drain(&store, settings(), &mut host).unwrap())
+            })
+            .collect();
+        let reports: Vec<_> = drains
+            .into_iter()
+            .map(|drain| drain.join().unwrap())
+            .collect();
+
+        assert_eq!(*surveyed.lock().unwrap(), 2, "both surveyed");
+        let mut started = fleet.lock().unwrap().clone();
+        started.sort();
+        assert_eq!(started, tasks);
+        let mut reported: Vec<_> = reports
+            .iter()
+            .flat_map(|report| &report.started)
+            .map(|start| start.task_id.as_str())
+            .collect();
+        reported.sort_unstable();
+        assert_eq!(reported, tasks);
+        for report in &reports {
+            assert!(report.dropped.is_empty(), "{report:?}");
+            assert!(report.skipped.is_empty(), "{report:?}");
+            assert!(report.warnings.is_empty(), "{report:?}");
+        }
+        assert!(waiting(&store).is_empty());
+        let mut recorded: Vec<_> = store
+            .read_telemetry()
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.event != TelemetryKind::Enqueue)
+            .map(|event| (event.task_id, event.event))
+            .collect();
+        recorded.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            recorded,
+            tasks.map(|task| (task.to_string(), TelemetryKind::Start))
+        );
+    }
+
+    /// Runs drains over one queue in a fixed interleaving. Only the drain
+    /// with the turn runs, and it hands the turn on between each survey and
+    /// the locks, once the ticket the next drain is about to start is gone.
+    struct Relay {
+        store: QueueStore,
+        /// Tickets started, oldest first.
+        fleet: Mutex<Vec<String>>,
+        cap: usize,
+        turns: Mutex<Turns>,
+        passed: Condvar,
+    }
+
+    struct Turns {
+        /// The drains still running. The front one has the turn.
+        order: VecDeque<usize>,
+        /// What each waiting drain's survey picked.
+        picks: Vec<Option<String>>,
+    }
+
+    impl Relay {
+        /// Wait for drain `id`'s turn. Bounded, so a drain that panics
+        /// during its own turn fails the others instead of hanging them.
+        fn wait(&self, id: usize) {
+            let (_turns, waited) = self
+                .passed
+                .wait_timeout_while(
+                    self.turns.lock().unwrap(),
+                    std::time::Duration::from_secs(60),
+                    |turns| turns.order.front() != Some(&id),
+                )
+                .unwrap();
+            assert!(!waited.timed_out(), "drain {id} never got its turn");
+        }
+
+        /// Drain `id` has surveyed and picked `pick`: let every other drain
+        /// take a turn before it goes on to the locks.
+        fn pass(&self, id: usize, pick: Option<String>) {
+            {
+                let mut turns = self.turns.lock().unwrap();
+                turns.order.rotate_left(1);
+                turns.picks[id] = pick;
+                self.overtake(&mut turns);
+            }
+            self.wait(id);
+        }
+
+        /// The drain with the turn has ended.
+        fn leave(&self) {
+            let mut turns = self.turns.lock().unwrap();
+            turns.order.pop_front();
+            self.overtake(&mut turns);
+        }
+
+        /// Give the turn to the front drain with its pick gone: started by
+        /// a drain that ran since its survey, or else removed here.
+        fn overtake(&self, turns: &mut Turns) {
+            if let Some(&next) = turns.order.front() {
+                if let Some(pick) = turns.picks[next].take() {
+                    self.store.cancel(&pick).unwrap();
+                }
+            }
+            self.passed.notify_all();
+        }
+    }
+
+    /// The most listings one round may make: its own, and one more after a
+    /// stale pick.
+    const ROUND_LISTINGS: usize = 2;
+
+    /// Drain `id` of a [`Relay`].
+    struct RelayHost {
+        id: usize,
+        relay: Arc<Relay>,
+        /// The first ready ticket of the survey under way.
+        pick: Option<String>,
+        /// Calls to [`DrainHost::begin_round`] in each round.
+        listings: Vec<usize>,
+        /// Surveys whose pick was gone before this drain took the locks.
+        overtaken: usize,
+        /// Whether the drain locks were free at each [`DrainHost::start`].
+        start_locks_free: Vec<bool>,
+    }
+
+    impl DrainHost for RelayHost {
+        type Reserved = ();
+        type Started = ();
+        fn blocked(&mut self) -> Option<String> {
+            None
+        }
+        /// Ends a round that lists too often, so a drain that would go on
+        /// listing fails the test instead of hanging it.
+        fn begin_round(&mut self) -> Option<String> {
+            let listings = self.listings.last_mut().unwrap();
+            *listings += 1;
+            (*listings > ROUND_LISTINGS).then(|| format!("listing {listings} of one round"))
+        }
+        fn already_started(&mut self, ticket: &Ticket) -> Result<bool, String> {
+            Ok(self.relay.fleet.lock().unwrap().contains(&ticket.task_id))
+        }
+        fn probe(&mut self, ticket: &Ticket) -> Probe {
+            // One project, so the oldest ready ticket is the one picked.
+            self.pick.get_or_insert_with(|| ticket.task_id.clone());
+            Probe::Ready
+        }
+        fn fleet_workers(&mut self, _: &str) -> u32 {
+            0
+        }
+        /// The last question of a survey.
+        fn at_fleet_capacity(&mut self) -> bool {
+            let full = self.relay.fleet.lock().unwrap().len() >= self.relay.cap;
+            let pick = self.pick.take().filter(|_| !full);
+            // No other drain is running, so locks that are held are this
+            // drain's own, and nothing can overtake this survey.
+            if locks_are_free(self.relay.store.state_dir()) {
+                self.overtaken += usize::from(pick.is_some());
+                self.relay.pass(self.id, pick);
+            }
+            full
+        }
+        /// Refuses nothing, so a start made on a stale count shows.
+        fn start(&mut self, ticket: &Ticket) -> StartOutcome<()> {
+            self.start_locks_free
+                .push(locks_are_free(self.relay.store.state_dir()));
+            self.relay
+                .fleet
+                .lock()
+                .unwrap()
+                .push(ticket.task_id.clone());
+            self.listings.push(0);
+            StartOutcome::Reserved(())
+        }
+        fn launch(&mut self, _: &Ticket, (): ()) -> Result<(), String> {
+            Ok(())
+        }
+        fn finish(&mut self, (): ()) -> Result<String, String> {
+            Ok("prompted".to_string())
+        }
+    }
+
+    /// Card `20261225-b-51b546`: in every round of every drain, the ticket
+    /// it picked is gone before it takes the locks. Each drain still ends,
+    /// within [`ROUND_LISTINGS`] per round, and together they start exactly
+    /// what the fleet has room for, oldest first. Revert: list again, with
+    /// no lock held, whenever the queue changed, and every drain is still in
+    /// its first round at its third listing; start the next ticket on the
+    /// stale survey's counts and the fleet goes over its cap.
+    #[test]
+    fn many_concurrent_drains_end_in_bounded_rounds_without_over_admission() {
+        const DRAINS: usize = 4;
+        const CAP: usize = 8;
+        let dir = mv_core::test_support::private_tempdir();
+        let store = QueueStore::new(dir.path());
+        let tasks: Vec<String> = (0..16)
+            .map(|n| format!("20261225-builder-{n:06x}"))
+            .collect();
+        for task in &tasks {
+            queued(&store, task, "alpha", "fleet");
+        }
+        let relay = Arc::new(Relay {
+            store: store.clone(),
+            fleet: Mutex::new(Vec::new()),
+            cap: CAP,
+            turns: Mutex::new(Turns {
+                order: (0..DRAINS).collect(),
+                picks: vec![None; DRAINS],
+            }),
+            passed: Condvar::new(),
+        });
+        let drains: Vec<_> = (0..DRAINS)
+            .map(|id| {
+                let store = store.clone();
+                let relay = Arc::clone(&relay);
+                std::thread::spawn(move || {
+                    let mut host = RelayHost {
+                        id,
+                        relay: Arc::clone(&relay),
+                        pick: None,
+                        listings: vec![0],
+                        overtaken: 0,
+                        start_locks_free: Vec::new(),
+                    };
+                    relay.wait(id);
+                    let report = drain(&store, settings(), &mut host);
+                    relay.leave();
+                    (report.unwrap(), host)
+                })
+            })
+            .collect();
+        let drains: Vec<_> = drains
+            .into_iter()
+            .map(|drain| drain.join().unwrap())
+            .collect();
+
+        for (report, host) in &drains {
+            let listings = &host.listings;
+            assert!(
+                listings.iter().all(|count| *count <= ROUND_LISTINGS),
+                "{listings:?} listings: {report:?}"
+            );
+            assert_eq!(report.blocked, None, "{report:?}");
+            // The turns are even, and every start followed a lost pick.
+            assert_eq!(report.started.len(), CAP / DRAINS, "{report:?}");
+            assert!(host.overtaken >= report.started.len(), "{report:?}");
+            assert_eq!(host.start_locks_free, [false; CAP / DRAINS]);
+            assert!(report.dropped.is_empty(), "{report:?}");
+            assert!(report.warnings.is_empty(), "{report:?}");
+        }
+        // The first ticket was removed under the first drain's first pick.
+        // Every later pick was lost to another drain's start.
+        assert_eq!(*relay.fleet.lock().unwrap(), tasks[1..=CAP]);
+        let mut reported: Vec<_> = drains
+            .iter()
+            .flat_map(|(report, _)| &report.started)
+            .map(|start| start.task_id.clone())
+            .collect();
+        reported.sort();
+        assert_eq!(reported, tasks[1..=CAP]);
+        assert_eq!(waiting(&store), tasks[CAP + 1..]);
+    }
+
+    /// Card `20261225-b-51b546`: the queue changes after every survey, but
+    /// never under the ticket this drain picked, so each round lists once.
+    /// Revert: require every surveyed ticket to be still queued and the
+    /// first round lists again for each removal.
+    #[test]
+    fn a_queue_that_keeps_changing_does_not_repeat_a_round() {
+        let dir = mv_core::test_support::private_tempdir();
+        let store = QueueStore::new(dir.path());
+        let oldest = "20261225-builder-aaaaaa";
+        queued(&store, oldest, "alpha", "fleet");
+        let removed: Vec<String> = (0..20)
+            .map(|n| format!("20261225-builder-{n:06x}"))
+            .collect();
+        for task in &removed {
+            queued(&store, task, "alpha", "fleet");
+        }
+        let mut host = FakeHost {
+            room: 1,
+            cancel_after_survey: Some((store.clone(), removed.iter().cloned().collect())),
+            ..FakeHost::default()
+        };
+        let report = drain(&store, settings(), &mut host).unwrap();
+        assert_eq!(host.started, [oldest]);
+        assert_eq!(host.listings, 2, "one per round: {report:?}");
+        // The second round finds the fleet full and leaves the rest queued.
+        assert_eq!(waiting(&store), removed[2..]);
+        assert_eq!(report.skipped.len(), removed.len() - 2, "{report:?}");
+        assert!(report.dropped.is_empty(), "{report:?}");
+    }
+
+    /// Card `20261225-b-51b546`: a ticket removed between the survey and the
+    /// locks is passed over, unrecorded, whether or not it was the one
+    /// picked. Only a removed pick costs a second listing. Revert: start the
+    /// surveyed pick unchecked and the removed ticket starts.
+    #[test]
+    fn a_ticket_removed_before_the_locks_is_skipped_not_retried() {
+        let first = "20261225-builder-aaaaaa";
+        let second = "20261225-builder-bbbbbb";
+        // Two rounds: one starts the ticket left, one finds nothing.
+        for (removed, left, listings) in [(first, second, 3), (second, first, 2)] {
+            let dir = mv_core::test_support::private_tempdir();
+            let store = QueueStore::new(dir.path());
+            queued(&store, first, "alpha", "fleet");
+            queued(&store, second, "alpha", "fleet");
+            let mut host = FakeHost {
+                room: 2,
+                cancel_after_survey: Some((store.clone(), VecDeque::from([removed.to_string()]))),
+                ..FakeHost::default()
+            };
+            let report = drain(&store, settings(), &mut host).unwrap();
+            assert_eq!(host.started, [left], "{removed} removed");
+            assert_eq!(host.listings, listings, "{removed} removed");
+            assert!(report.blocked.is_none(), "{report:?}");
+            assert!(report.skipped.is_empty(), "{report:?}");
+            assert!(report.dropped.is_empty(), "{report:?}");
+            assert!(waiting(&store).is_empty());
+            assert!(
+                !store
+                    .read_telemetry()
+                    .unwrap()
+                    .iter()
+                    .any(|event| event.task_id == removed && event.event != TelemetryKind::Enqueue),
+                "{removed} was recorded"
+            );
+        }
+    }
+
+    /// Card `20261225-b-51b546`: while something else holds `dispatch.lock`,
+    /// a drain tries it once and ends, keeping every ticket. Revert: wait
+    /// for the lock and the drain times out as an error 30 seconds later.
+    #[test]
+    fn a_drain_that_finds_the_fleet_lock_held_gives_up_its_round() {
+        let dir = mv_core::test_support::private_tempdir();
+        let store = QueueStore::new(dir.path());
+        let task = "20261225-builder-aaaaaa";
+        queued(&store, task, "alpha", "fleet");
+        let held =
+            mv_core::lock::acquire_default(&mv_state::grant_store::lock_path(dir.path()), "fleet")
+                .unwrap();
+        // On a second thread: the lock is reentrant within one.
+        let draining = {
+            let store = store.clone();
+            std::thread::spawn(move || {
+                let mut host = FakeHost {
+                    room: 1,
+                    ..FakeHost::default()
+                };
+                let report = drain(&store, settings(), &mut host);
+                (report, host.listings)
+            })
+        };
+        let (report, listings) = draining.join().unwrap();
+        drop(held);
+        let report = report.unwrap();
+        assert_eq!(report.blocked.as_deref(), Some(LOCK_BUSY));
+        assert_eq!(listings, 1);
+        assert!(report.started.is_empty(), "{report:?}");
+        assert!(report.skipped.is_empty(), "{report:?}");
+        assert_eq!(waiting(&store), [task]);
     }
 
     /// Revert: start the agent inside the locked round and the launch

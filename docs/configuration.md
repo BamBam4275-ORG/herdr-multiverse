@@ -71,6 +71,8 @@ intended fleet-wide schema:
 
 - Top-level knobs: `max_concurrent` (integer >= 1, default `3`),
   `awaiting_lease_minutes` (integer >= 1, default `60`),
+  `liveness_check_after_minutes` (integer >= 1, default `5`; see
+  [Lane screen check](#lane-screen-check)),
   `dispatch_min_quota_percent` (integer 0–100, default `5`),
   `lend_interactive_to_workers` (boolean, default `false`),
   `quota_wrap_percent_used` (integer 1–100, default `90`),
@@ -573,7 +575,7 @@ damaged file and the project's `passdown.state` unchanged. Unknown
 `key=value` fields in valid records survive rewrites. Sources:
 [record reader/writer](../crates/mv-cli/src/commands/sweep.rs#L2058),
 [hold](../crates/mv-cli/src/commands/sweep.rs#L2452), and
-[final sweep result](../crates/mv-cli/src/commands/sweep.rs#L3735).
+[final sweep result](../crates/mv-cli/src/commands/sweep.rs#L3758).
 
 Moving the record aside releases this read-error hold. If `passdown.state`
 still says `quota-wrapped`, the next tick treats it as a legacy park from
@@ -590,6 +592,43 @@ on a later pass that sees the same fingerprint
 (`stuck_signal_confirmed` in `crates/mv-state/src/nudge_memory.rs`).
 `--dry-run`, a fleet halt, and `MULTIVERSE_READ_ONLY=1` read that file and
 never write it, so they do not count as one of the two passes.
+
+<a id="lane-screen-check"></a>
+**Lane screen check.** Every `sweep` reads the pane of each running lane
+(no result recorded, no status file) launched more than
+`liveness_check_after_minutes` ago once and classifies what it shows:
+
+| Screen | Label |
+|---|---|
+| A working or idle agent, or anything not recognised | none |
+| A permission, tool-approval, trust or other question prompt of Claude, Codex or Grok | `parked-on-prompt` |
+| A bare shell prompt | `dead-launch` |
+| An unfinished shell line (`quote>`, `dquote>`, or bash's `>` below a typed command with an open quote or heredoc; `>` is never counted for Claude or Antigravity, whose composer it is) | `dead-launch` |
+| Nothing at all | `dead-launch` |
+
+For a labelled lane, `sweep` sends one message from `multiverse` to the
+lane's project (`multiverse inbox`), naming the lane, its seat, the screen
+and its last three lines, redacted. The same screen is not mailed again;
+timers, spinners and re-wrapped text do not make it a new one. A different
+prompt is mailed, and so is the same prompt after the lane has worked in
+between. What was mailed is kept in `.multiverse/lane-screen-memory.json`.
+The project's `sweep` line names the lane on every pass
+(`parked-on-prompt: <ids>`, `dead-launch: <ids>`).
+
+The check only reports. It never types into, closes, retries or records a
+lane, so it also runs while the fleet is halted. `--dry-run` and
+`MULTIVERSE_READ_ONLY=1` print the line but send and write nothing. A lane
+is skipped when Herdr gives no listing, when its pane now holds another
+agent or a later task, or when the pane cannot be read. While Herdr reports
+the agent `working`, only a recognised prompt is reported. The launch time
+is the `started` record, or the `dispatch` record when the brief never
+landed; host sleep is not subtracted.
+
+`multiverse workers` shows the same label as the lane's STATUS, in place of
+`stalled`, from the pane text it already reads. A lane whose agent has
+exited has no row there, because Herdr no longer lists it; look for it in
+the `sweep` line or the mail. Known gap: a themed shell prompt that is only
+`❯` looks like Claude's composer and is not reported.
 
 **Waiting on a shell.** A Claude lane back at its prompt while a
 background shell or monitor it started is still running shows a footer
@@ -679,6 +718,47 @@ it previews is the exact `toml_edit` output it commits, re-parsed through
 `mv_config::load` before the file is replaced, and it never writes an
 empty `[projects]` header.
 
+### When no seat takes a dispatch
+
+When a seat in the chain is only at its open-agent cap or out of quota, a real
+`dispatch --yes` is [queued](#queue-the-fleet-dispatch-queue), not refused, and
+the line below (without its `No seat was admitted:` prefix) is the ticket's
+LAST SKIP in `multiverse queue`. The rest of this section is about the
+dispatches that still refuse: `--no-queue`, `--dry-run`, `--wait-for-seat`, a
+disabled queue, or a chain with no seat worth waiting for.
+
+A dispatch whose whole chain is refused lists each seat's reason, then closes
+with one line that names every seat's real cause:
+
+```
+No seat was admitted: grok at its cap 6/6; codex at its quota ceiling 93%; claude excluded by --exclude-vendor
+```
+
+- `at its cap N/CAP` is the seat's open-agent cap: `accounts limit`,
+  `[seats.<seat>] max_lanes`, the project's `seat_caps`, or the quota soft
+  ceiling's `at_ceiling_limit`, whichever binds. `over its cap` means the cap
+  is now below the current count.
+- `at its quota ceiling P%` is `[dispatch_quota] hard_ceiling_percent`.
+- `excluded by --exclude-vendor` or `excluded by --reviewing` names the flag
+  that ruled out the seat's vendor.
+- Any other cause keeps its full reason (`codex: rate limited until ...`).
+
+`Multiverse will not route to an account outside the chain (route by path,
+never by quota).` follows only when a configured seat outside the chain would
+have taken the dispatch: it passes the same model, role, vendor, breaker, quota
+and cap checks. If its open-agent count cannot be read, the sentence is left
+out. Working this out never changes which seat is chosen. It can cost one
+extra `agent list` after the refusal is already decided.
+
+A `--wait-for-seat` dispatch prints one line on stderr before its first sleep,
+so a caller that gives up on it early still sees why nothing started:
+
+```
+dispatch: nothing started yet (--wait-for-seat, up to 1800s): waiting for fleet capacity: workers 6/6: ...
+```
+
+Exit codes are the same as before for every one of these refusals.
+
 ## Renaming a project (`multiverse projects rename`)
 
 `multiverse projects rename <old> <new> [--path <new-dir>] [--dry-run] [--wait <dur>]`
@@ -744,6 +824,7 @@ moves its repository directory while keeping history and open cards intact:
 | `<state_dir>/grant-state.json` | `active[].project`, `history[].project` | **Rewrite** `<old>` -> `<new>` |
 | `<state_dir>/notify-state.json` | `projects.<old>` rate-limit key | **Rewrite** key `<old>` -> `<new>` |
 | `<state_dir>/notify-outbox.jsonl` | `project`, `subject`, `episode_key`, `episode_state` | **Rewrite** matching project name / moved path |
+| `<state_dir>/notify-digested.jsonl` | Append-only log of notices sent as a summary | **Leave** untouched |
 | `<hub>/.multiverse/notify-state.json` | `picker_blocked\|<old>\|*` episode keys | **Rewrite** prefix to `picker_blocked\|<new>\|*` |
 | `<state_dir>/breaker-state.json` | `evidence_path`, `trial_project_root`, `trial_artifact_root` | **Rewrite** prefix only when `--path` moves the repo |
 | `<state_dir>/lifecycle/upgrade-resume.json` | `projects[].{name,path,previous_names}`, `pending_asks[].holder`, `heavy_slot_queue`, `dispatch_queue` | **Rewrite** matching project name / moved path; append `<old>` to the snapshot's `previous_names` so upgrade recovery reads pre-rename mail and asks. `pending_asks[].asker` stays the raw log value |
@@ -1059,7 +1140,23 @@ or an own queue's `max_lanes` is parked in the fleet state directory
 (`<state dir>/dispatch-queue/`) instead, and started later once there is
 room. `dispatch --no-queue`, or `enabled = false`, restores the refusal.
 The design is in [the dispatch-queue proposal](proposals/dispatch-queue.md).
-The table is optional; a config without it gets the defaults below.
+
+**Full seats queue too.** A dispatch that no seat in its chain can take is
+parked the same way when at least one of those seats is only full: at its
+open-agent cap, or out of quota (`[dispatch_quota] hard_ceiling_percent`, a
+rate limit, or `dispatch_min_quota_percent`). The ticket records each seat's
+cause at once, so `multiverse queue` shows it under LAST SKIP before any drain
+has run:
+
+```
+grok at its cap 6/6; codex at its quota ceiling 93%; claude excluded by --exclude-vendor
+```
+
+The drain starts the ticket when one of its seats frees. It keeps the ticket's
+own chain, `--exclude-vendor`, `--reviewing`, and seat pin, and re-checks every
+cap and quota limit; a queued ticket never bypasses one.
+
+The `[queue]` table is optional; a config without it gets the defaults below.
 
 ```toml
 [queue]
@@ -1071,7 +1168,7 @@ tie_order = "fifo"      # the only accepted value
 
 | Key | Values | Default | Meaning |
 |---|---|---|---|
-| `enabled` | boolean | `true` | Park a dispatch refused at fleet, project, or own-queue cap instead of refusing it. `false` restores the refusal. |
+| `enabled` | boolean | `true` | Park a dispatch refused at fleet, project, own-queue, or seat cap, or at a quota ceiling, instead of refusing it. `false` restores the refusal. |
 | `max_per_project` | integer >= 0 | `1` | Running fleet workers one project may hold before its later fleet tickets yield to another project's. `0` turns that skip off. |
 | `round_robin` | boolean | `true` | After starting one project's ticket, prefer another project's next. |
 | `tie_order` | `"fifo"` | `"fifo"` | Ticket order. Any other value is a load-time config error (exit code 3). |
@@ -1144,10 +1241,12 @@ It also records the seat pin as `unpinned`, `pinned:<seat>`, or
 **What still refuses.** `--no-queue` keeps today's refusal and exit code.
 `--dry-run` never parks. `--wait-for-seat` and `--wait-for-seat-seconds`
 keep their in-process wait, and a timed-out wait still refuses. A
-`multiverse council` convene still refuses at cap. A dispatch whose seats
-could not take it even with room (every seat exhausted, fenced, or below its
-quota floor) is not parked either: its cap refusal stands. The role's
-`on_exhausted = "queue"` setting is unrelated and keeps its meaning.
+`multiverse council` convene still refuses at cap. A dispatch none of whose
+seats is merely full (each one disabled, lent off, fenced, excluded, or below
+the Critic's `min_quota_percent` floor) is not parked either: its refusal
+stands. Nor is one stopped at a full seat by `on_exhausted = "warn"`, which
+rules out capacity waits. The role's `on_exhausted = "queue"` setting still
+only decides which seats are tried.
 
 ## `[heavy]`: heavy-job slots
 
@@ -1561,13 +1660,13 @@ without it gets the defaults below.
 
 ```toml
 [heavy]
-local_slots = 1                 # 0..=4; 0 disables local heavy runs
-per_project_held = 1            # 0..=4; per project, in each pool
-per_project_waiting = 1         # 0..=4; per project, in each pool
+local_slots = 1                 # 0..=8; 0 disables local heavy runs
+per_project_held = 1            # 0..=8; per project, in each pool
+per_project_waiting = 1         # 0..=8; per project, in each pool
 default_wait = "30m"            # queue wait when --wait is not given
 # local_min_free = "20G"        # hold local admission while cwd's volume is below this
 # build_host = "build-alias"    # SSH alias; enables the remote pool
-# remote_slots = 1              # 0..=4; only used with build_host
+# remote_slots = 1              # 0..=8; only used with build_host
 # remote_max_runtime = "2h"     # TERM then KILL an admitted remote run or suite past this; default off
 # remote_probe = true           # refuse remote runs and suites if build_host is unreachable; default false
 # host_lock = "<<PLACEHOLDER: absolute path shared by every state dir on this host>>"
@@ -1575,10 +1674,10 @@ default_wait = "30m"            # queue wait when --wait is not given
 
 | Key | Values | Default | Meaning |
 |---|---|---|---|
-| `local_slots` | `0`..=`4` | `1` | Capacity of the `local` pool. `0` refuses `heavy run --pool local` (exit 3). |
-| `remote_slots` | `0`..=`4` | `1` | Capacity of the `remote` pool, which exists only when `build_host` is set. `0` refuses remote runs (exit 3). |
-| `per_project_held` | `0`..=`4` | `1` | Maximum held slots per configured project in each pool, plus any active grant. `0` prevents admission without a grant. |
-| `per_project_waiting` | `0`..=`4` | `1` | Waiting threshold per configured project in each pool, plus any active grant; a new request is refused once both the held and waiting thresholds are reached. |
+| `local_slots` | `0`..=`8` | `1` | Capacity of the `local` pool. `0` refuses `heavy run --pool local` (exit 3). |
+| `remote_slots` | `0`..=`8` | `1` | Capacity of the `remote` pool, which exists only when `build_host` is set. `0` refuses remote runs (exit 3). |
+| `per_project_held` | `0`..=`8` | `1` | Maximum held slots per configured project in each pool, plus any active grant. `0` prevents admission without a grant. |
+| `per_project_waiting` | `0`..=`8` | `1` | Waiting threshold per configured project in each pool, plus any active grant; a new request is refused once both the held and waiting thresholds are reached. |
 | `build_host` | SSH alias: letters, digits, `.`, `_`, `-`; not starting with `-` | unset | Enables the `remote` pool. A `user@host` or `host:port` form is a config error. |
 | `suite_state_dir` | absolute path without `..` | unset | Fixed fleet state directory required by `heavy suite`; must match ordinary fleet state when installing its rule. |
 | `host_lock` | absolute path | unset (off) | An extra lock file the `local` pool must also hold, so heavy runs from fleets with different state directories on the same host still take turns. |
@@ -1587,7 +1686,7 @@ default_wait = "30m"            # queue wait when --wait is not given
 | `remote_max_runtime` | same duration grammar as `default_wait`; `off` disables | unset (off) | Wall-clock bound for an **admitted** remote run or registered suite, starting at spawn. When exceeded, the wrapper sends TERM to the process group it started, then KILL after a 5s grace, exits 1, and names the bound and elapsed time. Local runs ignore it. Unset/`off` leaves remote runs unbounded and leaves registered suites in their own process group without a wall-clock bound. |
 | `remote_probe` | boolean | `false` | When true, `heavy run --pool remote` (or `auto` when `build_host` is set) and `heavy suite` check reachability **before enqueueing**. It runs `ssh -G <alias>` locally to print SSH config without connecting, then TCP-connects to the resolved host and port with a 3s timeout. Failure exits 1 with `build_host <alias> unreachable (<host>:<port>: <error>)` and takes no slot. |
 
-A pool capacity or project cap outside `0`..=`4`, a relative `host_lock`, a
+A pool capacity or project cap outside `0`..=`8`, a relative `host_lock`, a
 malformed `build_host`, `default_wait`, `local_min_free`, `remote_max_runtime`,
 or `remote_probe`, or a value of the wrong type is a load-time config error
 (exit code 3). An unknown key in `[heavy]` is a warning, like other unknown
@@ -1663,7 +1762,7 @@ or remove existing waiters.
 
 **Temporary grants.** `multiverse heavy grant <project> --slots N --for DURATION`
 adds N held and N waiting slots to that configured project's cap. N is
-`1`..=`4`; the positive duration uses the same whole `s`/`m`/`h`/`d` parts
+`1`..=`8`; the positive duration uses the same whole `s`/`m`/`h`/`d` parts
 as `--wait` and is at most `24h`. `--pool local|remote|all` defaults to
 `all`. Pool capacity is unchanged. For example:
 
@@ -2524,6 +2623,96 @@ Limits:
   `systemd-run --user --scope` is how lanes cap build memory on Linux
   hosts.
 
+## Read-only command allowlist
+
+A dispatched **Critic** or **Scout** runs these commands without a
+permission prompt, alone or piped into each other:
+
+`grep`, `rg`, `git grep`, `git show`, `git diff`, `git log`, `git status`,
+`git rev-parse`, `cat`, `head`, `tail`, `wc`, `ls`
+
+The list is fixed (`mv_engine::trust::READ_ONLY_COMMANDS`) and depends on
+the role, not on `write_scope`: Council seats are readers too and do not get
+it. No other role's launch changes. Every deny rule above stays.
+
+`sed` is not on the list, because its script can write a file
+(`sed -n 'w <file>'`) and no rule can recognise that.
+
+The same seats are denied the forms of these commands that write a file or
+run a program. A deny beats any allow and holds in every permission mode,
+including Claude's `bypassPermissions` and Grok's `--always-approve`:
+
+- `--output` on `git diff`, `git show` and `git log`, and `-o` right after
+  the subcommand (Git itself rejects `-o` on all three);
+- `git grep -O`, also behind other short flags (`git grep -inO<program>`),
+  and `--open-files-in-pager`, including its `--op` abbreviations;
+- `rg --pre` and `rg --hostname-bin`;
+- `tee`;
+- any write, by a redirect or by the vendor's own edit tool, to a top-level
+  project entry other than `.multiverse/`, or below one, except as listed
+  under "Limits" below. Bash rules do not
+  see redirects, but both vendors check a redirect's target against `Edit`
+  denies, and the files that commands such as `sed -i` and `cp` write.
+  `2>/dev/null` and `2>&1` still work, and so does writing the task's own
+  result and status files.
+
+`-i` is not denied. Without `sed` it only means "ignore case", or "inode"
+for `ls`.
+
+How each vendor gets there:
+
+- **Claude:** denies only, in a second `--disallowedTools` flag, which adds
+  to the first. No allow rule is passed. Claude's built-in read-only list
+  already runs these reads without a prompt and checks their options, while
+  an allow rule skips that check: with `Bash(git diff *)` allowed, Claude
+  Code 2.1.358 ran `git diff --output=<file>` unprompted. `-O` behind other
+  short flags gets one deny for each flag that can stand right before it
+  (`Bash(git grep* -*nO*)`), which covers a cluster of any length.
+- **Grok:** one `--allow <rule>` per rule, two rules per command:
+  `Bash(<command> *)` and an exact form for the bare command, written as a
+  glob (`Bash([l]s)`). A plain `Bash(ls)` is documented as a prefix with no
+  word boundary, so it would also allow `lsof`. Then one `--deny <rule>` per
+  deny. Grok also gets denies for `-O` behind one to three other short
+  flags (`git grep -inO<program>`).
+- **Codex:** no rule. Codex reads command rules only from `rules/`
+  directories, and the one in `CODEX_HOME` is shared by every role on that
+  account. With its default `on-request` approval policy, Codex 0.179.0 runs
+  any command inside the `fleet` profile without asking, except those it
+  flags as dangerous, and the profile gives a critic or scout only read
+  access to the checkout. It still asks when the model requests to run a
+  command outside the sandbox, including a read.
+- **Antigravity** already launches with `--dangerously-skip-permissions`
+  and gets none of these denies.
+
+Limits:
+
+- In a pipe or chain, every command must be on the list. `git log | sort` is
+  not covered by these rules, though a vendor's own read-only list may still
+  allow it.
+- These rules do not cover every way to write. In a mode that approves
+  everything, which is how dispatched Claude seats run, a program whose
+  writes the vendor cannot see (`python3`, a build tool) still runs without
+  a prompt.
+- Claude treats some `sed` reads as edits, so `sed -n 's/a/b/p' <file>` is
+  denied on a project file. `sed -n 1,5p <file>` is not.
+- The option denies match command text. `git -C <dir> diff --output=<file>`
+  is not matched on either vendor. These rules do not allow it either, so a
+  seat that prompts still prompts.
+- On Grok, `-O` behind four or more other short flags in one cluster
+  (`git grep -inwlO<program>`) is not matched, and the `git grep` allow rule
+  lets it run.
+- An option deny can also catch a read whose search text looks like the
+  option, such as `git grep -e --option`. On Claude that includes text with
+  an `O` right after a digit or a `git grep` flag letter, once the command
+  has any option: `git grep -n jsonObject` is denied, `git grep -n TODO` is
+  not. Use `rg` or `grep` for those.
+- Claude and Grok both ignore case in path rules, so on a case-sensitive disk
+  a separate directory whose name differs from `.multiverse` only by case,
+  such as `.Multiverse/`, stays writable. No path rule can close this: one
+  that denied `.Multiverse/` would deny `.multiverse/` too.
+- Claude does not see every redirect target. One it cannot work out from the
+  command text, such as `> $D.md` or `> $'NOTES\x2emd'`, is not denied.
+
 ## Vendor folder trust
 
 Codex and Grok both ask, the first time they open a folder, whether to
@@ -2633,6 +2822,43 @@ field (`failed_to_start_reason`):
 - `unreadable-pane` — the pane is unreadable
 - `blank-after-prompt` — the pane went blank after the prompt was typed
 - `start-error` — every other start failure
+- `dispatch interrupted` — a signal stopped the dispatch first (see
+  below). No evidence file is written for this one
+
+**Interrupted dispatch.** SIGINT, SIGTERM or SIGHUP can reach a dispatch
+after it has reserved its seat and before the lane is recorded as started:
+a Ctrl-C, a closed terminal, or a caller's time limit. The dispatch then
+does not deliver the brief. It closes the pane it opened, or the workspace
+a queue drain opened for it, even though a failed dispatch otherwise keeps
+its pane. It records the lane `failed-to-start` with
+`reason=dispatch interrupted`, which releases the seat, and then ends by
+that same signal. A running `lane_setup` is ended first, with 2 s to clean
+up. The lane's worktree is kept, as for any failed start.
+
+- Once `event=started` is recorded, a signal ends only the `multiverse`
+  process. The lane and its pane are left alone.
+- Before the seat is reserved there is no pane, and a signal ends the
+  process at once.
+- A queue drain stops the same way. Its other tickets stay queued.
+  `council` closes the panes of the seats it has not prompted yet.
+- A signal that was already ignored when `multiverse` started stays
+  ignored, so `nohup multiverse dispatch ...` survives a closed terminal.
+- Cleanup needs one Herdr call, at most 30 s. A pane that is being opened
+  when the signal arrives is waited for first, for up to 30 s more, so that
+  it can be closed. SIGKILL cannot be caught: give the caller's time limit
+  a grace period between its TERM and its KILL, or the pane stays open.
+
+**Breaker evidence.** When a limit banner fences a pool, or `sweep` marks
+a lane failed over a lost connection or a vendor error, the redacted pane
+text is saved as `.multiverse/evidence/<time>-<pool>+<task>+<n>.txt`
+(`write_evidence` in `crates/mv-engine/src/breaker.rs`). `<time>` is UTC to
+the second, such as `20261102T120304Z`. In `<pool>` and `<task>`, any
+character other than an ASCII letter, digit, `_`, `.` or `-` becomes `_`,
+and so does `..`. `<n>` starts at 1 and goes up when that name is taken, so
+two lanes fenced in the same second each keep their own file and no file is
+ever replaced. Files named `<time>-<pool>.txt` by an earlier version are
+still read: they count in the `accounts` escalation line and in deciding
+whether a banner has already been acted on.
 
 **Never-started retry.** A dispatch whose agent never started gets one
 retry; the plain `not-ready-timeout` above gets none. The retry works

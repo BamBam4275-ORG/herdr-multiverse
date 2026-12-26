@@ -15,7 +15,10 @@
 //! 2026-11-03 09:5xZ, card `20261103-b-50a389`). [`flush`] replays a
 //! queued record straight through the transport without re-running
 //! [`decide_and_record`] on it, since that credit was already spent when
-//! it first queued.
+//! it first queued. Two bounds do apply to a replay (card
+//! `20261225-b-ec4911`): records older than [`DIGEST_AFTER`] collapse into
+//! one summary push, and every delivery counts against
+//! [`FLEET_HOURLY_CAP`].
 //! This module does not own the `curl -K -` push itself or `sweep`'s
 //! five-plus-three alert conditions (`.multiverse/input/
 //! audit-mail-backlog-board-disk.md`'s P0 finding — those need `board`/
@@ -111,7 +114,19 @@ pub const OUTBOX_MAX_LINES: usize = 200;
 /// forever (`a4ca6fa`, `cca0c1e`).
 pub const STALE_CLAIM_AFTER: Duration = Duration::from_secs(10 * 60);
 
+/// A replayed record queued longer ago than this is not sent individually:
+/// [`flush`] collapses all of them into one summary push.
+pub const DIGEST_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Where [`flush`] keeps the records a delivered summary stood for, beside
+/// the outbox and in the same line format. Append-only and never trimmed.
+pub const DIGEST_LOG_FILENAME: &str = "notify-digested.jsonl";
+
 const HOURLY_WINDOW: Duration = Duration::from_secs(60 * 60);
+
+/// How long after its `queued_at` a record's own [`send`] can have recorded
+/// its credit: the rate lock's whole wait, plus a second of rounding.
+const CREDIT_LAG: Duration = Duration::from_secs(mv_core::lock::LOCK_ACQUIRE_TIMEOUT.as_secs() + 1);
 
 /// Everything this module's own disk I/O (state file, outbox, locks) can
 /// fail with, folded into one type so callers handle a single error rather
@@ -146,14 +161,14 @@ fn lock_err(error: mv_core::lock::LockError) -> NotifyError {
 }
 
 /// `notify.py`'s `_rate_lock` (`notify.py:481-516`): one bounded, reentrant
-/// exclusive lock on `notify-state.json`'s `.lock` sibling, held across the
-/// whole decide -> save -> push -> outbox-mutation span. Reentrant per
-/// thread (`mv_core::lock::acquire`), so a caller already holding this lock
-/// (e.g. [`send`] calling [`enqueue`]) can acquire it again without
-/// self-deadlocking. Fixes `critic-engine-state.md` finding 2: `send` and
-/// `enqueue` previously ran their read-decide-write spans with no lock at
-/// all, unlike Python which holds this lock across the entire decision and
-/// outbox mutation.
+/// exclusive lock on `notify-state.json`'s `.lock` sibling, held across
+/// each decide -> save span and each outbox mutation, but never across a
+/// push: unlike Python, [`send`] releases it for the network call.
+/// Reentrant per thread (`mv_core::lock::acquire`), so a caller already
+/// holding this lock (e.g. [`send`] calling [`enqueue`]) can acquire it
+/// again without self-deadlocking. Fixes `critic-engine-state.md` finding
+/// 2: `send` and `enqueue` previously ran their read-decide-write spans
+/// with no lock at all.
 fn acquire_rate_lock(state_dir: &Path) -> Result<mv_core::lock::LockGuard, NotifyError> {
     mv_core::lock::acquire(
         &rate_lock_path(state_dir),
@@ -239,14 +254,32 @@ impl ProjectState {
         }
     }
 
-    /// Only called once a push has actually reached the network
-    /// (`notify.py:915-916`, under `if not pushed: ... return "queued"`'s
-    /// early return — the reset two lines below it is never reached on a
-    /// queued send) — not at decide time, so a send that merely decides
-    /// `Sent` but then queues on an unreachable push leaves a prior
-    /// suppression streak untouched, same as Python.
-    fn reset_suppression(&mut self) {
-        self.suppression = Some(Suppression::default());
+    /// End the suppression streak, handing it to the one send that will
+    /// report it. [`send`] gives it back through
+    /// [`Self::restore_suppression`] when its push does not reach the
+    /// network, so only a delivered push really ends a streak
+    /// (`notify.py:915-916`).
+    fn take_suppression(&mut self) -> Option<Suppression> {
+        self.suppression.replace(Suppression::default())
+    }
+
+    /// Put back a streak whose push never arrived, joined with any sends
+    /// held back while that push was running.
+    fn restore_suppression(&mut self, taken: Option<Suppression>) {
+        let later = self
+            .suppression
+            .take()
+            .filter(|streak| streak.suppressed_count > 0);
+        self.suppression = match (taken, later) {
+            (Some(mut taken), Some(later)) => {
+                taken.suppressed_count = taken
+                    .suppressed_count
+                    .saturating_add(later.suppressed_count);
+                taken.suppressed_since = taken.suppressed_since.or(later.suppressed_since);
+                Some(taken)
+            }
+            (taken, later) => taken.or(later),
+        };
     }
 }
 
@@ -325,6 +358,37 @@ impl NotifyState {
             project.sends.retain(|ts| within(ts, now, HOURLY_WINDOW));
             project.titles.retain(|_, ts| within(ts, now, DEDUP_WINDOW));
         }
+    }
+
+    /// Count one replayed delivery against [`FLEET_HOURLY_CAP`], or return
+    /// `false` when the fleet is already at it. A record whose own [`send`]
+    /// is still inside the window has a credit there already; that one moves
+    /// to `now` instead of being counted twice, so an outage's own backlog
+    /// is not held back by the attempts that queued it.
+    fn spend_replay_credit(&mut self, record: &QueuedNotification, now: OffsetDateTime) -> bool {
+        self.trim(now);
+        if let Some(own) = self.own_credit(record) {
+            self.fleet_sends.remove(own);
+        } else if self.fleet_sends.len() >= FLEET_HOURLY_CAP {
+            return false;
+        }
+        self.fleet_sends.push(support::format_seconds_utc(now));
+        true
+    }
+
+    /// The `fleet_sends` entry `record`'s own [`send`] left, if it is still
+    /// there. `send` stamps the project's `sends` with the same value, and a
+    /// replay never does, so a replay's credit is not mistaken for one.
+    fn own_credit(&self, record: &QueuedNotification) -> Option<usize> {
+        let queued = support::parse_flexible(&record.queued_at)?;
+        let project = self.projects.get(&record.project)?;
+        self.fleet_sends.iter().position(|sent| {
+            project.sends.contains(sent)
+                && support::parse_flexible(sent).is_some_and(|at| {
+                    let lag = at - queued;
+                    lag >= time::Duration::seconds(-1) && lag <= CREDIT_LAG
+                })
+        })
     }
 }
 
@@ -421,9 +485,9 @@ pub struct QueuedNotification {
     /// when a caller's dedup key differs from its title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dedup_key: Option<String>,
-    /// When this record was queued (`notify.py`'s own `queued_at`) —
-    /// diagnostic only: nothing in this module reads it back to make a
-    /// decision.
+    /// When this record was queued (`notify.py`'s own `queued_at`). A
+    /// replay reads it to tell an old record from a fresh one
+    /// ([`DIGEST_AFTER`]); one it cannot parse counts as old.
     pub queued_at: String,
     /// The episode this notification belongs to, e.g. `"down"` /
     /// `"recovered"` — used only by [`collapse_down_recovered_pairs`].
@@ -1349,6 +1413,20 @@ pub fn enqueue(path: &Path, record: QueuedNotification) -> Result<(), NotifyErro
     Ok(())
 }
 
+/// Put `records` a replay may not send yet back at the end of the outbox, in
+/// order. Like [`reclaim_stale_claims`], not capped at [`OUTBOX_MAX_LINES`]:
+/// holding a record back must not be what drops it.
+fn requeue_held(path: &Path, records: &[QueuedNotification]) -> Result<(), NotifyError> {
+    let state_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let _guard = acquire_rate_lock(state_dir)?;
+    let read = load_outbox_checked(path)?;
+    preserve_damaged_outbox(&read)?;
+    let mut queued = read.records;
+    queued.extend_from_slice(records);
+    support::atomic_write(path, &serialize_records(&queued), 0o600)?;
+    Ok(())
+}
+
 /// Atomically claim the outbox for a flush: rename it to
 /// `<path>.<pid>.claimed` so a concurrent `flush` can't also claim it
 /// (`cca0c1e`: unconditional unlink-after-read let a losing concurrent
@@ -1521,11 +1599,15 @@ pub struct SendResult {
 /// matching this means a retry does not get to decide twice. The original
 /// record queues behind the unreachable push either way.
 ///
-/// The whole decide -> save -> push -> outbox span runs under the rate
-/// lock (`notify.py:840-918`'s `with _rate_lock():`), not just the state
-/// read/write — two concurrent sends must not both decide against the same
-/// rate snapshot, and a push's outcome must be recorded before either can
-/// act on it again (`critic-engine-state.md` finding 2).
+/// The decide -> save span runs under the rate lock, so two concurrent
+/// sends never decide against the same rate snapshot
+/// (`critic-engine-state.md` finding 2). The push itself runs with the lock
+/// released: a push can take its transport's whole timeout, and a few slow
+/// ones in a row used to hold every other sender past the lock's own
+/// timeout, losing their alerts. A suppression streak is taken out of the
+/// state with the decision, so a concurrent send cannot report it twice. A
+/// push that fails retakes the lock to queue the record and give the streak
+/// back.
 pub fn send(
     state_dir: &Path,
     record: &QueuedNotification,
@@ -1540,43 +1622,44 @@ pub fn send(
     record.message = truncate_body(&record.message);
     let record = record;
 
-    let _guard = acquire_rate_lock(state_dir)?;
     let state_path = state_dir.join("notify-state.json");
+    let (outcome, push_record, streak) = {
+        let _guard = acquire_rate_lock(state_dir)?;
+        let mut state = NotifyState::load_or_quarantine(&state_path)?;
+        let key = record.dedup_key.as_deref().unwrap_or(&record.title);
+        let now = OffsetDateTime::now_utc();
+        let outcome = decide_and_record(&mut state, &record.project, key, priority, now);
+        // `notify.py:862-865`: the pushed body — not the one enqueued on
+        // failure or stored anywhere else — gains a "+N suppressed since
+        // HH:MMZ" suffix when a prior streak is ending.
+        let (push_record, streak) = if outcome == Outcome::Sent {
+            let push_record = suppressed_suffixed(&state, &record, now);
+            let streak = state.project_mut(&record.project).take_suppression();
+            (push_record, streak)
+        } else {
+            (record.clone(), None)
+        };
+        state.save(&state_path)?;
+        (outcome, push_record, streak)
+    };
+    if outcome != Outcome::Sent || push(&push_record) {
+        return Ok(SendResult {
+            outcome,
+            unreachable: false,
+        });
+    }
+
+    let _guard = acquire_rate_lock(state_dir)?;
+    // Queue first: the alert matters more than the streak's count.
+    enqueue(&state_dir.join("notify-outbox.jsonl"), record.clone())?;
     let mut state = NotifyState::load_or_quarantine(&state_path)?;
-    let key = record.dedup_key.as_deref().unwrap_or(&record.title);
-    let now = OffsetDateTime::now_utc();
-    let outcome = decide_and_record(&mut state, &record.project, key, priority, now);
-    if outcome != Outcome::Queued {
+    if let Some(project) = state.projects.get_mut(&record.project) {
+        project.restore_suppression(streak);
         state.save(&state_path)?;
-    }
-    // `notify.py:862-865`: the pushed body — not the one enqueued on
-    // failure or stored anywhere else — gains a "+N suppressed since
-    // HH:MMZ" suffix when a prior streak is ending.
-    let push_record = if outcome == Outcome::Sent {
-        suppressed_suffixed(&state, &record, now)
-    } else {
-        record.clone()
-    };
-    let unreachable = outcome == Outcome::Sent && !push(&push_record);
-    if outcome == Outcome::Sent && !unreachable {
-        // Confirmed delivery, not merely a decision: clears a prior
-        // suppression streak only once the push actually reached the
-        // network (`notify.py:915-918`), never on a decide that then
-        // queues behind an unreachable push.
-        state.project_mut(&record.project).reset_suppression();
-        state.save(&state_path)?;
-    }
-    let outcome = if unreachable {
-        Outcome::Queued
-    } else {
-        outcome
-    };
-    if outcome == Outcome::Queued {
-        enqueue(&state_dir.join("notify-outbox.jsonl"), record.clone())?;
     }
     Ok(SendResult {
-        outcome,
-        unreachable,
+        outcome: Outcome::Queued,
+        unreachable: true,
     })
 }
 
@@ -1611,6 +1694,161 @@ fn suppressed_suffixed(
     suffixed
 }
 
+/// Whether a replayed record is too old to send individually. An unparseable
+/// `queued_at` counts as old.
+fn is_digest_old(record: &QueuedNotification, now: OffsetDateTime) -> bool {
+    support::parse_flexible(&record.queued_at).is_none_or(|queued| now - queued > DIGEST_AFTER)
+}
+
+/// Rank and name of an ntfy priority string, for the highest one a digest saw.
+fn priority_rank(priority: &str) -> (u8, &'static str) {
+    match priority {
+        "urgent" | "max" => (3, "urgent"),
+        "high" => (2, "high"),
+        "low" | "min" => (0, "low"),
+        _ => (1, "default"),
+    }
+}
+
+fn counted(count: usize, noun: &str) -> String {
+    format!("{count} {noun}{}", if count == 1 { "" } else { "s" })
+}
+
+/// The one default-priority push that stands for every record in `old`.
+fn digest_summary(old: &[QueuedNotification], now: OffsetDateTime) -> QueuedNotification {
+    let projects: std::collections::BTreeSet<&str> =
+        old.iter().map(|record| record.project.as_str()).collect();
+    let times: Vec<OffsetDateTime> = old
+        .iter()
+        .filter_map(|record| support::parse_flexible(&record.queued_at))
+        .collect();
+    let span = match (times.iter().min(), times.iter().max()) {
+        (Some(first), Some(last)) => format!(
+            " from {}..{}",
+            support::format_seconds_utc(*first),
+            support::format_seconds_utc(*last)
+        ),
+        _ => String::new(),
+    };
+    let undated = match old.len() - times.len() {
+        0 => String::new(),
+        count => format!(" ({count} with no readable time)"),
+    };
+    let (_, highest) = old
+        .iter()
+        .map(|record| priority_rank(&record.priority))
+        .max()
+        .unwrap_or((1, "default"));
+    let notices = counted(old.len(), "older notice");
+    QueuedNotification {
+        project: "fleet".to_string(),
+        title: format!("{notices} not sent individually"),
+        message: format!(
+            "{notices}{span}{undated} not sent individually: {}, highest priority {highest}. \
+             Full records are in {DIGEST_LOG_FILENAME} in the state directory.",
+            counted(projects.len(), "project"),
+        ),
+        priority: "default".to_string(),
+        dedup_key: None,
+        queued_at: support::format_seconds_utc(now),
+        kind: None,
+        subject: None,
+        tags: Vec::new(),
+        episode_key: None,
+        episode_state: None,
+        extra: Default::default(),
+    }
+}
+
+/// Append `records` to an open digest log that is `len` bytes long. A line a
+/// crash left unterminated is closed first, so it cannot swallow the next one.
+fn append_digest_log(
+    log: &mut fs::File,
+    len: u64,
+    records: &[QueuedNotification],
+) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::FileExt;
+
+    let mut bytes = Vec::new();
+    if len > 0 {
+        let mut last = [0_u8; 1];
+        log.read_exact_at(&mut last, len - 1)?;
+        if last != *b"\n" {
+            bytes.push(b'\n');
+        }
+    }
+    bytes.extend(serialize_records(records));
+    log.write_all(&bytes)?;
+    log.sync_all()
+}
+
+/// Send one summary for `old` and keep the records in [`DIGEST_LOG_FILENAME`].
+/// They are logged before the push, so a summary never goes out for records
+/// that are nowhere on disk. If it is not delivered (offline, or the fleet is
+/// at its cap) the log is cut back and the records return to the outbox, so
+/// the next flush digests them again. The rate lock is held throughout.
+fn flush_digest(
+    state_dir: &Path,
+    old: &[QueuedNotification],
+    now: OffsetDateTime,
+    push: &mut impl FnMut(&QueuedNotification) -> bool,
+) -> Result<(QueuedNotification, SendResult), NotifyError> {
+    let _guard = acquire_rate_lock(state_dir)?;
+    let old: Vec<QueuedNotification> = old.iter().map(redact_record).collect();
+    let summary = digest_summary(&old, now);
+    let mut log = crate::log::private_file(&state_dir.join(DIGEST_LOG_FILENAME), true)?;
+    let len = log.metadata()?.len();
+    let result = match append_digest_log(&mut log, len, &old) {
+        Ok(()) => push_within_cap(state_dir, &summary, push),
+        Err(error) => Err(error.into()),
+    };
+    let sent = matches!(&result, Ok(result) if result.outcome == Outcome::Sent);
+    if !sent {
+        log.set_len(len)?;
+    }
+    let result = result?;
+    if !sent {
+        requeue_held(&state_dir.join("notify-outbox.jsonl"), &old)?;
+    }
+    Ok((summary, result))
+}
+
+/// Push one replayed record if [`FLEET_HOURLY_CAP`] has room. `Queued` with
+/// `unreachable` false means the cap held it back and nothing was attempted.
+/// As in [`send`], the credit is saved before the push and the rate lock is
+/// held across both; a failed push gives the credit back, so retrying while
+/// offline does not use up the hour.
+fn push_within_cap(
+    state_dir: &Path,
+    record: &QueuedNotification,
+    push: &mut impl FnMut(&QueuedNotification) -> bool,
+) -> Result<SendResult, NotifyError> {
+    let _guard = acquire_rate_lock(state_dir)?;
+    let state_path = state_dir.join("notify-state.json");
+    let before = NotifyState::load_or_quarantine(&state_path)?;
+    let mut state = before.clone();
+    if !state.spend_replay_credit(record, OffsetDateTime::now_utc()) {
+        return Ok(SendResult {
+            outcome: Outcome::Queued,
+            unreachable: false,
+        });
+    }
+    state.save(&state_path)?;
+    let delivered = push(record);
+    if !delivered {
+        before.save(&state_path)?;
+    }
+    Ok(SendResult {
+        outcome: if delivered {
+            Outcome::Sent
+        } else {
+            Outcome::Queued
+        },
+        unreachable: !delivered,
+    })
+}
+
 /// Claim and replay pending records through the same transport. A record
 /// that is not stale, not episode-unknown, and not blocked on the sweep's
 /// own lock already spent its dedup/rate credit when it first queued
@@ -1618,7 +1856,12 @@ fn suppressed_suffixed(
 /// on it again — it is delivered or re-queued on the transport's own
 /// outcome alone (hub decision 2026-11-03 09:5xZ, card `20261103-b-50a389`:
 /// "flush delivers queued outbox records without re-running dedup/rate
-/// decide ... so a retried flush still delivers"). Failed pushes requeue
+/// decide ... so a retried flush still delivers"). Two bounds keep a
+/// recovered backlog from paging all at once (card `20261225-b-ec4911`):
+/// records older than [`DIGEST_AFTER`] are replaced by one summary push
+/// (`flush_digest`), and each delivery, the summary included, needs room
+/// under [`FLEET_HOURLY_CAP`]; a record without room stays queued, in order,
+/// for a later flush. Failed pushes requeue
 /// normally; a fresh claim is removed only after the whole replay. An error
 /// retains the claim for stale-claim recovery — but the claim is rewritten
 /// to drop each record's own copy the moment that record is settled
@@ -1645,9 +1888,16 @@ pub fn flush(
         preserve_damaged_outbox(&read)?;
         records.extend(read.records);
     }
-    let collapsed = collapse_down_recovered_pairs(records);
+    let now = OffsetDateTime::now_utc();
+    let (old, fresh): (Vec<_>, Vec<_>) = collapse_down_recovered_pairs(records)
+        .into_iter()
+        .partition(|record| is_digest_old(record, now));
     let mut results = Vec::new();
-    for (idx, record) in collapsed.iter().enumerate() {
+    if !old.is_empty() {
+        // The claim still holds every record here, so an error loses none.
+        results.push(flush_digest(state_dir, &old, now, push)?);
+    }
+    for (idx, record) in fresh.iter().enumerate() {
         // Rewrite the claim to the still-unsettled suffix before this
         // record's own fallible step (push/enqueue below): once this write
         // lands, every record before `idx` has already left the claim, so
@@ -1655,7 +1905,7 @@ pub fn flush(
         // stale-claim reclaim nothing to re-deliver except what is still
         // genuinely outstanding.
         if let Some(path) = &claim {
-            save_outbox(path, &collapsed[idx..])?;
+            save_outbox(path, &fresh[idx..])?;
         }
         // Critic finding critic-safety.md#6: redaction lives in `send`
         // (`notify.py:832-838`, ported above as `redact_record`), which
@@ -1714,21 +1964,13 @@ pub fn flush(
             ));
             continue;
         }
-        let delivered = push(&record);
-        if !delivered {
+        let result = push_within_cap(state_dir, &record, push)?;
+        if result.unreachable {
             enqueue(&outbox, record.clone())?;
+        } else if result.outcome == Outcome::Queued {
+            requeue_held(&outbox, std::slice::from_ref(&record))?;
         }
-        results.push((
-            record,
-            SendResult {
-                outcome: if delivered {
-                    Outcome::Sent
-                } else {
-                    Outcome::Queued
-                },
-                unreachable: !delivered,
-            },
-        ));
+        results.push((record, result));
     }
     if let Some(path) = claim {
         fs::remove_file(path)?;
@@ -2450,12 +2692,14 @@ mod tests {
     fn outbox_future_fields_survive_enqueue_and_flush_rewrite() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("notify-outbox.jsonl");
+        // Queued now: an old record would be digested, not replayed.
         let line = concat!(
-            r#"{"message":"body","priority":"default","project":"demo-app","queued_at":"2026-11-02T00:00:00Z","tags":[],"title":"future","schema_version":2,"future_note":"already [REDACTED]","metadata":{"attempts":3,"labels":["one",true,null],"nested":{"note":"kept unchanged"}}}"#,
+            r#"{"message":"body","priority":"default","project":"demo-app","queued_at":"QUEUED_AT","tags":[],"title":"future","schema_version":2,"future_note":"already [REDACTED]","metadata":{"attempts":3,"labels":["one",true,null],"nested":{"note":"kept unchanged"}}}"#,
             "\n",
-        );
-        let expected: serde_json::Value = serde_json::from_str(line).unwrap();
-        fs::write(&path, line).unwrap();
+        )
+        .replace("QUEUED_AT", &support::now_stamp());
+        let expected: serde_json::Value = serde_json::from_str(&line).unwrap();
+        fs::write(&path, &line).unwrap();
 
         let records = load_outbox(&path).unwrap();
         assert_eq!(records.len(), 1);
@@ -2699,6 +2943,212 @@ mod tests {
             .map(|record| record.title)
             .collect();
         assert_eq!(titles, ["old", "new"]);
+    }
+
+    fn aged(project: &str, title: &str, hours: i64) -> QueuedNotification {
+        let queued = OffsetDateTime::now_utc() - time::Duration::hours(hours);
+        QueuedNotification {
+            queued_at: support::format_seconds_utc(queued),
+            ..sample(project, title)
+        }
+    }
+
+    fn titles(records: &[QueuedNotification]) -> Vec<&str> {
+        records.iter().map(|record| record.title.as_str()).collect()
+    }
+
+    /// Flush with a transport that always delivers; returns what it pushed.
+    fn flush_delivering(dir: &Path) -> Vec<QueuedNotification> {
+        let mut pushed = Vec::new();
+        flush(dir, &mut |record| {
+            pushed.push(record.clone());
+            true
+        })
+        .unwrap();
+        pushed
+    }
+
+    /// Age every fleet credit out of the hourly window.
+    fn expire_fleet_credits(dir: &Path) {
+        let path = dir.join("notify-state.json");
+        let mut state = NotifyState::load(&path).unwrap();
+        let old = OffsetDateTime::now_utc() - time::Duration::hours(2);
+        state.fleet_sends.fill(support::format_seconds_utc(old));
+        state.save(&path).unwrap();
+    }
+
+    /// Card `20261225-b-ec4911`: a killed flush left a claim of 130 records
+    /// queued over three weeks, 23 of them urgent, and the next flush would
+    /// have pushed every one. Revert that fails it: replay the claim without
+    /// the digest or the cap.
+    #[test]
+    fn a_recovered_backlog_sends_one_summary_and_capped_fresh_records() {
+        let dir = mv_core::test_support::private_tempdir();
+        let outbox = dir.path().join("notify-outbox.jsonl");
+        let mut records = Vec::new();
+        let mut old = Vec::new();
+        let mut fresh = Vec::new();
+        for i in 0..130_i64 {
+            // Every 13th is fresh until the last 20, which all are.
+            let is_fresh = i % 13 == 0 || i >= 110;
+            let mut record = if is_fresh {
+                aged("demo-app", &format!("fresh-{i}"), 2)
+            } else {
+                aged(&format!("project-{}", i % 4), &format!("old-{i}"), 500 - i)
+            };
+            match i {
+                1..=23 if !is_fresh => record.priority = "urgent".to_string(),
+                50 => record.queued_at = "not a time".to_string(),
+                51 => record.queued_at = String::new(),
+                _ => {}
+            }
+            if is_fresh {
+                fresh.push(record.clone());
+            } else {
+                old.push(record.clone());
+            }
+            records.push(record);
+        }
+        let claim = claim_path(&outbox, 4242);
+        save_outbox(&claim, &records).unwrap();
+        let stale = std::time::SystemTime::now() - STALE_CLAIM_AFTER - Duration::from_secs(60);
+        fs::File::open(&claim).unwrap().set_modified(stale).unwrap();
+
+        let pushed = flush_delivering(dir.path());
+
+        assert_eq!(pushed.len(), FLEET_HOURLY_CAP, "the summary counts too");
+        let (summary, sent) = pushed.split_first().unwrap();
+        assert_eq!(summary.priority, "default");
+        assert_eq!(
+            summary.title,
+            format!("{} older notices not sent individually", old.len())
+        );
+        let span = format!(
+            "{} older notices from {}..{} (2 with no readable time) not sent individually: \
+             4 projects, highest priority urgent.",
+            old.len(),
+            old.first().unwrap().queued_at,
+            old.last().unwrap().queued_at,
+        );
+        assert!(summary.message.starts_with(&span), "{}", summary.message);
+
+        let (now, later) = fresh.split_at(FLEET_HOURLY_CAP - 1);
+        assert!(!later.is_empty());
+        assert_eq!(sent, now);
+        assert_eq!(load_outbox(&outbox).unwrap(), later);
+        assert_eq!(
+            load_outbox(&dir.path().join(DIGEST_LOG_FILENAME)).unwrap(),
+            old,
+            "the digest log holds every collapsed record"
+        );
+        assert!(!claim.exists());
+    }
+
+    /// Card `20261225-b-ec4911`: records over the cap wait in order, and a
+    /// flush inside the same hour cannot send them.
+    #[test]
+    fn records_over_the_fleet_cap_wait_in_order_for_a_later_flush() {
+        let dir = mv_core::test_support::private_tempdir();
+        let outbox = dir.path().join("notify-outbox.jsonl");
+        let records: Vec<QueuedNotification> = (0..FLEET_HOURLY_CAP * 2 + 5)
+            .map(|i| aged("demo-app", &format!("n{i}"), 2))
+            .collect();
+        save_outbox(&outbox, &records).unwrap();
+
+        let pushed = flush_delivering(dir.path());
+        assert_eq!(titles(&pushed), titles(&records[..FLEET_HOURLY_CAP]));
+        let held = load_outbox(&outbox).unwrap();
+        assert_eq!(titles(&held), titles(&records[FLEET_HOURLY_CAP..]));
+
+        let replay = flush(dir.path(), &mut |_| panic!("the cap is spent")).unwrap();
+        assert_eq!(replay.len(), held.len());
+        assert!(replay
+            .iter()
+            .all(|(_, result)| result.outcome == Outcome::Queued && !result.unreachable));
+        assert_eq!(load_outbox(&outbox).unwrap(), held);
+
+        expire_fleet_credits(dir.path());
+        let pushed = flush_delivering(dir.path());
+        assert_eq!(titles(&pushed), titles(&held[..FLEET_HOURLY_CAP]));
+        assert_eq!(
+            load_outbox(&outbox).unwrap(),
+            &held[FLEET_HOURLY_CAP..],
+            "the rest keep their order"
+        );
+    }
+
+    /// Holding a record back must not be what drops it, so a requeue is not
+    /// cut to the outbox's own line cap. Revert that fails it: requeue
+    /// through [`save_outbox`].
+    #[test]
+    fn requeueing_held_records_drops_none_past_the_outbox_cap() {
+        let dir = mv_core::test_support::private_tempdir();
+        let outbox = dir.path().join("notify-outbox.jsonl");
+        enqueue(&outbox, sample("demo-app", "first")).unwrap();
+        let held: Vec<QueuedNotification> = (0..OUTBOX_MAX_LINES)
+            .map(|i| sample("demo-app", &format!("n{i}")))
+            .collect();
+        requeue_held(&outbox, &held).unwrap();
+        let queued = load_outbox(&outbox).unwrap();
+        assert_eq!(queued[0].title, "first");
+        assert_eq!(&queued[1..], held);
+    }
+
+    /// Card `20261225-b-ec4911`: a summary that was not delivered, offline or
+    /// at the cap, leaves its records queued and out of the digest log.
+    #[test]
+    fn an_undelivered_summary_keeps_its_records_queued() {
+        let dir = mv_core::test_support::private_tempdir();
+        let outbox = dir.path().join("notify-outbox.jsonl");
+        let log = dir.path().join(DIGEST_LOG_FILENAME);
+        let old = [aged("alpha", "one", 30), aged("beta", "two", 40)];
+        save_outbox(&outbox, &old).unwrap();
+
+        let replay = flush(dir.path(), &mut |_| false).unwrap();
+        assert_eq!(replay.len(), 1, "one summary, not one line per record");
+        assert_eq!(replay[0].1.outcome, Outcome::Queued);
+        assert!(replay[0].1.unreachable);
+        assert_eq!(load_outbox(&outbox).unwrap(), old);
+        assert!(load_outbox(&log).unwrap().is_empty());
+
+        // The failed attempt spent nothing; fill the hour, and it waits.
+        let state_path = dir.path().join("notify-state.json");
+        let mut state = NotifyState::load(&state_path).unwrap();
+        assert!(state.fleet_sends.is_empty());
+        state.fleet_sends = vec![support::now_stamp(); FLEET_HOURLY_CAP];
+        state.save(&state_path).unwrap();
+        flush(dir.path(), &mut |_| panic!("the cap is spent")).unwrap();
+        assert_eq!(load_outbox(&outbox).unwrap(), old);
+        assert!(load_outbox(&log).unwrap().is_empty());
+
+        expire_fleet_credits(dir.path());
+        assert_eq!(flush_delivering(dir.path()).len(), 1);
+        assert_eq!(load_outbox(&log).unwrap(), old);
+        assert!(!outbox.exists());
+
+        // A later digest appends, past a line a crash left torn.
+        let mut bytes = fs::read(&log).unwrap();
+        bytes.extend_from_slice(b"{torn");
+        fs::write(&log, &bytes).unwrap();
+        enqueue(&outbox, aged("alpha", "three", 25)).unwrap();
+        assert_eq!(flush_delivering(dir.path()).len(), 1);
+        assert_eq!(titles(&load_outbox(&log).unwrap()), ["one", "two", "three"]);
+    }
+
+    /// A record whose own send is still inside the hour already has a credit
+    /// there. Revert that fails it: count the replay as a second one, which
+    /// holds a short outage's whole backlog until those credits expire.
+    #[test]
+    fn a_replay_within_the_hour_reuses_the_credit_its_send_spent() {
+        let dir = mv_core::test_support::private_tempdir();
+        for i in 0..FLEET_HOURLY_CAP {
+            let record = sample("demo-app", &format!("n{i}"));
+            let result = send(dir.path(), &record, Priority::Urgent, &mut |_| false).unwrap();
+            assert!(result.unreachable);
+        }
+        assert_eq!(flush_delivering(dir.path()).len(), FLEET_HOURLY_CAP);
+        let state = NotifyState::load(&dir.path().join("notify-state.json")).unwrap();
+        assert_eq!(state.fleet_sends.len(), FLEET_HOURLY_CAP);
     }
 
     /// Finding A13: a corrupt rate-limit cache must not stop an alert.
@@ -3024,6 +3474,102 @@ mod tests {
             pushed_message.contains("(+3 suppressed since") && pushed_message.ends_with("Z)"),
             "pushed message was {pushed_message:?}"
         );
+    }
+
+    #[test]
+    fn send_releases_the_rate_lock_while_the_push_runs() {
+        let dir = mv_core::test_support::private_tempdir();
+        let root = dir.path().to_path_buf();
+        let mut acquired = false;
+        let result = send(
+            &root,
+            &sample("demo-app", "disk-low"),
+            Priority::Normal,
+            &mut |_| {
+                // Held locks are per thread, so only another thread contends.
+                let path = rate_lock_path(&root);
+                acquired = std::thread::spawn(move || {
+                    mv_core::lock::acquire(&path, "test", Duration::from_secs(5)).is_ok()
+                })
+                .join()
+                .unwrap();
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(result.outcome, Outcome::Sent);
+        assert!(acquired, "another sender must get the lock during a push");
+    }
+
+    #[test]
+    fn a_failed_push_gives_back_the_suppression_streak_it_took() {
+        let dir = mv_core::test_support::private_tempdir();
+        let root = dir.path().to_path_buf();
+        let state_path = root.join("notify-state.json");
+        let first = sample("demo-app", "disk-low");
+        send(&root, &first, Priority::Normal, &mut |_| true).unwrap();
+        for _ in 0..2 {
+            send(&root, &first, Priority::Normal, &mut |_| true).unwrap();
+        }
+        let since = NotifyState::load(&state_path).unwrap().projects["demo-app"]
+            .suppressed_since()
+            .map(str::to_owned);
+        assert!(since.is_some());
+
+        let failing = sample("demo-app", "disk-low-2");
+        let result = send(&root, &failing, Priority::Normal, &mut |_| {
+            // Held back while the push is running.
+            let held_back = send(&root, &first, Priority::Normal, &mut |_| true).unwrap();
+            assert_eq!(held_back.outcome, Outcome::Suppressed);
+            false
+        })
+        .unwrap();
+        assert_eq!(result.outcome, Outcome::Queued);
+        assert!(result.unreachable);
+
+        let state = NotifyState::load(&state_path).unwrap();
+        let project = &state.projects["demo-app"];
+        assert_eq!(project.suppressed_count(), 3);
+        assert_eq!(project.suppressed_since().map(str::to_owned), since);
+        assert_eq!(
+            load_outbox(&root.join("notify-outbox.jsonl")).unwrap(),
+            vec![failing]
+        );
+    }
+
+    #[test]
+    fn a_send_during_another_push_does_not_report_the_same_streak_again() {
+        let dir = mv_core::test_support::private_tempdir();
+        let root = dir.path().to_path_buf();
+        let first = sample("demo-app", "disk-low");
+        for _ in 0..3 {
+            send(&root, &first, Priority::Normal, &mut |_| true).unwrap();
+        }
+
+        let mut outer = String::new();
+        let mut inner = String::new();
+        send(
+            &root,
+            &sample("demo-app", "disk-low-2"),
+            Priority::Normal,
+            &mut |pushed| {
+                outer = pushed.message.clone();
+                send(
+                    &root,
+                    &sample("demo-app", "disk-low-3"),
+                    Priority::Normal,
+                    &mut |pushed| {
+                        inner = pushed.message.clone();
+                        true
+                    },
+                )
+                .unwrap();
+                true
+            },
+        )
+        .unwrap();
+        assert!(outer.contains("(+2 suppressed since"), "{outer:?}");
+        assert_eq!(inner, "body");
     }
 
     #[test]
