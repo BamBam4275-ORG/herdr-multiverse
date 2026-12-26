@@ -871,10 +871,10 @@ fi"#,
 /// log and project lock, task directory, checkout, and agent name. A live
 /// dispatch takes `queue.lock` only when it is capped and enqueues.
 ///
-/// Ordering, not a race. `runner::reserve_dispatch_at` writes the brief
-/// (`prepare`), lists agents for name collisions, then calls
-/// `record_dispatch`, which makes the slot visible to anyone else's
-/// count. The drain's count (`RealDrainHost::start`, which runs
+/// Ordering, not a race. Under the drain's lock,
+/// `runner::reserve_dispatch_at` writes the brief (`prepare`), lists agents
+/// for name collisions, then calls `record_dispatch`, which makes the slot
+/// visible to anyone else's count. The drain's count (`RealDrainHost::start`, which runs
 /// `recheck_admission` itself) comes before that listing. The drain runs
 /// alone first; the wrapper recognizes its pre-record listing by the
 /// ticket's brief in `local` (`MV_RACE_SIDE=drain`), marks it, and parks
@@ -883,6 +883,10 @@ fi"#,
 /// dispatch exits, or after a third of `LOCK_ACQUIRE_TIMEOUT` (30s), so a
 /// live dispatch still waiting on `dispatch.lock` gets it well before its
 /// own acquire times out.
+///
+/// A live dispatch writes its brief before it takes the lock (card
+/// `20261225-b-fcf91a`), so its first listing with a brief on disk is its
+/// admission count. The wrapper marks one made while the drain is parked.
 ///
 /// The drain must go first. A live dispatch holds `dispatch.lock` from
 /// `lock_fleet` through `record_dispatch`, and the drain's
@@ -954,7 +958,7 @@ if [ "$1" = agent ] && [ "$2" = list ] && [ ! -f '{arrived}-'"$MV_RACE_SIDE" ]; 
       fi ;;
     live)
       for brief in '{live_tasks}'/*/brief.md; do
-        if [ -f "$brief" ]; then : > '{arrived}-live'; fi
+        if [ -f "$brief" ] && [ ! -f '{release}' ]; then : > '{arrived}-live'; fi
       done ;;
   esac
 fi"#,
@@ -1070,8 +1074,8 @@ fi"#,
     );
 
     // The premise held: the drain parked between its count and its record,
-    // and the live dispatch could not finish, or even reach its own
-    // pre-record listing, until the drain was released.
+    // and the live dispatch could not finish, or even count under the lock,
+    // until the drain was released.
     assert!(marker("drain").is_file(), "{context}");
     assert!(!live_exited_while_parked, "{context}");
     assert!(!marker("live").exists(), "{context}");

@@ -1,0 +1,6 @@
+Which fix should ship first?
+1. Patch the parser (Recommended)
+❯ 2. Rewrite the module
+  3. Type something else.
+
+Enter to select · ↑/↓ to navigate · Esc to cancel

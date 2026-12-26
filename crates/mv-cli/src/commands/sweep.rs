@@ -180,7 +180,7 @@ use mv_engine::mv_herdr::argv as herdr_argv;
 use mv_engine::mv_herdr::envelope::{AgentState, CommandResult};
 use mv_engine::runner::{
     agent_snapshot, attention_reason, deliver_heartbeat, deliver_prompt_to, dialog_or_menu_reason,
-    Heartbeat, Herdr, ProcessHerdr, RunnerError, Timing,
+    Heartbeat, Herdr, ProcessHerdr, RunnerError, Timing, DIALOG_MENU_MARKERS,
 };
 use mv_state::activity::HUB_PROJECT_NAME;
 use mv_state::gauge::{GaugeEntry, GaugeMap};
@@ -1090,19 +1090,6 @@ const PICKER_TAIL_LINES: usize = 30;
 /// `cli._PICKER_POINTERS`, verbatim.
 const PICKER_POINTERS: [&str; 4] = ["❯", "›", ">", "»"];
 
-/// `cli._PICKER_FOOTER_MARKERS`, verbatim (the same fixed vocabulary
-/// `mv_engine::sweep_nudges::DIALOG_MENU_MARKERS` already ports for the
-/// nudge path's own menu-tail scan — duplicated here rather than shared,
-/// since nothing in this crate currently exposes that constant outside
-/// `mv-engine`).
-const PICKER_FOOTER_MARKERS: [&str; 5] = [
-    "enter to select",
-    "esc to cancel",
-    "enter confirm",
-    "esc not now",
-    "↑/↓ choose",
-];
-
 fn starts_with_any(text: &str, prefixes: &[&str]) -> bool {
     prefixes.iter().any(|prefix| text.starts_with(prefix))
 }
@@ -1174,8 +1161,9 @@ fn is_picker_free_text_option(candidate: &str) -> bool {
 /// `AskUserQuestion` picker's pane text. `None` when the tail of `text`
 /// does not look like one (too few non-footer lines, no question line
 /// found, or fewer than two real options survive both the main parse and
-/// the compact-picker fallback).
-fn parse_orchestrator_picker(text: &str) -> Option<(String, Vec<String>, String)> {
+/// the compact-picker fallback). `pub(crate)` so `pickers` lists the same
+/// menus sweep already classifies.
+pub(crate) fn parse_orchestrator_picker(text: &str) -> Option<(String, Vec<String>, String)> {
     let mut lines: Vec<&str> = text
         .lines()
         .map(str::trim)
@@ -1191,7 +1179,7 @@ fn parse_orchestrator_picker(text: &str) -> Option<(String, Vec<String>, String)
         .iter()
         .position(|line| {
             let lower = line.to_lowercase();
-            PICKER_FOOTER_MARKERS
+            DIALOG_MENU_MARKERS
                 .iter()
                 .any(|marker| lower.contains(marker))
         })
@@ -1307,7 +1295,7 @@ fn parse_orchestrator_picker(text: &str) -> Option<(String, Vec<String>, String)
                 !line.is_empty()
                     && !{
                         let lower = line.to_lowercase();
-                        PICKER_FOOTER_MARKERS
+                        DIALOG_MENU_MARKERS
                             .iter()
                             .any(|marker| lower.contains(marker))
                     }
@@ -1706,7 +1694,7 @@ fn trust_redeliver_candidate(root: &Path, task: &SweepTask, live: &[LiveAgentSta
     })
 }
 
-fn trust_dialog_evidence(root: &Path, task_id: &str) -> bool {
+pub(super) fn trust_dialog_evidence(root: &Path, task_id: &str) -> bool {
     let path = root
         .join(".multiverse/evidence")
         .join(format!("{task_id}-failed-to-start.txt"));
@@ -1744,7 +1732,7 @@ fn dispatch_brief_prompt(brief: &Path) -> String {
     )
 }
 
-fn account_kind<'a>(config: Option<&'a Config>, account: Option<&str>) -> &'a str {
+pub(super) fn account_kind<'a>(config: Option<&'a Config>, account: Option<&str>) -> &'a str {
     config
         .and_then(|config| account.and_then(|name| config.accounts.get(name)))
         .map(|account| account.kind.as_str())

@@ -22,7 +22,7 @@ use std::io::{self, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use toml_edit::{DocumentMut, Item, Table};
+use toml_edit::{DocumentMut, Item, Table, TableLike};
 
 /// Everything that can go wrong persisting Codex trust.
 #[derive(Debug, thiserror::Error)]
@@ -64,25 +64,18 @@ const CONFIG_FILENAME: &str = "config.toml";
 /// Holds an exclusive `.<target filename>.lock` beside the target for the duration
 /// (`.config.toml.lock` for a regular config), so concurrent launches
 /// through aliases share the same lock.
+///
+/// Returns whether either path had no entry before and was given one, so a
+/// caller can take back only what it added.
 pub fn ensure_codex_trusted(
     config_dir: &Path,
     worktree: &Path,
     project_root: &Path,
-) -> Result<(), CodexTrustError> {
+) -> Result<bool, CodexTrustError> {
     fs::create_dir_all(config_dir)?;
     let store = TrustStore::resolve(config_dir, CONFIG_FILENAME)?;
     let config_path = &store.path;
-    let mut lock_name = std::ffi::OsString::from(".");
-    lock_name.push(config_path.file_name().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{} has no file name", config_path.display()),
-        )
-    })?);
-    lock_name.push(".lock");
-    let lock_path = config_path.with_file_name(lock_name);
-
-    let _guard = lock_trust_store(&lock_path, "codex-trust")?;
+    let _guard = lock_config(config_path)?;
 
     let paths = trusted_paths(project_root, worktree)?;
 
@@ -99,6 +92,7 @@ pub fn ensure_codex_trusted(
         .ok_or_else(|| CodexTrustError::NotATable(config_path.clone()))?;
 
     let mut changed = false;
+    let mut created = false;
     for path in &paths {
         let key = path.to_string_lossy().into_owned();
         match projects.get_mut(&key) {
@@ -122,16 +116,79 @@ pub fn ensure_codex_trusted(
                 table.insert("trust_level", Item::Value("trusted".into()));
                 projects.insert(&key, Item::Table(table));
                 changed = true;
+                created = true;
             }
         }
     }
 
     if !changed {
-        return Ok(());
+        return Ok(false);
     }
 
     mv_core::atomic::write_atomic_with_mode(config_path, doc.to_string().as_bytes(), mode)?;
+    Ok(created)
+}
+
+/// Remove the entry [`ensure_codex_trusted`] added for `lane`, a canonical
+/// path whose worktree this dispatch created and is now taking back. An
+/// entry that says anything more than that one line is somebody else's, and
+/// stays.
+pub(crate) fn forget_codex_lane(config_dir: &Path, lane: &Path) -> Result<(), CodexTrustError> {
+    let store = TrustStore::resolve(config_dir, CONFIG_FILENAME)?;
+    let config_path = &store.path;
+    let _guard = lock_config(config_path)?;
+    let (text, mode) = store.read()?;
+    let mut doc: DocumentMut = text.parse().map_err(|source| CodexTrustError::Parse {
+        path: config_path.clone(),
+        source,
+    })?;
+    let ours = |entry: &dyn TableLike| {
+        entry.len() == 1 && entry.get("trust_level").and_then(Item::as_str) == Some("trusted")
+    };
+    if remove_lane_entry(&mut doc, "projects", lane, ours) {
+        mv_core::atomic::write_atomic_with_mode(config_path, doc.to_string().as_bytes(), mode)?;
+    }
     Ok(())
+}
+
+/// Drop `lane`'s table from `doc[section]` when `ours` accepts it, and the
+/// section with it once empty. Returns whether `doc` changed.
+pub(crate) fn remove_lane_entry(
+    doc: &mut DocumentMut,
+    section: &str,
+    lane: &Path,
+    ours: impl Fn(&dyn TableLike) -> bool,
+) -> bool {
+    let Some(entries) = doc.get_mut(section).and_then(Item::as_table_like_mut) else {
+        return false;
+    };
+    let key = lane.to_string_lossy();
+    if !entries
+        .get(&key)
+        .and_then(Item::as_table_like)
+        .is_some_and(ours)
+    {
+        return false;
+    }
+    entries.remove(&key);
+    if entries.is_empty() {
+        doc.remove(section);
+    }
+    true
+}
+
+/// Take the exclusive `.<filename>.lock` beside a resolved `config.toml`.
+fn lock_config(config_path: &Path) -> Result<mv_core::lock::LockGuard, CodexTrustError> {
+    let mut lock_name = std::ffi::OsString::from(".");
+    lock_name.push(config_path.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} has no file name", config_path.display()),
+        )
+    })?);
+    lock_name.push(".lock");
+    let lock_path = config_path.with_file_name(lock_name);
+    Ok(lock_trust_store(&lock_path, "codex-trust")?)
 }
 
 /// A seat's trust file, resolved through an operator's symlink. Shared with
@@ -289,6 +346,43 @@ mod tests {
         let second = fs::read(home.path().join("config.toml")).unwrap();
 
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn forgetting_a_lane_removes_only_its_own_plain_entry() {
+        let home = tempfile::tempdir().unwrap();
+        let config_path = home.path().join("config.toml");
+        fs::write(&config_path, "# kept\nmodel = \"x\"\n").unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let lane = tempfile::tempdir().unwrap();
+        let lane = fs::canonicalize(lane.path()).unwrap();
+
+        // A lane pre-trusted alone, then taken back, leaves no trace.
+        ensure_codex_trusted(home.path(), &lane, &lane).unwrap();
+        assert!(fs::read_to_string(&config_path)
+            .unwrap()
+            .contains(&*lane.to_string_lossy()));
+        forget_codex_lane(home.path(), &lane).unwrap();
+        assert_eq!(
+            fs::read_to_string(&config_path).unwrap(),
+            "# kept\nmodel = \"x\"\n"
+        );
+
+        // The project root's entry outlives the lane's.
+        ensure_codex_trusted(home.path(), project.path(), project.path()).unwrap();
+        let without_lane = fs::read(&config_path).unwrap();
+        ensure_codex_trusted(home.path(), &lane, project.path()).unwrap();
+        forget_codex_lane(home.path(), &lane).unwrap();
+        assert_eq!(fs::read(&config_path).unwrap(), without_lane);
+
+        // An entry holding anything else is not this dispatch's.
+        let edited = format!(
+            "[projects.\"{}\"]\ntrust_level = \"trusted\"\nnote = \"mine\"\n",
+            lane.display()
+        );
+        fs::write(&config_path, &edited).unwrap();
+        forget_codex_lane(home.path(), &lane).unwrap();
+        assert_eq!(fs::read_to_string(&config_path).unwrap(), edited);
     }
 
     #[test]
