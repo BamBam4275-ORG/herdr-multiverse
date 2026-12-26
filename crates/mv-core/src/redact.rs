@@ -183,15 +183,9 @@ fn masked_token_re() -> &'static Regex {
     })
 }
 
-/// Words that follow an option when a sentence names it (`pass --password on
-/// the command line`), and shell operators that end its command. None is a
-/// plausible credential.
-const NOT_OPTION_VALUES: &[&str] = &[
-    "a", "an", "and", "are", "argument", "as", "at", "be", "but", "by", "can", "cannot", "does",
-    "flag", "flags", "for", "from", "has", "if", "in", "instead", "into", "is", "it", "may",
-    "must", "not", "of", "on", "option", "options", "or", "should", "so", "than", "that", "the",
-    "then", "this", "to", "was", "when", "which", "will", "with", "without", "|", "||", "&&", "\\",
-];
+/// Shell operators that end an option's command, or continue it on the next
+/// line. None is a value.
+const SHELL_OPERATORS: &[&str] = &["|", "||", "&&", "\\"];
 
 /// The length of the unquoted value at the start of `text`.
 fn bare_value_len(text: &str) -> usize {
@@ -207,9 +201,34 @@ fn follows_closing_quote(rest: &str) -> bool {
     })
 }
 
+/// Whether a string quoted with `quote`, backslashes included, is still open
+/// where `before` ends: the nearest such quote on the line stands where one
+/// opens, after a blank or opening punctuation and right before text.
+fn inside_string(before: &str, quote: &str) -> bool {
+    for (at, found) in before.rmatch_indices(['"', '\'', '\r', '\n']) {
+        if matches!(found, "\r" | "\n") {
+            return false;
+        }
+        let head = before[..at].trim_end_matches('\\');
+        if before[head.len()..=at] == *quote {
+            let opens = head.chars().next_back().is_none_or(|c| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '(' | '[' | '{' | '<' | '=' | ':' | ',' | ';' | '"' | '\''
+                    )
+            });
+            return opens && !follows_closing_quote(&before[at + 1..]);
+        }
+    }
+    false
+}
+
 /// The length of the quoted value at the start of `text`, quotes included,
 /// and its opening quote with any backslashes before it. `None` when the
 /// value is bare, or starts with the closing quote of the text around it.
+/// A blank after the quote may also be the start of the value, so the quote
+/// then only closes a string that `before`, the text ahead of it, opened.
 /// The value may contain the other quote character. `escaped` says that the
 /// key's quotes have backslashes too.
 ///
@@ -227,11 +246,15 @@ fn follows_closing_quote(rest: &str) -> bool {
 ///
 /// If its quote never recurs, the value was cut short and runs to the end of
 /// the line. It is then masked like a bare one, with no quote to return.
-fn quoted_value(text: &str, escaped: bool) -> Option<(usize, &str)> {
+fn quoted_value<'a>(before: &str, text: &'a str, escaped: bool) -> Option<(usize, &'a str)> {
     let depth = text.len() - text.trim_start_matches('\\').len();
     let quote = char_after(text, depth).filter(|c| matches!(c, '"' | '\''))?;
     let (open, body) = text.split_at(depth + 1);
-    if depth > 0 && !escaped && follows_closing_quote(body) {
+    let closes_text = || {
+        follows_closing_quote(body)
+            && (!body.starts_with(char::is_whitespace) || inside_string(before, open))
+    };
+    if depth > 0 && !escaped && closes_text() {
         return None;
     }
     let mut run = 0;
@@ -263,17 +286,17 @@ fn quoted_value(text: &str, escaped: bool) -> Option<(usize, &str)> {
             Some((end + bare_value_len(&text[end..]), open))
         }
         Some(_) => Some((line.len(), open)),
-        None if follows_closing_quote(body) => None,
+        None if closes_text() => None,
         None => Some((line.len(), "")),
     }
 }
 
-/// The length of the value at the start of `text`, and the quote to keep on
-/// both sides of its marker. An escaped quote is kept only when the key's
-/// quotes are `escaped` too; otherwise it is masked with the value, along with
-/// whatever is attached to it, as in any bare value.
-fn value_span(text: &str, escaped: bool) -> (usize, &str) {
-    match quoted_value(text, escaped) {
+/// The length of the value at the start of `text`, which follows `before`, and
+/// the quote to keep on both sides of its marker. An escaped quote is kept only
+/// when the key's quotes are `escaped` too; otherwise it is masked with the
+/// value, along with whatever is attached to it, as in any bare value.
+fn value_span<'a>(before: &str, text: &'a str, escaped: bool) -> (usize, &'a str) {
+    match quoted_value(before, text, escaped) {
         Some((len, open)) if escaped || !open.starts_with('\\') => (len, open),
         Some((len, _)) => (len + bare_value_len(&text[len..]), ""),
         None => (bare_value_len(text), ""),
@@ -589,7 +612,7 @@ fn redact_assignments(text: &str, glued: bool) -> String {
             search_at = value_at;
             continue;
         }
-        let (len, quote) = value_span(&text[value_at..], !escape.is_empty());
+        let (len, quote) = value_span(&text[..value_at], &text[value_at..], !escape.is_empty());
         out.push_str(&text[last..value_at]);
         out.push_str(&format!("{quote}{REDACTED_MARKER}{quote}"));
         last = value_at + len;
@@ -600,19 +623,22 @@ fn redact_assignments(text: &str, glued: bool) -> String {
 }
 
 /// Whether `text`, which follows an option and a blank, starts with a value to
-/// mask: not another option, a separator, a token masked down to its prefix, or
-/// the rest of a sentence that names the option.
+/// mask: not a dash alone, a separator, a shell operator, or a token masked
+/// down to its prefix. A word that reads as prose or as another option may still
+/// be the credential, so it counts.
 fn is_option_value(text: &str) -> bool {
     let word = text[..bare_value_len(text)].trim_end_matches(['.', ':', '!', '?', ')']);
-    !word.is_empty()
-        && !text.starts_with(['-', '=', ':'])
-        && !NOT_OPTION_VALUES.contains(&word)
+    !word.trim_start_matches('-').is_empty()
+        && !text.starts_with(['=', ':'])
+        && !SHELL_OPERATORS.contains(&word)
         && !masked_token_re().is_match(text)
 }
 
 /// Mask the value of every credential-shaped option that a blank separates
 /// from it (`--password hunter2`). Runs after [`redact_assignments`], so it
 /// only ever adds to what that masks. `--no-…` and `--…-stdin` take no value.
+/// A masked value that starts with a dash is still searched, because it may be
+/// an option with a credential of its own (`--password --token hunter2`).
 fn redact_option_values(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
@@ -631,11 +657,15 @@ fn redact_option_values(text: &str) -> String {
             search_at = key.start();
             continue;
         }
-        let (len, quote) = value_span(&text[value_at..], false);
+        let (len, quote) = value_span(&text[..value_at], &text[value_at..], false);
         out.push_str(&text[last..value_at]);
         out.push_str(&format!("{quote}{REDACTED_MARKER}{quote}"));
         last = value_at + len;
-        search_at = last;
+        search_at = if text[value_at..].starts_with('-') {
+            value_at
+        } else {
+            last
+        };
     }
     out.push_str(&text[last..]);
     out
@@ -1266,7 +1296,7 @@ mod tests {
     fn preserves_prose_containing_the_word_password() {
         for text in [
             "the password was rotated, and the token is unchanged",
-            "pass --password on the command line - password rules apply",
+            "pass --password, on the command line - password rules apply",
             r#"the \"password\" field is required; "password" is not a label"#,
         ] {
             assert_eq!(redact_text(text), text);
@@ -1392,14 +1422,50 @@ mod tests {
         }
     }
 
+    /// Neither a leading dash nor an ordinary word shows that the value is not
+    /// the credential.
+    #[test]
+    fn masks_option_values_that_look_like_options_or_prose() {
+        for (text, expected) in [
+            ("run --password -hunter2", "run --password …[redacted]"),
+            (
+                "run --password --hunter2 next",
+                "run --password …[redacted] next",
+            ),
+            ("run --password on", "run --password …[redacted]"),
+            (
+                "run --password the --user bob",
+                "run --password …[redacted] --user bob",
+            ),
+            // Prose that names an option reads the same, so it loses a word.
+            (
+                "pass --password on the command line",
+                "pass --password …[redacted] the command line",
+            ),
+            // The word masked as a value is an option with its own value.
+            (
+                "run --password --token hunter2 next",
+                "run --password …[redacted] …[redacted] next",
+            ),
+            (
+                "run --password --verbose --token hunter2",
+                "run --password …[redacted] --token …[redacted]",
+            ),
+        ] {
+            let redacted = redact_text(text);
+            assert_eq!(redacted, expected);
+            assert_eq!(redact_text(&redacted), redacted);
+        }
+    }
+
     #[test]
     fn preserves_options_without_a_credential_value() {
         for text in [
-            "pass --password on the command line",
-            "the --token option is required; --api-key is not.",
-            "run --password --verbose",
+            "pass --password, or --token; --api-key.",
             "run --password",
             "run --password | tee log",
+            "run --password && next",
+            "run --password - and --token -- file",
             "docker login --password-stdin ghcr.io",
             "run --no-password now",
             "run --passwords-file path --tokenizer-count 5 --sort-key name",
@@ -1524,6 +1590,62 @@ mod tests {
         }
         let ordinary = "note=\"two words\nsummary='it is cut off";
         assert_eq!(redact_text(ordinary), ordinary);
+    }
+
+    /// Shapes 2 and 3 with a blank right after the opening quote.
+    #[test]
+    fn masks_quoted_values_that_start_with_a_blank() {
+        for (text, expected) in [
+            (r#"password=\" two words\""#, "password=…[redacted]"),
+            (r#"password=\" two words"#, "password=…[redacted]"),
+            (r#"password=" two words"#, "password=…[redacted]"),
+            (
+                "token: '\ttwo words\nnext line stays",
+                "token: …[redacted]\nnext line stays",
+            ),
+            (
+                r#"{"cmd":"run \"a b\" password=\" two words\" next"}"#,
+                r#"{"cmd":"run \"a b\" password=…[redacted] next"}"#,
+            ),
+            (
+                r#"{"cmd":"password=\" two words","n":1}"#,
+                r#"{"cmd":"password=…[redacted],"n":1}"#,
+            ),
+            (
+                r#"{"user": "bob", "password": " two words"#,
+                r#"{"user": "bob", "password": …[redacted]"#,
+            ),
+            // An apostrophe opens no string.
+            (
+                "don't log password=' two words",
+                "don't log password=…[redacted]",
+            ),
+            (
+                r#"run --password \" two words\" next"#,
+                "run --password …[redacted] next",
+            ),
+            (
+                r#"run --password " two words"#,
+                "run --password …[redacted]",
+            ),
+        ] {
+            let redacted = redact_text(text);
+            assert_eq!(redacted, expected);
+            assert_eq!(redact_text(&redacted), redacted);
+        }
+        // Here the quote closes a string opened before the key.
+        for (text, expected) in [
+            (
+                r#"read -p "Enter password: " answer"#,
+                r#"read -p "Enter password: …[redacted] answer"#,
+            ),
+            (
+                r#"{"cmd":"echo \"the token: \" done"}"#,
+                r#"{"cmd":"echo \"the token: …[redacted] done"}"#,
+            ),
+        ] {
+            assert_eq!(redact_text(text), expected);
+        }
     }
 
     /// Card `20261225-b-c1b376`, shape 4: a letter that belongs to a `-D` flag
