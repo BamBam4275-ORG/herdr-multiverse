@@ -1007,18 +1007,22 @@ fn text_covers_card(text: &str) -> bool {
     false
 }
 
-/// Links every known backlog id named in a dispatch title or goal. Called
+/// Links every known backlog id named in a writer's dispatch title or goal. Called
 /// only at a real (non-dry-run) dispatch, after the agent has actually
 /// started (mirroring `record_reviewed`'s own "only once a slot is granted"
 /// rule — a dry-run preview creates nothing to link). `covers_card` is the
 /// CLI `--covers-card` flag; the same token in the haystack also counts.
 fn record_dispatch_backlog_links(
     project_root: &Path,
+    role: Role,
     goal: &str,
     title: Option<&str>,
     task_id: &str,
     covers_card: bool,
 ) -> (Vec<String>, Vec<(String, String)>) {
+    if !mv_state::tasks::is_writing_role(role.config_key()) {
+        return (Vec::new(), Vec::new());
+    }
     let haystack = dispatch_link_haystack(goal, title);
     let candidates = item_id_candidates(&haystack);
     if candidates.is_empty() {
@@ -1063,6 +1067,7 @@ fn backlog_link_failure(item_id: &str, failure: &str) -> String {
 /// [`Plan`] to carry failures in, so each goes to `warn`.
 fn record_drained_backlog_links(
     project_root: &Path,
+    role: Role,
     goal: &str,
     title: Option<&str>,
     task_id: &str,
@@ -1070,7 +1075,7 @@ fn record_drained_backlog_links(
     mut warn: impl FnMut(&str),
 ) {
     let (_, failures) =
-        record_dispatch_backlog_links(project_root, goal, title, task_id, covers_card);
+        record_dispatch_backlog_links(project_root, role, goal, title, task_id, covers_card);
     for (item_id, failure) in &failures {
         warn(&format!(
             "warning: dispatch queue: {task_id}: {}",
@@ -5448,6 +5453,7 @@ impl Engine for RealEngine {
                 let branch = store.isolated.then(|| store.branch.clone());
                 let (linked_backlog, backlog_link_failures) = record_dispatch_backlog_links(
                     &store.project_root,
+                    store.role,
                     &store.task_text,
                     store.title.as_deref(),
                     &dispatched.launch.task_id,
@@ -6902,6 +6908,7 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
         // What a live dispatch records once its agent has started.
         record_drained_backlog_links(
             &store.project_root,
+            store.role,
             &store.task_text,
             store.title.as_deref(),
             &dispatched.launch.task_id,
@@ -11190,6 +11197,7 @@ mod tests {
         std::fs::create_dir_all(&log).unwrap();
         let (linked, failures) = record_dispatch_backlog_links(
             &root,
+            Role::Builder,
             "20261221-b-aaaaaa",
             None,
             "20261221-builder-bbbbbb",
@@ -11212,6 +11220,7 @@ mod tests {
         let mut warnings = Vec::new();
         record_drained_backlog_links(
             &root,
+            Role::Builder,
             "20261221-b-aaaaaa",
             None,
             "20261221-builder-bbbbbb",
@@ -11251,6 +11260,7 @@ mod tests {
         .unwrap();
         record_drained_backlog_links(
             &root,
+            Role::Builder,
             &item.item,
             None,
             "20261221-builder-bbbbbb",
@@ -11259,6 +11269,105 @@ mod tests {
         );
         let items = mv_state::backlog::read_items_checked(&root, false).unwrap();
         assert_eq!(items[0].task_id, "20261221-builder-bbbbbb");
+    }
+
+    fn critic_dispatch_preserves_covering_writer_link(drained: bool) {
+        let dir = mv_core::test_support::private_tempdir();
+        let root = dir.path().canonicalize().unwrap();
+        let writer = "20261226-builder-aaaaaa";
+        let critic = "20261226-critic-bbbbbb";
+        let branch = format!("multiverse/{writer}");
+        git(&root, &["init", "-q", "-b", "main"]);
+        git(&root, &["config", "user.email", "test@example.invalid"]);
+        git(&root, &["config", "user.name", "Test"]);
+        git(&root, &["commit", "-q", "--allow-empty", "-m", "seed"]);
+        git(
+            &root,
+            &[
+                "update-ref",
+                &format!("refs/multiverse/base/{writer}"),
+                "HEAD",
+            ],
+        );
+        git(&root, &["checkout", "-q", "-b", &branch]);
+        std::fs::write(root.join("work.txt"), "work\n").unwrap();
+        git(&root, &["add", "work.txt"]);
+        git(&root, &["commit", "-q", "-m", "work"]);
+        git(&root, &["checkout", "-q", "main"]);
+        std::fs::create_dir_all(root.join(".multiverse")).unwrap();
+        std::fs::write(
+            root.join(".multiverse/routing.log"),
+            format!(
+                "2026-12-26T00:00:00+00:00\tevent=dispatch\ttask={writer}\tbranch={branch}\trole=builder\n\
+                 2026-12-26T00:01:00+00:00\tevent=dispatch\ttask={critic}\tbranch=main\trole=critic\n\
+                 2026-12-26T00:02:00+00:00\tevent=result\ttask={critic}\tstatus=done\tstate=done\n\
+                 2026-12-26T00:03:00+00:00\tevent=result\ttask={writer}\tstatus=done\tstate=done\n"
+            ),
+        )
+        .unwrap();
+        let item = mv_state::backlog::add(
+            &root,
+            "ship the fix",
+            "example",
+            "",
+            None,
+            None,
+            None,
+            "P2",
+            None,
+        )
+        .unwrap();
+        let link = |role, goal: &str, task, covers_card| {
+            if drained {
+                record_drained_backlog_links(
+                    &root,
+                    role,
+                    goal,
+                    None,
+                    task,
+                    covers_card,
+                    |warning| panic!("unexpected warning: {warning}"),
+                );
+            } else {
+                let (_, failures) =
+                    record_dispatch_backlog_links(&root, role, goal, None, task, covers_card);
+                assert!(failures.is_empty(), "{failures:?}");
+            }
+        };
+        link(Role::Builder, &item.item, writer, true);
+        link(
+            Role::Critic,
+            &format!("Review work for {}", item.item),
+            critic,
+            false,
+        );
+        let items = mv_state::backlog::read_items_checked(&root, false).unwrap();
+        assert_eq!(items[0].task_id, writer);
+        assert!(items[0].covers_card);
+
+        git(&root, &["merge", "-q", "--ff-only", &branch]);
+        let tasks = mv_state::tasks::sweep_tasks(&root);
+        let closed = mv_state::tasks::close_merged_backlog_links(&root, &tasks, true);
+        assert_eq!(
+            closed.len(),
+            1,
+            "the Builder's landing must still close its card"
+        );
+        assert_eq!(closed[0].0, item.item);
+        assert!(closed[0].2);
+        let items = mv_state::backlog::read_items_checked(&root, false).unwrap();
+        assert_eq!(items[0].state, "done");
+        assert_eq!(items[0].evidence, closed[0].1);
+    }
+
+    #[test]
+    fn live_critic_dispatch_preserves_covering_writer_link_through_merge() {
+        critic_dispatch_preserves_covering_writer_link(false);
+    }
+
+    #[test]
+    fn drained_critic_dispatch_preserves_covering_writer_link_through_merge() {
+        critic_dispatch_preserves_covering_writer_link(true);
     }
 
     #[test]
@@ -11280,6 +11389,7 @@ mod tests {
 
         let (linked, failures) = record_dispatch_backlog_links(
             dir.path(),
+            Role::Builder,
             &item.item,
             None,
             "20261102-fixer-abc123",
@@ -11292,14 +11402,21 @@ mod tests {
         assert!(!items[0].covers_card);
 
         let goal = format!("see {} for context", item.item);
-        let (linked, failures) =
-            record_dispatch_backlog_links(dir.path(), &goal, None, "20261102-fixer-def456", false);
+        let (linked, failures) = record_dispatch_backlog_links(
+            dir.path(),
+            Role::Builder,
+            &goal,
+            None,
+            "20261102-fixer-def456",
+            false,
+        );
         assert_eq!(linked, vec![item.item.clone()]);
         assert!(failures.is_empty());
 
         let title = format!("Card {} step b", item.item);
         let (linked, failures) = record_dispatch_backlog_links(
             dir.path(),
+            Role::Builder,
             "implement the remaining slice",
             Some(&title),
             "20261102-fixer-title1",
@@ -11308,8 +11425,14 @@ mod tests {
         assert_eq!(linked, vec![item.item.clone()]);
         assert!(failures.is_empty());
 
-        let (linked, failures) =
-            record_dispatch_backlog_links(dir.path(), &goal, None, "20261102-fixer-cover1", true);
+        let (linked, failures) = record_dispatch_backlog_links(
+            dir.path(),
+            Role::Builder,
+            &goal,
+            None,
+            "20261102-fixer-cover1",
+            true,
+        );
         assert_eq!(linked, vec![item.item.clone()]);
         assert!(failures.is_empty());
         let items = mv_state::backlog::read_items_checked(dir.path(), false).unwrap();
@@ -11318,6 +11441,7 @@ mod tests {
         let marked = format!("{} covers-card: ship the rest", item.item);
         let (linked, failures) = record_dispatch_backlog_links(
             dir.path(),
+            Role::Builder,
             &marked,
             None,
             "20261102-fixer-cover2",
@@ -11330,6 +11454,7 @@ mod tests {
 
         let (linked, failures) = record_dispatch_backlog_links(
             dir.path(),
+            Role::Builder,
             "20261102-b-ffffff",
             None,
             "20261102-fixer-ghijkl",

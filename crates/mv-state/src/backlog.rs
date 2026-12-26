@@ -1251,12 +1251,14 @@ fn is_uncovered_merge_note(note: &str, lane_task_id: &str) -> bool {
 
 /// Record that `lane_task_id` landed without covering this card: append
 /// one merge annotation (idempotent on the lane, not on the moving tip)
-/// and clear `task=` so the card is eligible for its next lane. Both
-/// writes share the project lock.
+/// and clear `task=` only if it still matches `linked_task_id`, so a
+/// newer dispatch keeps its link. The linked task can be an `--into`
+/// round distinct from the lane owner. Both writes share the project lock.
 pub fn record_uncovered_merge(
     project_root: &Path,
     item_id: &str,
     by: &str,
+    linked_task_id: &str,
     lane_task_id: &str,
     evidence: &str,
     when: Option<OffsetDateTime>,
@@ -1266,6 +1268,9 @@ pub fn record_uncovered_merge(
     }
     if !is_valid_identifier(by) {
         return Err(invalid_identifier("project name", by));
+    }
+    if !is_valid_identifier(linked_task_id) {
+        return Err(invalid_identifier("task id", linked_task_id));
     }
     if !is_valid_identifier(lane_task_id) {
         return Err(invalid_identifier("task id", lane_task_id));
@@ -1291,7 +1296,7 @@ pub fn record_uncovered_merge(
             .annotations
             .iter()
             .any(|a| a.by == by && is_uncovered_merge_note(&a.note, lane_task_id));
-        let still_linked = entry.task.as_deref().is_some_and(|task| !task.is_empty());
+        let still_linked = entry.task.as_deref() == Some(linked_task_id);
         if already_annotated && !still_linked {
             return Ok(false);
         }
@@ -2082,11 +2087,19 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(link_task(&project.0, &item.item, "20261021-fixer-abc123", false, None).unwrap());
+        assert!(link_task(
+            &project.0,
+            &item.item,
+            "20261226-builder-abc456",
+            false,
+            None
+        )
+        .unwrap());
         assert!(record_uncovered_merge(
             &project.0,
             &item.item,
             "multiverse",
+            "20261226-builder-abc456",
             "20261021-fixer-abc123",
             "abc1234",
             None,
@@ -2105,6 +2118,7 @@ mod tests {
             &project.0,
             &item.item,
             "multiverse",
+            "20261226-builder-abc456",
             "20261021-fixer-abc123",
             "def5678",
             None,
@@ -2117,6 +2131,56 @@ mod tests {
             "merged abc1234 (20261021-fixer-abc123); lane did not cover the whole card"
         );
         assert!(items[0].task_id.is_empty());
+    }
+
+    #[test]
+    fn record_uncovered_merge_preserves_a_newer_task_link() {
+        let project = TempProject::new();
+        let item = add(
+            &project.0,
+            "ship the rest",
+            "example",
+            "",
+            None,
+            None,
+            None,
+            "P2",
+            None,
+        )
+        .unwrap();
+        let finished = "20261226-builder-aaaaaa";
+        let newer = "20261226-builder-bbbbbb";
+        link_task(&project.0, &item.item, finished, false, None).unwrap();
+        let snapshot = read_items(&project.0, false).remove(0);
+        link_task(&project.0, &item.item, newer, true, None).unwrap();
+
+        assert!(record_uncovered_merge(
+            &project.0,
+            &item.item,
+            "multiverse",
+            &snapshot.task_id,
+            finished,
+            "abc1234",
+            None,
+        )
+        .unwrap());
+        let items = read_items(&project.0, false);
+        assert_eq!(items[0].task_id, newer);
+        assert!(items[0].covers_card);
+        assert_eq!(items[0].annotations.len(), 1);
+        assert!(!record_uncovered_merge(
+            &project.0,
+            &item.item,
+            "multiverse",
+            &snapshot.task_id,
+            finished,
+            "abc1234",
+            None,
+        )
+        .unwrap());
+        let items = read_items(&project.0, false);
+        assert_eq!(items[0].task_id, newer);
+        assert!(items[0].covers_card);
     }
 
     #[test]

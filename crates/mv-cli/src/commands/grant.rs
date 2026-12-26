@@ -1521,6 +1521,7 @@ mod tests {
             &linked.item,
             "multiverse",
             "20260101-builder-aaaaaa",
+            "20260101-builder-aaaaaa",
             "abc1234",
             None,
         )

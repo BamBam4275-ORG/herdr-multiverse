@@ -4120,6 +4120,7 @@ pub fn close_merged_backlog_links_from_items(
                     root,
                     &item.item,
                     MERGED_BACKLOG_ANNOTATOR,
+                    &item.task_id,
                     lane_task_id(task),
                     &evidence,
                     None,
@@ -10713,6 +10714,45 @@ mod tests {
             "{}",
             reread.annotations[0].note
         );
+    }
+
+    #[test]
+    fn close_merged_backlog_links_unlinks_the_round_without_unlinking_a_newer_task() {
+        let (root, owner) = landed_writer_root("covers-card-round");
+        let mut round = sweep_tasks(&root).remove(0);
+        round.task_id = "20261226-builder-aaaaaa".to_string();
+        assert_ne!(round.task_id, owner);
+        let item = crate::backlog::add(
+            &root,
+            "ship the rest",
+            "example",
+            "",
+            None,
+            None,
+            None,
+            "P2",
+            None,
+        )
+        .unwrap();
+        crate::backlog::link_task(&root, &item.item, &round.task_id, false, None).unwrap();
+        let snapshot = crate::backlog::read_items(&root, false);
+        let tasks = [round];
+        assert!(close_merged_backlog_links_from_items(&root, &tasks, &snapshot, true).is_empty());
+        let items = crate::backlog::read_items(&root, false);
+        assert!(
+            items[0].task_id.is_empty(),
+            "unlink the round, not the lane owner"
+        );
+        assert_eq!(items[0].annotations.len(), 1);
+        assert!(items[0].annotations[0].note.contains(&format!("({owner})")));
+
+        let newer = "20261226-builder-bbbbbb";
+        crate::backlog::link_task(&root, &item.item, newer, true, None).unwrap();
+        assert!(close_merged_backlog_links_from_items(&root, &tasks, &snapshot, true).is_empty());
+        let items = crate::backlog::read_items(&root, false);
+        assert_eq!(items[0].task_id, newer);
+        assert!(items[0].covers_card);
+        assert_eq!(items[0].annotations.len(), 1);
     }
 
     fn git_short(root: &Path, spec: &str) -> String {
