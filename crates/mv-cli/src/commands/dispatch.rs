@@ -3656,9 +3656,11 @@ fn render_card(
         account.config_dir.as_raw()
     ));
     out.push_str(&format!(
-        "  env         MULTIVERSE_CONFIG={}\n  env         MULTIVERSE_STATE_DIR={}\n",
+        "  env         MULTIVERSE_CONFIG={}\n  env         MULTIVERSE_STATE_DIR={}\n  env         HERDR_PLUGIN_CONFIG_DIR={}\n  env         HERDR_PLUGIN_STATE_DIR={}\n",
         resolved.config.source_path.display(),
-        resolved.config_dir.display()
+        resolved.config_dir.display(),
+        resolved.config.source_path.parent().unwrap().display(),
+        resolved.config_dir.display(),
     ));
     section(
         &mut out,
@@ -3738,10 +3740,19 @@ fn render_card(
     let native = argv::native_args(&store.model, &account.kind, store.effort.as_deref(), &cwd);
     let multiverse_config = resolved.config.source_path.display().to_string();
     let multiverse_state_dir = resolved.config_dir.display().to_string();
+    let plugin_config_dir = resolved
+        .config
+        .source_path
+        .parent()
+        .unwrap()
+        .display()
+        .to_string();
     let env = [
         (account.config_dir_var.as_str(), account.config_dir.as_raw()),
         ("MULTIVERSE_CONFIG", multiverse_config.as_str()),
         ("MULTIVERSE_STATE_DIR", multiverse_state_dir.as_str()),
+        ("HERDR_PLUGIN_CONFIG_DIR", plugin_config_dir.as_str()),
+        ("HERDR_PLUGIN_STATE_DIR", multiverse_state_dir.as_str()),
     ];
     let mut commands = vec![argv::pane_split(
         &cwd,
@@ -9197,6 +9208,8 @@ impl DispatchStore for RealDispatchStore {
         // pointed elsewhere. Both are already fully resolved, absolute paths
         // this process itself read (`RealEngine::resolve`'s `load_config`
         // and `config_state_dir_from_env`), never a default invented here.
+        // Export the plugin directory names too, on both launch routes,
+        // from these same resolved paths rather than inherited pane values.
         let environment = vec![
             (
                 self.account.config_dir_var.clone(),
@@ -9208,6 +9221,19 @@ impl DispatchStore for RealDispatchStore {
             ),
             (
                 "MULTIVERSE_STATE_DIR".to_string(),
+                self.config_dir.display().to_string(),
+            ),
+            (
+                "HERDR_PLUGIN_CONFIG_DIR".to_string(),
+                self.config
+                    .source_path
+                    .parent()
+                    .unwrap()
+                    .display()
+                    .to_string(),
+            ),
+            (
+                "HERDR_PLUGIN_STATE_DIR".to_string(),
                 self.config_dir.display().to_string(),
             ),
         ];
@@ -12032,6 +12058,20 @@ review_scope = "repo"
                     "MULTIVERSE_STATE_DIR".to_string(),
                     store.config_dir.display().to_string(),
                 ),
+                (
+                    "HERDR_PLUGIN_CONFIG_DIR".to_string(),
+                    store
+                        .config
+                        .source_path
+                        .parent()
+                        .unwrap()
+                        .display()
+                        .to_string(),
+                ),
+                (
+                    "HERDR_PLUGIN_STATE_DIR".to_string(),
+                    store.config_dir.display().to_string(),
+                ),
             ];
             let launch = store.prepare().unwrap();
             assert_eq!(launch.command, None, "{command:?}");
@@ -12176,6 +12216,14 @@ review_scope = "repo"
                 ),
                 (
                     "MULTIVERSE_STATE_DIR".to_string(),
+                    state_dir.display().to_string()
+                ),
+                (
+                    "HERDR_PLUGIN_CONFIG_DIR".to_string(),
+                    config_path.parent().unwrap().display().to_string()
+                ),
+                (
+                    "HERDR_PLUGIN_STATE_DIR".to_string(),
                     state_dir.display().to_string()
                 ),
             ]
