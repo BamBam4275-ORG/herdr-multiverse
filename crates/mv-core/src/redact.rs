@@ -372,9 +372,12 @@ fn is_credential_key(key: &str) -> bool {
 
 /// The bare `key` at `start` without the letter a single-letter flag or an
 /// escaped newline, return, or tab puts in front of it (`-Ppassword`, `\npassword`).
+/// `--sort-key` is a long option, not `-s` glued to `ort-key`.
 fn unprefixed_key<'a>(text: &str, start: usize, key: &'a str) -> Option<&'a str> {
     let before = &text[..start];
-    if before.ends_with('-') {
+    if before.ends_with("--") {
+        None
+    } else if before.ends_with('-') {
         key.strip_prefix('D').or_else(|| {
             key.strip_prefix(|c: char| c.is_ascii_alphabetic())
                 .filter(|key| key.starts_with(|c: char| c.is_ascii_lowercase()))
