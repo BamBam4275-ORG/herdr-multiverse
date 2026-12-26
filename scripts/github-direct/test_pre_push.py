@@ -492,6 +492,8 @@ class GithubDirectPrePushTests(unittest.TestCase):
         self.git(repo, ["commit", "-q", "-m", "track hooks dir"])
         lane = self.work / "lane"
         self.git(repo, ["worktree", "add", "-q", str(lane)])
+        quoted_lane = self.work / "lane\nquoted"
+        self.git(repo, ["worktree", "add", "-q", "--detach", str(quoted_lane)])
         alias = self.work / "alias"
         alias.symlink_to(repo)
         lane_alias = self.work / "lane-alias"
@@ -505,6 +507,11 @@ class GithubDirectPrePushTests(unittest.TestCase):
             "symlink to the main worktree": (lane, alias / "tracked-hooks", repo),
             "linked worktree from the main one": (repo, lane / "tracked-hooks", lane),
             "symlink to a linked worktree": (repo, lane_alias / "tracked-hooks", lane),
+            "newline in a linked worktree path": (
+                repo,
+                quoted_lane / "tracked-hooks",
+                quoted_lane,
+            ),
         }
         for name, (target, value, owner) in cases.items():
             with self.subTest(name):

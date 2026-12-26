@@ -170,24 +170,31 @@ if [ -n "$hooks_path" ]; then
         # The text comparison above misses a path that goes through a symlink
         # or into another worktree of this repository.
         real_dest=$(canonical_path "$dest_dir") || die "cannot resolve $dest_dir"
-        worktrees=$(git -C "$repo" worktree list --porcelain | sed -n 's/^worktree //p')
-        while IFS= read -r top; do
-            [ -n "$top" ] || continue
-            # A removed worktree or a bare repository has no files to check.
-            [ "$(git -C "$top" rev-parse --is-inside-work-tree 2>/dev/null)" = true ] || continue
-            real_top=$(canonical_path "$top") || die "cannot resolve $top"
-            case $real_dest/ in
-                "$real_top"/*) ;;
-                *) continue ;;
-            esac
-            rel=${real_dest#"$real_top"}
-            rel=${rel#/}
-            tracked=$(git -C "$top" ls-files -- "${rel:-.}")
-            [ -z "$tracked" ] || break
-        done <<EOF
-$toplevel
-$worktrees
-EOF
+        # Keep NUL-delimited records out of shell variables and line readers:
+        # Git otherwise quotes paths containing newlines and other bytes.
+        tracked=$(git -C "$repo" worktree list --porcelain -z |
+            xargs -0 sh -eu -c '
+                real_dest=$1
+                shift
+                for entry do
+                    case $entry in
+                        "worktree "*) top=${entry#worktree } ;;
+                        *) continue ;;
+                    esac
+                    # Removed worktrees and bare repositories have no files.
+                    [ "$(git -C "$top" rev-parse --is-inside-work-tree 2>/dev/null)" = true ] || continue
+                    # The slash keeps trailing newlines in the physical path.
+                    real_top=$(CDPATH="" cd -P -- "$top" && printf "%s/" "$PWD") || exit 1
+                    real_top=${real_top%/}
+                    case $real_dest/ in
+                        "$real_top"/*) ;;
+                        *) continue ;;
+                    esac
+                    rel=${real_dest#"$real_top"}
+                    rel=${rel#/}
+                    git -C "$top" ls-files -- "${rel:-.}"
+                done
+            ' sh "$real_dest") || die "cannot check worktree hooks paths"
     fi
     if [ -n "$tracked" ]; then
         echo "github-direct-install: core.hooksPath is $hooks_path, which is tracked in this repository." >&2
