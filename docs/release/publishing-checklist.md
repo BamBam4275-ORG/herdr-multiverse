@@ -259,21 +259,26 @@ for installer behavior, configuration, and scan ranges.
    `herdr-plugin.toml`'s top-level version, the README Status version, and
    `CHANGELOG.md`'s dated version section and link reference. Commit on
    `main` as `release: vX.Y.Z`.
-2. On the configured build host, run that release commit's full gate through
-   `multiverse heavy run --pool local -- sh scripts/gate.sh`. See
+2. Push the release commit through the installed hook:
+
+   ```sh
+   git push origin main
+   ```
+
+3. On the configured build host, run that release commit's full gate through
+   `multiverse heavy run --pool local -- sh scripts/gate.sh`. Its
+   [main-ancestor guard](../../scripts/release/README.md#main-ancestor-guard)
+   requires the commit to be an ancestor of freshly fetched origin/main,
+   so the push must succeed first. Do not use this command as the optional
+   pre-push gate for unpublished commits. See
    [Full suite gate](../../scripts/release/README.md#full-suite-gate) for
    cache environment and private fixture-root requirements. If preparing
    host-held signed packages, also produce and verify its signed gate receipt as
    described in [the release scripts guide](../../scripts/release/README.md#host-held-release-signing).
    Receipt signing and artifact endpoint publication remain separate from
    the direct-push hook's optional project gate.
-3. Push the release commit through the installed hook:
-
-   ```sh
-   git push origin main
-   ```
-
-4. After that succeeds, create and push the annotated release tag:
+4. After the push and full suite gate succeed, create and push the annotated
+   release tag:
 
    ```sh
    git tag -a vX.Y.Z -m vX.Y.Z
@@ -287,7 +292,10 @@ for installer behavior, configuration, and scan ranges.
    gitleaks, and optional project gate checks.
 5. After the Release workflow succeeds, the Nexus runs
    `sh scripts/release/install-local.sh --link <absolute-symlink> vX.Y.Z`
-   on the operator Mac. The script verifies the version, atomically updates
+   on the operator Mac from a checkout containing that release tag. Before
+   any install step, the script checks the tag's commit against freshly
+   fetched origin/main and records its ancestry decision. A dry run writes
+   no guard record. It then verifies the version, atomically updates
    the link, refreshes the timer, and restores a usable previous link if
    refresh fails. It supports cold starts and idempotent reruns. See
    [Post-release local install](../../scripts/release/README.md#post-release-local-install)
