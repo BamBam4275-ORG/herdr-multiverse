@@ -28,6 +28,12 @@ max_concurrent = 3
 # one.
 # awaiting_lease_minutes = 60
 
+# How long after launch `multiverse sweep` starts checking a running lane's
+# screen. A lane sitting at a permission or trust prompt, a bare shell, an
+# unfinished shell line or an empty pane is mailed to its Nexus once per
+# screen. Report only: nothing is typed, closed, retried or recorded.
+# liveness_check_after_minutes = 5
+
 # Host-wide disk thresholds used by `multiverse sweep`; the critical
 # threshold must stay below the warning threshold. `check` remains read-only
 # and skips slower advisory scans unless you pass `multiverse check
