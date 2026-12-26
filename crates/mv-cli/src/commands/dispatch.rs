@@ -3756,6 +3756,16 @@ fn render_card(
         resolved.config.source_path.display(),
         resolved.config_dir.display()
     ));
+    let sandboxed = match store.reader_sandbox() {
+        Some(_) => runner::reader_sandbox_applies(resolved.role.config_key(), &account.kind),
+        None => Ok(false),
+    };
+    if let Ok(true) = sandboxed {
+        out.push_str(&format!(
+            "  sandbox     {} runs launch.sh; the project is read-only except .multiverse/\n",
+            runner::SANDBOX_EXEC_PATH
+        ));
+    }
     section(
         &mut out,
         "WOULD LOG  (not written — routing.log is untouched on a dry run)",
@@ -3952,12 +3962,22 @@ fn render_card(
     if mv_config::placeholder::is_placeholder(&account.kind) {
         unresolved.push(format!("accounts.{}.kind = {}", account.name, account.kind));
     }
+    let mut remedy = format!(
+        "Fix accounts.{}.command before dispatching this card.",
+        account.name
+    );
+    if refusal.is_none() {
+        if let Err(error) = &sandboxed {
+            refusal = Some(error.to_string());
+            remedy = format!(
+                "Pick another seat, or remove projects.{}.reader_sandbox.",
+                resolved.project_name
+            );
+        }
+    }
     if let Some(reason) = &refusal {
         section(&mut out, "REFUSED  (the runner would not launch this card)");
-        out.push_str(&format!(
-            "  {reason}\n\n  Fix accounts.{}.command before dispatching this card.\n",
-            account.name
-        ));
+        out.push_str(&format!("  {reason}\n\n  {remedy}\n"));
     }
     if unresolved.is_empty() {
         if refusal.is_none() {
@@ -7123,6 +7143,11 @@ pub(super) struct RealDispatchStore {
     /// [`Self::settle_own_lane`] already settled, so admission does not ask
     /// Herdr about it a second time under `dispatch.lock`.
     settled_redispatch: Option<String>,
+    /// Set by [`Self::settle_retry_originals`] when this dispatch is a `-N`
+    /// retry: which run it retries, and why.
+    /// [`record_dispatch`](DispatchStore::record_dispatch) writes it on the
+    /// dispatch line and prints it.
+    retry: Option<RetryRecord>,
     /// Card `20261220-b-9f452d`: the task id [`prepare`](DispatchStore::prepare)
     /// found wholly unused — no task or input directory, lane, or branch
     /// under it — before creating anything. Forced lane removal still
@@ -7236,6 +7261,7 @@ impl RealDispatchStore {
             pinned_seat: resolved.pinned_seat,
             queued_task: None,
             settled_redispatch: None,
+            retry: None,
             claimed_task: None,
             unrecorded_scaffold: BTreeMap::new(),
             frozen_brief: None,
@@ -7378,6 +7404,7 @@ impl RealDispatchStore {
             pinned_seat: None,
             queued_task: None,
             settled_redispatch: None,
+            retry: None,
             claimed_task: None,
             unrecorded_scaffold: BTreeMap::new(),
             frozen_brief: None,
@@ -8206,6 +8233,13 @@ fn reconcile_and_reclaim_fleet(
     // superseded, then lease-expired — in that order, each only when its
     // own count is nonzero.
     let mut notes = Vec::new();
+    if !outcome.adopted.is_empty() {
+        notes.push(format!(
+            "  adopted {} running lane(s) recorded failed-to-start in {dispatching_project} \
+             before dispatching",
+            outcome.adopted.len()
+        ));
+    }
     if !outcome.recorded.is_empty() {
         notes.push(format!(
             "  reconciled {} outcome(s) in {dispatching_project} before dispatching",
@@ -8292,12 +8326,39 @@ fn redispatch_predecessor_ids(task_id: &str, base: &str) -> Vec<String> {
     ids
 }
 
+/// The base id of a queue ticket's `<base>-N` id, or `task_id` itself when it
+/// has no such suffix: [`task_id_for`]'s id ends in six hex digits, and
+/// [`rebind_free_task_id`] adds 2 to 99.
+fn queued_retry_base(task_id: &str) -> &str {
+    let Some((base, suffix)) = task_id.rsplit_once('-') else {
+        return task_id;
+    };
+    let is_suffix = suffix.parse::<u64>().is_ok_and(|n| (2..100).contains(&n));
+    let is_base = base.rsplit_once('-').is_some_and(|(_, digest)| {
+        digest.len() == 6 && digest.bytes().all(|b| b.is_ascii_hexdigit())
+    });
+    if is_suffix && is_base {
+        base
+    } else {
+        task_id
+    }
+}
+
 /// Port of Python's `runner.supersede_open_redispatch` (`runner.py:222-
 /// 372`), called from [`DispatchStore::recheck_admission`] once a collision
 /// rebind has actually happened (`task_id != task_id_base`): settle and
 /// close a still-live predecessor lane before this new, collision-suffixed
 /// dispatch is admitted, so a redispatch of identical material never
 /// leaves two panes open for the same lineage.
+///
+/// A `-N` dispatch never runs beside the run it retries. Every earlier run
+/// under the same base id is probed first ([`probe_retry_originals`]): one
+/// that is alive, or that Herdr cannot answer for, refuses the retry, and a
+/// lane wrongly recorded failed-to-start is adopted on the way. Only then is
+/// an original's pane closed and confirmed gone, whether its agent is idle
+/// ([`close_idle_original`]) or no longer there ([`close_dead_original`]).
+/// The returned [`RetryRecord`] says why the retry runs; it is `None` when
+/// `task_id` is not a retry.
 ///
 /// Safety gates sit in front of the close, using checks this codebase
 /// already established elsewhere rather than inventing new ones (card
@@ -8323,11 +8384,8 @@ fn redispatch_predecessor_ids(task_id: &str, base: &str) -> Vec<String> {
 /// - **Working/blocked/unknown pane, never closed.** Only a pane Herdr
 ///   reports ready for input (`AgentState::is_ready_for_input`, the same
 ///   gate `worktrees::occupant_refusal` already uses for an `--into`
-///   occupant) is closed. A predecessor that is still genuinely working is
-///   left exactly alone: no outcome recorded, no refusal raised, nothing
-///   closed — the new dispatch simply proceeds alongside it, since the
-///   only thing this function's `--no-reconcile`-surviving contract
-///   promises is that it never *destroys* a live predecessor.
+///   occupant) is closed. A predecessor that is still working is left
+///   alone, and the new dispatch is refused rather than run beside it.
 ///
 /// All four gates above run twice: once on the first listing, to decide
 /// whether this predecessor is even worth pursuing, and a second time,
@@ -8382,8 +8440,9 @@ fn redispatch_predecessor_ids(task_id: &str, base: &str) -> Vec<String> {
 /// `cwd` [`mv_state::tasks::AgentPanes::confirm_live`] now also carries.
 /// Either mismatch, or either read failing outright, aborts the close
 /// exactly like every other gate here: no outcome recorded, nothing
-/// closed, the new dispatch simply proceeds alongside whatever is
-/// actually in that pane.
+/// closed, the new dispatch refused. The next one probes again. Only a
+/// label that already named another task at the first probe reads as "the
+/// predecessor's pane is gone".
 ///
 /// What is **not** closed by this: the window between this function's own
 /// last read and the `pane close` call itself (the `20261105-b-bfc75b`
@@ -8401,49 +8460,418 @@ fn supersede_collision_predecessor(
     task_id: &str,
     task_id_base: &str,
     agents: &mut impl mv_state::tasks::AgentPanes,
-) -> Result<(), RunnerError> {
+) -> Result<Option<RetryRecord>, RunnerError> {
     let predecessor_ids = redispatch_predecessor_ids(task_id, task_id_base);
-    if predecessor_ids.is_empty() {
-        return Ok(());
+    let Some(nearest) = predecessor_ids.first() else {
+        return Ok(None);
+    };
+    let originals = probe_retry_originals(root, task_id, &predecessor_ids, agents)?;
+    let mut retry = None;
+    for (original, occupancy) in &originals {
+        let outcome = original_outcome(root, original);
+        let pane = original.pane.as_deref().unwrap_or("");
+        let closed = match occupancy {
+            OriginalPane::Never => None,
+            OriginalPane::Reused => Some(false),
+            OriginalPane::Idle(agent) => {
+                close_idle_original(root, task_id, original, agent, agents)?;
+                Some(true)
+            }
+            OriginalPane::NoAgent => {
+                Some(close_dead_original(root, task_id, original, pane, agents)?)
+            }
+        };
+        let fate = match closed {
+            None => "it never had a pane".to_string(),
+            Some(false) => format!("its pane {pane} was already gone"),
+            Some(true) => format!("its pane {pane} was closed first"),
+        };
+        retry.get_or_insert_with(|| RetryRecord {
+            of: original.task_id.clone(),
+            reason: format!("{} {outcome}; {fate}", original.task_id),
+        });
     }
-    // A failed probe is "nothing known live", never "nothing is live" —
-    // same posture `AgentPanes::list_checked`'s own doc comment requires.
-    // Mirrors Python's own `if live_agents is None: return None`.
+    Ok(Some(retry.unwrap_or_else(|| RetryRecord {
+        of: nearest.clone(),
+        reason: format!("{nearest} was already taken, but no run of it is recorded"),
+    })))
+}
+
+/// Why a `-N` dispatch runs: the earlier run it retries, and what became of
+/// that run and its pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RetryRecord {
+    /// The nearest earlier run's task id.
+    of: String,
+    reason: String,
+}
+
+/// What is in an earlier run's own pane, for a run that is not alive.
+#[derive(Debug)]
+enum OriginalPane {
+    /// The run never recorded a pane.
+    Never,
+    /// Another agent, or another task's label, is on that pane id now.
+    Reused,
+    /// The run's own agent, ready for input.
+    Idle(mv_state::tasks::LiveAgentStatus),
+    /// Herdr lists no agent there. The pane itself may still be open.
+    NoAgent,
+}
+
+/// How long an earlier run that has reported nothing may still be coming up:
+/// the default `startup_grace_seconds`. Its agent starts outside
+/// `dispatch.lock`, so Herdr may not list it yet.
+const ORIGINAL_START_GRACE: time::Duration = time::Duration::minutes(10);
+
+/// How often, and how many times, a closed pane is looked for before the
+/// close counts as unconfirmed.
+const PANE_GONE_POLL: Duration = Duration::from_millis(200);
+const PANE_GONE_PROBES: usize = 10;
+
+/// `task_id` was not started, because `why`.
+fn retry_refused(task_id: &str, why: &str) -> RunnerError {
+    RunnerError::Refused(format!("no retry {task_id} was started: {why}"))
+}
+
+/// Whether a pane's label is the one `runner::pane_label` gave `task_id`'s
+/// own pane. The label ends with the task id, and a retry's id (`<id>-2`)
+/// contains its original's, so a substring is not enough here.
+fn label_ends_with_task(label: Option<&str>, task_id: &str) -> bool {
+    label.is_some_and(|label| label.trim_end().ends_with(task_id))
+}
+
+/// Look at every earlier run of a retry before anything is closed, nearest
+/// first, and refuse the retry if one of them may still be running.
+///
+/// A run recorded failed-to-start whose agent is alive and on its brief is
+/// adopted ([`mv_state::tasks::adopt_failed_start`], the check `tasks` and
+/// `sweep` make): it is recorded as started, and the retry is refused.
+fn probe_retry_originals(
+    root: &Path,
+    task_id: &str,
+    predecessor_ids: &[String],
+    agents: &mut impl mv_state::tasks::AgentPanes,
+) -> Result<Vec<(mv_state::tasks::SweepTask, OriginalPane)>, RunnerError> {
     let live = agents.list_checked();
-    let tasks = mv_state::tasks::sweep_tasks_checked(root)
+    let mut tasks = mv_state::tasks::sweep_tasks_checked(root)
         .map_err(|error| RunnerError::Refused(error.to_string()))?;
-    let Some(live) = live else {
-        return Ok(());
-    };
-    let by_id: HashMap<&str, &mv_state::tasks::SweepTask> = tasks
-        .iter()
-        .map(|task| (task.task_id.as_str(), task))
-        .collect();
-    let same_occupant = |task: &mv_state::tasks::SweepTask,
-                         agent: &mv_state::tasks::LiveAgentStatus| {
-        agent.name.as_deref().unwrap_or("") == task.agent.as_deref().unwrap_or("")
-    };
-    let predecessor = predecessor_ids.iter().find_map(|candidate| {
-        let task = *by_id.get(candidate.as_str())?;
-        let pane = task.pane.as_deref()?;
-        let live_agent = live.iter().find(|agent| agent.pane_id == pane)?;
-        if !same_occupant(task, live_agent) {
-            return None;
+    let own_pane = |task: &mv_state::tasks::SweepTask| task.pane.clone().filter(|p| !p.is_empty());
+    let live = match live {
+        Some(live) => live,
+        None => {
+            let unanswered = tasks
+                .iter()
+                .find(|task| predecessor_ids.contains(&task.task_id) && own_pane(task).is_some());
+            if let Some(original) = unanswered {
+                return Err(retry_refused(
+                    task_id,
+                    &format!(
+                        "herdr could not list its agents, so {} cannot be confirmed gone",
+                        original.task_id
+                    ),
+                ));
+            }
+            Vec::new()
         }
-        Some((task, live_agent.clone()))
-    });
-    let Some((predecessor, live_agent)) = predecessor else {
-        return Ok(());
     };
-    let ready = |agent: &mv_state::tasks::LiveAgentStatus| {
-        agent
-            .status
-            .is_some_and(mv_engine::mv_herdr::envelope::AgentState::is_ready_for_input)
-    };
-    if !ready(&live_agent) {
-        return Ok(());
+    for original in predecessor_ids {
+        use mv_state::tasks::FailedStart;
+        match mv_state::tasks::adopt_failed_start(root, &mut tasks, &live, original, agents) {
+            FailedStart::NotRunning => {}
+            FailedStart::Adopted => {
+                return Err(retry_refused(
+                    task_id,
+                    &format!(
+                        "{original} was recorded failed-to-start, but its agent is alive and on \
+                         its brief; adopted it as started"
+                    ),
+                ));
+            }
+            FailedStart::RunningNotRecorded => {
+                return Err(retry_refused(
+                    task_id,
+                    &format!(
+                        "{original} is alive and on its brief, but could not be recorded as \
+                         started; run `multiverse tasks --reconcile`"
+                    ),
+                ));
+            }
+        }
     }
 
+    let now = time::OffsetDateTime::now_utc();
+    let mut originals = Vec::new();
+    for id in predecessor_ids {
+        let Some(task) = tasks.iter().find(|task| task.task_id == *id) else {
+            continue;
+        };
+        let starting = !task.recorded
+            && task.file_status.is_none()
+            && task
+                .started_at
+                .or(task.dispatched_at)
+                .is_some_and(|since| now - since <= ORIGINAL_START_GRACE);
+        if starting {
+            return Err(retry_refused(
+                task_id,
+                &format!(
+                    "{id} was dispatched within the last {} minutes and has reported nothing \
+                     yet, so it may still be running",
+                    ORIGINAL_START_GRACE.whole_minutes()
+                ),
+            ));
+        }
+        let Some(pane) = own_pane(task) else {
+            originals.push((task.clone(), OriginalPane::Never));
+            continue;
+        };
+        let Some(occupant) = live.iter().find(|agent| agent.pane_id == pane) else {
+            originals.push((task.clone(), OriginalPane::NoAgent));
+            continue;
+        };
+        let name = occupant.name.as_deref().unwrap_or("");
+        let same_name = name == task.agent.as_deref().unwrap_or("");
+        let label = agents.pane_label(&pane);
+        if (!same_name && !name.is_empty())
+            || (label.is_some() && !label_ends_with_task(label.as_deref(), id))
+        {
+            originals.push((task.clone(), OriginalPane::Reused));
+            continue;
+        }
+        if !same_name || !ready_for_input(occupant) {
+            let state = occupant
+                .status
+                .map_or_else(|| "unknown".to_string(), |status| status.to_string());
+            return Err(retry_refused(
+                task_id,
+                &format!(
+                    "the agent of {id} is still in pane {pane} ({state}); wait for it, or close \
+                     that pane if it is stuck"
+                ),
+            ));
+        }
+        originals.push((task.clone(), OriginalPane::Idle(occupant.clone())));
+    }
+    Ok(originals)
+}
+
+fn ready_for_input(agent: &mv_state::tasks::LiveAgentStatus) -> bool {
+    agent.status.is_some_and(AgentState::is_ready_for_input)
+}
+
+/// How an earlier run ended, for a [`RetryRecord`].
+fn original_outcome(root: &Path, original: &mv_state::tasks::SweepTask) -> String {
+    if !original.recorded {
+        return match original.file_status {
+            Some(status) => format!("wrote status {status} but was never recorded"),
+            None => "never reported an outcome".to_string(),
+        };
+    }
+    let status = original
+        .status
+        .map_or_else(|| "with no status".to_string(), |status| status.to_string());
+    let mut text = format!("was recorded {status}");
+    if let Some(state) = original
+        .outcome_state
+        .as_deref()
+        .filter(|state| *state != status)
+    {
+        text.push_str(&format!(", {state}"));
+        if state == mv_state::tasks::FAILED_TO_START {
+            if let Some(tag) = failed_start_tag(root, &original.task_id) {
+                text.push_str(&format!(" ({tag})"));
+            }
+        }
+    }
+    text
+}
+
+/// The `reason=` tag on `task_id`'s newest `event=result`, such as
+/// `never-started`.
+fn failed_start_tag(root: &Path, task_id: &str) -> Option<String> {
+    let (_, snapshot) = mv_state::log::read_history_for_root(root).ok()?;
+    let result = snapshot
+        .records(mv_state::index::Selector::All)
+        .iter()
+        .filter_map(|record| record.parse().ok())
+        .rfind(|record| {
+            record.event() == "result" && record.fields.get("task").is_some_and(|id| id == task_id)
+        })?;
+    result
+        .fields
+        .get("reason")
+        .filter(|tag| !tag.is_empty())
+        .cloned()
+}
+
+/// Refuse to close an earlier run's pane while its lane holds uncommitted
+/// changes or output nobody has rescued.
+fn refuse_unrescued_lane(
+    root: &Path,
+    task_id: &str,
+    predecessor: &mv_state::tasks::SweepTask,
+) -> Result<(), RunnerError> {
+    let lane = mv_state::tasks::lane_task_id(predecessor);
+    let lane_root = root.join(".multiverse/worktrees").join(lane);
+    if lane_root.is_dir() {
+        match mv_state::worktrees::uncommitted_changes(&lane_root) {
+            None => {
+                return Err(RunnerError::Refused(format!(
+                    "cannot safely re-dispatch over {:?}: could not inspect its lane {}. \
+                     Resume or rescue the old task first.",
+                    predecessor.task_id,
+                    lane_root.display()
+                )))
+            }
+            Some(status) if !status.is_empty() => {
+                return Err(RunnerError::Refused(format!(
+                    "refusing to re-dispatch {task_id:?}: predecessor {:?}'s lane {} has \
+                     uncommitted changes. Resume or rescue the old task first; nothing was \
+                     closed.",
+                    predecessor.task_id,
+                    lane_root.display()
+                )))
+            }
+            Some(_) => {}
+        }
+    }
+    let held = mv_state::tasks::lanes_holding_unrescued_output(root)
+        .map_err(|e| RunnerError::Refused(format!("checking lane output: {e}")))?;
+    if held.iter().any(|held| held == lane) {
+        return Err(RunnerError::Refused(format!(
+            "refusing to re-dispatch {task_id:?}: predecessor {:?}'s lane {lane} holds \
+             unrescued task output. Resume or rescue the old task first; nothing was closed.",
+            predecessor.task_id
+        )));
+    }
+    Ok(())
+}
+
+/// Record an earlier run that never got an outcome as superseded, before its
+/// pane is closed. An append that fails refuses the retry.
+fn record_original_superseded(
+    root: &Path,
+    task_id: &str,
+    predecessor: &mv_state::tasks::SweepTask,
+) -> Result<(), RunnerError> {
+    let status = predecessor
+        .file_status
+        .unwrap_or(mv_state::tasks::TaskStatus::Failed);
+    if mv_state::tasks::record_stranded_closure(
+        root,
+        &predecessor.task_id,
+        status,
+        mv_state::tasks::SUPERSEDED_REDISPATCHED,
+        predecessor.pane.as_deref(),
+    ) {
+        return Ok(());
+    }
+    Err(RunnerError::Refused(format!(
+        "refusing to re-dispatch {task_id:?}: could not record predecessor {:?} superseded; \
+         nothing was closed.",
+        predecessor.task_id
+    )))
+}
+
+/// Close an earlier run's pane and wait until Herdr no longer lists it. The
+/// retry must not start on the strength of the close call alone.
+fn close_original_pane(
+    task_id: &str,
+    original: &str,
+    pane: &str,
+    agents: &mut impl mv_state::tasks::AgentPanes,
+) -> Result<(), RunnerError> {
+    let closed = agents.close(pane);
+    let probes = if closed { PANE_GONE_PROBES } else { 1 };
+    for probe in 0..probes {
+        if probe > 0 {
+            thread::sleep(PANE_GONE_POLL);
+        }
+        if agents.probe_pane(pane) == mv_state::tasks::PaneProbe::Gone {
+            return Ok(());
+        }
+    }
+    let what = if closed {
+        "was closed, but herdr does not confirm it is gone"
+    } else {
+        "could not be closed"
+    };
+    Err(RunnerError::Refused(format!(
+        "refusing to re-dispatch {task_id:?}: predecessor {original:?}'s pane {pane:?} {what}. \
+         Investigate the pane manually before retrying; the new dispatch must not be admitted \
+         alongside a predecessor that may still be live."
+    )))
+}
+
+/// Close the pane of an earlier run that has no agent in it, if it is still
+/// open and still labelled for that run. `false` means it was already gone.
+fn close_dead_original(
+    root: &Path,
+    task_id: &str,
+    original: &mv_state::tasks::SweepTask,
+    pane: &str,
+    agents: &mut impl mv_state::tasks::AgentPanes,
+) -> Result<bool, RunnerError> {
+    match agents.probe_pane(pane) {
+        mv_state::tasks::PaneProbe::Gone => return Ok(false),
+        mv_state::tasks::PaneProbe::Unknown => {
+            return Err(retry_refused(
+                task_id,
+                &format!(
+                    "herdr could not list its panes, so pane {pane} of {} cannot be confirmed \
+                     gone",
+                    original.task_id
+                ),
+            ));
+        }
+        // Every dispatched pane carries its task's label, so without it this
+        // is somebody else's pane under a recycled id.
+        mv_state::tasks::PaneProbe::Open { label } => {
+            if !label_ends_with_task(label.as_deref(), &original.task_id) {
+                return Ok(false);
+            }
+        }
+    }
+    if !original.recorded {
+        refuse_unrescued_lane(root, task_id, original)?;
+    }
+    // The agent may have come up since the first listing.
+    let still_empty = agents
+        .list_checked()
+        .is_some_and(|live| !live.iter().any(|agent| agent.pane_id == pane));
+    if !still_empty {
+        return Err(original_changed(task_id, original));
+    }
+    if !original.recorded {
+        record_original_superseded(root, task_id, original)?;
+    }
+    close_original_pane(task_id, &original.task_id, pane, agents)?;
+    Ok(true)
+}
+
+/// An earlier run's pane no longer looks as it did at the first probe.
+fn original_changed(task_id: &str, original: &mv_state::tasks::SweepTask) -> RunnerError {
+    retry_refused(
+        task_id,
+        &format!(
+            "the pane of {} changed while it was being checked, or could not be read again; \
+             nothing was closed. Dispatch again to re-check it",
+            original.task_id
+        ),
+    )
+}
+
+/// Record an earlier run superseded and close its pane, whose own agent is
+/// idle. Every gate [`supersede_collision_predecessor`] documents runs again
+/// just before the close, and one that no longer holds refuses the retry.
+fn close_idle_original(
+    root: &Path,
+    task_id: &str,
+    predecessor: &mv_state::tasks::SweepTask,
+    live_agent: &mv_state::tasks::LiveAgentStatus,
+    agents: &mut impl mv_state::tasks::AgentPanes,
+) -> Result<(), RunnerError> {
     // Card 20261105-b-bfc75b: pane id + agent name read from one `list`/
     // `list_checked` snapshot is not durable identity across time — a
     // pane id is reusable, and (same role/seat) an agent name is
@@ -8457,49 +8885,16 @@ fn supersede_collision_predecessor(
     // wearing the same name, not a stale read of the one found here.
     let agent_name = live_agent.name.clone().unwrap_or_default();
     let Some(baseline) = agents.confirm_live(&live_agent.pane_id, &agent_name) else {
-        return Ok(());
+        return Err(original_changed(task_id, predecessor));
     };
     if !baseline.ready {
-        return Ok(());
+        return Err(original_changed(task_id, predecessor));
     }
 
-    let lane = mv_state::tasks::lane_task_id(predecessor).to_string();
-    let lane_root = root.join(".multiverse/worktrees").join(&lane);
-    let check_dirty = |lane_root: &Path| -> Result<(), RunnerError> {
-        if !lane_root.is_dir() {
-            return Ok(());
-        }
-        match mv_state::worktrees::uncommitted_changes(lane_root) {
-            None => Err(RunnerError::Refused(format!(
-                "cannot safely re-dispatch over {:?}: could not inspect its lane {}. \
-                 Resume or rescue the old task first.",
-                predecessor.task_id,
-                lane_root.display()
-            ))),
-            Some(status) if !status.is_empty() => Err(RunnerError::Refused(format!(
-                "refusing to re-dispatch {task_id:?}: predecessor {:?}'s lane {} has \
-                 uncommitted changes. Resume or rescue the old task first; nothing was \
-                 closed.",
-                predecessor.task_id,
-                lane_root.display()
-            ))),
-            Some(_) => Ok(()),
-        }
-    };
-    let check_unrescued = || -> Result<(), RunnerError> {
-        let held = mv_state::tasks::lanes_holding_unrescued_output(root)
-            .map_err(|e| RunnerError::Refused(format!("checking lane output: {e}")))?;
-        if held.contains(&lane) {
-            return Err(RunnerError::Refused(format!(
-                "refusing to re-dispatch {task_id:?}: predecessor {:?}'s lane {lane} holds \
-                 unrescued task output. Resume or rescue the old task first; nothing was closed.",
-                predecessor.task_id
-            )));
-        }
-        Ok(())
-    };
-    check_dirty(&lane_root)?;
-    check_unrescued()?;
+    let lane_root = root
+        .join(".multiverse/worktrees")
+        .join(mv_state::tasks::lane_task_id(predecessor));
+    refuse_unrescued_lane(root, task_id, predecessor)?;
 
     // Finding 2: re-verify every gate immediately before the close. This
     // used to run under an explicit `_project_lock` ("the project lock
@@ -8527,13 +8922,12 @@ fn supersede_collision_predecessor(
     // is as narrow as this client can make the window without an atomic
     // close-if-name primitive in Herdr itself; Python has the same
     // residual window (card's own note).
-    check_dirty(&lane_root)?;
-    check_unrescued()?;
+    refuse_unrescued_lane(root, task_id, predecessor)?;
     let Some(confirmed) = agents.confirm_live(&live_agent.pane_id, &agent_name) else {
-        return Ok(());
+        return Err(original_changed(task_id, predecessor));
     };
     if !confirmed.ready {
-        return Ok(());
+        return Err(original_changed(task_id, predecessor));
     }
     if let (Some(base_seq), Some(fresh_seq)) =
         (baseline.state_change_seq, confirmed.state_change_seq)
@@ -8541,7 +8935,7 @@ fn supersede_collision_predecessor(
         if fresh_seq < base_seq {
             // A different session is now answering to the same name in
             // the same pane — not the predecessor we found above.
-            return Ok(());
+            return Err(original_changed(task_id, predecessor));
         }
     }
 
@@ -8559,15 +8953,15 @@ fn supersede_collision_predecessor(
     // not — the last two reads before the close, immediately after the
     // identity/readiness/seq confirmation above.
     let Some(label) = agents.pane_label(&live_agent.pane_id) else {
-        return Ok(());
+        return Err(original_changed(task_id, predecessor));
     };
-    if !mv_state::tasks::label_names_task(Some(label.as_str()), &predecessor.task_id) {
-        return Ok(());
+    if !label_ends_with_task(Some(label.as_str()), &predecessor.task_id) {
+        return Err(original_changed(task_id, predecessor));
     }
     if lane_root.is_dir()
         && !mv_state::tasks::cwd_confirms_lane(confirmed.cwd.as_deref(), &lane_root)
     {
-        return Ok(());
+        return Err(original_changed(task_id, predecessor));
     }
 
     let reason = format!(
@@ -8603,34 +8997,10 @@ fn supersede_collision_predecessor(
             ))
         })?;
     } else {
-        let status = predecessor
-            .file_status
-            .unwrap_or(mv_state::tasks::TaskStatus::Failed);
-        if !mv_state::tasks::record_stranded_closure(
-            root,
-            &predecessor.task_id,
-            status,
-            mv_state::tasks::SUPERSEDED_REDISPATCHED,
-            predecessor.pane.as_deref(),
-        ) {
-            return Err(RunnerError::Refused(format!(
-                "refusing to re-dispatch {task_id:?}: could not record predecessor {:?} \
-                 superseded; nothing was closed.",
-                predecessor.task_id
-            )));
-        }
+        record_original_superseded(root, task_id, predecessor)?;
     }
 
-    if !agents.close(&live_agent.pane_id) {
-        return Err(RunnerError::Refused(format!(
-            "refusing to re-dispatch {task_id:?}: predecessor {:?} was recorded superseded but \
-             its live pane {:?} could not be closed. Investigate the pane manually before \
-             retrying; the new dispatch must not be admitted alongside a predecessor that may \
-             still be live.",
-            predecessor.task_id, live_agent.pane_id
-        )));
-    }
-    Ok(())
+    close_original_pane(task_id, &predecessor.task_id, &live_agent.pane_id, agents)
 }
 
 /// Adoption first verifies the lane's registration, then asks this observer
@@ -8743,21 +9113,10 @@ impl RealDispatchStore {
         }
         self.validate_lane_env()?;
         self.admitted_grant_id = None;
-        match &self.into {
+        match self.into.clone() {
             None => {
                 self.task_id = self.collision_rebind(&self.task_id_base)?;
-                if self.task_id != self.task_id_base
-                    && self.settled_redispatch.as_ref() != Some(&self.task_id)
-                {
-                    let mut agents = mv_state::tasks::HerdrAgents;
-                    supersede_collision_predecessor(
-                        &self.project_root,
-                        &self.task_id,
-                        &self.task_id_base,
-                        &mut agents,
-                    )?;
-                    self.settled_redispatch = Some(self.task_id.clone());
-                }
+                self.settle_retry_originals()?;
             }
             // `--into`'s own liveness probe. `prepare` (which still has to
             // run under `runner::start_dispatch`'s project lock, to do the
@@ -8777,6 +9136,26 @@ impl RealDispatchStore {
             // second time; it still re-verifies every local condition
             // `Worktrees::adopt` checks and fails closed if one changed.
             Some(into) => {
+                // Card `20261205-b-7bc954`: `--into` reuses the adopted
+                // lane's branch, but the *task id* is still a same-day hash
+                // of the goal. A previous failed-to-start of this same
+                // material left leftovers under that id; rebind here so
+                // admission sees the real id. Its agent may have come up
+                // late, so ask before `adopt` below refuses the lane as
+                // merely occupied.
+                self.task_id = self.collision_rebind(&self.task_id_base)?;
+                if self.settled_redispatch.as_ref() != Some(&self.task_id) {
+                    let ids = redispatch_predecessor_ids(&self.task_id, self.retry_base());
+                    if !ids.is_empty() {
+                        let mut agents = mv_state::tasks::HerdrAgents;
+                        probe_retry_originals(
+                            &self.project_root,
+                            &self.task_id,
+                            &ids,
+                            &mut agents,
+                        )?;
+                    }
+                }
                 let worktrees = mv_state::worktrees::Worktrees::new(&self.project_root)
                     .map_err(|e| RunnerError::Refused(format!("worktree: {e}")))?;
                 let mut observer = ReclaimingLaneObserver {
@@ -8784,18 +9163,50 @@ impl RealDispatchStore {
                     config: &self.config,
                 };
                 worktrees
-                    .adopt(into, &mut observer)
+                    .adopt(&into, &mut observer)
                     .map_err(|e| RunnerError::Refused(format!("--into {into:?}: {e}")))?;
-                // Card `20261205-b-7bc954`: `--into` reuses the adopted
-                // lane's branch, but the *task id* is still a same-day hash
-                // of the goal. A previous failed-to-start of this same
-                // material left leftovers under that id; rebind here so
-                // admission sees the real id. Do not supersede: those
-                // leftovers are not a live predecessor pane to close.
-                self.task_id = self.collision_rebind(&self.task_id_base)?;
+                // Whatever pane the earlier attempt still has is closed only
+                // once the lane is known to be this dispatch's to take.
+                self.settle_retry_originals()?;
             }
         }
         Ok(())
+    }
+
+    /// The base id this dispatch's `-N` suffix was added to. A queue ticket
+    /// got its suffix when it was queued, so its own id is all it has.
+    fn retry_base(&self) -> &str {
+        match &self.queued_task {
+            Some(ticket) => queued_retry_base(ticket),
+            None => &self.task_id_base,
+        }
+    }
+
+    /// [`supersede_collision_predecessor`] for this dispatch's task id, once
+    /// per id, keeping the [`RetryRecord`] for the dispatch line. Asks Herdr
+    /// nothing when the id is not a retry's.
+    fn settle_retry_originals(&mut self) -> Result<(), RunnerError> {
+        if self.settled_redispatch.as_ref() == Some(&self.task_id) {
+            return Ok(());
+        }
+        self.retry = supersede_collision_predecessor(
+            &self.project_root,
+            &self.task_id,
+            self.retry_base(),
+            &mut mv_state::tasks::HerdrAgents,
+        )?;
+        self.settled_redispatch = self.retry.is_some().then(|| self.task_id.clone());
+        Ok(())
+    }
+
+    /// Say on stderr why this dispatch is a retry, once it is on record.
+    fn announce_retry(&self) {
+        if let Some(retry) = &self.retry {
+            eprintln!(
+                "dispatch: {} is a retry of {}: {}",
+                self.task_id, retry.of, retry.reason
+            );
+        }
     }
 }
 
@@ -9137,6 +9548,13 @@ impl DispatchStore for RealDispatchStore {
 
     fn lane_env_file(&self) -> Option<&Path> {
         self.lane_env_snapshot.as_ref().map(LaneEnvSnapshot::path)
+    }
+
+    fn reader_sandbox(&self) -> Option<&Path> {
+        self.config
+            .placement(&self.project_name)
+            .reader_sandbox
+            .then_some(Path::new(runner::SANDBOX_EXEC_PATH))
     }
 
     fn release_lane_env(&mut self) {
@@ -9527,6 +9945,13 @@ impl DispatchStore for RealDispatchStore {
         if let Some(id) = &launch_id {
             line.push_str(&format!("\tlaunch_id={id}"));
         }
+        if let Some(retry) = &self.retry {
+            line.push_str(&format!(
+                "\tretry_of={}\tretry_reason={}",
+                retry.of,
+                json_quote(&retry.reason)
+            ));
+        }
         if let Some(grant_id) = self.admitted_grant_id.clone() {
             // Re-verify fleet halt right before consuming the reservation so a
             // halt written during `prepare` never burns a lane.
@@ -9577,9 +10002,12 @@ impl DispatchStore for RealDispatchStore {
             })
             .map_err(|err| RunnerError::Refused(format!("grant consumption: {err}")))?;
             self.admitted_grant_id = None;
+            self.announce_retry();
             return Ok(());
         }
-        self.append_routing(&line)
+        self.append_routing(&line)?;
+        self.announce_retry();
+        Ok(())
     }
 
     fn check_halt_before_pane_creation(&mut self) -> Result<(), RunnerError> {
@@ -12035,6 +12463,40 @@ review_scope = "repo"
             .exists());
     }
 
+    /// Card `20261226-b-60cb37`: the project's switch, and nothing else,
+    /// makes a real dispatch ask for the sandbox. The preview of a reader
+    /// the runner would refuse (Codex, on any host) is not READY.
+    #[test]
+    fn reader_sandbox_switch_reaches_the_runner_and_the_dry_run() {
+        let _state_dir = StateDirEnvGuard::new();
+        let (dir, request) = parity_fixture("scout");
+        let store = RealDispatchStore::new(RealEngine.resolve(&request).unwrap(), &request);
+        assert_eq!(store.reader_sandbox(), None);
+        assert_eq!(RealEngine.plan(&request).unwrap().dry_run_refusal, None);
+
+        let config = dir.path().join("config.toml");
+        let text = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(
+            &config,
+            text.replacen("short = \"sb\"", "short = \"sb\"\nreader_sandbox = true", 1),
+        )
+        .unwrap();
+        let store = RealDispatchStore::new(RealEngine.resolve(&request).unwrap(), &request);
+        assert_eq!(
+            store.reader_sandbox(),
+            Some(Path::new("/usr/bin/sandbox-exec"))
+        );
+        let plan = RealEngine.plan(&request).unwrap();
+        let refusal = plan.dry_run_refusal.unwrap();
+        assert!(refusal.contains("Codex seat cannot run in it"), "{refusal}");
+        let report = &plan.dry_run_report;
+        assert!(
+            report.contains("  Pick another seat, or remove projects.sandbox.reader_sandbox.\n"),
+            "{report}"
+        );
+        assert!(!report.contains("\nREADY\n"), "{report}");
+    }
+
     /// Dry-run pane-rename line and `runner::pane_label` of the real
     /// [`PreparedLaunch`] for a scout seat whose `command` is `command`.
     fn dry_run_and_real_pane_label(command: &str) -> (String, String) {
@@ -13307,6 +13769,73 @@ review_scope = "repo"
         std::fs::remove_file(task_dir.join("status")).unwrap();
         assert_eq!(held(Some(&HashMap::new())), 1, "no status file");
         assert_eq!(held(None), 1, "no status file, no listing");
+    }
+
+    /// Card `20261225-b-d9cf34`: a lane recorded failed-to-start whose agent
+    /// is working costs no slot until reconcile adopts it, then costs one.
+    #[test]
+    fn a_running_lane_recorded_failed_to_start_counts_again_once_adopted() {
+        let dir = mv_core::test_support::private_tempdir();
+        let root = dir.path();
+        let task = "20261220-builder-aaaaaa";
+        let launch_id = "0123456789abcdef0123456789abcdef";
+        let task_dir = root.join(".multiverse/tasks").join(task);
+        std::fs::create_dir_all(&task_dir).unwrap();
+        std::fs::write(task_dir.join(mv_state::tasks::LAUNCH_ID_FILE), launch_id).unwrap();
+        std::fs::write(
+            root.join(".multiverse/routing.log"),
+            format!(
+                "2026-12-20T00:00:00+00:00\tevent=dispatch\ttask={task}\tproject=sandbox\t\
+                 role=builder\taccount=seat\tagent=sandbox-buil-st\t\
+                 branch=multiverse/{task}\tlaunch_id={launch_id}\n\
+                 2026-12-20T00:06:00+00:00\tevent=result\ttask={task}\tstatus=failed\t\
+                 state=failed-to-start\trevisions=0\tpane=w1:p1\treason=not-ready-timeout\n"
+            ),
+        )
+        .unwrap();
+        let toml = format!(
+            "[projects.sandbox]\npath = '{}'\n\
+             [accounts.seat]\nkind = \"codex\"\nshort = \"st\"\n\
+             config_dir_var = \"CODEX_HOME\"\nconfig_dir = '{}'\npool = \"codex:test\"\n",
+            root.display(),
+            root.display(),
+        );
+        let config = load::load_config_str(&toml, &root.join("config.toml")).unwrap();
+        let statuses = HashMap::from([("sandbox-buil-st".to_string(), "working".to_string())]);
+        assert_eq!(
+            live_project_open(root, &config, Some(&statuses)).unwrap(),
+            0
+        );
+
+        let mut agents = FakeFleetAgents {
+            live: vec![mv_state::tasks::LiveAgentStatus {
+                pane_id: "w1:p1".to_string(),
+                name: Some("sandbox-buil-st".to_string()),
+                status: Some(mv_engine::mv_herdr::envelope::AgentState::Working),
+            }],
+            closed: Vec::new(),
+            labels: HashMap::new(),
+            visible: HashMap::new(),
+        }
+        .with_label("w1:p1", &format!("builder seat {task}"));
+        let outcome = mv_state::tasks::reconcile_project(
+            root,
+            mv_state::tasks::ReconcileRequest {
+                only_task: None,
+                close_panes: false,
+                expire_stale: true,
+                lease_minutes: 60,
+                lease_overrides: &HashMap::new(),
+                now: mv_core::time::now_utc(),
+                require_live: true,
+            },
+            &mut agents,
+        );
+        assert_eq!(outcome.adopted, [task]);
+        assert_eq!(
+            live_project_open(root, &config, Some(&statuses)).unwrap(),
+            1
+        );
     }
 
     #[test]
@@ -18257,6 +18786,11 @@ review_scope = "repo"
         /// a loaded host could run out. `None` (the default) asks nothing.
         close_lock_probe: Option<std::path::PathBuf>,
         lock_free_during_close: Option<bool>,
+        /// Open panes with no agent in them, by id and label. `probe_pane`
+        /// sees them beside `agents`; `close` removes one like any other.
+        empty_panes: Vec<(String, Option<String>)>,
+        /// Herdr answers neither listing.
+        unreachable: bool,
     }
 
     impl FakeLiveAgents {
@@ -18272,6 +18806,8 @@ review_scope = "repo"
                 cwd: None,
                 close_lock_probe: None,
                 lock_free_during_close: None,
+                empty_panes: Vec::new(),
+                unreachable: false,
             }
         }
 
@@ -18297,6 +18833,12 @@ review_scope = "repo"
 
         fn with_cwd(mut self, cwd: impl Into<std::path::PathBuf>) -> Self {
             self.cwd = Some(cwd.into());
+            self
+        }
+
+        fn with_empty_pane(mut self, pane: &str, label: Option<&str>) -> Self {
+            self.empty_panes
+                .push((pane.to_string(), label.map(str::to_string)));
             self
         }
 
@@ -18330,8 +18872,27 @@ review_scope = "repo"
             self.closed.push(pane_id.to_string());
             if self.close_result {
                 self.agents.retain(|agent| agent.pane_id != pane_id);
+                self.empty_panes.retain(|(pane, _)| pane != pane_id);
             }
             self.close_result
+        }
+
+        fn probe_pane(&mut self, pane_id: &str) -> mv_state::tasks::PaneProbe {
+            use mv_state::tasks::PaneProbe;
+            if self.unreachable {
+                return PaneProbe::Unknown;
+            }
+            if self.agents.iter().any(|agent| agent.pane_id == pane_id) {
+                return PaneProbe::Open {
+                    label: self.label.clone(),
+                };
+            }
+            self.empty_panes
+                .iter()
+                .find(|(pane, _)| pane == pane_id)
+                .map_or(PaneProbe::Gone, |(_, label)| PaneProbe::Open {
+                    label: label.clone(),
+                })
         }
 
         fn pane_label(&mut self, _pane_id: &str) -> Option<String> {
@@ -18361,6 +18922,9 @@ review_scope = "repo"
 
         fn list_checked(&mut self) -> Option<Vec<mv_state::tasks::LiveAgentStatus>> {
             self.list_calls += 1;
+            if self.unreachable {
+                return None;
+            }
             if let Some(agents) = self.at_call.get(&self.list_calls) {
                 return Some(agents.clone());
             }
@@ -18506,13 +19070,19 @@ review_scope = "repo"
             },
         ]);
 
-        supersede_collision_predecessor(
+        let error = supersede_collision_predecessor(
             root,
             "20260101-builder-aaaaaa-2",
             "20260101-builder-aaaaaa",
             &mut agents,
         )
-        .unwrap();
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("changed while it was being checked"),
+            "{error}"
+        );
 
         assert!(
             agents.closed.is_empty(),
@@ -18658,9 +19228,9 @@ review_scope = "repo"
     }
 
     /// (b): a predecessor pane Herdr reports as anything other than ready
-    /// for input is left exactly alone — no close, no outcome recorded, no
-    /// refusal. The new, collision-suffixed dispatch simply proceeds
-    /// alongside it.
+    /// for input is left exactly alone — no close, no outcome recorded —
+    /// and the new, collision-suffixed dispatch is refused rather than run
+    /// beside it.
     #[test]
     fn supersede_collision_predecessor_never_closes_a_working_or_blocked_predecessor_pane() {
         for status in [
@@ -18677,13 +19247,17 @@ review_scope = "repo"
                 status: Some(status),
             }]);
 
-            supersede_collision_predecessor(
+            let error = supersede_collision_predecessor(
                 root,
                 "20260101-builder-aaaaaa-2",
                 "20260101-builder-aaaaaa",
                 &mut agents,
             )
-            .unwrap();
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("is still in pane w1:p1"),
+                "{error}"
+            );
 
             assert!(
                 agents.closed.is_empty(),
@@ -18729,13 +19303,19 @@ review_scope = "repo"
             }],
         );
 
-        supersede_collision_predecessor(
+        let error = supersede_collision_predecessor(
             root,
             "20260101-builder-aaaaaa-2",
             "20260101-builder-aaaaaa",
             &mut agents,
         )
-        .unwrap();
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("changed while it was being checked"),
+            "{error}"
+        );
 
         assert!(
             agents.closed.is_empty(),
@@ -18768,13 +19348,19 @@ review_scope = "repo"
             }],
         );
 
-        supersede_collision_predecessor(
+        let error = supersede_collision_predecessor(
             root,
             "20260101-builder-aaaaaa-2",
             "20260101-builder-aaaaaa",
             &mut agents,
         )
-        .unwrap();
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("changed while it was being checked"),
+            "{error}"
+        );
 
         assert!(
             agents.closed.is_empty(),
@@ -18848,13 +19434,19 @@ review_scope = "repo"
             closed: Vec::new(),
         };
 
-        supersede_collision_predecessor(
+        let error = supersede_collision_predecessor(
             root,
             "20260101-builder-aaaaaa-2",
             "20260101-builder-aaaaaa",
             &mut agents,
         )
-        .unwrap();
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("changed while it was being checked"),
+            "{error}"
+        );
 
         assert!(
             agents.closed.is_empty(),
@@ -18926,13 +19518,19 @@ review_scope = "repo"
         write_routing_log(root, idle_predecessor_log());
         let mut agents = FakeLiveAgents::new(vec![idle_live_agent()]);
 
-        supersede_collision_predecessor(
+        let error = supersede_collision_predecessor(
             root,
             "20260101-builder-aaaaaa-2",
             "20260101-builder-aaaaaa",
             &mut agents,
         )
-        .unwrap();
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("changed while it was being checked"),
+            "{error}"
+        );
 
         assert!(
             agents.closed.is_empty(),
@@ -18975,13 +19573,19 @@ review_scope = "repo"
             .with_label("builder · 20260101-builder-aaaaaa")
             .with_cwd(elsewhere.path());
 
-        supersede_collision_predecessor(
+        let error = supersede_collision_predecessor(
             &root,
             "20260101-builder-aaaaaa-2",
             "20260101-builder-aaaaaa",
             &mut agents,
         )
-        .unwrap();
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("changed while it was being checked"),
+            "{error}"
+        );
 
         assert!(
             agents.closed.is_empty(),
@@ -19003,6 +19607,7 @@ review_scope = "repo"
     /// (`mv_core::lock`) and so would not actually hang.
     #[test]
     fn recheck_admission_settles_a_live_predecessor_and_frees_the_project_lock_before_prepare() {
+        let state = mv_core::test_support::private_tempdir();
         let marker = tempfile::NamedTempFile::new().unwrap();
         // `.into_temp_path()` closes the `tempfile()` handle immediately:
         // an open write fd on the script (Linux only; not a race) makes
@@ -19050,9 +19655,14 @@ review_scope = "repo"
                  \"foreground_cwd\": \"{}\"}}}}}}' ;;\n  \
                  \"pane get\") printf '%s' '{{\"result\": {{\"pane\": \
                  {{\"pane_id\": \"w1:p1\", \"label\": \"builder - 20261105-builder-aaaaaa\"}}}}}}' ;;\n  \
+                 \"pane close\") : > {closed}; printf '%s' '{{\"result\": {{}}}}' ;;\n  \
+                 \"pane list\") if [ -e {closed} ]; then \
+                 printf '%s' '{{\"result\": {{\"panes\": []}}}}'; else \
+                 printf '%s' '{{\"result\": {{\"panes\": [{{\"pane_id\": \"w1:p1\"}}]}}}}'; fi ;;\n  \
                  *) printf '%s' '{{\"result\": {{}}}}' ;;\nesac\n",
                 marker.path().display(),
                 lane.path.display(),
+                closed = state.path().join("closed").display(),
             ),
         )
         .unwrap();
@@ -19118,6 +19728,290 @@ review_scope = "repo"
             calls.lines().any(|line| line == "pane close w1:p1"),
             "{calls:?}"
         );
+
+        // The dispatch line says which run this retries, and why.
+        store.record_dispatch(&launch).unwrap();
+        let log = std::fs::read_to_string(project.join(".multiverse/routing.log")).unwrap();
+        let line = log.lines().last().unwrap();
+        assert!(
+            line.contains("\tevent=dispatch\ttask=20261105-builder-aaaaaa-2\t")
+                && line.ends_with(
+                    "\tretry_of=20261105-builder-aaaaaa\tretry_reason=\"20261105-builder-aaaaaa \
+                     was recorded done; its pane w1:p1 was closed first\""
+                ),
+            "{line}"
+        );
+    }
+
+    // --- never two lanes on one task (task 20261225-builder-10bfff) ------
+
+    const ORIGINAL: &str = "20260101-builder-aaaaaa";
+    const RETRY: &str = "20260101-builder-aaaaaa-2";
+
+    /// [`ORIGINAL`], recorded failed-to-start in `w1:p1` as agent `a1`, with
+    /// its launch id in its own task directory under `root`.
+    fn write_failed_original(root: &Path) {
+        let launch = "0123456789abcdef0123456789abcdef";
+        write_routing_log(
+            root,
+            &format!(
+                "2026-01-01T00:00:00+00:00\tevent=dispatch\ttask={ORIGINAL}\trole=builder\t\
+                 agent=a1\tbranch=multiverse/{ORIGINAL}\tlaunch_id={launch}\n\
+                 2026-01-01T00:00:01+00:00\tevent=pane\ttask={ORIGINAL}\tpane=w1:p1\n\
+                 2026-01-01T00:05:00+00:00\tevent=result\ttask={ORIGINAL}\tstatus=failed\t\
+                 state=failed-to-start\trevisions=0\tpane=w1:p1\treason=never-started\n"
+            ),
+        );
+        let task_dir = root
+            .join(".multiverse/worktrees")
+            .join(ORIGINAL)
+            .join(".multiverse/tasks")
+            .join(ORIGINAL);
+        std::fs::create_dir_all(&task_dir).unwrap();
+        std::fs::write(task_dir.join(mv_state::tasks::LAUNCH_ID_FILE), launch).unwrap();
+    }
+
+    fn original_agent(status: AgentState) -> mv_state::tasks::LiveAgentStatus {
+        mv_state::tasks::LiveAgentStatus {
+            pane_id: "w1:p1".into(),
+            name: Some("a1".into()),
+            status: Some(status),
+        }
+    }
+
+    fn log_text(root: &Path) -> String {
+        std::fs::read_to_string(root.join(".multiverse/routing.log")).unwrap()
+    }
+
+    /// Revert: drop the `adopt_failed_start` call and the original stays
+    /// recorded failed while it runs.
+    #[test]
+    fn an_original_alive_on_its_brief_is_adopted_and_not_retried() {
+        let dir = mv_core::test_support::private_tempdir();
+        let root = dir.path();
+        write_failed_original(root);
+        let mut agents = FakeLiveAgents::new(vec![original_agent(AgentState::Working)])
+            .with_label(&format!("a1 · codex · m · s · builder {ORIGINAL}"));
+
+        let error =
+            supersede_collision_predecessor(root, RETRY, ORIGINAL, &mut agents).unwrap_err();
+
+        let error = error.to_string();
+        assert!(
+            error.contains(&format!("no retry {RETRY} was started")) && error.contains("adopted"),
+            "{error}"
+        );
+        assert!(agents.closed.is_empty(), "{:?}", agents.closed);
+        let log = log_text(root);
+        assert!(
+            log.ends_with(&format!("\tevent=started\ttask={ORIGINAL}\tpane=w1:p1\n")),
+            "{log}"
+        );
+        assert!(!mv_state::tasks::sweep_tasks_checked(root).unwrap()[0].recorded);
+    }
+
+    /// The same through the store a live dispatch and a queued `-N` ticket
+    /// both use, against a scripted Herdr: nothing is dispatched or opened.
+    #[test]
+    fn admission_starts_no_retry_while_the_original_is_alive() {
+        for queued in [false, true] {
+            let dir = mv_core::test_support::private_tempdir();
+            let project = dir.path().join("project");
+            std::fs::create_dir_all(&project).unwrap();
+            git(&project, &["init", "-q", "-b", "main"]);
+            git(
+                &project,
+                &[
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t.invalid",
+                    "commit",
+                    "--allow-empty",
+                    "-qm",
+                    "init",
+                ],
+            );
+            write_failed_original(&project);
+            let calls = dir.path().join("calls");
+            let script = dir.path().join("herdr");
+            std::fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$1 $2\" in\n  \
+                     \"agent list\") printf '%s' '{{\"result\": {{\"agents\": \
+                     [{{\"pane_id\": \"w1:p1\", \"agent_status\": \"working\", \
+                     \"name\": \"a1\"}}]}}}}' ;;\n  \
+                     \"pane get\") printf '%s' '{{\"result\": {{\"pane\": \
+                     {{\"pane_id\": \"w1:p1\", \"label\": \"builder {ORIGINAL}\"}}}}}}' ;;\n  \
+                     *) printf '%s' '{{\"result\": {{}}}}' ;;\nesac\n",
+                    calls.display(),
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let _guard = HerdrEnvGuard::set(&script);
+            let config_dir = dir.path().join("config");
+            std::fs::create_dir_all(&config_dir).unwrap();
+            let id = if queued { RETRY } else { ORIGINAL };
+            let mut store = store_for(&project, &config_dir, Role::Builder, id);
+            store.write_scope = "declared".into();
+            store.queued_task = queued.then(|| RETRY.to_string());
+
+            let error = store.recheck_admission().unwrap_err().to_string();
+
+            assert!(error.contains("alive and on its brief"), "{error}");
+            assert_eq!(store.task_id, RETRY);
+            let log = log_text(&project);
+            assert!(!log.contains(RETRY), "{log}");
+            assert!(log.contains("\tevent=started\t"), "{log}");
+            let calls = std::fs::read_to_string(&calls).unwrap();
+            assert!(
+                !calls.contains("pane close") && !calls.contains("pane split"),
+                "{calls}"
+            );
+        }
+    }
+
+    /// Revert: skip `close_dead_original` and the failed start's kept pane
+    /// stays open beside the retry.
+    #[test]
+    fn a_dead_original_has_its_pane_closed_before_the_retry_and_the_reason_kept() {
+        let dir = mv_core::test_support::private_tempdir();
+        let root = dir.path();
+        write_failed_original(root);
+        let before = log_text(root);
+        let mut agents = FakeLiveAgents::new(Vec::new())
+            .with_empty_pane("w1:p1", Some(&format!("builder {ORIGINAL}")));
+
+        let retry = supersede_collision_predecessor(root, RETRY, ORIGINAL, &mut agents)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(agents.closed, ["w1:p1"]);
+        assert!(agents.empty_panes.is_empty());
+        assert_eq!(retry.of, ORIGINAL);
+        assert_eq!(
+            retry.reason,
+            format!(
+                "{ORIGINAL} was recorded failed, failed-to-start (never-started); its pane \
+                 w1:p1 was closed first"
+            )
+        );
+        assert_eq!(log_text(root), before, "its failure is already on record");
+    }
+
+    /// An original that never got an outcome is recorded before its pane is
+    /// closed, as an idle one is.
+    #[test]
+    fn a_dead_unrecorded_original_is_recorded_superseded_before_its_pane_closes() {
+        let dir = mv_core::test_support::private_tempdir();
+        let root = dir.path();
+        write_routing_log(
+            root,
+            &format!(
+                "2026-01-01T00:00:00+00:00\tevent=dispatch\ttask={ORIGINAL}\trole=scout\t\
+                 agent=a1\tbranch=\n\
+                 2026-01-01T00:00:01+00:00\tevent=started\ttask={ORIGINAL}\tpane=w1:p1\n"
+            ),
+        );
+        let mut agents = FakeLiveAgents::new(Vec::new()).with_empty_pane("w1:p1", Some(ORIGINAL));
+
+        let retry = supersede_collision_predecessor(root, RETRY, ORIGINAL, &mut agents)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(agents.closed, ["w1:p1"]);
+        assert!(
+            retry.reason.contains("never reported an outcome"),
+            "{retry:?}"
+        );
+        assert!(log_text(root).contains("state=superseded-redispatched"));
+    }
+
+    #[test]
+    fn a_pane_that_is_gone_or_somebody_elses_is_not_closed_for_a_retry() {
+        let retry_label = format!("builder {RETRY}");
+        for pane in [None, Some(None), Some(Some(retry_label.as_str()))] {
+            let dir = mv_core::test_support::private_tempdir();
+            let root = dir.path();
+            write_failed_original(root);
+            let mut agents = FakeLiveAgents::new(Vec::new());
+            if let Some(label) = pane {
+                agents = agents.with_empty_pane("w1:p1", label);
+            }
+
+            let retry = supersede_collision_predecessor(root, RETRY, ORIGINAL, &mut agents)
+                .unwrap()
+                .unwrap();
+
+            assert!(agents.closed.is_empty(), "{pane:?}");
+            assert!(retry.reason.contains("was already gone"), "{retry:?}");
+        }
+    }
+
+    /// No proof that the original is gone, no retry.
+    #[test]
+    fn a_retry_is_refused_until_the_original_is_known_to_be_gone() {
+        let dir = mv_core::test_support::private_tempdir();
+        let root = dir.path();
+        write_failed_original(root);
+        let label = format!("builder {ORIGINAL}");
+        let refusal = |agents: &mut FakeLiveAgents| {
+            supersede_collision_predecessor(root, RETRY, ORIGINAL, agents)
+                .unwrap_err()
+                .to_string()
+        };
+
+        let mut agents = FakeLiveAgents::new(Vec::new());
+        agents.unreachable = true;
+        let error = refusal(&mut agents);
+        assert!(error.contains("cannot be confirmed gone"), "{error}");
+
+        let mut agents = FakeLiveAgents::new(Vec::new())
+            .with_empty_pane("w1:p1", Some(&label))
+            .closing_fails();
+        let error = refusal(&mut agents);
+        assert!(error.contains("could not be closed"), "{error}");
+
+        // The agent comes up between the two listings.
+        let mut agents = FakeLiveAgents::new(Vec::new())
+            .then(vec![original_agent(AgentState::Working)])
+            .with_empty_pane("w1:p1", Some(&label));
+        let error = refusal(&mut agents);
+        assert!(
+            error.contains("changed while it was being checked"),
+            "{error}"
+        );
+        assert!(agents.closed.is_empty());
+
+        // Dispatched moments ago, and Herdr does not list its agent yet.
+        let now = mv_core::time::now_stamp();
+        write_routing_log(
+            root,
+            &format!(
+                "{now}\tevent=dispatch\ttask={ORIGINAL}\trole=builder\tagent=a1\t\
+                 branch=multiverse/{ORIGINAL}\n\
+                 {now}\tevent=pane\ttask={ORIGINAL}\tpane=w1:p1\n"
+            ),
+        );
+        let mut agents = FakeLiveAgents::new(Vec::new()).with_empty_pane("w1:p1", Some(&label));
+        let error = refusal(&mut agents);
+        assert!(error.contains("may still be running"), "{error}");
+        assert!(agents.closed.is_empty());
+    }
+
+    #[test]
+    fn a_queued_tickets_base_id_drops_only_a_retry_suffix() {
+        for (ticket, base) in [
+            (RETRY, ORIGINAL),
+            (ORIGINAL, ORIGINAL),
+            ("20260101-builder-123456", "20260101-builder-123456"),
+            ("20260101-builder-000012", "20260101-builder-000012"),
+            ("20260101-builder-123456-12", "20260101-builder-123456"),
+        ] {
+            assert_eq!(queued_retry_base(ticket), base);
+        }
     }
 
     // --- card 20261115-b-078277: --into/supersede must not hold

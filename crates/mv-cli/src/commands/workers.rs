@@ -30,6 +30,15 @@
 //! shown in preference to it. Antigravity panes showing their own running
 //! background task similarly display `working` even when Herdr says idle/done.
 //!
+//! It also yields `parked-on-prompt` (an unanswered permission, tool-approval
+//! or trust prompt) and `dead-launch` (a bare shell, an unfinished shell line
+//! or an empty pane) for a running lane launched more than
+//! `liveness_check_after_minutes` ago, from the same
+//! [`mv_engine::health::classify_lane_screen`] `sweep` mails about. Both
+//! replace `stalled`, are display only, and leave occupancy alone. A lane
+//! whose agent exited has no row here, since Herdr no longer lists it;
+//! `sweep` still reports it.
+//!
 //! Before printing, `workers` records settled-but-unrecorded outcomes
 //! through [`mv_state::tasks::reconcile_project`] (same pass `tasks` uses
 //! on a plain listing), so a first-run user does not see
@@ -1405,8 +1414,10 @@ fn is_retry_id(task_id: &str) -> bool {
 ///
 /// `pane_texts` supplies the same cached reads used by the stall check.
 /// Idle/done Claude panes with running shells display `waiting-on-shell`;
-/// Antigravity panes with running tasks display `working`. Both take
-/// precedence over `stalled`. These overrides only change the displayed status.
+/// Antigravity panes with running tasks display `working`. A joined lane past
+/// `liveness_check_after_minutes` can display `parked-on-prompt` or
+/// `dead-launch`. All take precedence over `stalled`, in that order. These
+/// overrides only change the displayed status.
 #[cfg(test)]
 fn build_report(
     config: &Config,
@@ -1425,29 +1436,48 @@ fn build_report_with_histories(
     pane_texts: &HashMap<String, Option<String>>,
     histories: &[ProjectHistory<'_>],
 ) -> WorkersReport {
-    let display_status = |agent: &LiveAgent, seat: &str| {
-        let kind = config
-            .accounts
-            .get(seat)
-            .map(|account| account.kind.as_str());
-        let busy = kind.is_some_and(|kind| {
-            pane_texts
-                .get(&agent.pane)
-                .and_then(|text| text.as_deref())
-                .is_some_and(|text| mv_engine::dispatch::pane_busy_with_background_work(kind, text))
-        });
-        if busy && matches!(agent.status.as_str(), "idle" | "done") {
-            if kind == Some("antigravity") {
-                "working".to_string()
+    let now = mv_core::time::now_utc();
+    let screen_check_after =
+        time::Duration::minutes(i64::from(config.liveness_check_after_minutes));
+    let display_status =
+        |agent: &LiveAgent, seat: &str, task: Option<&mv_state::tasks::SweepTask>| {
+            let kind = config
+                .accounts
+                .get(seat)
+                .map(|account| account.kind.as_str());
+            let text = pane_texts.get(&agent.pane).and_then(Option::as_deref);
+            let busy = kind.zip(text).is_some_and(|(kind, text)| {
+                mv_engine::dispatch::pane_busy_with_background_work(kind, text)
+            });
+            let screen_label = text
+                .filter(|_| {
+                    !busy
+                        && task.is_some_and(|task| {
+                            mv_engine::health::lane_screen_due(task, screen_check_after, now)
+                        })
+                })
+                .and_then(|text| {
+                    mv_engine::health::classify_lane_screen(
+                        text,
+                        kind.unwrap_or(""),
+                        agent.status == "working",
+                    )
+                    .label()
+                });
+            if busy && matches!(agent.status.as_str(), "idle" | "done") {
+                if kind == Some("antigravity") {
+                    "working".to_string()
+                } else {
+                    "waiting-on-shell".to_string()
+                }
+            } else if let Some(label) = screen_label {
+                label.to_string()
+            } else if !agent.pane.is_empty() && stalled_panes.contains(&agent.pane) {
+                "stalled".to_string()
             } else {
-                "waiting-on-shell".to_string()
+                agent.status.clone()
             }
-        } else if !agent.pane.is_empty() && stalled_panes.contains(&agent.pane) {
-            "stalled".to_string()
-        } else {
-            agent.status.clone()
-        }
-    };
+        };
     let mut projects: Vec<&String> = config.projects.keys().collect();
     projects.sort();
     let mut accounts: Vec<&String> = config.accounts.keys().collect();
@@ -1522,7 +1552,7 @@ fn build_report_with_histories(
                         }),
                         last_activity: None,
                         seat: seat.into(),
-                        status: display_status(agent, seat),
+                        status: display_status(agent, seat, Some(task)),
                         outcome: task.status.map_or_else(
                             || {
                                 if task.file_status.is_some() {
@@ -1539,7 +1569,7 @@ fn build_report_with_histories(
                     rows.push(WorkerRow {
                         role: recognized.role.config_key().into(),
                         seat: recognized.seat.into(),
-                        status: display_status(agent, recognized.seat),
+                        status: display_status(agent, recognized.seat, None),
                         ..Default::default()
                     });
                 } else if !agent.cwd.is_empty() {
@@ -3540,6 +3570,66 @@ nexus sessions ? (excluded from workers; they do not count against max_concurren
         let text = render_with_stalled(&config, Some(&agents), &stalled);
         assert!(text.contains("stalled"), "{text}");
         assert!(text.contains("seats: seat-b 1"), "{text}");
+    }
+
+    /// A lane on a prompt or a dead shell names that instead of `stalled`,
+    /// without freeing its seat; young, finished and working lanes keep the
+    /// status they had.
+    #[test]
+    fn a_parked_or_dead_lane_is_labelled_instead_of_stalled() {
+        const PROMPT: &str = "Would you like to run the following command?\n\n› 1. Yes, \
+            proceed (y)\n  2. No (esc)\n\n  Press enter to confirm or esc to cancel\n";
+        const SHELL: &str = "codex: command not found\nagent@host sandbox % \n";
+        const WORKING: &str = "• Working (12s • esc to interrupt)\n\n› \n  gpt-test\n";
+        let task = "20261105-builder-abcdef";
+        for (minutes, herdr, screen, finished, expected) in [
+            (10, "blocked", PROMPT, false, "parked-on-prompt"),
+            (10, "working", PROMPT, false, "parked-on-prompt"),
+            (10, "idle", SHELL, false, "dead-launch"),
+            (10, "idle", "", false, "dead-launch"),
+            (10, "working", SHELL, false, "stalled"),
+            (10, "working", WORKING, false, "stalled"),
+            (1, "blocked", PROMPT, false, "stalled"),
+            (10, "idle", SHELL, true, "stalled"),
+        ] {
+            let root = mv_core::test_support::private_tempdir();
+            let mut config = config();
+            config.projects.get_mut("sandbox").unwrap().path =
+                mv_config::placeholder::MaybePlaceholder::parse(root.path().to_str().unwrap());
+            let task_dir = root.path().join(".multiverse/tasks").join(task);
+            std::fs::create_dir_all(&task_dir).unwrap();
+            if finished {
+                std::fs::write(task_dir.join("status"), "done\n").unwrap();
+            }
+            let stamp = mv_core::time::format_seconds_utc(
+                mv_core::time::now_utc() - time::Duration::minutes(minutes),
+            );
+            std::fs::write(
+                root.path().join(".multiverse/routing.log"),
+                format!(
+                    "{stamp}\tevent=dispatch\ttask={task}\tproject=sandbox\trole=builder\t\
+                     account=seat-b\tagent=sandbox-scou-sb\n\
+                     {stamp}\tevent=started\ttask={task}\tpane=w1:p1\n"
+                ),
+            )
+            .unwrap();
+            let agents = [LiveAgent {
+                name: "sandbox-scou-sb".into(),
+                status: herdr.into(),
+                pane: "w1:p1".into(),
+                ..Default::default()
+            }];
+            let stalled = HashSet::from(["w1:p1".to_string()]);
+            let texts = HashMap::from([("w1:p1".to_string(), Some(screen.to_string()))]);
+            let report = build_report(&config, Some(&agents), &stalled, &texts);
+            assert_eq!(
+                report.rows.as_ref().unwrap()[0].status,
+                expected,
+                "{minutes} {herdr} {finished}: {screen}"
+            );
+            let unlabelled = build_report(&config, Some(&agents), &HashSet::new(), &HashMap::new());
+            assert_eq!(report.seats, unlabelled.seats, "a label frees no seat");
+        }
     }
 
     #[test]
