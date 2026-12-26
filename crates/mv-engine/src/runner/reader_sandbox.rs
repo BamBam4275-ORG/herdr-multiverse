@@ -517,6 +517,21 @@ mod tests {
         assert!(error.contains("differs from .multiverse only by case"));
     }
 
+    /// The volume regression must stay isolated even when its refusal is
+    /// removed: preflight must never reach the host's sandbox facility.
+    #[test]
+    fn the_case_sensitive_volume_regression_does_not_use_the_host_sandbox() {
+        let (_, regression) = include_str!("reader_sandbox.rs")
+            .split_once(concat!(
+                "fn ",
+                "a_project_on_a_case_sensitive_volume_is_refused_before_any_variant_exists()"
+            ))
+            .unwrap();
+        let (regression, _) = regression.split_once("\n    }\n").unwrap();
+        assert!(!regression.contains("SANDBOX_EXEC_PATH"));
+        assert!(!regression.contains(SANDBOX_EXEC_PATH));
+    }
+
     /// On a case-sensitive volume another process can create `.Multiverse/`
     /// after every check has passed, and the profile would leave it
     /// writable. No such directory exists here, so only the volume can be
@@ -528,9 +543,9 @@ mod tests {
         let (_dir, root) = root();
         let mut launch = launch(&root, "grok");
         launch.project_root = "/dev".into();
-        let error = prepare(Some(Path::new(SANDBOX_EXEC_PATH)), &launch, None)
-            .unwrap_err()
-            .to_string();
+        let exec = root.join("missing-sandbox-exec");
+        assert!(!exec.exists());
+        let error = prepare(Some(&exec), &launch, None).unwrap_err().to_string();
         assert!(error.contains("is on a case-sensitive volume"), "{error}");
     }
 
