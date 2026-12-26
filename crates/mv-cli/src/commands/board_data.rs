@@ -1516,7 +1516,8 @@ impl LiveSource {
         agents: Option<&[LiveAgent]>,
         now: OffsetDateTime,
     ) -> FleetHealth {
-        self.fleet_health_and_warnings(view, agents, now).0
+        self.fleet_health_and_warnings(view, agents, now, &herdr_binary())
+            .0
     }
 
     /// The ACCOUNTS/SEATS/MAIL/... fleet health for one poll, plus header
@@ -1527,6 +1528,7 @@ impl LiveSource {
         view: &[Project],
         agents: Option<&[LiveAgent]>,
         now: OffsetDateTime,
+        binary: &str,
     ) -> (FleetHealth, Vec<String>) {
         let as_of = clock_hhmm(now);
         let mut accounts: Vec<&Account> = self.config.accounts.values().collect();
@@ -1596,7 +1598,31 @@ impl LiveSource {
             }
         }
         let seats = Some(seats);
-        let (cycling, parked) = cycling_and_parked(&self.config, view, agents);
+        let (cycling, mut parked) = cycling_and_parked(&self.config, view, agents);
+        // A Nexus started without dispatch history never reaches the task
+        // prompt probe. Only board snapshots add this visible read; status
+        // keeps using the listing-only `cycling_and_parked` facts.
+        if let Some(agents) = agents {
+            for project in &cycling {
+                let Some(agent) = agents.iter().find(|agent| {
+                    super::fleet_facts::is_live_nexus_name(&self.config, project, &agent.name)
+                }) else {
+                    continue;
+                };
+                if !matches!(agent.status.as_str(), "idle" | "done") || agent.pane_id.is_empty() {
+                    continue;
+                }
+                let kind = self
+                    .config
+                    .nexus_account(&project.name)
+                    .map_or("", |account| account.kind.as_str());
+                if read_pane_visible(binary, &agent.pane_id).is_some_and(|text| {
+                    mv_engine::runner::dialog_or_menu_reason(&text, kind).is_some()
+                }) {
+                    parked.insert(project.name.clone());
+                }
+            }
+        }
         let cycling_names: HashSet<String> = cycling.iter().map(|p| p.name.clone()).collect();
         let herdr_ok = agents.is_some();
         let health = FleetHealth {
@@ -2033,7 +2059,7 @@ impl LiveSource {
                     }
                 }
                 let (fleet_health, fleet_warnings) =
-                    self.fleet_health_and_warnings(&projects, agents.as_deref(), now);
+                    self.fleet_health_and_warnings(&projects, agents.as_deref(), now, binary);
                 let view = if projects.len() == 1 {
                     BoardView::Project(BoardSnapshot {
                         project: self.project_snapshot(
@@ -3387,12 +3413,15 @@ fn probe_task_prompt(
     if let Some(rule) = rule {
         task.live_status = Some(LiveAgentStatus::PromptBlocked);
         task.state_note = Some(format!("blocked on prompt: {rule}"));
-    } else if mv_engine::runner::attention_reason_for(&text, &account.kind) == Some("menu") {
+    } else if let Some(reason @ ("menu" | "approval dialog or menu")) =
+        mv_engine::runner::attention_reason_for(&text, &account.kind)
+    {
         // Card `20261226-b-d974d7`: an open AskUserQuestion picker can
-        // still report idle/done. Reuse the vendor-aware menu detector
-        // on the same visible read so the board shows it as BLOCKED.
+        // still report idle/done, including approval-worded questions.
+        // Reuse the vendor-aware detector on the same visible read so
+        // the board shows it as BLOCKED.
         task.live_status = Some(LiveAgentStatus::PromptBlocked);
-        task.state_note = Some("blocked on prompt: menu (open picker)".to_string());
+        task.state_note = Some(format!("blocked on prompt: {reason} (open picker)"));
     } else if account.kind == "claude"
         && matches!(current.status.as_str(), "idle" | "done")
         && mv_engine::sweep_nudges::waiting_on_shell(&text)
@@ -5817,7 +5846,105 @@ esac"#,
         );
     }
 
-    /// Card `20261119-b-c1bb46`: the Linux CI flake of the test above.
+    /// A Nexus without dispatch history must still show its open picker
+    /// as parked. Without the board-only probe, idle/done stays unparked.
+    #[test]
+    fn last_cycle_parked_detects_an_idle_or_done_nexus_picker_without_dispatch_history() {
+        let root = temp_project("board-nexus-picker");
+        let (fake_dir, fake) = fake_herdr_in_target(
+            r#"cd "$(dirname "$0")" || exit 1
+printf '%s\n' "$*" >> calls
+case "$*" in
+'agent list') cat agents.json ;;
+'agent read w1:p1 --source visible') cat pane-text ;;
+*) exit 1 ;;
+esac"#,
+        );
+        let _herdr = HerdrEnvGuard::set(&fake);
+        let home = root.join("home");
+        let config_dir = root.join("config");
+        let state_dir = root.join("state");
+        for dir in [&home, &config_dir, &state_dir, &root.join("vendor")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let _home = ScopedEnvVar::set("HOME", &home);
+        let _config = ScopedEnvVar::set("HERDR_PLUGIN_CONFIG_DIR", &config_dir);
+        let _state = ScopedEnvVar::set("HERDR_PLUGIN_STATE_DIR", &state_dir);
+        let picker = "How should I finish?\n❯ 1. Commit it\n  2. Leave it open\nEnter to select · Esc to cancel\n";
+        let approval = "How would you like to proceed?\n❯ 1. Commit it\n  2. Leave it open\nEnter to select · Esc to cancel\n";
+        for (kind, config_dir_var) in [("claude", "CLAUDE_CONFIG_DIR"), ("codex", "CODEX_HOME")] {
+            let config = mv_config::load::load_config_str(
+                &format!(
+                    "[accounts.seat]\nkind = {kind:?}\nconfig_dir_var = {config_dir_var:?}\nconfig_dir = {:?}\nshort = 'ts'\ninteractive = true\n[projects.demo]\npath = {:?}\n",
+                    root.join("vendor").to_str().unwrap(),
+                    root.to_str().unwrap(),
+                ),
+                &config_dir.join("config.toml"),
+            )
+            .unwrap();
+            let source = live_source(config, &state_dir);
+            for status in ["idle", "done", "working", "blocked"] {
+                std::fs::write(
+                    fake_dir.path().join("agents.json"),
+                    format!(r#"{{"result":{{"agents":[{{"pane_id":"w1:p1","name":"demo-nexu-ts","agent_status":"{status}"}},{{"pane_id":"w2:p1","name":"mv-builder-ts","agent_status":"idle"}}]}}}}"#),
+                )
+                .unwrap();
+                for (text, is_dialog) in [
+                    (Some(picker), true),
+                    (Some(approval), true),
+                    (Some("How should I finish?\n❯\n"), false),
+                    (None, false),
+                ] {
+                    let pane_text = fake_dir.path().join("pane-text");
+                    if let Some(text) = text {
+                        std::fs::write(&pane_text, text).unwrap();
+                    } else {
+                        std::fs::remove_file(&pane_text).unwrap();
+                    }
+                    std::fs::write(fake_dir.path().join("calls"), "").unwrap();
+                    let (_, view) = source
+                        .snapshot_with(&BoardScope::All, fake.to_str().unwrap())
+                        .unwrap();
+                    let BoardView::Project(snapshot) = view else {
+                        panic!("one project")
+                    };
+                    assert!(snapshot.project.tasks.is_empty());
+                    assert!(!root.join(".multiverse/routing.log").exists());
+                    let cycles = &snapshot.fleet_health.last_cycle;
+                    assert_eq!(cycles.len(), 1);
+                    assert_eq!(cycles[0].project, "demo");
+                    assert!(!cycles[0].dormant);
+                    let probed = matches!(status, "idle" | "done");
+                    let expected = status == "blocked" || (probed && is_dialog);
+                    assert_eq!(cycles[0].parked, expected, "{kind} {status} {text:?}");
+                    let health = &snapshot.fleet_health;
+                    let rendered = mv_board::status_cards::render_status_cards(
+                        health.seats.as_ref().unwrap(),
+                        &health.owed_replies,
+                        &health.mail,
+                        cycles,
+                        &health.accounts,
+                        &health.grants,
+                        120,
+                    )
+                    .join("\n");
+                    assert_eq!(rendered.contains("✗ parked"), expected, "{rendered}");
+                    let calls = if probed {
+                        "agent list\nagent read w1:p1 --source visible\n"
+                    } else {
+                        "agent list\n"
+                    };
+                    assert_eq!(
+                        std::fs::read_to_string(fake_dir.path().join("calls")).unwrap(),
+                        calls,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Card `20261119-b-c1bb46`: the Linux CI flake of the blocked
+    /// orchestrator snapshot test.
     /// Holding the fake Herdr open for writing is exactly what makes
     /// Linux's `execve` return `ExecutableFileBusy` — the same condition
     /// another test thread's `fork()` leaves behind by inheriting its
@@ -6015,6 +6142,84 @@ esac"#,
                     );
                 }
             }
+        }
+    }
+
+    /// Approval wording takes precedence over the generic menu reason.
+    /// Accepting only `Some("menu")` leaves this Claude lane Stalled.
+    #[test]
+    fn an_approval_worded_claude_picker_is_blocked_when_herdr_reports_idle_or_done() {
+        let root = temp_project("board-approval-picker");
+        let task_id = "20000101-scout-aaaaaa";
+        task_dir(&root, task_id);
+        let stamp = mv_core::time::now_stamp();
+        std::fs::write(
+            root.join(".multiverse/routing.log"),
+            format!("{stamp}\tevent=dispatch\ttask={task_id}\trole=scout\taccount=seat\tagent=mv-scout-test\n{stamp}\tevent=started\ttask={task_id}\tpane=w1:p1\n"),
+        )
+        .unwrap();
+        let (fake_dir, fake) = fake_herdr_in_target(
+            r#"cd "$(dirname "$0")" || exit 1
+printf '%s\n' "$*" >> calls
+case "$*" in
+'agent list') cat agents.json ;;
+'agent read w1:p1 --source visible') cat pane-text ;;
+*) exit 1 ;;
+esac"#,
+        );
+        let _herdr = HerdrEnvGuard::set(&fake);
+        let home = root.join("home");
+        let config_dir = root.join("config");
+        let state_dir = root.join("state");
+        for dir in [&home, &config_dir, &state_dir, &root.join("vendor")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let _home = ScopedEnvVar::set("HOME", &home);
+        let _config = ScopedEnvVar::set("HERDR_PLUGIN_CONFIG_DIR", &config_dir);
+        let _state = ScopedEnvVar::set("HERDR_PLUGIN_STATE_DIR", &state_dir);
+        let config = mv_config::load::load_config_str(
+            &format!(
+                "[accounts.seat]\nkind = 'claude'\nconfig_dir_var = 'CLAUDE_CONFIG_DIR'\nconfig_dir = {:?}\nshort = 'ts'\n[projects.demo]\npath = {:?}\n",
+                root.join("vendor").to_str().unwrap(),
+                root.to_str().unwrap(),
+            ),
+            &config_dir.join("config.toml"),
+        )
+        .unwrap();
+        let source = live_source(config, &state_dir);
+        let text = "How would you like to proceed?\n❯ 1. Commit it\n  2. Leave it open\nEnter to select · Esc to cancel\n";
+        assert_eq!(
+            mv_engine::runner::attention_reason_for(text, "claude"),
+            Some("approval dialog or menu"),
+        );
+        std::fs::write(fake_dir.path().join("pane-text"), text).unwrap();
+        for status in ["idle", "done"] {
+            std::fs::write(
+                fake_dir.path().join("agents.json"),
+                format!(r#"{{"result":{{"agents":[{{"pane_id":"w1:p1","name":"mv-scout-test","agent_status":"{status}"}}]}}}}"#),
+            )
+            .unwrap();
+            std::fs::write(fake_dir.path().join("calls"), "").unwrap();
+            let (_, view) = source
+                .snapshot_with(&BoardScope::All, fake.to_str().unwrap())
+                .unwrap();
+            let BoardView::Project(snapshot) = view else {
+                panic!("one project")
+            };
+            assert_eq!(snapshot.project.tasks.len(), 1);
+            let task = &snapshot.project.tasks[0];
+            assert_eq!(task.live_status, Some(LiveAgentStatus::PromptBlocked));
+            assert_eq!(
+                task.state_note.as_deref(),
+                Some("blocked on prompt: approval dialog or menu (open picker)"),
+            );
+            let (blocked, progress) = mv_board::card::split_dispatched(&snapshot.project.tasks);
+            assert_eq!(blocked.len(), 1);
+            assert!(progress.is_empty());
+            assert_eq!(
+                std::fs::read_to_string(fake_dir.path().join("calls")).unwrap(),
+                "agent list\nagent read w1:p1 --source visible\n",
+            );
         }
     }
 
