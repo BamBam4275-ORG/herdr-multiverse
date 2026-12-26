@@ -2468,9 +2468,13 @@ fn wait_ready_for(
 
 /// One last look at a start check that ran out of budget, before the start
 /// is given up on (card `20261225-b-d9cf34`): on a loaded host an agent can
-/// come up just after the deadline. Sleeps one `timing.poll`, then runs
-/// `check` with a zero budget, which is a single probe. Anything but success
-/// keeps `timeout`, the check's own error, so a real failure reads as before.
+/// come up just after the deadline. Runs `check` with one `timing.poll` as
+/// its budget: it probes at once and again when the poll is over. Anything
+/// but success keeps `timeout`, the check's own error, so a real failure
+/// reads as before.
+///
+/// Never sleeps here: the check's own loop does the waiting, through
+/// [`pause`], so whatever ends a readiness wait early ends this one too.
 ///
 /// Only for detection and start checks that ran out of time. A brief that was
 /// not submitted, a refused Enter included, is never looked at again here.
@@ -2479,9 +2483,8 @@ fn reprobe_once<T>(
     timeout: RunnerError,
     check: impl FnOnce(&Timing) -> Result<T, RunnerError>,
 ) -> Result<T, RunnerError> {
-    thread::sleep(timing.poll);
     let once = Timing {
-        readiness: Duration::ZERO,
+        readiness: timing.poll,
         ..timing.clone()
     };
     check(&once).map_err(|_| timeout)
@@ -4126,7 +4129,7 @@ fn start_agent_in_pane<S: DispatchStore>(
 /// `finalize_dispatch_attempt` keeps the pane and does not record it
 /// failed.
 ///
-/// A check that times out gets one more probe ([`reprobe_once`]) first.
+/// A check that times out gets one more poll ([`reprobe_once`]) first.
 ///
 /// Card `20261204-b-5c4414`: an Antigravity pane is not ready for the
 /// brief just because Herdr lists it idle — its TUI has to show the idle
@@ -7872,6 +7875,31 @@ mod tests {
         assert!(task_dir(&store.launch)
             .join(FAILED_START_PANE_FILE)
             .is_file());
+    }
+
+    /// The re-probe's wait is its check's to end. A check cut short, as an
+    /// interrupted one is, ends the re-probe at once; the 10-minute poll only
+    /// runs out if [`reprobe_once`] sleeps by itself.
+    #[test]
+    fn a_re_probe_ends_as_soon_as_its_check_does() {
+        // Revert mutation: `thread::sleep(timing.poll)` in `reprobe_once`.
+        let slow = Timing {
+            readiness: Duration::ZERO,
+            prompt: Duration::ZERO,
+            poll: Duration::from_secs(600),
+        };
+        let start = Instant::now();
+        let error = reprobe_once(
+            &slow,
+            RunnerError::Refused("the timeout".into()),
+            |once| -> Result<(), RunnerError> {
+                assert_eq!(once.readiness, slow.poll);
+                Err(RunnerError::Refused("cut short".into()))
+            },
+        )
+        .unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(300));
+        assert_eq!(error.to_string(), "the timeout");
     }
 
     /// Card `20261225-b-d9cf34`: a command-routed pane Herdr detects just
