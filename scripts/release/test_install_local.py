@@ -86,6 +86,7 @@ chmod 0755 "$dest/multiverse"
 # pins one (a release binary keeps its build time, so a rollback is older).
 stamp=${FAKE_HERDR_STAMP:-$((1000000000 + n * 10))}
 TZ=UTC0 touch -t "$(date -u -r "$stamp" '+%Y%m%d%H%M.%S' 2>/dev/null || date -u -d "@$stamp" '+%Y%m%d%H%M.%S')" "$dest/multiverse" 2>/dev/null || true
+printf '%s\n' "$version" > "$FAKE_HERDR_DIR/installed-version"
 printf 'fake-herdr: installed %s at %s\n' "$version" "$dest/multiverse"
 '''
 
@@ -308,6 +309,38 @@ class InstallLocalTests(unittest.TestCase):
         self.assertEqual(len(self.install_dirs()), 4)
         self.assertNotIn("removed ", result.stdout)
         self.assertEqual([p.name for p in self.link_dir.iterdir()], ["multiverse"])
+
+    def test_failed_upgrade_then_retry_old_version_repairs_herdr(self):
+        args = ["--link", str(self.link), "1.2.2"]
+        self.run_script(args)
+        old = self.link.resolve()
+        installed_version = self.herdr_dir / "installed-version"
+        self.assertEqual(installed_version.read_text().strip(), "1.2.2")
+
+        failed = self.run_script(
+            ["--link", str(self.link), "1.2.3"],
+            check=False,
+            extra_env={"FAKE_MV_REFRESH_EXIT": "7"},
+        )
+        self.assertEqual(failed.returncode, 1)
+        self.assertIn("timer refresh failed (exit 7)", failed.stderr)
+        self.assert_linked(old, "1.2.2")
+        self.assertEqual(installed_version.read_text().strip(), "1.2.3")
+
+        # The restored link alone does not mean Herdr was rolled back. Keep
+        # the old binary's mtime older than the failed upgrade, as in a release.
+        self.run_script(args, extra_env={"FAKE_HERDR_STAMP": "1000000010"})
+        self.assertEqual(installed_version.read_text().strip(), "1.2.2")
+        self.assertEqual(len(self.herdr_calls()), 3)
+        self.assertIn("--ref v1.2.2 --yes", self.herdr_calls()[-1])
+        fresh = self.install_root / "multiverse-plugin/install-3/checkout/bin/multiverse"
+        self.assert_linked(fresh, "1.2.2")
+        self.assertEqual(self.refresh_calls(), 4)
+
+        self.run_script(args)
+        self.assertEqual(len(self.herdr_calls()), 3)
+        self.assertEqual(self.refresh_calls(), 4)
+        self.assert_linked(fresh, "1.2.2")
 
     def test_rollback_restores_relative_link_when_its_refresh_fails_too(self):
         old = self.plant_install("old-a", "0.1.0", 1_000_000_000, refresh_exit=5)

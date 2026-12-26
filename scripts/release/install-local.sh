@@ -23,7 +23,9 @@
 # If no checkout reports the version, it fails before --link is touched. If
 # `timer refresh` fails after the re-point, --link goes back to its previous
 # target (when it had one that still exists), `timer refresh` is retried there
-# best effort, nothing is pruned, and the exit code is 1.
+# best effort, nothing is pruned, and the exit code is 1. A recovery marker
+# under the install root forces the next run to reinstall through Herdr, whose
+# plugin still uses the failed upgrade. Success clears the marker.
 #
 # HERDR_BIN_PATH overrides `herdr`. MULTIVERSE_INSTALL_ROOT overrides the
 # github-installations directory (default
@@ -372,6 +374,8 @@ roll_back() {
     if [ "$previous" -ef "$2" ]; then
         die "cannot roll back: the previous target is the new install; $kept"
     fi
+    # Restoring the link does not restore Herdr's installed plugin.
+    : > "$INSTALL_ROOT/.install-local-recovery"
     swap_link "$3" || die "rollback failed: could not re-point $LINK at $3"
     if ! "$LINK" timer refresh; then
         printf 'install-local: timer refresh also failed on the restored link\n' >&2
@@ -426,7 +430,7 @@ prune_old() {
 
 wait_for_sweep
 
-if link_is_requested; then
+if [ ! -e "$INSTALL_ROOT/.install-local-recovery" ] && link_is_requested; then
     if [ "$DRY_RUN" -eq 1 ]; then
         printf 'would no-op: already at %s -> %s\n' "$VERSION" "$LINK"
     fi
@@ -435,10 +439,11 @@ if link_is_requested; then
 fi
 
 # Skip herdr only when the newest install is VERSION. An older kept copy is not
-# enough: herdr itself would keep running the newer install.
+# enough: herdr itself would keep running the newer install. A failed refresh
+# that restored the link also requires reinstalling, regardless of mtime.
 need_install=1
 newest=$(find_newest || true)
-if [ -n "$newest" ] && is_requested "$newest"; then
+if [ ! -e "$INSTALL_ROOT/.install-local-recovery" ] && [ -n "$newest" ] && is_requested "$newest"; then
     need_install=0
 fi
 
@@ -490,6 +495,7 @@ if [ "$refresh_status" -ne 0 ]; then
 fi
 
 prune_old "$previous_target"
+rm -f "$INSTALL_ROOT/.install-local-recovery"
 
 printf 'installed %s -> %s\n' "$VERSION" "$LINK"
 exit 0
