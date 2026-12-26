@@ -37,7 +37,8 @@ messages. Keep its command and deny list outside the repository.
    the workspace and internal dependency versions in `Cargo.toml`, matching
    `Cargo.lock` entries, and `herdr-plugin.toml`. Update the README version
    and move `[Unreleased]` into a dated changelog section. Commit on `main`
-   as `release: vX.Y.Z` and run the required checks for that commit.
+   as `release: vX.Y.Z` and run the [full suite gate](#full-suite-gate)
+   for that commit on the configured build host.
 2. Push the release commit through the installed hook:
 
    ```sh
@@ -53,10 +54,12 @@ messages. Keep its command and deny list outside the repository.
 
    The tag push starts the Release workflow in `.github/workflows/release.yml`.
    It checks versions, builds the platform archives, and publishes the
-   GitHub Release. Wait for publication before installing from the tag.
+   GitHub Release with its platform archives and `SHA256SUMS`. Wait for
+   the Release workflow to succeed before installing from the tag.
 
-4. After publication, install that tag on the operator Mac with one
-   idempotent command (see [Post-release local install](#post-release-local-install)):
+4. After Release succeeds, the Nexus installs that tag on the operator Mac
+   with one idempotent command (see
+   [Post-release local install](#post-release-local-install)):
 
    ```sh
    sh scripts/release/install-local.sh --link <symlink> vX.Y.Z
@@ -65,6 +68,55 @@ messages. Keep its command and deny list outside the repository.
 The release commit and tag belong to this repository. The separate public
 checkout and `v<version>-source` marker are retired. Preserve the history
 rooted at the cutover root on every later push.
+
+## Full suite gate
+
+`scripts/gate.sh` is the committed build-host gate. From the checkout of
+the commit being released on that host, use the configured heavy queue:
+
+```sh
+multiverse heavy run --pool local -- sh scripts/gate.sh
+```
+
+For remote admission, the operator's SSH command uses the configured
+`MULTIVERSE_HEAVY_HOST` and invokes `sh scripts/gate.sh` in that commit's
+remote checkout. The remote command must stay in the foreground for the
+heavy slot's lifetime. Hosts and checkout paths belong in operator
+configuration or environment, outside this repository. There is no private
+copy of the gate to maintain.
+
+The gate runs the workspace build, fmt, clippy and tests; the dedicated
+`heavy_suite` integration target; conformance; rustdoc with warnings denied;
+cargo-deny; the plugin boundary checks with a required CLI; and the offline
+local-installer regressions. A failed command stops the gate with a nonzero
+exit. Run it on a host outside agent ancestry with the pinned toolchain,
+cargo-deny, and Python available. Its fixtures use fake Herdr and service
+managers; this command does not deploy or operate the real fleet.
+
+`CARGO_BUILD_JOBS` and `RUST_TEST_THREADS` default to 4 and accept 1 through
+4. `CARGO_HOME`, `RUSTUP_HOME`, `CARGO_TARGET_DIR`, and
+`CARGO_BUILD_BUILD_DIR` come from the host environment and are left intact.
+Use the host's shared toolchain and caches; the gate creates no cache
+volumes and embeds no host cache paths.
+
+Each invocation creates its own mode-0700 `mv-gate.*` child under
+`MV_GATE_FIXTURE_PARENT` (default `$HOME`). The parent must already exist
+and meet the [heavy-suite fixture location rules](../../docs/configuration.md#running-the-heavy_suite-integration-tests).
+It must be outside system temp and shared-build trees, with ancestors that
+are not group- or world-writable. The gate sets
+`MV_HEAVY_SUITE_FIXTURE_ROOT` to that child and
+`MV_REQUIRE_HEAVY_SUITE_INTEGRATION=1` for both workspace tests and the
+dedicated run, so unavailable integration cannot silently pass. It removes
+only its own child on success, failure, or HUP/INT/TERM. SIGKILL or a host
+crash can leave that child for the operator to remove. It never removes an
+inherited fixture root or a sibling run's directory.
+
+This command produces no signed receipt. The separate
+`scripts/ci/gate.sh` and `scripts/ci/verify-gate.sh` receipt contract for
+host-held signing remains in effect. GitHub CI and Release use hosted
+runners; deploying here means the Nexus runs the local installer after
+Release succeeds. The platform archives and `SHA256SUMS` are the release
+artifacts; there is no image or self-hosted Actions deployment job.
 
 ## Post-release local install
 
@@ -87,22 +139,35 @@ The script:
 2. Runs `herdr plugin install BamBam4275-ORG/herdr-multiverse --ref vX.Y.Z --yes`,
    retrying up to 3 attempts on transient git fetch errors (for example
    `invalid index-pack output`).
-3. Selects the newest
+3. Selects a
    `$HOME/.config/herdr/plugins/github-installations/multiverse-*/*/checkout/bin/multiverse`
-   by mtime (`MULTIVERSE_INSTALL_ROOT` overrides that github-installations
-   directory).
-4. Verifies that binary's `--version` reports `X.Y.Z`; otherwise it fails.
+   whose `--version` reports exactly `multiverse X.Y.Z`, preferring a newly
+   installed checkout over a kept copy. Mtime alone cannot select a rollback
+   to an older release. `MULTIVERSE_INSTALL_ROOT` overrides that
+   github-installations directory.
+4. If no binary reports the requested version, fails before changing the
+   link or pruning any install.
 5. Atomically re-points `--link` at that binary (`ln -s` to a temporary
    name in the same directory, then `mv`).
-6. Runs `<link> timer refresh`.
+6. Runs `<link> timer refresh`. On failure, restores the previous symlink
+   text when that target still exists, refreshes the old timer best effort,
+   exits 1, and prunes nothing. Without a usable previous target, it reports
+   that rollback is unavailable and leaves the new link for recovery.
 7. Deletes older install directories under the `multiverse-*` tree, keeping
    the one just installed and the previous one (rollback). It never deletes
    the current link target, and it prints each path it removes.
 8. Prints `installed X.Y.Z -> <link>` (exit 0) or a clear error (exit 1).
 
-Re-running the same version is a no-op after the version check: it does
-not call `herdr plugin install` again, and it does not rewrite the
-symlink or prune. `HERDR_BIN_PATH` overrides `herdr` (default `herdr`).
+Restoring the symlink does not restore Herdr's plugin registration. The
+installer records `.install-local-recovery` under the install root after a
+failed refresh with a usable previous target, forcing the next invocation
+to reinstall through Herdr even when the restored link already reports the
+requested version. A successful run clears that marker.
+
+Re-running the same version without a recovery marker is a no-op after the
+version check: it does not call `herdr plugin install` again, and it does
+not rewrite the symlink or prune. `HERDR_BIN_PATH` overrides `herdr`
+(default `herdr`).
 POSIX sh only. Offline regressions: `python3 -B scripts/release/test_install_local.py`.
 
 ## Host-held release signing

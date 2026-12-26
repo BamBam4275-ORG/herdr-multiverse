@@ -204,7 +204,7 @@ fn refuse_empty_question(request: &Request) -> Result<(), Failure> {
 /// or `None` for anything that keeps this from seating a real council:
 /// the path does not resolve to a configured project, or that project has
 /// no council pool, or a pool entry names an account that is not
-/// configured. The no-`--yes` gate falls back to the generic refusal for
+/// configured, or the project is blocked by its own roster. The no-`--yes` gate falls back to the generic refusal for
 /// every one of those, rather than surfacing a config error of its own —
 /// deciding "needs configuration" is `multiverse doctor`/the real
 /// `--yes` path's job, not this preview's.
@@ -216,6 +216,9 @@ fn seat_council<'a>(config: &'a Config, request: &Request) -> Option<(PathBuf, V
             .as_deref()
             == Some(project_path.as_path())
     })?;
+    if config.blocked_projects.contains_key(&project.name) {
+        return None;
+    }
     let pool_names = project.chains.get(&Role::Council)?;
     if pool_names.is_empty() {
         return None;
@@ -878,6 +881,11 @@ impl RealEngine {
         let project_name = project_name.to_string();
         if let Some(reason) = mv_state::halt::project_halt_refusal(&config_dir, &project_name) {
             return Err(EngineError::NeedsConfig(reason));
+        }
+        // The same gate `commands::dispatch` applies: this project's chains
+        // lack its unread roster overrides, so no council is seated on them.
+        if let Some(refusal) = config.blocked_project_refusal(&project_name) {
+            return Err(EngineError::ProjectResolution(refusal));
         }
 
         let project = &config.projects[&project_name];

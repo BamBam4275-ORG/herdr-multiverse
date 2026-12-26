@@ -35,9 +35,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use toml_edit::{DocumentMut, Item, Table};
+use mv_core::lock::LockGuard;
+use toml_edit::{DocumentMut, Item, Table, TableLike};
 
-use crate::codex_trust::{lock_trust_store, trusted_paths, TrustStore};
+use crate::codex_trust::{lock_trust_store, remove_lane_entry, trusted_paths, TrustStore};
 
 /// Everything that can go wrong persisting Grok folder trust.
 #[derive(Debug, thiserror::Error)]
@@ -79,24 +80,18 @@ const STORE_FILENAME: &str = "trusted_folders.toml";
 /// user. Linked stores retain their ordinary permission bits. Locks the seat's
 /// `trusted_folders.toml.lock` first, then the canonical `<target>.lock`
 /// sidecar, so aliases serialize and both possible Grok lock paths are held.
+///
+/// Returns whether either path had no entry before and was given one, so a
+/// caller can take back only what it added.
 pub fn ensure_grok_trusted(
     grok_home: &Path,
     worktree: &Path,
     project_root: &Path,
-) -> Result<(), GrokTrustError> {
+) -> Result<bool, GrokTrustError> {
     fs::create_dir_all(grok_home)?;
     let store = TrustStore::resolve(grok_home, STORE_FILENAME)?;
     let store_path = &store.path;
-    let mut lock_path = store_path.as_os_str().to_os_string();
-    lock_path.push(".lock");
-    let lock_path = PathBuf::from(lock_path);
-
-    let seat_lock_path = fs::canonicalize(grok_home)?.join("trusted_folders.toml.lock");
-    // Always lock the seat path first, then the canonical target. This
-    // excludes Grok whether it locks the seat path or resolves the link,
-    // while aliases across seats serialize on the target lock.
-    let _seat_guard = lock_trust_store(&seat_lock_path, "grok-trust")?;
-    let _guard = lock_trust_store(&lock_path, "grok-trust")?;
+    let _guards = lock_store(grok_home, store_path)?;
 
     let paths = trusted_paths(project_root, worktree)?;
 
@@ -121,6 +116,7 @@ pub fn ensure_grok_trusted(
         .map_or(0, |elapsed| elapsed.as_secs());
     let decided_at = i64::try_from(decided_at).unwrap_or(i64::MAX);
     let mut changed = false;
+    let mut created = false;
     for path in &paths {
         let key = path.to_string_lossy().into_owned();
         match folders.get_mut(&key) {
@@ -148,16 +144,52 @@ pub fn ensure_grok_trusted(
                 table.insert("decided_at", Item::Value(decided_at.into()));
                 folders.insert(&key, Item::Table(table));
                 changed = true;
+                created = true;
             }
         }
     }
 
     if !changed {
-        return Ok(());
+        return Ok(false);
     }
 
     mv_core::atomic::write_atomic_with_mode(store_path, doc.to_string().as_bytes(), mode)?;
+    Ok(created)
+}
+
+/// Remove the entry [`ensure_grok_trusted`] added for `lane`, a canonical
+/// path whose worktree this dispatch created and is now taking back.
+pub(crate) fn forget_grok_lane(grok_home: &Path, lane: &Path) -> Result<(), GrokTrustError> {
+    let store = TrustStore::resolve(grok_home, STORE_FILENAME)?;
+    let store_path = &store.path;
+    let _guards = lock_store(grok_home, store_path)?;
+    let (text, mode) = store.read()?;
+    let mut doc: DocumentMut = text.parse().map_err(|source| GrokTrustError::Parse {
+        path: store_path.clone(),
+        source,
+    })?;
+    let ours = |entry: &dyn TableLike| {
+        entry.len() == 2
+            && entry.contains_key("decided_at")
+            && entry.get("trusted").and_then(Item::as_bool) == Some(true)
+    };
+    if remove_lane_entry(&mut doc, "folders", lane, ours) {
+        mv_core::atomic::write_atomic_with_mode(store_path, doc.to_string().as_bytes(), mode)?;
+    }
     Ok(())
+}
+
+/// Always lock the seat path first, then the canonical target. This excludes
+/// Grok whether it locks the seat path or resolves the link, while aliases
+/// across seats serialize on the target lock.
+fn lock_store(grok_home: &Path, store_path: &Path) -> Result<[LockGuard; 2], GrokTrustError> {
+    let mut lock_path = store_path.as_os_str().to_os_string();
+    lock_path.push(".lock");
+    let lock_path = PathBuf::from(lock_path);
+    let seat_lock_path = fs::canonicalize(grok_home)?.join("trusted_folders.toml.lock");
+    let seat = lock_trust_store(&seat_lock_path, "grok-trust")?;
+    let target = lock_trust_store(&lock_path, "grok-trust")?;
+    Ok([target, seat])
 }
 
 #[cfg(test)]
@@ -238,6 +270,21 @@ mod tests {
         let second = fs::read(home.path().join(STORE_FILENAME)).unwrap();
 
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn forgetting_a_lane_keeps_the_project_roots_entry() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let lane = tempfile::tempdir().unwrap();
+        let lane = fs::canonicalize(lane.path()).unwrap();
+        ensure_grok_trusted(home.path(), project.path(), project.path()).unwrap();
+        let (before, _) = folders(home.path());
+
+        ensure_grok_trusted(home.path(), &lane, project.path()).unwrap();
+        assert_ne!(folders(home.path()).0, before);
+        forget_grok_lane(home.path(), &lane).unwrap();
+        assert_eq!(folders(home.path()).0, before);
     }
 
     #[test]

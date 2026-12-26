@@ -29,7 +29,7 @@ Role names on Rust **write** surfaces (config keys, `--role`, help text) use the
 
 ## Command inventory
 
-Python top-level subcommands: 27. Rust top-level subcommands: 38 (`config`, `down`, `grant`, `heavy`, `import-python`, `onboard`, `queue`, `status`, `timer`, `up`, and `upgrade-prep` are Rust-only). Counts exclude clap's generated `help` command. Nested Rust-only leaves: `accounts statusline`, `activity show`, `backlog retitle`, `config migrate`, `heavy run`, `heavy status`, `heavy suite`, `heavy suite-rule`, `heavy suite-serve`, `heavy suite-service install`, `heavy suite-service uninstall`, `heavy suite-service status`, `projects rename`, `queue list`, `queue cancel`, `timer install`, `timer status`, `timer refresh`, and `timer uninstall`.
+Python top-level subcommands: 27. Rust top-level subcommands: 39 (`config`, `down`, `grant`, `heavy`, `import-python`, `onboard`, `pickers`, `queue`, `status`, `timer`, `up`, and `upgrade-prep` are Rust-only). Counts exclude clap's generated `help` command. Nested Rust-only leaves: `accounts statusline`, `activity show`, `backlog retitle`, `config migrate`, `heavy run`, `heavy status`, `heavy suite`, `heavy suite-rule`, `heavy suite-serve`, `heavy suite-service install`, `heavy suite-service uninstall`, `heavy suite-service status`, `projects rename`, `queue list`, `queue cancel`, `timer install`, `timer status`, `timer refresh`, and `timer uninstall`.
 
 | Command | Python | Rust |
 |---|---|---|
@@ -92,6 +92,7 @@ Python top-level subcommands: 27. Rust top-level subcommands: 38 (`config`, `dow
 | `new` | yes | yes |
 | `notify` | yes | yes |
 | `onboard` | — | yes (Rust-only) |
+| `pickers` | — | yes (Rust-only) |
 | `presence` | yes | yes |
 | `projects` | yes | yes |
 | `projects rename` | — | yes (Rust-only) |
@@ -1095,7 +1096,7 @@ Rust about: Inspect or update project tasks
 | `--no-reconcile` | flag | flag |  |
 | `--read-only` | flag | flag |  |
 | `--reason` | TEXT | TEXT |  |
-| `--reclaimable` | flag | flag | Rust adds one skip (card `20261122-b-4ad223`): a recorded Claude lane whose pane footer still shows a running shell, or whose pane text cannot be read, prints `kept … waiting-on-shell` (or the unreadable reason) and is never closed. The pre-dispatch reclaim applies the same skip. |
+| `--reclaimable` | flag | flag | Rust adds one skip (card `20261122-b-4ad223`): a recorded Claude lane whose pane footer still shows a running shell, or whose pane text cannot be read, prints `kept … waiting-on-shell` (or the unreadable reason) and is never closed. The pre-dispatch reclaim applies the same skip. Rust also lists every failed-to-start lane whose pane is still open, with or without an agent in it (task `20261225-builder-d41830`), and keeps one that shows a vendor dialog as `needs a human: <dialog>` (task `20261225-builder-f9a816`). |
 | `--reconcile` | flag | flag |  |
 | `--revisions` | VAL | N |  |
 | `--state` | STATE | STATE |  |
@@ -1184,6 +1185,27 @@ Rust about: Halt dispatch, wrap each open Nexus hub-last, and write the upgrade-
 | `--timeout` | SECONDS, default `1800` | Seconds to wait for each project to wrap (`0` means forever) |
 | `--dry-run` | flag | Show the plan without performing the operation |
 | `--project` | repeat NAME | Project name to prepare; repeatable |
+
+### `pickers`
+
+Rust-only. Python has no matching subcommand.
+
+Rust about: List panes with an open picker; --focus jumps to one without typing into it
+
+No positionals.
+
+| Flag | Shape | Help |
+|---|---|---|
+| `--json` | flag | Emit machine-readable JSON |
+| `--focus` | N\|PANE | Focus picker N (1-based) or this pane id; never types into the pane. Conflicts with `--json`. |
+
+Read-only. One `herdr agent list`, then one `pane read --source visible` per live agent. A pane is listed when its Herdr status is `blocked` or its visible tail matches `pane_has_open_menu` / `parse_orchestrator_picker` (the `done`+menu case). Empty prints `no open pickers` and exits 0. `--focus` runs `herdr agent focus` only — never `agent prompt`, never send-keys, never dismisses the picker. `--watch` is not implemented yet.
+
+`--json` shape (stable script surface). One JSON object, alphabetical keys:
+
+```json
+{"pickers":[{"agent":"sandbox-buil-ts","options":2,"pane":"w1:p1","project":"sandbox","question":"Which fix should ship first?","status":"blocked"}]}
+```
 
 ### `workers`
 
@@ -1398,4 +1420,4 @@ fails during cleanup; a killed process cannot execute rollback.
 
 ## Registered heavy suites
 
-Rust-only opt-in: `heavy suite` accepts only the absolute canonical executable, `--config` and canonical config path, followed by `heavy suite`. It files a request in its own lane and relays sanitized output and a bounded, sanitized result message. The installed host job runs `heavy suite-serve` with no options to claim one request, validate the registered worktree and script, and run it through the remote queue. A cursor in trusted fleet state rotates selection across projects and lanes before execution, including failed or sabotaged requests. Publication errors stay with that lane and scanning continues. Worker ancestry or an incomplete ancestor walk refuses the supervisor before config or state access. `heavy suite-rule` previews an operator rule and writes only with `--install --yes`, validating via an injectable Codex executable. Dispatch leaves rules untouched. Existing `heavy run -- <cmd>` behavior and sandbox grants/denies are unchanged. `heavy suite-serve` honours `[heavy] remote_probe` and `remote_max_runtime`; lane diagnostics hide host endpoints and operator paths while preserving exit codes. See [configuration](configuration.md#registered-remote-suites-for-codex-lanes); process fixtures are in `crates/mv-cli/tests/heavy_suite.rs`.
+Rust-only opt-in: `heavy suite` accepts only the absolute canonical executable, `--config` and canonical config path, followed by `heavy suite`. It files a request in its own lane and relays sanitized output and a bounded, sanitized result message. The installed host job runs `heavy suite-serve` with no options to claim one request, validate the registered worktree and script, and run it through the remote queue. A cursor in trusted fleet state rotates selection across projects and lanes before execution, including failed or sabotaged requests. Publication errors stay with that lane and scanning continues. Worker ancestry or an incomplete ancestor walk refuses the supervisor before config or state access. `heavy suite-rule` previews an operator rule and writes only with `--install --yes`, validating via an injectable Codex executable. Dispatch leaves rules untouched. Existing `heavy run -- <cmd>` behavior and sandbox grants/denies are unchanged. `heavy suite-serve` honours `[heavy] remote_probe`, `remote_max_runtime` and `remote_max_load`; lane diagnostics hide host endpoints and operator paths while preserving exit codes. See [configuration](configuration.md#registered-remote-suites-for-codex-lanes); process fixtures are in `crates/mv-cli/tests/heavy_suite.rs`.

@@ -407,6 +407,20 @@ pub fn command() -> Command {
         .subcommand(Command::new("workers").about("List worker sessions; auto-reconciles unrecorded outcomes unless --read-only")
             .after_help("A failed or malformed Herdr `agent list` reply renders unknown (`?`) counts, never zero.")
             .arg(json()).arg(read_only()))
+        .subcommand(
+            Command::new("pickers")
+                .about("List panes with an open picker; --focus jumps to one without typing into it")
+                .after_help("Read-only. Lists Herdr-blocked panes and panes whose visible tail is an AskUserQuestion / menu footer, including done+menu. --focus N (1-based) or --focus PANE runs herdr agent focus only — it never sends keystrokes, never dismisses the picker, and never calls agent prompt. --watch is not implemented yet.")
+                .arg(json())
+                .arg(
+                    value(
+                        "focus",
+                        "N|PANE",
+                        "Focus picker N (1-based) or this pane id; never types into the pane",
+                    )
+                    .conflicts_with("json"),
+                ),
+        )
         .subcommand(queue())
         .subcommand(heavy())
         .subcommand(grant())
@@ -473,7 +487,7 @@ fn heavy() -> Command {
             .arg(value("codex-bin", "PATH", "Codex executable used for execpolicy check (default codex)")))
         .subcommand(Command::new("run")
             .about("Hold a slot until the wrapped command and its inheriting descendants exit")
-            .after_help("Use the slot for targeted checks as well as full suites. Run long waits in the background and wait for that job. Busy/timeout exits 1, usage exits 2, configuration exits 3; child exit codes pass through (signals: 128+n). Descendants that daemonize retain the slot until they exit. State must be on a local filesystem. [heavy]: local_slots=0..=8 (default 1), build_host=SSH alias, remote_slots=0..=8 (default 1), per_project_held=0..=8 (default 1), per_project_waiting=0..=8 (default 1), host_lock=absolute path (default off), default_wait=30m, local_min_free=positive 1024-based size such as 20G (default off), remote_max_runtime=positive duration such as 2h (default off), remote_probe=true|false (default false). Only the local pool honours local_min_free: below the floor a waiter keeps its FIFO position without taking a slot. With --pool remote (or --pool auto when build_host is set), the wrapper admits against the remote pool and exports MULTIVERSE_HEAVY_HOST=<alias> to the child without opening an SSH session. When remote_max_runtime is set, an admitted remote run that exceeds it is sent TERM then KILL after a 5s grace and exits 1, naming the bound and elapsed time. When remote_probe is true, the wrapper runs ssh -G <alias> (prints config, never connects) and TCP-connects to the resolved host:port with a 3s timeout before enqueueing; failure exits 1 with build_host <alias> unreachable (<host>:<port>: <error>) and takes no slot. Project caps apply separately per pool to runs from configured project roots, including lanes and Nexus runs; other working directories are uncapped. Raise caps temporarily with multiverse heavy grant <project> --slots N --for DURATION (at most 24h).")
+            .after_help("Use the slot for targeted checks as well as full suites. Run long waits in the background and wait for that job. Busy/timeout exits 1, usage exits 2, configuration exits 3; child exit codes pass through (signals: 128+n). Descendants that daemonize retain the slot until they exit. State must be on a local filesystem. [heavy]: local_slots=0..=8 (default 1), build_host=SSH alias, remote_slots=0..=8 (default 1), per_project_held=0..=8 (default 1), per_project_waiting=0..=8 (default 1), host_lock=absolute path (default off), default_wait=30m, local_min_free=positive 1024-based size such as 20G (default off), remote_max_runtime=positive duration such as 2h (default off), remote_probe=true|false (default false), remote_max_load=positive whole number such as 48 (default off). Only the local pool honours local_min_free: below the floor a waiter keeps its FIFO position without taking a slot. With --pool remote (or --pool auto when build_host is set), the wrapper admits against the remote pool and exports MULTIVERSE_HEAVY_HOST=<alias> to the child without opening an SSH session for it. When remote_max_load is set, a remote waiter whose turn it is first reads the build host's 5-minute load over a short ssh command bounded by the time left in --wait (and not started once that budget is zero); above the limit, or when the load cannot be read, it keeps its FIFO position without taking a slot and reads again every 15s until the load drops or --wait expires. When remote_max_runtime is set, an admitted remote run that exceeds it is sent TERM then KILL after a 5s grace and exits 1, naming the bound and elapsed time. When remote_probe is true, the wrapper runs ssh -G <alias> (prints config, never connects) and TCP-connects to the resolved host:port with a 3s timeout before enqueueing; failure exits 1 with build_host <alias> unreachable (<host>:<port>: <error>) and takes no slot. Project caps apply separately per pool to runs from configured project roots, including lanes and Nexus runs; other working directories are uncapped. Raise caps temporarily with multiverse heavy grant <project> --slots N --for DURATION (at most 24h).")
             .arg(value("pool", "POOL", "Pool to admit against; auto selects remote when configured").value_parser(["local", "remote", "auto"]).default_value("local"))
             .arg(value("task", "ID", "Optional task ID for status attribution"))
             .arg(value("label", "TEXT", "Short display label; redacted before storing"))
@@ -1450,6 +1464,9 @@ mod tests {
         ],
         &["directives", "show", "one", "two"],
         &["workers", "--json", "--read-only"],
+        &["pickers"],
+        &["pickers", "--json"],
+        &["pickers", "--focus", "1"],
         &["queue"],
         &["queue", "--json"],
         &["queue", "list", "--json"],
@@ -1561,6 +1578,7 @@ mod tests {
         "activity",
         "backlog",
         "workers",
+        "pickers",
         "notify",
         "inspect",
         "directives",
@@ -1706,7 +1724,7 @@ mod tests {
                 .collect::<std::collections::BTreeSet<_>>(),
             expected
         );
-        assert_eq!(expected.len(), 38);
+        assert_eq!(expected.len(), 39);
     }
 
     /// Card `20261110-b-d73da7`: council takes the same global `--config

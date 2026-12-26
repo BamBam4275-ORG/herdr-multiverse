@@ -31,6 +31,7 @@ mod lifecycle;
 mod new;
 mod notify;
 mod onboard;
+mod pickers;
 mod presence;
 mod projects;
 mod queue;
@@ -631,6 +632,7 @@ pub fn run(matches: &ArgMatches) -> Result<(), Failure> {
         "inspect" => inspect::run(args),
         "directives" => directives::run(args),
         "workers" => workers::run(args),
+        "pickers" => pickers::run(args),
         "queue" => queue::run(args),
         "grant" => grant::run(args),
         "heavy" => heavy::run(args),

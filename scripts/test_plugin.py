@@ -78,6 +78,8 @@ class PluginTests(unittest.TestCase):
         shutil.copy2(REPO / "scripts/plugin-action.sh", self.root / "scripts")
         shutil.copy2(REPO / "scripts/open-dashboard.sh", self.root / "scripts")
         shutil.copy2(REPO / "scripts/dashboard-pane.sh", self.root / "scripts")
+        shutil.copy2(REPO / "scripts/open-pickers.sh", self.root / "scripts")
+        shutil.copy2(REPO / "scripts/pickers-pane.sh", self.root / "scripts")
         shutil.copy2(REPO / "scripts/inspect-task.sh", self.root / "scripts")
         shutil.copy2(REPO / "scripts/reclaim-preview.sh", self.root / "scripts")
         shutil.copy2(REPO / "scripts/reconcile-event.sh", self.root / "scripts")
@@ -137,20 +139,35 @@ class PluginTests(unittest.TestCase):
             "multiverse-import-python": ["import-python"],
             "multiverse-inspect-task": ["tasks", "--read-only", "--for-pane", "w1:p1"],
             "dashboard": ["board", "--all", "--read-only"],
+            "pickers": ["pickers"],
         }
         entries = self.manifest["actions"] + self.manifest["panes"]
         self.assertEqual(
             {entry["id"] for entry in entries},
-            set(expected) | {"multiverse-dashboard", "multiverse-reclaim-preview"},
+            set(expected)
+            | {
+                "multiverse-dashboard",
+                "multiverse-reclaim-preview",
+                "multiverse-pickers",
+            },
         )
         dashboard = next(
             entry for entry in self.manifest["actions"] if entry["id"] == "multiverse-dashboard"
         )
         self.assertEqual(dashboard["command"], ["scripts/open-dashboard.sh"])
         self.assertEqual(dashboard["title"], "Multiverse: Open board")
+        pickers = next(
+            entry for entry in self.manifest["actions"] if entry["id"] == "multiverse-pickers"
+        )
+        self.assertEqual(pickers["command"], ["scripts/open-pickers.sh"])
+        self.assertEqual(pickers["title"], "Multiverse: Open pickers")
         self.assertEqual(dashboard["contexts"], ["global"])
         for entry in entries:
-            if entry["id"] in ("multiverse-dashboard", "multiverse-reclaim-preview"):
+            if entry["id"] in (
+                "multiverse-dashboard",
+                "multiverse-reclaim-preview",
+                "multiverse-pickers",
+            ):
                 continue
             with self.subTest(entry=entry["id"]):
                 result = self.run_entry(entry)
@@ -208,6 +225,107 @@ class PluginTests(unittest.TestCase):
             self.assertIn("config.toml", result.stderr)
             self.assertEqual(result.stdout, "shell-ready\n")
 
+    def test_pickers_prints_once_then_hands_over_to_clean_interactive_shell(self):
+        entry = next(e for e in self.manifest["panes"] if e["id"] == "pickers")
+        self.assertEqual(entry["command"], ["scripts/pickers-pane.sh"])
+        shell = self.root / "fixture-shell"
+        shell.write_text(
+            "#!/usr/bin/env python3\nimport json, os, sys\n"
+            "print(json.dumps({'shell': sys.argv[1:], 'env': dict(os.environ)}))\n"
+        )
+        shell.chmod(0o755)
+        for code in (0, 7):
+            with self.subTest(pickers_exit=code):
+                env = dict(self.env, SHELL=str(shell), FIXTURE_EXIT=str(code))
+                for key in ("MULTIVERSE_CONFIG", "MULTIVERSE_STATE_DIR",
+                            "MULTIVERSE_READ_ONLY", "MULTIVERSE_INVOCATION"):
+                    env.pop(key)
+                result = self.run_entry(entry, env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                report, prompt = map(json.loads, result.stdout.splitlines())
+                self.assertEqual(report["argv"], ["pickers"])
+                self.assertEqual(report["env"]["MULTIVERSE_READ_ONLY"], "1")
+                self.assertEqual(prompt["shell"], ["-i"])
+                for key in ("MULTIVERSE_CONFIG", "MULTIVERSE_STATE_DIR",
+                            "MULTIVERSE_READ_ONLY", "MULTIVERSE_INVOCATION"):
+                    self.assertNotIn(key, prompt["env"])
+
+    def test_pickers_shell_fallback_and_config_failure_still_leave_prompt(self):
+        entry = next(e for e in self.manifest["panes"] if e["id"] == "pickers")
+        (self.config / "config.toml").unlink()
+        for shell in (None, "/no-such-shell", str(self.config)):
+            env = dict(self.env)
+            env.pop("SHELL", None)
+            if shell is not None:
+                env["SHELL"] = shell
+            result = subprocess.run(
+                entry["command"], cwd=self.root, env=env, input="echo shell-ready\nexit 0\n",
+                text=True, capture_output=True, timeout=5, check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("config.toml", result.stderr)
+            self.assertEqual(result.stdout, "shell-ready\n")
+
+    def test_pickers_pane_focus_binds_choice_to_snapshot_pane(self):
+        # The pane prints one snapshot, then `--focus` must use that row's
+        # pane id. Passing the typed number lets a later rescan focus a
+        # different pane if pickers opened, closed, or reordered.
+        entry = next(e for e in self.manifest["panes"] if e["id"] == "pickers")
+        calls = Path(self.temp.name) / "pickers-calls.jsonl"
+        snapshot = (
+            "1  sandbox  w1:p-original  sandbox-buil-ts  2  Which fix?\n"
+            "2  sandbox  w1:p-other  sandbox-scou-ts  1  Other?\n"
+        )
+        shell = self.root / "fixture-shell"
+        shell.write_text("#!/bin/sh\nexit 0\n")
+        shell.chmod(0o755)
+        self.binary.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "with open(os.environ['PICKERS_CALLS'], 'a', encoding='utf-8') as f:\n"
+            "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            "if sys.argv[1:] == ['pickers']:\n"
+            "    sys.stdout.write(os.environ['PICKERS_SNAPSHOT'])\n"
+            "sys.exit(0)\n"
+        )
+        self.binary.chmod(0o755)
+        env = dict(
+            self.env,
+            SHELL=str(shell),
+            PICKERS_CALLS=str(calls),
+            PICKERS_SNAPSHOT=snapshot,
+        )
+        for key in ("MULTIVERSE_CONFIG", "MULTIVERSE_STATE_DIR",
+                    "MULTIVERSE_READ_ONLY", "MULTIVERSE_INVOCATION"):
+            env.pop(key)
+        master, slave = pty.openpty()
+        try:
+            proc = subprocess.Popen(
+                entry["command"],
+                cwd=self.root,
+                env=env,
+                stdin=slave,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            os.close(slave)
+            slave = -1
+            os.write(master, b"1\n")
+            stdout, stderr = proc.communicate(timeout=5)
+        finally:
+            if slave >= 0:
+                os.close(slave)
+            os.close(master)
+        self.assertEqual(proc.returncode, 0, stderr)
+        self.assertEqual(stdout, snapshot)
+        logged = [
+            json.loads(line) for line in calls.read_text().splitlines() if line
+        ]
+        self.assertEqual(logged[0], ["pickers"], logged)
+        self.assertIn(["pickers", "--focus", "w1:p-original"], logged, logged)
+        self.assertNotIn(["pickers", "--focus", "1"], logged, logged)
+
     def test_missing_config_refuses_global_fallback_before_bootstrap(self):
         (self.config / "config.toml").unlink()
         self.binary.unlink()
@@ -219,7 +337,13 @@ class PluginTests(unittest.TestCase):
         entries = [
             entry
             for entry in self.manifest["actions"] + self.manifest["panes"]
-            if entry["id"] not in ("multiverse-import-python", "multiverse-dashboard", "dashboard")
+            if entry["id"] not in (
+                "multiverse-import-python",
+                "multiverse-dashboard",
+                "dashboard",
+                "multiverse-pickers",
+                "pickers",
+            )
         ]
         for entry in entries:
             with self.subTest(entry=entry["id"]):
@@ -515,6 +639,16 @@ class PluginTests(unittest.TestCase):
             if entry["id"] == "multiverse-dashboard"
         )
 
+    def _pickers_entry(self):
+        return next(
+            entry
+            for entry in self.manifest["actions"]
+            if entry["id"] == "multiverse-pickers"
+        )
+
+    def _run_pickers(self, env=None):
+        return self.run_entry(self._pickers_entry(), env)
+
     def _pane(self, pane_id, workspace_id, label=None):
         # Field order and nested scroll/agent_session match the 0.9.5
         # `pane list` capture in fixtures/herdr/pane-list-0.9.5.json so
@@ -750,6 +884,149 @@ class PluginTests(unittest.TestCase):
         # A HERDR_BIN_PATH fake is still used while the guard is set.
         self._install_dashboard_herdr([])
         result = self._run_dashboard()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self._herdr_argv_log()[0], "pane list")
+
+    def test_pickers_opens_when_no_labeled_pane(self):
+        self._install_dashboard_herdr(
+            [
+                self._pane("w51:p1", "w51"),
+                self._pane("w52:p2", "w52", label="some other tab"),
+            ]
+        )
+        trap_dir = Path(self.temp.name) / "path-trap-pickers"
+        trap_dir.mkdir()
+        trap_log = Path(self.temp.name) / "path-trap-pickers.log"
+        trap = trap_dir / "herdr"
+        trap.write_text(
+            "#!/bin/sh\n"
+            f"printf '%s\\n' \"$*\" >> {shlex.quote(str(trap_log))}\n"
+            "echo 'path-trap herdr must not run' >&2\n"
+            "exit 96\n"
+        )
+        trap.chmod(0o755)
+        self.env["PATH"] = str(trap_dir) + os.pathsep + self.env["PATH"]
+        self.binary.unlink()
+        (self.config / "config.toml").unlink()
+        result = self._run_pickers()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("opening multiverse pickers", result.stdout)
+        lines = self._herdr_argv_log()
+        self.assertEqual(lines[0], "pane list")
+        self.assertEqual(
+            lines[1],
+            "plugin pane open --plugin multiverse --entrypoint pickers",
+        )
+        self.assertEqual(len(lines), 2)
+        self._assert_no_close_or_kill(lines)
+        self.assertFalse(trap_log.exists(), trap_log.read_text() if trap_log.exists() else "")
+
+    def test_pickers_focuses_existing_labeled_pane(self):
+        self._install_dashboard_herdr(
+            [
+                self._pane("w51:p1", "w51"),
+                self._pane(
+                    "w52:p99",
+                    "w52",
+                    label="Multiverse Pickers",
+                ),
+            ]
+        )
+        result = self._run_pickers()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("focusing w52:p99", result.stdout)
+        lines = self._herdr_argv_log()
+        self.assertEqual(lines, ["pane list", "plugin pane focus w52:p99"])
+        self._assert_no_close_or_kill(lines)
+
+    def test_pickers_prefers_current_workspace(self):
+        self._install_dashboard_herdr(
+            [
+                self._pane("w52:p99", "w52", label="Multiverse Pickers"),
+                self._pane("w99:p1", "w99", label="Multiverse Pickers"),
+            ]
+        )
+        env = self.env.copy()
+        env["HERDR_WORKSPACE_ID"] = "w99"
+        result = self._run_pickers(env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("focusing w99:p1", result.stdout)
+        self.assertEqual(
+            self._herdr_argv_log(),
+            ["pane list", "plugin pane focus w99:p1"],
+        )
+
+    def test_pickers_focuses_session_pane_when_workspace_has_none(self):
+        self._install_dashboard_herdr(
+            [self._pane("w52:p99", "w52", label="Multiverse Pickers")]
+        )
+        env = self.env.copy()
+        env["HERDR_WORKSPACE_ID"] = "w1"
+        result = self._run_pickers(env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("focusing w52:p99", result.stdout)
+        self.assertEqual(
+            self._herdr_argv_log(),
+            ["pane list", "plugin pane focus w52:p99"],
+        )
+
+    def test_pickers_parses_pretty_json_and_real_0_9_5_capture(self):
+        self._install_dashboard_herdr(
+            [self._pane("w7:p3", "w7", label="Multiverse Pickers")],
+            pretty=True,
+        )
+        result = self._run_pickers()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            self._herdr_argv_log(),
+            ["pane list", "plugin pane focus w7:p3"],
+        )
+
+        capture = json.loads((REPO / "fixtures/herdr/pane-list-0.9.5.json").read_text())
+        capture["result"]["panes"].append(
+            self._pane("w99:p1", "w99", label="Multiverse Pickers")
+        )
+        self._install_dashboard_herdr(
+            None, raw=json.dumps(capture, separators=(",", ":"))
+        )
+        env = self.env.copy()
+        env["HERDR_WORKSPACE_ID"] = "w99"
+        result = self._run_pickers(env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            self._herdr_argv_log(),
+            ["pane list", "plugin pane focus w99:p1"],
+        )
+
+    def test_pickers_falls_back_to_path_herdr_without_bin_path(self):
+        for guard in (None, "", "0", " 0 "):
+            with self.subTest(guard=guard):
+                env = self._path_herdr_env()
+                env.pop("MV_TEST_FORBID_REAL_HERDR")
+                if guard is not None:
+                    env["MV_TEST_FORBID_REAL_HERDR"] = guard
+                result = self._run_pickers(env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("opening multiverse pickers", result.stdout)
+                self.assertEqual(
+                    self._herdr_argv_log(),
+                    [
+                        "pane list",
+                        "plugin pane open --plugin multiverse --entrypoint pickers",
+                    ],
+                )
+
+    def test_pickers_refuses_bare_herdr_under_test_guard(self):
+        for guard in ("1", " 1 ", "yes"):
+            with self.subTest(guard=guard):
+                env = self._path_herdr_env()
+                env["MV_TEST_FORBID_REAL_HERDR"] = guard
+                result = self._run_pickers(env)
+                self.assertEqual(result.returncode, 3, result.stdout)
+                self.assertIn("MV_TEST_FORBID_REAL_HERDR", result.stderr)
+                self.assertEqual(self._herdr_argv_log(), [])
+        self._install_dashboard_herdr([])
+        result = self._run_pickers()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self._herdr_argv_log()[0], "pane list")
 

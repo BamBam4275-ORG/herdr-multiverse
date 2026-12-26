@@ -668,6 +668,17 @@ pub fn agent_list() -> HerdrCommand {
     )
 }
 
+/// Jump the UI to a live agent's pane. `target` is a unique live agent
+/// name or the pane id currently hosting that agent. Used by
+/// `multiverse pickers --focus`. Distinct from [`plugin_pane_focus`].
+/// Real Herdr's `pane focus` is directional (`--direction`) and takes
+/// no positional pane id.
+pub fn agent_focus(target: &str) -> HerdrCommand {
+    let mut argv = vec![herdr_binary(), "agent".into(), "focus".into()];
+    push_positionals(&mut argv, &[target]);
+    command(argv, format!("focus agent {target}"))
+}
+
 /// Block until an agent reaches one of `until`.
 ///
 /// This command alone is not a completion signal: it is satisfied by
@@ -801,6 +812,20 @@ pub fn pane_close(pane_id: &str) -> HerdrCommand {
     let mut argv = vec![herdr_binary(), "pane".into(), "close".into()];
     push_positionals(&mut argv, &[pane_id]);
     command(argv, "tear the pane down (the only way to end an agent)")
+}
+
+/// Focus a plugin-owned pane (`herdr plugin pane focus`), the same argv
+/// `scripts/open-dashboard.sh` already shells out. Does not type into the
+/// pane.
+pub fn plugin_pane_focus(pane_id: &str) -> HerdrCommand {
+    let mut argv = vec![
+        herdr_binary(),
+        "plugin".into(),
+        "pane".into(),
+        "focus".into(),
+    ];
+    push_positionals(&mut argv, &[pane_id]);
+    command(argv, format!("focus plugin pane {pane_id}"))
 }
 
 /// The `HERDR_ENV` guardrail, confirmed by the bundled skill. Prevents
@@ -962,6 +987,7 @@ mod tests {
         assert_eq!(agent_rename("t", "n").argv[0], "/custom/herdr");
         assert_eq!(agent_get("x").argv[0], "/custom/herdr");
         assert_eq!(agent_list().argv[0], "/custom/herdr");
+        assert_eq!(agent_focus("w1:p2").argv[0], "/custom/herdr");
         assert_eq!(agent_wait("x", &[], None).argv[0], "/custom/herdr");
         assert_eq!(agent_read("x", None, None).argv[0], "/custom/herdr");
         assert_eq!(pane_run("p1", "script").argv[0], "/custom/herdr");
@@ -1041,6 +1067,35 @@ mod tests {
         assert_eq!(
             pane_rename("w1:p2", "scratch-task").argv,
             ["herdr", "pane", "rename", "w1:p2", "scratch-task"]
+        );
+    }
+
+    #[test]
+    fn agent_focus_targets_the_agent_and_never_prompts() {
+        let _guard = HerdrBinPathGuard::unset();
+        assert_eq!(
+            agent_focus("w1:p2").argv,
+            ["herdr", "agent", "focus", "w1:p2"]
+        );
+        assert_eq!(
+            agent_focus("sandbox-buil-ts").argv,
+            ["herdr", "agent", "focus", "sandbox-buil-ts"]
+        );
+        assert!(!agent_focus("w1:p2")
+            .argv
+            .iter()
+            .any(|part| part.contains("prompt") || part.contains("send-keys")));
+        assert_eq!(
+            agent_focus("--help").argv,
+            ["herdr", "agent", "focus", "--", "--help"]
+        );
+        assert_eq!(
+            plugin_pane_focus("w52:p99").argv,
+            ["herdr", "plugin", "pane", "focus", "w52:p99"]
+        );
+        assert_eq!(
+            plugin_pane_focus("--help").argv,
+            ["herdr", "plugin", "pane", "focus", "--", "--help"]
         );
     }
 
