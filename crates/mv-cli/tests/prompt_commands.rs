@@ -65,7 +65,7 @@ fn s(args: &[&str]) -> Vec<String> {
 fn cases(project: &str) -> Vec<Case> {
     vec![
         Case {
-            source: "prompts/role-scout.md:35, prompts/role-builder.md:35, prompts/README.md:46",
+            source: "prompts/role-scout.md:39, prompts/role-builder.md:39, prompts/README.md:46",
             expect: "multiverse start",
             args: s(&["start"]),
         },
@@ -74,7 +74,7 @@ fn cases(project: &str) -> Vec<Case> {
             // watcher,archivist,artisan,critic,builder}.md (file-a-finding
             // boilerplate); `<title>`/the `--why` text differ only in
             // prose, never in flag shape.
-            source: "prompts/role-scout.md:56 (and 6 sibling role prompts)",
+            source: "prompts/role-scout.md:61 (and 6 sibling role prompts)",
             expect: "multiverse backlog add",
             args: s(&[
                 "backlog",
@@ -88,7 +88,7 @@ fn cases(project: &str) -> Vec<Case> {
             // Every sibling mentions `--role` as optional ("--role if you
             // know whose it is"); this case is this test's own addition
             // covering that combination, not a second literal quote.
-            source: "prompts/role-scout.md:56 (and siblings) + their `--role` addendum",
+            source: "prompts/role-scout.md:61 (and siblings) + their `--role` addendum",
             expect: "multiverse backlog add",
             args: s(&[
                 "backlog",
@@ -101,7 +101,7 @@ fn cases(project: &str) -> Vec<Case> {
             ]),
         },
         Case {
-            source: "prompts/role-scout.md:241, prompts/role-builder.md:320",
+            source: "prompts/role-scout.md:246, prompts/role-builder.md:325",
             expect: "multiverse notify",
             args: s(&["notify"]),
         },
@@ -291,17 +291,17 @@ fn cases(project: &str) -> Vec<Case> {
         Case {
             // "`multiverse scratch open|read|close`" names three
             // subcommands with alternation notation; tested separately.
-            source: "prompts/role-artisan.md:126, prompts/role-builder.md:150 (open)",
+            source: "prompts/role-artisan.md:126, prompts/role-builder.md:155 (open)",
             expect: "multiverse scratch open|read|close",
             args: s(&["scratch", "open"]),
         },
         Case {
-            source: "prompts/role-artisan.md:126, prompts/role-builder.md:150 (read)",
+            source: "prompts/role-artisan.md:126, prompts/role-builder.md:155 (read)",
             expect: "multiverse scratch open|read|close",
             args: s(&["scratch", "read"]),
         },
         Case {
-            source: "prompts/role-artisan.md:126, prompts/role-builder.md:150 (close)",
+            source: "prompts/role-artisan.md:126, prompts/role-builder.md:155 (close)",
             expect: "multiverse scratch open|read|close",
             args: s(&["scratch", "close"]),
         },
@@ -420,6 +420,43 @@ fn parse_source(source: &str) -> Vec<(&str, Vec<usize>)> {
         rest = &after[spec_len..];
     }
     groups
+}
+
+/// Keep the command locations shifted by the Builder/Scout safety wording
+/// covered even if a stale citation is removed from a case altogether.
+#[test]
+fn builder_and_scout_command_locations_are_cited() {
+    let repo_root = support::manifest_dir().join("../..");
+    let cases = cases("placeholder-project");
+
+    for (file, command) in [
+        ("prompts/role-scout.md", "multiverse start"),
+        ("prompts/role-builder.md", "multiverse start"),
+        ("prompts/role-scout.md", "multiverse backlog add"),
+        ("prompts/role-scout.md", "multiverse notify"),
+        ("prompts/role-builder.md", "multiverse notify"),
+        (
+            "prompts/role-builder.md",
+            "multiverse scratch open|read|close",
+        ),
+    ] {
+        let text = fs::read_to_string(repo_root.join(file))
+            .unwrap_or_else(|e| panic!("cannot read {file}: {e}"));
+        let line = text
+            .lines()
+            .position(|line| line.contains(command))
+            .unwrap_or_else(|| panic!("{file} no longer contains {command:?}"))
+            + 1;
+        assert!(
+            cases.iter().any(|case| {
+                case.expect == command
+                    && parse_source(case.source)
+                        .iter()
+                        .any(|(cited_file, lines)| *cited_file == file && lines.contains(&line))
+            }),
+            "{file}:{line}: {command:?} must have a current source citation"
+        );
+    }
 }
 
 /// A `source` label is only useful as long as it still points at the
