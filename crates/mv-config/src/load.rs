@@ -2464,6 +2464,7 @@ const TOP_LEVEL_KEYS: &[&str] = &[
     "lend_interactive_to_workers",
     "max_concurrent",
     "awaiting_lease_minutes",
+    "start_screen_wait_seconds",
     "liveness_check_after_minutes",
     "dispatch_min_quota_percent",
     "dispatch_quota",
@@ -2944,6 +2945,10 @@ pub struct Config {
     pub lend_interactive_to_workers: bool,
     pub max_concurrent: u32,
     pub awaiting_lease_minutes: u32,
+    /// How much longer, once per dispatch, a start check waits for a pane
+    /// still at a folder-trust or permission screen when its wait ends.
+    /// Default 120; `0` turns that wait off.
+    pub start_screen_wait_seconds: u32,
     /// Minutes after launch before `sweep` and `workers` read a running
     /// lane's screen for a shell, a `quote>` line, an unanswered prompt or
     /// an empty pane. At least 1, default 5. Report only.
@@ -3158,6 +3163,9 @@ pub fn load_config_str(content: &str, path: &Path) -> Result<Config, ConfigError
     let awaiting_lease_minutes =
         u32_with_default(&root, "<config>", "awaiting_lease_minutes", 1, 60)
             .map_err(|e| ConfigError::at(path, e.message()))?;
+    let start_screen_wait_seconds =
+        u32_with_default(&root, "<config>", "start_screen_wait_seconds", 0, 120)
+            .map_err(|e| ConfigError::at(path, e.message()))?;
     let liveness_check_after_minutes =
         u32_with_default(&root, "<config>", "liveness_check_after_minutes", 1, 5)
             .map_err(|e| ConfigError::at(path, e.message()))?;
@@ -3268,6 +3276,7 @@ pub fn load_config_str(content: &str, path: &Path) -> Result<Config, ConfigError
         lend_interactive_to_workers,
         max_concurrent,
         awaiting_lease_minutes,
+        start_screen_wait_seconds,
         liveness_check_after_minutes,
         dispatch_min_quota_percent,
         dispatch_quota,
@@ -5659,6 +5668,20 @@ allowlist = "security/.gitleaks.toml"
     }
 
     #[test]
+    fn start_screen_wait_seconds_is_set_or_turned_off_and_never_negative() {
+        let path = Path::new("/config.toml");
+        for (text, seconds) in [("45", 45), ("0", 0)] {
+            let text = format!("start_screen_wait_seconds = {text}\n");
+            let config = load_config_str(&text, path).unwrap();
+            assert_eq!(config.start_screen_wait_seconds, seconds);
+        }
+        let error = load_config_str("start_screen_wait_seconds = -1\n", path)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("start_screen_wait_seconds"), "{error}");
+    }
+
+    #[test]
     fn liveness_check_after_minutes_is_read_and_must_be_at_least_one() {
         let config_path = Path::new("config.toml");
         let config = load_config_str("liveness_check_after_minutes = 12\n", config_path).unwrap();
@@ -5676,6 +5699,7 @@ allowlist = "security/.gitleaks.toml"
         let config = load_config_str("", &config_path).unwrap();
         assert_eq!(config.max_concurrent, 3);
         assert_eq!(config.awaiting_lease_minutes, 60);
+        assert_eq!(config.start_screen_wait_seconds, 120);
         assert_eq!(config.liveness_check_after_minutes, 5);
         assert_eq!(config.dispatch_min_quota_percent, 5);
         assert_eq!(config.quota_wrap_percent_used, 90);

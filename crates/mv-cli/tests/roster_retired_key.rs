@@ -1,6 +1,8 @@
 //! Finding A17: a retired role key in one project's `.multiverse/roster.toml`
 //! blocks that project only. `check`, `dispatch` and `board` report it there,
-//! and every other project keeps working.
+//! and every other project keeps working. Card `20261225-b-c4c71b`: `doctor`
+//! reports the block and exits 1; `start`/`up` warn, leave that Nexus
+//! unopened, and still start the healthy project.
 #[allow(dead_code)]
 mod support;
 
@@ -58,7 +60,24 @@ impl Fixture {
                 root.display()
             ));
         }
-        fs::write(config_path, config).unwrap();
+        config.push_str(&format!(
+            "\n[accounts.nexus-seat]\nkind = \"codex\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = '{codex_home}'\npool = \"codex:nexus\"\ninteractive = true\n",
+            codex_home = fixture.sandbox.root.join("codex-home").display(),
+        ));
+        fs::write(&config_path, config).unwrap();
+        fs::copy(
+            &config_path,
+            fixture
+                .sandbox
+                .root
+                .join("home/.config/multiverse/config.toml"),
+        )
+        .unwrap();
+        let gitconfig = fixture.sandbox.root.join("home/.gitconfig");
+        let mut gitconfig_text = fs::read_to_string(&gitconfig).unwrap();
+        gitconfig_text
+            .push_str("[user]\nname = Integration Test\nemail = integration@example.invalid\n");
+        fs::write(gitconfig, gitconfig_text).unwrap();
         fixture
     }
 
@@ -86,6 +105,24 @@ fn write_roster(project: &Path, role: &str) {
         format!("[chains]\n{role} = [\"test-seat\"]\n"),
     )
     .unwrap();
+}
+
+fn workspace_is_open(sandbox: &Sandbox, label: &str) -> bool {
+    let workspaces = stdout(&sandbox.herdr(&["workspace", "list"]));
+    let workspaces: serde_json::Value = serde_json::from_str(&workspaces).unwrap();
+    workspaces["result"]["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|w| w["label"] == label)
+}
+
+fn assert_skipped_blocked(text: &str) {
+    assert!(text.contains("skipped"), "{text}");
+    assert!(text.contains("project \"alpha\" is blocked: "), "{text}");
+    assert!(text.contains(RETIRED), "{text}");
+    assert!(text.contains("run: multiverse config migrate"), "{text}");
+    assert!(!text.contains("project \"bravo\" is blocked"), "{text}");
 }
 
 #[test]
@@ -167,4 +204,61 @@ fn board_names_the_blocked_project_and_still_renders_the_fleet() {
     }
     let text = board("bravo");
     assert!(!text.contains("retired role key"), "{text}");
+}
+
+#[test]
+fn doctor_reports_the_blocked_project_and_exits_nonzero() {
+    let fixture = Fixture::new();
+    let output = fixture.sandbox.cli(&["doctor"]);
+    assert_code(&output, 1);
+    let text = stdout(&output);
+    assert!(text.contains("project \"alpha\" is blocked: "), "{text}");
+    assert!(text.contains(RETIRED), "{text}");
+    assert!(text.contains("run: multiverse config migrate"), "{text}");
+    assert!(!text.contains("project \"bravo\" is blocked"), "{text}");
+    assert!(
+        !text.contains("\u{2717} config parses"),
+        "fleet config still parses: {text}"
+    );
+
+    write_roster(&fixture.project("alpha"), "builder");
+    let output = fixture.sandbox.cli(&["doctor"]);
+    assert_code(&output, 0);
+    assert!(
+        !stdout(&output).contains("is blocked"),
+        "{}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn start_warns_skips_blocked_and_starts_the_healthy_one() {
+    let fixture = Fixture::new();
+    let output = fixture.sandbox.cli(&["start", "alpha", "bravo"]);
+    assert_code(&output, 0);
+    assert_skipped_blocked(&stdout(&output));
+    assert!(
+        !workspace_is_open(&fixture.sandbox, "alpha"),
+        "blocked alpha must not open a Nexus"
+    );
+    assert!(
+        workspace_is_open(&fixture.sandbox, "bravo"),
+        "healthy bravo must still start"
+    );
+}
+
+#[test]
+fn up_warns_skips_blocked_and_starts_the_healthy_one() {
+    let fixture = Fixture::new();
+    let output = fixture.sandbox.cli(&["up", "alpha", "bravo"]);
+    assert_code(&output, 0);
+    assert_skipped_blocked(&stdout(&output));
+    assert!(
+        !workspace_is_open(&fixture.sandbox, "alpha"),
+        "blocked alpha must not open a Nexus"
+    );
+    assert!(
+        workspace_is_open(&fixture.sandbox, "bravo"),
+        "healthy bravo must still start"
+    );
 }

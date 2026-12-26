@@ -98,6 +98,12 @@ pub const CODEX_RETRY_COOLDOWN: time::Duration = time::Duration::minutes(5);
 /// `None`. Both search only [`live_banner_region`], reusing
 /// [`crate::blocking_prompt`]'s own anchors so the two modules can never
 /// disagree about where a live dialog sits or what counts as "exhausted".
+///
+/// The usage-limit banner does not name which window ran out, so this
+/// records [`BreakerKind::Rolling`] as the no-gauge default.
+/// [`crate::breaker::trip`] overlays [`BreakerKind::Weekly`] when a fresh
+/// weekly gauge window reads 0%, so a healthy 5-hour reading cannot close
+/// that fence.
 fn classify_codex(text: &str, now: Option<OffsetDateTime>) -> Option<Verdict> {
     let region = live_banner_region(text);
     if codex_exhausted_re().is_match(&region) {

@@ -464,7 +464,7 @@ On unreadable grant state (corrupt JSON, unsupported schema version, or I/O erro
 | `projects[].borrowed_critics` | Dispatch records that used the explicit cross-vendor Critic exception (`borrow_critic = true`), each `{ "task": "<id>", "borrowed_critic": true }`; `[]` when none, `null` for unreadable history |
 | `projects[].seat_lanes` | The project's open worker lanes on each capped or pinned seat (`used`) against its own cap (`cap`, `null` when only pinned); `[]` when it has neither; `null` when the project's path is a placeholder or its history is unreadable |
 
-Project lane counts come from the project's routing log, the same count dispatch enforces: unrecorded worker tasks with no status file. They are not Herdr facts, so `producer.herdr_ok: false` does not null them.
+Project lane counts come from the project's routing log, the same count dispatch enforces: unrecorded worker tasks with no status file, plus those with one that Herdr still shows working or whose `done` worktree is not known clean. When Herdr cannot be asked (`producer.herdr_ok: false`), they count only tasks with no status file and are not nulled.
 
 ## 4d. GitHub freshness
 

@@ -78,6 +78,27 @@ fn config_load_error_message(message: String) -> String {
     }
 }
 
+/// Drop blocked projects from `wanted` and print a skip line for each.
+/// Returns whether any were dropped.
+fn skip_blocked_wanted(config: &Config, wanted: &mut Vec<String>) -> bool {
+    let blocked: Vec<String> = wanted
+        .iter()
+        .filter(|name| config.blocked_projects.contains_key(*name))
+        .cloned()
+        .collect();
+    if blocked.is_empty() {
+        return false;
+    }
+    wanted.retain(|name| !config.blocked_projects.contains_key(name));
+    for name in &blocked {
+        if let Some(refusal) = config.blocked_project_refusal(name) {
+            println!("  {name:<20} skipped — {refusal}");
+            println!("{MIGRATE_FIX_LINE}");
+        }
+    }
+    true
+}
+
 const HERDR_TIMEOUT: Duration = Duration::from_secs(30);
 
 const UNKNOWN_CWD_HINT: &str = "hint: run `multiverse start` from inside a registered project \
@@ -2037,40 +2058,40 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
         None
     };
 
-    let (wanted, focus_existing): (Vec<String>, bool) = if let Some(project_name) = bare_cwd_project
-    {
-        (vec![project_name], true)
-    } else if all {
-        let mut names: Vec<String> = config.projects.keys().cloned().collect();
-        names.sort();
-        // A project with `autostart = false` is skipped only here — naming
-        // it on the command line still starts it, same as any other
-        // project (the `else` branch below never consults this field).
-        let names = names
-            .into_iter()
-            .filter(|name| {
-                let keep = config.projects[name].autostart;
-                if !keep {
-                    println!("  {name:<20} skipped — autostart = false");
-                }
-                keep
-            })
-            .collect();
-        (names, false)
-    } else {
-        // Dedupe, preserving the first occurrence's position: `fleet` below is
-        // a single snapshot taken once, before the per-project loop, and
-        // never updated as the loop opens workspaces. A name repeated in
-        // `requested` (a typo, a shell glob expanding to a repeat) would
-        // otherwise see that same stale "not open" snapshot twice and open
-        // two competing workspaces for one project.
-        let mut seen = std::collections::HashSet::new();
-        let names = requested
-            .into_iter()
-            .filter(|name| seen.insert(name.clone()))
-            .collect();
-        (names, false)
-    };
+    let (mut wanted, focus_existing): (Vec<String>, bool) =
+        if let Some(project_name) = bare_cwd_project {
+            (vec![project_name], true)
+        } else if all {
+            let mut names: Vec<String> = config.projects.keys().cloned().collect();
+            names.sort();
+            // A project with `autostart = false` is skipped only here — naming
+            // it on the command line still starts it, same as any other
+            // project (the `else` branch below never consults this field).
+            let names = names
+                .into_iter()
+                .filter(|name| {
+                    let keep = config.projects[name].autostart;
+                    if !keep {
+                        println!("  {name:<20} skipped — autostart = false");
+                    }
+                    keep
+                })
+                .collect();
+            (names, false)
+        } else {
+            // Dedupe, preserving the first occurrence's position: `fleet` below is
+            // a single snapshot taken once, before the per-project loop, and
+            // never updated as the loop opens workspaces. A name repeated in
+            // `requested` (a typo, a shell glob expanding to a repeat) would
+            // otherwise see that same stale "not open" snapshot twice and open
+            // two competing workspaces for one project.
+            let mut seen = std::collections::HashSet::new();
+            let names = requested
+                .into_iter()
+                .filter(|name| seen.insert(name.clone()))
+                .collect();
+            (names, false)
+        };
     let unknown: Vec<&String> = wanted
         .iter()
         .filter(|name| !config.projects.contains_key(*name))
@@ -2099,6 +2120,13 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
         return Err(Failure::Reported(NEEDS_CONFIG));
     }
 
+    // Finding A17 follow-up: a retired roster key blocks only that
+    // project; skip its Nexus here for both named projects and `--all`.
+    let skipped_blocked = skip_blocked_wanted(&config, &mut wanted);
+    if wanted.is_empty() && skipped_blocked {
+        return Ok(());
+    }
+
     // Card `20261207-b-be6aa4`: each project's Nexus seat is its `seat`
     // pin, else the interactive account ([`Config::nexus_account`]).
     let any_nexus = wanted
@@ -2116,7 +2144,7 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
         Failure::Reported(ERROR)
     })?;
 
-    if focus_existing {
+    if focus_existing && !wanted.is_empty() {
         let name = &wanted[0];
         let project = &config.projects[name];
         if let Some(path) = project_path(project) {

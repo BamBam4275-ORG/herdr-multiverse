@@ -84,6 +84,8 @@ intended fleet-wide schema:
 
 - Top-level knobs: `max_concurrent` (integer >= 1, default `3`),
   `awaiting_lease_minutes` (integer >= 1, default `60`),
+  `start_screen_wait_seconds` (integer >= 0, default `120`; see
+  [Start screens](#start-screens)),
   `liveness_check_after_minutes` (integer >= 1, default `5`; see
   [Lane screen check](#lane-screen-check)),
   `dispatch_min_quota_percent` (integer 0–100, default `5`),
@@ -1002,8 +1004,19 @@ other seat. `--wait-for-seat` waits for that same seat instead. An unpinned
 project with `seat_caps` falls through its chain past a seat at its project
 cap, the same way it already does for a seat at its `accounts limit`.
 
-Project lanes are counted from the project's routing log: unrecorded worker
-tasks with no status file yet. A Nexus never takes a lane.
+Project lanes (`max_lanes` and `seat_caps`) are counted from the project's
+routing log: unrecorded worker tasks with no status file yet, plus those that
+wrote `done`, `blocked` or `failed` but have not settled. Such a lane keeps
+its place while its agent is still working, or while a writing role's `done`
+worktree has uncommitted changes or cannot be read. It gives the place up once
+that ends, or once its pane is gone and its startup grace has passed. This
+second part needs a live Herdr listing: planning a dispatch or a council does
+not ask for one, so final admission can refuse a lane that planning allowed.
+If final admission asks Herdr and gets no usable answer, every unrecorded lane
+keeps its place, finished or not. `multiverse tasks <project> --reconcile`
+records finished lanes without Herdr and so frees them; commit or discard a
+`done` lane's uncommitted changes first. Everywhere else, without a listing,
+only tasks with no status file count. A Nexus never takes a lane.
 Account cap counts use the same fleet snapshot in `accounts`, dispatch,
 council, `check`, and board account cards. They count routed workers reported
 `working` or `blocked`, plus unrecorded workers within their account's startup
@@ -2317,11 +2330,16 @@ While a project is blocked, none of its roster is applied, and:
   ``<name>: blocked: roster.toml: retired role key "<key>"; run `multiverse check` ``.
 - `worktrees --merge` and `worktrees --prune` refuse that project, because
   they read the same file for `[lane_setup] regenerable`.
+- `doctor` still reports that the fleet config parses, then names each
+  blocked project and exits 1.
+- `start` and `up` print a skip line for that project (with the migrate
+  command) and leave its Nexus unopened; other requested projects still
+  start. Naming the blocked project explicitly still skips it.
 
-`doctor` and `start` do not check for this. Run `multiverse config migrate`
-to fix it (see [Migrations](#migrations)). Every other roster error,
-such as malformed TOML, an unknown table or role, an empty chain or an
-unknown account, still refuses the whole config.
+Run `multiverse config migrate` to fix it (see [Migrations](#migrations)).
+Every other roster error, such as malformed TOML, an unknown table or
+role, an empty chain or an unknown account, still refuses the whole
+config.
 
 `config.toml`'s own `[accounts.<name>]` / `[roles.<key>]` split (above)
 is what lets two roles safely share or avoid sharing the same
@@ -2900,6 +2918,7 @@ root remains trusted.
 If a trust dialog shows up anyway (a seat not configured as above, or a
 Claude "Do you trust the files in this folder?"), the dispatch never
 answers it. It waits up to the readiness budget for someone to clear it,
+plus the one extra wait described under [Start screens](#start-screens),
 then delivers the brief. If the dialog swallowed a brief that had
 already been typed, the brief is sent again once. If the dialog is still
 up when the wait ends, the pane is kept, the task is **not** recorded
@@ -3084,6 +3103,54 @@ multiplier is the 1-minute load average divided by the CPU count
 above 1.0 and capped at 3.0, so each budget is at most 360 s. The poll
 interval does not change. If the load cannot be read, the budgets stay
 at 120 s (`Timing::for_host` in `crates/mv-engine/src/runner.rs`).
+
+### Start screens
+
+A new agent that stops at a folder-trust screen or a permission prompt is
+one answer away from running, so the start check counts it as still
+starting. If the screen is still up when the start wait ends, the dispatch
+prints this to stderr and waits once more, for
+`start_screen_wait_seconds` (default `120`):
+
+```text
+warning: task "<task>": waiting at permission prompt in pane <pane>; answer it there, the start check ends in 120s
+```
+
+`<screen>` is `folder-trust screen` or `permission prompt`. Answer it in that
+pane and the dispatch carries on and delivers the brief. Multiverse never
+answers or dismisses the screen. If it is still up after the extra wait, the
+dispatch ends as it would have without it: a permission prompt is recorded
+`failed-to-start`, a trust screen is left awaiting, and the pane text
+with the screen in it is in the evidence file. See
+[Vendor folder trust](#vendor-folder-trust) for both.
+
+These screens are recognised:
+
+| Vendor | Folder trust | Permission prompt |
+|---|---|---|
+| Claude | `Yes, I trust this folder`, `Do you trust the files in this folder?` | `Do you want to proceed?`, `Do you want to create …`, `Do you want to make this edit …`, `Do you want to allow this connection?` |
+| Codex | `Trust this folder?`, `Do you trust the contents of this directory?` | `Would you like to run the following command?`, `… make the following edits?`, `… grant these permissions?`, `Do you want to approve network access to …` |
+| Grok | `Do you trust the contents of this directory?` | the tool-approval option list (`Yes, proceed` / `No, reject`) |
+
+A permission question counts only when numbered options show with it. Any
+other dialog, such as a billing, update or model-switch notice, still fails
+the start at once.
+
+The extra time is bounded:
+
+- The extension is given once per dispatch, even if the agent is retried in
+  a fresh pane, and is not stretched by host load.
+- A start check that times out is first looked at once more, one 2 s poll
+  later. A timed-out check therefore ends at most 2 s plus
+  `start_screen_wait_seconds` (122 s by default) after its own wait, plus
+  the time the Herdr calls take.
+- A permission prompt used to fail the start as soon as it was seen. It now
+  also gets the rest of the readiness budget before the extension.
+- `council` releases the fleet lock before starting its seats, so a seat
+  can use its one extension during launch or the readiness check.
+
+`start_screen_wait_seconds = 0` turns all of this off, and a permission
+prompt fails the start as soon as it is seen.
 
 ## Redaction
 
