@@ -885,6 +885,15 @@ pub struct LiveAgentStatus {
     pub status: Option<AgentState>,
 }
 
+/// One pane Herdr has open, whether or not an agent is in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenPane {
+    /// The Herdr pane id.
+    pub pane_id: String,
+    /// The pane's label, which ends in the task id for a dispatched pane.
+    pub label: Option<String>,
+}
+
 /// What [`AgentPanes::confirm_live`] found when asked, right now, whether
 /// one specific name is still live in one specific pane.
 ///
@@ -1020,6 +1029,21 @@ pub trait AgentPanes {
         None
     }
 
+    /// Visible text of `pane_id` whether or not Herdr detected an agent in
+    /// it, which [`AgentPanes::read_visible`] needs. `None` when Herdr did
+    /// not answer with the screen: that is not an empty pane.
+    fn read_pane(&mut self, pane_id: &str) -> Option<String> {
+        self.read_visible(pane_id)
+    }
+
+    /// Every pane Herdr has open, including one with no agent in it, which
+    /// [`AgentPanes::list_checked`] never names. `None` means "can't tell"
+    /// and must never be read as "no panes". The default is `None`, so a
+    /// fake that does not model panes proves nothing open or gone.
+    fn open_panes(&mut self) -> Option<Vec<OpenPane>> {
+        None
+    }
+
     /// Whether `pane_id` is still open, agent or no agent. Unlike
     /// [`AgentPanes::list_checked`] this sees a pane whose agent never came
     /// up or has exited, and unlike [`AgentPanes::pane_label`] it tells a
@@ -1138,6 +1162,11 @@ impl AgentPanes for HerdrAgents {
         }
     }
 
+    fn read_pane(&mut self, pane_id: &str) -> Option<String> {
+        let result = run::run(&argv::pane_read(pane_id, Some("visible"), None), None).ok()?;
+        result.ok().then_some(result.stdout)
+    }
+
     /// `agent get <name>` directly, rather than `agent list` plus a
     /// `pane_id` scan — the lookup is keyed by the identity that matters
     /// (`name`), with `pane_id` as confirmation rather than the other way
@@ -1183,6 +1212,28 @@ impl AgentPanes for HerdrAgents {
             return None;
         }
         pane["label"].as_str().map(str::to_owned)
+    }
+
+    fn open_panes(&mut self) -> Option<Vec<OpenPane>> {
+        let result = run::run(&argv::pane_list(None), None).ok()?;
+        if !result.ok() {
+            return None;
+        }
+        match parse_herdr_listing(&result.stdout, HerdrListing::Panes, NeedsCwd::Never) {
+            Ok(records) => Some(
+                records
+                    .into_iter()
+                    .map(|record| OpenPane {
+                        pane_id: record.pane_id,
+                        label: record.label,
+                    })
+                    .collect(),
+            ),
+            Err(reason) => {
+                eprintln!("warning: herdr pane listing unavailable: {reason}");
+                None
+            }
+        }
     }
 
     /// `pane list`, read through the same strict [`parse_herdr_listing`] as
@@ -2079,15 +2130,56 @@ fn failed_start_is_running(
     else {
         return false;
     };
-    let own_status_path = safe_lane_root(root, lane_task_id(task))
+    own_status_path(root, task).is_some_and(|path| on_its_brief(occupant, Some(&path)))
+}
+
+/// Where `task`'s own run writes its status file: the task directory, in its
+/// lane or the main checkout, that carries the run's launch id.
+fn own_status_path(root: &Path, task: &SweepTask) -> Option<PathBuf> {
+    safe_lane_root(root, lane_task_id(task))
         .and_then(|lane| status_path_under(&lane, &task.task_id))
         .into_iter()
         .chain(status_path_under(root, &task.task_id))
-        .find(|path| in_run_task_dir(path, task.launch_id.as_deref()));
-    let Some(own_status_path) = own_status_path else {
-        return false;
-    };
-    occupant.status == Some(AgentState::Working) || read_status(&own_status_path).is_some()
+        .find(|path| in_run_task_dir(path, task.launch_id.as_deref()))
+}
+
+/// Whether `occupant` is working, or its run has left a status file at
+/// `own_status` (a path whose launch id already matched the run).
+fn on_its_brief(occupant: &LiveAgentStatus, own_status: Option<&Path>) -> bool {
+    occupant.status == Some(AgentState::Working)
+        || own_status.is_some_and(|path| read_status(path).is_some())
+}
+
+/// Why the pane of a lane recorded [`FAILED_TO_START`] must stay open, or
+/// `None` when nothing Herdr lists in it (`live`) needs it. The match is the
+/// one that adopts such a lane ([`reconcile_project`]): the task's own agent
+/// name in its own pane, working or with this run's status file behind it.
+/// It errs towards keeping the pane: an agent under another name, a working
+/// agent whose launch id could not be matched, and a blocked agent, which is
+/// waiting for a human, keep it too.
+///
+/// `own_status` is the run's status path once its launch id has matched, or
+/// `None` when it did not. The caller must also have matched the pane's
+/// label to the task ([`label_names_task`]).
+pub fn failed_start_pane_in_use(
+    live: &[LiveAgentStatus],
+    pane: &str,
+    agent: &str,
+    own_status: Option<&Path>,
+) -> Option<&'static str> {
+    let occupant = live.iter().find(|current| current.pane_id == pane)?;
+    if occupant
+        .name
+        .as_deref()
+        .is_some_and(|name| !name.is_empty() && name != agent)
+    {
+        return Some("another agent is in it");
+    }
+    if on_its_brief(occupant, own_status) {
+        return Some("its agent is alive and on this task's brief");
+    }
+    (occupant.status == Some(AgentState::Blocked))
+        .then_some("needs a human: unrecognised dialog (its agent is blocked)")
 }
 
 /// Adopt every lane recorded [`FAILED_TO_START`] that is in fact running
@@ -5119,6 +5211,83 @@ pub fn reclaimable_panes(
     (reclaimable, stale)
 }
 
+/// A lane recorded [`FAILED_TO_START`] whose pane is still open.
+#[derive(Debug, Clone)]
+pub struct FailedStartPane {
+    /// The task, its role, pane and agent name.
+    pub candidate: ReclaimCandidate,
+    /// Whether Herdr lists an agent in the pane.
+    pub occupied: bool,
+    /// Why the pane must not be closed, or `None` when it can be.
+    pub keep: Option<&'static str>,
+}
+
+/// Every lane recorded [`FAILED_TO_START`] whose own pane is still open:
+/// Herdr's pane listing has it, and its label names the task. A dispatch
+/// closes such a pane itself; this finds the ones it left open, and those
+/// from before it did. [`reclaimable_panes`] cannot: it takes a pane with no
+/// agent in it for a pane that is gone.
+///
+/// `None` means Herdr could not list its panes or agents. A project with no
+/// such lane never asks.
+pub fn failed_start_panes(
+    root: &Path,
+    agents: &mut impl AgentPanes,
+) -> Option<Vec<FailedStartPane>> {
+    let mut tasks = sweep_tasks(root);
+    tasks.retain(|task| {
+        task.recorded
+            && task.outcome_state.as_deref() == Some(FAILED_TO_START)
+            && task.pane.as_deref().is_some_and(|pane| !pane.is_empty())
+    });
+    if tasks.is_empty() {
+        return Some(Vec::new());
+    }
+    let open = agents.open_panes()?;
+    let live = agents.list_checked()?;
+    let mut cache = LaneProbeCache::new();
+    let mut found = Vec::new();
+    for task in &tasks {
+        let Some(pane) = task.pane.clone() else {
+            continue;
+        };
+        if !open.iter().any(|current| {
+            current.pane_id == pane && label_names_task(current.label.as_deref(), &task.task_id)
+        }) {
+            continue;
+        }
+        let occupant = live.iter().find(|current| current.pane_id == pane);
+        let keep = failed_start_pane_in_use(
+            &live,
+            &pane,
+            task.agent.as_deref().unwrap_or(""),
+            own_status_path(root, task).as_deref(),
+        )
+        .or_else(|| {
+            let occupant = occupant?;
+            if !occupant.status.is_some_and(AgentState::is_ready_for_input) {
+                return Some("its agent is not idle or done");
+            }
+            let lane = lane_task_id(task);
+            let clean = !root.join(".multiverse/worktrees").join(lane).is_dir()
+                || cached_lane_porcelain(root, lane, &mut cache)
+                    .is_some_and(|text| without_lane_state(&text).is_empty());
+            (!clean).then_some("its lane may hold uncommitted work")
+        });
+        found.push(FailedStartPane {
+            candidate: ReclaimCandidate {
+                task_id: task.task_id.clone(),
+                role: task.role.clone(),
+                pane,
+                agent: task.agent.clone(),
+            },
+            occupied: occupant.is_some(),
+            keep,
+        });
+    }
+    Some(found)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6089,6 +6258,18 @@ mod tests {
         fn pane_label(&mut self, pane_id: &str) -> Option<String> {
             self.labels.get(pane_id).cloned()
         }
+        /// A labelled pane is open, with or without an agent in `panes`.
+        fn open_panes(&mut self) -> Option<Vec<OpenPane>> {
+            Some(
+                self.labels
+                    .iter()
+                    .map(|(pane_id, label)| OpenPane {
+                        pane_id: pane_id.clone(),
+                        label: Some(label.clone()),
+                    })
+                    .collect(),
+            )
+        }
         fn confirm_live(&mut self, pane_id: &str, name: &str) -> Option<LiveConfirmation> {
             let agent = self.panes.iter().find(|agent| {
                 agent.pane_id == pane_id && agent.name.as_deref().unwrap_or("") == name
@@ -6269,6 +6450,95 @@ mod tests {
         );
         write(&dir.path().join(".multiverse/routing.log"), &reissued);
         unchanged("a reissued agent name", dir.path(), working());
+    }
+
+    /// Task `20261225-builder-d41830`: every lane recorded failed-to-start
+    /// whose pane is still open is listed, with or without an agent in it.
+    #[test]
+    fn failed_start_panes_lists_an_open_pane_and_says_which_must_stay() {
+        let label = format!("builder seat {FAILED_START_TASK}");
+        let keep = |root: &Path, agents: &mut FakeAgents| {
+            let found = failed_start_panes(root, agents).expect("both listings answered");
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert_eq!(found[0].candidate.task_id, FAILED_START_TASK);
+            assert_eq!(found[0].candidate.pane, "w1:p1");
+            (found[0].occupied, found[0].keep)
+        };
+
+        // The lane directory is not a git checkout, so its state is unknown:
+        // that matters only while an agent is still in the pane.
+        let dir = failed_start_fixture();
+        let root = dir.path();
+        let mut empty = FakeAgents::new_idle(&[]).with_label("w1:p1", &label);
+        assert_eq!(keep(root, &mut empty), (false, None));
+        assert_eq!(
+            keep(root, &mut failed_start_agents(AgentState::Idle)),
+            (true, Some("its lane may hold uncommitted work"))
+        );
+        assert_eq!(
+            keep(root, &mut failed_start_agents(AgentState::Blocked)),
+            (
+                true,
+                Some("needs a human: unrecognised dialog (its agent is blocked)")
+            )
+        );
+        let on_brief = (true, Some("its agent is alive and on this task's brief"));
+        assert_eq!(
+            keep(root, &mut failed_start_agents(AgentState::Working)),
+            on_brief
+        );
+        let mut other =
+            FakeAgents::new_idle(&[("w1:p1", "demo-buil-cx")]).with_label("w1:p1", &label);
+        assert_eq!(
+            keep(root, &mut other),
+            (true, Some("another agent is in it"))
+        );
+
+        // An idle agent that finished this run is adopted, not closed.
+        write(&failed_start_task_dir(root).join("status"), "done\n");
+        assert_eq!(
+            keep(root, &mut failed_start_agents(AgentState::Idle)),
+            on_brief
+        );
+    }
+
+    #[test]
+    fn failed_start_panes_skips_a_gone_reused_or_adopted_pane() {
+        let dir = failed_start_fixture();
+        let root = dir.path();
+        let none = |root: &Path, agents: &mut FakeAgents| {
+            assert!(failed_start_panes(root, agents)
+                .expect("both listings answered")
+                .is_empty());
+        };
+        none(root, &mut FakeAgents::new_idle(&[]));
+        none(
+            root,
+            &mut FakeAgents::new_idle(&[]).with_label("w1:p1", "builder 20261220-builder-cccccc"),
+        );
+        assert!(
+            failed_start_panes(
+                root,
+                &mut failed_start_agents(AgentState::Idle).fail_next(1)
+            )
+            .is_none(),
+            "a failed listing is not an empty one"
+        );
+
+        // Any other outcome is `reclaimable_panes`' business.
+        let log = routing_log(root);
+        write(
+            &root.join(".multiverse/routing.log"),
+            &log.replace("state=failed-to-start", "state=lane-setup-failed"),
+        );
+        none(root, &mut failed_start_agents(AgentState::Idle));
+        write(
+            &root.join(".multiverse/routing.log"),
+            &format!(
+                "{log}2026-12-20T00:07:00+00:00\tevent=started\ttask={FAILED_START_TASK}\tpane=w1:p1\n"
+            ),
+        );
+        none(root, &mut failed_start_agents(AgentState::Working));
     }
 
     #[test]

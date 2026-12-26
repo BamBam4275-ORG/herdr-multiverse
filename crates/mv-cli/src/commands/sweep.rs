@@ -1694,7 +1694,7 @@ fn trust_redeliver_candidate(root: &Path, task: &SweepTask, live: &[LiveAgentSta
     })
 }
 
-fn trust_dialog_evidence(root: &Path, task_id: &str) -> bool {
+pub(super) fn trust_dialog_evidence(root: &Path, task_id: &str) -> bool {
     let path = root
         .join(".multiverse/evidence")
         .join(format!("{task_id}-failed-to-start.txt"));
@@ -1732,7 +1732,7 @@ fn dispatch_brief_prompt(brief: &Path) -> String {
     )
 }
 
-fn account_kind<'a>(config: Option<&'a Config>, account: Option<&str>) -> &'a str {
+pub(super) fn account_kind<'a>(config: Option<&'a Config>, account: Option<&str>) -> &'a str {
     config
         .and_then(|config| account.and_then(|name| config.accounts.get(name)))
         .map(|account| account.kind.as_str())

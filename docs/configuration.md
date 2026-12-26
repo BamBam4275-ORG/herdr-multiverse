@@ -2963,6 +2963,50 @@ up. The lane's worktree is kept, as for any failed start.
   it can be closed. SIGKILL cannot be caught: give the caller's time limit
   a grace period between its TERM and its KILL, or the pane stays open.
 
+**A failed start's dead pane is closed.** Once a dispatch is recorded
+`failed-to-start` and its screen is saved, its pane is closed if nothing in it
+can go on: a launch line cut at `quote>` or `>`, a bare shell, an empty pane,
+or an agent that never came up. The screen is in `failed-start-pane.txt` in
+the task directory, or in the evidence file above. If the dispatch opened a workspace for the pane, the workspace closes
+with it, unless another pane has been opened there since. The dispatch then
+asks Herdr whether the pane is gone and prints
+`closed failed-to-start pane <pane>, confirmed gone` with the path of the
+saved screen (`close_failed_start_pane` in `crates/mv-engine/src/runner.rs`).
+
+The pane is left open, with a warning that says why, when:
+
+- it shows a vendor dialog waiting for a human: a usage-limit prompt such as
+  `Request increase?`, a login prompt, a trust or permission dialog, or any
+  other dialog or menu dispatch recognises (`human_dialog` in
+  `crates/mv-engine/src/runner.rs`). The warning names it, as in
+  `needs a human: usage-limit prompt`. The screen is read again just before
+  the close
+- its agent is blocked, reported as `needs a human: unrecognised dialog`
+- its agent is alive and on this task's brief. This is the same match that
+  lets `tasks`, `sweep` and dispatch adopt a failed start as running: the
+  task's own agent name in its own pane, either working or with a status file
+  in the task directory that carries this run's launch id
+- another agent is in the pane, or the pane's label does not name the task
+- no screen could be saved, the outcome could not be recorded, or Herdr could
+  not list its panes or agents, or read the pane
+
+A pane on a dialog is still recorded `failed-to-start`, except one still on a
+trust dialog, which is not recorded. A failed `lane_setup` is recorded
+`lane-setup-failed`. Both of those panes stay open too. A plain limit banner
+that asks nothing is not a dialog: its pane is closed when the breaker trips.
+
+`tasks --reclaimable` lists every failed-to-start lane whose pane is still
+open, under `failed to start, pane still open:`, including lanes from before
+panes were closed this way. Each is printed as `would close`, or as `kept`
+with the reason. A pane waiting on a dialog is always `kept`, as
+`needs a human: <dialog>`, and so is one whose screen cannot be read. `--yes`
+checks each one again, closes it and prints `confirmed gone`. An agent still
+in the pane must also be idle or done, with no uncommitted work in its lane.
+An older pane with no agent in it is closed
+only this way, never by `sweep` or by the reclaim pass a dispatch runs first.
+A lane still parked on a trust dialog is listed after these, under `brief not
+sent, pane waiting on a dialog:`, and is never closed.
+
 **Breaker evidence.** When a limit banner fences a pool, or `sweep` marks
 a lane failed over a lost connection or a vendor error, the redacted pane
 text is saved as `.multiverse/evidence/<time>-<pool>+<task>+<n>.txt`
@@ -2992,7 +3036,8 @@ like this:
    a command-routed seat that Herdr never detected reuses it.
 
 If the second pane never starts either, the dispatch is recorded
-`failed-to-start` with `reason=never-started` and that pane is kept.
+`failed-to-start` with `reason=never-started`, and that pane is closed like
+any other failed start's.
 A command-routed seat that Herdr never detects (`Herdr never detected
 an agent`) is this same class: one retry in a fresh pane. A trust
 dialog or other dialog, an agent that was detected but stayed busy, a

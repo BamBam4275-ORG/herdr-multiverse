@@ -1096,7 +1096,7 @@ Rust about: Inspect or update project tasks
 | `--no-reconcile` | flag | flag |  |
 | `--read-only` | flag | flag |  |
 | `--reason` | TEXT | TEXT |  |
-| `--reclaimable` | flag | flag | Rust adds one skip (card `20261122-b-4ad223`): a recorded Claude lane whose pane footer still shows a running shell, or whose pane text cannot be read, prints `kept … waiting-on-shell` (or the unreadable reason) and is never closed. The pre-dispatch reclaim applies the same skip. |
+| `--reclaimable` | flag | flag | Rust adds one skip (card `20261122-b-4ad223`): a recorded Claude lane whose pane footer still shows a running shell, or whose pane text cannot be read, prints `kept … waiting-on-shell` (or the unreadable reason) and is never closed. The pre-dispatch reclaim applies the same skip. Rust also lists every failed-to-start lane whose pane is still open, with or without an agent in it (task `20261225-builder-d41830`), and keeps one that shows a vendor dialog as `needs a human: <dialog>` (task `20261225-builder-f9a816`). |
 | `--reconcile` | flag | flag |  |
 | `--revisions` | VAL | N |  |
 | `--state` | STATE | STATE |  |

@@ -388,12 +388,20 @@ pub trait DispatchStore {
     fn release_trial(&mut self) -> Result<(), RunnerError>;
     /// Surface best-effort cleanup failures without masking the launch error.
     fn warn(&mut self, message: &str);
+    /// Tell the operator about something that went as intended, such as a
+    /// failed start's pane closed. A store with nowhere better to put it
+    /// warns.
+    fn note(&mut self, message: &str) {
+        self.warn(message);
+    }
     /// Whether a failed dispatch should leave its pane open for a human to
     /// read — Python's `DispatchRunner.keep_pane_on_failure`, which
     /// defaults to `True` (`runner.py:2344-2346`): the screen is often the
     /// only evidence of what went wrong, and closing it is destructive.
     /// Distinct from `close_pane_when_done`, a success-only flag this crate
-    /// does not own yet.
+    /// does not own yet. A pane recorded `failed-to-start` whose screen has
+    /// been saved is closed all the same (`close_failed_start_pane`), unless
+    /// it shows a dialog waiting for a human.
     fn keep_pane_on_failure(&self) -> bool {
         true
     }
@@ -2498,6 +2506,92 @@ pub fn dialog_or_menu_reason(text: &str, kind: &str) -> Option<String> {
     }
 }
 
+/// Usage-limit wording that, asked as a question or followed by options, is a
+/// prompt [`blocking_prompt::classify_prompt`] has no exact shape for.
+const USAGE_LIMIT_NEEDLES: &[&str] = &[
+    "request increase",
+    "limit to reset",
+    "usage limit",
+    "upgrade your plan",
+    "buy more credits",
+];
+
+/// Wording only a sign-in screen shows. `tests/fixtures` has no capture of
+/// one, so this list is not checked against a real screen.
+const LOGIN_NEEDLES: &[&str] = &[
+    "select login method",
+    "sign in with chatgpt",
+    "sign in with google",
+    "log in with google",
+    "login with google",
+    "finish signing in",
+    "use the url below to sign in",
+    "paste code here if prompted",
+    "how would you like to authenticate",
+    "waiting for authentication",
+    "authentication required",
+    "enter your api key",
+    "please run /login",
+];
+
+/// Whether the last line of `text` is a shell waiting for a command, or for
+/// the rest of one that was cut (`quote>`). A lone `>` is not counted: a
+/// vendor's own input box can look the same.
+fn at_shell_prompt(text: &str) -> bool {
+    let Some(line) = text
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+    else {
+        return false;
+    };
+    let cut = line.split_once('>').is_some_and(|(open, _)| {
+        !open.trim().is_empty()
+            && open
+                .split_whitespace()
+                .all(|word| matches!(word, "quote" | "dquote" | "bquote" | "cmdsubst" | "heredoc"))
+    });
+    cut || line == "%" || line.ends_with(" %") || line.ends_with('$')
+}
+
+/// The vendor dialog `text` shows waiting for a human, named for the
+/// operator: a usage-limit, login, trust or permission prompt, or any other
+/// dialog or menu [`dialog_or_menu_reason`] knows. `None` for a dead launch
+/// pane: an empty one, a cut launch line, or a shell, even one with a dialog
+/// left above its prompt by an agent that has since exited. An empty `kind`
+/// tries every vendor.
+pub fn human_dialog(text: &str, kind: &str) -> Option<String> {
+    if at_shell_prompt(text) {
+        return None;
+    }
+    let prompt = if kind.is_empty() {
+        ["codex", "grok"]
+            .into_iter()
+            .find_map(|vendor| blocking_prompt::classify_prompt(text, vendor))
+    } else {
+        blocking_prompt::classify_prompt(text, kind)
+    };
+    if let Some(prompt) = prompt {
+        return Some(match prompt.rule.as_str() {
+            rule if rule.ends_with("_limit_reached") => "usage-limit prompt".to_owned(),
+            rule if rule.ends_with("_permission_request") => "permission dialog".to_owned(),
+            "codex_model_switch_offer" => "model-switch prompt".to_owned(),
+            "codex_cli_update_prompt" => "update prompt".to_owned(),
+            rule => format!("prompt ({rule})"),
+        });
+    }
+    let region = blocking_prompt::dialog_region(text);
+    if region_has_shaped_dialog(region, USAGE_LIMIT_NEEDLES) {
+        return Some("usage-limit prompt".to_owned());
+    }
+    let lower = region.to_lowercase();
+    if LOGIN_NEEDLES.iter().any(|needle| lower.contains(needle)) {
+        return Some("login prompt".to_owned());
+    }
+    attention_reason_for(text, kind).map(str::to_owned)
+}
+
 /// Whether `error` is a pane parked on a folder/workspace trust dialog,
 /// whichever read caught it: [`visible`]'s bare [`TRUST_DIALOG`] or
 /// [`dialog_or_menu_reason`]'s `dialog (trust dialog)`. Card
@@ -4175,6 +4269,11 @@ pub fn reserve_dispatch_at(
         owned_agent,
         owned_workspace,
         dispatched,
+        // No agent has been started, so none can have left a status file.
+        StartProgress {
+            in_lane_setup: false,
+            launch_id: None,
+        },
         attempt,
     )
 }
@@ -4198,6 +4297,10 @@ pub fn launch_reserved(
     let mut owned_pane = Some(started.pane.clone());
     let owned_agent = Some(started.launch.agent_name.clone());
     let mut owned_workspace = started.workspace.clone();
+    let progress = StartProgress {
+        in_lane_setup: false,
+        launch_id: mv_state::tasks::read_launch_id(&task_dir(&started.launch)),
+    };
     let dispatched = Some(started.launch.clone());
     let interrupt = started.interrupt.clone();
     let attempt: Result<StartedDispatch, RunnerError> = (|| {
@@ -4242,6 +4345,7 @@ pub fn launch_reserved(
         owned_agent,
         owned_workspace,
         dispatched,
+        progress,
         attempt,
     )
 }
@@ -4729,6 +4833,10 @@ pub fn prompt_dispatch(
     let mut owned_pane = Some(pane.clone());
     let owned_agent = Some(launch.agent_name.clone());
     let mut owned_workspace = workspace;
+    let mut progress = StartProgress {
+        in_lane_setup: true,
+        launch_id: mv_state::tasks::read_launch_id(&task_dir(&launch)),
+    };
     let dispatched = Some(launch.clone());
     let attempt = (|| {
         let herdr = &mut Watched {
@@ -4737,6 +4845,7 @@ pub fn prompt_dispatch(
         };
         interrupt.check()?;
         store.setup_lane(&launch)?;
+        progress.in_lane_setup = false;
         let mut pane = pane;
         let baseline_seq = match wait_ready_or_trust_cleared(
             herdr,
@@ -4794,6 +4903,7 @@ pub fn prompt_dispatch(
         owned_agent,
         owned_workspace,
         dispatched,
+        progress,
         attempt,
     );
     if settled.is_ok() {
@@ -4853,7 +4963,8 @@ fn failed_to_start_reason(error: &RunnerError) -> &'static str {
 /// not-ready timeout (Scout finding 8 on card `20261122-b-a8b112`). Written
 /// to `.multiverse/evidence/<task>-<name>.txt`: `name` is `failed-to-start`
 /// for the final failure, and something else for a pane captured before a
-/// retry replaces it.
+/// retry replaces it. Returns the file written, or `None` when it was not
+/// written or neither pane read succeeded, so it holds no screen.
 fn capture_failed_to_start_evidence(
     store: &mut impl DispatchStore,
     herdr: &mut impl Herdr,
@@ -4861,7 +4972,7 @@ fn capture_failed_to_start_evidence(
     pane: &str,
     reason: &str,
     name: &str,
-) {
+) -> Option<PathBuf> {
     let mut report = format!("reason: {reason}\n");
     match checked(herdr, argv::agent_list(), COMMAND_TIMEOUT) {
         Ok(result) => {
@@ -4888,6 +4999,7 @@ fn capture_failed_to_start_evidence(
             report.push_str(&format!("agent list entry: <unavailable: {error}>\n"));
         }
     }
+    let mut has_screen = false;
     for source in ["visible", "recent"] {
         report.push_str(&format!("\npane read ({source}):\n"));
         match checked(
@@ -4895,7 +5007,10 @@ fn capture_failed_to_start_evidence(
             argv::pane_read(pane, Some(source), None),
             COMMAND_TIMEOUT,
         ) {
-            Ok(result) => report.push_str(&result.stdout),
+            Ok(result) => {
+                has_screen = true;
+                report.push_str(&result.stdout);
+            }
             Err(error) => report.push_str(&format!("<unavailable: {error}>")),
         }
         report.push('\n');
@@ -4910,17 +5025,17 @@ fn capture_failed_to_start_evidence(
                     Ok(metadata) if metadata.is_dir() => {}
                     Ok(_) => {
                         store.warn(&format!("{} is not a real directory", path.display()));
-                        return;
+                        return None;
                     }
                     Err(error) => {
                         store.warn(&format!("could not stat {}: {error}", path.display()));
-                        return;
+                        return None;
                     }
                 }
             }
             Err(error) => {
                 store.warn(&format!("could not create {}: {error}", path.display()));
-                return;
+                return None;
             }
         }
     }
@@ -4930,7 +5045,9 @@ fn capture_failed_to_start_evidence(
         store.warn(&format!(
             "could not write failed-to-start evidence: {error}"
         ));
+        return None;
     }
+    has_screen.then_some(path)
 }
 
 const FAILED_START_PANE_FILE: &str = "failed-start-pane.txt";
@@ -4940,12 +5057,12 @@ const FAILED_START_PANE_FILE: &str = "failed-start-pane.txt";
 /// Best effort like [`capture_failed_to_start_evidence`]: failures warn via
 /// `store.warn` and never replace the dispatch error. Checks each directory
 /// component with `symlink_metadata`, writes atomically (`0600`), and scrubs
-/// secrets via [`mv_core::redact::redact_text`].
+/// secrets via [`mv_core::redact::redact_text`]. Returns the file written.
 fn write_failed_start_pane(
     store: &mut impl DispatchStore,
     launch: &PreparedLaunch,
     visible_text: &str,
-) {
+) -> Option<PathBuf> {
     let state = launch.cwd.join(".multiverse");
     let tasks = state.join("tasks");
     let directory = task_dir(launch);
@@ -4957,17 +5074,17 @@ fn write_failed_start_pane(
                     Ok(metadata) if metadata.is_dir() => {}
                     Ok(_) => {
                         store.warn(&format!("{} is not a real directory", path.display()));
-                        return;
+                        return None;
                     }
                     Err(error) => {
                         store.warn(&format!("could not stat {}: {error}", path.display()));
-                        return;
+                        return None;
                     }
                 }
             }
             Err(error) => {
                 store.warn(&format!("could not create {}: {error}", path.display()));
-                return;
+                return None;
             }
         }
     }
@@ -4977,7 +5094,223 @@ fn write_failed_start_pane(
         store.warn(&format!(
             "could not write failed-start pane capture: {error}"
         ));
+        return None;
     }
+    Some(path)
+}
+
+/// How a delivery error ends. It stops being true when
+/// [`finalize_dispatch_attempt`] closes the pane, which then rewrites it.
+const PANE_STILL_OPEN: &str = "The pane is still open; read it to see what the agent is showing.";
+
+/// What [`finalize_dispatch_attempt`] needs to know about the run to decide
+/// whether a failed start's pane can be closed.
+struct StartProgress {
+    /// Whether it ended in the configured lane setup, whose failure is
+    /// recorded `lane-setup-failed`, never `failed-to-start`.
+    in_lane_setup: bool,
+    /// The launch id in the run's task directory before its agent was
+    /// prompted, so a status file found later is known to be this run's.
+    launch_id: Option<String>,
+}
+
+/// Herdr's own listing of every open pane. `Err` when it could not be read
+/// or has a record with no pane id: neither proves a pane is gone.
+fn listed_panes(herdr: &mut impl Herdr) -> Result<Vec<Value>, RunnerError> {
+    let result = checked(herdr, argv::pane_list(None), COMMAND_TIMEOUT)?;
+    result
+        .payload
+        .as_ref()
+        .and_then(|payload| payload["result"]["panes"].as_array())
+        .filter(|panes| panes.iter().all(|pane| pane["pane_id"].is_string()))
+        .cloned()
+        .ok_or_else(|| RunnerError::Refused("herdr pane list was malformed".into()))
+}
+
+/// Herdr's live agents, as the adoption match in `mv_state::tasks` reads
+/// them. `Err` when the listing could not be read.
+fn listed_agents(
+    herdr: &mut impl Herdr,
+) -> Result<Vec<mv_state::tasks::LiveAgentStatus>, RunnerError> {
+    let result = checked(herdr, argv::agent_list(), COMMAND_TIMEOUT)?;
+    result
+        .payload
+        .as_ref()
+        .and_then(|payload| payload["result"]["agents"].as_array())
+        .and_then(|agents| {
+            agents
+                .iter()
+                .map(|agent| {
+                    Some(mv_state::tasks::LiveAgentStatus {
+                        pane_id: agent["pane_id"].as_str()?.to_owned(),
+                        name: agent["name"].as_str().map(str::to_owned),
+                        status: agent["agent_status"]
+                            .as_str()
+                            .and_then(|status| status.parse().ok()),
+                    })
+                })
+                .collect()
+        })
+        .ok_or_else(|| RunnerError::Refused("herdr agent list was malformed".into()))
+}
+
+/// Close the pane of a dispatch just recorded `failed-to-start`, once its
+/// screen is saved in `capture`, confirm it is gone, and say so. The human
+/// approved this on 2026-12-25: such panes were piling up.
+///
+/// The pane is left open, with a warning saying why, unless Herdr shows
+/// that it is still this task's (its label names the task) and that nothing
+/// in it is alive on the brief. That second check is the one that adopts a
+/// failed start as running (`mv_state::tasks::failed_start_pane_in_use`), so
+/// a lane another pass may adopt is never closed.
+///
+/// Only a dead pane is closed: a cut launch line, a bare shell, an empty
+/// screen, or an agent that never came up. One read just before the close
+/// that still shows a dialog waiting for a human ([`human_dialog`]), or whose
+/// agent is blocked, stays open and the warning names the dialog.
+///
+/// `workspace` is the workspace this dispatch opened for the pane, if any.
+/// It closes with the pane unless another pane has been opened in it since,
+/// as a drained queue ticket's can be. An interrupted start check keeps its
+/// original pane, just as it does in `restart_never_started`. Returns whether
+/// the pane is gone.
+fn close_failed_start_pane(
+    store: &mut impl DispatchStore,
+    herdr: &mut impl Herdr,
+    launch: &PreparedLaunch,
+    pane: &str,
+    workspace: Option<&str>,
+    progress: &StartProgress,
+    capture: &Path,
+) -> bool {
+    let task = &launch.task_id;
+    if herdr.interrupted() {
+        store.warn(&format!(
+            "task {task:?}: left its failed-to-start pane {pane} open: dispatch was interrupted"
+        ));
+        return false;
+    }
+    let panes = match listed_panes(herdr) {
+        Ok(panes) => panes,
+        Err(error) => {
+            store.warn(&format!(
+                "task {task:?}: left its failed-to-start pane {pane} open: {error}"
+            ));
+            return false;
+        }
+    };
+    let Some(own) = panes
+        .iter()
+        .find(|record| record["pane_id"].as_str() == Some(pane))
+    else {
+        store.note(&format!(
+            "task {task:?}: its failed-to-start pane {pane} is already gone; its last screen is in {}",
+            capture.display()
+        ));
+        return true;
+    };
+    let keep = if !mv_state::tasks::label_names_task(own["label"].as_str(), task) {
+        Some("its label does not name this task".to_owned())
+    } else {
+        let screen = checked(
+            herdr,
+            argv::pane_read(pane, Some("visible"), None),
+            COMMAND_TIMEOUT,
+        );
+        match (screen, listed_agents(herdr)) {
+            (Err(error), _) | (_, Err(error)) => Some(error.to_string()),
+            (Ok(screen), Ok(live)) => {
+                let directory = task_dir(launch);
+                let same_run = progress.launch_id.is_some()
+                    && mv_state::tasks::read_launch_id(&directory) == progress.launch_id;
+                let own_status = same_run.then(|| directory.join("status"));
+                human_dialog(&screen.stdout, &launch.kind)
+                    .map(|dialog| format!("needs a human: {dialog}"))
+                    .or_else(|| {
+                        mv_state::tasks::failed_start_pane_in_use(
+                            &live,
+                            pane,
+                            &launch.agent_name,
+                            own_status.as_deref(),
+                        )
+                        .map(str::to_owned)
+                    })
+            }
+        }
+    };
+    if let Some(why) = keep {
+        store.warn(&format!(
+            "task {task:?}: left its failed-to-start pane {pane} open: {why}"
+        ));
+        return false;
+    }
+    let workspace = workspace.filter(|workspace| {
+        own["workspace_id"].as_str() == Some(*workspace)
+            && panes.iter().all(|record| {
+                record["pane_id"].as_str() == Some(pane)
+                    || record["workspace_id"]
+                        .as_str()
+                        .is_some_and(|other| other != *workspace)
+            })
+    });
+    let (command, closed) = match workspace {
+        Some(workspace) => (
+            argv::workspace_close(workspace),
+            format!("pane {pane} and its workspace {workspace}"),
+        ),
+        None => (argv::pane_close(pane), format!("pane {pane}")),
+    };
+    // The safety reads above may have been interrupted after the entry check.
+    if herdr.interrupted() {
+        store.warn(&format!(
+            "task {task:?}: left its failed-to-start pane {pane} open: dispatch was interrupted"
+        ));
+        return false;
+    }
+    if let Err(error) = checked(herdr, command, COMMAND_TIMEOUT) {
+        store.warn(&format!(
+            "task {task:?}: could not close failed-to-start {closed}: {error}"
+        ));
+        return false;
+    }
+    confirm_failed_start_pane_gone(store, herdr, launch, pane, &closed, Some(capture))
+}
+
+/// Ask Herdr whether the failed-to-start `pane` just closed is gone, and
+/// tell the operator either way. `closed` names what was closed. Returns
+/// whether it is gone.
+fn confirm_failed_start_pane_gone(
+    store: &mut impl DispatchStore,
+    herdr: &mut impl Herdr,
+    launch: &PreparedLaunch,
+    pane: &str,
+    closed: &str,
+    capture: Option<&Path>,
+) -> bool {
+    let task = &launch.task_id;
+    match listed_panes(herdr) {
+        Ok(panes)
+            if panes
+                .iter()
+                .all(|record| record["pane_id"].as_str() != Some(pane)) =>
+        {
+            let screen = capture.map_or_else(String::new, |path| {
+                format!("; its last screen is in {}", path.display())
+            });
+            store.note(&format!(
+                "task {task:?}: closed failed-to-start {closed}, confirmed gone{screen}"
+            ));
+            return true;
+        }
+        Ok(_) => store.warn(&format!(
+            "task {task:?}: closed failed-to-start {closed}, but Herdr still lists the pane"
+        )),
+        Err(error) => store.warn(&format!(
+            "task {task:?}: closed failed-to-start {closed}, but could not confirm it is gone: \
+             {error}"
+        )),
+    }
+    false
 }
 
 /// The routing log's `reason=` for an interrupted dispatch.
@@ -5051,6 +5384,7 @@ fn clean_up_interrupted(
 /// one passes through. Every failure ends with
 /// [`DispatchStore::release_interrupts`], which does not return if a held
 /// signal arrived.
+#[allow(clippy::too_many_arguments)]
 fn finalize_dispatch_attempt<T>(
     store: &mut impl DispatchStore,
     herdr: &mut impl Herdr,
@@ -5058,6 +5392,7 @@ fn finalize_dispatch_attempt<T>(
     owned_agent: Option<String>,
     owned_workspace: Option<String>,
     dispatched: Option<PreparedLaunch>,
+    progress: StartProgress,
     attempt: Result<T, RunnerError>,
 ) -> Result<T, RunnerError> {
     if matches!(attempt, Err(RunnerError::Interrupted)) {
@@ -5088,6 +5423,7 @@ fn finalize_dispatch_attempt<T>(
         }
         other => other,
     };
+    let mut pane_gone = false;
     if let Err(error) = &attempt {
         let reason = failed_to_start_reason(error);
         // Classify the newly-created pane for vendor exhaustion on every
@@ -5103,6 +5439,10 @@ fn finalize_dispatch_attempt<T>(
         // on a trust dialog is alive and one keypress from usable, not
         // failed — see the `record_failed_to_start_reason` call below.
         let mut parked_on_trust_dialog = false;
+        // Where the pane's screen was saved, and whether the task was
+        // recorded `failed-to-start`: closing the pane needs both.
+        let mut capture = None;
+        let mut recorded = false;
         if let (Some(launch), Some(pane)) = (&dispatched, &owned_pane) {
             let visible_read = checked(
                 herdr,
@@ -5122,7 +5462,9 @@ fn finalize_dispatch_attempt<T>(
             // trip or `keep_pane_on_failure == false`) can close the pane.
             if !parked_on_trust_dialog {
                 match &visible_read {
-                    Ok(result) => write_failed_start_pane(store, launch, &result.stdout),
+                    Ok(result) => {
+                        capture = write_failed_start_pane(store, launch, &result.stdout);
+                    }
                     Err(read_error) => store.warn(&format!(
                         "could not read pane {pane} before close for task {:?}: {read_error}",
                         launch.task_id
@@ -5173,7 +5515,7 @@ fn finalize_dispatch_attempt<T>(
         // captured twice.
         if !breaker_tripped {
             if let (Some(launch), Some(pane)) = (&dispatched, &owned_pane) {
-                capture_failed_to_start_evidence(
+                let evidence = capture_failed_to_start_evidence(
                     store,
                     herdr,
                     launch,
@@ -5181,6 +5523,7 @@ fn finalize_dispatch_attempt<T>(
                     reason,
                     "failed-to-start",
                 );
+                capture = capture.or(evidence);
             }
         }
         // A start or prompt that never lands must not leave the task
@@ -5215,11 +5558,12 @@ fn finalize_dispatch_attempt<T>(
                     launch.cwd.display()
                 ));
             }
-            if let Err(cleanup) = store.record_failed_to_start_reason(launch, pane, reason) {
-                store.warn(&format!(
+            match store.record_failed_to_start_reason(launch, pane, reason) {
+                Ok(()) => recorded = !progress.in_lane_setup,
+                Err(cleanup) => store.warn(&format!(
                     "could not record failed-to-start for task {:?}: {cleanup}",
                     launch.task_id
-                ));
+                )),
             }
         }
         let close_pane = !pane_closed_by_trip
@@ -5231,6 +5575,30 @@ fn finalize_dispatch_attempt<T>(
         // knows it exists (card `20261208-b-b9ced6`). A pane kept for a
         // human keeps its workspace.
         let pane_kept = owned_pane.is_some() && !pane_closed_by_trip && !close_pane;
+        if let (true, Some(launch), Some(pane)) = (recorded, &dispatched, &owned_pane) {
+            if pane_closed_by_trip {
+                let closed = format!("pane {pane}");
+                pane_gone = confirm_failed_start_pane_gone(
+                    store,
+                    herdr,
+                    launch,
+                    pane,
+                    &closed,
+                    capture.as_deref(),
+                );
+            } else if let (true, Some(capture)) = (pane_kept, &capture) {
+                let workspace = owned_workspace.as_deref();
+                pane_gone = close_failed_start_pane(
+                    store, herdr, launch, pane, workspace, &progress, capture,
+                );
+            } else if pane_kept {
+                store.warn(&format!(
+                    "task {:?}: left its failed-to-start pane {pane} open: its screen could not \
+                     be saved",
+                    launch.task_id
+                ));
+            }
+        }
         match owned_workspace.filter(|_| !pane_kept) {
             Some(workspace) => {
                 if let Err(cleanup) =
@@ -5253,7 +5621,12 @@ fn finalize_dispatch_attempt<T>(
         }
         store.release_interrupts();
     }
-    attempt
+    match attempt {
+        Err(RunnerError::Refused(message)) if pane_gone => Err(RunnerError::Refused(
+            message.replace(PANE_STILL_OPEN, "The pane has since been closed."),
+        )),
+        attempt => attempt,
+    }
 }
 
 /// Wait for a settled turn. A usable status file plus nonempty result is
@@ -5657,6 +6030,8 @@ mod tests {
         /// [`DispatchStore::trip_breaker`] call this store received.
         trips: Vec<(String, String, bool)>,
         trip_fails: bool,
+        /// Every [`DispatchStore::note`] this store received.
+        notes: Vec<String>,
         /// Nonzero once this dispatch is interrupted.
         signal: Arc<AtomicUsize>,
         /// [`DispatchStore::release_interrupts`] calls after a hold.
@@ -5845,6 +6220,9 @@ mod tests {
         }
         fn warn(&mut self, message: &str) {
             self.warnings.push(message.into());
+        }
+        fn note(&mut self, message: &str) {
+            self.notes.push(message.into());
         }
         fn keep_pane_on_failure(&self) -> bool {
             self.keep_on_failure
@@ -6859,6 +7237,10 @@ mod tests {
                 state["panes"].as_array_mut().unwrap().push(pane.clone());
                 fake_ok_json(argv, "pane", "split", json!({"pane": pane}))
             }
+            ("pane", "list") => {
+                let panes = state["panes"].clone();
+                fake_ok_json(argv, "pane", "list", json!({"panes": panes}))
+            }
             ("pane", "get") => {
                 let id = &argv[3];
                 match fake_pane_index(&state, id) {
@@ -7142,6 +7524,7 @@ mod tests {
             failed_to_start_fails: false,
             trips: Vec::new(),
             trip_fails: false,
+            notes: Vec::new(),
             signal: Arc::new(AtomicUsize::new(0)),
             holds_released: 0,
             holding: false,
@@ -8202,25 +8585,36 @@ mod tests {
     }
 
     #[test]
-    fn startup_failure_keeps_the_pane_open_by_default_and_releases_trial_once() {
-        // Finding 3: Python's `keep_pane_on_failure` defaults to `True` —
-        // a failed dispatch's pane is the only evidence of what went
-        // wrong, and closing it by default is destructive. This test used
-        // to assert the pane was closed; that pinned the wrong behavior.
+    fn startup_failure_closes_the_captured_pane_and_releases_trial_once() {
+        // Task `20261225-builder-d41830`: the screen is saved first, so the
+        // pane is no longer the only evidence and does not stay open.
+        // Revert mutation: drop the `close_failed_start_pane` call in
+        // `finalize_dispatch_attempt`.
         let (_sandbox, mut store, mut fake) = fixture();
         fake.fail = Some("start");
         store.release_failed = true;
+        let capture = task_dir(&store.launch).join(FAILED_START_PANE_FILE);
+        fake.observe_on_pane_close = Some(capture.clone());
         let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
         assert!(error.to_string().contains("injected failure"));
         assert!(!error.to_string().contains("trial storage"));
         assert_eq!(store.released, 1);
         assert_eq!(store.warnings.len(), 1);
         assert!(store.warnings[0].contains("trial storage unavailable"));
-        assert!(fake.called("pane", "close").is_empty());
-        assert_eq!(
-            fake.panes(),
-            mv_herdr::shapes::Shape::Pane.records().len() + 1,
-            "the new pane must still be in the layout"
+        let pane = store.panes[0].1.clone();
+        assert_eq!(closed_panes(&fake), [pane.as_str()]);
+        assert!(
+            fake.seen_at_pane_close[0].is_some(),
+            "the screen is saved before the pane closes"
+        );
+        assert_eq!(fake.panes(), mv_herdr::shapes::Shape::Pane.records().len());
+        assert_eq!(store.notes.len(), 1, "{:?}", store.notes);
+        assert!(
+            store.notes[0].contains(&format!(
+                "closed failed-to-start pane {pane}, confirmed gone"
+            )) && store.notes[0].contains(&capture.display().to_string()),
+            "{:?}",
+            store.notes
         );
         // Finding 4: a start failure must leave a terminal outcome behind
         // rather than an AWAITING task holding its cap slot forever.
@@ -8229,6 +8623,318 @@ mod tests {
         assert_eq!(store.failed_to_start.len(), 1);
         assert_eq!(store.failed_to_start[0].0, "example-builder");
         assert_ne!(store.failed_to_start[0].1, "");
+    }
+
+    fn closed_panes(fake: &Fake) -> Vec<&str> {
+        fake.called("pane", "close")
+            .into_iter()
+            .map(|call| call.argv[3].as_str())
+            .collect()
+    }
+
+    /// A dispatch whose agent stayed `working`, so its recorded failed start
+    /// kept its pane: `(launch, pane)`, for the close to be asked again.
+    fn kept_failed_start(store: &mut Store, fake: &mut Fake) -> (PreparedLaunch, String) {
+        fake.never_ready = true;
+        dispatch(store, fake, "w52:p1", &timing()).unwrap_err();
+        assert_eq!(store.failed_to_start.len(), 1);
+        assert!(closed_panes(fake).is_empty());
+        let mut launch = store.launch.clone();
+        launch.agent_name = store.failed_to_start[0].0.clone();
+        store.warnings.clear();
+        (launch, store.panes[0].1.clone())
+    }
+
+    fn set_agent_status(fake: &Fake, pane: &str, status: &str) {
+        fake.edit(|state| {
+            for agent in state["agents"].as_array_mut().unwrap() {
+                if agent["pane_id"] == pane {
+                    agent["agent_status"] = json!(status);
+                }
+            }
+        });
+    }
+
+    /// Task `20261225-builder-d41830`: a working agent is one reconcile may
+    /// adopt (card `20261225-b-d9cf34`), so its pane is left open.
+    #[test]
+    fn a_failed_start_whose_agent_is_working_keeps_its_pane() {
+        // Revert mutation: drop the `failed_start_pane_in_use` check in
+        // `close_failed_start_pane`.
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.never_ready = true;
+        dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert_eq!(store.failed_to_start.len(), 1);
+        assert!(closed_panes(&fake).is_empty());
+        assert!(store.notes.is_empty(), "{:?}", store.notes);
+        assert!(
+            store
+                .warnings
+                .iter()
+                .any(|w| w.contains("open: its agent is alive and on this task's brief")),
+            "{:?}",
+            store.warnings
+        );
+    }
+
+    /// Close `pane`'s failed start again, with no agent in it and `screen` on
+    /// it, as a pane Herdr never detected an agent in.
+    fn close_agentless_pane_showing(
+        store: &mut Store,
+        fake: &mut Fake,
+        launch: &PreparedLaunch,
+        pane: &str,
+        screen: &str,
+    ) {
+        fake.edit(|state| {
+            state["agents"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|agent| agent["pane_id"] != pane);
+            state["text"][pane] = json!(screen);
+        });
+        let progress = StartProgress {
+            in_lane_setup: false,
+            launch_id: None,
+        };
+        let capture = Path::new("saved.txt");
+        close_failed_start_pane(store, fake, launch, pane, None, &progress, capture);
+    }
+
+    /// Task `20261225-builder-f9a816`: nothing in these panes can go on.
+    #[test]
+    fn a_dead_launch_pane_is_closed() {
+        for screen in [
+            "host % codex --sandbox 'workspace-wri\nquote> ",
+            "$ codex --sandbox 'workspace-wri\n> ",
+            "host % ",
+            "",
+            // The agent that asked has exited, so nobody is waiting.
+            "Request increase?\n  1. Yes (y)\n  2. No (n)\nuser@host:~$ ",
+        ] {
+            let (_sandbox, mut store, mut fake) = fixture();
+            let (launch, pane) = kept_failed_start(&mut store, &mut fake);
+            close_agentless_pane_showing(&mut store, &mut fake, &launch, &pane, screen);
+            assert_eq!(closed_panes(&fake), [pane.as_str()], "{screen:?}");
+            assert!(store.warnings.is_empty(), "{:?}", store.warnings);
+        }
+    }
+
+    /// Task `20261225-builder-f9a816`: a dialog waiting for a human is left
+    /// for them, whether or not Herdr detected the agent behind it.
+    #[test]
+    fn a_failed_start_pane_on_a_vendor_dialog_is_kept_and_named() {
+        // Revert mutation: drop the `human_dialog` call in
+        // `close_failed_start_pane`.
+        for (kind, screen, dialog) in [
+            ("codex", CODEX_EXHAUSTED, "usage-limit prompt"),
+            ("grok", GROK_EXHAUSTED, "usage-limit prompt"),
+            (
+                "claude",
+                "What do you want to do?\n\n❯ 1. Stop and wait for limit to reset\n  \
+                 2. Upgrade your plan\n",
+                "usage-limit prompt",
+            ),
+            (
+                "claude",
+                "Select login method:\n\n❯ 1. Claude account with subscription\n  \
+                 2. Anthropic Console account\n",
+                "login prompt",
+            ),
+            (
+                "codex",
+                "Welcome to Codex\n\n> 1. Sign in with ChatGPT\n  \
+                 2. Provide your own API key\n\n  Press enter to continue\n",
+                "login prompt",
+            ),
+            (
+                "codex",
+                "Trust this folder?\n› 1. Trust and continue\n2. Cancel\n",
+                "trust dialog",
+            ),
+            (
+                "claude",
+                "Permission required: allow this tool call?",
+                "approval dialog or menu",
+            ),
+        ] {
+            let (_sandbox, mut store, mut fake) = fixture();
+            let (mut launch, pane) = kept_failed_start(&mut store, &mut fake);
+            launch.kind = kind.into();
+            close_agentless_pane_showing(&mut store, &mut fake, &launch, &pane, screen);
+            assert!(closed_panes(&fake).is_empty(), "{kind}: {screen}");
+            assert!(
+                store
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains(&pane)
+                        && w.contains(&format!("open: needs a human: {dialog}"))),
+                "{kind} {dialog}: {:?}",
+                store.warnings
+            );
+            assert_eq!(human_dialog(screen, "").as_deref(), Some(dialog));
+        }
+    }
+
+    /// Task `20261225-builder-f9a816`: an agent Herdr calls blocked waits for
+    /// someone, even on a screen that is no dialog known here, and whether or
+    /// not the brief was sent.
+    #[test]
+    fn a_blocked_agent_keeps_its_pane() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.dialog_after_paste = Some("Permission required: allow this tool call?");
+        dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert_eq!(store.failed_to_start.len(), 1);
+        assert!(closed_panes(&fake).is_empty());
+        assert!(
+            store
+                .warnings
+                .iter()
+                .any(|w| w.contains("open: needs a human: approval dialog or menu")),
+            "{:?}",
+            store.warnings
+        );
+
+        let (_sandbox, mut store, mut fake) = fixture();
+        let (launch, pane) = kept_failed_start(&mut store, &mut fake);
+        set_agent_status(&fake, &pane, "blocked");
+        let progress = StartProgress {
+            in_lane_setup: false,
+            launch_id: None,
+        };
+        let capture = Path::new("saved.txt");
+        close_failed_start_pane(
+            &mut store, &mut fake, &launch, &pane, None, &progress, capture,
+        );
+        assert!(closed_panes(&fake).is_empty());
+        assert!(
+            store
+                .warnings
+                .iter()
+                .any(|w| w.contains("open: needs a human: unrecognised dialog")),
+            "{:?}",
+            store.warnings
+        );
+    }
+
+    /// Task `20261225-builder-d41830`: the pane must be labelled for this
+    /// task, hold no other agent, and have no status file from this run.
+    #[test]
+    fn a_failed_start_pane_is_closed_only_when_it_is_this_run_s_and_unused() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        let (launch, pane) = kept_failed_start(&mut store, &mut fake);
+        set_agent_status(&fake, &pane, "idle");
+        let run = |launch_id: Option<String>| StartProgress {
+            in_lane_setup: false,
+            launch_id,
+        };
+        let own = mv_state::tasks::read_launch_id(&task_dir(&launch));
+        assert!(own.is_some());
+        let capture = Path::new("saved.txt");
+        let relabel = |fake: &Fake, label: &str| {
+            fake.edit(|state| {
+                let index = fake_pane_index(state, &pane).unwrap();
+                state["panes"][index]["label"] = json!(label);
+            });
+        };
+        let rename = |fake: &Fake, name: &str| {
+            fake.edit(|state| {
+                let index = fake_agent_index(state, &pane).unwrap();
+                state["agents"][index]["name"] = json!(name);
+            });
+        };
+
+        let kept = |store: &mut Store, fake: &mut Fake, launch_id, why: &str| {
+            let progress = run(launch_id);
+            close_failed_start_pane(store, fake, &launch, &pane, None, &progress, capture);
+            assert!(closed_panes(fake).is_empty(), "{why}");
+            assert!(
+                store.warnings.last().is_some_and(|w| w.contains(why)),
+                "{why}: {:?}",
+                store.warnings
+            );
+        };
+
+        relabel(&fake, "builder 20261102-builder-ffffff");
+        kept(&mut store, &mut fake, own.clone(), "label does not name");
+        relabel(&fake, &pane_label(&launch));
+
+        rename(&fake, "someone-else");
+        kept(&mut store, &mut fake, own.clone(), "another agent is in it");
+        rename(&fake, &launch.agent_name);
+
+        fs::write(task_dir(&launch).join("status"), "done\n").unwrap();
+        kept(&mut store, &mut fake, own, "on this task's brief");
+
+        fake.fail = Some("list");
+        kept(&mut store, &mut fake, None, "injected failure");
+        fake.fail = None;
+
+        // The same status file under another run's launch id is not this
+        // run's, so it keeps nothing open.
+        let progress = run(Some("0123456789abcdef0123456789abcdef".into()));
+        close_failed_start_pane(
+            &mut store, &mut fake, &launch, &pane, None, &progress, capture,
+        );
+        assert_eq!(closed_panes(&fake), [pane.as_str()]);
+        assert_eq!(store.notes.len(), 1, "{:?}", store.notes);
+
+        // Asked again, there is nothing left to close.
+        close_failed_start_pane(
+            &mut store, &mut fake, &launch, &pane, None, &progress, capture,
+        );
+        assert_eq!(closed_panes(&fake).len(), 1);
+        assert!(store.notes[1].contains("already gone"), "{:?}", store.notes);
+    }
+
+    /// Task `20261225-builder-d41830`: a workspace the dispatch opened
+    /// closes with its pane, but not while it holds anyone else's.
+    #[test]
+    fn a_failed_start_closes_the_workspace_it_opened_unless_another_pane_is_in_it() {
+        // On the real `fake-herdr`: the in-process one has no workspaces.
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.subprocess = true;
+        fake.fail = Some("start");
+        let placement = PanePlacement::NewWorkspace {
+            label: "local".into(),
+        };
+        let started = start_dispatch_at(
+            &mut store,
+            &mut fake,
+            &placement,
+            &timing(),
+            FleetLock::Acquire,
+        );
+        assert!(started.is_err());
+        assert_eq!(store.failed_to_start.len(), 1);
+        assert_eq!(fake.called("workspace", "close").len(), 1);
+        assert!(closed_panes(&fake).is_empty());
+        let pane = &store.panes[0].1;
+        assert!(
+            store
+                .notes
+                .iter()
+                .any(|n| n.contains(&format!("pane {pane} and its workspace "))
+                    && n.contains("confirmed gone")),
+            "{:?}",
+            store.notes
+        );
+
+        // `w52` also holds the caller's own pane.
+        let (_sandbox, mut store, mut fake) = fixture();
+        let (launch, pane) = kept_failed_start(&mut store, &mut fake);
+        set_agent_status(&fake, &pane, "idle");
+        let progress = StartProgress {
+            in_lane_setup: false,
+            launch_id: None,
+        };
+        let capture = Path::new("saved.txt");
+        let workspace = Some("w52");
+        close_failed_start_pane(
+            &mut store, &mut fake, &launch, &pane, workspace, &progress, capture,
+        );
+        assert!(fake.called("workspace", "close").is_empty());
+        assert_eq!(closed_panes(&fake), [pane.as_str()]);
     }
 
     #[test]
@@ -8289,22 +8995,20 @@ mod tests {
 
     /// Card `20261122-b-b8c4b7`: a pane that stays unreadable is retried
     /// in a fresh pane exactly once, never a third time, and the second
-    /// failure is `never-started`. The dead first pane is closed; the
-    /// last one is kept, per `keep_pane_on_failure`.
+    /// failure is `never-started`. Both dead panes are closed, each after
+    /// its own evidence is saved.
     #[test]
-    fn an_unreadable_pane_is_retried_once_then_never_prompted_and_kept_open() {
+    fn an_unreadable_pane_is_retried_once_then_never_prompted_and_closed() {
         let (_sandbox, mut store, mut fake) = fixture();
         fake.unreadable = true;
         let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
         assert!(error.to_string().contains("never started"), "{error}");
         assert_eq!(fake.called("pane", "split").len(), 2);
         assert_eq!(fake.called("agent", "start").len(), 2);
-        let closed: Vec<_> = fake
-            .called("pane", "close")
-            .iter()
-            .map(|c| c.argv[3].clone())
-            .collect();
-        assert_eq!(closed, [store.panes[0].1.clone()], "only the first pane");
+        assert_eq!(
+            closed_panes(&fake),
+            [store.panes[0].1.as_str(), store.panes[1].1.as_str()]
+        );
         assert!(fake.called("agent", "prompt").is_empty());
         assert!(fake.called("agent", "send-keys").is_empty());
         assert_eq!(store.panes.len(), 2);
@@ -8611,7 +9315,7 @@ mod tests {
             "{error}"
         );
         assert_eq!(fake.called("agent", "start").len(), 2);
-        assert_eq!(fake.called("pane", "close").len(), 1);
+        assert_eq!(fake.called("pane", "close").len(), 2);
         assert_eq!(store.panes.len(), 2);
         assert!(fake.called("agent", "prompt").is_empty());
         assert_eq!(store.failed_to_start.len(), 1);
@@ -8645,9 +9349,13 @@ mod tests {
             error.to_string().contains("still shows the prompt"),
             "{error}"
         );
+        assert!(
+            !error.to_string().contains("still open"),
+            "the pane was closed: {error}"
+        );
         assert_eq!(fake.called("agent", "start").len(), 1);
         assert_eq!(fake.called("pane", "split").len(), 1);
-        assert!(fake.called("pane", "close").is_empty());
+        assert_eq!(closed_panes(&fake), [store.panes[0].1.as_str()]);
         assert_eq!(store.panes.len(), 1);
     }
 
@@ -9076,7 +9784,12 @@ mod tests {
         let (_sandbox, mut store, mut fake) = fixture();
         fake.fail_reads_after_prompt = true;
         assert!(dispatch(&mut store, &mut fake, "w52:p1", &timing()).is_err());
+        // No screen could be saved, so the pane is still the only evidence.
         assert!(fake.called("pane", "close").is_empty());
+        assert!(store
+            .warnings
+            .iter()
+            .any(|w| w.contains("its screen could not be saved")));
         assert_eq!(store.failed_to_start.len(), 1);
         assert!(fake.called("agent", "send-keys").is_empty());
     }
@@ -10521,7 +11234,7 @@ mod tests {
         assert!(fake.called("agent", "rename").is_empty());
         assert!(fake.called("agent", "start").is_empty());
         assert_eq!(fake.called("pane", "split").len(), 2);
-        assert_eq!(fake.called("pane", "close").len(), 1);
+        assert_eq!(fake.called("pane", "close").len(), 2);
         assert_eq!(store.panes.len(), 2);
         assert!(fake.called("agent", "prompt").is_empty());
         assert_eq!(store.failed_to_start.len(), 1);
@@ -10548,7 +11261,7 @@ mod tests {
         let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
         assert!(error.to_string().contains("injected failure"), "{error}");
         assert_eq!(fake.called("pane", "split").len(), 1);
-        assert!(fake.called("pane", "close").is_empty());
+        assert_eq!(closed_panes(&fake), [store.panes[0].1.as_str()]);
         assert!(fake.called("agent", "rename").is_empty());
         assert!(fake.called("agent", "prompt").is_empty());
         assert_eq!(store.panes.len(), 1);
@@ -11435,6 +12148,10 @@ mod tests {
         let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
         assert!(error.to_string().contains("injected failure"));
         assert!(store.warnings.iter().any(|w| w.contains("failed-to-start")));
+        assert!(
+            closed_panes(&fake).is_empty(),
+            "nothing is recorded, so the pane stays"
+        );
     }
 
     #[test]
@@ -11445,7 +12162,7 @@ mod tests {
         let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
         assert!(error.to_string().contains("not an available shell"));
         assert!(fake.called("agent", "start").len() >= 2);
-        assert!(fake.called("pane", "close").is_empty());
+        assert_eq!(fake.called("pane", "close").len(), 1);
         assert_eq!(store.failed_to_start.len(), 1);
     }
 
@@ -13487,7 +14204,8 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
     fn codex_out_of_credits_dialog_trips_the_breaker_and_leaves_the_pane_open() {
         // An *interactive* billing dialog: trip (so the next chain walk
         // skips this pool), but never type into it or close it — a human
-        // still has to answer "Request increase?".
+        // still has to answer "Request increase?". It is recorded
+        // failed-to-start all the same, and the output names the dialog.
         let (_sandbox, mut store, mut fake) = fixture();
         fake.banner = Some(CODEX_EXHAUSTED);
         let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
@@ -13506,7 +14224,16 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
             )]
         );
         assert!(fake.called("agent", "prompt").is_empty());
+        assert!(fake.called("agent", "send-keys").is_empty());
         assert!(fake.called("pane", "close").is_empty());
+        assert!(
+            store
+                .warnings
+                .iter()
+                .any(|w| w.contains("open: needs a human: usage-limit prompt")),
+            "{:?}",
+            store.warnings
+        );
         assert_eq!(store.failed_to_start.len(), 1);
     }
 
@@ -13559,6 +14286,11 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
             )]
         );
         assert_eq!(fake.called("pane", "close").len(), 1);
+        assert!(
+            store.notes.iter().any(|n| n.contains("confirmed gone")),
+            "{:?}",
+            store.notes
+        );
         assert_eq!(store.failed_to_start.len(), 1);
     }
 
