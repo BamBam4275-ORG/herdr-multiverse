@@ -5665,12 +5665,8 @@ impl Engine for RealEngine {
         // `dispatch.lock` before `queue.lock` (the queue store's lock
         // order): no live dispatch or other enqueue can claim this id
         // between the rebind and the ticket.
-        let _fleet = mv_core::lock::acquire(
-            &config_dir.join(FLEET_LOCK_FILENAME),
-            "fleet",
-            mv_core::lock::LOCK_ACQUIRE_TIMEOUT,
-        )
-        .map_err(|e| EngineError::Refused(format!("fleet lock: {e}")))?;
+        let _fleet = acquire_fleet_lock(&config_dir, "enqueue")
+            .map_err(|e| EngineError::Refused(format!("fleet lock: {e}")))?;
         let queue = mv_state::queue_store::QueueStore::new(&config_dir);
         let queued_ids: HashSet<String> = queue
             .snapshot()
@@ -6198,6 +6194,16 @@ const LANE_STATE_MARKER_BYTES: &[u8] = b"# Multiverse's own artifacts. Not the p
 # committed is one that vanishes with the checkout.\n\
 !roster.toml\n";
 
+/// What [`discard_unrecorded_leftovers`] does with a lane when Herdr cannot
+/// say whether a pane is inside it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PaneListing {
+    /// Keep the lane.
+    Required,
+    /// Remove it: the caller knows that no pane was ever opened for it.
+    BestEffort,
+}
+
 /// Remove what an unrecorded start of a drained ticket left under the
 /// ticket's own id: a reader's task directory, an `--into` lane's task and
 /// input directories for it, or the fresh writer lane `prepare` created,
@@ -6217,6 +6223,7 @@ fn discard_unrecorded_leftovers(
     task_id: &str,
     into: Option<&str>,
     scaffold: &BTreeMap<PathBuf, Vec<u8>>,
+    panes: PaneListing,
 ) -> Result<(), String> {
     let state = project_root.join(".multiverse");
     let mut directories = vec![state.join("tasks").join(task_id)];
@@ -6261,11 +6268,13 @@ fn discard_unrecorded_leftovers(
         if lane_has_uncommitted_changes(&lane, scaffold)? {
             return Err(format!("lane {task_id} has uncommitted changes"));
         }
-        let panes =
-            herdr_records(argv::pane_list(None), HerdrListing::Panes).map_err(|reason| {
+        let listed = match herdr_records(argv::pane_list(None), HerdrListing::Panes) {
+            Err(_) if panes == PaneListing::BestEffort => Vec::new(),
+            listed => listed.map_err(|reason| {
                 format!("herdr could not list panes to check lane {task_id}: {reason}")
-            })?;
-        if panes.iter().any(|pane| cwd_inside(pane, &lane)) {
+            })?,
+        };
+        if listed.iter().any(|pane| cwd_inside(pane, &lane)) {
             return Err(format!("a live pane is inside lane {task_id}"));
         }
         let path = lane
@@ -6720,6 +6729,7 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
                     &ticket.task_id,
                     into.as_deref(),
                     &store.crashed_start_scaffold(),
+                    PaneListing::Required,
                 ) {
                     release_drain_trial(&mut store);
                     return StartOutcome::Skip(format!("leftovers of an earlier start: {reason}"));
@@ -6778,6 +6788,7 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
                         &ticket.task_id,
                         into.as_deref(),
                         &store.unrecorded_scaffold,
+                        PaneListing::Required,
                     ) {
                         eprintln!(
                             "warning: dispatch queue: {} left leftovers: {cleanup}",
@@ -6892,6 +6903,18 @@ pub(super) fn dispatch_reason(
     selection.describe_reason(role_display, project_name)
 }
 
+/// Wait in turn for `dispatch.lock`, and time the hold from `phase` on, so
+/// that a long one is reported with where its time went (card
+/// `20261225-b-fcf91a`).
+fn acquire_fleet_lock(
+    config_dir: &Path,
+    phase: &'static str,
+) -> Result<mv_core::lock::TimedGuard, mv_core::lock::LockError> {
+    let path = config_dir.join(FLEET_LOCK_FILENAME);
+    let guard = mv_core::lock::acquire_fair(&path, "fleet", mv_core::lock::LOCK_ACQUIRE_TIMEOUT)?;
+    Ok(mv_core::lock::time_hold(guard, &path, phase))
+}
+
 /// Either lock `DispatchStore::lock_fleet`/`lock_project` can hand back —
 /// a fleet-wide `flock` or the project's own routing-log lock. Opaque to
 /// `mv_engine::runner::dispatch`, which only ever holds and drops it — both
@@ -6899,7 +6922,7 @@ pub(super) fn dispatch_reason(
 /// otherwise never read.
 #[allow(dead_code)]
 pub(super) enum StoreGuard {
-    Fleet(mv_core::lock::LockGuard),
+    Fleet(mv_core::lock::TimedGuard),
     Project(mv_state::log::ProjectLock),
 }
 
@@ -7061,6 +7084,15 @@ pub(super) struct RealDispatchStore {
     /// Status and launch files are written only after the record, so neither
     /// is disposable during unrecorded-start cleanup.
     unrecorded_scaffold: BTreeMap<PathBuf, Vec<u8>>,
+    /// The task id whose brief, launch id, and cited copies
+    /// [`Self::claim_task_files`] has already written and claimed. Its lane
+    /// was prepared to the end, and nothing has run in it yet.
+    claimed_task_files: Option<String>,
+    /// Whether this store is preparing, or has prepared, its lane before
+    /// admission ([`begin_tentative_lane`](DispatchStore::begin_tentative_lane)).
+    /// Until that lane is recorded, [`Self::settle_own_lane`] must not take
+    /// its own branch and task directory for somebody else's.
+    tentative_lane: bool,
     /// A drained queue ticket's frozen brief, which
     /// [`prepare`](DispatchStore::prepare) launches instead of rendering a
     /// fresh one. `None` for every live dispatch.
@@ -7068,7 +7100,7 @@ pub(super) struct RealDispatchStore {
     /// Card `20261219-b-888291`: the cited task results
     /// [`prepare`](DispatchStore::prepare) resolved and listed in the brief,
     /// written into the task directory by
-    /// [`record_dispatch`](DispatchStore::record_dispatch) — the first store
+    /// [`lane_prepared`](DispatchStore::lane_prepared) — the first store
     /// hook after `runner::write_brief` has created that directory.
     cited: Vec<CitedResult>,
 }
@@ -7166,6 +7198,8 @@ impl RealDispatchStore {
             retry: None,
             claimed_task: None,
             unrecorded_scaffold: BTreeMap::new(),
+            claimed_task_files: None,
+            tentative_lane: false,
             frozen_brief: None,
             cited: Vec::new(),
         }
@@ -7309,6 +7343,8 @@ impl RealDispatchStore {
             retry: None,
             claimed_task: None,
             unrecorded_scaffold: BTreeMap::new(),
+            claimed_task_files: None,
+            tentative_lane: false,
             frozen_brief: None,
             cited: Vec::new(),
         }
@@ -7761,6 +7797,10 @@ impl RealDispatchStore {
     /// before `prepare` created anything; a recorded failed start is kept
     /// for inspection, and an unreadable routing log keeps everything.
     fn discard_unrecorded_attempt(&mut self) {
+        self.discard_claimed_task(PaneListing::Required);
+    }
+
+    fn discard_claimed_task(&mut self, panes: PaneListing) {
         let Some(task_id) = self.claimed_task.take() else {
             return;
         };
@@ -7781,9 +7821,79 @@ impl RealDispatchStore {
             &task_id,
             self.into.as_deref(),
             &self.unrecorded_scaffold,
+            panes,
         ) {
             eprintln!("warning: dispatch: {task_id} left leftovers: {reason}");
         }
+    }
+
+    /// Remove the tentative lane, and the `tasks/` directory it may have
+    /// been the first to need. Leaves nothing for a second call to do.
+    fn remove_tentative_lane(&mut self) {
+        self.tentative_lane = false;
+        // A lane prepared to the end has never had a pane, so a Herdr that
+        // cannot list them is no reason to keep it. One whose preparation
+        // failed part way keeps to the ordinary rules.
+        let panes = match &self.claimed_task_files {
+            Some(id) if self.claimed_task.as_ref() == Some(id) => PaneListing::BestEffort,
+            _ => PaneListing::Required,
+        };
+        self.discard_claimed_task(panes);
+        // `write_brief` creates this directory under the same lock.
+        if let Ok(_project) = self.lock_project() {
+            let _ = std::fs::remove_dir(self.project_root.join(".multiverse/tasks"));
+        }
+    }
+
+    /// Whether the tentative lane's task id is still nobody else's: no
+    /// waiting ticket was given it, and no dispatch was recorded under it,
+    /// between the moment [`prepare`](DispatchStore::prepare) found it free
+    /// and the fleet lock the caller holds now. From here on enqueue and
+    /// every other dispatch see the lane and keep clear of its id.
+    fn tentative_id_is_ours(&self) -> Result<bool, RunnerError> {
+        if self.claimed_task_files.as_ref() != Some(&self.task_id) {
+            return Ok(false);
+        }
+        let queued = mv_state::queue_store::QueueStore::new(&self.config_dir)
+            .snapshot()
+            .map_err(|e| RunnerError::Refused(format!("dispatch queue: {e}")))?
+            .waiting
+            .iter()
+            .any(|entry| entry.ticket.task_id == self.task_id);
+        Ok(!queued
+            && routing_log_names_task_checked(&self.project_root, &self.task_id) == Some(false))
+    }
+
+    /// Claim the files the runner and this store write into a fresh task
+    /// directory, and write the cited copies among them. Once per launch.
+    fn claim_task_files(&mut self, launch: &PreparedLaunch) -> Result<(), RunnerError> {
+        if self.claimed_task_files.as_ref() == Some(&launch.task_id) {
+            return Ok(());
+        }
+        let relative_task = PathBuf::from(".multiverse/tasks").join(&launch.task_id);
+        self.unrecorded_scaffold.insert(
+            relative_task.join("brief.md"),
+            launch.brief.as_bytes().to_vec(),
+        );
+        let task_dir = launch.cwd.join(&relative_task);
+        if let Some(id) = mv_state::tasks::read_launch_id(&task_dir) {
+            self.unrecorded_scaffold.insert(
+                relative_task.join(mv_state::tasks::LAUNCH_ID_FILE),
+                id.as_bytes().to_vec(),
+            );
+        }
+        write_cited_copies(&task_dir, &self.cited)
+            .map_err(|e| RunnerError::Refused(format!("cited task results: {e}")))?;
+        for entry in &self.cited {
+            if let CitedOutcome::Copied { bytes, .. } = &entry.outcome {
+                self.unrecorded_scaffold.insert(
+                    relative_task.join("cited").join(entry.copy_name()),
+                    bytes.clone(),
+                );
+            }
+        }
+        self.claimed_task_files = Some(launch.task_id.clone());
+        Ok(())
     }
 
     /// `brief` with the task results it cites listed in it, and those
@@ -9017,8 +9127,26 @@ impl RealDispatchStore {
         self.admitted_grant_id = None;
         match self.into.clone() {
             None => {
-                self.task_id = self.collision_rebind(&self.task_id_base)?;
+                if self.tentative_lane && !self.tentative_id_is_ours()? {
+                    self.remove_tentative_lane();
+                }
+                if !self.tentative_lane {
+                    self.task_id = self.collision_rebind(&self.task_id_base)?;
+                }
                 self.settle_retry_originals()?;
+                // A predecessor no log names yet can be another
+                // dispatch's tentative lane, recorded before this one
+                // gets the lock. Ask about it again then.
+                if self.settled_redispatch.as_ref() == Some(&self.task_id) {
+                    let all_recorded = redispatch_predecessor_ids(&self.task_id, self.retry_base())
+                        .iter()
+                        .all(|id| {
+                            routing_log_names_task_checked(&self.project_root, id) != Some(false)
+                        });
+                    if !all_recorded {
+                        self.settled_redispatch = None;
+                    }
+                }
             }
             // `--into`'s own liveness probe. `prepare` (which still has to
             // run under `runner::start_dispatch`'s project lock, to do the
@@ -9116,10 +9244,13 @@ impl DispatchStore for RealDispatchStore {
     type Guard = StoreGuard;
 
     fn lock_fleet(&mut self) -> Result<StoreGuard, RunnerError> {
-        let path = self.config_dir.join(FLEET_LOCK_FILENAME);
-        let guard = mv_core::lock::acquire(&path, "fleet", mv_core::lock::LOCK_ACQUIRE_TIMEOUT)
+        let guard = acquire_fleet_lock(&self.config_dir, "admission")
             .map_err(|e| RunnerError::Refused(format!("fleet lock: {e}")))?;
         Ok(StoreGuard::Fleet(guard))
+    }
+
+    fn enter_fleet_phase(&mut self, phase: &'static str) {
+        mv_core::lock::enter_hold_phase(&self.config_dir.join(FLEET_LOCK_FILENAME), phase);
     }
 
     fn lock_project(&mut self) -> Result<StoreGuard, RunnerError> {
@@ -9146,6 +9277,7 @@ impl DispatchStore for RealDispatchStore {
         }
         {
             let _fleet = self.lock_fleet()?;
+            self.enter_fleet_phase("settle");
             self.settle_own_lane()?;
         }
         let mut agents = mv_state::tasks::HerdrAgents;
@@ -9462,11 +9594,40 @@ impl DispatchStore for RealDispatchStore {
         self.lane_env_snapshot = None;
     }
 
+    /// Not for `--into`: it creates no worktree, and its files would sit in
+    /// a lane other dispatches may adopt meanwhile. Nor when admission is
+    /// already known to refuse, for a reason it then reports itself.
+    fn begin_tentative_lane(&mut self) -> bool {
+        self.tentative_lane = self.into.is_none()
+            && self.queued_task.is_none()
+            && mv_state::log::check_history(&self.project_root).is_ok()
+            && mv_state::halt::project_halt_refusal(&self.config_dir, &self.project_name).is_none()
+            && self
+                .lane_env_file
+                .as_deref()
+                .is_none_or(|path| validate_lane_env_file(path).is_ok());
+        self.tentative_lane
+    }
+
+    fn lane_prepared(&mut self, launch: &PreparedLaunch) -> Result<(), RunnerError> {
+        self.claim_task_files(launch)
+    }
+
+    fn tentative_lane_stands(&mut self) -> bool {
+        self.tentative_lane
+    }
+
+    fn discard_tentative_lane(&mut self) {
+        self.remove_tentative_lane();
+    }
+
     /// Allocate/verify the lane (a fresh worktree for a writer, the shared
     /// checkout for a reader), mint the agent name, and render the brief —
-    /// everything [`PreparedLaunch`] carries. Runs under both locks.
+    /// everything [`PreparedLaunch`] carries. Runs under the project lock,
+    /// and before the fleet lock when [`Self::tentative_lane`] is set.
     fn prepare(&mut self) -> Result<PreparedLaunch, RunnerError> {
         self.unrecorded_scaffold.clear();
+        self.claimed_task_files = None;
         self.snapshot_lane_env()?;
         self.isolated = self.write_scope != "none";
         let cwd = if self.isolated {
@@ -9794,32 +9955,11 @@ impl DispatchStore for RealDispatchStore {
     /// `branch=`) used to be dropped entirely, so `--title` never reached
     /// the log or the board.
     fn record_dispatch(&mut self, launch: &PreparedLaunch) -> Result<(), RunnerError> {
-        // Card 20261219-b-888291: `write_brief` has just created the task
-        // directory, fresh; the cited copies the brief lists land in it
-        // before anything is logged or any agent exists.
-        let relative_task = PathBuf::from(".multiverse/tasks").join(&launch.task_id);
-        self.unrecorded_scaffold.insert(
-            relative_task.join("brief.md"),
-            launch.brief.as_bytes().to_vec(),
-        );
-        let task_dir = launch.cwd.join(&relative_task);
+        // Card 20261219-b-888291: the cited copies the brief lists are in
+        // the task directory before anything is logged or any agent exists.
+        self.claim_task_files(launch)?;
+        let task_dir = launch.cwd.join(".multiverse/tasks").join(&launch.task_id);
         let launch_id = mv_state::tasks::read_launch_id(&task_dir);
-        if let Some(id) = &launch_id {
-            self.unrecorded_scaffold.insert(
-                relative_task.join(mv_state::tasks::LAUNCH_ID_FILE),
-                id.as_bytes().to_vec(),
-            );
-        }
-        write_cited_copies(&task_dir, &self.cited)
-            .map_err(|e| RunnerError::Refused(format!("cited task results: {e}")))?;
-        for entry in &self.cited {
-            if let CitedOutcome::Copied { bytes, .. } = &entry.outcome {
-                self.unrecorded_scaffold.insert(
-                    relative_task.join("cited").join(entry.copy_name()),
-                    bytes.clone(),
-                );
-            }
-        }
         let when = mv_core::time::now_stamp();
         let mut line = format!(
             "{when}\tevent=dispatch\ttask={task}\tproject={project}\trole={role}\taccount={account}\t\
@@ -11235,7 +11375,16 @@ mod tests {
         let base = format!("refs/multiverse/base/{task}");
         git(&root, &["branch", &branch]);
         git(&root, &["update-ref", &base, "HEAD"]);
-        let discard = || discard_unrecorded_leftovers(&fake, &root, task, None, &BTreeMap::new());
+        let discard = || {
+            discard_unrecorded_leftovers(
+                &fake,
+                &root,
+                task,
+                None,
+                &BTreeMap::new(),
+                PaneListing::Required,
+            )
+        };
         for pattern in [
             "rev-parse --show-toplevel",
             "show-ref *",
@@ -21455,6 +21604,303 @@ review_scope = "repo"
             .collect();
         let admitted: u32 = handles.into_iter().map(|h| h.join().unwrap()).sum();
         assert_eq!(admitted, 1);
+        drop(guard);
+    }
+
+    /// A fake Herdr that opens panes, lists no agent, and answers `pane
+    /// list` with `pane_list` (POSIX sh). Any `agent list` made while a file
+    /// matching `watched` exists leaves `seen` behind.
+    fn reserving_fake_herdr(dir: &Path, watched: &str, pane_list: &str) -> PathBuf {
+        let script = dir.join("reserving-herdr.sh");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+case "$1 $2" in
+  "agent list")
+    for file in {watched}; do [ -e "$file" ] && : > '{seen}'; done
+    printf '%s' '{{"result":{{"agents":[]}}}}' ;;
+  "pane list") {pane_list} ;;
+  "pane layout") printf '%s' '{{"result":{{"layout":{{"panes":[{{"pane_id":"w1:p0","rect":{{"x":0,"y":0,"width":160,"height":48}}}}]}}}}}}' ;;
+  "pane split") printf '%s' '{{"result":{{"pane":{{"pane_id":"w1:p9"}}}}}}' ;;
+  *) printf '%s' '{{"result":{{}}}}' ;;
+esac
+"#,
+                seen = dir.join("seen").display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    /// A store for `role` admitting into `name`, with no reconcile pass.
+    fn reserving_store(
+        config_path: &Path,
+        state_dir: &Path,
+        name: &str,
+        project: &Path,
+        role: Role,
+        task_id: &str,
+    ) -> RealDispatchStore {
+        let config = load_config(Some(config_path.to_str().unwrap())).unwrap();
+        let account = config.accounts["seat-a"].clone();
+        let mut store = RealDispatchStore::for_seat(
+            config,
+            state_dir.to_path_buf(),
+            name.into(),
+            project.to_path_buf(),
+            role,
+            account,
+            "gpt-test".into(),
+            task_id.into(),
+            "work".into(),
+            "test".into(),
+            false,
+        );
+        store.no_reconcile = true;
+        store
+    }
+
+    fn reserve_live(store: &mut RealDispatchStore) -> Result<(), String> {
+        runner::reserve_dispatch_at(
+            store,
+            &mut runner::ProcessHerdr,
+            &runner::PanePlacement::Beside("w1:p0".into()),
+            runner::FleetLock::Acquire,
+        )
+        .map(drop)
+        .map_err(|error| error.to_string())
+    }
+
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(300);
+        while !done() {
+            assert!(Instant::now() < deadline, "never happened: {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn lane_and_branch_exist(project: &Path, task_id: &str) -> (bool, bool) {
+        let worktrees = mv_state::worktrees::Worktrees::new(project).unwrap();
+        (
+            project.join(".multiverse/worktrees").join(task_id).exists(),
+            worktrees.branch_exists(task_id).unwrap(),
+        )
+    }
+
+    /// Card `20261225-b-fcf91a`: the lane exists when admission counts, and
+    /// a refusal leaves nothing of it, even when Herdr cannot list panes.
+    /// Revert: drop `discard_tentative_lane` from the runner and the
+    /// worktree and branch stay; drop the trust withdrawal and its entry
+    /// stays.
+    #[test]
+    fn a_refused_admission_leaves_no_worktree_branch_task_or_trust_entry() {
+        let task = "20261226-builder-aaaaaa";
+        for pane_list in [
+            r#"printf '%s' '{"result":{"panes":[]}}'"#,
+            "echo 'pane list unavailable' >&2; exit 1",
+        ] {
+            let repo = tempfile::tempdir().unwrap();
+            let project = std::fs::canonicalize(repo.path()).unwrap();
+            init_git_project(&project);
+            let herdr_dir = tempfile::tempdir().unwrap();
+            let brief = project
+                .join(".multiverse/worktrees")
+                .join(task)
+                .join(".multiverse/tasks")
+                .join(task)
+                .join("brief.md");
+            let script = reserving_fake_herdr(
+                herdr_dir.path(),
+                &format!("'{}'", brief.display()),
+                pane_list,
+            );
+            let guard = StateDirEnvGuard::with_herdr(&script);
+            write_routing_log(
+                &project,
+                &format!(
+                    "{}\tevent=dispatch\ttask=20261226-scout-ffffff\tproject=demo\trole=scout\t\
+                     account=seat-a\tpool=codex:a\tagent=demo-scou-ffffff-sa\n",
+                    mv_core::time::now_stamp()
+                ),
+            );
+            let log = std::fs::read(project.join(".multiverse/routing.log")).unwrap();
+            let cfg = tempfile::tempdir().unwrap();
+            let config_path = write_grant_test_config(
+                cfg.path(),
+                1,
+                &format!("[projects.demo]\npath = '{}'\n", project.display()),
+                "",
+            );
+            let mut store = reserving_store(
+                &config_path,
+                guard._dir.path(),
+                "demo",
+                &project,
+                Role::Builder,
+                task,
+            );
+
+            let refusal = reserve_live(&mut store).unwrap_err();
+            assert!(refusal.contains("max_concurrent is 1"), "{refusal}");
+            assert!(
+                herdr_dir.path().join("seen").exists(),
+                "the lane must have been ready when admission counted"
+            );
+            assert_eq!(lane_and_branch_exist(&project, task), (false, false));
+            let base = format!("refs/multiverse/base/{task}");
+            let base_ref = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&project)
+                .args(["show-ref", "--verify", "--quiet", &base])
+                .status()
+                .unwrap();
+            assert!(!base_ref.success(), "the base ref must be gone");
+            assert!(!project.join(".multiverse/tasks").exists());
+            // Written for the tentative lane, then taken back.
+            let trust = std::fs::read_to_string(cfg.path().join("account-a/config.toml")).unwrap();
+            assert!(!trust.contains(task), "{trust}");
+            assert_eq!(
+                std::fs::read(project.join(".multiverse/routing.log")).unwrap(),
+                log
+            );
+            drop(guard);
+        }
+    }
+
+    /// Card `20261225-b-fcf91a`: two dispatches prepare their lanes while
+    /// somebody else holds `dispatch.lock`, then compete for the fleet's one
+    /// free slot. One is admitted, and the other's lane goes. Revert:
+    /// prepare under the lock and neither brief appears while it is held.
+    #[test]
+    fn two_prepared_dispatches_for_the_last_seat_admit_exactly_one() {
+        let repos = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(repos.path()).unwrap();
+        let herdr_dir = tempfile::tempdir().unwrap();
+        let script = reserving_fake_herdr(
+            herdr_dir.path(),
+            "/nonexistent",
+            r#"printf '%s' '{"result":{"panes":[]}}'"#,
+        );
+        let guard = StateDirEnvGuard::with_herdr(&script);
+        let lanes = [
+            ("one", "20261226-builder-aaaaaa"),
+            ("two", "20261226-builder-bbbbbb"),
+        ];
+        let mut projects = String::new();
+        for (name, _) in lanes {
+            init_git_project(&root.join(name));
+            projects.push_str(&format!(
+                "[projects.{name}]\npath = '{}'\n",
+                root.join(name).display()
+            ));
+        }
+        let cfg = tempfile::tempdir().unwrap();
+        let config_path = write_grant_test_config(cfg.path(), 1, &projects, "");
+        let state_dir = guard._dir.path();
+
+        let held = acquire_fleet_lock(state_dir, "test").unwrap();
+        let handles: Vec<_> = lanes
+            .iter()
+            .map(|&(name, task)| {
+                let mut store = reserving_store(
+                    &config_path,
+                    state_dir,
+                    name,
+                    &root.join(name),
+                    Role::Builder,
+                    task,
+                );
+                std::thread::spawn(move || reserve_live(&mut store))
+            })
+            .collect();
+        // Both are queued for the lock with their lanes ready.
+        wait_until("two waiters for dispatch.lock", || {
+            std::fs::read_dir(state_dir.join(format!("{FLEET_LOCK_FILENAME}.queue")))
+                .is_ok_and(|tickets| tickets.count() == 2)
+        });
+        for (name, task) in lanes {
+            assert_eq!(
+                lane_and_branch_exist(&root.join(name), task),
+                (true, true),
+                "{name} must be prepared before it has the lock"
+            );
+        }
+        drop(held);
+        let results: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+
+        let admitted = results.iter().filter(|result| result.is_ok()).count();
+        assert_eq!(admitted, 1, "{results:?}");
+        for ((name, task), result) in lanes.iter().zip(&results) {
+            let project = root.join(name);
+            let kept = result.is_ok();
+            assert_eq!(lane_and_branch_exist(&project, task), (kept, kept));
+            let log = std::fs::read_to_string(project.join(".multiverse/routing.log"))
+                .unwrap_or_default();
+            assert_eq!(log.contains("event=dispatch"), kept, "{log}");
+            if let Err(refusal) = result {
+                assert!(refusal.contains("max_concurrent is 1"), "{refusal}");
+            }
+        }
+        drop(guard);
+    }
+
+    /// Card `20261225-b-fcf91a`: a ticket given the lane's task id between
+    /// `prepare` and the lock keeps it, and the dispatch prepares again
+    /// under the next one. Revert: skip `tentative_id_is_ours` and both go
+    /// by the same id.
+    #[test]
+    fn a_task_id_queued_while_waiting_for_the_lock_is_given_up() {
+        let task = "20261226-scout-aaaaaa";
+        let repo = tempfile::tempdir().unwrap();
+        let project = std::fs::canonicalize(repo.path()).unwrap();
+        init_git_project(&project);
+        let herdr_dir = tempfile::tempdir().unwrap();
+        let script = reserving_fake_herdr(
+            herdr_dir.path(),
+            "/nonexistent",
+            r#"printf '%s' '{"result":{"panes":[]}}'"#,
+        );
+        let guard = StateDirEnvGuard::with_herdr(&script);
+        let cfg = tempfile::tempdir().unwrap();
+        let config_path = write_grant_test_config(
+            cfg.path(),
+            4,
+            &format!("[projects.demo]\npath = '{}'\n", project.display()),
+            "",
+        );
+        let state_dir = guard._dir.path();
+        let mut store =
+            reserving_store(&config_path, state_dir, "demo", &project, Role::Scout, task);
+
+        let held = acquire_fleet_lock(state_dir, "test").unwrap();
+        let dispatching = std::thread::spawn(move || {
+            let result = reserve_live(&mut store);
+            (result, store.task_id)
+        });
+        let tasks = project.join(".multiverse/tasks");
+        wait_until("a waiter for dispatch.lock", || {
+            std::fs::read_dir(state_dir.join(format!("{FLEET_LOCK_FILENAME}.queue")))
+                .is_ok_and(|tickets| tickets.count() == 1)
+        });
+        assert!(tasks.join(task).join("brief.md").is_file());
+        let queue = mv_state::queue_store::QueueStore::new(state_dir);
+        enqueue_fleet_scout(&queue, task, &project, &config_path);
+        drop(held);
+        let (result, task_id) = dispatching.join().unwrap();
+
+        result.unwrap();
+        let rebound = format!("{task}-2");
+        assert_eq!(task_id, rebound);
+        assert!(!tasks.join(task).exists(), "the ticket's id is free again");
+        assert!(tasks.join(&rebound).join("brief.md").is_file());
+        let log = std::fs::read_to_string(project.join(".multiverse/routing.log")).unwrap();
+        assert!(log.contains(&format!("task={rebound}\t")), "{log}");
+        assert!(!log.contains(&format!("task={task}\t")), "{log}");
         drop(guard);
     }
 

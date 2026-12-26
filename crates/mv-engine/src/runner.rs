@@ -109,15 +109,15 @@ pub struct PreparedLaunch {
 }
 
 /// State integration boundary, with no permissive production default.
-/// Guards must own their locks and unlock on drop. All callbacks up through
-/// `record_pane` run with the fleet lock held, except
-/// `converge_before_admission`, which runs before it is taken; `prepare`
-/// also holds the project lock. The agent itself starts after that lock is
-/// released, so `record_dispatch` is what reserves the seat, the fleet slot,
-/// and the agent name for it until an outcome is recorded. `prepare` must
-/// recheck admission/halt/seat limits, preserve review/exclusion decisions, bind a
-/// free task id, verify the lane, copy inputs, and prepare Codex
-/// trust/permissions before returning. Policy and Git lifecycle stay in
+/// Guards must own their locks and unlock on drop. All callbacks from
+/// `recheck_admission` up through `record_pane` run with the fleet lock
+/// held, except that `prepare` and `lane_prepared` run before it is taken
+/// when `begin_tentative_lane` allows it. `prepare` always holds the project
+/// lock. The agent itself starts after the fleet lock is released, so
+/// `record_dispatch` is what reserves the seat, the fleet slot, and the
+/// agent name for it until an outcome is recorded. `prepare` must preserve
+/// review/exclusion decisions, bind a free task id, verify the lane, and
+/// copy inputs before returning. Policy and Git lifecycle stay in
 /// their owning modules rather than being guessed here.
 pub trait DispatchStore {
     /// Lock guard type returned by [`lock_fleet`](Self::lock_fleet) and
@@ -150,10 +150,45 @@ pub trait DispatchStore {
     fn recheck_admission(&mut self) -> Result<(), RunnerError> {
         Ok(())
     }
-    /// Bind and prepare a launch for a planned dispatch, with both locks
-    /// held — see the trait-level doc above for everything this must do
+    /// Whether to prepare the lane now, before the fleet lock is taken. It
+    /// is tentative until admission: creating a worktree takes minutes on a
+    /// loaded host, and every other dispatch gives up on that lock after 30
+    /// seconds (card `20261225-b-fcf91a`). A store that returns `true` must
+    /// implement [`discard_tentative_lane`](Self::discard_tentative_lane)
+    /// and keep the lane's task id through
+    /// [`recheck_admission`](Self::recheck_admission). `false`, the
+    /// default, prepares it under the lock instead. Only
+    /// [`FleetLock::Acquire`] asks.
+    fn begin_tentative_lane(&mut self) -> bool {
+        false
+    }
+    /// Bind and prepare a launch for a planned dispatch, with the project
+    /// lock held — see the trait-level doc above for everything this must do
     /// before returning.
     fn prepare(&mut self) -> Result<PreparedLaunch, RunnerError>;
+    /// The task directory now holds the brief and this run's launch id, and
+    /// nothing is recorded yet.
+    fn lane_prepared(&mut self, launch: &PreparedLaunch) -> Result<(), RunnerError> {
+        let _ = launch;
+        Ok(())
+    }
+    /// Asked under the fleet lock once admission has passed: whether the
+    /// tentative lane is still this dispatch's own. `false` when something
+    /// else took its task id in the meantime; the store has then removed
+    /// the lane already, and it is prepared again under the lock.
+    fn tentative_lane_stands(&mut self) -> bool {
+        true
+    }
+    /// Remove everything [`prepare`](Self::prepare) and the brief left
+    /// behind for a tentative lane that was refused, or that could not be
+    /// prepared: worktree, branch, and task directory. Called without the
+    /// fleet lock, and only while nothing is recorded.
+    fn discard_tentative_lane(&mut self) {}
+    /// The work that starts now is `phase` of the fleet lock's hold, for a
+    /// store that reports long holds.
+    fn enter_fleet_phase(&mut self, phase: &'static str) {
+        let _ = phase;
+    }
     /// Worker-only environment path the launch line sources: a private
     /// snapshot of the bytes [`prepare`](Self::prepare) validated, never the
     /// live configured path (card `20261218-b-ff0aed`). Other launchers
@@ -1467,12 +1502,14 @@ fn ensure_codex_trust(launch: &PreparedLaunch) -> Result<(), RunnerError> {
                 launch.cwd
             ))
         })?;
-    codex_trust::ensure_codex_trusted(&config_dir, &launch.cwd, &launch.project_root).map_err(|e| {
-        RunnerError::Refused(format!(
-            "could not ensure Codex trust for {}: {e}",
-            launch.cwd.display()
-        ))
-    })
+    codex_trust::ensure_codex_trusted(&config_dir, &launch.cwd, &launch.project_root)
+        .map(|_| ())
+        .map_err(|e| {
+            RunnerError::Refused(format!(
+                "could not ensure Codex trust for {}: {e}",
+                launch.cwd.display()
+            ))
+        })
 }
 
 /// The Grok counterpart of [`ensure_codex_trust`] (card
@@ -1498,30 +1535,38 @@ fn ensure_grok_trust(launch: &PreparedLaunch) -> Result<(), RunnerError> {
     else {
         return Ok(());
     };
-    grok_trust::ensure_grok_trusted(&grok_home, &launch.cwd, &launch.project_root).map_err(|e| {
-        RunnerError::Refused(format!(
-            "could not ensure Grok folder trust for {}: {e}",
-            launch.cwd.display()
-        ))
-    })
+    grok_trust::ensure_grok_trusted(&grok_home, &launch.cwd, &launch.project_root)
+        .map(|_| ())
+        .map_err(|e| {
+            RunnerError::Refused(format!(
+                "could not ensure Grok folder trust for {}: {e}",
+                launch.cwd.display()
+            ))
+        })
 }
 
-/// Antigravity shares HOME rather than the account's dummy config-dir variable.
-/// Custom commands can select a different HOME/settings file; leave those to
-/// the normal trust-dialog path. Pre-write failures must never answer a dialog
-/// or stop the existing needs-attention behavior.
-fn ensure_agy_trust(store: &mut impl DispatchStore, launch: &PreparedLaunch) {
+/// The HOME whose settings an Antigravity launch reads, when this module may
+/// pre-trust there. Antigravity shares HOME rather than the account's dummy
+/// config-dir variable. Custom commands can select a different HOME/settings
+/// file; leave those to the normal trust-dialog path.
+fn agy_trust_home(launch: &PreparedLaunch) -> Option<PathBuf> {
     if !is_antigravity_kind(&launch.kind) || launch.command.is_some() {
-        return;
+        return None;
     }
-    let home = launch
+    launch
         .environment
         .iter()
         .rev()
         .find(|(key, _)| key == "HOME")
         .map(|(_, value)| PathBuf::from(value))
-        .or_else(mv_config::load::resolve_home_dir);
-    let Some(home) = home.filter(|home| home.is_absolute()) else {
+        .or_else(mv_config::load::resolve_home_dir)
+        .filter(|home| home.is_absolute())
+}
+
+/// Pre-write failures must never answer a dialog or stop the existing
+/// needs-attention behavior.
+fn ensure_agy_trust(store: &mut impl DispatchStore, launch: &PreparedLaunch) {
+    let Some(home) = agy_trust_home(launch) else {
         return;
     };
     let hub_root = resolve_dispatch_hub_root(store);
@@ -1539,6 +1584,103 @@ fn ensure_agy_trust(store: &mut impl DispatchStore, launch: &PreparedLaunch) {
             launch.cwd.display()
         ));
     }
+}
+
+/// The trust entry a tentative lane has before its dispatch is admitted.
+/// It covers the lane's own path only: the project root's entry is shared
+/// with every other dispatch there, so none of them could take it back.
+/// [`trust_launch_directories`] writes that one after admission.
+struct TentativeTrust {
+    kind: TrustKind,
+    /// The directory `kind`'s own store is in.
+    store: PathBuf,
+    /// Canonical, as the stores key it; the worktree may be gone by the
+    /// time the entry is withdrawn.
+    lane: PathBuf,
+}
+
+#[derive(Clone, Copy)]
+enum TrustKind {
+    Codex,
+    Grok,
+    Agy,
+}
+
+impl TentativeTrust {
+    /// Pre-trust `launch`'s lane, or `None` when this call added no entry
+    /// for it: there is none of its own to write, or the store already had
+    /// one, which is not this attempt's to withdraw. A failure is left for
+    /// [`trust_launch_directories`], which meets it again once the dispatch
+    /// is admitted and reports it.
+    fn write(launch: &PreparedLaunch) -> Option<Self> {
+        let lane = fs::canonicalize(&launch.cwd).ok()?;
+        let root = fs::canonicalize(&launch.project_root).ok()?;
+        if lane == root {
+            return None;
+        }
+        let environment = |name: &str| {
+            launch
+                .environment
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| PathBuf::from(value))
+        };
+        let (kind, store) = match launch.kind.as_str() {
+            "codex" => (TrustKind::Codex, environment("CODEX_HOME")?),
+            "grok" => (TrustKind::Grok, environment("GROK_HOME")?),
+            _ => (TrustKind::Agy, agy_trust_home(launch)?),
+        };
+        let added = match kind {
+            TrustKind::Codex => {
+                codex_trust::ensure_codex_trusted(&store, &lane, &lane).unwrap_or(false)
+            }
+            TrustKind::Grok => {
+                grok_trust::ensure_grok_trusted(&store, &lane, &lane).unwrap_or(false)
+            }
+            // With no hub rule to add, a write is always the lane's entry.
+            TrustKind::Agy => agy_trust::ensure_trusted_with_warning(
+                &store,
+                &lane,
+                &root,
+                &launch.task_id,
+                None,
+                &mut |_| {},
+            )
+            .unwrap_or(false),
+        };
+        added.then_some(Self { kind, store, lane })
+    }
+
+    /// Take the entry back.
+    fn withdraw(self, store: &mut impl DispatchStore) {
+        let result = match self.kind {
+            TrustKind::Codex => codex_trust::forget_codex_lane(&self.store, &self.lane)
+                .map_err(|error| error.to_string()),
+            TrustKind::Grok => grok_trust::forget_grok_lane(&self.store, &self.lane)
+                .map_err(|error| error.to_string()),
+            TrustKind::Agy => {
+                agy_trust::forget_lane(&self.store, &self.lane).map_err(|error| error.to_string())
+            }
+        };
+        if let Err(error) = result {
+            store.warn(&format!(
+                "could not withdraw the trust entry of {}: {error}",
+                self.lane.display()
+            ));
+        }
+    }
+}
+
+/// Persist trust for an admitted launch's lane and project root in its
+/// seat's own store, whatever its kind.
+fn trust_launch_directories(
+    store: &mut impl DispatchStore,
+    launch: &PreparedLaunch,
+) -> Result<(), RunnerError> {
+    ensure_codex_trust(launch)?;
+    ensure_grok_trust(launch)?;
+    ensure_agy_trust(store, launch);
+    Ok(())
 }
 
 /// Port of Python's `_launch_commands` applying `herdr.
@@ -3830,11 +3972,54 @@ pub fn start_dispatch_at(
     launch_reserved(store, herdr, reserved, timing, lock)
 }
 
-/// The part of a start the fleet lock has to cover: recheck admission,
-/// prepare the lane, mint the agent name, record `event=dispatch` (which
-/// reserves the seat), and open the pane. The agent is not started: Herdr
-/// can take minutes to detect one, far longer than another dispatch or a
-/// queue drain waits for this lock.
+/// A lane [`prepare_lane`] made ready, before anything records it.
+struct PreparedLane {
+    launch: PreparedLaunch,
+    brief: PathBuf,
+    own_dir: OwnTaskDir,
+    sandboxed: bool,
+}
+
+/// Create the lane and write its brief and launch id, under the project
+/// lock.
+fn prepare_lane(store: &mut impl DispatchStore) -> Result<PreparedLane, RunnerError> {
+    let (mut launch, brief, own_dir, sandboxed) = {
+        let _project = store.lock_project()?;
+        let launch = store.prepare()?;
+        validate(&launch)?;
+        // A sandbox that cannot start refuses here, before any task
+        // file, record or pane exists.
+        let sandboxed = reader_sandbox::prepare(store.reader_sandbox(), &launch, None)?.is_some();
+        let (brief, own_dir) = write_brief(&launch)?;
+        (launch, brief, own_dir, sandboxed)
+    };
+    store.lane_prepared(&launch)?;
+    launch
+        .environment
+        .retain(|(key, _)| key != "MULTIVERSE_TASK_ID");
+    launch
+        .environment
+        .push(("MULTIVERSE_TASK_ID".into(), launch.task_id.clone()));
+    Ok(PreparedLane {
+        launch,
+        brief,
+        own_dir,
+        sandboxed,
+    })
+}
+
+/// Everything a start does before its agent runs: prepare the lane, recheck
+/// admission, mint the agent name, record `event=dispatch` (which reserves
+/// the seat), and open the pane. The agent is not started: Herdr can take
+/// minutes to detect one, far longer than another dispatch or a queue drain
+/// waits for the fleet lock.
+///
+/// With [`FleetLock::Acquire`] the lane is prepared first, without that
+/// lock, wherever [`DispatchStore::begin_tentative_lane`] allows it. It
+/// counts towards no limit until it is recorded, so admission answers just
+/// as it would have before the lane existed, and a refusal or an earlier
+/// error removes the lane again. The lock then covers only admission, the
+/// record, and the pane.
 ///
 /// A lock this call acquired is dropped before it returns. A failure after
 /// `event=dispatch` is recorded `failed-to-start`, which releases the
@@ -3860,6 +4045,8 @@ pub fn reserve_dispatch_at(
     // it a matching `failed-to-start` record (finding 4).
     let mut dispatched: Option<PreparedLaunch> = None;
     let mut interrupt = Interrupt::default();
+    let mut tentative = false;
+    let mut tentative_trust: Option<TentativeTrust> = None;
     let attempt = (|| {
         if let PanePlacement::Beside(current_pane) = placement {
             if current_pane.trim().is_empty() {
@@ -3870,6 +4057,16 @@ pub fn reserve_dispatch_at(
         }
         if matches!(lock, FleetLock::Acquire) {
             store.converge_before_admission()?;
+            tentative = store.begin_tentative_lane();
+        }
+        // An error is kept until admission has answered: a full fleet still
+        // refuses first, as when the lane was prepared after it.
+        let early = tentative.then(|| prepare_lane(store));
+        match &early {
+            Some(Ok(lane)) => tentative_trust = TentativeTrust::write(&lane.launch),
+            // Out of the way of admission's own look at the task id.
+            Some(Err(_)) => store.discard_tentative_lane(),
+            None => {}
         }
         // Held to the end of this closure, and no longer.
         let _fleet = match lock {
@@ -3878,30 +4075,30 @@ pub fn reserve_dispatch_at(
         };
         // Fresh admission recheck against *current* fleet state, not the
         // plan-time answer, while the fleet lock just taken is held and
-        // before the project lock/`prepare` even run (finding 5). Skipped
-        // when the caller already holds the lock and has done the
-        // batch-level checks (Python `DispatchRunner(config=None)`).
+        // before anything is recorded (finding 5). Skipped when the caller
+        // already holds the lock and has done the batch-level checks
+        // (Python `DispatchRunner(config=None)`).
         if matches!(lock, FleetLock::Acquire) {
             store.recheck_admission()?;
         }
         let started_at = SystemTime::now();
-        let (mut launch, brief, own_dir, sandboxed) = {
-            let _project = store.lock_project()?;
-            let launch = store.prepare()?;
-            validate(&launch)?;
-            // A sandbox that cannot start refuses here, before any task
-            // file, record or pane exists.
-            let sandboxed =
-                reader_sandbox::prepare(store.reader_sandbox(), &launch, None)?.is_some();
-            let (brief, own_dir) = write_brief(&launch)?;
-            (launch, brief, own_dir, sandboxed)
+        let PreparedLane {
+            mut launch,
+            brief,
+            own_dir,
+            sandboxed,
+        } = match early {
+            Some(Err(error)) => return Err(error),
+            Some(Ok(lane)) if store.tentative_lane_stands() => lane,
+            _ => {
+                if let Some(trust) = tentative_trust.take() {
+                    trust.withdraw(store);
+                }
+                store.enter_fleet_phase("prepare");
+                prepare_lane(store)?
+            }
         };
-        launch
-            .environment
-            .retain(|(key, _)| key != "MULTIVERSE_TASK_ID");
-        launch
-            .environment
-            .push(("MULTIVERSE_TASK_ID".into(), launch.task_id.clone()));
+        store.enter_fleet_phase("record");
         let mut taken = store.unfinished_agent_names()?;
         if let Ok(result) = checked(herdr, argv::agent_list(), COMMAND_TIMEOUT) {
             if let Some(agents) = result
@@ -3923,6 +4120,7 @@ pub fn reserve_dispatch_at(
         // its doing (finding 4; Python's `append_routing_log`).
         store.record_dispatch(&launch)?;
         dispatched = Some(launch.clone());
+        store.enter_fleet_phase("pane");
         let pane = create_pane(
             store,
             &mut Watched {
@@ -3935,10 +4133,6 @@ pub fn reserve_dispatch_at(
             &mut owned_agent,
             &mut owned_workspace,
         )?;
-        ensure_codex_trust(&launch)?;
-        ensure_grok_trust(&launch)?;
-        ensure_agy_trust(store, &launch);
-        apply_codex_worktree_permissions(store, &mut launch)?;
         if sandboxed {
             // The sandbox can write the hub's mail directory, not create it.
             let hub_root = resolve_dispatch_hub_root(store);
@@ -3958,6 +4152,13 @@ pub fn reserve_dispatch_at(
     let attempt = or_interrupted(attempt, &interrupt);
     if attempt.is_err() {
         store.release_lane_env();
+        // The fleet lock went with the closure. Nothing names this lane yet.
+        if tentative && dispatched.is_none() {
+            if let Some(trust) = tentative_trust {
+                trust.withdraw(store);
+            }
+            store.discard_tentative_lane();
+        }
     }
     finalize_dispatch_attempt(
         store,
@@ -3970,10 +4171,10 @@ pub fn reserve_dispatch_at(
     )
 }
 
-/// Start the agent of a [`reserve_dispatch_at`] reservation in its pane,
-/// with no fleet lock taken by this call. `lock` says whether the caller
-/// still holds that lock; only the never-started retry's fresh pane needs
-/// it, for as long as it takes to open that pane.
+/// Trust the lane and start the agent of a [`reserve_dispatch_at`]
+/// reservation in its pane, with no fleet lock taken by this call. `lock`
+/// says whether the caller still holds that lock; only the never-started
+/// retry's fresh pane needs it, for as long as it takes to open that pane.
 ///
 /// On success the reservation stands and the agent waits for
 /// [`prompt_dispatch`]. A failure is recorded `failed-to-start`, which
@@ -3997,6 +4198,9 @@ pub fn launch_reserved(
             interrupt: &interrupt,
         };
         interrupt.check()?;
+        store.enter_fleet_phase("launch");
+        trust_launch_directories(store, &started.launch)?;
+        apply_codex_worktree_permissions(store, &mut started.launch)?;
         match start_agent_in_pane(store, herdr, &started.launch, &started.pane, timing) {
             Err(first) if is_never_started(&first) && !herdr.interrupted() => {
                 started.pane = restart_never_started(
@@ -4474,6 +4678,7 @@ fn restart_never_started<S: DispatchStore>(
         FleetLock::Acquire => Some(store.lock_fleet()?),
         FleetLock::AlreadyHeld => None,
     };
+    store.enter_fleet_phase("retry pane");
     let mut owned_agent = None;
     let pane = create_pane(
         store,
@@ -5401,6 +5606,15 @@ mod tests {
         reader_sandbox: Option<PathBuf>,
         /// [`DispatchStore::release_lane_env`] calls this store received.
         lane_env_released: usize,
+        /// The answer to [`DispatchStore::begin_tentative_lane`].
+        tentative: bool,
+        /// The answer to [`DispatchStore::tentative_lane_stands`].
+        lane_stands: bool,
+        prepare_failed: bool,
+        /// Whether the fleet lock was held at each [`DispatchStore::prepare`].
+        prepared_under_fleet: Vec<bool>,
+        /// Whether `prepare` created the lane, for the discard to remove.
+        created_lane: bool,
         hub_root: Result<Option<PathBuf>, String>,
         locks: Arc<AtomicU8>,
         released: usize,
@@ -5476,7 +5690,7 @@ mod tests {
             })
         }
         fn lock_project(&mut self) -> Result<Guard, RunnerError> {
-            assert_eq!(self.locks.fetch_or(2, Ordering::SeqCst), 1);
+            assert_eq!(self.locks.fetch_or(2, Ordering::SeqCst) & 2, 0);
             Ok(Guard {
                 locks: self.locks.clone(),
                 bit: 2,
@@ -5494,10 +5708,36 @@ mod tests {
             Ok(())
         }
         fn prepare(&mut self) -> Result<PreparedLaunch, RunnerError> {
-            assert_eq!(self.locks.load(Ordering::SeqCst), 3);
+            let locks = self.locks.load(Ordering::SeqCst);
+            assert_eq!(locks & 2, 2);
+            self.prepared_under_fleet.push(locks & 1 == 1);
             // Simulate the missing state adapter's worktree creation step.
+            // This prepare only: a re-dispatch on the same store must not
+            // inherit a previous prepare's claim, or a failed write_brief
+            // discards a lane that dispatch already recorded.
+            self.created_lane = !self.launch.cwd.exists();
             fs::create_dir_all(&self.launch.cwd)?;
+            if self.prepare_failed {
+                return Err(RunnerError::Refused("worktree create failed".into()));
+            }
             Ok(self.launch.clone())
+        }
+        fn begin_tentative_lane(&mut self) -> bool {
+            assert_eq!(self.locks.load(Ordering::SeqCst), 0);
+            self.tentative
+        }
+        fn tentative_lane_stands(&mut self) -> bool {
+            assert_eq!(self.locks.load(Ordering::SeqCst), 1);
+            if !self.lane_stands {
+                fs::remove_dir_all(&self.launch.cwd).unwrap();
+            }
+            self.lane_stands
+        }
+        fn discard_tentative_lane(&mut self) {
+            assert_eq!(self.locks.load(Ordering::SeqCst), 0);
+            if std::mem::take(&mut self.created_lane) {
+                fs::remove_dir_all(&self.launch.cwd).unwrap();
+            }
         }
         fn hub_root(&self) -> Result<Option<PathBuf>, String> {
             self.hub_root.clone()
@@ -6864,6 +7104,11 @@ mod tests {
             lane_env_file: None,
             reader_sandbox: None,
             lane_env_released: 0,
+            tentative: true,
+            lane_stands: true,
+            prepare_failed: false,
+            prepared_under_fleet: Vec::new(),
+            created_lane: false,
             hub_root: Ok(None),
             locks: locks.clone(),
             released: 0,
@@ -11028,21 +11273,119 @@ mod tests {
         }
     }
 
+    /// Finding 5: concurrency/project/seat-cap admission is re-verified
+    /// against *current* fleet state right after the fleet lock is taken,
+    /// not trusted from plan time. Card `20261225-b-fcf91a`: the lane
+    /// prepared before it, and that lane's trust entry, go again.
     #[test]
-    fn admission_recheck_refuses_under_the_fleet_lock_before_any_pane_work() {
-        // Finding 5: concurrency/project/seat-cap admission is re-verified
-        // against *current* fleet state right after the fleet lock is
-        // taken, not trusted from plan time — before `prepare` (worktree
-        // creation, brief writing) ever runs.
-        let (_sandbox, mut store, mut fake) = fixture();
-        store.admission_failed = true;
-        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
-        assert!(error.to_string().contains("admission"));
-        assert!(fake.called("pane", "split").is_empty());
-        assert!(!store.launch.cwd.exists(), "prepare must never have run");
-        assert!(store.dispatched.is_empty());
-        assert!(store.failed_to_start.is_empty());
-        assert_eq!(store.released, 1);
+    fn a_refused_admission_leaves_no_lane_and_no_trust_entry() {
+        for (kind, home, trust_store) in [
+            ("codex", "CODEX_HOME", "config.toml"),
+            ("grok", "GROK_HOME", "trusted_folders.toml"),
+        ] {
+            let (sandbox, mut store, mut fake) = fixture();
+            store.launch.kind = kind.into();
+            let config = sandbox.0.join("config");
+            store.launch.environment = vec![(home.into(), config.display().to_string())];
+            store.admission_failed = true;
+            let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+            assert!(error.to_string().contains("admission"));
+            assert!(fake.called("pane", "split").is_empty());
+            assert_eq!(store.prepared_under_fleet, [false]);
+            assert!(!store.launch.cwd.exists(), "{kind}: the lane must be gone");
+            // The store exists, so the lane was in it until the refusal.
+            let trust = fs::read_to_string(config.join(trust_store)).unwrap();
+            assert_eq!(trust, "", "{kind}");
+            assert!(store.dispatched.is_empty());
+            assert!(store.failed_to_start.is_empty());
+            assert_eq!(store.released, 1);
+            assert!(store.warnings.is_empty(), "{:?}", store.warnings);
+        }
+    }
+
+    /// Revert: withdraw after every successful trust write, not only one that
+    /// added the lane, and the Codex and Grok entries are gone.
+    #[test]
+    fn a_refused_admission_keeps_a_trust_entry_the_lane_already_had() {
+        for kind in ["codex", "grok", "antigravity"] {
+            let (sandbox, mut store, mut fake) = agy_fixture();
+            store.launch.kind = kind.into();
+            let lane = store.launch.cwd.clone();
+            let config = sandbox.0.join("config");
+            let seed = |variable: &str, file: &str, entry: String| {
+                let path = config.join(file);
+                fs::write(&path, &entry).unwrap();
+                let home = (variable.to_owned(), config.display().to_string());
+                (vec![home], path, entry.into_bytes())
+            };
+            let (environment, path, before) = match kind {
+                "codex" => seed(
+                    "CODEX_HOME",
+                    "config.toml",
+                    format!(
+                        "[projects.\"{}\"]\ntrust_level = \"trusted\"\n",
+                        lane.display()
+                    ),
+                ),
+                "grok" => seed(
+                    "GROK_HOME",
+                    "trusted_folders.toml",
+                    format!(
+                        "[folders.\"{}\"]\ntrusted = true\ndecided_at = 1\n",
+                        lane.display()
+                    ),
+                ),
+                _ => {
+                    let folders = json!([store.launch.project_root, lane]);
+                    let (path, before) = seed_agy_settings(&sandbox, folders);
+                    (Vec::new(), path, before)
+                }
+            };
+            store.launch.environment.extend(environment);
+            store.admission_failed = true;
+            let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+            assert!(error.to_string().contains("admission"), "{kind}: {error}");
+            assert_eq!(store.prepared_under_fleet, [false]);
+            assert!(!lane.exists(), "{kind}: the lane must be gone");
+            assert_eq!(fs::read(&path).unwrap(), before, "{kind}");
+            assert!(store.warnings.is_empty(), "{:?}", store.warnings);
+        }
+    }
+
+    /// Card `20261225-b-fcf91a`. Revert: prepare after `lock_fleet` and the
+    /// first case reports the lock held.
+    #[test]
+    fn the_lane_is_prepared_before_the_fleet_lock_when_the_store_allows_it() {
+        for (tentative, lane_stands, held) in [
+            (true, true, vec![false]),
+            (false, true, vec![true]),
+            // Something took its task id while it waited for the lock.
+            (true, false, vec![false, true]),
+        ] {
+            let (_sandbox, mut store, mut fake) = fixture();
+            store.tentative = tentative;
+            store.lane_stands = lane_stands;
+            let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+            assert_eq!(store.prepared_under_fleet, held);
+            assert!(task_dir(&task.launch).join("brief.md").is_file());
+            assert_eq!(store.dispatched, ["example-builder"]);
+        }
+    }
+
+    /// Whether the lane could be prepared never decides what admission says.
+    #[test]
+    fn a_failed_tentative_lane_is_removed_and_reported_only_after_admission() {
+        for (admission_failed, reported) in [(true, "admission"), (false, "worktree create")] {
+            let (_sandbox, mut store, mut fake) = fixture();
+            store.prepare_failed = true;
+            store.admission_failed = admission_failed;
+            let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+            assert!(error.to_string().contains(reported), "{error}");
+            assert_eq!(store.prepared_under_fleet, [false]);
+            assert!(!store.launch.cwd.exists());
+            assert!(store.dispatched.is_empty());
+            assert_eq!(store.released, 1);
+        }
     }
 
     #[test]
