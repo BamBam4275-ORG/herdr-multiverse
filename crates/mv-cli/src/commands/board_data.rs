@@ -2802,13 +2802,12 @@ fn card_corner_local_time(instant: OffsetDateTime) -> Option<time::PrimitiveDate
     mv_core::time::local_datetime(instant)
 }
 
+/// A stamp ahead of `now` (the host clock stepped back after the write)
+/// keeps its own clock and reads as zero age, rather than losing the corner.
 fn card_corner_from_instant(
     at: OffsetDateTime,
     now: OffsetDateTime,
 ) -> (Option<String>, Option<String>) {
-    if at > now {
-        return (None, None);
-    }
     let (Some(local), Some(local_now)) = (card_corner_local_time(at), card_corner_local_time(now))
     else {
         return (None, None);
@@ -4105,9 +4104,22 @@ mod tests {
             );
         }
         let now = mv_core::time::parse_flexible("2025-07-16T00:10:00Z").unwrap();
-        for unusable in ["", "invalid", "2025-07-16T00:10:01Z"] {
+        for unusable in ["", "invalid"] {
             assert_eq!(card_corner_from_stamp(unusable, now), (None, None));
         }
+    }
+
+    /// The build host's clock steps back about a second at a time, so a card
+    /// written just before a render can be stamped just after it. That used
+    /// to drop the corner and leave a bare `+----+` top border.
+    #[test]
+    fn card_corner_clamps_a_stamp_ahead_of_the_clock_to_zero_age() {
+        let now = mv_core::time::parse_flexible("2025-07-15T12:00:30Z").unwrap();
+        let (clock, age) = card_corner_from_stamp("2025-07-15T12:00:31Z", now);
+        let (clock_at_now, _) = card_corner_from_stamp("2025-07-15T12:00:30Z", now);
+        assert!(clock.is_some());
+        assert_eq!(clock, clock_at_now);
+        assert_eq!(age.as_deref(), Some("0m"));
     }
 
     /// Reproduces the card's own repro: a board render used to spawn `date`
