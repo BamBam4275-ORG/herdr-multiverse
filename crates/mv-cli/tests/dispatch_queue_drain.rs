@@ -782,11 +782,12 @@ fn an_own_queue_with_a_finishing_lane_starts_nothing_until_it_settles() {
         ),
         (
             "queue = \"own\"\nmax_lanes = 3\nseat = \"seat-a\"\nseat_caps = { seat-a = 1 }",
-            "project cap 1, 1 open in this project",
+            "seat-a at its cap 1/1",
         ),
     ] {
         let sandbox = Sandbox::new();
-        // Only a full `max_lanes` parks a dispatch, so enqueue against that.
+        // Enqueue against a full `max_lanes` in both cases; `placement` is
+        // what the drain then plans under.
         configure(
             &sandbox,
             4,
