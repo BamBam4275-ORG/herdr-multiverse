@@ -243,7 +243,7 @@ pub fn gauge_is_stale(
 }
 
 /// Parse a stored [`GaugeEntry`] into a fresh [`GaugeReading`]; `None` if
-/// required fields are missing or the primary window is stale.
+/// required fields are missing or neither window is fresh.
 pub fn gauge_reading_from_entry(entry: &GaugeEntry) -> Option<GaugeReading> {
     gauge_reading_from_entry_at(entry, OffsetDateTime::now_utc())
 }
@@ -289,7 +289,14 @@ fn gauge_reading_from_entry_at(entry: &GaugeEntry, now: OffsetDateTime) -> Optio
         Some(reading.observed_at),
         entry.window_minutes,
         now,
-    ))
+    ) || reading.secondary.is_some_and(|window| {
+        !gauge_is_stale(
+            window.resets_at,
+            Some(window.observed_at),
+            window.window_minutes,
+            now,
+        )
+    }))
     .then_some(reading)
 }
 
@@ -497,7 +504,6 @@ fn decide(
     gauge: Option<&GaugeReading>,
     now: OffsetDateTime,
 ) -> (BreakerStatus, Correction) {
-    let gauge = fresh_gauge(gauge, now);
     // Nothing fences the pool any more: only a fresh exhausted gauge reading,
     // newer than the entry's last change, can open it.
     let unfenced = |correction: Correction| {
@@ -4260,7 +4266,10 @@ mod tests {
         );
         // An idle seat may have no observation newer than its original trip.
         gauge.observed_at = entry.tripped_at.clone();
+        gauge.resets_at = Some(format_seconds_utc(now - time::Duration::hours(3)));
+        gauge.window_minutes = Some(300);
         gauge.resets_at_secondary = Some(format_seconds_utc(reset_at));
+        gauge.window_minutes_secondary = Some(10080);
         mv_state::gauge::save(
             dir.path(),
             &mv_state::gauge::GaugeMap::from([("pool".into(), gauge.clone())]),
@@ -4285,6 +4294,7 @@ mod tests {
 
         let mut newer = reading;
         newer.observed_at = later;
+        newer.resets_at = Some(later + DEFAULT_COOLDOWN);
         // A fresh healthy primary cannot answer for the now-stale secondary.
         assert!(read_status(stored.get("pool"), Some(&newer), later).open);
         let secondary = newer.secondary.as_mut().unwrap();
@@ -4371,6 +4381,34 @@ mod tests {
             )
             .open
         );
+    }
+
+    // Revert: discard the whole gauge when its primary has reset and this
+    // trip falls back to rolling despite a fresh exhausted weekly window.
+    #[test]
+    fn a_codex_usage_limit_trip_takes_weekly_kind_after_the_primary_resets() {
+        let dir = mv_core::test_support::private_tempdir();
+        let now = datetime!(2026-11-02 12:00:00 UTC);
+        let mut gauge = two_window_gauge(
+            "codex",
+            (80.0, Some("primary window")),
+            Some((0.0, Some("secondary window"))),
+            now,
+        );
+        gauge.resets_at = Some(format_seconds_utc(now - time::Duration::minutes(1)));
+        gauge.window_minutes = Some(300);
+        gauge.resets_at_secondary = Some(format_seconds_utc(now + time::Duration::days(3)));
+        gauge.window_minutes_secondary = Some(10080);
+        mv_state::gauge::save(
+            dir.path(),
+            &mv_state::gauge::GaugeMap::from([("chatgpt".into(), gauge)]),
+        )
+        .unwrap();
+
+        let status = trip(dir.path(), "chatgpt", now, evidence_request(None, None)).unwrap();
+        assert_eq!(status.kind.as_deref(), Some("weekly"));
+        let stored = breaker_store::load(dir.path()).unwrap();
+        assert_eq!(stored["chatgpt"].kind.as_deref(), Some("weekly"));
     }
 
     #[test]
