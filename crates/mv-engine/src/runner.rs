@@ -3841,7 +3841,7 @@ pub fn launch_reserved(
     let dispatched = Some(started.launch.clone());
     let attempt: Result<StartedDispatch, RunnerError> = (|| {
         match start_agent_in_pane(store, herdr, &started.launch, &started.pane, timing) {
-            Err(first) if is_never_started(&first) => {
+            Err(first) if is_never_started(&first) && !herdr.interrupted() => {
                 started.pane = restart_never_started(
                     store,
                     herdr,
@@ -4348,7 +4348,7 @@ pub fn prompt_dispatch(
             timing,
             &launch.kind,
         ) {
-            Err(first) if is_never_started(&first) => {
+            Err(first) if is_never_started(&first) && !herdr.interrupted() => {
                 pane = restart_never_started(
                     store,
                     herdr,
@@ -8048,6 +8048,84 @@ mod tests {
             assert_eq!(fake.made(), ["agent list"], "{readiness:?}");
 
             assert!(start.elapsed() < Duration::from_secs(300), "{readiness:?}");
+        }
+    }
+
+    #[test]
+    fn an_interrupted_undetected_dispatch_keeps_its_original_pane() {
+        struct InterruptAfterStartProbe {
+            inner: Fake,
+            interrupted_after: Option<usize>,
+        }
+        impl Herdr for InterruptAfterStartProbe {
+            fn call(
+                &mut self,
+                command: &HerdrCommand,
+                timeout: Duration,
+            ) -> Result<CommandResult, RunnerError> {
+                let result = self.inner.call(command, timeout);
+                // Skip reservation's name lookup. Interrupt only once the
+                // new pane's first start probe has missed.
+                if self.interrupted_after.is_none()
+                    && self.inner.split_done
+                    && command.argv[1] == "agent"
+                    && command.argv[2] == "list"
+                {
+                    self.interrupted_after = Some(self.inner.calls.len());
+                }
+                result
+            }
+
+            fn interrupted(&self) -> bool {
+                self.interrupted_after.is_some()
+            }
+        }
+
+        // Zero budget exercises the re-probe; a long one exercises the
+        // start wait itself. Both callers must decline their fresh-pane retry.
+        for readiness in [Duration::ZERO, Duration::from_secs(600)] {
+            for command_route in [false, true] {
+                let (_sandbox, mut store, mut inner) = fixture();
+                if command_route {
+                    store.launch.kind = "claude".into();
+                    store.launch.command = Some("wrapper".into());
+                    inner.command_route = true;
+                    inner.claude_detect_delay = usize::MAX;
+                } else {
+                    inner.entryless_starts = usize::MAX;
+                }
+                let mut fake = InterruptAfterStartProbe {
+                    inner,
+                    interrupted_after: None,
+                };
+                let slow = Timing {
+                    readiness,
+                    prompt: Duration::ZERO,
+                    poll: Duration::from_secs(600),
+                };
+                let error = dispatch(&mut store, &mut fake, "w52:p1", &slow).unwrap_err();
+                assert!(is_never_started(&error), "{error}");
+                let interrupted_after = fake.interrupted_after.expect("start probe interrupted");
+                for call in &fake.inner.calls[interrupted_after..] {
+                    assert!(
+                        !matches!(
+                            (call.argv[1].as_str(), call.argv[2].as_str()),
+                            ("pane", "close" | "split") | ("workspace", "close" | "create")
+                        ),
+                        "pane mutation after interrupt: {:?}",
+                        call.argv
+                    );
+                }
+                assert_eq!(fake.inner.called("pane", "split").len(), 1);
+                assert!(fake.inner.called("pane", "close").is_empty());
+                assert!(fake.inner.called("agent", "prompt").is_empty());
+                assert_eq!(store.panes.len(), 1);
+                assert!(store.started.is_empty());
+                assert_eq!(store.failed_to_start.len(), 1);
+                assert_eq!(store.failed_to_start[0].1, store.panes[0].1);
+                assert_eq!(store.released, 1);
+                assert!(evidence(&store, "never-started-first-pane").is_none());
+            }
         }
     }
 
