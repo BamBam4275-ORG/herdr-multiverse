@@ -3309,7 +3309,8 @@ fn merge_hub_activity_pairs(config: &mut Config) {
 /// from — and a project with no roster file, or no override for a
 /// given role, is unaffected for that role. A roster with a retired role
 /// key blocks its own project ([`Config::blocked_projects`]) and leaves the
-/// rest of the fleet loadable; any other roster error refuses the config.
+/// rest of the fleet loadable; any other roster error refuses the config,
+/// including when the same file also names a retired key.
 fn merge_project_rosters(config: &mut Config) -> Result<(), ConfigError> {
     let names: Vec<String> = config.projects.keys().cloned().collect();
     for name in names {
@@ -3318,7 +3319,7 @@ fn merge_project_rosters(config: &mut Config) -> Result<(), ConfigError> {
             None => continue,
         };
         let roster_path = Path::new(&raw).join(".multiverse").join("roster.toml");
-        match crate::roster::load_project_roster(&roster_path)? {
+        match crate::roster::load_project_roster(&roster_path, config, &name)? {
             ProjectRoster::Absent => {}
             ProjectRoster::Loaded(roster) => config
                 .projects
@@ -6168,15 +6169,31 @@ config_dir = "<<PLACEHOLDER: x>>"
         );
     }
 
+    /// A retired key used to short-circuit the roster parse, so an
+    /// unknown table, empty current-role chain, unknown current role, or
+    /// unknown account in the same file blocked only that project.
     #[test]
-    fn a_retired_role_key_blocks_its_project_whatever_else_the_roster_gets_wrong() {
-        for alpha in [
-            "[chains]\ncritic = []\nfixer = [\"codex-seat\"]\n",
-            "[accounts.sneaky]\n[chains]\nfixer = [\"codex-seat\"]\n",
-            "[chains]\nfixer = [\"codex-seat\"]\nscout = [\"no-such-seat\"]\n",
+    fn a_retired_role_key_does_not_mask_other_roster_errors() {
+        for (alpha, needle) in [
+            (
+                "[chains]\ncritic = []\nfixer = [\"codex-seat\"]\n",
+                "empty chain",
+            ),
+            (
+                "[accounts.sneaky]\n[chains]\nfixer = [\"codex-seat\"]\n",
+                "not permitted",
+            ),
+            (
+                "[chains]\nfixer = [\"codex-seat\"]\nscuot = [\"codex-seat\"]\n",
+                "unknown role",
+            ),
+            (
+                "[chains]\nfixer = [\"codex-seat\"]\nscout = [\"no-such-seat\"]\n",
+                "unknown account",
+            ),
         ] {
-            let config = load_two_rosters(alpha, "[chains]\n").unwrap();
-            assert_eq!(config.blocked_projects["alpha"].key, "fixer", "{alpha}");
+            let error = load_two_rosters(alpha, "[chains]\n").unwrap_err();
+            assert!(error.message().contains(needle), "{alpha}: {error}");
         }
     }
 
