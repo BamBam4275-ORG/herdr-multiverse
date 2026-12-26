@@ -5612,7 +5612,10 @@ mod tests {
             assert_eq!(locks & 2, 2);
             self.prepared_under_fleet.push(locks & 1 == 1);
             // Simulate the missing state adapter's worktree creation step.
-            self.created_lane |= !self.launch.cwd.exists();
+            // This prepare only: a re-dispatch on the same store must not
+            // inherit a previous prepare's claim, or a failed write_brief
+            // discards a lane that dispatch already recorded.
+            self.created_lane = !self.launch.cwd.exists();
             fs::create_dir_all(&self.launch.cwd)?;
             if self.prepare_failed {
                 return Err(RunnerError::Refused("worktree create failed".into()));
