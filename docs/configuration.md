@@ -1562,13 +1562,13 @@ without it gets the defaults below.
 
 ```toml
 [heavy]
-local_slots = 1                 # 0..=4; 0 disables local heavy runs
-per_project_held = 1            # 0..=4; per project, in each pool
-per_project_waiting = 1         # 0..=4; per project, in each pool
+local_slots = 1                 # 0..=8; 0 disables local heavy runs
+per_project_held = 1            # 0..=8; per project, in each pool
+per_project_waiting = 1         # 0..=8; per project, in each pool
 default_wait = "30m"            # queue wait when --wait is not given
 # local_min_free = "20G"        # hold local admission while cwd's volume is below this
 # build_host = "build-alias"    # SSH alias; enables the remote pool
-# remote_slots = 1              # 0..=4; only used with build_host
+# remote_slots = 1              # 0..=8; only used with build_host
 # remote_max_runtime = "2h"     # TERM then KILL an admitted remote run or suite past this; default off
 # remote_probe = true           # refuse remote runs and suites if build_host is unreachable; default false
 # host_lock = "<<PLACEHOLDER: absolute path shared by every state dir on this host>>"
@@ -1576,10 +1576,10 @@ default_wait = "30m"            # queue wait when --wait is not given
 
 | Key | Values | Default | Meaning |
 |---|---|---|---|
-| `local_slots` | `0`..=`4` | `1` | Capacity of the `local` pool. `0` refuses `heavy run --pool local` (exit 3). |
-| `remote_slots` | `0`..=`4` | `1` | Capacity of the `remote` pool, which exists only when `build_host` is set. `0` refuses remote runs (exit 3). |
-| `per_project_held` | `0`..=`4` | `1` | Maximum held slots per configured project in each pool, plus any active grant. `0` prevents admission without a grant. |
-| `per_project_waiting` | `0`..=`4` | `1` | Waiting threshold per configured project in each pool, plus any active grant; a new request is refused once both the held and waiting thresholds are reached. |
+| `local_slots` | `0`..=`8` | `1` | Capacity of the `local` pool. `0` refuses `heavy run --pool local` (exit 3). |
+| `remote_slots` | `0`..=`8` | `1` | Capacity of the `remote` pool, which exists only when `build_host` is set. `0` refuses remote runs (exit 3). |
+| `per_project_held` | `0`..=`8` | `1` | Maximum held slots per configured project in each pool, plus any active grant. `0` prevents admission without a grant. |
+| `per_project_waiting` | `0`..=`8` | `1` | Waiting threshold per configured project in each pool, plus any active grant; a new request is refused once both the held and waiting thresholds are reached. |
 | `build_host` | SSH alias: letters, digits, `.`, `_`, `-`; not starting with `-` | unset | Enables the `remote` pool. A `user@host` or `host:port` form is a config error. |
 | `suite_state_dir` | absolute path without `..` | unset | Fixed fleet state directory required by `heavy suite`; must match ordinary fleet state when installing its rule. |
 | `host_lock` | absolute path | unset (off) | An extra lock file the `local` pool must also hold, so heavy runs from fleets with different state directories on the same host still take turns. |
@@ -1588,7 +1588,7 @@ default_wait = "30m"            # queue wait when --wait is not given
 | `remote_max_runtime` | same duration grammar as `default_wait`; `off` disables | unset (off) | Wall-clock bound for an **admitted** remote run or registered suite, starting at spawn. When exceeded, the wrapper sends TERM to the process group it started, then KILL after a 5s grace, exits 1, and names the bound and elapsed time. Local runs ignore it. Unset/`off` leaves remote runs unbounded and leaves registered suites in their own process group without a wall-clock bound. |
 | `remote_probe` | boolean | `false` | When true, `heavy run --pool remote` (or `auto` when `build_host` is set) and `heavy suite` check reachability **before enqueueing**. It runs `ssh -G <alias>` locally to print SSH config without connecting, then TCP-connects to the resolved host and port with a 3s timeout. Failure exits 1 with `build_host <alias> unreachable (<host>:<port>: <error>)` and takes no slot. |
 
-A pool capacity or project cap outside `0`..=`4`, a relative `host_lock`, a
+A pool capacity or project cap outside `0`..=`8`, a relative `host_lock`, a
 malformed `build_host`, `default_wait`, `local_min_free`, `remote_max_runtime`,
 or `remote_probe`, or a value of the wrong type is a load-time config error
 (exit code 3). An unknown key in `[heavy]` is a warning, like other unknown
@@ -1664,7 +1664,7 @@ or remove existing waiters.
 
 **Temporary grants.** `multiverse heavy grant <project> --slots N --for DURATION`
 adds N held and N waiting slots to that configured project's cap. N is
-`1`..=`4`; the positive duration uses the same whole `s`/`m`/`h`/`d` parts
+`1`..=`8`; the positive duration uses the same whole `s`/`m`/`h`/`d` parts
 as `--wait` and is at most `24h`. `--pool local|remote|all` defaults to
 `all`. Pool capacity is unchanged. For example:
 

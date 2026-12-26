@@ -803,13 +803,13 @@ scout = ["claude-personal"]
 # Optional; the commented table leaves the effective config unchanged.
 #
 # [heavy]
-# Local pool capacity: 0..=4; default 1 (0 disables local runs).
+# Local pool capacity: 0..=8; default 1 (0 disables local runs).
 # local_slots = 1
-# Remote pool capacity with build_host set: 0..=4; default 1.
+# Remote pool capacity with build_host set: 0..=8; default 1.
 # remote_slots = 1
-# Held slots per project in each pool: 0..=4; default 1.
+# Held slots per project in each pool: 0..=8; default 1.
 # per_project_held = 1
-# Waiting threshold per project in each pool: 0..=4; default 1.
+# Waiting threshold per project in each pool: 0..=8; default 1.
 # per_project_waiting = 1
 # Queue wait: positive whole s/m/h/d parts, at most 30d; default "30m".
 # default_wait = "30m"
