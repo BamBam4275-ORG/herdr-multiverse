@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 use clap::ArgMatches;
 use mv_config::load::{format_heavy_size, heavy_wait_duration, Config};
 use mv_state::heavy_store::{
-    self, AdmitAttempt, FreeSpace, HeavySnapshot, LocalDiskGate, ProbeError, ResolvedBuildHost,
-    TicketMeta, WaitReason,
+    self, AdmitAttempt, FreeSpace, HeavySnapshot, LoadReading, LocalDiskGate, ProbeError,
+    ResolvedBuildHost, StoreError, Ticket, TicketMeta, WaitReason,
 };
 use rustix::fs::{flock, FlockOperation};
 use rustix::io::{fcntl_getfd, fcntl_setfd, Errno, FdFlags};
@@ -32,6 +32,10 @@ use crate::exit::Failure;
 const POLL: Duration = Duration::from_millis(100);
 const WAIT_STEP: Duration = Duration::from_millis(20);
 const REMOTE_KILL_GRACE: Duration = Duration::from_secs(5);
+/// Bound on one build-host load reading, including the SSH connection.
+const LOAD_READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a waiter at the head of the queue relies on one load reading.
+const LOAD_RECHECK: Duration = Duration::from_secs(15);
 /// How long a finished suite's leftover processes may keep its output open
 /// before they are stopped. The slot is held meanwhile.
 const SUITE_DRAIN_GRACE: Duration = Duration::from_secs(30);
@@ -201,6 +205,52 @@ fn refuse_unreachable_build_host(alias: &str) -> Result<(), Failure> {
     )
     .map(|_| ())
     .map_err(|error: ProbeError| operation(error.message()))
+}
+
+/// The build host's 5-minute load over one short non-interactive SSH session.
+fn read_build_host_load(alias: &str) -> LoadReading {
+    let mut command = Command::new("ssh");
+    // ControlMaster=no reuses a running master but never leaves a new one behind.
+    command
+        .args(["-o", "BatchMode=yes", "-o", "ControlMaster=no", "-o"])
+        .arg(format!("ConnectTimeout={}", LOAD_READ_TIMEOUT.as_secs()))
+        .arg(alias)
+        .arg("cat /proc/loadavg 2>/dev/null || LC_ALL=C sysctl -n vm.loadavg");
+    match query_service_output(command, LOAD_READ_TIMEOUT) {
+        Ok(Some(output)) => heavy_store::parse_load5(&output),
+        Ok(None) => Err("ssh failed".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => Err(format!(
+            "ssh timed out after {}s",
+            LOAD_READ_TIMEOUT.as_secs()
+        )),
+        Err(error) => Err(format!("ssh: {error}")),
+    }
+}
+
+/// One remote admission attempt under `[heavy] remote_max_load`. `read` runs
+/// only when it is this ticket's turn and `last` is unset or older than
+/// [`LOAD_RECHECK`], and never while the queue lock is held.
+fn admit_under_load(
+    ticket: &mut Ticket,
+    capacity: u32,
+    limit: u32,
+    last: &mut Option<(Instant, LoadReading)>,
+    now: Instant,
+    read: impl FnOnce() -> LoadReading,
+) -> Result<AdmitAttempt, StoreError> {
+    if last
+        .as_ref()
+        .is_some_and(|(at, _)| now.saturating_duration_since(*at) >= LOAD_RECHECK)
+    {
+        *last = None;
+    }
+    let reading = last.as_ref().map(|(_, reading)| reading);
+    let attempt = ticket.try_admit_under_load(capacity, limit, reading)?;
+    if !matches!(attempt, AdmitAttempt::Waiting(WaitReason::LoadUnread)) {
+        return Ok(attempt);
+    }
+    let (_, reading) = last.insert((now, read()));
+    ticket.try_admit_under_load(capacity, limit, Some(reading))
 }
 
 fn operation(error: impl std::fmt::Display) -> Failure {
@@ -521,21 +571,29 @@ fn local_min_free_reading(config: &Config) -> Option<LocalMinFreeReading> {
     })
 }
 
-fn disk_hold_detail(hold: &WaitReason, position: usize) -> Option<String> {
-    let WaitReason::Disk {
-        available,
-        floor,
-        path,
-    } = hold
-    else {
-        return None;
-    };
-    Some(format!(
-        "local free space ({} free, floor {}, path {}; position {position})",
-        format_heavy_size(*available),
-        format_heavy_size(*floor),
-        path.display()
-    ))
+fn hold_detail(hold: &WaitReason, position: usize) -> Option<String> {
+    match hold {
+        WaitReason::Disk {
+            available,
+            floor,
+            path,
+        } => Some(format!(
+            "local free space ({} free, floor {}, path {}; position {position})",
+            format_heavy_size(*available),
+            format_heavy_size(*floor),
+            path.display()
+        )),
+        WaitReason::Load { reading, limit } => {
+            let load = match reading {
+                Ok(load) => format!("5-minute load {load:.2}"),
+                Err(error) => format!("load unread: {error}"),
+            };
+            Some(format!(
+                "build host load ({load}, limit {limit}; position {position})"
+            ))
+        }
+        WaitReason::Queue | WaitReason::LoadUnread => None,
+    }
 }
 
 fn wait_timeout_message(
@@ -543,7 +601,7 @@ fn wait_timeout_message(
     wait: Duration,
     pool: &str,
     position: usize,
-    disk: Option<&WaitReason>,
+    hold: Option<&WaitReason>,
     host_lock: bool,
 ) -> String {
     let waited = if no_wait {
@@ -554,7 +612,7 @@ fn wait_timeout_message(
     if host_lock {
         // The slot was already admitted; only the host lock was held.
         format!("timed out after {waited} waiting for the host lock")
-    } else if let Some(detail) = disk.and_then(|hold| disk_hold_detail(hold, position)) {
+    } else if let Some(detail) = hold.and_then(|hold| hold_detail(hold, position)) {
         format!("timed out after {waited} waiting for {detail}")
     } else {
         format!("timed out after {waited} waiting for {pool} slot (position {position})")
@@ -722,11 +780,12 @@ fn run_command(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), F
     )
     .map_err(|error| store_operation(state, error))?;
     let mut last_position = None;
-    let mut last_disk_notice = None;
+    let mut last_hold_notice = None;
     let mut position = 1;
     let mut slot = None;
     let mut host_file = None;
-    let mut disk_hold = None;
+    let mut hold = None;
+    let mut load_reading = None;
     loop {
         if let Some(signal) = signals.take() {
             return Err(Failure::Reported(signal_exit_code(signal)));
@@ -745,6 +804,16 @@ fn run_command(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), F
                         }),
                     )
                     .map_err(|error| store_operation(state, error))?
+            } else if let (Some(alias), Some(limit)) = (build_host, config.heavy.remote_max_load) {
+                admit_under_load(
+                    &mut ticket,
+                    capacity,
+                    limit,
+                    &mut load_reading,
+                    Instant::now(),
+                    || read_build_host_load(alias),
+                )
+                .map_err(|error| store_operation(state, error))?
             } else {
                 match ticket
                     .try_admit(capacity)
@@ -757,9 +826,9 @@ fn run_command(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), F
             match attempt {
                 AdmitAttempt::Admitted(guard) => {
                     slot = Some(guard);
-                    disk_hold = None;
+                    hold = None;
                 }
-                AdmitAttempt::Waiting(reason) => disk_hold = Some(reason),
+                AdmitAttempt::Waiting(reason) => hold = Some(reason),
             }
         }
         if slot.is_some() {
@@ -796,13 +865,18 @@ fn run_command(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), F
                 heavy_store::snapshot(state).map_err(|error| store_operation(state, error))?;
             let (current, holder) = queue_position(&snapshot, pool, ticket.request_id());
             position = current;
-            if let Some(detail) = disk_hold
-                .as_ref()
-                .and_then(|hold| disk_hold_detail(hold, current))
-            {
-                if !no_wait && last_disk_notice.as_deref() != Some(detail.as_str()) {
+            if let Some(detail) = hold.as_ref().and_then(|hold| hold_detail(hold, current)) {
+                // A load hold can last long and reads a new figure each time;
+                // say so again only when the position or readability changes.
+                let notice = match &hold {
+                    Some(WaitReason::Load { reading, .. }) => {
+                        format!("load {} {current}", reading.is_ok())
+                    }
+                    _ => detail.clone(),
+                };
+                if !no_wait && last_hold_notice.as_deref() != Some(notice.as_str()) {
                     eprintln!("heavy: waiting for {detail}");
-                    last_disk_notice = Some(detail);
+                    last_hold_notice = Some(notice);
                 }
             } else if !no_wait && last_position != Some(current) {
                 eprintln!("heavy: waiting for {pool} slot (position {current}; holder {holder})");
@@ -820,7 +894,7 @@ fn run_command(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), F
                 wait,
                 pool,
                 position,
-                disk_hold.as_ref(),
+                hold.as_ref(),
                 slot.is_some(),
             )));
         }
@@ -850,7 +924,7 @@ fn run_command(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), F
     if remote_bound.is_some() {
         // Own the group so remote_max_runtime can TERM then KILL it. Unbounded
         // runs stay in the wrapper's group to avoid SIGTTIN on interactive
-        // children; the wrapper still never opens an SSH session.
+        // children; the wrapper opens no SSH session for the command.
         command.process_group(0);
     }
     // This production CLI is single-threaded and spawns no other process in
@@ -3860,8 +3934,7 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
 #[cfg(test)]
 mod tests {
     use super::{
-        disk_hold_detail, role_from_task_id, store_operation, task_id_from_cwd,
-        wait_timeout_message,
+        hold_detail, role_from_task_id, store_operation, task_id_from_cwd, wait_timeout_message,
     };
     use std::io::{Error, ErrorKind};
     use std::path::{Path, PathBuf};
@@ -6053,7 +6126,7 @@ FragmentPath=/home/op/.config/systemd/user/multiverse-heavy-suite.service
             path: PathBuf::from("/measured"),
         };
         assert_eq!(
-            disk_hold_detail(&hold, 1).as_deref(),
+            hold_detail(&hold, 1).as_deref(),
             Some("local free space (1G free, floor 20G, path /measured; position 1)")
         );
         let message = wait_timeout_message(
@@ -6074,6 +6147,87 @@ FragmentPath=/home/op/.config/systemd/user/multiverse-heavy-suite.service
             queue,
             "timed out after 0s (--no-wait) waiting for local slot (position 2)"
         );
+    }
+
+    #[test]
+    fn wait_timeout_names_the_build_host_load_and_its_limit() {
+        let mut hold = WaitReason::Load {
+            reading: Ok(53.9),
+            limit: 48,
+        };
+        assert_eq!(
+            wait_timeout_message(true, Duration::ZERO, "remote", 1, Some(&hold), false),
+            "timed out after 0s (--no-wait) waiting for build host load \
+             (5-minute load 53.90, limit 48; position 1)"
+        );
+        hold = WaitReason::Load {
+            reading: Err("ssh failed".into()),
+            limit: 48,
+        };
+        assert_eq!(
+            hold_detail(&hold, 2).as_deref(),
+            Some("build host load (load unread: ssh failed, limit 48; position 2)")
+        );
+    }
+
+    /// The load is read only at the head of the queue, once per recheck
+    /// interval, and an over-limit reading never costs the head its place.
+    #[test]
+    fn a_load_hold_rereads_after_the_interval_and_admits_the_head() {
+        use super::{admit_under_load, LOAD_RECHECK};
+        use mv_state::heavy_store::{self, AdmitAttempt, LoadReading, TicketMeta};
+        use std::time::Instant;
+
+        let dir = tempfile::tempdir().unwrap();
+        let enqueue = |label: &str| {
+            let meta = TicketMeta {
+                project: None,
+                task_id: None,
+                role: None,
+                label: label.into(),
+                deadline: None,
+            };
+            heavy_store::enqueue(dir.path(), "remote", meta).unwrap()
+        };
+        let mut head = enqueue("head");
+        let mut behind = enqueue("behind");
+        let start = Instant::now();
+        let mut last = None;
+        let mut behind_last = None;
+        let over = |attempt: AdmitAttempt| {
+            matches!(
+                attempt,
+                AdmitAttempt::Waiting(WaitReason::Load { limit: 48, .. })
+            )
+        };
+        let unexpected = || -> LoadReading { panic!("unexpected load reading") };
+        assert!(over(
+            admit_under_load(&mut head, 1, 48, &mut last, start, || Ok(53.9)).unwrap()
+        ));
+        let before = start + LOAD_RECHECK - Duration::from_millis(1);
+        assert!(over(
+            admit_under_load(&mut head, 1, 48, &mut last, before, unexpected).unwrap()
+        ));
+        let due = start + LOAD_RECHECK;
+        assert!(over(
+            admit_under_load(
+                &mut head,
+                1,
+                48,
+                &mut last,
+                due,
+                || Err("ssh failed".into())
+            )
+            .unwrap()
+        ));
+        assert!(matches!(
+            admit_under_load(&mut behind, 1, 48, &mut behind_last, due, unexpected).unwrap(),
+            AdmitAttempt::Waiting(WaitReason::Queue)
+        ));
+        assert!(matches!(
+            admit_under_load(&mut head, 1, 48, &mut last, due + LOAD_RECHECK, || Ok(12.0)).unwrap(),
+            AdmitAttempt::Admitted(_)
+        ));
     }
 
     /// Revert: route a held host lock through the slot text and this reads
