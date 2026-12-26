@@ -24,6 +24,7 @@ use mv_board::layout::{sanitize_field, sanitize_multiline};
 
 use mv_config::load::{Config, Project, UsageKind};
 
+use super::MIGRATE_FIX_LINE;
 use crate::exit::{Failure, ERROR};
 
 /// The floor `architecture.md` names for the Herdr plugin contract
@@ -907,6 +908,16 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
                     );
                     issues += 1;
                 }
+            }
+        }
+        // Finding A17 follow-up: `load_config` succeeds with a retired
+        // roster key. Each blocked project is an issue of its own; any
+        // one of them makes doctor exit 1.
+        for name in config.blocked_projects.keys() {
+            if let Some(refusal) = config.blocked_project_refusal(name) {
+                lines.push(format!("\u{2717} {}", sanitize_multiline(&refusal)));
+                lines.push(format!("  Fix: {MIGRATE_FIX_LINE}."));
+                issues += 1;
             }
         }
     }
