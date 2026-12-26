@@ -1198,9 +1198,17 @@ Rust about: List worker sessions; auto-reconciles unrecorded outcomes unless --r
 keys:
 
 ```json
-{"grants": {"active_count": 0, "reservations": [], "reserved_lanes": 0}, "halted": null, "max_concurrent": 3, "nexus_sessions": 0, "projects": [{"ceiling": 3, "name": "sandbox", "open": 0}], "seats": [{"name": "seat-b", "open": 0}], "worker_count": 1, "workers": [{"age": null, "outcome": null, "project": null, "role": "scout", "seat": "seat-b", "status": "working", "task": null}]}
+{"dispatch_health": {"failed_to_start": 1, "retries": 1, "seats": [{"failed_to_start": 1, "name": "seat-b", "retries": 1}], "unreadable_logs": 0, "window_hours": 24}, "grants": {"active_count": 0, "reservations": [], "reserved_lanes": 0}, "halted": null, "max_concurrent": 3, "nexus_sessions": 0, "projects": [{"ceiling": 3, "name": "sandbox", "open": 0}], "seats": [{"name": "seat-b", "open": 0}], "worker_count": 1, "workers": [{"age": null, "outcome": null, "project": null, "role": "scout", "seat": "seat-b", "status": "working", "task": null}]}
 ```
 
+- `dispatch_health` — Rust-only, always present: lanes recorded
+  `failed-to-start` and lanes dispatched under a `-N` retry id within the
+  last `window_hours`, summed over every project's routing log. `seats[]`
+  lists only seats with a nonzero count, by name. `unreadable_logs` counts
+  project logs that could not be read and so are missing from the sums. The
+  text output has the same counts on a `dispatch health` line, printed only
+  when the window holds a dispatch or failed start, or a log is unreadable
+  ([what each count means](cheat-sheet.md#workers-totals)).
 - `grants` — active operator lane grant reservations: `active_count`,
   `reserved_lanes`, and `reservations[]` (one object per active grant with
   `consumed_lanes`, `expires_at`, `id`, `project`, `remaining_lanes`,
