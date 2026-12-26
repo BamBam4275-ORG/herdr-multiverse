@@ -3387,6 +3387,12 @@ fn probe_task_prompt(
     if let Some(rule) = rule {
         task.live_status = Some(LiveAgentStatus::PromptBlocked);
         task.state_note = Some(format!("blocked on prompt: {rule}"));
+    } else if mv_engine::runner::attention_reason_for(&text, &account.kind) == Some("menu") {
+        // Card `20261226-b-d974d7`: an open AskUserQuestion picker can
+        // still report idle/done. Reuse the vendor-aware menu detector
+        // on the same visible read so the board shows it as BLOCKED.
+        task.live_status = Some(LiveAgentStatus::PromptBlocked);
+        task.state_note = Some("blocked on prompt: menu (open picker)".to_string());
     } else if account.kind == "claude"
         && matches!(current.status.as_str(), "idle" | "done")
         && mv_engine::sweep_nudges::waiting_on_shell(&text)
@@ -5916,6 +5922,100 @@ esac"#,
             "{:?}",
             blocked[0].status_text
         );
+    }
+
+    /// Card `20261226-b-d974d7`: an open picker must reach BLOCKED even
+    /// when Herdr reports idle/done. Removing the menu arm from
+    /// `probe_task_prompt` leaves these snapshots Stalled instead.
+    #[test]
+    fn an_open_ask_user_question_picker_is_blocked_when_herdr_reports_idle_or_done() {
+        let root = temp_project("board-open-picker");
+        let task_id = "20000101-scout-aaaaaa";
+        task_dir(&root, task_id);
+        let stamp = mv_core::time::now_stamp();
+        std::fs::write(
+            root.join(".multiverse/routing.log"),
+            format!("{stamp}\tevent=dispatch\ttask={task_id}\trole=scout\taccount=seat\tagent=mv-scout-test\n{stamp}\tevent=started\ttask={task_id}\tpane=w1:p1\n"),
+        )
+        .unwrap();
+        let (fake_dir, fake) = fake_herdr_in_target(
+            r#"cd "$(dirname "$0")" || exit 1
+printf '%s\n' "$*" >> calls
+case "$*" in
+'agent list') cat agents.json ;;
+'agent read w1:p1 --source visible') cat pane-text ;;
+*) exit 1 ;;
+esac"#,
+        );
+        let _herdr = HerdrEnvGuard::set(&fake);
+        let home = root.join("home");
+        let config_dir = root.join("config");
+        let state_dir = root.join("state");
+        for dir in [&home, &config_dir, &state_dir, &root.join("vendor")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let _home = ScopedEnvVar::set("HOME", &home);
+        let _config = ScopedEnvVar::set("HERDR_PLUGIN_CONFIG_DIR", &config_dir);
+        let _state = ScopedEnvVar::set("HERDR_PLUGIN_STATE_DIR", &state_dir);
+        // Same picker wording as sweep-tick-refuses-done-picker.json.
+        let picker = "How should I finish?\n❯ 1. Commit it\n  2. Leave it open\nEnter to select · Esc to cancel\n";
+        for (kind, config_dir_var) in [("claude", "CLAUDE_CONFIG_DIR"), ("codex", "CODEX_HOME")] {
+            let config = mv_config::load::load_config_str(
+                &format!(
+                    "[accounts.seat]\nkind = {kind:?}\nconfig_dir_var = {config_dir_var:?}\nconfig_dir = {:?}\nshort = 'ts'\n[projects.demo]\npath = {:?}\n",
+                    root.join("vendor").to_str().unwrap(),
+                    root.to_str().unwrap(),
+                ),
+                &config_dir.join("config.toml"),
+            )
+            .unwrap();
+            let source = live_source(config, &state_dir);
+            for status in ["idle", "done"] {
+                std::fs::write(
+                    fake_dir.path().join("agents.json"),
+                    format!(r#"{{"result":{{"agents":[{{"pane_id":"w1:p1","name":"mv-scout-test","agent_status":"{status}"}}]}}}}"#),
+                )
+                .unwrap();
+                for (text, expected) in [
+                    (picker, LiveAgentStatus::PromptBlocked),
+                    ("How should I finish?\n❯\n", LiveAgentStatus::Stalled),
+                ] {
+                    std::fs::write(fake_dir.path().join("pane-text"), text).unwrap();
+                    std::fs::write(fake_dir.path().join("calls"), "").unwrap();
+                    let (_, view) = source
+                        .snapshot_with(&BoardScope::All, fake.to_str().unwrap())
+                        .unwrap();
+                    let BoardView::Project(snapshot) = view else {
+                        panic!("one project")
+                    };
+                    assert_eq!(snapshot.project.tasks.len(), 1);
+                    let task = &snapshot.project.tasks[0];
+                    assert_eq!(task.live_status, Some(expected), "{kind} {status}");
+                    let (blocked, progress) =
+                        mv_board::card::split_dispatched(&snapshot.project.tasks);
+                    if expected == LiveAgentStatus::PromptBlocked {
+                        assert_eq!(
+                            task.state_note.as_deref(),
+                            Some("blocked on prompt: menu (open picker)")
+                        );
+                        assert_eq!(blocked.len(), 1);
+                        assert!(progress.is_empty());
+                        assert!(blocked[0]
+                            .status_text
+                            .as_deref()
+                            .unwrap()
+                            .contains("blocked on prompt: menu (open picker)"));
+                    } else {
+                        assert!(blocked.is_empty());
+                        assert_eq!(progress.len(), 1);
+                    }
+                    assert_eq!(
+                        std::fs::read_to_string(fake_dir.path().join("calls")).unwrap(),
+                        "agent list\nagent read w1:p1 --source visible\n"
+                    );
+                }
+            }
+        }
     }
 
     /// Card `20261122-b-97e7c2`: a codex pane that quotes the folder-trust
