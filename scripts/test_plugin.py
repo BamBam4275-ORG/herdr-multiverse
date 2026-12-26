@@ -266,6 +266,66 @@ class PluginTests(unittest.TestCase):
             self.assertIn("config.toml", result.stderr)
             self.assertEqual(result.stdout, "shell-ready\n")
 
+    def test_pickers_pane_focus_binds_choice_to_snapshot_pane(self):
+        # The pane prints one snapshot, then `--focus` must use that row's
+        # pane id. Passing the typed number lets a later rescan focus a
+        # different pane if pickers opened, closed, or reordered.
+        entry = next(e for e in self.manifest["panes"] if e["id"] == "pickers")
+        calls = Path(self.temp.name) / "pickers-calls.jsonl"
+        snapshot = (
+            "1  sandbox  w1:p-original  sandbox-buil-ts  2  Which fix?\n"
+            "2  sandbox  w1:p-other  sandbox-scou-ts  1  Other?\n"
+        )
+        shell = self.root / "fixture-shell"
+        shell.write_text("#!/bin/sh\nexit 0\n")
+        shell.chmod(0o755)
+        self.binary.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "with open(os.environ['PICKERS_CALLS'], 'a', encoding='utf-8') as f:\n"
+            "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            "if sys.argv[1:] == ['pickers']:\n"
+            "    sys.stdout.write(os.environ['PICKERS_SNAPSHOT'])\n"
+            "sys.exit(0)\n"
+        )
+        self.binary.chmod(0o755)
+        env = dict(
+            self.env,
+            SHELL=str(shell),
+            PICKERS_CALLS=str(calls),
+            PICKERS_SNAPSHOT=snapshot,
+        )
+        for key in ("MULTIVERSE_CONFIG", "MULTIVERSE_STATE_DIR",
+                    "MULTIVERSE_READ_ONLY", "MULTIVERSE_INVOCATION"):
+            env.pop(key)
+        master, slave = pty.openpty()
+        try:
+            proc = subprocess.Popen(
+                entry["command"],
+                cwd=self.root,
+                env=env,
+                stdin=slave,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            os.close(slave)
+            slave = -1
+            os.write(master, b"1\n")
+            stdout, stderr = proc.communicate(timeout=5)
+        finally:
+            if slave >= 0:
+                os.close(slave)
+            os.close(master)
+        self.assertEqual(proc.returncode, 0, stderr)
+        self.assertEqual(stdout, snapshot)
+        logged = [
+            json.loads(line) for line in calls.read_text().splitlines() if line
+        ]
+        self.assertEqual(logged[0], ["pickers"], logged)
+        self.assertIn(["pickers", "--focus", "w1:p-original"], logged, logged)
+        self.assertNotIn(["pickers", "--focus", "1"], logged, logged)
+
     def test_missing_config_refuses_global_fallback_before_bootstrap(self):
         (self.config / "config.toml").unlink()
         self.binary.unlink()
