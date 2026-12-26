@@ -4958,7 +4958,9 @@ fn listed_agents(
 ///
 /// `workspace` is the workspace this dispatch opened for the pane, if any.
 /// It closes with the pane unless another pane has been opened in it since,
-/// as a drained queue ticket's can be. Returns whether the pane is gone.
+/// as a drained queue ticket's can be. An interrupted start check keeps its
+/// original pane, just as it does in `restart_never_started`. Returns whether
+/// the pane is gone.
 fn close_failed_start_pane(
     store: &mut impl DispatchStore,
     herdr: &mut impl Herdr,
@@ -4969,6 +4971,12 @@ fn close_failed_start_pane(
     capture: &Path,
 ) -> bool {
     let task = &launch.task_id;
+    if herdr.interrupted() {
+        store.warn(&format!(
+            "task {task:?}: left its failed-to-start pane {pane} open: dispatch was interrupted"
+        ));
+        return false;
+    }
     let panes = match listed_panes(herdr) {
         Ok(panes) => panes,
         Err(error) => {
@@ -5039,6 +5047,13 @@ fn close_failed_start_pane(
         ),
         None => (argv::pane_close(pane), format!("pane {pane}")),
     };
+    // The safety reads above may have been interrupted after the entry check.
+    if herdr.interrupted() {
+        store.warn(&format!(
+            "task {task:?}: left its failed-to-start pane {pane} open: dispatch was interrupted"
+        ));
+        return false;
+    }
     if let Err(error) = checked(herdr, command, COMMAND_TIMEOUT) {
         store.warn(&format!(
             "task {task:?}: could not close failed-to-start {closed}: {error}"
