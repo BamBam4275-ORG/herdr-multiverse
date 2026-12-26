@@ -28,6 +28,13 @@ max_concurrent = 3
 # one.
 # awaiting_lease_minutes = 60
 
+# A new agent can stop at its vendor's folder-trust screen or a permission
+# prompt. If one is still up when the start check's own wait ends, dispatch
+# prints `waiting at <screen>` and waits this many seconds more, once, for
+# someone to answer it in the pane. Nothing is ever answered for you. Zero
+# turns the extra wait off.
+# start_screen_wait_seconds = 120
+
 # How long after launch `multiverse sweep` starts checking a running lane's
 # screen. A lane sitting at a permission or trust prompt, a bare shell, an
 # unfinished shell line or an empty pane is mailed to its Nexus once per

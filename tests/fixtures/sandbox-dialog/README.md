@@ -22,6 +22,15 @@ point — see "The trap" below.
 |---|---|---|
 | `codex-directory-trust-prompt.txt` | codex | `› 1.` — "Trust and continue" |
 | `grok-trust-directory.txt` | grok | `y`/`n`, no default marker |
+| `claude-folder-trust.txt` | claude | `❯ 1.` — "Yes, I trust this folder" |
+
+`claude-folder-trust.txt` and `claude-command-permission.txt` (task
+`20261225-builder-440360`) are **reconstructed, not captured**: their
+wording follows a public write-up of Claude Code 2.1.97's prompts, with
+neutral names. The second is Claude's command permission prompt, `❯ 1. Yes`
+by default. Replace them with real captures when some are taken.
+`runner::start_screen` keys on the "trust this folder" option and the "Do you
+want to proceed?" question, each with its numbered options.
 
 `grok-trust-directory.txt` (card `20261122-b-1961a6`, task
 `20261122-builder-1b5eb1`) is **reconstructed, not captured**: the only

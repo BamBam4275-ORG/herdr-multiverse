@@ -412,6 +412,13 @@ pub trait DispatchStore {
     fn shell_ready_retry(&self) -> Duration {
         Duration::from_secs(5)
     }
+    /// How much longer, once per dispatch, a start check waits for a pane
+    /// still showing a folder-trust or permission screen when its own wait
+    /// ends (`start_screen_wait_seconds`). The default zero gives no extra
+    /// wait: a store with no config keeps failing such a pane as before.
+    fn start_screen_wait(&self) -> Duration {
+        Duration::ZERO
+    }
     /// Whether Herdr may type this launch's native args into the pane
     /// itself (`agent start ... -- <args>`) instead of sourcing them from
     /// `launch.sh`. A store overrides this only for tests of the `agent
@@ -2608,6 +2615,81 @@ fn is_trust_dialog(error: &RunnerError) -> bool {
     )
 }
 
+/// A screen a starting agent waits at until a human answers it. The start
+/// check counts a pane showing one as still starting
+/// ([`wait_at_start_screen`]). Recognition only: nothing here answers it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartScreen {
+    FolderTrust,
+    Permission,
+}
+
+impl StartScreen {
+    /// The `<screen>` in the dispatch output's `waiting at <screen>`.
+    fn name(self) -> &'static str {
+        match self {
+            Self::FolderTrust => "folder-trust screen",
+            Self::Permission => "permission prompt",
+        }
+    }
+
+    /// The [`RunnerError::NeedsAttention`] reason for a pane showing it.
+    fn reason(self) -> &'static str {
+        match self {
+            Self::FolderTrust => TRUST_DIALOG,
+            Self::Permission => "approval dialog or menu",
+        }
+    }
+}
+
+/// Claude Code's permission questions: a shell command, a new file, an
+/// edit, and a network connection out of its sandbox.
+const CLAUDE_PERMISSION_NEEDLES: &[&str] = &[
+    "do you want to proceed?",
+    "do you want to create ",
+    "do you want to make this edit",
+    "do you want to allow this connection",
+];
+
+/// Codex's approval questions, from its TUI's `approval_overlay.rs`.
+const CODEX_PERMISSION_NEEDLES: &[&str] = &[
+    "would you like to run the following command?",
+    "would you like to make the following edits?",
+    "would you like to grant these permissions?",
+    "do you want to approve network access to",
+];
+
+/// The folder-trust or permission screen `text` shows for vendor `kind`, if
+/// any. Narrower than [`dialog_or_menu_reason`] on purpose: a billing,
+/// update or model-switch dialog, or a question menu, is not a start screen
+/// and fails the start check at once, as it always has. A permission
+/// question counts only when numbered options show with it.
+fn start_screen(text: &str, kind: &str) -> Option<StartScreen> {
+    if attention_reason_for(text, kind) == Some(TRUST_DIALOG) {
+        return Some(StartScreen::FolderTrust);
+    }
+    let asks = |needles: &[&str]| {
+        let region = blocking_prompt::dialog_region(text);
+        let lower = region.to_lowercase();
+        needles.iter().any(|needle| lower.contains(needle))
+            && region.lines().any(line_is_numbered_option)
+    };
+    let permission = match kind {
+        "claude" => asks(CLAUDE_PERMISSION_NEEDLES),
+        "codex" => asks(CODEX_PERMISSION_NEEDLES),
+        // Grok's tool approval has no question line, only its options.
+        "grok" => blocking_prompt::classify_prompt(text, kind)
+            .is_some_and(|prompt| prompt.rule == "grok_sandbox_permission_request"),
+        _ => false,
+    };
+    permission.then_some(StartScreen::Permission)
+}
+
+/// [`start_screen`] on a fresh read of `pane`; an unreadable pane shows none.
+fn start_screen_in_pane(herdr: &mut impl Herdr, pane: &str, kind: &str) -> Option<StartScreen> {
+    start_screen(&read_for_classification(herdr, pane)?, kind)
+}
+
 fn is_brief_not_delivered(error: &RunnerError) -> bool {
     matches!(
         error,
@@ -2882,6 +2964,86 @@ fn reprobe_once<H: Herdr, T>(
         ..timing.clone()
     };
     check(herdr, &once).map_err(|_| timeout)
+}
+
+/// The start check's one extension, for a pane that `error` was about to
+/// fail while it shows a [`StartScreen`]: that agent is still starting, held
+/// up by one human answer. Any other pane gets `error` back at once.
+///
+/// Waits out `rest`, what is left of the start wait itself. If the screen is
+/// still up then, reports `waiting at <screen>` and waits
+/// [`DispatchStore::start_screen_wait`] longer. That happens once per
+/// dispatch, tracked by `extended`, and is not stretched for host load. It
+/// comes after [`reprobe_once`], so the two add at most one `timing.poll`
+/// plus that one extension to the wait that timed out.
+///
+/// `check` is one probe of the condition the caller was waiting for, asked
+/// only while no screen shows. A screen still up at the end, or an agent
+/// that never got there, returns `error`; it is only replaced when the pane
+/// moved on to the other kind of screen, so the recorded reason names the
+/// one showing. A different dialog is returned as soon as it is seen. Never
+/// sends a key.
+#[allow(clippy::too_many_arguments)]
+fn wait_at_start_screen<S: DispatchStore, H: Herdr, T>(
+    store: &mut S,
+    herdr: &mut H,
+    launch: &PreparedLaunch,
+    pane: &str,
+    timing: &Timing,
+    rest: Duration,
+    extended: &mut bool,
+    mut error: RunnerError,
+    check: impl Fn(&mut H, &Timing) -> Result<T, RunnerError>,
+) -> Result<T, RunnerError> {
+    let extension = store.start_screen_wait();
+    if extension.is_zero() || *extended {
+        return Err(error);
+    }
+    let Some(mut screen) = start_screen_in_pane(herdr, pane, &launch.kind) else {
+        return Err(error);
+    };
+    let once = Timing {
+        readiness: Duration::ZERO,
+        ..timing.clone()
+    };
+    let start = Instant::now();
+    let mut budget = rest;
+    let mut showing = true;
+    loop {
+        if !pause(&*herdr, start, budget, timing.poll) {
+            if *extended || !showing || herdr.interrupted() {
+                return Err(error);
+            }
+            *extended = true;
+            budget = start.elapsed() + extension;
+            store.warn(&format!(
+                "task {:?}: waiting at {} in pane {pane}; answer it there, the start check \
+                 ends in {extension:?}",
+                launch.task_id,
+                screen.name()
+            ));
+            continue;
+        }
+        let now = start_screen_in_pane(herdr, pane, &launch.kind);
+        showing = now.is_some();
+        if let Some(now) = now {
+            if now != screen {
+                screen = now;
+                error = attention(&launch.agent_name, pane, now.reason());
+            }
+            continue;
+        }
+        match check(herdr, &once) {
+            // A start screen that opened between the two reads keeps waiting.
+            Err(other @ RunnerError::NeedsAttention { .. })
+                if start_screen_in_pane(herdr, pane, &launch.kind).is_none() =>
+            {
+                return Err(other);
+            }
+            Err(_) => {}
+            ready => return ready,
+        }
+    }
 }
 
 /// The phrase [`wait_ready`] puts in its error for a pane whose agent never
@@ -4003,6 +4165,9 @@ pub struct StartedDispatch {
     /// dispatch, if any: still owned by it, so a failed prompt closes it
     /// with its pane.
     workspace: Option<String>,
+    /// Whether this dispatch has used its one [`wait_at_start_screen`]
+    /// extension.
+    screen_extended: bool,
     /// Set once a held signal arrived ([`DispatchStore::hold_interrupts`]).
     interrupt: Interrupt,
 }
@@ -4248,6 +4413,7 @@ pub fn reserve_dispatch_at(
             own_dir,
             placement: placement.clone(),
             workspace: owned_workspace.clone(),
+            screen_extended: false,
             interrupt: interrupt.clone(),
         }))
     })();
@@ -4302,6 +4468,11 @@ pub fn launch_reserved(
         launch_id: mv_state::tasks::read_launch_id(&task_dir(&started.launch)),
     };
     let dispatched = Some(started.launch.clone());
+    // No start-screen extension while the caller holds the fleet lock:
+    // every other dispatch would wait on it too. The seat still has its
+    // extension in `prompt_dispatch`, after the lock is dropped.
+    let lock_held = matches!(lock, FleetLock::AlreadyHeld);
+    let mut extended = lock_held;
     let interrupt = started.interrupt.clone();
     let attempt: Result<StartedDispatch, RunnerError> = (|| {
         let herdr = &mut Watched {
@@ -4312,7 +4483,14 @@ pub fn launch_reserved(
         store.enter_fleet_phase("launch");
         trust_launch_directories(store, &started.launch)?;
         apply_codex_worktree_permissions(store, &mut started.launch)?;
-        match start_agent_in_pane(store, herdr, &started.launch, &started.pane, timing) {
+        match start_agent_in_pane(
+            store,
+            herdr,
+            &started.launch,
+            &started.pane,
+            timing,
+            &mut extended,
+        ) {
             Err(first) if is_never_started(&first) && !herdr.interrupted() => {
                 started.pane = restart_never_started(
                     store,
@@ -4325,11 +4503,13 @@ pub fn launch_reserved(
                     &mut owned_pane,
                     &mut owned_workspace,
                     lock,
+                    &mut extended,
                 )?;
                 started.workspace = owned_workspace.clone();
             }
             other => other?,
         }
+        started.screen_extended = extended && !lock_held;
         Ok(started)
     })();
     let attempt = or_interrupted(attempt, &interrupt);
@@ -4508,12 +4688,15 @@ fn open_dispatch_workspace(
 /// sandbox ([`reader_sandbox`]): Herdr's own `agent start` cannot be
 /// wrapped. Never needs the fleet lock: the dispatch already holds its
 /// reservation, and this can wait minutes.
-fn start_agent_in_pane<S: DispatchStore>(
+/// A start that ends at a trust or permission screen gets the dispatch's one
+/// extension ([`wait_at_start_screen`]) unless `extended` says it is spent.
+fn start_agent_in_pane<S: DispatchStore, H: Herdr>(
     store: &mut S,
-    herdr: &mut impl Herdr,
+    herdr: &mut H,
     launch: &PreparedLaunch,
     pane: &str,
     timing: &Timing,
+    extended: &mut bool,
 ) -> Result<(), RunnerError> {
     // Checked again at every start, the never-started retry included. It
     // refuses a kind with no launch line below, so a sandboxed launch never
@@ -4553,11 +4736,24 @@ fn start_agent_in_pane<S: DispatchStore>(
         // Herdr has to *notice* the agent before it can be renamed; that
         // is not immediate for a command run in a pane's own shell
         // (finding 2).
-        wait_detected(herdr, pane, timing).or_else(|timeout| {
+        let detected = wait_detected(herdr, pane, timing).or_else(|timeout| {
             reprobe_once(herdr, timing, timeout, |herdr, once| {
                 wait_detected(herdr, pane, once)
             })
-        })?;
+        });
+        if let Err(error) = detected {
+            wait_at_start_screen(
+                store,
+                herdr,
+                launch,
+                pane,
+                timing,
+                Duration::ZERO,
+                extended,
+                error,
+                |herdr, once| wait_detected(herdr, pane, once),
+            )?;
+        }
         checked(
             herdr,
             argv::agent_rename(pane, &launch.agent_name),
@@ -4597,31 +4793,47 @@ fn start_agent_in_pane<S: DispatchStore>(
             )?
         };
         if !result.ok() {
-            let screen = visible(herdr, &launch.agent_name, pane, &launch.kind);
-            if let Err(error @ RunnerError::NeedsAttention { .. }) = screen {
-                return Err(error);
-            }
-            let code = result.error_code();
-            let error = if matches!(
-                code,
-                Some(HerdrErrorCode::AgentNotReady | HerdrErrorCode::AgentBlocked)
-            ) {
-                attention(&launch.agent_name, pane, result.message())
-            } else {
-                RunnerError::Refused(result.message())
+            let ready = |herdr: &mut H, once: &Timing| {
+                wait_ready_for(herdr, &launch.agent_name, pane, &launch.kind, once).map(|_| ())
             };
-            // `agent start` has its own startup deadline; the agent may be
-            // up by now.
-            if matches!(
-                code,
-                Some(HerdrErrorCode::AgentNotReady | HerdrErrorCode::Timeout)
-            ) {
-                return reprobe_once(herdr, timing, error, |herdr, once| {
-                    wait_ready_for(herdr, &launch.agent_name, pane, &launch.kind, once)
-                })
-                .map(|_| ());
-            }
-            return Err(error);
+            let screen = visible(herdr, &launch.agent_name, pane, &launch.kind);
+            let error = if let Err(error @ RunnerError::NeedsAttention { .. }) = screen {
+                error
+            } else {
+                let code = result.error_code();
+                let error = if matches!(
+                    code,
+                    Some(HerdrErrorCode::AgentNotReady | HerdrErrorCode::AgentBlocked)
+                ) {
+                    attention(&launch.agent_name, pane, result.message())
+                } else {
+                    RunnerError::Refused(result.message())
+                };
+                // `agent start` has its own startup deadline; the agent may
+                // be up by now.
+                if matches!(
+                    code,
+                    Some(HerdrErrorCode::AgentNotReady | HerdrErrorCode::Timeout)
+                ) {
+                    match reprobe_once(herdr, timing, error, ready) {
+                        Err(error) => error,
+                        up => return up,
+                    }
+                } else {
+                    error
+                }
+            };
+            return wait_at_start_screen(
+                store,
+                herdr,
+                launch,
+                pane,
+                timing,
+                Duration::ZERO,
+                extended,
+                error,
+                ready,
+            );
         }
     }
     Ok(())
@@ -4672,6 +4884,47 @@ fn wait_ready_or_trust_cleared(
         }
     }
     Ok(seq)
+}
+
+/// A dispatch's whole readiness check for one pane:
+/// [`wait_ready_or_trust_cleared`], then [`refuse_if_parked_on_dialog`],
+/// with [`wait_at_start_screen`]'s one extension when it ends at a trust or
+/// permission screen. A permission prompt seen early first gets the rest of
+/// `timing.readiness`; a trust screen has already had a wait of its own.
+fn start_check<S: DispatchStore, H: Herdr>(
+    store: &mut S,
+    herdr: &mut H,
+    launch: &PreparedLaunch,
+    pane: &str,
+    timing: &Timing,
+    extended: &mut bool,
+) -> Result<u64, RunnerError> {
+    let (agent, kind) = (launch.agent_name.as_str(), launch.kind.as_str());
+    let start = Instant::now();
+    let ready = wait_ready_or_trust_cleared(herdr, agent, pane, timing, kind)
+        .and_then(|seq| refuse_if_parked_on_dialog(herdr, agent, pane, kind).map(|()| seq));
+    let error = match ready {
+        Err(error) => error,
+        ready => return ready,
+    };
+    wait_at_start_screen(
+        store,
+        herdr,
+        launch,
+        pane,
+        timing,
+        timing.readiness.saturating_sub(start.elapsed()),
+        extended,
+        error,
+        |herdr, once| {
+            let seq = wait_ready_for(herdr, agent, pane, kind, once)?;
+            if is_antigravity_kind(kind) {
+                wait_agy_interactive_ready(herdr, agent, pane, once)?;
+            }
+            refuse_if_parked_on_dialog(herdr, agent, pane, kind)?;
+            Ok(seq)
+        },
+    )
 }
 
 /// [`wait_agy_interactive_ready`] for a pane outside dispatch — the
@@ -4754,6 +5007,7 @@ fn restart_never_started<S: DispatchStore>(
     owned_pane: &mut Option<String>,
     owned_workspace: &mut Option<String>,
     lock: FleetLock,
+    extended: &mut bool,
 ) -> Result<String, RunnerError> {
     capture_failed_to_start_evidence(
         store,
@@ -4802,7 +5056,7 @@ fn restart_never_started<S: DispatchStore>(
         owned_workspace,
     )?;
     drop(fleet);
-    start_agent_in_pane(store, herdr, launch, &pane, timing)?;
+    start_agent_in_pane(store, herdr, launch, &pane, timing, extended)?;
     Ok(pane)
 }
 
@@ -4828,6 +5082,7 @@ pub fn prompt_dispatch(
         own_dir,
         placement,
         workspace,
+        screen_extended: mut extended,
         interrupt,
     } = started;
     let mut owned_pane = Some(pane.clone());
@@ -4847,13 +5102,7 @@ pub fn prompt_dispatch(
         store.setup_lane(&launch)?;
         progress.in_lane_setup = false;
         let mut pane = pane;
-        let baseline_seq = match wait_ready_or_trust_cleared(
-            herdr,
-            &launch.agent_name,
-            &pane,
-            timing,
-            &launch.kind,
-        ) {
+        let baseline_seq = match start_check(store, herdr, &launch, &pane, timing, &mut extended) {
             Err(first) if is_never_started(&first) && !herdr.interrupted() => {
                 pane = restart_never_started(
                     store,
@@ -4866,12 +5115,12 @@ pub fn prompt_dispatch(
                     &mut owned_pane,
                     &mut owned_workspace,
                     FleetLock::Acquire,
+                    &mut extended,
                 )?;
-                wait_ready_or_trust_cleared(herdr, &launch.agent_name, &pane, timing, &launch.kind)?
+                start_check(store, herdr, &launch, &pane, timing, &mut extended)?
             }
             other => other?,
         };
-        refuse_if_parked_on_dialog(herdr, &launch.agent_name, &pane, &launch.kind)?;
         let mut task = Dispatched {
             launch,
             pane,
@@ -6008,6 +6257,8 @@ mod tests {
         halt_failed: bool,
         keep_on_failure: bool,
         shell_retry: Duration,
+        /// [`DispatchStore::start_screen_wait`]'s answer.
+        screen_wait: Duration,
         /// Keep the `agent start` route whatever the native args look like.
         /// `fixture()` sets it, since its codex permission table would
         /// otherwise always select `launch.sh`; the route's own tests clear
@@ -6230,6 +6481,9 @@ mod tests {
         fn shell_ready_retry(&self) -> Duration {
             self.shell_retry
         }
+        fn start_screen_wait(&self) -> Duration {
+            self.screen_wait
+        }
         fn can_type_native_args(&self, launch: &PreparedLaunch) -> bool {
             self.always_agent_start || native_args_can_be_typed(&launch.kind, &launch.native_args)
         }
@@ -6404,8 +6658,8 @@ mod tests {
         /// card `20261122-b-1961a6`'s "the trust dialog came back after
         /// the one re-send" bound.
         dialog_after_paste_repeats: usize,
-        /// Card `20261122-b-1961a6`: once a pane shows a trust dialog, how
-        /// many `pane read`s still see it before the next one finds it
+        /// Card `20261122-b-1961a6`: once a pane shows a trust dialog (or a
+        /// vendor's permission prompt, [`start_screen`]), how many `pane read`s still see it before the next one finds it
         /// cleared — a human pressed `y` — with the agent back at an idle
         /// composer (`Ready >`, `agent_status: "idle"`, sequence advanced).
         /// One-shot; `None` leaves the dialog up for good.
@@ -6838,9 +7092,11 @@ mod tests {
                     let pane = command.argv[3].clone();
                     let state: Value =
                         serde_json::from_slice(&fs::read(&self.state).unwrap()).unwrap();
-                    let showing = state["text"][&pane]
-                        .as_str()
-                        .is_some_and(|text| attention_reason(text) == Some(TRUST_DIALOG));
+                    let showing = state["text"][&pane].as_str().is_some_and(|text| {
+                        ["claude", "codex", "grok"]
+                            .iter()
+                            .any(|kind| start_screen(text, kind).is_some())
+                    });
                     if showing && left > 0 {
                         self.trust_clears_after_reads = Some(left - 1);
                     } else if showing {
@@ -7454,7 +7710,10 @@ mod tests {
     }
 
     fn fixture() -> (Sandbox, Store, Fake) {
-        let sandbox = Sandbox::new();
+        fixture_in(Sandbox::new())
+    }
+
+    fn fixture_in(sandbox: Sandbox) -> (Sandbox, Store, Fake) {
         let locks = Arc::new(AtomicU8::new(0));
         let state = sandbox.0.join("herdr.json");
         let script = sandbox.0.join("isolated-herdr");
@@ -7514,6 +7773,8 @@ mod tests {
             // fast instead of spinning for Python's real 5-second budget;
             // a test exercising the retry itself overrides this upward.
             shell_retry: Duration::ZERO,
+            // Off unless a test is about the start-screen extension.
+            screen_wait: Duration::ZERO,
             always_agent_start: true,
             dispatched: Vec::new(),
             launch_ids: Vec::new(),
@@ -9754,6 +10015,264 @@ mod tests {
         }
     }
 
+    // --- Task `20261225-builder-440360`: a trust or permission screen counts
+    // as still starting, and earns one bounded extension of the start check.
+
+    /// Every start screen recognised, per vendor.
+    const START_SCREENS: &[(&str, &str, StartScreen)] = &[
+        (
+            "claude",
+            include_str!("../../../tests/fixtures/sandbox-dialog/claude-folder-trust.txt"),
+            StartScreen::FolderTrust,
+        ),
+        (
+            "claude",
+            include_str!("../../../tests/fixtures/sandbox-dialog/claude-command-permission.txt"),
+            StartScreen::Permission,
+        ),
+        ("codex", CODEX_TRUST, StartScreen::FolderTrust),
+        ("codex", CODEX_APPROVAL, StartScreen::Permission),
+        ("grok", GROK_TRUST, StartScreen::FolderTrust),
+        ("grok", GROK_APPROVAL, StartScreen::Permission),
+    ];
+    const CODEX_TRUST: &str =
+        include_str!("../../../tests/fixtures/sandbox-dialog/codex-directory-trust-prompt.txt");
+    const CODEX_APPROVAL: &str =
+        include_str!("../../../tests/fixtures/sandbox-dialog/codex-reviewer-loopback-approval.txt");
+    const GROK_APPROVAL: &str =
+        include_str!("../../../tests/fixtures/sandbox-dialog/grok-reviewer-tool-approval.txt");
+
+    /// Long enough that only a screen that never clears reaches its end.
+    const LONG_SCREEN_WAIT: Duration = Duration::from_secs(30);
+    const SHORT_SCREEN_WAIT: Duration = Duration::from_millis(30);
+
+    /// [`fixture`] for a `kind` agent whose pane opens on `screen`.
+    fn start_screen_fixture(
+        kind: &str,
+        screen: &'static str,
+        wait: Duration,
+    ) -> (Sandbox, Store, Fake) {
+        let private = Sandbox(mv_core::test_support::private_tempdir().keep());
+        let (sandbox, mut store, mut fake) = fixture_in(private);
+        store.launch.kind = kind.into();
+        store.screen_wait = wait;
+        fake.banner = Some(screen);
+        // Claude is only ever launched through an account command.
+        if kind == "claude" {
+            store.launch.command = Some("wrapper".into());
+            fake.command_route = true;
+        }
+        (sandbox, store, fake)
+    }
+
+    fn waiting_reports(store: &Store) -> Vec<&String> {
+        store
+            .warnings
+            .iter()
+            .filter(|warning| warning.contains("waiting at "))
+            .collect()
+    }
+
+    #[test]
+    fn each_vendors_trust_and_permission_screens_are_start_screens() {
+        for (kind, text, screen) in START_SCREENS {
+            assert_eq!(start_screen(text, kind), Some(*screen), "{kind}: {text}");
+        }
+        for (kind, question) in [
+            ("claude", "Do you want to create notes.md?"),
+            ("claude", "Do you want to make this edit to notes.md?"),
+            ("claude", "Do you want to allow this connection?"),
+            ("codex", "Would you like to make the following edits?"),
+            ("codex", "Would you like to grant these permissions?"),
+            (
+                "codex",
+                "Do you want to approve network access to \"example.com\"?",
+            ),
+        ] {
+            let text = format!("{question}\n\n  1. Yes\n  2. No\n");
+            assert_eq!(
+                start_screen(&text, kind),
+                Some(StartScreen::Permission),
+                "{text}"
+            );
+            assert_eq!(
+                start_screen(question, kind),
+                None,
+                "a question with no options is prose: {question}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_dialogs_and_quoted_prompts_are_not_start_screens() {
+        for (kind, text) in [
+            (
+                "codex",
+                include_str!("../../../tests/fixtures/stall-cause/codex-cli-update-prompt.txt"),
+            ),
+            ("codex", CODEX_MODEL_SWITCH),
+            ("codex", CODEX_EXHAUSTED),
+            ("grok", GROK_EXHAUSTED),
+            (
+                "claude",
+                include_str!(
+                    "../../../tests/fixtures/sandbox-dialog/claude-idle-with-trust-prose-in-scrollback.txt"
+                ),
+            ),
+            (
+                "claude",
+                "Which plan?\n1. Keep\n2. Pause\nEnter to select · Esc to cancel\n",
+            ),
+        ] {
+            assert_eq!(start_screen(text, kind), None, "{kind}: {text}");
+        }
+    }
+
+    /// The start wait is zero here, so only the extension can see the
+    /// screen clear.
+    #[test]
+    fn a_start_screen_cleared_in_the_extension_is_recorded_started() {
+        // Revert mutation: return `error` at once from `wait_at_start_screen`.
+        for (kind, text, screen) in START_SCREENS {
+            let (_sandbox, mut store, mut fake) =
+                start_screen_fixture(kind, text, LONG_SCREEN_WAIT);
+            fake.trust_clears_after_reads = Some(4);
+            let task = dispatch(&mut store, &mut fake, "w52:p1", &timing())
+                .unwrap_or_else(|error| panic!("{kind} {screen:?}: {error}"));
+            assert_eq!(store.started, ["example-builder"], "{kind} {screen:?}");
+            assert!(store.failed_to_start.is_empty(), "{kind} {screen:?}");
+            let reports = waiting_reports(&store);
+            assert_eq!(reports.len(), 1, "{kind} {screen:?}: {reports:?}");
+            assert!(
+                reports[0].contains(&format!(
+                    "waiting at {} in pane {}",
+                    screen.name(),
+                    task.pane
+                )),
+                "{reports:?}"
+            );
+            assert_eq!(fake.called("pane", "split").len(), 1);
+            assert_eq!(fake.called("agent", "prompt").len(), 1);
+            assert!(fake.called("agent", "send-keys").is_empty());
+        }
+    }
+
+    /// Still up after the one extension: a permission prompt is recorded
+    /// failed and a trust screen is left awaiting, both as before, with the
+    /// screen in the evidence and no key ever sent.
+    #[test]
+    fn a_start_screen_still_up_after_the_extension_fails_as_before() {
+        for (kind, text, screen) in START_SCREENS {
+            let (_sandbox, mut store, mut fake) =
+                start_screen_fixture(kind, text, SHORT_SCREEN_WAIT);
+            let began = Instant::now();
+            let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+            assert!(began.elapsed() >= SHORT_SCREEN_WAIT, "{kind} {screen:?}");
+            assert_eq!(waiting_reports(&store).len(), 1, "{kind} {screen:?}");
+            assert!(store.started.is_empty());
+            assert!(fake.called("agent", "prompt").is_empty());
+            assert!(fake.called("agent", "send-keys").is_empty());
+            assert!(fake.called("pane", "close").is_empty());
+            let reason = if *screen == StartScreen::FolderTrust {
+                assert!(is_trust_dialog(&error), "{kind}: {error}");
+                assert!(store.failed_to_start.is_empty(), "{kind}");
+                "needs-attention:trust-dialog"
+            } else {
+                assert_eq!(store.failed_to_start.len(), 1, "{kind}");
+                assert_eq!(store.failed_to_start[0].2, "needs-attention", "{kind}");
+                "needs-attention"
+            };
+            let evidence = evidence(&store, "failed-to-start").expect("evidence is written");
+            assert!(
+                evidence.starts_with(&format!("reason: {reason}\n")),
+                "{evidence}"
+            );
+            let shown = text.lines().find(|line| !line.trim().is_empty()).unwrap();
+            assert!(evidence.contains(shown.trim()), "{evidence}");
+        }
+    }
+
+    /// `start_screen_wait_seconds = 0`: a permission prompt fails at once.
+    #[test]
+    fn no_extension_configured_fails_a_permission_prompt_at_once() {
+        let (_sandbox, mut store, mut fake) =
+            start_screen_fixture("codex", CODEX_APPROVAL, Duration::ZERO);
+        // It would clear a few reads later: nothing may wait for that.
+        fake.trust_clears_after_reads = Some(3);
+        let patient = Timing {
+            readiness: LONG_SCREEN_WAIT,
+            ..timing()
+        };
+        dispatch(&mut store, &mut fake, "w52:p1", &patient).unwrap_err();
+        assert!(waiting_reports(&store).is_empty());
+        assert_eq!(store.failed_to_start.len(), 1);
+    }
+
+    /// A permission prompt answered inside the ordinary start wait needs no
+    /// extension, so none is reported.
+    #[test]
+    fn a_permission_prompt_is_still_starting_for_the_rest_of_the_start_wait() {
+        let (_sandbox, mut store, mut fake) =
+            start_screen_fixture("codex", CODEX_APPROVAL, SHORT_SCREEN_WAIT);
+        fake.trust_clears_after_reads = Some(4);
+        let patient = Timing {
+            readiness: LONG_SCREEN_WAIT,
+            ..timing()
+        };
+        dispatch(&mut store, &mut fake, "w52:p1", &patient).unwrap();
+        assert_eq!(store.started, ["example-builder"]);
+        assert!(waiting_reports(&store).is_empty());
+    }
+
+    /// The re-probe comes first, then the one extension: an `agent start`
+    /// that failed at a screen is given it, and a dispatch gets only one.
+    #[test]
+    fn an_agent_start_that_ends_at_a_start_screen_gets_the_one_extension() {
+        for (code, clears) in [
+            ("agent_not_ready", true),
+            ("agent_blocked", true),
+            ("agent_not_ready", false),
+        ] {
+            let wait = if clears {
+                LONG_SCREEN_WAIT
+            } else {
+                SHORT_SCREEN_WAIT
+            };
+            let (_sandbox, mut store, mut fake) = start_screen_fixture("grok", GROK_APPROVAL, wait);
+            fake.start_not_ready = true;
+            fake.start_error_code = code;
+            fake.trust_clears_after_reads = clears.then_some(6);
+            let result = dispatch(&mut store, &mut fake, "w52:p1", &timing());
+            assert_eq!(result.is_ok(), clears, "{code}");
+            assert_eq!(waiting_reports(&store).len(), 1, "{code}");
+            assert_eq!(store.failed_to_start.len(), usize::from(!clears), "{code}");
+        }
+    }
+
+    /// The extension is one per dispatch: a caller that has spent it gets
+    /// its error back without another look at the pane.
+    #[test]
+    fn a_spent_extension_is_never_given_again() {
+        let (_sandbox, mut store, mut fake) =
+            start_screen_fixture("codex", CODEX_APPROVAL, LONG_SCREEN_WAIT);
+        let launch = store.launch.clone();
+        let mut extended = true;
+        let result: Result<(), RunnerError> = wait_at_start_screen(
+            &mut store,
+            &mut fake,
+            &launch,
+            "w52:p1",
+            &timing(),
+            Duration::ZERO,
+            &mut extended,
+            RunnerError::Refused("first error".into()),
+            |_, _| Ok(()),
+        );
+        assert!(result.unwrap_err().to_string().contains("first error"));
+        assert!(fake.calls.is_empty());
+        assert!(store.warnings.is_empty());
+    }
+
     /// Card `20261122-b-b8c4b7`: readiness and prompt budgets stretch with
     /// an injected load per CPU, never below 1x or above the cap, and the
     /// poll interval is left alone. The real host load is never read here.
@@ -10091,7 +10610,15 @@ mod tests {
             assert_eq!(fs::read(&brief).unwrap(), hostile.as_bytes(), "{kind}");
 
             let mut herdr = LaunchRecorder::default();
-            start_agent_in_pane(&mut store, &mut herdr, &launch, "w1:p9", &timing()).unwrap();
+            start_agent_in_pane(
+                &mut store,
+                &mut herdr,
+                &launch,
+                "w1:p9",
+                &timing(),
+                &mut false,
+            )
+            .unwrap();
             assert!(herdr.called("agent", "start").is_empty(), "{kind}");
             for call in &herdr.calls {
                 assert!(
@@ -10158,7 +10685,15 @@ mod tests {
         let launch = store.launch.clone();
         write_brief(&launch).unwrap();
         let mut herdr = LaunchRecorder::default();
-        start_agent_in_pane(&mut store, &mut herdr, &launch, "w1:p9", &timing()).unwrap();
+        start_agent_in_pane(
+            &mut store,
+            &mut herdr,
+            &launch,
+            "w1:p9",
+            &timing(),
+            &mut false,
+        )
+        .unwrap();
         assert!(herdr.called("agent", "start").is_empty());
         let renamed = &herdr.called("agent", "rename")[0].argv;
         assert_eq!(renamed[3..], ["w1:p9", "example-builder"]);
@@ -10183,7 +10718,15 @@ mod tests {
         let launch = store.launch.clone();
         write_brief(&launch).unwrap();
         let mut herdr = LaunchRecorder::default();
-        start_agent_in_pane(&mut store, &mut herdr, &launch, "w1:p9", &timing()).unwrap();
+        start_agent_in_pane(
+            &mut store,
+            &mut herdr,
+            &launch,
+            "w1:p9",
+            &timing(),
+            &mut false,
+        )
+        .unwrap();
         let starts = herdr.called("agent", "start");
         assert_eq!(starts.len(), 1);
         assert!(starts[0].argv.ends_with(&launch.native_args));
@@ -10240,10 +10783,16 @@ mod tests {
                 let launch = store.launch.clone();
                 write_brief(&launch).unwrap();
                 let mut herdr = LaunchRecorder::default();
-                let error =
-                    start_agent_in_pane(&mut store, &mut herdr, &launch, "w1:p9", &timing())
-                        .unwrap_err()
-                        .to_string();
+                let error = start_agent_in_pane(
+                    &mut store,
+                    &mut herdr,
+                    &launch,
+                    "w1:p9",
+                    &timing(),
+                    &mut false,
+                )
+                .unwrap_err()
+                .to_string();
                 assert!(error.starts_with("reader_sandbox is on"), "{error}");
                 assert!(herdr.calls.is_empty(), "{kind} {broken}: reached Herdr");
             }
@@ -10259,7 +10808,15 @@ mod tests {
         let launch = store.launch.clone();
         write_brief(&launch).unwrap();
         let mut herdr = LaunchRecorder::default();
-        start_agent_in_pane(&mut store, &mut herdr, &launch, "w1:p9", &timing()).unwrap();
+        start_agent_in_pane(
+            &mut store,
+            &mut herdr,
+            &launch,
+            "w1:p9",
+            &timing(),
+            &mut false,
+        )
+        .unwrap();
         assert_eq!(herdr.called("agent", "start").len(), 1);
     }
 
@@ -10301,7 +10858,15 @@ mod tests {
         std::os::unix::fs::symlink(&outside, project.join(".multiverse/link")).unwrap();
 
         let mut herdr = LaunchRecorder::default();
-        start_agent_in_pane(&mut store, &mut herdr, &launch, "w1:p9", &timing()).unwrap();
+        start_agent_in_pane(
+            &mut store,
+            &mut herdr,
+            &launch,
+            "w1:p9",
+            &timing(),
+            &mut false,
+        )
+        .unwrap();
         assert!(herdr.called("agent", "start").is_empty(), "{kind}");
         let runs = herdr.called("pane", "run");
         assert_eq!(runs.len(), 1, "{kind}");

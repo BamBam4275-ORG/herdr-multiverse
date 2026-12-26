@@ -10398,6 +10398,10 @@ impl DispatchStore for RealDispatchStore {
         let _ = writeln!(std::io::stderr(), "warning: {message}");
     }
 
+    fn start_screen_wait(&self) -> Duration {
+        Duration::from_secs(self.config.start_screen_wait_seconds.into())
+    }
+
     fn note(&mut self, message: &str) {
         eprintln!("{message}");
     }
