@@ -333,7 +333,15 @@ pub trait Herdr {
         command: &HerdrCommand,
         timeout: Duration,
     ) -> Result<CommandResult, RunnerError>;
+    /// Whether the dispatch making these calls was interrupted, so a wait
+    /// loop that ignores failed calls ends at once.
+    fn interrupted(&self) -> bool {
+        false
+    }
 }
+
+/// How soon a wait notices an interrupt.
+const INTERRUPT_POLL: Duration = Duration::from_millis(100);
 
 /// Production [`Herdr`] impl: shells out to the real `herdr` binary via
 /// [`mv_herdr::run::run`].
@@ -2321,13 +2329,20 @@ fn snapshot(value: &Value, agent: &str, pane: &str) -> Option<(AgentState, u64)>
     ))
 }
 
-fn pause(start: Instant, budget: Duration, poll: Duration) -> bool {
+/// Sleep one `poll`. `false` when `budget` is spent or the dispatch was
+/// interrupted, either of which ends the caller's wait.
+fn pause(herdr: &impl Herdr, start: Instant, budget: Duration, poll: Duration) -> bool {
     let remaining = budget.saturating_sub(start.elapsed());
     if remaining.is_zero() {
         return false;
     }
-    thread::sleep(poll.min(remaining));
-    true
+    let mut left = poll.min(remaining);
+    while !left.is_zero() && !herdr.interrupted() {
+        let step = left.min(INTERRUPT_POLL);
+        thread::sleep(step);
+        left -= step;
+    }
+    !herdr.interrupted()
 }
 
 /// `pub(crate)` (card `20261102-b-b4ede0`) so `crate::sweep_nudges` can
@@ -2449,7 +2464,7 @@ fn wait_ready_for(
                 }
             }
         }
-        if !pause(start, timing.readiness, timing.poll) {
+        if !pause(&*herdr, start, timing.readiness, timing.poll) {
             let never = match (detected, readable) {
                 (false, false) => {
                     Some("no agent list entry ever appeared and no pane read showed any text")
@@ -2468,26 +2483,29 @@ fn wait_ready_for(
 
 /// One last look at a start check that ran out of budget, before the start
 /// is given up on (card `20261225-b-d9cf34`): on a loaded host an agent can
-/// come up just after the deadline. Runs `check` with one `timing.poll` as
-/// its budget: it probes at once and again when the poll is over. Anything
-/// but success keeps `timeout`, the check's own error, so a real failure
-/// reads as before.
-///
-/// Never sleeps here: the check's own loop does the waiting, through
-/// [`pause`], so whatever ends a readiness wait early ends this one too.
+/// come up just after the deadline. Waits one `timing.poll`, then runs
+/// `check` with a zero budget, which is a single probe. Anything but success
+/// keeps `timeout`, the check's own error, so a real failure reads as before.
+/// An interrupt ends the wait at once, and then nothing is probed.
 ///
 /// Only for detection and start checks that ran out of time. A brief that was
 /// not submitted, a refused Enter included, is never looked at again here.
-fn reprobe_once<T>(
+fn reprobe_once<H: Herdr, T>(
+    herdr: &mut H,
     timing: &Timing,
     timeout: RunnerError,
-    check: impl FnOnce(&Timing) -> Result<T, RunnerError>,
+    check: impl FnOnce(&mut H, &Timing) -> Result<T, RunnerError>,
 ) -> Result<T, RunnerError> {
+    // Its result is no use here: a zero poll reads as a spent budget.
+    pause(&*herdr, Instant::now(), timing.poll, timing.poll);
+    if herdr.interrupted() {
+        return Err(timeout);
+    }
     let once = Timing {
-        readiness: timing.poll,
+        readiness: Duration::ZERO,
         ..timing.clone()
     };
-    check(&once).map_err(|_| timeout)
+    check(herdr, &once).map_err(|_| timeout)
 }
 
 /// The phrase [`wait_ready`] puts in its error for a pane whose agent never
@@ -2532,7 +2550,7 @@ fn wait_for_trust_dialog_to_clear(
 ) -> Result<u64, RunnerError> {
     let start = Instant::now();
     loop {
-        if !pause(start, timing.readiness, timing.poll) {
+        if !pause(&*herdr, start, timing.readiness, timing.poll) {
             return Err(dialog);
         }
         match visible(herdr, name, pane, kind) {
@@ -2581,7 +2599,7 @@ fn wait_detected(herdr: &mut impl Herdr, pane: &str, timing: &Timing) -> Result<
                 }
             }
         }
-        if !pause(start, timing.readiness, timing.poll) {
+        if !pause(&*herdr, start, timing.readiness, timing.poll) {
             return Err(RunnerError::Refused(format!(
                 "Herdr {NEVER_DETECTED} an agent in pane {pane}"
             )));
@@ -2606,7 +2624,7 @@ fn wait_for_codex_update(herdr: &mut impl Herdr, agent: &str, pane: &str, timing
         if !still_updating {
             return true;
         }
-        if !pause(start, CODEX_UPDATE_WAIT, timing.poll) {
+        if !pause(&*herdr, start, CODEX_UPDATE_WAIT, timing.poll) {
             return false;
         }
     }
@@ -2642,7 +2660,7 @@ fn retry_agent_start(
                      leaving the pane open for inspection"
                 )));
             }
-        } else if !pause(start, budget, timing.poll) {
+        } else if !pause(&*herdr, start, budget, timing.poll) {
             break;
         }
         result = herdr.call(
@@ -3040,7 +3058,7 @@ fn confirm_agy_delivered(
             }
             None => attention_reads = 0,
         }
-        if !pause(start, timing.prompt, timing.poll) {
+        if !pause(&*herdr, start, timing.prompt, timing.poll) {
             return Ok(false);
         }
     }
@@ -3137,7 +3155,7 @@ fn confirm_submitted(
                 }
             }
         }
-        if !pause(start, timing.prompt / 2, timing.poll) {
+        if !pause(&*herdr, start, timing.prompt / 2, timing.poll) {
             if !read_ever_succeeded {
                 return Err(RunnerError::Refused(format!(
                     "prompt not submitted — could not read agent {name:?} state in pane \
@@ -3412,7 +3430,7 @@ fn nudge_stuck_composer(
                 break;
             }
             Some(AgentState::Working) => {
-                if !pause(start, timing.prompt / 2, timing.poll) {
+                if !pause(&*herdr, start, timing.prompt / 2, timing.poll) {
                     if composer == ComposerState::Unknown {
                         return Ok(());
                     }
@@ -3559,7 +3577,7 @@ pub fn deliver_heartbeat(
                 }
             }
         }
-        if !pause(start, timing.prompt, timing.poll) {
+        if !pause(&*herdr, start, timing.prompt, timing.poll) {
             break;
         }
     }
@@ -4051,7 +4069,9 @@ fn start_agent_in_pane<S: DispatchStore>(
         // is not immediate for a command run in a pane's own shell
         // (finding 2).
         wait_detected(herdr, pane, timing).or_else(|timeout| {
-            reprobe_once(timing, timeout, |once| wait_detected(herdr, pane, once))
+            reprobe_once(herdr, timing, timeout, |herdr, once| {
+                wait_detected(herdr, pane, once)
+            })
         })?;
         checked(
             herdr,
@@ -4111,7 +4131,7 @@ fn start_agent_in_pane<S: DispatchStore>(
                 code,
                 Some(HerdrErrorCode::AgentNotReady | HerdrErrorCode::Timeout)
             ) {
-                return reprobe_once(timing, error, |once| {
+                return reprobe_once(herdr, timing, error, |herdr, once| {
                     wait_ready_for(herdr, &launch.agent_name, pane, &launch.kind, once)
                 })
                 .map(|_| ());
@@ -4129,7 +4149,7 @@ fn start_agent_in_pane<S: DispatchStore>(
 /// `finalize_dispatch_attempt` keeps the pane and does not record it
 /// failed.
 ///
-/// A check that times out gets one more poll ([`reprobe_once`]) first.
+/// A check that times out gets one more probe ([`reprobe_once`]) first.
 ///
 /// Card `20261204-b-5c4414`: an Antigravity pane is not ready for the
 /// brief just because Herdr lists it idle — its TUI has to show the idle
@@ -4145,9 +4165,11 @@ fn wait_ready_or_trust_cleared(
         Err(dialog) if is_trust_dialog(&dialog) => {
             wait_for_trust_dialog_to_clear(herdr, agent, pane, kind, timing, dialog)?
         }
-        Err(timeout @ RunnerError::Refused(_)) => reprobe_once(timing, timeout, |once| {
-            wait_ready_for(herdr, agent, pane, kind, once)
-        })?,
+        Err(timeout @ RunnerError::Refused(_)) => {
+            reprobe_once(herdr, timing, timeout, |herdr, once| {
+                wait_ready_for(herdr, agent, pane, kind, once)
+            })?
+        }
         other => other?,
     };
     if is_antigravity_kind(kind) {
@@ -4156,9 +4178,11 @@ fn wait_ready_or_trust_cleared(
                 wait_for_trust_dialog_to_clear(herdr, agent, pane, kind, timing, dialog)?;
                 wait_agy_interactive_ready(herdr, agent, pane, timing)?;
             }
-            Err(timeout @ RunnerError::Refused(_)) => reprobe_once(timing, timeout, |once| {
-                wait_agy_interactive_ready(herdr, agent, pane, once)
-            })?,
+            Err(timeout @ RunnerError::Refused(_)) => {
+                reprobe_once(herdr, timing, timeout, |herdr, once| {
+                    wait_agy_interactive_ready(herdr, agent, pane, once)
+                })?
+            }
             other => other?,
         }
     }
@@ -4196,7 +4220,7 @@ fn wait_agy_interactive_ready(
             Ok(text) if agy_idle_prompt_visible(&text) => return Ok(()),
             Ok(_) | Err(_) => {}
         }
-        if !pause(start, timing.readiness, timing.poll) {
+        if !pause(&*herdr, start, timing.readiness, timing.poll) {
             return Err(RunnerError::Refused(format!(
                 "agent {agent} in pane {pane} did not become readable and ready"
             )));
@@ -4791,7 +4815,7 @@ pub fn wait_for_result(
                 }
             }
         }
-        if !pause(start, timeout, poll) {
+        if !pause(&*herdr, start, timeout, poll) {
             return match settled {
                 Some(state) => Ok((usable_wait_status(task, wait_status(task)), state)),
                 None => Err(RunnerError::Refused(
@@ -7877,29 +7901,154 @@ mod tests {
             .is_file());
     }
 
-    /// The re-probe's wait is its check's to end. A check cut short, as an
-    /// interrupted one is, ends the re-probe at once; the 10-minute poll only
-    /// runs out if [`reprobe_once`] sleeps by itself.
+    /// Listed idle in `w1:p1` when `listed`, but its screen never shows a
+    /// composer. Keeps when each call was made. Interrupted for good once
+    /// `interrupt_at` has passed.
+    struct NeverUpFake {
+        listed: bool,
+        interrupt_at: Option<Instant>,
+        calls: Vec<(String, Instant)>,
+    }
+    impl NeverUpFake {
+        fn new(listed: bool) -> Self {
+            Self {
+                listed,
+                interrupt_at: None,
+                calls: Vec::new(),
+            }
+        }
+        /// The `group action` of every call.
+        fn made(&self) -> Vec<&str> {
+            self.calls.iter().map(|(call, _)| call.as_str()).collect()
+        }
+    }
+    impl Herdr for NeverUpFake {
+        fn call(
+            &mut self,
+            command: &HerdrCommand,
+            _timeout: Duration,
+        ) -> Result<CommandResult, RunnerError> {
+            let call = command.argv[1..3].join(" ");
+            let (stdout, payload) = match call.as_str() {
+                "pane read" => ("Starting Antigravity...", None),
+                "agent list" if self.listed => (
+                    "",
+                    Some(json!({"result": {"agents": [{
+                        "name": "demo",
+                        "pane_id": "w1:p1",
+                        "agent_status": "idle",
+                        "state_change_seq": 1,
+                    }]}})),
+                ),
+                "agent list" => ("", Some(json!({"result": {"agents": []}}))),
+                other => panic!("unexpected call {other:?}"),
+            };
+            self.calls.push((call, Instant::now()));
+            Ok(CommandResult {
+                argv: command.argv.clone(),
+                returncode: 0,
+                stdout: stdout.into(),
+                stderr: String::new(),
+                payload,
+                protocol_error: None,
+            })
+        }
+
+        fn interrupted(&self) -> bool {
+            self.interrupt_at.is_some_and(|at| Instant::now() >= at)
+        }
+    }
+
+    /// The re-probe waits out one poll and then looks once, whichever check
+    /// it repeats. `timing()`'s zero poll cannot tell that from a check that
+    /// looks at once, waits, and looks again.
     #[test]
-    fn a_re_probe_ends_as_soon_as_its_check_does() {
-        // Revert mutation: `thread::sleep(timing.poll)` in `reprobe_once`.
-        let slow = Timing {
-            readiness: Duration::ZERO,
-            prompt: Duration::ZERO,
-            poll: Duration::from_secs(600),
+    fn a_re_probe_waits_one_poll_and_then_looks_once() {
+        // Revert mutation: `readiness: timing.poll` in `reprobe_once`, or no
+        // `pause` there.
+        let polled = Timing {
+            poll: Duration::from_millis(50),
+            ..timing()
         };
-        let start = Instant::now();
-        let error = reprobe_once(
-            &slow,
-            RunnerError::Refused("the timeout".into()),
-            |once| -> Result<(), RunnerError> {
-                assert_eq!(once.readiness, slow.poll);
-                Err(RunnerError::Refused("cut short".into()))
-            },
-        )
-        .unwrap_err();
-        assert!(start.elapsed() < Duration::from_secs(300));
-        assert_eq!(error.to_string(), "the timeout");
+
+        let mut fake = NeverUpFake::new(false);
+        wait_ready_or_trust_cleared(&mut fake, "demo", "w1:p1", &polled, "codex").unwrap_err();
+        assert_eq!(
+            fake.made(),
+            ["pane read", "agent list", "pane read", "agent list"]
+        );
+        assert!(fake.calls[2].1 - fake.calls[1].1 >= polled.poll);
+
+        // The first two calls are the readiness wait, which succeeds.
+        let mut fake = NeverUpFake::new(true);
+        wait_ready_or_trust_cleared(&mut fake, "demo", "w1:p1", &polled, "antigravity")
+            .unwrap_err();
+        assert_eq!(
+            fake.made(),
+            ["pane read", "agent list", "pane read", "pane read"]
+        );
+        assert!(fake.calls[3].1 - fake.calls[2].1 >= polled.poll);
+
+        // Detection: a pane that needs a third look is given up on for a
+        // fresh one.
+        let (_sandbox, mut store, mut fake) = fixture();
+        store.launch.kind = "claude".into();
+        store.launch.command = Some("wrapper".into());
+        fake.command_route = true;
+        fake.claude_detect_delay = 2;
+        dispatch(&mut store, &mut fake, "w52:p1", &polled).unwrap();
+        assert_eq!(fake.called("pane", "split").len(), 2);
+    }
+
+    /// An interrupt that arrives while a start check sleeps between two
+    /// probes ends it there, in its own loop (a long budget) and in the
+    /// re-probe after it (none). The 10-minute poll only runs out if the
+    /// sleep does not notice.
+    #[test]
+    fn an_interrupt_during_a_start_check_ends_its_sleep_without_another_probe() {
+        // Revert mutation: one `thread::sleep` of the whole poll in `pause`,
+        // or no `interrupted` check in `reprobe_once`.
+        let long = Duration::from_secs(600);
+        for readiness in [long, Duration::ZERO] {
+            let slow = Timing {
+                readiness,
+                prompt: Duration::ZERO,
+                poll: long,
+            };
+            let start = Instant::now();
+            let interrupted = |listed| NeverUpFake {
+                interrupt_at: Some(Instant::now() + Duration::from_millis(250)),
+                ..NeverUpFake::new(listed)
+            };
+
+            let mut fake = interrupted(false);
+            let error = wait_ready_or_trust_cleared(&mut fake, "demo", "w1:p1", &slow, "codex")
+                .unwrap_err();
+            assert!(is_never_started(&error), "{error}");
+            assert_eq!(fake.made(), ["pane read", "agent list"], "{readiness:?}");
+
+            let mut fake = interrupted(true);
+            wait_ready_or_trust_cleared(&mut fake, "demo", "w1:p1", &slow, "antigravity")
+                .unwrap_err();
+            assert_eq!(
+                fake.made(),
+                ["pane read", "agent list", "pane read"],
+                "{readiness:?}"
+            );
+
+            let mut fake = interrupted(false);
+            let error = wait_detected(&mut fake, "w1:p1", &slow)
+                .or_else(|timeout| {
+                    reprobe_once(&mut fake, &slow, timeout, |herdr, once| {
+                        wait_detected(herdr, "w1:p1", once)
+                    })
+                })
+                .unwrap_err();
+            assert!(is_never_started(&error), "{error}");
+            assert_eq!(fake.made(), ["agent list"], "{readiness:?}");
+
+            assert!(start.elapsed() < Duration::from_secs(300), "{readiness:?}");
+        }
     }
 
     /// Card `20261225-b-d9cf34`: a command-routed pane Herdr detects just
