@@ -17,6 +17,8 @@
 //! sweep pass (card `20261122-b-7378a4`); `--dry-run`, a halt, and
 //! `MULTIVERSE_READ_ONLY=1` read it and never write. The stuck signal's two
 //! passes are gated the same way (card `20261225-b-461e71`).
+//! `lane-screen-memory.json` (Rust-only) remembers which parked or dead
+//! lane screen `sweep` last mailed about, so one screen is mailed once.
 //!
 //! One file per project under `.multiverse/`, mirroring Python's own
 //! `_finish_nudge_memory_path` & co (`tasks.py`) byte-for-byte: same
@@ -47,6 +49,8 @@ const STUCK_SIGNAL_MEMORY_FILENAME: &str = "stuck-signal-memory.json";
 const STALL_WAKE_MEMORY_FILENAME: &str = "stall-wake-memory.json";
 /// Rust-only (card `20261122-b-3acaeb`): see [`idle_pane_since`].
 const IDLE_PANE_MEMORY_FILENAME: &str = "idle-pane-memory.json";
+/// Rust-only: see [`claim_lane_screen_report`].
+const LANE_SCREEN_MEMORY_FILENAME: &str = "lane-screen-memory.json";
 /// Python `tasks._STRANDED_TRIP_MEMORY_FILENAME`.
 pub const STRANDED_TRIP_MEMORY_FILENAME: &str = "stranded-trip-memory.json";
 /// Same bound `mv_engine::breaker::ESCALATION_RESET_WINDOW` uses. Duplicated
@@ -289,6 +293,100 @@ pub fn claim_stall_wake(
         recorded,
         now,
     )
+}
+
+/// The screen `sweep` last mailed a lane's Nexus about.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct LaneScreenEntry {
+    fingerprint: String,
+    reported_at: String,
+}
+
+/// Pruned like [`load_claim_map`]: an entry goes once its task is recorded
+/// or [`UNRECORDED_CLAIM_RETENTION`] has passed.
+fn load_lane_screen_map(
+    path: &Path,
+    recorded: &BTreeSet<&str>,
+    now: OffsetDateTime,
+) -> BTreeMap<String, LaneScreenEntry> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return BTreeMap::new();
+    };
+    let Ok(raw) = serde_json::from_str::<BTreeMap<String, LaneScreenEntry>>(&text) else {
+        return BTreeMap::new();
+    };
+    let cutoff = now - UNRECORDED_CLAIM_RETENTION;
+    raw.into_iter()
+        .filter(|(task_id, entry)| {
+            !recorded.contains(task_id.as_str())
+                && mv_core::time::parse_flexible(&entry.reported_at)
+                    .is_ok_and(|reported| reported >= cutoff)
+        })
+        .collect()
+}
+
+fn save_lane_screen_map(
+    path: &Path,
+    map: &BTreeMap<String, LaneScreenEntry>,
+) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(map).expect("lane screen map always serializes");
+    mv_core::atomic::write_atomic(path, &bytes)
+}
+
+/// Atomically reserve the one mail about `task_id` showing `screen` (hashed
+/// with [`fingerprint`]). `false` when that same screen was already reported,
+/// or on a lock or write failure, so a storage error never repeats the mail
+/// on every sweep. A different screen replaces the entry and may be mailed.
+pub fn claim_lane_screen_report(
+    project_root: &Path,
+    task_id: &str,
+    screen: &str,
+    recorded: &BTreeSet<&str>,
+    now: OffsetDateTime,
+) -> bool {
+    let path = memory_path(project_root, LANE_SCREEN_MEMORY_FILENAME);
+    let Ok(_guard) = mv_core::lock::acquire_default(&lock_path(&path), LANE_SCREEN_MEMORY_FILENAME)
+    else {
+        return false;
+    };
+    let mut map = load_lane_screen_map(&path, recorded, now);
+    let fp = fingerprint(screen);
+    if map
+        .get(task_id)
+        .is_some_and(|entry| entry.fingerprint == fp)
+    {
+        return false;
+    }
+    map.insert(
+        task_id.to_string(),
+        LaneScreenEntry {
+            fingerprint: fp,
+            reported_at: mv_core::time::format_seconds_utc(now),
+        },
+    );
+    save_lane_screen_map(&path, &map).is_ok()
+}
+
+/// Forget `task_id`'s reported screen: the lane is working again (a later
+/// identical prompt is a new one), or the claimed mail was never sent. A lane
+/// with no entry costs one read and writes nothing.
+pub fn clear_lane_screen_report(
+    project_root: &Path,
+    task_id: &str,
+    recorded: &BTreeSet<&str>,
+    now: OffsetDateTime,
+) {
+    let path = memory_path(project_root, LANE_SCREEN_MEMORY_FILENAME);
+    if !load_lane_screen_map(&path, recorded, now).contains_key(task_id) {
+        return;
+    }
+    let Ok(_guard) = mv_core::lock::acquire_default(&lock_path(&path), LANE_SCREEN_MEMORY_FILENAME)
+    else {
+        return;
+    };
+    let mut map = load_lane_screen_map(&path, recorded, now);
+    map.remove(task_id);
+    let _ = save_lane_screen_map(&path, &map);
 }
 
 const RUNTIME_CAP_FAILURE_MEMORY_FILENAME: &str = "runtime-cap-send-failures.json";
@@ -1493,5 +1591,29 @@ mod tests {
         record_stranded_banner_at_reset(&root, "w1:p1", "out of credits", Some(&live));
         let path = memory_path(&root, STRANDED_TRIP_MEMORY_FILENAME);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_lane_screen_is_claimed_once_until_it_changes_clears_or_is_recorded() {
+        let dir = mv_core::test_support::private_tempdir();
+        let root = dir.path();
+        fs::create_dir(root.join(".multiverse")).unwrap();
+        let task = "20261225-builder-aaaaaa";
+        let none = BTreeSet::new();
+        let now = mv_core::time::now_utc();
+
+        clear_lane_screen_report(root, task, &none, now);
+        assert!(!memory_path(root, LANE_SCREEN_MEMORY_FILENAME).exists());
+
+        assert!(claim_lane_screen_report(root, task, "one", &none, now));
+        assert!(!claim_lane_screen_report(root, task, "one", &none, now));
+        assert!(claim_lane_screen_report(root, task, "two", &none, now));
+
+        clear_lane_screen_report(root, task, &none, now);
+        assert!(claim_lane_screen_report(root, task, "two", &none, now));
+
+        let recorded = BTreeSet::from([task]);
+        let path = memory_path(root, LANE_SCREEN_MEMORY_FILENAME);
+        assert!(load_lane_screen_map(&path, &recorded, now).is_empty());
     }
 }

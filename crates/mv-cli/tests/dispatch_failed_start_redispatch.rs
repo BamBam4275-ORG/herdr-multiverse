@@ -274,6 +274,22 @@ fn into_a_clean_lane_twice_after_failed_start_mints_a_fresh_id() {
     );
     let minted = dispatched_task(&second);
     assert_eq!(minted, format!("{predicted}-2"), "{second_err}");
+    let log = fs::read_to_string(lane.sandbox.project.join(".multiverse/routing.log")).unwrap();
+    let retry = log
+        .lines()
+        .find(|line| line.contains(&format!("\tevent=dispatch\ttask={minted}\t")))
+        .unwrap_or_else(|| panic!("no dispatch record for {minted}:\n{log}"));
+    assert!(
+        retry.contains(&format!(
+            "\tretry_of={predicted}\tretry_reason=\"{predicted} was recorded failed, \
+             failed-to-start ("
+        )),
+        "{retry}"
+    );
+    assert!(
+        stderr(&second).contains(&format!("dispatch: {minted} is a retry of {predicted}: ")),
+        "{second_err}"
+    );
     let mut extra = lane.lane_task_dirs();
     extra.sort();
     assert!(
