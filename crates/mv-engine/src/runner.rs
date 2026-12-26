@@ -4236,7 +4236,9 @@ fn wait_agy_interactive_ready(
 ///
 /// The steps, in order:
 /// 1. Save the dead pane's evidence as `<task>-never-started-first-pane.txt`,
-///    so the final failed-to-start capture cannot overwrite it.
+///    so the final failed-to-start capture cannot overwrite it. If the
+///    dispatch was interrupted by the end of that, `first` is returned
+///    unchanged and the pane is left as it is.
 /// 2. Close that pane. This departs from `keep_pane_on_failure`: the
 ///    pane is blank or agentless, so it holds nothing a human needs, and
 ///    closing it frees the agent name for the restart. If the close
@@ -4276,6 +4278,10 @@ fn restart_never_started<S: DispatchStore>(
         "never-started",
         "never-started-first-pane",
     );
+    // The caller checked before the capture, whose Herdr calls take time.
+    if herdr.interrupted() {
+        return Err(first);
+    }
     let close = match owned_workspace.as_deref() {
         Some(workspace) => argv::workspace_close(workspace),
         None => argv::pane_close(dead_pane),
@@ -8126,6 +8132,84 @@ mod tests {
                 assert_eq!(store.released, 1);
                 assert!(evidence(&store, "never-started-first-pane").is_none());
             }
+        }
+    }
+
+    /// An interrupt that arrives after a caller chose the fresh-pane retry,
+    /// while the first pane's evidence is still being saved, stops the retry
+    /// before it closes or opens anything.
+    #[test]
+    fn an_interrupt_during_the_first_pane_capture_keeps_the_original_pane() {
+        // Revert mutation: drop the `interrupted` check in
+        // `restart_never_started`, or move it above the capture.
+        struct InterruptDuringCapture {
+            inner: Fake,
+            interrupted_after: Option<usize>,
+        }
+        impl Herdr for InterruptDuringCapture {
+            fn call(
+                &mut self,
+                command: &HerdrCommand,
+                timeout: Duration,
+            ) -> Result<CommandResult, RunnerError> {
+                let result = self.inner.call(command, timeout);
+                // Only an evidence capture reads the recent scrollback, and
+                // that read is its last call.
+                if self.interrupted_after.is_none()
+                    && command.argv[1] == "pane"
+                    && command.argv[2] == "read"
+                    && command.argv.iter().any(|arg| arg == "recent")
+                {
+                    self.interrupted_after = Some(self.inner.calls.len());
+                }
+                result
+            }
+
+            fn interrupted(&self) -> bool {
+                self.interrupted_after.is_some()
+            }
+        }
+
+        // The command route retries in `launch_reserved`, the other one in
+        // `prompt_dispatch`.
+        for command_route in [false, true] {
+            let (_sandbox, mut store, mut inner) = fixture();
+            if command_route {
+                store.launch.kind = "claude".into();
+                store.launch.command = Some("wrapper".into());
+                inner.command_route = true;
+                inner.claude_detect_delay = usize::MAX;
+            } else {
+                inner.entryless_starts = usize::MAX;
+            }
+            let mut fake = InterruptDuringCapture {
+                inner,
+                interrupted_after: None,
+            };
+            let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+            assert!(is_never_started(&error), "{error}");
+            // Written only by the retry, so the caller's own check passed.
+            assert!(evidence(&store, "never-started-first-pane").is_some());
+            let interrupted_after = fake.interrupted_after.expect("capture interrupted");
+            for call in &fake.inner.calls[interrupted_after..] {
+                assert!(
+                    !matches!(
+                        (call.argv[1].as_str(), call.argv[2].as_str()),
+                        ("pane", "close" | "split") | ("workspace", "close" | "create")
+                    ),
+                    "pane mutation after interrupt: {:?}",
+                    call.argv
+                );
+            }
+            assert_eq!(fake.inner.called("pane", "split").len(), 1);
+            assert!(fake.inner.called("pane", "close").is_empty());
+            assert!(fake.inner.called("agent", "prompt").is_empty());
+            assert_eq!(store.panes.len(), 1);
+            assert!(store.started.is_empty());
+            assert_eq!(store.failed_to_start.len(), 1);
+            assert_eq!(store.failed_to_start[0].1, store.panes[0].1);
+            assert_eq!(store.failed_to_start[0].2, "never-started");
+            assert_eq!(store.released, 1);
         }
     }
 
