@@ -36,8 +36,10 @@ directories to be absolute, points `MULTIVERSE_CONFIG` at
 missing (exit 3). It does not silently select a standalone global fleet
 config.
 
-`dispatch` and `council` also export both variables into every worker
-or council pane they launch (`RealDispatchStore::prepare`; council
+`dispatch` and `council` export `MULTIVERSE_CONFIG`, `MULTIVERSE_STATE_DIR`,
+`HERDR_PLUGIN_CONFIG_DIR`, and `HERDR_PLUGIN_STATE_DIR` into every worker
+or council pane they launch, on both the native and command launch routes
+(`RealDispatchStore::prepare`; council
 builds that store with `RealDispatchStore::for_seat`, and the same
 values appear on the `--dry-run` card via `render_card`). The values
 are the dispatching process's already-resolved absolute paths:
@@ -46,13 +48,24 @@ are the dispatching process's already-resolved absolute paths:
 directory from `mv_config::load::config_state_dir_from_env`. A worker's
 own `multiverse` therefore uses the dispatcher's config and state,
 including when the dispatcher resolved those paths via `--config` or
-the environment.
+the environment. `HERDR_PLUGIN_CONFIG_DIR` is the parent of that resolved
+config file, and `HERDR_PLUGIN_STATE_DIR` is the same resolved fleet state
+directory. Stale inherited plugin directory values are replaced.
 
 When you invoke `bin/multiverse` directly (local development and the
 conformance test harness), `MULTIVERSE_CONFIG` and
 `MULTIVERSE_STATE_DIR` override the default locations the same way.
 In a Herdr-managed install the plugin wrapper and dispatch already
 export them.
+
+Without `--config` or `MULTIVERSE_CONFIG`, a standalone invocation refuses
+to fall back to `~/.config/multiverse/config.toml` when that file and the
+default Herdr plugin config directory, `~/.config/herdr/plugins/config/multiverse`,
+both exist. It exits 3 with an error naming both paths and asks for an
+explicit `--config` or `MULTIVERSE_CONFIG`. The plugin directory need not
+contain a config file for this refusal. A standalone legacy config still
+works when that plugin directory is absent; explicit overrides keep their
+existing precedence.
 
 Each project's own task history — briefs, results, status files, the
 routing log, worktrees, backlog, and the Nexus seed
@@ -2299,8 +2312,8 @@ which accounts a role's chain draws from, per project.
 
 | Variable | Purpose | Used by |
 |---|---|---|
-| `HERDR_PLUGIN_CONFIG_DIR` | Herdr-provided directory for `config.toml` | `scripts/plugin-action.sh` |
-| `HERDR_PLUGIN_STATE_DIR` | Herdr-provided directory for runtime state | `scripts/plugin-action.sh` |
+| `HERDR_PLUGIN_CONFIG_DIR` | Herdr-provided directory for `config.toml`; dispatch and council export the parent of their resolved config file on both launch routes | `scripts/plugin-action.sh`; `RealDispatchStore::prepare` / `render_card` |
+| `HERDR_PLUGIN_STATE_DIR` | Herdr-provided directory for runtime state; dispatch and council export their resolved fleet state directory on both launch routes | `scripts/plugin-action.sh`; `RealDispatchStore::prepare` / `render_card` |
 | `HERDR_PLUGIN_ROOT` | Root of the installed plugin checkout (binary, scripts) | prompt/template resolution |
 | `MULTIVERSE_CONFIG` | Absolute config-file path. Plugin wrapper sets it from `$HERDR_PLUGIN_CONFIG_DIR/config.toml`; `dispatch`/`council` set it on every worker or council pane to the dispatcher's already-resolved path, so a worker's own `multiverse` uses the dispatcher's config. Direct `bin/multiverse` invocations also use it as a development/testing override. | plugin wrapper; `RealDispatchStore::prepare` / `render_card`; `mv_config::load::resolve_config_path_from_env` |
 | `MULTIVERSE_STATE_DIR` | Absolute fleet state directory. Plugin wrapper sets it from `$HERDR_PLUGIN_STATE_DIR`; `dispatch`/`council` set it on every worker or council pane to the dispatcher's already-resolved state dir, so a worker's own `multiverse` uses the dispatcher's state. Direct `bin/multiverse` invocations also use it as a development/testing override. | plugin wrapper; `RealDispatchStore::prepare` / `render_card`; `mv_config::load::config_state_dir_from_env` |

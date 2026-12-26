@@ -257,6 +257,8 @@ pub const FORBIDDEN_LIVE_STATE_DIR_SENTINEL: &str = "/MV_TEST_FORBID_REAL_STATE_
 /// present `cli_override` always wins over `$MULTIVERSE_CONFIG` anyway
 /// (see `config_path`), so the forced sentinel is never actually used in
 /// that case and is not worth refusing.
+/// With neither override, refuses legacy fallback when the default Herdr
+/// plugin config directory also exists, naming both paths for the caller.
 pub fn resolve_config_path_from_env(cli_override: Option<&Path>) -> io::Result<PathBuf> {
     let home = home_dir_from_env();
     let env = std::env::var_os("MULTIVERSE_CONFIG").map(PathBuf::from);
@@ -265,9 +267,29 @@ pub fn resolve_config_path_from_env(cli_override: Option<&Path>) -> io::Result<P
             "MULTIVERSE_CONFIG",
         )));
     }
+    if cli_override.is_none() && env.is_none() {
+        check_default_config_fallback(&home)?;
+    }
     let chosen = config_path(cli_override, env.as_deref(), &home);
     let cwd = std::env::current_dir()?;
     Ok(resolve_config_path(&chosen, &cwd))
+}
+
+fn check_default_config_fallback(home: &Path) -> io::Result<()> {
+    let legacy = default_config_path(home);
+    let plugin_dir = home.join(".config/herdr/plugins/config/multiverse");
+    if legacy.is_file() && plugin_dir.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing legacy config fallback to {}: Herdr plugin config directory {} \
+                 also exists; pass --config <path> or set MULTIVERSE_CONFIG explicitly",
+                legacy.display(),
+                plugin_dir.display(),
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// `config_state_dir`, reading `$MULTIVERSE_STATE_DIR` from the real
@@ -4203,6 +4225,43 @@ scale = "percent"
             default_config_path(home),
             PathBuf::from("/home/user/.config/multiverse/config.toml")
         );
+    }
+
+    #[test]
+    fn default_config_fallback_refuses_only_a_legacy_file_with_a_plugin_directory() {
+        let home = tempdir().unwrap();
+        let legacy = default_config_path(home.path());
+        let plugin_dir = home.path().join(".config/herdr/plugins/config/multiverse");
+        check_default_config_fallback(home.path()).unwrap();
+
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        fs::write(&legacy, "legacy config").unwrap();
+        check_default_config_fallback(home.path()).unwrap();
+
+        fs::create_dir_all(plugin_dir.parent().unwrap()).unwrap();
+        fs::write(&plugin_dir, "not a directory").unwrap();
+        check_default_config_fallback(home.path()).unwrap();
+
+        fs::remove_file(&plugin_dir).unwrap();
+        fs::create_dir(&plugin_dir).unwrap();
+        let err = check_default_config_fallback(home.path()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains(&legacy.display().to_string()));
+        assert!(err.to_string().contains(&plugin_dir.display().to_string()));
+
+        fs::remove_file(&legacy).unwrap();
+        check_default_config_fallback(home.path()).unwrap();
+    }
+
+    #[test]
+    fn default_config_fallback_ignores_the_plugin_state_dir_tail() {
+        let home = tempdir().unwrap();
+        let legacy = default_config_path(home.path());
+        let state_tail = home.path().join(".config/herdr/plugins/multiverse");
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        fs::write(&legacy, "legacy config").unwrap();
+        fs::create_dir_all(&state_tail).unwrap();
+        check_default_config_fallback(home.path()).unwrap();
     }
 
     #[test]

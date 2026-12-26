@@ -942,14 +942,16 @@ class IntentionalDivergenceNormalizationTests(unittest.TestCase):
             tree = diff_fuzz._snapshot_tree({"runtime": root}, PathMap())
             self.assertEqual(tree, {"runtime/pane-watch-extra.json": '{"a": 1}'})
 
-    # --- D: dispatcher-resolved MULTIVERSE_CONFIG/MULTIVERSE_STATE_DIR ---
+    # --- D: dispatcher-resolved MULTIVERSE_* / HERDR_PLUGIN_* env ---
 
     def test_class_d_pane_split_env_pair_is_dropped(self):
         py = [["pane", "split", "--current", "--direction", "right", "--cwd", "/p",
                "--env", "CODEX_HOME=/codex", "--no-focus"]]
         rs = [["pane", "split", "--current", "--direction", "right", "--cwd", "/p",
                "--env", "CODEX_HOME=/codex", "--env", "MULTIVERSE_CONFIG=/state/config.toml",
-               "--env", "MULTIVERSE_STATE_DIR=/runtime", "--no-focus"]]
+               "--env", "MULTIVERSE_STATE_DIR=/runtime",
+               "--env", "HERDR_PLUGIN_CONFIG_DIR=/state",
+               "--env", "HERDR_PLUGIN_STATE_DIR=/runtime", "--no-focus"]]
         self.assertEqual(self.diffs(py, rs), [])
 
     def test_class_d_near_miss_a_third_env_var_still_diverges(self):
@@ -957,6 +959,8 @@ class IntentionalDivergenceNormalizationTests(unittest.TestCase):
         rs = [["pane", "split", "--cwd", "/p", "--env", "CODEX_HOME=/codex",
                "--env", "MULTIVERSE_CONFIG=/state/config.toml",
                "--env", "MULTIVERSE_STATE_DIR=/runtime",
+               "--env", "HERDR_PLUGIN_CONFIG_DIR=/state",
+               "--env", "HERDR_PLUGIN_STATE_DIR=/runtime",
                "--env", "SOME_OTHER_VAR=1"]]
         self.assertTrue(self.diffs(py, rs))
 
@@ -974,6 +978,8 @@ class IntentionalDivergenceNormalizationTests(unittest.TestCase):
             "DRY RUN\n" + header
             + "  env         MULTIVERSE_CONFIG=/state/config.toml\n"
             + "  env         MULTIVERSE_STATE_DIR=/runtime\n"
+            + "  env         HERDR_PLUGIN_CONFIG_DIR=/state\n"
+            + "  env         HERDR_PLUGIN_STATE_DIR=/runtime\n"
             + "WOULD LOG\n"
         )
         def run(text):
@@ -987,6 +993,8 @@ class IntentionalDivergenceNormalizationTests(unittest.TestCase):
             "DRY RUN\n" + header
             + "  env         MULTIVERSE_CONFIG=/state/config.toml\n"
             + "  env         MULTIVERSE_STATE_DIR=/runtime\n"
+            + "  env         HERDR_PLUGIN_CONFIG_DIR=/state\n"
+            + "  env         HERDR_PLUGIN_STATE_DIR=/runtime\n"
             + "  env         SOME_OTHER_VAR=1\n"
             + "WOULD LOG\n"
         )
