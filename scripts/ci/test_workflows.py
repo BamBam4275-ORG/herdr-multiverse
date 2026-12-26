@@ -527,6 +527,26 @@ jobs:
         self.assertTrue(WORKFLOWS.is_dir(), f"missing {WORKFLOWS}")
         self.assertGreater(len(workflow_files()), 0, "no workflow files found")
 
+    def test_checklist_describes_pinned_deny_download(self):
+        text = strip_yaml_comments((WORKFLOWS / "ci.yml").read_text())
+        job = re.search(r"(?ms)^  deny:\n(.*?)(?=^  \S)", text).group(1)
+        version = re.search(r'(?m)^ +DENY_VERSION: "([^"]+)"$', job).group(1)
+        section = CHECKLIST.read_text().split("## 3. CI and release workflows", 1)[1]
+        deny = " ".join(section.split("`deny` (", 1)[1].split("`private-names`", 1)[0].split())
+        self.assertIn(f"exactly `cargo-deny {version}`; otherwise", deny)
+        self.assertNotIn("cargo install", deny)
+        for detail in (
+            "`x86_64-unknown-linux-musl` prebuilt release tarball",
+            "SHA-256",
+            "`sha256sum -c -`",
+            "`$RUNNER_TEMP`",
+            "`$GITHUB_PATH`",
+            "`cargo deny check`",
+            "Update `DENY_VERSION` and `DENY_LINUX_X64_SHA256` together",
+        ):
+            with self.subTest(detail=detail):
+                self.assertIn(detail, deny)
+
     def test_checklist_names_ci_push_triggers(self):
         """The checklist must not promise CI on tags that ci.yml and
         conformance.yml do not run on: a releaser would trust it."""

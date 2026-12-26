@@ -111,10 +111,13 @@ tags.
   built binary `python3 -B scripts/test_plugin.py`),
   `msrv` (`RUSTUP_TOOLCHAIN` pinned to the `rust-version` in `Cargo.toml`),
   `deny` (use PATH `cargo-deny` only when `cargo deny --version` prints
-  exactly `cargo-deny 0.20.2`; otherwise
-  `cargo install --locked --force --root "$RUNNER_TEMP/deny"
-  cargo-deny@0.20.2` and put that root's `bin` on PATH, then
-  `cargo deny check` — not the Docker `cargo-deny-action`),
+  exactly `cargo-deny 0.20.2`; otherwise download the
+  `x86_64-unknown-linux-musl` prebuilt release tarball from GitHub,
+  verify its SHA-256 against `DENY_LINUX_X64_SHA256` with
+  `sha256sum -c -`, extract under `$RUNNER_TEMP`, and add the extracted
+  directory to PATH through `$GITHUB_PATH`, then `cargo deny check`.
+  Update `DENY_VERSION` and `DENY_LINUX_X64_SHA256` together when bumping
+  the version in `ci.yml`),
   `private-names` (`scripts/check-private-names.sh`, a no-op gate in CI
   per section 2), and `secrets` (gitleaks release pinned in
   `scripts/release/gitleaks-version.sh`, verified against both the pinned
