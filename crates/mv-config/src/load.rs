@@ -2557,6 +2557,9 @@ pub struct Heavy {
     pub remote_max_runtime: Option<std::time::Duration>,
     /// When true, probe `build_host` reachability before enqueueing a remote run.
     pub remote_probe: bool,
+    /// Optional 5-minute load limit on `build_host`, checked before a remote
+    /// `heavy run` takes its slot. `None` is unset/`off`.
+    pub remote_max_load: Option<u32>,
     /// Opt-in operator-owned scripts, keyed by registered project name.
     pub suites: BTreeMap<String, PathBuf>,
     /// Fixed fleet queue location for the privileged suite broker.
@@ -2576,6 +2579,7 @@ impl Default for Heavy {
             local_min_free: None,
             remote_max_runtime: None,
             remote_probe: false,
+            remote_max_load: None,
             suites: BTreeMap::new(),
             suite_state_dir: None,
         }
@@ -2691,6 +2695,7 @@ fn parse_heavy(
             "local_min_free",
             "remote_max_runtime",
             "remote_probe",
+            "remote_max_load",
             "suites",
             "suite_state_dir",
         ],
@@ -2754,6 +2759,21 @@ fn parse_heavy(
         Some(raw) => Some(heavy_wait_duration(&raw)?),
     };
     let remote_probe = bool_with_default(table, "heavy", "remote_probe", false)?;
+    let remote_max_load = match table.get("remote_max_load") {
+        None => None,
+        Some(Value::String(raw)) if raw.eq_ignore_ascii_case("off") => None,
+        Some(value) => Some(
+            value
+                .as_integer()
+                .and_then(|limit| u32::try_from(limit).ok())
+                .filter(|limit| *limit > 0)
+                .ok_or_else(|| {
+                    ConfigError::new(
+                        "heavy: remote_max_load must be a positive whole number such as 48, or \"off\"",
+                    )
+                })?,
+        ),
+    };
     let mut suites = BTreeMap::new();
     if let Some(value) = table.get("suites") {
         for (name, value) in require_table(value, "heavy.suites")? {
@@ -2788,6 +2808,7 @@ fn parse_heavy(
         local_min_free,
         remote_max_runtime,
         remote_probe,
+        remote_max_load,
         suites,
         suite_state_dir,
     })
@@ -6493,6 +6514,33 @@ mod heavy_tests {
         assert_eq!(off.heavy.remote_max_runtime, None);
         assert!(!off.heavy.remote_probe);
         assert!(off.warnings.is_empty(), "{:?}", off.warnings);
+    }
+
+    #[test]
+    fn heavy_remote_max_load_parses_a_limit_and_rejects_malformed() {
+        let parse = |raw: &str| load_config_str(raw, Path::new("config.toml"));
+        assert_eq!(parse("").unwrap().heavy.remote_max_load, None);
+        for (setting, expected) in [
+            ("remote_max_load = 48", Some(48)),
+            ("remote_max_load = 'off'", None),
+            ("remote_max_load = 'OFF'", None),
+        ] {
+            let config = parse(&format!("[heavy]\n{setting}\n")).unwrap();
+            assert_eq!(config.heavy.remote_max_load, expected, "{setting}");
+            assert!(config.warnings.is_empty(), "{:?}", config.warnings);
+        }
+        for setting in [
+            "remote_max_load = 0",
+            "remote_max_load = -1",
+            "remote_max_load = 4294967296",
+            "remote_max_load = 48.5",
+            "remote_max_load = '48'",
+            "remote_max_load = ''",
+            "remote_max_load = true",
+        ] {
+            let err = parse(&format!("[heavy]\n{setting}\n")).expect_err(setting);
+            assert!(err.to_string().contains("remote_max_load"), "{err}");
+        }
     }
 
     #[test]

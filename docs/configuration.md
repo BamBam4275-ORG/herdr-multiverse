@@ -1591,8 +1591,9 @@ environment variables, including `MULTIVERSE_STATE_DIR`,
 before touching any queue. Set it to the same state directory ordinary fleet
 commands use, even when plugin config and state directories are separate. FIFO,
 project held/waiting caps, active grants and `default_wait` use the same heavy
-store as `heavy run`. `[heavy] remote_probe` and `remote_max_runtime` apply
-before and during execution respectively. When `remote_probe` is true the
+store as `heavy run`. `[heavy] remote_probe`, `remote_max_runtime` and
+`remote_max_load` apply before enqueue, during an admitted run, and at
+admission respectively. When `remote_probe` is true the
 supervisor probes before enqueueing (`ssh -G`, then a 3s TCP connect); an
 unreachable host exits 1 with
 `registered build host unreachable; no command was run` and takes no slot.
@@ -1601,7 +1602,10 @@ When `remote_max_runtime` is set, an admitted suite past the bound is sent TERM
 to the process group the broker already starts, then KILL after a 5s grace,
 exits 1 with `remote run exceeded remote_max_runtime <bound>s after <elapsed>s`,
 and releases the slot. `heavy status` shows a suite holder's age against the
-bound. Unset settings leave suite behaviour unchanged.
+bound. When `remote_max_load` is set, a suite whose turn it is reads the build
+host's 5-minute load the same way as a remote `heavy run`, bounded by
+`default_wait`, and keeps its FIFO place without a slot while the load is over
+the limit or unreadable. Unset settings leave suite behaviour unchanged.
 Queue failure/timeout and spawn/transport failure exit 1;
 script exits pass through, including `128 + signal`. INT/TERM are forwarded to
 the script's own local process group and the child is reaped before releasing
@@ -1672,6 +1676,7 @@ default_wait = "30m"            # queue wait when --wait is not given
 # remote_slots = 1              # 0..=8; only used with build_host
 # remote_max_runtime = "2h"     # TERM then KILL an admitted remote run or suite past this; default off
 # remote_probe = true           # refuse remote runs and suites if build_host is unreachable; default false
+# remote_max_load = 48          # hold a remote run or suite while build_host's 5-minute load is above this; default off
 # host_lock = "<<PLACEHOLDER: absolute path shared by every state dir on this host>>"
 ```
 
@@ -1688,10 +1693,11 @@ default_wait = "30m"            # queue wait when --wait is not given
 | `local_min_free` | positive 1024-based size with a `B`/`K`/`M`/`G`/`T` suffix, such as `20G`; `off` disables | unset (off) | Floor of unprivileged free space on the volume of `heavy run`'s working directory. Below the floor a **local** run waits in its FIFO position without taking a slot; remote runs ignore it. |
 | `remote_max_runtime` | same duration grammar as `default_wait`; `off` disables | unset (off) | Wall-clock bound for an **admitted** remote run or registered suite, starting at spawn. When exceeded, the wrapper sends TERM to the process group it started, then KILL after a 5s grace, exits 1, and names the bound and elapsed time. Local runs ignore it. Unset/`off` leaves remote runs unbounded and leaves registered suites in their own process group without a wall-clock bound. |
 | `remote_probe` | boolean | `false` | When true, `heavy run --pool remote` (or `auto` when `build_host` is set) and `heavy suite` check reachability **before enqueueing**. It runs `ssh -G <alias>` locally to print SSH config without connecting, then TCP-connects to the resolved host and port with a 3s timeout. Failure exits 1 with `build_host <alias> unreachable (<host>:<port>: <error>)` and takes no slot. |
+| `remote_max_load` | positive whole number, such as `48`; `off` disables | unset (off) | Limit on the build host's 5-minute load average, checked when a remote `heavy run` or registered suite would otherwise take its slot. Above the limit, or when the load cannot be read, the waiter stays in its FIFO position without taking a slot. Local runs ignore it. |
 
 A pool capacity or project cap outside `0`..=`8`, a relative `host_lock`, a
 malformed `build_host`, `default_wait`, `local_min_free`, `remote_max_runtime`,
-or `remote_probe`, or a value of the wrong type is a load-time config error
+`remote_probe`, or `remote_max_load`, or a value of the wrong type is a load-time config error
 (exit code 3). An unknown key in `[heavy]` is a warning, like other unknown
 keys. With capacity N, the first N eligible waiters in FIFO order hold slots
 concurrently. A waiter whose project has reached its held cap keeps its
@@ -1702,14 +1708,15 @@ queue position while other projects can use available capacity.
 `build_host`; without it the run exits 3 and never falls back to running
 locally. `--pool auto` picks `remote` when `build_host` is set, otherwise
 `local`. A remote run exports `MULTIVERSE_HEAVY_HOST=<build_host>` to the
-wrapped command and never opens an SSH session: the command is expected to
-use that alias. When `remote_probe` is true, the wrapper runs `ssh -G
-<alias>` locally (prints config, never connects) and a TCP connect; that is
-the only `ssh` invocation the wrapper makes, and it is not a session. A local
+wrapped command and never opens an SSH session for it: the command is
+expected to use that alias. The wrapper runs `ssh` itself in two opt-in cases
+only. When `remote_probe` is true, it runs `ssh -G <alias>` locally (prints
+config, never connects) and a TCP connect. When `remote_max_load` is set, it
+reads the host's load average over one short SSH command. A local
 run removes `MULTIVERSE_HEAVY_HOST` from the child's environment. Only the
 `local` pool takes `host_lock`. Only the `local` pool honours
-`local_min_free`. Only the `remote` pool honours `remote_max_runtime` and
-`remote_probe`.
+`local_min_free`. Only the `remote` pool honours `remote_max_runtime`,
+`remote_probe` and `remote_max_load`.
 
 **Local free space.** When `local_min_free` is set, admission measures
 unprivileged free space (`statvfs` `f_bavail * f_frsize`) on the volume
@@ -1744,6 +1751,25 @@ exits 1 with `build_host <alias> unreachable (<host>:<port>: <error>)`, creates
 no queue state, and takes no slot. `ssh -G` is a local config lookup, not
 an SSH session; the wrapped command still owns any session it opens with
 `MULTIVERSE_HEAVY_HOST`. Unset or `false` skips the check.
+
+**Build host load.** When `remote_max_load` is set, a remote `heavy run` or
+registered suite whose turn it is reads the build host's 5-minute load average
+before it takes the slot: `ssh` in batch mode, running `cat /proc/loadavg`, or
+`sysctl -n vm.loadavg` where that file is missing. Each probe is bounded by the
+time left in `--wait` / `default_wait`, and is not started once that budget is
+zero, so a stalled SSH cannot make `--no-wait` sit for seconds or overrun a
+shorter remaining wait. The run or suite starts when the load is at or below
+the limit. Above it, it keeps its place at the head of the queue without taking
+a slot, and reads the load again every 15 seconds. Later waiters stay behind
+it, so the order in which jobs start does not change. A load that cannot be
+read counts as over the limit, because an overloaded host often refuses SSH
+first; set `remote_probe` too to refuse an unreachable host before queueing.
+The wait message names the load, the limit, and the position. `--wait` /
+`default_wait` still applies: if it expires first, the job exits 1 with the
+usual wait-timeout and that same reason. The check cannot stop the load from
+rising afterwards, so set the limit no higher than the one your build
+script's own preflight uses. Unset or `off` makes no SSH connection and leaves
+remote admission unchanged.
 
 **Project caps.** Counts apply separately to `local` and `remote`. A project
 holding a local slot can still enqueue a remote run. The working directory
