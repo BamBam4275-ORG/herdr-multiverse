@@ -252,7 +252,12 @@ fn quoted_value<'a>(before: &str, text: &'a str, escaped: bool) -> Option<(usize
     let depth = text.len() - text.trim_start_matches('\\').len();
     let quote = char_after(text, depth).filter(|c| matches!(c, '"' | '\''))?;
     let (open, body) = text.split_at(depth + 1);
-    let closes_text = || follows_closing_quote(body) && inside_string(before, open);
+    let other = if quote == '"' { "'" } else { "\"" };
+    let closes_text = || {
+        follows_closing_quote(body)
+            && (inside_string(before, open)
+                || (body.starts_with(other) && inside_string(before, other)))
+    };
     if depth > 0 && !escaped && closes_text() {
         return None;
     }
@@ -1708,6 +1713,24 @@ mod tests {
         }
         let ordinary = "note=\"two words\nsummary='it is cut off";
         assert_eq!(redact_text(ordinary), ordinary);
+    }
+
+    #[test]
+    fn preserves_text_after_mixed_quote_closers() {
+        for (text, expected) in [
+            (
+                r#"grep 'password="' notes.txt"#,
+                "grep 'password=…[redacted] notes.txt",
+            ),
+            (
+                r#"grep "password='" notes.txt"#,
+                "grep \"password=…[redacted] notes.txt",
+            ),
+        ] {
+            let redacted = redact_text(text);
+            assert_eq!(redacted, expected);
+            assert_eq!(redact_text(&redacted), redacted);
+        }
     }
 
     /// Shapes 2 and 3 with a blank right after the opening quote.
