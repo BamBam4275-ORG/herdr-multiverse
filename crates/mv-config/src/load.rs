@@ -1420,6 +1420,8 @@ const PROJECT_KEYS: &[&str] = &[
     "borrow_critic",
     // How `worktrees --merge` lands a lane; parsed by `parse_project_placement`.
     "merge",
+    // OS sandbox for critic and scout lanes; parsed by `parse_project_placement`.
+    "reader_sandbox",
     // Optional GitHub freshness target, parsed by `parse_project_github`.
     "github",
 ];
@@ -1643,6 +1645,10 @@ pub struct ProjectPlacement {
     /// `merge`: how `worktrees --merge` lands a lane. Defaults to
     /// [`ProjectMerge::NoFf`].
     pub merge: ProjectMerge,
+    /// `reader_sandbox`: run critic and scout lanes inside an OS sandbox
+    /// that keeps the project read-only except `.multiverse/`. Off by
+    /// default; a launch that cannot be sandboxed is refused when it is on.
+    pub reader_sandbox: bool,
 }
 
 impl ProjectPlacement {
@@ -1756,6 +1762,7 @@ fn parse_project_placement(
         }
         None => ProjectMerge::NoFf,
     };
+    let reader_sandbox = bool_with_default(table, &scope, "reader_sandbox", false)?;
     Ok(ProjectPlacement {
         seat,
         queue,
@@ -1763,6 +1770,7 @@ fn parse_project_placement(
         seat_caps,
         borrow_critic,
         merge,
+        reader_sandbox,
     })
 }
 
@@ -6901,6 +6909,21 @@ path = "{b}"
         assert_eq!(beta.max_lanes, Some(5));
     }
 
+    /// Off unless a project turns it on, and only for that project.
+    #[test]
+    fn reader_sandbox_is_off_by_default_and_set_per_project() {
+        let dir = tempdir().unwrap();
+        let config = load_config_str(
+            &placement_config(dir.path(), "reader_sandbox = true", ""),
+            &dir.path().join("config.toml"),
+        )
+        .unwrap();
+        assert!(config.placement("alpha").reader_sandbox);
+        assert!(!config.placement("beta").reader_sandbox);
+        assert!(!config.has_seat_placement());
+        assert!(config.warnings.is_empty(), "{:?}", config.warnings);
+    }
+
     #[test]
     fn bad_placement_values_are_config_errors() {
         let dir = tempdir().unwrap();
@@ -6915,6 +6938,7 @@ path = "{b}"
             ("seat_caps = { seat-one = \"2\" }", "", "seat-one"),
             ("seat_caps = 2", "", "seat_caps"),
             ("borrow_critic = \"yes\"", "", "borrow_critic"),
+            ("reader_sandbox = \"yes\"", "", "reader_sandbox"),
             ("", "[seats.ghost]\nmax_lanes = 1\n", "ghost"),
             ("", "[seats.seat-one]\nmax_lanes = 0\n", "max_lanes"),
             ("", "[seats]\nseat-one = 4\n", "seats.seat-one"),

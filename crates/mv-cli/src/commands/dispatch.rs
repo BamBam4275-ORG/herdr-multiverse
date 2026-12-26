@@ -3660,6 +3660,16 @@ fn render_card(
         resolved.config.source_path.display(),
         resolved.config_dir.display()
     ));
+    let sandboxed = match store.reader_sandbox() {
+        Some(_) => runner::reader_sandbox_applies(resolved.role.config_key(), &account.kind),
+        None => Ok(false),
+    };
+    if let Ok(true) = sandboxed {
+        out.push_str(&format!(
+            "  sandbox     {} runs launch.sh; the project is read-only except .multiverse/\n",
+            runner::SANDBOX_EXEC_PATH
+        ));
+    }
     section(
         &mut out,
         "WOULD LOG  (not written — routing.log is untouched on a dry run)",
@@ -3856,12 +3866,22 @@ fn render_card(
     if mv_config::placeholder::is_placeholder(&account.kind) {
         unresolved.push(format!("accounts.{}.kind = {}", account.name, account.kind));
     }
+    let mut remedy = format!(
+        "Fix accounts.{}.command before dispatching this card.",
+        account.name
+    );
+    if refusal.is_none() {
+        if let Err(error) = &sandboxed {
+            refusal = Some(error.to_string());
+            remedy = format!(
+                "Pick another seat, or remove projects.{}.reader_sandbox.",
+                resolved.project_name
+            );
+        }
+    }
     if let Some(reason) = &refusal {
         section(&mut out, "REFUSED  (the runner would not launch this card)");
-        out.push_str(&format!(
-            "  {reason}\n\n  Fix accounts.{}.command before dispatching this card.\n",
-            account.name
-        ));
+        out.push_str(&format!("  {reason}\n\n  {remedy}\n"));
     }
     if unresolved.is_empty() {
         if refusal.is_none() {
@@ -9040,6 +9060,13 @@ impl DispatchStore for RealDispatchStore {
         self.lane_env_snapshot.as_ref().map(LaneEnvSnapshot::path)
     }
 
+    fn reader_sandbox(&self) -> Option<&Path> {
+        self.config
+            .placement(&self.project_name)
+            .reader_sandbox
+            .then_some(Path::new(runner::SANDBOX_EXEC_PATH))
+    }
+
     fn release_lane_env(&mut self) {
         self.lane_env_snapshot = None;
     }
@@ -11934,6 +11961,40 @@ review_scope = "repo"
         assert!(!Path::new(&request.project_path)
             .join(".multiverse")
             .exists());
+    }
+
+    /// Card `20261226-b-60cb37`: the project's switch, and nothing else,
+    /// makes a real dispatch ask for the sandbox. The preview of a reader
+    /// the runner would refuse (Codex, on any host) is not READY.
+    #[test]
+    fn reader_sandbox_switch_reaches_the_runner_and_the_dry_run() {
+        let _state_dir = StateDirEnvGuard::new();
+        let (dir, request) = parity_fixture("scout");
+        let store = RealDispatchStore::new(RealEngine.resolve(&request).unwrap(), &request);
+        assert_eq!(store.reader_sandbox(), None);
+        assert_eq!(RealEngine.plan(&request).unwrap().dry_run_refusal, None);
+
+        let config = dir.path().join("config.toml");
+        let text = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(
+            &config,
+            text.replacen("short = \"sb\"", "short = \"sb\"\nreader_sandbox = true", 1),
+        )
+        .unwrap();
+        let store = RealDispatchStore::new(RealEngine.resolve(&request).unwrap(), &request);
+        assert_eq!(
+            store.reader_sandbox(),
+            Some(Path::new("/usr/bin/sandbox-exec"))
+        );
+        let plan = RealEngine.plan(&request).unwrap();
+        let refusal = plan.dry_run_refusal.unwrap();
+        assert!(refusal.contains("Codex seat cannot run in it"), "{refusal}");
+        let report = &plan.dry_run_report;
+        assert!(
+            report.contains("  Pick another seat, or remove projects.sandbox.reader_sandbox.\n"),
+            "{report}"
+        );
+        assert!(!report.contains("\nREADY\n"), "{report}");
     }
 
     /// Dry-run pane-rename line and `runner::pane_label` of the real

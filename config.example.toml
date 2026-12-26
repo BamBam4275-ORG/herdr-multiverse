@@ -570,6 +570,12 @@ path = "<<PLACEHOLDER: absolute path to the project root>>"
 # refs/multiverse/merged/<task-id>.
 # merge = "no-ff"
 
+# macOS only: run Critic and Scout lanes under `sandbox-exec`, so the project
+# is read-only to them except `.multiverse/`. A launch that cannot be
+# sandboxed (another OS, a Codex seat) is refused, never run without it.
+# See "Reader sandbox (macOS)" in docs/configuration.md.
+# reader_sandbox = false
+
 [projects.example.chains]
 # Ordered by preference; first available wins.
 #
