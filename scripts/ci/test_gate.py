@@ -113,7 +113,7 @@ def _set_receipt_times(data, stamp):
 
 
 class _GateFixtureBase(unittest.TestCase):
-    """Shared isolated fixture: clean throwaway git repo, cargo/rustc/python3
+    """Shared isolated fixture: clean throwaway git repo, cargo/rustc/python3/date
     shims, private-names deny-list, and optional deterministic minisign shim
     (used only when subclasses opt in and real minisign is absent)."""
 
@@ -156,6 +156,9 @@ class _GateFixtureBase(unittest.TestCase):
             "REAL_PYTHON": sys.executable,
             "MV_GATE_TEST_LOG": str(self.check_log_path),
             "MV_GATE_TEST_ENV_LOG": str(self.env_log_path),
+            # An hour old, so verify-gate.sh's own clock read may step back
+            # without putting the receipt in the future.
+            "MV_GATE_TEST_DATE": _utc_iso(datetime.now(timezone.utc) - timedelta(hours=1)),
             "MV_GATE_KEY_FILE": str(self.key_file),
             "MV_GATE_RECEIPT_DIR": str(self.receipts),
             "MV_GATE_HOST_ROLE": "test-runner",
@@ -225,7 +228,9 @@ class _GateFixtureBase(unittest.TestCase):
 
     def _write_shims(self):
         """cargo/python3/rustc shims: record check argv, fake --version/-vV,
-        never invoke a real build."""
+        never invoke a real build. The date shim gives gate.sh one fixed
+        stamp, so a host clock stepping back mid-run cannot put finished_at
+        before started_at."""
         cargo = self.tools / "cargo"
         cargo.write_text(
             "#!/bin/sh\n"
@@ -293,6 +298,17 @@ class _GateFixtureBase(unittest.TestCase):
             "exit 99\n"
         )
         rustc.chmod(0o755)
+        date = self.tools / "date"
+        date.write_text(
+            "#!/bin/sh\n"
+            'if [ "$*" = "-u +%Y-%m-%dT%H:%M:%SZ" ]; then\n'
+            '    printf "%s\\n" "$MV_GATE_TEST_DATE"\n'
+            "    exit 0\n"
+            "fi\n"
+            'printf "date shim: unexpected invocation: date %s\\n" "$*" >&2\n'
+            "exit 99\n"
+        )
+        date.chmod(0o755)
 
     def _write_minisign_shim(self):
         """Deterministic minisign shim for schema/policy tests when real
