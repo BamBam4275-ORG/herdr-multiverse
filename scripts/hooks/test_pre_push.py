@@ -491,6 +491,40 @@ class PrePushPrivateNamesTests(unittest.TestCase):
         self.assertNotIn("required identity", result.stderr)
         self.assertNotIn(OTHER_EMAIL, combined)
 
+    def test_install_refuses_worktree_hooks_path_outside_the_repository(self):
+        """A worktree-scoped core.hooksPath wins over the one install.sh
+        sets, so one outside the repository is refused with nothing changed,
+        unless --allow-outside-hooks-path is given."""
+        repo = self.make_repo()
+        outside = self.work / "outside"
+        outside.mkdir()
+        self.git(repo, ["config", "--unset", "core.hooksPath"])
+        self.git(repo, ["config", "extensions.worktreeConfig", "true"])
+        install = ["sh", str(repo / "scripts/hooks/install.sh")]
+
+        def run(*args):
+            return subprocess.run(
+                [*install, *args], cwd=repo, env=self.git_env(),
+                text=True, capture_output=True, check=False,
+            )
+
+        self.git(repo, ["config", "--worktree", "core.hooksPath", str(outside)])
+        result = run()
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("outside this repository", result.stderr)
+        self.assertIn("--allow-outside-hooks-path", result.stderr)
+        local = ["config", "--local", "--get", "core.hooksPath"]
+        self.assertEqual(self.git(repo, local, check=False).stdout, "")
+
+        result = run("--allow-outside-hooks-path")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"keeps running the hooks in {outside}", result.stdout)
+        self.assertEqual(self.git(repo, local).stdout, "scripts/hooks\n")
+
+        self.git(repo, ["config", "--worktree", "core.hooksPath", "own-hooks"])
+        self.assertEqual(run().returncode, 0)
+        self.assertEqual(run("--unknown").returncode, 2)
+
 
 if __name__ == "__main__":
     sys.dont_write_bytecode = True

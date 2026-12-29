@@ -3,7 +3,10 @@
 # multiverse.cutoverRoot (and optionally multiverse.prePushGate).
 #
 # Usage:
-#   install.sh [--force] <repo-path> <root-sha> [gate-command]
+#   install.sh [--force] [--allow-outside-hooks-path] <repo-path> <root-sha> [gate-command]
+#
+# A core.hooksPath set in the repository's own config but pointing outside
+# the repository is refused unless --allow-outside-hooks-path is given.
 #
 # POSIX sh only. Neutral names only.
 set -eu
@@ -35,7 +38,7 @@ canonical_path() {
 }
 
 usage() {
-    echo "usage: install.sh [--force] <repo-path> <root-sha> [gate-command]" >&2
+    echo "usage: install.sh [--force] [--allow-outside-hooks-path] <repo-path> <root-sha> [gate-command]" >&2
 }
 
 die() {
@@ -43,7 +46,42 @@ die() {
     exit "${2:-1}"
 }
 
+# True when directory $1 (absolute; it may not exist yet) is, with symlinks
+# resolved, outside this repository: its worktree, its main worktree and its
+# common Git directory.
+hooks_dir_is_outside() {
+    existing=${1%/}
+    existing=${existing:-/}
+    missing=
+    while [ ! -d "$existing" ]; do
+        # A dangling symlink can lead anywhere.
+        [ ! -L "$existing" ] || return 0
+        missing="/$(basename -- "$existing")$missing"
+        existing=$(dirname -- "$existing")
+    done
+    case "$missing/" in
+        */../*) return 0 ;;
+    esac
+    resolved=$(CDPATH='' cd -P -- "$existing" 2>/dev/null && pwd -P) || return 0
+    resolved=$resolved$missing
+    main_worktree=$(git -C "$repo" worktree list --porcelain 2>/dev/null | sed -n '1s/^worktree //p')
+    common=$(git -C "$repo" rev-parse --git-common-dir)
+    case $common in
+        /*) ;;
+        *) common="$repo/$common" ;;
+    esac
+    for owned in "$toplevel" "$main_worktree" "$common"; do
+        [ -n "$owned" ] || continue
+        owned=$(CDPATH='' cd -P -- "$owned" 2>/dev/null && pwd -P) || continue
+        case "$resolved/" in
+            "$owned"/*) return 1 ;;
+        esac
+    done
+    return 0
+}
+
 force=0
+allow_outside=0
 repo_arg=
 root_arg=
 gate_arg=
@@ -53,6 +91,10 @@ while [ $# -gt 0 ]; do
     case $1 in
         --force)
             force=1
+            shift
+            ;;
+        --allow-outside-hooks-path)
+            allow_outside=1
             shift
             ;;
         -h|--help)
@@ -150,8 +192,23 @@ if [ -n "$hooks_path" ]; then
     esac
 
     toplevel=$(git -C "$repo" rev-parse --show-toplevel 2>/dev/null) || toplevel=
+    outside=0
+    if hooks_dir_is_outside "$dest_dir"; then
+        outside=1
+    fi
+    if [ "$outside" -eq 1 ] && [ "$allow_outside" -ne 1 ]; then
+        echo "github-direct-install: core.hooksPath is $hooks_path, which points outside this repository; hooks there can be shared with, or changed by, something else." >&2
+        echo "github-direct-install: set core.hooksPath to a directory inside this repository, or unset it, then run this again; pass --allow-outside-hooks-path to install there on purpose." >&2
+        echo "github-direct-install: multiverse.cutoverRoot is set to $root_full." >&2
+        if [ -n "${gate_arg:-}" ]; then
+            echo "github-direct-install: multiverse.prePushGate is set." >&2
+        fi
+        exit 2
+    fi
     rel=$hooks_path
-    case $hooks_path in
+    # git ls-files fails on a path outside the worktree.
+    [ "$outside" -eq 0 ] || rel=
+    case $rel in
         /*)
             if [ -n "$toplevel" ]; then
                 case $hooks_path in

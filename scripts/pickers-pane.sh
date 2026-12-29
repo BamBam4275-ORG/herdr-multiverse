@@ -13,7 +13,8 @@
 # command also refuses to run for an agent. Its checks stop accidents, not a
 # program acting as the user.
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd) || exit 1
-report=$("$SCRIPT_DIR/plugin-action.sh" pickers) || :
+# open-pickers.sh has already warned about a version mismatch.
+report=$(MULTIVERSE_PLUGIN_VERSION_CHECKED=1 "$SCRIPT_DIR/plugin-action.sh" pickers) || :
 [ -n "$report" ] && printf '%s\n' "$report"
 if [ -t 0 ]; then
     decisions=$("$SCRIPT_DIR/plugin-action.sh" pickers --decisions) || :
@@ -33,7 +34,7 @@ if [ -t 0 ]; then
         *)
             pane=$(printf '%s\n' "$report" | awk -v n="$choice" '$1 == n { print $3; exit }')
             if [ -n "$pane" ]; then
-                "$SCRIPT_DIR/plugin-action.sh" pickers --focus "$pane" || :
+                MULTIVERSE_PLUGIN_VERSION_CHECKED=1 "$SCRIPT_DIR/plugin-action.sh" pickers --focus "$pane" || :
             fi
             ;;
     esac

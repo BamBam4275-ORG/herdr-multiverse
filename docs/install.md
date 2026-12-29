@@ -331,6 +331,14 @@ but build and copy it explicitly for development so you use your local
 changes. The rename keeps a running `bin/multiverse` intact; never `cp`
 over it. Repeat those build/copy commands after source changes; plain
 `cargo build --release` updates `target/release/`, not `bin/`.
+
+Each plugin action compares `bin/multiverse --version` with the version in
+`herdr-plugin.toml`. If they differ, as after a pull without a rebuild, it
+prints one warning on stderr, which `herdr plugin log list --plugin
+multiverse` shows, and then runs as usual. The check starts one extra process
+and never changes the action's exit status. Event hooks and the dashboard
+and pickers panes do not check.
+
 After manifest changes, relink, then compare `plugin list --json` and
 `plugin action list` with the checkout manifest. `plugin update` does not
 update linked source; update your checkout yourself and rebuild/relink.
