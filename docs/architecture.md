@@ -596,6 +596,22 @@ and prune reports a warning without failing. See
 [configuration](configuration.md#lane-service-manager-guard) for allow lists
 and limits.
 
+## Lane trust records
+
+`mv-engine::runner::lane_trust` records each folder-trust entry that dispatch
+adds for a lane in a Codex, Grok or Antigravity store, below
+`<fleet-state>/lane-trust/<project-key>/tasks/<lane>/`. The vendor's store
+cannot say who added an entry, and only a recorded one is ever removed. The
+record is written before the entry and removed after it, so a process killed
+at any point leaves no entry without a record. Both changes happen under the
+vendor store's own lock, which also guards the record, so there is no
+separate lock to wait for under `dispatch.lock`.
+
+`worktrees --prune` removes the entries of lanes whose worktree is gone. It
+holds the project lock while it looks at each lane, because lanes are created
+under it, and it never waits for a vendor store's lock while holding it. See
+[configuration](configuration.md#removal-with-the-lane) for what is kept.
+
 ## Design decisions we rejected
 
 - **An async (`tokio`) runtime** — see [Runtime model](#runtime-model)

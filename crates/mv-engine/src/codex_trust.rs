@@ -18,11 +18,14 @@
 //! escaping or line-splicing.
 
 use std::fs;
-use std::io::{self, Read};
-use std::os::unix::fs::MetadataExt;
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use toml_edit::{DocumentMut, Item, Table, TableLike};
+
+use crate::runner::lane_trust::{LaneEntry, LaneRecords, Vendor};
 
 /// Everything that can go wrong persisting Codex trust.
 #[derive(Debug, thiserror::Error)]
@@ -65,94 +68,140 @@ const CONFIG_FILENAME: &str = "config.toml";
 /// (`.config.toml.lock` for a regular config), so concurrent launches
 /// through aliases share the same lock.
 ///
-/// Returns whether either path had no entry before and was given one, so a
-/// caller can take back only what it added.
+/// `records` is Multiverse's own record for a lane worktree, `None` for a
+/// launch without one. A lane entry is recorded there before the store gets
+/// it, and none is added when that fails.
+///
+/// Returns the lane's entry when it is Multiverse's own: added by this call,
+/// or recorded by an earlier one and still as that call wrote it.
 pub fn ensure_codex_trusted(
     config_dir: &Path,
     worktree: &Path,
     project_root: &Path,
-) -> Result<bool, CodexTrustError> {
+    records: Option<&LaneRecords>,
+) -> Result<Option<LaneEntry>, CodexTrustError> {
     fs::create_dir_all(config_dir)?;
     let store = TrustStore::resolve(config_dir, CONFIG_FILENAME)?;
     let config_path = &store.path;
-    let _guard = lock_config(config_path)?;
+    let _guard = lock_config(config_path, mv_core::lock::LOCK_ACQUIRE_TIMEOUT)?;
 
     let paths = trusted_paths(project_root, worktree)?;
 
-    let (text, mode) = store.read()?;
-    let mut doc: DocumentMut = text.parse().map_err(|source| CodexTrustError::Parse {
-        path: config_path.clone(),
-        source,
-    })?;
+    store.update(|text| {
+        let mut doc: DocumentMut = text.parse().map_err(|source| CodexTrustError::Parse {
+            path: config_path.clone(),
+            source,
+        })?;
 
-    let projects = doc
-        .entry("projects")
-        .or_insert_with(|| Item::Table(Table::new()))
-        .as_table_like_mut()
-        .ok_or_else(|| CodexTrustError::NotATable(config_path.clone()))?;
+        let projects = doc
+            .entry("projects")
+            .or_insert_with(|| Item::Table(Table::new()))
+            .as_table_like_mut()
+            .ok_or_else(|| CodexTrustError::NotATable(config_path.clone()))?;
 
-    let mut changed = false;
-    let mut created = false;
-    for path in &paths {
-        let key = path.to_string_lossy().into_owned();
-        match projects.get_mut(&key) {
-            Some(item) => {
-                let project = item
-                    .as_table_like_mut()
-                    .ok_or_else(|| CodexTrustError::NotATable(config_path.clone()))?;
-                match project.get("trust_level").and_then(Item::as_str) {
-                    Some("trusted") => {}
-                    Some(_) => {
-                        return Err(CodexTrustError::ExplicitlyUntrusted { path: path.clone() })
-                    }
-                    None => {
-                        project.insert("trust_level", Item::Value("trusted".into()));
-                        changed = true;
+        let mut changed = false;
+        let mut lane_entry = None;
+        for path in &paths {
+            let key = path.to_string_lossy().into_owned();
+            let records = records.filter(|records| records.lane() == path);
+            match projects.get_mut(&key) {
+                Some(item) => {
+                    let project = item
+                        .as_table_like_mut()
+                        .ok_or_else(|| CodexTrustError::NotATable(config_path.clone()))?;
+                    match project.get("trust_level").and_then(Item::as_str) {
+                        Some("trusted") => {
+                            lane_entry = records
+                                .and_then(|records| records.known(Vendor::Codex, config_path))
+                                .filter(|_| is_plain_trust(project));
+                        }
+                        Some(_) => {
+                            return Err(CodexTrustError::ExplicitlyUntrusted { path: path.clone() })
+                        }
+                        None => {
+                            project.insert("trust_level", Item::Value("trusted".into()));
+                            changed = true;
+                        }
                     }
                 }
-            }
-            None => {
-                let mut table = Table::new();
-                table.insert("trust_level", Item::Value("trusted".into()));
-                projects.insert(&key, Item::Table(table));
-                changed = true;
-                created = true;
+                None => {
+                    if let Some(records) = records {
+                        let entry = LaneEntry {
+                            vendor: Vendor::Codex,
+                            config_dir: fs::canonicalize(config_dir)?,
+                            store: config_path.clone(),
+                            lane: path.clone(),
+                            decided_at: None,
+                        };
+                        records.add(&entry)?;
+                        lane_entry = Some(entry);
+                    }
+                    let mut table = Table::new();
+                    table.insert("trust_level", Item::Value("trusted".into()));
+                    projects.insert(&key, Item::Table(table));
+                    changed = true;
+                }
             }
         }
-    }
 
-    if !changed {
-        return Ok(false);
-    }
+        if !changed {
+            return Ok((None, lane_entry));
+        }
 
-    mv_core::atomic::write_atomic_with_mode(config_path, doc.to_string().as_bytes(), mode)?;
-    Ok(created)
+        Ok((Some(doc.to_string().into_bytes()), lane_entry))
+    })
 }
 
-/// Remove the entry [`ensure_codex_trusted`] added for `lane`, a canonical
-/// path whose worktree this dispatch created and is now taking back. An
-/// entry that says anything more than that one line is somebody else's, and
-/// stays.
-pub(crate) fn forget_codex_lane(config_dir: &Path, lane: &Path) -> Result<(), CodexTrustError> {
-    let store = TrustStore::resolve(config_dir, CONFIG_FILENAME)?;
-    let config_path = &store.path;
-    let _guard = lock_config(config_path)?;
-    let (text, mode) = store.read()?;
-    let mut doc: DocumentMut = text.parse().map_err(|source| CodexTrustError::Parse {
-        path: config_path.clone(),
-        source,
-    })?;
-    let ours = |entry: &dyn TableLike| {
-        entry.len() == 1 && entry.get("trust_level").and_then(Item::as_str) == Some("trusted")
+/// Whether a project's table says it is trusted and nothing else, as
+/// [`ensure_codex_trusted`] writes it.
+fn is_plain_trust(project: &dyn TableLike) -> bool {
+    project.len() == 1 && project.get("trust_level").and_then(Item::as_str) == Some("trusted")
+}
+
+/// Remove the lane entry [`ensure_codex_trusted`] recorded in `records`, and
+/// then the record. An entry that is gone, or that says anything more than
+/// what was written, is not ours: only its record goes.
+///
+/// `wait` bounds the wait for the store's lock. `None` only looks: it takes
+/// no lock and writes nothing. Returns whether the entry was, or would be,
+/// removed.
+pub(crate) fn remove_codex_lane(
+    records: &LaneRecords,
+    entry: &LaneEntry,
+    wait: Option<Duration>,
+) -> Result<bool, CodexTrustError> {
+    let Some(store) = TrustStore::recorded(entry, CONFIG_FILENAME)? else {
+        if wait.is_some() {
+            records.remove(entry)?;
+        }
+        return Ok(false);
     };
-    if remove_lane_entry(&mut doc, "projects", lane, ours) {
-        mv_core::atomic::write_atomic_with_mode(config_path, doc.to_string().as_bytes(), mode)?;
+    let config_path = &store.path;
+    let _guard = wait
+        .map(|wait| lock_config(config_path, wait))
+        .transpose()?;
+    // Without its record, nothing says the entry is ours.
+    if records.read(Vendor::Codex, config_path)?.is_none() {
+        return Ok(false);
     }
-    Ok(())
+    let removed = store.update(|text| -> Result<_, CodexTrustError> {
+        let mut doc: DocumentMut = text.parse().map_err(|source| CodexTrustError::Parse {
+            path: config_path.clone(),
+            source,
+        })?;
+        let removed = remove_lane_entry(&mut doc, "projects", &entry.lane, is_plain_trust);
+        let bytes = (wait.is_some() && removed).then(|| doc.to_string().into_bytes());
+        Ok((bytes, removed))
+    })?;
+    if wait.is_some() {
+        records.remove(entry)?;
+    }
+    Ok(removed)
 }
 
 /// Drop `lane`'s table from `doc[section]` when `ours` accepts it, and the
-/// section with it once empty. Returns whether `doc` changed.
+/// section with it once empty. A table with a comment is somebody else's
+/// work and stays. Returns whether `doc` changed.
 pub(crate) fn remove_lane_entry(
     doc: &mut DocumentMut,
     section: &str,
@@ -163,22 +212,32 @@ pub(crate) fn remove_lane_entry(
         return false;
     };
     let key = lane.to_string_lossy();
-    if !entries
+    let removable = entries
         .get(&key)
-        .and_then(Item::as_table_like)
-        .is_some_and(ours)
-    {
+        .is_some_and(|entry| !has_comment(entry) && entry.as_table_like().is_some_and(&ours));
+    if !removable {
         return false;
     }
     entries.remove(&key);
-    if entries.is_empty() {
+    if entries.is_empty() && !doc.get(section).is_some_and(has_comment) {
         doc.remove(section);
     }
     true
 }
 
+/// Whether a table has a comment above its header or among its own lines.
+fn has_comment(item: &Item) -> bool {
+    item.as_table().is_some_and(|table| {
+        let above = table.decor().prefix().and_then(|prefix| prefix.as_str());
+        above.is_some_and(|text| text.contains('#')) || table.to_string().contains('#')
+    })
+}
+
 /// Take the exclusive `.<filename>.lock` beside a resolved `config.toml`.
-fn lock_config(config_path: &Path) -> Result<mv_core::lock::LockGuard, CodexTrustError> {
+fn lock_config(
+    config_path: &Path,
+    wait: Duration,
+) -> Result<mv_core::lock::LockGuard, CodexTrustError> {
     let mut lock_name = std::ffi::OsString::from(".");
     lock_name.push(config_path.file_name().ok_or_else(|| {
         io::Error::new(
@@ -188,7 +247,7 @@ fn lock_config(config_path: &Path) -> Result<mv_core::lock::LockGuard, CodexTrus
     })?);
     lock_name.push(".lock");
     let lock_path = config_path.with_file_name(lock_name);
-    Ok(lock_trust_store(&lock_path, "codex-trust")?)
+    Ok(lock_trust_store(&lock_path, "codex-trust", wait)?)
 }
 
 /// A seat's trust file, resolved through an operator's symlink. Shared with
@@ -197,6 +256,7 @@ pub(crate) struct TrustStore {
     /// The file to lock, read and replace: the link's target when linked.
     pub(crate) path: PathBuf,
     linked: bool,
+    source: PathBuf,
 }
 
 impl TrustStore {
@@ -209,6 +269,7 @@ impl TrustStore {
             return Ok(Self {
                 path: fs::canonicalize(dir)?.join(filename),
                 linked: false,
+                source: path,
             });
         }
         let target = fs::read_link(&path)?;
@@ -229,38 +290,192 @@ impl TrustStore {
         Ok(Self {
             path: resolved,
             linked: true,
+            source: path,
         })
     }
 
-    /// The store's text and the mode to write it back with. A missing
-    /// seat-local store reads as empty; a missing link target is an error.
-    /// Linked stores keep ordinary permission bits; seat-local ones use 0600.
-    pub(crate) fn read(&self) -> io::Result<(String, u32)> {
-        let mut file = match mv_core::atomic::open_owned_regular(&self.path) {
-            Ok(file) => file,
-            Err(e) if !self.linked && e.kind() == io::ErrorKind::NotFound => {
-                return Ok((String::new(), 0o600))
-            }
+    /// The store `entry` was recorded for, or `None` when its directory is
+    /// gone. Creates nothing. One that now resolves to another file is
+    /// refused: nothing recorded says what that file holds.
+    pub(crate) fn recorded(entry: &LaneEntry, filename: &str) -> io::Result<Option<Self>> {
+        match fs::symlink_metadata(&entry.config_dir) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
+        }
+        let store = Self::resolve(&entry.config_dir, filename)?;
+        if store.path != entry.store {
+            return Err(io::Error::other(format!(
+                "trust store now resolves to {}",
+                store.path.display()
+            )));
+        }
+        Ok(Some(store))
+    }
+
+    /// A store that must not be a link, as Antigravity requires.
+    pub(crate) fn unlinked(path: &Path) -> io::Result<Self> {
+        let dir = path
+            .parent()
+            .ok_or_else(|| io::Error::other("store has no parent"))?;
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| io::Error::other("store has no UTF-8 filename"))?;
+        let store = Self::resolve(dir, name)?;
+        if store.linked {
+            return Err(io::Error::other("trust store is no longer a regular file"));
+        }
+        Ok(store)
+    }
+
+    /// Refuse a re-pointed link or directory before reading or publishing.
+    fn check_target(&self) -> io::Result<()> {
+        let current = Self::resolve(
+            self.source
+                .parent()
+                .ok_or_else(|| io::Error::other("store has no parent"))?,
+            self.source
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| io::Error::other("store has no UTF-8 filename"))?,
+        )?;
+        if current.path != self.path || current.linked != self.linked {
+            return Err(io::Error::other("trust store now resolves to another file"));
+        }
+        Ok(())
+    }
+
+    /// Keep bytes and inode identity together: an atomic replacement with
+    /// identical text is still a new source and needs a fresh edit. Missing
+    /// local stores read as empty. Linked stores keep their ordinary mode;
+    /// local stores are written with 0600.
+    fn read(&self) -> io::Result<StoreSnapshot> {
+        self.check_target()?;
+        let mut snapshot = StoreSnapshot {
+            text: String::new(),
+            mode: 0o600,
+            identity: None,
         };
-        let mode = if self.linked {
-            file.metadata()?.mode() & 0o777
-        } else {
-            0o600
-        };
-        let mut text = String::new();
-        file.read_to_string(&mut text)?;
-        Ok((text, mode))
+        match mv_core::atomic::open_owned_regular(&self.path) {
+            Ok(mut file) => {
+                let metadata = file.metadata()?;
+                snapshot.identity = Some((metadata.dev(), metadata.ino(), metadata.mode()));
+                if self.linked {
+                    snapshot.mode = metadata.mode() & 0o777;
+                }
+                file.read_to_string(&mut snapshot.text)?;
+            }
+            Err(e) if !self.linked && e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        self.check_target()?;
+        #[cfg(test)]
+        publish_test_hook::run(&self.path, publish_test_hook::Event::Read);
+        Ok(snapshot)
+    }
+
+    /// Prepare and sync the replacement before checking the source again.
+    /// Vendor CLIs need not take our lock. This narrows the lost-update
+    /// window to the final check/rename itself; it does not close it.
+    /// A changing source gets three attempts, without sleeping. Errors leave
+    /// removal records for retry and follow the caller's trust-write policy.
+    pub(crate) fn update<T, E: From<io::Error>>(
+        &self,
+        mut edit: impl FnMut(&str) -> Result<(Option<Vec<u8>>, T), E>,
+    ) -> Result<T, E> {
+        let dir = self
+            .path
+            .parent()
+            .ok_or_else(|| io::Error::other("store has no parent"))?;
+        for _ in 0..3 {
+            let source = self.read()?;
+            let (bytes, result) = edit(&source.text)?;
+            let Some(bytes) = bytes else {
+                return Ok(result);
+            };
+            let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+            temp.write_all(&bytes)?;
+            temp.as_file()
+                .set_permissions(fs::Permissions::from_mode(source.mode))?;
+            temp.as_file().sync_all()?;
+            #[cfg(test)]
+            publish_test_hook::run(&self.path, publish_test_hook::Event::BeforePublish);
+            let current = self.read()?;
+            // The path may have been replaced while the final descriptor
+            // was being read. Verify it still names the inode just read.
+            let identity = match fs::symlink_metadata(&self.path) {
+                Ok(meta) => Some((meta.dev(), meta.ino(), meta.mode())),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e.into()),
+            };
+            if current != source || identity != source.identity {
+                continue;
+            }
+            temp.persist(&self.path).map_err(|error| error.error)?;
+            #[cfg(test)]
+            publish_test_hook::run(&self.path, publish_test_hook::Event::Published);
+            mv_core::atomic::fsync_dir(dir)?;
+            return Ok(result);
+        }
+        Err(io::Error::other("trust store kept changing before publication; left unchanged").into())
     }
 }
 
-/// Take a trust store's exclusive lock. The lock file's parent can belong to
-/// the operator, so acquiring it must never change its permissions.
+#[derive(PartialEq, Eq)]
+struct StoreSnapshot {
+    text: String,
+    mode: u32,
+    identity: Option<(u64, u64, u32)>,
+}
+
+/// Per-thread deterministic seam, shared by all vendor tests. The guard
+/// clears the hook even if an assertion unwinds; parallel tests are isolated.
+#[cfg(test)]
+pub(crate) mod publish_test_hook {
+    use std::cell::RefCell;
+    use std::path::Path;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Event {
+        Read,
+        BeforePublish,
+        Published,
+    }
+    type Hook = Box<dyn FnMut(&Path, Event)>;
+    thread_local! { static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) }; }
+
+    pub(crate) struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            HOOK.with(|hook| *hook.borrow_mut() = None);
+        }
+    }
+    pub(crate) fn install(hook: impl FnMut(&Path, Event) + 'static) -> Guard {
+        HOOK.with(|slot| {
+            assert!(slot.borrow().is_none());
+            *slot.borrow_mut() = Some(Box::new(hook));
+        });
+        Guard
+    }
+    pub(super) fn run(path: &Path, event: Event) {
+        HOOK.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().as_mut() {
+                hook(path, event);
+            }
+        });
+    }
+}
+
+/// Take a trust store's exclusive lock, waiting up to `wait`. The lock file's
+/// parent can belong to the operator, so acquiring it must never change its
+/// permissions.
 pub(crate) fn lock_trust_store(
     lock_path: &Path,
     name: &str,
+    wait: Duration,
 ) -> Result<mv_core::lock::LockGuard, mv_core::lock::LockError> {
-    mv_core::lock::acquire_with(lock_path, name, mv_core::lock::LOCK_ACQUIRE_TIMEOUT, || {
+    mv_core::lock::acquire_with(lock_path, name, wait, || {
         mv_core::lock::open_lock_file(lock_path)
     })
 }
@@ -317,7 +532,7 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         let lane = tempfile::tempdir().unwrap();
 
-        ensure_codex_trusted(home.path(), lane.path(), project.path()).unwrap();
+        ensure_codex_trusted(home.path(), lane.path(), project.path(), None).unwrap();
 
         let rendered = fs::read_to_string(&config_path).unwrap();
         assert!(rendered.contains("model = \"preserve-me\""));
@@ -340,49 +555,69 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         let lane = tempfile::tempdir().unwrap();
 
-        ensure_codex_trusted(home.path(), lane.path(), project.path()).unwrap();
+        ensure_codex_trusted(home.path(), lane.path(), project.path(), None).unwrap();
         let first = fs::read(home.path().join("config.toml")).unwrap();
-        ensure_codex_trusted(home.path(), lane.path(), project.path()).unwrap();
+        ensure_codex_trusted(home.path(), lane.path(), project.path(), None).unwrap();
         let second = fs::read(home.path().join("config.toml")).unwrap();
 
         assert_eq!(first, second);
     }
 
+    /// Card `20261229-b-fce3b7`. Revert: drop the comment, extra-key or
+    /// record check and an entry somebody else owns goes with the lane.
     #[test]
-    fn forgetting_a_lane_removes_only_its_own_plain_entry() {
+    fn a_removed_lane_loses_only_its_own_recorded_plain_entry() {
         let home = tempfile::tempdir().unwrap();
         let config_path = home.path().join("config.toml");
         fs::write(&config_path, "# kept\nmodel = \"x\"\n").unwrap();
         let project = tempfile::tempdir().unwrap();
         let lane = tempfile::tempdir().unwrap();
         let lane = fs::canonicalize(lane.path()).unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let state = fs::canonicalize(state.path()).unwrap();
+        let records = LaneRecords::for_test(&state, &lane);
+        let trust = |root: &Path| {
+            ensure_codex_trusted(home.path(), &lane, root, Some(&records))
+                .unwrap()
+                .unwrap()
+        };
+        let remove = |entry: &LaneEntry| {
+            remove_codex_lane(&records, entry, Some(Duration::from_secs(30))).unwrap()
+        };
 
         // A lane pre-trusted alone, then taken back, leaves no trace.
-        ensure_codex_trusted(home.path(), &lane, &lane).unwrap();
+        let entry = trust(&lane);
         assert!(fs::read_to_string(&config_path)
             .unwrap()
             .contains(&*lane.to_string_lossy()));
-        forget_codex_lane(home.path(), &lane).unwrap();
+        assert!(remove(&entry));
         assert_eq!(
             fs::read_to_string(&config_path).unwrap(),
             "# kept\nmodel = \"x\"\n"
         );
+        assert!(!remove(&entry), "its record went with it");
 
         // The project root's entry outlives the lane's.
-        ensure_codex_trusted(home.path(), project.path(), project.path()).unwrap();
+        ensure_codex_trusted(home.path(), project.path(), project.path(), None).unwrap();
         let without_lane = fs::read(&config_path).unwrap();
-        ensure_codex_trusted(home.path(), &lane, project.path()).unwrap();
-        forget_codex_lane(home.path(), &lane).unwrap();
+        let entry = trust(project.path());
+        assert!(remove(&entry));
         assert_eq!(fs::read(&config_path).unwrap(), without_lane);
 
-        // An entry holding anything else is not this dispatch's.
-        let edited = format!(
-            "[projects.\"{}\"]\ntrust_level = \"trusted\"\nnote = \"mine\"\n",
-            lane.display()
-        );
-        fs::write(&config_path, &edited).unwrap();
-        forget_codex_lane(home.path(), &lane).unwrap();
-        assert_eq!(fs::read_to_string(&config_path).unwrap(), edited);
+        // An entry holding anything else is not Multiverse's any more.
+        let header = format!("[projects.\"{}\"]", lane.display());
+        for edited in [
+            format!("{header}\ntrust_level = \"trusted\"\nnote = \"mine\"\n"),
+            format!("{header}\ntrust_level = \"untrusted\"\n"),
+            format!("# mine\n{header}\ntrust_level = \"trusted\"\n"),
+            format!("{header}\ntrust_level = \"trusted\" # mine\n"),
+        ] {
+            fs::write(&config_path, "").unwrap();
+            let entry = trust(&lane);
+            fs::write(&config_path, &edited).unwrap();
+            assert!(!remove(&entry), "{edited}");
+            assert_eq!(fs::read_to_string(&config_path).unwrap(), edited);
+        }
     }
 
     #[test]
@@ -390,7 +625,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
 
-        ensure_codex_trusted(home.path(), project.path(), project.path()).unwrap();
+        ensure_codex_trusted(home.path(), project.path(), project.path(), None).unwrap();
 
         let rendered = fs::read_to_string(home.path().join("config.toml")).unwrap();
         let doc: DocumentMut = rendered.parse().unwrap();
@@ -410,7 +645,8 @@ mod tests {
         )
         .unwrap();
 
-        let err = ensure_codex_trusted(home.path(), project.path(), project.path()).unwrap_err();
+        let err =
+            ensure_codex_trusted(home.path(), project.path(), project.path(), None).unwrap_err();
         assert!(matches!(err, CodexTrustError::ExplicitlyUntrusted { .. }));
         // Refused before any write — the file on disk is untouched.
         let rendered = fs::read_to_string(home.path().join("config.toml")).unwrap();
@@ -423,7 +659,7 @@ mod tests {
         let config_dir = home.path().join("nested").join("codex-home");
         let project = tempfile::tempdir().unwrap();
 
-        ensure_codex_trusted(&config_dir, project.path(), project.path()).unwrap();
+        ensure_codex_trusted(&config_dir, project.path(), project.path(), None).unwrap();
 
         assert!(config_dir.join("config.toml").exists());
     }
@@ -448,7 +684,7 @@ mod tests {
         let project = mv_core::test_support::private_tempdir();
         let lane = mv_core::test_support::private_tempdir();
 
-        ensure_codex_trusted(&home, lane.path(), project.path()).unwrap();
+        ensure_codex_trusted(&home, lane.path(), project.path(), None).unwrap();
 
         assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
         assert_eq!(fs::read_link(&link).unwrap(), destination);
@@ -500,7 +736,7 @@ mod tests {
         let (send, receive) = mpsc::channel();
         let worker = std::thread::spawn(move || {
             let project_path = fs::canonicalize(project.path()).unwrap();
-            let result = ensure_codex_trusted(&home_path, &project_path, &project_path);
+            let result = ensure_codex_trusted(&home_path, &project_path, &project_path, None);
             send.send(result).ok();
         });
 
@@ -540,7 +776,7 @@ mod tests {
         let project = mv_core::test_support::private_tempdir();
         let project_path = fs::canonicalize(project.path()).unwrap();
 
-        ensure_codex_trusted(&home, &project_path, &project_path).unwrap();
+        ensure_codex_trusted(&home, &project_path, &project_path, None).unwrap();
 
         assert_eq!(fs::metadata(&target).unwrap().mode() & 0o7777, 0o644);
         assert_eq!(fs::read_link(&link).unwrap(), target);
@@ -580,7 +816,8 @@ mod tests {
             let worker_home = home.clone();
             let worker = std::thread::spawn(move || {
                 let error =
-                    ensure_codex_trusted(&worker_home, project.path(), project.path()).unwrap_err();
+                    ensure_codex_trusted(&worker_home, project.path(), project.path(), None)
+                        .unwrap_err();
                 send.send(error.to_string()).ok();
             });
 
@@ -648,7 +885,7 @@ mod tests {
         fs::set_permissions(&store, fs::Permissions::from_mode(0o644)).unwrap();
         let project = mv_core::test_support::private_tempdir();
 
-        ensure_codex_trusted(home.path(), project.path(), project.path()).unwrap();
+        ensure_codex_trusted(home.path(), project.path(), project.path(), None).unwrap();
 
         assert_eq!(fs::metadata(&store).unwrap().mode() & 0o777, 0o600);
         assert!(fs::read_to_string(&store).unwrap().starts_with("# kept\n"));
@@ -663,7 +900,8 @@ mod tests {
         std::os::unix::fs::symlink(destination, &link).unwrap();
         let project = mv_core::test_support::private_tempdir();
 
-        let error = ensure_codex_trusted(root.path(), project.path(), project.path()).unwrap_err();
+        let error =
+            ensure_codex_trusted(root.path(), project.path(), project.path(), None).unwrap_err();
 
         let message = error.to_string();
         assert!(message.contains("cannot resolve symlink"), "{message}");
@@ -693,7 +931,7 @@ mod tests {
         );
         let project = mv_core::test_support::private_tempdir();
 
-        ensure_codex_trusted(&home, project.path(), project.path()).unwrap();
+        ensure_codex_trusted(&home, project.path(), project.path(), None).unwrap();
 
         assert_eq!(fs::read_link(&link).unwrap(), target);
         let rendered = fs::read_to_string(&target).unwrap();

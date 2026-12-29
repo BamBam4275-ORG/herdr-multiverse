@@ -48,6 +48,12 @@
 //! Removed or archived lanes also lose their fleet-state guard directory. Cleanup
 //! refuses symlinks and reports a warning without failing prune.
 //!
+//! Card `20261229-b-fce3b7`: `--prune` also removes the Codex, Grok and
+//! Antigravity folder-trust entries that Multiverse recorded adding for a
+//! lane whose worktree no longer exists, whether this run removed it or its
+//! dispatch died before it was admitted. One that cannot be removed is a
+//! warning, and the next prune tries it again.
+//!
 //! Card `20261115-b-9815fe` / the operator's kill rule: `--prune` reports a kept
 //! lane's lingering host processes (pid, command, cwd) and never signals
 //! them. The operator ends them by hand. `--force` skips the leftover
@@ -894,6 +900,9 @@ fn prune(worktrees: &Worktrees, args: &ArgMatches) -> Result<(), Failure> {
             PruneOutcome::WouldArchive { .. } | PruneOutcome::Archived { .. } => archived += 1,
         }
     }
+    for line in lane_trust_lines(worktrees, args, &outcomes, dry_run) {
+        println!("{line}");
+    }
     let orphans = worktrees.prune_orphans(dry_run).map_err(fail)?;
     let orphaned = orphans.len();
     for outcome in &orphans {
@@ -962,6 +971,60 @@ fn prune(worktrees: &Worktrees, args: &ArgMatches) -> Result<(), Failure> {
         prune_failed_start_evidence(worktrees, args, preview_caches)?;
     }
     Ok(())
+}
+
+/// Remove the trust entries Multiverse added for lanes that are gone, or
+/// under `dry_run` find those it would remove, and say so. Nothing here
+/// fails the prune: the lanes themselves are already dealt with.
+fn lane_trust_lines(
+    worktrees: &Worktrees,
+    args: &ArgMatches,
+    outcomes: &[PruneOutcome],
+    dry_run: bool,
+) -> Vec<String> {
+    // A config that cannot be resolved is already reported for each lane
+    // whose guard directory it kept from being removed.
+    let Ok((config, _)) = resolve_config_path(args.get_one::<String>("config").map(String::as_str))
+    else {
+        return Vec::new();
+    };
+    let would_remove: Option<Vec<String>> = dry_run.then(|| {
+        outcomes
+            .iter()
+            .filter(|outcome| {
+                matches!(
+                    outcome,
+                    PruneOutcome::WouldRemove { .. } | PruneOutcome::WouldArchive { .. }
+                )
+            })
+            .map(|outcome| outcome_task(outcome).to_string())
+            .collect()
+    });
+    let cleanups = match mv_engine::runner::prune_lane_trust(
+        &state_dir_from_config(&config),
+        worktrees.project(),
+        would_remove.as_deref(),
+    ) {
+        Ok(cleanups) => cleanups,
+        Err(error) => return vec![format!("  warning: trust entry cleanup failed: {error}")],
+    };
+    let verb = if dry_run { "would remove" } else { "removed" };
+    let mut lines = Vec::new();
+    for cleanup in cleanups {
+        let lane = cleanup.lane;
+        for store in cleanup.removed {
+            lines.push(format!(
+                "  {verb} trust entry of {lane} from {}",
+                store.display()
+            ));
+        }
+        for warning in cleanup.warnings {
+            lines.push(format!(
+                "  warning: trust entry cleanup failed for {lane}: {warning}"
+            ));
+        }
+    }
+    lines
 }
 
 /// `--deep`'s 30-day limit on failed-to-start evidence. A breaker entry can

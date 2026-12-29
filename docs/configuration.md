@@ -1254,7 +1254,10 @@ under the locks. If the ticket is refused, was cancelled, or was started by
 another drain, the worktree, its branch and the trust entry are removed once
 the locks are free, and a ticket that is still queued waits for the next
 drain. A drain that dies halfway leaves the lane, and the next drain removes
-it, unless it holds commits or files the drain did not write.
+it, unless it holds commits or files the drain did not write. The trust entry
+it left is taken over by the next start of that ticket, or removed by
+`worktrees --prune` once the lane is gone (see
+[Removal with the lane](#removal-with-the-lane)).
 
 One drain at a time prepares a lane, holding `dispatch-queue/prepare.lock` in
 the state directory. A drain that finds it, or `dispatch.lock`, taken does
@@ -3021,6 +3024,57 @@ handling. Entries already present are a byte-identical no-op. To undo a
 pre-trust decision, remove just that lane's string from
 `trustedWorkspaces`; it can be added again on dispatch while the project
 root remains trusted.
+
+### Removal with the lane
+
+A lane's trust entry goes when the lane does. Before a dispatch adds an entry
+for a lane worktree to any of the three stores, it records it in fleet state,
+at `<fleet-state>/lane-trust/<project-key>/tasks/<lane>/`, one file per
+store. The project key is the one the lane guard uses. If the record cannot
+be written, no entry is added: a Codex or Grok dispatch is refused, and an
+Antigravity one warns and continues.
+
+`multiverse worktrees <path> --prune` then removes the recorded entries of
+every lane of that project whose worktree does not exist: one it has just
+removed or archived, and one whose dispatch was killed before the lane was
+admitted. It checks each lane under the project lock, where lanes are
+created, so a lane that is being prepared keeps its entry. So does a lane
+that is replaced or continued with `--into`, for as long as its worktree
+exists. A dispatch that is refused takes its own entry back at once,
+including one that a killed dispatch or drain left for the same lane.
+
+Prune prints `removed trust entry of <lane> from <store>`. With `--dry-run`
+it prints `would remove trust entry of <lane> from <store>` and writes
+nothing. These entries are always kept:
+
+- the project root's, which other dispatches share;
+- one that was there before Multiverse would have added it;
+- one that has changed since: any other key, value or comment for Codex, any
+  other key, comment or `decided_at` for Grok, and a lane listed more than
+  once for Antigravity;
+- one with no record, which includes every entry added before Multiverse
+  kept these records. Remove those by hand.
+
+Before adding or removing an entry, Multiverse prepares and syncs its edit,
+then reads the store again just before publishing. If the bytes or file
+identity changed, it discards the edit and retries from the new content, up
+to three attempts without sleeping. A changed link target is refused. This
+narrows the window for overwriting a vendor's concurrent write to the final
+check and rename itself; it does not close that window. If the store keeps
+changing, Multiverse publishes nothing. Removal warns and keeps its record
+for the next prune; adding follows the failed trust-write behavior above.
+
+An entry that cannot be removed never keeps the lane. When the store cannot
+be read, is locked by somebody else (prune does not wait for it), or now
+resolves to another file, prune prints `warning: trust entry cleanup failed
+for <lane>: ...`, keeps the record, and tries again on the next run.
+
+The record cannot tell apart an identical Codex or Antigravity entry that
+you add by hand after deleting the recorded one. That entry goes with the
+lane too. The same applies when a dispatch was killed after writing its
+record but before adding the entry, and a human or vendor later adds a
+matching entry: once that lane folder no longer exists, the entry goes
+with it.
 
 If a trust dialog shows up anyway (a seat not configured as above, or a
 Claude "Do you trust the files in this folder?"), the dispatch never

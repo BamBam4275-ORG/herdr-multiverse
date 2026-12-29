@@ -23626,6 +23626,70 @@ esac
         }
     }
 
+    /// Card `20261229-b-fce3b7`: a drain killed after it trusted the lane left
+    /// the entry in the seat's store. The next drain prepares the same lane
+    /// path, is refused, and takes the entry back with its record. Revert:
+    /// have `TentativeTrust::write` own only an entry it added itself and
+    /// this one stays.
+    #[test]
+    fn a_refused_drain_withdraws_the_trust_entry_a_killed_one_left() {
+        let parked = ParkedDrain::new(1);
+        let task = ParkedDrain::TASK;
+        parked.release();
+        let mut store = reserving_store(
+            &parked.config_path,
+            parked.guard._dir.path(),
+            "demo",
+            &parked.project,
+            Role::Builder,
+            task,
+        );
+        store.queued_task = Some(task.to_string());
+        // Never discarded: the process is gone. Its lane was cleared since.
+        drop(runner::prepare_tentative_lane(&mut store).unwrap().unwrap());
+        drop(store);
+        let lane = parked.project.join(".multiverse/worktrees").join(task);
+        git(
+            &parked.project,
+            &["worktree", "remove", "--force", lane.to_str().unwrap()],
+        );
+        git(
+            &parked.project,
+            &["branch", "-D", &format!("multiverse/{task}")],
+        );
+        let trust = parked.dir.path().join("account-a/config.toml");
+        assert!(std::fs::read_to_string(&trust).unwrap().contains(task));
+        std::fs::remove_file(parked.dir.path().join("began")).unwrap();
+        std::fs::remove_file(parked.dir.path().join("release")).unwrap();
+
+        let drain = parked.drain();
+        parked.wait_for_checkout();
+        write_routing_log(
+            &parked.project,
+            &format!(
+                "{}\tevent=dispatch\ttask=20261229-scout-ffffff\tproject=demo\trole=scout\t\
+                 account=seat-a\tpool=codex:a\tagent=demo-scou-ffffff-sa\n",
+                mv_core::time::now_stamp()
+            ),
+        );
+        parked.release();
+        let lines = drain.join().unwrap();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("max_concurrent is 1")),
+            "{lines:?}"
+        );
+        parked.assert_nothing_left();
+        let state = std::fs::canonicalize(parked.guard._dir.path()).unwrap();
+        let guard = runner::lane_guard_task_dir(&state, &parked.project, task).unwrap();
+        let records = state
+            .join("lane-trust")
+            .join(guard.strip_prefix(state.join("lane-guard")).unwrap());
+        assert!(records.parent().unwrap().is_dir(), "one was recorded");
+        assert!(!records.exists(), "its record went with it");
+    }
+
     /// Card `20261225-b-fcf91a`: a drain clears what is under a ticket's id
     /// only while the ticket holds that id. Revert: drop the check in
     /// `clear_crashed_lane` and the cancelled ticket's drain deletes a
