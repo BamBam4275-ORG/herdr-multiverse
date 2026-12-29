@@ -400,7 +400,7 @@ pub fn lane_touched_files(project_root: &Path, task: &str) -> Result<Vec<String>
 
 /// Whether `name`, a full ref name, exists. Only exit 1 means it does not:
 /// any other failure, or no answer within [`quick_git_timeout`], is an error.
-fn ref_exists(root: &Path, name: &str) -> Result<bool> {
+pub(crate) fn ref_exists(root: &Path, name: &str) -> Result<bool> {
     let args = ["rev-parse", "--verify", "--quiet", name];
     let output = quick_git_output(root, &args)?;
     if output.status.code() == Some(1) {
@@ -885,7 +885,7 @@ fn quick_git_output(root: &Path, args: &[&str]) -> Result<Output> {
 }
 
 /// [`git`] within [`quick_git_timeout`].
-fn quick_git(root: &Path, args: &[&str]) -> Result<String> {
+pub(crate) fn quick_git(root: &Path, args: &[&str]) -> Result<String> {
     successful_stdout(args, quick_git_output(root, args)?)
 }
 
