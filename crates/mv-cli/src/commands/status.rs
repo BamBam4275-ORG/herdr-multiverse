@@ -2319,6 +2319,8 @@ fn cmp_blocked_entries(a: &BlockedEntry, b: &BlockedEntry) -> std::cmp::Ordering
 mod tests {
     use std::time::Duration;
 
+    use mv_board::card::DirtyDone;
+
     use super::*;
 
     #[test]
@@ -2402,8 +2404,11 @@ mod tests {
             }
         }
         let mut dirty = task(Some(TaskOutcome::Done), None);
-        dirty.dirty_done_detail = Some("1 modified".into());
+        dirty.dirty_done_detail = Some(DirtyDone::Uncommitted("1 modified".into()));
         tasks.push(dirty);
+        let mut unreadable = task(Some(TaskOutcome::Done), None);
+        unreadable.dirty_done_detail = Some(DirtyDone::Unreadable);
+        tasks.push(unreadable);
         let mut gone = task(None, Some(LiveAgentStatus::Running));
         gone.state_note = Some("pane gone, status done".into());
         tasks.push(gone);
