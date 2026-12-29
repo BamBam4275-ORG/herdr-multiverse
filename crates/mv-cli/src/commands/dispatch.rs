@@ -9379,7 +9379,7 @@ impl RealDispatchStore {
     /// admitted. Runs even under `--no-reconcile`, matching Python's own
     /// `cli.py:3502-3525`; only the broader reconcile/reclaim pass is
     /// skipped under that flag.
-    fn settle_own_lane(&mut self) -> Result<(), RunnerError> {
+    pub(super) fn settle_own_lane(&mut self) -> Result<(), RunnerError> {
         mv_state::log::check_history(&self.project_root).map_err(|error| {
             RunnerError::Refused(format!("project {:?}: {error}", self.project_name))
         })?;
@@ -14190,6 +14190,65 @@ review_scope = "repo"
             1,
             "a listed pane still holds the project slot, whatever its status"
         );
+    }
+
+    #[test]
+    fn council_admission_counts_terminal_lanes_until_the_listing_proves_them_settled() {
+        let dir = mv_core::test_support::private_tempdir();
+        let root = dir.path();
+        let task = "20261220-builder-aaaaaa";
+        let task_dir = root.join(".multiverse/tasks").join(task);
+        std::fs::create_dir_all(&task_dir).unwrap();
+        std::fs::write(task_dir.join("status"), "done").unwrap();
+        let log_path = root.join(".multiverse/routing.log");
+        let log = format!(
+            "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask={task}\tproject=p\t\
+             role=builder\taccount=seat\tagent=p-buil-st\tbranch=multiverse/{task}\n"
+        );
+        std::fs::write(&log_path, &log).unwrap();
+        let config = load::load_config_str(
+            &format!(
+                "[projects.p]\npath = {:?}\nqueue = 'own'\nmax_lanes = 2\n\
+             [accounts.seat]\nkind = 'codex'\nshort = 'st'\n\
+             config_dir_var = 'CODEX_HOME'\nconfig_dir = {:?}\npool = 'codex:test'\n",
+                root.to_string_lossy(),
+                root.to_string_lossy(),
+            ),
+            &root.join("config.toml"),
+        )
+        .unwrap();
+        let count = |statuses| {
+            let listing = LaneListing::asked(statuses);
+            let tasks = mv_state::tasks::sweep_tasks_checked(root).unwrap();
+            (
+                live_project_open(root, &config, listing).unwrap(),
+                project_worker_lanes(root, &config, listing).unwrap(),
+                project_seat_lanes(root, &config, &tasks, listing)
+                    .get("seat")
+                    .copied()
+                    .unwrap_or(0),
+            )
+        };
+        let working = HashMap::from([("p-buil-st".into(), "working".into())]);
+        let idle = HashMap::from([("p-buil-st".into(), "done".into())]);
+        assert_eq!(count(None), (1, 1, 1));
+        assert_eq!(count(Some(&working)), (1, 1, 1));
+        // An existing, unreadable lane is not known clean.
+        let lane = root.join(".multiverse/worktrees").join(task);
+        std::fs::create_dir_all(&lane).unwrap();
+        assert_eq!(count(Some(&idle)), (1, 1, 1));
+        std::fs::remove_dir_all(lane).unwrap();
+        assert_eq!(count(Some(&idle)), (0, 0, 0));
+        let empty = HashMap::new();
+        assert_eq!(count(Some(&empty)), (0, 0, 0));
+        // A reissued name answers for the newer task only, even on failure.
+        std::fs::write(
+            &log_path,
+            format!("{log}{}", log.replace("aaaaaa", "bbbbbb")),
+        )
+        .unwrap();
+        assert_eq!(count(None), (1, 1, 1));
+        assert_eq!(count(Some(&working)), (1, 1, 1));
     }
 
     /// Card `20261225-b-7005f3`: a lane that wrote a terminal status but is

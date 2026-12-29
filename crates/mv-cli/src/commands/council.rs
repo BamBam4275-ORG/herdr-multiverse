@@ -1144,7 +1144,7 @@ impl Engine for RealEngine {
     /// (so a real run refuses on an unfilled placeholder exactly like its
     /// own dry-run preview would have), then runs `recheck_seat_caps`,
     /// `recheck_seat_availability`, and `capacity_or_raise` under the
-    /// same fleet lock as the starts (Python `council.py:650-657`).
+    /// same fleet lock as the reservations. Agent starts run after it is released.
     fn convene(&self, request: &Request, _roster: Roster) -> Result<Convened, EngineError> {
         let resolved = self.resolve(request)?;
         let mut seated = self.seat(&resolved, &request.question)?;
@@ -1192,14 +1192,14 @@ impl Engine for RealEngine {
         let config_dir = &resolved.config_dir;
         let project_name = &resolved.project_name;
         let project_root = &resolved.project_root;
-        council::convene_with_admission(
+        council::convene_with_store_admission(
             &mut seated,
             stores,
             herdrs,
             &current_pane,
             &timing,
             timeout,
-            |council| {
+            |council, stores| {
                 if let Some(reason) = mv_state::halt::project_halt_refusal(config_dir, project_name)
                 {
                     return Err(EngineError::NeedsConfig(reason));
@@ -1286,6 +1286,17 @@ impl Engine for RealEngine {
                     .as_ref()
                     .map_or(LaneListing::Unknown, LaneListing::Listed);
                 check_council_capacity(council, config, project_name, project_root, listing)?;
+                for (store, seat) in stores.iter_mut().zip(&roster) {
+                    if council
+                        .councillors
+                        .iter()
+                        .any(|c| !c.skipped && c.seat.account == seat.account)
+                    {
+                        store
+                            .settle_own_lane()
+                            .map_err(|error| EngineError::Refused(error.to_string()))?;
+                    }
+                }
                 Ok(())
             },
         )?;
@@ -1653,6 +1664,232 @@ mod tests {
                 );
             }
         }
+    }
+
+    struct CouncilTestEnv {
+        _state: StateDirEnvGuard,
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl CouncilTestEnv {
+        fn new(root: &Path, reply: &str) -> Self {
+            let state = StateDirEnvGuard::new();
+            let mut saved = Vec::new();
+            for (key, name) in [("HOME", "home"), ("HERDR_PLUGIN_CONFIG_DIR", "config")] {
+                saved.push((key, std::env::var_os(key)));
+                let dir = root.join(name);
+                std::fs::create_dir_all(&dir).unwrap();
+                std::env::set_var(key, dir);
+            }
+            saved.push(("HERDR_PANE_ID", std::env::var_os("HERDR_PANE_ID")));
+            std::env::set_var("HERDR_PANE_ID", "w1:p0");
+            let script = root.join("herdr");
+            std::fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n{reply}\n",
+                    root.join("calls").display(),
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::env::set_var("HERDR_BIN_PATH", script);
+            Self {
+                _state: state,
+                saved,
+            }
+        }
+    }
+
+    impl Drop for CouncilTestEnv {
+        fn drop(&mut self) {
+            for (key, previous) in self.saved.drain(..) {
+                match previous {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    fn admission_request(root: &Path, placement: &str) -> Request {
+        let project = root.join("project");
+        let accounts = root.join("accounts");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(accounts.join("claude")).unwrap();
+        std::fs::create_dir_all(accounts.join("codex")).unwrap();
+        let toml = format!(
+            "max_concurrent = 20\n{}",
+            two_vendor_council_toml(&project, &accounts, "left", "right")
+        )
+        .replacen(
+            "[projects.p.chains]",
+            &format!("{placement}\n[projects.p.chains]"),
+            1,
+        );
+        let config = root.join("config.toml");
+        std::fs::write(&config, toml).unwrap();
+        Request {
+            project_path: project.display().to_string(),
+            question: "should we ship?".into(),
+            dry_run: false,
+            timeout_seconds: 0.0,
+            config_override: Some(config.display().to_string()),
+        }
+    }
+
+    /// A missing or unusable listing must not spend the same project lane
+    /// twice, whatever its terminal status, until its outcome is recorded.
+    #[test]
+    fn council_convene_keeps_terminal_lanes_when_its_listing_fails() {
+        for reply in ["exit 1", "printf '%s' '{\"result\":{}}'"] {
+            for status in ["done", "blocked", "failed"] {
+                for (placement, cause) in [
+                    ("queue = \"own\"\nmax_lanes = 2", "own queue"),
+                    ("seat_caps = { left = 1 }", "at capacity"),
+                    ("max_slots = 2", "ceiling is 2"),
+                ] {
+                    let dir = mv_core::test_support::private_tempdir();
+                    let _env = CouncilTestEnv::new(dir.path(), reply);
+                    let request = admission_request(dir.path(), placement);
+                    let roster = RealEngine.plan(&request).unwrap();
+                    let project = Path::new(&request.project_path);
+                    let old = "20261220-builder-aaaaaa";
+                    let task_dir = project.join(".multiverse/tasks").join(old);
+                    std::fs::create_dir_all(&task_dir).unwrap();
+                    std::fs::write(task_dir.join("status"), status).unwrap();
+                    let log = format!(
+                        "2026-01-01T00:00:00+00:00\tevent=dispatch\ttask={old}\tproject=p\t\
+                         role=builder\taccount=left\tagent=old-worker\n"
+                    );
+                    let log_path = project.join(".multiverse/routing.log");
+                    std::fs::write(&log_path, &log).unwrap();
+
+                    let error = RealEngine.convene(&request, roster).unwrap_err();
+                    let message = format!("{error:?}");
+                    assert!(
+                        message.contains(cause),
+                        "{placement}, {status}, {reply}: {message}"
+                    );
+                    let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
+                    assert!(!calls.contains("pane split"), "{calls}");
+                    assert_eq!(std::fs::read_to_string(&log_path).unwrap(), log);
+
+                    // A recorded result releases it even while Herdr is down.
+                    std::fs::write(
+                        &log_path,
+                        format!(
+                            "{log}2026-01-01T00:01:00+00:00\tevent=result\ttask={old}\t\
+                         status={status}\tstate={status}\trevisions=0\n"
+                        ),
+                    )
+                    .unwrap();
+                    let resolved = RealEngine.resolve(&request).unwrap();
+                    let seated = RealEngine.seat(&resolved, &request.question).unwrap();
+                    let config = &resolved.config;
+                    let unknown = LaneListing::Unknown;
+                    let capacity =
+                        fleet_capacity_inputs(&seated, config, "p", project, unknown).unwrap();
+                    assert_eq!(capacity.project_open, 0);
+                    let workers =
+                        crate::commands::dispatch::project_worker_lanes(project, config, unknown)
+                            .unwrap();
+                    assert_eq!(workers, 0);
+                    let tasks = mv_state::tasks::sweep_tasks_checked(project).unwrap();
+                    let by_seat = crate::commands::dispatch::project_seat_lanes(
+                        project, config, &tasks, unknown,
+                    );
+                    assert!(by_seat.is_empty());
+                    check_council_capacity(&seated, config, "p", project, unknown).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn council_reconvene_refuses_a_live_original_before_any_seat_is_reserved() {
+        let dir = mv_core::test_support::private_tempdir();
+        let _env = CouncilTestEnv::new(dir.path(), "printf '%s' '{\"result\":{\"agents\":[{\"name\":\"original\",\"pane_id\":\"w1:p1\",\"agent_status\":\"working\"}]}}'");
+        let request = admission_request(dir.path(), "");
+        let roster = RealEngine.plan(&request).unwrap();
+        let original = &roster.seats[0].task_id;
+        let project = Path::new(&request.project_path);
+        std::fs::create_dir_all(project.join(".multiverse/tasks").join(original)).unwrap();
+        let log = format!(
+            "2026-01-01T00:00:00+00:00\tevent=dispatch\ttask={original}\tproject=p\t\
+             role=council\taccount=left\tagent=original\n\
+             2026-01-01T00:00:01+00:00\tevent=started\ttask={original}\tpane=w1:p1\n\
+             2026-01-01T00:01:00+00:00\tevent=result\ttask={original}\tstatus=done\tstate=done\trevisions=0\tpane=w1:p1\n"
+        );
+        std::fs::write(project.join(".multiverse/routing.log"), &log).unwrap();
+
+        let error = RealEngine.convene(&request, roster).unwrap_err();
+        let message = format!("{error:?}");
+        assert!(
+            message.contains("still in pane w1:p1") && message.contains("no retry"),
+            "{message}"
+        );
+        let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
+        assert!(
+            !calls.contains("pane split") && !calls.contains("pane close"),
+            "{calls}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(project.join(".multiverse/routing.log")).unwrap(),
+            log
+        );
+    }
+
+    #[test]
+    fn council_reconvene_closes_a_dead_original_first_and_records_why_it_retries() {
+        let dir = mv_core::test_support::private_tempdir();
+        let _env = CouncilTestEnv::new(dir.path(), "printf '%s' '{\"result\":{\"agents\":[]}}'");
+        let request = admission_request(dir.path(), "");
+        let roster = RealEngine.plan(&request).unwrap();
+        let original = roster.seats[0].task_id.clone();
+        let project = Path::new(&request.project_path);
+        std::fs::create_dir_all(project.join(".multiverse/tasks").join(&original)).unwrap();
+        std::fs::write(
+            project.join(".multiverse/routing.log"),
+            format!(
+                "2026-01-01T00:00:00+00:00\tevent=dispatch\ttask={original}\tproject=p\t\
+             role=council\taccount=left\tagent=original\n\
+             2026-01-01T00:01:00+00:00\tevent=result\ttask={original}\tstatus=failed\t\
+             state=failed-to-start\trevisions=0\tpane=w1:p1\treason=never-started\n"
+            ),
+        )
+        .unwrap();
+        let closed = dir.path().join("closed");
+        std::fs::write(dir.path().join("herdr"), format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{calls}'\ncase \"$1 $2\" in\n\
+             'agent list') printf '%s' '{{\"result\":{{\"agents\":[]}}}}' ;;\n\
+             'pane list') if [ -f '{closed}' ]; then printf '%s' '{{\"result\":{{\"panes\":[]}}}}'; \
+             else printf '%s' '{{\"result\":{{\"panes\":[{{\"pane_id\":\"w1:p1\",\"label\":\"council {original}\"}}]}}}}'; fi ;;\n\
+             'pane close') : > '{closed}'; printf '%s' '{{\"result\":{{}}}}' ;;\n\
+             *) printf '%s' '{{\"result\":{{}}}}' ;;\nesac\n",
+            calls = dir.path().join("calls").display(), closed = closed.display(),
+        )).unwrap();
+
+        let convened = RealEngine.convene(&request, roster).unwrap();
+        assert_eq!(convened.answered, 0, "the fake refuses new pane creation");
+        let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
+        let close = calls.find("pane close w1:p1").expect("closed predecessor");
+        let split = calls.find("pane split").expect("tried the new reservation");
+        assert!(close < split, "{calls}");
+        assert!(closed.exists());
+        let log = std::fs::read_to_string(project.join(".multiverse/routing.log")).unwrap();
+        let retry = log
+            .lines()
+            .find(|line| line.contains(&format!("\tevent=dispatch\ttask={original}-2\t")))
+            .unwrap();
+        assert!(
+            retry.contains(&format!("\tretry_of={original}\t")),
+            "{retry}"
+        );
+        assert!(
+            retry.contains("retry_reason=") && retry.contains("was closed first"),
+            "{retry}"
+        );
     }
 
     /// Card `20261110-b-d73da7`: `load_config` used to call
