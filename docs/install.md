@@ -613,8 +613,8 @@ for a symlinked sidecar, even if its target holds a known value. Sources:
 [lifecycle read](../crates/mv-cli/src/commands/lifecycle.rs#L218),
 [prep snapshot](../crates/mv-cli/src/commands/lifecycle.rs#L939),
 [resume checks](../crates/mv-cli/src/commands/lifecycle.rs#L1130),
-[quota hold](../crates/mv-cli/src/commands/sweep.rs#L2442), and
-[sweep result](../crates/mv-cli/src/commands/sweep.rs#L3761).
+[quota hold](../crates/mv-cli/src/commands/sweep.rs#L2494), and
+[sweep result](../crates/mv-cli/src/commands/sweep.rs#L3814).
 
 `.multiverse/PASSDOWN.md` itself holds six prompt-enforced sections:
 `## STATE`, `## IN FLIGHT`, `## DECISIONS`, `## NEXT UP`, `## BRING-UP`, and
@@ -838,9 +838,9 @@ leaving the record and sidecar unchanged. The tick finishes other projects
 and its status snapshot, then exits 1. Its recovery text is
 `inspect <path>; to release the hold, fix it or move it aside (a missing record uses a legacy park if passdown.state is quota-wrapped, otherwise no recorded park)`.
 Valid `key=value` records preserve unknown keys on rewrite. Sources:
-[record reader/writer](../crates/mv-cli/src/commands/sweep.rs#L2058),
-[hold and legacy fallback](../crates/mv-cli/src/commands/sweep.rs#L2452), and
-[final exit](../crates/mv-cli/src/commands/sweep.rs#L3758).
+[record reader/writer](../crates/mv-cli/src/commands/sweep.rs#L2110),
+[hold and legacy fallback](../crates/mv-cli/src/commands/sweep.rs#L2504), and
+[final exit](../crates/mv-cli/src/commands/sweep.rs#L3811).
 See [quota recovery](configuration.md#configtoml) for legacy resume rules.
 
 Resume is driven only by `sweep --tick`. A `quota-wrapped` project whose
