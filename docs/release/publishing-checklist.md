@@ -78,19 +78,21 @@ on them.
   The direct-push hook does not infer a private-names list or run the old
   hook's `MV_REQUIRE_GATE` receipt checks automatically.
 - **Existing name checks**: `scripts/check-private-names.sh` accepts an
-  external `MV_PRIVATE_NAMES` list and skips with a notice when it is
-  unavailable. CI's `private-names` job supplies no list. The signed local
-  gate (`scripts/ci/gate.sh`) requires a non-empty list, falling back to
-  the operator's configured default. It is separate from the optional
-  direct-push gate command.
+  external `MV_PRIVATE_NAMES` list. When the variable is set but the file is
+  missing or has no entries, it exits 2, and `scripts/hooks/pre-push`
+  refuses the push. It skips with a notice only when the variable is unset.
+  CI has no private-names job, because it has no copy of the list. The
+  signed local gate (`scripts/ci/gate.sh`) refuses in all three cases,
+  after falling back to the operator's configured default. It is separate
+  from the optional direct-push gate command.
 
 ## 3. CI and release workflows
 
 CI runs on standard GitHub-hosted runners (`ubuntu-latest` for Linux jobs,
 `macos-latest` for darwin jobs) on push to `main` and on pull requests
-(plus `workflow_dispatch`). A `v*` tag starts only `release.yml`, which does
-not check that CI passed for the tagged commit. There is no
-`pull_request_target` trigger. Every job has
+(plus `workflow_dispatch`). A `v*` tag starts only `release.yml`, which
+builds nothing until CI and conformance have passed for the tagged commit
+and that commit is on `main`. There is no `pull_request_target` trigger. Every job has
 `if: github.repository == 'BamBam4275-ORG/herdr-multiverse'` so scheduled and
 release jobs do not run on forks. Linux jobs use `runs-on: ubuntu-latest`;
 darwin jobs use `runs-on: macos-latest`. Jobs set `CARGO_BUILD_JOBS: 4`,
@@ -118,8 +120,7 @@ tags.
   directory to PATH through `$GITHUB_PATH`, then `cargo deny check`.
   Update `DENY_VERSION` and `DENY_LINUX_X64_SHA256` together when bumping
   the version in `ci.yml`),
-  `private-names` (`scripts/check-private-names.sh`, a no-op gate in CI
-  per section 2), and `secrets` (gitleaks release pinned in
+  and `secrets` (gitleaks release pinned in
   `scripts/release/gitleaks-version.sh`, verified against both the pinned
   SHA-256 and the release's own checksums file, then
   `gitleaks git --redact --config .gitleaks.toml`) all run on
@@ -159,10 +160,25 @@ tags.
   publish. It cross-checks `${GITHUB_REF_NAME#v}` against both
   `Cargo.toml`'s workspace version and `herdr-plugin.toml`'s version
   field and fails the run if any of the three disagree (`ubuntu-latest`).
+  It then runs `scripts/ci/verify-release-commit.sh <commit>` (`actions:
+  read`, full-history checkout), which blocks the release unless the tagged
+  commit is on `main` and the newest `ci.yml` run and the newest
+  `conformance.yml` run for that exact commit both succeeded. Only `push`
+  and `workflow_dispatch` runs count; a pull request run tests a merge
+  commit. Unfinished runs are polled every 30 seconds for up to 45 minutes.
+  A red run blocks at once, a run that has not appeared after about 5
+  minutes blocks, and so does the time limit. Each case ends with a
+  `release blocked:` error naming the workflow. See
+  [when the release is blocked](#when-the-release-is-blocked).
   `build-linux` cross-compiles `x86_64-unknown-linux-gnu` and
   `aarch64-unknown-linux-gnu` via `scripts/build.sh <target>` on
-  `ubuntu-latest`. The aarch64 Linux leg installs
-  `gcc-aarch64-linux-gnu` with `sudo apt-get`. `build-darwin`
+  `ubuntu-latest`, inside a `container:` of `ubuntu:20.04` pinned by
+  digest, so the binaries need only glibc 2.31. The job installs its build
+  tools with `apt-get`, and the aarch64 leg adds `gcc-aarch64-linux-gnu`.
+  Dependabot does not update this image pin. A newer image raises the
+  minimum glibc, so change it together with
+  [Supported platforms](../install.md#supported-platforms) and
+  `scripts/ci/test_workflows.py`. `build-darwin`
   cross-compiles `aarch64-apple-darwin` and `x86_64-apple-darwin` on
   `macos-latest` (`rustup target add` via dtolnay/rust-toolchain). Each
   leg packages a `.tar.gz` plus a `.sha256`. `provenance` and `release`
@@ -286,9 +302,11 @@ for installer behavior, configuration, and scan ranges.
    ```
 
    The tag push starts `.github/workflows/release.yml`, which checks
-   versions, builds the platform archives, attests them, and publishes
-   the GitHub Release with assets and `SHA256SUMS`. Wait for it to finish
-   before installing from the tag. Both pushes use the same ancestry,
+   versions, waits up to 45 minutes for CI and conformance to pass on the
+   tagged commit, builds the platform archives, attests them, and publishes
+   the GitHub Release with assets and `SHA256SUMS`. Tag the commit that was
+   the tip of the push to `main`: GitHub starts CI only for that one. Wait
+   for the release to finish before installing from the tag. Both pushes use the same ancestry,
    gitleaks, and optional project gate checks.
 5. After the Release workflow succeeds, the Nexus runs
    `sh scripts/release/install-local.sh --link <absolute-symlink> vX.Y.Z`
@@ -304,6 +322,24 @@ for installer behavior, configuration, and scan ranges.
 
 The release tag marks the source commit in this repository. A separate
 public clone and a `v<version>-source` marker are no longer used.
+
+### When the release is blocked
+
+`verify-version` prints `release blocked:` and the reason. Nothing has been
+built or published at that point.
+
+- **A run is red**: if the failure was not the code (a job cancelled
+  without a runner, for example), get that CI or conformance run green by
+  rerunning its failed jobs, then rerun the failed jobs of the Release run.
+  If the code is at fault, fix it on `main` and release a new version.
+- **A run is missing**: start it on the tag with
+  `gh workflow run ci.yml --ref vX.Y.Z` (or `conformance.yml`), then rerun
+  the failed jobs of the Release run.
+- **Timed out**: wait for the named run to finish, then rerun the failed
+  jobs of the Release run.
+- **Not on `main`**: push the commit to `main` and wait for its runs, then
+  rerun the failed jobs of the Release run. If it does not belong on
+  `main`, delete the tag.
 
 ## 6. Manual / GitHub settings
 
@@ -402,10 +438,9 @@ GitHub repository settings, set by hand, outside of version control.
   require review from `CODEOWNERS`) before or at first publish, rather
   than leaving it as an open gap discovered later — it was still unset as
   of the state recorded in section 6.
-- Run the private-names check in CI with a deny list actually populated,
-  rather than relying on an operator's local list; as configured today,
-  CI's `private-names` job always passes regardless of what the tree
-  contains. Configure the external private-names command through
+- Don't add a CI job for a check whose input CI cannot have. The former
+  private-names job had no deny list, so it passed whatever the tree
+  contained. Configure the external private-names command through
   `multiverse.prePushGate` for direct pushes (section 2).
 - Document the two publication steps up front: push `main`, then create
   and push the annotated release tag. The hook checks both pushes.

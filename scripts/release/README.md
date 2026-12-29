@@ -59,9 +59,13 @@ messages. Keep its command and deny list outside the repository.
    ```
 
    The tag push starts the Release workflow in `.github/workflows/release.yml`.
-   It checks versions, builds the platform archives, and publishes the
-   GitHub Release with its platform archives and `SHA256SUMS`. Wait for
-   the Release workflow to succeed before installing from the tag.
+   It checks versions, waits up to 45 minutes for CI and conformance to pass
+   on the tagged commit, builds the platform archives, and publishes the
+   GitHub Release with its platform archives and `SHA256SUMS`. It stops
+   before building if either run is red, missing, or late, or if the commit
+   is not on `main`; see
+   [When the release is blocked](../../docs/release/publishing-checklist.md#when-the-release-is-blocked).
+   Wait for the Release workflow to succeed before installing from the tag.
 
 4. After Release succeeds, the Nexus installs that tag on the operator Mac
    with one idempotent command (see
@@ -267,6 +271,8 @@ permissions (for example, mode 0600). Symlinks are refused.
    files, independent of working-tree edits.
 3. On build hosts, use the pinned toolchains and lockfile to build the four
    targets below. Each archive contains the executable named `multiverse`.
+   Build the Linux targets in the image `release.yml` pins for `build-linux`;
+   a newer one raises the documented minimum of glibc 2.31.
    Gather the archives into a separate input directory. The packager hashes
    the copied bytes itself; existing per-archive `.sha256` files are ignored.
 4. Package locally, then revalidate and sign on the signing host, which has

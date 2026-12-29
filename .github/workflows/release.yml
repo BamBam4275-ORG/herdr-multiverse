@@ -25,14 +25,22 @@ env:
   CARGO_BUILD_JOBS: 4
 
 jobs:
+  # Every build needs this job, so a failure here blocks the whole release.
+  # The timeout must stay above verify-release-commit.sh's own 45-minute
+  # polling limit, which reports what it was still waiting for.
   verify-version:
-    name: verify tag matches package versions
-    timeout-minutes: 5
+    name: verify tag versions, main, and CI
+    timeout-minutes: 60
     if: github.repository == 'BamBam4275-ORG/herdr-multiverse' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
     steps:
+      # Full history: the ancestry check needs origin/main and its commits.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Tag, workspace, and plugin manifest versions must match exactly
@@ -47,10 +55,19 @@ jobs:
           fi
           echo "tag v$TAG_VERSION matches workspace and plugin manifest versions"
 
+      - name: Tagged commit must be on main with CI and conformance passed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/ci/verify-release-commit.sh "$(git rev-parse 'HEAD^{commit}')"
+
       - name: Clean workspace temp artifacts
         if: always()
         run: rm -f -- multiverse-*.tar.gz multiverse-*.tar.gz.sha256
 
+  # The binaries need at least the glibc they were linked against, so build in
+  # Ubuntu 20.04 (glibc 2.31) on the hosted runner rather than on the runner's
+  # own newer image. Changing the image changes the minimum glibc documented
+  # in docs/install.md. Container steps run as root under `sh`.
   build-linux:
     name: build (${{ matrix.target }})
     needs: verify-version
@@ -63,7 +80,17 @@ jobs:
           - x86_64-unknown-linux-gnu
           - aarch64-unknown-linux-gnu
     runs-on: ubuntu-latest
+    container: ubuntu:20.04@sha256:8feb4d8ca5354def3d8fce243717141ce31e2c428701f6682bd2fafe15388214
     steps:
+      # The image is bare. `perl` provides shasum.
+      - name: Install build tools
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -eu
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl gcc git libc6-dev perl
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -75,7 +102,9 @@ jobs:
 
       - name: Install Linux aarch64 cross-compiler
         if: matrix.target == 'aarch64-unknown-linux-gnu'
-        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
 
       - name: Build
         env:

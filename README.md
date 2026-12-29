@@ -175,6 +175,7 @@ and command maps. Expect breaking changes between pre-1.0 releases.
 - No Rust toolchain required to install a release binary; a Rust
   toolchain is only needed to build from source (see
   [Install](#install) below).
+- On Linux, glibc 2.31 or newer to run a release binary.
 
 ## Install
 

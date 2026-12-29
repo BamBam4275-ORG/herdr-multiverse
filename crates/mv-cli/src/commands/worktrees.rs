@@ -7,8 +7,10 @@
 //! `.multiverse/worktree-state/`'s own quarantine copies (card
 //! `20261106-b-3d2774`): one already byte-identical to what rescue copied
 //! into the project's own `.multiverse/` is dropped regardless of age, and
-//! the rest once past a 14-day retention window. Like the rest of `--deep`,
-//! never part of a plain `--prune`.
+//! the rest once past a 14-day retention window. Last, it removes
+//! `.multiverse/evidence/<task>-failed-to-start.txt` files older than 30
+//! days, except those a breaker entry names or whose task has no recorded
+//! outcome. Like the rest of `--deep`, never part of a plain `--prune`.
 //! Audit records (`status` and every `*.md` file, of any size), logs and
 //! small text survive the task sweep. A plain
 //! `--prune` (no `--deep`) also frees a *kept* lane's own lane-root
@@ -27,7 +29,7 @@
 //! (card `20261119-b-c3f9f5`).
 //! Card `20261119-b-73759c`: every one of those Rust-only cache frees — a
 //! lane's `target/` and build-dir, the orphaned shared-build sweep, and
-//! `--deep`'s `.multiverse/worktree-state/` quarantine removals — needs
+//! `--deep`'s quarantine-copy and failed-to-start evidence removals — needs
 //! the same `--yes` (or `--force`) confirmation ignored-file disposal does;
 //! without it each is measured and reported exactly as `--dry-run`
 //! reports it ("would free ..."). The deletions plain `--prune` has always
@@ -957,8 +959,34 @@ fn prune(worktrees: &Worktrees, args: &ArgMatches) -> Result<(), Failure> {
             .deep_prune(&found, dry_run, &mut std::io::stdout().lock())
             .map_err(fail)?;
         print_quarantine_outcomes(worktrees, preview_caches)?;
+        prune_failed_start_evidence(worktrees, args, preview_caches)?;
     }
     Ok(())
+}
+
+/// `--deep`'s 30-day limit on failed-to-start evidence. A breaker entry can
+/// name one of these files, so none is removed when the breaker state cannot
+/// be read.
+fn prune_failed_start_evidence(
+    worktrees: &Worktrees,
+    args: &ArgMatches,
+    dry_run: bool,
+) -> Result<(), Failure> {
+    let breakers = resolve_config_path(args.get_one::<String>("config").map(String::as_str))
+        .map_err(|error| error.to_string())
+        .and_then(|(config, _)| {
+            mv_state::breaker_store::load(&state_dir_from_config(&config))
+                .map_err(|error| error.to_string())
+        });
+    match breakers {
+        Ok(breakers) => worktrees
+            .prune_failed_start_evidence(&breakers, dry_run, &mut std::io::stdout().lock())
+            .map_err(fail),
+        Err(error) => {
+            println!("  deep kept failed-to-start evidence — {error}");
+            Ok(())
+        }
+    }
 }
 
 /// `QuarantineReason`'s own report text, printed next to each
