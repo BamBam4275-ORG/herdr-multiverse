@@ -33,12 +33,13 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mv_core::lock::LockGuard;
 use toml_edit::{DocumentMut, Item, Table, TableLike};
 
 use crate::codex_trust::{lock_trust_store, remove_lane_entry, trusted_paths, TrustStore};
+use crate::runner::lane_trust::{LaneEntry, LaneRecords, Vendor};
 
 /// Everything that can go wrong persisting Grok folder trust.
 #[derive(Debug, thiserror::Error)]
@@ -81,114 +82,159 @@ const STORE_FILENAME: &str = "trusted_folders.toml";
 /// `trusted_folders.toml.lock` first, then the canonical `<target>.lock`
 /// sidecar, so aliases serialize and both possible Grok lock paths are held.
 ///
-/// Returns whether either path had no entry before and was given one, so a
-/// caller can take back only what it added.
+/// `records` and the returned lane entry are as for
+/// [`crate::codex_trust::ensure_codex_trusted`].
 pub fn ensure_grok_trusted(
     grok_home: &Path,
     worktree: &Path,
     project_root: &Path,
-) -> Result<bool, GrokTrustError> {
+    records: Option<&LaneRecords>,
+) -> Result<Option<LaneEntry>, GrokTrustError> {
     fs::create_dir_all(grok_home)?;
     let store = TrustStore::resolve(grok_home, STORE_FILENAME)?;
     let store_path = &store.path;
-    let _guards = lock_store(grok_home, store_path)?;
+    let _guards = lock_store(grok_home, store_path, mv_core::lock::LOCK_ACQUIRE_TIMEOUT)?;
 
     let paths = trusted_paths(project_root, worktree)?;
 
-    let (text, mode) = store.read()?;
-    let mut doc: DocumentMut = text.parse().map_err(|source| GrokTrustError::Parse {
-        path: store_path.clone(),
-        source,
-    })?;
+    store.update(|text| {
+        let mut doc: DocumentMut = text.parse().map_err(|source| GrokTrustError::Parse {
+            path: store_path.clone(),
+            source,
+        })?;
 
-    let folders = doc
-        .entry("folders")
-        .or_insert_with(|| {
-            let mut table = Table::new();
-            table.set_implicit(true);
-            Item::Table(table)
-        })
-        .as_table_like_mut()
-        .ok_or_else(|| GrokTrustError::NotATable(store_path.clone()))?;
+        let folders = doc
+            .entry("folders")
+            .or_insert_with(|| {
+                let mut table = Table::new();
+                table.set_implicit(true);
+                Item::Table(table)
+            })
+            .as_table_like_mut()
+            .ok_or_else(|| GrokTrustError::NotATable(store_path.clone()))?;
 
-    let decided_at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs());
-    let decided_at = i64::try_from(decided_at).unwrap_or(i64::MAX);
-    let mut changed = false;
-    let mut created = false;
-    for path in &paths {
-        let key = path.to_string_lossy().into_owned();
-        match folders.get_mut(&key) {
-            Some(item) => {
-                let folder = item
-                    .as_table_like_mut()
-                    .ok_or_else(|| GrokTrustError::NotATable(store_path.clone()))?;
-                match folder.get("trusted") {
-                    Some(value) if value.as_bool() == Some(true) => {}
-                    Some(_) => {
-                        return Err(GrokTrustError::ExplicitlyUntrusted { path: path.clone() })
-                    }
-                    None => {
-                        folder.insert("trusted", Item::Value(true.into()));
-                        if folder.get("decided_at").is_none() {
-                            folder.insert("decided_at", Item::Value(decided_at.into()));
+        let decided_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        let decided_at = i64::try_from(decided_at).unwrap_or(i64::MAX);
+        let mut changed = false;
+        let mut lane_entry = None;
+        for path in &paths {
+            let key = path.to_string_lossy().into_owned();
+            let records = records.filter(|records| records.lane() == path);
+            match folders.get_mut(&key) {
+                Some(item) => {
+                    let folder = item
+                        .as_table_like_mut()
+                        .ok_or_else(|| GrokTrustError::NotATable(store_path.clone()))?;
+                    match folder.get("trusted") {
+                        Some(value) if value.as_bool() == Some(true) => {
+                            lane_entry = records
+                                .and_then(|records| records.known(Vendor::Grok, store_path))
+                                .filter(|entry| is_recorded_trust(folder, entry));
                         }
-                        changed = true;
+                        Some(_) => {
+                            return Err(GrokTrustError::ExplicitlyUntrusted { path: path.clone() })
+                        }
+                        None => {
+                            folder.insert("trusted", Item::Value(true.into()));
+                            if folder.get("decided_at").is_none() {
+                                folder.insert("decided_at", Item::Value(decided_at.into()));
+                            }
+                            changed = true;
+                        }
                     }
                 }
-            }
-            None => {
-                let mut table = Table::new();
-                table.insert("trusted", Item::Value(true.into()));
-                table.insert("decided_at", Item::Value(decided_at.into()));
-                folders.insert(&key, Item::Table(table));
-                changed = true;
-                created = true;
+                None => {
+                    if let Some(records) = records {
+                        let entry = LaneEntry {
+                            vendor: Vendor::Grok,
+                            config_dir: fs::canonicalize(grok_home)?,
+                            store: store_path.clone(),
+                            lane: path.clone(),
+                            decided_at: Some(decided_at),
+                        };
+                        records.add(&entry)?;
+                        lane_entry = Some(entry);
+                    }
+                    let mut table = Table::new();
+                    table.insert("trusted", Item::Value(true.into()));
+                    table.insert("decided_at", Item::Value(decided_at.into()));
+                    folders.insert(&key, Item::Table(table));
+                    changed = true;
+                }
             }
         }
-    }
 
-    if !changed {
-        return Ok(false);
-    }
+        if !changed {
+            return Ok((None, lane_entry));
+        }
 
-    mv_core::atomic::write_atomic_with_mode(store_path, doc.to_string().as_bytes(), mode)?;
-    Ok(created)
+        Ok((Some(doc.to_string().into_bytes()), lane_entry))
+    })
 }
 
-/// Remove the entry [`ensure_grok_trusted`] added for `lane`, a canonical
-/// path whose worktree this dispatch created and is now taking back.
-pub(crate) fn forget_grok_lane(grok_home: &Path, lane: &Path) -> Result<(), GrokTrustError> {
-    let store = TrustStore::resolve(grok_home, STORE_FILENAME)?;
-    let store_path = &store.path;
-    let _guards = lock_store(grok_home, store_path)?;
-    let (text, mode) = store.read()?;
-    let mut doc: DocumentMut = text.parse().map_err(|source| GrokTrustError::Parse {
-        path: store_path.clone(),
-        source,
-    })?;
-    let ours = |entry: &dyn TableLike| {
-        entry.len() == 2
-            && entry.contains_key("decided_at")
-            && entry.get("trusted").and_then(Item::as_bool) == Some(true)
+/// Whether a folder's table is exactly what [`ensure_grok_trusted`] wrote for
+/// `entry`. Another `decided_at` is a later decision, Grok's or a human's.
+fn is_recorded_trust(folder: &dyn TableLike, entry: &LaneEntry) -> bool {
+    folder.len() == 2
+        && folder.get("trusted").and_then(Item::as_bool) == Some(true)
+        && entry.decided_at.is_some()
+        && folder.get("decided_at").and_then(Item::as_integer) == entry.decided_at
+}
+
+/// The Grok counterpart of [`crate::codex_trust::remove_codex_lane`].
+pub(crate) fn remove_grok_lane(
+    records: &LaneRecords,
+    entry: &LaneEntry,
+    wait: Option<Duration>,
+) -> Result<bool, GrokTrustError> {
+    let Some(store) = TrustStore::recorded(entry, STORE_FILENAME)? else {
+        if wait.is_some() {
+            records.remove(entry)?;
+        }
+        return Ok(false);
     };
-    if remove_lane_entry(&mut doc, "folders", lane, ours) {
-        mv_core::atomic::write_atomic_with_mode(store_path, doc.to_string().as_bytes(), mode)?;
+    let store_path = &store.path;
+    let _guards = wait
+        .map(|wait| lock_store(&entry.config_dir, store_path, wait))
+        .transpose()?;
+    // Read again under the lock: it holds the `decided_at` to look for.
+    let Some(entry) = records.read(Vendor::Grok, store_path)? else {
+        return Ok(false);
+    };
+    let removed = store.update(|text| -> Result<_, GrokTrustError> {
+        let mut doc: DocumentMut = text.parse().map_err(|source| GrokTrustError::Parse {
+            path: store_path.clone(),
+            source,
+        })?;
+        let removed = remove_lane_entry(&mut doc, "folders", &entry.lane, |folder| {
+            is_recorded_trust(folder, &entry)
+        });
+        let bytes = (wait.is_some() && removed).then(|| doc.to_string().into_bytes());
+        Ok((bytes, removed))
+    })?;
+    if wait.is_some() {
+        records.remove(&entry)?;
     }
-    Ok(())
+    Ok(removed)
 }
 
 /// Always lock the seat path first, then the canonical target. This excludes
 /// Grok whether it locks the seat path or resolves the link, while aliases
 /// across seats serialize on the target lock.
-fn lock_store(grok_home: &Path, store_path: &Path) -> Result<[LockGuard; 2], GrokTrustError> {
+/// `wait` bounds each of the two.
+fn lock_store(
+    grok_home: &Path,
+    store_path: &Path,
+    wait: Duration,
+) -> Result<[LockGuard; 2], GrokTrustError> {
     let mut lock_path = store_path.as_os_str().to_os_string();
     lock_path.push(".lock");
     let lock_path = PathBuf::from(lock_path);
     let seat_lock_path = fs::canonicalize(grok_home)?.join("trusted_folders.toml.lock");
-    let seat = lock_trust_store(&seat_lock_path, "grok-trust")?;
-    let target = lock_trust_store(&lock_path, "grok-trust")?;
+    let seat = lock_trust_store(&seat_lock_path, "grok-trust", wait)?;
+    let target = lock_trust_store(&lock_path, "grok-trust", wait)?;
     Ok([target, seat])
 }
 
@@ -221,7 +267,7 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         let lane = tempfile::tempdir().unwrap();
 
-        ensure_grok_trusted(home.path(), lane.path(), project.path()).unwrap();
+        ensure_grok_trusted(home.path(), lane.path(), project.path(), None).unwrap();
 
         let (rendered, doc) = folders(home.path());
         assert!(rendered.starts_with(&format!(
@@ -246,7 +292,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
 
-        ensure_grok_trusted(home.path(), project.path(), project.path()).unwrap();
+        ensure_grok_trusted(home.path(), project.path(), project.path(), None).unwrap();
 
         let (rendered, _) = folders(home.path());
         let resolved = fs::canonicalize(project.path()).unwrap();
@@ -264,27 +310,49 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         let lane = tempfile::tempdir().unwrap();
 
-        ensure_grok_trusted(home.path(), lane.path(), project.path()).unwrap();
+        ensure_grok_trusted(home.path(), lane.path(), project.path(), None).unwrap();
         let first = fs::read(home.path().join(STORE_FILENAME)).unwrap();
-        ensure_grok_trusted(home.path(), lane.path(), project.path()).unwrap();
+        ensure_grok_trusted(home.path(), lane.path(), project.path(), None).unwrap();
         let second = fs::read(home.path().join(STORE_FILENAME)).unwrap();
 
         assert_eq!(first, second);
     }
 
+    /// Card `20261229-b-fce3b7`. Revert: ignore `decided_at` and a later
+    /// decision goes with the lane.
     #[test]
-    fn forgetting_a_lane_keeps_the_project_roots_entry() {
+    fn a_removed_lane_loses_only_the_entry_recorded_for_it() {
         let home = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
         let lane = tempfile::tempdir().unwrap();
         let lane = fs::canonicalize(lane.path()).unwrap();
-        ensure_grok_trusted(home.path(), project.path(), project.path()).unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let state = fs::canonicalize(state.path()).unwrap();
+        let records = LaneRecords::for_test(&state, &lane);
+        let trust = || {
+            ensure_grok_trusted(home.path(), &lane, project.path(), Some(&records))
+                .unwrap()
+                .unwrap()
+        };
+        let remove = |entry: &LaneEntry| {
+            remove_grok_lane(&records, entry, Some(Duration::from_secs(30))).unwrap()
+        };
+        ensure_grok_trusted(home.path(), project.path(), project.path(), None).unwrap();
         let (before, _) = folders(home.path());
 
-        ensure_grok_trusted(home.path(), &lane, project.path()).unwrap();
+        let entry = trust();
         assert_ne!(folders(home.path()).0, before);
-        forget_grok_lane(home.path(), &lane).unwrap();
+        assert!(remove(&entry));
         assert_eq!(folders(home.path()).0, before);
+
+        let entry = trust();
+        let edited = folders(home.path()).0.replace(
+            &format!("decided_at = {}", entry.decided_at.unwrap()),
+            "decided_at = 1",
+        );
+        fs::write(home.path().join(STORE_FILENAME), &edited).unwrap();
+        assert!(!remove(&entry));
+        assert_eq!(folders(home.path()).0, edited);
     }
 
     #[test]
@@ -292,7 +360,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
 
-        ensure_grok_trusted(home.path(), project.path(), project.path()).unwrap();
+        ensure_grok_trusted(home.path(), project.path(), project.path(), None).unwrap();
 
         let (_, doc) = folders(home.path());
         assert_eq!(doc["folders"].as_table().unwrap().len(), 1);
@@ -311,7 +379,8 @@ mod tests {
         )
         .unwrap();
 
-        let err = ensure_grok_trusted(home.path(), project.path(), project.path()).unwrap_err();
+        let err =
+            ensure_grok_trusted(home.path(), project.path(), project.path(), None).unwrap_err();
         assert!(matches!(err, GrokTrustError::ExplicitlyUntrusted { .. }));
         let (rendered, _) = folders(home.path());
         assert!(rendered.contains("trusted = false"));
@@ -323,7 +392,7 @@ mod tests {
         let grok_home = home.path().join("nested").join("grok-home");
         let project = tempfile::tempdir().unwrap();
 
-        ensure_grok_trusted(&grok_home, project.path(), project.path()).unwrap();
+        ensure_grok_trusted(&grok_home, project.path(), project.path(), None).unwrap();
 
         assert!(grok_home.join(STORE_FILENAME).exists());
     }
@@ -348,7 +417,7 @@ mod tests {
         let project = mv_core::test_support::private_tempdir();
         let lane = mv_core::test_support::private_tempdir();
 
-        ensure_grok_trusted(&home, lane.path(), project.path()).unwrap();
+        ensure_grok_trusted(&home, lane.path(), project.path(), None).unwrap();
 
         assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
         assert_eq!(fs::read_link(&link).unwrap(), destination);
@@ -400,7 +469,7 @@ mod tests {
         let (send, receive) = mpsc::channel();
         let worker = std::thread::spawn(move || {
             let project_path = fs::canonicalize(project.path()).unwrap();
-            let result = ensure_grok_trusted(&home_path, &project_path, &project_path);
+            let result = ensure_grok_trusted(&home_path, &project_path, &project_path, None);
             send.send(result).ok();
         });
 
@@ -440,7 +509,7 @@ mod tests {
         let project = mv_core::test_support::private_tempdir();
         let project_path = fs::canonicalize(project.path()).unwrap();
 
-        ensure_grok_trusted(&home, &project_path, &project_path).unwrap();
+        ensure_grok_trusted(&home, &project_path, &project_path, None).unwrap();
 
         assert_eq!(fs::metadata(&target).unwrap().mode() & 0o7777, 0o644);
         assert_eq!(fs::read_link(&link).unwrap(), target);
@@ -479,8 +548,8 @@ mod tests {
             let (send, receive) = mpsc::channel();
             let worker_home = home.clone();
             let worker = std::thread::spawn(move || {
-                let error =
-                    ensure_grok_trusted(&worker_home, project.path(), project.path()).unwrap_err();
+                let error = ensure_grok_trusted(&worker_home, project.path(), project.path(), None)
+                    .unwrap_err();
                 send.send(error.to_string()).ok();
             });
 
@@ -548,7 +617,7 @@ mod tests {
         fs::set_permissions(&store, fs::Permissions::from_mode(0o644)).unwrap();
         let project = mv_core::test_support::private_tempdir();
 
-        ensure_grok_trusted(home.path(), project.path(), project.path()).unwrap();
+        ensure_grok_trusted(home.path(), project.path(), project.path(), None).unwrap();
 
         assert_eq!(fs::metadata(&store).unwrap().mode() & 0o777, 0o600);
         assert!(fs::read_to_string(&store).unwrap().starts_with("# kept\n"));
@@ -563,7 +632,8 @@ mod tests {
         std::os::unix::fs::symlink(destination, &link).unwrap();
         let project = mv_core::test_support::private_tempdir();
 
-        let error = ensure_grok_trusted(root.path(), project.path(), project.path()).unwrap_err();
+        let error =
+            ensure_grok_trusted(root.path(), project.path(), project.path(), None).unwrap_err();
 
         let message = error.to_string();
         assert!(message.contains("cannot resolve symlink"), "{message}");
@@ -593,7 +663,7 @@ mod tests {
         );
         let project = mv_core::test_support::private_tempdir();
 
-        ensure_grok_trusted(&home, project.path(), project.path()).unwrap();
+        ensure_grok_trusted(&home, project.path(), project.path(), None).unwrap();
 
         assert_eq!(fs::read_link(&link).unwrap(), target);
         let rendered = fs::read_to_string(&target).unwrap();
@@ -657,7 +727,7 @@ mod tests {
             let (done_send, done_receive) = mpsc::channel();
             let worker_home = home.clone();
             let worker = std::thread::spawn(move || {
-                let result = ensure_grok_trusted(&worker_home, &project_path, &project_path);
+                let result = ensure_grok_trusted(&worker_home, &project_path, &project_path, None);
                 done_send.send(result).ok();
             });
 

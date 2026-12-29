@@ -280,7 +280,7 @@ binding — see each one's own module doc for the complete list.
 | `review-policy` | Effective review policy | Real |
 | `sweep` | Inspect and maintain fleet state | Real (`sweep` and `sweep --tick` expire due operator lane grants once per pass even during a halt; non-dry-run, non-read-only `sweep --tick` refreshes `<state>/status/status.json` with `trigger: "tick"`, including during a halt) |
 | `timer` | `install` / `uninstall` / `status` for the opt-in host `sweep --tick` and optional `status --write` timers | Real, Rust-only: manages launchd or `systemd --user` periodic units outside any Nexus (`install` takes `--interval-minutes N` from 1–1440, default 60, for `sweep --tick`, optional `--status-interval-seconds N` from 10–3600 adding a second unit `multiverse.status-write` / `multiverse-status-write.{service,timer}` with `AccuracySec=1s` and `UnsetEnvironment=MULTIVERSE_READ_ONLY` running `status --write --trigger timer --interval-seconds N`, and `--dry-run`; without `systemd --user`, prints crontab lines requiring a multiple of 60 for the status job; `uninstall` takes `--dry-run` and removes both units, refusing unmarked files; `status` reports both units and `<state>/status/status.json`'s last write before `backup tick: needed\|not needed`) |
-| `notify` | Queue or flush operator notifications | Real |
+| `notify` | Queue, flush or check operator notifications | Real; `--check` and the send log are Rust-only |
 | `inspect` | Inspect project context | Real |
 | `result` | Read a task result | Real |
 | `activity` | `send` / `reply` / `close` / `show` / `broadcast` / `nudge` / `inbox` / `update` | Real for all eight: `nudge` types Python's exact `NUDGE_PROMPT` into each permitted recipient's live Nexus pane and confirms it landed through the same `FleetState::orchestrator_agent` / `deliver_prompt_to` pair `start --reseed` uses. Before typing, `nudge_one` `agent read`s and runs `dialog_or_menu_reason`; a parked dialog is never sent keystrokes, an already-working agent is prompted once and reported unverifiable, and the summary is the reached/unconfirmed/unverifiable/unreached/skipped split (`commands::activity`'s own module doc) |
@@ -390,7 +390,25 @@ included, counts against the fleet cap of 20 sends an hour, urgent or not. A
 record over the cap stays queued, in order, for a later flush and prints
 `queued`. A record whose original send attempt is still inside the hour is
 already counted and is not counted again. A summary that cannot be delivered
-leaves its records in the outbox and out of the digest file.
+leaves its records in the outbox and out of the digest file. A flush stops at
+the first failure the next alert would meet too: 429, 401/403, a server error,
+a timeout, no network, or no `curl`. The records it did not try stay queued.
+
+`sweep --tick` runs the same flush by itself, at most five pushes per tick with
+the summary counted as one, and prints `notify queue:` lines. It runs during a
+halt, but not under `--dry-run` or `MULTIVERSE_READ_ONLY=1`, and does nothing
+when no topic is configured or the queue is empty.
+
+`notify` prints `sent id=<id> time=<time> status=<status>` only when the server
+answered 2xx with a message id. A 2xx without a readable id prints
+`accepted, no id` and is not queued, because it would arrive twice. "Sent" is
+proof that the ntfy server took the alert, not that a phone showed it. Each
+accepted send adds a line with `project`, `title`, `id`, `time` and `status` to
+`<state_dir>/notify-sent.jsonl` (`0600`, newest 200 lines), never the topic,
+token or body. The direct push of `activity send --ask` is not in that log. A
+failed push is queued and stderr names the reason. `notify --check` sends and
+writes nothing: it lists the messages the server holds for the topic and the
+number left today. All of these exit 0 when the server cannot be reached.
 
 | File | Missing | Damaged or unreadable | Non-regular (symlink or directory) | Decision readers | Display | Exit code | Recovery text |
 |---|---|---|---|---|---|---|---|
@@ -426,9 +444,9 @@ leaves its records in the outbox and out of the digest file.
 [fleet-status]: ../crates/mv-cli/src/commands/status.rs#L687
 [telemetry-read]: ../crates/mv-state/src/queue_store.rs#L403
 [queue-display]: ../crates/mv-cli/src/commands/queue.rs#L31
-[outbox-read]: ../crates/mv-state/src/notify.rs#L549
-[outbox-claims]: ../crates/mv-state/src/notify.rs#L1477
-[notify-cli]: ../crates/mv-cli/src/commands/notify.rs#L344
+[outbox-read]: ../crates/mv-state/src/notify.rs#L574
+[outbox-claims]: ../crates/mv-state/src/notify.rs#L1502
+[notify-cli]: ../crates/mv-cli/src/commands/notify.rs#L803
 [heavy-read]: ../crates/mv-state/src/heavy_store.rs#L1063
 [heavy-format]: ../crates/mv-state/src/heavy_store.rs#L1529
 [heavy-display]: ../crates/mv-cli/src/commands/heavy.rs#L259
@@ -442,12 +460,12 @@ leaves its records in the outbox and out of the digest file.
 [check-stores]: ../crates/mv-cli/src/commands/check.rs#L1617
 [prep-stores]: ../crates/mv-cli/src/commands/lifecycle.rs#L1353
 [seat-status]: ../crates/mv-cli/src/commands/status.rs#L1331
-[sweep-stores]: ../crates/mv-cli/src/commands/sweep.rs#L3589
+[sweep-stores]: ../crates/mv-cli/src/commands/sweep.rs#L3641
 [passdown-read]: ../crates/mv-engine/src/nexus_seed.rs#L247
 [passdown-lifecycle]: ../crates/mv-cli/src/commands/lifecycle.rs#L939
 [passdown-status]: ../crates/mv-cli/src/commands/status.rs#L1596
-[quota-read]: ../crates/mv-cli/src/commands/sweep.rs#L2058
-[quota-decisions]: ../crates/mv-cli/src/commands/sweep.rs#L2442
+[quota-read]: ../crates/mv-cli/src/commands/sweep.rs#L2110
+[quota-decisions]: ../crates/mv-cli/src/commands/sweep.rs#L2494
 [ticket-format]: ../crates/mv-state/src/queue_store.rs#L86
 [ticket-read]: ../crates/mv-state/src/queue_store.rs#L556
 [queue-board]: ../crates/mv-cli/src/commands/board_data.rs#L2707
@@ -597,6 +615,22 @@ removed lane's fleet-state guard directory; unsafe cleanup paths are refused
 and prune reports a warning without failing. See
 [configuration](configuration.md#lane-service-manager-guard) for allow lists
 and limits.
+
+## Lane trust records
+
+`mv-engine::runner::lane_trust` records each folder-trust entry that dispatch
+adds for a lane in a Codex, Grok or Antigravity store, below
+`<fleet-state>/lane-trust/<project-key>/tasks/<lane>/`. The vendor's store
+cannot say who added an entry, and only a recorded one is ever removed. The
+record is written before the entry and removed after it, so a process killed
+at any point leaves no entry without a record. Both changes happen under the
+vendor store's own lock, which also guards the record, so there is no
+separate lock to wait for under `dispatch.lock`.
+
+`worktrees --prune` removes the entries of lanes whose worktree is gone. It
+holds the project lock while it looks at each lane, because lanes are created
+under it, and it never waits for a vendor store's lock while holding it. See
+[configuration](configuration.md#removal-with-the-lane) for what is kept.
 
 ## Design decisions we rejected
 

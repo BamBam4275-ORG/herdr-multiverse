@@ -276,9 +276,53 @@ pub fn resolve_config_path_from_env(cli_override: Option<&Path>) -> io::Result<P
     Ok(resolve_config_path(&chosen, &cwd))
 }
 
+/// The config directory Herdr gives this plugin by default, as printed by
+/// `herdr plugin config-dir multiverse`.
+fn default_plugin_config_dir(home: &Path) -> PathBuf {
+    home.join(".config/herdr/plugins/config/multiverse")
+}
+
+/// The Herdr plugin's own config file and state directory, which belong
+/// together: see [`plugin_paths_from_env`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginPaths {
+    /// `config.toml` in the plugin config directory. It may not exist.
+    pub config: PathBuf,
+    /// The plugin state directory. It may not exist.
+    pub state_dir: PathBuf,
+}
+
+/// The plugin's paths, for a caller that never opens the config and so would
+/// use the old default folder without noticing that its `config.toml` is gone
+/// (`notify`, card `20261229-b-c7d521`). `None` unless there is no
+/// `cli_override` and no `$MULTIVERSE_CONFIG`, the default config file is
+/// missing, and the default plugin config directory exists.
+/// `$MULTIVERSE_STATE_DIR` still wins for the state directory.
+pub fn plugin_paths_from_env(cli_override: Option<&Path>) -> Option<PluginPaths> {
+    if cli_override.is_some() || std::env::var_os("MULTIVERSE_CONFIG").is_some() {
+        return None;
+    }
+    let mut paths = plugin_paths(&home_dir_from_env())?;
+    if std::env::var_os("MULTIVERSE_STATE_DIR").is_some() {
+        paths.state_dir = config_state_dir_from_env(&paths.config);
+    }
+    Some(paths)
+}
+
+fn plugin_paths(home: &Path) -> Option<PluginPaths> {
+    let config_dir = default_plugin_config_dir(home);
+    if default_config_path(home).is_file() || !config_dir.is_dir() {
+        return None;
+    }
+    Some(PluginPaths {
+        config: config_dir.join("config.toml"),
+        state_dir: home.join(".local/state/herdr/plugins/multiverse"),
+    })
+}
+
 fn check_default_config_fallback(home: &Path) -> io::Result<()> {
     let legacy = default_config_path(home);
-    let plugin_dir = home.join(".config/herdr/plugins/config/multiverse");
+    let plugin_dir = default_plugin_config_dir(home);
     if legacy.is_file() && plugin_dir.is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -2960,6 +3004,11 @@ pub struct Config {
     /// what `config.toml` says, without its unread overrides, so nothing may
     /// be dispatched on them — see [`Config::blocked_project_refusal`].
     pub blocked_projects: BTreeMap<String, BlockedRoster>,
+    /// The `config.toml` chains a project's own `.multiverse/roster.toml`
+    /// replaced, keyed by project name. A role `config.toml` gives no chain,
+    /// or an empty one, is absent. For diagnosis only: dispatch reads
+    /// [`Project::chains`]. See [`crate::roster::vendors_outside_fleet_chain`].
+    pub replaced_chains: BTreeMap<String, BTreeMap<Role, Vec<String>>>,
     /// `projects`' keys in the order `[projects.<name>]` tables were
     /// declared in `config.toml`, not `projects`' own alphabetical
     /// `BTreeMap` order. Python iterates `config.projects` in
@@ -3300,6 +3349,7 @@ pub fn load_config_str(content: &str, path: &Path) -> Result<Config, ConfigError
         roles,
         projects,
         blocked_projects: BTreeMap::new(),
+        replaced_chains: BTreeMap::new(),
         project_order,
         lane_env_files,
         lend_interactive_to_workers,
@@ -3410,12 +3460,22 @@ fn merge_project_rosters(config: &mut Config) -> Result<(), ConfigError> {
         let roster_path = Path::new(&raw).join(".multiverse").join("roster.toml");
         match crate::roster::load_project_roster(&roster_path, config, &name)? {
             ProjectRoster::Absent => {}
-            ProjectRoster::Loaded(roster) => config
-                .projects
-                .get_mut(&name)
-                .expect("name was just read from this map's own keys")
-                .chains
-                .extend(roster.chains),
+            ProjectRoster::Loaded(roster) => {
+                let chains = &mut config
+                    .projects
+                    .get_mut(&name)
+                    .expect("name was just read from this map's own keys")
+                    .chains;
+                let mut replaced = BTreeMap::new();
+                for (role, chain) in roster.chains {
+                    if let Some(fleet) = chains.insert(role, chain).filter(|c| !c.is_empty()) {
+                        replaced.insert(role, fleet);
+                    }
+                }
+                if !replaced.is_empty() {
+                    config.replaced_chains.insert(name, replaced);
+                }
+            }
             ProjectRoster::Blocked(blocked) => {
                 config.blocked_projects.insert(name, blocked);
             }
@@ -4314,6 +4374,30 @@ scale = "percent"
 
         fs::remove_file(&legacy).unwrap();
         check_default_config_fallback(home.path()).unwrap();
+    }
+
+    /// Card `20261229-b-c7d521`: the old folder without its `config.toml`
+    /// gives way to the plugin's config and state together.
+    #[test]
+    fn plugin_paths_replace_only_a_missing_default_config() {
+        let home = tempdir().unwrap();
+        let legacy = default_config_path(home.path());
+        assert_eq!(plugin_paths(home.path()), None);
+
+        let plugin_dir = home.path().join(".config/herdr/plugins/config/multiverse");
+        fs::create_dir_all(&plugin_dir).unwrap();
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        fs::write(legacy.with_file_name("config.toml.legacy-1"), "old").unwrap();
+        assert_eq!(
+            plugin_paths(home.path()),
+            Some(PluginPaths {
+                config: plugin_dir.join("config.toml"),
+                state_dir: home.path().join(".local/state/herdr/plugins/multiverse"),
+            })
+        );
+
+        fs::write(&legacy, "legacy config").unwrap();
+        assert_eq!(plugin_paths(home.path()), None);
     }
 
     #[test]
@@ -6308,6 +6392,40 @@ config_dir = "<<PLACEHOLDER: x>>"
             config.projects["alpha"].chains[&Role::Scout],
             ["codex-seat"]
         );
+    }
+
+    #[test]
+    fn a_roster_vendor_the_fleet_chain_leaves_out_is_found() {
+        let found = |alpha: &str| {
+            let mut config = load_two_rosters(alpha, "[chains]\n").unwrap();
+            // A second Codex seat, whose `vendor` defaults to its own name.
+            let mut second = config.accounts["codex-seat"].clone();
+            second.name = "codex-two".to_owned();
+            second.vendor = "codex-two".to_owned();
+            config.accounts.insert("codex-two".to_owned(), second);
+            let alpha = config.projects.get_mut("alpha").unwrap();
+            let scout = alpha.chains.get_mut(&Role::Scout).unwrap();
+            scout.push("codex-two".to_owned());
+            crate::roster::vendors_outside_fleet_chain(&config)
+        };
+        assert_eq!(
+            found("[chains]\nscout = [\"codex-seat\", \"grok-seat\"]\n"),
+            [crate::roster::VendorOutsideFleetChain {
+                project: "alpha".to_owned(),
+                role: Role::Scout,
+                vendor: "grok".to_owned(),
+                seats: vec!["grok-seat".to_owned()],
+            }]
+        );
+        // The fleet's own vendor, a role `config.toml` gives no chain, and a
+        // roster with no chain of its own.
+        for alpha in [
+            "[chains]\nscout = [\"codex-seat\"]\n",
+            "[chains]\ncritic = [\"grok-seat\"]\n",
+            "[chains]\n",
+        ] {
+            assert!(found(alpha).is_empty(), "{alpha}");
+        }
     }
 
     /// A retired key used to short-circuit the roster parse, so an

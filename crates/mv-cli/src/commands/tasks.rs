@@ -368,6 +368,12 @@ fn classify(
                  `--reconcile` will not record a '{status}' its tree disagrees with. Commit or \
                  remove them, then `--reconcile`."
             )
+        } else if let Some(TasksReconcileSkip::UnreadableLane(detail)) = skip {
+            format!(
+                "status file says '{status}', but its lane could not be read ({detail}) — \
+                 `--reconcile` leaves it unrecorded until git can. Run `git status` in the lane \
+                 to see why, then `--reconcile`."
+            )
         } else if let Some(skip) = skip {
             // `Recorded`/`NoStatus`: this listing's own fold read the task
             // as unrecorded with a terminal status, but the write leg's
@@ -1785,7 +1791,19 @@ fn close_stranded_and_report(
     let apply = args.get_flag("yes");
     let mut observed = ObservedAgents::new(agents, live);
     let closures = mv_state::tasks::close_stranded(root, apply, &mut observed);
+    let unreadable = |closure: &mv_state::tasks::StrandedClosure| {
+        closure.state == mv_state::tasks::LANE_UNREADABLE
+    };
     for closure in &closures {
+        if unreadable(closure) {
+            println!(
+                "  left {} unrecorded (state={})\n      evidence: {}",
+                sanitize_field(&closure.task_id),
+                sanitize_field(closure.state),
+                sanitize_field(&closure.evidence)
+            );
+            continue;
+        }
         let verb = if closure.recorded {
             "closed"
         } else if !apply {
@@ -1801,7 +1819,7 @@ fn close_stranded_and_report(
             sanitize_field(&closure.evidence)
         );
     }
-    if !closures.is_empty() && !apply {
+    if !apply && !closures.iter().all(unreadable) {
         println!("  dry run: nothing was written. Add --yes to record these outcomes.");
     }
 }
@@ -5478,6 +5496,36 @@ mod tests {
             note.unwrap(),
             "status file says 'done' and its pane is gone (pane gone, status done) — \
              `--reconcile` records it."
+        );
+    }
+
+    /// Card `20261229-b-b74759`: a `done` lane `git` could not read says so,
+    /// and is not told to commit changes nobody saw. Revert: drop the
+    /// `UnreadableLane` arm in `classify`.
+    #[test]
+    fn an_unreadable_done_lane_note_says_it_could_not_be_read() {
+        let events = TaskEvents {
+            role: "builder".into(),
+            started_pane: Some("w1:p1".into()),
+            ..Default::default()
+        };
+        let skip = TasksReconcileSkip::UnreadableLane("git status could not be read".into());
+        let (state, _, flagged, note) = classify(
+            Some(&events),
+            Some(TaskStatus::Done),
+            None,
+            Some(&skip),
+            Some(&[]),
+        );
+        assert_eq!(state, "unrecorded");
+        assert!(flagged);
+        assert_eq!(
+            note.as_deref(),
+            Some(
+                "status file says 'done', but its lane could not be read (git status could not \
+                 be read) — `--reconcile` leaves it unrecorded until git can. Run `git status` \
+                 in the lane to see why, then `--reconcile`."
+            )
         );
     }
 

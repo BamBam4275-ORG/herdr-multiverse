@@ -29,6 +29,7 @@
 //! Reuses `crate::activity::support` for timestamp formatting/parsing and
 //! the atomic-write primitive rather than duplicating them.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
@@ -121,6 +122,12 @@ pub const DIGEST_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 /// Where [`flush`] keeps the records a delivered summary stood for, beside
 /// the outbox and in the same line format. Append-only and never trimmed.
 pub const DIGEST_LOG_FILENAME: &str = "notify-digested.jsonl";
+
+/// Where [`record_sent`] keeps the proof of each push the server accepted.
+pub const SEND_LOG_FILENAME: &str = "notify-sent.jsonl";
+
+/// [`SEND_LOG_FILENAME`] keeps this many lines, dropping the oldest first.
+pub const SEND_LOG_MAX_LINES: usize = 200;
 
 const HOURLY_WINDOW: Duration = Duration::from_secs(60 * 60);
 
@@ -1694,6 +1701,42 @@ fn suppressed_suffixed(
     suffixed
 }
 
+/// Add one push the server accepted to [`SEND_LOG_FILENAME`]: `project`,
+/// `title`, the server's message `id` (`null` when its reply had none),
+/// `time` and HTTP `status`. Never the topic, the token or the body.
+pub fn record_sent(
+    state_dir: &Path,
+    record: &QueuedNotification,
+    id: Option<&str>,
+    time: &str,
+    status: u16,
+) -> Result<(), NotifyError> {
+    let line = to_py_json_line(&serde_json::json!({
+        "id": id,
+        "project": redact_text(&record.project),
+        "status": status,
+        "time": time,
+        "title": redact_text(&record.title),
+    }));
+    let _guard = acquire_rate_lock(state_dir)?;
+    let path = state_dir.join(SEND_LOG_FILENAME);
+    let kept = match fs::read(&path) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
+    let mut lines: Vec<&str> = kept
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    lines.push(&line);
+    let start = lines.len().saturating_sub(SEND_LOG_MAX_LINES);
+    let mut text = lines[start..].join("\n");
+    text.push('\n');
+    support::atomic_write(&path, text.as_bytes(), 0o600)?;
+    Ok(())
+}
+
 /// Whether a replayed record is too old to send individually. An unparseable
 /// `queued_at` counts as old.
 fn is_digest_old(record: &QueuedNotification, now: OffsetDateTime) -> bool {
@@ -1849,6 +1892,50 @@ fn push_within_cap(
     })
 }
 
+/// What a transport made of one record [`flush_bounded`] gave it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Push {
+    /// The server took it.
+    Delivered,
+    /// Not delivered. The record is queued again and the replay goes on.
+    Failed,
+    /// Not delivered, for a reason the next record would meet too (a rate
+    /// limit, no network). The record is queued again and nothing more is
+    /// tried in this replay.
+    Stopped,
+}
+
+/// Whether a flush has anything to replay: a non-empty outbox, or a claim an
+/// earlier flush left. Reads only, so an idle sweep tick writes nothing.
+pub fn replay_pending(state_dir: &Path) -> bool {
+    const OUTBOX: &str = "notify-outbox.jsonl";
+    if fs::metadata(state_dir.join(OUTBOX)).is_ok_and(|outbox| outbox.len() > 0) {
+        return true;
+    }
+    let Ok(entries) = fs::read_dir(state_dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        name.starts_with(OUTBOX) && name.ends_with(".claimed")
+    })
+}
+
+/// [`flush_bounded`] with no limit on attempts and a transport that never
+/// asks it to stop.
+pub fn flush(
+    state_dir: &Path,
+    push: &mut impl FnMut(&QueuedNotification) -> bool,
+) -> Result<Vec<(QueuedNotification, SendResult)>, NotifyError> {
+    flush_bounded(state_dir, usize::MAX, &mut |record: &QueuedNotification| {
+        if push(record) {
+            Push::Delivered
+        } else {
+            Push::Failed
+        }
+    })
+}
+
 /// Claim and replay pending records through the same transport. A record
 /// that is not stale, not episode-unknown, and not blocked on the sweep's
 /// own lock already spent its dedup/rate credit when it first queued
@@ -1874,10 +1961,24 @@ fn push_within_cap(
 /// holds the episode-table lock is the same posture: requeue rather than
 /// read the still-readable old table (`notify.py:1103-1108`, card
 /// `20261103-b-906b57`).
-pub fn flush(
+///
+/// At most `max_attempts` pushes are tried, the summary included, and none
+/// after one that returned [`Push::Stopped`]. Every record not tried goes back
+/// to the outbox in order and is returned as `Queued` with `unreachable` false
+/// (card `20261229-b-d0ff99`).
+pub fn flush_bounded(
     state_dir: &Path,
-    push: &mut impl FnMut(&QueuedNotification) -> bool,
+    max_attempts: usize,
+    transport: &mut impl FnMut(&QueuedNotification) -> Push,
 ) -> Result<Vec<(QueuedNotification, SendResult)>, NotifyError> {
+    let attempts = Cell::new(0_usize);
+    let stopped = Cell::new(false);
+    let push = &mut |record: &QueuedNotification| {
+        attempts.set(attempts.get() + 1);
+        let pushed = transport(record);
+        stopped.set(pushed == Push::Stopped);
+        pushed == Push::Delivered
+    };
     let outbox = state_dir.join("notify-outbox.jsonl");
     // Reclaimed records are back in the outbox, so the claim below takes them.
     reclaim_stale_claims(&outbox, std::time::SystemTime::now())?;
@@ -1906,6 +2007,20 @@ pub fn flush(
         // genuinely outstanding.
         if let Some(path) = &claim {
             save_outbox(path, &fresh[idx..])?;
+        }
+        if stopped.get() || attempts.get() >= max_attempts {
+            let held: Vec<QueuedNotification> = fresh[idx..].iter().map(redact_record).collect();
+            requeue_held(&outbox, &held)?;
+            results.extend(held.into_iter().map(|record| {
+                (
+                    record,
+                    SendResult {
+                        outcome: Outcome::Queued,
+                        unreachable: false,
+                    },
+                )
+            }));
+            break;
         }
         // Critic finding critic-safety.md#6: redaction lives in `send`
         // (`notify.py:832-838`, ported above as `redact_record`), which
@@ -3075,6 +3190,119 @@ mod tests {
             &held[FLEET_HOURLY_CAP..],
             "the rest keep their order"
         );
+    }
+
+    /// Card `20261229-b-d0ff99`: a sweep tick empties the queue a few at a
+    /// time, the old records' one summary included, and keeps the rest in
+    /// order. Revert that fails it: drop the `max_attempts` check.
+    #[test]
+    fn a_bounded_flush_tries_a_few_and_keeps_the_rest_in_order() {
+        let dir = mv_core::test_support::private_tempdir();
+        let outbox = dir.path().join("notify-outbox.jsonl");
+        let mut records: Vec<QueuedNotification> = (0..4)
+            .map(|i| aged("demo-app", &format!("n{i}"), 2))
+            .collect();
+        records.push(aged("demo-app", "old-1", 30));
+        records.push(aged("demo-app", "old-2", 40));
+        save_outbox(&outbox, &records).unwrap();
+
+        let mut pushed = Vec::new();
+        let results = flush_bounded(dir.path(), 3, &mut |record: &QueuedNotification| {
+            pushed.push(record.title.clone());
+            Push::Delivered
+        })
+        .unwrap();
+
+        assert_eq!(
+            pushed,
+            ["2 older notices not sent individually", "n0", "n1"]
+        );
+        assert_eq!(titles(&load_outbox(&outbox).unwrap()), ["n2", "n3"]);
+        let held: Vec<&str> = results
+            .iter()
+            .filter(|(_, result)| result.outcome == Outcome::Queued && !result.unreachable)
+            .map(|(record, _)| record.title.as_str())
+            .collect();
+        assert_eq!(held, ["n2", "n3"]);
+    }
+
+    /// Card `20261229-b-d0ff99`: after a 429 or a network failure nothing
+    /// more is tried, whether a record or the summary met it. Revert that
+    /// fails it: ignore [`Push::Stopped`].
+    #[test]
+    fn a_stopped_flush_tries_nothing_more_and_loses_nothing() {
+        for hours in [2, 30] {
+            let dir = mv_core::test_support::private_tempdir();
+            let outbox = dir.path().join("notify-outbox.jsonl");
+            let records = [
+                aged("demo-app", "first", hours),
+                aged("demo-app", "second", 2),
+                aged("demo-app", "third", 2),
+            ];
+            save_outbox(&outbox, &records).unwrap();
+
+            let mut attempts = 0;
+            let results = flush_bounded(dir.path(), usize::MAX, &mut |_: &QueuedNotification| {
+                attempts += 1;
+                Push::Stopped
+            })
+            .unwrap();
+
+            assert_eq!(attempts, 1);
+            assert_eq!(results.len(), 3);
+            assert!(results[0].1.unreachable);
+            assert!(results[1..].iter().all(|(_, result)| !result.unreachable));
+            assert_eq!(load_outbox(&outbox).unwrap(), records);
+            assert!(!claim_path(&outbox, std::process::id()).exists());
+        }
+    }
+
+    /// Card `20261229-b-d0ff99`: the send log is bounded and holds no body.
+    /// Revert that fails it: keep every line, or serialize the whole record.
+    #[test]
+    fn the_send_log_is_bounded_and_never_holds_the_body() {
+        let dir = mv_core::test_support::private_tempdir();
+        let mut record = sample("demo-app", "disk low");
+        record.message = "the private body".to_string();
+        for i in 0..SEND_LOG_MAX_LINES + 3 {
+            let id = format!("id{i}");
+            let id = (i > 3).then_some(id.as_str());
+            record_sent(dir.path(), &record, id, "2026-12-29T21:00:00+00:00", 200).unwrap();
+        }
+        let text = fs::read_to_string(dir.path().join(SEND_LOG_FILENAME)).unwrap();
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), SEND_LOG_MAX_LINES);
+        assert_eq!(
+            lines[0],
+            serde_json::json!({
+                "id": null,
+                "project": "demo-app",
+                "status": 200,
+                "time": "2026-12-29T21:00:00+00:00",
+                "title": "disk low",
+            })
+        );
+        assert_eq!(
+            lines.last().unwrap()["id"],
+            format!("id{}", SEND_LOG_MAX_LINES + 2)
+        );
+        assert!(!text.contains("private body"));
+    }
+
+    #[test]
+    fn replay_is_pending_for_a_queued_record_or_a_left_claim_only() {
+        let dir = mv_core::test_support::private_tempdir();
+        let outbox = dir.path().join("notify-outbox.jsonl");
+        assert!(!replay_pending(&dir.path().join("absent")));
+        fs::write(&outbox, "").unwrap();
+        assert!(!replay_pending(dir.path()));
+        save_outbox(&outbox, &[sample("demo-app", "waiting")]).unwrap();
+        assert!(replay_pending(dir.path()));
+        fs::rename(&outbox, claim_path(&outbox, 4242)).unwrap();
+        assert!(replay_pending(dir.path()));
     }
 
     /// Holding a record back must not be what drops it, so a requeue is not

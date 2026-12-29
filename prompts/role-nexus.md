@@ -489,12 +489,14 @@ not create an open ask. Replies and remote closes still need the ordinary
 reverse-direction `[activity.pairs]` permission, and a reply to an already
 closed ask is refused rather than sent twice.
 
-`--ask` also tries, best-effort, to alert a human through the same channel
-these prompts already point you at for that (`multiverse notify`, never curl
-directly) — an open ask blocks someone. A missing notify hook or a failed
-push never costs the ask itself: the message is already sent by the time
-that attempt runs, so a warning just names what the notify attempt could
-not do, and the command still exits 0.
+An `activity send multiverse "..." --ask` also tries to alert the human
+through the shared notification sender. The notice says who asked and that
+an ask waits in the hub's mail; it never includes the question. Repeated
+asks from one project share a dedup key, and the normal notification caps,
+redaction and outbox apply. Asks between other projects use the mail nudge
+without a phone alert. A missing notify hook or failed push prints a warning;
+a held or queued alert is reported too. The ask has already landed, and
+notification problems leave the command's exit code at 0.
 
 Answer an ask you hold with `multiverse activity reply SEQ "..."`, not a
 plain `send` — `reply` is what carries `re=<seq>` and closes the ask the

@@ -1580,6 +1580,49 @@ fn close_stranded_leaves_a_live_idle_task_with_no_status_file_unrecorded() {
     );
 }
 
+/// Card `20261229-b-b74759`: `tasks --close-stranded` names an empty lane
+/// `git status` cannot read, says why, and records nothing for it, with
+/// `--yes` or without. Revert: record `abandoned-empty-lane` for it again.
+#[test]
+fn close_stranded_leaves_a_lane_git_cannot_read_unrecorded() {
+    let sandbox = Sandbox::new();
+    let task_id = "20261116-builder-aaaaaa";
+    let lane = mv_state::worktrees::Worktrees::new(&sandbox.project)
+        .unwrap()
+        .create(task_id, "HEAD")
+        .unwrap();
+    fs::write(lane.path.join(".git"), "gitdir: /nonexistent\n").unwrap();
+    let log = sandbox.project.join(".multiverse/routing.log");
+    fs::write(
+        &log,
+        format!(
+            "2026-11-16T00:00:00+00:00\tevent=dispatch\ttask={task_id}\t\
+             branch=multiverse/{task_id}\trole=builder\taccount=test-seat\n\
+             2026-11-16T00:00:01+00:00\tevent=started\ttask={task_id}\tpane=w99:p1\n"
+        ),
+    )
+    .unwrap();
+
+    for args in [
+        &["tasks", "--close-stranded"][..],
+        &["tasks", "--close-stranded", "--yes"],
+    ] {
+        let output = sandbox.cli(args);
+        assert_code(&output, 0);
+        let plain = stdout(&output);
+        assert!(
+            plain.contains(&format!(
+                "left {task_id} unrecorded (state=lane-unreadable)"
+            )),
+            "{plain}"
+        );
+        assert!(plain.contains("git status could not be read"), "{plain}");
+        assert!(!plain.contains("Add --yes to record"), "{plain}");
+        let log = fs::read_to_string(&log).unwrap();
+        assert!(!log.contains("event=result"), "{log}");
+    }
+}
+
 /// Card `20261118-b-fde912` step 1: `tasks --reconcile`'s orphan-pane line.
 /// A live Herdr agent is an orphan only when its dispatch-time name
 /// matches this project's own lane naming (`naming::agent_name`, the same
@@ -2094,26 +2137,49 @@ fn activity_send_delivers_despite_the_sender_s_own_unacked_mail() {
     assert!(log.contains("Ready for review"), "{log}");
 }
 
+// Reuse the recipient directory as the configured hub, keeping all paths
+// canonical through Sandbox and all commands on its isolated HOME/state.
+fn activity_recipient_is_hub(sandbox: &Sandbox) {
+    let path = sandbox.root.join("config/config.toml");
+    let config = fs::read_to_string(&path)
+        .unwrap()
+        .replace("[projects.recipient]", "[projects.multiverse]")
+        .replace("sandbox = [\"recipient\"]", "sandbox = [\"multiverse\"]")
+        .replace("recipient = [\"sandbox\"]", "multiverse = [\"sandbox\"]");
+    fs::write(&path, config).unwrap();
+    mv_config::load::load_config(&path).expect("valid isolated hub config");
+}
+
 /// Card `20261115-b-51cb75`: `send --ask` must still land the post when the
 /// notify hook (`curl`) cannot be found on `PATH` — a warning names what
 /// failed, the post is unaffected, and the command still exits 0.
 #[test]
 fn activity_send_ask_delivers_and_warns_when_the_notify_hook_binary_is_missing() {
     let sandbox = Sandbox::new();
+    activity_recipient_is_hub(&sandbox);
     fs::write(sandbox.root.join("config/ntfy-topic"), "ask-alerts\n").unwrap();
     let output = sandbox.cli_without_curl(&[
         "activity",
         "send",
-        "recipient",
+        "multiverse",
         "is anyone around to help?",
         "--ask",
     ]);
     assert_code(&output, 0);
     let body = stdout(&output);
-    assert!(body.contains("sent to recipient."), "{body}");
+    assert!(body.contains("sent to multiverse."), "{body}");
     assert!(body.to_lowercase().contains("notify hook"), "{body}");
     assert!(body.to_lowercase().contains("curl"), "{body}");
-    let log = fs::read_to_string(sandbox.recipient.join(".multiverse/routing.log")).unwrap();
+    assert!(body.contains("queued to outbox"), "{body}");
+    let queued =
+        mv_state::notify::load_outbox(&sandbox.root.join("runtime/notify-outbox.jsonl")).unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(
+        queued[0].message,
+        "sandbox has an ask waiting in the hub's mail."
+    );
+    assert!(!queued[0].message.contains("is anyone around to help?"));
+    let log = fs::read_to_string(sandbox.recipient.join(".multiverse/mail/routing.log")).unwrap();
     assert!(log.contains("is anyone around to help?"), "{log}");
     assert!(log.contains("ask=1"), "{log}");
 }
@@ -2124,17 +2190,110 @@ fn activity_send_ask_delivers_and_warns_when_the_notify_hook_binary_is_missing()
 #[test]
 fn activity_send_ask_prints_no_notify_warning_without_a_configured_topic() {
     let sandbox = Sandbox::new();
+    activity_recipient_is_hub(&sandbox);
     let output = sandbox.cli(&[
         "activity",
         "send",
-        "recipient",
+        "multiverse",
         "can you take a look?",
         "--ask",
     ]);
     assert_code(&output, 0);
     let body = stdout(&output);
-    assert!(body.contains("sent to recipient."), "{body}");
+    assert!(body.contains("sent to multiverse."), "{body}");
     assert!(!body.to_lowercase().contains("notify"), "{body}");
+    assert!(!sandbox.root.join("runtime/notify-state.json").exists());
+    assert!(!sandbox.root.join("runtime/notify-outbox.jsonl").exists());
+}
+
+#[test]
+fn activity_send_ask_between_projects_never_attempts_a_phone_alert() {
+    let sandbox = Sandbox::new();
+    fs::write(sandbox.root.join("config/ntfy-topic"), "ask-alerts\n").unwrap();
+    let output = sandbox.cli_without_curl(&[
+        "activity",
+        "send",
+        "recipient",
+        "please review the card",
+        "--ask",
+    ]);
+    assert_code(&output, 0);
+    assert_eq!(stdout(&output), "sent to recipient.\n");
+    assert!(stderr(&output).is_empty());
+    assert!(!sandbox.root.join("runtime/notify-state.json").exists());
+    assert!(!sandbox.root.join("runtime/notify-outbox.jsonl").exists());
+    let log = fs::read_to_string(sandbox.recipient.join(".multiverse/routing.log")).unwrap();
+    assert!(log.contains("please review the card"));
+    assert!(log.contains("ask=1"));
+}
+
+#[test]
+fn activity_hub_ask_survives_notification_state_failure() {
+    let sandbox = Sandbox::new();
+    activity_recipient_is_hub(&sandbox);
+    fs::write(sandbox.root.join("config/ntfy-topic"), "ask-alerts\n").unwrap();
+    // A directory is unreadable as a state file even when tests run as root.
+    fs::create_dir(sandbox.root.join("runtime/notify-state.json")).unwrap();
+    let output = sandbox.cli_without_curl(&[
+        "activity",
+        "send",
+        "multiverse",
+        "please check the failed alert",
+        "--ask",
+    ]);
+    assert_code(&output, 0);
+    let body = stdout(&output);
+    assert!(body.contains("sent to multiverse."), "{body}");
+    assert!(
+        body.contains("could not prepare or queue the alert"),
+        "{body}"
+    );
+    assert!(!body.contains("queued to outbox"), "{body}");
+    let log = fs::read_to_string(sandbox.recipient.join(".multiverse/mail/routing.log")).unwrap();
+    assert!(log.contains("please check the failed alert"));
+    assert!(log.contains("ask=1"));
+}
+
+#[test]
+fn activity_hub_ask_burst_lands_every_ask_and_queues_only_one_alert() {
+    let sandbox = Sandbox::new();
+    activity_recipient_is_hub(&sandbox);
+    fs::write(sandbox.root.join("config/ntfy-topic"), "ask-alerts\n").unwrap();
+    for (index, message) in ["first private question", "second private question"]
+        .iter()
+        .enumerate()
+    {
+        let output = sandbox.cli_without_curl(&[
+            "activity",
+            "send",
+            "multiverse",
+            message,
+            "--ask",
+            "--id",
+            &format!("ask-{index}"),
+        ]);
+        assert_code(&output, 0);
+        let body = stdout(&output);
+        assert!(body.contains("sent to multiverse."), "{body}");
+        if index == 0 {
+            assert!(body.contains("queued to outbox"), "{body}");
+        } else {
+            assert!(body.contains("held back"), "{body}");
+            assert!(!body.contains("notify hook"), "{body}");
+        }
+    }
+    let queued =
+        mv_state::notify::load_outbox(&sandbox.root.join("runtime/notify-outbox.jsonl")).unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(
+        queued[0].message,
+        "sandbox has an ask waiting in the hub's mail."
+    );
+    assert_eq!(queued[0].dedup_key.as_deref(), Some("hub-ask:sandbox"));
+    let log = fs::read_to_string(sandbox.recipient.join(".multiverse/mail/routing.log")).unwrap();
+    assert!(log.contains("first private question"));
+    assert!(log.contains("second private question"));
+    assert_eq!(log.matches("ask=1").count(), 2);
 }
 
 #[test]
@@ -3239,6 +3398,116 @@ fn worktrees_prune_removes_only_the_removed_lanes_guard() {
         "guard"
     );
     assert!(guard.parent().unwrap().exists());
+}
+
+/// Card `20261229-b-fce3b7`: prune removes the trust entries recorded for the
+/// lane it removes and for one whose dispatch died before its worktree was
+/// admitted. The project root's, a live lane's and an unrecorded one stay. An
+/// unreadable store is a warning, never a reason to keep the lane. Revert:
+/// drop `lane_trust_lines` from `prune` and every entry stays.
+#[test]
+fn worktrees_prune_removes_only_the_recorded_trust_entries_of_gone_lanes() {
+    let sandbox = Sandbox::new();
+    fs::write(sandbox.project.join(".gitignore"), ".multiverse/\n").unwrap();
+    worktree_git(&sandbox, &["add", ".gitignore"]);
+    worktree_git(&sandbox, &["commit", "-m", "ignore fixture state"]);
+    let worktrees = mv_state::worktrees::Worktrees::new(&sandbox.project).unwrap();
+    let (pruned, killed) = ("20261229-builder-aaaaaa", "20261229-builder-bbbbbb");
+    let (live, unrecorded) = ("20261229-builder-cccccc", "20261229-builder-dddddd");
+    let lane = worktrees.create(pruned, "HEAD").unwrap();
+    let live_lane = worktrees.create(live, "HEAD").unwrap();
+    fs::write(live_lane.path.join("README.md"), "uncommitted work\n").unwrap();
+    fs::write(
+        sandbox.project.join(".multiverse/routing.log"),
+        format!("2026-12-29T00:00:00+00:00\tevent=result\ttask={pruned}\tstatus=done\n"),
+    )
+    .unwrap();
+    let project = sandbox.project.canonicalize().unwrap();
+    let lanes = project.join(".multiverse/worktrees");
+    let vendor = mv_core::test_support::private_tempdir();
+    let vendor = vendor.path().canonicalize().unwrap();
+    let store = vendor.join("config.toml");
+    let entry = |path: &std::path::Path| {
+        format!(
+            "\n[projects.\"{}\"]\ntrust_level = \"trusted\"\n",
+            path.display()
+        )
+    };
+    let kept = format!(
+        "# mine\nmodel = \"x\"\n{}{}{}",
+        entry(&project),
+        entry(&lanes.join(live)),
+        entry(&lanes.join(unrecorded))
+    );
+    let before = format!(
+        "{kept}{}{}",
+        entry(&lanes.join(pruned)),
+        entry(&lanes.join(killed))
+    );
+    fs::write(&store, &before).unwrap();
+    let broken = vendor.join("broken");
+    fs::create_dir(&broken).unwrap();
+    fs::write(broken.join("config.toml"), "not [ valid").unwrap();
+
+    let state = sandbox.root.join("runtime");
+    fs::create_dir_all(&state).unwrap();
+    let state = state.canonicalize().unwrap();
+    let record = |lane: &str, config_dir: &std::path::Path| {
+        let guard = mv_engine::runner::lane_guard_task_dir(&state, &project, lane).unwrap();
+        let dir = state
+            .join("lane-trust")
+            .join(guard.strip_prefix(state.join("lane-guard")).unwrap());
+        fs::create_dir_all(&dir).unwrap();
+        let store = config_dir.join("config.toml");
+        let name = mv_core::crc32::crc32_hex(store.to_str().unwrap().as_bytes());
+        let file = dir.join(format!("codex-{name}.json"));
+        let record = serde_json::json!({
+            "vendor": "codex",
+            "config_dir": config_dir,
+            "store": store,
+            "lane": lanes.join(lane),
+        });
+        fs::write(&file, record.to_string()).unwrap();
+        file
+    };
+    let gone = [record(pruned, &vendor), record(killed, &vendor)];
+    let stay = [record(live, &vendor), record(pruned, &broken)];
+
+    let args = ["worktrees", sandbox.project.to_str().unwrap(), "--prune"];
+    let preview = sandbox.cli(&[args[0], args[1], args[2], "--dry-run"]);
+    assert_code(&preview, 0);
+    for lane in [pruned, killed] {
+        let line = format!(
+            "would remove trust entry of {lane} from {}",
+            store.display()
+        );
+        assert!(stdout(&preview).contains(&line), "{}", stdout(&preview));
+    }
+    assert_eq!(fs::read_to_string(&store).unwrap(), before);
+    assert!(!vendor.join(".config.toml.lock").exists());
+    assert!(gone.iter().chain(&stay).all(|file| file.exists()));
+
+    let removed = sandbox.cli(&args);
+    assert_code(&removed, 0);
+    let text = stdout(&removed);
+    assert!(!lane.path.exists(), "{text}");
+    assert!(live_lane.path.exists(), "{text}");
+    for lane in [pruned, killed] {
+        let line = format!("  removed trust entry of {lane} from {}", store.display());
+        assert!(text.contains(&line), "{text}");
+    }
+    let warning = format!("warning: trust entry cleanup failed for {pruned}: ");
+    assert!(text.contains(&warning), "{text}");
+    assert_eq!(fs::read_to_string(&store).unwrap(), kept);
+    assert!(gone.iter().all(|file| !file.exists()));
+    assert!(stay.iter().all(|file| file.exists()));
+
+    // The kept record is tried again, once its store can be read.
+    fs::write(broken.join("config.toml"), entry(&lanes.join(pruned))).unwrap();
+    assert_code(&sandbox.cli(&args), 0);
+    let left = fs::read_to_string(broken.join("config.toml")).unwrap();
+    assert!(!left.contains(pruned), "{left}");
+    assert!(!stay[1].exists());
 }
 
 #[test]

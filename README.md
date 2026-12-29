@@ -177,6 +177,10 @@ and command maps. Expect breaking changes between pre-1.0 releases.
   [Install](#install) below).
 - On Linux, glibc 2.31 or newer to run a release binary.
 
+Multiverse does not run on Windows itself yet. Native support is planned,
+but there is no date. Until then, see
+[Multiverse on Windows through WSL](docs/windows-wsl.md).
+
 ## Install
 
 The primary install path is through Herdr's plugin manager, which fetches a
@@ -219,7 +223,9 @@ commands are ready for production.
 ## Quick start
 
 1. Install or link the plugin (above), or run the binary from
-   `target/release/multiverse`.
+   `target/release/multiverse`. Installing the plugin does not add a
+   `multiverse` command to your shell. To run the commands below, first
+   [put `multiverse` on your `PATH`](docs/install.md#put-multiverse-on-your-path).
 2. Confirm the parser is alive. This does not consume quota:
 
    ```sh
@@ -272,6 +278,8 @@ commands are ready for production.
   the words `board`, `workers`, `check`, and `status` print.
 - [`docs/install.md`](docs/install.md): installing, plugin actions,
   upgrades (`upgrade-prep` / `up`), and troubleshooting.
+- [`docs/windows-wsl.md`](docs/windows-wsl.md): a stopgap for running the
+  Linux version on Windows through WSL.
 - [`docs/configuration.md`](docs/configuration.md): file locations,
   environment variables, single-seat projects, `[heavy]` slots, roster
   overrides, and migrations.

@@ -711,6 +711,34 @@ pub(crate) fn diagnose_raw_usage_providers(
         .collect()
 }
 
+/// A warning and its fix for each vendor a project's `roster.toml` keeps in a
+/// role chain after `config.toml` left it out. Never counted as an issue: the
+/// override may be deliberate.
+fn roster_vendor_warnings(config: &Config) -> Vec<String> {
+    let mut lines = Vec::new();
+    for found in mv_config::roster::vendors_outside_fleet_chain(config) {
+        let roster = project_path(&config.projects[&found.project])
+            .map(|path| path.join(".multiverse/roster.toml"))
+            .unwrap_or_default();
+        let role = found.role.config_key();
+        lines.push(format!(
+            "warning: project {}: roster.toml puts vendor {} in the {role} chain, which \
+             config.toml's {role} chain leaves out",
+            sanitize_field(&found.project),
+            sanitize_field(&found.vendor),
+        ));
+        lines.push(format!(
+            "  Fix: Remove {} from `{role}` under [chains] in {}, or add it to `{role}` under \
+             [projects.{}.chains] in {}.",
+            sanitize_field(&found.seats.join(", ")),
+            sanitize_field(&roster.display().to_string()),
+            sanitize_field(&found.project),
+            sanitize_field(&config.source_path.display().to_string()),
+        ));
+    }
+    lines
+}
+
 /// `multiverse doctor`: no arguments, exit 0 pass / 1 fail.
 ///
 /// Matches `conformance/scenarios/doctor-missing-accounts.json` after
@@ -920,6 +948,7 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
                 issues += 1;
             }
         }
+        lines.extend(roster_vendor_warnings(config));
     }
 
     if git_user_configured() {

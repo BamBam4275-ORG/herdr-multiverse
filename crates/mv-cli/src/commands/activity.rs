@@ -2004,6 +2004,119 @@ mod tests {
     }
 
     #[test]
+    fn hub_ask_alert_is_fixed_and_deduplicated_per_sending_project() {
+        use crate::commands::notify::PushOutcome;
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().canonicalize().unwrap();
+        let mut pushed = Vec::new();
+        let mut push = |record: &mv_state::notify::QueuedNotification| {
+            pushed.push(record.clone());
+            PushOutcome::Sent
+        };
+        assert!(send_ask_alert(&state, "sender", &mut push).is_empty());
+        let held = send_ask_alert(&state, "sender", &mut push);
+        assert_eq!(held.len(), 1);
+        assert!(held[0].contains("held back"));
+        assert!(send_ask_alert(&state, "other", &mut push).is_empty());
+        assert_eq!(pushed.len(), 2);
+        assert_eq!(pushed[0].project, "sender");
+        assert_eq!(pushed[0].title, "ask from sender");
+        assert_eq!(
+            pushed[0].message,
+            "sender has an ask waiting in the hub's mail."
+        );
+        assert_eq!(pushed[0].dedup_key.as_deref(), Some("hub-ask:sender"));
+        assert_eq!(pushed[1].dedup_key.as_deref(), Some("hub-ask:other"));
+        assert!(!state.join("notify-outbox.jsonl").exists());
+    }
+
+    #[test]
+    fn hub_ask_alert_obeys_project_and_fleet_caps_without_calling_transport() {
+        use mv_state::notify::{self, NotifyState, Outcome, Priority};
+        for fleet_cap in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let state_dir = temp.path().canonicalize().unwrap();
+            let mut state = NotifyState::default();
+            let now = time::OffsetDateTime::now_utc();
+            let count = if fleet_cap {
+                notify::FLEET_HOURLY_CAP
+            } else {
+                notify::PER_PROJECT_HOURLY_CAP
+            };
+            for index in 0..count {
+                let project = if fleet_cap {
+                    format!("other-{index}")
+                } else {
+                    "sender".to_string()
+                };
+                assert_eq!(
+                    notify::decide_and_record(
+                        &mut state,
+                        &project,
+                        &format!("previous-{index}"),
+                        Priority::Normal,
+                        now,
+                    ),
+                    Outcome::Sent
+                );
+            }
+            state.save(&state_dir.join("notify-state.json")).unwrap();
+            let held = send_ask_alert(&state_dir, "sender", &mut |_| {
+                panic!("a capped ask alert must not reach the transport")
+            });
+            assert_eq!(held.len(), 1);
+            assert!(held[0].contains("held back"));
+            assert!(!state_dir.join("notify-outbox.jsonl").exists());
+        }
+    }
+
+    #[test]
+    fn hub_ask_alert_queues_failed_pushes_and_keeps_specific_warnings() {
+        use crate::commands::notify::PushOutcome;
+        for failure in [PushOutcome::HookMissing, PushOutcome::Failed] {
+            let temp = tempfile::tempdir().unwrap();
+            let state_dir = temp.path().canonicalize().unwrap();
+            let messages = send_ask_alert(&state_dir, "sender", &mut |_| failure);
+            assert_eq!(messages.len(), 2);
+            assert_eq!(Some(messages[0]), ask_notify_warning(failure));
+            assert!(messages[1].contains("queued to outbox"));
+            let queued =
+                mv_state::notify::load_outbox(&state_dir.join("notify-outbox.jsonl")).unwrap();
+            assert_eq!(queued.len(), 1);
+            assert_eq!(
+                queued[0].message,
+                "sender has an ask waiting in the hub's mail."
+            );
+            assert_eq!(queued[0].dedup_key.as_deref(), Some("hub-ask:sender"));
+            let held = send_ask_alert(&state_dir, "sender", &mut |_| {
+                panic!("a queued attempt must retain its dedup credit")
+            });
+            assert!(held[0].contains("held back"));
+        }
+    }
+
+    #[test]
+    fn hub_ask_alert_redacts_sender_before_push_and_queue() {
+        use crate::commands::notify::PushOutcome;
+        let temp = tempfile::tempdir().unwrap();
+        let state_dir = temp.path().canonicalize().unwrap();
+        let sender = "ghp_exampleCredential1234567890";
+        let messages = send_ask_alert(&state_dir, sender, &mut |record| {
+            for field in [&record.project, &record.title, &record.message] {
+                assert!(!field.contains(sender));
+            }
+            assert!(!record.dedup_key.as_deref().unwrap().contains(sender));
+            PushOutcome::Failed
+        });
+        assert!(messages[1].contains("queued to outbox"));
+        for file in ["notify-state.json", "notify-outbox.jsonl"] {
+            assert!(!std::fs::read_to_string(state_dir.join(file))
+                .unwrap()
+                .contains(sender));
+        }
+    }
+
+    #[test]
     fn ask_ref_label_uses_a_hash_for_a_bare_seq() {
         assert_eq!(ask_ref_label("7"), "#7");
         assert_eq!(ask_ref_label("project-a#7"), "project-a#7");

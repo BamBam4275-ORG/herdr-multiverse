@@ -17,6 +17,10 @@ need.
 | Linux | x86_64 | `x86_64-unknown-linux-gnu` |
 | Linux | aarch64 | `aarch64-unknown-linux-gnu` |
 
+Multiverse does not run on Windows itself yet. Native support is planned,
+but there is no date. Until then, see
+[Multiverse on Windows through WSL](windows-wsl.md).
+
 The Linux release binaries need glibc 2.31 or newer (Ubuntu 20.04,
 Debian 11, RHEL 9, or later). The release workflow builds them in an Ubuntu
 20.04 image pinned by digest. Check a host with `ldd --version`. On an older
@@ -55,6 +59,55 @@ The hook needs POSIX shell utilities, `tar`, curl or wget for downloads,
 and `sha256sum` or `shasum` for verification. Rust is unnecessary for a
 successful prebuilt install. Downloads use HTTPS; checksums protect against
 corruption, but are not independent signatures of the release publisher.
+
+### Put `multiverse` on your `PATH`
+
+The build hook puts the binary at `bin/multiverse` inside the plugin's
+install directory. Neither it nor `herdr plugin install` adds a `multiverse`
+command to your shell. Plugin actions work without one, but the
+`multiverse ...` commands in these docs need it. Set it up once, after the
+first install:
+
+1. Find the install directory. It is the `plugin_root` value in the output
+   of:
+
+   ```sh
+   herdr plugin list --plugin multiverse --json
+   ```
+
+2. Link the binary into `~/.local/bin`, with that value in place of
+   `/path/to/plugin_root`:
+
+   ```sh
+   mkdir -p ~/.local/bin
+   ln -s "/path/to/plugin_root/bin/multiverse" ~/.local/bin/multiverse
+   ```
+
+   If `ln` says the file exists, there is already a `multiverse` there.
+   Check what it is, and re-point it as described in
+   [Upgrade to the latest release](#upgrade-to-the-latest-release).
+
+3. Check it:
+
+   ```sh
+   command -v multiverse
+   multiverse --version
+   ```
+
+   The first command should print a path ending in
+   `.local/bin/multiverse`. The second should print `multiverse X.Y.Z`,
+   matching the tag you installed without its leading `v`. If your shell
+   does not find `multiverse`, add
+   `export PATH="$HOME/.local/bin:$PATH"` to your shell profile (for
+   example `~/.bashrc` or `~/.zshrc`) and open a new terminal.
+
+An upgrade can install into a different directory, and this link then keeps
+running the old version. Check `multiverse --version` after each upgrade. If
+it is still old, re-point the link as described in
+[Upgrade to the latest release](#upgrade-to-the-latest-release).
+
+`herdr plugin link` does not build the binary. For a linked checkout, build
+`bin/multiverse` first (see [Local development](#local-development)).
 
 ### Signed releases
 
@@ -562,8 +615,8 @@ for a symlinked sidecar, even if its target holds a known value. Sources:
 [lifecycle read](../crates/mv-cli/src/commands/lifecycle.rs#L218),
 [prep snapshot](../crates/mv-cli/src/commands/lifecycle.rs#L939),
 [resume checks](../crates/mv-cli/src/commands/lifecycle.rs#L1130),
-[quota hold](../crates/mv-cli/src/commands/sweep.rs#L2442), and
-[sweep result](../crates/mv-cli/src/commands/sweep.rs#L3761).
+[quota hold](../crates/mv-cli/src/commands/sweep.rs#L2494), and
+[sweep result](../crates/mv-cli/src/commands/sweep.rs#L3814).
 
 `.multiverse/PASSDOWN.md` itself holds six prompt-enforced sections:
 `## STATE`, `## IN FLIGHT`, `## DECISIONS`, `## NEXT UP`, `## BRING-UP`, and
@@ -761,7 +814,8 @@ Home included — one project at a time, not a fleet down. The trigger is
 
 `multiverse sweep --tick` (not halted, not `MULTIVERSE_READ_ONLY=1`)
 does the quota-park work. A non-dry-run, non-read-only `sweep --tick` also
-expires due operator lane grants and atomically refreshes
+expires due operator lane grants, sends up to five queued alerts, and
+atomically refreshes
 `$HERDR_PLUGIN_STATE_DIR/status/status.json` (`trigger: "tick"`), including
 during a fleet halt. For each live Nexus whose `.multiverse/passdown.state` is
 not already a fleet `pending`/`wrapped` or a quota park, the tick writes
@@ -787,10 +841,10 @@ leaving the record and sidecar unchanged. The tick finishes other projects
 and its status snapshot, then exits 1. Its recovery text is
 `inspect <path>; to release the hold, fix it or move it aside (a missing record uses a legacy park if passdown.state is quota-wrapped, otherwise no recorded park)`.
 Valid `key=value` records preserve unknown keys on rewrite. Sources:
-[record reader/writer](../crates/mv-cli/src/commands/sweep.rs#L2058),
-[hold and legacy fallback](../crates/mv-cli/src/commands/sweep.rs#L2452), and
-[final exit](../crates/mv-cli/src/commands/sweep.rs#L3758).
-See [quota recovery](configuration.md#quota-park) for legacy resume rules.
+[record reader/writer](../crates/mv-cli/src/commands/sweep.rs#L2110),
+[hold and legacy fallback](../crates/mv-cli/src/commands/sweep.rs#L2504), and
+[final exit](../crates/mv-cli/src/commands/sweep.rs#L3811).
+See [quota recovery](configuration.md#configtoml) for legacy resume rules.
 
 Resume is driven only by `sweep --tick`. A `quota-wrapped` project whose
 workspace is closed starts through `start`'s launch path: immediately on

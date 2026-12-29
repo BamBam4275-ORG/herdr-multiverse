@@ -28,8 +28,11 @@ use crate::grok_trust;
 use crate::limits;
 
 mod agy_trust;
+pub(crate) mod lane_trust;
 mod reader_sandbox;
 
+pub use lane_trust::{prune_lane_trust, LaneTrustCleanup};
+use lane_trust::{LaneEntry, LaneRecords};
 pub use reader_sandbox::{applies as reader_sandbox_applies, SANDBOX_EXEC_PATH};
 
 /// Errors produced while preparing, starting, or driving a dispatch.
@@ -1080,7 +1083,13 @@ pub fn write_lane_guard(dir: &Path, binaries: &LaneGuardBinaries) -> Result<(), 
 /// The project key is a stable encoding of the absolute root, split into
 /// components so even long paths fit filesystem component limits.
 fn lane_guard_dir(launch: &PreparedLaunch) -> Result<PathBuf, RunnerError> {
-    let state = launch
+    let state = launch_state_dir(launch)?;
+    Ok(lane_guard_task_dir(&state, &launch.project_root, &launch.task_id)?.join(LANE_GUARD_DIR))
+}
+
+/// The absolute fleet state directory dispatch bound to this launch.
+fn launch_state_dir(launch: &PreparedLaunch) -> Result<PathBuf, RunnerError> {
+    launch
         .environment
         .iter()
         .find(|(key, _)| key == "MULTIVERSE_STATE_DIR")
@@ -1091,8 +1100,7 @@ fn lane_guard_dir(launch: &PreparedLaunch) -> Result<PathBuf, RunnerError> {
                 "lane guard requires an absolute MULTIVERSE_STATE_DIR in the launch environment"
                     .into(),
             )
-        })?;
-    Ok(lane_guard_task_dir(&state, &launch.project_root, &launch.task_id)?.join(LANE_GUARD_DIR))
+        })
 }
 
 /// The task's fleet-state guard directory, shared by installation and cleanup.
@@ -1108,27 +1116,46 @@ fn lane_guard_paths(
     project: &Path,
     task: &str,
 ) -> std::io::Result<(PathBuf, PathBuf)> {
-    use std::os::unix::ffi::OsStrExt;
-    use std::path::Component;
-    let mut parts = Path::new(task).components();
-    if !state.is_absolute()
-        || !project.is_absolute()
-        || !matches!(parts.next(), Some(Component::Normal(_)))
-        || parts.next().is_some()
-        || task.contains('/')
-    {
+    if !is_single_name(task) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "invalid lane guard path",
         ));
     }
+    let (root, tasks) = project_state_dirs("lane guard", state, project)?;
+    Ok((root, tasks.join(task)))
+}
+
+/// Whether `name` is one plain path component.
+fn is_single_name(name: &str) -> bool {
+    let mut parts = Path::new(name).components();
+    matches!(parts.next(), Some(std::path::Component::Normal(_)))
+        && parts.next().is_none()
+        && !name.contains('/')
+}
+
+/// Return the fleet-state directory for `kind`, such as `lane-guard` for
+/// "lane guard", and `project`'s `tasks` directory in it, from one canonical
+/// state lookup.
+fn project_state_dirs(
+    kind: &str,
+    state: &Path,
+    project: &Path,
+) -> std::io::Result<(PathBuf, PathBuf)> {
+    use std::os::unix::ffi::OsStrExt;
+    if !state.is_absolute() || !project.is_absolute() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid {kind} path"),
+        ));
+    }
     let state = fs::canonicalize(state).map_err(|error| {
         std::io::Error::new(
             error.kind(),
-            format!("cannot canonicalize lane guard state directory: {error}"),
+            format!("cannot canonicalize {kind} state directory: {error}"),
         )
     })?;
-    let root = state.join("lane-guard");
+    let root = state.join(kind.replace(' ', "-"));
     let mut dir = root.clone();
     let key: String = project
         .as_os_str()
@@ -1139,7 +1166,7 @@ fn lane_guard_paths(
     for chunk in key.as_bytes().chunks(120) {
         dir.push(std::str::from_utf8(chunk).expect("hex project key"));
     }
-    Ok((root, dir.join("tasks").join(task)))
+    Ok((root, dir.join("tasks")))
 }
 
 /// Remove only a removed lane's task guard and its empty project parents.
@@ -1586,14 +1613,21 @@ fn ensure_codex_trust(launch: &PreparedLaunch) -> Result<(), RunnerError> {
                 launch.cwd
             ))
         })?;
-    codex_trust::ensure_codex_trusted(&config_dir, &launch.cwd, &launch.project_root)
-        .map(|_| ())
-        .map_err(|e| {
-            RunnerError::Refused(format!(
-                "could not ensure Codex trust for {}: {e}",
-                launch.cwd.display()
-            ))
-        })
+    let refused = |error: String| {
+        RunnerError::Refused(format!(
+            "could not ensure Codex trust for {}: {error}",
+            launch.cwd.display()
+        ))
+    };
+    let records = LaneRecords::for_launch(launch).map_err(|e| refused(e.to_string()))?;
+    codex_trust::ensure_codex_trusted(
+        &config_dir,
+        &launch.cwd,
+        &launch.project_root,
+        records.as_ref(),
+    )
+    .map(|_| ())
+    .map_err(|e| refused(e.to_string()))
 }
 
 /// The Grok counterpart of [`ensure_codex_trust`] (card
@@ -1619,14 +1653,21 @@ fn ensure_grok_trust(launch: &PreparedLaunch) -> Result<(), RunnerError> {
     else {
         return Ok(());
     };
-    grok_trust::ensure_grok_trusted(&grok_home, &launch.cwd, &launch.project_root)
-        .map(|_| ())
-        .map_err(|e| {
-            RunnerError::Refused(format!(
-                "could not ensure Grok folder trust for {}: {e}",
-                launch.cwd.display()
-            ))
-        })
+    let refused = |error: String| {
+        RunnerError::Refused(format!(
+            "could not ensure Grok folder trust for {}: {error}",
+            launch.cwd.display()
+        ))
+    };
+    let records = LaneRecords::for_launch(launch).map_err(|e| refused(e.to_string()))?;
+    grok_trust::ensure_grok_trusted(
+        &grok_home,
+        &launch.cwd,
+        &launch.project_root,
+        records.as_ref(),
+    )
+    .map(|_| ())
+    .map_err(|e| refused(e.to_string()))
 }
 
 /// The HOME whose settings an Antigravity launch reads, when this module may
@@ -1655,14 +1696,21 @@ fn ensure_agy_trust(store: &mut impl DispatchStore, launch: &PreparedLaunch) {
     };
     let hub_root = resolve_dispatch_hub_root(store);
     let hub_root = prepare_dispatch_hub_mail(store, hub_root);
-    if let Err(error) = agy_trust::ensure_trusted_with_warning(
-        &home,
-        &launch.cwd,
-        &launch.project_root,
-        &launch.task_id,
-        hub_root.as_deref(),
-        &mut |warning| store.warn(warning),
-    ) {
+    let trusted = LaneRecords::for_launch(launch)
+        .map_err(|error| error.to_string())
+        .and_then(|records| {
+            agy_trust::ensure_trusted_with_warning(
+                &home,
+                &launch.cwd,
+                &launch.project_root,
+                &launch.task_id,
+                hub_root.as_deref(),
+                records.as_ref(),
+                &mut |warning| store.warn(warning),
+            )
+            .map_err(|error| error.to_string())
+        });
+    if let Err(error) = trusted {
         store.warn(&format!(
             "could not pre-trust Antigravity lane {}: {error}; leaving any trust dialog for a human",
             launch.cwd.display()
@@ -1674,34 +1722,26 @@ fn ensure_agy_trust(store: &mut impl DispatchStore, launch: &PreparedLaunch) {
 /// It covers the lane's own path only: the project root's entry is shared
 /// with every other dispatch there, so none of them could take it back.
 /// `trust_launch_directories` writes that one after admission.
+///
+/// The entry is recorded in fleet state before the vendor's store has it. A
+/// dispatch killed before [`Self::withdraw`] therefore leaves an entry that
+/// the next dispatch or drain to prepare the lane owns again, and that
+/// [`prune_lane_trust`] removes once the lane is gone.
 pub struct TentativeTrust {
-    kind: TrustKind,
-    /// The directory `kind`'s own store is in.
-    store: PathBuf,
-    /// Canonical, as the stores key it; the worktree may be gone by the
-    /// time the entry is withdrawn.
-    lane: PathBuf,
-}
-
-#[derive(Clone, Copy)]
-enum TrustKind {
-    Codex,
-    Grok,
-    Agy,
+    records: LaneRecords,
+    entry: LaneEntry,
 }
 
 impl TentativeTrust {
-    /// Pre-trust `launch`'s lane, or `None` when this call added no entry
-    /// for it: there is none of its own to write, or the store already had
-    /// one, which is not this attempt's to withdraw. A failure is left for
+    /// Pre-trust `launch`'s lane, or `None` when the store then holds no
+    /// entry of Multiverse's own for it: there is none to write, or one was
+    /// already there that Multiverse has no record of adding, which is not
+    /// this attempt's to withdraw. A failure is left for
     /// [`trust_launch_directories`], which meets it again once the dispatch
     /// is admitted and reports it.
     fn write(launch: &PreparedLaunch) -> Option<Self> {
-        let lane = fs::canonicalize(&launch.cwd).ok()?;
-        let root = fs::canonicalize(&launch.project_root).ok()?;
-        if lane == root {
-            return None;
-        }
+        let records = LaneRecords::for_launch(launch).ok()??;
+        let lane = records.lane();
         let environment = |name: &str| {
             launch
                 .environment
@@ -1709,48 +1749,41 @@ impl TentativeTrust {
                 .find(|(key, _)| key == name)
                 .map(|(_, value)| PathBuf::from(value))
         };
-        let (kind, store) = match launch.kind.as_str() {
-            "codex" => (TrustKind::Codex, environment("CODEX_HOME")?),
-            "grok" => (TrustKind::Grok, environment("GROK_HOME")?),
-            _ => (TrustKind::Agy, agy_trust_home(launch)?),
-        };
-        let added = match kind {
-            TrustKind::Codex => {
-                codex_trust::ensure_codex_trusted(&store, &lane, &lane).unwrap_or(false)
+        let entry = match launch.kind.as_str() {
+            "codex" => {
+                let home = environment("CODEX_HOME")?;
+                codex_trust::ensure_codex_trusted(&home, lane, lane, Some(&records)).ok()?
             }
-            TrustKind::Grok => {
-                grok_trust::ensure_grok_trusted(&store, &lane, &lane).unwrap_or(false)
+            "grok" => {
+                let home = environment("GROK_HOME")?;
+                grok_trust::ensure_grok_trusted(&home, lane, lane, Some(&records)).ok()?
             }
-            // With no hub rule to add, a write is always the lane's entry.
-            TrustKind::Agy => agy_trust::ensure_trusted_with_warning(
-                &store,
-                &lane,
-                &root,
-                &launch.task_id,
-                None,
-                &mut |_| {},
-            )
-            .unwrap_or(false),
-        };
-        added.then_some(Self { kind, store, lane })
+            _ => {
+                let (_, entry) = agy_trust::ensure_trusted_with_warning(
+                    &agy_trust_home(launch)?,
+                    lane,
+                    &launch.project_root,
+                    &launch.task_id,
+                    None,
+                    Some(&records),
+                    &mut |_| {},
+                )
+                .ok()?;
+                entry
+            }
+        }?;
+        Some(Self { records, entry })
     }
 
-    /// Take the entry back. Only for a lane proven to be still the one this
-    /// was written for, with the project lock held since that was proven.
+    /// Take the entry back, and then its record. Only for a lane proven to
+    /// be still the one this was written for, with the project lock held
+    /// since that was proven.
     pub fn withdraw(self, store: &mut impl DispatchStore) {
-        let result = match self.kind {
-            TrustKind::Codex => codex_trust::forget_codex_lane(&self.store, &self.lane)
-                .map_err(|error| error.to_string()),
-            TrustKind::Grok => grok_trust::forget_grok_lane(&self.store, &self.lane)
-                .map_err(|error| error.to_string()),
-            TrustKind::Agy => {
-                agy_trust::forget_lane(&self.store, &self.lane).map_err(|error| error.to_string())
-            }
-        };
-        if let Err(error) = result {
+        let wait = Some(mv_core::lock::LOCK_ACQUIRE_TIMEOUT);
+        if let Err(error) = lane_trust::remove(&self.records, &self.entry, wait) {
             store.warn(&format!(
-                "could not withdraw the trust entry of {}: {error}",
-                self.lane.display()
+                "could not withdraw the trust entry of {}: {error}; the next `worktrees --prune` tries again",
+                self.records.lane().display()
             ));
         }
     }
@@ -2594,7 +2627,10 @@ const USAGE_LIMIT_NEEDLES: &[&str] = &[
 ];
 
 /// Wording only a sign-in screen shows. `tests/fixtures` has no capture of
-/// one, so this list is not checked against a real screen.
+/// one, so this list is not checked against a real screen. One phrase is
+/// enough for [`human_dialog`], where it only keeps a failed start's pane open;
+/// [`parked_prompt`] can meet the same words in a healthy pane's last answer
+/// and needs a [`login_form`].
 const LOGIN_NEEDLES: &[&str] = &[
     "select login method",
     "sign in with chatgpt",
@@ -2632,6 +2668,25 @@ fn at_shell_prompt(text: &str) -> bool {
     cut || line == "%" || line.ends_with(" %") || line.ends_with('$')
 }
 
+/// [`blocking_prompt::classify_prompt`]'s exact captured shapes, named for the
+/// operator. An empty `kind` tries every vendor.
+fn classified_dialog(text: &str, kind: &str) -> Option<String> {
+    let prompt = if kind.is_empty() {
+        ["codex", "grok"]
+            .into_iter()
+            .find_map(|vendor| blocking_prompt::classify_prompt(text, vendor))
+    } else {
+        blocking_prompt::classify_prompt(text, kind)
+    }?;
+    Some(match prompt.rule.as_str() {
+        rule if rule.ends_with("_limit_reached") => "usage-limit prompt".to_owned(),
+        rule if rule.ends_with("_permission_request") => "permission dialog".to_owned(),
+        "codex_model_switch_offer" => "model-switch prompt".to_owned(),
+        "codex_cli_update_prompt" => "update prompt".to_owned(),
+        rule => format!("prompt ({rule})"),
+    })
+}
+
 /// The vendor dialog `text` shows waiting for a human, named for the
 /// operator: a usage-limit, login, trust or permission prompt, or any other
 /// dialog or menu [`dialog_or_menu_reason`] knows. `None` for a dead launch
@@ -2642,21 +2697,8 @@ pub fn human_dialog(text: &str, kind: &str) -> Option<String> {
     if at_shell_prompt(text) {
         return None;
     }
-    let prompt = if kind.is_empty() {
-        ["codex", "grok"]
-            .into_iter()
-            .find_map(|vendor| blocking_prompt::classify_prompt(text, vendor))
-    } else {
-        blocking_prompt::classify_prompt(text, kind)
-    };
-    if let Some(prompt) = prompt {
-        return Some(match prompt.rule.as_str() {
-            rule if rule.ends_with("_limit_reached") => "usage-limit prompt".to_owned(),
-            rule if rule.ends_with("_permission_request") => "permission dialog".to_owned(),
-            "codex_model_switch_offer" => "model-switch prompt".to_owned(),
-            "codex_cli_update_prompt" => "update prompt".to_owned(),
-            rule => format!("prompt ({rule})"),
-        });
+    if let Some(prompt) = classified_dialog(text, kind) {
+        return Some(prompt);
     }
     let region = blocking_prompt::dialog_region(text);
     if region_has_shaped_dialog(region, USAGE_LIMIT_NEEDLES) {
@@ -2667,6 +2709,240 @@ pub fn human_dialog(text: &str, kind: &str) -> Option<String> {
         return Some("login prompt".to_owned());
     }
     attention_reason_for(text, kind).map(str::to_owned)
+}
+
+/// [`parked_prompt`]'s name for a question menu.
+pub const PICKER_PROMPT: &str = "picker";
+
+/// Whether `row` starts with a menu's cursor.
+fn has_menu_cursor(row: &str) -> bool {
+    row.trim_start_matches(['│', '┃', ' '])
+        .starts_with(['❯', '›', '>'])
+}
+
+/// The row a menu starts at: the last option numbered 1, else, for a menu
+/// without numbers, the first row with a cursor.
+fn menu_start(rows: &[&str]) -> Option<usize> {
+    let first_option = |row: &&str| {
+        row.trim_start_matches(['│', '┃', '❯', '›', '>', ' '])
+            .strip_prefix('1')
+            .is_some_and(|rest| rest.starts_with(['.', ')']))
+    };
+    rows.iter()
+        .rposition(first_option)
+        .or_else(|| rows.iter().position(|row| has_menu_cursor(row)))
+}
+
+/// Whether `row` is a key hint under a menu, not a sentence.
+fn is_key_hint(row: &str) -> bool {
+    let lower = row.trim().to_lowercase();
+    ["press enter to continue", "press enter to confirm"]
+        .iter()
+        .any(|hint| lower.starts_with(hint))
+        // Grok's two footer rows.
+        || ["↑/↓ navigate", "tab:next "]
+            .iter()
+            .chain(DIALOG_MENU_MARKERS)
+            .any(|marker| lower.contains(marker))
+}
+
+/// The rows of `text`'s dialog region that are not blank, not even inside a
+/// box's borders.
+fn dialog_rows(text: &str) -> Vec<&str> {
+    blocking_prompt::dialog_region(text)
+        .lines()
+        .filter(|line| !line.replace(['│', '┃'], " ").trim().is_empty())
+        .collect()
+}
+
+/// Whether the option at `rows[last]` is at the bottom of the pane: under it
+/// there are only its own description, indented past its start, and key hints.
+fn is_last_on_screen(rows: &[&str], last: usize) -> bool {
+    let option = rows[last].chars().position(char::is_alphanumeric);
+    rows[last + 1..].iter().all(|row| {
+        let text = row.chars().position(|c| !matches!(c, '│' | '┃' | ' '));
+        is_key_hint(row) || (text > option && !has_menu_cursor(row))
+    })
+}
+
+/// Whether the last numbered option in `rows` is at the bottom of the pane.
+/// For a screen its wording already identifies: Grok numbers its options
+/// without a dot and shows no cursor, so [`is_live_menu`] misses them.
+fn options_end_pane(rows: &[&str]) -> bool {
+    let is_option = |row: &&str| {
+        let row = row.trim_start_matches(['│', '┃', '❯', '›', '>', ' ']);
+        let rest = row.trim_start_matches(|c: char| c.is_ascii_digit());
+        rest.len() < row.len() && rest.starts_with(['.', ')', ' '])
+    };
+    rows.iter()
+        .rposition(is_option)
+        .is_some_and(|last| is_last_on_screen(rows, last))
+}
+
+/// Whether `menu` (non-blank rows from [`menu_start`] on) is the numbered menu
+/// the pane is on now: it has a cursor, and its last option is at the bottom.
+/// A menu quoted in an answer has more text, or an input box, below it.
+fn is_live_menu(menu: &[&str]) -> bool {
+    let is_option =
+        |row: &&str| line_is_numbered_option(row.trim_start_matches(['│', '┃', '❯', ' ']));
+    let Some(last) = menu.iter().rposition(is_option) else {
+        return false;
+    };
+    menu.iter()
+        .any(|row| is_option(row) && has_menu_cursor(row))
+        && is_last_on_screen(menu, last)
+}
+
+/// Whether `rows` end in Grok's weekly-limit menu as a live pane draws it,
+/// `1 (○) Upgrade tier`. [`classified_dialog`] knows only its plain form.
+fn grok_limit_menu(rows: &[&str]) -> bool {
+    let shows = |start: &str| {
+        rows.iter().any(|row| {
+            row.trim_start_matches(['│', '┃', ' '])
+                .to_lowercase()
+                .starts_with(start)
+        })
+    };
+    shows("you hit your weekly limit.") && shows("2 (○) buy more credits") && options_end_pane(rows)
+}
+
+/// Whether `rows` end in a folder-trust screen without numbered options:
+/// Grok's y/n question, or Antigravity's two answers.
+fn unnumbered_trust_screen(rows: &[&str]) -> bool {
+    let find = |start: &str| {
+        rows.iter()
+            .rposition(|row| row.trim().to_lowercase().starts_with(start))
+    };
+    let grok = find("do you trust the contents of this directory?").is_some()
+        && rows
+            .last()
+            .is_some_and(|row| row.trim().to_lowercase().starts_with("y:trust"));
+    let antigravity = find("> yes, i trust this folder").is_some_and(|yes| {
+        find("no, i don't trust this folder")
+            .is_some_and(|no| no == yes + 1 && is_last_on_screen(rows, no))
+    });
+    grok || antigravity
+}
+
+/// Whether `rows` (the non-blank rows of the dialog region) end in a vendor's
+/// own sign-in screen: the `Select login method` menu, Codex's sign-in menu,
+/// or Claude's request for the browser's code.
+fn login_form(rows: &[&str]) -> bool {
+    let lower = |row: &str| row.trim().to_lowercase();
+    let asks_for_code = rows
+        .iter()
+        .rev()
+        .find(|row| !is_key_hint(row))
+        .is_some_and(|row| lower(row).starts_with("paste code here if prompted"))
+        && rows
+            .iter()
+            .any(|row| lower(row).contains("use the url below to sign in"));
+    let menu = menu_start(rows).is_some_and(|start| {
+        let (above, menu) = rows.split_at(start);
+        let titled = above
+            .last()
+            .is_some_and(|row| lower(row).trim_end_matches(':') == "select login method");
+        let codex = lower(menu[0]).ends_with("1. sign in with chatgpt")
+            && menu
+                .iter()
+                .any(|row| lower(row).contains("provide your own api key"));
+        (titled || codex) && is_live_menu(menu)
+    });
+    asks_for_code || menu
+}
+
+/// The prompt `text` shows when it carries a vendor's own marks, so that it
+/// cannot be a decision picker with similar wording: a [`login_form`], or a
+/// live usage, trust or permission menu whose options or key hints are the
+/// vendor's. [`classified_dialog`] has the exact captured shapes.
+fn vendor_prompt(rows: &[&str], kind: &str) -> Option<&'static str> {
+    if login_form(rows) {
+        return Some("login prompt");
+    }
+    if unnumbered_trust_screen(rows) {
+        return Some(TRUST_DIALOG);
+    }
+    if grok_limit_menu(rows) {
+        return Some("usage-limit prompt");
+    }
+    let (above, menu) = rows.split_at(menu_start(rows)?);
+    if !is_live_menu(menu) {
+        return None;
+    }
+    let menu = menu
+        .iter()
+        .flat_map(|row| row.split_whitespace())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    let offers = |marks: &[&str]| marks.iter().any(|mark| menu.contains(mark));
+    let asks = |questions: &[&str]| {
+        above.iter().any(|row| {
+            let row = row.trim_start_matches(['│', '┃', ' ']).to_lowercase();
+            questions.iter().any(|question| row.starts_with(question))
+        })
+    };
+    if offers(&["stop and wait for limit to reset"]) {
+        return Some("usage-limit prompt");
+    }
+    if offers(&["yes, i trust this folder"])
+        || (asks(&["do you trust the ", "trust this folder?"])
+            && offers(&["trust and continue", "no, exit", "no, quit"]))
+    {
+        return Some(TRUST_DIALOG);
+    }
+    let permission = match kind {
+        "claude" => {
+            asks(CLAUDE_PERMISSION_NEEDLES)
+                && offers(&[
+                    "tab to amend",
+                    "yes, and don't ask again",
+                    "tell claude what to do differently",
+                ])
+        }
+        "codex" => {
+            asks(CODEX_PERMISSION_NEEDLES)
+                && offers(&[
+                    "yes, grant these permissions",
+                    "yes, and don't ask again",
+                    "tell codex what to do differently",
+                ])
+        }
+        _ => false,
+    };
+    permission.then_some("permission dialog")
+}
+
+/// The kind of prompt a Nexus pane is parked on, never its text. Only a prompt
+/// at the bottom of the pane counts: wording alone, or a prompt quoted above
+/// more text or an input box, is an ordinary answer. A screen with a vendor's
+/// own marks is that vendor's prompt. Any other menu is a [`PICKER_PROMPT`],
+/// even one worded like a permission or usage question, so that a decision
+/// picker keeps its detailed report. `None` for a shell and for any screen
+/// with no prompt.
+pub fn parked_prompt(text: &str, kind: &str) -> Option<String> {
+    if at_shell_prompt(text) {
+        return None;
+    }
+    let rows = dialog_rows(text);
+    let classified = classified_dialog(text, kind);
+    if classified.is_some() && options_end_pane(&rows) {
+        return classified;
+    }
+    if let Some(prompt) = vendor_prompt(&rows, kind) {
+        return Some(prompt.to_owned());
+    }
+    let region = blocking_prompt::dialog_region(text);
+    let open_menu =
+        menu_reason_for(region, kind) && rows.last().is_some_and(|row| is_key_hint(row));
+    // A menu whose footer is not drawn yet counts only when it asks for something.
+    let asks = || {
+        region_has_shaped_dialog(region, USAGE_LIMIT_NEEDLES)
+            || attention_reason_for(text, kind).is_some()
+            || start_screen(text, kind) == Some(StartScreen::Permission)
+    };
+    let live_menu = || menu_start(&rows).is_some_and(|start| is_live_menu(&rows[start..]));
+    (open_menu || (asks() && live_menu())).then(|| PICKER_PROMPT.to_owned())
 }
 
 /// Whether `error` is a pane parked on a folder/workspace trust dialog,
@@ -9289,6 +9565,162 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_parked_prompt_is_named_by_kind_and_a_question_picker_is_always_a_picker() {
+        let picker =
+            include_str!("../../../tests/fixtures/sandbox-dialog/ask-user-question-menu.txt");
+        let about_limits = picker.replace("ship first?", "ship after the usage limit resets?");
+        for (kind, screen, expected) in [
+            (
+                "claude",
+                include_str!(
+                    "../../../tests/fixtures/sandbox-dialog/claude-command-permission.txt"
+                ),
+                Some("permission dialog"),
+            ),
+            (
+                "codex",
+                include_str!(
+                    "../../../tests/fixtures/sandbox-dialog/codex-reviewer-loopback-approval.txt"
+                ),
+                Some("permission dialog"),
+            ),
+            (
+                "claude",
+                include_str!("../../../tests/fixtures/sandbox-dialog/claude-folder-trust.txt"),
+                Some("trust dialog"),
+            ),
+            (
+                "codex",
+                include_str!("../../../tests/fixtures/stall-cause/codex-cli-update-prompt.txt"),
+                Some("update prompt"),
+            ),
+            (
+                "claude",
+                "Select login method:\n\n❯ 1. Claude account with subscription\n  \
+                 2. Anthropic Console account\n",
+                Some("login prompt"),
+            ),
+            ("codex", CODEX_TRUST, Some("trust dialog")),
+            ("grok", GROK_TRUST, Some("trust dialog")),
+            ("antigravity", AGY_TRUST, Some("trust dialog")),
+            ("grok", GROK_APPROVAL, Some("permission dialog")),
+            ("codex", CODEX_MODEL_SWITCH, Some("model-switch prompt")),
+            ("codex", CODEX_EXHAUSTED, Some("usage-limit prompt")),
+            ("grok", GROK_EXHAUSTED, Some("usage-limit prompt")),
+            (
+                "grok",
+                include_str!("../../../tests/fixtures/rate-limit/grok-weekly-limit-live-pane.txt"),
+                Some("usage-limit prompt"),
+            ),
+            // Its last option wraps.
+            (
+                "codex",
+                "Would you like to make the following edits?\n\n› 1. Yes, proceed (y)\n  \
+                 2. No, and tell Codex what to do differently\n     (esc)\n",
+                Some("permission dialog"),
+            ),
+            ("claude", picker, Some(PICKER_PROMPT)),
+            ("claude", about_limits.as_str(), Some(PICKER_PROMPT)),
+            // Its footer is not drawn yet.
+            (
+                "claude",
+                "Do you want to proceed?\n❯ 1. Ship now\n  2. Wait\n",
+                Some(PICKER_PROMPT),
+            ),
+            ("claude", CLAUDE_IDLE_TRUST_PROSE, None),
+            (
+                "claude",
+                "Select login method:\nagent@host sandbox % \n",
+                None,
+            ),
+        ] {
+            assert_eq!(
+                parked_prompt(screen, kind).as_deref(),
+                expected,
+                "{kind}: {screen}"
+            );
+        }
+    }
+
+    /// Task `20261229-builder-246584`: a vendor's own sign-in screen at the
+    /// bottom of the pane is a login prompt; the same words, or the same
+    /// screen with an answer's text or an input box under it, are not.
+    #[test]
+    fn only_a_vendors_own_sign_in_screen_is_a_parked_login_prompt() {
+        // Revert mutation: match any of `LOGIN_NEEDLES` in `parked_prompt`
+        // (the quotes), or drop `login_form` from `vendor_prompt` (the forms).
+        const CLAUDE_MENU: &str = "Select login method:\n\n\
+            ❯ 1. Claude account with subscription · Pro, Max, Team, or\n     Enterprise\n\n  \
+            2. Anthropic Console account · API usage billing\n     Billed by use\n";
+        const CODEX_MENU: &str = "Welcome to Codex\n\n\
+            > 1. Sign in with ChatGPT\n     Usage included with paid plans\n\n  \
+            2. Provide your own API key\n     Pay for what you use\n";
+        const CLAUDE_CODE: &str = "Browser didn't open? Use the url below to sign in\n\n\
+            https://example.com/oauth\n\nPaste code here if prompted >\n";
+        for form in [CLAUDE_MENU, CODEX_MENU, CLAUDE_CODE] {
+            for hint in ["", "\n  Press enter to continue\n", "\n Esc to cancel\n"] {
+                let screen = format!("⏺ An earlier answer.\n\n{form}{hint}");
+                for kind in ["claude", "codex", "grok", "antigravity"] {
+                    assert_eq!(
+                        parked_prompt(&screen, kind).as_deref(),
+                        Some("login prompt"),
+                        "{kind}: {screen}"
+                    );
+                }
+            }
+            for below in ["I left it for you.\n", ">\n────────\n", "> \n"] {
+                let screen = format!("⏺ The pane shows:\n\n{form}\n{below}");
+                for kind in ["claude", "codex", "grok", "antigravity"] {
+                    assert_eq!(parked_prompt(&screen, kind), None, "{kind}: {screen}");
+                }
+            }
+        }
+        for needle in LOGIN_NEEDLES {
+            let screen = format!("⏺ The pane said \"{needle}\". Shall I retry?\n  1. Yes\n");
+            assert_eq!(parked_prompt(&screen, "claude"), None, "{screen}");
+            // A failed start's pane is still kept on the words alone.
+            assert_eq!(
+                human_dialog(&screen, "claude").as_deref(),
+                Some("login prompt"),
+                "{screen}"
+            );
+        }
+    }
+
+    /// Task `20261229-builder-22ba82`: a real prompt quoted above an answer's
+    /// text or an input box is not one the pane is parked on, for any vendor.
+    #[test]
+    fn a_quoted_vendor_prompt_is_not_a_parked_prompt() {
+        // Revert mutation: drop `options_end_pane`, `is_live_menu`
+        // or `unnumbered_trust_screen`'s bottom check, or `open_menu`'s last
+        // row check.
+        for screen in [
+            include_str!("../../../tests/fixtures/sandbox-dialog/claude-command-permission.txt"),
+            include_str!("../../../tests/fixtures/sandbox-dialog/claude-folder-trust.txt"),
+            include_str!("../../../tests/fixtures/sandbox-dialog/ask-user-question-menu.txt"),
+            include_str!("../../../tests/fixtures/stall-cause/codex-cli-update-prompt.txt"),
+            CODEX_TRUST,
+            CODEX_APPROVAL,
+            CODEX_MODEL_SWITCH,
+            CODEX_EXHAUSTED,
+            GROK_TRUST,
+            GROK_APPROVAL,
+            GROK_EXHAUSTED,
+            include_str!("../../../tests/fixtures/rate-limit/grok-weekly-limit-live-pane.txt"),
+            AGY_TRUST,
+            "What do you want to do?\n\n❯ 1. Stop and wait for limit to reset\n  \
+             2. Upgrade your plan\n\nEnter to confirm · Esc to cancel\n",
+        ] {
+            for below in ["I left it for you.\n", ">\n────────\n", "│ > │\n"] {
+                let screen = format!("⏺ The pane shows:\n\n{screen}\n{below}");
+                for kind in ["claude", "codex", "grok", "antigravity"] {
+                    assert_eq!(parked_prompt(&screen, kind), None, "{kind}: {screen}");
+                }
+            }
+        }
+    }
+
     /// Task `20261225-builder-f9a816`: an agent Herdr calls blocked waits for
     /// someone, even on a screen that is no dialog known here, and whether or
     /// not the brief was sent.
@@ -13095,6 +13527,113 @@ mod tests {
         }
     }
 
+    /// Give the fixture the lane a real dispatch has: trust is only written
+    /// ahead of admission, and recorded, for one of the project's own.
+    fn use_task_lane(store: &mut Store) {
+        store.launch.cwd = store
+            .launch
+            .project_root
+            .join(".multiverse/worktrees")
+            .join(&store.launch.task_id);
+    }
+
+    /// How many lanes have a trust record in the fixture's fleet state.
+    fn trust_records(sandbox: &Sandbox) -> usize {
+        fn count(dir: &Path) -> usize {
+            fs::read_dir(dir).map_or(0, |entries| {
+                entries
+                    .map(|entry| {
+                        let path = entry.unwrap().path();
+                        if path.is_dir() {
+                            count(&path)
+                        } else {
+                            1
+                        }
+                    })
+                    .sum()
+            })
+        }
+        count(&sandbox.0.join("runtime/lane-trust"))
+    }
+
+    /// Card `20261229-b-fce3b7`: a dispatch killed while its lane was
+    /// tentative left the entry, and the next one to prepare the lane is
+    /// refused. Revert: own only an entry this attempt added and it stays.
+    #[test]
+    fn a_refusal_withdraws_the_entry_a_killed_dispatch_left_for_the_same_lane() {
+        for kind in ["codex", "grok", "antigravity"] {
+            let (sandbox, mut store, mut fake) = agy_fixture();
+            store.launch.kind = kind.into();
+            let config = sandbox.0.join("config").display().to_string();
+            store.launch.environment.extend([
+                ("CODEX_HOME".into(), config.clone()),
+                ("GROK_HOME".into(), config),
+            ]);
+            seed_agy_settings(&sandbox, json!([store.launch.project_root]));
+            let path = sandbox.0.join(match kind {
+                "codex" => "config/config.toml",
+                "grok" => "config/trusted_folders.toml",
+                _ => "home/.gemini/antigravity-cli/settings.json",
+            });
+            let task = store.launch.task_id.clone();
+            let trusted = || fs::read_to_string(&path).unwrap().contains(&task);
+            fs::create_dir_all(&store.launch.cwd).unwrap();
+            drop(TentativeTrust::write(&store.launch).unwrap());
+            fs::remove_dir_all(&store.launch.cwd).unwrap();
+            assert!(trusted(), "{kind}: killed before it could withdraw");
+
+            store.admission_failed = true;
+            let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+            assert!(error.to_string().contains("admission"), "{kind}: {error}");
+            assert!(!trusted(), "{kind}");
+            assert_eq!(trust_records(&sandbox), 0, "{kind}");
+            assert!(store.warnings.is_empty(), "{:?}", store.warnings);
+        }
+    }
+
+    /// An admitted dispatch's entry is recorded even when none was written
+    /// ahead of admission, under the lane's own name for an `--into` round,
+    /// and goes once the worktree does. Revert: pass no records from
+    /// `ensure_codex_trust` or `ensure_grok_trust` and it stays for good.
+    #[test]
+    fn an_admitted_lanes_entry_is_recorded_and_goes_with_its_worktree() {
+        for (kind, home, file) in [
+            ("codex", "CODEX_HOME", "config.toml"),
+            ("grok", "GROK_HOME", "trusted_folders.toml"),
+        ] {
+            let (sandbox, mut store, _fake) = fixture();
+            let config = sandbox.0.join("config");
+            store.launch.kind = kind.into();
+            store.launch.cwd = sandbox.0.join(".multiverse/worktrees/owner");
+            store
+                .launch
+                .environment
+                .retain(|(key, _)| key == "MULTIVERSE_STATE_DIR");
+            store
+                .launch
+                .environment
+                .push((home.into(), config.display().to_string()));
+            fs::create_dir_all(&store.launch.cwd).unwrap();
+            let launch = store.launch.clone();
+            trust_launch_directories(&mut store, &launch).unwrap();
+            assert_eq!(trust_records(&sandbox), 1, "{kind}: only the lane's");
+
+            let state = sandbox.0.join("runtime");
+            let kept = prune_lane_trust(&state, &sandbox.0, None).unwrap();
+            assert!(kept.is_empty(), "{kept:?}");
+            fs::remove_dir_all(&launch.cwd).unwrap();
+            let cleanups = prune_lane_trust(&state, &sandbox.0, None).unwrap();
+
+            assert_eq!(cleanups.len(), 1, "{kind}");
+            assert_eq!(cleanups[0].lane, "owner");
+            assert_eq!(cleanups[0].removed, [config.join(file)]);
+            let text = fs::read_to_string(config.join(file)).unwrap();
+            assert!(!text.contains("worktrees/owner"), "{text}");
+            let root = format!("\"{}\"", sandbox.0.display());
+            assert!(text.contains(&root), "{text}");
+        }
+    }
+
     /// Finding 5: concurrency/project/seat-cap admission is re-verified
     /// against *current* fleet state right after the fleet lock is taken,
     /// not trusted from plan time. Card `20261225-b-fcf91a`: the lane
@@ -13107,8 +13646,16 @@ mod tests {
         ] {
             let (sandbox, mut store, mut fake) = fixture();
             store.launch.kind = kind.into();
+            use_task_lane(&mut store);
             let config = sandbox.0.join("config");
-            store.launch.environment = vec![(home.into(), config.display().to_string())];
+            store
+                .launch
+                .environment
+                .retain(|(key, _)| key == "MULTIVERSE_STATE_DIR");
+            store
+                .launch
+                .environment
+                .push((home.into(), config.display().to_string()));
             store.admission_failed = true;
             let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
             assert!(error.to_string().contains("admission"));
@@ -13118,6 +13665,7 @@ mod tests {
             // The store exists, so the lane was in it until the refusal.
             let trust = fs::read_to_string(config.join(trust_store)).unwrap();
             assert_eq!(trust, "", "{kind}");
+            assert_eq!(trust_records(&sandbox), 0, "{kind}");
             assert!(store.dispatched.is_empty());
             assert!(store.failed_to_start.is_empty());
             assert_eq!(store.released, 1);
@@ -13207,17 +13755,15 @@ mod tests {
             (true, true, Some("interrupted")),
         ] {
             let (sandbox, mut store, mut fake) = fixture();
+            use_task_lane(&mut store);
             store.lane_stands = lane_stands;
             if interrupted {
                 store.signal.store(15, Ordering::SeqCst);
             }
             let placement = PanePlacement::Beside("w52:p1".into());
             let config = sandbox.0.join("config/config.toml");
-            let trusted = || {
-                fs::read_to_string(&config)
-                    .unwrap()
-                    .contains("writer's lane")
-            };
+            let task = store.launch.task_id.clone();
+            let trusted = || fs::read_to_string(&config).unwrap().contains(&task);
 
             let mut lane = prepare_tentative_lane(&mut store).unwrap().unwrap();
             assert!(trusted(), "{refusal:?}");
