@@ -2137,26 +2137,49 @@ fn activity_send_delivers_despite_the_sender_s_own_unacked_mail() {
     assert!(log.contains("Ready for review"), "{log}");
 }
 
+// Reuse the recipient directory as the configured hub, keeping all paths
+// canonical through Sandbox and all commands on its isolated HOME/state.
+fn activity_recipient_is_hub(sandbox: &Sandbox) {
+    let path = sandbox.root.join("config/config.toml");
+    let config = fs::read_to_string(&path)
+        .unwrap()
+        .replace("[projects.recipient]", "[projects.multiverse]")
+        .replace("sandbox = [\"recipient\"]", "sandbox = [\"multiverse\"]")
+        .replace("recipient = [\"sandbox\"]", "multiverse = [\"sandbox\"]");
+    fs::write(&path, config).unwrap();
+    mv_config::load::load_config(&path).expect("valid isolated hub config");
+}
+
 /// Card `20261115-b-51cb75`: `send --ask` must still land the post when the
 /// notify hook (`curl`) cannot be found on `PATH` — a warning names what
 /// failed, the post is unaffected, and the command still exits 0.
 #[test]
 fn activity_send_ask_delivers_and_warns_when_the_notify_hook_binary_is_missing() {
     let sandbox = Sandbox::new();
+    activity_recipient_is_hub(&sandbox);
     fs::write(sandbox.root.join("config/ntfy-topic"), "ask-alerts\n").unwrap();
     let output = sandbox.cli_without_curl(&[
         "activity",
         "send",
-        "recipient",
+        "multiverse",
         "is anyone around to help?",
         "--ask",
     ]);
     assert_code(&output, 0);
     let body = stdout(&output);
-    assert!(body.contains("sent to recipient."), "{body}");
+    assert!(body.contains("sent to multiverse."), "{body}");
     assert!(body.to_lowercase().contains("notify hook"), "{body}");
     assert!(body.to_lowercase().contains("curl"), "{body}");
-    let log = fs::read_to_string(sandbox.recipient.join(".multiverse/routing.log")).unwrap();
+    assert!(body.contains("queued to outbox"), "{body}");
+    let queued =
+        mv_state::notify::load_outbox(&sandbox.root.join("runtime/notify-outbox.jsonl")).unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(
+        queued[0].message,
+        "sandbox has an ask waiting in the hub's mail."
+    );
+    assert!(!queued[0].message.contains("is anyone around to help?"));
+    let log = fs::read_to_string(sandbox.recipient.join(".multiverse/mail/routing.log")).unwrap();
     assert!(log.contains("is anyone around to help?"), "{log}");
     assert!(log.contains("ask=1"), "{log}");
 }
@@ -2167,17 +2190,110 @@ fn activity_send_ask_delivers_and_warns_when_the_notify_hook_binary_is_missing()
 #[test]
 fn activity_send_ask_prints_no_notify_warning_without_a_configured_topic() {
     let sandbox = Sandbox::new();
+    activity_recipient_is_hub(&sandbox);
     let output = sandbox.cli(&[
         "activity",
         "send",
-        "recipient",
+        "multiverse",
         "can you take a look?",
         "--ask",
     ]);
     assert_code(&output, 0);
     let body = stdout(&output);
-    assert!(body.contains("sent to recipient."), "{body}");
+    assert!(body.contains("sent to multiverse."), "{body}");
     assert!(!body.to_lowercase().contains("notify"), "{body}");
+    assert!(!sandbox.root.join("runtime/notify-state.json").exists());
+    assert!(!sandbox.root.join("runtime/notify-outbox.jsonl").exists());
+}
+
+#[test]
+fn activity_send_ask_between_projects_never_attempts_a_phone_alert() {
+    let sandbox = Sandbox::new();
+    fs::write(sandbox.root.join("config/ntfy-topic"), "ask-alerts\n").unwrap();
+    let output = sandbox.cli_without_curl(&[
+        "activity",
+        "send",
+        "recipient",
+        "please review the card",
+        "--ask",
+    ]);
+    assert_code(&output, 0);
+    assert_eq!(stdout(&output), "sent to recipient.\n");
+    assert!(stderr(&output).is_empty());
+    assert!(!sandbox.root.join("runtime/notify-state.json").exists());
+    assert!(!sandbox.root.join("runtime/notify-outbox.jsonl").exists());
+    let log = fs::read_to_string(sandbox.recipient.join(".multiverse/routing.log")).unwrap();
+    assert!(log.contains("please review the card"));
+    assert!(log.contains("ask=1"));
+}
+
+#[test]
+fn activity_hub_ask_survives_notification_state_failure() {
+    let sandbox = Sandbox::new();
+    activity_recipient_is_hub(&sandbox);
+    fs::write(sandbox.root.join("config/ntfy-topic"), "ask-alerts\n").unwrap();
+    // A directory is unreadable as a state file even when tests run as root.
+    fs::create_dir(sandbox.root.join("runtime/notify-state.json")).unwrap();
+    let output = sandbox.cli_without_curl(&[
+        "activity",
+        "send",
+        "multiverse",
+        "please check the failed alert",
+        "--ask",
+    ]);
+    assert_code(&output, 0);
+    let body = stdout(&output);
+    assert!(body.contains("sent to multiverse."), "{body}");
+    assert!(
+        body.contains("could not prepare or queue the alert"),
+        "{body}"
+    );
+    assert!(!body.contains("queued to outbox"), "{body}");
+    let log = fs::read_to_string(sandbox.recipient.join(".multiverse/mail/routing.log")).unwrap();
+    assert!(log.contains("please check the failed alert"));
+    assert!(log.contains("ask=1"));
+}
+
+#[test]
+fn activity_hub_ask_burst_lands_every_ask_and_queues_only_one_alert() {
+    let sandbox = Sandbox::new();
+    activity_recipient_is_hub(&sandbox);
+    fs::write(sandbox.root.join("config/ntfy-topic"), "ask-alerts\n").unwrap();
+    for (index, message) in ["first private question", "second private question"]
+        .iter()
+        .enumerate()
+    {
+        let output = sandbox.cli_without_curl(&[
+            "activity",
+            "send",
+            "multiverse",
+            message,
+            "--ask",
+            "--id",
+            &format!("ask-{index}"),
+        ]);
+        assert_code(&output, 0);
+        let body = stdout(&output);
+        assert!(body.contains("sent to multiverse."), "{body}");
+        if index == 0 {
+            assert!(body.contains("queued to outbox"), "{body}");
+        } else {
+            assert!(body.contains("held back"), "{body}");
+            assert!(!body.contains("notify hook"), "{body}");
+        }
+    }
+    let queued =
+        mv_state::notify::load_outbox(&sandbox.root.join("runtime/notify-outbox.jsonl")).unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(
+        queued[0].message,
+        "sandbox has an ask waiting in the hub's mail."
+    );
+    assert_eq!(queued[0].dedup_key.as_deref(), Some("hub-ask:sandbox"));
+    let log = fs::read_to_string(sandbox.recipient.join(".multiverse/mail/routing.log")).unwrap();
+    assert!(log.contains("first private question"));
+    assert!(log.contains("second private question"));
+    assert_eq!(log.matches("ask=1").count(), 2);
 }
 
 #[test]

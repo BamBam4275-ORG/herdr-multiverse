@@ -1160,6 +1160,19 @@ card id, numbered options, recommendation first. The hub presents the ask
 and replies from its own Nexus session with the timed verbatim answer and
 marker. A picker in the project pane is optional and never the only route.
 
+After a new `activity send --ask` reaches `multiverse`, a configured
+notification topic enables a best-effort phone notice: who asked and that
+an ask waits in the hub's mail. The question body never enters the alert or
+its outbox record. Other project recipients use the mail nudge without a
+phone alert. Hub notices use the shared notification sender with normal
+priority, redaction, a dedup key per sending project (30-minute window),
+and the per-project (6/hour) and fleet (20/hour) caps. A burst from one
+project gives one alert; every ask still lands. A failed push queues to the
+fleet outbox for the normal flush path. Missing curl and failed-push
+warnings remain advisory; held and queued alerts are reported. No configured
+topic means no alert attempt or notification state write. Notification
+failures do not change a successful ask's exit code.
+
 ### Critic review on a pinned project
 
 A pinned project's Critic runs on the pinned seat. Its `--reviewing`
