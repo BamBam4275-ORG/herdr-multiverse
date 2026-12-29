@@ -17,6 +17,10 @@ need.
 | Linux | x86_64 | `x86_64-unknown-linux-gnu` |
 | Linux | aarch64 | `aarch64-unknown-linux-gnu` |
 
+Multiverse does not run on Windows itself yet. Native support is planned,
+but there is no date. Until then, see
+[Multiverse on Windows through WSL](windows-wsl.md).
+
 The Linux release binaries need glibc 2.31 or newer (Ubuntu 20.04,
 Debian 11, RHEL 9, or later). The release workflow builds them in an Ubuntu
 20.04 image pinned by digest. Check a host with `ldd --version`. On an older
@@ -55,6 +59,55 @@ The hook needs POSIX shell utilities, `tar`, curl or wget for downloads,
 and `sha256sum` or `shasum` for verification. Rust is unnecessary for a
 successful prebuilt install. Downloads use HTTPS; checksums protect against
 corruption, but are not independent signatures of the release publisher.
+
+### Put `multiverse` on your `PATH`
+
+The build hook puts the binary at `bin/multiverse` inside the plugin's
+install directory. Neither it nor `herdr plugin install` adds a `multiverse`
+command to your shell. Plugin actions work without one, but the
+`multiverse ...` commands in these docs need it. Set it up once, after the
+first install:
+
+1. Find the install directory. It is the `plugin_root` value in the output
+   of:
+
+   ```sh
+   herdr plugin list --plugin multiverse --json
+   ```
+
+2. Link the binary into `~/.local/bin`, with that value in place of
+   `/path/to/plugin_root`:
+
+   ```sh
+   mkdir -p ~/.local/bin
+   ln -s "/path/to/plugin_root/bin/multiverse" ~/.local/bin/multiverse
+   ```
+
+   If `ln` says the file exists, there is already a `multiverse` there.
+   Check what it is, and re-point it as described in
+   [Upgrade to the latest release](#upgrade-to-the-latest-release).
+
+3. Check it:
+
+   ```sh
+   command -v multiverse
+   multiverse --version
+   ```
+
+   The first command should print a path ending in
+   `.local/bin/multiverse`. The second should print `multiverse X.Y.Z`,
+   matching the tag you installed without its leading `v`. If your shell
+   does not find `multiverse`, add
+   `export PATH="$HOME/.local/bin:$PATH"` to your shell profile (for
+   example `~/.bashrc` or `~/.zshrc`) and open a new terminal.
+
+An upgrade can install into a different directory, and this link then keeps
+running the old version. Check `multiverse --version` after each upgrade. If
+it is still old, re-point the link as described in
+[Upgrade to the latest release](#upgrade-to-the-latest-release).
+
+`herdr plugin link` does not build the binary. For a linked checkout, build
+`bin/multiverse` first (see [Local development](#local-development)).
 
 ### Signed releases
 
@@ -788,7 +841,7 @@ Valid `key=value` records preserve unknown keys on rewrite. Sources:
 [record reader/writer](../crates/mv-cli/src/commands/sweep.rs#L2110),
 [hold and legacy fallback](../crates/mv-cli/src/commands/sweep.rs#L2504), and
 [final exit](../crates/mv-cli/src/commands/sweep.rs#L3811).
-See [quota recovery](configuration.md#quota-park) for legacy resume rules.
+See [quota recovery](configuration.md#configtoml) for legacy resume rules.
 
 Resume is driven only by `sweep --tick`. A `quota-wrapped` project whose
 workspace is closed starts through `start`'s launch path: immediately on
