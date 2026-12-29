@@ -329,7 +329,7 @@ Each plugin action compares `bin/multiverse --version` with the version in
 prints one warning on stderr, which `herdr plugin log list --plugin
 multiverse` shows, and then runs as usual. The check starts one extra process
 and never changes the action's exit status. Event hooks and the dashboard
-pane do not check.
+and pickers panes do not check.
 
 After manifest changes, relink, then compare `plugin list --json` and
 `plugin action list` with the checkout manifest. `plugin update` does not

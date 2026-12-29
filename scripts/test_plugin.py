@@ -599,6 +599,47 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(result.stderr, "")
         self.assertEqual(log.read_text().splitlines(), ["board --all --read-only"])
 
+    def test_opening_the_pickers_pane_prints_no_second_version_warning(self):
+        """The action that opens the pane warns; the pane's own two calls,
+        the report and the focus of a chosen row, do not."""
+        herdr_log = self._install_dashboard_herdr([])
+        version_log = self._install_versioned_binary("0.0.1")
+        action = self._run_pickers()
+        self.assertEqual(action.returncode, 0, action.stderr)
+        self.assertEqual(action.stderr.count("warning:"), 1, action.stderr)
+        self.assertEqual(action.stdout, "open-pickers: opening multiverse pickers\n")
+        self.assertEqual(herdr_log.read_text().splitlines(), [
+            "pane list",
+            "plugin pane open --plugin multiverse --entrypoint pickers",
+        ])
+        self.assertEqual(version_log.read_text().splitlines(), ["--version"])
+
+        version_log.unlink()
+        row = "1  sandbox  w1:p-original  sandbox-buil-ts  2  Which fix?"
+        self.binary.write_text(self.binary.read_text().replace(
+            'case "$1" in\n',
+            f'case "$*" in pickers) echo {shlex.quote(row)} ;; esac\ncase "$1" in\n',
+        ))
+        entry = next(e for e in self.manifest["panes"] if e["id"] == "pickers")
+        master, slave = pty.openpty()
+        try:
+            os.write(master, b"1\n")
+            pane = subprocess.run(
+                entry["command"], cwd=self.root,
+                env=dict(self.env, SHELL=shutil.which("true")),
+                stdin=slave, text=True, capture_output=True, timeout=30, check=False,
+            )
+        finally:
+            os.close(slave)
+            os.close(master)
+        self.assertEqual(pane.returncode, 0, pane.stderr)
+        self.assertEqual(pane.stdout, row + "\n")
+        self.assertEqual(pane.stderr, "Select 1-9, or q to quit: ")
+        self.assertEqual(
+            version_log.read_text().splitlines(),
+            ["pickers", "pickers --focus w1:p-original"],
+        )
+
     def _require_multiverse_bin(self, purpose, env=None, repo=REPO):
         cli, searched = resolve_multiverse_bin(env=env, repo=repo)
         if cli is not None:
