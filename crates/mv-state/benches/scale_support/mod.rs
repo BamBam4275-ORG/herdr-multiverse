@@ -310,7 +310,7 @@ pub fn history_workloads(history: &History) -> Vec<Measurement> {
         };
         assert_eq!(listing[&task_id(task)], expected);
     }
-    // Keep ledger damage visible through the index even when semantic readers
+    // Keep ledger damage visible in the scan even when semantic readers
     // skip broken envelopes. A stale cache must preserve the same last page.
     fs::write(
         index::fingerprint_path(&history.log),
@@ -904,7 +904,7 @@ pub fn append_workload(history: &History, count: usize) -> Vec<Measurement> {
     let entries = index::rebuild(guard.path()).unwrap();
     let mut seq = entries.last().map_or(0, |entry| entry.high_water_seq);
     let task = task_id(0);
-    // Dominated by two fsyncs per append (index file + atomic fingerprint
+    // Dominated by two fsyncs per append (the log + atomic fingerprint
     // write), not by log size: budget generously per append rather than
     // asserting a near-zero bound this shared host's disk can't promise.
     measure(
@@ -929,13 +929,14 @@ pub fn append_workload(history: &History, count: usize) -> Vec<Measurement> {
     drop(guard);
     // Compare what the incremental fast path actually left on disk against
     // an independent full rebuild, not the rebuild's own output against itself.
-    let cached = index::read_index(&history.log).unwrap().unwrap();
+    let cached = index::high_water_seq(&history.log).unwrap();
     let rebuilt = index::rebuild(&history.log).unwrap();
     assert_eq!(
-        cached, rebuilt,
-        "incremental append index must stay byte-identical to a full rebuild"
+        cached,
+        rebuilt.last().map(|entry| entry.high_water_seq),
+        "the incrementally kept fingerprint must agree with a full rebuild"
     );
-    assert_eq!(cached.len(), history.lines + count);
+    assert_eq!(rebuilt.len(), history.lines + count);
     timings
 }
 
@@ -980,13 +981,14 @@ pub fn append_versioned_workload(history: &History, count: usize) -> Vec<Measure
     drop(guard);
     // Compare what the incremental fast path actually left on disk against
     // an independent full rebuild, not the rebuild's own output against itself.
-    let cached = index::read_index(&history.log).unwrap().unwrap();
+    let cached = index::high_water_seq(&history.log).unwrap();
     let rebuilt = index::rebuild(&history.log).unwrap();
     assert_eq!(
-        cached, rebuilt,
-        "incremental append index must stay byte-identical to a full rebuild"
+        cached,
+        rebuilt.last().map(|entry| entry.high_water_seq),
+        "the incrementally kept fingerprint must agree with a full rebuild"
     );
-    assert_eq!(cached.len(), baseline + count);
+    assert_eq!(rebuilt.len(), baseline + count);
     timings
 }
 

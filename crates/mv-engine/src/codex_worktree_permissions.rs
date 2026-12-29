@@ -56,8 +56,8 @@
 //! `scratch open|read|close` (the project lock in
 //! `mv_state::log::ProjectLog`) — and those touch the project's own
 //! `.multiverse` directory, not the lane's. They append to `routing.log`
-//! under `routing.log.lock`, keep its `routing.log.index`/`.index.fp`
-//! sidecars, rewrite `activity.lastseen`, and read `activity.cursor`. The
+//! under `routing.log.lock`, keep its `routing.log.index.fp`
+//! fingerprint, rewrite `activity.lastseen`, and read `activity.cursor`. The
 //! lock path `chmod`s `.multiverse` itself to `0700` and the sidecars are
 //! replaced through a same-directory temp file, so a `write` on each file
 //! is not enough (Codex sandbox: `file-write-mode` on `.multiverse`).
