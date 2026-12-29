@@ -45,6 +45,9 @@ const DEFAULT_PRIORITY_STR: &str = "P2";
 /// a blank a reader has to interpret.
 pub const NO_EVIDENCE_GIVEN: &str = "(no reason given)";
 
+/// The `by=` an answer carries: what [`has_human_annotation`] looks for.
+pub const HUMAN: &str = "human";
+
 const MAX_BODY_BYTES: usize = 4096;
 
 // ---------------------------------------------------------------------------
@@ -100,6 +103,22 @@ pub enum BacklogError {
     /// `reopen` only accepts an item currently `done`.
     #[error("backlog item '{item_id}' is '{state}', not done; nothing was written")]
     ItemNotDone { item_id: String, state: String },
+
+    /// [`answer`] only accepts an item currently `asked`.
+    #[error("backlog item '{item_id}' is '{state}', not asked; nothing was written")]
+    ItemNotAsked { item_id: String, state: String },
+
+    /// [`answer`] never adds a second human answer to a question.
+    #[error("backlog item '{item_id}' was already answered at {when}; nothing was written")]
+    AlreadyAnswered { item_id: String, when: String },
+
+    /// The question changed between being shown to the human and
+    /// [`answer`] taking the lock, so the answer may be to something else.
+    #[error(
+        "backlog item '{item_id}' changed after it was shown; nothing was written. \
+         Read the question again before answering"
+    )]
+    QuestionChanged { item_id: String },
 
     /// The numbered-menu shape an `asked` item requires was not met.
     #[error("{0}")]
@@ -263,7 +282,7 @@ impl BacklogItem {
 
 /// Whether `item` has an annotation recorded as the human's reply.
 pub fn has_human_annotation(item: &BacklogItem) -> bool {
-    item.annotations.iter().any(|a| a.by == "human")
+    item.annotations.iter().any(|a| a.by == HUMAN)
 }
 
 /// Exact id, else a unique prefix of one.
@@ -1196,6 +1215,76 @@ pub fn append_annotation_if_absent(
     note: &str,
     when: Option<OffsetDateTime>,
 ) -> Result<bool, BacklogError> {
+    annotate_checked(project_root, item_id, by, note, when, |_| Ok(()))
+}
+
+/// Record the human's answer to `shown`, the question exactly as it was put
+/// in front of them: the same `by=human` annotation `backlog answer` writes,
+/// refused unless the item is still `asked`, still unanswered, and still the
+/// same question. All three are checked under the project lock that covers
+/// the append, so of two racing answers one is recorded and the other is
+/// refused. The card stays `asked`; closing it is its Nexus's job.
+///
+/// Returns the item as recorded, its last annotation being this answer.
+pub fn answer(
+    project_root: &Path,
+    shown: &BacklogItem,
+    note: &str,
+    when: Option<OffsetDateTime>,
+) -> Result<BacklogItem, BacklogError> {
+    let moment = when.unwrap_or_else(now_utc);
+    let mut recorded = shown.clone();
+    annotate_checked(
+        project_root,
+        &shown.item,
+        HUMAN,
+        note,
+        Some(moment),
+        |current| {
+            if current.state != "asked" {
+                return Err(BacklogError::ItemNotAsked {
+                    item_id: current.item.clone(),
+                    state: current.state.clone(),
+                });
+            }
+            if let Some(earlier) = current.annotations.iter().find(|a| a.by == HUMAN) {
+                return Err(BacklogError::AlreadyAnswered {
+                    item_id: current.item.clone(),
+                    when: earlier.when.clone(),
+                });
+            }
+            if (&current.item, &current.title, &current.options)
+                != (&shown.item, &shown.title, &shown.options)
+            {
+                return Err(BacklogError::QuestionChanged {
+                    item_id: current.item.clone(),
+                });
+            }
+            recorded = current.clone();
+            Ok(())
+        },
+    )?;
+    let stamp = format_seconds_utc(moment);
+    recorded.updated_at.clone_from(&stamp);
+    recorded.annotations.push(Annotation {
+        note: redact_text(note),
+        by: HUMAN.to_string(),
+        when: stamp,
+    });
+    Ok(recorded)
+}
+
+/// The one annotation writer behind [`append_annotation_if_absent`] and
+/// [`answer`]. `check` sees the item as folded under the lock, before the
+/// duplicate test, and refuses the write by returning an error.
+fn annotate_checked(
+    project_root: &Path,
+    item_id: &str,
+    by: &str,
+    note: &str,
+    when: Option<OffsetDateTime>,
+    check: impl FnOnce(&BacklogItem) -> Result<(), BacklogError>,
+) -> Result<bool, BacklogError> {
     if !is_valid_identifier(item_id) {
         return Err(invalid_identifier("item id", item_id));
     }
@@ -1217,6 +1306,7 @@ pub fn append_annotation_if_absent(
     with_project_lock(project_root, |lock, records| {
         let (_order, folded) = fold(records);
         let (resolved_id, entry) = lookup_folded(&folded, item_id)?;
+        check(&item_from_entry(resolved_id.clone(), entry))?;
         // Dedup against already-redacted notes, so a repeat call with the
         // same raw text is recognized as the same note even though neither
         // side still carries the secret that was stripped from it.
@@ -3139,5 +3229,141 @@ mod tests {
         done(&project.0, "20261204-b-aaa111", "finished", None).unwrap();
         let err = retitle(&project.0, "20261204-b-aaa111", "new", "example", None).unwrap_err();
         assert!(matches!(err, BacklogError::TerminalItem { .. }));
+    }
+
+    // --- answer ----------------------------------------------------------
+
+    fn asked_card(project: &TempProject) -> BacklogItem {
+        let options = vec!["ship it".to_string(), "hold it".to_string()];
+        ask(
+            &project.0,
+            "Ship the release?",
+            &options,
+            1,
+            "example",
+            "",
+            None,
+            None,
+            "P1",
+            None,
+        )
+        .unwrap()
+    }
+
+    fn log_text(project: &TempProject) -> String {
+        std::fs::read_to_string(project.log().path()).unwrap()
+    }
+
+    #[test]
+    fn answer_records_the_exact_text_as_the_humans_and_leaves_the_card_asked() {
+        let project = TempProject::new();
+        let shown = asked_card(&project);
+        let text = "  hold it until \"Friday\", then ship  ";
+        let when = datetime!(2026-12-29 10:00:00 UTC);
+
+        let recorded = answer(&project.0, &shown, text, Some(when)).unwrap();
+
+        let items = read_items(&project.0, false);
+        assert_eq!(items, [recorded]);
+        assert_eq!(items[0].state, "asked");
+        assert_eq!(
+            items[0].annotations,
+            [Annotation {
+                note: text.to_string(),
+                by: "human".to_string(),
+                when: "2026-12-29T10:00:00+00:00".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_second_answer_is_refused_even_with_the_same_text() {
+        let project = TempProject::new();
+        let shown = asked_card(&project);
+        answer(&project.0, &shown, "1", None).unwrap();
+        let before = log_text(&project);
+
+        for text in ["2", "1"] {
+            let error = answer(&project.0, &shown, text, None).unwrap_err();
+            assert!(
+                matches!(error, BacklogError::AlreadyAnswered { .. }),
+                "{error}"
+            );
+        }
+        assert_eq!(log_text(&project), before);
+    }
+
+    #[test]
+    fn an_answer_to_a_closed_or_reopened_card_is_refused() {
+        let project = TempProject::new();
+        let shown = asked_card(&project);
+        done(&project.0, &shown.item, "decided elsewhere", None).unwrap();
+        for state in ["done", "open"] {
+            let before = log_text(&project);
+            let error = answer(&project.0, &shown, "1", None).unwrap_err();
+            assert!(
+                matches!(&error, BacklogError::ItemNotAsked { state: found, .. } if found == state),
+                "{error}"
+            );
+            assert_eq!(log_text(&project), before);
+            if state == "done" {
+                reopen(&project.0, &shown.item, "example", None).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn an_answer_to_a_question_that_changed_since_it_was_shown_is_refused() {
+        let project = TempProject::new();
+        let retitled = asked_card(&project);
+        retitle(&project.0, &retitled.item, "Drop it?", "example", None).unwrap();
+
+        // Same card and title, but option 1 now means something else.
+        let reasked = asked_card(&project);
+        done(&project.0, &reasked.item, "", None).unwrap();
+        reopen(&project.0, &reasked.item, "example", None).unwrap();
+        let options = vec!["delete it".to_string(), "hold it".to_string()];
+        mark_asked(&project.0, &reasked.item, &options, 1, None).unwrap();
+
+        let before = log_text(&project);
+        for shown in [retitled, reasked] {
+            let error = answer(&project.0, &shown, "1", None).unwrap_err();
+            assert!(
+                matches!(error, BacklogError::QuestionChanged { .. }),
+                "{error}"
+            );
+        }
+        assert_eq!(log_text(&project), before);
+    }
+
+    #[test]
+    fn of_many_racing_answers_exactly_one_is_recorded() {
+        let project = TempProject::new();
+        let shown = asked_card(&project);
+        let start = std::sync::Barrier::new(8);
+        let won: Vec<String> = std::thread::scope(|scope| {
+            let racers: Vec<_> = (0..8)
+                .map(|n| {
+                    let (root, shown, start) = (&project.0, &shown, &start);
+                    scope.spawn(move || {
+                        let text = format!("answer {n}");
+                        start.wait();
+                        match answer(root, shown, &text, None) {
+                            Ok(_) => Some(text),
+                            Err(BacklogError::AlreadyAnswered { .. }) => None,
+                            Err(error) => panic!("{error}"),
+                        }
+                    })
+                })
+                .collect();
+            racers
+                .into_iter()
+                .filter_map(|racer| racer.join().unwrap())
+                .collect()
+        });
+        assert_eq!(won.len(), 1, "{won:?}");
+        let items = read_items(&project.0, false);
+        assert_eq!(items[0].annotations.len(), 1);
+        assert_eq!(items[0].annotations[0].note, won[0]);
     }
 }

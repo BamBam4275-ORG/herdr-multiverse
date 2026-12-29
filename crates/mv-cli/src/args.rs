@@ -413,8 +413,8 @@ pub fn command() -> Command {
             .arg(json()).arg(read_only()))
         .subcommand(
             Command::new("pickers")
-                .about("List panes with an open picker; --focus jumps to one without typing into it")
-                .after_help("Read-only. Lists Herdr-blocked panes and panes whose visible tail is an AskUserQuestion / menu footer, including done+menu. --focus N (1-based) or --focus PANE runs herdr agent focus only — it never sends keystrokes, never dismisses the picker, and never calls agent prompt. --watch is not implemented yet.")
+                .about("List panes with an open picker, or the open decisions; focus a pane or answer a decision")
+                .after_help("Read-only except --answer. Lists Herdr-blocked panes and panes whose visible tail is an AskUserQuestion / menu footer, including done+menu. --focus N (1-based) or --focus PANE runs herdr agent focus only — it never sends keystrokes, never dismisses the picker, and never calls agent prompt. --watch is not implemented yet.\n\n--decisions lists every project's asked backlog cards, oldest first, instead of panes: open, waiting (answered, and the hub has not passed the answer on) or sent. --answer CARD shows one card on this terminal, takes an option number or one line of text, asks for confirmation, and records it on the card as the human's. It needs a terminal, exits 1 without writing if the card was answered, changed or closed meanwhile, and never sends the answer itself: the hub's own session does. The card stays open until its Nexus closes it.")
                 .arg(json())
                 .arg(
                     value(
@@ -423,6 +423,18 @@ pub fn command() -> Command {
                         "Focus picker N (1-based) or this pane id; never types into the pane",
                     )
                     .conflicts_with("json"),
+                )
+                .arg(
+                    flag("decisions", "List open decision cards instead of pickers")
+                        .conflicts_with("focus"),
+                )
+                .arg(
+                    value(
+                        "answer",
+                        "CARD",
+                        "Answer this decision card on the terminal, after a confirmation",
+                    )
+                    .conflicts_with_all(["json", "focus", "decisions"]),
                 ),
         )
         .subcommand(queue())
@@ -1472,6 +1484,8 @@ mod tests {
         &["pickers"],
         &["pickers", "--json"],
         &["pickers", "--focus", "1"],
+        &["pickers", "--decisions", "--json"],
+        &["pickers", "--answer", "20261229-b-abc123"],
         &["queue"],
         &["queue", "--json"],
         &["queue", "list", "--json"],

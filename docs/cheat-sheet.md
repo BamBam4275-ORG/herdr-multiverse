@@ -21,7 +21,9 @@ and limits.
 | `multiverse board [--all]` | BLOCKED / IN PROGRESS / BACKLOG cards plus the seat, mail and Nexus status cards. On a tty, clears the screen before drawing and derives `--limit auto` height from the live window rows on every run | Any time you want to see the state of the fleet |
 | `herdr plugin action invoke multiverse-dashboard --plugin multiverse` | Focus the board pane if it is already open; otherwise print the board once and leave a shell prompt | You want a board pane you can refresh by running the command again |
 | `multiverse pickers [--json] [--focus N\|PANE]` | Panes that currently show an open picker (Herdr `blocked`, or a visible AskUserQuestion / menu footer, including `done`+menu). `--focus` runs `herdr agent focus` only — it never types into the target | You want to jump to an in-pane menu without hunting |
-| `herdr plugin action invoke multiverse-pickers --plugin multiverse` | Focus the pickers pane if it is already open; otherwise list open pickers once, offer a numbered focus prompt on a tty, and leave a shell | You want the picker list in a Herdr pane |
+| `multiverse pickers --decisions [--json]` | Every project's `asked` cards, oldest first: `open`, `waiting` (answered, not yet passed on by the hub; says when the hub is down) or `sent` | You want to see every question waiting on you, or whether an answer has gone out |
+| `multiverse pickers --answer CARD` | Shows one card on this terminal, takes an option number or one line of text, and records it on the card as yours once you confirm. Refused if the card was answered, changed or closed meanwhile | You want to answer a question without opening its project |
+| `herdr plugin action invoke multiverse-pickers --plugin multiverse` | Focus the pickers pane if it is already open; otherwise list open pickers and decisions once, offer a prompt on a tty (`N` focuses a picker, `dN` answers a decision), and leave a shell | You want both lists in a Herdr pane |
 | Pane action `multiverse-inspect-task` (keybinding: `multiverse.multiverse-inspect-task`) | Focused pane's task ID, role, status, card, worktree, and reclaim preview; read the output in `herdr plugin log list --plugin multiverse` | You want to identify a task pane; reads only, closes nothing |
 | `herdr plugin action invoke multiverse-reclaim-preview --plugin multiverse` | Reclaim preview for every configured project; output in `herdr plugin log list --plugin multiverse` | You want to see which panes could close; reads only, closes nothing |
 | `multiverse workers` | Every live worker pane (project, task, age, role, seat, STATUS, outcome) plus occupancy totals. Auto-reconciles finished-but-unrecorded outcomes before printing; `--read-only` skips that write | A card looks stuck, or the fleet looks full |
@@ -104,6 +106,12 @@ Projects ask through `multiverse activity send multiverse "..." --ask`,
 one question per card with the card id, numbered options and recommendation
 first. The hub presents it in its pane and replies with the human's timed
 verbatim answer; a local project picker is optional.
+
+An answer given with `pickers --answer` is recorded on the card, and the
+hub's inbox gets an unverified pointer to it. That pointer carries no human
+authority and does not repeat the answer. The hub's own session is still the
+only sender a project accepts as the human, so the answer shows as `waiting`
+until the hub passes it on, and the card stays open until its Nexus closes it.
 
 ## Where the config lives
 

@@ -510,6 +510,7 @@ fn nexus_write(command: &str, args: &ArgMatches) -> bool {
                     .subcommand()
                     .is_some_and(|(_, nested)| flag(nested, "dry-run"))
         }
+        "pickers" => supplied(args, "answer"),
         _ => false,
     }
 }
@@ -684,6 +685,7 @@ mod nexus_guard_tests {
             vec!["halt", "off"],
             vec!["grant", "demo"],
             vec!["council", ".", "question", "--yes"],
+            vec!["pickers", "--answer", "card"],
         ] {
             let mut full = vec!["multiverse"];
             full.extend(argv);
@@ -708,6 +710,9 @@ mod nexus_guard_tests {
             vec!["grant", "--list"],
             vec!["council", ".", "question", "--dry-run"],
             vec!["down", "--dry-run"],
+            vec!["pickers"],
+            vec!["pickers", "--focus", "1"],
+            vec!["pickers", "--decisions"],
         ] {
             let mut full = vec!["multiverse"];
             full.extend(argv);

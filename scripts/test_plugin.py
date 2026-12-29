@@ -326,6 +326,61 @@ class PluginTests(unittest.TestCase):
         self.assertIn(["pickers", "--focus", "w1:p-original"], logged, logged)
         self.assertNotIn(["pickers", "--focus", "1"], logged, logged)
 
+    def run_pickers_pane_on_a_tty(self, typed):
+        """Type one line at the pane's prompt; return its result and each
+        multiverse call as (argv, MULTIVERSE_READ_ONLY, stdin is a tty)."""
+        entry = next(e for e in self.manifest["panes"] if e["id"] == "pickers")
+        calls = Path(self.temp.name) / "decision-calls.jsonl"
+        calls.unlink(missing_ok=True)
+        shell = self.root / "fixture-shell"
+        shell.write_text("#!/bin/sh\nexit 0\n")
+        shell.chmod(0o755)
+        self.binary.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "with open(os.environ['PICKERS_CALLS'], 'a', encoding='utf-8') as f:\n"
+            "    f.write(json.dumps([sys.argv[1:], os.environ.get('MULTIVERSE_READ_ONLY'),\n"
+            "                        sys.stdin.isatty()]) + '\\n')\n"
+            "if sys.argv[1:] == ['pickers']:\n"
+            "    print('1  sandbox  w1:p1  sandbox-buil-ts  2  Which fix?')\n"
+            "if sys.argv[1:] == ['pickers', '--decisions']:\n"
+            "    print('d1  sandbox  20261229-b-aaaaaa  open  t  First?')\n"
+            "    print('d2  sandbox  20261229-b-bbbbbb  open  t  Second?')\n"
+        )
+        self.binary.chmod(0o755)
+        master, slave = pty.openpty()
+        try:
+            os.write(master, typed)
+            result = subprocess.run(
+                entry["command"], cwd=self.root,
+                env=dict(self.env, SHELL=str(shell), PICKERS_CALLS=str(calls)),
+                stdin=slave, capture_output=True, text=True, timeout=30, check=False,
+            )
+        finally:
+            os.close(slave)
+            os.close(master)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result, [json.loads(line) for line in calls.read_text().splitlines()]
+
+    def test_pickers_pane_answers_the_card_on_the_chosen_row(self):
+        result, calls = self.run_pickers_pane_on_a_tty(b"d2\n")
+        self.assertIn("d2  sandbox  20261229-b-bbbbbb", result.stdout)
+        # Only the answer may write, and it needs the human's terminal.
+        self.assertEqual(calls, [
+            [["pickers"], "1", True],
+            [["pickers", "--decisions"], "1", True],
+            [["pickers", "--answer", "20261229-b-bbbbbb"], None, True],
+        ])
+
+    def test_pickers_pane_answers_nothing_for_other_choices(self):
+        for typed in (b"d3\n", b"d\n", b"q\n", b"\n", b"2\n"):
+            with self.subTest(typed=typed):
+                result, calls = self.run_pickers_pane_on_a_tty(typed)
+                self.assertEqual(
+                    [call[0] for call in calls], [["pickers"], ["pickers", "--decisions"]]
+                )
+                self.assertEqual("No decision" in result.stderr, typed.startswith(b"d"))
+
     def test_missing_config_refuses_global_fallback_before_bootstrap(self):
         (self.config / "config.toml").unlink()
         self.binary.unlink()
