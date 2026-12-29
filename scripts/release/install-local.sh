@@ -10,6 +10,9 @@
 #   --dry-run   print the actions only; write nothing
 #   --help      show this help
 #
+# Requires Git and Python 3. Checks the local release tag against freshly
+# fetched origin/main and records the decision in this checkout's Git directory
+# before any install step. Dry runs skip the check, fetch and record.
 # Waits until no `multiverse sweep --tick` is running, runs
 # `herdr plugin install BamBam4275-ORG/herdr-multiverse --ref vX.Y.Z --yes`
 # (up to 3 attempts on transient git fetch errors), selects the
@@ -427,6 +430,111 @@ prune_old() {
         rmdir "$parent" 2>/dev/null || :
     done
 }
+
+# Keep this guard identical in both deploy entry points. The inline Python
+# bounds the whole Git process group, including a stalled transport/helper.
+check_main_ancestor() {
+    python3 - "$1" "$2" "$3" <<'PY'
+import datetime
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+import uuid
+
+root, revision, entry = sys.argv[1:]
+run_id = entry + "-" + uuid.uuid4().hex
+private_ref = "refs/multiverse/deploy-guard/" + run_id + "/main"
+env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_ASKPASS="true",
+           SSH_ASKPASS="true", GCM_INTERACTIVE="never", GIT_SSH_VARIANT="ssh",
+           GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=10 -o ConnectionAttempts=1")
+
+
+def git(*args):
+    proc = subprocess.Popen(["git", "-C", root, *args], env=env,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, start_new_session=True)
+    try:
+        out, err = proc.communicate(timeout=30)
+    except BaseException:
+        # Kill only this command's session, never another invocation's Git.
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.communicate()
+        raise
+    result = subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
+    result.check_returncode()
+    return out.strip()
+
+
+try:
+    record_dir = Path(git("rev-parse", "--git-path", "multiverse-deploy-guard"))
+    if not record_dir.is_absolute():
+        record_dir = Path(root) / record_dir
+except (OSError, subprocess.SubprocessError):
+    sys.exit(entry + ": cannot locate Git guard records; refusing")
+
+commit = None
+main_commit = None
+allowed = False
+reason = "cannot resolve the requested commit"
+try:
+    commit = git("rev-parse", "--verify", revision)
+    reason = "origin/main unavailable after two fetch attempts"
+    for attempt in range(2):
+        try:
+            git("fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
+                "--refmap=", "--no-recurse-submodules", "--no-auto-maintenance",
+                "--no-prune", "--no-prune-tags", "origin",
+                "+refs/heads/main:" + private_ref)
+            break
+        except (OSError, subprocess.SubprocessError):
+            if attempt == 1:
+                raise
+            time.sleep(5)
+    main_commit = git("rev-parse", "--verify", private_ref + "^{commit}")
+    reason = "commit is not an ancestor of freshly fetched origin/main"
+    git("merge-base", "--is-ancestor", commit, main_commit)
+    allowed = True
+    reason = "commit is an ancestor of freshly fetched origin/main"
+except (OSError, subprocess.SubprocessError):
+    pass
+finally:
+    try:
+        git("update-ref", "-d", private_ref)
+    except (OSError, subprocess.SubprocessError):
+        allowed = False
+        reason = "cannot remove the private main ref; refusing"
+
+record = dict(entry=entry, revision=revision, commit=commit,
+              main_commit=main_commit, result="allowed" if allowed else "refused",
+              reason=reason, checked_at=datetime.datetime.now(datetime.timezone.utc).isoformat())
+try:
+    record_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    record_path = record_dir / (run_id + ".json")
+    with record_path.open("x", encoding="utf-8") as stream:
+        json.dump(record, stream, indent=2)
+        stream.write("\n")
+except OSError:
+    sys.exit(entry + ": cannot record the main-ancestor check; refusing")
+print(entry + ": " + reason + "; record: " + str(record_path),
+      file=sys.stdout if allowed else sys.stderr)
+sys.exit(0 if allowed else 1)
+PY
+}
+
+if [ "$DRY_RUN" -eq 1 ]; then
+    printf 'would verify %s is an ancestor of freshly fetched origin/main (no fetch or record in dry run)\n' "$REF"
+else
+    SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
+    SOURCE_ROOT=$(CDPATH='' cd -- "$SCRIPT_DIR/../.." && pwd -P)
+    check_main_ancestor "$SOURCE_ROOT" "refs/tags/$REF^{commit}" install-local
+fi
 
 wait_for_sweep
 

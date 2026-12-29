@@ -37,15 +37,21 @@ messages. Keep its command and deny list outside the repository.
    the workspace and internal dependency versions in `Cargo.toml`, matching
    `Cargo.lock` entries, and `herdr-plugin.toml`. Update the README version
    and move `[Unreleased]` into a dated changelog section. Commit on `main`
-   as `release: vX.Y.Z` and run the [full suite gate](#full-suite-gate)
-   for that commit on the configured build host.
+   as `release: vX.Y.Z`.
 2. Push the release commit through the installed hook:
 
    ```sh
    git push origin main
    ```
 
-3. After that push succeeds, create and push the annotated release tag:
+   After the push succeeds, run the [full suite gate](#full-suite-gate)
+   for that commit on the configured build host. The gate requires the
+   commit to be on the freshly fetched remote main. The optional pre-push
+   gate is a separate check and must not invoke `scripts/gate.sh` for an
+   unpublished commit.
+
+3. After the push and full suite gate succeed, create and push the annotated
+   release tag:
 
    ```sh
    git tag -a vX.Y.Z -m vX.Y.Z
@@ -118,6 +124,60 @@ runners; deploying here means the Nexus runs the local installer after
 Release succeeds. The platform archives and `SHA256SUMS` are the release
 artifacts; there is no image or self-hosted Actions deployment job.
 
+## Main-ancestor guard
+
+Both entry points require Git and Python 3. The POSIX shell scripts use
+Python's standard library to bound Git and its transport/helper process
+group on both supported host platforms. Before any build, fixture creation,
+installed-binary probe, sweep wait, or install step, they check one source
+commit: `HEAD^{commit}` for `scripts/gate.sh`, and
+`refs/tags/vX.Y.Z^{commit}` for `scripts/release/install-local.sh`.
+Run the installer from a Git checkout containing that local release tag;
+a missing tag refuses rather than checking the installer's HEAD instead.
+Annotated tags are peeled to their source commit. An older release remains
+installable when it is an ancestor of current remote main.
+
+Each non-dry invocation fetches `origin`'s `refs/heads/main` into a unique
+`refs/multiverse/deploy-guard/<invocation>/main`, with `--quiet`, `--no-tags`,
+and `--no-write-fetch-head`. An empty refmap prevents opportunistic updates
+to `origin/main`; pruning, recursive submodule fetches and automatic
+maintenance are disabled. Existing tracking refs and `FETCH_HEAD` are not
+used as evidence. The guard does not fetch tags.
+
+Git terminal and askpass prompts are disabled. SSH uses `BatchMode=yes`,
+`ConnectTimeout=10` and one connection attempt. Each Git command has a
+30-second wall-clock limit; a timeout kills only that command's process
+group, including its transport helpers. Fetch gets two attempts total,
+with a five-second wait before the second. Missing or unreachable remote
+main, an exhausted deadline, a commit newer than main, or divergent history
+refuses. After a successful fetch, `git merge-base --is-ancestor` must
+succeed. The private ref is removed before proceeding; cleanup failure also
+refuses. There is no fallback to a stale tracking ref or an offline install.
+
+The guard writes one JSON decision under
+`git rev-parse --git-path multiverse-deploy-guard` in the entry point's
+checkout. Each filename includes the entry point and a unique invocation
+id. The record contains `entry`, `revision`, resolved `commit`, fetched
+`main_commit`, `result` (`allowed` or `refused`), `reason` and UTC
+`checked_at`. Unresolved commits are null. Refusals are recorded too when
+the Git record directory is available. An unwritable record directory
+refuses before build or install. These are ancestry decisions, not signed
+receipts or proof of a successful gate/install. The operator manages their
+retention. Interruption can leave a private ref or incomplete record; later
+invocations use fresh unique names and never trust those leftovers.
+
+Installer `--dry-run` prints the planned guard, skips Git and writes no
+record. A preview therefore does not establish that a real install would
+pass. Even an already-installed release must pass and record a new check
+on a non-dry invocation; the install, link and timer operations remain a
+no-op after that check. The gate has no dry-run mode.
+
+Offline guard regressions are included in
+`python3 -B scripts/release/test_install_local.py`, which the full gate
+already runs. They use local temporary remotes and fake install/build
+commands, including for accepted gate runs. No real installation or build
+is performed by those tests.
+
 ## Post-release local install
 
 `scripts/release/install-local.sh` is the cold-start-capable local install
@@ -132,7 +192,8 @@ sh scripts/release/install-local.sh --link <symlink> vX.Y.Z
 # or: MULTIVERSE_LINK=<symlink> sh scripts/release/install-local.sh vX.Y.Z
 ```
 
-The script:
+The script first passes and records the [main-ancestor guard](#main-ancestor-guard)
+for the requested release tag, then:
 
 1. Waits until no `multiverse sweep --tick` process is running (timeout
    `MULTIVERSE_SWEEP_WAIT_SECONDS`, default 120).
@@ -165,8 +226,8 @@ to reinstall through Herdr even when the restored link already reports the
 requested version. A successful run clears that marker.
 
 Re-running the same version without a recovery marker is a no-op after the
-version check: it does not call `herdr plugin install` again, and it does
-not rewrite the symlink or prune. `HERDR_BIN_PATH` overrides `herdr`
+fresh main-ancestor and version checks: it does not call `herdr plugin install`
+again, and it does not rewrite the symlink or prune. `HERDR_BIN_PATH` overrides `herdr`
 (default `herdr`).
 POSIX sh only. Offline regressions: `python3 -B scripts/release/test_install_local.py`.
 
