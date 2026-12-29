@@ -1398,6 +1398,65 @@ fn a_loaded_build_host_holds_a_registered_suite_without_taking_a_slot() {
     );
 }
 
+/// A suite that queued under `remote_slots = 1` must take a slot added by
+/// raising the setting while the first slot stays held, with and without a
+/// build host load limit.
+#[test]
+fn a_queued_suite_uses_slots_added_by_raising_capacity() {
+    for load_limit in ["", "remote_max_load = 48\n"] {
+        let Some(fixture) = Fixture::new() else {
+            return;
+        };
+        fixture.config(&format!("per_project_held = 2\n{load_limit}"), "suite.sh");
+        let stub = stub_ssh_load(&fixture);
+        set_load(&fixture, "9.00 12.00 30.00 1/900 4300\n");
+        let mut gate =
+            heavy_store::enqueue_capped(&fixture.path("state"), "remote", ticket(), 2, 1).unwrap();
+        let slot = gate.try_admit(1).unwrap().unwrap();
+        let mut running = Running::spawn(
+            fixture
+                .command(&["heavy", "suite"])
+                .env("MV_SUITE_SERVE_PATH", path_with_stub(&stub)),
+        );
+        // The supervisor writes this notice only after a refused poll, so the
+        // suite has waited at capacity 1 before the setting changes.
+        let dir = fixture.lane("aaaaaa").join(".multiverse/heavy-suite");
+        until(|| {
+            fs::read_to_string(dir.join("request")).is_ok_and(|id| {
+                fs::read_to_string(dir.join(format!("{}.err", id.trim())))
+                    .is_ok_and(|text| text.contains("waiting for remote slot"))
+            })
+        });
+        assert_eq!(remote_pool_waiting(&fixture), 1);
+        assert!(
+            !fixture.path("main/ran").exists(),
+            "suite started before capacity rose"
+        );
+
+        let config_path = fixture.path("config/config.toml");
+        let text = fs::read_to_string(&config_path).unwrap();
+        let raised = text.replace("remote_slots = 1", "remote_slots = 2");
+        assert_ne!(text, raised, "fixture must contain remote_slots = 1");
+        let staged = fixture.path("config/config.toml.new");
+        fs::write(&staged, raised).unwrap();
+        fs::set_permissions(&staged, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::rename(&staged, &config_path).unwrap();
+
+        code(&running.wait(), 0);
+        assert!(fixture.path("main/ran").exists());
+        // Only the load-limited path asks the build host for its load.
+        assert_eq!(
+            fixture.path("ssh-calls").exists(),
+            !load_limit.is_empty(),
+            "{load_limit:?}"
+        );
+        assert_eq!(remote_pool_held(&fixture), 1, "the first slot stays held");
+        assert_eq!(remote_pool_waiting(&fixture), 0);
+        drop(slot);
+        drop(gate);
+    }
+}
+
 #[test]
 fn remote_probe_admits_a_listening_local_port() {
     let Some(fixture) = Fixture::new() else {

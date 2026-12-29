@@ -3789,11 +3789,12 @@ fn serve_suite(
             if let Some(signal) = signals.take().or_else(|| claim.cancel()) {
                 return Err(Failure::Reported(signal_exit_code(signal)));
             }
+            let capacity = live_remote_slots(config);
             let remaining = limit.saturating_sub(started.elapsed());
             let attempt = if let Some(load_limit) = config.heavy.remote_max_load {
                 admit_under_load(
                     &mut ticket,
-                    config.heavy.remote_slots,
+                    capacity,
                     load_limit,
                     &mut load_reading,
                     Instant::now(),
@@ -3802,7 +3803,7 @@ fn serve_suite(
                 .map_err(|e| store_operation(state, e))?
             } else {
                 match ticket
-                    .try_admit(config.heavy.remote_slots)
+                    .try_admit(capacity)
                     .map_err(|e| store_operation(state, e))?
                 {
                     Some(guard) => AdmitAttempt::Admitted(guard),
