@@ -383,39 +383,30 @@ pub fn dispatched_lane_is_clean(project_root: &Path, task: &str, branch: &str) -
 /// recovery (Python's `_merged_lane_tip`: finding the merge commit or
 /// `Task: <id>` trailer that subsumed it) is a materially larger, mostly
 /// unrelated port and is refused here with a clear message rather than
-/// silently guessed at — see this task's result.md.
+/// silently guessed at — see this task's result.md. A `git` that failed or
+/// did not finish is its own error, never "no branch" or "no base".
 pub fn lane_touched_files(project_root: &Path, task: &str) -> Result<Vec<String>> {
     let branch = branch_name(task)?;
-    let branch_ref = format!("refs/heads/{branch}");
-    let branch_exists = git_output(
-        project_root,
-        &["rev-parse", "--verify", "--quiet", &branch_ref],
-        None,
-    )
-    .is_ok_and(|output| output.status.success());
-    if !branch_exists {
+    if !ref_exists(project_root, &format!("refs/heads/{branch}"))? {
         return Err(WorktreeError::Refused(format!(
             "no branch {branch:?} exists in this repository — a merged or \
              reclaimed lane's diff cannot be recovered yet"
         )));
     }
 
-    let base_ref = format!("refs/multiverse/base/{task}");
-    let base_recorded = git_output(
-        project_root,
-        &["rev-parse", "--verify", "--quiet", &base_ref],
-        None,
-    )
-    .is_ok_and(|output| output.status.success());
-    let base = if base_recorded {
-        base_ref
-    } else {
-        git(project_root, &["merge-base", "HEAD", &branch], None)?
-            .trim()
-            .to_string()
-    };
-
+    let base = lane_base(project_root, task, &branch)?;
     changed_paths(project_root, &format!("{base}..{branch}"))
+}
+
+/// Whether `name`, a full ref name, exists. Only exit 1 means it does not:
+/// any other failure, or no answer within [`quick_git_timeout`], is an error.
+fn ref_exists(root: &Path, name: &str) -> Result<bool> {
+    let args = ["rev-parse", "--verify", "--quiet", name];
+    let output = quick_git_output(root, &args)?;
+    if output.status.code() == Some(1) {
+        return Ok(false);
+    }
+    successful_stdout(&args, output).map(|_| true)
 }
 
 /// Every path that differs across `range`, unquoted. `--no-renames` lists a
@@ -424,7 +415,7 @@ pub fn lane_touched_files(project_root: &Path, task: &str) -> Result<Vec<String>
 /// can slip past a path match. A git failure is an error, never "no paths".
 fn changed_paths(root: &Path, range: &str) -> Result<Vec<String>> {
     let args = ["diff", "--name-only", "--no-renames", "-z", range];
-    let output = git_output(root, &args, None)?;
+    let output = git_output_with("git", root, &args, None, lane_read_timeout())?;
     if !output.status.success() {
         return Err(WorktreeError::Git {
             args: args.iter().map(|s| (*s).into()).collect(),
@@ -464,13 +455,7 @@ fn lane_base(project_root: &Path, task: &str, branch: &str) -> Result<String> {
     let base_ref = format!("refs/multiverse/base/{task}");
     // A git that gave no answer is an error, not "no recorded base": the
     // fallback puts a merged lane's base at its tip, which reads as no commits.
-    let base_recorded = quick_git_output(
-        project_root,
-        &["rev-parse", "--verify", "--quiet", &base_ref],
-    )?
-    .status
-    .success();
-    let base = if base_recorded {
+    let base = if ref_exists(project_root, &base_ref)? {
         quick_git(project_root, &["rev-parse", "--verify", &base_ref])?
     } else {
         quick_git(project_root, &["merge-base", "HEAD", branch])?
@@ -575,9 +560,11 @@ pub fn merge_readiness(project_root: &Path, task: &str) -> Option<String> {
 /// (`worktrees.py:3403-3447`). Card `20261015-b-fa41b8`: a lane that
 /// `git add -f`s its own `result.md`/`status` defeats the `.gitignore`
 /// exclusion those files rely on the moment it merges — [`handback`]'s own
-/// "how to land it" must not recommend a merge that repeats this.
-pub fn multiverse_commit_refusal(project_root: &Path, task: &str) -> Option<String> {
-    let touched = lane_touched_files(project_root, task).ok()?;
+/// "how to land it" must not recommend a merge that repeats this. `Ok(None)`
+/// means the commits were read and are clean; when they could not be read,
+/// that is the error, never "no refusal" (card `20261229-b-14a13e`).
+pub fn multiverse_commit_refusal(project_root: &Path, task: &str) -> Result<Option<String>> {
+    let touched = lane_touched_files(project_root, task)?;
     let mut offending: Vec<&str> = touched
         .iter()
         .map(String::as_str)
@@ -586,12 +573,12 @@ pub fn multiverse_commit_refusal(project_root: &Path, task: &str) -> Option<Stri
         .collect();
     offending.sort_unstable();
     if offending.is_empty() {
-        return None;
+        return Ok(None);
     }
-    Some(format!(
+    Ok(Some(format!(
         "refused: lane commits .multiverse/ files: {}",
         display_paths(&offending)
-    ))
+    )))
 }
 
 /// The commands a human needs to review, land, or discard this lane —
@@ -602,7 +589,9 @@ pub fn multiverse_commit_refusal(project_root: &Path, task: &str) -> Option<Stri
 /// checkout; `project_root` is the shared checkout `branch` merges into.
 /// `status` is the caller's own [`uncommitted_changes`] answer for that
 /// checkout. When it, or whether the lane holds commits, could not be read,
-/// these lines say so and never offer to discard the lane.
+/// these lines say so and never offer to discard the lane. When only
+/// [`multiverse_commit_refusal`] could not be answered, they say that and
+/// name the check to make instead of offering the merge.
 pub fn handback(
     project_root: &Path,
     task: &str,
@@ -627,16 +616,19 @@ pub fn handback(
             ),
         ];
     }
-    let mut lines = Vec::new();
-    let unreadable = status.as_ref().err().or(commits.as_ref().err());
-    if let Some(error) = unreadable {
-        let why = if error.timed_out() {
+    let why = |error: &WorktreeError| {
+        if error.timed_out() {
             ": git timed out"
         } else {
             ""
-        };
+        }
+    };
+    let mut lines = Vec::new();
+    let unreadable = status.as_ref().err().or(commits.as_ref().err());
+    if let Some(error) = unreadable {
         lines.push(format!(
-            "The lane's state could not be read{why}. It may hold work that"
+            "The lane's state could not be read{}. It may hold work that",
+            why(error)
         ));
         lines.push("exists in exactly one place. Look before anything removes it:".into());
         lines.push(format!("    git -C {} status", lane_root.display()));
@@ -650,14 +642,25 @@ pub fn handback(
         project_root.display()
     ));
     match multiverse_commit_refusal(project_root, task) {
-        Some(refusal) => {
+        Ok(Some(refusal)) => {
             lines.push("To land it: refused: .multiverse commit".into());
             lines.push(format!("    {refusal}"));
         }
-        None => {
+        Ok(None) => {
             lines.push("To land it:".into());
             lines.push(format!(
                 "    git -C {} merge {branch}",
+                project_root.display()
+            ));
+        }
+        Err(error) => {
+            lines.push(format!(
+                "To land it: the check for committed .multiverse files could not be made{}.",
+                why(&error)
+            ));
+            lines.push("Land it only once this lists nothing but .multiverse/roster.toml:".into());
+            lines.push(format!(
+                "    git -C {} diff --name-only HEAD...{branch} -- .multiverse",
                 project_root.display()
             ));
         }
@@ -5572,14 +5575,11 @@ impl Worktrees {
     /// (`worktrees.py:2073-3576`). `allow_ignored` is the same confirmation
     /// `prune_with_ignored`'s own caller passes through (`--force`/`--yes`).
     /// Purely descriptive — unlike `clean()`/`terminal_statuses()` this
-    /// never gates prune, so a git failure (the lane directory isn't a real
-    /// registered worktree, say, or its branch was never actually created —
-    /// `Lane.branch` is always the canonical `multiverse/<task>` name here,
-    /// unlike Python's own per-lane `symbolic-ref` read) degrades toward
-    /// "holds nothing" rather than aborting the caller's listing. The
-    /// exceptions are the lane's own `git status` and its ignored files:
-    /// when either cannot be read, the line says so and the lane holds work,
-    /// `allow_ignored` or not.
+    /// never gates prune, so a git failure never aborts the caller's
+    /// listing. It never reads as "holds nothing" either: when the lane's
+    /// own `git status` or its ignored files cannot be read, the line says
+    /// so and the lane holds work, `allow_ignored` or not, and a lane whose
+    /// commits cannot be read (`branch_holds_nothing`) holds work too.
     pub fn lane_summary(&self, lane: &Lane, allow_ignored: bool, regenerable: &[String]) -> String {
         self.lane_summary_within(lane, allow_ignored, regenerable, proc::LONG_GIT_TIMEOUT)
     }
@@ -5616,23 +5616,38 @@ impl Worktrees {
         if pending > 0 {
             state += &format!(", {pending} artifact(s) only here");
         }
-        let merged = self
-            .tip(&lane.task)
-            .and_then(|tip| ancestor(&self.project, &tip))
-            // No answer in time is not "nothing here": a human may delete
-            // the lane on this line's word.
-            .unwrap_or_else(|error| !error.timed_out());
-        let holds = if merged
-            && clean
+        let holds = if clean
             && ignored.is_ok_and(|ignored| allow_ignored || ignored.is_empty())
             && pending == 0
-            && multiverse_commit_refusal(&self.project, &lane.task).is_none()
+            && self.branch_holds_nothing(lane)
         {
             "nothing"
         } else {
             "work"
         };
         format!("[{state}]  holds {holds}")
+    }
+
+    /// Whether `lane`'s branch has landed with no committed `.multiverse/`
+    /// file, or never existed at all (`Lane.branch` is always the canonical
+    /// `multiverse/<task>` name here, unlike Python's own per-lane
+    /// `symbolic-ref` read). A `git` that failed or did not finish is
+    /// neither: a human may delete the lane on this answer's word.
+    fn branch_holds_nothing(&self, lane: &Lane) -> bool {
+        match ref_exists(&self.project, &format!("refs/heads/{}", lane.branch)) {
+            Ok(false) => true,
+            Ok(true) => {
+                let merged = self
+                    .tip(&lane.task)
+                    .and_then(|tip| ancestor(&self.project, &tip));
+                matches!(merged, Ok(true))
+                    && matches!(
+                        multiverse_commit_refusal(&self.project, &lane.task),
+                        Ok(None)
+                    )
+            }
+            Err(_) => false,
+        }
     }
 
     /// `task`'s own terminal status is `done`, with a non-empty `result.md`
@@ -8788,9 +8803,20 @@ pub mod test_support {
     /// arguments match the shell `pattern`, with this thread's quick-query
     /// deadline cut to half a second. Fails if `call` waited for that `git`.
     pub fn while_git_hangs<T>(dir: &Path, pattern: &str, call: impl FnOnce() -> T) -> T {
+        while_git_hangs_for(dir, pattern, Duration::from_millis(500), call)
+    }
+
+    /// [`while_git_hangs`] with that deadline named, for a `call` that also
+    /// needs answers from a `git` that is not hung.
+    pub fn while_git_hangs_for<T>(
+        dir: &Path,
+        pattern: &str,
+        limit: Duration,
+        call: impl FnOnce() -> T,
+    ) -> T {
         let hang = dir.join("git.hang");
         std::fs::write(&hang, pattern).unwrap();
-        super::TEST_QUICK_GIT_TIMEOUT.with(|slot| slot.set(Some(Duration::from_millis(500))));
+        super::TEST_QUICK_GIT_TIMEOUT.with(|slot| slot.set(Some(limit)));
         let started = Instant::now();
         let answer = call();
         let elapsed = started.elapsed();
@@ -9574,7 +9600,7 @@ pub(crate) mod tests {
         fs::write(lane.path.join(".multiverse/no\ttes.md"), "x\n").unwrap();
         git(&lane.path, &["add", "-f", ".multiverse/no\ttes.md"], None).unwrap();
         git(&lane.path, &["commit", "-m", "work"], None).unwrap();
-        let refusal = multiverse_commit_refusal(&repo.0, task).unwrap();
+        let refusal = multiverse_commit_refusal(&repo.0, task).unwrap().unwrap();
         assert!(refusal.ends_with(": .multiverse/no\\ttes.md"), "{refusal}");
     }
 
@@ -9720,6 +9746,57 @@ pub(crate) mod tests {
         assert!(readable.contains("To discard it entirely:"), "{readable}");
     }
 
+    /// Card `20261229-b-14a13e`: when `git` could not say whether the lane
+    /// commits `.multiverse/` files, its handback says the check was not made
+    /// and never offers the plain merge that would land them.
+    #[test]
+    fn handback_never_offers_a_merge_it_could_not_check_for_multiverse_files() {
+        let Some(fake) = test_support::hangable_git_dir() else {
+            let dir = mv_core::test_support::private_tempdir();
+            test_support::rerun_with_hangable_git(
+                "worktrees::tests::\
+                 handback_never_offers_a_merge_it_could_not_check_for_multiverse_files",
+                dir.path(),
+            );
+            return;
+        };
+        let repo = TempRepo::new();
+        let task = "20261101-fixer-abcdef";
+        let lane = repo.store().create(task, "HEAD").unwrap();
+        fs::create_dir_all(lane.path.join(".multiverse")).unwrap();
+        fs::write(lane.path.join(".multiverse/notes.md"), "x\n").unwrap();
+        git(&lane.path, &["add", "-f", ".multiverse/notes.md"], None).unwrap();
+        git(&lane.path, &["commit", "-m", "work"], None).unwrap();
+        let status = uncommitted_changes(&lane.path, proc::LONG_GIT_TIMEOUT);
+        let report = || handback(&repo.0, task, &lane.branch, &lane.path, &status).join("\n");
+        let assert_unchecked = |report: &str, why: &str| {
+            let said = format!(
+                "To land it: the check for committed .multiverse files could not be made{why}."
+            );
+            assert!(report.contains(&said), "{report}");
+            assert!(
+                !report.contains(&format!("merge {}", lane.branch)),
+                "{report}"
+            );
+        };
+        let limit = Duration::from_secs(2);
+        for query in [
+            "rev-parse --verify --quiet refs/heads/*",
+            "diff --name-only *",
+        ] {
+            assert_unchecked(&test_support::while_git_fails(&fake, query, report), "");
+            assert_unchecked(
+                &test_support::while_git_hangs_for(&fake, query, limit, report),
+                ": git timed out",
+            );
+        }
+
+        // Once git answers, the same lane is refused for what it commits.
+        let checked = report();
+        assert!(checked.contains("To land it: refused"), "{checked}");
+        assert!(checked.contains(".multiverse/notes.md"), "{checked}");
+    }
+
     /// Lane and the project's main checkout both edit the same file after
     /// the recorded cut point. `merge_readiness` must notice regardless of
     /// whether that checkout's branch is named `main`.
@@ -9791,7 +9868,9 @@ pub(crate) mod tests {
         .unwrap();
         git(&lane.path, &["commit", "-m", "oops"], None).unwrap();
 
-        let refusal = multiverse_commit_refusal(&repo.0, "20261101-fixer-abcdef").unwrap();
+        let refusal = multiverse_commit_refusal(&repo.0, "20261101-fixer-abcdef")
+            .unwrap()
+            .unwrap();
         assert!(refusal.contains("result.md"), "{refusal}");
         assert!(
             !refusal.contains("roster.toml"),
@@ -13674,6 +13753,46 @@ pub(crate) mod tests {
             store.lane_summary(&lane, true, &[]),
             "[clean, 1 ignored file(s)]  holds nothing"
         );
+    }
+
+    /// Card `20261229-b-14a13e`: a lane whose own commits `git` could not
+    /// read never holds nothing. One whose branch never existed still does:
+    /// `lane_summary_degrades_to_holds_nothing_when_the_lane_branch_was_never_created`.
+    #[test]
+    fn unread_commits_never_summarize_a_lane_as_holding_nothing() {
+        let Some(fake) = test_support::hangable_git_dir() else {
+            let dir = mv_core::test_support::private_tempdir();
+            test_support::rerun_with_hangable_git(
+                "worktrees::tests::unread_commits_never_summarize_a_lane_as_holding_nothing",
+                dir.path(),
+            );
+            return;
+        };
+        let repo = TempRepo::new();
+        let store = repo.store();
+        let lane = store.create("20261101-fixer-abcdef", "HEAD").unwrap();
+        let summary = || store.lane_summary(&lane, false, &[]);
+        let limit = Duration::from_secs(2);
+        for query in [
+            "rev-parse --verify --quiet refs/heads/*",
+            "diff --name-only *",
+        ] {
+            assert_eq!(
+                test_support::while_git_fails(&fake, query, summary),
+                "[clean]  holds work",
+                "failed: {query}"
+            );
+            assert_eq!(
+                test_support::while_git_hangs_for(&fake, query, limit, summary),
+                "[clean]  holds work",
+                "hung: {query}"
+            );
+        }
+        assert_eq!(
+            test_support::while_git_fails(&fake, "merge-base --is-ancestor *", summary),
+            "[clean]  holds work"
+        );
+        assert_eq!(summary(), "[clean]  holds nothing");
     }
 
     /// Card `20261229-b-090241`: prune lists a lane's ignored files once more

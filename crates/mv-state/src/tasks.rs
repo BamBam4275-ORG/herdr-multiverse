@@ -1717,10 +1717,10 @@ pub fn cwd_confirms_lane(cwd: Option<&Path>, lane_root: &Path) -> bool {
 /// every other combination (a read-only role, a non-`done` status, or a
 /// lane this build cannot find on disk — the common case in a rehearsal
 /// sandbox, which never copies worktree checkouts) answers `false`,
-/// mirroring `_dirty_lane_detail`'s own "nothing to show" `None`. A `git`
-/// that fails to run, or reports anything other than a clean exit, is
-/// likewise read as "nothing to show" rather than "dirty" — a failed
-/// read is not evidence either way. The lane's own `.multiverse` audit
+/// mirroring `_dirty_lane_detail`'s own "nothing to show" `None`. A lane
+/// that is still on disk but whose `git status` failed or did not finish
+/// answers `true`: nobody knows it is clean, so no `done` is recorded for
+/// it (card `20261229-b-b74759`). The lane's own `.multiverse` audit
 /// state never counts ([`without_lane_state`], card `20261219-b-1288cd`).
 fn lane_is_dirty(root: &Path, task: &SweepTask, cache: &mut LaneProbeCache) -> bool {
     if task.file_status != Some(TaskStatus::Done) || !is_writing_role(&task.role) {
@@ -1807,8 +1807,8 @@ pub fn dirty_done_detail_cached(
 /// example paths. Drops the trailing "N commits ahead" clause, matching
 /// `board_data::describe_dirty`.
 fn describe_dirty(porcelain: &str) -> String {
-    if porcelain.trim_end() == LANE_STATUS_UNFINISHED {
-        return "git status did not finish, so uncommitted work cannot be ruled out".to_string();
+    if let Some(why) = lane_status_unknown(porcelain) {
+        return format!("{why}, so uncommitted work cannot be ruled out");
     }
     let mut lines: Vec<String> = porcelain.lines().map(str::to_string).collect();
     if let Some(first) = lines.first_mut() {
@@ -1835,24 +1835,34 @@ fn describe_dirty(porcelain: &str) -> String {
     format!("{counts}: {named}")
 }
 
-/// Bound on one lane's `git status`: a hung one (a stuck filesystem, an
-/// fsmonitor that never answers) must not hang the sweep, reconcile or
-/// dispatch that asked.
-const LANE_STATUS_TIMEOUT: Duration = Duration::from_secs(30);
-
 /// What [`lane_porcelain`] answers for a `git status` cut off before it
 /// finished. It reads as a dirty lane, not as `None`: `None` lets
 /// reconcile record a `done`, and nothing here proved the lane clean.
 const LANE_STATUS_UNFINISHED: &str = "?? git status did not finish";
 
+/// What [`lane_porcelain`] answers when `git status` failed in a lane
+/// directory that exists. Not `None`, for the same reason. Porcelain v1
+/// quotes a path holding a space, so no real entry reads as either answer.
+const LANE_STATUS_UNREADABLE: &str = "?? git status could not be read";
+
+/// Why `porcelain`, an answer of [`lane_porcelain`], says nothing about the
+/// lane, or `None` when it is git's own.
+fn lane_status_unknown(porcelain: &str) -> Option<&'static str> {
+    [LANE_STATUS_UNFINISHED, LANE_STATUS_UNREADABLE]
+        .into_iter()
+        .find(|answer| porcelain.trim_end() == *answer)
+        .map(|answer| &answer[3..])
+}
+
 /// `git status --porcelain` for `lane_task_id`'s own worktree directory —
 /// shared by [`lane_is_dirty`] (reconcile's "done but dirty" refusal) and
-/// `close_stranded`'s own uncommitted-work check below. `None` when the
-/// lane directory is simply gone (never dirty by omission) or git could
-/// not be read; a caller that needs "unreadable" to mean something other
-/// than "clean" (`--reclaimable`'s own gate) checks the directory itself
-/// first rather than trusting this return alone. A `git` that ran past
-/// [`LANE_STATUS_TIMEOUT`] answers [`LANE_STATUS_UNFINISHED`].
+/// `close_stranded`'s own uncommitted-work check below. `None` only when
+/// the lane directory is simply gone (never dirty by omission). A `git`
+/// that ran past [`crate::worktrees::quick_git_timeout`] (a stuck
+/// filesystem, an fsmonitor that never answers) must not hang the sweep,
+/// reconcile or dispatch that asked: it answers [`LANE_STATUS_UNFINISHED`],
+/// and one that failed answers [`LANE_STATUS_UNREADABLE`]; neither is ever
+/// empty, so neither reads as a clean lane.
 ///
 /// Spawns `git` every time it is called; callers that may ask about the
 /// same lane more than once in a single sweep/reconcile/close-stranded
@@ -1864,7 +1874,8 @@ const LANE_STATUS_UNFINISHED: &str = "?? git status did not finish";
 /// repeat ask of the *same* worktree is the only spawn this file can avoid
 /// (card `20261115-b-ca59eb`, mirroring `board_data`'s `LaneProbeCache`).
 fn lane_porcelain(root: &Path, lane_task_id: &str) -> Option<String> {
-    lane_porcelain_with("git", root, lane_task_id, LANE_STATUS_TIMEOUT)
+    let timeout = crate::worktrees::quick_git_timeout();
+    lane_porcelain_with("git", root, lane_task_id, timeout)
 }
 
 /// [`lane_porcelain`] with the `git` program and its bound named, so a test
@@ -1895,22 +1906,24 @@ fn lane_porcelain_with(
         ..Limits::git(timeout)
     };
     // Retried like a Herdr call: a spawn lost to a brief resource shortage
-    // would otherwise answer `None`, which reconcile takes as not dirty.
+    // would otherwise leave a finished lane unrecorded for another pass.
     let output = GroupChild::spawn_with(&mut command, |command| {
         run::spawn_with_retry(|| command.spawn(), git)
     })
-    .ok()?
-    .finish(None, limits)
-    .ok()?;
-    if output.truncated {
+    .ok()
+    .and_then(|child| child.finish(None, limits).ok());
+    if output.as_ref().is_some_and(|output| output.truncated) {
         return Some(LANE_STATUS_UNFINISHED.to_string());
     }
-    match output.finished() {
-        None => Some(LANE_STATUS_UNFINISHED.to_string()),
-        Some(output) if output.status.success() => {
+    match output.map(|output| output.finished()) {
+        Some(None) => Some(LANE_STATUS_UNFINISHED.to_string()),
+        Some(Some(output)) if output.status.success() => {
             Some(String::from_utf8_lossy(&output.stdout).into_owned())
         }
-        Some(_) => None,
+        // A lane removed while git was reading it is gone, not unreadable.
+        _ => lane_root
+            .is_dir()
+            .then(|| LANE_STATUS_UNREADABLE.to_string()),
     }
 }
 
@@ -2064,6 +2077,10 @@ pub enum TasksReconcileSkip {
     /// A writing role's `done` lane (named by [`lane_task_id`]) has
     /// uncommitted changes; the text is [`dirty_done_detail_cached`]'s.
     DirtyLane(String),
+    /// The same lane, still on disk, whose `git status` failed or did not
+    /// finish, so nobody knows whether it has any; the text is
+    /// [`dirty_done_detail_cached`]'s.
+    UnreadableLane(String),
 }
 
 /// The one reason `tasks --reconcile` would skip `task`, or `None` when it
@@ -2093,7 +2110,14 @@ pub fn tasks_reconcile_skip(
             return Some(TasksReconcileSkip::PaneWorking);
         }
     }
-    dirty_done_detail_cached(root, task, cache).map(TasksReconcileSkip::DirtyLane)
+    let detail = dirty_done_detail_cached(root, task, cache)?;
+    let unknown = cached_lane_porcelain(root, lane_task_id(task), cache)
+        .is_some_and(|text| lane_status_unknown(&text).is_some());
+    Some(if unknown {
+        TasksReconcileSkip::UnreadableLane(detail)
+    } else {
+        TasksReconcileSkip::DirtyLane(detail)
+    })
 }
 
 /// Whether `task` was recorded [`FAILED_TO_START`] but its own agent is alive
@@ -3687,6 +3711,10 @@ pub const ABANDONED_EMPTY_LANE: &str = "abandoned-empty-lane";
 /// An empty branch whose working tree is not — mirrors
 /// `tasks.STRANDED_UNCOMMITTED_WORK`.
 pub const STRANDED_UNCOMMITTED_WORK: &str = "stranded-uncommitted-work";
+/// An empty branch whose lane is still on disk but whose `git status` failed
+/// or did not finish. Never written to the routing log: the task stays
+/// AWAITING, so a later pass can decide it.
+pub const LANE_UNREADABLE: &str = "lane-unreadable";
 /// A read-only role's stranded dispatch, which never gets a branch at all
 /// — mirrors `tasks.NO_BRANCH_EXPECTED`.
 pub const NO_BRANCH_EXPECTED: &str = "no-branch-expected";
@@ -3736,7 +3764,8 @@ pub struct StrandedClosure {
     pub task_id: String,
     /// The terminal status `close_stranded` determined for this task —
     /// `Done` only for [`RECONCILED_BY_MERGE`], `Failed`/`Blocked` for
-    /// every other outcome constant above.
+    /// every other outcome constant above. [`LANE_UNREADABLE`] determines
+    /// none: its `Blocked` is never recorded.
     pub status: TaskStatus,
     /// Which of the outcome constants above (e.g. [`ABANDONED_UNMERGED`],
     /// [`UNKNOWN_NEEDS_HUMAN`]) this determination landed on.
@@ -4292,7 +4321,8 @@ pub fn record_stranded_closure(
 /// task in `root`. Mirrors `tasks.close_stranded`: `apply=false` computes
 /// every determination and writes nothing (the dry run a caller should
 /// offer before ever passing `true`); `apply=true` records through
-/// [`record_stranded_closure`].
+/// [`record_stranded_closure`]. An empty lane whose `git status` gave no
+/// answer is returned as [`LANE_UNREADABLE`] and never recorded.
 ///
 /// A failed live listing is a no-op — no task is examined, nothing is
 /// recorded, and this returns empty — never a fallback to treating the
@@ -4388,7 +4418,21 @@ pub fn close_stranded(
                         (TaskStatus::Blocked, UNKNOWN_NEEDS_HUMAN, evidence)
                     }
                     (BranchVerdict::Empty, evidence) => {
-                        match cached_lane_porcelain(root, lane, &mut lane_probe_cache) {
+                        let porcelain = cached_lane_porcelain(root, lane, &mut lane_probe_cache);
+                        if let Some(why) = porcelain.as_deref().and_then(lane_status_unknown) {
+                            closures.push(StrandedClosure {
+                                task_id: task.task_id.clone(),
+                                status: TaskStatus::Blocked,
+                                state: LANE_UNREADABLE,
+                                evidence: format!(
+                                    "{why} in the lane, so uncommitted work cannot be ruled \
+                                     out; run --close-stranded again once git can read it"
+                                ),
+                                recorded: false,
+                            });
+                            continue;
+                        }
+                        match porcelain {
                             Some(dirty) if !dirty.is_empty() => (
                                 TaskStatus::Blocked,
                                 STRANDED_UNCOMMITTED_WORK,
@@ -6710,6 +6754,7 @@ mod tests {
             .join(".multiverse/tasks")
             .join(task);
         let nested = canonical.join(".multiverse/tasks").join(task);
+        init_git_lane(&root.join(".multiverse/worktrees").join(task));
         write(&nested.join("status"), "done");
         write(&nested.join("result.md"), "# Result\nCompleted.\n");
         let mut agents = FakeAgents::new(&[]);
@@ -7291,11 +7336,101 @@ mod tests {
         let mut cache = LaneProbeCache::from([(task.to_string(), probed)]);
         let tasks = sweep_tasks(&root);
         match tasks_reconcile_skip(&root, &tasks[0], &[], &mut cache) {
-            Some(TasksReconcileSkip::DirtyLane(detail)) => {
+            Some(TasksReconcileSkip::UnreadableLane(detail)) => {
                 assert!(detail.contains("git status did not finish"), "{detail}");
             }
             other => panic!("an unanswered lane must not be recorded: {other:?}"),
         }
+    }
+
+    /// Runs `pass` twice over a fresh `project`: with `lane`'s own `git
+    /// status` failing, then with it hanging. `check` gets the project, what
+    /// `pass` answered, and the words that name the reason.
+    fn while_a_lane_is_unreadable<T>(
+        fake: &Path,
+        lane: &str,
+        project: impl Fn() -> TempDir,
+        pass: impl Fn(&Path) -> T,
+        check: impl Fn(&Path, T, &str),
+    ) {
+        use crate::worktrees::test_support::{while_git_fails, while_git_hangs_for};
+
+        let status = format!("*{lane} status --porcelain");
+        let root = project();
+        let failed = while_git_fails(fake, &status, || pass(&root));
+        check(&root, failed, "git status could not be read");
+        drop(root);
+        let root = project();
+        // Long enough for the other lanes' `git status`, which do answer.
+        let limit = Duration::from_secs(2);
+        let hung = while_git_hangs_for(fake, &status, limit, || pass(&root));
+        check(&root, hung, "git status did not finish");
+    }
+
+    /// Card `20261229-b-b74759`: a `done` lane whose `git status` fails or
+    /// hangs is left unrecorded with that reason, the rest of the pass still
+    /// records a clean lane and one whose directory is gone, and a later pass
+    /// records it. Revert: answer `None` for a failed `git status`.
+    #[test]
+    fn a_done_lane_git_cannot_read_stays_unrecorded_until_it_can() {
+        use crate::worktrees::test_support;
+        let Some(fake) = test_support::hangable_git_dir() else {
+            let dir = mv_core::test_support::private_tempdir();
+            test_support::rerun_with_hangable_git(
+                "tasks::tests::a_done_lane_git_cannot_read_stays_unrecorded_until_it_can",
+                dir.path(),
+            );
+            return;
+        };
+        let unreadable = "20261102-builder-aaaaaa";
+        let clean = "20261102-builder-bbbbbb";
+        let gone = "20261102-builder-cccccc";
+        let project = || {
+            let root = temp_dir("unreadable-done-lane");
+            let mut log = String::new();
+            for task in [unreadable, clean, gone] {
+                let lane = done_builder_lane_with_its_own_state(&root, task);
+                if task == gone {
+                    std::fs::remove_dir_all(lane).unwrap();
+                }
+                log.push_str(&dispatch_line(
+                    "2026-11-02T00:00:00+00:00",
+                    task,
+                    "builder",
+                    &format!("multiverse/{task}"),
+                ));
+            }
+            write(&root.join(".multiverse/routing.log"), &log);
+            root
+        };
+        let pass = |root: &Path| {
+            let tasks = sweep_tasks(root);
+            let task = tasks.iter().find(|task| task.task_id == unreadable);
+            let skip = tasks_reconcile_skip(root, task.unwrap(), &[], &mut LaneProbeCache::new());
+            let mut agents = FakeAgents::new(&[]);
+            let report = sweep_project(root, false, 60, &HashMap::new(), now_utc(), &mut agents);
+            (skip, report)
+        };
+        while_a_lane_is_unreadable(&fake, unreadable, project, pass, |root, answer, why| {
+            let (skip, report) = answer;
+            let detail = format!("{why}, so uncommitted work cannot be ruled out");
+            assert_eq!(
+                skip,
+                Some(TasksReconcileSkip::UnreadableLane(detail.clone()))
+            );
+            assert_eq!(report.dirty_details.get(unreadable), Some(&detail));
+            assert_eq!(report.recorded, 2, "{why}: the other two are recorded");
+            let log = routing_log(root);
+            for task in [clean, gone] {
+                let recorded = format!("event=result\ttask={task}\tstatus=done");
+                assert!(log.contains(&recorded), "{why}: {log}");
+            }
+            let recorded = format!("event=result\ttask={unreadable}");
+            assert!(!log.contains(&recorded), "{why}: {log}");
+
+            let later = reconcile_all(root, &mut FakeAgents::new(&[]));
+            assert_eq!(later.recorded, [unreadable], "{why}");
+        });
     }
 
     /// Card `20261115-b-1ba758`: `is_reconcile_candidate`'s own `lane_is_dirty`
@@ -8217,7 +8352,7 @@ mod tests {
     #[test]
     fn a_lane_this_helper_cannot_prove_clean_is_never_reclaimed() {
         // The lane directory exists but is not a git repository, so
-        // `lane_porcelain` cannot answer either way — `None`, not
+        // `lane_porcelain` cannot answer either way — unreadable, not
         // "clean", which must never be read as reclaimable (unlike a
         // lane directory that is simply absent, which trivially is).
         let root = temp_dir("sweep-owned-lane");
@@ -8602,6 +8737,68 @@ mod tests {
         assert_eq!(closures.len(), 1);
         assert_eq!(closures[0].status, TaskStatus::Failed);
         assert_eq!(closures[0].state, ABANDONED_EMPTY_LANE);
+    }
+
+    /// Card `20261229-b-b74759`: an empty branch whose lane `git` could not
+    /// read is not known to be empty, so it is never recorded as abandoned.
+    /// The lanes after it still are, one of them with its directory gone, and
+    /// a later pass decides it. Revert: drop the `lane_status_unknown` check
+    /// from `close_stranded`.
+    #[test]
+    fn close_stranded_leaves_an_empty_lane_git_cannot_read_unrecorded() {
+        use crate::worktrees::test_support;
+        let Some(fake) = test_support::hangable_git_dir() else {
+            let dir = mv_core::test_support::private_tempdir();
+            test_support::rerun_with_hangable_git(
+                "tasks::tests::close_stranded_leaves_an_empty_lane_git_cannot_read_unrecorded",
+                dir.path(),
+            );
+            return;
+        };
+        let unreadable = "20260101-fixer-aaaaaa";
+        let clean = "20260101-fixer-bbbbbb";
+        let gone = "20260101-fixer-cccccc";
+        let project = || {
+            let root = temp_dir("close-stranded-unreadable");
+            init_main_repo(&root);
+            let mut log = String::new();
+            for task in [unreadable, clean, gone] {
+                create_lane_branch(&root, task);
+                if task != gone {
+                    init_git_lane(&root.join(".multiverse/worktrees").join(task));
+                }
+                log.push_str(&dispatch_line(
+                    "2026-01-01T00:00:00+00:00",
+                    task,
+                    "fixer",
+                    &format!("multiverse/{task}"),
+                ));
+            }
+            write(&root.join(".multiverse/routing.log"), &log);
+            root
+        };
+        let pass = |root: &Path| close_stranded(root, true, &mut FakeAgents::new(&[]));
+        while_a_lane_is_unreadable(&fake, unreadable, project, pass, |root, closures, why| {
+            assert_eq!(closures.len(), 3, "{why}: {closures:?}");
+            for closure in &closures {
+                if closure.task_id == unreadable {
+                    assert_eq!(closure.state, LANE_UNREADABLE, "{why}");
+                    assert!(!closure.recorded, "{why}");
+                    assert!(closure.evidence.starts_with(why), "{}", closure.evidence);
+                } else {
+                    assert_eq!(closure.state, ABANDONED_EMPTY_LANE, "{why}");
+                    assert!(closure.recorded, "{why}: {closure:?}");
+                }
+            }
+            let recorded = format!("event=result\ttask={unreadable}");
+            assert!(!routing_log(root).contains(&recorded), "{why}");
+
+            let later = pass(root);
+            assert_eq!(later.len(), 1, "{why}: {later:?}");
+            assert_eq!(later[0].task_id, unreadable);
+            assert_eq!(later[0].state, ABANDONED_EMPTY_LANE);
+            assert!(later[0].recorded, "{why}");
+        });
     }
 
     #[test]
