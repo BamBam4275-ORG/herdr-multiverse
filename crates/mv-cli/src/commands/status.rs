@@ -138,8 +138,8 @@ use mv_state::queue_store;
 use mv_state::tasks::{StatusRead, SweepTask, TaskRef, TaskStatus};
 
 use super::board_data::{
-    cached_lane_porcelain, fetch_live_agents, herdr_binary, index_task_events, is_writing_role,
-    LaneProbeCache, TaskEvents,
+    dirty_lane_detail, fetch_live_agents, herdr_binary, index_task_events, LaneProbeCache,
+    TaskEvents,
 };
 use super::doctor::state_dir_from_config;
 use super::fleet_facts::{
@@ -1412,7 +1412,8 @@ enum Lane {
 /// The one subprocess left is the dirty-lane `git --no-optional-locks status
 /// --porcelain`, and only where it can change the count: an unrecorded
 /// `done` writing-role lane whose pane is neither still working nor
-/// confirmed gone (a dirty lane counts blocked, a clean one running). A
+/// confirmed gone (a dirty lane, or one `git` could not read, counts
+/// blocked, a clean one running). A
 /// confirmed-gone pane is blocked either way, so it is checked first and
 /// never probed; the board probes before it checks, since its card also
 /// shows the dirty detail. [`LaneProbeCache`] keeps the probe to one per
@@ -1520,10 +1521,7 @@ fn task_lane(
             }
             let role = dispatch.fields.get("role").map_or("", String::as_str);
             let dirty = status == TaskStatus::Done
-                && is_writing_role(role)
-                && cached_lane_porcelain(root, lane_task_id, lane_probe_cache).is_some_and(
-                    |porcelain| !mv_state::tasks::without_lane_state(&porcelain).is_empty(),
-                );
+                && dirty_lane_detail(root, role, branch, task_id, lane_probe_cache).is_some();
             Some(if dirty { Lane::Blocked } else { Lane::Running })
         }
         StatusRead::Absent => {
@@ -2568,7 +2566,8 @@ mod tests {
         std::fs::create_dir_all(&task_dir).unwrap();
         std::fs::write(task_dir.join("status"), "done").unwrap();
         assert_eq!(
-            cached_lane_porcelain(root, id, &mut LaneProbeCache::new()).as_deref(),
+            super::super::board_data::cached_lane_porcelain(root, id, &mut LaneProbeCache::new())
+                .as_deref(),
             Some("?? .multiverse/\n"),
         );
         let agents = [live("p:done", "w-done", "done")];
@@ -2576,6 +2575,60 @@ mod tests {
 
         std::fs::write(lane.join("untracked.rs"), "// unfinished\n").unwrap();
         assert_eq!(counts_only(root, &agents).0.blocked, Some(1));
+    }
+
+    /// Card `20261229-b-b74759`: a `done` lane whose `git status` fails or
+    /// hangs counts blocked, as on the board, for the one probe it always
+    /// cost; once its directory is gone it counts running again. Revert:
+    /// count a lane without a porcelain answer as clean in `task_lane`.
+    #[test]
+    fn counts_only_blocks_a_done_lane_git_cannot_read() {
+        use mv_state::worktrees::test_support;
+        let Some(fake) = test_support::hangable_git_dir() else {
+            let dir = mv_core::test_support::private_tempdir();
+            let path = module_path!();
+            let name = format!(
+                "{}::counts_only_blocks_a_done_lane_git_cannot_read",
+                path.split_once("::").map_or(path, |(_, rest)| rest)
+            );
+            test_support::rerun_with_hangable_git(&name, dir.path());
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let id = "20261229-builder-aaaaaa";
+        lane_fixture(
+            root,
+            &[LaneTask {
+                agent: Some("w-done"),
+                pane: Some("p:done"),
+                status: Some("done"),
+                lane: Some((id, false)),
+                ..lane_task(id, "builder")
+            }],
+        );
+        let agents = [live("p:done", "w-done", "done")];
+        let lanes = |running, blocked| Lanes {
+            running: Some(running),
+            blocked: Some(blocked),
+            awaiting: Some(0),
+        };
+        let both = || [counts_only(root, &agents), board_lane_counts(root, &agents)];
+        for counted in both() {
+            assert_eq!(counted, (lanes(1, 0), 1));
+        }
+        let status = "* --no-optional-locks status --porcelain";
+        let failed = test_support::while_git_fails(&fake, status, both);
+        super::super::board_data::set_lane_git_timeout(Duration::from_millis(500));
+        let hung = test_support::while_git_hangs(&fake, status, both);
+        for counted in failed.into_iter().chain(hung) {
+            assert_eq!(counted, (lanes(0, 1), 1));
+        }
+
+        std::fs::remove_dir_all(root.join(".multiverse/worktrees").join(id)).unwrap();
+        for counted in both() {
+            assert_eq!(counted, (lanes(1, 0), 0));
+        }
     }
 
     #[test]
@@ -2827,7 +2880,7 @@ mod tests {
     }
 
     /// Dirty worktrees cannot block non-writing roles. Falsifier: removing
-    /// `is_writing_role(role)` from `task_lane` must change both the counts
+    /// the role check from `dirty_lane_detail` must change both the counts
     /// and the probe count for each of these unrecorded-done, idle lanes.
     #[test]
     fn dirty_non_writing_lanes_are_running_in_status_json_and_board_without_git_probes() {

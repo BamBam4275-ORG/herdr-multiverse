@@ -24,6 +24,7 @@ use time::OffsetDateTime;
 use crate::backlog::{self, json_encode_str, BacklogError};
 use crate::index::{records as index_records, IndexedRecord, Selector};
 use crate::log::{with_lock_retry, LogError, ProjectLog};
+use crate::worktrees::{checked_git, checked_git_output, WorktreeError};
 
 /// The three values a specialist may write to its status file.
 ///
@@ -1717,10 +1718,10 @@ pub fn cwd_confirms_lane(cwd: Option<&Path>, lane_root: &Path) -> bool {
 /// every other combination (a read-only role, a non-`done` status, or a
 /// lane this build cannot find on disk — the common case in a rehearsal
 /// sandbox, which never copies worktree checkouts) answers `false`,
-/// mirroring `_dirty_lane_detail`'s own "nothing to show" `None`. A `git`
-/// that fails to run, or reports anything other than a clean exit, is
-/// likewise read as "nothing to show" rather than "dirty" — a failed
-/// read is not evidence either way. The lane's own `.multiverse` audit
+/// mirroring `_dirty_lane_detail`'s own "nothing to show" `None`. A lane
+/// that is still on disk but whose `git status` failed or did not finish
+/// answers `true`: nobody knows it is clean, so no `done` is recorded for
+/// it (card `20261229-b-b74759`). The lane's own `.multiverse` audit
 /// state never counts ([`without_lane_state`], card `20261219-b-1288cd`).
 fn lane_is_dirty(root: &Path, task: &SweepTask, cache: &mut LaneProbeCache) -> bool {
     if task.file_status != Some(TaskStatus::Done) || !is_writing_role(&task.role) {
@@ -1807,8 +1808,8 @@ pub fn dirty_done_detail_cached(
 /// example paths. Drops the trailing "N commits ahead" clause, matching
 /// `board_data::describe_dirty`.
 fn describe_dirty(porcelain: &str) -> String {
-    if porcelain.trim_end() == LANE_STATUS_UNFINISHED {
-        return "git status did not finish, so uncommitted work cannot be ruled out".to_string();
+    if let Some(why) = lane_status_unknown(porcelain) {
+        return format!("{why}, so uncommitted work cannot be ruled out");
     }
     let mut lines: Vec<String> = porcelain.lines().map(str::to_string).collect();
     if let Some(first) = lines.first_mut() {
@@ -1835,24 +1836,34 @@ fn describe_dirty(porcelain: &str) -> String {
     format!("{counts}: {named}")
 }
 
-/// Bound on one lane's `git status`: a hung one (a stuck filesystem, an
-/// fsmonitor that never answers) must not hang the sweep, reconcile or
-/// dispatch that asked.
-const LANE_STATUS_TIMEOUT: Duration = Duration::from_secs(30);
-
 /// What [`lane_porcelain`] answers for a `git status` cut off before it
 /// finished. It reads as a dirty lane, not as `None`: `None` lets
 /// reconcile record a `done`, and nothing here proved the lane clean.
 const LANE_STATUS_UNFINISHED: &str = "?? git status did not finish";
 
+/// What [`lane_porcelain`] answers when `git status` failed in a lane
+/// directory that exists. Not `None`, for the same reason. Porcelain v1
+/// quotes a path holding a space, so no real entry reads as either answer.
+const LANE_STATUS_UNREADABLE: &str = "?? git status could not be read";
+
+/// Why `porcelain`, an answer of [`lane_porcelain`], says nothing about the
+/// lane, or `None` when it is git's own.
+fn lane_status_unknown(porcelain: &str) -> Option<&'static str> {
+    [LANE_STATUS_UNFINISHED, LANE_STATUS_UNREADABLE]
+        .into_iter()
+        .find(|answer| porcelain.trim_end() == *answer)
+        .map(|answer| &answer[3..])
+}
+
 /// `git status --porcelain` for `lane_task_id`'s own worktree directory —
 /// shared by [`lane_is_dirty`] (reconcile's "done but dirty" refusal) and
-/// `close_stranded`'s own uncommitted-work check below. `None` when the
-/// lane directory is simply gone (never dirty by omission) or git could
-/// not be read; a caller that needs "unreadable" to mean something other
-/// than "clean" (`--reclaimable`'s own gate) checks the directory itself
-/// first rather than trusting this return alone. A `git` that ran past
-/// [`LANE_STATUS_TIMEOUT`] answers [`LANE_STATUS_UNFINISHED`].
+/// `close_stranded`'s own uncommitted-work check below. `None` only when
+/// the lane directory is simply gone (never dirty by omission). A `git`
+/// that ran past [`crate::worktrees::quick_git_timeout`] (a stuck
+/// filesystem, an fsmonitor that never answers) must not hang the sweep,
+/// reconcile or dispatch that asked: it answers [`LANE_STATUS_UNFINISHED`],
+/// and one that failed answers [`LANE_STATUS_UNREADABLE`]; neither is ever
+/// empty, so neither reads as a clean lane.
 ///
 /// Spawns `git` every time it is called; callers that may ask about the
 /// same lane more than once in a single sweep/reconcile/close-stranded
@@ -1864,7 +1875,8 @@ const LANE_STATUS_UNFINISHED: &str = "?? git status did not finish";
 /// repeat ask of the *same* worktree is the only spawn this file can avoid
 /// (card `20261115-b-ca59eb`, mirroring `board_data`'s `LaneProbeCache`).
 fn lane_porcelain(root: &Path, lane_task_id: &str) -> Option<String> {
-    lane_porcelain_with("git", root, lane_task_id, LANE_STATUS_TIMEOUT)
+    let timeout = crate::worktrees::quick_git_timeout();
+    lane_porcelain_with("git", root, lane_task_id, timeout)
 }
 
 /// [`lane_porcelain`] with the `git` program and its bound named, so a test
@@ -1895,22 +1907,24 @@ fn lane_porcelain_with(
         ..Limits::git(timeout)
     };
     // Retried like a Herdr call: a spawn lost to a brief resource shortage
-    // would otherwise answer `None`, which reconcile takes as not dirty.
+    // would otherwise leave a finished lane unrecorded for another pass.
     let output = GroupChild::spawn_with(&mut command, |command| {
         run::spawn_with_retry(|| command.spawn(), git)
     })
-    .ok()?
-    .finish(None, limits)
-    .ok()?;
-    if output.truncated {
+    .ok()
+    .and_then(|child| child.finish(None, limits).ok());
+    if output.as_ref().is_some_and(|output| output.truncated) {
         return Some(LANE_STATUS_UNFINISHED.to_string());
     }
-    match output.finished() {
-        None => Some(LANE_STATUS_UNFINISHED.to_string()),
-        Some(output) if output.status.success() => {
+    match output.map(|output| output.finished()) {
+        Some(None) => Some(LANE_STATUS_UNFINISHED.to_string()),
+        Some(Some(output)) if output.status.success() => {
             Some(String::from_utf8_lossy(&output.stdout).into_owned())
         }
-        Some(_) => None,
+        // A lane removed while git was reading it is gone, not unreadable.
+        _ => lane_root
+            .is_dir()
+            .then(|| LANE_STATUS_UNREADABLE.to_string()),
     }
 }
 
@@ -2064,6 +2078,10 @@ pub enum TasksReconcileSkip {
     /// A writing role's `done` lane (named by [`lane_task_id`]) has
     /// uncommitted changes; the text is [`dirty_done_detail_cached`]'s.
     DirtyLane(String),
+    /// The same lane, still on disk, whose `git status` failed or did not
+    /// finish, so nobody knows whether it has any; the text is
+    /// [`dirty_done_detail_cached`]'s.
+    UnreadableLane(String),
 }
 
 /// The one reason `tasks --reconcile` would skip `task`, or `None` when it
@@ -2093,7 +2111,14 @@ pub fn tasks_reconcile_skip(
             return Some(TasksReconcileSkip::PaneWorking);
         }
     }
-    dirty_done_detail_cached(root, task, cache).map(TasksReconcileSkip::DirtyLane)
+    let detail = dirty_done_detail_cached(root, task, cache)?;
+    let unknown = cached_lane_porcelain(root, lane_task_id(task), cache)
+        .is_some_and(|text| lane_status_unknown(&text).is_some());
+    Some(if unknown {
+        TasksReconcileSkip::UnreadableLane(detail)
+    } else {
+        TasksReconcileSkip::DirtyLane(detail)
+    })
 }
 
 /// Whether `task` was recorded [`FAILED_TO_START`] but its own agent is alive
@@ -3687,6 +3712,10 @@ pub const ABANDONED_EMPTY_LANE: &str = "abandoned-empty-lane";
 /// An empty branch whose working tree is not — mirrors
 /// `tasks.STRANDED_UNCOMMITTED_WORK`.
 pub const STRANDED_UNCOMMITTED_WORK: &str = "stranded-uncommitted-work";
+/// A lane whose branch/history lookup or `git status` failed or did not
+/// finish. Never written to the routing log: the task stays
+/// AWAITING, so a later pass can decide it.
+pub const LANE_UNREADABLE: &str = "lane-unreadable";
 /// A read-only role's stranded dispatch, which never gets a branch at all
 /// — mirrors `tasks.NO_BRANCH_EXPECTED`.
 pub const NO_BRANCH_EXPECTED: &str = "no-branch-expected";
@@ -3736,7 +3765,8 @@ pub struct StrandedClosure {
     pub task_id: String,
     /// The terminal status `close_stranded` determined for this task —
     /// `Done` only for [`RECONCILED_BY_MERGE`], `Failed`/`Blocked` for
-    /// every other outcome constant above.
+    /// every other outcome constant above. [`LANE_UNREADABLE`] determines
+    /// none: its `Blocked` is never recorded.
     pub status: TaskStatus,
     /// Which of the outcome constants above (e.g. [`ABANDONED_UNMERGED`],
     /// [`UNKNOWN_NEEDS_HUMAN`]) this determination landed on.
@@ -3842,29 +3872,49 @@ fn git_output(root: &Path, args: &[&str]) -> Option<Output> {
     let mut command = proc::git_command();
     command.arg("-C").arg(root).args(args);
     let limits = Limits::git(proc::git_timeout(args));
-    #[cfg(test)]
-    GIT_DEADLINES.with(|calls| {
-        let subcommand = args.first().copied().unwrap_or_default().to_string();
-        calls.borrow_mut().push((subcommand, limits.timeout));
-    });
     proc::run_bounded(&mut command, None, limits)
         .ok()?
         .finished()
 }
 
-// Each [`git_output`] call's subcommand and deadline, thread-local for the
-// same reason as `LANE_GIT_PROBES`.
-#[cfg(test)]
-thread_local! {
-    static GIT_DEADLINES: std::cell::RefCell<Vec<(String, Option<Duration>)>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+/// [`has_git`] for a caller that must tell "no repository" from one it could
+/// not read: any `.git` entry counts, even a broken link, and a failed lookup
+/// is an error.
+fn checked_has_git(root: &Path) -> Result<bool, WorktreeError> {
+    match std::fs::symlink_metadata(root.join(".git")) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
 }
 
-/// Whether a `git -C <root> <args>` call exits cleanly — used for the
-/// existence/ancestry probes `branch_disposition` needs only a yes/no
-/// answer from.
-fn git_ok(root: &Path, args: &[&str]) -> bool {
-    has_git(root) && git_output(root, args).is_some_and(|output| output.status.success())
+/// The answer of a yes/no `git` probe (ref existence, ancestry): exit 1 alone
+/// means no, and every other failure is unreadable. A `root` that is no git
+/// checkout answers no without starting `git`.
+fn checked_git_ok(root: &Path, args: &[&str]) -> Result<bool, WorktreeError> {
+    if !checked_has_git(root)? {
+        return Ok(false);
+    }
+    let output = checked_git_output(root, args)?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(WorktreeError::Git {
+            args: args.iter().map(|arg| (*arg).to_string()).collect(),
+            message: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            timed_out: false,
+        }),
+    }
+}
+
+/// A failed or malformed count is unknown, never an empty lane.
+fn checked_commit_count(root: &Path, range: &str) -> Result<u64, WorktreeError> {
+    let count = checked_git(root, &["rev-list", "--count", range])?;
+    count.trim().parse().map_err(|_| {
+        WorktreeError::Refused(format!(
+            "git rev-list --count {range}: invalid count {count:?}"
+        ))
+    })
 }
 
 /// Whether `text` contains `needle` as a whole token — delimited by
@@ -3903,20 +3953,28 @@ fn contains_branch_token(text: &str, needle: &str) -> bool {
 /// `Task: <lane_task_id>` trailer. All three must be reachable from the
 /// project's own `HEAD`, whatever its trunk is named. Extends
 /// `tasks._pruned_branch_merge_evidence`.
-fn pruned_branch_merge_evidence(root: &Path, lane_task_id: &str, branch: &str) -> Option<String> {
+fn pruned_branch_merge_evidence(
+    root: &Path,
+    lane_task_id: &str,
+    branch: &str,
+) -> Result<Option<String>, WorktreeError> {
+    if !checked_has_git(root)? {
+        return Ok(None);
+    }
     let merged_ref = format!("refs/multiverse/merged/{lane_task_id}");
-    if let Some(tip) = git_stdout(root, &["rev-parse", "--verify", "--quiet", &merged_ref]) {
+    if checked_git_ok(root, &["rev-parse", "--verify", "--quiet", &merged_ref])? {
+        let tip = checked_git(root, &["rev-parse", "--verify", "--quiet", &merged_ref])?;
         let tip = tip.trim();
-        if !tip.is_empty() && git_ok(root, &["merge-base", "--is-ancestor", tip, "HEAD"]) {
+        if checked_git_ok(root, &["merge-base", "--is-ancestor", tip, "HEAD"])? {
             let short = &tip[..tip.len().min(12)];
-            return Some(format!(
+            return Ok(Some(format!(
                 "branch '{branch}' was pruned after its merged tip {short} was recorded"
-            ));
+            )));
         }
     }
 
     let merge_subject = format!("Merge lane {lane_task_id}");
-    if let Some(merges) = git_stdout(
+    let merges = checked_git(
         root,
         &[
             "log",
@@ -3927,42 +3985,33 @@ fn pruned_branch_merge_evidence(root: &Path, lane_task_id: &str, branch: &str) -
             &format!("--grep={merge_subject}"),
             "--format=%H%x1f%B%x1e",
         ],
-    ) {
-        for record in merges.split('\u{1e}') {
-            let record = record.trim_matches('\n');
-            if record.is_empty() {
-                continue;
-            }
-            let Some((sha, message)) = record.split_once('\u{1f}') else {
-                continue;
-            };
-            if contains_branch_token(message, branch)
-                || contains_branch_token(message, &merge_subject)
-            {
-                let short = &sha[..sha.len().min(12)];
-                return Some(format!(
-                    "branch '{branch}' was pruned after trunk merge {short} named it"
-                ));
-            }
+    )?;
+    for record in merges.split('\u{1e}') {
+        let record = record.trim_matches('\n');
+        if record.is_empty() {
+            continue;
+        }
+        let Some((sha, message)) = record.split_once('\u{1f}') else {
+            continue;
+        };
+        if contains_branch_token(message, branch) || contains_branch_token(message, &merge_subject)
+        {
+            let short = &sha[..sha.len().min(12)];
+            return Ok(Some(format!(
+                "branch '{branch}' was pruned after trunk merge {short} named it"
+            )));
         }
     }
 
-    let cut_point = git_stdout(
-        root,
-        &[
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            &format!("refs/multiverse/base/{lane_task_id}"),
-        ],
-    )?;
-    let cut_point = cut_point.trim();
-    if cut_point.is_empty() {
-        return None;
+    let base_ref = format!("refs/multiverse/base/{lane_task_id}");
+    if !checked_git_ok(root, &["rev-parse", "--verify", "--quiet", &base_ref])? {
+        return Ok(None);
     }
+    let cut_point = checked_git(root, &["rev-parse", "--verify", "--quiet", &base_ref])?;
+    let cut_point = cut_point.trim();
 
     let trailer = format!("Task: {lane_task_id}");
-    let commits = git_stdout(
+    let commits = checked_git(
         root,
         &[
             "log",
@@ -3983,38 +4032,36 @@ fn pruned_branch_merge_evidence(root: &Path, lane_task_id: &str, branch: &str) -
         if !message.lines().any(|line| line == trailer) {
             continue;
         }
-        if !git_ok(root, &["merge-base", "--is-ancestor", cut_point, sha]) {
+        if !checked_git_ok(root, &["merge-base", "--is-ancestor", cut_point, sha])? {
             continue;
         }
         let short = &sha[..sha.len().min(12)];
-        return Some(format!(
+        return Ok(Some(format!(
             "branch '{branch}' was pruned after trunk commit {short} carried '{trailer}'"
-        ));
+        )));
     }
-    None
+    Ok(None)
 }
 
 /// Whether `sha`'s tree equals its first parent's — nothing to land, the
 /// trivial case `landed_by_patch_id` still has to call landed even though
 /// `git cherry` prints it `+` (no patch-id to match). Mirrors
 /// `worktrees._zero_diff_vs_first_parent`.
-fn zero_diff_vs_first_parent(root: &Path, sha: &str) -> bool {
-    let Some(output) = git_stdout(
+fn zero_diff_vs_first_parent(root: &Path, sha: &str) -> Result<bool, WorktreeError> {
+    let output = checked_git(
         root,
         &[
             "rev-parse",
             &format!("{sha}^{{tree}}"),
             &format!("{sha}^^{{tree}}"),
         ],
-    ) else {
-        return false;
-    };
+    )?;
     let pair: Vec<&str> = output
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
-    pair.len() == 2 && pair[0] == pair[1]
+    Ok(pair.len() == 2 && pair[0] == pair[1])
 }
 
 /// Whether `branch` has landed by patch-id equivalence rather than
@@ -4022,10 +4069,8 @@ fn zero_diff_vs_first_parent(root: &Path, sha: &str) -> bool {
 /// would call unmerged. Mirrors `worktrees.landed_by_patch_id`, called
 /// here the same way `tasks.branch_disposition` calls it: against `HEAD`
 /// in `root`'s own shared checkout, never a live worktree.
-fn landed_by_patch_id(root: &Path, branch: &str) -> bool {
-    let Some(output) = git_stdout(root, &["cherry", "HEAD", branch]) else {
-        return false;
-    };
+fn landed_by_patch_id(root: &Path, branch: &str) -> Result<bool, WorktreeError> {
+    let output = checked_git(root, &["cherry", "HEAD", branch])?;
     for line in output.lines() {
         if line.trim().is_empty() {
             continue;
@@ -4034,14 +4079,14 @@ fn landed_by_patch_id(root: &Path, branch: &str) -> bool {
             continue;
         }
         let Some(rest) = line.strip_prefix('+') else {
-            return false;
+            return Ok(false);
         };
         let sha = rest.split_whitespace().next().unwrap_or("");
-        if sha.is_empty() || !zero_diff_vs_first_parent(root, sha) {
-            return false;
+        if sha.is_empty() || !zero_diff_vs_first_parent(root, sha)? {
+            return Ok(false);
         }
     }
-    true
+    Ok(true)
 }
 
 /// `branch_disposition`'s four verdicts — kept distinct rather than folded
@@ -4058,25 +4103,31 @@ enum BranchVerdict {
 /// Whether `lane_task_id`'s own branch shows its work landed, and the
 /// evidence for it — the one fact left, for a stranded task, that is not
 /// a guess. Mirrors `tasks.branch_disposition`; only ever called for a
-/// writing role (`close_stranded` asks that first).
-fn branch_disposition(root: &Path, lane_task_id: &str) -> (BranchVerdict, String) {
+/// writing role (`close_stranded` asks that first). Every Git read has
+/// [`proc::git_timeout`]'s deadline, long for `git cherry`; an error supplies
+/// no verdict and leaves the lane pending. A `root` that is no git checkout
+/// has no branch, so its lanes are [`BranchVerdict::Gone`].
+fn branch_disposition(
+    root: &Path,
+    lane_task_id: &str,
+) -> Result<(BranchVerdict, String), WorktreeError> {
     let branch = format!("multiverse/{lane_task_id}");
     let branch_ref = format!("refs/heads/{branch}");
-    if !git_ok(root, &["rev-parse", "--verify", "--quiet", &branch_ref]) {
-        if let Some(evidence) = pruned_branch_merge_evidence(root, lane_task_id, &branch) {
-            return (BranchVerdict::Landed, evidence);
+    if !checked_git_ok(root, &["rev-parse", "--verify", "--quiet", &branch_ref])? {
+        if let Some(evidence) = pruned_branch_merge_evidence(root, lane_task_id, &branch)? {
+            return Ok((BranchVerdict::Landed, evidence));
         }
-        return (
+        return Ok((
             BranchVerdict::Gone,
             format!(
                 "no branch '{branch}' exists in this repository — indistinguishable from one \
                  that landed and was cleaned up afterward; needs a human"
             ),
-        );
+        ));
     }
 
     let base_ref = format!("refs/multiverse/base/{lane_task_id}");
-    let cut_point = if git_ok(root, &["rev-parse", "--verify", "--quiet", &base_ref]) {
+    let cut_point = if checked_git_ok(root, &["rev-parse", "--verify", "--quiet", &base_ref])? {
         base_ref
     } else {
         // No recorded cut point (a lane older than the ref this build
@@ -4084,34 +4135,28 @@ fn branch_disposition(root: &Path, lane_task_id: &str) -> (BranchVerdict, String
         // `worktrees.has_commits`'s own documented fallback.
         "HEAD".to_string()
     };
-    let has_commits = git_stdout(
-        root,
-        &["rev-list", "--count", &format!("{cut_point}..{branch}")],
-    )
-    .is_some_and(|count| count.trim() != "0" && !count.trim().is_empty());
+    let has_commits = checked_commit_count(root, &format!("{cut_point}..{branch}"))? > 0;
     if !has_commits {
-        return (
+        return Ok((
             BranchVerdict::Empty,
             format!(
                 "branch '{branch}' has no commits of its own since its cut point — the lane was \
                  created and never written to"
             ),
-        );
+        ));
     }
 
-    if landed_by_patch_id(root, &branch) {
-        return (
+    if landed_by_patch_id(root, &branch)? {
+        return Ok((
             BranchVerdict::Landed,
             format!("branch '{branch}' has landed (patch-id equivalent to HEAD)"),
-        );
+        ));
     }
-    let count = git_stdout(root, &["rev-list", "--count", &format!("HEAD..{branch}")])
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|| "unknown".to_string());
-    (
+    let count = checked_commit_count(root, &format!("HEAD..{branch}"))?;
+    Ok((
         BranchVerdict::NotLanded,
         format!("branch '{branch}' has {count} commit(s) not in HEAD"),
-    )
+    ))
 }
 
 /// A short sha identifying `lane_task_id`'s own landing — the concrete
@@ -4120,30 +4165,37 @@ fn branch_disposition(root: &Path, lane_task_id: &str) -> (BranchVerdict, String
 /// for *whether* the branch landed; this supplies the lane's landed tip
 /// (`refs/multiverse/merged/<id>`, else the still-present branch, else
 /// `HEAD` as a last resort), so a delayed sweep after trunk has moved
-/// still names the landing rather than an unrelated later commit.
+/// still names the landing rather than an unrelated later commit. A failed
+/// read supplies no evidence; callers leave the linked card for a later pass.
 pub fn merged_evidence(root: &Path, lane_task_id: &str) -> Option<String> {
-    let (verdict, _evidence) = branch_disposition(root, lane_task_id);
+    let (verdict, _evidence) = branch_disposition(root, lane_task_id).ok()?;
     if verdict != BranchVerdict::Landed {
         return None;
     }
-    landing_sha(root, lane_task_id)
+    landing_sha(root, lane_task_id).ok()
 }
 
 /// Short sha of the lane's own landed tip. Independent of the moving
-/// trunk: a later commit on `main` must not change this value.
-fn landing_sha(root: &Path, lane_task_id: &str) -> Option<String> {
-    let short = |spec: &str| -> Option<String> {
-        let tip = git_stdout(root, &["rev-parse", "--verify", "--quiet", "--short", spec])?;
-        let tip = tip.trim();
-        if tip.is_empty() {
-            None
-        } else {
-            Some(tip.to_string())
+/// trunk: a later commit on `main` must not change this value. Fall back only
+/// for a confirmed missing ref, never for a read that failed or timed out.
+fn landing_sha(root: &Path, lane_task_id: &str) -> Result<String, WorktreeError> {
+    for spec in [
+        format!("refs/multiverse/merged/{lane_task_id}"),
+        format!("refs/heads/multiverse/{lane_task_id}"),
+    ] {
+        if checked_git_ok(root, &["rev-parse", "--verify", "--quiet", &spec])? {
+            return checked_git(
+                root,
+                &["rev-parse", "--verify", "--quiet", "--short", &spec],
+            )
+            .map(|tip| tip.trim().to_string());
         }
-    };
-    short(&format!("refs/multiverse/merged/{lane_task_id}"))
-        .or_else(|| short(&format!("refs/heads/multiverse/{lane_task_id}")))
-        .or_else(|| short("HEAD"))
+    }
+    checked_git(
+        root,
+        &["rev-parse", "--verify", "--quiet", "--short", "HEAD"],
+    )
+    .map(|tip| tip.trim().to_string())
 }
 
 /// Who writes the merge annotation when a linked lane did not cover the
@@ -4292,7 +4344,9 @@ pub fn record_stranded_closure(
 /// task in `root`. Mirrors `tasks.close_stranded`: `apply=false` computes
 /// every determination and writes nothing (the dry run a caller should
 /// offer before ever passing `true`); `apply=true` records through
-/// [`record_stranded_closure`].
+/// [`record_stranded_closure`]. A failed branch/history lookup or an empty
+/// lane whose `git status` gave no answer is returned as [`LANE_UNREADABLE`]
+/// and never recorded.
 ///
 /// A failed live listing is a no-op — no task is examined, nothing is
 /// recorded, and this returns empty — never a fallback to treating the
@@ -4384,11 +4438,38 @@ pub fn close_stranded(
                 )
             } else {
                 match branch_disposition(root, lane) {
-                    (BranchVerdict::Gone, evidence) => {
+                    Err(error) => {
+                        closures.push(StrandedClosure {
+                            task_id: task.task_id.clone(),
+                            status: TaskStatus::Blocked,
+                            state: LANE_UNREADABLE,
+                            evidence: format!(
+                                "branch state could not be read: {error}; run --close-stranded \
+                                 again once git can read it"
+                            ),
+                            recorded: false,
+                        });
+                        continue;
+                    }
+                    Ok((BranchVerdict::Gone, evidence)) => {
                         (TaskStatus::Blocked, UNKNOWN_NEEDS_HUMAN, evidence)
                     }
-                    (BranchVerdict::Empty, evidence) => {
-                        match cached_lane_porcelain(root, lane, &mut lane_probe_cache) {
+                    Ok((BranchVerdict::Empty, evidence)) => {
+                        let porcelain = cached_lane_porcelain(root, lane, &mut lane_probe_cache);
+                        if let Some(why) = porcelain.as_deref().and_then(lane_status_unknown) {
+                            closures.push(StrandedClosure {
+                                task_id: task.task_id.clone(),
+                                status: TaskStatus::Blocked,
+                                state: LANE_UNREADABLE,
+                                evidence: format!(
+                                    "{why} in the lane, so uncommitted work cannot be ruled \
+                                     out; run --close-stranded again once git can read it"
+                                ),
+                                recorded: false,
+                            });
+                            continue;
+                        }
+                        match porcelain {
                             Some(dirty) if !dirty.is_empty() => (
                                 TaskStatus::Blocked,
                                 STRANDED_UNCOMMITTED_WORK,
@@ -4397,10 +4478,10 @@ pub fn close_stranded(
                             _ => (TaskStatus::Failed, ABANDONED_EMPTY_LANE, evidence),
                         }
                     }
-                    (BranchVerdict::Landed, evidence) => {
+                    Ok((BranchVerdict::Landed, evidence)) => {
                         (TaskStatus::Done, RECONCILED_BY_MERGE, evidence)
                     }
-                    (BranchVerdict::NotLanded, evidence) => {
+                    Ok((BranchVerdict::NotLanded, evidence)) => {
                         (TaskStatus::Failed, ABANDONED_UNMERGED, evidence)
                     }
                 }
@@ -4569,7 +4650,7 @@ pub fn auto_supersede(
                 continue;
             }
             match branch_disposition(root, &lane) {
-                (BranchVerdict::Landed, evidence) => (SUPERSEDED_MERGED, evidence),
+                Ok((BranchVerdict::Landed, evidence)) => (SUPERSEDED_MERGED, evidence),
                 _ => continue,
             }
         };
@@ -6710,6 +6791,7 @@ mod tests {
             .join(".multiverse/tasks")
             .join(task);
         let nested = canonical.join(".multiverse/tasks").join(task);
+        init_git_lane(&root.join(".multiverse/worktrees").join(task));
         write(&nested.join("status"), "done");
         write(&nested.join("result.md"), "# Result\nCompleted.\n");
         let mut agents = FakeAgents::new(&[]);
@@ -7291,11 +7373,101 @@ mod tests {
         let mut cache = LaneProbeCache::from([(task.to_string(), probed)]);
         let tasks = sweep_tasks(&root);
         match tasks_reconcile_skip(&root, &tasks[0], &[], &mut cache) {
-            Some(TasksReconcileSkip::DirtyLane(detail)) => {
+            Some(TasksReconcileSkip::UnreadableLane(detail)) => {
                 assert!(detail.contains("git status did not finish"), "{detail}");
             }
             other => panic!("an unanswered lane must not be recorded: {other:?}"),
         }
+    }
+
+    /// Runs `pass` twice over a fresh `project`: with `lane`'s own `git
+    /// status` failing, then with it hanging. `check` gets the project, what
+    /// `pass` answered, and the words that name the reason.
+    fn while_a_lane_is_unreadable<T>(
+        fake: &Path,
+        lane: &str,
+        project: impl Fn() -> TempDir,
+        pass: impl Fn(&Path) -> T,
+        check: impl Fn(&Path, T, &str),
+    ) {
+        use crate::worktrees::test_support::{while_git_fails, while_git_hangs_for};
+
+        let status = format!("*{lane} status --porcelain");
+        let root = project();
+        let failed = while_git_fails(fake, &status, || pass(&root));
+        check(&root, failed, "git status could not be read");
+        drop(root);
+        let root = project();
+        // Long enough for the other lanes' `git status`, which do answer.
+        let limit = Duration::from_secs(2);
+        let hung = while_git_hangs_for(fake, &status, limit, || pass(&root));
+        check(&root, hung, "git status did not finish");
+    }
+
+    /// Card `20261229-b-b74759`: a `done` lane whose `git status` fails or
+    /// hangs is left unrecorded with that reason, the rest of the pass still
+    /// records a clean lane and one whose directory is gone, and a later pass
+    /// records it. Revert: answer `None` for a failed `git status`.
+    #[test]
+    fn a_done_lane_git_cannot_read_stays_unrecorded_until_it_can() {
+        use crate::worktrees::test_support;
+        let Some(fake) = test_support::hangable_git_dir() else {
+            let dir = mv_core::test_support::private_tempdir();
+            test_support::rerun_with_hangable_git(
+                "tasks::tests::a_done_lane_git_cannot_read_stays_unrecorded_until_it_can",
+                dir.path(),
+            );
+            return;
+        };
+        let unreadable = "20261102-builder-aaaaaa";
+        let clean = "20261102-builder-bbbbbb";
+        let gone = "20261102-builder-cccccc";
+        let project = || {
+            let root = temp_dir("unreadable-done-lane");
+            let mut log = String::new();
+            for task in [unreadable, clean, gone] {
+                let lane = done_builder_lane_with_its_own_state(&root, task);
+                if task == gone {
+                    std::fs::remove_dir_all(lane).unwrap();
+                }
+                log.push_str(&dispatch_line(
+                    "2026-11-02T00:00:00+00:00",
+                    task,
+                    "builder",
+                    &format!("multiverse/{task}"),
+                ));
+            }
+            write(&root.join(".multiverse/routing.log"), &log);
+            root
+        };
+        let pass = |root: &Path| {
+            let tasks = sweep_tasks(root);
+            let task = tasks.iter().find(|task| task.task_id == unreadable);
+            let skip = tasks_reconcile_skip(root, task.unwrap(), &[], &mut LaneProbeCache::new());
+            let mut agents = FakeAgents::new(&[]);
+            let report = sweep_project(root, false, 60, &HashMap::new(), now_utc(), &mut agents);
+            (skip, report)
+        };
+        while_a_lane_is_unreadable(&fake, unreadable, project, pass, |root, answer, why| {
+            let (skip, report) = answer;
+            let detail = format!("{why}, so uncommitted work cannot be ruled out");
+            assert_eq!(
+                skip,
+                Some(TasksReconcileSkip::UnreadableLane(detail.clone()))
+            );
+            assert_eq!(report.dirty_details.get(unreadable), Some(&detail));
+            assert_eq!(report.recorded, 2, "{why}: the other two are recorded");
+            let log = routing_log(root);
+            for task in [clean, gone] {
+                let recorded = format!("event=result\ttask={task}\tstatus=done");
+                assert!(log.contains(&recorded), "{why}: {log}");
+            }
+            let recorded = format!("event=result\ttask={unreadable}");
+            assert!(!log.contains(&recorded), "{why}: {log}");
+
+            let later = reconcile_all(root, &mut FakeAgents::new(&[]));
+            assert_eq!(later.recorded, [unreadable], "{why}");
+        });
     }
 
     /// Card `20261115-b-1ba758`: `is_reconcile_candidate`'s own `lane_is_dirty`
@@ -8217,7 +8389,7 @@ mod tests {
     #[test]
     fn a_lane_this_helper_cannot_prove_clean_is_never_reclaimed() {
         // The lane directory exists but is not a git repository, so
-        // `lane_porcelain` cannot answer either way — `None`, not
+        // `lane_porcelain` cannot answer either way — unreadable, not
         // "clean", which must never be read as reclaimable (unlike a
         // lane directory that is simply absent, which trivially is).
         let root = temp_dir("sweep-owned-lane");
@@ -8478,10 +8650,40 @@ mod tests {
         assert!(again.is_empty(), "a recorded task is no longer AWAITING");
     }
 
-    /// A `git cherry` cut off early reads as unmerged work, so it needs the
-    /// same deadline as `worktrees`' own patch-id check.
+    #[test]
+    fn landed_by_patch_id_recognizes_cherry_picks_and_empty_commits() {
+        for empty in [false, true] {
+            let root = empty_stranded_branch();
+            let branch = "multiverse/20260101-builder-aaaaaa";
+            if empty {
+                git(&root, &["checkout", "-q", branch]);
+                git(
+                    &root,
+                    &["commit", "--allow-empty", "-q", "-m", "empty lane commit"],
+                );
+                git(&root, &["checkout", "-q", "main"]);
+            } else {
+                commit_on_branch(&root, branch, "work.txt", "patch\n");
+                commit_on_branch(&root, "main", "other.txt", "moved trunk\n");
+                git(&root, &["cherry-pick", branch]);
+            }
+            assert!(landed_by_patch_id(&root, branch).unwrap());
+            assert_eq!(
+                branch_disposition(&root, "20260101-builder-aaaaaa")
+                    .unwrap()
+                    .0,
+                BranchVerdict::Landed
+            );
+        }
+    }
+
+    /// A `git cherry` cut off early leaves a lane in a large repository
+    /// unreadable for ever, so it needs the same deadline as `worktrees`' own
+    /// patch-id check. Every other read keeps the one [`proc::git_timeout`]
+    /// gives it. Revert: read any of them within `quick_git_timeout`.
     #[test]
     fn landed_by_patch_id_gives_git_cherry_the_long_deadline() {
+        use crate::worktrees::GIT_DEADLINES;
         let dir = mv_core::test_support::private_tempdir();
         let root = dir.path();
         let lane = "20260101-builder-cccccc";
@@ -8493,12 +8695,81 @@ mod tests {
         commit_on_branch(root, "main", "other.txt", "o\n");
         git(root, &["cherry-pick", &branch]);
 
-        GIT_DEADLINES.with(|calls| calls.borrow_mut().clear());
-        assert!(landed_by_patch_id(root, &branch));
-        assert_eq!(
-            GIT_DEADLINES.with(std::cell::RefCell::take),
-            [("cherry".to_string(), Some(proc::LONG_GIT_TIMEOUT))]
-        );
+        let assert_deadlines = |expected: &[(&str, Duration)]| {
+            let calls = GIT_DEADLINES.with(std::cell::RefCell::take);
+            let calls: Vec<_> = calls.iter().map(|(name, t)| (name.as_str(), *t)).collect();
+            assert_eq!(calls, expected);
+        };
+        let rev_parse = ("rev-parse", proc::GIT_TIMEOUT);
+        let rev_list = ("rev-list", proc::GIT_TIMEOUT);
+        let log = ("log", proc::GIT_TIMEOUT);
+        let ancestry = ("merge-base", proc::GIT_TIMEOUT);
+        let cherry = ("cherry", proc::LONG_GIT_TIMEOUT);
+
+        GIT_DEADLINES.with(std::cell::RefCell::take);
+        assert!(landed_by_patch_id(root, &branch).unwrap());
+        assert_deadlines(&[cherry]);
+        let verdict = || branch_disposition(root, lane).unwrap().0;
+        assert_eq!(verdict(), BranchVerdict::Landed);
+        assert_deadlines(&[rev_parse, rev_parse, rev_list, cherry]);
+        assert!(!zero_diff_vs_first_parent(root, &branch).unwrap());
+        assert_deadlines(&[rev_parse]);
+        landing_sha(root, lane).unwrap();
+        assert_deadlines(&[rev_parse; 3]);
+
+        // Once the branch is pruned, only the history can say.
+        git(root, &["branch", "-D", &branch]);
+        assert_eq!(verdict(), BranchVerdict::Gone);
+        assert_deadlines(&[rev_parse, rev_parse, log, rev_parse, rev_parse, log]);
+        let merged = format!("refs/multiverse/merged/{lane}");
+        git(root, &["update-ref", &merged, "main"]);
+        assert_eq!(verdict(), BranchVerdict::Landed);
+        assert_deadlines(&[rev_parse, rev_parse, rev_parse, ancestry]);
+    }
+
+    /// A project directory that is not a git repository has no branches, so
+    /// its stranded writer is recorded without starting `git`. One whose
+    /// `.git` exists but cannot be read stays unrecorded. Revert: drop either
+    /// `checked_has_git` check and the first half fails; skip on any `.git`
+    /// that does not resolve and the second does.
+    #[test]
+    fn close_stranded_reads_no_branch_in_a_project_without_git() {
+        use crate::worktrees::GIT_DEADLINES;
+        let task = "20260101-builder-aaaaaa";
+        let project = |tag: &str| {
+            let root = temp_dir(tag);
+            let branch = format!("multiverse/{task}");
+            let line = dispatch_line("2026-01-01T00:00:00+00:00", task, "builder", &branch);
+            write(&root.join(".multiverse/routing.log"), &line);
+            root
+        };
+        let recorded = format!("event=result\ttask={task}");
+
+        let root = project("close-stranded-no-git");
+        GIT_DEADLINES.with(std::cell::RefCell::take);
+        assert_eq!(merged_evidence(&root, task), None);
+        let closures = close_stranded(&root, true, &mut FakeAgents::new(&[]));
+        let calls = GIT_DEADLINES.with(std::cell::RefCell::take);
+        assert!(calls.is_empty(), "{calls:?}");
+        assert_eq!(closures.len(), 1, "{closures:?}");
+        assert_eq!(closures[0].state, UNKNOWN_NEEDS_HUMAN, "{closures:?}");
+        assert!(closures[0].recorded, "{closures:?}");
+        assert!(routing_log(&root).contains(&recorded));
+
+        for broken_link in [false, true] {
+            let root = project("close-stranded-broken-git");
+            let dot_git = root.join(".git");
+            if broken_link {
+                std::os::unix::fs::symlink("missing", &dot_git).unwrap();
+            } else {
+                write(&dot_git, "gitdir: missing\n");
+            }
+            let closures = close_stranded(&root, true, &mut FakeAgents::new(&[]));
+            assert_eq!(closures.len(), 1, "{closures:?}");
+            assert_eq!(closures[0].state, LANE_UNREADABLE, "{closures:?}");
+            assert!(!closures[0].recorded, "{closures:?}");
+            assert!(!routing_log(&root).contains(&recorded));
+        }
     }
 
     /// Finding A15: a pruned lane's landing is proven by the ref every merge
@@ -8523,7 +8794,7 @@ mod tests {
                 }
                 git(root, &["branch", "-D", &branch]);
 
-                let (verdict, evidence) = branch_disposition(root, lane);
+                let (verdict, evidence) = branch_disposition(root, lane).unwrap();
                 assert_eq!(verdict, BranchVerdict::Landed, "{trunk}: {evidence}");
                 assert_eq!(
                     evidence.contains("merged tip"),
@@ -8532,7 +8803,9 @@ mod tests {
                 );
                 // A longer id that this one is a prefix of never matches.
                 assert_eq!(
-                    branch_disposition(root, "20260101-builder-aaaaa").0,
+                    branch_disposition(root, "20260101-builder-aaaaa")
+                        .unwrap()
+                        .0,
                     BranchVerdict::Gone
                 );
             }
@@ -8552,7 +8825,10 @@ mod tests {
         let merged = format!("refs/multiverse/merged/{lane}");
         git(root, &["update-ref", &merged, &branch]);
         git(root, &["branch", "-D", &branch]);
-        assert_eq!(branch_disposition(root, lane).0, BranchVerdict::Gone);
+        assert_eq!(
+            branch_disposition(root, lane).unwrap().0,
+            BranchVerdict::Gone
+        );
     }
 
     #[test]
@@ -8602,6 +8878,347 @@ mod tests {
         assert_eq!(closures.len(), 1);
         assert_eq!(closures[0].status, TaskStatus::Failed);
         assert_eq!(closures[0].state, ABANDONED_EMPTY_LANE);
+    }
+
+    /// Card `20261229-b-b74759`: an empty branch whose lane `git` could not
+    /// read is not known to be empty, so it is never recorded as abandoned.
+    /// The lanes after it still are, one of them with its directory gone, and
+    /// a later pass decides it. Revert: drop the `lane_status_unknown` check
+    /// from `close_stranded`.
+    #[test]
+    fn close_stranded_leaves_an_empty_lane_git_cannot_read_unrecorded() {
+        use crate::worktrees::test_support;
+        let Some(fake) = test_support::hangable_git_dir() else {
+            let dir = mv_core::test_support::private_tempdir();
+            test_support::rerun_with_hangable_git(
+                "tasks::tests::close_stranded_leaves_an_empty_lane_git_cannot_read_unrecorded",
+                dir.path(),
+            );
+            return;
+        };
+        let unreadable = "20260101-fixer-aaaaaa";
+        let clean = "20260101-fixer-bbbbbb";
+        let gone = "20260101-fixer-cccccc";
+        let project = || {
+            let root = temp_dir("close-stranded-unreadable");
+            init_main_repo(&root);
+            let mut log = String::new();
+            for task in [unreadable, clean, gone] {
+                create_lane_branch(&root, task);
+                if task != gone {
+                    init_git_lane(&root.join(".multiverse/worktrees").join(task));
+                }
+                log.push_str(&dispatch_line(
+                    "2026-01-01T00:00:00+00:00",
+                    task,
+                    "fixer",
+                    &format!("multiverse/{task}"),
+                ));
+            }
+            write(&root.join(".multiverse/routing.log"), &log);
+            root
+        };
+        let pass = |root: &Path| close_stranded(root, true, &mut FakeAgents::new(&[]));
+        while_a_lane_is_unreadable(&fake, unreadable, project, pass, |root, closures, why| {
+            assert_eq!(closures.len(), 3, "{why}: {closures:?}");
+            for closure in &closures {
+                if closure.task_id == unreadable {
+                    assert_eq!(closure.state, LANE_UNREADABLE, "{why}");
+                    assert!(!closure.recorded, "{why}");
+                    assert!(closure.evidence.starts_with(why), "{}", closure.evidence);
+                } else {
+                    assert_eq!(closure.state, ABANDONED_EMPTY_LANE, "{why}");
+                    assert!(closure.recorded, "{why}: {closure:?}");
+                }
+            }
+            let recorded = format!("event=result\ttask={unreadable}");
+            assert!(!routing_log(root).contains(&recorded), "{why}");
+
+            let later = pass(root);
+            assert_eq!(later.len(), 1, "{why}: {later:?}");
+            assert_eq!(later[0].task_id, unreadable);
+            assert_eq!(later[0].state, ABANDONED_EMPTY_LANE);
+            assert!(later[0].recorded, "{why}");
+        });
+    }
+
+    /// A project-repository read can fail independently of a clean lane's
+    /// status. The bad lane stays AWAITING, another lane closes in this same
+    /// pass, and a later pass records the bad lane once Git answers again.
+    fn check_stranded_branch_read(
+        fake: &Path,
+        query: &str,
+        project: impl Fn() -> TempDir,
+        expected_state: &str,
+    ) {
+        use crate::worktrees::test_support;
+        let unreadable = "20260101-builder-aaaaaa";
+        let readable = "20260101-builder-bbbbbb";
+        for hang in [false, true] {
+            let root = project();
+            create_lane_branch(&root, readable);
+            init_git_lane(&root.join(".multiverse/worktrees").join(readable));
+            let log = [unreadable, readable]
+                .map(|task| {
+                    dispatch_line(
+                        "2026-01-01T00:00:00+00:00",
+                        task,
+                        "builder",
+                        &format!("multiverse/{task}"),
+                    )
+                })
+                .concat();
+            write(&root.join(".multiverse/routing.log"), &log);
+            let pass = || {
+                let error = branch_disposition(&root, unreadable).unwrap_err();
+                assert_eq!(error.timed_out(), hang, "{query}: {error}");
+                assert_eq!(merged_evidence(&root, unreadable), None, "{query}");
+                let mut tasks = sweep_tasks(&root);
+                assert!(auto_supersede(&root, &mut tasks, true, &|_| None).is_empty());
+                close_stranded(&root, true, &mut FakeAgents::new(&[]))
+            };
+            let closures = if hang {
+                test_support::while_git_hangs_for(fake, query, Duration::from_secs(2), pass)
+            } else {
+                test_support::while_git_fails(fake, query, pass)
+            };
+            assert_eq!(closures.len(), 2, "{query}: {closures:?}");
+            let bad = closures.iter().find(|c| c.task_id == unreadable).unwrap();
+            assert_eq!(bad.state, LANE_UNREADABLE, "{query}: {bad:?}");
+            assert_eq!(bad.status, TaskStatus::Blocked);
+            assert!(!bad.recorded, "{query}");
+            assert!(bad.evidence.contains("branch state could not be read"));
+            assert!(bad.evidence.contains("--close-stranded again"));
+            assert!(
+                bad.evidence.contains(if hang {
+                    "did not finish"
+                } else {
+                    "fake git failure"
+                }),
+                "{query}: {}",
+                bad.evidence
+            );
+            let good = closures.iter().find(|c| c.task_id == readable).unwrap();
+            assert_eq!(good.state, ABANDONED_EMPTY_LANE, "{query}: {good:?}");
+            assert!(good.recorded, "{query}");
+            let recorded = format!("event=result\ttask={unreadable}");
+            assert!(!routing_log(&root).contains(&recorded), "{query}");
+
+            let later = close_stranded(&root, true, &mut FakeAgents::new(&[]));
+            assert_eq!(later.len(), 1, "{query}: {later:?}");
+            assert_eq!(later[0].task_id, unreadable);
+            assert_eq!(later[0].state, expected_state, "{query}: {later:?}");
+            assert!(later[0].recorded, "{query}");
+            assert!(routing_log(&root).contains(&recorded), "{query}");
+        }
+    }
+
+    fn empty_stranded_branch() -> TempDir {
+        let root = temp_dir("stranded-branch-read");
+        init_main_repo(&root);
+        create_lane_branch(&root, "20260101-builder-aaaaaa");
+        init_git_lane(&root.join(".multiverse/worktrees/20260101-builder-aaaaaa"));
+        root
+    }
+
+    /// Revert: collapse the branch ref error to false and this records Gone.
+    #[test]
+    fn close_stranded_keeps_failed_or_hung_branch_ref_reads_unrecorded() {
+        use crate::worktrees::test_support;
+        let Some(fake) = test_support::hangable_git_dir() else {
+            let dir = mv_core::test_support::private_tempdir();
+            test_support::rerun_with_hangable_git(
+                "tasks::tests::close_stranded_keeps_failed_or_hung_branch_ref_reads_unrecorded",
+                dir.path(),
+            );
+            return;
+        };
+        check_stranded_branch_read(
+            &fake,
+            "*rev-parse --verify --quiet refs/heads/multiverse/20260101-builder-aaaaaa",
+            empty_stranded_branch,
+            ABANDONED_EMPTY_LANE,
+        );
+    }
+
+    /// Revert: fall back to HEAD on a base-ref error and this records Empty.
+    #[test]
+    fn close_stranded_keeps_failed_or_hung_base_ref_reads_unrecorded() {
+        use crate::worktrees::test_support;
+        let Some(fake) = test_support::hangable_git_dir() else {
+            let dir = mv_core::test_support::private_tempdir();
+            test_support::rerun_with_hangable_git(
+                "tasks::tests::close_stranded_keeps_failed_or_hung_base_ref_reads_unrecorded",
+                dir.path(),
+            );
+            return;
+        };
+        check_stranded_branch_read(
+            &fake,
+            "*rev-parse --verify --quiet refs/multiverse/base/20260101-builder-aaaaaa",
+            empty_stranded_branch,
+            ABANDONED_EMPTY_LANE,
+        );
+    }
+
+    /// Revert: read a failed rev-list as zero and this records Empty.
+    #[test]
+    fn close_stranded_keeps_failed_or_hung_rev_list_reads_unrecorded() {
+        use crate::worktrees::test_support;
+        let Some(fake) = test_support::hangable_git_dir() else {
+            let dir = mv_core::test_support::private_tempdir();
+            test_support::rerun_with_hangable_git(
+                "tasks::tests::close_stranded_keeps_failed_or_hung_rev_list_reads_unrecorded",
+                dir.path(),
+            );
+            return;
+        };
+        check_stranded_branch_read(
+            &fake,
+            "*rev-list --count refs/multiverse/base/20260101-builder-aaaaaa..multiverse/20260101-builder-aaaaaa",
+            empty_stranded_branch,
+            ABANDONED_EMPTY_LANE,
+        );
+    }
+
+    /// Every remaining read behind disposition propagates failure rather than
+    /// letting a later read invent a verdict.
+    #[test]
+    fn close_stranded_keeps_other_failed_or_hung_history_reads_unrecorded() {
+        use crate::worktrees::test_support;
+        let Some(fake) = test_support::hangable_git_dir() else {
+            let dir = mv_core::test_support::private_tempdir();
+            test_support::rerun_with_hangable_git(
+                "tasks::tests::close_stranded_keeps_other_failed_or_hung_history_reads_unrecorded",
+                dir.path(),
+            );
+            return;
+        };
+        let lane = "20260101-builder-aaaaaa";
+        let branch = format!("multiverse/{lane}");
+        for query in [
+            "*cherry HEAD multiverse/20260101-builder-aaaaaa",
+            "*rev-parse *^{tree}*",
+            "*rev-list --count HEAD..multiverse/20260101-builder-aaaaaa",
+        ] {
+            check_stranded_branch_read(
+                &fake,
+                query,
+                || {
+                    let root = empty_stranded_branch();
+                    commit_on_branch(&root, &branch, "work.txt", "unique work\n");
+                    root
+                },
+                ABANDONED_UNMERGED,
+            );
+        }
+        for query in [
+            "*rev-parse --verify --quiet refs/multiverse/merged/20260101-builder-aaaaaa",
+            "*log HEAD --merges *",
+            "*rev-parse --verify --quiet refs/multiverse/base/20260101-builder-aaaaaa",
+            "*log HEAD --fixed-strings --grep=Task: 20260101-builder-aaaaaa *",
+        ] {
+            check_stranded_branch_read(
+                &fake,
+                query,
+                || {
+                    let root = empty_stranded_branch();
+                    git(&root, &["branch", "-d", &branch]);
+                    root
+                },
+                UNKNOWN_NEEDS_HUMAN,
+            );
+        }
+        // A failed ancestry read must not fall through to the matching
+        // merge subject, which would otherwise still prove this lane landed.
+        check_stranded_branch_read(
+            &fake,
+            "*merge-base --is-ancestor *",
+            || {
+                let root = empty_stranded_branch();
+                commit_on_branch(&root, &branch, "work.txt", "landed work\n");
+                git(
+                    &root,
+                    &[
+                        "merge",
+                        "--no-ff",
+                        "-q",
+                        "-m",
+                        &format!("Merge lane {lane}"),
+                        &branch,
+                    ],
+                );
+                git(
+                    &root,
+                    &[
+                        "update-ref",
+                        &format!("refs/multiverse/merged/{lane}"),
+                        &branch,
+                    ],
+                );
+                git(&root, &["branch", "-d", &branch]);
+                root
+            },
+            RECONCILED_BY_MERGE,
+        );
+    }
+
+    /// The trailer path's ancestry check must propagate failures too,
+    /// even when the exact Task trailer otherwise names a landed lane.
+    #[test]
+    fn close_stranded_keeps_failed_or_hung_trailer_ancestry_unrecorded() {
+        use crate::worktrees::test_support;
+        let Some(fake) = test_support::hangable_git_dir() else {
+            let dir = mv_core::test_support::private_tempdir();
+            test_support::rerun_with_hangable_git(
+                "tasks::tests::close_stranded_keeps_failed_or_hung_trailer_ancestry_unrecorded",
+                dir.path(),
+            );
+            return;
+        };
+        check_stranded_branch_read(
+            &fake,
+            "*merge-base --is-ancestor *",
+            || {
+                let root = empty_stranded_branch();
+                git(
+                    &root,
+                    &["branch", "-d", "multiverse/20260101-builder-aaaaaa"],
+                );
+                git(
+                    &root,
+                    &[
+                        "commit",
+                        "--allow-empty",
+                        "-q",
+                        "-m",
+                        "landed work\n\nTask: 20260101-builder-aaaaaa",
+                    ],
+                );
+                root
+            },
+            RECONCILED_BY_MERGE,
+        );
+    }
+
+    #[test]
+    fn branch_disposition_keeps_the_head_fallback_for_lanes_without_a_base_ref() {
+        let root = empty_stranded_branch();
+        let lane = "20260101-builder-aaaaaa";
+        let branch = format!("multiverse/{lane}");
+        git(
+            &root,
+            &["update-ref", "-d", &format!("refs/multiverse/base/{lane}")],
+        );
+        assert_eq!(
+            branch_disposition(&root, lane).unwrap().0,
+            BranchVerdict::Empty
+        );
+        commit_on_branch(&root, &branch, "work.txt", "legacy lane\n");
+        assert_eq!(
+            branch_disposition(&root, lane).unwrap().0,
+            BranchVerdict::NotLanded
+        );
     }
 
     #[test]
@@ -11011,6 +11628,90 @@ mod tests {
         )
         .unwrap();
         (root, "20260101-fixer-aaaaaa".to_string())
+    }
+
+    /// A failed landing-SHA read must not silently fall back to a different
+    /// ref or to HEAD. Backlog closure keeps the task linked and can retry.
+    #[test]
+    fn merged_evidence_never_falls_back_after_a_failed_or_hung_read() {
+        use crate::worktrees::test_support;
+        let Some(fake) = test_support::hangable_git_dir() else {
+            let dir = mv_core::test_support::private_tempdir();
+            test_support::rerun_with_hangable_git(
+                "tasks::tests::merged_evidence_never_falls_back_after_a_failed_or_hung_read",
+                dir.path(),
+            );
+            return;
+        };
+        let branch_ref = "refs/heads/multiverse/20260101-fixer-aaaaaa";
+        let merged_ref = "refs/multiverse/merged/20260101-fixer-aaaaaa";
+        for hang in [false, true] {
+            for (spec, short, record_ref, prune) in [
+                (branch_ref, true, false, false),
+                (merged_ref, false, true, false),
+                (merged_ref, true, true, false),
+                ("HEAD", true, false, true),
+            ] {
+                let option = if short { "--short " } else { "" };
+                let query = format!("*rev-parse --verify --quiet {option}{spec}");
+                let (root, task) = landed_writer_root("unreadable-landing-sha");
+                let branch = format!("multiverse/{task}");
+                if record_ref {
+                    git(
+                        &root,
+                        &[
+                            "update-ref",
+                            &format!("refs/multiverse/merged/{task}"),
+                            &branch,
+                        ],
+                    );
+                }
+                if prune {
+                    // This subject is the durable landing evidence once the
+                    // branch is gone, independent of landing_sha's fallback.
+                    git(
+                        &root,
+                        &[
+                            "commit",
+                            "--amend",
+                            "-q",
+                            "-m",
+                            &format!("Merge lane {task}"),
+                        ],
+                    );
+                    git(&root, &["branch", "-d", &branch]);
+                }
+                let item = crate::backlog::add(
+                    &root,
+                    "landed work",
+                    "nexus",
+                    "tracked",
+                    None,
+                    None,
+                    None,
+                    "P2",
+                    None,
+                )
+                .unwrap();
+                crate::backlog::link_task(&root, &item.item, &task, true, None).unwrap();
+                let pass = || {
+                    assert_eq!(merged_evidence(&root, &task), None, "{query}");
+                    assert!(close_merged_backlog_links(&root, &sweep_tasks(&root), true).is_empty());
+                };
+                if hang {
+                    test_support::while_git_hangs_for(&fake, &query, Duration::from_secs(2), pass);
+                } else {
+                    test_support::while_git_fails(&fake, &query, pass);
+                }
+                let items = crate::backlog::read_items(&root, false);
+                let pending = items.iter().find(|i| i.item == item.item).unwrap();
+                assert_ne!(pending.state, "done", "{query}");
+                assert_eq!(pending.task_id, task, "{query}");
+                let later = close_merged_backlog_links(&root, &sweep_tasks(&root), true);
+                assert_eq!(later.len(), 1, "{query}");
+                assert!(later[0].2, "{query}");
+            }
+        }
     }
 
     #[test]

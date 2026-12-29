@@ -1368,8 +1368,9 @@ pub fn run(args: &ArgMatches, engine: &dyn Engine, out: &mut dyn Write) -> Resul
                 // on purpose, but not knowing *how* is not the same as
                 // choosing not to.
                 if let Some(lane) = &wait.lane_handback {
-                    if let Some(dirty) = &lane.dirty {
-                        if !dirty.is_empty() {
+                    match &lane.dirty {
+                        Some(dirty) if dirty.is_empty() => {}
+                        Some(dirty) => {
                             let _ = writeln!(
                                 out,
                                 "  UNCOMMITTED changes in the worktree:\n{}",
@@ -1378,6 +1379,12 @@ pub fn run(args: &ArgMatches, engine: &dyn Engine, out: &mut dyn Write) -> Resul
                                     .map(|l| format!("    {l}"))
                                     .collect::<Vec<_>>()
                                     .join("\n")
+                            );
+                        }
+                        None => {
+                            let _ = writeln!(
+                                out,
+                                "  UNKNOWN whether the worktree has uncommitted changes: its state could not be read"
                             );
                         }
                     }
@@ -1395,6 +1402,28 @@ pub fn run(args: &ArgMatches, engine: &dyn Engine, out: &mut dyn Write) -> Resul
         }
     }
     Ok(())
+}
+
+/// `--wait`'s report on a writer's own lane. One `git status`, ended at
+/// `timeout`, answers for both halves, so they cannot disagree.
+fn lane_handback(
+    project_root: &Path,
+    lane_task: &str,
+    branch: &str,
+    lane_root: &Path,
+    timeout: Duration,
+) -> LaneHandback {
+    let status = mv_state::worktrees::uncommitted_changes(lane_root, timeout);
+    LaneHandback {
+        handback: mv_state::worktrees::handback(
+            project_root,
+            lane_task,
+            branch,
+            lane_root,
+            &status,
+        ),
+        dirty: status.ok(),
+    }
 }
 
 /// What `--wait` prints when it has no usable status: the actual reason,
@@ -5651,19 +5680,13 @@ impl Engine for RealEngine {
                             .branch
                             .strip_prefix("multiverse/")
                             .unwrap_or(&store.branch);
-                        LaneHandback {
-                            dirty: mv_state::worktrees::uncommitted_changes(
-                                &dispatched.launch.cwd,
-                                proc::LONG_GIT_TIMEOUT,
-                            )
-                            .ok(),
-                            handback: mv_state::worktrees::handback(
-                                &store.project_root,
-                                lane_task,
-                                &store.branch,
-                                &dispatched.launch.cwd,
-                            ),
-                        }
+                        lane_handback(
+                            &store.project_root,
+                            lane_task,
+                            &store.branch,
+                            &dispatched.launch.cwd,
+                            proc::LONG_GIT_TIMEOUT,
+                        )
                     });
                     WaitOutcome {
                         status,
@@ -12330,6 +12353,78 @@ mod tests {
         assert!(printed.contains("    ?? scratch.txt"));
         assert!(printed.contains("  To land it:"));
         assert!(printed.contains("    git -C /repo merge multiverse/t"));
+    }
+
+    /// Card `20261229-b-090241`: a lane whose `git status` fails or times out
+    /// used to print exactly as a clean one, discard command included.
+    #[test]
+    fn wait_never_reports_an_unreadable_lane_as_a_clean_one() {
+        use mv_state::worktrees::test_support;
+        let Some(fake) = test_support::hangable_git_dir() else {
+            let dir = mv_core::test_support::private_tempdir();
+            let path = module_path!();
+            let name = format!(
+                "{}::wait_never_reports_an_unreadable_lane_as_a_clean_one",
+                path.split_once("::").map_or(path, |(_, rest)| rest)
+            );
+            test_support::rerun_with_hangable_git(&name, dir.path());
+            return;
+        };
+        let root = std::fs::canonicalize(&fake).unwrap().join("project");
+        std::fs::create_dir(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        git(&root, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        let task = "20261229-builder-aaaaaa";
+        let lane = mv_state::worktrees::Worktrees::new(&root)
+            .unwrap()
+            .create(task, "HEAD")
+            .unwrap();
+        git(&lane.path, &["commit", "-q", "--allow-empty", "-m", "work"]);
+
+        let report = |limit: Duration| lane_handback(&root, task, &lane.branch, &lane.path, limit);
+        let printed = |handback: LaneHandback| {
+            let mut dispatched = plan();
+            dispatched.wait_outcome = Some(WaitOutcome {
+                status: Ok(mv_state::tasks::TaskStatus::Done),
+                settled_state: None,
+                result_path: "/repo/result.md".into(),
+                status_path: "/repo/status".into(),
+                scope_violations: Vec::new(),
+                revisions: Vec::new(),
+                lane_handback: Some(handback),
+            });
+            let engine = Fake {
+                plan: Ok(plan()),
+                dispatch: Ok(dispatched),
+            };
+            let args = matches(&["dispatch", "proj", "task", "--yes", "--wait"]);
+            let mut out = Vec::new();
+            run(&args, &engine, &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let status = "status --porcelain";
+        for unreadable in [
+            test_support::while_git_fails(&fake, status, || report(proc::LONG_GIT_TIMEOUT)),
+            test_support::while_git_hangs(&fake, status, || report(Duration::from_millis(500))),
+        ] {
+            assert_eq!(unreadable.dirty, None);
+            let text = printed(unreadable);
+            assert!(
+                text.contains("  UNKNOWN whether the worktree has uncommitted changes"),
+                "{text}"
+            );
+            assert!(
+                text.contains("The lane's state could not be read"),
+                "{text}"
+            );
+            assert!(!text.contains("discard"), "{text}");
+            assert!(!text.contains("worktree remove"), "{text}");
+        }
+
+        // The same lane, once git answers, is a clean one.
+        let text = printed(report(proc::LONG_GIT_TIMEOUT));
+        assert!(!text.contains("could not be read"), "{text}");
+        assert!(text.contains("To discard it entirely:"), "{text}");
     }
 
     #[test]

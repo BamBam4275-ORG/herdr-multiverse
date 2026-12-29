@@ -1580,6 +1580,49 @@ fn close_stranded_leaves_a_live_idle_task_with_no_status_file_unrecorded() {
     );
 }
 
+/// Card `20261229-b-b74759`: `tasks --close-stranded` names an empty lane
+/// `git status` cannot read, says why, and records nothing for it, with
+/// `--yes` or without. Revert: record `abandoned-empty-lane` for it again.
+#[test]
+fn close_stranded_leaves_a_lane_git_cannot_read_unrecorded() {
+    let sandbox = Sandbox::new();
+    let task_id = "20261116-builder-aaaaaa";
+    let lane = mv_state::worktrees::Worktrees::new(&sandbox.project)
+        .unwrap()
+        .create(task_id, "HEAD")
+        .unwrap();
+    fs::write(lane.path.join(".git"), "gitdir: /nonexistent\n").unwrap();
+    let log = sandbox.project.join(".multiverse/routing.log");
+    fs::write(
+        &log,
+        format!(
+            "2026-11-16T00:00:00+00:00\tevent=dispatch\ttask={task_id}\t\
+             branch=multiverse/{task_id}\trole=builder\taccount=test-seat\n\
+             2026-11-16T00:00:01+00:00\tevent=started\ttask={task_id}\tpane=w99:p1\n"
+        ),
+    )
+    .unwrap();
+
+    for args in [
+        &["tasks", "--close-stranded"][..],
+        &["tasks", "--close-stranded", "--yes"],
+    ] {
+        let output = sandbox.cli(args);
+        assert_code(&output, 0);
+        let plain = stdout(&output);
+        assert!(
+            plain.contains(&format!(
+                "left {task_id} unrecorded (state=lane-unreadable)"
+            )),
+            "{plain}"
+        );
+        assert!(plain.contains("git status could not be read"), "{plain}");
+        assert!(!plain.contains("Add --yes to record"), "{plain}");
+        let log = fs::read_to_string(&log).unwrap();
+        assert!(!log.contains("event=result"), "{log}");
+    }
+}
+
 /// Card `20261118-b-fde912` step 1: `tasks --reconcile`'s orphan-pane line.
 /// A live Herdr agent is an orphan only when its dispatch-time name
 /// matches this project's own lane naming (`naming::agent_name`, the same
