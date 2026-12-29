@@ -3055,6 +3055,15 @@ nothing. These entries are always kept:
 - one with no record, which includes every entry added before Multiverse
   kept these records. Remove those by hand.
 
+Before adding or removing an entry, Multiverse prepares and syncs its edit,
+then reads the store again just before publishing. If the bytes or file
+identity changed, it discards the edit and retries from the new content, up
+to three attempts without sleeping. A changed link target is refused. This
+narrows the window for overwriting a vendor's concurrent write to the final
+check and rename itself; it does not close that window. If the store keeps
+changing, Multiverse publishes nothing. Removal warns and keeps its record
+for the next prune; adding follows the failed trust-write behavior above.
+
 An entry that cannot be removed never keeps the lane. When the store cannot
 be read, is locked by somebody else (prune does not wait for it), or now
 resolves to another file, prune prints `warning: trust entry cleanup failed
@@ -3062,7 +3071,10 @@ for <lane>: ...`, keeps the record, and tries again on the next run.
 
 The record cannot tell apart an identical Codex or Antigravity entry that
 you add by hand after deleting the recorded one. That entry goes with the
-lane too.
+lane too. The same applies when a dispatch was killed after writing its
+record but before adding the entry, and a human or vendor later adds a
+matching entry: once that lane folder no longer exists, the entry goes
+with it.
 
 If a trust dialog shows up anyway (a seat not configured as above, or a
 Claude "Do you trust the files in this folder?"), the dispatch never

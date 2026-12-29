@@ -18,8 +18,8 @@
 //! escaping or line-splicing.
 
 use std::fs;
-use std::io::{self, Read};
-use std::os::unix::fs::MetadataExt;
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -87,69 +87,69 @@ pub fn ensure_codex_trusted(
 
     let paths = trusted_paths(project_root, worktree)?;
 
-    let (text, mode) = store.read()?;
-    let mut doc: DocumentMut = text.parse().map_err(|source| CodexTrustError::Parse {
-        path: config_path.clone(),
-        source,
-    })?;
+    store.update(|text| {
+        let mut doc: DocumentMut = text.parse().map_err(|source| CodexTrustError::Parse {
+            path: config_path.clone(),
+            source,
+        })?;
 
-    let projects = doc
-        .entry("projects")
-        .or_insert_with(|| Item::Table(Table::new()))
-        .as_table_like_mut()
-        .ok_or_else(|| CodexTrustError::NotATable(config_path.clone()))?;
+        let projects = doc
+            .entry("projects")
+            .or_insert_with(|| Item::Table(Table::new()))
+            .as_table_like_mut()
+            .ok_or_else(|| CodexTrustError::NotATable(config_path.clone()))?;
 
-    let mut changed = false;
-    let mut lane_entry = None;
-    for path in &paths {
-        let key = path.to_string_lossy().into_owned();
-        let records = records.filter(|records| records.lane() == path);
-        match projects.get_mut(&key) {
-            Some(item) => {
-                let project = item
-                    .as_table_like_mut()
-                    .ok_or_else(|| CodexTrustError::NotATable(config_path.clone()))?;
-                match project.get("trust_level").and_then(Item::as_str) {
-                    Some("trusted") => {
-                        lane_entry = records
-                            .and_then(|records| records.known(Vendor::Codex, config_path))
-                            .filter(|_| is_plain_trust(project));
-                    }
-                    Some(_) => {
-                        return Err(CodexTrustError::ExplicitlyUntrusted { path: path.clone() })
-                    }
-                    None => {
-                        project.insert("trust_level", Item::Value("trusted".into()));
-                        changed = true;
+        let mut changed = false;
+        let mut lane_entry = None;
+        for path in &paths {
+            let key = path.to_string_lossy().into_owned();
+            let records = records.filter(|records| records.lane() == path);
+            match projects.get_mut(&key) {
+                Some(item) => {
+                    let project = item
+                        .as_table_like_mut()
+                        .ok_or_else(|| CodexTrustError::NotATable(config_path.clone()))?;
+                    match project.get("trust_level").and_then(Item::as_str) {
+                        Some("trusted") => {
+                            lane_entry = records
+                                .and_then(|records| records.known(Vendor::Codex, config_path))
+                                .filter(|_| is_plain_trust(project));
+                        }
+                        Some(_) => {
+                            return Err(CodexTrustError::ExplicitlyUntrusted { path: path.clone() })
+                        }
+                        None => {
+                            project.insert("trust_level", Item::Value("trusted".into()));
+                            changed = true;
+                        }
                     }
                 }
-            }
-            None => {
-                if let Some(records) = records {
-                    let entry = LaneEntry {
-                        vendor: Vendor::Codex,
-                        config_dir: fs::canonicalize(config_dir)?,
-                        store: config_path.clone(),
-                        lane: path.clone(),
-                        decided_at: None,
-                    };
-                    records.add(&entry)?;
-                    lane_entry = Some(entry);
+                None => {
+                    if let Some(records) = records {
+                        let entry = LaneEntry {
+                            vendor: Vendor::Codex,
+                            config_dir: fs::canonicalize(config_dir)?,
+                            store: config_path.clone(),
+                            lane: path.clone(),
+                            decided_at: None,
+                        };
+                        records.add(&entry)?;
+                        lane_entry = Some(entry);
+                    }
+                    let mut table = Table::new();
+                    table.insert("trust_level", Item::Value("trusted".into()));
+                    projects.insert(&key, Item::Table(table));
+                    changed = true;
                 }
-                let mut table = Table::new();
-                table.insert("trust_level", Item::Value("trusted".into()));
-                projects.insert(&key, Item::Table(table));
-                changed = true;
             }
         }
-    }
 
-    if !changed {
-        return Ok(lane_entry);
-    }
+        if !changed {
+            return Ok((None, lane_entry));
+        }
 
-    mv_core::atomic::write_atomic_with_mode(config_path, doc.to_string().as_bytes(), mode)?;
-    Ok(lane_entry)
+        Ok((Some(doc.to_string().into_bytes()), lane_entry))
+    })
 }
 
 /// Whether a project's table says it is trusted and nothing else, as
@@ -184,16 +184,16 @@ pub(crate) fn remove_codex_lane(
     if records.read(Vendor::Codex, config_path)?.is_none() {
         return Ok(false);
     }
-    let (text, mode) = store.read()?;
-    let mut doc: DocumentMut = text.parse().map_err(|source| CodexTrustError::Parse {
-        path: config_path.clone(),
-        source,
+    let removed = store.update(|text| -> Result<_, CodexTrustError> {
+        let mut doc: DocumentMut = text.parse().map_err(|source| CodexTrustError::Parse {
+            path: config_path.clone(),
+            source,
+        })?;
+        let removed = remove_lane_entry(&mut doc, "projects", &entry.lane, is_plain_trust);
+        let bytes = (wait.is_some() && removed).then(|| doc.to_string().into_bytes());
+        Ok((bytes, removed))
     })?;
-    let removed = remove_lane_entry(&mut doc, "projects", &entry.lane, is_plain_trust);
     if wait.is_some() {
-        if removed {
-            mv_core::atomic::write_atomic_with_mode(config_path, doc.to_string().as_bytes(), mode)?;
-        }
         records.remove(entry)?;
     }
     Ok(removed)
@@ -256,6 +256,7 @@ pub(crate) struct TrustStore {
     /// The file to lock, read and replace: the link's target when linked.
     pub(crate) path: PathBuf,
     linked: bool,
+    source: PathBuf,
 }
 
 impl TrustStore {
@@ -268,6 +269,7 @@ impl TrustStore {
             return Ok(Self {
                 path: fs::canonicalize(dir)?.join(filename),
                 linked: false,
+                source: path,
             });
         }
         let target = fs::read_link(&path)?;
@@ -288,6 +290,7 @@ impl TrustStore {
         Ok(Self {
             path: resolved,
             linked: true,
+            source: path,
         })
     }
 
@@ -310,25 +313,157 @@ impl TrustStore {
         Ok(Some(store))
     }
 
-    /// The store's text and the mode to write it back with. A missing
-    /// seat-local store reads as empty; a missing link target is an error.
-    /// Linked stores keep ordinary permission bits; seat-local ones use 0600.
-    pub(crate) fn read(&self) -> io::Result<(String, u32)> {
-        let mut file = match mv_core::atomic::open_owned_regular(&self.path) {
-            Ok(file) => file,
-            Err(e) if !self.linked && e.kind() == io::ErrorKind::NotFound => {
-                return Ok((String::new(), 0o600))
+    /// A store that must not be a link, as Antigravity requires.
+    pub(crate) fn unlinked(path: &Path) -> io::Result<Self> {
+        let dir = path
+            .parent()
+            .ok_or_else(|| io::Error::other("store has no parent"))?;
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| io::Error::other("store has no UTF-8 filename"))?;
+        let store = Self::resolve(dir, name)?;
+        if store.linked {
+            return Err(io::Error::other("trust store is no longer a regular file"));
+        }
+        Ok(store)
+    }
+
+    /// Refuse a re-pointed link or directory before reading or publishing.
+    fn check_target(&self) -> io::Result<()> {
+        let current = Self::resolve(
+            self.source
+                .parent()
+                .ok_or_else(|| io::Error::other("store has no parent"))?,
+            self.source
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| io::Error::other("store has no UTF-8 filename"))?,
+        )?;
+        if current.path != self.path || current.linked != self.linked {
+            return Err(io::Error::other("trust store now resolves to another file"));
+        }
+        Ok(())
+    }
+
+    /// Keep bytes and inode identity together: an atomic replacement with
+    /// identical text is still a new source and needs a fresh edit. Missing
+    /// local stores read as empty. Linked stores keep their ordinary mode;
+    /// local stores are written with 0600.
+    fn read(&self) -> io::Result<StoreSnapshot> {
+        self.check_target()?;
+        let mut snapshot = StoreSnapshot {
+            text: String::new(),
+            mode: 0o600,
+            identity: None,
+        };
+        match mv_core::atomic::open_owned_regular(&self.path) {
+            Ok(mut file) => {
+                let metadata = file.metadata()?;
+                snapshot.identity = Some((metadata.dev(), metadata.ino(), metadata.mode()));
+                if self.linked {
+                    snapshot.mode = metadata.mode() & 0o777;
+                }
+                file.read_to_string(&mut snapshot.text)?;
             }
+            Err(e) if !self.linked && e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
-        };
-        let mode = if self.linked {
-            file.metadata()?.mode() & 0o777
-        } else {
-            0o600
-        };
-        let mut text = String::new();
-        file.read_to_string(&mut text)?;
-        Ok((text, mode))
+        }
+        self.check_target()?;
+        #[cfg(test)]
+        publish_test_hook::run(&self.path, publish_test_hook::Event::Read);
+        Ok(snapshot)
+    }
+
+    /// Prepare and sync the replacement before checking the source again.
+    /// Vendor CLIs need not take our lock. This narrows the lost-update
+    /// window to the final check/rename itself; it does not close it.
+    /// A changing source gets three attempts, without sleeping. Errors leave
+    /// removal records for retry and follow the caller's trust-write policy.
+    pub(crate) fn update<T, E: From<io::Error>>(
+        &self,
+        mut edit: impl FnMut(&str) -> Result<(Option<Vec<u8>>, T), E>,
+    ) -> Result<T, E> {
+        let dir = self
+            .path
+            .parent()
+            .ok_or_else(|| io::Error::other("store has no parent"))?;
+        for _ in 0..3 {
+            let source = self.read()?;
+            let (bytes, result) = edit(&source.text)?;
+            let Some(bytes) = bytes else {
+                return Ok(result);
+            };
+            let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+            temp.write_all(&bytes)?;
+            temp.as_file()
+                .set_permissions(fs::Permissions::from_mode(source.mode))?;
+            temp.as_file().sync_all()?;
+            #[cfg(test)]
+            publish_test_hook::run(&self.path, publish_test_hook::Event::BeforePublish);
+            let current = self.read()?;
+            // The path may have been replaced while the final descriptor
+            // was being read. Verify it still names the inode just read.
+            let identity = match fs::symlink_metadata(&self.path) {
+                Ok(meta) => Some((meta.dev(), meta.ino(), meta.mode())),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e.into()),
+            };
+            if current != source || identity != source.identity {
+                continue;
+            }
+            temp.persist(&self.path).map_err(|error| error.error)?;
+            #[cfg(test)]
+            publish_test_hook::run(&self.path, publish_test_hook::Event::Published);
+            mv_core::atomic::fsync_dir(dir)?;
+            return Ok(result);
+        }
+        Err(io::Error::other("trust store kept changing before publication; left unchanged").into())
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct StoreSnapshot {
+    text: String,
+    mode: u32,
+    identity: Option<(u64, u64, u32)>,
+}
+
+/// Per-thread deterministic seam, shared by all vendor tests. The guard
+/// clears the hook even if an assertion unwinds; parallel tests are isolated.
+#[cfg(test)]
+pub(crate) mod publish_test_hook {
+    use std::cell::RefCell;
+    use std::path::Path;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Event {
+        Read,
+        BeforePublish,
+        Published,
+    }
+    type Hook = Box<dyn FnMut(&Path, Event)>;
+    thread_local! { static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) }; }
+
+    pub(crate) struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            HOOK.with(|hook| *hook.borrow_mut() = None);
+        }
+    }
+    pub(crate) fn install(hook: impl FnMut(&Path, Event) + 'static) -> Guard {
+        HOOK.with(|slot| {
+            assert!(slot.borrow().is_none());
+            *slot.borrow_mut() = Some(Box::new(hook));
+        });
+        Guard
+    }
+    pub(super) fn run(path: &Path, event: Event) {
+        HOOK.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().as_mut() {
+                hook(path, event);
+            }
+        });
     }
 }
 

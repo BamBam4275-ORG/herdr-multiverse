@@ -97,81 +97,81 @@ pub fn ensure_grok_trusted(
 
     let paths = trusted_paths(project_root, worktree)?;
 
-    let (text, mode) = store.read()?;
-    let mut doc: DocumentMut = text.parse().map_err(|source| GrokTrustError::Parse {
-        path: store_path.clone(),
-        source,
-    })?;
+    store.update(|text| {
+        let mut doc: DocumentMut = text.parse().map_err(|source| GrokTrustError::Parse {
+            path: store_path.clone(),
+            source,
+        })?;
 
-    let folders = doc
-        .entry("folders")
-        .or_insert_with(|| {
-            let mut table = Table::new();
-            table.set_implicit(true);
-            Item::Table(table)
-        })
-        .as_table_like_mut()
-        .ok_or_else(|| GrokTrustError::NotATable(store_path.clone()))?;
-
-    let decided_at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs());
-    let decided_at = i64::try_from(decided_at).unwrap_or(i64::MAX);
-    let mut changed = false;
-    let mut lane_entry = None;
-    for path in &paths {
-        let key = path.to_string_lossy().into_owned();
-        let records = records.filter(|records| records.lane() == path);
-        match folders.get_mut(&key) {
-            Some(item) => {
-                let folder = item
-                    .as_table_like_mut()
-                    .ok_or_else(|| GrokTrustError::NotATable(store_path.clone()))?;
-                match folder.get("trusted") {
-                    Some(value) if value.as_bool() == Some(true) => {
-                        lane_entry = records
-                            .and_then(|records| records.known(Vendor::Grok, store_path))
-                            .filter(|entry| is_recorded_trust(folder, entry));
-                    }
-                    Some(_) => {
-                        return Err(GrokTrustError::ExplicitlyUntrusted { path: path.clone() })
-                    }
-                    None => {
-                        folder.insert("trusted", Item::Value(true.into()));
-                        if folder.get("decided_at").is_none() {
-                            folder.insert("decided_at", Item::Value(decided_at.into()));
-                        }
-                        changed = true;
-                    }
-                }
-            }
-            None => {
-                if let Some(records) = records {
-                    let entry = LaneEntry {
-                        vendor: Vendor::Grok,
-                        config_dir: fs::canonicalize(grok_home)?,
-                        store: store_path.clone(),
-                        lane: path.clone(),
-                        decided_at: Some(decided_at),
-                    };
-                    records.add(&entry)?;
-                    lane_entry = Some(entry);
-                }
+        let folders = doc
+            .entry("folders")
+            .or_insert_with(|| {
                 let mut table = Table::new();
-                table.insert("trusted", Item::Value(true.into()));
-                table.insert("decided_at", Item::Value(decided_at.into()));
-                folders.insert(&key, Item::Table(table));
-                changed = true;
+                table.set_implicit(true);
+                Item::Table(table)
+            })
+            .as_table_like_mut()
+            .ok_or_else(|| GrokTrustError::NotATable(store_path.clone()))?;
+
+        let decided_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        let decided_at = i64::try_from(decided_at).unwrap_or(i64::MAX);
+        let mut changed = false;
+        let mut lane_entry = None;
+        for path in &paths {
+            let key = path.to_string_lossy().into_owned();
+            let records = records.filter(|records| records.lane() == path);
+            match folders.get_mut(&key) {
+                Some(item) => {
+                    let folder = item
+                        .as_table_like_mut()
+                        .ok_or_else(|| GrokTrustError::NotATable(store_path.clone()))?;
+                    match folder.get("trusted") {
+                        Some(value) if value.as_bool() == Some(true) => {
+                            lane_entry = records
+                                .and_then(|records| records.known(Vendor::Grok, store_path))
+                                .filter(|entry| is_recorded_trust(folder, entry));
+                        }
+                        Some(_) => {
+                            return Err(GrokTrustError::ExplicitlyUntrusted { path: path.clone() })
+                        }
+                        None => {
+                            folder.insert("trusted", Item::Value(true.into()));
+                            if folder.get("decided_at").is_none() {
+                                folder.insert("decided_at", Item::Value(decided_at.into()));
+                            }
+                            changed = true;
+                        }
+                    }
+                }
+                None => {
+                    if let Some(records) = records {
+                        let entry = LaneEntry {
+                            vendor: Vendor::Grok,
+                            config_dir: fs::canonicalize(grok_home)?,
+                            store: store_path.clone(),
+                            lane: path.clone(),
+                            decided_at: Some(decided_at),
+                        };
+                        records.add(&entry)?;
+                        lane_entry = Some(entry);
+                    }
+                    let mut table = Table::new();
+                    table.insert("trusted", Item::Value(true.into()));
+                    table.insert("decided_at", Item::Value(decided_at.into()));
+                    folders.insert(&key, Item::Table(table));
+                    changed = true;
+                }
             }
         }
-    }
 
-    if !changed {
-        return Ok(lane_entry);
-    }
+        if !changed {
+            return Ok((None, lane_entry));
+        }
 
-    mv_core::atomic::write_atomic_with_mode(store_path, doc.to_string().as_bytes(), mode)?;
-    Ok(lane_entry)
+        Ok((Some(doc.to_string().into_bytes()), lane_entry))
+    })
 }
 
 /// Whether a folder's table is exactly what [`ensure_grok_trusted`] wrote for
@@ -203,18 +203,18 @@ pub(crate) fn remove_grok_lane(
     let Some(entry) = records.read(Vendor::Grok, store_path)? else {
         return Ok(false);
     };
-    let (text, mode) = store.read()?;
-    let mut doc: DocumentMut = text.parse().map_err(|source| GrokTrustError::Parse {
-        path: store_path.clone(),
-        source,
+    let removed = store.update(|text| -> Result<_, GrokTrustError> {
+        let mut doc: DocumentMut = text.parse().map_err(|source| GrokTrustError::Parse {
+            path: store_path.clone(),
+            source,
+        })?;
+        let removed = remove_lane_entry(&mut doc, "folders", &entry.lane, |folder| {
+            is_recorded_trust(folder, &entry)
+        });
+        let bytes = (wait.is_some() && removed).then(|| doc.to_string().into_bytes());
+        Ok((bytes, removed))
     })?;
-    let removed = remove_lane_entry(&mut doc, "folders", &entry.lane, |folder| {
-        is_recorded_trust(folder, &entry)
-    });
     if wait.is_some() {
-        if removed {
-            mv_core::atomic::write_atomic_with_mode(store_path, doc.to_string().as_bytes(), mode)?;
-        }
         records.remove(&entry)?;
     }
     Ok(removed)

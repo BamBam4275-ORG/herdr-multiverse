@@ -21,6 +21,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use super::lane_trust::{LaneEntry, LaneRecords, Vendor};
+use crate::codex_trust::TrustStore;
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum TrustError {
@@ -118,39 +119,41 @@ pub(super) fn ensure_trusted_with_warning(
     }
     // Serialize dispatches sharing this HOME, then re-read the trust decision.
     let _guard = lock_settings(&settings, mv_core::lock::LOCK_ACQUIRE_TIMEOUT)?;
-    skipped_hub_rule = false;
-    let doc = eligible_settings(
-        &settings,
-        root,
-        lane,
-        hub_rule.as_deref(),
-        &mut skipped_hub_rule,
-    )?;
-    if skipped_hub_rule {
-        warn(warning);
-    }
-    let Some((doc, lane_added)) = doc else {
-        return Ok((false, known_entry(records, &settings, lane)));
-    };
-    let entry = match records {
-        Some(records) if lane_added => {
-            let store = fs::canonicalize(&settings)?;
-            let entry = LaneEntry {
-                vendor: Vendor::Antigravity,
-                config_dir: store.parent().unwrap_or(&store).to_path_buf(),
-                store,
-                lane: records.lane().to_path_buf(),
-                decided_at: None,
-            };
-            records.add(&entry)?;
-            Some(entry)
+    let store = TrustStore::unlinked(&settings)?;
+    store.update(|text| {
+        skipped_hub_rule = false;
+        let doc = edit_settings(
+            text.as_bytes(),
+            root,
+            lane,
+            hub_rule.as_deref(),
+            &mut skipped_hub_rule,
+        )?;
+        if skipped_hub_rule {
+            warn(warning);
         }
-        _ => known_entry(records, &settings, lane),
-    };
-    let mut bytes = serde_json::to_vec_pretty(&doc)?;
-    bytes.push(b'\n');
-    mv_core::atomic::write_atomic(&settings, &bytes)?;
-    Ok((true, entry))
+        let Some((doc, lane_added)) = doc else {
+            return Ok((None, (false, known_entry(records, &settings, lane))));
+        };
+        let entry = match records {
+            Some(records) if lane_added => {
+                let store = fs::canonicalize(&settings)?;
+                let entry = LaneEntry {
+                    vendor: Vendor::Antigravity,
+                    config_dir: store.parent().unwrap_or(&store).to_path_buf(),
+                    store,
+                    lane: records.lane().to_path_buf(),
+                    decided_at: None,
+                };
+                records.add(&entry)?;
+                Some(entry)
+            }
+            _ => known_entry(records, &settings, lane),
+        };
+        let mut bytes = serde_json::to_vec_pretty(&doc)?;
+        bytes.push(b'\n');
+        Ok((Some(bytes), (true, entry)))
+    })
 }
 
 /// The entry an earlier call recorded for `lane`, when the settings still
@@ -202,13 +205,14 @@ pub(super) fn remove_lane(
     if records.read(Vendor::Antigravity, settings)?.is_none() {
         return Ok(false);
     }
-    let mut doc: Value = serde_json::from_slice(&fs::read(settings)?)?;
-    let removed = entry
-        .lane
-        .to_str()
-        .is_some_and(|lane| is_listed_once(&doc, lane));
-    if wait.is_some() {
-        if removed {
+    let store = TrustStore::unlinked(settings)?;
+    let removed = store.update(|text| -> Result<_, TrustError> {
+        let mut doc: Value = serde_json::from_str(text)?;
+        let removed = entry
+            .lane
+            .to_str()
+            .is_some_and(|lane| is_listed_once(&doc, lane));
+        let bytes = if wait.is_some() && removed {
             if let Some(folders) = doc
                 .get_mut("trustedWorkspaces")
                 .and_then(Value::as_array_mut)
@@ -218,8 +222,13 @@ pub(super) fn remove_lane(
             }
             let mut bytes = serde_json::to_vec_pretty(&doc)?;
             bytes.push(b'\n');
-            mv_core::atomic::write_atomic(settings, &bytes)?;
-        }
+            Some(bytes)
+        } else {
+            None
+        };
+        Ok((bytes, removed))
+    })?;
+    if wait.is_some() {
         records.remove(entry)?;
     }
     Ok(removed)
@@ -247,7 +256,17 @@ fn eligible_settings(
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    let mut doc: Value = serde_json::from_slice(&bytes)?;
+    edit_settings(&bytes, root, lane, hub_rule, skipped_hub_rule)
+}
+
+fn edit_settings(
+    bytes: &[u8],
+    root: &str,
+    lane: &str,
+    hub_rule: Option<&str>,
+    skipped_hub_rule: &mut bool,
+) -> Result<Option<(Value, bool)>, TrustError> {
+    let mut doc: Value = serde_json::from_slice(bytes)?;
     let Some(folders) = doc.get("trustedWorkspaces").and_then(Value::as_array) else {
         return Ok(None);
     };

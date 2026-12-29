@@ -480,6 +480,275 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Copy)]
+    enum StoreChange {
+        Never,
+        Once,
+        Always,
+        ReplaceIdentical,
+        ReplaceDuringFinalRead,
+    }
+
+    #[derive(Debug, Default)]
+    struct Publications {
+        reads: usize,
+        attempts: usize,
+        writes: usize,
+        external: Vec<u8>,
+    }
+
+    /// No clocks or cooperating vendor locks: change the temporary store
+    /// after the edit is ready and before its final comparison.
+    fn watch_store(
+        f: &Fixture,
+        vendor: Vendor,
+        change: StoreChange,
+    ) -> (
+        crate::codex_trust::publish_test_hook::Guard,
+        std::rc::Rc<std::cell::RefCell<Publications>>,
+    ) {
+        use crate::codex_trust::publish_test_hook::{self, Event};
+        let store = f.store(vendor);
+        // Exercise an existing inode even before the first trust write.
+        if !store.exists() {
+            fs::write(&store, "").unwrap();
+        }
+        let counts = std::rc::Rc::new(std::cell::RefCell::new(Publications::default()));
+        let observed = counts.clone();
+        let guard = publish_test_hook::install(move |path, event| {
+            assert_eq!(path, store);
+            let mut counts = observed.borrow_mut();
+            match event {
+                Event::Read => {
+                    counts.reads += 1;
+                    if matches!(change, StoreChange::ReplaceDuringFinalRead) && counts.reads == 2 {
+                        let bytes = fs::read(path).unwrap();
+                        mv_core::atomic::write_atomic(path, &bytes).unwrap();
+                    }
+                }
+                Event::Published => counts.writes += 1,
+                Event::BeforePublish => {
+                    counts.attempts += 1;
+                    if matches!(
+                        change,
+                        StoreChange::Never | StoreChange::ReplaceDuringFinalRead
+                    ) || (counts.attempts > 1 && !matches!(change, StoreChange::Always))
+                    {
+                        return;
+                    }
+                    let bytes = fs::read(path).unwrap();
+                    if matches!(change, StoreChange::ReplaceIdentical) {
+                        mv_core::atomic::write_atomic(path, &bytes).unwrap();
+                    } else {
+                        let text = String::from_utf8(bytes).unwrap();
+                        let bytes = if vendor == Vendor::Antigravity {
+                            let mut doc: Value = serde_json::from_str(&text).unwrap();
+                            doc["vendor_revision"] = json!(counts.attempts);
+                            serde_json::to_vec_pretty(&doc).unwrap()
+                        } else {
+                            let mut doc: toml_edit::DocumentMut = text.parse().unwrap();
+                            doc["vendor_revision"] = toml_edit::value(counts.attempts as i64);
+                            doc.to_string().into_bytes()
+                        };
+                        // In-place changes keep the inode, so byte comparison
+                        // is necessary independently of identity comparison.
+                        fs::write(path, &bytes).unwrap();
+                        counts.external = bytes;
+                    }
+                }
+            }
+        });
+        (guard, counts)
+    }
+
+    fn finish_edit(f: &Fixture, vendor: Vendor, removing: bool) {
+        if removing {
+            let cleanups = f.prune();
+            assert_eq!(cleanups.len(), 1, "{vendor:?}");
+            assert!(cleanups[0].warnings.is_empty(), "{cleanups:?}");
+            assert_eq!(cleanups[0].removed, vec![f.store(vendor)]);
+            assert_eq!(f.recorded(), 0);
+        } else {
+            assert!(f.trust(vendor).unwrap().is_some(), "{vendor:?}");
+            assert_eq!(f.recorded(), 1);
+        }
+        assert_eq!(f.trusts(vendor, &f.lane), !removing, "{vendor:?}");
+        assert!(f.trusts(vendor, &f.root), "{vendor:?}");
+    }
+
+    /// Task f536bf. Revert: publish the first edit without re-reading and
+    /// the unrelated vendor write disappears, for both add and prune.
+    #[test]
+    fn each_vendor_retries_add_and_remove_on_an_external_write() {
+        for vendor in VENDORS {
+            for removing in [false, true] {
+                let f = Fixture::new();
+                if removing {
+                    f.trust(vendor).unwrap().unwrap();
+                    f.drop_lane();
+                }
+                let (_guard, counts) = watch_store(&f, vendor, StoreChange::Once);
+                finish_edit(&f, vendor, removing);
+                let text = f.text(vendor);
+                let revision = if vendor == Vendor::Antigravity {
+                    serde_json::from_str::<Value>(&text).unwrap()["vendor_revision"].as_i64()
+                } else {
+                    text.parse::<toml_edit::DocumentMut>().unwrap()["vendor_revision"].as_integer()
+                };
+                assert_eq!(revision, Some(1), "{vendor:?}: {text}");
+                let counts = counts.borrow();
+                assert_eq!((counts.reads, counts.attempts, counts.writes), (4, 2, 1));
+            }
+        }
+    }
+
+    /// Revert: ignore a changed snapshot or delete the record on retry
+    /// exhaustion and the store/record assertions fail. No sleep is used.
+    #[test]
+    fn each_vendor_leaves_a_changing_store_and_its_record_for_retry() {
+        for vendor in VENDORS {
+            for removing in [false, true] {
+                let f = Fixture::new();
+                if removing {
+                    f.trust(vendor).unwrap().unwrap();
+                    f.drop_lane();
+                }
+                let (guard, counts) = watch_store(&f, vendor, StoreChange::Always);
+                if removing {
+                    let cleanups = f.prune();
+                    assert_eq!(cleanups.len(), 1, "{vendor:?}");
+                    assert!(cleanups[0].removed.is_empty());
+                    assert_eq!(cleanups[0].warnings.len(), 1);
+                    assert!(cleanups[0].warnings[0].contains("kept changing"));
+                } else {
+                    assert!(f.trust(vendor).unwrap_err().contains("kept changing"));
+                }
+                {
+                    let counts = counts.borrow();
+                    assert_eq!((counts.reads, counts.attempts, counts.writes), (6, 3, 0));
+                    assert_eq!(fs::read(f.store(vendor)).unwrap(), counts.external);
+                }
+                assert_eq!(f.trusts(vendor, &f.lane), removing, "{vendor:?}");
+                assert_eq!(f.recorded(), 1);
+                assert!(f.records.read(vendor, &f.store(vendor)).unwrap().is_some());
+                // Once the vendor stops changing it, the next attempt works.
+                drop(guard);
+                finish_edit(&f, vendor, removing);
+            }
+        }
+    }
+
+    /// Revert: remove the final source read and `reads` is one; retry an
+    /// unchanged source or publish twice and the exact counts fail.
+    #[test]
+    fn each_vendor_checks_and_writes_an_unchanged_store_once() {
+        for vendor in VENDORS {
+            for removing in [false, true] {
+                let f = Fixture::new();
+                if removing {
+                    f.trust(vendor).unwrap().unwrap();
+                    f.drop_lane();
+                }
+                let (_guard, counts) = watch_store(&f, vendor, StoreChange::Never);
+                finish_edit(&f, vendor, removing);
+                let counts = counts.borrow();
+                assert_eq!((counts.reads, counts.attempts, counts.writes), (2, 1, 1));
+            }
+        }
+    }
+
+    /// Revert: compare bytes alone and an identical atomic replacement
+    /// publishes without the required retry from the new file identity.
+    #[test]
+    fn each_vendor_retries_a_replaced_inode_even_with_identical_bytes() {
+        for vendor in VENDORS {
+            for removing in [false, true] {
+                let f = Fixture::new();
+                if removing {
+                    f.trust(vendor).unwrap().unwrap();
+                    f.drop_lane();
+                }
+                let (_guard, counts) = watch_store(&f, vendor, StoreChange::ReplaceIdentical);
+                finish_edit(&f, vendor, removing);
+                let counts = counts.borrow();
+                assert_eq!((counts.reads, counts.attempts, counts.writes), (4, 2, 1));
+            }
+        }
+    }
+
+    /// Revert: omit the final path identity check and a replacement made
+    /// after opening the validating descriptor is silently overwritten.
+    #[test]
+    fn each_vendor_checks_the_path_still_names_the_last_inode_read() {
+        for vendor in VENDORS {
+            for removing in [false, true] {
+                let f = Fixture::new();
+                if removing {
+                    f.trust(vendor).unwrap().unwrap();
+                    f.drop_lane();
+                }
+                let (_guard, counts) = watch_store(&f, vendor, StoreChange::ReplaceDuringFinalRead);
+                finish_edit(&f, vendor, removing);
+                let counts = counts.borrow();
+                assert_eq!((counts.reads, counts.attempts, counts.writes), (4, 2, 1));
+            }
+        }
+    }
+
+    /// Revert: do not re-resolve the source before publication and a
+    /// re-pointed link silently writes the old target or the replacement.
+    #[test]
+    fn each_vendor_refuses_a_link_changed_before_add_or_remove_publication() {
+        use crate::codex_trust::publish_test_hook::{self, Event};
+        use std::os::unix::fs::symlink;
+        for vendor in VENDORS {
+            for removing in [false, true] {
+                let f = Fixture::new();
+                let store = f.store(vendor);
+                if !store.exists() {
+                    fs::write(&store, "").unwrap();
+                }
+                let old_target = f.base.join("old-target");
+                if vendor != Vendor::Antigravity {
+                    fs::rename(&store, &old_target).unwrap();
+                    symlink(&old_target, &store).unwrap();
+                }
+                if removing {
+                    f.trust(vendor).unwrap().unwrap();
+                    f.drop_lane();
+                }
+                let old_bytes = if vendor == Vendor::Antigravity {
+                    fs::read(&store).unwrap()
+                } else {
+                    fs::read(&old_target).unwrap()
+                };
+                let new_target = f.base.join("new-target");
+                fs::write(&new_target, &old_bytes).unwrap();
+                let source = store.clone();
+                let target = new_target.clone();
+                let _guard = publish_test_hook::install(move |_, event| {
+                    if event == Event::BeforePublish {
+                        fs::remove_file(&source).unwrap();
+                        symlink(&target, &source).unwrap();
+                    }
+                });
+                if removing {
+                    let cleanups = f.prune();
+                    assert_eq!(cleanups[0].warnings.len(), 1, "{vendor:?}");
+                    assert!(cleanups[0].removed.is_empty());
+                } else {
+                    assert!(f.trust(vendor).is_err(), "{vendor:?}");
+                }
+                assert_eq!(f.recorded(), 1, "{vendor:?}");
+                assert_eq!(fs::read(&new_target).unwrap(), old_bytes);
+                if vendor != Vendor::Antigravity {
+                    assert_eq!(fs::read(&old_target).unwrap(), old_bytes);
+                }
+                assert!(fs::symlink_metadata(&store).unwrap().is_symlink());
+            }
+        }
+    }
+
     /// Revert: skip `remove` in `prune_lane_trust` and the entries stay.
     #[test]
     fn a_gone_lane_loses_its_entries_and_nothing_else_changes() {
