@@ -538,7 +538,8 @@ impl State {
             ("agent", "send-keys") => self.send_keys(tail),
             ("agent" | "pane", "read") => {
                 let target = arg(tail, 0)?;
-                let opts = options(&tail[1..], &["--source", "--lines"], &[])?;
+                // `--ansi` changes nothing here: no fake screen has styling.
+                let opts = options(&tail[1..], &["--source", "--lines"], &["--ansi"])?;
                 let pane = if group == "agent" {
                     self.agents[self.agent_index(target)?]["pane_id"]
                         .as_str()

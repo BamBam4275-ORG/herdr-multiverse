@@ -27,6 +27,7 @@ pub mod grok_usage;
 pub mod health;
 pub mod hostdisk;
 pub mod hostsleep;
+pub mod input_line;
 pub mod lane_diff;
 pub mod limits;
 pub mod nexus_seed;

@@ -653,7 +653,8 @@ fleet for a host or binary upgrade using the durable lifecycle manifest at
    writes the manifest in `preparing` state, wraps non-hub open projects
    first and the hub last using an upgrade-specific direct wake while the
    halt remains set. Only idle/done, readable Nexus panes receive it;
-   blocked, working, unknown, and dialog/menu panes receive no input.
+   blocked, working, unknown, and dialog/menu panes receive no input, and
+   neither does a pane whose input line already holds text or is not recognised.
    Ordinary `activity nudge` remains refused while halted. The prompt asks
    for one `Restart after upgrade:` annotation per unfinished card with a
    concrete next step, reusing identical notes, and a PASSDOWN with exact

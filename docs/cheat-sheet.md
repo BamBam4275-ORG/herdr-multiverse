@@ -179,7 +179,9 @@ Activity nudges, grant notices, reseeding, and lifecycle prompts use the
 same lookup.
 
 A Nexus the tick finds parked on a prompt is mailed to the hub once per
-episode; see [Parked Nexus](configuration.md#parked-nexus).
+episode; see [Parked Nexus](configuration.md#parked-nexus). A Nexus whose input
+line already holds text gets no heartbeat until the text is gone; see
+[Input line check](configuration.md#input-line-check).
 
 ## `check` wording
 

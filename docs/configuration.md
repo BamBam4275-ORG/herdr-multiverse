@@ -426,7 +426,8 @@ stalled: <id>` under `--dry-run` or a fleet halt), but only after that
 lane's one-shot `finish: write result.md and status` nudge is spent and
 only while it still has no result. The pane must show
 `⏺ Background command "…" completed (exit code N)` below its last turn-end
-line, with only an empty composer after it, and that pane text must have
+line, with only an empty composer after it (see
+[Input line check](#input-line-check)), and that pane text must have
 stayed unchanged for 15 minutes, not counting host sleep. The wait is a
 fixed constant, not a config key. The wake is claimed once per task in
 `.multiverse/stall-wake-memory.json`. The pane-unchanged clock lives in
@@ -539,7 +540,8 @@ notify (`quota-session:<pool>`) and parks nothing. A `quota-pending` or
 `quota-wrapped` project never gets the tick heartbeat. On later ticks a
 `quota-wrapped` project with a non-empty `PASSDOWN.md` is closed once
 every agent in it is idle or done (the same rule `down` uses), and an
-idle Nexus still `quota-pending` is re-sent the prompt. After 30 minutes
+idle Nexus still `quota-pending` is re-sent the prompt, unless someone is
+typing there ([Input line check](#input-line-check)). After 30 minutes
 pending (the sidecar's mtime), the tick writes a stub `PASSDOWN.md` (all
 six sections, `resets_at`, `BRING-UP: nothing to restart`) unless the
 Nexus already wrote a newer one, writes `quota-wrapped`, and tries the
@@ -667,10 +669,9 @@ with nothing under it but key hints, or a vendor's own screen, such as Claude's
 request for the browser's code or Grok's `y/n` trust question. Wording alone is
 not a prompt, and neither is a prompt quoted above more text or an input box: an
 answer that quotes `please run /login`, or asks `Did the lane stop at the usage
-limit?`, causes no mail and still gets the heartbeat. One older guard is
-stricter. Above an input box the tick does not recognise, a trust or approval
-question, or a quoted vendor dialog, can still hold the heartbeat back, without
-a mail.
+limit?`, causes no mail and still gets the heartbeat. An input box the tick does
+not recognise, or one that holds text, holds the heartbeat back without a mail
+(see [Input line check](#input-line-check)).
 
 An episode is one kind of prompt in one pane. It is mailed once, and ends when
 a tick sees the Nexus working, idle at a clear composer, or gone; after that
@@ -691,6 +692,47 @@ but reaches the hub only as this message. `--dry-run` and `MULTIVERSE_READ_ONLY=
 Nexus is not read, so not reported, by a `sweep` without `--tick`, during a
 fleet or project halt, while its project is held by a quota park, or on a
 `--stale-only` tick that skips it as fresh.
+
+<a id="input-line-check"></a>
+**Input line check.** An automatic prompt goes into the same input box a person
+types in. Before each one, Multiverse reads the visible screen of the pane and
+looks only at the agent's input box. If the box holds text, it types nothing and
+presses nothing. This covers the tick heartbeat, `activity nudge`, grant notices,
+sweep's finish, resume, runtime-cap and stall-wake prompts, `start --reseed`, the
+quota, `down` and upgrade wrap prompts, first briefs, Nexus seeds, and a brief
+sent again after a trust dialog. It applies to working and idle agents alike.
+
+| What the input box shows | Repeating or advisory prompt | First brief or seed |
+|---|---|---|
+| Nothing, or only a grey suggestion or placeholder | sent | sent |
+| Text, even one letter, or a collapsed paste | held | held |
+| No input box that is recognised | held | sent |
+
+The reason is printed where the command reports its outcome: `someone is typing
+in its input line; nothing was sent`, or `its input line could not be read;
+nothing was sent`. The tick prints it as `skipped (…)`, sweep as `not nudged:
+<id> (…)` or `not re-delivered: <id> (…)`, and `activity nudge` lists the project
+as not reached. A held prompt is not counted as sent and uses up no once-only
+nudge and no grant notice attempt. The next sweep or tick tries again. Commands
+that run once (`activity nudge`, `grant --notify`, `start --reseed`, `down`,
+`upgrade-prep`) must be run again.
+
+A draft left in the box therefore holds back every prompt for that agent until
+someone submits or clears it. If a Nexus shows one of these reasons on tick after
+tick, look at its pane.
+
+Enter is still pressed for one of Multiverse's own prompts that was typed but not
+submitted, only when the box holds exactly that prompt. Sweep reports any other
+text as `unsubmitted composer: <id>` and never submits it.
+
+What this does not do: Multiverse cannot lock the input box. The screen read and
+the send are two consecutive Herdr calls with nothing between them, so a person
+who starts typing in that moment can still have their text submitted with the
+prompt.
+
+Suggestions are told apart from typed text by their colour, so the read uses
+Herdr's `pane read --ansi`. If Herdr refuses that option, repeating and advisory
+prompts are not sent and the error is reported.
 
 **Waiting on a shell.** A Claude lane back at its prompt while a
 background shell or monitor it started is still running shows a footer
@@ -3157,7 +3199,9 @@ the dialog when the wait ends, the dispatch is recorded
 `failed-to-start` with that reason as usual. A later write pass of
 `tasks --reconcile` or `sweep` re-delivers the brief once that
 still-awaiting pane is idle at a composer with the dialog gone,
-appending `event=started` so the send happens at most once. A
+appending `event=started` so the send happens at most once. If its input
+line already holds text, the pass prints `not re-delivered: <id> (…)` and a
+later pass tries again. A
 `tasks --reconcile --read-only` or `sweep --dry-run` pass reports
 `would re-deliver` and sends nothing.
 

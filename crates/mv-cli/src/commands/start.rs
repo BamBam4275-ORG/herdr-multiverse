@@ -4158,11 +4158,11 @@ mod tests {
         }}}));
         let mut herdr = Scripted::new(vec![
             ("pane rename", ok(json!({"result": {}}))),
-            ("agent read", readable("working on it")),
-            ("pane read", readable("working on it")),
+            ("agent read", readable("working on it\n❯ \n")),
+            ("pane read", readable("working on it\n❯ \n")),
             ("agent prompt", failed("herdr refused the prompt")),
             ("agent get", not_landed.clone()),
-            ("pane read", readable("working on it")),
+            ("pane read", readable("working on it\n❯ \n")),
             ("agent prompt", failed("herdr refused the prompt")),
             ("agent get", not_landed),
         ]);

@@ -30,8 +30,9 @@ use mv_herdr::argv;
 use mv_herdr::envelope::AgentState;
 use serde_json::Value;
 
+use crate::input_line::{self, Sending, Target};
 use crate::runner::naming::{self, NEXUS_LEGACY_SHORT, NEXUS_SHORT};
-use crate::runner::{self, attention_reason_for, Herdr, RunnerError, Timing};
+use crate::runner::{self, Herdr, RunnerError, Timing};
 
 pub mod project_rename;
 
@@ -809,10 +810,11 @@ fn unseeded(note: String) -> SeatOutcome {
 
 /// Run `launch_command` in `pane`, wait for Herdr to notice and ready the
 /// session it starts, name it `agent_name`, and hand it `pointer` once a
-/// pane read shows no trust/approval dialog in the way. Two prompt
-/// attempts, each confirmed landed by `state_change_seq` moving past its
-/// baseline — Python's `_seed_orchestrator` landing check, reused here
-/// via [`attention_reason_for`] rather than re-deriving dialog detection.
+/// pane read shows no trust/approval dialog in the way and no text in its
+/// input box: a person can click into this pane while it starts, to answer
+/// that very dialog. Two prompt attempts, each checked anew
+/// ([`input_line::send_prompt`]) and confirmed landed by `state_change_seq`
+/// moving past its baseline — Python's `_seed_orchestrator` landing check.
 /// Vendor-neutral: [`launch_script_and_seed`] takes the seat's `kind`.
 pub fn launch_and_seed(
     herdr: &mut impl Herdr,
@@ -910,33 +912,48 @@ pub fn launch_script_and_seed(
         }
     }
 
-    let probe_text = match herdr.call(
-        &argv::agent_read(pane, Some("visible"), None),
-        COMMAND_TIMEOUT,
-    ) {
-        Ok(result) if result.ok() => result.stdout,
-        _ => {
-            return unseeded(format!(
-                "{agent_name} is named but its pane could not be read, so its seed was not sent"
-            ))
-        }
-    };
-    if let Some(reason) = attention_reason_for(&probe_text, kind) {
-        return unseeded(format!(
-            "{agent_name} is named but is parked on a {reason}, so it was not handed its seed"
-        ));
-    }
-
+    // Taken before the screen is read, so that nothing sits between the look
+    // at the input box and the seed.
     let Some(baseline) = state_change_seq(herdr, agent_name) else {
         return unseeded(format!(
             "{agent_name} is named but its state could not be read, so its seed was not sent"
         ));
     };
-    for _attempt in 0..2 {
-        match herdr.call(
-            &argv::agent_prompt(agent_name, pointer, false, None),
-            COMMAND_TIMEOUT,
-        ) {
+    for attempt in 0..2 {
+        let target = Target {
+            name: agent_name,
+            pane,
+            kind,
+        };
+        let sending = Sending::FirstBrief;
+        let sent = match input_line::send_prompt(herdr, target, pointer, sending, COMMAND_TIMEOUT) {
+            Ok(sent) => sent,
+            Err(error) if attempt > 0 => {
+                let reason = match error {
+                    RunnerError::NeedsAttention { reason, .. } => reason,
+                    other => other.to_string(),
+                };
+                return unseeded(format!(
+                    "{agent_name} accepted its seed once but showed no sign of reading it, and \
+                     the seed was not tried again ({reason})"
+                ));
+            }
+            Err(error) if input_line::nothing_was_sent(&error) => {
+                return unseeded(format!("{agent_name} is named but {}", input_line::TYPING));
+            }
+            Err(RunnerError::NeedsAttention { reason, .. }) => {
+                return unseeded(format!(
+                    "{agent_name} is named but is parked on a {reason}, so it was not handed its \
+                     seed"
+                ));
+            }
+            Err(_) => {
+                return unseeded(format!(
+                    "{agent_name} is named but its pane could not be read, so its seed was not sent"
+                ));
+            }
+        };
+        match sent.reply {
             Ok(result) if result.ok() => {}
             Ok(result) => {
                 return unseeded(format!(
@@ -1488,11 +1505,11 @@ mod tests {
                 ok(json!({"result": {"agents": [{"pane_id": "w1:p1", "agent_status": "idle"}]}})),
             ),
             ("agent rename", text("")),
-            ("agent read", text("Ready >")),
             (
                 "agent get",
                 ok(json!({"result": {"agent": {"state_change_seq": 5}}})),
             ),
+            ("pane read", text("Ready >")),
             ("agent prompt", ok(json!({"result": {"agent": {}}}))),
             (
                 "agent get",
@@ -1520,7 +1537,11 @@ mod tests {
                 ok(json!({"result": {"agents": [{"pane_id": "w1:p1", "agent_status": "idle"}]}})),
             ),
             ("agent rename", text("")),
-            ("agent read", text("Do you trust this folder?")),
+            (
+                "agent get",
+                ok(json!({"result": {"agent": {"state_change_seq": 5}}})),
+            ),
+            ("pane read", text("Do you trust this folder?")),
         ]);
         let outcome = launch_and_seed(
             &mut herdr,
@@ -1543,16 +1564,17 @@ mod tests {
                 ok(json!({"result": {"agents": [{"pane_id": "w1:p1", "agent_status": "idle"}]}})),
             ),
             ("agent rename", text("")),
-            ("agent read", text("Ready >")),
             (
                 "agent get",
                 ok(json!({"result": {"agent": {"state_change_seq": 5}}})),
             ),
+            ("pane read", text("Ready >")),
             ("agent prompt", ok(json!({"result": {"agent": {}}}))),
             (
                 "agent get",
                 ok(json!({"result": {"agent": {"state_change_seq": 5}}})),
             ),
+            ("pane read", text("Ready >")),
             ("agent prompt", ok(json!({"result": {"agent": {}}}))),
             (
                 "agent get",
@@ -1577,6 +1599,55 @@ mod tests {
         );
         assert!(!outcome.seeded);
         assert!(outcome.note.contains("twice"));
+    }
+
+    /// Card `20261229-b-39a0c4`: a person can click into a pane while it is
+    /// starting. `Scripted` fails on any call past the read, so no seed and no
+    /// key went out.
+    #[test]
+    fn a_seed_is_not_typed_behind_a_half_typed_line() {
+        let baseline = || ok(json!({"result": {"agent": {"state_change_seq": 5}}}));
+        let start = || {
+            vec![
+                ("pane run", text("")),
+                (
+                    "agent list",
+                    ok(
+                        json!({"result": {"agents": [{"pane_id": "w1:p1", "agent_status": "idle"}]}}),
+                    ),
+                ),
+                ("agent rename", text("")),
+                ("agent get", baseline()),
+            ]
+        };
+        let typed = || ("pane read", text("────\n❯ half a line\n────\n"));
+        let timing = Timing {
+            prompt: Duration::ZERO,
+            ..instant_timing()
+        };
+        let seed = |herdr: &mut Scripted| {
+            let (name, pointer) = ("demo-nexus", "read the seed");
+            launch_and_seed(herdr, "w1:p1", "claude", name, pointer, &timing)
+        };
+
+        let mut replies = start();
+        replies.push(typed());
+        let first = seed(&mut Scripted::new(replies));
+        assert!(!first.seeded);
+        assert!(first.note.contains(input_line::TYPING), "{}", first.note);
+
+        // The first try went out, so its note must not say nothing was sent.
+        let mut replies = start();
+        replies.extend([
+            ("pane read", text("────\n❯ \n────\n")),
+            ("agent prompt", ok(json!({"result": {"agent": {}}}))),
+            ("agent get", baseline()),
+            typed(),
+        ]);
+        let second = seed(&mut Scripted::new(replies));
+        assert!(!second.seeded);
+        assert!(second.note.contains("not tried again"), "{}", second.note);
+        assert!(!second.note.contains("nothing was sent"), "{}", second.note);
     }
 
     #[test]

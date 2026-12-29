@@ -29,7 +29,8 @@
 //! While the fleet is halted, or when the fallback has no READY card (or a
 //! granted `--card` is no longer open at `--notify` time), nothing is claimed
 //! or sent; the notices stay pending for `grant --notify ID`, which also
-//! spends the one retry the store allows after a known failure.
+//! spends the one retry the store allows after a known failure. A nudge held
+//! back because the Nexus's input line holds text spends nothing.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -38,6 +39,7 @@ use clap::ArgMatches;
 use mv_board::layout::sanitize_title;
 use mv_config::load::Config;
 use mv_engine::fleet_start::{find_nexus_target, FleetState, LiveAgent};
+use mv_engine::input_line::{self, Sending, Target};
 use mv_engine::mv_herdr::argv;
 use mv_engine::runner::{
     deliver_prompt_to, dialog_or_menu_reason, Herdr, ProcessHerdr, RunnerError, Timing,
@@ -782,6 +784,9 @@ enum NudgeOutcome {
     /// Nothing was typed (no pane, unreadable pane, dialog/menu/blocked,
     /// Herdr refused); safe to retry once.
     NotTyped(String),
+    /// Nothing was typed because the agent's input line holds text or could
+    /// not be read. Not an attempt: the claim is given back.
+    Held(String),
     /// A send may have landed but was not confirmed; never retyped.
     Unconfirmed(String),
 }
@@ -870,6 +875,10 @@ fn channel_line(report: &ChannelReport, retry: &str) -> String {
             "not sent — {}; nothing was typed; retry with {retry}",
             sanitize_title(reason)
         ),
+        ChannelReport::Nudge(NudgeOutcome::Held(reason)) => format!(
+            "not sent — {}; no attempt was used up; retry with {retry}",
+            sanitize_title(reason)
+        ),
         ChannelReport::Nudge(NudgeOutcome::Unconfirmed(reason)) => format!(
             "unconfirmed — {}; not retried, the prompt may have landed",
             sanitize_title(reason)
@@ -937,11 +946,16 @@ fn deliver_notices(
         Err(attempt) => ChannelReport::NoAttempt(attempt),
         Ok(number) => {
             let outcome = nudge(&text);
+            if matches!(outcome, NudgeOutcome::Held(_)) {
+                release(state_dir, grant_id, NoticeChannel::Nudge, number)?;
+            }
             let status = match &outcome {
                 NudgeOutcome::Delivered(_) | NudgeOutcome::Unverifiable(_) => {
                     Some(NoticeStatus::Delivered)
                 }
                 NudgeOutcome::NotTyped(_) => Some(NoticeStatus::Failed),
+                // Its claim was given back just above.
+                NudgeOutcome::Held(_) => None,
                 // Left in flight on purpose: the store never re-claims it.
                 NudgeOutcome::Unconfirmed(_) => None,
             };
@@ -989,6 +1003,20 @@ fn complete(
 ) -> Result<(), Failure> {
     grant_store::with_locked(state_dir, |store| {
         store.complete_notice(grant_id, channel, number, status)
+    })
+    .map(|_| ())
+    .map_err(store_failure)
+}
+
+/// Give one claimed attempt back: nothing was sent.
+fn release(
+    state_dir: &Path,
+    grant_id: &str,
+    channel: NoticeChannel,
+    number: u8,
+) -> Result<(), Failure> {
+    grant_store::with_locked(state_dir, |store| {
+        store.release_notice(grant_id, channel, number)
     })
     .map(|_| ())
     .map_err(store_failure)
@@ -1053,7 +1081,8 @@ fn nudge_live(config: &Config, project: &str, root: &Path, text: &str) -> NudgeO
 /// `activity nudge`'s per-pane rules applied to the grant notice: a working
 /// agent gets one unverifiable prompt; a blocked agent, an unreadable pane,
 /// or a pane showing a dialog/menu/trust prompt gets no keystrokes at all;
-/// otherwise the prompt is delivered with landing confirmation.
+/// otherwise the prompt is delivered with landing confirmation. An input line
+/// that already holds text gets nothing in either case ([`input_line`]).
 fn nudge_nexus(
     herdr: &mut impl Herdr,
     agent: &str,
@@ -1063,10 +1092,18 @@ fn nudge_nexus(
     timing: &Timing,
 ) -> NudgeOutcome {
     if live.is_working() {
-        return match herdr.call(
-            &argv::agent_prompt(agent, text, false, None),
-            Duration::from_secs(60),
-        ) {
+        let target = Target {
+            name: agent,
+            pane: &live.pane_id,
+            kind,
+        };
+        let wait = Duration::from_secs(60);
+        let sent = match input_line::send_prompt(herdr, target, text, Sending::ToWorking, wait) {
+            Ok(sent) => sent,
+            Err(RunnerError::NeedsAttention { reason, .. }) => return NudgeOutcome::Held(reason),
+            Err(_) => return NudgeOutcome::Held(format!("{agent}'s pane could not be read")),
+        };
+        return match sent.reply {
             Ok(result) if result.ok() => NudgeOutcome::Unverifiable(agent.to_string()),
             Ok(result) => NudgeOutcome::NotTyped(result.message()),
             // A transport error can follow a delivered prompt.
@@ -1096,8 +1133,13 @@ fn nudge_nexus(
         timing,
     ) {
         Ok(()) => NudgeOutcome::Delivered(agent.to_string()),
-        // `deliver_prompt_to` may refuse before or after typing; it cannot
-        // say which, so neither is retried.
+        Err(RunnerError::NeedsAttention { reason, .. })
+            if reason == input_line::TYPING || reason == input_line::UNREADABLE =>
+        {
+            NudgeOutcome::Held(reason)
+        }
+        // Any other refusal may come before or after typing; it does not say
+        // which, so none is retried.
         Err(RunnerError::NeedsAttention { reason, .. }) => NudgeOutcome::Unconfirmed(reason),
         Err(error) => NudgeOutcome::Unconfirmed(
             error
@@ -1879,6 +1921,73 @@ mod tests {
         assert_eq!(herdr.reads, 0, "a blocked agent is refused before any read");
     }
 
+    /// Card `20261229-b-39a0c4`: a half-typed line, or a box nobody can
+    /// recognise, gets no notice while the Nexus works or sits idle.
+    #[test]
+    fn a_half_typed_line_is_never_typed_behind() {
+        for (pane, reason) in [
+            ("────\n❯ half a line\n────\n", input_line::TYPING),
+            ("────\n❯ a\n────\n", input_line::TYPING),
+            ("no input box here", input_line::UNREADABLE),
+        ] {
+            for state in [AgentState::Working, AgentState::Idle] {
+                let mut herdr = ReadOnlyPane { pane, reads: 0 };
+                let outcome = nudge_nexus(
+                    &mut herdr,
+                    "demo-nexu-ca",
+                    &live(state),
+                    "claude",
+                    "text",
+                    &zero_timing(),
+                );
+                assert_eq!(outcome, NudgeOutcome::Held(reason.into()), "{state}");
+            }
+        }
+    }
+
+    /// A held notice is not an attempt: it still goes out later, with its
+    /// one retry intact.
+    #[test]
+    fn a_held_nudge_uses_up_no_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        create_grant(dir.path(), "g-one", "demo");
+        let c = card("20261206-b-aaaaaa", "t");
+        let pass = |outcome: NudgeOutcome| {
+            let report = deliver_notices(
+                dir.path(),
+                "g-one",
+                None,
+                Ok(notice_text(&c)),
+                |_, _| MailOutcome::Sent,
+                |_| outcome,
+            )
+            .unwrap();
+            let NoticeReport::Sent { nudge, .. } = report else {
+                panic!("the notice was withheld");
+            };
+            nudge
+        };
+        let nudge_state = || {
+            let state = grant_store::load(dir.path()).unwrap();
+            state.active["g-one"].notice.nudge.clone()
+        };
+        for _ in 0..3 {
+            let held = NudgeOutcome::Held(input_line::TYPING.into());
+            assert!(matches!(
+                pass(held),
+                ChannelReport::Nudge(NudgeOutcome::Held(_))
+            ));
+            assert_eq!(nudge_state().status, NoticeStatus::Pending);
+            assert_eq!(nudge_state().attempts, 0);
+        }
+        pass(NudgeOutcome::NotTyped("no pane".into()));
+        pass(NudgeOutcome::Held(input_line::TYPING.into()));
+        assert_eq!(nudge_state().status, NoticeStatus::Failed);
+        assert_eq!(nudge_state().attempts, 1);
+        pass(NudgeOutcome::Delivered("demo-nexu-ca".into()));
+        assert_eq!(nudge_state().status, NoticeStatus::Delivered);
+    }
+
     #[test]
     fn a_working_nexus_is_prompted_once_and_reported_unverifiable() {
         struct Counting(usize);
@@ -1888,12 +1997,13 @@ mod tests {
                 command: &HerdrCommand,
                 _timeout: Duration,
             ) -> Result<CommandResult, RunnerError> {
-                assert_eq!(&command.argv[1..3], ["agent", "prompt"]);
-                self.0 += 1;
+                let read = command.argv[1..3] == ["pane", "read"];
+                assert!(read || command.argv[1..3] == ["agent", "prompt"]);
+                self.0 += usize::from(!read);
                 Ok(CommandResult {
                     argv: command.argv.clone(),
                     returncode: 0,
-                    stdout: String::new(),
+                    stdout: if read { "❯ \n".into() } else { String::new() },
                     stderr: String::new(),
                     payload: None,
                     protocol_error: None,
