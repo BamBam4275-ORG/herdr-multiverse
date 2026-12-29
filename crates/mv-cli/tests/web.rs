@@ -509,7 +509,8 @@ fn a_page_started_by_an_agent_or_read_only_takes_no_answer() {
     let agents_pane = ("HERDR_PANE_ID", Path::new("w52:p1"));
     let own_pane = ("HERDR_PANE_ID", Path::new("w52:p9"));
     // Each reason alone: nothing else about these starts is an agent's.
-    let cases: [(&Path, &[(&str, &Path)], &str); 5] = [
+    type StartCase<'a> = (&'a Path, &'a [(&'a str, &'a Path)], &'a str);
+    let cases: [StartCase<'_>; 5] = [
         (
             project,
             &[("MULTIVERSE_READ_ONLY", Path::new("1"))],

@@ -3965,7 +3965,8 @@ mod tests {
             list(["one column", "two columns"]),
         );
         let (deleting, note) = (text("Delete the list?"), text("option 1 changed"));
-        let changes: [(&str, &[(&str, &str)]); 7] = [
+        type ChangeCase<'a> = (&'a str, &'a [(&'a str, &'a str)]);
+        let changes: [ChangeCase<'_>; 7] = [
             ("backlog", &[("title", &title), ("ordinary", "true")]),
             ("backlog", &[("why", &why), ("ordinary", "true")]),
             ("backlog", &[("priority", "P3")]),
