@@ -606,7 +606,9 @@ pub(crate) fn close_if_wrapped<H: Herdr>(
     project: &Project,
     path: &Path,
 ) -> Result<bool, String> {
-    let held = mv_state::tasks::lanes_holding_unrescued_output(path).map_err(|e| e.to_string())?;
+    let held =
+        mv_state::tasks::lanes_holding_unrescued_output(path, mv_core::proc::LONG_GIT_TIMEOUT)
+            .map_err(|e| e.to_string())?;
     if !held.is_empty() {
         return Err(format!("holds unrescued output: {}", held.join(", ")));
     }
@@ -1999,6 +2001,24 @@ fn clears_our_halt(state: &HaltState) -> bool {
             .is_some_and(|reason| reason.starts_with(HALT_REASON_PREFIX))
 }
 
+/// Warn and drop projects whose roster still names a retired role key,
+/// so `up` never asks `start` to open their Nexus.
+fn skip_blocked_projects<'a>(config: &'a Config, selected: Vec<&'a Project>) -> Vec<&'a Project> {
+    selected
+        .into_iter()
+        .filter(
+            |project| match config.blocked_project_refusal(&project.name) {
+                Some(refusal) => {
+                    println!("  {} skipped \u{2014} {refusal}", project.name);
+                    println!("{MIGRATE_FIX_LINE}");
+                    false
+                }
+                None => true,
+            },
+        )
+        .collect()
+}
+
 /// The existing start seam preserves explicit project order. Both manifest
 /// resume and `up` always pass their filtered targets explicitly; using
 /// `--all` would reopen omitted projects or duplicate `autostart = false`
@@ -2109,6 +2129,9 @@ fn run_upgrade_resume(
             println!("  {} skipped — not open before prep", project.name);
         } else if !config.projects[&project.name].autostart {
             println!("  {} skipped — autostart = false", project.name);
+        } else if let Some(refusal) = config.blocked_project_refusal(&project.name) {
+            println!("  {} skipped — {refusal}", project.name);
+            println!("{MIGRATE_FIX_LINE}");
         } else {
             targets.push(idx);
         }
@@ -2291,6 +2314,7 @@ pub(crate) fn run_up(args: &ArgMatches) -> Result<(), Failure> {
     } else {
         selected
     };
+    let selected = skip_blocked_projects(&config, selected);
 
     // Snapshot *before* `start` runs — design §4: "wait only on projects
     // that were pending or wrapped at the start of this invocation."

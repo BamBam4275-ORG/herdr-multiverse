@@ -71,6 +71,38 @@ class CollectPure(unittest.TestCase):
         merged = collect_changelog.collect(CHANGELOG_BEFORE, {})
         self.assertEqual(merged, CHANGELOG_BEFORE)
 
+    def test_existing_headings_out_of_order_are_not_moved(self):
+        fixed = "### Fixed\n\n- existing fix.\n\n"
+        notes = "### Notes\n\n- existing note.\n\n"
+        added = "### Added\n\n- existing addition.\n\n"
+        head, tail = "## [Unreleased]\n\n", "## [0.1.0]\n"
+        before = head + fixed + notes + added + tail
+        self.assertEqual(collect_changelog.collect(before, {}), before)
+        self.assertEqual(
+            collect_changelog.collect(before, {"Fixed": ["- new fix."]}),
+            before.replace("- existing fix.\n", "- existing fix.\n- new fix.\n"),
+        )
+        # A new heading goes after the last one that belongs before it...
+        changed = "### Changed\n\n- a change.\n\n"
+        self.assertEqual(
+            collect_changelog.collect(before, {"Changed": ["- a change."]}),
+            head + fixed + notes + added + changed + tail,
+        )
+        # ...or first when none does.
+        self.assertEqual(
+            collect_changelog.collect(head + fixed + notes + tail, {"Added": ["- existing addition."]}),
+            head + added + fixed + notes + tail,
+        )
+
+    def test_new_headings_do_not_depend_on_fragment_order(self):
+        new = {"Security": ["- s."], "Fixed": ["- f."], "Added": ["- a."], "Removed": ["- r."]}
+        merged = collect_changelog.collect("## [Unreleased]\n\n## [0.1.0]\n", new)
+        self.assertEqual(
+            merged,
+            "## [Unreleased]\n\n### Added\n\n- a.\n\n### Removed\n\n- r.\n\n"
+            "### Fixed\n\n- f.\n\n### Security\n\n- s.\n\n## [0.1.0]\n",
+        )
+
     def test_unknown_section_name_refused(self):
         with self.assertRaises(collect_changelog.FragmentError) as ctx:
             collect_changelog.parse_fragment_name(Path("slug.notasection.md"))

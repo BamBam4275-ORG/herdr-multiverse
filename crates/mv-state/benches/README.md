@@ -60,8 +60,8 @@ across every lane, instead of each lane re-scanning the ledger and
 re-walking every task directory on its own. See "Prune status scan" and
 "Prune archive-candidate scan" below for the before/after this produced.
 `index::append`'s fast path no longer rescans old history on every
-call (it trusts the sidecar index file's own identity — size and mtime —
-instead of re-decoding or re-scanning it); its remaining cost is dominated by
+call (it trusts the fingerprint file once the log's identity and its first
+and last 4 KiB still match); its remaining cost is dominated by
 the two fsyncs a durable append needs and stays flat as history grows, not
 quadratic. See "200 sequential appends" below.
 

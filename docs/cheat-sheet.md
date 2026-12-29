@@ -20,6 +20,8 @@ and limits.
 | `multiverse start [<project>...] [--all] [--dashboard]` | Starts or focuses the current project's Nexus (or lists projects with a hint if outside any registered project); names or `--all` open selected projects. On the `multiverse` hub, opens an unfocused `board` tab and pane running `board --all --read-only` once by default; pass `--dashboard` (or set `[board].dashboard_tab`) to watch | Starting work in a project, after configuring, or after a reboot |
 | `multiverse board [--all]` | BLOCKED / IN PROGRESS / BACKLOG cards plus the seat, mail and Nexus status cards. On a tty, clears the screen before drawing and derives `--limit auto` height from the live window rows on every run | Any time you want to see the state of the fleet |
 | `herdr plugin action invoke multiverse-dashboard --plugin multiverse` | Focus the board pane if it is already open; otherwise print the board once and leave a shell prompt | You want a board pane you can refresh by running the command again |
+| `multiverse pickers [--json] [--focus N\|PANE]` | Panes that currently show an open picker (Herdr `blocked`, or a visible AskUserQuestion / menu footer, including `done`+menu). `--focus` runs `herdr agent focus` only — it never types into the target | You want to jump to an in-pane menu without hunting |
+| `herdr plugin action invoke multiverse-pickers --plugin multiverse` | Focus the pickers pane if it is already open; otherwise list open pickers once, offer a numbered focus prompt on a tty, and leave a shell | You want the picker list in a Herdr pane |
 | Pane action `multiverse-inspect-task` (keybinding: `multiverse.multiverse-inspect-task`) | Focused pane's task ID, role, status, card, worktree, and reclaim preview; read the output in `herdr plugin log list --plugin multiverse` | You want to identify a task pane; reads only, closes nothing |
 | `herdr plugin action invoke multiverse-reclaim-preview --plugin multiverse` | Reclaim preview for every configured project; output in `herdr plugin log list --plugin multiverse` | You want to see which panes could close; reads only, closes nothing |
 | `multiverse workers` | Every live worker pane (project, task, age, role, seat, STATUS, outcome) plus occupancy totals. Auto-reconciles finished-but-unrecorded outcomes before printing; `--read-only` skips that write | A card looks stuck, or the fleet looks full |
@@ -44,6 +46,7 @@ and limits.
 | `multiverse dispatch <path> --from-revise <task-id> [--dry-run]` | Re-dispatches a task from its original brief plus its `revise` sidecar, reusing its lane via `--into` when present (`--yes` to run) | A Builder stopped with a `revise` sidecar asking for wider write scope |
 | `multiverse dispatch <path> "<task>" --prefer <seat> [--prefer <seat>...]` | Moves named eligible seats to the front of the role's chain in order for this dispatch (overrides fleet preference); configured seats outside the effective chain refuse with exit 2 and name the chain and source file; ineligible chain seats are skipped with a logged reason. Seat-pinned projects ignore `--prefer` | You want one dispatch to try a specific seat first |
 | `multiverse dispatch <path> "<task>" --role scout --input <file> [--input <file>...]` | Gives Scout, Seer, Archivist and Critic a `Read these inputs:` section naming absolute paths to read in place; writer roles copy inputs into their lane | Passing evidence to a task (`--dry-run` to preview, `--yes` to dispatch) |
+| `multiverse dispatch <path> "<task>" --covers-card` | Links every known backlog card whose id appears in the title or goal, and marks this lane as covering those cards so a merge closes them. A standalone `covers-card` token in the title or goal counts the same way. Without it, a merge annotates each linked card with the merge commit and leaves it open | Dispatching a lane that should close its named card when it lands |
 | `multiverse accounts prefer <seat>...` / `multiverse accounts prefer --clear` | Sets or clears the fleet-wide ordered default seat preference in `$HERDR_PLUGIN_STATE_DIR` for all dispatches (`--prefer` on `dispatch` overrides it) | Acting on fleet advice like preferring one seat ahead of others without editing `config.toml` |
 
 `workers` auto-reconcile lives in `crates/mv-cli/src/commands/workers.rs`
@@ -198,9 +201,27 @@ Printed after the table by `render_text` in
 | `seats: <account> N` | Open worker panes on that seat (working/blocked, plus startup grace). `?` means Herdr was unreachable |
 | `projects: <name> N open, ceiling C` | Live panes attributed to that project, against that project's ceiling. `(home hub)` marks `[projects.multiverse]` |
 | `nexus sessions N (excluded from workers; they do not count against max_concurrent)` | Live Nexus panes, counted separately from workers |
+| `dispatch health (last 24 h): failed to start N (<seat> N, ...); retries N (<seat> N, ...)` | Lanes recorded in the last 24 hours, across every project, by seat. See below |
 
-STATUS `stalled` / `waiting-on-shell` are display-only overlays on the
-table (see `workers.rs` module docs). `done` on STATUS is Herdr's idle
+The dispatch-health line reads only the projects' routing logs, so it
+prints even when Herdr is unreachable, and nothing in dispatch acts on it:
+
+- `failed to start` counts lanes with a `state=failed-to-start` result, even
+  if a later record corrected the outcome. A lane whose `lane_setup` command
+  failed (`lane-setup-failed`) did start and is not counted. A pane still
+  waiting at a trust dialog has no such record and is not counted either.
+- `retries` counts lanes dispatched under a `-N` task id. Dispatch adds `-N`
+  whenever the same task for the same role and project was already dispatched
+  that day, so a deliberate second dispatch counts too.
+- `unknown` stands for a seat the log does not name.
+- `N project log(s) unreadable` is added when a log could not be read; the
+  other numbers then leave that project out.
+- With no dispatch or failed start in the window, the line is not printed.
+  `workers --json` always carries the same counts as `dispatch_health`.
+
+STATUS `stalled` / `waiting-on-shell` / `parked-on-prompt` / `dead-launch`
+are display-only overlays on the table (see `workers.rs` module docs and
+[Lane screen check](configuration.md#lane-screen-check)). `done` on STATUS is Herdr's idle
 state, not "the session ended".
 
 `workers --json` rows also carry `last_activity`: the newest of the lane
@@ -289,8 +310,8 @@ seat state. Sweep finishes other work and exits 1 for unreadable breaker
 state (including dry-run/read-only passes) or a quota tick's damaged park
 record. A routing-history skip alone still leaves sweep at exit 0. Sources:
 [check](../crates/mv-cli/src/commands/check.rs#L1617),
-[sweep store checks](../crates/mv-cli/src/commands/sweep.rs#L3566),
-[final sweep result](../crates/mv-cli/src/commands/sweep.rs#L3738), and
+[sweep store checks](../crates/mv-cli/src/commands/sweep.rs#L3589),
+[final sweep result](../crates/mv-cli/src/commands/sweep.rs#L3761), and
 [routing skips](../crates/mv-cli/src/commands/sweep.rs#L165).
 The [reader-policy table](architecture.md#damaged-state-reader-policy) also
 covers heavy, notification outbox, and lifecycle files and their recovery.

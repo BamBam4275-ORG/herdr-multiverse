@@ -570,6 +570,7 @@ crates/mv-config/src/load.rs (Account.model, role models) -->
 | `multiverse start [<project>...] [--all]` | Starts or focuses the current project's Nexus (or lists projects with a hint if outside any registered project); names or `--all` open selected projects | Starting work in a project, after configuring, or after a reboot |
 | `multiverse board [--all]` | BLOCKED / IN PROGRESS / BACKLOG cards plus the seat, mail and Nexus status cards | Any time you want to see the state of the fleet |
 | `multiverse workers` | Every live worker pane: project, task, age, role, seat, STATUS, outcome; plus `workers N/CAP`. Records finished-but-unrecorded outcomes before printing; `--read-only` (or `MULTIVERSE_READ_ONLY=1`) skips that write | A card looks stuck, or the fleet looks full |
+| `multiverse pickers [--focus N\|PANE]` | Panes with an open picker (Herdr `blocked` or a visible AskUserQuestion / menu footer). `--focus` jumps to that pane without typing into it | An agent is waiting on an in-pane menu |
 | `multiverse queue` / `queue list` / `queue cancel <task>` | Waiting dispatch-queue tickets (position, task, project, role, wait, eta, last recorded skip); `--json` for the machine-readable roll-up. `cancel` takes an exact task id | A dispatch printed `queued … position N`, or you need to drop a waiting ticket |
 | `multiverse tasks <project> --reconcile` | Records outcomes that finished after their dispatch gave up | A card says `unrecorded`, or `workers --read-only` still shows `done-unrecorded` |
 | `multiverse backlog list` | Open and asked cards for the project | Deciding what to do next |
@@ -687,6 +688,8 @@ live pane is **awaiting**. `sweep` records it `failed` once its lease
 | STATUS `working` | Herdr reports the agent busy | Nothing |
 | STATUS `idle` / `done` | Ready for input; the same state in Herdr. `done` does not mean the session ended | Look at the outcome column |
 | STATUS `stalled` | Idle with no status file | Prompt the agent, or `dispatch --into <task>` |
+| STATUS `parked-on-prompt` | A running lane is waiting at a permission, tool-approval, trust or question prompt | Look at the pane and answer it there |
+| STATUS `dead-launch` | A running lane's pane shows a bare shell, an unfinished shell line (`quote>`), or nothing: the agent never started or has exited | Look at the pane, then close it and dispatch again |
 | STATUS `waiting-on-shell` | A Claude pane is waiting on its own background shell | Nothing; do not reclaim it |
 | STATUS `blocked` | Waiting at a prompt | Answer it in the pane |
 | outcome `running` | No status file yet | Nothing |
@@ -800,8 +803,8 @@ records a single-line brief path. Both are stored on the grant.
 Creation commits the reservation before attempting hub activity mail and
 a safe Nexus nudge. The notice text reflects what the operator specified:
 
-- `--card` names that card: `You have a granted lane: dispatch <card-id> (<card-title>) now`
-  (or `dispatch <card-id> (<card-title>) using brief <path> now` when `--brief` is also set).
+- `--card` names that card: `You have a granted lane: dispatch <card-id> (<card-title>) --covers-card now`
+  (or `dispatch <card-id> (<card-title>) --covers-card using brief <path> now` when `--brief` is also set).
 - `--brief` alone names the brief path: `You have a granted lane: dispatch brief <path> now`.
 - Neither `--card` nor `--brief`, with a non-default `--reason`, quotes
   the reason without auto-suggesting any backlog card:

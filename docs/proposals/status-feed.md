@@ -415,7 +415,7 @@ On unreadable grant state (corrupt JSON, unsupported schema version, or I/O erro
 | Field | Meaning |
 |---|---|
 | `pool` | `local` always; `remote` only when `[heavy] build_host` is set. The build-host alias itself is never emitted |
-| `capacity` | `[heavy] local_slots` / `remote_slots` (`0`..=`4`; `0` means that pool admits nothing) |
+| `capacity` | `[heavy] local_slots` / `remote_slots` (`0`..=`8`; `0` means that pool admits nothing) |
 | `held` | Count of locked slots, or `1` when (local only) the configured `host_lock` is held while every slot is free; otherwise `0` |
 | `orphaned` | At least one slot is held with no live admitted ticket: a descendant that outlived its `heavy run` wrapper. The operator stops it by hand; the plugin never signals it |
 | `external` | Local only: the configured `[heavy] host_lock` is held by something outside this fleet's queue (a manual `flock` user or another state dir) while every slot is free. Such a holder is reported here, never as `orphaned` |
@@ -464,7 +464,7 @@ On unreadable grant state (corrupt JSON, unsupported schema version, or I/O erro
 | `projects[].borrowed_critics` | Dispatch records that used the explicit cross-vendor Critic exception (`borrow_critic = true`), each `{ "task": "<id>", "borrowed_critic": true }`; `[]` when none, `null` for unreadable history |
 | `projects[].seat_lanes` | The project's open worker lanes on each capped or pinned seat (`used`) against its own cap (`cap`, `null` when only pinned); `[]` when it has neither; `null` when the project's path is a placeholder or its history is unreadable |
 
-Project lane counts come from the project's routing log, the same count dispatch enforces: unrecorded worker tasks with no status file. They are not Herdr facts, so `producer.herdr_ok: false` does not null them.
+Project lane counts come from the project's routing log, the same count dispatch enforces: unrecorded worker tasks with no status file, plus those with one that Herdr still shows working or whose `done` worktree is not known clean. When Herdr cannot be asked (`producer.herdr_ok: false`), they count only tasks with no status file and are not nulled.
 
 ## 4d. GitHub freshness
 

@@ -32,10 +32,15 @@ Someone has already decided *what* to build and *why*. Your brief carries that
 decision. Your job is to carry it out well — not to revisit it, improve on it,
 or discover a better one along the way.
 
-Before any live CLI run that could reach Herdr — including `multiverse start`,
-dispatch, or a plugin action — export `HERDR_BIN_PATH` to a fake Herdr binary
-written inside your own worktree, e.g. `"$PWD/target/fake-herdr/herdr"`
-(`target/` is git-ignored), never under `/tmp` or another shared directory.
+The inherited `HERDR_BIN_PATH` names the real Herdr binary. Never write to,
+replace, chmod, move or stub the file it names. Never create, replace or stub
+any `herdr` or `multiverse` binary outside your lane's own `target/` directory.
+
+Before any live CLI run that could reach Herdr, including `multiverse start`,
+dispatch, or a plugin action, write a NEW fake Herdr file at
+`"$PWD/target/fake-herdr/herdr"` (`target/` is git-ignored). Then export
+`HERDR_BIN_PATH="$PWD/target/fake-herdr/herdr"` in the same shell, for that run
+only. Never write the fake to the inherited `HERDR_BIN_PATH`.
 Do not let a live run fall back to the real `herdr` command or its default
 socket. `multiverse heavy run` itself does not reach Herdr and needs no fake;
 the command it wraps still follows this rule.

@@ -50,6 +50,8 @@ pub struct HerdrRecord {
     pub agent_status: Option<String>,
     pub cwd: Option<String>,
     pub foreground_cwd: Option<String>,
+    /// A pane's own label. Agent records carry none.
+    pub label: Option<String>,
 }
 
 /// The one reader for a Herdr agent or pane listing's stdout, shared by
@@ -110,6 +112,7 @@ pub fn parse_herdr_listing(
                 agent_status: text("agent_status"),
                 cwd,
                 foreground_cwd: text("foreground_cwd"),
+                label: text("label"),
             })
         })
         .collect()

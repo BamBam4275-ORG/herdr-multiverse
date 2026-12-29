@@ -1981,6 +1981,7 @@ pub fn plan_dispatch_with_quota_and_grants(
         halt,
         breaker,
         sleeper,
+        &mut |_message: &str| {},
         now,
         quota,
         grants,
@@ -1989,6 +1990,9 @@ pub fn plan_dispatch_with_quota_and_grants(
 
 /// Dispatch planning with fallible capacity and live seat-chain reads.
 /// Unknown history refuses immediately, including during a wait poll.
+/// `on_wait` gets a message naming what is full before each sleep of a
+/// `--wait-for-seat` dispatch, for fleet capacity and for seats alike; the
+/// caller decides what to print.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_dispatch_checked_with_quota_and_grants(
     req: &DispatchRequest,
@@ -2000,6 +2004,7 @@ pub fn plan_dispatch_checked_with_quota_and_grants(
     halt: &dyn HaltQuery,
     breaker: &dyn BreakerQuery,
     sleeper: &mut dyn selector::Sleeper,
+    on_wait: &mut dyn FnMut(&str),
     now: Instant,
     quota: &dyn Fn() -> Option<selector::QuotaSnapshot>,
     grants: &dyn Fn() -> GrantCapacityView,
@@ -2053,7 +2058,7 @@ pub fn plan_dispatch_checked_with_quota_and_grants(
             req.already_waited,
             selector::DEFAULT_POLL_INTERVAL_SECS,
             sleeper,
-            &mut |_msg: &str| {},
+            on_wait,
         )?
     } else {
         let view = grants();
@@ -2122,7 +2127,7 @@ pub fn plan_dispatch_checked_with_quota_and_grants(
             timeout: req.capacity_timeout.map(|t| (t - waited).max(0.0)),
             poll_interval: selector::DEFAULT_POLL_INTERVAL_SECS,
             sleeper,
-            on_wait: &mut |_msg: &str| {},
+            on_wait,
         };
         // A timed-out seat wait reports the whole dispatch's wait (card
         // `20261123-b-853616`), not only the seat-level part of it — the
@@ -2162,14 +2167,14 @@ pub fn plan_dispatch_checked_with_quota_and_grants(
 
 /// Historical routing records retain both the old and current role names.
 /// Missing logs are empty; unreadable logs (a directory, a symlink, a failed
-/// open: [`mv_state::log::read_history`]'s refusals) must not fabricate an
+/// open, or a hub mail directory that cannot be resolved:
+/// [`mv_state::log::read_history_for_root`]'s refusals) must not fabricate an
 /// unused budget. A damaged line is skipped, as every fold skips it.
 pub fn recent_reviewer_dispatch_count(
     root: &std::path::Path,
     now: time::OffsetDateTime,
 ) -> std::io::Result<usize> {
-    let path = mv_state::log::ProjectLog::new(root);
-    let snapshot = mv_state::log::read_history(path.path())
+    let (_, snapshot) = mv_state::log::read_history_for_root(root)
         .map_err(|error| std::io::Error::other(error.to_string()))?;
     let since = now - time::Duration::hours(24);
     Ok(snapshot
@@ -2261,6 +2266,81 @@ mod tests {
         assert!(error.contains("routing history unreadable"), "{error}");
         assert!(error.contains(path.to_str().unwrap()), "{error}");
         assert_eq!(panes.closed, 0);
+    }
+
+    #[test]
+    fn reclaim_into_lane_matches_a_status_stamped_before_the_start_by_launch_id() {
+        // Revert mutation: pass `launch_id: None` in reclaim_into_lane's
+        // TaskRef. The outcome is already recorded, so only that read
+        // decides whether the pane closes.
+        use mv_state::tasks::{LiveAgent, LiveAgentStatus, LAUNCH_ID_FILE};
+        use std::time::{Duration, UNIX_EPOCH};
+
+        const LANE: &str = "20200101-builder-aaaaaa";
+        const LAUNCH: &str = "0123456789abcdef0123456789abcdef";
+        const EARLIER_LAUNCH: &str = "fedcba9876543210fedcba9876543210";
+        /// `event=started` in the log below: 2020-01-01T00:01:00Z.
+        const STARTED_AT: u64 = 1_577_836_860;
+
+        struct Panes {
+            closed: Vec<String>,
+        }
+        impl mv_state::tasks::AgentPanes for Panes {
+            fn list(&mut self) -> Vec<LiveAgent> {
+                unreachable!("reclaim uses list_checked")
+            }
+            fn list_checked(&mut self) -> Option<Vec<LiveAgentStatus>> {
+                Some(vec![LiveAgentStatus {
+                    pane_id: "w1:p1".to_string(),
+                    name: Some("lane-agent".to_string()),
+                    status: Some(mv_herdr::envelope::AgentState::Idle),
+                }])
+            }
+            fn pane_label(&mut self, _: &str) -> Option<String> {
+                Some(format!("builder {LANE}"))
+            }
+            fn close(&mut self, pane: &str) -> bool {
+                self.closed.push(pane.to_string());
+                true
+            }
+        }
+
+        for (on_disk, reclaimed) in [(LAUNCH, true), (EARLIER_LAUNCH, false)] {
+            let root = mv_core::test_support::private_tempdir();
+            let task_dir = root.path().join(".multiverse/tasks").join(LANE);
+            std::fs::create_dir_all(&task_dir).unwrap();
+            std::fs::write(
+                root.path().join(".multiverse/routing.log"),
+                format!(
+                    "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask={LANE}\trole=builder\t\
+                     agent=lane-agent\tbranch=multiverse/{LANE}\tlaunch_id={LAUNCH}\n\
+                     2020-01-01T00:01:00+00:00\tevent=started\ttask={LANE}\tpane=w1:p1\n\
+                     2020-01-01T00:02:00+00:00\tevent=result\ttask={LANE}\tstatus=done\t\
+                     state=done\trevisions=0\n"
+                ),
+            )
+            .unwrap();
+            std::fs::write(task_dir.join(LAUNCH_ID_FILE), on_disk).unwrap();
+            let status = task_dir.join("status");
+            std::fs::write(&status, "done\n").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&status)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_secs(STARTED_AT - 10))
+                .unwrap();
+
+            let mut panes = Panes { closed: Vec::new() };
+            let outcome = reclaim_into_lane(root.path(), LANE, &mut panes, |_, _| true);
+            if reclaimed {
+                assert_eq!(outcome, Ok(1));
+                assert_eq!(panes.closed, ["w1:p1"]);
+            } else {
+                let error = outcome.unwrap_err();
+                assert!(error.contains("has no terminal status"), "{error}");
+                assert!(panes.closed.is_empty(), "{:?}", panes.closed);
+            }
+        }
     }
 
     #[test]
@@ -2391,6 +2471,40 @@ mod tests {
         std::fs::remove_file(log.path()).unwrap();
         std::fs::create_dir(log.path()).unwrap();
         assert!(recent_reviewer_dispatch_count(dir.path(), now).is_err());
+    }
+
+    /// Card `20261224-b-467ffc`: a hub whose mail directory cannot be
+    /// resolved is an error, never an unused review budget. Revert check:
+    /// read through `ProjectLog::new(root).path()` again and the tombstone
+    /// without `mail/` counts 0, the forked logs count 1.
+    #[test]
+    fn reviewer_budget_errors_when_the_mail_directory_cannot_be_resolved() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = mv_core::test_support::private_tempdir();
+        let root = dir.path().canonicalize().unwrap();
+        let now = mv_core::time::parse_flexible("2026-11-02T12:00:00+00:00").unwrap();
+        let state_dir = root.join(".multiverse");
+        std::fs::create_dir(&state_dir).unwrap();
+        let legacy = state_dir.join("routing.log");
+        std::fs::write(&legacy, b"").unwrap();
+        std::fs::set_permissions(&legacy, std::fs::Permissions::from_mode(0o400)).unwrap();
+
+        let error = recent_reviewer_dispatch_count(&root, now).unwrap_err();
+        assert!(error.to_string().contains("tombstone"), "{error}");
+
+        // With `mail/` restored, the same tombstone reads normally.
+        let mail = state_dir.join("mail");
+        std::fs::create_dir(&mail).unwrap();
+        let record = "2026-11-02T11:00:00+00:00\tevent=dispatch\trole=critic\n";
+        std::fs::write(mail.join("routing.log"), record).unwrap();
+        assert_eq!(recent_reviewer_dispatch_count(&root, now).unwrap(), 1);
+
+        // A non-empty legacy log beside `mail/` is a fork, refused too.
+        std::fs::remove_file(&legacy).unwrap();
+        std::fs::write(&legacy, record).unwrap();
+        let error = recent_reviewer_dispatch_count(&root, now).unwrap_err();
+        assert!(error.to_string().contains("forked"), "{error}");
     }
 
     /// Card `20261221-b-1996b4`: an unreadable routing log is an error on
@@ -4041,6 +4155,7 @@ mod tests {
             entries: HashMap::new(),
         };
         let mut sleeper = FakeSleeper { calls: vec![] };
+        let mut messages = Vec::new();
         let mut polls = 0;
         let error = checked_history_error();
         let result = plan_dispatch_checked_with_quota_and_grants(
@@ -4060,6 +4175,7 @@ mod tests {
             &FakeHalt(Ok(None)),
             &AlwaysOpenBreaker,
             &mut sleeper,
+            &mut |message: &str| messages.push(message.to_string()),
             Instant::now(),
             &|| None,
             &|| GrantCapacityView::default(),
@@ -4069,6 +4185,12 @@ mod tests {
         );
         assert_eq!(polls, 2);
         assert_eq!(sleeper.calls.len(), 1);
+        // Revert: hand the seat wait a no-op `on_wait` and it waits in silence.
+        assert_eq!(messages.len(), 1);
+        assert!(
+            messages[0].contains("waiting on the selected seat (capped: at cap: 1/1 open agents"),
+            "{messages:?}"
+        );
     }
 
     fn checked_history_error() -> HistoryUnreadable {

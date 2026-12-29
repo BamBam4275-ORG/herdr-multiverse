@@ -233,10 +233,11 @@ fn exhausted_chain_never_uses_free_off_chain_seat_for_fresh_or_into_dispatch() {
         fs::create_dir_all(sandbox.recipient.join(".multiverse")).unwrap();
         fs::write(sandbox.recipient.join(".multiverse/routing.log"), log).unwrap();
         let before = sandbox.snapshot();
+        // The queue is on, and would park this seat-cap refusal.
         let extra = if into {
-            vec!["--yes", "--into", LANE]
+            vec!["--yes", "--no-queue", "--into", LANE]
         } else {
-            vec!["--yes"]
+            vec!["--yes", "--no-queue"]
         };
         let output = dispatch(&sandbox, &extra);
         assert_code(&output, 3);

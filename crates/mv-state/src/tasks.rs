@@ -885,6 +885,15 @@ pub struct LiveAgentStatus {
     pub status: Option<AgentState>,
 }
 
+/// One pane Herdr has open, whether or not an agent is in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenPane {
+    /// The Herdr pane id.
+    pub pane_id: String,
+    /// The pane's label, which ends in the task id for a dispatched pane.
+    pub label: Option<String>,
+}
+
 /// What [`AgentPanes::confirm_live`] found when asked, right now, whether
 /// one specific name is still live in one specific pane.
 ///
@@ -1019,6 +1028,53 @@ pub trait AgentPanes {
         let _ = pane_id;
         None
     }
+
+    /// Visible text of `pane_id` whether or not Herdr detected an agent in
+    /// it, which [`AgentPanes::read_visible`] needs. `None` when Herdr did
+    /// not answer with the screen: that is not an empty pane.
+    fn read_pane(&mut self, pane_id: &str) -> Option<String> {
+        self.read_visible(pane_id)
+    }
+
+    /// Every pane Herdr has open, including one with no agent in it, which
+    /// [`AgentPanes::list_checked`] never names. `None` means "can't tell"
+    /// and must never be read as "no panes". The default is `None`, so a
+    /// fake that does not model panes proves nothing open or gone.
+    fn open_panes(&mut self) -> Option<Vec<OpenPane>> {
+        None
+    }
+
+    /// Whether `pane_id` is still open, agent or no agent. Unlike
+    /// [`AgentPanes::list_checked`] this sees a pane whose agent never came
+    /// up or has exited, and unlike [`AgentPanes::pane_label`] it tells a
+    /// pane that is gone from a read that failed. Dispatch needs both before
+    /// it starts a retry of the task that pane belonged to.
+    ///
+    /// Default answers from [`AgentPanes::list_checked`], so an existing fake
+    /// has only the panes its agents are in.
+    fn probe_pane(&mut self, pane_id: &str) -> PaneProbe {
+        match self.list_checked() {
+            None => PaneProbe::Unknown,
+            Some(live) if live.iter().any(|agent| agent.pane_id == pane_id) => PaneProbe::Open {
+                label: self.pane_label(pane_id),
+            },
+            Some(_) => PaneProbe::Gone,
+        }
+    }
+}
+
+/// [`AgentPanes::probe_pane`]'s answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaneProbe {
+    /// Herdr listed its panes and this one is not among them.
+    Gone,
+    /// The pane is open, under this label if it has one.
+    Open {
+        /// The pane record's own `label`.
+        label: Option<String>,
+    },
+    /// Herdr could not be asked, or its reply was malformed.
+    Unknown,
 }
 
 /// An `agent list` reply's records through mv-herdr's strict
@@ -1106,6 +1162,11 @@ impl AgentPanes for HerdrAgents {
         }
     }
 
+    fn read_pane(&mut self, pane_id: &str) -> Option<String> {
+        let result = run::run(&argv::pane_read(pane_id, Some("visible"), None), None).ok()?;
+        result.ok().then_some(result.stdout)
+    }
+
     /// `agent get <name>` directly, rather than `agent list` plus a
     /// `pane_id` scan — the lookup is keyed by the identity that matters
     /// (`name`), with `pane_id` as confirmation rather than the other way
@@ -1151,6 +1212,54 @@ impl AgentPanes for HerdrAgents {
             return None;
         }
         pane["label"].as_str().map(str::to_owned)
+    }
+
+    fn open_panes(&mut self) -> Option<Vec<OpenPane>> {
+        let result = run::run(&argv::pane_list(None), None).ok()?;
+        if !result.ok() {
+            return None;
+        }
+        match parse_herdr_listing(&result.stdout, HerdrListing::Panes, NeedsCwd::Never) {
+            Ok(records) => Some(
+                records
+                    .into_iter()
+                    .map(|record| OpenPane {
+                        pane_id: record.pane_id,
+                        label: record.label,
+                    })
+                    .collect(),
+            ),
+            Err(reason) => {
+                eprintln!("warning: herdr pane listing unavailable: {reason}");
+                None
+            }
+        }
+    }
+
+    /// `pane list`, read through the same strict [`parse_herdr_listing`] as
+    /// the agent listing, so a malformed reply is never "the pane is gone".
+    fn probe_pane(&mut self, pane_id: &str) -> PaneProbe {
+        let Ok(result) = run::run(&argv::pane_list(None), None) else {
+            return PaneProbe::Unknown;
+        };
+        if !result.ok()
+            || parse_herdr_listing(&result.stdout, HerdrListing::Panes, NeedsCwd::Never).is_err()
+        {
+            return PaneProbe::Unknown;
+        }
+        let Some(panes) = result
+            .payload
+            .as_ref()
+            .and_then(|payload| payload["result"]["panes"].as_array())
+        else {
+            return PaneProbe::Unknown;
+        };
+        panes
+            .iter()
+            .find(|pane| pane["pane_id"].as_str() == Some(pane_id))
+            .map_or(PaneProbe::Gone, |pane| PaneProbe::Open {
+                label: pane["label"].as_str().map(str::to_owned),
+            })
     }
 }
 
@@ -1243,6 +1352,21 @@ pub struct SweepTask {
     pub revisions: i64,
 }
 
+/// The `state=` of the `event=result` a dispatch gets when its start never
+/// landed. Nothing the agent wrote is behind it, only a start check's
+/// verdict, so a later `event=started` for the same run overrides it.
+pub const FAILED_TO_START: &str = "failed-to-start";
+
+/// Whether `record` is a [`FAILED_TO_START`] outcome. An `event=started`
+/// after one reopens the task (card `20261225-b-d9cf34`): reconcile found
+/// the lane running and adopted it. Every reader that folds outcomes has to
+/// apply this, or it goes on treating a running lane as failed. No other
+/// outcome is reopened by `event=started`.
+pub fn is_failed_start(record: &crate::log::LogRecord) -> bool {
+    record.event() == "result"
+        && record.fields.get("state").map(String::as_str) == Some(FAILED_TO_START)
+}
+
 #[derive(Default)]
 struct TaskEvents {
     branch: String,
@@ -1282,7 +1406,8 @@ struct TaskEvents {
 /// must not inherit an earlier round's pane or outcome. An `event=result`
 /// whose `status=none` is skipped entirely, matching `read_log`'s own
 /// `continue` for that value — a runner bug once wrote it for a turn that
-/// only looked settled, and it was never a real outcome. `supersede`
+/// only looked settled, and it was never a real outcome. A `started` after
+/// a [`FAILED_TO_START`] outcome clears it ([`is_failed_start`]). `supersede`
 /// replaces the recorded status the same way a later `result` would,
 /// without touching the pane (`read_log` never updates `task.pane` from a
 /// `supersede` line either).
@@ -1331,6 +1456,13 @@ fn task_events_from(records: &[IndexedRecord]) -> HashMap<String, TaskEvents> {
                 let entry = by_task.entry(task_id).or_default();
                 entry.started_pane = parsed.fields.get("pane").cloned();
                 entry.started_at = mv_core::time::parse_flexible(&parsed.when).ok();
+                if entry.result_state.as_deref() == Some(FAILED_TO_START) {
+                    entry.result_pane = None;
+                    entry.result_status = None;
+                    entry.result_state = None;
+                    entry.result_ordinal = None;
+                    entry.revisions = 0;
+                }
             }
             "result" => {
                 let status = parsed.fields.get("status").cloned().unwrap_or_default();
@@ -1964,6 +2096,240 @@ pub fn tasks_reconcile_skip(
     dirty_done_detail_cached(root, task, cache).map(TasksReconcileSkip::DirtyLane)
 }
 
+/// Whether `task` was recorded [`FAILED_TO_START`] but its own agent is alive
+/// in its own pane and on its brief: Herdr lists that pane under the task's
+/// agent name, and the agent is `Working` or has left this run's status
+/// file. An idle agent with no status file proves nothing, since the start
+/// may have failed before the brief was sent.
+///
+/// The run is identified by its launch id, as a status file is
+/// ([`in_run_task_dir`]); a task logged without one is never adopted. A
+/// later dispatch under the same agent name (`newest_dispatch`) means the
+/// listed agent is that one's.
+fn failed_start_is_running(
+    root: &Path,
+    task: &SweepTask,
+    live: &[LiveAgentStatus],
+    newest_dispatch: &HashMap<String, u64>,
+) -> bool {
+    if !task.recorded || task.outcome_state.as_deref() != Some(FAILED_TO_START) {
+        return false;
+    }
+    let (Some(pane), Some(agent)) = (task.pane.as_deref(), task.agent.as_deref()) else {
+        return false;
+    };
+    if pane.is_empty()
+        || agent.is_empty()
+        || newest_dispatch.get(agent) != Some(&task.dispatch_ordinal)
+    {
+        return false;
+    }
+    let Some(occupant) = live
+        .iter()
+        .find(|current| current.pane_id == pane && current.name.as_deref() == Some(agent))
+    else {
+        return false;
+    };
+    own_status_path(root, task).is_some_and(|path| on_its_brief(occupant, Some(&path)))
+}
+
+/// Where `task`'s own run writes its status file: the task directory, in its
+/// lane or the main checkout, that carries the run's launch id.
+fn own_status_path(root: &Path, task: &SweepTask) -> Option<PathBuf> {
+    safe_lane_root(root, lane_task_id(task))
+        .and_then(|lane| status_path_under(&lane, &task.task_id))
+        .into_iter()
+        .chain(status_path_under(root, &task.task_id))
+        .find(|path| in_run_task_dir(path, task.launch_id.as_deref()))
+}
+
+/// Whether `occupant` is working, or its run has left a status file at
+/// `own_status` (a path whose launch id already matched the run).
+fn on_its_brief(occupant: &LiveAgentStatus, own_status: Option<&Path>) -> bool {
+    occupant.status == Some(AgentState::Working)
+        || own_status.is_some_and(|path| read_status(path).is_some())
+}
+
+/// Why the pane of a lane recorded [`FAILED_TO_START`] must stay open, or
+/// `None` when nothing Herdr lists in it (`live`) needs it. The match is the
+/// one that adopts such a lane ([`reconcile_project`]): the task's own agent
+/// name in its own pane, working or with this run's status file behind it.
+/// It errs towards keeping the pane: an agent under another name, a working
+/// agent whose launch id could not be matched, and a blocked agent, which is
+/// waiting for a human, keep it too.
+///
+/// `own_status` is the run's status path once its launch id has matched, or
+/// `None` when it did not. The caller must also have matched the pane's
+/// label to the task ([`label_names_task`]).
+pub fn failed_start_pane_in_use(
+    live: &[LiveAgentStatus],
+    pane: &str,
+    agent: &str,
+    own_status: Option<&Path>,
+) -> Option<&'static str> {
+    let occupant = live.iter().find(|current| current.pane_id == pane)?;
+    if occupant
+        .name
+        .as_deref()
+        .is_some_and(|name| !name.is_empty() && name != agent)
+    {
+        return Some("another agent is in it");
+    }
+    if on_its_brief(occupant, own_status) {
+        return Some("its agent is alive and on this task's brief");
+    }
+    (occupant.status == Some(AgentState::Blocked))
+        .then_some("needs a human: unrecognised dialog (its agent is blocked)")
+}
+
+/// Adopt every lane recorded [`FAILED_TO_START`] that is in fact running
+/// ([`failed_start_is_running`]), and return their ids. A start check can
+/// give up on a loaded host just before the agent comes up; the lane then
+/// ran on uncounted against the fleet cap, and its result was never read
+/// (card `20261225-b-d9cf34`). The pane's own label must name the task too
+/// ([`label_names_task`]), asked only for a lane that passed the rest.
+///
+/// Appends `event=started`, stamped with the run's own dispatch time so the
+/// staleness floor for its status file stays where it was, and reopens the
+/// task in `tasks` so the rest of the pass treats it as any running or
+/// finished lane. `apply == false` only names the lanes.
+fn adopt_failed_starts(
+    root: &Path,
+    tasks: &mut [SweepTask],
+    live: &[LiveAgentStatus],
+    only_task: Option<&str>,
+    apply: bool,
+    agents: &mut impl AgentPanes,
+) -> Vec<String> {
+    let mut newest_dispatch: HashMap<String, u64> = HashMap::new();
+    for task in tasks.iter() {
+        if let Some(agent) = &task.agent {
+            let newest = newest_dispatch.entry(agent.clone()).or_default();
+            *newest = (*newest).max(task.dispatch_ordinal);
+        }
+    }
+    let mut adopted = Vec::new();
+    for task in tasks.iter_mut() {
+        if only_task.is_some_and(|only| only != task.task_id)
+            || !failed_start_is_running(root, task, live, &newest_dispatch)
+        {
+            continue;
+        }
+        let Some(pane) = task.pane.clone() else {
+            continue;
+        };
+        if !label_names_task(agents.pane_label(&pane).as_deref(), &task.task_id) {
+            continue;
+        }
+        if apply {
+            let started_at = task.dispatched_at.unwrap_or_else(now_utc);
+            match append_adoption(root, task, &pane, started_at) {
+                Ok(true) => reopen_adopted(root, task, started_at),
+                Ok(false) => continue,
+                Err(error) => {
+                    eprintln!(
+                        "warning: {error}; did not record event=started for {}",
+                        task.task_id
+                    );
+                    continue;
+                }
+            }
+        }
+        adopted.push(task.task_id.clone());
+    }
+    adopted
+}
+
+/// What [`adopt_failed_start`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailedStart {
+    /// Not a lane recorded [`FAILED_TO_START`] that is in fact running.
+    NotRunning,
+    /// It is running, and is now recorded as started.
+    Adopted,
+    /// It is running, but this call recorded nothing: the append failed (a
+    /// warning said why), or another pass changed the outcome first.
+    RunningNotRecorded,
+}
+
+/// The adoption [`reconcile_project`] makes, for one task: dispatch asks this
+/// before it starts a retry of `task_id`. `tasks` is the whole project's snapshot, since a later
+/// dispatch under the same agent name rules the adoption out, and `live` a
+/// listing Herdr has just answered.
+pub fn adopt_failed_start(
+    root: &Path,
+    tasks: &mut [SweepTask],
+    live: &[LiveAgentStatus],
+    task_id: &str,
+    agents: &mut impl AgentPanes,
+) -> FailedStart {
+    let mut adopt = |apply| {
+        let adopted = adopt_failed_starts(root, tasks, live, Some(task_id), apply, agents);
+        !adopted.is_empty()
+    };
+    if !adopt(false) {
+        FailedStart::NotRunning
+    } else if adopt(true) {
+        FailedStart::Adopted
+    } else {
+        FailedStart::RunningNotRecorded
+    }
+}
+
+/// The append behind [`adopt_failed_starts`], under the project lock and only
+/// while the log still holds the outcome `task` was read with. `Ok(false)`
+/// means another pass adopted it, or a correction replaced the outcome, first.
+fn append_adoption(
+    root: &Path,
+    task: &SweepTask,
+    pane: &str,
+    started_at: OffsetDateTime,
+) -> Result<bool, LogError> {
+    with_lock_retry(|| {
+        let log = ProjectLog::new(root);
+        let lock = log.lock()?;
+        let unchanged = sweep_tasks(root).iter().any(|current| {
+            current.task_id == task.task_id
+                && current.outcome_state.as_deref() == Some(FAILED_TO_START)
+                && current.outcome_ordinal == task.outcome_ordinal
+        });
+        if !unchanged {
+            return Ok(false);
+        }
+        let when = format_seconds_utc(started_at);
+        lock.append(&format!(
+            "{when}\tevent=started\ttask={}\tpane={pane}",
+            task.task_id
+        ))?;
+        Ok(true)
+    })
+}
+
+/// Bring an in-memory `task` in line with the `event=started` just appended
+/// for it, as a fresh [`sweep_tasks`] would read it.
+fn reopen_adopted(root: &Path, task: &mut SweepTask, started_at: OffsetDateTime) {
+    task.recorded = false;
+    task.started_at = Some(started_at);
+    task.status = None;
+    task.outcome_state = None;
+    task.outcome_ordinal = None;
+    task.revisions = 0;
+    let read = read_writer_status_verbose(
+        root,
+        TaskRef {
+            task_id: &task.task_id,
+            lane_task_id: lane_task_id(task),
+            launch_id: task.launch_id.as_deref(),
+        },
+        task.started_at,
+    );
+    (task.file_status, task.unrecognized_status) = match read {
+        StatusRead::Terminal(status) => (Some(status), None),
+        StatusRead::Unrecognized(raw) => (None, Some(raw)),
+        StatusRead::Absent => (None, None),
+    };
+}
+
 /// Options for [`reconcile_project`] — the shared write path `tasks`
 /// listing (auto and `--reconcile`) and, next, `board` both call.
 pub struct ReconcileRequest<'a> {
@@ -1993,6 +2359,9 @@ pub struct ReconcileRequest<'a> {
 /// What [`reconcile_project`] actually wrote.
 #[derive(Debug, Clone, Default)]
 pub struct ReconcileOutcome {
+    /// Task ids recorded [`FAILED_TO_START`] that this pass found running and
+    /// reopened as started.
+    pub adopted: Vec<String>,
     /// Task ids whose settled-but-unrecorded outcome this pass just wrote
     /// to the routing log.
     pub recorded: Vec<String>,
@@ -2075,6 +2444,7 @@ fn reconcile_project_inner(
             .map(|current| current.name.clone().unwrap_or_default())
     };
     let mut lane_probe_cache = LaneProbeCache::new();
+    let adopted = adopt_failed_starts(root, tasks, &live_status, req.only_task, true, agents);
 
     struct PendingOutcome {
         task_idx: usize,
@@ -2221,6 +2591,7 @@ fn reconcile_project_inner(
     }
 
     ReconcileOutcome {
+        adopted,
         recorded: recorded_ids,
         closed_panes,
         expired,
@@ -2335,7 +2706,8 @@ fn is_usable_result_fields(fields: &BTreeMap<String, String>) -> bool {
 /// Forward-fold equivalent of [`has_recorded_result`] for a batch of task ids
 /// under one held [`ProjectLog::lock`]: reads `routing.log` once and returns
 /// the subset of `pending_ids` whose latest relevant event is a usable
-/// `event=result` (resetting to unrecorded on `event=dispatch`, skipping
+/// `event=result` (resetting to unrecorded on `event=dispatch`, or on
+/// `event=started` after a [`FAILED_TO_START`] outcome, skipping
 /// `status=none` and lines missing `status`/`state`/`revisions`).
 fn recorded_among(root: &Path, pending_ids: &HashSet<&str>) -> HashSet<String> {
     let mut recorded = HashSet::new();
@@ -2348,6 +2720,7 @@ fn recorded_among(root: &Path, pending_ids: &HashSet<&str>) -> HashSet<String> {
     let Ok(records) = read_task_index_records(&log_path) else {
         return recorded;
     };
+    let mut failed_starts: HashSet<&str> = HashSet::new();
     for record in &records {
         let task_id = record.entry.task.as_str();
         if !pending_ids.contains(task_id) {
@@ -2359,9 +2732,23 @@ fn recorded_among(root: &Path, pending_ids: &HashSet<&str>) -> HashSet<String> {
         match fields.get("event").map(String::as_str) {
             Some("dispatch") => {
                 recorded.remove(task_id);
+                failed_starts.remove(task_id);
+            }
+            Some("started") => {
+                if failed_starts.remove(task_id) {
+                    recorded.remove(task_id);
+                }
             }
             Some("result") if is_usable_result_fields(&fields) => {
                 recorded.insert(record.entry.task.clone());
+                if fields.get("state").map(String::as_str) == Some(FAILED_TO_START) {
+                    failed_starts.insert(task_id);
+                } else {
+                    failed_starts.remove(task_id);
+                }
+            }
+            Some("supersede") => {
+                failed_starts.remove(task_id);
             }
             _ => {}
         }
@@ -2391,6 +2778,7 @@ fn format_outcome_line(
 ///
 /// Only outcomes after the latest `event=dispatch` for this id count, so a
 /// same-id redispatch's previous outcome never vetoes a recovered result.
+/// Nor does a [`FAILED_TO_START`] outcome with an `event=started` after it.
 /// A line missing `status=`/`state=`/`revisions=`, or carrying
 /// `status=none` (a past runner bug), is not usable and never vetoes a
 /// real write — a false negative here only risks one harmless extra line,
@@ -2403,6 +2791,7 @@ fn has_recorded_result(root: &Path, task_id: &str) -> bool {
     let Ok(records) = read_task_index_records(&log_path) else {
         return false;
     };
+    let mut started_since = false;
     for record in records.iter().rev() {
         if record.entry.task != task_id {
             continue;
@@ -2412,11 +2801,20 @@ fn has_recorded_result(root: &Path, task_id: &str) -> bool {
         let (_, fields) = crate::log::split_fields(line);
         match fields.get("event").map(String::as_str) {
             Some("dispatch") => return false,
+            Some("started") => {
+                started_since = true;
+                continue;
+            }
+            Some("supersede") => {
+                started_since = false;
+                continue;
+            }
             Some("result") => {}
             _ => continue,
         }
         if is_usable_result_fields(&fields) {
-            return true;
+            return !(started_since
+                && fields.get("state").map(String::as_str) == Some(FAILED_TO_START));
         }
     }
     false
@@ -2504,7 +2902,11 @@ fn record_reconciled(
 /// One project's `multiverse sweep` pass.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SweepReport {
-    /// How many tasks this pass found still unrecorded before it ran.
+    /// Task ids recorded [`FAILED_TO_START`] that this pass found running and
+    /// reopened as started, or would have under a dry run.
+    pub adopted: Vec<String>,
+    /// How many tasks this pass found still unrecorded before it ran,
+    /// counting the ones it adopted.
     pub in_progress_before: usize,
     /// How many of those remain unrecorded after this pass — the delta
     /// against [`Self::in_progress_before`] is what this pass settled.
@@ -2738,6 +3140,9 @@ pub fn sweep_project_from_tasks(
     live: Option<&[LiveAgentStatus]>,
     agents: &mut impl AgentPanes,
 ) -> (SweepReport, Vec<SweepTask>) {
+    let adopted = live.map_or_else(Vec::new, |live| {
+        adopt_failed_starts(root, &mut tasks, live, None, !dry_run, agents)
+    });
     let in_progress_before = tasks.iter().filter(|task| !task.recorded).count();
     // Snapshot of which ids `in_progress_before` actually counted, taken
     // before `auto_supersede` mutates `tasks` in place below — a task
@@ -2761,6 +3166,7 @@ pub fn sweep_project_from_tasks(
         let dirty_details = collect_dirty_details(root, &tasks, &mut lane_probe_cache);
         return (
             SweepReport {
+                adopted,
                 in_progress_before,
                 in_progress_after: in_progress_before,
                 recorded: 0,
@@ -3032,6 +3438,7 @@ pub fn sweep_project_from_tasks(
 
     (
         SweepReport {
+            adopted,
             in_progress_before,
             in_progress_after,
             recorded,
@@ -3707,31 +4114,54 @@ fn branch_disposition(root: &Path, lane_task_id: &str) -> (BranchVerdict, String
     )
 }
 
-/// A short main-branch sha when `lane_task_id`'s own branch has landed —
-/// the concrete commit evidence a linked backlog item can carry. Mirrors
+/// A short sha identifying `lane_task_id`'s own landing — the concrete
+/// commit evidence a linked backlog item can carry. Mirrors
 /// `tasks.merged_evidence`: `branch_disposition` stays the one authority
-/// for *whether* the branch landed; this only supplies `HEAD`'s own sha,
-/// read by the same sweep that made that determination.
+/// for *whether* the branch landed; this supplies the lane's landed tip
+/// (`refs/multiverse/merged/<id>`, else the still-present branch, else
+/// `HEAD` as a last resort), so a delayed sweep after trunk has moved
+/// still names the landing rather than an unrelated later commit.
 pub fn merged_evidence(root: &Path, lane_task_id: &str) -> Option<String> {
     let (verdict, _evidence) = branch_disposition(root, lane_task_id);
     if verdict != BranchVerdict::Landed {
         return None;
     }
-    let tip = git_stdout(root, &["rev-parse", "--short", "HEAD"])?;
-    let tip = tip.trim();
-    if tip.is_empty() {
-        None
-    } else {
-        Some(tip.to_string())
-    }
+    landing_sha(root, lane_task_id)
 }
 
-/// Close backlog items whose linked writer is genuinely `done` and whose
-/// branch has independently landed. Mirrors `cli._close_merged_backlog_links`
-/// so `tasks` listing (and, next, board) share one implementation.
+/// Short sha of the lane's own landed tip. Independent of the moving
+/// trunk: a later commit on `main` must not change this value.
+fn landing_sha(root: &Path, lane_task_id: &str) -> Option<String> {
+    let short = |spec: &str| -> Option<String> {
+        let tip = git_stdout(root, &["rev-parse", "--verify", "--quiet", "--short", spec])?;
+        let tip = tip.trim();
+        if tip.is_empty() {
+            None
+        } else {
+            Some(tip.to_string())
+        }
+    };
+    short(&format!("refs/multiverse/merged/{lane_task_id}"))
+        .or_else(|| short(&format!("refs/heads/multiverse/{lane_task_id}")))
+        .or_else(|| short("HEAD"))
+}
+
+/// Who writes the merge annotation when a linked lane did not cover the
+/// whole card. A valid routing-log identifier, not a role name.
+const MERGED_BACKLOG_ANNOTATOR: &str = "multiverse";
+
+/// Close, or annotate, backlog items whose linked writer is genuinely
+/// `done` and whose branch has independently landed.
 ///
-/// Returns `(item id, evidence sha, recorded)` for every item closed (or,
-/// under `apply=false`, that would be).
+/// A merge **closes** a linked card only when the dispatch recorded
+/// `covers_card` (CLI `--covers-card`, or a `covers-card` brief marker).
+/// Otherwise it annotates the card with the lane's landed tip, clears
+/// the finished `task=`, and leaves the card open so the next lane can
+/// pick it up.
+///
+/// Returns `(item id, evidence sha, recorded)` for every item **closed**
+/// (or, under `apply=false`, that would be). Annotations are a side
+/// effect and are not in this list.
 pub fn close_merged_backlog_links(
     root: &Path,
     tasks: &[SweepTask],
@@ -3776,6 +4206,20 @@ pub fn close_merged_backlog_links_from_items(
         let Some(evidence) = merged_evidence(root, lane_task_id(task)) else {
             continue;
         };
+        if !item.covers_card {
+            if apply {
+                let _ = backlog::record_uncovered_merge(
+                    root,
+                    &item.item,
+                    MERGED_BACKLOG_ANNOTATOR,
+                    &item.task_id,
+                    lane_task_id(task),
+                    &evidence,
+                    None,
+                );
+            }
+            continue;
+        }
         let mut recorded = false;
         if apply {
             match backlog::done(root, &item.item, &evidence, None) {
@@ -4533,10 +4977,15 @@ fn reclaim_lane_is_safe(task: &SweepTask, checks: &HashMap<String, Option<bool>>
 ///
 /// Compare-path failures (a missing, non-regular, or otherwise unreadable
 /// artifact on either side) hold that lane and continue. `Err` remains
-/// for path-guard refusals, worktree listing failures, and directory-walk
-/// I/O from `collect_lane_artifacts`.
+/// for path-guard refusals, worktree listing failures, directory-walk
+/// I/O from `collect_lane_artifacts`, and a `git` stopped at `timeout`,
+/// which names its lane. `timeout` bounds each `git` call that reads a
+/// lane's tree: a caller that holds `dispatch.lock` passes
+/// [`crate::worktrees::quick_git_timeout`], any other
+/// [`proc::LONG_GIT_TIMEOUT`].
 pub fn lanes_holding_unrescued_output(
     root: &Path,
+    timeout: Duration,
 ) -> Result<Vec<String>, crate::worktrees::WorktreeError> {
     use crate::worktrees::{guarded_path, Worktrees};
     let lanes_root = guarded_path(root, Path::new(".multiverse/worktrees"), true)?;
@@ -4565,9 +5014,9 @@ pub fn lanes_holding_unrescued_output(
             .any(|path| path == Path::new(".multiverse/roster.toml"))
         {
             if let (Some(tracked), Some(modified)) = (
-                git_stdout(&lane.path, &["ls-files", "-z", "--", ".multiverse"]),
-                git_stdout(
-                    &lane.path,
+                lane_git_stdout(&lane, &["ls-files", "-z", "--", ".multiverse"], timeout)?,
+                lane_git_stdout(
+                    &lane,
                     &[
                         "diff",
                         "--no-renames",
@@ -4577,7 +5026,8 @@ pub fn lanes_holding_unrescued_output(
                         "--",
                         ".multiverse",
                     ],
-                ),
+                    timeout,
+                )?,
             ) {
                 let modified: HashSet<&str> = modified.split('\0').collect();
                 clean.extend(
@@ -4612,6 +5062,34 @@ pub fn lanes_holding_unrescued_output(
         }
     }
     Ok(held)
+}
+
+/// [`git_stdout`] in `lane` within `timeout`, except that running out of time
+/// is an error naming the lane, never "git could not say".
+fn lane_git_stdout(
+    lane: &crate::worktrees::Lane,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<Option<String>, crate::worktrees::WorktreeError> {
+    use crate::worktrees::WorktreeError;
+    if !has_git(&lane.path) {
+        return Ok(None);
+    }
+    match crate::worktrees::git_output_with("git", &lane.path, args, None, timeout) {
+        Ok(output) if output.status.success() => {
+            Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned()))
+        }
+        Err(WorktreeError::Git {
+            args,
+            message,
+            timed_out: true,
+        }) => Err(WorktreeError::Git {
+            args,
+            message: format!("lane {}: {message}", lane.task),
+            timed_out: true,
+        }),
+        Ok(_) | Err(_) => Ok(None),
+    }
 }
 
 /// Walk `relative` under `root`, appending regular files. `Ok(false)`
@@ -4802,6 +5280,83 @@ pub fn reclaimable_panes(
         }
     }
     (reclaimable, stale)
+}
+
+/// A lane recorded [`FAILED_TO_START`] whose pane is still open.
+#[derive(Debug, Clone)]
+pub struct FailedStartPane {
+    /// The task, its role, pane and agent name.
+    pub candidate: ReclaimCandidate,
+    /// Whether Herdr lists an agent in the pane.
+    pub occupied: bool,
+    /// Why the pane must not be closed, or `None` when it can be.
+    pub keep: Option<&'static str>,
+}
+
+/// Every lane recorded [`FAILED_TO_START`] whose own pane is still open:
+/// Herdr's pane listing has it, and its label names the task. A dispatch
+/// closes such a pane itself; this finds the ones it left open, and those
+/// from before it did. [`reclaimable_panes`] cannot: it takes a pane with no
+/// agent in it for a pane that is gone.
+///
+/// `None` means Herdr could not list its panes or agents. A project with no
+/// such lane never asks.
+pub fn failed_start_panes(
+    root: &Path,
+    agents: &mut impl AgentPanes,
+) -> Option<Vec<FailedStartPane>> {
+    let mut tasks = sweep_tasks(root);
+    tasks.retain(|task| {
+        task.recorded
+            && task.outcome_state.as_deref() == Some(FAILED_TO_START)
+            && task.pane.as_deref().is_some_and(|pane| !pane.is_empty())
+    });
+    if tasks.is_empty() {
+        return Some(Vec::new());
+    }
+    let open = agents.open_panes()?;
+    let live = agents.list_checked()?;
+    let mut cache = LaneProbeCache::new();
+    let mut found = Vec::new();
+    for task in &tasks {
+        let Some(pane) = task.pane.clone() else {
+            continue;
+        };
+        if !open.iter().any(|current| {
+            current.pane_id == pane && label_names_task(current.label.as_deref(), &task.task_id)
+        }) {
+            continue;
+        }
+        let occupant = live.iter().find(|current| current.pane_id == pane);
+        let keep = failed_start_pane_in_use(
+            &live,
+            &pane,
+            task.agent.as_deref().unwrap_or(""),
+            own_status_path(root, task).as_deref(),
+        )
+        .or_else(|| {
+            let occupant = occupant?;
+            if !occupant.status.is_some_and(AgentState::is_ready_for_input) {
+                return Some("its agent is not idle or done");
+            }
+            let lane = lane_task_id(task);
+            let clean = !root.join(".multiverse/worktrees").join(lane).is_dir()
+                || cached_lane_porcelain(root, lane, &mut cache)
+                    .is_some_and(|text| without_lane_state(&text).is_empty());
+            (!clean).then_some("its lane may hold uncommitted work")
+        });
+        found.push(FailedStartPane {
+            candidate: ReclaimCandidate {
+                task_id: task.task_id.clone(),
+                role: task.role.clone(),
+                pane,
+                agent: task.agent.clone(),
+            },
+            occupied: occupant.is_some(),
+            keep,
+        });
+    }
+    Some(found)
 }
 
 #[cfg(test)]
@@ -5277,18 +5832,26 @@ mod tests {
     #[test]
     fn an_earlier_run_s_status_in_a_re_dispatched_id_is_rejected() {
         // Revert mutation: keep the first dispatch's launch_id in
-        // task_events_from.
-        let dir = mv_core::test_support::private_tempdir();
-        let task = launched_task(
-            dir.path(),
-            &launched_lane(dir.path()),
-            &[Some(LAUNCH_A), Some(LAUNCH_B)],
-            Some(LAUNCH_A),
-            Duration::from_secs(10),
-        );
-        assert_eq!(task.launch_id.as_deref(), Some(LAUNCH_B));
-        assert_eq!(status_is_current(dir.path(), &task), [false; 3]);
-        assert_eq!(task.file_status, None);
+        // task_events_from, or make in_run_task_dir always return false. The
+        // mtime check alone rejects both statuses, so only the newest run's
+        // own id shows that the launch id decided.
+        for (on_disk, current) in [(LAUNCH_A, false), (LAUNCH_B, true)] {
+            let dir = mv_core::test_support::private_tempdir();
+            let task = launched_task(
+                dir.path(),
+                &launched_lane(dir.path()),
+                &[Some(LAUNCH_A), Some(LAUNCH_B)],
+                Some(on_disk),
+                Duration::from_secs(10),
+            );
+            assert_eq!(task.launch_id.as_deref(), Some(LAUNCH_B));
+            assert_eq!(
+                status_is_current(dir.path(), &task),
+                [current; 3],
+                "launch id on disk {on_disk}"
+            );
+            assert_eq!(task.file_status, current.then_some(TaskStatus::Done));
+        }
     }
 
     #[test]
@@ -5766,6 +6329,18 @@ mod tests {
         fn pane_label(&mut self, pane_id: &str) -> Option<String> {
             self.labels.get(pane_id).cloned()
         }
+        /// A labelled pane is open, with or without an agent in `panes`.
+        fn open_panes(&mut self) -> Option<Vec<OpenPane>> {
+            Some(
+                self.labels
+                    .iter()
+                    .map(|(pane_id, label)| OpenPane {
+                        pane_id: pane_id.clone(),
+                        label: Some(label.clone()),
+                    })
+                    .collect(),
+            )
+        }
         fn confirm_live(&mut self, pane_id: &str, name: &str) -> Option<LiveConfirmation> {
             let agent = self.panes.iter().find(|agent| {
                 agent.pane_id == pane_id && agent.name.as_deref().unwrap_or("") == name
@@ -5786,6 +6361,306 @@ mod tests {
 
     const UNRECORDED_LOG: &str = "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask=20250101-fixer-aaaaaa\tproject=sandbox\trole=fixer\taccount=old-seat\tpool=old:test\toutcome=chain-primary\treason=\tbranch=main\n\
          2020-01-01T00:05:00+00:00\tevent=started\ttask=20250101-fixer-aaaaaa\tpane=w1:p1\n";
+
+    const FAILED_START_TASK: &str = "20261220-builder-aaaaaa";
+    const FAILED_START_LAUNCH: &str = "0123456789abcdef0123456789abcdef";
+
+    /// Card `20261225-b-d9cf34`: a lane recorded failed-to-start in `w1:p1`
+    /// as `demo-buil-gk`, with its launch id in its own task directory.
+    fn failed_start_fixture() -> tempfile::TempDir {
+        let dir = mv_core::test_support::private_tempdir();
+        let root = dir.path();
+        write(
+            &root.join(".multiverse/routing.log"),
+            &format!(
+                "2026-12-20T00:00:00+00:00\tevent=dispatch\ttask={FAILED_START_TASK}\t\
+                 role=builder\taccount=seat\tagent=demo-buil-gk\t\
+                 branch=multiverse/{FAILED_START_TASK}\tlaunch_id={FAILED_START_LAUNCH}\n\
+                 2026-12-20T00:00:01+00:00\tevent=pane\ttask={FAILED_START_TASK}\tpane=w1:p1\n\
+                 2026-12-20T00:06:00+00:00\tevent=result\ttask={FAILED_START_TASK}\t\
+                 status=failed\tstate=failed-to-start\trevisions=0\tpane=w1:p1\t\
+                 reason=not-ready-timeout\n"
+            ),
+        );
+        write(
+            &failed_start_task_dir(root).join(LAUNCH_ID_FILE),
+            FAILED_START_LAUNCH,
+        );
+        dir
+    }
+
+    fn failed_start_task_dir(root: &Path) -> PathBuf {
+        root.join(".multiverse/worktrees")
+            .join(FAILED_START_TASK)
+            .join(".multiverse/tasks")
+            .join(FAILED_START_TASK)
+    }
+
+    /// The fixture lane's own agent, in `status`, in its labelled pane.
+    fn failed_start_agents(status: AgentState) -> FakeAgents {
+        FakeAgents::new_idle(&[("w1:p1", "demo-buil-gk")])
+            .with_status("w1:p1", status)
+            .with_label("w1:p1", &format!("builder seat {FAILED_START_TASK}"))
+    }
+
+    fn routing_log(root: &Path) -> String {
+        std::fs::read_to_string(root.join(".multiverse/routing.log")).unwrap()
+    }
+
+    fn reconcile_all(root: &Path, agents: &mut FakeAgents) -> ReconcileOutcome {
+        reconcile_project(
+            root,
+            ReconcileRequest {
+                only_task: None,
+                close_panes: false,
+                expire_stale: true,
+                lease_minutes: 60,
+                lease_overrides: &HashMap::new(),
+                now: now_utc(),
+                require_live: true,
+            },
+            agents,
+        )
+    }
+
+    #[test]
+    fn reconcile_adopts_a_failed_start_whose_agent_is_working() {
+        // Revert mutation: drop `adopt_failed_starts` from
+        // `reconcile_project_inner`, or the reopening in `task_events_from`.
+        let dir = failed_start_fixture();
+        let root = dir.path();
+        assert!(sweep_tasks(root)[0].recorded);
+
+        let mut agents = failed_start_agents(AgentState::Working);
+        let outcome = reconcile_all(root, &mut agents);
+        assert_eq!(outcome.adopted, [FAILED_START_TASK]);
+        assert!(outcome.recorded.is_empty());
+        assert_eq!(outcome.expired, 0);
+        assert!(routing_log(root).ends_with(&format!(
+            "2026-12-20T00:00:00+00:00\tevent=started\ttask={FAILED_START_TASK}\tpane=w1:p1\n"
+        )));
+        let task = sweep_tasks(root).remove(0);
+        assert!(!task.recorded, "the lane counts again: {task:?}");
+        assert_eq!(task.pane.as_deref(), Some("w1:p1"));
+        assert_eq!(task.status, None);
+
+        // Once is enough, and its later result is read as usual.
+        assert!(reconcile_all(root, &mut agents).adopted.is_empty());
+        let task_dir = failed_start_task_dir(root);
+        write(&task_dir.join("status"), "blocked\n");
+        write(&task_dir.join("result.md"), "# Result\n");
+        let mut agents = failed_start_agents(AgentState::Idle);
+        let outcome = reconcile_all(root, &mut agents);
+        assert_eq!(outcome.recorded, [FAILED_START_TASK]);
+        let task = sweep_tasks(root).remove(0);
+        assert_eq!(task.status, Some(TaskStatus::Blocked));
+        assert_eq!(task.outcome_state.as_deref(), Some("reconciled"));
+        assert!(has_recorded_result(root, FAILED_START_TASK));
+    }
+
+    #[test]
+    fn a_failed_start_that_already_finished_is_adopted_and_recorded_in_one_pass() {
+        let dir = failed_start_fixture();
+        let root = dir.path();
+        let task_dir = failed_start_task_dir(root);
+        write(&task_dir.join("status"), "blocked\n");
+        write(&task_dir.join("result.md"), "# Result\n");
+        let outcome = reconcile_all(root, &mut failed_start_agents(AgentState::Idle));
+        assert_eq!(outcome.adopted, [FAILED_START_TASK]);
+        assert_eq!(outcome.recorded, [FAILED_START_TASK]);
+        assert_eq!(sweep_tasks(root)[0].status, Some(TaskStatus::Blocked));
+    }
+
+    #[test]
+    fn a_failed_start_without_proof_that_its_agent_runs_it_stays_failed() {
+        let unchanged = |what: &str, root: &Path, mut agents: FakeAgents| {
+            let before = routing_log(root);
+            let outcome = reconcile_all(root, &mut agents);
+            assert!(outcome.adopted.is_empty(), "{what}");
+            assert_eq!(routing_log(root), before, "{what}");
+            assert!(sweep_tasks(root).iter().any(|task| {
+                task.task_id == FAILED_START_TASK && task.status == Some(TaskStatus::Failed)
+            }));
+        };
+        let working = || failed_start_agents(AgentState::Working);
+
+        let dir = failed_start_fixture();
+        unchanged("the pane is gone", dir.path(), FakeAgents::new_idle(&[]));
+        unchanged(
+            "idle, with no status file",
+            dir.path(),
+            failed_start_agents(AgentState::Idle),
+        );
+        unchanged(
+            "another agent in the pane",
+            dir.path(),
+            FakeAgents::new_idle(&[("w1:p1", "demo-buil-cx")])
+                .with_status("w1:p1", AgentState::Working)
+                .with_label("w1:p1", FAILED_START_TASK),
+        );
+        unchanged(
+            "a pane labelled for another task",
+            dir.path(),
+            working().with_label("w1:p1", "builder seat 20261220-builder-cccccc"),
+        );
+
+        let id_file = failed_start_task_dir(dir.path()).join(LAUNCH_ID_FILE);
+        write(&id_file, "fedcba9876543210fedcba9876543210");
+        unchanged("another run's launch id", dir.path(), working());
+        std::fs::remove_file(&id_file).unwrap();
+        unchanged("no launch id", dir.path(), working());
+
+        // The agent name was handed to a later dispatch.
+        let dir = failed_start_fixture();
+        let reissued = format!(
+            "{}2026-12-20T01:00:00+00:00\tevent=dispatch\ttask=20261220-builder-bbbbbb\t\
+             role=builder\taccount=seat\tagent=demo-buil-gk\t\
+             branch=multiverse/20261220-builder-bbbbbb\n\
+             2026-12-20T01:00:01+00:00\tevent=started\ttask=20261220-builder-bbbbbb\tpane=w1:p1\n",
+            routing_log(dir.path())
+        );
+        write(&dir.path().join(".multiverse/routing.log"), &reissued);
+        unchanged("a reissued agent name", dir.path(), working());
+    }
+
+    /// Task `20261225-builder-d41830`: every lane recorded failed-to-start
+    /// whose pane is still open is listed, with or without an agent in it.
+    #[test]
+    fn failed_start_panes_lists_an_open_pane_and_says_which_must_stay() {
+        let label = format!("builder seat {FAILED_START_TASK}");
+        let keep = |root: &Path, agents: &mut FakeAgents| {
+            let found = failed_start_panes(root, agents).expect("both listings answered");
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert_eq!(found[0].candidate.task_id, FAILED_START_TASK);
+            assert_eq!(found[0].candidate.pane, "w1:p1");
+            (found[0].occupied, found[0].keep)
+        };
+
+        // The lane directory is not a git checkout, so its state is unknown:
+        // that matters only while an agent is still in the pane.
+        let dir = failed_start_fixture();
+        let root = dir.path();
+        let mut empty = FakeAgents::new_idle(&[]).with_label("w1:p1", &label);
+        assert_eq!(keep(root, &mut empty), (false, None));
+        assert_eq!(
+            keep(root, &mut failed_start_agents(AgentState::Idle)),
+            (true, Some("its lane may hold uncommitted work"))
+        );
+        assert_eq!(
+            keep(root, &mut failed_start_agents(AgentState::Blocked)),
+            (
+                true,
+                Some("needs a human: unrecognised dialog (its agent is blocked)")
+            )
+        );
+        let on_brief = (true, Some("its agent is alive and on this task's brief"));
+        assert_eq!(
+            keep(root, &mut failed_start_agents(AgentState::Working)),
+            on_brief
+        );
+        let mut other =
+            FakeAgents::new_idle(&[("w1:p1", "demo-buil-cx")]).with_label("w1:p1", &label);
+        assert_eq!(
+            keep(root, &mut other),
+            (true, Some("another agent is in it"))
+        );
+
+        // An idle agent that finished this run is adopted, not closed.
+        write(&failed_start_task_dir(root).join("status"), "done\n");
+        assert_eq!(
+            keep(root, &mut failed_start_agents(AgentState::Idle)),
+            on_brief
+        );
+    }
+
+    #[test]
+    fn failed_start_panes_skips_a_gone_reused_or_adopted_pane() {
+        let dir = failed_start_fixture();
+        let root = dir.path();
+        let none = |root: &Path, agents: &mut FakeAgents| {
+            assert!(failed_start_panes(root, agents)
+                .expect("both listings answered")
+                .is_empty());
+        };
+        none(root, &mut FakeAgents::new_idle(&[]));
+        none(
+            root,
+            &mut FakeAgents::new_idle(&[]).with_label("w1:p1", "builder 20261220-builder-cccccc"),
+        );
+        assert!(
+            failed_start_panes(
+                root,
+                &mut failed_start_agents(AgentState::Idle).fail_next(1)
+            )
+            .is_none(),
+            "a failed listing is not an empty one"
+        );
+
+        // Any other outcome is `reclaimable_panes`' business.
+        let log = routing_log(root);
+        write(
+            &root.join(".multiverse/routing.log"),
+            &log.replace("state=failed-to-start", "state=lane-setup-failed"),
+        );
+        none(root, &mut failed_start_agents(AgentState::Idle));
+        write(
+            &root.join(".multiverse/routing.log"),
+            &format!(
+                "{log}2026-12-20T00:07:00+00:00\tevent=started\ttask={FAILED_START_TASK}\tpane=w1:p1\n"
+            ),
+        );
+        none(root, &mut failed_start_agents(AgentState::Working));
+    }
+
+    #[test]
+    fn only_a_failed_to_start_outcome_is_reopened_by_a_later_started() {
+        let dir = failed_start_fixture();
+        let root = dir.path();
+        let started = format!(
+            "2026-12-20T00:00:00+00:00\tevent=started\ttask={FAILED_START_TASK}\tpane=w1:p1\n"
+        );
+        let failed = routing_log(root);
+        let pending = HashSet::from([FAILED_START_TASK]);
+        for (state, reopened) in [("failed-to-start", true), ("lane-setup-failed", false)] {
+            let log = failed.replace("state=failed-to-start", &format!("state={state}"));
+            write(
+                &root.join(".multiverse/routing.log"),
+                &format!("{log}{started}"),
+            );
+            assert_eq!(!sweep_tasks(root)[0].recorded, reopened, "{state}");
+            assert_eq!(
+                !has_recorded_result(root, FAILED_START_TASK),
+                reopened,
+                "{state}"
+            );
+            assert_eq!(
+                recorded_among(root, &pending).is_empty(),
+                reopened,
+                "{state}"
+            );
+        }
+    }
+
+    #[test]
+    fn sweep_adopts_a_running_failed_start_and_a_dry_run_only_names_it() {
+        let dir = failed_start_fixture();
+        let root = dir.path();
+        let before = routing_log(root);
+        let mut agents = failed_start_agents(AgentState::Working);
+        let none = HashMap::new();
+        let preview = sweep_project(root, true, 60, &none, now_utc(), &mut agents);
+        assert_eq!(preview.adopted, [FAILED_START_TASK]);
+        assert_eq!(preview.in_progress_before, 0);
+        assert_eq!(routing_log(root), before);
+
+        let report = sweep_project(root, false, 60, &none, now_utc(), &mut agents);
+        assert_eq!(report.adopted, [FAILED_START_TASK]);
+        assert_eq!(report.in_progress_before, 1);
+        assert_eq!(report.in_progress_after, 1);
+        assert_eq!(report.expired, 0);
+        assert!(agents.closed.is_empty());
+        assert!(!sweep_tasks(root)[0].recorded);
+    }
 
     #[test]
     fn sweep_project_finds_one_unrecorded_task_among_many_already_recorded() {
@@ -5982,6 +6857,7 @@ mod tests {
         assert_eq!(
             report,
             SweepReport {
+                adopted: Vec::new(),
                 in_progress_before: 1,
                 in_progress_after: 1,
                 recorded: 1,
@@ -6024,6 +6900,7 @@ mod tests {
         assert_eq!(
             report,
             SweepReport {
+                adopted: Vec::new(),
                 in_progress_before: 1,
                 in_progress_after: 0,
                 recorded: 1,
@@ -6579,6 +7456,7 @@ mod tests {
         assert_eq!(
             report,
             SweepReport {
+                adopted: Vec::new(),
                 in_progress_before: 0,
                 in_progress_after: 0,
                 recorded: 0,
@@ -6766,6 +7644,7 @@ mod tests {
         assert_eq!(
             report,
             SweepReport {
+                adopted: Vec::new(),
                 in_progress_before: 1,
                 in_progress_after: 1,
                 recorded: 0,
@@ -8311,13 +9190,22 @@ mod tests {
         let relative = Path::new(".multiverse/tasks/20260101-builder-bbbbbb/result.md");
         write(&lane.join(relative), "unique output\n");
         assert_eq!(
-            lanes_holding_unrescued_output(&root).unwrap(),
+            lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT).unwrap(),
             ["20260101-builder-aaaaaa"]
         );
         write(&root.join(relative), "different output\n");
-        assert_eq!(lanes_holding_unrescued_output(&root).unwrap().len(), 1);
+        assert_eq!(
+            lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT)
+                .unwrap()
+                .len(),
+            1
+        );
         write(&root.join(relative), "unique output\n");
-        assert!(lanes_holding_unrescued_output(&root).unwrap().is_empty());
+        assert!(
+            lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT)
+                .unwrap()
+                .is_empty()
+        );
         // Inputs and nested lanes are copies/scaffolding, not this lane's output.
         write(&lane.join(".multiverse/input/result.md"), "input\n");
         write(
@@ -8325,7 +9213,11 @@ mod tests {
             "nested\n",
         );
         write(&lane.join(".multiverse/.gitignore"), "*\n");
-        assert!(lanes_holding_unrescued_output(&root).unwrap().is_empty());
+        assert!(
+            lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -8336,9 +9228,54 @@ mod tests {
         write(&lane.join(roster), "# committed lane roster\n");
         git(&lane, &["add", roster]);
         git(&lane, &["commit", "-q", "-m", "lane roster"]);
-        assert!(lanes_holding_unrescued_output(&root).unwrap().is_empty());
+        assert!(
+            lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT)
+                .unwrap()
+                .is_empty()
+        );
         write(&lane.join(roster), "# uncommitted lane roster\n");
-        assert_eq!(lanes_holding_unrescued_output(&root).unwrap().len(), 1);
+        assert_eq!(
+            lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    /// Card `20261225-b-fcf91a`: the caller's limit ends a `git` that never
+    /// answers, and the lane it was asked about is an error, not an answer.
+    #[test]
+    fn a_hung_git_fails_the_unrescued_output_check_naming_its_lane() {
+        use crate::worktrees::test_support;
+        let Some(fake) = test_support::hangable_git_dir() else {
+            let dir = mv_core::test_support::private_tempdir();
+            test_support::rerun_with_hangable_git(
+                "tasks::tests::a_hung_git_fails_the_unrescued_output_check_naming_its_lane",
+                dir.path(),
+            );
+            return;
+        };
+        let root = fake.join("project");
+        std::fs::create_dir(&root).unwrap();
+        let lane = artifact_lane_fixture(&root);
+        let roster = ".multiverse/roster.toml";
+        write(&lane.join(roster), "# committed lane roster\n");
+        git(&lane, &["add", roster]);
+        git(&lane, &["commit", "-q", "-m", "lane roster"]);
+        let check = || lanes_holding_unrescued_output(&root, Duration::from_millis(500));
+        for pattern in ["*ls-files *", "*diff *"] {
+            let error = test_support::while_git_hangs(&fake, pattern, check).unwrap_err();
+            assert!(error.timed_out(), "{pattern}: {error}");
+            assert!(
+                error.to_string().contains("lane 20260101-builder-aaaaaa"),
+                "{pattern}: {error}"
+            );
+        }
+        assert!(
+            lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -8352,7 +9289,7 @@ mod tests {
         // A non-regular rescued copy is unverifiable for this lane, not a
         // project-wide refusal — hold it and return Ok.
         assert_eq!(
-            lanes_holding_unrescued_output(&root).unwrap(),
+            lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT).unwrap(),
             ["20260101-builder-aaaaaa"]
         );
         std::fs::remove_file(root.join(relative)).unwrap();
@@ -8361,7 +9298,7 @@ mod tests {
         // A non-regular source is unverifiable for this lane, not a
         // project-wide refusal — hold it and return Ok.
         assert_eq!(
-            lanes_holding_unrescued_output(&root).unwrap(),
+            lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT).unwrap(),
             ["20260101-builder-aaaaaa"]
         );
     }
@@ -8386,7 +9323,9 @@ mod tests {
         write(&lane.join(task_rel.join("demo.egg-info/PKG-INFO")), "pkg");
 
         assert!(
-            lanes_holding_unrescued_output(&root).unwrap().is_empty(),
+            lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT)
+                .unwrap()
+                .is_empty(),
             "regenerable caches inside .multiverse/tasks/<task>/ must not block close"
         );
     }
@@ -8401,7 +9340,7 @@ mod tests {
         write(&root.join(result_rel), "rescued output\n");
         write(&lane_b.join(".multiverse/.gitignore"), "*\n");
 
-        let without_venv = lanes_holding_unrescued_output(&root).unwrap();
+        let without_venv = lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT).unwrap();
         assert!(
             without_venv.is_empty(),
             "rescued A and clean B hold nothing before the venv exists"
@@ -8411,7 +9350,7 @@ mod tests {
         std::fs::create_dir_all(&venv_bin).unwrap();
         std::os::unix::fs::symlink("python3", venv_bin.join("python")).unwrap();
 
-        let with_venv = lanes_holding_unrescued_output(&root).unwrap();
+        let with_venv = lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT).unwrap();
         assert_eq!(
             with_venv, without_venv,
             "a top-level venv must not change A's held status"
@@ -8422,7 +9361,7 @@ mod tests {
         );
 
         write(&lane_a.join(result_rel), "unrescued output\n");
-        let held = lanes_holding_unrescued_output(&root).unwrap();
+        let held = lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT).unwrap();
         assert_eq!(held, ["20260101-builder-aaaaaa"]);
     }
 
@@ -8436,7 +9375,7 @@ mod tests {
         std::os::unix::fs::symlink("somewhere", task_dir.join("output-link")).unwrap();
         write(&lane_b.join(".multiverse/.gitignore"), "*\n");
 
-        let held = lanes_holding_unrescued_output(&root)
+        let held = lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT)
             .expect("a non-regular task entry must not fail the project-wide scan");
         assert_eq!(held, ["20260101-builder-aaaaaa"]);
     }
@@ -8452,7 +9391,7 @@ mod tests {
         std::os::unix::fs::symlink(lane_a.join(relative), root.join(relative)).unwrap();
         write(&lane_b.join(".multiverse/.gitignore"), "*\n");
 
-        let held = lanes_holding_unrescued_output(&root)
+        let held = lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT)
             .expect("a non-regular rescued copy must not fail the project-wide scan");
         assert_eq!(held, ["20260101-builder-aaaaaa"]);
     }
@@ -8477,7 +9416,7 @@ mod tests {
             return;
         }
 
-        let held = lanes_holding_unrescued_output(&root)
+        let held = lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT)
             .expect("an unreadable source artifact must not fail the project-wide scan");
         assert_eq!(held, ["20260101-builder-aaaaaa"]);
         let _ = std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600));
@@ -8494,7 +9433,9 @@ mod tests {
         );
 
         assert!(
-            lanes_holding_unrescued_output(&root).unwrap().is_empty(),
+            lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT)
+                .unwrap()
+                .is_empty(),
             "top-level __pycache__ and node_modules must not count as unrescued output"
         );
     }
@@ -8510,16 +9451,20 @@ mod tests {
         let relative = Path::new(".multiverse/tasks/20260101-builder-bbbbbb/target");
         write(&lane.join(relative), "a plain file\n");
         assert_eq!(
-            lanes_holding_unrescued_output(&root).unwrap(),
+            lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT).unwrap(),
             ["20260101-builder-aaaaaa"]
         );
         write(&root.join(relative), "a plain file\n");
-        assert!(lanes_holding_unrescued_output(&root).unwrap().is_empty());
+        assert!(
+            lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT)
+                .unwrap()
+                .is_empty()
+        );
 
         std::fs::remove_file(lane.join(relative)).unwrap();
         std::os::unix::fs::symlink("somewhere", lane.join(relative)).unwrap();
         assert_eq!(
-            lanes_holding_unrescued_output(&root).unwrap(),
+            lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT).unwrap(),
             ["20260101-builder-aaaaaa"]
         );
     }
@@ -9751,10 +10696,10 @@ mod tests {
             );
         }
         assert!(
-            crate::index::read_index(&root.join(".multiverse/routing.log"))
+            crate::index::high_water_seq(&root.join(".multiverse/routing.log"))
                 .unwrap()
                 .is_some(),
-            "sidecar index must remain trusted after concurrent batched reconcile"
+            "fingerprint must remain trusted after concurrent batched reconcile"
         );
     }
 
@@ -10010,5 +10955,276 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(state.join("sweep.lock")).unwrap())
                 .unwrap();
         assert_eq!(marker["pid"].as_u64(), Some(u64::from(std::process::id())));
+    }
+
+    fn landed_writer_root(tag: &str) -> (TempDir, String) {
+        let root = temp_dir(tag);
+        git(&root, &["init", "-q", "-b", "main"]);
+        git(&root, &["config", "user.email", "main@example.invalid"]);
+        git(&root, &["config", "user.name", "Main Test"]);
+        std::fs::write(root.join("README"), "seed\n").unwrap();
+        git(&root, &["add", "README"]);
+        git(&root, &["commit", "-q", "-m", "seed"]);
+        let base = crate::worktrees::test_support::git()
+            .arg("-C")
+            .arg(&*root)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        let base = String::from_utf8_lossy(&base.stdout).trim().to_string();
+        git(
+            &root,
+            &["branch", "multiverse/20260101-fixer-aaaaaa", &base],
+        );
+        git(
+            &root,
+            &[
+                "update-ref",
+                "refs/multiverse/base/20260101-fixer-aaaaaa",
+                &base,
+            ],
+        );
+        git(
+            &root,
+            &["checkout", "-q", "multiverse/20260101-fixer-aaaaaa"],
+        );
+        std::fs::write(root.join("work.txt"), "a\n").unwrap();
+        git(&root, &["add", "work.txt"]);
+        git(&root, &["commit", "-q", "-m", "work"]);
+        git(&root, &["checkout", "-q", "main"]);
+        git(
+            &root,
+            &[
+                "merge",
+                "--no-ff",
+                "-q",
+                "-m",
+                "merge lane",
+                "multiverse/20260101-fixer-aaaaaa",
+            ],
+        );
+        std::fs::create_dir_all(root.join(".multiverse")).unwrap();
+        std::fs::write(
+            root.join(".multiverse/routing.log"),
+            "2026-01-01T00:00:00+00:00\tevent=dispatch\ttask=20260101-fixer-aaaaaa\tbranch=multiverse/20260101-fixer-aaaaaa\trole=fixer\n\
+             2026-01-01T00:05:00+00:00\tevent=result\ttask=20260101-fixer-aaaaaa\tstatus=done\tstate=done\trevisions=0\tpane=w1:p1\n",
+        )
+        .unwrap();
+        (root, "20260101-fixer-aaaaaa".to_string())
+    }
+
+    #[test]
+    fn close_merged_backlog_links_closes_only_when_the_lane_covers_the_card() {
+        let (root, task) = landed_writer_root("covers-card-close");
+        let item = crate::backlog::add(
+            &root,
+            "port auto_supersede",
+            "nexus",
+            "tracked",
+            None,
+            None,
+            None,
+            "P2",
+            None,
+        )
+        .unwrap();
+        crate::backlog::link_task(&root, &item.item, &task, true, None).unwrap();
+
+        let tasks = sweep_tasks(&root);
+        let closed = close_merged_backlog_links(&root, &tasks, true);
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].0, item.item);
+        assert!(closed[0].2);
+
+        let items = crate::backlog::read_items(&root, false);
+        let reread = items.iter().find(|i| i.item == item.item).unwrap();
+        assert_eq!(reread.state, "done");
+        assert_eq!(reread.evidence, closed[0].1);
+    }
+
+    #[test]
+    fn close_merged_backlog_links_annotates_when_the_lane_does_not_cover_the_card() {
+        let (root, task) = landed_writer_root("covers-card-annotate");
+        let item = crate::backlog::add(
+            &root,
+            "port auto_supersede",
+            "nexus",
+            "tracked",
+            None,
+            None,
+            None,
+            "P2",
+            None,
+        )
+        .unwrap();
+        crate::backlog::link_task(&root, &item.item, &task, false, None).unwrap();
+
+        let tasks = sweep_tasks(&root);
+        let closed = close_merged_backlog_links(&root, &tasks, true);
+        assert!(
+            closed.is_empty(),
+            "without covers_card a merge must not close"
+        );
+
+        let items = crate::backlog::read_items(&root, false);
+        let reread = items.iter().find(|i| i.item == item.item).unwrap();
+        assert_eq!(reread.state, "open");
+        assert!(
+            reread.task_id.is_empty(),
+            "partial merge must clear the finished task_id so grant can select the card"
+        );
+        assert_eq!(reread.annotations.len(), 1);
+        assert_eq!(reread.annotations[0].by, "multiverse");
+        assert!(
+            reread.annotations[0].note.starts_with("merged ")
+                && reread.annotations[0].note.contains(&format!("({task})"))
+                && reread.annotations[0]
+                    .note
+                    .ends_with("; lane did not cover the whole card"),
+            "{}",
+            reread.annotations[0].note
+        );
+    }
+
+    #[test]
+    fn close_merged_backlog_links_unlinks_the_round_without_unlinking_a_newer_task() {
+        let (root, owner) = landed_writer_root("covers-card-round");
+        let mut round = sweep_tasks(&root).remove(0);
+        round.task_id = "20261226-builder-aaaaaa".to_string();
+        assert_ne!(round.task_id, owner);
+        let item = crate::backlog::add(
+            &root,
+            "ship the rest",
+            "example",
+            "",
+            None,
+            None,
+            None,
+            "P2",
+            None,
+        )
+        .unwrap();
+        crate::backlog::link_task(&root, &item.item, &round.task_id, false, None).unwrap();
+        let snapshot = crate::backlog::read_items(&root, false);
+        let tasks = [round];
+        assert!(close_merged_backlog_links_from_items(&root, &tasks, &snapshot, true).is_empty());
+        let items = crate::backlog::read_items(&root, false);
+        assert!(
+            items[0].task_id.is_empty(),
+            "unlink the round, not the lane owner"
+        );
+        assert_eq!(items[0].annotations.len(), 1);
+        assert!(items[0].annotations[0].note.contains(&format!("({owner})")));
+
+        let newer = "20261226-builder-bbbbbb";
+        crate::backlog::link_task(&root, &item.item, newer, true, None).unwrap();
+        assert!(close_merged_backlog_links_from_items(&root, &tasks, &snapshot, true).is_empty());
+        let items = crate::backlog::read_items(&root, false);
+        assert_eq!(items[0].task_id, newer);
+        assert!(items[0].covers_card);
+        assert_eq!(items[0].annotations.len(), 1);
+    }
+
+    fn git_short(root: &Path, spec: &str) -> String {
+        let output = crate::worktrees::test_support::git()
+            .arg("-C")
+            .arg(root)
+            .args(["rev-parse", "--verify", "--quiet", "--short", spec])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git rev-parse --short {spec} failed"
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn close_merged_backlog_links_leaves_an_uncovered_card_ready_for_the_next_lane() {
+        let (root, task) = landed_writer_root("covers-card-ready");
+        let item = crate::backlog::add(
+            &root,
+            "port auto_supersede",
+            "nexus",
+            "tracked",
+            None,
+            None,
+            None,
+            "P2",
+            None,
+        )
+        .unwrap();
+        crate::backlog::link_task(&root, &item.item, &task, false, None).unwrap();
+        let before = crate::backlog::read_items(&root, false)
+            .into_iter()
+            .find(|i| i.item == item.item)
+            .unwrap();
+        assert!(before.is_open());
+        assert_eq!(before.task_id, task);
+
+        let closed = close_merged_backlog_links(&root, &sweep_tasks(&root), true);
+        assert!(closed.is_empty());
+
+        let after = crate::backlog::read_items(&root, false)
+            .into_iter()
+            .find(|i| i.item == item.item)
+            .unwrap();
+        assert!(after.is_open());
+        assert!(
+            after.task_id.is_empty(),
+            "grant top_ready_card selects open cards with an empty task_id"
+        );
+        assert_eq!(after.annotations.len(), 1);
+    }
+
+    #[test]
+    fn close_merged_backlog_links_does_not_reannotate_after_another_commit_reaches_main() {
+        let (root, task) = landed_writer_root("covers-card-resweep");
+        let item = crate::backlog::add(
+            &root,
+            "port auto_supersede",
+            "nexus",
+            "tracked",
+            None,
+            None,
+            None,
+            "P2",
+            None,
+        )
+        .unwrap();
+        crate::backlog::link_task(&root, &item.item, &task, false, None).unwrap();
+
+        let merge_head = git_short(&root, "HEAD");
+        let landing = git_short(&root, &format!("refs/heads/multiverse/{task}"));
+        std::fs::write(root.join("later.txt"), "later\n").unwrap();
+        git(&root, &["add", "later.txt"]);
+        git(&root, &["commit", "-q", "-m", "later on main"]);
+        let delayed_head = git_short(&root, "HEAD");
+        assert_ne!(delayed_head, landing);
+        assert_ne!(delayed_head, merge_head);
+
+        let closed = close_merged_backlog_links(&root, &sweep_tasks(&root), true);
+        assert!(closed.is_empty());
+        let first = crate::backlog::read_items(&root, false)
+            .into_iter()
+            .find(|i| i.item == item.item)
+            .unwrap();
+        assert_eq!(first.annotations.len(), 1);
+        let expected = format!("merged {landing} ({task}); lane did not cover the whole card");
+        assert_eq!(first.annotations[0].note, expected);
+        assert_ne!(landing, delayed_head);
+
+        std::fs::write(root.join("later2.txt"), "again\n").unwrap();
+        git(&root, &["add", "later2.txt"]);
+        git(&root, &["commit", "-q", "-m", "another on main"]);
+        let closed = close_merged_backlog_links(&root, &sweep_tasks(&root), true);
+        assert!(closed.is_empty());
+        let second = crate::backlog::read_items(&root, false)
+            .into_iter()
+            .find(|i| i.item == item.item)
+            .unwrap();
+        assert_eq!(second.annotations.len(), 1);
+        assert_eq!(second.annotations[0].note, first.annotations[0].note);
+        assert!(second.task_id.is_empty());
     }
 }

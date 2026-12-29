@@ -54,7 +54,7 @@ and `mv-core`. There is no `tokio` dependency.
 | `mv-core` | Exit codes, typed-error leaves, task identifiers, file locking, atomic write-then-rename, timestamp formatting, redaction, CRC32 checksums | Herdr client code, TOML schema, CLI parsing |
 | `mv-config` | Loading and validating `config.toml`/`roster.toml`, placeholder handling, config append semantics, one-shot role-key migrations | Dispatch policy |
 | `mv-herdr` | Argv construction for every Herdr subcommand, JSON envelope parsing, subprocess execution, the `HERDR_BIN_PATH` override, a `fake-herdr` binary for tests | Fleet locking, task records |
-| `mv-state` | Everything under a project's `.multiverse/` directory: routing log and index, task directories, worktrees, scratch panes, activity, backlog, mail | Starting Herdr agents directly |
+| `mv-state` | Everything under a project's `.multiverse/` directory: routing log and fingerprint, task directories, worktrees, scratch panes, activity, backlog, mail | Starting Herdr agents directly |
 | `mv-engine` | Role selection, dispatch planning, the task runner, council coordination, prompt/skill embedding, usage and quota tracking | CLI argument parsing, terminal rendering |
 | `mv-board` | The plain-text board renderer and the `ratatui`-based `--watch` view | Writing files |
 | `mv-cli` | `clap` argument parsing, command dispatch, the single exception-to-exit-code boundary | Business logic |
@@ -94,7 +94,7 @@ append is refused; an already published sidecar may remain as duplicate
 evidence. Successful quarantine emits one stderr warning. The next record
 always starts on a fresh line.
 Telemetry errors remain warnings to queue operations, so a committed ticket
-survives. The routing log, its index and its lock are opened with
+survives. The routing log and its lock are opened with
 `O_NOFOLLOW`, so a symlinked `routing.log` is never appended through.
 
 Before telemetry append recovery, while holding `queue.lock`, a current
@@ -117,10 +117,29 @@ skip damaged, non-UTF-8, or unknown-kind lines and report the path and line
 numbers in a warning when read. Missing files are silent, and readers never
 rewrite either generation.
 
-Routing-log readers decode a `\r\n` line as its `\n` equivalent. The sidecar
-index normalizes all metadata fields, including `seq`, while preserving the
-source bytes, byte offsets and index format. A fingerprint revision rejects
-caches made by the earlier CRLF parser before allocating a sequence. A versioned record
+Every append to `routing.log` updates `routing.log.index.fp`, a fingerprint
+that lets the next writer allocate a `seq` without scanning the whole log. It
+is one JSON object:
+
+| Field | Meaning |
+|---|---|
+| `dev`, `ino` | Device and inode of `routing.log` |
+| `boundary` | Log length in bytes that the fingerprint covers |
+| `hash` | `crlf-v2:` plus the SHA-1 of the first and last 4096 bytes up to `boundary` |
+| `high_water_seq` | Highest `seq` up to `boundary` |
+
+A missing, damaged or non-matching fingerprint causes a full scan, and the
+next append rewrites it. Earlier versions also wrote `routing.log.index`, one
+JSON line per record, and four more fingerprint fields: `index_len`,
+`index_mtime_secs`, `index_mtime_nanos` and `count`. The index is no longer
+written or read, and those fields are ignored. A leftover index file is
+harmless and can be deleted. An earlier version that needs the four fields
+rejects the new fingerprint and does a full scan.
+
+Routing-log readers decode a `\r\n` line as its `\n` equivalent. The scan
+normalizes all metadata fields, including `seq`, while preserving the source
+bytes and byte offsets. The `crlf-v2:` prefix rejects fingerprints made by
+the earlier CRLF parser before allocating a sequence. A versioned record
 whose `v` is an integer above 1 comes from a newer schema. Readers skip it
 without failing, and its `seq` still counts toward the next sequence. The
 other damaged lines (a bad checksum, invalid UTF-8, a torn tail) are skipped
@@ -234,7 +253,7 @@ binding — see each one's own module doc for the complete list.
 
 | Command | Purpose | Status |
 |---|---|---|
-| `dispatch` | Scoped task to a worker; execution requires `--yes` | Real: `--dry-run` reports the plan (seat selection, breaker/degrade policy); `--yes` drives the real `mv-engine::runner::dispatch` against `ProcessHerdr`, including `--into` lane adoption, a bounded `lane_setup` timeout, and real breaker trial claims (agent names use the shared naming budget, a task-id collision rebind supersedes its predecessor, and `--into` / `--from-revise` rebind failed-to-start leftovers in task dirs, evidence captures, or the routing log with a `-N` suffix; a dispatch that fails before its routing-log record rolls back only what that attempt created under a task id it proved unused beforehand — its task directory and, for a writer, the fresh lane, branch, and base ref — keeping, with a warning, a lane holding commits, tracked or staged changes, or untracked or ignored files other than its own unchanged ones, a lane a live pane is inside or one Herdr cannot list panes for, and everything when the routing log is unreadable; see `commands::dispatch`'s own module doc for what is not yet ported to full Python parity: Python's race-narrowing second dirty check immediately before the predecessor's pane close) |
+| `dispatch` | Scoped task to a worker; execution requires `--yes` | Real: `--dry-run` reports the plan (seat selection, breaker/degrade policy); `--yes` drives the real `mv-engine::runner::dispatch` against `ProcessHerdr`, including `--into` lane adoption, a bounded `lane_setup` timeout, and real breaker trial claims (agent names use the shared naming budget, a task-id collision rebind supersedes its predecessor, and `--into` / `--from-revise` rebind failed-to-start leftovers in task dirs, evidence captures, or the routing log with a `-N` suffix; a dispatch that fails before its routing-log record rolls back only what that attempt created under a task id it proved unused beforehand — its task directory and, for a writer, the fresh lane, branch, and base ref — keeping, with a warning, a lane holding commits, tracked or staged changes, or untracked or ignored files other than its own unchanged ones, a lane a live pane is inside or one Herdr cannot list panes for, and everything when the routing log is unreadable; a live dispatch links every known backlog id named in the title or goal, and a merge closes those cards only with `--covers-card` or a standalone `covers-card` token in the title or goal — otherwise it annotates each linked card with the merge commit and leaves it open; see `commands::dispatch`'s own module doc for what is not yet ported to full Python parity: Python's race-narrowing second dirty check immediately before the predecessor's pane close) |
 | `halt on\|off\|status` | Fleet halt | Real |
 | `scratch open\|read\|close` | Isolated scratch panes | Real; a pane record is published complete and never replaces an existing record, with a fallback on filesystems without no-replace rename |
 | `start` | Start or focus Nexus for the current or selected projects | Real: opens a live Nexus pane through `mv-engine::fleet_start`, bare `start` resolves the registered project for `cwd` (including the `multiverse` hub from its home dir), focusing its open Nexus pane or starting it when closed (and falling back to the project listing plus a hint outside any registered project), and `--reseed` on an already-open project now re-points its live session (dialog/blocked detection, agent-identity-by-name matching, retry-with-probe landing confirmation). Also ported: the project-level concurrency lock around check-then-create, the Claude deny-list launch wrapper (`mv-engine::trust::claude_orchestrator_launch`), the `--dashboard` tab, the seed's per-role dispatch-availability table (each configured chain walked through the same selector a real dispatch uses), and Python's agent-naming budget (with the current `nexu` role code; a lookup also matches Python's `orch` panes) (`commands::start`'s own module doc) |
@@ -267,8 +286,9 @@ binding — see each one's own module doc for the complete list.
 | `activity` | `send` / `reply` / `close` / `show` / `broadcast` / `nudge` / `inbox` / `update` | Real for all eight: `nudge` types Python's exact `NUDGE_PROMPT` into each permitted recipient's live Nexus pane and confirms it landed through the same `FleetState::orchestrator_agent` / `deliver_prompt_to` pair `start --reseed` uses. Before typing, `nudge_one` `agent read`s and runs `dialog_or_menu_reason`; a parked dialog is never sent keystrokes, an already-working agent is prompted once and reported unverifiable, and the summary is the reached/unconfirmed/unverifiable/unreached/skipped split (`commands::activity`'s own module doc) |
 | `backlog` | `add` / `list` / `done` / `reopen` / `annotate` / `reprioritize` / `retitle` / `show` / `ask` / `mark-asked` / `answer` | Real |
 | `directives set\|show` | Standing project directives | Real |
-| `heavy run\|status` | Serialize heavy commands through FIFO job slots | Real, Rust-only: `run [--pool local\|remote\|auto] [--wait DURATION\|--no-wait] [--task ID] [--label TEXT] -- <command>...` queues on `mv_state::heavy_store` and holds the pool's slot until the command and every descendant that inherited it exit; busy or timed out exits 1, usage 2, configuration 3, otherwise the child's exit code (signal deaths as 128+n); `SIGINT`/`SIGTERM` are forwarded to the child. `--pool remote` (or `auto` with `[heavy] build_host`) admits against the remote pool and exports `MULTIVERSE_HEAVY_HOST`. The wrapper never opens an SSH session; when `[heavy] remote_probe` is true it runs `ssh -G <alias>` locally (config dump, no connect), then TCP-connects to the resolved host:port with a 3s timeout before enqueueing. When `[heavy] remote_max_runtime` is set, an admitted remote run past the bound is sent TERM, then KILL after a 5s grace, and exits 1; `heavy status` shows each remote holder's age against the bound. `heavy suite` applies both settings the same way: it probes before enqueue when `remote_probe` is true, and bounds an admitted suite with TERM, a 5s grace, KILL and exit 1 when `remote_max_runtime` is set. `run` still joins the FIFO queue under `MULTIVERSE_READ_ONLY=1`; `status [--json] [--pool local\|remote]` creates no state and still works there (`commands::heavy`; config in [`[heavy]`](configuration.md#heavy-heavy-job-slots)) |
+| `heavy run\|status` | Serialize heavy commands through FIFO job slots | Real, Rust-only: `run [--pool local\|remote\|auto] [--wait DURATION\|--no-wait] [--task ID] [--label TEXT] -- <command>...` queues on `mv_state::heavy_store` and holds the pool's slot until the command and every descendant that inherited it exit; busy or timed out exits 1, usage 2, configuration 3, otherwise the child's exit code (signal deaths as 128+n); `SIGINT`/`SIGTERM` are forwarded to the child. `--pool remote` (or `auto` with `[heavy] build_host`) admits against the remote pool and exports `MULTIVERSE_HEAVY_HOST`. The wrapper never opens an SSH session for the command; when `[heavy] remote_max_load` is set, a remote waiter whose turn it is reads the build host's 5-minute load over one short `ssh` command bounded by the remaining `--wait`, outside the queue lock, and keeps its FIFO position without a slot while the load is over the limit or unreadable. When `[heavy] remote_probe` is true it runs `ssh -G <alias>` locally (config dump, no connect), then TCP-connects to the resolved host:port with a 3s timeout before enqueueing. When `[heavy] remote_max_runtime` is set, an admitted remote run past the bound is sent TERM, then KILL after a 5s grace, and exits 1; `heavy status` shows each remote holder's age against the bound. `heavy suite` applies those three settings the same way: it probes before enqueue when `remote_probe` is true, holds admission under `remote_max_load` without taking a slot, and bounds an admitted suite with TERM, a 5s grace, KILL and exit 1 when `remote_max_runtime` is set. `run` still joins the FIFO queue under `MULTIVERSE_READ_ONLY=1`; `status [--json] [--pool local\|remote]` creates no state and still works there (`commands::heavy`; config in [`[heavy]`](configuration.md#heavy-heavy-job-slots)) |
 | `workers` | List worker sessions | Real: auto-reconciles unrecorded outcomes through `mv_state::tasks::reconcile_project` unless `--read-only` (`commands::workers`'s own module doc) |
+| `pickers` | List panes with an open picker; `--focus N\|PANE` jumps to one | Real, Rust-only: one `herdr agent list` plus one `pane read --source visible` per live agent; lists Herdr-`blocked` panes and panes whose visible tail matches `pane_has_open_menu` / `parse_orchestrator_picker` (the `done`+menu case). `--focus` runs `herdr agent focus` only — never `agent prompt`, never keystrokes into the target (`commands::pickers`) |
 | `queue` | List or cancel fleet dispatch-queue tickets (`list`, `cancel <task>`, `--json`) | Real, Rust-only: lock-free snapshot of `<state>/dispatch-queue/`; wait/ETA/JSON roll-up in `mv_engine::queue`; cancel takes `dispatch.lock` then `queue.lock`. Empty and missing queues exit 0 and create nothing. Unknown id exits 3; already-started exits 1; `MULTIVERSE_READ_ONLY=1` refuses cancel with exit 1 (`commands::queue`) |
 | `grant` | Reserve fleet lanes for a project and notify its Nexus (`--list`, `--revoke`, `--notify`) | Real, Rust-only: persists time-limited reservations in `<state>/grant-state.json` under `dispatch.lock` (`--lanes`, `--seat`, `--for`, `--role`, `--reason`, `--card`, `--brief`) and delivers hub mail + a safe Nexus nudge whose text follows `--card` (+ optional `--brief`), `--brief` alone, custom `--reason`, or the project's top READY card fallback; enforced in `dispatch` admission and displayed in `workers`, `accounts`, `board`, and `status --json` (`commands::grant`) |
 | `config migrate` | One-shot role-key rewrite, dry-run or in place with backup | Real |
@@ -287,11 +307,13 @@ Plugin actions in `herdr-plugin.toml` invoke the same binary:
 `multiverse-doctor`, `multiverse-check`, `multiverse-accounts`,
 `multiverse-tasks`, `multiverse-board`, `multiverse-start`,
 `multiverse-workers`, `multiverse-import-python`, `multiverse-dashboard`
-(opens or focuses the `dashboard` pane), `multiverse-inspect-task` (runs
+(opens or focuses the `dashboard` pane), `multiverse-pickers` (opens or
+focuses the `pickers` pane), `multiverse-inspect-task` (runs
 `tasks --read-only --for-pane` for the focused pane),
 `multiverse-reclaim-preview` (runs `tasks --read-only --reclaimable`),
-and the `dashboard` pane (`board --all --read-only` once, followed by an
-interactive shell prompt).
+the `dashboard` pane (`board --all --read-only` once, followed by an
+interactive shell prompt), and the `pickers` pane (`pickers` once, a
+numbered focus prompt on a tty, then an interactive shell).
 `multiverse-start` runs the same `start` handler as the CLI.
 `dispatch` and `council` are deliberately absent from the action list.
 See [`docs/install.md`](install.md) for the install path.
@@ -356,6 +378,18 @@ unknown fields. Sources: [heavy format][heavy-format], [manifest format][manifes
 [seat entries][seat-read], [telemetry][telemetry-read], [mail events][mail-read],
 and [dispatch tickets][ticket-format].
 
+`notify --flush` replays the notify outbox, including claims a killed flush
+left behind, within two bounds. Records queued more than 24 hours ago, or with
+an unreadable `queued_at`, are not sent one by one: each flush sends one
+default-priority summary giving their count, time span, number of projects and
+highest priority, and appends the records to `<state_dir>/notify-digested.jsonl`
+(`0600`, same line format, never trimmed). Every replayed delivery, the summary
+included, counts against the fleet cap of 20 sends an hour, urgent or not. A
+record over the cap stays queued, in order, for a later flush and prints
+`queued`. A record whose original send attempt is still inside the hour is
+already counted and is not counted again. A summary that cannot be delivered
+leaves its records in the outbox and out of the digest file.
+
 | File | Missing | Damaged or unreadable | Non-regular (symlink or directory) | Decision readers | Display | Exit code | Recovery text |
 |---|---|---|---|---|---|---|---|
 | [`routing.log`][routing-read] (including hub `mail/routing.log`) | No history | Skip damaged and newer-schema lines; failed file read is unknown history | Refuse symlink without following it, directory, or other non-regular file | Dispatch and council admission, queue cancel (ticket's configured project only, damaged lines skipped; unconfigured project tickets are removed with a note that history was not checked and exit 0), grant, reset, scratch, task correction, and review lookups refuse required unknown history; pinned own-queue exception described above | [Board][routing-board] skips reconcile and names history failures; [status][routing-status] gives a project error and null history fields | Refusing commands and `tasks --reconcile`: 1; fleet reconcile continues healthy projects first. [Sweep][sweep-routing] skips that project and leaves tickets waiting, 0 for routing damage alone; board/status still render | `inspect <path>; damaged lines are skipped, so an unreadable FILE needs its permissions or file type fixed (do not delete history)` |
@@ -390,8 +424,8 @@ and [dispatch tickets][ticket-format].
 [fleet-status]: ../crates/mv-cli/src/commands/status.rs#L687
 [telemetry-read]: ../crates/mv-state/src/queue_store.rs#L403
 [queue-display]: ../crates/mv-cli/src/commands/queue.rs#L31
-[outbox-read]: ../crates/mv-state/src/notify.rs#L436
-[outbox-claims]: ../crates/mv-state/src/notify.rs#L1416
+[outbox-read]: ../crates/mv-state/src/notify.rs#L549
+[outbox-claims]: ../crates/mv-state/src/notify.rs#L1477
 [notify-cli]: ../crates/mv-cli/src/commands/notify.rs#L344
 [heavy-read]: ../crates/mv-state/src/heavy_store.rs#L1063
 [heavy-format]: ../crates/mv-state/src/heavy_store.rs#L1529
@@ -406,7 +440,7 @@ and [dispatch tickets][ticket-format].
 [check-stores]: ../crates/mv-cli/src/commands/check.rs#L1617
 [prep-stores]: ../crates/mv-cli/src/commands/lifecycle.rs#L1353
 [seat-status]: ../crates/mv-cli/src/commands/status.rs#L1331
-[sweep-stores]: ../crates/mv-cli/src/commands/sweep.rs#L3566
+[sweep-stores]: ../crates/mv-cli/src/commands/sweep.rs#L3589
 [passdown-read]: ../crates/mv-engine/src/nexus_seed.rs#L247
 [passdown-lifecycle]: ../crates/mv-cli/src/commands/lifecycle.rs#L939
 [passdown-status]: ../crates/mv-cli/src/commands/status.rs#L1596
@@ -597,7 +631,7 @@ and limits.
 The broker is split across the sandbox boundary, and neither half gains rights it did not already have:
 
 - **Inside the lane** (`heavy suite`, `mv-cli::commands::heavy::run_suite`): the broker checks raw argv, refuses loader variables, validates its executable/config locations and identifies the caller. It walks the ancestors to the nearest `codex` process: `/proc` on Linux and the fixed `lsof -FpRuc` helper on macOS, because the seatbelt denies `/bin/ps` (exit 126) while `lsof` works there. It requires that process's cwd to be exactly its own `.multiverse/worktrees/<task>` root. It does not resolve the operator home (`dscl` fails in the sandbox), read the main checkout, touch the queue or open a network connection. It files `<lane>/.multiverse/heavy-suite/request`, whose only content is a random request id, and holds `broker.lock` while it waits. It streams `<id>.out`/`<id>.err` and exits with the code from `<id>.exit`.
-- **Outside, run as the main process of a fixed host job** (`heavy suite-serve` with no options): a one-shot command, not a daemon, never an agent session. The operator installs the job once with `heavy suite-service install --yes` (`mv-cli::commands::heavy::SuiteService`); the service manager starts it every 60 seconds, and the operator or Nexus can start it at once. `sweep --tick` and `tasks --reconcile` print the start command for a request left unclaimed for 90 seconds (read-only). It refuses worker ancestry, a lane cwd or `MULTIVERSE_TASK_ID`, then requires the service manager to report its own PID as the job's main PID, running its own canonical executable and exact argv from the operator's definition file. It serves at most one pending request, then exits. It uses the same remote FIFO store, per-project caps, `remote_probe` and `remote_max_runtime` as `heavy run --pool remote`.
+- **Outside, run as the main process of a fixed host job** (`heavy suite-serve` with no options): a one-shot command, not a daemon, never an agent session. The operator installs the job once with `heavy suite-service install --yes` (`mv-cli::commands::heavy::SuiteService`); the service manager starts it every 60 seconds, and the operator or Nexus can start it at once. `sweep --tick` and `tasks --reconcile` print the start command for a request left unclaimed for 90 seconds (read-only). It refuses worker ancestry, a lane cwd or `MULTIVERSE_TASK_ID`, then requires the service manager to report its own PID as the job's main PID, running its own canonical executable and exact argv from the operator's definition file. It serves at most one pending request, then exits. It uses the same remote FIFO store, per-project caps, `remote_probe`, `remote_max_runtime` and `remote_max_load` as `heavy run --pool remote`.
 
 `codex sandbox` probes on macOS chose this location. A sandboxed lane can write its own worktree (including `<lane>/.multiverse/`), `/tmp` and `$TMPDIR`. It cannot write `$HOME`. It can read files the outside writes and `flock` them. `/tmp` and `$TMPDIR` are shared by every lane, so only the lane's own worktree binds a request to one lane: the fleet permission profile denies writes to sibling worktrees, and a lane cannot create or rename entries in `.multiverse/worktrees`.
 

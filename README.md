@@ -30,7 +30,7 @@ Rendered by `scripts/docs/render-demo.sh` from a real `multiverse board`,
 
 ## Status
 
-Herdr Multiverse is a **pre-1.0 rewrite**, currently released as `v0.1.82`.
+Herdr Multiverse is a **pre-1.0 rewrite**, currently released as `v0.1.85`.
 It is a from-scratch Rust port of a Python reference implementation, built
 so the two can be checked against each other for
 behavioral parity before the Rust binary becomes the only implementation.
@@ -175,6 +175,7 @@ and command maps. Expect breaking changes between pre-1.0 releases.
 - No Rust toolchain required to install a release binary; a Rust
   toolchain is only needed to build from source (see
   [Install](#install) below).
+- On Linux, glibc 2.31 or newer to run a release binary.
 
 ## Install
 

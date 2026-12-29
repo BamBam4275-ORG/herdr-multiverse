@@ -1,11 +1,13 @@
-//! Sidecar index over `routing.log`: JSON-lines entries, a
-//! fingerprint, and a rebuild path when the fingerprint mismatches.
-//! `records()` always scans the log bytes; the sidecar is still written
-//! for writers and for [`read_index`] / Python-format compatibility.
+//! Record metadata scanned from `routing.log`, and the fingerprint file
+//! (`routing.log.index.fp`) that lets a writer allocate the next `seq`
+//! without a full scan. `records()` always scans the log bytes.
+//!
+//! Earlier versions also wrote a `routing.log.index` file. Nothing here
+//! reads or writes one, so a leftover file is harmless whatever it holds.
 
 use std::borrow::Cow;
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -82,12 +84,12 @@ impl std::str::FromStr for Selector {
     }
 }
 
-/// Python-compatible JSON-lines metadata. Offsets and lengths count bytes,
-/// including the line's terminating newline when present.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Metadata of one log line. Offsets and lengths count bytes, including the
+/// line's terminating newline when present.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(test, derive(Deserialize))]
 pub struct IndexEntry {
-    /// On-disk schema version for this entry; lets a future format change
-    /// be detected instead of silently misparsed.
+    /// Schema version of this metadata, always 1.
     pub v: u32,
     /// Zero-based position of this line within the log file, in read order.
     pub ordinal: u64,
@@ -189,16 +191,10 @@ type StatReadHook = Box<dyn FnOnce(&Path)>;
 thread_local! {
     static BETWEEN_STAT_AND_READ: RefCell<Option<StatReadHook>> =
         const { RefCell::new(None) };
-    static SIDECAR_ACCESSES: Cell<usize> = const { Cell::new(0) };
     // Whole-log reads by `Snapshot::read`, and bytes read by `append`'s
     // bounded fast path, so tests can tell which path an append took.
     static FULL_LOG_READS: Cell<usize> = const { Cell::new(0) };
     static BOUNDED_READ_BYTES: Cell<usize> = const { Cell::new(0) };
-}
-
-#[cfg(test)]
-fn note_sidecar_access() {
-    SIDECAR_ACCESSES.with(|count| count.set(count.get() + 1));
 }
 
 #[cfg(test)]
@@ -222,16 +218,6 @@ fn set_between_stat_and_read(hook: impl FnOnce(&Path) + 'static) {
     BETWEEN_STAT_AND_READ.with(|slot| {
         *slot.borrow_mut() = Some(Box::new(hook));
     });
-}
-
-#[cfg(test)]
-fn sidecar_accesses() -> usize {
-    SIDECAR_ACCESSES.with(|count| count.get())
-}
-
-#[cfg(test)]
-fn reset_sidecar_accesses() {
-    SIDECAR_ACCESSES.with(|count| count.set(0));
 }
 
 impl LogSnapshot {
@@ -274,8 +260,7 @@ impl LogSnapshot {
         Ok(Self { key, bytes })
     }
 
-    /// Select records from the already-read bytes. Always a full scan;
-    /// never consults the sidecar index.
+    /// Select records from the already-read bytes. Always a full scan.
     pub fn records(&self, selector: Selector) -> Vec<IndexedRecord> {
         records_from_bytes(&self.bytes, selector)
     }
@@ -296,50 +281,26 @@ fn records_from_bytes(bytes: &[u8], selector: Selector) -> Vec<IndexedRecord> {
         .collect()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// What the fingerprint file holds, as one JSON object. Fingerprints written
+/// beside a `routing.log.index` carry more fields, which are ignored; a
+/// version that needs those fields cannot decode this one and rebuilds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Fingerprint {
     dev: u64,
     ino: u64,
     hash: String,
     boundary: u64,
-    // Identity of the sidecar index file itself (not the log) as of when
-    // this fingerprint was written. Lets an appender trust the index file
-    // by identity instead of re-scanning its content, while still detecting
-    // an index file tampered with or replaced out from under it (the
-    // mtime/length pair almost never survives that).
-    index_len: u64,
-    index_mtime_secs: i64,
-    index_mtime_nanos: i64,
-    // Resume point for the fast append path: the index's own entry count
-    // and last high-water seq as of this fingerprint. Carried here so an
-    // appender can resume without decoding the index file at all. Not part
-    // of this fingerprint's identity below — there is nothing independent
-    // to check them against short of a full decode, so they are trusted
-    // data once the identity fields above are confirmed unchanged.
-    count: u64,
+    // Highest `seq` up to `boundary`. Nothing short of a full scan can check
+    // it, so it is trusted once the identity fields above still match.
     high_water_seq: u64,
 }
 
-/// Invalidate caches built before complete CRLF metadata normalization.
-/// The index and fingerprint schemas stay unchanged; old fingerprints fail
-/// identity validation and force a scan before a sequence can be allocated.
+/// Invalidate caches built before complete CRLF metadata normalization:
+/// old fingerprints fail identity validation and force a scan before a
+/// sequence can be allocated.
 fn metadata_hash(sampled: &[u8]) -> String {
     format!("crlf-v2:{}", sha1_hex(sampled))
 }
-
-impl PartialEq for Fingerprint {
-    fn eq(&self, other: &Self) -> bool {
-        self.dev == other.dev
-            && self.ino == other.ino
-            && self.hash == other.hash
-            && self.boundary == other.boundary
-            && self.index_len == other.index_len
-            && self.index_mtime_secs == other.index_mtime_secs
-            && self.index_mtime_nanos == other.index_mtime_nanos
-    }
-}
-
-impl Eq for Fingerprint {}
 
 struct Snapshot {
     bytes: Vec<u8>,
@@ -364,25 +325,15 @@ impl Snapshot {
         })
     }
 
-    fn fingerprint(
-        &self,
-        boundary: usize,
-        index: IndexStat,
-        count: u64,
-        high_water_seq: u64,
-    ) -> Fingerprint {
-        let bytes = &self.bytes[..boundary];
+    fn fingerprint(&self, high_water_seq: u64) -> Fingerprint {
+        let bytes = &self.bytes;
         let mut sampled = bytes[..bytes.len().min(4096)].to_vec();
         sampled.extend_from_slice(&bytes[bytes.len().saturating_sub(4096)..]);
         Fingerprint {
             dev: self.dev,
             ino: self.ino,
             hash: metadata_hash(&sampled),
-            boundary: boundary as u64,
-            index_len: index.len,
-            index_mtime_secs: index.mtime_secs,
-            index_mtime_nanos: index.mtime_nanos,
-            count,
+            boundary: bytes.len() as u64,
             high_water_seq,
         }
     }
@@ -434,22 +385,16 @@ impl BoundedView {
     /// The same check `append` made against a full snapshot: the old
     /// boundary still lies inside the file, ends a line, and the old
     /// fingerprint still matches the log up to it.
-    fn extends(&self, boundary: usize, index: IndexStat, old: &Fingerprint) -> bool {
+    fn extends(&self, boundary: usize, old: &Fingerprint) -> bool {
         boundary <= self.len()
             && (self.start == 0 || self.head.len() == 4096)
             && (boundary == 0 || self.window[boundary - 1 - self.start] == b'\n')
-            && *old == self.fingerprint(boundary, index, old.count, old.high_water_seq)
+            && *old == self.fingerprint(boundary, old.high_water_seq)
     }
 
     /// `Snapshot::fingerprint` over the same log, for a `boundary` between
     /// the old boundary `read` was given and `len`.
-    fn fingerprint(
-        &self,
-        boundary: usize,
-        index: IndexStat,
-        count: u64,
-        high_water_seq: u64,
-    ) -> Fingerprint {
+    fn fingerprint(&self, boundary: usize, high_water_seq: u64) -> Fingerprint {
         let head = if self.start == 0 {
             &self.window[..boundary.min(4096)]
         } else {
@@ -463,10 +408,6 @@ impl BoundedView {
             ino: self.ino,
             hash: metadata_hash(&sampled),
             boundary: boundary as u64,
-            index_len: index.len,
-            index_mtime_secs: index.mtime_secs,
-            index_mtime_nanos: index.mtime_nanos,
-            count,
             high_water_seq,
         }
     }
@@ -486,37 +427,15 @@ fn read_from(file: &mut File, offset: u64, limit: Option<u64>) -> io::Result<Vec
     Ok(bytes)
 }
 
-/// Identity of the on-disk sidecar index file right now: its size and
-/// modification time. Cheap (one `stat`) compared to re-decoding or
-/// re-scanning its content to check it hasn't changed since it was trusted.
-#[derive(Debug, Clone, Copy)]
-struct IndexStat {
-    len: u64,
-    mtime_secs: i64,
-    mtime_nanos: i64,
-}
-
-impl IndexStat {
-    fn read(log_path: &Path) -> io::Result<Self> {
-        #[cfg(test)]
-        note_sidecar_access();
-        let meta = fs::metadata(index_path(log_path))?;
-        Ok(Self {
-            len: meta.len(),
-            mtime_secs: meta.mtime(),
-            mtime_nanos: meta.mtime_nsec(),
-        })
-    }
-}
-
-/// Path of the sidecar index file for `log_path` (`<log>.index`).
+/// Path of the index file earlier versions wrote beside `log_path`
+/// (`<log>.index`). Only the hub mail migration still moves one.
 pub fn index_path(log_path: &Path) -> PathBuf {
     let mut name = log_path.as_os_str().to_os_string();
     name.push(".index");
     name.into()
 }
 
-/// Path of the fingerprint file guarding `log_path`'s index (`<log>.index.fp`).
+/// Path of `log_path`'s fingerprint file (`<log>.index.fp`).
 pub fn fingerprint_path(log_path: &Path) -> PathBuf {
     let mut name = index_path(log_path).into_os_string();
     name.push(".fp");
@@ -602,30 +521,13 @@ fn metadata(bytes: &[u8], ordinal: u64, offset: u64, previous: u64) -> IndexEntr
 }
 
 fn scan(bytes: &[u8]) -> Vec<IndexEntry> {
-    scan_from(bytes, 0, 0, 0, 0)
-}
-
-/// Like `scan`, but only decodes `bytes[start..]`, threading `ordinal`/
-/// `offset`/`high_water` onward from the values they would already hold at
-/// `start` in a full scan. Lets a caller that already trusts everything
-/// before `start` extend an index without re-decoding it.
-fn scan_from(
-    bytes: &[u8],
-    start: usize,
-    ordinal_start: u64,
-    offset_start: u64,
-    high_water_start: u64,
-) -> Vec<IndexEntry> {
     let mut entries = Vec::new();
-    let mut offset = offset_start;
-    let mut high_water = high_water_start;
+    let mut offset = 0;
+    let mut high_water = 0;
     // high_water threads across lines so each entry's high_water_seq covers
     // every line scanned so far, not just its own seq.
-    for (index, line) in bytes[start..]
-        .split_inclusive(|byte| *byte == b'\n')
-        .enumerate()
-    {
-        let entry = metadata(line, ordinal_start + index as u64, offset, high_water);
+    for (index, line) in bytes.split_inclusive(|byte| *byte == b'\n').enumerate() {
+        let entry = metadata(line, index as u64, offset, high_water);
         offset += entry.length;
         high_water = entry.high_water_seq;
         entries.push(entry);
@@ -633,58 +535,28 @@ fn scan_from(
     entries
 }
 
-fn decode(bytes: &[u8]) -> Option<Vec<IndexEntry>> {
-    if !bytes.is_empty() && !bytes.ends_with(b"\n") {
-        return None;
-    }
+/// The highest `seq` in `bytes`, whole log lines, or `previous` when none
+/// is higher: what `scan` would reach there without keeping the entries.
+fn high_water_from(bytes: &[u8], previous: u64) -> u64 {
     bytes
         .split_inclusive(|byte| *byte == b'\n')
-        .map(|line| serde_json::from_slice(line).ok())
-        .collect()
-}
-
-/// Validate *all* metadata against the ledger, not just offsets or a sampled
-/// fingerprint. A tampered event/task/seq must never change what a selector sees.
-fn trusted_entries(log_path: &Path, snapshot: &Snapshot) -> Option<Vec<IndexEntry>> {
-    let fingerprint: Fingerprint =
-        serde_json::from_slice(&fs::read(fingerprint_path(log_path)).ok()?).ok()?;
-    let index_stat = IndexStat::read(log_path).ok()?;
-    if fingerprint.boundary != snapshot.bytes.len() as u64
-        || fingerprint
-            != snapshot.fingerprint(
-                snapshot.bytes.len(),
-                index_stat,
-                fingerprint.count,
-                fingerprint.high_water_seq,
-            )
-    {
-        return None;
-    }
-    #[cfg(test)]
-    note_sidecar_access();
-    let entries = decode(&fs::read(index_path(log_path)).ok()?)?;
-    (entries == scan(&snapshot.bytes)).then_some(entries)
+        .fold(previous, |high_water, line| {
+            metadata(line, 0, 0, high_water).high_water_seq
+        })
 }
 
 /// Cheap, validated high-water seq: trusts the fingerprint's cached
 /// `high_water_seq` once the log's current length, identity, and sampled
-/// bytes still match what the fingerprint recorded — the same identity
-/// check `trusted_entries` performs, but without reading the index file's
-/// content or the log's full bytes into memory. Costs a handful of small
+/// bytes still match what the fingerprint recorded. Costs a handful of small
 /// reads regardless of log size. Returns `None` whenever that trust can't
-/// be established (missing/corrupt fingerprint, no index file, or a log
-/// that no longer matches), so the caller must fall back to a full read.
+/// be established (missing/corrupt fingerprint, or a log that no longer
+/// matches), so the caller must fall back to a full read.
 pub fn high_water_seq(log_path: &Path) -> io::Result<Option<u64>> {
     let fingerprint: Fingerprint = match fs::read(fingerprint_path(log_path)) {
         Ok(bytes) => match serde_json::from_slice(&bytes) {
             Ok(fingerprint) => fingerprint,
             Err(_) => return Ok(None),
         },
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    let index_stat = match IndexStat::read(log_path) {
-        Ok(stat) => stat,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
@@ -715,10 +587,6 @@ pub fn high_water_seq(log_path: &Path) -> io::Result<Option<u64>> {
         ino: meta.ino(),
         hash: metadata_hash(&sampled),
         boundary: fingerprint.boundary,
-        index_len: index_stat.len,
-        index_mtime_secs: index_stat.mtime_secs,
-        index_mtime_nanos: index_stat.mtime_nanos,
-        count: fingerprint.count,
         high_water_seq: fingerprint.high_water_seq,
     };
     Ok((candidate == fingerprint).then_some(fingerprint.high_water_seq))
@@ -726,167 +594,30 @@ pub fn high_water_seq(log_path: &Path) -> io::Result<Option<u64>> {
 
 /// Read-only: always a full scan of the log bytes. A missing log is an
 /// empty vec. Rendering can call this without creating any files in the
-/// project. The sidecar index is not consulted; see [`read_index`].
+/// project.
 pub fn records(log_path: &Path, selector: Selector) -> io::Result<Vec<IndexedRecord>> {
     Ok(LogSnapshot::read(log_path)?.records(selector))
 }
 
-/// Returns None for an untrusted sidecar; log I/O failures remain errors.
-pub fn read_index(log_path: &Path) -> io::Result<Option<Vec<IndexEntry>>> {
-    match Snapshot::read(log_path) {
-        Ok(snapshot) => Ok(trusted_entries(log_path, &snapshot)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
+fn write_fingerprint(log_path: &Path, fingerprint: &Fingerprint) -> io::Result<()> {
+    let mut bytes = serde_json::to_vec(fingerprint).map_err(io::Error::other)?;
+    bytes.push(b'\n');
+    write_atomic(&fingerprint_path(log_path), &bytes)
 }
 
-/// Serialize `value` as one compact JSON line onto the end of `out`. Same
-/// bytes as `serde_json::to_vec` plus a newline, without a temporary
-/// buffer per value.
-fn write_json_line(out: &mut Vec<u8>, value: &impl Serialize) -> io::Result<()> {
-    serde_json::to_writer(&mut *out, value).map_err(io::Error::other)?;
-    out.push(b'\n');
-    Ok(())
-}
-
-fn json_bytes(value: &impl Serialize) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    write_json_line(&mut bytes, value)?;
-    Ok(bytes)
-}
-
-/// Bytes of the literal parts of one entry line: every key, its quotes,
-/// colon and comma, the braces, the three string values' quotes, and the
-/// newline. Everything else in the line is a number, `null`, a boolean, or
-/// string contents.
-const ENTRY_LINE_FIXED: usize = r#"{"v":,"ordinal":,"offset":,"length":,"high_water_seq":,"event":"","task":"","item":"","seq":,"versioned":,"invalid_utf8":}"#.len() + 1;
-
-/// Decimal digits in `value`, as `u64`'s `Display` and serde_json print it.
-fn decimal_len(value: u64) -> usize {
-    value.checked_ilog10().map_or(1, |log| log as usize + 1)
-}
-
-/// Length of the line `write_entry_line` writes for `entry`: exact unless a
-/// string field needs JSON escaping, in which case it is a lower bound.
-/// Lets `write_index` size its buffer once instead of regrowing it.
-fn entry_line_len(entry: &IndexEntry) -> usize {
-    let flag = |value: bool| -> usize {
-        if value {
-            4
-        } else {
-            5
-        }
-    };
-    ENTRY_LINE_FIXED
-        + decimal_len(u64::from(entry.v))
-        + decimal_len(entry.ordinal)
-        + decimal_len(entry.offset)
-        + decimal_len(entry.length)
-        + decimal_len(entry.high_water_seq)
-        + entry.event.len()
-        + entry.task.len()
-        + entry.item.len()
-        + entry.seq.map_or("null".len(), decimal_len)
-        + flag(entry.versioned)
-        + flag(entry.invalid_utf8)
-}
-
-fn push_u64(out: &mut Vec<u8>, mut value: u64) {
-    let mut digits = [0u8; 20];
-    let mut start = digits.len();
-    loop {
-        start -= 1;
-        digits[start] = b'0' + (value % 10) as u8;
-        value /= 10;
-        if value == 0 {
-            break;
-        }
-    }
-    out.extend_from_slice(&digits[start..]);
-}
-
-fn push_bool(out: &mut Vec<u8>, value: bool) {
-    let text: &[u8] = if value { b"true" } else { b"false" };
-    out.extend_from_slice(text);
-}
-
-/// One [`IndexEntry`] as a compact JSON line onto the end of `out`: the
-/// same bytes `write_json_line` writes through the derived `Serialize`
-/// (field order, `null` for a missing `seq`), without the serializer's
-/// per-field key handling. String values still go through serde_json, so
-/// their escaping is serde_json's own. Rebuild writes one per log line;
-/// the golden index fixture pins the format.
-fn write_entry_line(out: &mut Vec<u8>, entry: &IndexEntry) -> io::Result<()> {
-    out.extend_from_slice(br#"{"v":"#);
-    push_u64(out, u64::from(entry.v));
-    out.extend_from_slice(br#","ordinal":"#);
-    push_u64(out, entry.ordinal);
-    out.extend_from_slice(br#","offset":"#);
-    push_u64(out, entry.offset);
-    out.extend_from_slice(br#","length":"#);
-    push_u64(out, entry.length);
-    out.extend_from_slice(br#","high_water_seq":"#);
-    push_u64(out, entry.high_water_seq);
-    out.extend_from_slice(br#","event":"#);
-    serde_json::to_writer(&mut *out, &entry.event).map_err(io::Error::other)?;
-    out.extend_from_slice(br#","task":"#);
-    serde_json::to_writer(&mut *out, &entry.task).map_err(io::Error::other)?;
-    out.extend_from_slice(br#","item":"#);
-    serde_json::to_writer(&mut *out, &entry.item).map_err(io::Error::other)?;
-    out.extend_from_slice(br#","seq":"#);
-    match entry.seq {
-        Some(seq) => push_u64(out, seq),
-        None => out.extend_from_slice(b"null"),
-    }
-    out.extend_from_slice(br#","versioned":"#);
-    push_bool(out, entry.versioned);
-    out.extend_from_slice(br#","invalid_utf8":"#);
-    push_bool(out, entry.invalid_utf8);
-    out.extend_from_slice(b"}\n");
-    Ok(())
-}
-
-/// Every entry as index-file bytes, in one buffer sized up front.
-fn index_bytes(entries: &[IndexEntry]) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::with_capacity(entries.iter().map(entry_line_len).sum());
-    for entry in entries {
-        write_entry_line(&mut bytes, entry)?;
-    }
-    Ok(bytes)
-}
-
-fn write_index(log_path: &Path, snapshot: &Snapshot, entries: &[IndexEntry]) -> io::Result<()> {
-    let bytes = index_bytes(entries)?;
-    // Write the index before the fingerprint: a crash between the two
-    // writes leaves a fingerprint that no longer matches the new index, so
-    // the next reader safely falls back to a full scan instead of trusting
-    // a half-updated cache.
-    write_atomic(&index_path(log_path), &bytes)?;
-    let index_stat = IndexStat::read(log_path)?;
-    let count = entries.len() as u64;
-    let high_water_seq = entries.last().map_or(0, |entry| entry.high_water_seq);
-    write_atomic(
-        &fingerprint_path(log_path),
-        &json_bytes(&snapshot.fingerprint(
-            snapshot.bytes.len(),
-            index_stat,
-            count,
-            high_water_seq,
-        ))?,
-    )
-}
-
-/// Caller must hold the routing-log project lock. Never rewrites the ledger.
+/// Rewrite the fingerprint from a full scan, and return that scan. Caller
+/// must hold the routing-log project lock. Never rewrites the ledger.
 pub fn rebuild(log_path: &Path) -> io::Result<Vec<IndexEntry>> {
     let snapshot = Snapshot::read(log_path)?;
     let entries = scan(&snapshot.bytes);
-    write_index(log_path, &snapshot, &entries)?;
+    let high_water_seq = entries.last().map_or(0, |entry| entry.high_water_seq);
+    write_fingerprint(log_path, &snapshot.fingerprint(high_water_seq))?;
     Ok(entries)
 }
 
 /// Drop the fingerprint when it records a boundary past the log's current
 /// EOF so readers take the existing rebuild/fallback path instead of
-/// trusting a cache that points past the file. No-op when the sidecar is
+/// trusting a cache that points past the file. No-op when the file is
 /// missing, unreadable, or still inside the file.
 pub(crate) fn invalidate_if_past_eof(log_path: &Path) -> io::Result<()> {
     let meta = match fs::metadata(log_path) {
@@ -909,8 +640,9 @@ pub(crate) fn invalidate_if_past_eof(log_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Update after a durable append, under the same project lock. A missing index,
-/// wrong boundary, rotation, truncation, or changed metadata rebuilds the cache.
+/// Update the fingerprint after a durable append, under the same project
+/// lock. A missing fingerprint, wrong boundary, rotation, truncation, or
+/// changed sample rebuilds it.
 ///
 /// The fast path never reads the whole log: it reads the fingerprint's
 /// head sample and the bytes from the old tail sample to EOF (see
@@ -925,65 +657,30 @@ pub fn append(log_path: &Path, append_offset: u64) -> io::Result<()> {
     let old_fingerprint = fs::read(fingerprint_path(log_path))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Fingerprint>(&bytes).ok());
-    let index_stat = IndexStat::read(log_path).ok();
-    // Only trust the existing index as a prefix of the new one if: there is
-    // an old fingerprint, the old boundary still lies inside the file, falls
-    // exactly on a line end (not mid-line), the old fingerprint still
-    // matches the log up to that boundary (no rewrite/rotation/truncation of
-    // the prefix since it was last validated), and the index file's own
-    // identity still matches what that fingerprint recorded (nobody
-    // replaced or edited the sidecar itself since). If any of that fails,
-    // something other than a clean append happened, so a full rebuild is
-    // required instead of a cheap append. Trusting identity for the
-    // unchanged prefix instead of re-decoding and re-scanning the index and
-    // the log keeps the check — and the index file read itself — bounded by
-    // the new bytes rather than the whole file. Every check runs on the
-    // bytes actually read, never on the `fstat` length, so a log that grew
-    // between the stat and the read is indexed up to what was read, just
-    // as a full read would have.
+    // Only trust the old high-water seq for the prefix of the new log if:
+    // there is an old fingerprint, the old boundary still lies inside the
+    // file and falls exactly on a line end (not mid-line), and the old
+    // fingerprint still matches the log up to that boundary (no
+    // rewrite/rotation/truncation of the prefix since it was last
+    // validated). If any of that fails, something other than a clean append
+    // happened, so a full rebuild is required instead. Every check runs on
+    // the bytes actually read, never on the `fstat` length, so a log that
+    // grew between the stat and the read is covered up to what was read,
+    // just as a full read would have.
     let boundary = usize::try_from(append_offset).ok();
-    let view = match boundary.zip(index_stat).zip(old_fingerprint.as_ref()) {
-        Some(((boundary, index_stat), old_fingerprint)) => {
-            let view = BoundedView::read(&mut file, &meta, boundary)?;
-            view.extends(boundary, index_stat, old_fingerprint)
-                .then_some(view)
+    if let Some((boundary, old)) = boundary.zip(old_fingerprint) {
+        let view = BoundedView::read(&mut file, &meta, boundary)?;
+        if view.extends(boundary, &old) {
+            let appended = &view.window[boundary - view.start..];
+            let high_water_seq = high_water_from(appended, old.high_water_seq);
+            return write_fingerprint(log_path, &view.fingerprint(view.len(), high_water_seq));
         }
-        None => None,
-    };
-    let Some(view) = view else {
-        let snapshot = Snapshot::read(log_path)?;
-        let entries = scan(&snapshot.bytes);
-        return write_index(log_path, &snapshot, &entries);
-    };
-    let boundary = boundary.expect("validated above");
-    let old_fingerprint = old_fingerprint.expect("validated above");
-    let new_entries = scan_from(
-        &view.window,
-        boundary - view.start,
-        old_fingerprint.count,
-        boundary as u64,
-        old_fingerprint.high_water_seq,
-    );
-    // Fast path: append only the new entries to the index file (opened for
-    // append, not rewritten, and never read back), sync durably, then
-    // update the fingerprint to cover the whole file.
-    let bytes = index_bytes(&new_entries)?;
-    let mut file = crate::log::private_file(&index_path(log_path), true)?;
-    file.write_all(&bytes)?;
-    file.sync_all()?;
-    let index_stat = IndexStat::read(log_path)?;
-    let count = old_fingerprint.count + new_entries.len() as u64;
-    let high_water_seq = new_entries
-        .last()
-        .map_or(old_fingerprint.high_water_seq, |entry| entry.high_water_seq);
-    write_atomic(
-        &fingerprint_path(log_path),
-        &json_bytes(&view.fingerprint(view.len(), index_stat, count, high_water_seq))?,
-    )
+    }
+    rebuild(log_path).map(drop)
 }
 
 // SHA-1 is a compatibility fingerprint, not an authentication primitive.
-// Keep the Python sidecar's hash format without expanding this lane's manifest.
+// Keep the Python sidecar's hash without expanding this lane's manifest.
 fn sha1_hex(bytes: &[u8]) -> String {
     let mut padded = bytes.to_vec();
     padded.push(0x80);
@@ -1108,31 +805,45 @@ mod tests {
         assert!("misspelled".parse::<Selector>().is_err());
     }
 
+    /// Finding A19: an index file left by an earlier version is never read,
+    /// changed or removed, and the fingerprint written beside it still
+    /// serves the next append.
     #[test]
-    fn tampered_index_metadata_falls_back_to_log_then_rebuilds() {
+    fn an_index_and_fingerprint_from_an_earlier_version_are_tolerated() {
         let project = TempProject::new();
         let log = project.log();
-        log.append_versioned(WHEN, "update", &[("task", "20261102-fixer-aaaaaa")])
-            .unwrap();
-        let good = read_index(log.path()).unwrap().unwrap();
-        for mutate in 0..7 {
-            let mut bad = good.clone();
-            match mutate {
-                0 => bad[0].event = "backlog".into(),
-                1 => bad[0].task = "other-task".into(),
-                2 => bad[0].seq = Some(99),
-                3 => bad[0].high_water_seq = 99,
-                4 => bad[0].offset = u64::MAX,
-                5 => bad[0].ordinal = 100,
-                _ => bad[0].versioned = false,
-            }
-            fs::write(index_path(log.path()), json_bytes(&bad[0]).unwrap()).unwrap();
-            assert!(read_index(log.path()).unwrap().is_none());
-            assert_eq!(records(log.path(), Selector::Updates).unwrap().len(), 1);
-            assert!(records(log.path(), Selector::Backlog).unwrap().is_empty());
+        let guard = log.lock().unwrap();
+        guard.append_versioned(WHEN, "update", &[]).unwrap();
+        assert!(!index_path(log.path()).exists());
+        let current: serde_json::Value =
+            serde_json::from_slice(&fs::read(fingerprint_path(log.path())).unwrap()).unwrap();
+        let keys: Vec<_> = current.as_object().unwrap().keys().cloned().collect();
+        assert_eq!(keys, ["boundary", "dev", "hash", "high_water_seq", "ino"]);
+
+        let mut earlier = current;
+        for field in [
+            "index_len",
+            "index_mtime_secs",
+            "index_mtime_nanos",
+            "count",
+        ] {
+            earlier[field] = 1.into();
         }
-        log.append_versioned(WHEN, "message", &[]).unwrap();
-        assert_eq!(read_index(log.path()).unwrap().unwrap().len(), 2);
+        for index in [b"not json\n".as_slice(), b"{}\n", b""] {
+            fs::write(index_path(log.path()), index).unwrap();
+            fs::write(fingerprint_path(log.path()), earlier.to_string()).unwrap();
+            assert_eq!(high_water_seq(log.path()).unwrap(), Some(1));
+            assert_eq!(records(log.path(), Selector::All).unwrap().len(), 1);
+            assert_eq!(fs::read(index_path(log.path())).unwrap(), index);
+        }
+
+        let boundary = fs::metadata(log.path()).unwrap().len();
+        let next = encode_versioned(WHEN, 2, "update", &[]).unwrap();
+        append_bytes(log.path(), format!("{next}\n").as_bytes());
+        assert_eq!(append_via(log.path(), boundary), AppendPath::Bounded);
+        assert_matches_rebuild(log.path(), "earlier fingerprint");
+        assert_eq!(high_water_seq(log.path()).unwrap(), Some(2));
+        assert_eq!(fs::read(index_path(log.path())).unwrap(), b"");
     }
 
     #[test]
@@ -1144,7 +855,7 @@ mod tests {
         let new = old.replace("old-task", "new-task");
         guard.append(old.trim_end_matches('\n')).unwrap();
         fs::write(log.path(), &new).unwrap();
-        assert!(read_index(log.path()).unwrap().is_none());
+        assert!(high_water_seq(log.path()).unwrap().is_none());
         assert_eq!(
             records(log.path(), Selector::Tasks).unwrap()[0]
                 .parse()
@@ -1157,19 +868,19 @@ mod tests {
         fs::write(&replacement, &new).unwrap();
         fs::rename(replacement, log.path()).unwrap();
         assert!(
-            read_index(log.path()).unwrap().is_none(),
+            high_water_seq(log.path()).unwrap().is_none(),
             "rotation changes inode even for equal bytes"
         );
         rebuild(log.path()).unwrap();
         fs::write(log.path(), b"").unwrap();
-        assert!(read_index(log.path()).unwrap().is_none());
+        assert!(high_water_seq(log.path()).unwrap().is_none());
         assert!(records(log.path(), Selector::All).unwrap().is_empty());
         rebuild(log.path()).unwrap();
         let mut file = OpenOptions::new().append(true).open(log.path()).unwrap();
         file.write_all(old.as_bytes()).unwrap();
-        assert!(read_index(log.path()).unwrap().is_none());
+        assert!(high_water_seq(log.path()).unwrap().is_none());
         append(log.path(), 0).unwrap();
-        assert_eq!(read_index(log.path()).unwrap().unwrap().len(), 1);
+        assert_eq!(high_water_seq(log.path()).unwrap(), Some(0));
     }
 
     #[test]
@@ -1185,10 +896,8 @@ mod tests {
         drop(guard);
         // What the fast path actually left on disk, versus an independent
         // full rebuild from scratch — not the rebuild compared to itself.
-        let incremental = read_index(log.path()).unwrap().unwrap();
-        let rebuilt = rebuild(log.path()).unwrap();
-        assert_eq!(incremental, rebuilt);
-        assert_eq!(incremental.len(), 60);
+        assert_eq!(high_water_seq(log.path()).unwrap(), Some(60));
+        assert_matches_rebuild(log.path(), "60 appends");
     }
 
     #[test]
@@ -1212,7 +921,10 @@ mod tests {
         fs::write(log.path(), &bytes[..bytes.len() - 3]).unwrap();
         append(log.path(), full_len).unwrap();
         let expected = scan(&fs::read(log.path()).unwrap());
-        assert_eq!(read_index(log.path()).unwrap().unwrap(), expected);
+        assert_eq!(
+            high_water_seq(log.path()).unwrap(),
+            Some(expected.last().unwrap().high_water_seq)
+        );
     }
 
     #[test]
@@ -1241,7 +953,7 @@ mod tests {
     }
 
     #[test]
-    fn high_water_seq_matches_full_scan_across_appends_a_torn_tail_and_deleted_index() {
+    fn high_water_seq_matches_full_scan_across_appends_a_torn_tail_and_deleted_fingerprint() {
         let project = TempProject::new();
         let log = project.log();
         let guard = log.lock().unwrap();
@@ -1264,8 +976,7 @@ mod tests {
 
         // Torn tail: the cached fingerprint's boundary no longer matches the
         // log's current length, so the cheap read must refuse to answer —
-        // never guess from a prefix it can no longer trust — exactly like
-        // `trusted_entries`' full-scan fallback does for the same log.
+        // never guess from a prefix it can no longer trust.
         let full_len = fs::metadata(log.path()).unwrap().len();
         let bytes = fs::read(log.path()).unwrap();
         fs::write(log.path(), &bytes[..bytes.len() - 3]).unwrap();
@@ -1280,15 +991,14 @@ mod tests {
             Some(full_scan_high_water(log.path()))
         );
 
-        // Deleted sidecar: no fingerprint to trust at all.
-        fs::remove_file(index_path(log.path())).unwrap();
+        // No fingerprint to trust at all.
         fs::remove_file(fingerprint_path(log.path())).unwrap();
         assert_eq!(high_water_seq(log.path()).unwrap(), None);
         assert_eq!(full_scan_high_water(log.path()), after_tear);
     }
 
     #[test]
-    fn middle_edit_outside_fingerprint_samples_is_still_detected() {
+    fn middle_edit_outside_fingerprint_samples_is_still_read() {
         let project = TempProject::new();
         let log = project.log();
         let _guard = log.lock().unwrap();
@@ -1298,7 +1008,6 @@ mod tests {
         fs::write(log.path(), &bytes).unwrap();
         rebuild(log.path()).unwrap();
         fs::write(log.path(), bytes.replace("task=old", "task=new")).unwrap();
-        assert!(read_index(log.path()).unwrap().is_none());
         assert_eq!(
             records(log.path(), Selector::Tasks).unwrap()[0].entry.task,
             "new"
@@ -1483,41 +1192,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn records_does_not_open_the_sidecar_index() {
-        let project = TempProject::new();
-        let log = project.log();
-        log.append_versioned(WHEN, "update", &[("task", "20261102-fixer-aaaaaa")])
-            .unwrap();
-        let expected = records(log.path(), Selector::All).unwrap();
-        assert!(!expected.is_empty());
-
-        reset_sidecar_accesses();
-        fs::remove_file(index_path(log.path())).unwrap();
-        assert_eq!(records(log.path(), Selector::All).unwrap(), expected);
-        assert_eq!(sidecar_accesses(), 0);
-
-        rebuild(log.path()).unwrap();
-        fs::write(index_path(log.path()), b"not json\n").unwrap();
-        reset_sidecar_accesses();
-        assert_eq!(records(log.path(), Selector::All).unwrap(), expected);
-        assert_eq!(sidecar_accesses(), 0);
-
-        reset_sidecar_accesses();
-        assert!(
-            read_index(log.path()).unwrap().is_none(),
-            "read_index must still consult a corrupt sidecar"
-        );
-        assert!(
-            sidecar_accesses() > 0,
-            "read_index must keep opening the sidecar"
-        );
-    }
-
-    /// The index `rebuild` writes for [`mixed_fixture_log`]. Computed
-    /// independently of this crate, from the field rules `metadata` had
-    /// before card 20261219-b-997c5c, so it pins the format rather than
-    /// whatever the current code happens to emit.
+    /// The entries of [`mixed_fixture_log`], one JSON object per line.
+    /// Computed independently of this crate, from the field rules `metadata`
+    /// had before card 20261219-b-997c5c, so it pins those rules rather than
+    /// whatever the current code happens to derive.
     const MIXED_INDEX_GOLDEN: &[u8] = include_bytes!("../tests/fixtures/index/mixed.index.jsonl");
 
     /// Normal legacy and versioned lines, unknown and duplicated fields,
@@ -1624,24 +1302,15 @@ mod tests {
         let future = format!("{WHEN}\tv=2\tevent=update\tseq=5000\r\n");
         fs::write(log.path(), &future).unwrap();
         let snapshot = Snapshot::read(log.path()).unwrap();
-        // Reproduce the old parser's entry and its matching old fingerprint.
-        let mut entries = scan(&snapshot.bytes);
-        entries[0].seq = None;
-        entries[0].high_water_seq = 0;
-        write_index(log.path(), &snapshot, &entries).unwrap();
-        let mut fingerprint = read_fingerprint(log.path());
+        // Reproduce the fingerprint of the old parser, which missed the seq.
+        let mut fingerprint = snapshot.fingerprint(0);
         let bytes = &snapshot.bytes;
         let mut sampled = bytes[..bytes.len().min(4096)].to_vec();
         sampled.extend_from_slice(&bytes[bytes.len().saturating_sub(4096)..]);
         fingerprint.hash = sha1_hex(&sampled);
-        fs::write(
-            fingerprint_path(log.path()),
-            json_bytes(&fingerprint).unwrap(),
-        )
-        .unwrap();
+        write_fingerprint(log.path(), &fingerprint).unwrap();
 
         assert_eq!(high_water_seq(log.path()).unwrap(), None);
-        assert_eq!(read_index(log.path()).unwrap(), None);
         assert_eq!(
             guard.append_versioned(WHEN, "update", &[]).unwrap().seq,
             Some(5001)
@@ -1653,58 +1322,26 @@ mod tests {
     }
 
     #[test]
-    fn rebuild_writes_the_golden_index_for_a_mixed_log() {
+    fn scan_of_the_mixed_log_matches_the_golden_entries() {
         let project = TempProject::new();
         let log = project.log();
         let _guard = log.lock().unwrap();
-        let bytes = mixed_fixture_log();
-        fs::write(log.path(), &bytes).unwrap();
-        let entries = rebuild(log.path()).unwrap();
-        let written = fs::read(index_path(log.path())).unwrap();
-        assert_eq!(
-            String::from_utf8_lossy(&written),
-            String::from_utf8_lossy(MIXED_INDEX_GOLDEN)
-        );
-        assert_eq!(written, MIXED_INDEX_GOLDEN);
-        assert_eq!(decode(MIXED_INDEX_GOLDEN), Some(entries.clone()));
-        assert_eq!(read_index(log.path()).unwrap(), Some(entries.clone()));
+        fs::write(log.path(), mixed_fixture_log()).unwrap();
+        let golden: Vec<IndexEntry> = MIXED_INDEX_GOLDEN
+            .split_inclusive(|byte| *byte == b'\n')
+            .map(|line| serde_json::from_slice(line).unwrap())
+            .collect();
+        assert_eq!(rebuild(log.path()).unwrap(), golden);
         let all = records(log.path(), Selector::All).unwrap();
         assert_eq!(
             all.iter()
                 .map(|record| record.entry.clone())
                 .collect::<Vec<_>>(),
-            entries
+            golden
         );
         assert_eq!(
             all.last().unwrap().bytes,
             format!("{WHEN}\tv=1\tseq=40\tevent=message\tbody=\"torn").into_bytes()
-        );
-    }
-
-    #[test]
-    fn incremental_append_over_the_mixed_log_writes_the_golden_index() {
-        let project = TempProject::new();
-        let log = project.log();
-        let _guard = log.lock().unwrap();
-        let bytes = mixed_fixture_log();
-        // A complete-line prefix ending after the CRLF line (ordinal 9).
-        let boundary = 790;
-        assert_eq!(&bytes[boundary - 2..boundary], b"\r\n");
-        fs::write(log.path(), &bytes[..boundary]).unwrap();
-        rebuild(log.path()).unwrap();
-        let index_inode = fs::metadata(index_path(log.path())).unwrap().ino();
-        let mut file = OpenOptions::new().append(true).open(log.path()).unwrap();
-        file.write_all(&bytes[boundary..]).unwrap();
-        drop(file);
-        assert_eq!(append_via(log.path(), boundary as u64), AppendPath::Bounded);
-        assert_eq!(
-            fs::metadata(index_path(log.path())).unwrap().ino(),
-            index_inode,
-            "the fast path appends to the index in place instead of rebuilding it"
-        );
-        assert_eq!(
-            fs::read(index_path(log.path())).unwrap(),
-            MIXED_INDEX_GOLDEN
         );
     }
 
@@ -1752,126 +1389,6 @@ mod tests {
         }
     }
 
-    /// Every entry the scan derives from the conformance, mixed and edge
-    /// logs, plus hand-made entries at the edges of each field's range and
-    /// with every character serde_json escapes.
-    fn serializer_entries() -> Vec<IndexEntry> {
-        let mut logs = scenario_logs();
-        logs.push(mixed_fixture_log());
-        logs.push(b"\n\n\t\na\t=\r\n\xff\xfe".to_vec());
-        let mut entries: Vec<IndexEntry> = logs.iter().flat_map(|bytes| scan(bytes)).collect();
-        let every_ascii: String = (0u8..=0x7f).map(char::from).collect();
-        let strings = [
-            String::new(),
-            every_ascii,
-            "\"\\/\u{7f}\u{80}\u{2028}\u{2029}\u{fffd}é日本🦀".to_owned(),
-            "plain-task_20261219".to_owned(),
-        ];
-        for (i, text) in strings.iter().enumerate() {
-            for (number, seq) in [
-                (0, None),
-                (9, Some(0)),
-                (10, Some(10)),
-                (u64::MAX, Some(u64::MAX)),
-            ] {
-                entries.push(IndexEntry {
-                    v: if number == u64::MAX { u32::MAX } else { 1 },
-                    ordinal: number,
-                    offset: number / 3,
-                    length: number.saturating_add(1),
-                    high_water_seq: number / 7,
-                    event: text.clone(),
-                    task: strings[(i + 1) % strings.len()].clone(),
-                    item: strings[(i + 2) % strings.len()].clone(),
-                    seq,
-                    versioned: number.is_multiple_of(2),
-                    invalid_utf8: seq.is_none() || number == 10,
-                });
-            }
-        }
-        assert!(entries.iter().any(|entry| entry.invalid_utf8));
-        assert!(entries
-            .iter()
-            .any(|entry| entry.event.contains('\u{1b}') || entry.item.contains('\u{1b}')));
-        entries
-    }
-
-    #[test]
-    fn entry_lines_are_the_bytes_serde_json_writes() {
-        for entry in serializer_entries() {
-            let mut expected = serde_json::to_vec(&entry).unwrap();
-            expected.push(b'\n');
-            let mut line = Vec::new();
-            write_entry_line(&mut line, &entry).unwrap();
-            assert_eq!(
-                String::from_utf8_lossy(&line),
-                String::from_utf8_lossy(&expected)
-            );
-            assert_eq!(line, expected);
-            let escapes = [&entry.event, &entry.task, &entry.item]
-                .iter()
-                .any(|text| text.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\'));
-            if escapes {
-                assert!(entry_line_len(&entry) < line.len(), "{entry:?}");
-            } else {
-                assert_eq!(entry_line_len(&entry), line.len(), "{entry:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn index_bytes_match_per_entry_serde_lines_and_fill_their_reservation() {
-        let entries = serializer_entries();
-        let mut expected = Vec::new();
-        for entry in &entries {
-            write_json_line(&mut expected, entry).unwrap();
-        }
-        assert_eq!(index_bytes(&entries).unwrap(), expected);
-        assert!(index_bytes(&[]).unwrap().is_empty());
-
-        // A scale-shaped log with no escaping: one buffer, sized exactly.
-        let mut log = Vec::new();
-        for i in 0..2_000u64 {
-            log.extend_from_slice(
-                format!(
-                    "{WHEN}\tv=1\tseq={}\tevent=dispatch\ttask=t{i}\titem=\n",
-                    i + 1
-                )
-                .as_bytes(),
-            );
-        }
-        let entries = scan(&log);
-        let bytes = index_bytes(&entries).unwrap();
-        assert_eq!(bytes.capacity(), bytes.len());
-        assert_eq!(decode(&bytes), Some(entries));
-    }
-
-    #[test]
-    fn decimal_len_counts_display_digits() {
-        for value in [
-            0,
-            1,
-            9,
-            10,
-            99,
-            100,
-            999_999,
-            1_000_000,
-            u64::MAX / 10,
-            u64::MAX,
-        ] {
-            assert_eq!(decimal_len(value), value.to_string().len(), "{value}");
-            let mut out = Vec::new();
-            push_u64(&mut out, value);
-            assert_eq!(out, value.to_string().into_bytes());
-        }
-        for power in 0..20 {
-            let value = 10u64.pow(power);
-            assert_eq!(decimal_len(value), power as usize + 1);
-            assert_eq!(decimal_len(value - 1), (power as usize).max(1));
-        }
-    }
-
     /// Which path an `append` call took: the bounded fast path never calls
     /// `Snapshot::read`, and every fallback calls it exactly once.
     #[derive(Debug, PartialEq, Eq)]
@@ -1894,43 +1411,12 @@ mod tests {
         serde_json::from_slice(&fs::read(fingerprint_path(log_path)).unwrap()).unwrap()
     }
 
-    /// What `append` left on disk must be what a from-scratch `rebuild`
-    /// writes for the same log: the same index bytes, and the same
-    /// fingerprint apart from the index file's mtime, which the rebuild's
-    /// rewrite moves. `read_index` must also trust the sidecar as `append`
-    /// left it, so that fingerprint really describes the log.
+    /// The fingerprint `append` left on disk must be the one a from-scratch
+    /// `rebuild` writes for the same log.
     fn assert_matches_rebuild(log_path: &Path, case: &str) {
-        let index = fs::read(index_path(log_path)).unwrap();
-        let fingerprint = read_fingerprint(log_path);
-        assert_eq!(
-            read_index(log_path).unwrap(),
-            Some(scan(&fs::read(log_path).unwrap())),
-            "{case}: append left a sidecar that does not describe the log"
-        );
+        let appended = read_fingerprint(log_path);
         rebuild(log_path).unwrap();
-        assert_eq!(index, fs::read(index_path(log_path)).unwrap(), "{case}");
-        let rebuilt = read_fingerprint(log_path);
-        assert_eq!(
-            (
-                fingerprint.dev,
-                fingerprint.ino,
-                &fingerprint.hash,
-                fingerprint.boundary,
-                fingerprint.index_len,
-                fingerprint.count,
-                fingerprint.high_water_seq,
-            ),
-            (
-                rebuilt.dev,
-                rebuilt.ino,
-                &rebuilt.hash,
-                rebuilt.boundary,
-                rebuilt.index_len,
-                rebuilt.count,
-                rebuilt.high_water_seq,
-            ),
-            "{case}"
-        );
+        assert_eq!(appended, read_fingerprint(log_path), "{case}");
     }
 
     /// `count` legacy lines numbered from `first`, each exactly 64 bytes,
@@ -1956,8 +1442,8 @@ mod tests {
         file.write_all(bytes).unwrap();
     }
 
-    /// Write `old`, index it, then append `new` behind the index's back,
-    /// leaving the sidecar exactly as `append` would find it after a write.
+    /// Write `old`, fingerprint it, then append `new` behind its back,
+    /// leaving the file exactly as `append` would find it after a write.
     fn indexed_then_grown(log_path: &Path, old: &[u8], new: &[u8]) {
         fs::write(log_path, old).unwrap();
         rebuild(log_path).unwrap();
@@ -1993,7 +1479,7 @@ mod tests {
     }
 
     #[test]
-    fn bounded_append_from_every_line_end_of_the_mixed_log_writes_the_golden_index() {
+    fn bounded_append_from_every_line_end_of_the_mixed_log_matches_rebuild() {
         let project = TempProject::new();
         let log = project.log();
         let _guard = log.lock().unwrap();
@@ -2008,11 +1494,6 @@ mod tests {
             assert_eq!(
                 append_via(log.path(), boundary as u64),
                 AppendPath::Bounded,
-                "boundary {boundary}"
-            );
-            assert_eq!(
-                fs::read(index_path(log.path())).unwrap(),
-                MIXED_INDEX_GOLDEN,
                 "boundary {boundary}"
             );
             assert_matches_rebuild(log.path(), &format!("boundary {boundary}"));
@@ -2172,19 +1653,9 @@ mod tests {
         let old = fixed_lines(0, 200);
         let new = fixed_lines(200, 3);
         type Damage = (&'static str, fn(&Path));
-        let damages: [Damage; 4] = [
+        let damages: [Damage; 2] = [
             ("corrupt fingerprint", |log_path: &Path| {
                 fs::write(fingerprint_path(log_path), b"corrupt").unwrap();
-            }),
-            ("missing index", |log_path: &Path| {
-                fs::remove_file(index_path(log_path)).unwrap();
-            }),
-            ("edited index", |log_path: &Path| {
-                let mut file = OpenOptions::new()
-                    .append(true)
-                    .open(index_path(log_path))
-                    .unwrap();
-                file.write_all(b"{}\n").unwrap();
             }),
             ("missing fingerprint", |log_path: &Path| {
                 fs::remove_file(fingerprint_path(log_path)).unwrap();

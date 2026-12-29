@@ -11,6 +11,10 @@
 //! `runner::attention_reason` and the vendor prompt classifier. DEAD uses
 //! the connection-loss vocabulary already ported by `sweep_nudges`, checked
 //! only against the last event after input-bar chrome is removed.
+//!
+//! [`classify_lane_screen`] answers a different question for `sweep` and
+//! `workers`: whether a lane that should be running shows a working agent, a
+//! bare shell, an unfinished shell line, an unanswered prompt, or nothing.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -233,6 +237,282 @@ pub fn classify_visible_text(tail_lines: &[&str], kind: &str) -> Option<PaneClas
         return Some(PaneClass::Dialog);
     }
     None
+}
+
+/// What the pane of a lane that should be running shows. `Working` is the
+/// default for every screen no other class positively matches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaneScreen {
+    /// A working or idle agent, or a screen this module does not recognise.
+    Working,
+    /// A bare shell prompt: the agent never started, or it exited.
+    ShellPrompt,
+    /// An unfinished shell line (`quote>`, `>`): the launch line was cut.
+    Continuation,
+    /// A permission, tool-approval, trust, billing or question prompt.
+    Prompt,
+    /// Nothing at all on the screen.
+    Empty,
+}
+
+impl LaneScreen {
+    /// The class in words, for the mail to a lane's Nexus.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::Working => "a working agent",
+            Self::ShellPrompt => "a shell prompt",
+            Self::Continuation => "an unfinished shell line (quote> or >)",
+            Self::Prompt => "a permission, tool-approval or trust prompt",
+            Self::Empty => "an empty screen",
+        }
+    }
+
+    /// The `workers` STATUS label, or `None` for a working lane.
+    pub fn label(self) -> Option<&'static str> {
+        match self {
+            Self::Working => None,
+            Self::Prompt => Some("parked-on-prompt"),
+            Self::ShellPrompt | Self::Continuation | Self::Empty => Some("dead-launch"),
+        }
+    }
+}
+
+/// zsh's secondary prompt names the open construct (`quote>`, `cmdand
+/// dquote>`). Text may follow a quote prompt, since anything typed next lands
+/// inside the open quote; the other constructs must end the line.
+fn continuation_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        let state = "(?:[db]?quote|cmdsubst|mathsubst|math|heredocd?|cmdand|cmdor|pipe|errpipe\
+             |braceparam|array|subsh|cursh|for|foreach|while|until|repeat|select|if|then|elif\
+             |else|case|function|cond|always)";
+        Regex::new(&format!(r"^(?:{state} )*(?:[db]?quote>(?: .*)?|{state}>)$"))
+            .expect("static regex compiles")
+    })
+}
+
+/// A shell prompt with nothing typed after it. `%` needs a space before it in
+/// the `user@host` form, so a trailing percentage is not a prompt. A lone `❯`
+/// is left out: it is also Claude's composer.
+fn shell_prompt_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(concat!(
+            r"^(?:",
+            r"[$%#]",
+            r"|(?:ba|z|k|da)?sh(?:-[\d.]+)?[$%#]",
+            r"|(?:\([^()]*\) ?)?(?:",
+            r"\[[^\[\]]+\] ?[$%#]",
+            r"|[\w.-]+@[\w.-]+[: ](?:[^$%#]* )?[$%#]",
+            r"|[\w.-]+@[\w.-]+:[^$%#]*[$#]",
+            r"|[\w.-]+:\S+ [\w.-]+[$#]",
+            r")",
+            r"|➜\s+\S+(?:\s+git:\([^()]*\))?(?:\s+✗)?",
+            r")$",
+        ))
+        .expect("static regex compiles")
+    })
+}
+
+/// A shell prompt with a command typed after it. A lone `>` is bash's
+/// secondary prompt only below such a line, while [`typed_command_is_open`].
+fn typed_command_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(concat!(
+            r"^(?:\([^()]*\) ?)?(?:",
+            r"(?:ba|z|k|da)?sh(?:-[\d.]+)?",
+            r"|\[[^\[\]]+\] ?",
+            r"|[\w.-]+@[\w.-]+[: ][^$%#]*",
+            r"|[\w.-]+:\S+ [\w.-]+",
+            r")[$%#] \S",
+            r"|^[$%] \S",
+        ))
+        .expect("static regex compiles")
+    })
+}
+
+/// Whether the lowest typed command in `above` (bottom line first) still has
+/// a quote or heredoc open. A long launch line wraps, so every line from the
+/// command down is read, not only the one above the prompt.
+fn typed_command_is_open<'a>(above: impl Iterator<Item = &'a str>) -> bool {
+    let mut typed = Vec::new();
+    for line in above {
+        typed.push(line);
+        if typed_command_re().is_match(line) {
+            typed.reverse();
+            return quote_is_open(&typed.concat()) || heredoc_is_open(&typed);
+        }
+    }
+    false
+}
+
+fn quote_is_open(command: &str) -> bool {
+    let mut open: Option<char> = None;
+    let mut chars = command.chars();
+    while let Some(c) = chars.next() {
+        match (open, c) {
+            (Some(quote), _) if c == quote => open = None,
+            (None, '\'' | '"') => open = Some(c),
+            // A backslash is literal inside single quotes only.
+            (None | Some('"'), '\\') => {
+                chars.next();
+            }
+            _ => {}
+        }
+    }
+    open.is_some()
+}
+
+/// `typed` starts at the command's own line; bash prints `> ` before each
+/// line of the body. The body starts at the first such line below a heredoc
+/// operator, so an operator on a wrapped line is found too. Bash reads one
+/// body per operator, in order, and prompts until the last one is closed.
+fn heredoc_is_open(typed: &[&str]) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    // A here-string (`<<<`) is matched first, without a delimiter.
+    let re = RE.get_or_init(|| {
+        Regex::new(r#"<<<|<<-?\s*['"\\]?([A-Za-z_]\w*)"#).expect("static regex compiles")
+    });
+    let mut command = String::new();
+    let mut body = typed;
+    while let Some((line, rest)) = body.split_first() {
+        if line.starts_with('>') && re.captures_iter(&command).any(|c| c.get(1).is_some()) {
+            break;
+        }
+        command.push_str(line);
+        body = rest;
+    }
+    let mut body = body
+        .iter()
+        .filter_map(|line| line.strip_prefix('>'))
+        .map(str::trim);
+    let all_closed = re
+        .captures_iter(&command)
+        .filter_map(|c| c.get(1))
+        .all(|delimiter| body.any(|line| line == delimiter.as_str()));
+    !all_closed
+}
+
+/// Vendor prompts the dispatch-side classifiers do not name on their own:
+/// Claude's `Do you want to proceed?` / `make this edit` / `create` dialogs
+/// and its bypass-permissions warning, Codex's `Would you like to …?` edit,
+/// network and permission dialogs, and Grok's tool approval when its option
+/// 1 or footer differs from the one captured frame. Kept here, not in
+/// [`blocking_prompt`], because dispatch and the nudges act on that module's
+/// answers and this check must change neither.
+fn lane_prompt_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?i)(?:do you want|would you like|do you trust)[^?]{0,400}\?[\s\S]*?\b1\.\s*Yes\b",
+            r"|bypass permissions mode[\s\S]*?\bYes, I accept\b",
+            r"|\bYes, proceed\b[\s\S]*?\bNo, reject\b",
+        ))
+        .expect("static regex compiles")
+    })
+}
+
+/// Classify one read of a running lane's pane. `kind` is the seat's vendor.
+/// `herdr_working` is Herdr's own `working` state: it rules out the shell and
+/// empty classes (a redraw can leave a frame blank) and the generic menu
+/// footers, but not a recognised dialog, which Herdr can miss. Only
+/// [`blocking_prompt::dialog_region`] is searched for prompts, so a dialog
+/// quoted above an idle composer is not one.
+pub fn classify_lane_screen(text: &str, kind: &str, herdr_working: bool) -> LaneScreen {
+    let mut lines = text.lines().rev().map(str::trim).filter(|l| !l.is_empty());
+    let Some(last) = lines.next() else {
+        return if herdr_working {
+            LaneScreen::Working
+        } else {
+            LaneScreen::Empty
+        };
+    };
+    if !herdr_working {
+        // Claude and Antigravity draw a lone `>` as their composer.
+        let bash_continuation = last == ">"
+            && kind != "claude"
+            && !crate::runner::is_antigravity_kind(kind)
+            && typed_command_is_open(lines);
+        if bash_continuation || continuation_re().is_match(last) {
+            return LaneScreen::Continuation;
+        }
+        if shell_prompt_re().is_match(last) {
+            return LaneScreen::ShellPrompt;
+        }
+    }
+    let generic = match crate::runner::attention_reason_for(text, kind) {
+        Some("menu") => !herdr_working,
+        reason => reason.is_some(),
+    };
+    if generic
+        || blocking_prompt::classify_prompt(text, kind).is_some()
+        || lane_prompt_re().is_match(blocking_prompt::dialog_region(text))
+    {
+        LaneScreen::Prompt
+    } else {
+        LaneScreen::Working
+    }
+}
+
+/// Whether `task` is a running lane launched more than `after` ago: not
+/// recorded, no status file of any kind, and `started` (or `dispatch`, when
+/// the brief never landed) older than the threshold.
+pub fn lane_screen_due(
+    task: &mv_state::tasks::SweepTask,
+    after: time::Duration,
+    now: time::OffsetDateTime,
+) -> bool {
+    !task.recorded
+        && task.file_status.is_none()
+        && task.unrecognized_status.is_none()
+        && task
+            .started_at
+            .or(task.dispatched_at)
+            .is_some_and(|launched| now - launched > after)
+}
+
+/// Box borders and scrollbar cells, which carry no words.
+fn is_box_char(c: char) -> bool {
+    matches!(c, '\u{2500}'..='\u{259f}')
+}
+
+/// The last `n` lines of `text` holding more than blanks and box borders, in
+/// screen order.
+pub fn last_screen_lines(text: &str, n: usize) -> Vec<&str> {
+    let mut lines: Vec<&str> = text
+        .lines()
+        .rev()
+        .filter(|line| line.chars().any(|c| !c.is_whitespace() && !is_box_char(c)))
+        .take(n)
+        .collect();
+    lines.reverse();
+    lines
+}
+
+/// Text that stays the same while a lane sits on one screen: the class plus
+/// the whole prompt (or the last three lines), without blanks, borders or
+/// spinner cells and with each number reduced to `#`, so a re-wrap or a
+/// ticking timer is not a new screen.
+pub fn lane_screen_key(screen: LaneScreen, text: &str) -> String {
+    let body = match screen {
+        LaneScreen::Prompt => blocking_prompt::dialog_region(text).to_owned(),
+        _ => last_screen_lines(text, 3).join("\n"),
+    };
+    let mut key = format!("{}\n", screen.describe());
+    let mut in_number = false;
+    for c in body.chars() {
+        let digit = c.is_ascii_digit();
+        if digit && !in_number {
+            key.push('#');
+        }
+        in_number = digit;
+        let spinner = matches!(c, '\u{2800}'..='\u{28ff}');
+        if !digit && !spinner && !c.is_whitespace() && !is_box_char(c) {
+            key.push(c);
+        }
+    }
+    key
 }
 
 /// One routing-log task, used to attribute a live pane the way Python
@@ -1025,5 +1305,261 @@ mod tests {
             Some(PaneClass::Rate),
             "a RATE banner must not fail open when kind is empty"
         );
+    }
+
+    const CLAUDE_BASH_PROMPT: &str = "⏺ I'll run the build.\n\n\
+        ────────────────────────────────\n \
+        Bash command\n\n   cargo build --workspace\n   Build the workspace\n\n \
+        Do you want to proceed?\n ❯ 1. Yes\n   \
+        2. Yes, and don't ask again for cargo build commands\n   \
+        3. No, and tell Claude what to do differently (esc)\n";
+    const CLAUDE_TRUST_PROMPT: &str = "Quick safety check: Is this a project you created or \
+        one you trust?\n\n ❯ 1. Yes, I trust this folder\n   2. No, exit\n\n \
+        Enter to confirm · Esc to cancel\n";
+    const CLAUDE_IDLE: &str = include_str!(
+        "../../../tests/fixtures/sandbox-dialog/claude-idle-with-trust-prose-in-scrollback.txt"
+    );
+    const CODEX_EDIT_PROMPT: &str = "Would you like to make the following edits?\n\n  \
+        src/main.rs (+1 -1)\n\n› 1. Yes, proceed (y)\n  \
+        2. Yes, and don't ask again for these files (a)\n  \
+        3. No, and tell Codex what to do differently (esc)\n\n  \
+        Press enter to confirm or esc to cancel\n";
+    const CODEX_COMMAND_PROMPT: &str =
+        include_str!("../../../tests/fixtures/sandbox-dialog/codex-reviewer-loopback-approval.txt");
+    const CODEX_TRUST_PROMPT: &str =
+        include_str!("../../../tests/fixtures/sandbox-dialog/codex-directory-trust-prompt.txt");
+    const GROK_TOOL_PROMPT: &str =
+        include_str!("../../../tests/fixtures/sandbox-dialog/grok-reviewer-tool-approval.txt");
+    const GROK_TRUST_PROMPT: &str =
+        include_str!("../../../tests/fixtures/sandbox-dialog/grok-trust-directory.txt");
+
+    #[test]
+    fn each_vendor_prompt_reads_as_a_prompt_whatever_herdr_says() {
+        for (kind, text) in [
+            ("claude", CLAUDE_BASH_PROMPT),
+            ("claude", CLAUDE_TRUST_PROMPT),
+            ("codex", CODEX_EDIT_PROMPT),
+            ("codex", CODEX_COMMAND_PROMPT),
+            ("codex", CODEX_TRUST_PROMPT),
+            ("grok", GROK_TOOL_PROMPT),
+            ("grok", GROK_TRUST_PROMPT),
+        ] {
+            for herdr_working in [false, true] {
+                assert_eq!(
+                    classify_lane_screen(text, kind, herdr_working),
+                    LaneScreen::Prompt,
+                    "{kind} working={herdr_working}: {text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_bare_shell_prompt_reads_as_a_shell_unless_herdr_says_working() {
+        for prompt in [
+            "agent@host project %",
+            "agent@host:~/project$",
+            "(venv) agent@host project %",
+            "[agent@host project]$",
+            "host:project agent$",
+            "bash-5.2$",
+            "%",
+            "➜  project git:(main) ✗",
+        ] {
+            let text = format!("claude: command not found\n{prompt} \n\n");
+            assert_eq!(
+                classify_lane_screen(&text, "claude", false),
+                LaneScreen::ShellPrompt,
+                "{prompt}"
+            );
+            assert_eq!(
+                classify_lane_screen(&text, "claude", true),
+                LaneScreen::Working,
+                "{prompt}"
+            );
+        }
+        // The agent exited below an answered dialog: the shell is what counts.
+        let exited = format!("{CLAUDE_BASH_PROMPT}agent@host project % \n");
+        assert_eq!(
+            classify_lane_screen(&exited, "claude", false),
+            LaneScreen::ShellPrompt
+        );
+    }
+
+    #[test]
+    fn an_unfinished_shell_line_reads_as_a_continuation() {
+        for text in [
+            "agent@host project % 'codex' '-c' 'permissions={\nquote> ",
+            "agent@host project % cd x && \"codex\nquote> Read the brief",
+            "agent@host project % cd x && \"codex\ncmdand dquote>",
+            "agent@host:~/project$ 'codex' '-c' 'permissions={\n> ",
+            "agent@host:~/project$ 'codex' '-c'\n'permissions={ wrapped\n> ",
+            "agent@host:~/project$ cat <<'EOF'\n> one\n> ",
+        ] {
+            assert_eq!(
+                classify_lane_screen(text, "codex", false),
+                LaneScreen::Continuation,
+                "{text}"
+            );
+        }
+        // A lone `>` with no typed command above it is a composer.
+        for kind in ["claude", "antigravity"] {
+            assert_eq!(
+                classify_lane_screen("Ready\n> \n", kind, false),
+                LaneScreen::Working
+            );
+        }
+    }
+
+    #[test]
+    fn a_heredoc_on_a_wrapped_launch_line_is_tracked() {
+        for (text, expected) in [
+            (
+                "agent@host:~/project$ 'codex' 'exec'\n'-' <<EOF\n> ",
+                LaneScreen::Continuation,
+            ),
+            (
+                "agent@host:~/project$ 'codex' 'exec'\n'-' <<EOF\n> one\n> ",
+                LaneScreen::Continuation,
+            ),
+            (
+                "agent@host:~/project$ 'codex' 'exec'\n'-' <<EOF\n> one\n> EOF\nReady\n> ",
+                LaneScreen::Working,
+            ),
+            // The delimiter itself wraps.
+            (
+                "agent@host:~/project$ 'codex' 'exec' <<EO\nF\n> one\n> EOF\nReady\n> ",
+                LaneScreen::Working,
+            ),
+        ] {
+            assert_eq!(
+                classify_lane_screen(text, "codex", false),
+                expected,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_heredoc_must_close_in_order() {
+        for (text, expected) in [
+            (
+                "agent@host:~/project$ cat <<A <<B\n> one\n> A\n> ",
+                LaneScreen::Continuation,
+            ),
+            // A `B` line inside the first body closes nothing.
+            (
+                "agent@host:~/project$ cat <<A <<B\n> B\n> A\n> ",
+                LaneScreen::Continuation,
+            ),
+            // The second operator wraps.
+            (
+                "agent@host:~/project$ cat <<A\n<<B\n> one\n> A\n> ",
+                LaneScreen::Continuation,
+            ),
+            (
+                "agent@host:~/project$ cat <<A <<B\n> one\n> A\n> two\n> B\ntwo\n> ",
+                LaneScreen::Working,
+            ),
+            // A here-string has no body.
+            ("agent@host:~/project$ cat <<<A\nA\n> ", LaneScreen::Working),
+        ] {
+            assert_eq!(
+                classify_lane_screen(text, "codex", false),
+                expected,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_composer_below_the_launch_line_is_not_a_continuation() {
+        for (kind, text) in [
+            (
+                "claude",
+                "agent@host project % claude --permission-mode dontAsk\nReady\n> \n",
+            ),
+            // Claude's `>` is its composer whatever the line above looks like.
+            ("claude", "agent@host:~/project$ claude 'Read\n> \n"),
+            ("antigravity", "agent@host:~/project$ agy 'Read\n> \n"),
+            // Any other seat: the launch line is complete.
+            (
+                "codex",
+                "agent@host:~/project$ 'codex' '-c' 'a=\"b\"'\nReady\n> \n",
+            ),
+            (
+                "codex",
+                "agent@host:~/project$ cat <<EOF\n> one\n> EOF\none\n> \n",
+            ),
+        ] {
+            assert_eq!(
+                classify_lane_screen(text, kind, false),
+                LaneScreen::Working,
+                "{kind}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_blank_pane_reads_as_empty_unless_herdr_says_working() {
+        for text in ["", "  \n\n   \n"] {
+            assert_eq!(classify_lane_screen(text, "grok", false), LaneScreen::Empty);
+            assert_eq!(
+                classify_lane_screen(text, "grok", true),
+                LaneScreen::Working
+            );
+        }
+    }
+
+    #[test]
+    fn working_and_idle_agent_screens_are_never_reported() {
+        for (kind, text) in [
+            ("claude", CLAUDE_IDLE),
+            (
+                "claude",
+                "✻ Building… (1m 2s)\n\n❯ \n  esc to interrupt · 97%\n",
+            ),
+            (
+                "codex",
+                "• Working (12s • esc to interrupt)\n\n› \n  gpt-test · 97%\n",
+            ),
+            (
+                "grok",
+                include_str!("../../../tests/fixtures/rate-limit/grok-weekly-quota-remaining.txt"),
+            ),
+            (
+                "antigravity",
+                include_str!("../../../tests/fixtures/stall-cause/agy-idle-done-no-task.txt"),
+            ),
+            ("claude", "Ready >\n❯ \n"),
+        ] {
+            assert_eq!(
+                classify_lane_screen(text, kind, false),
+                LaneScreen::Working,
+                "{kind}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_screen_key_ignores_timers_and_wrapping_but_not_a_new_prompt() {
+        let key = |text: &str| lane_screen_key(LaneScreen::Prompt, text);
+        let first = format!("⠋ Waiting 12s\n{CODEX_EDIT_PROMPT}");
+        let later = format!("⠙ Waiting 1405s\n{}", CODEX_EDIT_PROMPT.replace("  ", "\n"));
+        assert_eq!(key(&first), key(&later));
+        assert_ne!(
+            key(CODEX_EDIT_PROMPT),
+            key(&CODEX_EDIT_PROMPT.replace("main.rs", "lib.rs"))
+        );
+        assert_ne!(
+            lane_screen_key(LaneScreen::Empty, ""),
+            lane_screen_key(LaneScreen::ShellPrompt, "")
+        );
+    }
+
+    #[test]
+    fn last_screen_lines_skip_blank_and_border_rows() {
+        let text = "one\ntwo\n╭────╮\nthree\n\n│    │\n%\n";
+        assert_eq!(last_screen_lines(text, 3), ["two", "three", "%"]);
     }
 }

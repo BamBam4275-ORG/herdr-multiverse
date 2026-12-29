@@ -28,6 +28,19 @@ max_concurrent = 3
 # one.
 # awaiting_lease_minutes = 60
 
+# A new agent can stop at its vendor's folder-trust screen or a permission
+# prompt. If one is still up when the start check's own wait ends, dispatch
+# prints `waiting at <screen>` and waits this many seconds more, once, for
+# someone to answer it in the pane. Nothing is ever answered for you. Zero
+# turns the extra wait off.
+# start_screen_wait_seconds = 120
+
+# How long after launch `multiverse sweep` starts checking a running lane's
+# screen. A lane sitting at a permission or trust prompt, a bare shell, an
+# unfinished shell line or an empty pane is mailed to its Nexus once per
+# screen. Report only: nothing is typed, closed, retried or recorded.
+# liveness_check_after_minutes = 5
+
 # Host-wide disk thresholds used by `multiverse sweep`; the critical
 # threshold must stay below the warning threshold. `check` remains read-only
 # and skips slower advisory scans unless you pass `multiverse check
@@ -46,10 +59,10 @@ max_concurrent = 3
 # color = false   # true = --color always, including inside a Herdr pane
 
 # Project state is private: Multiverse-created private-state directories are
-# mode 0700, and sensitive state files (including routing.log/index) are mode
-# 0600. `routing.log` is authoritative; `.multiverse/routing.log.index` is
-# only a derived reader index, rebuilt from the log if it is missing or
-# damaged.
+# mode 0700, and sensitive state files (including routing.log) are mode 0600.
+# `routing.log` is authoritative; `.multiverse/routing.log.index.fp` is only
+# a derived fingerprint, rebuilt from the log if it is missing or damaged. A
+# `.multiverse/routing.log.index` left by an earlier version is not read.
 
 
 # Fleet-wide floor, applied to every role (the stricter, Critic-only floor
@@ -564,6 +577,12 @@ path = "<<PLACEHOLDER: absolute path to the project root>>"
 # refs/multiverse/merged/<task-id>.
 # merge = "no-ff"
 
+# macOS only: run Critic and Scout lanes under `sandbox-exec`, so the project
+# is read-only to them except `.multiverse/`. A launch that cannot be
+# sandboxed (another OS, a Codex seat) is refused, never run without it.
+# See "Reader sandbox (macOS)" in docs/configuration.md.
+# reader_sandbox = false
+
 [projects.example.chains]
 # Ordered by preference; first available wins.
 #
@@ -803,13 +822,13 @@ scout = ["claude-personal"]
 # Optional; the commented table leaves the effective config unchanged.
 #
 # [heavy]
-# Local pool capacity: 0..=4; default 1 (0 disables local runs).
+# Local pool capacity: 0..=8; default 1 (0 disables local runs).
 # local_slots = 1
-# Remote pool capacity with build_host set: 0..=4; default 1.
+# Remote pool capacity with build_host set: 0..=8; default 1.
 # remote_slots = 1
-# Held slots per project in each pool: 0..=4; default 1.
+# Held slots per project in each pool: 0..=8; default 1.
 # per_project_held = 1
-# Waiting threshold per project in each pool: 0..=4; default 1.
+# Waiting threshold per project in each pool: 0..=8; default 1.
 # per_project_waiting = 1
 # Queue wait: positive whole s/m/h/d parts, at most 30d; default "30m".
 # default_wait = "30m"
@@ -825,6 +844,8 @@ scout = ["claude-personal"]
 # remote_max_runtime = "off"
 # Remote reachability check before enqueueing: boolean; default false.
 # remote_probe = false
+# Build host 5-minute load limit for a remote `heavy run` or registered suite: positive whole number, or "off"; default unset (off).
+# remote_max_load = "off"
 
 # Optional Codex remote-suite broker. Off unless a registered project's name
 # appears here. The script comes from its MAIN checkout, never a lane.

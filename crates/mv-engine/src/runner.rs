@@ -11,6 +11,8 @@ use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -26,6 +28,9 @@ use crate::grok_trust;
 use crate::limits;
 
 mod agy_trust;
+mod reader_sandbox;
+
+pub use reader_sandbox::{applies as reader_sandbox_applies, SANDBOX_EXEC_PATH};
 
 /// Errors produced while preparing, starting, or driving a dispatch.
 #[derive(Debug, thiserror::Error)]
@@ -48,6 +53,34 @@ pub enum RunnerError {
         pane: String,
         reason: String,
     },
+    /// A signal told this process to stop before the lane was recorded as
+    /// started. See [`DispatchStore::hold_interrupts`].
+    #[error("dispatch interrupted")]
+    Interrupted,
+}
+
+/// Whether this process was told to stop while a dispatch held its signals
+/// ([`DispatchStore::hold_interrupts`]). The default never is.
+#[derive(Debug, Clone, Default)]
+pub struct Interrupt(Arc<AtomicUsize>);
+
+impl Interrupt {
+    /// An interrupt that is set once `signal` holds a signal number.
+    pub fn new(signal: Arc<AtomicUsize>) -> Self {
+        Self(signal)
+    }
+
+    /// Whether a signal has arrived.
+    pub fn is_set(&self) -> bool {
+        self.0.load(Ordering::SeqCst) != 0
+    }
+
+    fn check(&self) -> Result<(), RunnerError> {
+        if self.is_set() {
+            return Err(RunnerError::Interrupted);
+        }
+        Ok(())
+    }
 }
 
 /// Fully bound launch, returned by `DispatchStore::prepare` while both locks
@@ -76,15 +109,15 @@ pub struct PreparedLaunch {
 }
 
 /// State integration boundary, with no permissive production default.
-/// Guards must own their locks and unlock on drop. All callbacks up through
-/// `record_pane` run with the fleet lock held, except
-/// `converge_before_admission`, which runs before it is taken; `prepare`
-/// also holds the project lock. The agent itself starts after that lock is
-/// released, so `record_dispatch` is what reserves the seat, the fleet slot,
-/// and the agent name for it until an outcome is recorded. `prepare` must
-/// recheck admission/halt/seat limits, preserve review/exclusion decisions, bind a
-/// free task id, verify the lane, copy inputs, and prepare Codex
-/// trust/permissions before returning. Policy and Git lifecycle stay in
+/// Guards must own their locks and unlock on drop. All callbacks from
+/// `recheck_admission` up through `record_pane` run with the fleet lock
+/// held, except that `prepare` and `lane_prepared` run before it is taken
+/// when `begin_tentative_lane` allows it. `prepare` always holds the project
+/// lock. The agent itself starts after the fleet lock is released, so
+/// `record_dispatch` is what reserves the seat, the fleet slot, and the
+/// agent name for it until an outcome is recorded. `prepare` must preserve
+/// review/exclusion decisions, bind a free task id, verify the lane, and
+/// copy inputs before returning. Policy and Git lifecycle stay in
 /// their owning modules rather than being guessed here.
 pub trait DispatchStore {
     /// Lock guard type returned by [`lock_fleet`](Self::lock_fleet) and
@@ -117,15 +150,67 @@ pub trait DispatchStore {
     fn recheck_admission(&mut self) -> Result<(), RunnerError> {
         Ok(())
     }
-    /// Bind and prepare a launch for a planned dispatch, with both locks
-    /// held — see the trait-level doc above for everything this must do
+    /// Whether to prepare the lane now, before the fleet lock is taken. It
+    /// is tentative until admission: creating a worktree takes minutes on a
+    /// loaded host, and every other dispatch gives up on that lock after 30
+    /// seconds (card `20261225-b-fcf91a`). A store that returns `true` must
+    /// implement [`discard_tentative_lane`](Self::discard_tentative_lane)
+    /// and [`tentative_lane_trusted`](Self::tentative_lane_trusted), and
+    /// keep the lane's task id through
+    /// [`recheck_admission`](Self::recheck_admission). `false`, the
+    /// default, prepares it under the lock instead. Only
+    /// [`FleetLock::Acquire`] and [`prepare_tentative_lane`] ask.
+    fn begin_tentative_lane(&mut self) -> bool {
+        false
+    }
+    /// Bind and prepare a launch for a planned dispatch, with the project
+    /// lock held — see the trait-level doc above for everything this must do
     /// before returning.
     fn prepare(&mut self) -> Result<PreparedLaunch, RunnerError>;
+    /// The task directory now holds the brief and this run's launch id, and
+    /// nothing is recorded yet.
+    fn lane_prepared(&mut self, launch: &PreparedLaunch) -> Result<(), RunnerError> {
+        let _ = launch;
+        Ok(())
+    }
+    /// `trust` was written for the tentative lane just prepared. The store
+    /// keeps it, and withdraws it only where it removes that lane, by the
+    /// same ownership decision under the same project lock: a replacement
+    /// under the same task id has the same lane path, and so the same entry.
+    fn tentative_lane_trusted(&mut self, trust: TentativeTrust) {
+        let _ = trust;
+    }
+    /// Asked under the fleet lock once admission has passed: whether the
+    /// tentative lane is still this dispatch's own. `false` when something
+    /// else took its task id in the meantime; the store has then removed
+    /// what was still its own already, and the lane is prepared again under
+    /// the lock.
+    fn tentative_lane_stands(&mut self) -> bool {
+        true
+    }
+    /// Remove everything [`prepare`](Self::prepare) and the brief left
+    /// behind for a tentative lane that was refused, or that could not be
+    /// prepared: worktree, branch, task directory, and the trust entry of
+    /// [`tentative_lane_trusted`](Self::tentative_lane_trusted). Called
+    /// without the fleet lock. A lane something else replaced or recorded is
+    /// kept, with its trust entry.
+    fn discard_tentative_lane(&mut self) {}
+    /// The work that starts now is `phase` of the fleet lock's hold, for a
+    /// store that reports long holds.
+    fn enter_fleet_phase(&mut self, phase: &'static str) {
+        let _ = phase;
+    }
     /// Worker-only environment path the launch line sources: a private
     /// snapshot of the bytes [`prepare`](Self::prepare) validated, never the
     /// live configured path (card `20261218-b-ff0aed`). Other launchers
     /// leave it unset.
     fn lane_env_file(&self) -> Option<&Path> {
+        None
+    }
+    /// The `sandbox-exec` that critic and scout launches must run under, or
+    /// `None` when the project's `reader_sandbox` switch is off. With one
+    /// set, a launch that cannot be sandboxed is refused.
+    fn reader_sandbox(&self) -> Option<&Path> {
         None
     }
     /// Remove the [`lane_env_file`](Self::lane_env_file) snapshot. Called
@@ -154,6 +239,21 @@ pub trait DispatchStore {
     ) -> Result<String, RunnerError> {
         unique_agent_name(base, taken)
     }
+    /// Hold the signals that would end this process, and return what tells
+    /// the runner one arrived. Called right before
+    /// [`record_dispatch`](Self::record_dispatch): from there until
+    /// [`record_started`](Self::record_started), dying on the spot would
+    /// leave a reservation, and soon an idle pane, that nobody owns. The
+    /// runner instead closes the pane, records the failure, and calls
+    /// [`release_interrupts`](Self::release_interrupts). The default holds
+    /// nothing.
+    fn hold_interrupts(&mut self) -> Interrupt {
+        Interrupt::default()
+    }
+    /// Give the held signals their default action back, and let one that
+    /// arrived meanwhile end this process. Called once the dispatch has an
+    /// outcome, started or failed, and also when nothing was held.
+    fn release_interrupts(&mut self) {}
     /// Append the `event=dispatch` routing-log line before any pane exists
     /// — Python's `append_routing_log` (`runner.py:2628-2635`), called
     /// right after the agent's name is minted so the record names the
@@ -181,6 +281,15 @@ pub trait DispatchStore {
     /// not call the runner yet. The default `Ok(())` only covers a store
     /// with no halt file wired in yet.
     fn check_halt_before_pane_creation(&mut self) -> Result<(), RunnerError> {
+        Ok(())
+    }
+    /// Re-read the halt immediately before a reserved seat's agent starts
+    /// ([`launch_reserved`]). A council opens every seat's pane before its
+    /// first agent starts, so a halt set while the earlier seats start is
+    /// past [`check_halt_before_pane_creation`](Self::check_halt_before_pane_creation)
+    /// (card `20261225-b-639769`). The default `Ok(())` leaves every other
+    /// launch with that check alone.
+    fn check_halt_before_launch(&mut self) -> Result<(), RunnerError> {
         Ok(())
     }
     /// Append the `event=pane` routing-log line the instant the pane
@@ -299,12 +408,20 @@ pub trait DispatchStore {
     fn release_trial(&mut self) -> Result<(), RunnerError>;
     /// Surface best-effort cleanup failures without masking the launch error.
     fn warn(&mut self, message: &str);
+    /// Tell the operator about something that went as intended, such as a
+    /// failed start's pane closed. A store with nowhere better to put it
+    /// warns.
+    fn note(&mut self, message: &str) {
+        self.warn(message);
+    }
     /// Whether a failed dispatch should leave its pane open for a human to
     /// read — Python's `DispatchRunner.keep_pane_on_failure`, which
     /// defaults to `True` (`runner.py:2344-2346`): the screen is often the
     /// only evidence of what went wrong, and closing it is destructive.
     /// Distinct from `close_pane_when_done`, a success-only flag this crate
-    /// does not own yet.
+    /// does not own yet. A pane recorded `failed-to-start` whose screen has
+    /// been saved is closed all the same (`close_failed_start_pane`), unless
+    /// it shows a dialog waiting for a human.
     fn keep_pane_on_failure(&self) -> bool {
         true
     }
@@ -314,6 +431,13 @@ pub trait DispatchStore {
     /// downward only for tests; production has no reason to.
     fn shell_ready_retry(&self) -> Duration {
         Duration::from_secs(5)
+    }
+    /// How much longer, once per dispatch, a start check waits for a pane
+    /// still showing a folder-trust or permission screen when its own wait
+    /// ends (`start_screen_wait_seconds`). The default zero gives no extra
+    /// wait: a store with no config keeps failing such a pane as before.
+    fn start_screen_wait(&self) -> Duration {
+        Duration::ZERO
     }
     /// Whether Herdr may type this launch's native args into the pane
     /// itself (`agent start ... -- <args>`) instead of sourcing them from
@@ -333,7 +457,26 @@ pub trait Herdr {
         command: &HerdrCommand,
         timeout: Duration,
     ) -> Result<CommandResult, RunnerError>;
+    /// [`call`](Self::call), given up on once `interrupt` is set. The
+    /// default runs the command to its end.
+    fn call_until(
+        &mut self,
+        command: &HerdrCommand,
+        timeout: Duration,
+        interrupt: &Interrupt,
+    ) -> Result<CommandResult, RunnerError> {
+        let _ = interrupt;
+        self.call(command, timeout)
+    }
+    /// Whether the dispatch making these calls was interrupted, so a wait
+    /// loop that ignores failed calls ends at once.
+    fn interrupted(&self) -> bool {
+        false
+    }
 }
+
+/// How soon a wait notices an interrupt.
+const INTERRUPT_POLL: Duration = Duration::from_millis(100);
 
 /// Production [`Herdr`] impl: shells out to the real `herdr` binary via
 /// [`mv_herdr::run::run`].
@@ -347,6 +490,73 @@ impl Herdr for ProcessHerdr {
     ) -> Result<CommandResult, RunnerError> {
         Ok(mv_herdr::run::run(command, Some(timeout))?)
     }
+
+    /// `agent start` alone can take 65 seconds, longer than whoever sent the
+    /// signal is likely to wait before a KILL. The abandoned command is left
+    /// to end by itself; its pane is about to be closed.
+    fn call_until(
+        &mut self,
+        command: &HerdrCommand,
+        timeout: Duration,
+        interrupt: &Interrupt,
+    ) -> Result<CommandResult, RunnerError> {
+        let (reply, replied) = mpsc::channel();
+        let command = command.clone();
+        thread::spawn(move || {
+            let _ = reply.send(mv_herdr::run::run(&command, Some(timeout)));
+        });
+        loop {
+            match replied.recv_timeout(INTERRUPT_POLL) {
+                Ok(result) => return Ok(result?),
+                Err(mpsc::RecvTimeoutError::Timeout) => interrupt.check()?,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(RunnerError::Refused(
+                        "the Herdr call ended without a reply".into(),
+                    ))
+                }
+            }
+        }
+    }
+}
+
+/// A dispatch's Herdr while its signals are held: once `interrupt` is set,
+/// every call fails with [`RunnerError::Interrupted`]. Cleanup uses the
+/// wrapped Herdr directly.
+struct Watched<'a, H> {
+    herdr: &'a mut H,
+    interrupt: &'a Interrupt,
+}
+
+impl<H: Herdr> Herdr for Watched<'_, H> {
+    fn call(
+        &mut self,
+        command: &HerdrCommand,
+        timeout: Duration,
+    ) -> Result<CommandResult, RunnerError> {
+        self.interrupt.check()?;
+        if opens_or_closes(command) {
+            return self.herdr.call(command, timeout);
+        }
+        self.herdr.call_until(command, timeout, self.interrupt)
+    }
+
+    fn interrupted(&self) -> bool {
+        // The wrapped Herdr may report an interrupt of its own.
+        self.interrupt.is_set() || self.herdr.interrupted()
+    }
+}
+
+/// Whether `command` opens or closes a pane or workspace. Such a call is
+/// never abandoned halfway: its reply is the only thing that says what
+/// there is to clean up.
+fn opens_or_closes(command: &HerdrCommand) -> bool {
+    matches!(
+        (
+            command.argv.get(1).map(String::as_str),
+            command.argv.get(2).map(String::as_str),
+        ),
+        (Some("pane"), Some("split" | "close")) | (Some("workspace"), Some("create" | "close"))
+    )
 }
 
 /// Poll cadence and budgets for the readiness/prompt-confirmation waits
@@ -628,6 +838,9 @@ fn write_launch_script(launch: &PreparedLaunch, line: &str) -> Result<PathBuf, R
 /// The lane guard directory's name below fleet state (card
 /// `20261220-b-b69dd6`).
 pub const LANE_GUARD_DIR: &str = "guard-bin";
+
+/// Read-only Herdr forwarding wrapper, outside the lane's writable tree.
+const LANE_HERDR_FILE: &str = "herdr-proxy";
 
 /// Exit status of every refused guard call: "found but not executable",
 /// so a script can tell a refusal from a missing command (127).
@@ -941,6 +1154,45 @@ fn install_lane_guard(launch: &PreparedLaunch) -> Result<PathBuf, RunnerError> {
     Ok(dir)
 }
 
+/// Keep lane-side CLI calls working without exposing the original Herdr path
+/// as a writable test-stub destination. The fleet-state guard is read-only in
+/// the lane sandbox; mode 0555 also refuses an ordinary same-user redirect.
+fn write_lane_herdr_proxy(launch: &PreparedLaunch) -> Result<(), RunnerError> {
+    let guard = lane_guard_dir(launch)?;
+    let cwd = fs::canonicalize(&launch.cwd)?;
+    // A shared-checkout reader has no lane worktree. Its fleet state can
+    // live below the project root without being inside a writable lane.
+    if cwd != fs::canonicalize(&launch.project_root)? && guard.starts_with(&cwd) {
+        return Err(RunnerError::Refused(
+            "lane Herdr wrapper must be outside the worktree".into(),
+        ));
+    }
+    let binary = launch
+        .environment
+        .iter()
+        .find(|(key, _)| key == "HERDR_BIN_PATH")
+        .map(|(_, value)| value.clone())
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(argv::herdr_binary);
+    // A relative executable path was relative to dispatch's cwd, not the
+    // lane's. Bare command names keep the usual PATH lookup; the proxy has
+    // a different name, so prepending the guard cannot recurse into it.
+    let binary = if !Path::new(&binary).is_absolute() && binary.contains('/') {
+        std::env::current_dir()?.join(binary)
+    } else {
+        PathBuf::from(binary)
+    };
+    let script = format!(
+        "#!/bin/sh\nexec {} \"$@\"\n",
+        quote(&binary.to_string_lossy())
+    );
+    mv_core::atomic::write_atomic_files_nofollow(
+        &guard,
+        &[(LANE_HERDR_FILE, script.as_bytes(), 0o555)],
+    )?;
+    Ok(())
+}
+
 /// The shell words that put `guard` first on `PATH` and export it. An
 /// empty or unset `PATH` gains no trailing `:`, which would otherwise add
 /// the current directory to the search.
@@ -964,6 +1216,10 @@ fn lane_guard_startup_scripts(guard: &Path) -> Vec<(&'static str, String, u32)> 
     let directory = quote(&guard.to_string_lossy());
     let bash_env = quote(&guard.join("bash-env.sh").to_string_lossy());
     let path = lane_guard_path_line(guard);
+    let herdr = format!(
+        "HERDR_BIN_PATH={}\nexport HERDR_BIN_PATH",
+        quote(&guard.join(LANE_HERDR_FILE).to_string_lossy())
+    );
     let mut scripts = vec![
         (
             "lane-env.sh",
@@ -974,7 +1230,7 @@ fn lane_guard_startup_scripts(guard: &Path) -> Vec<(&'static str, String, u32)> 
                  MULTIVERSE_LANE_BASH_ENV=\"${{BASH_ENV-}}\"\nfi\n\
                  ZDOTDIR={directory}\nBASH_ENV={bash_env}\n\
                  export MULTIVERSE_LANE_ZDOTDIR MULTIVERSE_LANE_BASH_ENV ZDOTDIR BASH_ENV\n\
-                 {path}\n"
+                 {herdr}\n{path}\n"
             ),
             0o600,
         ),
@@ -985,7 +1241,7 @@ fn lane_guard_startup_scripts(guard: &Path) -> Vec<(&'static str, String, u32)> 
                  [ \"$MULTIVERSE_LANE_BASH_ENV\" != {bash_env} ] && \
                  [ -r \"$MULTIVERSE_LANE_BASH_ENV\" ]; then\n\
                  . \"$MULTIVERSE_LANE_BASH_ENV\"\nfi\n\
-                 BASH_ENV={bash_env}\nexport BASH_ENV\n{path}\n"
+                 BASH_ENV={bash_env}\nexport BASH_ENV\n{herdr}\n{path}\n"
             ),
             0o600,
         ),
@@ -1008,7 +1264,7 @@ fn lane_guard_startup_scripts(guard: &Path) -> Vec<(&'static str, String, u32)> 
                  {history}if [ \"$ZDOTDIR\" != {directory} ] && [ -r \"$ZDOTDIR/{name}\" ]; then\n\
                  . \"$ZDOTDIR/{name}\"\nfi\n\
                  MULTIVERSE_LANE_ZDOTDIR=\"${{ZDOTDIR-$HOME}}\"\n\
-                 ZDOTDIR={directory}\nexport MULTIVERSE_LANE_ZDOTDIR ZDOTDIR\n{path}\n"
+                 ZDOTDIR={directory}\nexport MULTIVERSE_LANE_ZDOTDIR ZDOTDIR\n{herdr}\n{path}\n"
             ),
             0o600,
         ));
@@ -1327,12 +1583,14 @@ fn ensure_codex_trust(launch: &PreparedLaunch) -> Result<(), RunnerError> {
                 launch.cwd
             ))
         })?;
-    codex_trust::ensure_codex_trusted(&config_dir, &launch.cwd, &launch.project_root).map_err(|e| {
-        RunnerError::Refused(format!(
-            "could not ensure Codex trust for {}: {e}",
-            launch.cwd.display()
-        ))
-    })
+    codex_trust::ensure_codex_trusted(&config_dir, &launch.cwd, &launch.project_root)
+        .map(|_| ())
+        .map_err(|e| {
+            RunnerError::Refused(format!(
+                "could not ensure Codex trust for {}: {e}",
+                launch.cwd.display()
+            ))
+        })
 }
 
 /// The Grok counterpart of [`ensure_codex_trust`] (card
@@ -1358,30 +1616,38 @@ fn ensure_grok_trust(launch: &PreparedLaunch) -> Result<(), RunnerError> {
     else {
         return Ok(());
     };
-    grok_trust::ensure_grok_trusted(&grok_home, &launch.cwd, &launch.project_root).map_err(|e| {
-        RunnerError::Refused(format!(
-            "could not ensure Grok folder trust for {}: {e}",
-            launch.cwd.display()
-        ))
-    })
+    grok_trust::ensure_grok_trusted(&grok_home, &launch.cwd, &launch.project_root)
+        .map(|_| ())
+        .map_err(|e| {
+            RunnerError::Refused(format!(
+                "could not ensure Grok folder trust for {}: {e}",
+                launch.cwd.display()
+            ))
+        })
 }
 
-/// Antigravity shares HOME rather than the account's dummy config-dir variable.
-/// Custom commands can select a different HOME/settings file; leave those to
-/// the normal trust-dialog path. Pre-write failures must never answer a dialog
-/// or stop the existing needs-attention behavior.
-fn ensure_agy_trust(store: &mut impl DispatchStore, launch: &PreparedLaunch) {
+/// The HOME whose settings an Antigravity launch reads, when this module may
+/// pre-trust there. Antigravity shares HOME rather than the account's dummy
+/// config-dir variable. Custom commands can select a different HOME/settings
+/// file; leave those to the normal trust-dialog path.
+fn agy_trust_home(launch: &PreparedLaunch) -> Option<PathBuf> {
     if !is_antigravity_kind(&launch.kind) || launch.command.is_some() {
-        return;
+        return None;
     }
-    let home = launch
+    launch
         .environment
         .iter()
         .rev()
         .find(|(key, _)| key == "HOME")
         .map(|(_, value)| PathBuf::from(value))
-        .or_else(mv_config::load::resolve_home_dir);
-    let Some(home) = home.filter(|home| home.is_absolute()) else {
+        .or_else(mv_config::load::resolve_home_dir)
+        .filter(|home| home.is_absolute())
+}
+
+/// Pre-write failures must never answer a dialog or stop the existing
+/// needs-attention behavior.
+fn ensure_agy_trust(store: &mut impl DispatchStore, launch: &PreparedLaunch) {
+    let Some(home) = agy_trust_home(launch) else {
         return;
     };
     let hub_root = resolve_dispatch_hub_root(store);
@@ -1399,6 +1665,104 @@ fn ensure_agy_trust(store: &mut impl DispatchStore, launch: &PreparedLaunch) {
             launch.cwd.display()
         ));
     }
+}
+
+/// The trust entry a tentative lane has before its dispatch is admitted.
+/// It covers the lane's own path only: the project root's entry is shared
+/// with every other dispatch there, so none of them could take it back.
+/// `trust_launch_directories` writes that one after admission.
+pub struct TentativeTrust {
+    kind: TrustKind,
+    /// The directory `kind`'s own store is in.
+    store: PathBuf,
+    /// Canonical, as the stores key it; the worktree may be gone by the
+    /// time the entry is withdrawn.
+    lane: PathBuf,
+}
+
+#[derive(Clone, Copy)]
+enum TrustKind {
+    Codex,
+    Grok,
+    Agy,
+}
+
+impl TentativeTrust {
+    /// Pre-trust `launch`'s lane, or `None` when this call added no entry
+    /// for it: there is none of its own to write, or the store already had
+    /// one, which is not this attempt's to withdraw. A failure is left for
+    /// [`trust_launch_directories`], which meets it again once the dispatch
+    /// is admitted and reports it.
+    fn write(launch: &PreparedLaunch) -> Option<Self> {
+        let lane = fs::canonicalize(&launch.cwd).ok()?;
+        let root = fs::canonicalize(&launch.project_root).ok()?;
+        if lane == root {
+            return None;
+        }
+        let environment = |name: &str| {
+            launch
+                .environment
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| PathBuf::from(value))
+        };
+        let (kind, store) = match launch.kind.as_str() {
+            "codex" => (TrustKind::Codex, environment("CODEX_HOME")?),
+            "grok" => (TrustKind::Grok, environment("GROK_HOME")?),
+            _ => (TrustKind::Agy, agy_trust_home(launch)?),
+        };
+        let added = match kind {
+            TrustKind::Codex => {
+                codex_trust::ensure_codex_trusted(&store, &lane, &lane).unwrap_or(false)
+            }
+            TrustKind::Grok => {
+                grok_trust::ensure_grok_trusted(&store, &lane, &lane).unwrap_or(false)
+            }
+            // With no hub rule to add, a write is always the lane's entry.
+            TrustKind::Agy => agy_trust::ensure_trusted_with_warning(
+                &store,
+                &lane,
+                &root,
+                &launch.task_id,
+                None,
+                &mut |_| {},
+            )
+            .unwrap_or(false),
+        };
+        added.then_some(Self { kind, store, lane })
+    }
+
+    /// Take the entry back. Only for a lane proven to be still the one this
+    /// was written for, with the project lock held since that was proven.
+    pub fn withdraw(self, store: &mut impl DispatchStore) {
+        let result = match self.kind {
+            TrustKind::Codex => codex_trust::forget_codex_lane(&self.store, &self.lane)
+                .map_err(|error| error.to_string()),
+            TrustKind::Grok => grok_trust::forget_grok_lane(&self.store, &self.lane)
+                .map_err(|error| error.to_string()),
+            TrustKind::Agy => {
+                agy_trust::forget_lane(&self.store, &self.lane).map_err(|error| error.to_string())
+            }
+        };
+        if let Err(error) = result {
+            store.warn(&format!(
+                "could not withdraw the trust entry of {}: {error}",
+                self.lane.display()
+            ));
+        }
+    }
+}
+
+/// Persist trust for an admitted launch's lane and project root in its
+/// seat's own store, whatever its kind.
+fn trust_launch_directories(
+    store: &mut impl DispatchStore,
+    launch: &PreparedLaunch,
+) -> Result<(), RunnerError> {
+    ensure_codex_trust(launch)?;
+    ensure_grok_trust(launch)?;
+    ensure_agy_trust(store, launch);
+    Ok(())
 }
 
 /// Port of Python's `_launch_commands` applying `herdr.
@@ -1922,7 +2286,7 @@ pub fn teardown(herdr: &mut impl Herdr, pane: &str, anchor: &str) {
 /// pane's `agent_status` (card `20261102-b-5b1325` — such a pane reads
 /// `done`, not `blocked`, so the trust/approval needles in
 /// [`attention_reason`] never catch it on their own).
-const DIALOG_MENU_MARKERS: &[&str] = &[
+pub const DIALOG_MENU_MARKERS: &[&str] = &[
     "enter to select",
     "esc to cancel",
     "enter confirm",
@@ -2055,6 +2419,14 @@ fn menu_reason_for(text: &str, kind: &str) -> bool {
             }
         })
     })
+}
+
+/// Whether `text`'s last few non-blank lines show an open question-menu
+/// footer ([`DIALOG_MENU_MARKERS`]). `kind` is the vendor (`"antigravity"` /
+/// `"agy"` suppress Antigravity's generating `esc to cancel` footer).
+/// Read-only: never a reason to type into the pane.
+pub fn pane_has_open_menu(text: &str, kind: &str) -> bool {
+    menu_reason_for(text, kind)
 }
 
 #[cfg(test)]
@@ -2208,6 +2580,92 @@ pub fn dialog_or_menu_reason(text: &str, kind: &str) -> Option<String> {
     }
 }
 
+/// Usage-limit wording that, asked as a question or followed by options, is a
+/// prompt [`blocking_prompt::classify_prompt`] has no exact shape for.
+const USAGE_LIMIT_NEEDLES: &[&str] = &[
+    "request increase",
+    "limit to reset",
+    "usage limit",
+    "upgrade your plan",
+    "buy more credits",
+];
+
+/// Wording only a sign-in screen shows. `tests/fixtures` has no capture of
+/// one, so this list is not checked against a real screen.
+const LOGIN_NEEDLES: &[&str] = &[
+    "select login method",
+    "sign in with chatgpt",
+    "sign in with google",
+    "log in with google",
+    "login with google",
+    "finish signing in",
+    "use the url below to sign in",
+    "paste code here if prompted",
+    "how would you like to authenticate",
+    "waiting for authentication",
+    "authentication required",
+    "enter your api key",
+    "please run /login",
+];
+
+/// Whether the last line of `text` is a shell waiting for a command, or for
+/// the rest of one that was cut (`quote>`). A lone `>` is not counted: a
+/// vendor's own input box can look the same.
+fn at_shell_prompt(text: &str) -> bool {
+    let Some(line) = text
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+    else {
+        return false;
+    };
+    let cut = line.split_once('>').is_some_and(|(open, _)| {
+        !open.trim().is_empty()
+            && open
+                .split_whitespace()
+                .all(|word| matches!(word, "quote" | "dquote" | "bquote" | "cmdsubst" | "heredoc"))
+    });
+    cut || line == "%" || line.ends_with(" %") || line.ends_with('$')
+}
+
+/// The vendor dialog `text` shows waiting for a human, named for the
+/// operator: a usage-limit, login, trust or permission prompt, or any other
+/// dialog or menu [`dialog_or_menu_reason`] knows. `None` for a dead launch
+/// pane: an empty one, a cut launch line, or a shell, even one with a dialog
+/// left above its prompt by an agent that has since exited. An empty `kind`
+/// tries every vendor.
+pub fn human_dialog(text: &str, kind: &str) -> Option<String> {
+    if at_shell_prompt(text) {
+        return None;
+    }
+    let prompt = if kind.is_empty() {
+        ["codex", "grok"]
+            .into_iter()
+            .find_map(|vendor| blocking_prompt::classify_prompt(text, vendor))
+    } else {
+        blocking_prompt::classify_prompt(text, kind)
+    };
+    if let Some(prompt) = prompt {
+        return Some(match prompt.rule.as_str() {
+            rule if rule.ends_with("_limit_reached") => "usage-limit prompt".to_owned(),
+            rule if rule.ends_with("_permission_request") => "permission dialog".to_owned(),
+            "codex_model_switch_offer" => "model-switch prompt".to_owned(),
+            "codex_cli_update_prompt" => "update prompt".to_owned(),
+            rule => format!("prompt ({rule})"),
+        });
+    }
+    let region = blocking_prompt::dialog_region(text);
+    if region_has_shaped_dialog(region, USAGE_LIMIT_NEEDLES) {
+        return Some("usage-limit prompt".to_owned());
+    }
+    let lower = region.to_lowercase();
+    if LOGIN_NEEDLES.iter().any(|needle| lower.contains(needle)) {
+        return Some("login prompt".to_owned());
+    }
+    attention_reason_for(text, kind).map(str::to_owned)
+}
+
 /// Whether `error` is a pane parked on a folder/workspace trust dialog,
 /// whichever read caught it: [`visible`]'s bare [`TRUST_DIALOG`] or
 /// [`dialog_or_menu_reason`]'s `dialog (trust dialog)`. Card
@@ -2222,6 +2680,81 @@ fn is_trust_dialog(error: &RunnerError) -> bool {
         RunnerError::NeedsAttention { reason, .. }
             if reason == TRUST_DIALOG || reason == &format!("dialog ({TRUST_DIALOG})")
     )
+}
+
+/// A screen a starting agent waits at until a human answers it. The start
+/// check counts a pane showing one as still starting
+/// ([`wait_at_start_screen`]). Recognition only: nothing here answers it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartScreen {
+    FolderTrust,
+    Permission,
+}
+
+impl StartScreen {
+    /// The `<screen>` in the dispatch output's `waiting at <screen>`.
+    fn name(self) -> &'static str {
+        match self {
+            Self::FolderTrust => "folder-trust screen",
+            Self::Permission => "permission prompt",
+        }
+    }
+
+    /// The [`RunnerError::NeedsAttention`] reason for a pane showing it.
+    fn reason(self) -> &'static str {
+        match self {
+            Self::FolderTrust => TRUST_DIALOG,
+            Self::Permission => "approval dialog or menu",
+        }
+    }
+}
+
+/// Claude Code's permission questions: a shell command, a new file, an
+/// edit, and a network connection out of its sandbox.
+const CLAUDE_PERMISSION_NEEDLES: &[&str] = &[
+    "do you want to proceed?",
+    "do you want to create ",
+    "do you want to make this edit",
+    "do you want to allow this connection",
+];
+
+/// Codex's approval questions, from its TUI's `approval_overlay.rs`.
+const CODEX_PERMISSION_NEEDLES: &[&str] = &[
+    "would you like to run the following command?",
+    "would you like to make the following edits?",
+    "would you like to grant these permissions?",
+    "do you want to approve network access to",
+];
+
+/// The folder-trust or permission screen `text` shows for vendor `kind`, if
+/// any. Narrower than [`dialog_or_menu_reason`] on purpose: a billing,
+/// update or model-switch dialog, or a question menu, is not a start screen
+/// and fails the start check at once, as it always has. A permission
+/// question counts only when numbered options show with it.
+fn start_screen(text: &str, kind: &str) -> Option<StartScreen> {
+    if attention_reason_for(text, kind) == Some(TRUST_DIALOG) {
+        return Some(StartScreen::FolderTrust);
+    }
+    let asks = |needles: &[&str]| {
+        let region = blocking_prompt::dialog_region(text);
+        let lower = region.to_lowercase();
+        needles.iter().any(|needle| lower.contains(needle))
+            && region.lines().any(line_is_numbered_option)
+    };
+    let permission = match kind {
+        "claude" => asks(CLAUDE_PERMISSION_NEEDLES),
+        "codex" => asks(CODEX_PERMISSION_NEEDLES),
+        // Grok's tool approval has no question line, only its options.
+        "grok" => blocking_prompt::classify_prompt(text, kind)
+            .is_some_and(|prompt| prompt.rule == "grok_sandbox_permission_request"),
+        _ => false,
+    };
+    permission.then_some(StartScreen::Permission)
+}
+
+/// [`start_screen`] on a fresh read of `pane`; an unreadable pane shows none.
+fn start_screen_in_pane(herdr: &mut impl Herdr, pane: &str, kind: &str) -> Option<StartScreen> {
+    start_screen(&read_for_classification(herdr, pane)?, kind)
 }
 
 fn is_brief_not_delivered(error: &RunnerError) -> bool {
@@ -2321,13 +2854,20 @@ fn snapshot(value: &Value, agent: &str, pane: &str) -> Option<(AgentState, u64)>
     ))
 }
 
-fn pause(start: Instant, budget: Duration, poll: Duration) -> bool {
+/// Sleep one `poll`. `false` when `budget` is spent or the dispatch was
+/// interrupted, either of which ends the caller's wait.
+fn pause(herdr: &impl Herdr, start: Instant, budget: Duration, poll: Duration) -> bool {
     let remaining = budget.saturating_sub(start.elapsed());
     if remaining.is_zero() {
         return false;
     }
-    thread::sleep(poll.min(remaining));
-    true
+    let mut left = poll.min(remaining);
+    while !left.is_zero() && !herdr.interrupted() {
+        let step = left.min(INTERRUPT_POLL);
+        thread::sleep(step);
+        left -= step;
+    }
+    !herdr.interrupted()
 }
 
 /// `pub(crate)` (card `20261102-b-b4ede0`) so `crate::sweep_nudges` can
@@ -2449,7 +2989,7 @@ fn wait_ready_for(
                 }
             }
         }
-        if !pause(start, timing.readiness, timing.poll) {
+        if !pause(&*herdr, start, timing.readiness, timing.poll) {
             let never = match (detected, readable) {
                 (false, false) => {
                     Some("no agent list entry ever appeared and no pane read showed any text")
@@ -2462,6 +3002,113 @@ fn wait_ready_for(
                 Some(why) => format!("agent {agent} {NEVER_STARTED} in pane {pane}: {why}"),
                 None => format!("agent {agent} in pane {pane} did not become readable and ready"),
             }));
+        }
+    }
+}
+
+/// One last look at a start check that ran out of budget, before the start
+/// is given up on (card `20261225-b-d9cf34`): on a loaded host an agent can
+/// come up just after the deadline. Waits one `timing.poll`, then runs
+/// `check` with a zero budget, which is a single probe. Anything but success
+/// keeps `timeout`, the check's own error, so a real failure reads as before.
+/// An interrupt ends the wait at once, and then nothing is probed.
+///
+/// Only for detection and start checks that ran out of time. A brief that was
+/// not submitted, a refused Enter included, is never looked at again here.
+fn reprobe_once<H: Herdr, T>(
+    herdr: &mut H,
+    timing: &Timing,
+    timeout: RunnerError,
+    check: impl FnOnce(&mut H, &Timing) -> Result<T, RunnerError>,
+) -> Result<T, RunnerError> {
+    // Its result is no use here: a zero poll reads as a spent budget.
+    pause(&*herdr, Instant::now(), timing.poll, timing.poll);
+    if herdr.interrupted() {
+        return Err(timeout);
+    }
+    let once = Timing {
+        readiness: Duration::ZERO,
+        ..timing.clone()
+    };
+    check(herdr, &once).map_err(|_| timeout)
+}
+
+/// The start check's one extension, for a pane that `error` was about to
+/// fail while it shows a [`StartScreen`]: that agent is still starting, held
+/// up by one human answer. Any other pane gets `error` back at once.
+///
+/// Waits out `rest`, what is left of the start wait itself. If the screen is
+/// still up then, reports `waiting at <screen>` and waits
+/// [`DispatchStore::start_screen_wait`] longer. That happens once per
+/// dispatch, tracked by `extended`, and is not stretched for host load. It
+/// comes after [`reprobe_once`], so the two add at most one `timing.poll`
+/// plus that one extension to the wait that timed out.
+///
+/// `check` is one probe of the condition the caller was waiting for, asked
+/// only while no screen shows. A screen still up at the end, or an agent
+/// that never got there, returns `error`; it is only replaced when the pane
+/// moved on to the other kind of screen, so the recorded reason names the
+/// one showing. A different dialog is returned as soon as it is seen. Never
+/// sends a key.
+#[allow(clippy::too_many_arguments)]
+fn wait_at_start_screen<S: DispatchStore, H: Herdr, T>(
+    store: &mut S,
+    herdr: &mut H,
+    launch: &PreparedLaunch,
+    pane: &str,
+    timing: &Timing,
+    rest: Duration,
+    extended: &mut bool,
+    mut error: RunnerError,
+    check: impl Fn(&mut H, &Timing) -> Result<T, RunnerError>,
+) -> Result<T, RunnerError> {
+    let extension = store.start_screen_wait();
+    if extension.is_zero() || *extended {
+        return Err(error);
+    }
+    let Some(mut screen) = start_screen_in_pane(herdr, pane, &launch.kind) else {
+        return Err(error);
+    };
+    let once = Timing {
+        readiness: Duration::ZERO,
+        ..timing.clone()
+    };
+    let start = Instant::now();
+    let mut budget = rest;
+    let mut showing = true;
+    loop {
+        if !pause(&*herdr, start, budget, timing.poll) {
+            if *extended || !showing || herdr.interrupted() {
+                return Err(error);
+            }
+            *extended = true;
+            budget = start.elapsed() + extension;
+            store.warn(&format!(
+                "task {:?}: waiting at {} in pane {pane}; answer it there, the start check \
+                 ends in {extension:?}",
+                launch.task_id,
+                screen.name()
+            ));
+            continue;
+        }
+        let now = start_screen_in_pane(herdr, pane, &launch.kind);
+        showing = now.is_some();
+        if let Some(now) = now {
+            if now != screen {
+                screen = now;
+                error = attention(&launch.agent_name, pane, now.reason());
+            }
+            continue;
+        }
+        match check(herdr, &once) {
+            // A start screen that opened between the two reads keeps waiting.
+            Err(other @ RunnerError::NeedsAttention { .. })
+                if start_screen_in_pane(herdr, pane, &launch.kind).is_none() =>
+            {
+                return Err(other);
+            }
+            Err(_) => {}
+            ready => return ready,
         }
     }
 }
@@ -2508,7 +3155,7 @@ fn wait_for_trust_dialog_to_clear(
 ) -> Result<u64, RunnerError> {
     let start = Instant::now();
     loop {
-        if !pause(start, timing.readiness, timing.poll) {
+        if !pause(&*herdr, start, timing.readiness, timing.poll) {
             return Err(dialog);
         }
         match visible(herdr, name, pane, kind) {
@@ -2557,7 +3204,7 @@ fn wait_detected(herdr: &mut impl Herdr, pane: &str, timing: &Timing) -> Result<
                 }
             }
         }
-        if !pause(start, timing.readiness, timing.poll) {
+        if !pause(&*herdr, start, timing.readiness, timing.poll) {
             return Err(RunnerError::Refused(format!(
                 "Herdr {NEVER_DETECTED} an agent in pane {pane}"
             )));
@@ -2582,7 +3229,7 @@ fn wait_for_codex_update(herdr: &mut impl Herdr, agent: &str, pane: &str, timing
         if !still_updating {
             return true;
         }
-        if !pause(start, CODEX_UPDATE_WAIT, timing.poll) {
+        if !pause(&*herdr, start, CODEX_UPDATE_WAIT, timing.poll) {
             return false;
         }
     }
@@ -2618,7 +3265,7 @@ fn retry_agent_start(
                      leaving the pane open for inspection"
                 )));
             }
-        } else if !pause(start, budget, timing.poll) {
+        } else if !pause(&*herdr, start, budget, timing.poll) {
             break;
         }
         result = herdr.call(
@@ -3016,7 +3663,7 @@ fn confirm_agy_delivered(
             }
             None => attention_reads = 0,
         }
-        if !pause(start, timing.prompt, timing.poll) {
+        if !pause(&*herdr, start, timing.prompt, timing.poll) {
             return Ok(false);
         }
     }
@@ -3113,7 +3760,7 @@ fn confirm_submitted(
                 }
             }
         }
-        if !pause(start, timing.prompt / 2, timing.poll) {
+        if !pause(&*herdr, start, timing.prompt / 2, timing.poll) {
             if !read_ever_succeeded {
                 return Err(RunnerError::Refused(format!(
                     "prompt not submitted — could not read agent {name:?} state in pane \
@@ -3388,7 +4035,7 @@ fn nudge_stuck_composer(
                 break;
             }
             Some(AgentState::Working) => {
-                if !pause(start, timing.prompt / 2, timing.poll) {
+                if !pause(&*herdr, start, timing.prompt / 2, timing.poll) {
                     if composer == ComposerState::Unknown {
                         return Ok(());
                     }
@@ -3535,7 +4182,7 @@ pub fn deliver_heartbeat(
                 }
             }
         }
-        if !pause(start, timing.prompt, timing.poll) {
+        if !pause(&*herdr, start, timing.prompt, timing.poll) {
             break;
         }
     }
@@ -3569,6 +4216,16 @@ pub enum FleetLock {
 /// releases the reservation.
 pub struct ReservedDispatch(StartedDispatch);
 
+impl ReservedDispatch {
+    /// The pane of the workspace this dispatch opened for itself
+    /// ([`PanePlacement::NewWorkspace`]), if it did. Until the dispatch has
+    /// its prompt, a failure closes that whole workspace, so nothing else
+    /// may be placed beside this pane.
+    pub fn own_workspace_pane(&self) -> Option<&str> {
+        self.0.workspace.as_ref().map(|_| self.0.pane.as_str())
+    }
+}
+
 /// Agent started and countable, but not yet prompted — the state Python
 /// has once `_start_agent` returns and `_fleet_lock` has released
 /// (`runner.py:2724-2731`).
@@ -3585,6 +4242,11 @@ pub struct StartedDispatch {
     /// dispatch, if any: still owned by it, so a failed prompt closes it
     /// with its pane.
     workspace: Option<String>,
+    /// Whether this dispatch has used its one [`wait_at_start_screen`]
+    /// extension.
+    screen_extended: bool,
+    /// Set once a held signal arrived ([`DispatchStore::hold_interrupts`]).
+    interrupt: Interrupt,
 }
 
 /// Where [`start_dispatch_at`] opens a dispatch's pane.
@@ -3654,11 +4316,101 @@ pub fn start_dispatch_at(
     launch_reserved(store, herdr, reserved, timing, lock)
 }
 
-/// The part of a start the fleet lock has to cover: recheck admission,
-/// prepare the lane, mint the agent name, record `event=dispatch` (which
-/// reserves the seat), and open the pane. The agent is not started: Herdr
-/// can take minutes to detect one, far longer than another dispatch or a
-/// queue drain waits for this lock.
+/// A lane [`prepare_lane`] made ready, before anything records it.
+struct PreparedLane {
+    launch: PreparedLaunch,
+    brief: PathBuf,
+    own_dir: OwnTaskDir,
+    sandboxed: bool,
+}
+
+/// Create the lane and write its brief and launch id, under the project
+/// lock.
+fn prepare_lane(store: &mut impl DispatchStore) -> Result<PreparedLane, RunnerError> {
+    let (mut launch, brief, own_dir, sandboxed) = {
+        let _project = store.lock_project()?;
+        let launch = store.prepare()?;
+        validate(&launch)?;
+        // A sandbox that cannot start refuses here, before any task
+        // file, record or pane exists.
+        let sandboxed = reader_sandbox::prepare(store.reader_sandbox(), &launch, None)?.is_some();
+        let (brief, own_dir) = write_brief(&launch)?;
+        (launch, brief, own_dir, sandboxed)
+    };
+    store.lane_prepared(&launch)?;
+    launch
+        .environment
+        .retain(|(key, _)| key != "MULTIVERSE_TASK_ID");
+    launch
+        .environment
+        .push(("MULTIVERSE_TASK_ID".into(), launch.task_id.clone()));
+    Ok(PreparedLane {
+        launch,
+        brief,
+        own_dir,
+        sandboxed,
+    })
+}
+
+/// [`prepare_lane`] without the fleet lock, once
+/// [`DispatchStore::begin_tentative_lane`] has allowed it. The store gets the
+/// trust entry this wrote, if any. A lane that could not be prepared is
+/// removed.
+fn prepare_unadmitted(store: &mut impl DispatchStore) -> Result<PreparedLane, RunnerError> {
+    let lane = prepare_lane(store);
+    match &lane {
+        Ok(lane) => {
+            if let Some(trust) = TentativeTrust::write(&lane.launch) {
+                store.tentative_lane_trusted(trust);
+            }
+        }
+        // Out of the way of admission's own look at the task id.
+        Err(_) => store.discard_tentative_lane(),
+    }
+    lane
+}
+
+/// A lane prepared ahead of the fleet lock by a caller that takes that lock
+/// itself ([`prepare_tentative_lane`]). Nothing records it yet: it is either
+/// started ([`reserve_tentative_at`]) or taken back ([`Self::discard`]).
+pub struct TentativeLane {
+    /// `None` once a start has used it.
+    lane: Option<PreparedLane>,
+}
+
+impl TentativeLane {
+    /// Remove the lane and whatever trust entry was written for it. Call it
+    /// without the fleet lock. A lane whose dispatch was recorded, or that
+    /// another attempt replaced, is kept with its entry.
+    pub fn discard(self, store: &mut impl DispatchStore) {
+        store.discard_tentative_lane();
+    }
+}
+
+/// What [`reserve_dispatch_at`] does before it takes the fleet lock, for a
+/// caller that takes the lock itself (a queue drain). `None` when
+/// [`DispatchStore::begin_tentative_lane`] says no. A lane that could not be
+/// prepared is already removed.
+pub fn prepare_tentative_lane(
+    store: &mut impl DispatchStore,
+) -> Option<Result<TentativeLane, RunnerError>> {
+    store
+        .begin_tentative_lane()
+        .then(|| prepare_unadmitted(store).map(|lane| TentativeLane { lane: Some(lane) }))
+}
+
+/// Everything a start does before its agent runs: prepare the lane, recheck
+/// admission, mint the agent name, record `event=dispatch` (which reserves
+/// the seat), and open the pane. The agent is not started: Herdr can take
+/// minutes to detect one, far longer than another dispatch or a queue drain
+/// waits for the fleet lock.
+///
+/// With [`FleetLock::Acquire`] the lane is prepared first, without that
+/// lock, wherever [`DispatchStore::begin_tentative_lane`] allows it. It
+/// counts towards no limit until it is recorded, so admission answers just
+/// as it would have before the lane existed, and a refusal or an earlier
+/// error removes the lane again. The lock then covers only admission, the
+/// record, and the pane.
 ///
 /// A lock this call acquired is dropped before it returns. A failure after
 /// `event=dispatch` is recorded `failed-to-start`, which releases the
@@ -3673,6 +4425,44 @@ pub fn reserve_dispatch_at(
     placement: &PanePlacement,
     lock: FleetLock,
 ) -> Result<ReservedDispatch, RunnerError> {
+    reserve_lane_at(store, herdr, placement, lock, None)
+}
+
+/// [`reserve_dispatch_at`] with [`FleetLock::AlreadyHeld`], for a `lane`
+/// prepared before the caller took that lock. It never prepares another: a
+/// lane that is no longer this dispatch's own refuses the start.
+///
+/// On an error the caller discards `lane` once it has released the lock
+/// ([`TentativeLane::discard`]).
+pub fn reserve_tentative_at(
+    store: &mut impl DispatchStore,
+    herdr: &mut impl Herdr,
+    placement: &PanePlacement,
+    lane: &mut TentativeLane,
+) -> Result<ReservedDispatch, RunnerError> {
+    let Some(prepared) = lane.lane.take() else {
+        return Err(RunnerError::Refused(
+            "this lane was already used by another start".into(),
+        ));
+    };
+    reserve_lane_at(
+        store,
+        herdr,
+        placement,
+        FleetLock::AlreadyHeld,
+        Some(prepared),
+    )
+}
+
+/// [`reserve_dispatch_at`] and [`reserve_tentative_at`]. `prepared` is the
+/// latter's lane.
+fn reserve_lane_at(
+    store: &mut impl DispatchStore,
+    herdr: &mut impl Herdr,
+    placement: &PanePlacement,
+    lock: FleetLock,
+    prepared: Option<PreparedLane>,
+) -> Result<ReservedDispatch, RunnerError> {
     let mut owned_pane = None;
     let mut owned_agent = None;
     // Set the instant a `NewWorkspace` placement creates its workspace, so
@@ -3683,6 +4473,9 @@ pub fn reserve_dispatch_at(
     // routing-log line naming it, so any later failure in this closure owes
     // it a matching `failed-to-start` record (finding 4).
     let mut dispatched: Option<PreparedLaunch> = None;
+    let mut interrupt = Interrupt::default();
+    // Whether this call prepared a tentative lane, which it then removes too.
+    let mut tentative = false;
     let attempt = (|| {
         if let PanePlacement::Beside(current_pane) = placement {
             if current_pane.trim().is_empty() {
@@ -3691,9 +4484,17 @@ pub fn reserve_dispatch_at(
                 ));
             }
         }
-        if matches!(lock, FleetLock::Acquire) {
-            store.converge_before_admission()?;
-        }
+        let early = match lock {
+            FleetLock::Acquire => {
+                store.converge_before_admission()?;
+                tentative = store.begin_tentative_lane();
+                // An error is kept until admission has answered: a full
+                // fleet still refuses first, as when the lane was prepared
+                // after it.
+                tentative.then(|| prepare_unadmitted(store))
+            }
+            FleetLock::AlreadyHeld => prepared.map(Ok),
+        };
         // Held to the end of this closure, and no longer.
         let _fleet = match lock {
             FleetLock::Acquire => Some(store.lock_fleet()?),
@@ -3701,26 +4502,34 @@ pub fn reserve_dispatch_at(
         };
         // Fresh admission recheck against *current* fleet state, not the
         // plan-time answer, while the fleet lock just taken is held and
-        // before the project lock/`prepare` even run (finding 5). Skipped
-        // when the caller already holds the lock and has done the
-        // batch-level checks (Python `DispatchRunner(config=None)`).
+        // before anything is recorded (finding 5). Skipped when the caller
+        // already holds the lock and has done the batch-level checks
+        // (Python `DispatchRunner(config=None)`).
         if matches!(lock, FleetLock::Acquire) {
             store.recheck_admission()?;
         }
         let started_at = SystemTime::now();
-        let (mut launch, brief, own_dir) = {
-            let _project = store.lock_project()?;
-            let launch = store.prepare()?;
-            validate(&launch)?;
-            let (brief, own_dir) = write_brief(&launch)?;
-            (launch, brief, own_dir)
+        let PreparedLane {
+            mut launch,
+            brief,
+            own_dir,
+            sandboxed,
+        } = match early {
+            Some(Err(error)) => return Err(error),
+            Some(Ok(lane)) if store.tentative_lane_stands() => lane,
+            // Preparing another here would hold the caller's lock for it.
+            Some(Ok(_)) if matches!(lock, FleetLock::AlreadyHeld) => {
+                return Err(RunnerError::Refused(
+                    "its lane was removed or replaced before the dispatch was recorded".into(),
+                ));
+            }
+            _ => {
+                store.enter_fleet_phase("prepare");
+                prepare_lane(store)?
+            }
         };
-        launch
-            .environment
-            .retain(|(key, _)| key != "MULTIVERSE_TASK_ID");
-        launch
-            .environment
-            .push(("MULTIVERSE_TASK_ID".into(), launch.task_id.clone()));
+        write_lane_herdr_proxy(&launch)?;
+        store.enter_fleet_phase("record");
         let mut taken = store.unfinished_agent_names()?;
         if let Ok(result) = checked(herdr, argv::agent_list(), COMMAND_TIMEOUT) {
             if let Some(agents) = result
@@ -3736,23 +4545,30 @@ pub fn reserve_dispatch_at(
             }
         }
         launch.agent_name = store.unique_agent_name(&launch.agent_name, &taken)?;
+        interrupt = store.hold_interrupts();
+        interrupt.check()?;
         // Before the agent exists, so anything that appears afterwards is
         // its doing (finding 4; Python's `append_routing_log`).
         store.record_dispatch(&launch)?;
         dispatched = Some(launch.clone());
+        store.enter_fleet_phase("pane");
         let pane = create_pane(
             store,
-            herdr,
+            &mut Watched {
+                herdr: &mut *herdr,
+                interrupt: &interrupt,
+            },
             &launch,
             placement,
             &mut owned_pane,
             &mut owned_agent,
             &mut owned_workspace,
         )?;
-        ensure_codex_trust(&launch)?;
-        ensure_grok_trust(&launch)?;
-        ensure_agy_trust(store, &launch);
-        apply_codex_worktree_permissions(store, &mut launch)?;
+        if sandboxed {
+            // The sandbox can write the hub's mail directory, not create it.
+            let hub_root = resolve_dispatch_hub_root(store);
+            prepare_dispatch_hub_mail(store, hub_root);
+        }
         Ok(ReservedDispatch(StartedDispatch {
             launch,
             pane,
@@ -3761,10 +4577,17 @@ pub fn reserve_dispatch_at(
             own_dir,
             placement: placement.clone(),
             workspace: owned_workspace.clone(),
+            screen_extended: false,
+            interrupt: interrupt.clone(),
         }))
     })();
+    let attempt = or_interrupted(attempt, &interrupt);
     if attempt.is_err() {
         store.release_lane_env();
+        // The fleet lock went with the closure. Nothing names this lane yet.
+        if tentative && dispatched.is_none() {
+            store.discard_tentative_lane();
+        }
     }
     finalize_dispatch_attempt(
         store,
@@ -3773,18 +4596,26 @@ pub fn reserve_dispatch_at(
         owned_agent,
         owned_workspace,
         dispatched,
+        // No agent has been started, so none can have left a status file.
+        StartProgress {
+            in_lane_setup: false,
+            launch_id: None,
+        },
         attempt,
     )
 }
 
-/// Start the agent of a [`reserve_dispatch_at`] reservation in its pane,
-/// with no fleet lock taken by this call. `lock` says whether the caller
-/// still holds that lock; only the never-started retry's fresh pane needs
-/// it, for as long as it takes to open that pane.
+/// Trust the lane and start the agent of a [`reserve_dispatch_at`]
+/// reservation in its pane, with no fleet lock taken by this call. `lock`
+/// says whether the caller still holds that lock; only the never-started
+/// retry's fresh pane needs it, for as long as it takes to open that pane.
 ///
 /// On success the reservation stands and the agent waits for
 /// [`prompt_dispatch`]. A failure is recorded `failed-to-start`, which
-/// releases it.
+/// releases it. A halt ([`DispatchStore::check_halt_before_launch`]) is
+/// recorded with no pane, exactly as a halt before the pane is opened:
+/// the pane is still unused, so it is closed even with
+/// `keep_pane_on_failure`.
 pub fn launch_reserved(
     store: &mut impl DispatchStore,
     herdr: &mut impl Herdr,
@@ -3796,10 +4627,52 @@ pub fn launch_reserved(
     let mut owned_pane = Some(started.pane.clone());
     let owned_agent = Some(started.launch.agent_name.clone());
     let mut owned_workspace = started.workspace.clone();
+    let progress = StartProgress {
+        in_lane_setup: false,
+        launch_id: mv_state::tasks::read_launch_id(&task_dir(&started.launch)),
+    };
     let dispatched = Some(started.launch.clone());
+    // No start-screen extension while the caller holds the fleet lock:
+    // every other dispatch would wait on it too. The seat still has its
+    // extension in `prompt_dispatch`, after the lock is dropped.
+    let lock_held = matches!(lock, FleetLock::AlreadyHeld);
+    let mut extended = lock_held;
+    let interrupt = started.interrupt.clone();
     let attempt: Result<StartedDispatch, RunnerError> = (|| {
-        match start_agent_in_pane(store, herdr, &started.launch, &started.pane, timing) {
-            Err(first) if is_never_started(&first) => {
+        let herdr = &mut Watched {
+            herdr: &mut *herdr,
+            interrupt: &interrupt,
+        };
+        interrupt.check()?;
+        store.enter_fleet_phase("launch");
+        if let Err(halted) = store.check_halt_before_launch() {
+            let close = match owned_workspace.as_deref() {
+                Some(workspace) => argv::workspace_close(workspace),
+                None => argv::pane_close(&started.pane),
+            };
+            match checked(herdr, close, COMMAND_TIMEOUT) {
+                Ok(_) => {
+                    owned_pane = None;
+                    owned_workspace = None;
+                }
+                Err(cleanup) => store.warn(&format!(
+                    "could not close unused pane {}: {cleanup}",
+                    started.pane
+                )),
+            }
+            return Err(halted);
+        }
+        trust_launch_directories(store, &started.launch)?;
+        apply_codex_worktree_permissions(store, &mut started.launch)?;
+        match start_agent_in_pane(
+            store,
+            herdr,
+            &started.launch,
+            &started.pane,
+            timing,
+            &mut extended,
+        ) {
+            Err(first) if is_never_started(&first) && !herdr.interrupted() => {
                 started.pane = restart_never_started(
                     store,
                     herdr,
@@ -3811,13 +4684,16 @@ pub fn launch_reserved(
                     &mut owned_pane,
                     &mut owned_workspace,
                     lock,
+                    &mut extended,
                 )?;
                 started.workspace = owned_workspace.clone();
             }
             other => other?,
         }
+        started.screen_extended = extended && !lock_held;
         Ok(started)
     })();
+    let attempt = or_interrupted(attempt, &interrupt);
     // A started agent keeps the snapshot: `prompt_dispatch` can still
     // relaunch it in a fresh pane, whose launch line sources it again.
     if attempt.is_err() {
@@ -3830,6 +4706,7 @@ pub fn launch_reserved(
         owned_agent,
         owned_workspace,
         dispatched,
+        progress,
         attempt,
     )
 }
@@ -3851,12 +4728,17 @@ fn create_pane<S: DispatchStore>(
     owned_agent: &mut Option<String>,
     owned_workspace: &mut Option<String>,
 ) -> Result<String, RunnerError> {
-    let env: Vec<_> = launch
+    // Keep the override out of account state: reader_sandbox treats
+    // absolute account environment values as writable seat directories.
+    let herdr_path = lane_guard_dir(launch)?.join(LANE_HERDR_FILE);
+    let herdr_path = herdr_path.to_string_lossy();
+    let mut env: Vec<_> = launch
         .environment
         .iter()
-        .filter(|(key, _)| key != "MULTIVERSE_NEXUS_TOKEN")
+        .filter(|(key, _)| key != "MULTIVERSE_NEXUS_TOKEN" && key != "HERDR_BIN_PATH")
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
+    env.push(("HERDR_BIN_PATH", herdr_path.as_ref()));
     let current_pane = match pane_placement {
         PanePlacement::Beside(current_pane) => current_pane.as_str(),
         PanePlacement::NewWorkspace { label } => {
@@ -3987,15 +4869,26 @@ fn open_dispatch_workspace(
 /// Run the launch line in `pane` and start (or, on the `launch.sh` route,
 /// detect and rename) the agent there. A seat with a `command` always takes
 /// the `launch.sh` route; one without takes it when Herdr must not type its
-/// native args ([`native_args_can_be_typed`]). Never needs the fleet lock:
-/// the dispatch already holds its reservation, and this can wait minutes.
-fn start_agent_in_pane<S: DispatchStore>(
+/// native args ([`native_args_can_be_typed`]). A sandboxed reader always
+/// takes it, and the pane sources a script that runs `launch.sh` inside the
+/// sandbox ([`reader_sandbox`]): Herdr's own `agent start` cannot be
+/// wrapped. Never needs the fleet lock: the dispatch already holds its
+/// reservation, and this can wait minutes.
+/// A start that ends at a trust or permission screen gets the dispatch's one
+/// extension ([`wait_at_start_screen`]) unless `extended` says it is spent.
+fn start_agent_in_pane<S: DispatchStore, H: Herdr>(
     store: &mut S,
-    herdr: &mut impl Herdr,
+    herdr: &mut H,
     launch: &PreparedLaunch,
     pane: &str,
     timing: &Timing,
+    extended: &mut bool,
 ) -> Result<(), RunnerError> {
+    // Checked again at every start, the never-started retry included. It
+    // refuses a kind with no launch line below, so a sandboxed launch never
+    // reaches the `agent start` route.
+    let hub_root = store.hub_root().ok().flatten();
+    let sandbox = reader_sandbox::prepare(store.reader_sandbox(), launch, hub_root.as_deref())?;
     let cd = format!("cd {}", quote(&launch.cwd.to_string_lossy()));
     let mut vars: Vec<_> = launch.clear_auth.iter().map(String::as_str).collect();
     vars.push("MULTIVERSE_NEXUS_TOKEN");
@@ -4006,7 +4899,7 @@ fn start_agent_in_pane<S: DispatchStore>(
             &launch.native_args,
             store.lane_env_file(),
         )?)
-    } else if store.can_type_native_args(launch) {
+    } else if sandbox.is_none() && store.can_type_native_args(launch) {
         None
     } else {
         native_program(&launch.kind).map(|program| {
@@ -4020,13 +4913,33 @@ fn start_agent_in_pane<S: DispatchStore>(
         })
     };
     if let Some(launch_line) = launch_line {
-        let script = write_launch_script(launch, &launch_line)?;
+        let mut script = write_launch_script(launch, &launch_line)?;
+        if let Some(sandbox) = &sandbox {
+            script = reader_sandbox::write_launcher(&lane_guard_dir(launch)?, sandbox, &script)?;
+        }
         let line = format!("{cd} && . {}", quote(&script.to_string_lossy()));
         checked(herdr, pane_run_checked(pane, &line)?, COMMAND_TIMEOUT)?;
         // Herdr has to *notice* the agent before it can be renamed; that
         // is not immediate for a command run in a pane's own shell
         // (finding 2).
-        wait_detected(herdr, pane, timing)?;
+        let detected = wait_detected(herdr, pane, timing).or_else(|timeout| {
+            reprobe_once(herdr, timing, timeout, |herdr, once| {
+                wait_detected(herdr, pane, once)
+            })
+        });
+        if let Err(error) = detected {
+            wait_at_start_screen(
+                store,
+                herdr,
+                launch,
+                pane,
+                timing,
+                Duration::ZERO,
+                extended,
+                error,
+                |herdr, once| wait_detected(herdr, pane, once),
+            )?;
+        }
         checked(
             herdr,
             argv::agent_rename(pane, &launch.agent_name),
@@ -4066,17 +4979,47 @@ fn start_agent_in_pane<S: DispatchStore>(
             )?
         };
         if !result.ok() {
+            let ready = |herdr: &mut H, once: &Timing| {
+                wait_ready_for(herdr, &launch.agent_name, pane, &launch.kind, once).map(|_| ())
+            };
             let screen = visible(herdr, &launch.agent_name, pane, &launch.kind);
-            if let Err(error @ RunnerError::NeedsAttention { .. }) = screen {
-                return Err(error);
-            }
-            if matches!(
-                result.error_code(),
-                Some(HerdrErrorCode::AgentNotReady | HerdrErrorCode::AgentBlocked)
-            ) {
-                return Err(attention(&launch.agent_name, pane, result.message()));
-            }
-            return Err(RunnerError::Refused(result.message()));
+            let error = if let Err(error @ RunnerError::NeedsAttention { .. }) = screen {
+                error
+            } else {
+                let code = result.error_code();
+                let error = if matches!(
+                    code,
+                    Some(HerdrErrorCode::AgentNotReady | HerdrErrorCode::AgentBlocked)
+                ) {
+                    attention(&launch.agent_name, pane, result.message())
+                } else {
+                    RunnerError::Refused(result.message())
+                };
+                // `agent start` has its own startup deadline; the agent may
+                // be up by now.
+                if matches!(
+                    code,
+                    Some(HerdrErrorCode::AgentNotReady | HerdrErrorCode::Timeout)
+                ) {
+                    match reprobe_once(herdr, timing, error, ready) {
+                        Err(error) => error,
+                        up => return up,
+                    }
+                } else {
+                    error
+                }
+            };
+            return wait_at_start_screen(
+                store,
+                herdr,
+                launch,
+                pane,
+                timing,
+                Duration::ZERO,
+                extended,
+                error,
+                ready,
+            );
         }
     }
     Ok(())
@@ -4088,6 +5031,8 @@ fn start_agent_in_pane<S: DispatchStore>(
 /// It is never answered here. If it does not clear in time,
 /// `finalize_dispatch_attempt` keeps the pane and does not record it
 /// failed.
+///
+/// A check that times out gets one more probe ([`reprobe_once`]) first.
 ///
 /// Card `20261204-b-5c4414`: an Antigravity pane is not ready for the
 /// brief just because Herdr lists it idle — its TUI has to show the idle
@@ -4103,6 +5048,11 @@ fn wait_ready_or_trust_cleared(
         Err(dialog) if is_trust_dialog(&dialog) => {
             wait_for_trust_dialog_to_clear(herdr, agent, pane, kind, timing, dialog)?
         }
+        Err(timeout @ RunnerError::Refused(_)) => {
+            reprobe_once(herdr, timing, timeout, |herdr, once| {
+                wait_ready_for(herdr, agent, pane, kind, once)
+            })?
+        }
         other => other?,
     };
     if is_antigravity_kind(kind) {
@@ -4111,10 +5061,56 @@ fn wait_ready_or_trust_cleared(
                 wait_for_trust_dialog_to_clear(herdr, agent, pane, kind, timing, dialog)?;
                 wait_agy_interactive_ready(herdr, agent, pane, timing)?;
             }
+            Err(timeout @ RunnerError::Refused(_)) => {
+                reprobe_once(herdr, timing, timeout, |herdr, once| {
+                    wait_agy_interactive_ready(herdr, agent, pane, once)
+                })?
+            }
             other => other?,
         }
     }
     Ok(seq)
+}
+
+/// A dispatch's whole readiness check for one pane:
+/// [`wait_ready_or_trust_cleared`], then [`refuse_if_parked_on_dialog`],
+/// with [`wait_at_start_screen`]'s one extension when it ends at a trust or
+/// permission screen. A permission prompt seen early first gets the rest of
+/// `timing.readiness`; a trust screen has already had a wait of its own.
+fn start_check<S: DispatchStore, H: Herdr>(
+    store: &mut S,
+    herdr: &mut H,
+    launch: &PreparedLaunch,
+    pane: &str,
+    timing: &Timing,
+    extended: &mut bool,
+) -> Result<u64, RunnerError> {
+    let (agent, kind) = (launch.agent_name.as_str(), launch.kind.as_str());
+    let start = Instant::now();
+    let ready = wait_ready_or_trust_cleared(herdr, agent, pane, timing, kind)
+        .and_then(|seq| refuse_if_parked_on_dialog(herdr, agent, pane, kind).map(|()| seq));
+    let error = match ready {
+        Err(error) => error,
+        ready => return ready,
+    };
+    wait_at_start_screen(
+        store,
+        herdr,
+        launch,
+        pane,
+        timing,
+        timing.readiness.saturating_sub(start.elapsed()),
+        extended,
+        error,
+        |herdr, once| {
+            let seq = wait_ready_for(herdr, agent, pane, kind, once)?;
+            if is_antigravity_kind(kind) {
+                wait_agy_interactive_ready(herdr, agent, pane, once)?;
+            }
+            refuse_if_parked_on_dialog(herdr, agent, pane, kind)?;
+            Ok(seq)
+        },
+    )
 }
 
 /// [`wait_agy_interactive_ready`] for a pane outside dispatch — the
@@ -4148,7 +5144,7 @@ fn wait_agy_interactive_ready(
             Ok(text) if agy_idle_prompt_visible(&text) => return Ok(()),
             Ok(_) | Err(_) => {}
         }
-        if !pause(start, timing.readiness, timing.poll) {
+        if !pause(&*herdr, start, timing.readiness, timing.poll) {
             return Err(RunnerError::Refused(format!(
                 "agent {agent} in pane {pane} did not become readable and ready"
             )));
@@ -4164,7 +5160,9 @@ fn wait_agy_interactive_ready(
 ///
 /// The steps, in order:
 /// 1. Save the dead pane's evidence as `<task>-never-started-first-pane.txt`,
-///    so the final failed-to-start capture cannot overwrite it.
+///    so the final failed-to-start capture cannot overwrite it. If the
+///    dispatch was interrupted by the end of that, `first` is returned
+///    unchanged and the pane is left as it is.
 /// 2. Close that pane. This departs from `keep_pane_on_failure`: the
 ///    pane is blank or agentless, so it holds nothing a human needs, and
 ///    closing it frees the agent name for the restart. If the close
@@ -4195,6 +5193,7 @@ fn restart_never_started<S: DispatchStore>(
     owned_pane: &mut Option<String>,
     owned_workspace: &mut Option<String>,
     lock: FleetLock,
+    extended: &mut bool,
 ) -> Result<String, RunnerError> {
     capture_failed_to_start_evidence(
         store,
@@ -4204,6 +5203,10 @@ fn restart_never_started<S: DispatchStore>(
         "never-started",
         "never-started-first-pane",
     );
+    // The caller checked before the capture, whose Herdr calls take time.
+    if herdr.interrupted() {
+        return Err(first);
+    }
     let close = match owned_workspace.as_deref() {
         Some(workspace) => argv::workspace_close(workspace),
         None => argv::pane_close(dead_pane),
@@ -4220,10 +5223,14 @@ fn restart_never_started<S: DispatchStore>(
         "task {:?}: {first}; closed it and retrying once in a fresh pane",
         launch.task_id
     ));
+    if herdr.interrupted() {
+        return Err(RunnerError::Interrupted);
+    }
     let fleet = match lock {
         FleetLock::Acquire => Some(store.lock_fleet()?),
         FleetLock::AlreadyHeld => None,
     };
+    store.enter_fleet_phase("retry pane");
     let mut owned_agent = None;
     let pane = create_pane(
         store,
@@ -4235,7 +5242,7 @@ fn restart_never_started<S: DispatchStore>(
         owned_workspace,
     )?;
     drop(fleet);
-    start_agent_in_pane(store, herdr, launch, &pane, timing)?;
+    start_agent_in_pane(store, herdr, launch, &pane, timing, extended)?;
     Ok(pane)
 }
 
@@ -4261,22 +5268,28 @@ pub fn prompt_dispatch(
         own_dir,
         placement,
         workspace,
+        screen_extended: mut extended,
+        interrupt,
     } = started;
     let mut owned_pane = Some(pane.clone());
     let owned_agent = Some(launch.agent_name.clone());
     let mut owned_workspace = workspace;
+    let mut progress = StartProgress {
+        in_lane_setup: true,
+        launch_id: mv_state::tasks::read_launch_id(&task_dir(&launch)),
+    };
     let dispatched = Some(launch.clone());
     let attempt = (|| {
+        let herdr = &mut Watched {
+            herdr: &mut *herdr,
+            interrupt: &interrupt,
+        };
+        interrupt.check()?;
         store.setup_lane(&launch)?;
+        progress.in_lane_setup = false;
         let mut pane = pane;
-        let baseline_seq = match wait_ready_or_trust_cleared(
-            herdr,
-            &launch.agent_name,
-            &pane,
-            timing,
-            &launch.kind,
-        ) {
-            Err(first) if is_never_started(&first) => {
+        let baseline_seq = match start_check(store, herdr, &launch, &pane, timing, &mut extended) {
+            Err(first) if is_never_started(&first) && !herdr.interrupted() => {
                 pane = restart_never_started(
                     store,
                     herdr,
@@ -4288,12 +5301,12 @@ pub fn prompt_dispatch(
                     &mut owned_pane,
                     &mut owned_workspace,
                     FleetLock::Acquire,
+                    &mut extended,
                 )?;
-                wait_ready_or_trust_cleared(herdr, &launch.agent_name, &pane, timing, &launch.kind)?
+                start_check(store, herdr, &launch, &pane, timing, &mut extended)?
             }
             other => other?,
         };
-        refuse_if_parked_on_dialog(herdr, &launch.agent_name, &pane, &launch.kind)?;
         let mut task = Dispatched {
             launch,
             pane,
@@ -4303,6 +5316,9 @@ pub fn prompt_dispatch(
             own_dir,
         };
         deliver_prompt(herdr, &task, &brief, timing)?;
+        // The last look: once the lane is recorded as started, an interrupt
+        // must leave it alone.
+        interrupt.check()?;
         // The prompt landing is what "started" means (finding 4; Python's
         // `_append_started_record`, written only after `_prompt_once`
         // returns without raising).
@@ -4311,18 +5327,24 @@ pub fn prompt_dispatch(
         }
         Ok(task)
     })();
+    let attempt = or_interrupted(attempt, &interrupt);
     // Nothing relaunches this dispatch's agent from here on, so no launch
     // line sources the snapshot again (card `20261218-b-ff0aed`).
     store.release_lane_env();
-    finalize_dispatch_attempt(
+    let settled = finalize_dispatch_attempt(
         store,
         herdr,
         owned_pane,
         owned_agent,
         owned_workspace,
         dispatched,
+        progress,
         attempt,
-    )
+    );
+    if settled.is_ok() {
+        store.release_interrupts();
+    }
+    settled
 }
 
 /// Short, sanitized tag for routing.log's own `reason=` field — cheap
@@ -4376,7 +5398,8 @@ fn failed_to_start_reason(error: &RunnerError) -> &'static str {
 /// not-ready timeout (Scout finding 8 on card `20261122-b-a8b112`). Written
 /// to `.multiverse/evidence/<task>-<name>.txt`: `name` is `failed-to-start`
 /// for the final failure, and something else for a pane captured before a
-/// retry replaces it.
+/// retry replaces it. Returns the file written, or `None` when it was not
+/// written or neither pane read succeeded, so it holds no screen.
 fn capture_failed_to_start_evidence(
     store: &mut impl DispatchStore,
     herdr: &mut impl Herdr,
@@ -4384,7 +5407,7 @@ fn capture_failed_to_start_evidence(
     pane: &str,
     reason: &str,
     name: &str,
-) {
+) -> Option<PathBuf> {
     let mut report = format!("reason: {reason}\n");
     match checked(herdr, argv::agent_list(), COMMAND_TIMEOUT) {
         Ok(result) => {
@@ -4411,6 +5434,7 @@ fn capture_failed_to_start_evidence(
             report.push_str(&format!("agent list entry: <unavailable: {error}>\n"));
         }
     }
+    let mut has_screen = false;
     for source in ["visible", "recent"] {
         report.push_str(&format!("\npane read ({source}):\n"));
         match checked(
@@ -4418,7 +5442,10 @@ fn capture_failed_to_start_evidence(
             argv::pane_read(pane, Some(source), None),
             COMMAND_TIMEOUT,
         ) {
-            Ok(result) => report.push_str(&result.stdout),
+            Ok(result) => {
+                has_screen = true;
+                report.push_str(&result.stdout);
+            }
             Err(error) => report.push_str(&format!("<unavailable: {error}>")),
         }
         report.push('\n');
@@ -4433,17 +5460,17 @@ fn capture_failed_to_start_evidence(
                     Ok(metadata) if metadata.is_dir() => {}
                     Ok(_) => {
                         store.warn(&format!("{} is not a real directory", path.display()));
-                        return;
+                        return None;
                     }
                     Err(error) => {
                         store.warn(&format!("could not stat {}: {error}", path.display()));
-                        return;
+                        return None;
                     }
                 }
             }
             Err(error) => {
                 store.warn(&format!("could not create {}: {error}", path.display()));
-                return;
+                return None;
             }
         }
     }
@@ -4453,7 +5480,9 @@ fn capture_failed_to_start_evidence(
         store.warn(&format!(
             "could not write failed-to-start evidence: {error}"
         ));
+        return None;
     }
+    has_screen.then_some(path)
 }
 
 const FAILED_START_PANE_FILE: &str = "failed-start-pane.txt";
@@ -4463,12 +5492,12 @@ const FAILED_START_PANE_FILE: &str = "failed-start-pane.txt";
 /// Best effort like [`capture_failed_to_start_evidence`]: failures warn via
 /// `store.warn` and never replace the dispatch error. Checks each directory
 /// component with `symlink_metadata`, writes atomically (`0600`), and scrubs
-/// secrets via [`mv_core::redact::redact_text`].
+/// secrets via [`mv_core::redact::redact_text`]. Returns the file written.
 fn write_failed_start_pane(
     store: &mut impl DispatchStore,
     launch: &PreparedLaunch,
     visible_text: &str,
-) {
+) -> Option<PathBuf> {
     let state = launch.cwd.join(".multiverse");
     let tasks = state.join("tasks");
     let directory = task_dir(launch);
@@ -4480,17 +5509,17 @@ fn write_failed_start_pane(
                     Ok(metadata) if metadata.is_dir() => {}
                     Ok(_) => {
                         store.warn(&format!("{} is not a real directory", path.display()));
-                        return;
+                        return None;
                     }
                     Err(error) => {
                         store.warn(&format!("could not stat {}: {error}", path.display()));
-                        return;
+                        return None;
                     }
                 }
             }
             Err(error) => {
                 store.warn(&format!("could not create {}: {error}", path.display()));
-                return;
+                return None;
             }
         }
     }
@@ -4500,9 +5529,297 @@ fn write_failed_start_pane(
         store.warn(&format!(
             "could not write failed-start pane capture: {error}"
         ));
+        return None;
+    }
+    Some(path)
+}
+
+/// How a delivery error ends. It stops being true when
+/// [`finalize_dispatch_attempt`] closes the pane, which then rewrites it.
+const PANE_STILL_OPEN: &str = "The pane is still open; read it to see what the agent is showing.";
+
+/// What [`finalize_dispatch_attempt`] needs to know about the run to decide
+/// whether a failed start's pane can be closed.
+struct StartProgress {
+    /// Whether it ended in the configured lane setup, whose failure is
+    /// recorded `lane-setup-failed`, never `failed-to-start`.
+    in_lane_setup: bool,
+    /// The launch id in the run's task directory before its agent was
+    /// prompted, so a status file found later is known to be this run's.
+    launch_id: Option<String>,
+}
+
+/// Herdr's own listing of every open pane. `Err` when it could not be read
+/// or has a record with no pane id: neither proves a pane is gone.
+fn listed_panes(herdr: &mut impl Herdr) -> Result<Vec<Value>, RunnerError> {
+    let result = checked(herdr, argv::pane_list(None), COMMAND_TIMEOUT)?;
+    result
+        .payload
+        .as_ref()
+        .and_then(|payload| payload["result"]["panes"].as_array())
+        .filter(|panes| panes.iter().all(|pane| pane["pane_id"].is_string()))
+        .cloned()
+        .ok_or_else(|| RunnerError::Refused("herdr pane list was malformed".into()))
+}
+
+/// Herdr's live agents, as the adoption match in `mv_state::tasks` reads
+/// them. `Err` when the listing could not be read.
+fn listed_agents(
+    herdr: &mut impl Herdr,
+) -> Result<Vec<mv_state::tasks::LiveAgentStatus>, RunnerError> {
+    let result = checked(herdr, argv::agent_list(), COMMAND_TIMEOUT)?;
+    result
+        .payload
+        .as_ref()
+        .and_then(|payload| payload["result"]["agents"].as_array())
+        .and_then(|agents| {
+            agents
+                .iter()
+                .map(|agent| {
+                    Some(mv_state::tasks::LiveAgentStatus {
+                        pane_id: agent["pane_id"].as_str()?.to_owned(),
+                        name: agent["name"].as_str().map(str::to_owned),
+                        status: agent["agent_status"]
+                            .as_str()
+                            .and_then(|status| status.parse().ok()),
+                    })
+                })
+                .collect()
+        })
+        .ok_or_else(|| RunnerError::Refused("herdr agent list was malformed".into()))
+}
+
+/// Close the pane of a dispatch just recorded `failed-to-start`, once its
+/// screen is saved in `capture`, confirm it is gone, and say so. The human
+/// approved this on 2026-12-25: such panes were piling up.
+///
+/// The pane is left open, with a warning saying why, unless Herdr shows
+/// that it is still this task's (its label names the task) and that nothing
+/// in it is alive on the brief. That second check is the one that adopts a
+/// failed start as running (`mv_state::tasks::failed_start_pane_in_use`), so
+/// a lane another pass may adopt is never closed.
+///
+/// Only a dead pane is closed: a cut launch line, a bare shell, an empty
+/// screen, or an agent that never came up. One read just before the close
+/// that still shows a dialog waiting for a human ([`human_dialog`]), or whose
+/// agent is blocked, stays open and the warning names the dialog.
+///
+/// `workspace` is the workspace this dispatch opened for the pane, if any.
+/// It closes with the pane unless another pane has been opened in it since,
+/// as a drained queue ticket's can be. An interrupted start check keeps its
+/// original pane, just as it does in `restart_never_started`. Returns whether
+/// the pane is gone.
+fn close_failed_start_pane(
+    store: &mut impl DispatchStore,
+    herdr: &mut impl Herdr,
+    launch: &PreparedLaunch,
+    pane: &str,
+    workspace: Option<&str>,
+    progress: &StartProgress,
+    capture: &Path,
+) -> bool {
+    let task = &launch.task_id;
+    if herdr.interrupted() {
+        store.warn(&format!(
+            "task {task:?}: left its failed-to-start pane {pane} open: dispatch was interrupted"
+        ));
+        return false;
+    }
+    let panes = match listed_panes(herdr) {
+        Ok(panes) => panes,
+        Err(error) => {
+            store.warn(&format!(
+                "task {task:?}: left its failed-to-start pane {pane} open: {error}"
+            ));
+            return false;
+        }
+    };
+    let Some(own) = panes
+        .iter()
+        .find(|record| record["pane_id"].as_str() == Some(pane))
+    else {
+        store.note(&format!(
+            "task {task:?}: its failed-to-start pane {pane} is already gone; its last screen is in {}",
+            capture.display()
+        ));
+        return true;
+    };
+    let keep = if !mv_state::tasks::label_names_task(own["label"].as_str(), task) {
+        Some("its label does not name this task".to_owned())
+    } else {
+        let screen = checked(
+            herdr,
+            argv::pane_read(pane, Some("visible"), None),
+            COMMAND_TIMEOUT,
+        );
+        match (screen, listed_agents(herdr)) {
+            (Err(error), _) | (_, Err(error)) => Some(error.to_string()),
+            (Ok(screen), Ok(live)) => {
+                let directory = task_dir(launch);
+                let same_run = progress.launch_id.is_some()
+                    && mv_state::tasks::read_launch_id(&directory) == progress.launch_id;
+                let own_status = same_run.then(|| directory.join("status"));
+                human_dialog(&screen.stdout, &launch.kind)
+                    .map(|dialog| format!("needs a human: {dialog}"))
+                    .or_else(|| {
+                        mv_state::tasks::failed_start_pane_in_use(
+                            &live,
+                            pane,
+                            &launch.agent_name,
+                            own_status.as_deref(),
+                        )
+                        .map(str::to_owned)
+                    })
+            }
+        }
+    };
+    if let Some(why) = keep {
+        store.warn(&format!(
+            "task {task:?}: left its failed-to-start pane {pane} open: {why}"
+        ));
+        return false;
+    }
+    let workspace = workspace.filter(|workspace| {
+        own["workspace_id"].as_str() == Some(*workspace)
+            && panes.iter().all(|record| {
+                record["pane_id"].as_str() == Some(pane)
+                    || record["workspace_id"]
+                        .as_str()
+                        .is_some_and(|other| other != *workspace)
+            })
+    });
+    let (command, closed) = match workspace {
+        Some(workspace) => (
+            argv::workspace_close(workspace),
+            format!("pane {pane} and its workspace {workspace}"),
+        ),
+        None => (argv::pane_close(pane), format!("pane {pane}")),
+    };
+    // The safety reads above may have been interrupted after the entry check.
+    if herdr.interrupted() {
+        store.warn(&format!(
+            "task {task:?}: left its failed-to-start pane {pane} open: dispatch was interrupted"
+        ));
+        return false;
+    }
+    if let Err(error) = checked(herdr, command, COMMAND_TIMEOUT) {
+        store.warn(&format!(
+            "task {task:?}: could not close failed-to-start {closed}: {error}"
+        ));
+        return false;
+    }
+    confirm_failed_start_pane_gone(store, herdr, launch, pane, &closed, Some(capture))
+}
+
+/// Ask Herdr whether the failed-to-start `pane` just closed is gone, and
+/// tell the operator either way. `closed` names what was closed. Returns
+/// whether it is gone.
+fn confirm_failed_start_pane_gone(
+    store: &mut impl DispatchStore,
+    herdr: &mut impl Herdr,
+    launch: &PreparedLaunch,
+    pane: &str,
+    closed: &str,
+    capture: Option<&Path>,
+) -> bool {
+    let task = &launch.task_id;
+    match listed_panes(herdr) {
+        Ok(panes)
+            if panes
+                .iter()
+                .all(|record| record["pane_id"].as_str() != Some(pane)) =>
+        {
+            let screen = capture.map_or_else(String::new, |path| {
+                format!("; its last screen is in {}", path.display())
+            });
+            store.note(&format!(
+                "task {task:?}: closed failed-to-start {closed}, confirmed gone{screen}"
+            ));
+            return true;
+        }
+        Ok(_) => store.warn(&format!(
+            "task {task:?}: closed failed-to-start {closed}, but Herdr still lists the pane"
+        )),
+        Err(error) => store.warn(&format!(
+            "task {task:?}: closed failed-to-start {closed}, but could not confirm it is gone: \
+             {error}"
+        )),
+    }
+    false
+}
+
+/// The routing log's `reason=` for an interrupted dispatch.
+const INTERRUPTED_REASON: &str = "dispatch interrupted";
+
+/// `attempt`, with any failure after an interrupt read as that interrupt:
+/// the calls and waits it cut short fail in ways that say nothing about the
+/// agent.
+fn or_interrupted<T>(
+    attempt: Result<T, RunnerError>,
+    interrupt: &Interrupt,
+) -> Result<T, RunnerError> {
+    match attempt {
+        Err(_) if interrupt.is_set() => Err(RunnerError::Interrupted),
+        other => other,
     }
 }
 
+/// Undo a dispatch interrupted before it was recorded as started: close its
+/// pane, or the workspace it opened, whatever `keep_pane_on_failure` says,
+/// then record it `failed-to-start`, which releases its reservation.
+///
+/// Whoever sent the signal may follow it with a KILL, so this makes one
+/// Herdr call and no evidence reads. The pane goes first: a later sweep can
+/// settle an unrecorded dispatch whose pane is gone, but nothing closes an
+/// idle pane whose dispatch is already recorded failed.
+fn clean_up_interrupted(
+    store: &mut impl DispatchStore,
+    herdr: &mut impl Herdr,
+    owned_pane: Option<&str>,
+    owned_workspace: Option<&str>,
+    dispatched: Option<&PreparedLaunch>,
+) {
+    let close = match (owned_workspace, owned_pane) {
+        (Some(workspace), _) => Some((
+            format!("workspace {workspace}"),
+            argv::workspace_close(workspace),
+        )),
+        (None, Some(pane)) => Some((format!("pane {pane}"), argv::pane_close(pane))),
+        (None, None) => None,
+    };
+    let closed = close.map(|(what, command)| {
+        let result = checked(herdr, command, COMMAND_TIMEOUT);
+        (what, result)
+    });
+    let recorded = dispatched.map(|launch| {
+        store.record_failed_to_start_reason(launch, owned_pane.unwrap_or(""), INTERRUPTED_REASON)
+    });
+    if let Err(cleanup) = store.release_trial() {
+        store.warn(&format!("could not release trial: {cleanup}"));
+    }
+    let task = dispatched.map_or("", |launch| launch.task_id.as_str());
+    match closed {
+        Some((what, Ok(_))) => store.warn(&format!(
+            "task {task:?}: dispatch interrupted before it started; closed {what}"
+        )),
+        Some((what, Err(cleanup))) => store.warn(&format!(
+            "task {task:?}: dispatch interrupted before it started; could not close {what}: \
+             {cleanup}"
+        )),
+        None => {}
+    }
+    if let Some(Err(cleanup)) = recorded {
+        store.warn(&format!(
+            "could not record failed-to-start for task {task:?}: {cleanup}"
+        ));
+    }
+}
+
+/// Clean up after a failed `attempt` and record its outcome; a successful
+/// one passes through. Every failure ends with
+/// [`DispatchStore::release_interrupts`], which does not return if a held
+/// signal arrived.
+#[allow(clippy::too_many_arguments)]
 fn finalize_dispatch_attempt<T>(
     store: &mut impl DispatchStore,
     herdr: &mut impl Herdr,
@@ -4510,8 +5827,20 @@ fn finalize_dispatch_attempt<T>(
     owned_agent: Option<String>,
     owned_workspace: Option<String>,
     dispatched: Option<PreparedLaunch>,
+    progress: StartProgress,
     attempt: Result<T, RunnerError>,
 ) -> Result<T, RunnerError> {
+    if matches!(attempt, Err(RunnerError::Interrupted)) {
+        clean_up_interrupted(
+            store,
+            herdr,
+            owned_pane.as_deref(),
+            owned_workspace.as_deref(),
+            dispatched.as_ref(),
+        );
+        store.release_interrupts();
+        return attempt;
+    }
     let attempt = match attempt {
         Err(error) if !matches!(error, RunnerError::NeedsAttention { .. }) => {
             if let (Some(agent), Some(pane)) = (&owned_agent, &owned_pane) {
@@ -4529,6 +5858,7 @@ fn finalize_dispatch_attempt<T>(
         }
         other => other,
     };
+    let mut pane_gone = false;
     if let Err(error) = &attempt {
         let reason = failed_to_start_reason(error);
         // Classify the newly-created pane for vendor exhaustion on every
@@ -4544,6 +5874,10 @@ fn finalize_dispatch_attempt<T>(
         // on a trust dialog is alive and one keypress from usable, not
         // failed — see the `record_failed_to_start_reason` call below.
         let mut parked_on_trust_dialog = false;
+        // Where the pane's screen was saved, and whether the task was
+        // recorded `failed-to-start`: closing the pane needs both.
+        let mut capture = None;
+        let mut recorded = false;
         if let (Some(launch), Some(pane)) = (&dispatched, &owned_pane) {
             let visible_read = checked(
                 herdr,
@@ -4563,7 +5897,9 @@ fn finalize_dispatch_attempt<T>(
             // trip or `keep_pane_on_failure == false`) can close the pane.
             if !parked_on_trust_dialog {
                 match &visible_read {
-                    Ok(result) => write_failed_start_pane(store, launch, &result.stdout),
+                    Ok(result) => {
+                        capture = write_failed_start_pane(store, launch, &result.stdout);
+                    }
                     Err(read_error) => store.warn(&format!(
                         "could not read pane {pane} before close for task {:?}: {read_error}",
                         launch.task_id
@@ -4614,7 +5950,7 @@ fn finalize_dispatch_attempt<T>(
         // captured twice.
         if !breaker_tripped {
             if let (Some(launch), Some(pane)) = (&dispatched, &owned_pane) {
-                capture_failed_to_start_evidence(
+                let evidence = capture_failed_to_start_evidence(
                     store,
                     herdr,
                     launch,
@@ -4622,6 +5958,7 @@ fn finalize_dispatch_attempt<T>(
                     reason,
                     "failed-to-start",
                 );
+                capture = capture.or(evidence);
             }
         }
         // A start or prompt that never lands must not leave the task
@@ -4656,11 +5993,12 @@ fn finalize_dispatch_attempt<T>(
                     launch.cwd.display()
                 ));
             }
-            if let Err(cleanup) = store.record_failed_to_start_reason(launch, pane, reason) {
-                store.warn(&format!(
+            match store.record_failed_to_start_reason(launch, pane, reason) {
+                Ok(()) => recorded = !progress.in_lane_setup,
+                Err(cleanup) => store.warn(&format!(
                     "could not record failed-to-start for task {:?}: {cleanup}",
                     launch.task_id
-                ));
+                )),
             }
         }
         let close_pane = !pane_closed_by_trip
@@ -4672,6 +6010,30 @@ fn finalize_dispatch_attempt<T>(
         // knows it exists (card `20261208-b-b9ced6`). A pane kept for a
         // human keeps its workspace.
         let pane_kept = owned_pane.is_some() && !pane_closed_by_trip && !close_pane;
+        if let (true, Some(launch), Some(pane)) = (recorded, &dispatched, &owned_pane) {
+            if pane_closed_by_trip {
+                let closed = format!("pane {pane}");
+                pane_gone = confirm_failed_start_pane_gone(
+                    store,
+                    herdr,
+                    launch,
+                    pane,
+                    &closed,
+                    capture.as_deref(),
+                );
+            } else if let (true, Some(capture)) = (pane_kept, &capture) {
+                let workspace = owned_workspace.as_deref();
+                pane_gone = close_failed_start_pane(
+                    store, herdr, launch, pane, workspace, &progress, capture,
+                );
+            } else if pane_kept {
+                store.warn(&format!(
+                    "task {:?}: left its failed-to-start pane {pane} open: its screen could not \
+                     be saved",
+                    launch.task_id
+                ));
+            }
+        }
         match owned_workspace.filter(|_| !pane_kept) {
             Some(workspace) => {
                 if let Err(cleanup) =
@@ -4692,8 +6054,14 @@ fn finalize_dispatch_attempt<T>(
         if let Err(cleanup) = store.release_trial() {
             store.warn(&format!("could not release trial: {cleanup}"));
         }
+        store.release_interrupts();
     }
-    attempt
+    match attempt {
+        Err(RunnerError::Refused(message)) if pane_gone => Err(RunnerError::Refused(
+            message.replace(PANE_STILL_OPEN, "The pane has since been closed."),
+        )),
+        attempt => attempt,
+    }
 }
 
 /// Wait for a settled turn. A usable status file plus nonempty result is
@@ -4743,7 +6111,7 @@ pub fn wait_for_result(
                 }
             }
         }
-        if !pause(start, timeout, poll) {
+        if !pause(&*herdr, start, timeout, poll) {
             return match settled {
                 Some(state) => Ok((usable_wait_status(task, wait_status(task)), state)),
                 None => Err(RunnerError::Refused(
@@ -5050,8 +6418,21 @@ mod tests {
     struct Store {
         launch: PreparedLaunch,
         lane_env_file: Option<PathBuf>,
+        /// [`DispatchStore::reader_sandbox`]; `None` is the switch off.
+        reader_sandbox: Option<PathBuf>,
         /// [`DispatchStore::release_lane_env`] calls this store received.
         lane_env_released: usize,
+        /// The answer to [`DispatchStore::begin_tentative_lane`].
+        tentative: bool,
+        /// The answer to [`DispatchStore::tentative_lane_stands`].
+        lane_stands: bool,
+        prepare_failed: bool,
+        /// Whether the fleet lock was held at each [`DispatchStore::prepare`].
+        prepared_under_fleet: Vec<bool>,
+        /// Whether `prepare` created the lane, for the discard to remove.
+        created_lane: bool,
+        /// [`DispatchStore::tentative_lane_trusted`]'s entry.
+        trust: Option<TentativeTrust>,
         hub_root: Result<Option<PathBuf>, String>,
         locks: Arc<AtomicU8>,
         released: usize,
@@ -5064,6 +6445,8 @@ mod tests {
         halt_failed: bool,
         keep_on_failure: bool,
         shell_retry: Duration,
+        /// [`DispatchStore::start_screen_wait`]'s answer.
+        screen_wait: Duration,
         /// Keep the `agent start` route whatever the native args look like.
         /// `fixture()` sets it, since its codex permission table would
         /// otherwise always select `launch.sh`; the route's own tests clear
@@ -5086,11 +6469,36 @@ mod tests {
         /// [`DispatchStore::trip_breaker`] call this store received.
         trips: Vec<(String, String, bool)>,
         trip_fails: bool,
+        /// Every [`DispatchStore::note`] this store received.
+        notes: Vec<String>,
+        /// Nonzero once this dispatch is interrupted.
+        signal: Arc<AtomicUsize>,
+        /// [`DispatchStore::release_interrupts`] calls after a hold.
+        holds_released: usize,
+        holding: bool,
+        /// Interrupt the dispatch during [`DispatchStore::setup_lane`].
+        interrupt_setup: bool,
+        /// Interrupt the dispatch as [`DispatchStore::record_started`]
+        /// writes its record.
+        interrupt_started: bool,
     }
     impl DispatchStore for Store {
         type Guard = Guard;
+        fn hold_interrupts(&mut self) -> Interrupt {
+            assert!(self.dispatched.is_empty(), "held before the reservation");
+            self.holding = true;
+            Interrupt::new(self.signal.clone())
+        }
+        fn release_interrupts(&mut self) {
+            if std::mem::take(&mut self.holding) {
+                self.holds_released += 1;
+            }
+        }
         fn lane_env_file(&self) -> Option<&Path> {
             self.lane_env_file.as_deref()
+        }
+        fn reader_sandbox(&self) -> Option<&Path> {
+            self.reader_sandbox.as_deref()
         }
         fn release_lane_env(&mut self) {
             self.lane_env_released += 1;
@@ -5104,7 +6512,7 @@ mod tests {
             })
         }
         fn lock_project(&mut self) -> Result<Guard, RunnerError> {
-            assert_eq!(self.locks.fetch_or(2, Ordering::SeqCst), 1);
+            assert_eq!(self.locks.fetch_or(2, Ordering::SeqCst) & 2, 0);
             Ok(Guard {
                 locks: self.locks.clone(),
                 bit: 2,
@@ -5122,10 +6530,43 @@ mod tests {
             Ok(())
         }
         fn prepare(&mut self) -> Result<PreparedLaunch, RunnerError> {
-            assert_eq!(self.locks.load(Ordering::SeqCst), 3);
+            let locks = self.locks.load(Ordering::SeqCst);
+            assert_eq!(locks & 2, 2);
+            self.prepared_under_fleet.push(locks & 1 == 1);
             // Simulate the missing state adapter's worktree creation step.
+            // This prepare only: a re-dispatch on the same store must not
+            // inherit a previous prepare's claim, or a failed write_brief
+            // discards a lane that dispatch already recorded.
+            self.created_lane = !self.launch.cwd.exists();
             fs::create_dir_all(&self.launch.cwd)?;
+            if self.prepare_failed {
+                return Err(RunnerError::Refused("worktree create failed".into()));
+            }
             Ok(self.launch.clone())
+        }
+        fn begin_tentative_lane(&mut self) -> bool {
+            assert_eq!(self.locks.load(Ordering::SeqCst), 0);
+            self.tentative
+        }
+        fn tentative_lane_trusted(&mut self, trust: TentativeTrust) {
+            self.trust = Some(trust);
+        }
+        fn tentative_lane_stands(&mut self) -> bool {
+            assert_eq!(self.locks.load(Ordering::SeqCst), 1);
+            if !self.lane_stands {
+                fs::remove_dir_all(&self.launch.cwd).unwrap();
+                self.created_lane = false;
+            }
+            self.lane_stands
+        }
+        fn discard_tentative_lane(&mut self) {
+            assert_eq!(self.locks.load(Ordering::SeqCst), 0);
+            if let Some(trust) = self.trust.take() {
+                trust.withdraw(self);
+            }
+            if std::mem::take(&mut self.created_lane) {
+                fs::remove_dir_all(&self.launch.cwd).unwrap();
+            }
         }
         fn hub_root(&self) -> Result<Option<PathBuf>, String> {
             self.hub_root.clone()
@@ -5147,6 +6588,12 @@ mod tests {
             }
             Ok(())
         }
+        fn check_halt_before_launch(&mut self) -> Result<(), RunnerError> {
+            if self.halt_failed {
+                return Err(RunnerError::Refused("project halt active".into()));
+            }
+            Ok(())
+        }
         fn record_pane(&mut self, launch: &PreparedLaunch, pane: &str) -> Result<(), RunnerError> {
             assert_eq!(self.locks.load(Ordering::SeqCst), 1);
             self.panes
@@ -5165,6 +6612,9 @@ mod tests {
             assert_eq!(self.locks.load(Ordering::SeqCst), 0);
             assert!(task_dir(launch).join("brief.md").is_file());
             self.started.push(launch.agent_name.clone());
+            if self.interrupt_started {
+                self.signal.store(15, Ordering::SeqCst);
+            }
             if self.routing_failed {
                 return Err(RunnerError::Refused("routing unavailable".into()));
             }
@@ -5208,6 +6658,9 @@ mod tests {
             if self.setup_failed {
                 return Err(RunnerError::Refused("lane-setup-failed".into()));
             }
+            if self.interrupt_setup {
+                self.signal.store(15, Ordering::SeqCst);
+            }
             Ok(())
         }
         fn release_trial(&mut self) -> Result<(), RunnerError> {
@@ -5220,11 +6673,17 @@ mod tests {
         fn warn(&mut self, message: &str) {
             self.warnings.push(message.into());
         }
+        fn note(&mut self, message: &str) {
+            self.notes.push(message.into());
+        }
         fn keep_pane_on_failure(&self) -> bool {
             self.keep_on_failure
         }
         fn shell_ready_retry(&self) -> Duration {
             self.shell_retry
+        }
+        fn start_screen_wait(&self) -> Duration {
+            self.screen_wait
         }
         fn can_type_native_args(&self, launch: &PreparedLaunch) -> bool {
             self.always_agent_start || native_args_can_be_typed(&launch.kind, &launch.native_args)
@@ -5312,11 +6771,17 @@ mod tests {
         prompted: bool,
         stalled_prompts: usize,
         start_not_ready: bool,
+        /// The error code `start_not_ready` fails `agent start` with.
+        start_error_code: &'static str,
         /// Freeze the newly-started agent at `agent_status: "working"`
         /// instead of the backend's default `"idle"`, so it is detected and
         /// readable but never reports ready — exercising [`wait_ready`]'s
         /// own timeout rather than [`wait_detected`]'s or a startup error.
         never_ready: bool,
+        /// Card `20261225-b-d9cf34`: with `never_ready`, how many `agent
+        /// list` reads after `agent start` still miss before the next one
+        /// finds the agent idle.
+        ready_after_lists: Option<usize>,
         /// How many leading `agent start` calls fail with a generic,
         /// uncoded "shell not ready" error before succeeding (finding 9).
         start_failures: usize,
@@ -5394,8 +6859,8 @@ mod tests {
         /// card `20261122-b-1961a6`'s "the trust dialog came back after
         /// the one re-send" bound.
         dialog_after_paste_repeats: usize,
-        /// Card `20261122-b-1961a6`: once a pane shows a trust dialog, how
-        /// many `pane read`s still see it before the next one finds it
+        /// Card `20261122-b-1961a6`: once a pane shows a trust dialog (or a
+        /// vendor's permission prompt, [`start_screen`]), how many `pane read`s still see it before the next one finds it
         /// cleared — a human pressed `y` — with the agent back at an idle
         /// composer (`Ready >`, `agent_status: "idle"`, sequence advanced).
         /// One-shot; `None` leaves the dialog up for good.
@@ -5622,6 +7087,22 @@ mod tests {
                     protocol_error: None,
                 });
             }
+            if command.argv[1] == "agent"
+                && action == "list"
+                && !self.called("agent", "start").is_empty()
+            {
+                match self.ready_after_lists {
+                    Some(0) => {
+                        self.ready_after_lists = None;
+                        self.edit(|state| {
+                            state["agents"].as_array_mut().unwrap().last_mut().unwrap()
+                                ["agent_status"] = json!("idle");
+                        });
+                    }
+                    Some(left) => self.ready_after_lists = Some(left - 1),
+                    None => {}
+                }
+            }
             if action == "get" {
                 self.gets_since_prompt += 1;
                 if self.gets_since_prompt == 2 {
@@ -5812,9 +7293,11 @@ mod tests {
                     let pane = command.argv[3].clone();
                     let state: Value =
                         serde_json::from_slice(&fs::read(&self.state).unwrap()).unwrap();
-                    let showing = state["text"][&pane]
-                        .as_str()
-                        .is_some_and(|text| attention_reason(text) == Some(TRUST_DIALOG));
+                    let showing = state["text"][&pane].as_str().is_some_and(|text| {
+                        ["claude", "codex", "grok"]
+                            .iter()
+                            .any(|kind| start_screen(text, kind).is_some())
+                    });
                     if showing && left > 0 {
                         self.trust_clears_after_reads = Some(left - 1);
                     } else if showing {
@@ -5948,7 +7431,7 @@ mod tests {
                     returncode: 1,
                     stdout: String::new(),
                     stderr:
-                        json!({"error": {"code": "agent_not_ready", "message": "startup dialog"}})
+                        json!({"error": {"code": self.start_error_code, "message": "startup dialog"}})
                             .to_string(),
                     payload: None,
                     protocol_error: None,
@@ -6211,6 +7694,10 @@ mod tests {
                 state["panes"].as_array_mut().unwrap().push(pane.clone());
                 fake_ok_json(argv, "pane", "split", json!({"pane": pane}))
             }
+            ("pane", "list") => {
+                let panes = state["panes"].clone();
+                fake_ok_json(argv, "pane", "list", json!({"panes": panes}))
+            }
             ("pane", "get") => {
                 let id = &argv[3];
                 match fake_pane_index(&state, id) {
@@ -6424,7 +7911,10 @@ mod tests {
     }
 
     fn fixture() -> (Sandbox, Store, Fake) {
-        let sandbox = Sandbox::new();
+        fixture_in(Sandbox::new())
+    }
+
+    fn fixture_in(sandbox: Sandbox) -> (Sandbox, Store, Fake) {
         let locks = Arc::new(AtomicU8::new(0));
         let state = sandbox.0.join("herdr.json");
         let script = sandbox.0.join("isolated-herdr");
@@ -6455,6 +7945,10 @@ mod tests {
                     "MULTIVERSE_STATE_DIR".into(),
                     runtime.to_string_lossy().into_owned(),
                 ),
+                (
+                    "HERDR_BIN_PATH".into(),
+                    script.to_string_lossy().into_owned(),
+                ),
             ],
             clear_auth: vec!["OPENAI_API_KEY".into()],
             command: None,
@@ -6462,7 +7956,14 @@ mod tests {
         let store = Store {
             launch,
             lane_env_file: None,
+            reader_sandbox: None,
             lane_env_released: 0,
+            tentative: true,
+            lane_stands: true,
+            prepare_failed: false,
+            prepared_under_fleet: Vec::new(),
+            created_lane: false,
+            trust: None,
             hub_root: Ok(None),
             locks: locks.clone(),
             released: 0,
@@ -6478,6 +7979,8 @@ mod tests {
             // fast instead of spinning for Python's real 5-second budget;
             // a test exercising the retry itself overrides this upward.
             shell_retry: Duration::ZERO,
+            // Off unless a test is about the start-screen extension.
+            screen_wait: Duration::ZERO,
             always_agent_start: true,
             dispatched: Vec::new(),
             launch_ids: Vec::new(),
@@ -6488,6 +7991,12 @@ mod tests {
             failed_to_start_fails: false,
             trips: Vec::new(),
             trip_fails: false,
+            notes: Vec::new(),
+            signal: Arc::new(AtomicUsize::new(0)),
+            holds_released: 0,
+            holding: false,
+            interrupt_setup: false,
+            interrupt_started: false,
         };
         let fake = Fake {
             script,
@@ -6503,7 +8012,9 @@ mod tests {
             prompted: false,
             stalled_prompts: 0,
             start_not_ready: false,
+            start_error_code: "agent_not_ready",
             never_ready: false,
+            ready_after_lists: None,
             start_failures: 0,
             blank_starts: 0,
             entryless_starts: 0,
@@ -7541,25 +9052,36 @@ mod tests {
     }
 
     #[test]
-    fn startup_failure_keeps_the_pane_open_by_default_and_releases_trial_once() {
-        // Finding 3: Python's `keep_pane_on_failure` defaults to `True` —
-        // a failed dispatch's pane is the only evidence of what went
-        // wrong, and closing it by default is destructive. This test used
-        // to assert the pane was closed; that pinned the wrong behavior.
+    fn startup_failure_closes_the_captured_pane_and_releases_trial_once() {
+        // Task `20261225-builder-d41830`: the screen is saved first, so the
+        // pane is no longer the only evidence and does not stay open.
+        // Revert mutation: drop the `close_failed_start_pane` call in
+        // `finalize_dispatch_attempt`.
         let (_sandbox, mut store, mut fake) = fixture();
         fake.fail = Some("start");
         store.release_failed = true;
+        let capture = task_dir(&store.launch).join(FAILED_START_PANE_FILE);
+        fake.observe_on_pane_close = Some(capture.clone());
         let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
         assert!(error.to_string().contains("injected failure"));
         assert!(!error.to_string().contains("trial storage"));
         assert_eq!(store.released, 1);
         assert_eq!(store.warnings.len(), 1);
         assert!(store.warnings[0].contains("trial storage unavailable"));
-        assert!(fake.called("pane", "close").is_empty());
-        assert_eq!(
-            fake.panes(),
-            mv_herdr::shapes::Shape::Pane.records().len() + 1,
-            "the new pane must still be in the layout"
+        let pane = store.panes[0].1.clone();
+        assert_eq!(closed_panes(&fake), [pane.as_str()]);
+        assert!(
+            fake.seen_at_pane_close[0].is_some(),
+            "the screen is saved before the pane closes"
+        );
+        assert_eq!(fake.panes(), mv_herdr::shapes::Shape::Pane.records().len());
+        assert_eq!(store.notes.len(), 1, "{:?}", store.notes);
+        assert!(
+            store.notes[0].contains(&format!(
+                "closed failed-to-start pane {pane}, confirmed gone"
+            )) && store.notes[0].contains(&capture.display().to_string()),
+            "{:?}",
+            store.notes
         );
         // Finding 4: a start failure must leave a terminal outcome behind
         // rather than an AWAITING task holding its cap slot forever.
@@ -7568,6 +9090,318 @@ mod tests {
         assert_eq!(store.failed_to_start.len(), 1);
         assert_eq!(store.failed_to_start[0].0, "example-builder");
         assert_ne!(store.failed_to_start[0].1, "");
+    }
+
+    fn closed_panes(fake: &Fake) -> Vec<&str> {
+        fake.called("pane", "close")
+            .into_iter()
+            .map(|call| call.argv[3].as_str())
+            .collect()
+    }
+
+    /// A dispatch whose agent stayed `working`, so its recorded failed start
+    /// kept its pane: `(launch, pane)`, for the close to be asked again.
+    fn kept_failed_start(store: &mut Store, fake: &mut Fake) -> (PreparedLaunch, String) {
+        fake.never_ready = true;
+        dispatch(store, fake, "w52:p1", &timing()).unwrap_err();
+        assert_eq!(store.failed_to_start.len(), 1);
+        assert!(closed_panes(fake).is_empty());
+        let mut launch = store.launch.clone();
+        launch.agent_name = store.failed_to_start[0].0.clone();
+        store.warnings.clear();
+        (launch, store.panes[0].1.clone())
+    }
+
+    fn set_agent_status(fake: &Fake, pane: &str, status: &str) {
+        fake.edit(|state| {
+            for agent in state["agents"].as_array_mut().unwrap() {
+                if agent["pane_id"] == pane {
+                    agent["agent_status"] = json!(status);
+                }
+            }
+        });
+    }
+
+    /// Task `20261225-builder-d41830`: a working agent is one reconcile may
+    /// adopt (card `20261225-b-d9cf34`), so its pane is left open.
+    #[test]
+    fn a_failed_start_whose_agent_is_working_keeps_its_pane() {
+        // Revert mutation: drop the `failed_start_pane_in_use` check in
+        // `close_failed_start_pane`.
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.never_ready = true;
+        dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert_eq!(store.failed_to_start.len(), 1);
+        assert!(closed_panes(&fake).is_empty());
+        assert!(store.notes.is_empty(), "{:?}", store.notes);
+        assert!(
+            store
+                .warnings
+                .iter()
+                .any(|w| w.contains("open: its agent is alive and on this task's brief")),
+            "{:?}",
+            store.warnings
+        );
+    }
+
+    /// Close `pane`'s failed start again, with no agent in it and `screen` on
+    /// it, as a pane Herdr never detected an agent in.
+    fn close_agentless_pane_showing(
+        store: &mut Store,
+        fake: &mut Fake,
+        launch: &PreparedLaunch,
+        pane: &str,
+        screen: &str,
+    ) {
+        fake.edit(|state| {
+            state["agents"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|agent| agent["pane_id"] != pane);
+            state["text"][pane] = json!(screen);
+        });
+        let progress = StartProgress {
+            in_lane_setup: false,
+            launch_id: None,
+        };
+        let capture = Path::new("saved.txt");
+        close_failed_start_pane(store, fake, launch, pane, None, &progress, capture);
+    }
+
+    /// Task `20261225-builder-f9a816`: nothing in these panes can go on.
+    #[test]
+    fn a_dead_launch_pane_is_closed() {
+        for screen in [
+            "host % codex --sandbox 'workspace-wri\nquote> ",
+            "$ codex --sandbox 'workspace-wri\n> ",
+            "host % ",
+            "",
+            // The agent that asked has exited, so nobody is waiting.
+            "Request increase?\n  1. Yes (y)\n  2. No (n)\nuser@host:~$ ",
+        ] {
+            let (_sandbox, mut store, mut fake) = fixture();
+            let (launch, pane) = kept_failed_start(&mut store, &mut fake);
+            close_agentless_pane_showing(&mut store, &mut fake, &launch, &pane, screen);
+            assert_eq!(closed_panes(&fake), [pane.as_str()], "{screen:?}");
+            assert!(store.warnings.is_empty(), "{:?}", store.warnings);
+        }
+    }
+
+    /// Task `20261225-builder-f9a816`: a dialog waiting for a human is left
+    /// for them, whether or not Herdr detected the agent behind it.
+    #[test]
+    fn a_failed_start_pane_on_a_vendor_dialog_is_kept_and_named() {
+        // Revert mutation: drop the `human_dialog` call in
+        // `close_failed_start_pane`.
+        for (kind, screen, dialog) in [
+            ("codex", CODEX_EXHAUSTED, "usage-limit prompt"),
+            ("grok", GROK_EXHAUSTED, "usage-limit prompt"),
+            (
+                "claude",
+                "What do you want to do?\n\n❯ 1. Stop and wait for limit to reset\n  \
+                 2. Upgrade your plan\n",
+                "usage-limit prompt",
+            ),
+            (
+                "claude",
+                "Select login method:\n\n❯ 1. Claude account with subscription\n  \
+                 2. Anthropic Console account\n",
+                "login prompt",
+            ),
+            (
+                "codex",
+                "Welcome to Codex\n\n> 1. Sign in with ChatGPT\n  \
+                 2. Provide your own API key\n\n  Press enter to continue\n",
+                "login prompt",
+            ),
+            (
+                "codex",
+                "Trust this folder?\n› 1. Trust and continue\n2. Cancel\n",
+                "trust dialog",
+            ),
+            (
+                "claude",
+                "Permission required: allow this tool call?",
+                "approval dialog or menu",
+            ),
+        ] {
+            let (_sandbox, mut store, mut fake) = fixture();
+            let (mut launch, pane) = kept_failed_start(&mut store, &mut fake);
+            launch.kind = kind.into();
+            close_agentless_pane_showing(&mut store, &mut fake, &launch, &pane, screen);
+            assert!(closed_panes(&fake).is_empty(), "{kind}: {screen}");
+            assert!(
+                store
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains(&pane)
+                        && w.contains(&format!("open: needs a human: {dialog}"))),
+                "{kind} {dialog}: {:?}",
+                store.warnings
+            );
+            assert_eq!(human_dialog(screen, "").as_deref(), Some(dialog));
+        }
+    }
+
+    /// Task `20261225-builder-f9a816`: an agent Herdr calls blocked waits for
+    /// someone, even on a screen that is no dialog known here, and whether or
+    /// not the brief was sent.
+    #[test]
+    fn a_blocked_agent_keeps_its_pane() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.dialog_after_paste = Some("Permission required: allow this tool call?");
+        dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert_eq!(store.failed_to_start.len(), 1);
+        assert!(closed_panes(&fake).is_empty());
+        assert!(
+            store
+                .warnings
+                .iter()
+                .any(|w| w.contains("open: needs a human: approval dialog or menu")),
+            "{:?}",
+            store.warnings
+        );
+
+        let (_sandbox, mut store, mut fake) = fixture();
+        let (launch, pane) = kept_failed_start(&mut store, &mut fake);
+        set_agent_status(&fake, &pane, "blocked");
+        let progress = StartProgress {
+            in_lane_setup: false,
+            launch_id: None,
+        };
+        let capture = Path::new("saved.txt");
+        close_failed_start_pane(
+            &mut store, &mut fake, &launch, &pane, None, &progress, capture,
+        );
+        assert!(closed_panes(&fake).is_empty());
+        assert!(
+            store
+                .warnings
+                .iter()
+                .any(|w| w.contains("open: needs a human: unrecognised dialog")),
+            "{:?}",
+            store.warnings
+        );
+    }
+
+    /// Task `20261225-builder-d41830`: the pane must be labelled for this
+    /// task, hold no other agent, and have no status file from this run.
+    #[test]
+    fn a_failed_start_pane_is_closed_only_when_it_is_this_run_s_and_unused() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        let (launch, pane) = kept_failed_start(&mut store, &mut fake);
+        set_agent_status(&fake, &pane, "idle");
+        let run = |launch_id: Option<String>| StartProgress {
+            in_lane_setup: false,
+            launch_id,
+        };
+        let own = mv_state::tasks::read_launch_id(&task_dir(&launch));
+        assert!(own.is_some());
+        let capture = Path::new("saved.txt");
+        let relabel = |fake: &Fake, label: &str| {
+            fake.edit(|state| {
+                let index = fake_pane_index(state, &pane).unwrap();
+                state["panes"][index]["label"] = json!(label);
+            });
+        };
+        let rename = |fake: &Fake, name: &str| {
+            fake.edit(|state| {
+                let index = fake_agent_index(state, &pane).unwrap();
+                state["agents"][index]["name"] = json!(name);
+            });
+        };
+
+        let kept = |store: &mut Store, fake: &mut Fake, launch_id, why: &str| {
+            let progress = run(launch_id);
+            close_failed_start_pane(store, fake, &launch, &pane, None, &progress, capture);
+            assert!(closed_panes(fake).is_empty(), "{why}");
+            assert!(
+                store.warnings.last().is_some_and(|w| w.contains(why)),
+                "{why}: {:?}",
+                store.warnings
+            );
+        };
+
+        relabel(&fake, "builder 20261102-builder-ffffff");
+        kept(&mut store, &mut fake, own.clone(), "label does not name");
+        relabel(&fake, &pane_label(&launch));
+
+        rename(&fake, "someone-else");
+        kept(&mut store, &mut fake, own.clone(), "another agent is in it");
+        rename(&fake, &launch.agent_name);
+
+        fs::write(task_dir(&launch).join("status"), "done\n").unwrap();
+        kept(&mut store, &mut fake, own, "on this task's brief");
+
+        fake.fail = Some("list");
+        kept(&mut store, &mut fake, None, "injected failure");
+        fake.fail = None;
+
+        // The same status file under another run's launch id is not this
+        // run's, so it keeps nothing open.
+        let progress = run(Some("0123456789abcdef0123456789abcdef".into()));
+        close_failed_start_pane(
+            &mut store, &mut fake, &launch, &pane, None, &progress, capture,
+        );
+        assert_eq!(closed_panes(&fake), [pane.as_str()]);
+        assert_eq!(store.notes.len(), 1, "{:?}", store.notes);
+
+        // Asked again, there is nothing left to close.
+        close_failed_start_pane(
+            &mut store, &mut fake, &launch, &pane, None, &progress, capture,
+        );
+        assert_eq!(closed_panes(&fake).len(), 1);
+        assert!(store.notes[1].contains("already gone"), "{:?}", store.notes);
+    }
+
+    /// Task `20261225-builder-d41830`: a workspace the dispatch opened
+    /// closes with its pane, but not while it holds anyone else's.
+    #[test]
+    fn a_failed_start_closes_the_workspace_it_opened_unless_another_pane_is_in_it() {
+        // On the real `fake-herdr`: the in-process one has no workspaces.
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.subprocess = true;
+        fake.fail = Some("start");
+        let placement = PanePlacement::NewWorkspace {
+            label: "local".into(),
+        };
+        let started = start_dispatch_at(
+            &mut store,
+            &mut fake,
+            &placement,
+            &timing(),
+            FleetLock::Acquire,
+        );
+        assert!(started.is_err());
+        assert_eq!(store.failed_to_start.len(), 1);
+        assert_eq!(fake.called("workspace", "close").len(), 1);
+        assert!(closed_panes(&fake).is_empty());
+        let pane = &store.panes[0].1;
+        assert!(
+            store
+                .notes
+                .iter()
+                .any(|n| n.contains(&format!("pane {pane} and its workspace "))
+                    && n.contains("confirmed gone")),
+            "{:?}",
+            store.notes
+        );
+
+        // `w52` also holds the caller's own pane.
+        let (_sandbox, mut store, mut fake) = fixture();
+        let (launch, pane) = kept_failed_start(&mut store, &mut fake);
+        set_agent_status(&fake, &pane, "idle");
+        let progress = StartProgress {
+            in_lane_setup: false,
+            launch_id: None,
+        };
+        let capture = Path::new("saved.txt");
+        let workspace = Some("w52");
+        close_failed_start_pane(
+            &mut store, &mut fake, &launch, &pane, workspace, &progress, capture,
+        );
+        assert!(fake.called("workspace", "close").is_empty());
+        assert_eq!(closed_panes(&fake), [pane.as_str()]);
     }
 
     #[test]
@@ -7628,22 +9462,20 @@ mod tests {
 
     /// Card `20261122-b-b8c4b7`: a pane that stays unreadable is retried
     /// in a fresh pane exactly once, never a third time, and the second
-    /// failure is `never-started`. The dead first pane is closed; the
-    /// last one is kept, per `keep_pane_on_failure`.
+    /// failure is `never-started`. Both dead panes are closed, each after
+    /// its own evidence is saved.
     #[test]
-    fn an_unreadable_pane_is_retried_once_then_never_prompted_and_kept_open() {
+    fn an_unreadable_pane_is_retried_once_then_never_prompted_and_closed() {
         let (_sandbox, mut store, mut fake) = fixture();
         fake.unreadable = true;
         let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
         assert!(error.to_string().contains("never started"), "{error}");
         assert_eq!(fake.called("pane", "split").len(), 2);
         assert_eq!(fake.called("agent", "start").len(), 2);
-        let closed: Vec<_> = fake
-            .called("pane", "close")
-            .iter()
-            .map(|c| c.argv[3].clone())
-            .collect();
-        assert_eq!(closed, [store.panes[0].1.clone()], "only the first pane");
+        assert_eq!(
+            closed_panes(&fake),
+            [store.panes[0].1.as_str(), store.panes[1].1.as_str()]
+        );
         assert!(fake.called("agent", "prompt").is_empty());
         assert!(fake.called("agent", "send-keys").is_empty());
         assert_eq!(store.panes.len(), 2);
@@ -7658,6 +9490,236 @@ mod tests {
         assert!(first.starts_with("reason: never-started\n"), "{first}");
         let last = evidence(&store, "failed-to-start").expect("final evidence");
         assert!(last.starts_with("reason: never-started\n"), "{last}");
+    }
+
+    /// [`Fake`], with the dispatch interrupted right after the first call
+    /// of `at` returns.
+    struct InterruptAfter {
+        fake: Fake,
+        at: (&'static str, &'static str),
+        signal: Arc<AtomicUsize>,
+        /// How many calls had been made once it was interrupted.
+        interrupted_at: Option<usize>,
+    }
+    impl InterruptAfter {
+        fn new(store: &Store, fake: Fake, at: (&'static str, &'static str)) -> Self {
+            Self {
+                fake,
+                at,
+                signal: store.signal.clone(),
+                interrupted_at: None,
+            }
+        }
+        /// `group action target` of every call after the interrupt.
+        fn calls_after(&self) -> Vec<String> {
+            let from = self.interrupted_at.expect("the interrupt was never sent");
+            self.fake.calls[from..]
+                .iter()
+                .map(|call| call.argv[1..].join(" "))
+                .collect()
+        }
+    }
+    impl Herdr for InterruptAfter {
+        fn call(
+            &mut self,
+            command: &HerdrCommand,
+            timeout: Duration,
+        ) -> Result<CommandResult, RunnerError> {
+            let result = self.fake.call(command, timeout);
+            if self.interrupted_at.is_none()
+                && command.argv[1] == self.at.0
+                && command.argv[2] == self.at.1
+            {
+                self.signal.store(15, Ordering::SeqCst);
+                self.interrupted_at = Some(self.fake.calls.len());
+            }
+            result
+        }
+    }
+
+    fn assert_interrupted(store: &Store, error: &RunnerError, pane: &str) {
+        assert!(matches!(error, RunnerError::Interrupted), "{error:?}");
+        assert!(store.started.is_empty());
+        assert_eq!(store.failed_to_start.len(), 1);
+        let (_, recorded_pane, reason) = &store.failed_to_start[0];
+        assert_eq!(recorded_pane, pane);
+        assert_eq!(reason, "dispatch interrupted");
+        assert_eq!(store.released, 1);
+        assert_eq!(store.holds_released, 1);
+        assert_eq!(store.locks.load(Ordering::SeqCst), 0);
+    }
+
+    /// Every phase that has a pane but no started record. The one Herdr call
+    /// after the interrupt closes that pane, although the store keeps failed
+    /// panes. Revert the interrupted branch of `finalize_dispatch_attempt`
+    /// and the pane stays open.
+    #[test]
+    fn an_interrupt_in_any_phase_before_started_closes_the_pane_and_records_it() {
+        for at in [
+            ("pane", "split"),
+            ("pane", "rename"),
+            ("pane", "run"),
+            ("agent", "start"),
+            ("pane", "read"),
+            ("agent", "prompt"),
+        ] {
+            let (_sandbox, mut store, fake) = fixture();
+            assert!(store.keep_on_failure);
+            let mut herdr = InterruptAfter::new(&store, fake, at);
+            let error = dispatch(&mut store, &mut herdr, "w52:p1", &timing()).unwrap_err();
+            let pane = store.panes[0].1.clone();
+            assert_interrupted(&store, &error, &pane);
+            assert_eq!(
+                herdr.calls_after(),
+                [format!("pane close {pane}")],
+                "{at:?}"
+            );
+            assert_eq!(store.lane_env_released, 1, "{at:?}");
+            assert!(evidence(&store, "failed-to-start").is_none(), "{at:?}");
+        }
+    }
+
+    #[test]
+    fn an_interrupt_during_lane_setup_closes_the_pane_before_any_prompt() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        store.interrupt_setup = true;
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        let pane = store.panes[0].1.clone();
+        assert_interrupted(&store, &error, &pane);
+        assert_eq!(fake.called("pane", "close")[0].argv[3], pane);
+        assert!(fake.called("agent", "prompt").is_empty());
+    }
+
+    /// The listing before the reservation: nothing exists yet, so nothing is
+    /// opened, closed, or recorded.
+    #[test]
+    fn an_interrupt_before_the_reservation_opens_and_records_nothing() {
+        let (_sandbox, mut store, fake) = fixture();
+        let mut herdr = InterruptAfter::new(&store, fake, ("agent", "list"));
+        let error = dispatch(&mut store, &mut herdr, "w52:p1", &timing()).unwrap_err();
+        assert!(matches!(error, RunnerError::Interrupted), "{error:?}");
+        assert!(herdr.calls_after().is_empty());
+        assert!(store.dispatched.is_empty());
+        assert!(store.failed_to_start.is_empty());
+        assert_eq!(store.holds_released, 1);
+    }
+
+    /// Revert the last `interrupt.check` to after `record_started`, or map a
+    /// success to an interrupt, and a started lane loses its pane.
+    #[test]
+    fn an_interrupt_once_the_lane_is_recorded_started_leaves_it_alone() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        store.interrupt_started = true;
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        assert_eq!(store.started, ["example-builder"]);
+        assert_eq!(fake.agent_pane("example-builder"), task.pane);
+        assert!(fake.called("pane", "close").is_empty());
+        assert!(store.failed_to_start.is_empty());
+        assert_eq!(store.released, 0);
+        assert_eq!(store.holds_released, 1);
+    }
+
+    /// The first pane is already closed for the never-started retry. The
+    /// retry opens no second pane, and there is none left to close.
+    #[test]
+    fn an_interrupt_between_the_two_panes_of_a_retry_opens_no_second_pane() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.blank_starts = 1;
+        let mut herdr = InterruptAfter::new(&store, fake, ("pane", "close"));
+        let error = dispatch(&mut store, &mut herdr, "w52:p1", &timing()).unwrap_err();
+        assert_interrupted(&store, &error, "");
+        assert!(herdr.calls_after().is_empty());
+        assert_eq!(store.panes.len(), 1);
+    }
+
+    /// Both for a workspace whose pane is not recorded yet and for one whose
+    /// pane already runs the launch line.
+    #[test]
+    fn an_interrupt_closes_the_workspace_the_dispatch_opened() {
+        for at in [("workspace", "create"), ("pane", "run")] {
+            let (_sandbox, mut store, mut fake) = fixture();
+            fake.subprocess = true;
+            let mut herdr = InterruptAfter::new(&store, fake, at);
+            let placement = PanePlacement::NewWorkspace {
+                label: "example".into(),
+            };
+            let error = start_dispatch_at(
+                &mut store,
+                &mut herdr,
+                &placement,
+                &timing(),
+                FleetLock::Acquire,
+            )
+            .err()
+            .expect("an interrupted start must fail");
+            let pane = store.panes[0].1.clone();
+            assert_interrupted(&store, &error, &pane);
+            let workspace = pane.split(':').next().unwrap();
+            assert_eq!(
+                herdr.calls_after(),
+                [format!("workspace close {workspace}")],
+                "{at:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_interrupted_dispatch_whose_pane_will_not_close_is_still_recorded() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.fail = Some("close");
+        let mut herdr = InterruptAfter::new(&store, fake, ("agent", "start"));
+        let error = dispatch(&mut store, &mut herdr, "w52:p1", &timing()).unwrap_err();
+        let pane = store.panes[0].1.clone();
+        assert_interrupted(&store, &error, &pane);
+        assert!(
+            store
+                .warnings
+                .iter()
+                .any(|warning| warning.contains(&format!("could not close pane {pane}"))),
+            "{:?}",
+            store.warnings
+        );
+    }
+
+    /// A wait loop ignores failed calls, so it has to see the interrupt
+    /// itself. The 10-minute budget only runs out if it does not.
+    #[test]
+    fn an_interrupt_ends_a_readiness_wait_at_once() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.never_ready = true;
+        let mut herdr = InterruptAfter::new(&store, fake, ("pane", "read"));
+        let slow = Timing {
+            readiness: Duration::from_secs(600),
+            prompt: Duration::from_secs(600),
+            poll: Duration::from_secs(600),
+        };
+        let start = Instant::now();
+        let error = dispatch(&mut store, &mut herdr, "w52:p1", &slow).unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(300));
+        let pane = store.panes[0].1.clone();
+        assert_interrupted(&store, &error, &pane);
+    }
+
+    #[test]
+    fn an_interrupt_abandons_a_herdr_call_that_does_not_return() {
+        let dir = transport_fixture();
+        let command = transport_command(&dir.path().join("herdr"), "sleep 60");
+        let signal = Arc::new(AtomicUsize::new(0));
+        let interrupt = Interrupt::new(signal.clone());
+        let sender = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            signal.store(15, Ordering::SeqCst);
+        });
+        let start = Instant::now();
+        let error = Watched {
+            herdr: &mut ProcessHerdr,
+            interrupt: &interrupt,
+        }
+        .call(&command, Duration::from_secs(60))
+        .unwrap_err();
+        assert!(matches!(error, RunnerError::Interrupted), "{error:?}");
+        assert!(start.elapsed() < Duration::from_secs(45));
+        sender.join().unwrap();
     }
 
     /// Card `20261122-b-b8c4b7`: the first pane comes up blank, the retry
@@ -7720,7 +9782,7 @@ mod tests {
             "{error}"
         );
         assert_eq!(fake.called("agent", "start").len(), 2);
-        assert_eq!(fake.called("pane", "close").len(), 1);
+        assert_eq!(fake.called("pane", "close").len(), 2);
         assert_eq!(store.panes.len(), 2);
         assert!(fake.called("agent", "prompt").is_empty());
         assert_eq!(store.failed_to_start.len(), 1);
@@ -7754,10 +9816,667 @@ mod tests {
             error.to_string().contains("still shows the prompt"),
             "{error}"
         );
+        assert!(
+            !error.to_string().contains("still open"),
+            "the pane was closed: {error}"
+        );
         assert_eq!(fake.called("agent", "start").len(), 1);
         assert_eq!(fake.called("pane", "split").len(), 1);
-        assert!(fake.called("pane", "close").is_empty());
+        assert_eq!(closed_panes(&fake), [store.panes[0].1.as_str()]);
         assert_eq!(store.panes.len(), 1);
+    }
+
+    /// Card `20261225-b-d9cf34`: an agent that comes up just after the
+    /// readiness deadline is found by the one re-probe, in the pane it
+    /// already had, and the dispatch is recorded started.
+    #[test]
+    fn a_slow_start_that_comes_up_just_after_the_deadline_is_recorded_started() {
+        // Revert mutation: drop the `reprobe_once` arm in
+        // `wait_ready_or_trust_cleared`.
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.never_ready = true;
+        // `timing()`'s zero budget allows one probe, which misses.
+        fake.ready_after_lists = Some(1);
+        let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        assert_eq!(store.started, ["example-builder"]);
+        assert!(store.failed_to_start.is_empty());
+        assert_eq!(fake.called("pane", "split").len(), 1);
+        assert_eq!(fake.called("agent", "prompt").len(), 1);
+        assert_eq!(task.pane, store.panes[0].1);
+        assert!(evidence(&store, "failed-to-start").is_none());
+        assert_eq!(store.released, 0);
+    }
+
+    /// Card `20261225-b-d9cf34`: the re-probe is a single one. An agent that
+    /// needs a third look is still `not-ready-timeout`, never prompted.
+    #[test]
+    fn a_start_still_not_ready_at_the_re_probe_fails_as_before() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.never_ready = true;
+        fake.ready_after_lists = Some(2);
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("did not become readable and ready"),
+            "{error}"
+        );
+        assert!(store.started.is_empty());
+        assert!(fake.called("agent", "prompt").is_empty());
+        assert_eq!(store.failed_to_start.len(), 1);
+        assert_eq!(store.failed_to_start[0].2, "not-ready-timeout");
+        assert!(evidence(&store, "failed-to-start").is_some());
+        assert!(task_dir(&store.launch)
+            .join(FAILED_START_PANE_FILE)
+            .is_file());
+    }
+
+    /// Listed idle in `w1:p1` when `listed`, but its screen never shows a
+    /// composer. Keeps when each call was made. Interrupted for good once
+    /// `interrupt_at` has passed.
+    struct NeverUpFake {
+        listed: bool,
+        interrupt_at: Option<Instant>,
+        calls: Vec<(String, Instant)>,
+    }
+    impl NeverUpFake {
+        fn new(listed: bool) -> Self {
+            Self {
+                listed,
+                interrupt_at: None,
+                calls: Vec::new(),
+            }
+        }
+        /// The `group action` of every call.
+        fn made(&self) -> Vec<&str> {
+            self.calls.iter().map(|(call, _)| call.as_str()).collect()
+        }
+    }
+    impl Herdr for NeverUpFake {
+        fn call(
+            &mut self,
+            command: &HerdrCommand,
+            _timeout: Duration,
+        ) -> Result<CommandResult, RunnerError> {
+            let call = command.argv[1..3].join(" ");
+            let (stdout, payload) = match call.as_str() {
+                "pane read" => ("Starting Antigravity...", None),
+                "agent list" if self.listed => (
+                    "",
+                    Some(json!({"result": {"agents": [{
+                        "name": "demo",
+                        "pane_id": "w1:p1",
+                        "agent_status": "idle",
+                        "state_change_seq": 1,
+                    }]}})),
+                ),
+                "agent list" => ("", Some(json!({"result": {"agents": []}}))),
+                other => panic!("unexpected call {other:?}"),
+            };
+            self.calls.push((call, Instant::now()));
+            Ok(CommandResult {
+                argv: command.argv.clone(),
+                returncode: 0,
+                stdout: stdout.into(),
+                stderr: String::new(),
+                payload,
+                protocol_error: None,
+            })
+        }
+
+        fn interrupted(&self) -> bool {
+            self.interrupt_at.is_some_and(|at| Instant::now() >= at)
+        }
+    }
+
+    /// The re-probe waits out one poll and then looks once, whichever check
+    /// it repeats. `timing()`'s zero poll cannot tell that from a check that
+    /// looks at once, waits, and looks again.
+    #[test]
+    fn a_re_probe_waits_one_poll_and_then_looks_once() {
+        // Revert mutation: `readiness: timing.poll` in `reprobe_once`, or no
+        // `pause` there.
+        let polled = Timing {
+            poll: Duration::from_millis(50),
+            ..timing()
+        };
+
+        let mut fake = NeverUpFake::new(false);
+        wait_ready_or_trust_cleared(&mut fake, "demo", "w1:p1", &polled, "codex").unwrap_err();
+        assert_eq!(
+            fake.made(),
+            ["pane read", "agent list", "pane read", "agent list"]
+        );
+        assert!(fake.calls[2].1 - fake.calls[1].1 >= polled.poll);
+
+        // The first two calls are the readiness wait, which succeeds.
+        let mut fake = NeverUpFake::new(true);
+        wait_ready_or_trust_cleared(&mut fake, "demo", "w1:p1", &polled, "antigravity")
+            .unwrap_err();
+        assert_eq!(
+            fake.made(),
+            ["pane read", "agent list", "pane read", "pane read"]
+        );
+        assert!(fake.calls[3].1 - fake.calls[2].1 >= polled.poll);
+
+        // Detection: a pane that needs a third look is given up on for a
+        // fresh one.
+        let (_sandbox, mut store, mut fake) = fixture();
+        store.launch.kind = "claude".into();
+        store.launch.command = Some("wrapper".into());
+        fake.command_route = true;
+        fake.claude_detect_delay = 2;
+        dispatch(&mut store, &mut fake, "w52:p1", &polled).unwrap();
+        assert_eq!(fake.called("pane", "split").len(), 2);
+    }
+
+    /// An interrupt that arrives while a start check sleeps between two
+    /// probes ends it there, in its own loop (a long budget) and in the
+    /// re-probe after it (none). The 10-minute poll only runs out if the
+    /// sleep does not notice.
+    #[test]
+    fn an_interrupt_during_a_start_check_ends_its_sleep_without_another_probe() {
+        // Revert mutation: one `thread::sleep` of the whole poll in `pause`,
+        // or no `interrupted` check in `reprobe_once`.
+        let long = Duration::from_secs(600);
+        for readiness in [long, Duration::ZERO] {
+            let slow = Timing {
+                readiness,
+                prompt: Duration::ZERO,
+                poll: long,
+            };
+            let start = Instant::now();
+            let interrupted = |listed| NeverUpFake {
+                interrupt_at: Some(Instant::now() + Duration::from_millis(250)),
+                ..NeverUpFake::new(listed)
+            };
+
+            let mut fake = interrupted(false);
+            let error = wait_ready_or_trust_cleared(&mut fake, "demo", "w1:p1", &slow, "codex")
+                .unwrap_err();
+            assert!(is_never_started(&error), "{error}");
+            assert_eq!(fake.made(), ["pane read", "agent list"], "{readiness:?}");
+
+            let mut fake = interrupted(true);
+            wait_ready_or_trust_cleared(&mut fake, "demo", "w1:p1", &slow, "antigravity")
+                .unwrap_err();
+            assert_eq!(
+                fake.made(),
+                ["pane read", "agent list", "pane read"],
+                "{readiness:?}"
+            );
+
+            let mut fake = interrupted(false);
+            let error = wait_detected(&mut fake, "w1:p1", &slow)
+                .or_else(|timeout| {
+                    reprobe_once(&mut fake, &slow, timeout, |herdr, once| {
+                        wait_detected(herdr, "w1:p1", once)
+                    })
+                })
+                .unwrap_err();
+            assert!(is_never_started(&error), "{error}");
+            assert_eq!(fake.made(), ["agent list"], "{readiness:?}");
+
+            assert!(start.elapsed() < Duration::from_secs(300), "{readiness:?}");
+        }
+    }
+
+    #[test]
+    fn an_interrupted_undetected_dispatch_keeps_its_original_pane() {
+        struct InterruptAfterStartProbe {
+            inner: Fake,
+            interrupted_after: Option<usize>,
+        }
+        impl Herdr for InterruptAfterStartProbe {
+            fn call(
+                &mut self,
+                command: &HerdrCommand,
+                timeout: Duration,
+            ) -> Result<CommandResult, RunnerError> {
+                let result = self.inner.call(command, timeout);
+                // Skip reservation's name lookup. Interrupt only once the
+                // new pane's first start probe has missed.
+                if self.interrupted_after.is_none()
+                    && self.inner.split_done
+                    && command.argv[1] == "agent"
+                    && command.argv[2] == "list"
+                {
+                    self.interrupted_after = Some(self.inner.calls.len());
+                }
+                result
+            }
+
+            fn interrupted(&self) -> bool {
+                self.interrupted_after.is_some()
+            }
+        }
+
+        // Zero budget exercises the re-probe; a long one exercises the
+        // start wait itself. Both callers must decline their fresh-pane retry.
+        for readiness in [Duration::ZERO, Duration::from_secs(600)] {
+            for command_route in [false, true] {
+                let (_sandbox, mut store, mut inner) = fixture();
+                if command_route {
+                    store.launch.kind = "claude".into();
+                    store.launch.command = Some("wrapper".into());
+                    inner.command_route = true;
+                    inner.claude_detect_delay = usize::MAX;
+                } else {
+                    inner.entryless_starts = usize::MAX;
+                }
+                let mut fake = InterruptAfterStartProbe {
+                    inner,
+                    interrupted_after: None,
+                };
+                let slow = Timing {
+                    readiness,
+                    prompt: Duration::ZERO,
+                    poll: Duration::from_secs(600),
+                };
+                let error = dispatch(&mut store, &mut fake, "w52:p1", &slow).unwrap_err();
+                assert!(is_never_started(&error), "{error}");
+                let interrupted_after = fake.interrupted_after.expect("start probe interrupted");
+                for call in &fake.inner.calls[interrupted_after..] {
+                    assert!(
+                        !matches!(
+                            (call.argv[1].as_str(), call.argv[2].as_str()),
+                            ("pane", "close" | "split") | ("workspace", "close" | "create")
+                        ),
+                        "pane mutation after interrupt: {:?}",
+                        call.argv
+                    );
+                }
+                assert_eq!(fake.inner.called("pane", "split").len(), 1);
+                assert!(fake.inner.called("pane", "close").is_empty());
+                assert!(fake.inner.called("agent", "prompt").is_empty());
+                assert_eq!(store.panes.len(), 1);
+                assert!(store.started.is_empty());
+                assert_eq!(store.failed_to_start.len(), 1);
+                assert_eq!(store.failed_to_start[0].1, store.panes[0].1);
+                assert_eq!(store.released, 1);
+                assert!(evidence(&store, "never-started-first-pane").is_none());
+            }
+        }
+    }
+
+    /// An interrupt that arrives after a caller chose the fresh-pane retry,
+    /// while the first pane's evidence is still being saved, stops the retry
+    /// before it closes or opens anything.
+    #[test]
+    fn an_interrupt_during_the_first_pane_capture_keeps_the_original_pane() {
+        // Revert mutation: drop the `interrupted` check in
+        // `restart_never_started`, or move it above the capture.
+        struct InterruptDuringCapture {
+            inner: Fake,
+            interrupted_after: Option<usize>,
+        }
+        impl Herdr for InterruptDuringCapture {
+            fn call(
+                &mut self,
+                command: &HerdrCommand,
+                timeout: Duration,
+            ) -> Result<CommandResult, RunnerError> {
+                let result = self.inner.call(command, timeout);
+                // Only an evidence capture reads the recent scrollback, and
+                // that read is its last call.
+                if self.interrupted_after.is_none()
+                    && command.argv[1] == "pane"
+                    && command.argv[2] == "read"
+                    && command.argv.iter().any(|arg| arg == "recent")
+                {
+                    self.interrupted_after = Some(self.inner.calls.len());
+                }
+                result
+            }
+
+            fn interrupted(&self) -> bool {
+                self.interrupted_after.is_some()
+            }
+        }
+
+        // The command route retries in `launch_reserved`, the other one in
+        // `prompt_dispatch`.
+        for command_route in [false, true] {
+            let (_sandbox, mut store, mut inner) = fixture();
+            if command_route {
+                store.launch.kind = "claude".into();
+                store.launch.command = Some("wrapper".into());
+                inner.command_route = true;
+                inner.claude_detect_delay = usize::MAX;
+            } else {
+                inner.entryless_starts = usize::MAX;
+            }
+            let mut fake = InterruptDuringCapture {
+                inner,
+                interrupted_after: None,
+            };
+            let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+            assert!(is_never_started(&error), "{error}");
+            // Written only by the retry, so the caller's own check passed.
+            assert!(evidence(&store, "never-started-first-pane").is_some());
+            let interrupted_after = fake.interrupted_after.expect("capture interrupted");
+            for call in &fake.inner.calls[interrupted_after..] {
+                assert!(
+                    !matches!(
+                        (call.argv[1].as_str(), call.argv[2].as_str()),
+                        ("pane", "close" | "split") | ("workspace", "close" | "create")
+                    ),
+                    "pane mutation after interrupt: {:?}",
+                    call.argv
+                );
+            }
+            assert_eq!(fake.inner.called("pane", "split").len(), 1);
+            assert!(fake.inner.called("pane", "close").is_empty());
+            assert!(fake.inner.called("agent", "prompt").is_empty());
+            assert_eq!(store.panes.len(), 1);
+            assert!(store.started.is_empty());
+            assert_eq!(store.failed_to_start.len(), 1);
+            assert_eq!(store.failed_to_start[0].1, store.panes[0].1);
+            assert_eq!(store.failed_to_start[0].2, "never-started");
+            assert_eq!(store.released, 1);
+        }
+    }
+
+    /// Card `20261225-b-d9cf34`: a command-routed pane Herdr detects just
+    /// after the deadline keeps its agent instead of being closed for a
+    /// fresh one.
+    #[test]
+    fn a_command_route_pane_detected_just_after_the_deadline_is_kept() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        store.launch.kind = "claude".into();
+        store.launch.command = Some("wrapper".into());
+        fake.command_route = true;
+        fake.claude_detect_delay = 1;
+        dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+        assert_eq!(store.started, ["example-builder"]);
+        assert!(store.failed_to_start.is_empty());
+        assert_eq!(fake.called("pane", "split").len(), 1);
+        assert!(fake.called("pane", "close").is_empty());
+    }
+
+    /// Card `20261225-b-d9cf34`: an `agent start` that ran out of time gets
+    /// one re-probe. An agent ready by then is prompted in the pane it has;
+    /// one that needs a second look fails with the start's own error.
+    #[test]
+    fn an_agent_start_timeout_gets_a_single_re_probe() {
+        // Revert mutation: drop the `reprobe_once` return in
+        // `start_agent_in_pane`.
+        for code in ["agent_not_ready", "timeout"] {
+            for (misses, starts) in [(0, true), (1, false)] {
+                let (_sandbox, mut store, mut fake) = fixture();
+                fake.start_not_ready = true;
+                fake.start_error_code = code;
+                fake.never_ready = true;
+                fake.ready_after_lists = Some(misses);
+                let result = dispatch(&mut store, &mut fake, "w52:p1", &timing());
+                assert_eq!(result.is_ok(), starts, "{code} after {misses} misses");
+                assert_eq!(fake.called("agent", "prompt").len(), usize::from(starts));
+                assert_eq!(store.started.len(), usize::from(starts));
+                assert_eq!(store.failed_to_start.len(), usize::from(!starts));
+                assert_eq!(fake.called("pane", "split").len(), 1);
+                if let Err(error) = result {
+                    assert!(error.to_string().contains("startup dialog"), "{error}");
+                }
+            }
+        }
+    }
+
+    // --- Task `20261225-builder-440360`: a trust or permission screen counts
+    // as still starting, and earns one bounded extension of the start check.
+
+    /// Every start screen recognised, per vendor.
+    const START_SCREENS: &[(&str, &str, StartScreen)] = &[
+        (
+            "claude",
+            include_str!("../../../tests/fixtures/sandbox-dialog/claude-folder-trust.txt"),
+            StartScreen::FolderTrust,
+        ),
+        (
+            "claude",
+            include_str!("../../../tests/fixtures/sandbox-dialog/claude-command-permission.txt"),
+            StartScreen::Permission,
+        ),
+        ("codex", CODEX_TRUST, StartScreen::FolderTrust),
+        ("codex", CODEX_APPROVAL, StartScreen::Permission),
+        ("grok", GROK_TRUST, StartScreen::FolderTrust),
+        ("grok", GROK_APPROVAL, StartScreen::Permission),
+    ];
+    const CODEX_TRUST: &str =
+        include_str!("../../../tests/fixtures/sandbox-dialog/codex-directory-trust-prompt.txt");
+    const CODEX_APPROVAL: &str =
+        include_str!("../../../tests/fixtures/sandbox-dialog/codex-reviewer-loopback-approval.txt");
+    const GROK_APPROVAL: &str =
+        include_str!("../../../tests/fixtures/sandbox-dialog/grok-reviewer-tool-approval.txt");
+
+    /// Long enough that only a screen that never clears reaches its end.
+    const LONG_SCREEN_WAIT: Duration = Duration::from_secs(30);
+    const SHORT_SCREEN_WAIT: Duration = Duration::from_millis(30);
+
+    /// [`fixture`] for a `kind` agent whose pane opens on `screen`.
+    fn start_screen_fixture(
+        kind: &str,
+        screen: &'static str,
+        wait: Duration,
+    ) -> (Sandbox, Store, Fake) {
+        let private = Sandbox(mv_core::test_support::private_tempdir().keep());
+        let (sandbox, mut store, mut fake) = fixture_in(private);
+        store.launch.kind = kind.into();
+        store.screen_wait = wait;
+        fake.banner = Some(screen);
+        // Claude is only ever launched through an account command.
+        if kind == "claude" {
+            store.launch.command = Some("wrapper".into());
+            fake.command_route = true;
+        }
+        (sandbox, store, fake)
+    }
+
+    fn waiting_reports(store: &Store) -> Vec<&String> {
+        store
+            .warnings
+            .iter()
+            .filter(|warning| warning.contains("waiting at "))
+            .collect()
+    }
+
+    #[test]
+    fn each_vendors_trust_and_permission_screens_are_start_screens() {
+        for (kind, text, screen) in START_SCREENS {
+            assert_eq!(start_screen(text, kind), Some(*screen), "{kind}: {text}");
+        }
+        for (kind, question) in [
+            ("claude", "Do you want to create notes.md?"),
+            ("claude", "Do you want to make this edit to notes.md?"),
+            ("claude", "Do you want to allow this connection?"),
+            ("codex", "Would you like to make the following edits?"),
+            ("codex", "Would you like to grant these permissions?"),
+            (
+                "codex",
+                "Do you want to approve network access to \"example.com\"?",
+            ),
+        ] {
+            let text = format!("{question}\n\n  1. Yes\n  2. No\n");
+            assert_eq!(
+                start_screen(&text, kind),
+                Some(StartScreen::Permission),
+                "{text}"
+            );
+            assert_eq!(
+                start_screen(question, kind),
+                None,
+                "a question with no options is prose: {question}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_dialogs_and_quoted_prompts_are_not_start_screens() {
+        for (kind, text) in [
+            (
+                "codex",
+                include_str!("../../../tests/fixtures/stall-cause/codex-cli-update-prompt.txt"),
+            ),
+            ("codex", CODEX_MODEL_SWITCH),
+            ("codex", CODEX_EXHAUSTED),
+            ("grok", GROK_EXHAUSTED),
+            (
+                "claude",
+                include_str!(
+                    "../../../tests/fixtures/sandbox-dialog/claude-idle-with-trust-prose-in-scrollback.txt"
+                ),
+            ),
+            (
+                "claude",
+                "Which plan?\n1. Keep\n2. Pause\nEnter to select · Esc to cancel\n",
+            ),
+        ] {
+            assert_eq!(start_screen(text, kind), None, "{kind}: {text}");
+        }
+    }
+
+    /// The start wait is zero here, so only the extension can see the
+    /// screen clear.
+    #[test]
+    fn a_start_screen_cleared_in_the_extension_is_recorded_started() {
+        // Revert mutation: return `error` at once from `wait_at_start_screen`.
+        for (kind, text, screen) in START_SCREENS {
+            let (_sandbox, mut store, mut fake) =
+                start_screen_fixture(kind, text, LONG_SCREEN_WAIT);
+            fake.trust_clears_after_reads = Some(4);
+            let task = dispatch(&mut store, &mut fake, "w52:p1", &timing())
+                .unwrap_or_else(|error| panic!("{kind} {screen:?}: {error}"));
+            assert_eq!(store.started, ["example-builder"], "{kind} {screen:?}");
+            assert!(store.failed_to_start.is_empty(), "{kind} {screen:?}");
+            let reports = waiting_reports(&store);
+            assert_eq!(reports.len(), 1, "{kind} {screen:?}: {reports:?}");
+            assert!(
+                reports[0].contains(&format!(
+                    "waiting at {} in pane {}",
+                    screen.name(),
+                    task.pane
+                )),
+                "{reports:?}"
+            );
+            assert_eq!(fake.called("pane", "split").len(), 1);
+            assert_eq!(fake.called("agent", "prompt").len(), 1);
+            assert!(fake.called("agent", "send-keys").is_empty());
+        }
+    }
+
+    /// Still up after the one extension: a permission prompt is recorded
+    /// failed and a trust screen is left awaiting, both as before, with the
+    /// screen in the evidence and no key ever sent.
+    #[test]
+    fn a_start_screen_still_up_after_the_extension_fails_as_before() {
+        for (kind, text, screen) in START_SCREENS {
+            let (_sandbox, mut store, mut fake) =
+                start_screen_fixture(kind, text, SHORT_SCREEN_WAIT);
+            let began = Instant::now();
+            let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+            assert!(began.elapsed() >= SHORT_SCREEN_WAIT, "{kind} {screen:?}");
+            assert_eq!(waiting_reports(&store).len(), 1, "{kind} {screen:?}");
+            assert!(store.started.is_empty());
+            assert!(fake.called("agent", "prompt").is_empty());
+            assert!(fake.called("agent", "send-keys").is_empty());
+            assert!(fake.called("pane", "close").is_empty());
+            let reason = if *screen == StartScreen::FolderTrust {
+                assert!(is_trust_dialog(&error), "{kind}: {error}");
+                assert!(store.failed_to_start.is_empty(), "{kind}");
+                "needs-attention:trust-dialog"
+            } else {
+                assert_eq!(store.failed_to_start.len(), 1, "{kind}");
+                assert_eq!(store.failed_to_start[0].2, "needs-attention", "{kind}");
+                "needs-attention"
+            };
+            let evidence = evidence(&store, "failed-to-start").expect("evidence is written");
+            assert!(
+                evidence.starts_with(&format!("reason: {reason}\n")),
+                "{evidence}"
+            );
+            let shown = text.lines().find(|line| !line.trim().is_empty()).unwrap();
+            assert!(evidence.contains(shown.trim()), "{evidence}");
+        }
+    }
+
+    /// `start_screen_wait_seconds = 0`: a permission prompt fails at once.
+    #[test]
+    fn no_extension_configured_fails_a_permission_prompt_at_once() {
+        let (_sandbox, mut store, mut fake) =
+            start_screen_fixture("codex", CODEX_APPROVAL, Duration::ZERO);
+        // It would clear a few reads later: nothing may wait for that.
+        fake.trust_clears_after_reads = Some(3);
+        let patient = Timing {
+            readiness: LONG_SCREEN_WAIT,
+            ..timing()
+        };
+        dispatch(&mut store, &mut fake, "w52:p1", &patient).unwrap_err();
+        assert!(waiting_reports(&store).is_empty());
+        assert_eq!(store.failed_to_start.len(), 1);
+    }
+
+    /// A permission prompt answered inside the ordinary start wait needs no
+    /// extension, so none is reported.
+    #[test]
+    fn a_permission_prompt_is_still_starting_for_the_rest_of_the_start_wait() {
+        let (_sandbox, mut store, mut fake) =
+            start_screen_fixture("codex", CODEX_APPROVAL, SHORT_SCREEN_WAIT);
+        fake.trust_clears_after_reads = Some(4);
+        let patient = Timing {
+            readiness: LONG_SCREEN_WAIT,
+            ..timing()
+        };
+        dispatch(&mut store, &mut fake, "w52:p1", &patient).unwrap();
+        assert_eq!(store.started, ["example-builder"]);
+        assert!(waiting_reports(&store).is_empty());
+    }
+
+    /// The re-probe comes first, then the one extension: an `agent start`
+    /// that failed at a screen is given it, and a dispatch gets only one.
+    #[test]
+    fn an_agent_start_that_ends_at_a_start_screen_gets_the_one_extension() {
+        for (code, clears) in [
+            ("agent_not_ready", true),
+            ("agent_blocked", true),
+            ("agent_not_ready", false),
+        ] {
+            let wait = if clears {
+                LONG_SCREEN_WAIT
+            } else {
+                SHORT_SCREEN_WAIT
+            };
+            let (_sandbox, mut store, mut fake) = start_screen_fixture("grok", GROK_APPROVAL, wait);
+            fake.start_not_ready = true;
+            fake.start_error_code = code;
+            fake.trust_clears_after_reads = clears.then_some(6);
+            let result = dispatch(&mut store, &mut fake, "w52:p1", &timing());
+            assert_eq!(result.is_ok(), clears, "{code}");
+            assert_eq!(waiting_reports(&store).len(), 1, "{code}");
+            assert_eq!(store.failed_to_start.len(), usize::from(!clears), "{code}");
+        }
+    }
+
+    /// The extension is one per dispatch: a caller that has spent it gets
+    /// its error back without another look at the pane.
+    #[test]
+    fn a_spent_extension_is_never_given_again() {
+        let (_sandbox, mut store, mut fake) =
+            start_screen_fixture("codex", CODEX_APPROVAL, LONG_SCREEN_WAIT);
+        let launch = store.launch.clone();
+        let mut extended = true;
+        let result: Result<(), RunnerError> = wait_at_start_screen(
+            &mut store,
+            &mut fake,
+            &launch,
+            "w52:p1",
+            &timing(),
+            Duration::ZERO,
+            &mut extended,
+            RunnerError::Refused("first error".into()),
+            |_, _| Ok(()),
+        );
+        assert!(result.unwrap_err().to_string().contains("first error"));
+        assert!(fake.calls.is_empty());
+        assert!(store.warnings.is_empty());
     }
 
     /// Card `20261122-b-b8c4b7`: readiness and prompt budgets stretch with
@@ -7790,7 +10509,12 @@ mod tests {
         let (_sandbox, mut store, mut fake) = fixture();
         fake.fail_reads_after_prompt = true;
         assert!(dispatch(&mut store, &mut fake, "w52:p1", &timing()).is_err());
+        // No screen could be saved, so the pane is still the only evidence.
         assert!(fake.called("pane", "close").is_empty());
+        assert!(store
+            .warnings
+            .iter()
+            .any(|w| w.contains("its screen could not be saved")));
         assert_eq!(store.failed_to_start.len(), 1);
         assert!(fake.called("agent", "send-keys").is_empty());
     }
@@ -8092,7 +10816,15 @@ mod tests {
             assert_eq!(fs::read(&brief).unwrap(), hostile.as_bytes(), "{kind}");
 
             let mut herdr = LaunchRecorder::default();
-            start_agent_in_pane(&mut store, &mut herdr, &launch, "w1:p9", &timing()).unwrap();
+            start_agent_in_pane(
+                &mut store,
+                &mut herdr,
+                &launch,
+                "w1:p9",
+                &timing(),
+                &mut false,
+            )
+            .unwrap();
             assert!(herdr.called("agent", "start").is_empty(), "{kind}");
             for call in &herdr.calls {
                 assert!(
@@ -8159,7 +10891,15 @@ mod tests {
         let launch = store.launch.clone();
         write_brief(&launch).unwrap();
         let mut herdr = LaunchRecorder::default();
-        start_agent_in_pane(&mut store, &mut herdr, &launch, "w1:p9", &timing()).unwrap();
+        start_agent_in_pane(
+            &mut store,
+            &mut herdr,
+            &launch,
+            "w1:p9",
+            &timing(),
+            &mut false,
+        )
+        .unwrap();
         assert!(herdr.called("agent", "start").is_empty());
         let renamed = &herdr.called("agent", "rename")[0].argv;
         assert_eq!(renamed[3..], ["w1:p9", "example-builder"]);
@@ -8184,11 +10924,289 @@ mod tests {
         let launch = store.launch.clone();
         write_brief(&launch).unwrap();
         let mut herdr = LaunchRecorder::default();
-        start_agent_in_pane(&mut store, &mut herdr, &launch, "w1:p9", &timing()).unwrap();
+        start_agent_in_pane(
+            &mut store,
+            &mut herdr,
+            &launch,
+            "w1:p9",
+            &timing(),
+            &mut false,
+        )
+        .unwrap();
         let starts = herdr.called("agent", "start");
         assert_eq!(starts.len(), 1);
         assert!(starts[0].argv.ends_with(&launch.native_args));
         assert!(!task_dir(&launch).join("launch.sh").exists());
+    }
+
+    /// Point `store` at an otherwise empty project of its own, with the
+    /// seat's state beside it, as a critic on `kind`.
+    fn make_reader(sandbox: &Sandbox, store: &mut Store, kind: &str) -> PathBuf {
+        let project = sandbox.0.join("reader's project");
+        fs::create_dir(&project).unwrap();
+        fs::write(project.join("README.md"), "original\n").unwrap();
+        store.launch.role = "critic".into();
+        store.launch.kind = kind.into();
+        store.launch.project_root.clone_from(&project);
+        store.launch.cwd.clone_from(&project);
+        project
+    }
+
+    /// With the switch on, a `sandbox-exec` that is missing or cannot start
+    /// refuses the launch on both routes. Nothing reaches Herdr, nothing is
+    /// recorded, and no task file is written. A host with no backend refuses
+    /// the same way. Falsifier: return `Ok(None)` when the preflight fails,
+    /// and the vendor is started unsandboxed.
+    #[test]
+    fn a_reader_is_refused_when_its_sandbox_cannot_start() {
+        for (kind, command) in [("claude", Some("claude")), ("grok", None)] {
+            for broken in ["missing", "refusing"] {
+                let (sandbox, mut store, mut fake) = fixture();
+                let project = make_reader(&sandbox, &mut store, kind);
+                store.launch.command = command.map(str::to_owned);
+                let exec = sandbox.0.join(broken);
+                if broken == "refusing" {
+                    crate::usage::test_scripts::write_script(
+                        &exec,
+                        "#!/bin/sh\necho 'sandbox_apply: Operation not permitted' >&2\nexit 71\n",
+                        0o755,
+                    );
+                }
+                store.reader_sandbox = Some(exec.clone());
+
+                let error = dispatch(&mut store, &mut fake, "w52:p1", &timing())
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.starts_with("reader_sandbox is on"), "{error}");
+                if cfg!(target_os = "macos") {
+                    assert!(error.contains(&*exec.to_string_lossy()), "{error}");
+                }
+                assert!(fake.calls.is_empty(), "{kind} {broken}: reached Herdr");
+                assert!(store.dispatched.is_empty(), "{kind} {broken}");
+                assert!(!project.join(".multiverse").exists(), "{kind} {broken}");
+
+                // It can also break after the pane is open.
+                let launch = store.launch.clone();
+                write_brief(&launch).unwrap();
+                let mut herdr = LaunchRecorder::default();
+                let error = start_agent_in_pane(
+                    &mut store,
+                    &mut herdr,
+                    &launch,
+                    "w1:p9",
+                    &timing(),
+                    &mut false,
+                )
+                .unwrap_err()
+                .to_string();
+                assert!(error.starts_with("reader_sandbox is on"), "{error}");
+                assert!(herdr.calls.is_empty(), "{kind} {broken}: reached Herdr");
+            }
+        }
+    }
+
+    /// The switch changes no other role: a builder never even runs the
+    /// configured `sandbox-exec`, which does not exist here.
+    #[test]
+    fn a_writer_ignores_the_reader_sandbox() {
+        let (sandbox, mut store) = vendor_fixture("antigravity", None);
+        store.reader_sandbox = Some(sandbox.0.join("missing"));
+        let launch = store.launch.clone();
+        write_brief(&launch).unwrap();
+        let mut herdr = LaunchRecorder::default();
+        start_agent_in_pane(
+            &mut store,
+            &mut herdr,
+            &launch,
+            "w1:p9",
+            &timing(),
+            &mut false,
+        )
+        .unwrap();
+        assert_eq!(herdr.called("agent", "start").len(), 1);
+    }
+
+    /// What one fake vendor did under the real `sandbox-exec`.
+    #[cfg(target_os = "macos")]
+    struct SandboxedRun {
+        project: PathBuf,
+        seat: PathBuf,
+        outside: PathBuf,
+        /// One `<label>=wrote` or `<label>=refused` line per `try`.
+        report: String,
+        _dirs: (Sandbox, tempfile::TempDir),
+    }
+
+    /// Launch a fake vendor as a sandboxed critic and run the typed line in
+    /// a real shell. `body` is the vendor's script; `try <label> <command>`
+    /// reports whether `command` succeeded. `.multiverse/link` points at
+    /// `outside`, which is kept out of the writable temp directories.
+    #[cfg(target_os = "macos")]
+    fn run_sandboxed_vendor(kind: &str, command: Option<&str>, body: &str) -> SandboxedRun {
+        let (sandbox, mut store) = vendor_fixture(kind, command);
+        let project = make_reader(&sandbox, &mut store, kind);
+        let seat = sandbox.0.join("seat");
+        fs::create_dir(&seat).unwrap();
+        store.launch.environment[0] = ("SEAT_HOME".into(), seat.to_string_lossy().into_owned());
+        store.reader_sandbox = Some(SANDBOX_EXEC_PATH.into());
+        let outside_dir = transport_fixture();
+        let outside = fs::canonicalize(outside_dir.path())
+            .unwrap()
+            .join("outside.txt");
+        assert!(
+            !outside.starts_with("/private"),
+            "this test needs a checkout outside the temp directories: {}",
+            outside.display()
+        );
+        fs::write(&outside, "original\n").unwrap();
+        let launch = store.launch.clone();
+        write_brief(&launch).unwrap();
+        std::os::unix::fs::symlink(&outside, project.join(".multiverse/link")).unwrap();
+
+        let mut herdr = LaunchRecorder::default();
+        start_agent_in_pane(
+            &mut store,
+            &mut herdr,
+            &launch,
+            "w1:p9",
+            &timing(),
+            &mut false,
+        )
+        .unwrap();
+        assert!(herdr.called("agent", "start").is_empty(), "{kind}");
+        let runs = herdr.called("pane", "run");
+        assert_eq!(runs.len(), 1, "{kind}");
+
+        let bin = sandbox.0.join("vendor-bin");
+        fs::create_dir(&bin).unwrap();
+        crate::usage::test_scripts::write_script(
+            &bin.join(kind),
+            format!(
+                "#!/bin/sh\ntry() {{ if (eval \"$2\") 2>/dev/null; then echo \"$1=wrote\"; \
+                 else echo \"$1=refused\"; fi; }}\n{body}\n"
+            ),
+            0o755,
+        );
+        // Stands in for the user's interactive shell. A real one would take
+        // over the terminal the tests run in.
+        let shell = sandbox.0.join("pane-shell");
+        crate::usage::test_scripts::write_script(
+            &shell,
+            "#!/bin/sh\n[ \"$1\" = -i ] || exit 64\nshift\nexec /bin/sh \"$@\"\n",
+            0o755,
+        );
+        let output = Command::new("/bin/sh")
+            .args(["-c", &runs[0].argv[4]])
+            .env_clear()
+            .env("HOME", &sandbox.0)
+            .env("SHELL", &shell)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("SEAT", &seat)
+            .env("OUTSIDE", &outside)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{kind}: {output:?}");
+        SandboxedRun {
+            project,
+            seat,
+            outside,
+            report: String::from_utf8(output.stdout).unwrap(),
+            _dirs: (sandbox, outside_dir),
+        }
+    }
+
+    /// The two launch routes: a seat with a `command`, and one whose args
+    /// Herdr would otherwise type through `agent start`.
+    #[cfg(target_os = "macos")]
+    const SANDBOXED_ROUTES: [(&str, Option<&str>); 2] =
+        [("claude", Some("claude")), ("grok", None)];
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_sandboxed_reader_writes_project_state_and_its_own_seat_state() {
+        for (kind, command) in SANDBOXED_ROUTES {
+            let run = run_sandboxed_vendor(
+                kind,
+                command,
+                "try state 'echo new > .multiverse/x'\ntry seat 'echo new > \"$SEAT/x\"'",
+            );
+            assert_eq!(run.report, "state=wrote\nseat=wrote\n", "{kind}");
+            for written in [run.project.join(".multiverse/x"), run.seat.join("x")] {
+                assert_eq!(fs::read_to_string(&written).unwrap(), "new\n", "{kind}");
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_sandboxed_reader_cannot_write_a_project_file_or_a_computed_path() {
+        for (kind, command) in SANDBOXED_ROUTES {
+            let run = run_sandboxed_vendor(
+                kind,
+                command,
+                "try plain 'echo new > README.md'\n\
+                 try computed 'D=README; echo new > $D.md'\n\
+                 try created 'echo new > NOTES.md'\n\
+                 try renamed 'mv README.md .multiverse/README.md'",
+            );
+            assert_eq!(
+                run.report, "plain=refused\ncomputed=refused\ncreated=refused\nrenamed=refused\n",
+                "{kind}"
+            );
+            assert_eq!(
+                fs::read_to_string(run.project.join("README.md")).unwrap(),
+                "original\n",
+                "{kind}"
+            );
+            assert!(!run.project.join("NOTES.md").exists(), "{kind}");
+        }
+    }
+
+    /// `.Multiverse/x` is `.multiverse/x` itself, because a project on a
+    /// volume where the two differ is refused. The project gains no entry,
+    /// and another spelling of a project file stays refused.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_sandboxed_reader_gains_nothing_from_a_case_variant() {
+        for (kind, command) in SANDBOXED_ROUTES {
+            let run = run_sandboxed_vendor(
+                kind,
+                command,
+                "try state 'mkdir -p .Multiverse && echo new > .Multiverse/x'\n\
+                 try file 'echo new > readme.MD'",
+            );
+            assert_eq!(run.report, "state=wrote\nfile=refused\n", "{kind}");
+            assert!(run.project.join(".multiverse/x").exists(), "{kind}");
+            let mut entries: Vec<_> = fs::read_dir(&run.project)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            entries.sort();
+            assert_eq!(entries, [".multiverse", "README.md"], "{kind}");
+            assert_eq!(
+                fs::read_to_string(run.project.join("README.md")).unwrap(),
+                "original\n",
+                "{kind}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_sandboxed_reader_cannot_rewrite_an_outside_file_through_a_symlink() {
+        for (kind, command) in SANDBOXED_ROUTES {
+            let run = run_sandboxed_vendor(
+                kind,
+                command,
+                "try link 'echo new > .multiverse/link'\ntry direct 'echo new > \"$OUTSIDE\"'",
+            );
+            assert_eq!(run.report, "link=refused\ndirect=refused\n", "{kind}");
+            assert_eq!(
+                fs::read_to_string(&run.outside).unwrap(),
+                "original\n",
+                "{kind}"
+            );
+        }
     }
 
     #[test]
@@ -8667,6 +11685,219 @@ mod tests {
         }
     }
 
+    /// The accidental stub write must fail before any byte of the fake
+    /// target changes; the wrapper must preserve argv and the exit code.
+    #[test]
+    fn lane_herdr_proxy_is_read_only_and_forwards_arguments_and_status() {
+        let (sandbox, mut store, _fake) = fixture();
+        fs::create_dir_all(&store.launch.cwd).unwrap();
+        let binary = sandbox.0.join("fake herdr's binary");
+        let source = "#!/bin/sh\nfor arg in \"$@\"; do printf '<%s>\\n' \"$arg\"; done\nexit 23\n";
+        crate::usage::test_scripts::write_script(&binary, source, 0o700);
+        let original_binary = fs::read(&binary).unwrap();
+        store
+            .launch
+            .environment
+            .retain(|(key, _)| key != "HERDR_BIN_PATH");
+        store.launch.environment.push((
+            "HERDR_BIN_PATH".into(),
+            binary.to_string_lossy().into_owned(),
+        ));
+        write_lane_herdr_proxy(&store.launch).unwrap();
+        let guard = install_lane_guard(&store.launch).unwrap();
+        let wrapper = guard.join(LANE_HERDR_FILE);
+        assert!(!wrapper.starts_with(&store.launch.cwd));
+        assert_eq!(
+            fs::symlink_metadata(&wrapper).unwrap().permissions().mode() & 0o777,
+            0o555
+        );
+        let original = fs::read(&wrapper).unwrap();
+        // Root bypasses Unix mode bits. The mode assertion above still
+        // applies when the build host runs tests as root.
+        if mv_core::proc::current_uid() != 0 {
+            let error = OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&wrapper)
+                .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+        assert_eq!(fs::read(&wrapper).unwrap(), original);
+        let output = Command::new(&wrapper)
+            .args(["agent", "list", "two words", "it's", "", "$(false); *"])
+            .env_clear()
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(23));
+        assert_eq!(
+            output.stdout,
+            b"<agent>\n<list>\n<two words>\n<it's>\n<>\n<$(false); *>\n"
+        );
+        assert_eq!(fs::read(&binary).unwrap(), original_binary);
+        // A bare Herdr token keeps PATH lookup with the guard prepended.
+        let bin = sandbox.0.join("path-bin");
+        fs::create_dir(&bin).unwrap();
+        crate::usage::test_scripts::write_script(&bin.join("herdr"), source, 0o700);
+        store
+            .launch
+            .environment
+            .retain(|(key, _)| key != "HERDR_BIN_PATH");
+        store
+            .launch
+            .environment
+            .push(("HERDR_BIN_PATH".into(), "herdr".into()));
+        write_lane_herdr_proxy(&store.launch).unwrap();
+        let output = Command::new(&wrapper)
+            .arg("from-PATH")
+            .env_clear()
+            .env("PATH", std::env::join_paths([&guard, &bin]).unwrap())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(23));
+        assert_eq!(output.stdout, b"<from-PATH>\n");
+    }
+
+    #[test]
+    fn dispatch_binds_the_herdr_proxy_in_both_launch_routes() {
+        for command_route in [false, true] {
+            let (sandbox, mut store, mut fake) = fixture();
+            let binary = sandbox.0.join("isolated-herdr");
+            if command_route {
+                store.launch.command = Some("wrapper".into());
+                fake.command_route = true;
+                fake.composer_kind = Some("codex");
+            }
+            let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+            let guard = lane_guard_dir(&task.launch).unwrap();
+            let wrapper = guard.join(LANE_HERDR_FILE);
+            let binding = format!("HERDR_BIN_PATH={}", wrapper.display());
+            assert_eq!(
+                task.launch.environment,
+                store
+                    .launch
+                    .environment
+                    .iter()
+                    .filter(|(key, _)| key != "MULTIVERSE_TASK_ID")
+                    .cloned()
+                    .chain([("MULTIVERSE_TASK_ID".into(), task.launch.task_id.clone())])
+                    .collect::<Vec<_>>()
+            );
+            let profile: toml_edit::DocumentMut = task
+                .launch
+                .native_args
+                .iter()
+                .find(|arg| arg.starts_with("permissions.fleet.filesystem="))
+                .unwrap()
+                .parse()
+                .unwrap();
+            let state = sandbox.0.join("runtime");
+            assert!(guard.starts_with(&state));
+            assert_eq!(
+                profile["permissions"]["fleet"]["filesystem"][state.to_str().unwrap()].as_str(),
+                Some("read")
+            );
+            // `writer's lane` cannot sit in a deny glob, so the profile lists
+            // the lane's existing siblings, the original binary included.
+            assert_eq!(
+                profile["permissions"]["fleet"]["filesystem"][binary.to_str().unwrap()].as_str(),
+                Some("deny")
+            );
+            let splits = fake.called("pane", "split");
+            assert!(splits[0].argv.contains(&binding));
+            assert!(!splits[0]
+                .argv
+                .iter()
+                .any(|arg| arg.contains(binary.to_str().unwrap())));
+            if command_route {
+                let line =
+                    command_launch_line(&task.launch.cwd, "wrapper", &task.launch.native_args)
+                        .unwrap();
+                let script = fs::read_to_string(task_dir(&task.launch).join("launch.sh")).unwrap();
+                assert_eq!(script, guarded_launch_script(&task.launch, &line));
+                // Only that deny may name the binary: the same script without
+                // the profile argument never does, and nothing binds it.
+                let other_args: Vec<String> = task
+                    .launch
+                    .native_args
+                    .iter()
+                    .filter(|arg| !arg.starts_with("permissions.fleet.filesystem="))
+                    .cloned()
+                    .collect();
+                let other_line =
+                    command_launch_line(&task.launch.cwd, "wrapper", &other_args).unwrap();
+                assert!(!guarded_launch_script(&task.launch, &other_line)
+                    .contains(binary.to_str().unwrap()));
+                assert!(!script.split("HERDR_BIN_PATH=").skip(1).any(|value| value
+                    .trim_start_matches(['\'', '"'])
+                    .starts_with(binary.to_str().unwrap())));
+            }
+            // Restore the wrapper even when pane/user startup inherited
+            // the original path. No fake or real Herdr is executed here.
+            let output = Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    &format!(
+                        "{} && printf '%s' \"$HERDR_BIN_PATH\"",
+                        lane_guard_setup_line(&guard)
+                    ),
+                ])
+                .env_clear()
+                .env("HOME", &sandbox.0)
+                .env("HERDR_BIN_PATH", &binary)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(output.stdout, wrapper.to_string_lossy().as_bytes());
+            for (name, script, _) in lane_guard_startup_scripts(&guard) {
+                assert!(
+                    script.contains(&format!(
+                        "HERDR_BIN_PATH={}\n",
+                        quote(&wrapper.to_string_lossy())
+                    )),
+                    "{name}"
+                );
+                assert!(!script.contains(binary.to_str().unwrap()), "{name}");
+            }
+            // Reinstalling startup guards on a retry leaves the proxy's
+            // read-only mode and original target intact. Prune removes it.
+            let original = fs::read(&wrapper).unwrap();
+            install_lane_guard(&task.launch).unwrap();
+            assert_eq!(fs::read(&wrapper).unwrap(), original);
+            assert_eq!(
+                fs::metadata(&wrapper).unwrap().permissions().mode() & 0o777,
+                0o555
+            );
+            assert!(remove_lane_guard(
+                &sandbox.0.join("runtime"),
+                &task.launch.project_root,
+                &task.launch.task_id
+            )
+            .unwrap());
+            assert!(!wrapper.exists());
+        }
+    }
+
+    #[test]
+    fn lane_herdr_proxy_refuses_a_guard_inside_the_worktree() {
+        let (_sandbox, mut store, _fake) = fixture();
+        let state = store.launch.cwd.join("state");
+        fs::create_dir_all(&state).unwrap();
+        store
+            .launch
+            .environment
+            .retain(|(key, _)| key != "MULTIVERSE_STATE_DIR");
+        store.launch.environment.push((
+            "MULTIVERSE_STATE_DIR".into(),
+            state.to_string_lossy().into_owned(),
+        ));
+        let error = write_lane_herdr_proxy(&store.launch).unwrap_err();
+        assert!(
+            error.to_string().contains("outside the worktree"),
+            "{error}"
+        );
+        assert!(!state.join("lane-guard").exists());
+    }
+
     /// Card `20261220-b-b69dd6`: both launch routes write the guard
     /// (`0700` directory, `0755` wrappers naming `/bin/launchctl`) in
     /// isolated fleet state, and `launch.sh`'s first line puts it
@@ -8936,9 +12167,10 @@ mod tests {
         store.launch.native_args =
             argv::native_args("test-model", "claude", Some("high"), &store.launch.cwd);
         fake.command_route = true;
-        // One intercepted miss exhausts `timing()`'s zero readiness budget;
-        // the retry's `wait_detected` then sees the fresh pane.
-        fake.claude_detect_delay = 1;
+        // Two intercepted misses exhaust `timing()`'s zero readiness budget
+        // and its one re-probe; the retry's `wait_detected` then sees the
+        // fresh pane.
+        fake.claude_detect_delay = 2;
         let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
         assert_eq!(fake.called("pane", "split").len(), 2);
         assert!(fake.called("agent", "start").is_empty());
@@ -8986,7 +12218,7 @@ mod tests {
         assert!(fake.called("agent", "rename").is_empty());
         assert!(fake.called("agent", "start").is_empty());
         assert_eq!(fake.called("pane", "split").len(), 2);
-        assert_eq!(fake.called("pane", "close").len(), 1);
+        assert_eq!(fake.called("pane", "close").len(), 2);
         assert_eq!(store.panes.len(), 2);
         assert!(fake.called("agent", "prompt").is_empty());
         assert_eq!(store.failed_to_start.len(), 1);
@@ -9013,7 +12245,7 @@ mod tests {
         let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
         assert!(error.to_string().contains("injected failure"), "{error}");
         assert_eq!(fake.called("pane", "split").len(), 1);
-        assert!(fake.called("pane", "close").is_empty());
+        assert_eq!(closed_panes(&fake), [store.panes[0].1.as_str()]);
         assert!(fake.called("agent", "rename").is_empty());
         assert!(fake.called("agent", "prompt").is_empty());
         assert_eq!(store.panes.len(), 1);
@@ -9328,7 +12560,8 @@ mod tests {
         store.launch.kind = "claude".into();
         store.launch.command = Some("wrapper".into());
         fake.command_route = true;
-        fake.claude_detect_delay = 1;
+        // The first wait's one probe and its re-probe both miss.
+        fake.claude_detect_delay = 2;
         dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
         assert_eq!(fake.called("pane", "split").len(), 2);
         let first_line = fake
@@ -9381,6 +12614,75 @@ mod tests {
         assert_eq!(store.failed_to_start[0].0, "example-builder");
         assert_eq!(store.failed_to_start[0].1, store.panes[0].1);
         assert_eq!(store.released, 1);
+    }
+
+    /// Card `20261225-b-639769`: a halt set after the reservation starts no
+    /// agent, closes the unused pane, and is recorded as a halt before the
+    /// pane is. Revert: drop `launch_reserved`'s halt check and the agent
+    /// starts.
+    #[test]
+    fn a_halt_set_after_the_reservation_releases_it_without_starting_the_agent() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        let placement = PanePlacement::Beside("w52:p1".into());
+        let reserved =
+            reserve_dispatch_at(&mut store, &mut fake, &placement, FleetLock::Acquire).unwrap();
+
+        store.halt_failed = true;
+        let error = launch_reserved(
+            &mut store,
+            &mut fake,
+            reserved,
+            &timing(),
+            FleetLock::Acquire,
+        )
+        .err()
+        .expect("a halted launch is refused");
+        assert!(error.to_string().contains("project halt active"), "{error}");
+        assert!(fake.called("pane", "run").is_empty());
+        assert!(fake.called("agent", "start").is_empty());
+        let closed = fake.called("pane", "close");
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].argv[3], store.panes[0].1);
+        assert_eq!(
+            store.failed_to_start,
+            [(
+                "example-builder".to_string(),
+                String::new(),
+                "start-error".to_string()
+            )]
+        );
+        assert_eq!(store.released, 1);
+        assert_eq!(store.lane_env_released, 1);
+    }
+
+    /// The unused pane of a halted launch that will not close stays named
+    /// on the record, and the halt is still the error reported.
+    #[test]
+    fn a_halted_launch_whose_pane_will_not_close_records_that_pane() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        let placement = PanePlacement::Beside("w52:p1".into());
+        let reserved =
+            reserve_dispatch_at(&mut store, &mut fake, &placement, FleetLock::Acquire).unwrap();
+
+        store.halt_failed = true;
+        fake.fail = Some("close");
+        let error = launch_reserved(
+            &mut store,
+            &mut fake,
+            reserved,
+            &timing(),
+            FleetLock::Acquire,
+        )
+        .err()
+        .expect("a halted launch is refused");
+        assert!(error.to_string().contains("project halt active"), "{error}");
+        assert!(fake.called("agent", "start").is_empty());
+        assert_eq!(store.failed_to_start.len(), 1);
+        assert_eq!(store.failed_to_start[0].1, store.panes[0].1);
+        assert!(store
+            .warnings
+            .iter()
+            .any(|w| w.contains("could not close unused pane")));
     }
 
     /// Card `20261207-b-942d0e`: the pane title names the program after a
@@ -9745,21 +13047,168 @@ mod tests {
         }
     }
 
+    /// Finding 5: concurrency/project/seat-cap admission is re-verified
+    /// against *current* fleet state right after the fleet lock is taken,
+    /// not trusted from plan time. Card `20261225-b-fcf91a`: the lane
+    /// prepared before it, and that lane's trust entry, go again.
     #[test]
-    fn admission_recheck_refuses_under_the_fleet_lock_before_any_pane_work() {
-        // Finding 5: concurrency/project/seat-cap admission is re-verified
-        // against *current* fleet state right after the fleet lock is
-        // taken, not trusted from plan time — before `prepare` (worktree
-        // creation, brief writing) ever runs.
-        let (_sandbox, mut store, mut fake) = fixture();
-        store.admission_failed = true;
-        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
-        assert!(error.to_string().contains("admission"));
-        assert!(fake.called("pane", "split").is_empty());
-        assert!(!store.launch.cwd.exists(), "prepare must never have run");
-        assert!(store.dispatched.is_empty());
-        assert!(store.failed_to_start.is_empty());
-        assert_eq!(store.released, 1);
+    fn a_refused_admission_leaves_no_lane_and_no_trust_entry() {
+        for (kind, home, trust_store) in [
+            ("codex", "CODEX_HOME", "config.toml"),
+            ("grok", "GROK_HOME", "trusted_folders.toml"),
+        ] {
+            let (sandbox, mut store, mut fake) = fixture();
+            store.launch.kind = kind.into();
+            let config = sandbox.0.join("config");
+            store.launch.environment = vec![(home.into(), config.display().to_string())];
+            store.admission_failed = true;
+            let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+            assert!(error.to_string().contains("admission"));
+            assert!(fake.called("pane", "split").is_empty());
+            assert_eq!(store.prepared_under_fleet, [false]);
+            assert!(!store.launch.cwd.exists(), "{kind}: the lane must be gone");
+            // The store exists, so the lane was in it until the refusal.
+            let trust = fs::read_to_string(config.join(trust_store)).unwrap();
+            assert_eq!(trust, "", "{kind}");
+            assert!(store.dispatched.is_empty());
+            assert!(store.failed_to_start.is_empty());
+            assert_eq!(store.released, 1);
+            assert!(store.warnings.is_empty(), "{:?}", store.warnings);
+        }
+    }
+
+    /// Revert: withdraw after every successful trust write, not only one that
+    /// added the lane, and the Codex and Grok entries are gone.
+    #[test]
+    fn a_refused_admission_keeps_a_trust_entry_the_lane_already_had() {
+        for kind in ["codex", "grok", "antigravity"] {
+            let (sandbox, mut store, mut fake) = agy_fixture();
+            store.launch.kind = kind.into();
+            let lane = store.launch.cwd.clone();
+            let config = sandbox.0.join("config");
+            let seed = |variable: &str, file: &str, entry: String| {
+                let path = config.join(file);
+                fs::write(&path, &entry).unwrap();
+                let home = (variable.to_owned(), config.display().to_string());
+                (vec![home], path, entry.into_bytes())
+            };
+            let (environment, path, before) = match kind {
+                "codex" => seed(
+                    "CODEX_HOME",
+                    "config.toml",
+                    format!(
+                        "[projects.\"{}\"]\ntrust_level = \"trusted\"\n",
+                        lane.display()
+                    ),
+                ),
+                "grok" => seed(
+                    "GROK_HOME",
+                    "trusted_folders.toml",
+                    format!(
+                        "[folders.\"{}\"]\ntrusted = true\ndecided_at = 1\n",
+                        lane.display()
+                    ),
+                ),
+                _ => {
+                    let folders = json!([store.launch.project_root, lane]);
+                    let (path, before) = seed_agy_settings(&sandbox, folders);
+                    (Vec::new(), path, before)
+                }
+            };
+            store.launch.environment.extend(environment);
+            store.admission_failed = true;
+            let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+            assert!(error.to_string().contains("admission"), "{kind}: {error}");
+            assert_eq!(store.prepared_under_fleet, [false]);
+            assert!(!lane.exists(), "{kind}: the lane must be gone");
+            assert_eq!(fs::read(&path).unwrap(), before, "{kind}");
+            assert!(store.warnings.is_empty(), "{:?}", store.warnings);
+        }
+    }
+
+    /// Card `20261225-b-fcf91a`. Revert: prepare after `lock_fleet` and the
+    /// first case reports the lock held.
+    #[test]
+    fn the_lane_is_prepared_before_the_fleet_lock_when_the_store_allows_it() {
+        for (tentative, lane_stands, held) in [
+            (true, true, vec![false]),
+            (false, true, vec![true]),
+            // Something took its task id while it waited for the lock.
+            (true, false, vec![false, true]),
+        ] {
+            let (_sandbox, mut store, mut fake) = fixture();
+            store.tentative = tentative;
+            store.lane_stands = lane_stands;
+            let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
+            assert_eq!(store.prepared_under_fleet, held);
+            assert!(task_dir(&task.launch).join("brief.md").is_file());
+            assert_eq!(store.dispatched, ["example-builder"]);
+        }
+    }
+
+    /// Card `20261225-b-fcf91a`, a queue drain's start: the caller takes the
+    /// fleet lock after the lane is ready. A start that is refused, or whose
+    /// lane is gone, prepares nothing under that lock, and the lane and its
+    /// trust entry stay until the caller has released it. Revert: fall back
+    /// to preparing under the lock and the second case starts.
+    #[test]
+    fn a_caller_that_takes_the_lock_itself_starts_only_the_lane_it_prepared() {
+        for (lane_stands, interrupted, refusal) in [
+            (true, false, None),
+            (false, false, Some("removed or replaced")),
+            (true, true, Some("interrupted")),
+        ] {
+            let (sandbox, mut store, mut fake) = fixture();
+            store.lane_stands = lane_stands;
+            if interrupted {
+                store.signal.store(15, Ordering::SeqCst);
+            }
+            let placement = PanePlacement::Beside("w52:p1".into());
+            let config = sandbox.0.join("config/config.toml");
+            let trusted = || {
+                fs::read_to_string(&config)
+                    .unwrap()
+                    .contains("writer's lane")
+            };
+
+            let mut lane = prepare_tentative_lane(&mut store).unwrap().unwrap();
+            assert!(trusted(), "{refusal:?}");
+            let result = {
+                let _fleet = store.lock_fleet().unwrap();
+                reserve_tentative_at(&mut store, &mut fake, &placement, &mut lane)
+            };
+            assert_eq!(store.prepared_under_fleet, [false], "{refusal:?}");
+            let Some(refusal) = refusal else {
+                result.unwrap();
+                assert_eq!(store.dispatched, ["example-builder"]);
+                assert!(trusted(), "a recorded lane keeps its entry");
+                continue;
+            };
+            let error = result.err().unwrap().to_string();
+            assert!(error.contains(refusal), "{error}");
+            assert!(store.dispatched.is_empty());
+            assert!(trusted(), "taken back only once the lock is free");
+            lane.discard(&mut store);
+            assert!(!store.launch.cwd.exists());
+            assert!(!trusted());
+            assert!(fake.called("pane", "split").is_empty());
+        }
+    }
+
+    /// Whether the lane could be prepared never decides what admission says.
+    #[test]
+    fn a_failed_tentative_lane_is_removed_and_reported_only_after_admission() {
+        for (admission_failed, reported) in [(true, "admission"), (false, "worktree create")] {
+            let (_sandbox, mut store, mut fake) = fixture();
+            store.prepare_failed = true;
+            store.admission_failed = admission_failed;
+            let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+            assert!(error.to_string().contains(reported), "{error}");
+            assert_eq!(store.prepared_under_fleet, [false]);
+            assert!(!store.launch.cwd.exists());
+            assert!(store.dispatched.is_empty());
+            assert_eq!(store.released, 1);
+        }
     }
 
     #[test]
@@ -9801,6 +13250,10 @@ mod tests {
         let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
         assert!(error.to_string().contains("injected failure"));
         assert!(store.warnings.iter().any(|w| w.contains("failed-to-start")));
+        assert!(
+            closed_panes(&fake).is_empty(),
+            "nothing is recorded, so the pane stays"
+        );
     }
 
     #[test]
@@ -9811,7 +13264,7 @@ mod tests {
         let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
         assert!(error.to_string().contains("not an available shell"));
         assert!(fake.called("agent", "start").len() >= 2);
-        assert!(fake.called("pane", "close").is_empty());
+        assert_eq!(fake.called("pane", "close").len(), 1);
         assert_eq!(store.failed_to_start.len(), 1);
     }
 
@@ -11853,7 +15306,8 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
     fn codex_out_of_credits_dialog_trips_the_breaker_and_leaves_the_pane_open() {
         // An *interactive* billing dialog: trip (so the next chain walk
         // skips this pool), but never type into it or close it — a human
-        // still has to answer "Request increase?".
+        // still has to answer "Request increase?". It is recorded
+        // failed-to-start all the same, and the output names the dialog.
         let (_sandbox, mut store, mut fake) = fixture();
         fake.banner = Some(CODEX_EXHAUSTED);
         let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
@@ -11872,7 +15326,16 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
             )]
         );
         assert!(fake.called("agent", "prompt").is_empty());
+        assert!(fake.called("agent", "send-keys").is_empty());
         assert!(fake.called("pane", "close").is_empty());
+        assert!(
+            store
+                .warnings
+                .iter()
+                .any(|w| w.contains("open: needs a human: usage-limit prompt")),
+            "{:?}",
+            store.warnings
+        );
         assert_eq!(store.failed_to_start.len(), 1);
     }
 
@@ -11925,6 +15388,11 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
             )]
         );
         assert_eq!(fake.called("pane", "close").len(), 1);
+        assert!(
+            store.notes.iter().any(|n| n.contains("confirmed gone")),
+            "{:?}",
+            store.notes
+        );
         assert_eq!(store.failed_to_start.len(), 1);
     }
 
@@ -13579,8 +17047,10 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
         let menu = "earlier scrollback\n\n? Pick one\n> option a\n  option b\n\n\
                     Enter to select · Esc to cancel";
         assert!(menu_reason(menu));
+        assert!(pane_has_open_menu(menu, ""));
         assert_eq!(attention_reason(menu), Some("menu"));
         assert!(!menu_reason("just some ordinary working output"));
+        assert!(!pane_has_open_menu("just some ordinary working output", ""));
         assert_eq!(attention_reason("just some ordinary working output"), None);
     }
 

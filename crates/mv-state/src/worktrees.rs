@@ -35,6 +35,9 @@ use mv_core::lock::{self, LockGuard};
 use mv_core::proc::{self, Limits};
 use mv_core::redact::redact_text;
 
+use crate::breaker_store::BreakerMap;
+use crate::tasks::is_failed_start;
+
 /// This module's own error type: a deliberate refusal to act
 /// (`Refused`, e.g. a dirty lane, a missing archive authority, an
 /// invalid task id), a `git` subprocess that exited nonzero (`Git`,
@@ -478,23 +481,30 @@ fn lane_base(project_root: &Path, task: &str, branch: &str) -> Result<String> {
 /// Porcelain status of `lane_root`'s own working tree, trimmed — tells a
 /// human what an agent left behind in its lane (`--wait`'s own handback
 /// report). Python's `uncommitted_changes` (`worktrees.py:2073-2109`)
-/// raises rather than letting "could not tell" read as "clean"; this port
-/// reaches for the same posture the rest of this module already uses for
-/// an unreadable tree — `None`, never a false all-clear — rather than add
-/// this module's first fallible-bool return.
-pub fn uncommitted_changes(lane_root: &Path) -> Option<String> {
+/// raises rather than letting "could not tell" read as "clean", and so does
+/// this: a missing lane, a failed `git` and one stopped at `timeout`
+/// ([`WorktreeError::timed_out`]) are each an error. A caller that holds
+/// `dispatch.lock` passes [`quick_git_timeout`], any other
+/// [`proc::LONG_GIT_TIMEOUT`].
+pub fn uncommitted_changes(lane_root: &Path, timeout: Duration) -> Result<String> {
     if !lane_root.is_dir() {
-        return None;
+        return Err(WorktreeError::Refused(format!(
+            "no lane directory at {}",
+            lane_root.display()
+        )));
     }
-    let output = git_output(lane_root, &["status", "--porcelain"], None).ok()?;
+    let args = ["status", "--porcelain"];
+    let output = git_output_with("git", lane_root, &args, None, timeout)?;
     if !output.status.success() {
-        return None;
+        return Err(WorktreeError::Git {
+            args: args.map(String::from).to_vec(),
+            message: String::from_utf8_lossy(&output.stderr).trim().into(),
+            timed_out: false,
+        });
     }
-    Some(
-        String::from_utf8_lossy(&output.stdout)
-            .trim_end()
-            .to_string(),
-    )
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .trim_end()
+        .to_string())
 }
 
 /// Whether the agent committed anything on this lane — Python's
@@ -591,7 +601,8 @@ pub fn multiverse_commit_refusal(project_root: &Path, task: &str) -> Option<Stri
 /// practice, output nobody uses. `lane_root` is the lane's own worktree
 /// checkout; `project_root` is the shared checkout `branch` merges into.
 pub fn handback(project_root: &Path, task: &str, branch: &str, lane_root: &Path) -> Vec<String> {
-    let dirty = uncommitted_changes(lane_root).is_some_and(|status| !status.is_empty());
+    let dirty = uncommitted_changes(lane_root, proc::LONG_GIT_TIMEOUT)
+        .is_ok_and(|status| !status.is_empty());
     let committed = has_commits(project_root, task).unwrap_or(false);
     if dirty && !committed {
         return vec![
@@ -773,7 +784,7 @@ fn git_output(root: &Path, args: &[&str], input: Option<&str>) -> Result<Output>
 /// [`git_output`] with the `git` program and its deadline named, so a test
 /// can hang one without touching `PATH`. Many callers hold the worktree
 /// lock, so a `git` that never ends must become an error, not a wait.
-fn git_output_with(
+pub(crate) fn git_output_with(
     program: &str,
     root: &Path,
     args: &[&str],
@@ -1524,6 +1535,7 @@ struct DeepPruneRecord {
     status: String,
     dispatch: u64,
     outcome: u64,
+    failed_start: bool,
     lane: String,
 }
 
@@ -1569,6 +1581,13 @@ fn deep_prune_records(project: &Path) -> BTreeMap<String, DeepPruneRecord> {
                 }
                 entry.status = status.to_string();
                 entry.outcome = record.entry.ordinal + 1;
+                entry.failed_start = is_failed_start(&parsed);
+            }
+            // The lane was adopted: it is running, not failed.
+            "started" if entry.failed_start => {
+                entry.status.clear();
+                entry.outcome = 0;
+                entry.failed_start = false;
             }
             _ => {}
         }
@@ -1576,18 +1595,17 @@ fn deep_prune_records(project: &Path) -> BTreeMap<String, DeepPruneRecord> {
     tasks
 }
 
+/// Whether the routing log records a terminal outcome for `task`'s latest
+/// dispatch.
+fn deep_prune_recorded(task: &str, records: &BTreeMap<String, DeepPruneRecord>) -> bool {
+    records.get(task).is_some_and(|record| {
+        deep_prune_terminal(&record.status) && record.outcome >= record.dispatch
+    })
+}
+
 fn deep_prune_finished(task: &Path, records: &BTreeMap<String, DeepPruneRecord>) -> bool {
-    if records
-        .get(
-            task.file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .as_ref(),
-        )
-        .is_some_and(|record| {
-            deep_prune_terminal(&record.status) && record.outcome >= record.dispatch
-        })
-    {
+    let name = task.file_name().unwrap_or_default().to_string_lossy();
+    if deep_prune_recorded(&name, records) {
         return true;
     }
     fs::read_to_string(task.join("status")).is_ok_and(|text| {
@@ -3227,11 +3245,14 @@ impl Worktrees {
     }
 
     fn registrations(&self) -> Result<BTreeMap<PathBuf, String>> {
-        let output = git(
-            &self.project,
-            &["worktree", "list", "--porcelain", "-z"],
-            None,
-        )?;
+        self.registrations_within(proc::LONG_GIT_TIMEOUT)
+    }
+
+    /// [`Self::registrations`], with `git worktree list` stopped at `timeout`.
+    fn registrations_within(&self, timeout: Duration) -> Result<BTreeMap<PathBuf, String>> {
+        let args = ["worktree", "list", "--porcelain", "-z"];
+        let output = git_output_with("git", &self.project, &args, None, timeout)?;
+        let output = successful_stdout(&args, output)?;
         let mut result = BTreeMap::new();
         let mut path = None;
         for field in output.split('\0') {
@@ -3248,7 +3269,11 @@ impl Worktrees {
     }
 
     fn registered(&self, lane: &Lane) -> Result<()> {
-        if self.registrations()?.get(&lane.path) != Some(&lane.branch) {
+        self.registered_within(lane, proc::LONG_GIT_TIMEOUT)
+    }
+
+    fn registered_within(&self, lane: &Lane, timeout: Duration) -> Result<()> {
+        if self.registrations_within(timeout)?.get(&lane.path) != Some(&lane.branch) {
             return Err(WorktreeError::Refused(
                 "lane is not registered on its owner branch".into(),
             ));
@@ -3354,11 +3379,13 @@ impl Worktrees {
     /// was actually dispatched into but never settled
     /// (`terminal_statuses`), and on a lane some other live process still
     /// has as its cwd; a pristine lane fresh out of `create` — never
-    /// dispatched into at all — is freely adoptable.
+    /// dispatched into at all — is freely adoptable. Dispatch calls this
+    /// under `dispatch.lock`, so its `git` gets [`quick_git_timeout`], and
+    /// one that runs out of time refuses.
     pub fn adopt(&self, task: &str, observer: &mut impl LaneObserver) -> Result<Lane> {
         let _lock = lock(&self.project)?;
         let lane = self.lane(task, false)?;
-        self.registered(&lane)?;
+        self.registered_within(&lane, quick_git_timeout())?;
         observer.check(&lane, false)?;
         // `observer.check` alone "steps aside" on an occupant with no
         // recorded pane at all (same gap
@@ -4590,6 +4617,78 @@ impl Worktrees {
         Ok(outcomes)
     }
 
+    /// Removes `.multiverse/evidence/<task>-failed-to-start.txt` captures
+    /// older than `FAILED_START_EVIDENCE_RETENTION`. A capture stays at any
+    /// age while an entry in `breakers` names it, or while the routing log
+    /// has no outcome for its task: `sweep` still reads that one to
+    /// re-deliver a brief. Breaker entries are matched by file name alone, so
+    /// a project reached through another path cannot hide a match. Every
+    /// other file in the directory is left alone, `<task>-secrets.txt`
+    /// included. Run it after [`Self::prune_quarantine`], which compares
+    /// quarantined copies with these files. `dry_run` only reports.
+    pub fn prune_failed_start_evidence(
+        &self,
+        breakers: &BreakerMap,
+        dry_run: bool,
+        out: &mut impl Write,
+    ) -> Result<()> {
+        let Ok(root) = guarded_path(&self.project, Path::new(".multiverse/evidence"), false) else {
+            return Ok(());
+        };
+        let _lock = if dry_run {
+            None
+        } else {
+            Some(lock(&self.project)?)
+        };
+        let cutoff = SystemTime::now() - FAILED_START_EVIDENCE_RETENTION;
+        let named: BTreeSet<_> = breakers
+            .values()
+            .filter_map(|entry| Path::new(entry.evidence_path.as_deref()?).file_name())
+            .collect();
+        let records = deep_prune_records(&self.project);
+        let mut cleanup = DeepPrune {
+            dry_run,
+            out,
+            bytes: 0,
+            removed: 0,
+        };
+        for path in deep_prune_entries(&root)? {
+            let name = path.file_name().unwrap_or_default();
+            let Some(task) = name
+                .to_str()
+                .and_then(|name| name.strip_suffix(FAILED_START_EVIDENCE_SUFFIX))
+            else {
+                continue;
+            };
+            let expired = fs::symlink_metadata(&path).is_ok_and(|meta| {
+                meta.is_file() && meta.modified().is_ok_and(|modified| modified < cutoff)
+            });
+            if !expired {
+                continue;
+            }
+            let kept = if named.contains(name) {
+                "named by a breaker entry"
+            } else if !deep_prune_recorded(task, &records) {
+                "task has no recorded outcome"
+            } else {
+                cleanup.remove(&path, &self.project, "")?;
+                continue;
+            };
+            writeln!(cleanup.out, "  deep kept {} — {kept}", path.display())?;
+        }
+        let (action, suffix) = if dry_run {
+            ("would free", " — nothing was changed")
+        } else {
+            ("freed", "")
+        };
+        writeln!(
+            cleanup.out,
+            "\nevidence cleanup: {action} {} bytes in {} path(s){suffix}",
+            cleanup.bytes, cleanup.removed
+        )?;
+        Ok(())
+    }
+
     /// Every full workspace hash dir under the shared build root whose own
     /// build evidence names only workspace roots that no longer exist on
     /// disk (see `OrphanVerdict::orphaned`) — card `20261115-b-673528`'s own
@@ -5433,13 +5532,31 @@ impl Worktrees {
     /// registered worktree, say, or its branch was never actually created —
     /// `Lane.branch` is always the canonical `multiverse/<task>` name here,
     /// unlike Python's own per-lane `symbolic-ref` read) degrades toward
-    /// "clean"/"holds nothing" rather than aborting the caller's listing.
+    /// "holds nothing" rather than aborting the caller's listing. The one
+    /// exception is the lane's own `git status`: when that cannot be read,
+    /// the line says so and the lane holds work.
     pub fn lane_summary(&self, lane: &Lane, allow_ignored: bool, regenerable: &[String]) -> String {
-        let dirty = uncommitted_changes(&lane.path).unwrap_or_default();
-        let mut state = if dirty.is_empty() {
-            "clean".to_string()
-        } else {
-            format!("{} uncommitted", dirty.lines().count())
+        self.lane_summary_within(lane, allow_ignored, regenerable, proc::LONG_GIT_TIMEOUT)
+    }
+
+    /// [`Self::lane_summary`] with its `git status` deadline named, so a test
+    /// can hang one.
+    fn lane_summary_within(
+        &self,
+        lane: &Lane,
+        allow_ignored: bool,
+        regenerable: &[String],
+        status_timeout: Duration,
+    ) -> String {
+        let status = uncommitted_changes(&lane.path, status_timeout);
+        let clean = matches!(&status, Ok(status) if status.is_empty());
+        let mut state = match &status {
+            Ok(_) if clean => "clean".to_string(),
+            Ok(status) => format!("{} uncommitted", status.lines().count()),
+            Err(error) if error.timed_out() => {
+                "state could not be read: git status timed out".to_string()
+            }
+            Err(_) => "state could not be read".to_string(),
         };
         let ignored = lane_ignored_files(&lane.path, regenerable);
         if !ignored.is_empty() {
@@ -5456,7 +5573,7 @@ impl Worktrees {
             // the lane on this line's word.
             .unwrap_or_else(|error| !error.timed_out());
         let holds = if merged
-            && dirty.is_empty()
+            && clean
             && (allow_ignored || ignored.is_empty())
             && pending == 0
             && multiverse_commit_refusal(&self.project, &lane.task).is_none()
@@ -6015,6 +6132,9 @@ impl Worktrees {
         // every round — what a supersede must target to decide for an
         // outcome-less newer round.
         let mut latest_outcome: Option<(String, u64)> = None;
+        // The line of the newest failed-to-start outcome, which a later
+        // `event=started` for the same task clears.
+        let mut failed_start: Option<u64> = None;
         for record in &self.task_records() {
             let Ok(parsed) = record.parse() else {
                 continue;
@@ -6031,7 +6151,19 @@ impl Worktrees {
                         outcome: None,
                     })
                 }
+                "started" => {
+                    if let Some(round) = newest.as_mut().filter(|round| {
+                        round.task == *task
+                            && failed_start.is_some()
+                            && round.outcome.as_ref().map(|(_, l)| *l) == failed_start
+                    }) {
+                        round.outcome = None;
+                    }
+                }
                 "result" if status != "none" => {
+                    if is_failed_start(&parsed) {
+                        failed_start = Some(line);
+                    }
                     latest_outcome = Some((task.clone(), line));
                     newest = Some(Round {
                         task: task.clone(),
@@ -6418,7 +6550,7 @@ type RoutingLogKey = (u64, u64, u64, i64, i64, i64, i64);
 /// How many bytes at each end of a decoded prefix [`RoutingLogMemo`]
 /// keeps, and compares against the file again, before it trusts that
 /// prefix as unchanged — the same 4 KiB head and tail sample the routing
-/// log's own sidecar index fingerprints before extending itself from an
+/// log's own fingerprint file samples before extending itself from an
 /// old boundary (`index::append`). A rolled-back batch
 /// (`log::rollback_failed_batch`) or a recovered torn tail
 /// (`log::recover_unterminated_tail`) rewrites only the bytes at the end,
@@ -6928,11 +7060,14 @@ fn has_terminal_outcome(project: &Path, task: &str) -> bool {
 /// already fetched. Scanned from the log's end: a `dispatch` record for
 /// `task` reached before any matching `result` means the run now occupying
 /// this task id has not finished yet, even if an earlier run's result for
-/// the same id sits further back in the log. Deliberately looser than
+/// the same id sits further back in the log. A `started` record reached
+/// before a failed-to-start `result` says the same: that lane was adopted
+/// ([`is_failed_start`]). Deliberately looser than
 /// [`recorded_task_outcomes`]'s own per-task bookkeeping, which does not
 /// reset `result_status` on a later `dispatch` and so cannot answer this
 /// question on its own.
 fn has_terminal_outcome_in(records: &[crate::index::IndexedRecord], task: &str) -> bool {
+    let mut started_since = false;
     for record in records.iter().rev() {
         let Ok(parsed) = record.parse() else {
             continue;
@@ -6942,7 +7077,11 @@ fn has_terminal_outcome_in(records: &[crate::index::IndexedRecord], task: &str) 
         }
         match parsed.event() {
             "dispatch" => return false,
+            "started" => started_since = true,
             "result" => {
+                if started_since && is_failed_start(&parsed) {
+                    return false;
+                }
                 if matches!(
                     parsed.fields.get("status").map(String::as_str),
                     Some("done" | "blocked" | "failed")
@@ -7022,7 +7161,8 @@ impl TaskLedger {
     /// task's *last* `dispatch` or terminal `result` record — the first of
     /// either that function's end-to-start scan reaches — so walking the
     /// records forward and letting the later one overwrite gives the same
-    /// answer for every task at once. An appended result is later than
+    /// answer for every task at once. A `started` after a failed-to-start
+    /// result clears it, as there. An appended result is later than
     /// every record, and a pass appends no `dispatch`, so a terminal one
     /// decides its task outright.
     fn has_terminal_outcome(&self, task: &str) -> bool {
@@ -7037,6 +7177,7 @@ impl TaskLedger {
         self.terminal
             .get_or_init(|| {
                 let mut latest: BTreeMap<String, bool> = BTreeMap::new();
+                let mut failed_starts: BTreeSet<String> = BTreeSet::new();
                 for record in &self.records {
                     let Ok(parsed) = record.parse() else {
                         continue;
@@ -7047,6 +7188,12 @@ impl TaskLedger {
                     match parsed.event() {
                         "dispatch" => {
                             latest.insert(task.clone(), false);
+                            failed_starts.remove(task);
+                        }
+                        "started" => {
+                            if failed_starts.remove(task) {
+                                latest.insert(task.clone(), false);
+                            }
                         }
                         "result"
                             if matches!(
@@ -7055,6 +7202,11 @@ impl TaskLedger {
                             ) =>
                         {
                             latest.insert(task.clone(), true);
+                            if is_failed_start(&parsed) {
+                                failed_starts.insert(task.clone());
+                            } else {
+                                failed_starts.remove(task);
+                            }
                         }
                         _ => {}
                     }
@@ -7128,6 +7280,9 @@ enum PendingArchiveStep {
 struct TaskOutcome {
     role: String,
     result_status: Option<String>,
+    /// Whether [`Self::result_status`] is a failed-to-start outcome, which
+    /// a later `event=started` clears.
+    failed_start: bool,
 }
 
 /// Fetches and validates `log_path` itself, then runs
@@ -7165,6 +7320,11 @@ fn recorded_task_outcomes_in(
             }
             "result" => {
                 entry.result_status = parsed.fields.get("status").cloned();
+                entry.failed_start = is_failed_start(&parsed);
+            }
+            "started" if entry.failed_start => {
+                entry.result_status = None;
+                entry.failed_start = false;
             }
             _ => {}
         }
@@ -7438,6 +7598,14 @@ fn unsafe_state_artifact(src: &Path, kind: fs::FileType) -> WorktreeError {
 /// cannot otherwise account for keep accumulating unexamined.
 const WORKTREE_STATE_RETENTION: Duration = Duration::from_secs(14 * 86400);
 
+/// How long `Worktrees::prune_failed_start_evidence` keeps a capture whose
+/// task has a recorded outcome.
+const FAILED_START_EVIDENCE_RETENTION: Duration = Duration::from_secs(30 * 86400);
+
+/// What `mv-engine`'s `capture_failed_to_start_evidence` puts after the task
+/// id in the name of a failed start's final capture.
+const FAILED_START_EVIDENCE_SUFFIX: &str = "-failed-to-start.txt";
+
 /// Whether every file under `quarantine` is byte-identical to its mirror at
 /// the same relative path under `project_state` — meaning rescue already
 /// placed everything this copy holds into the project's own live
@@ -7561,7 +7729,7 @@ fn allows_rescue_suffix(name: &std::ffi::OsStr, relative: &Path) -> bool {
     };
     n == "failed-start-pane.txt"
         || (n.starts_with("failed-start-pane-") && n.ends_with(".txt"))
-        || n.ends_with("-failed-to-start.txt")
+        || n.ends_with(FAILED_START_EVIDENCE_SUFFIX)
         || n.ends_with("-failed-start-pane.txt")
         || n.ends_with("-never-started-first-pane.txt")
 }
@@ -9110,6 +9278,113 @@ pub(crate) mod tests {
         }
     }
 
+    /// Finding B24. The fixture directory holds one file per rule, so each
+    /// file still there names the rule that kept it.
+    #[test]
+    fn failed_start_evidence_past_retention_goes_only_when_recorded_and_unnamed() {
+        let dir = mv_core::test_support::private_tempdir();
+        let project = dir.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let repo = TempRepo::init(project, "main");
+        let evidence = repo.0.join(".multiverse/evidence");
+        fs::create_dir_all(&evidence).unwrap();
+        let history = [
+            "event=dispatch\ttask=expired",
+            "event=result\ttask=expired\tstatus=failed\tstate=failed-to-start",
+            "event=result\ttask=young\tstatus=failed\tstate=failed-to-start",
+            "event=result\ttask=named\tstatus=failed\tstate=failed-to-start",
+            "event=result\ttask=again\tstatus=failed\tstate=failed-to-start",
+            "event=dispatch\ttask=again",
+            "event=dispatch\ttask=open",
+        ]
+        .map(|line| format!("2026-01-01T00:00:00Z\t{line}\n"))
+        .concat();
+        fs::write(repo.0.join(".multiverse/routing.log"), history).unwrap();
+        let day = Duration::from_secs(86400);
+        let write = |name: &str, age: Duration| {
+            let path = evidence.join(name);
+            fs::write(&path, "reason: start-error\n").unwrap();
+            File::open(&path)
+                .unwrap()
+                .set_modified(SystemTime::now() - age)
+                .unwrap();
+        };
+        write("young-failed-to-start.txt", day * 29);
+        for name in [
+            "expired-failed-to-start.txt",
+            "named-failed-to-start.txt",
+            "again-failed-to-start.txt",
+            "open-failed-to-start.txt",
+            "unknown-failed-to-start.txt",
+            "expired-secrets.txt",
+            "expired-never-started-first-pane.txt",
+            "20260101T000000Z-claude.txt",
+        ] {
+            write(name, day * 31);
+        }
+        std::os::unix::fs::symlink(
+            repo.0.join("README.md"),
+            evidence.join("expired-2-failed-to-start.txt"),
+        )
+        .unwrap();
+        let names = || -> BTreeSet<String> {
+            fs::read_dir(&evidence)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect()
+        };
+        let before = names();
+        // The same file reached through another spelling of the project path.
+        let breakers = BreakerMap::from([(
+            "claude".to_string(),
+            crate::breaker_store::BreakerEntry {
+                evidence_path: Some(
+                    "/elsewhere/.multiverse/evidence/named-failed-to-start.txt".into(),
+                ),
+                ..Default::default()
+            },
+        )]);
+        let store = repo.store();
+
+        let mut out = Vec::new();
+        store
+            .prune_failed_start_evidence(&breakers, true, &mut out)
+            .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(names(), before, "a preview must not delete");
+        assert!(
+            out.ends_with(
+                "\nevidence cleanup: would free 20 bytes in 1 path(s) — nothing was changed\n"
+            ),
+            "{out}"
+        );
+
+        let mut out = Vec::new();
+        store
+            .prune_failed_start_evidence(&breakers, false, &mut out)
+            .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        let mut expected = before;
+        assert!(expected.remove("expired-failed-to-start.txt"));
+        assert_eq!(names(), expected);
+        assert!(
+            out.contains("named-failed-to-start.txt — named by a breaker entry"),
+            "{out}"
+        );
+        for task in ["again", "open", "unknown"] {
+            assert!(
+                out.contains(&format!(
+                    "{task}-failed-to-start.txt — task has no recorded outcome"
+                )),
+                "{out}"
+            );
+        }
+        assert!(
+            out.ends_with("\nevidence cleanup: freed 20 bytes in 1 path(s)\n"),
+            "{out}"
+        );
+    }
+
     #[test]
     fn deep_prune_refuses_symlinked_parents_and_counts_only_successful_removals() {
         let repo = TempRepo::new();
@@ -9246,20 +9521,22 @@ pub(crate) mod tests {
 
     /// `--wait`'s handback report (scout-gaps #4 remainder, card
     /// `20261105-b-5e4d10`): `uncommitted_changes` must distinguish a clean
-    /// lane (`Some("")`) from one git could not even read (`None`) — never
+    /// lane (`Ok("")`) from one git could not even read (`Err`) — never
     /// let the latter pass for the former.
     #[test]
     fn uncommitted_changes_reports_dirty_and_clean_lanes() {
         let repo = TempRepo::new();
         let store = repo.store();
         let lane = store.create("20261101-fixer-abcdef", "HEAD").unwrap();
-        assert_eq!(uncommitted_changes(&lane.path), Some(String::new()));
+        let limit = proc::LONG_GIT_TIMEOUT;
+        assert_eq!(uncommitted_changes(&lane.path, limit).unwrap(), "");
 
         fs::write(lane.path.join("scratch.txt"), "dirty\n").unwrap();
-        let status = uncommitted_changes(&lane.path).unwrap();
+        let status = uncommitted_changes(&lane.path, limit).unwrap();
         assert!(status.contains("scratch.txt"), "{status}");
 
-        assert_eq!(uncommitted_changes(&repo.0.join("no-such-lane")), None);
+        let missing = uncommitted_changes(&repo.0.join("no-such-lane"), limit).unwrap_err();
+        assert!(!missing.timed_out(), "{missing}");
     }
 
     #[test]
@@ -13161,6 +13438,10 @@ pub(crate) mod tests {
             Worktrees::new(&repo.0).err()
         });
         timed_out("show-ref --verify *", &|| store.branch_exists(task).err());
+        // Card `20261229-b-289c23`: `dispatch --into`.
+        timed_out("worktree list *", &|| {
+            store.adopt(task, &mut Observer::idle()).err()
+        });
         for pattern in [
             "rev-parse --verify --quiet refs/multiverse/base/*",
             "rev-parse --verify refs/multiverse/base/*",
@@ -13183,6 +13464,42 @@ pub(crate) mod tests {
         repo.fixture_git(&["update-ref", "-d", &format!("refs/multiverse/base/{task}")]);
         timed_out("merge-base HEAD *", &|| has_commits(&repo.0, task).err());
         assert!(store.branch_exists(task).unwrap());
+    }
+
+    /// Card `20261225-b-fcf91a`: a lane whose `git status` never answers is
+    /// not a clean one, and the caller's own limit is what ends the wait.
+    #[test]
+    fn a_hung_git_status_never_summarizes_a_lane_as_clean() {
+        let Some(fake) = test_support::hangable_git_dir() else {
+            let dir = mv_core::test_support::private_tempdir();
+            test_support::rerun_with_hangable_git(
+                "worktrees::tests::a_hung_git_status_never_summarizes_a_lane_as_clean",
+                dir.path(),
+            );
+            return;
+        };
+        let limit = Duration::from_millis(500);
+        let repo = TempRepo::new();
+        let store = repo.store();
+        let lane = store.create("20261101-fixer-abcdef", "HEAD").unwrap();
+        let summary = || store.lane_summary_within(&lane, false, &[], limit);
+        assert_eq!(
+            test_support::while_git_hangs(&fake, "status --porcelain", summary),
+            "[state could not be read: git status timed out]  holds work"
+        );
+        let error = test_support::while_git_hangs(&fake, "status --porcelain", || {
+            uncommitted_changes(&lane.path, limit).unwrap_err()
+        });
+        assert!(error.timed_out(), "{error}");
+
+        // Any other failure is no more an answer than a timeout is.
+        fs::write(lane.path.join(".git"), "gitdir: /nonexistent\n").unwrap();
+        let unreadable = store.lane_summary(&lane, false, &[]);
+        assert!(
+            unreadable.starts_with("[state could not be read"),
+            "{unreadable}"
+        );
+        assert!(unreadable.ends_with("holds work"), "{unreadable}");
     }
 
     /// Finding A9: a scan cut off at its deadline has not passed.
@@ -13454,9 +13771,11 @@ pub(crate) mod tests {
             store.lane_summary(&lane, false, &regenerable),
             "[clean]  holds nothing"
         );
-        assert!(crate::tasks::lanes_holding_unrescued_output(&repo.0)
-            .unwrap()
-            .is_empty());
+        assert!(
+            crate::tasks::lanes_holding_unrescued_output(&repo.0, proc::LONG_GIT_TIMEOUT)
+                .unwrap()
+                .is_empty()
+        );
         assert!(matches!(
             &store
                 .prune(&mut Observer::idle(), true, true, &regenerable)
@@ -15761,6 +16080,18 @@ pub(crate) mod tests {
             "event=result\ttask=settled\tstatus=blocked",
             "event=result\ttask=settled\tstatus=working",
             "event=started\ttask=started-only\tpane=p1",
+            "event=dispatch\ttask=adopted",
+            "event=result\ttask=adopted\tstatus=failed\tstate=failed-to-start",
+            "event=started\ttask=adopted\tpane=p2",
+            "event=dispatch\ttask=adopted-done",
+            "event=result\ttask=adopted-done\tstatus=failed\tstate=failed-to-start",
+            "event=started\ttask=adopted-done\tpane=p3",
+            "event=result\ttask=adopted-done\tstatus=done\tstate=reconciled",
+            "event=dispatch\ttask=failed-start",
+            "event=started\ttask=failed-start\tpane=p4",
+            "event=result\ttask=failed-start\tstatus=failed\tstate=failed-to-start",
+            "event=result\ttask=otherwise-failed\tstatus=failed\tstate=lease-expired",
+            "event=started\ttask=otherwise-failed\tpane=p5",
             "v=1\tseq=9\tevent=dispatch\ttask=damaged",
         ];
         let log: String = lines
@@ -15777,6 +16108,10 @@ pub(crate) mod tests {
             ("running", false),
             ("settled", true),
             ("started-only", false),
+            ("adopted", false),
+            ("adopted-done", true),
+            ("failed-start", true),
+            ("otherwise-failed", true),
             ("damaged", false),
             ("absent", false),
         ];
@@ -15797,6 +16132,19 @@ pub(crate) mod tests {
         }
         assert!(ledger.has_dispatch_record("finished"));
         assert!(!ledger.has_dispatch_record("settled"));
+
+        // The other two folds reopen an adopted lane the same way.
+        let outcomes = recorded_task_outcomes_in(&ledger.records);
+        let pruned = deep_prune_records(&repo.0);
+        for (task, status) in [
+            ("adopted", None),
+            ("adopted-done", Some("done")),
+            ("failed-start", Some("failed")),
+            ("otherwise-failed", Some("failed")),
+        ] {
+            assert_eq!(outcomes[task].result_status.as_deref(), status, "{task}");
+            assert_eq!(pruned[task].status, status.unwrap_or_default(), "{task}");
+        }
     }
 
     /// Card `20261219-b-70848d`: a warm [`RoutingLogMemo`] must answer what
@@ -18508,6 +18856,31 @@ regex = "unused"
             .merge("task", &secrets_scan_with(&script), &[])
             .unwrap();
         fs::remove_file(&script).ok();
+    }
+
+    /// Card `20261225-b-d9cf34`: a lane recorded failed-to-start and then
+    /// adopted by an `event=started` has no recorded outcome, so its own
+    /// `done` status file decides. Without the `started`, the failure does.
+    #[test]
+    fn merge_reads_the_status_file_of_an_adopted_failed_start() {
+        let repo = TempRepo::new();
+        let store = repo.store();
+        let lane = done_lane(&store, "task");
+        write_lane_task(&lane, "task", "done");
+        let failed = [
+            "2026-12-20T01:00:00+00:00\tevent=dispatch\ttask=task\tbranch=multiverse/task",
+            "2026-12-20T01:06:00+00:00\tevent=result\ttask=task\tstatus=failed\tstate=failed-to-start\trevisions=0\tpane=p1",
+        ];
+        write_routing_log(&repo.0, &failed);
+        let error = store.newest_outcome_done(&lane).unwrap_err();
+        assert!(
+            error.to_string().contains("\"failed\", not done"),
+            "{error}"
+        );
+
+        let started = "2026-12-20T01:00:00+00:00\tevent=started\ttask=task\tpane=p1";
+        write_routing_log(&repo.0, &[failed[0], failed[1], started]);
+        store.newest_outcome_done(&lane).unwrap();
     }
 
     /// A supersede that corrects an *older* round's line never overrides

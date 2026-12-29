@@ -33,7 +33,8 @@ the unchanged no-key path. Policy tests use an argv-recording fake
 
 `test_private_names.py` covers `check-private-names.sh`'s `git grep` ERE
 validation, including that an invalid ERE exits 2 with a message rather
-than silently passing.
+than silently passing. A deny-list that is set but missing or empty also
+exits 2; only an unset `MV_PRIVATE_NAMES` skips.
 
 On macOS, run the real release path from the repository root:
 

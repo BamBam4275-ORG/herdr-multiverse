@@ -103,8 +103,34 @@ fn configure(sandbox: &Sandbox, max_concurrent: u32, extra: &str, placement: &st
     assert!(config.queue.enabled, "the queue is on by default");
 }
 
-/// Append a fleet lane dispatched now to `root`'s routing log: it holds a
-/// fleet slot through its startup grace whether or not Herdr lists it.
+/// The start of a fixture lane: a minute ago. A status file dated more than
+/// 2 s before its run's start is ignored, so a lane started "now" loses its
+/// status when the host clock steps back before the test writes it. A minute
+/// is still well inside the 600 s startup grace and every other age limit.
+fn lane_stamp() -> String {
+    mv_core::time::format_seconds_utc(mv_core::time::now_utc() - time::Duration::seconds(60))
+}
+
+/// Write `task`'s result and `done` status under `root`. The status is dated
+/// 5 s ago, as after a clock step. Revert: return `now_stamp()` from
+/// [`lane_stamp`] and the lane never reads as finished.
+fn finish_lane(root: &Path, task: &str) {
+    let task_dir = root.join(".multiverse/tasks").join(task);
+    fs::create_dir_all(&task_dir).unwrap();
+    fs::write(task_dir.join("result.md"), "# Result\nDone.\n").unwrap();
+    let status = task_dir.join("status");
+    fs::write(&status, "done\n").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&status)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(5))
+        .unwrap();
+}
+
+/// Append a fleet lane dispatched at [`lane_stamp`] to `root`'s routing log:
+/// it holds a fleet slot through its startup grace whether or not Herdr
+/// lists it.
 fn running_lane(root: &Path, project: &str, task: &str, agent: &str) {
     let log = root.join(".multiverse/routing.log");
     fs::create_dir_all(log.parent().unwrap()).unwrap();
@@ -112,7 +138,7 @@ fn running_lane(root: &Path, project: &str, task: &str, agent: &str) {
     text.push_str(&format!(
         "{}\tevent=dispatch\ttask={task}\tproject={project}\trole=scout\t\
          account=seat-a\tpool=vendor-a:1\tagent={agent}\n",
-        mv_core::time::now_stamp()
+        lane_stamp()
     ));
     fs::write(log, text).unwrap();
 }
@@ -386,6 +412,149 @@ fn a_head_with_no_seat_is_skipped_and_the_tail_starts() {
     assert!(!telemetry_for(&sandbox, &head, "skip").is_empty());
 }
 
+/// The Critic of the seat-limit tests: `seat-b` is excluded by the flag, so
+/// `seat-a` is the only seat it may ever run on.
+fn critic_on_seat_a(sandbox: &Sandbox, extra: &[&str]) -> Output {
+    let mut args = vec![
+        "Review the local project",
+        "--role",
+        "critic",
+        "--exclude-vendor",
+        "seat-b",
+        "--yes",
+    ];
+    args.extend_from_slice(extra);
+    dispatch(sandbox, &args)
+}
+
+/// The reasons `task`'s telemetry records it was skipped for, in order.
+fn skip_reasons(sandbox: &Sandbox, task: &str) -> Vec<String> {
+    telemetry_for(sandbox, task, "skip")
+        .iter()
+        .map(|line| line["reason"].as_str().unwrap().to_string())
+        .collect()
+}
+
+const SEAT_A_FULL: &str = "[seats.seat-a]\nmax_lanes = 1";
+
+/// Leave `seat-a`'s pool with `percent_left` of its five-hour window.
+fn set_seat_a_quota(sandbox: &Sandbox, percent_left: f64) {
+    let now = mv_core::time::now_utc();
+    mv_state::gauge::with_locked(&sandbox.root.join("runtime"), |map| {
+        map.insert(
+            "vendor-a:1".into(),
+            mv_state::gauge::GaugeEntry {
+                vendor: Some("vendor-a".into()),
+                percent_left: Some(percent_left),
+                observed_at: Some(mv_core::time::format_seconds_utc(now)),
+                resets_at: Some(mv_core::time::format_seconds_utc(
+                    now + time::Duration::hours(2),
+                )),
+                window_minutes: Some(300),
+                ..Default::default()
+            },
+        );
+    })
+    .unwrap();
+}
+
+/// The fleet has room, the only seat the dispatch may use does not. Revert:
+/// drop the `SeatsFull` wrap in `resolve_planned` and the dispatch exits 3;
+/// drop `record_wait` and the ticket has no reason before the first drain;
+/// lose `exclude_vendor` on the way and it starts on the free `seat-b`.
+#[test]
+fn a_dispatch_at_its_seats_cap_queues_with_the_cause_and_starts_when_the_seat_frees() {
+    let sandbox = Sandbox::new();
+    configure(&sandbox, 10, SEAT_A_FULL, "");
+    fill_fleet(&sandbox, 1);
+    let task = queued_task(&critic_on_seat_a(&sandbox, &[]));
+    let cause = "seat-b excluded by --exclude-vendor; seat-a at its cap 1/1";
+    assert_eq!(skip_reasons(&sandbox, &task), [cause]);
+    let listed = stdout(&sandbox.cli(&["queue"]));
+    assert!(listed.contains(cause), "{listed}");
+    assert!(started_pane(&sandbox.project, &task).is_none());
+
+    // Still full: the drain gives the same reason and records it once.
+    let text = stdout(&reconcile(&sandbox));
+    assert!(
+        text.contains(&format!("queue: still queued {task} for local ({cause})")),
+        "{text}"
+    );
+    assert_eq!(skip_reasons(&sandbox, &task), [cause]);
+
+    free_fleet(&sandbox);
+    let output = reconcile(&sandbox);
+    let text = stdout(&output);
+    assert!(
+        text.contains(&format!("queue: started {task} for local")),
+        "{text}\n{}",
+        stderr(&output)
+    );
+    assert!(waiting(&sandbox).is_empty());
+    let log = routing_log(&sandbox.project);
+    assert!(log.contains("account=seat-a"), "{log}");
+    assert!(!log.contains("account=seat-b"), "{log}");
+}
+
+/// Revert: drop `Cause::Draining` from `seats_to_wait_for`, or re-plan the
+/// ticket with the quota snapshot still in force, and the dispatch exits 3.
+#[test]
+fn a_dispatch_at_its_seats_quota_ceiling_queues_and_starts_when_quota_returns() {
+    let sandbox = Sandbox::new();
+    configure(&sandbox, 10, "", "");
+    set_seat_a_quota(&sandbox, 2.0);
+    let task = queued_task(&scout(&sandbox, "Inspect the local project"));
+    assert_eq!(
+        skip_reasons(&sandbox, &task),
+        ["seat-a at its quota ceiling 93%"]
+    );
+
+    set_seat_a_quota(&sandbox, 80.0);
+    let output = reconcile(&sandbox);
+    assert!(
+        stdout(&output).contains(&format!("queue: started {task} for local")),
+        "{}\n{}",
+        stdout(&output),
+        stderr(&output)
+    );
+}
+
+/// Revert: return `Ok(None)` from `enqueue` when the capacity-blind re-plan
+/// finds the seats full and this dispatch refuses at the fleet cap instead.
+#[test]
+fn a_full_fleet_whose_seat_is_also_full_queues_naming_the_seat() {
+    let sandbox = Sandbox::new();
+    configure(&sandbox, 1, SEAT_A_FULL, "");
+    fill_fleet(&sandbox, 1);
+    let task = queued_task(&scout(&sandbox, "Inspect the local project"));
+    assert_eq!(skip_reasons(&sandbox, &task), ["seat-a at its cap 1/1"]);
+}
+
+/// What still refuses. Revert: ignore `no_queue` in the seat gate, or park
+/// every exhausted chain, and one of these leaves a ticket.
+#[test]
+fn no_queue_and_an_all_excluded_chain_still_refuse_at_the_seats() {
+    let sandbox = Sandbox::new();
+    configure(&sandbox, 10, SEAT_A_FULL, "");
+    fill_fleet(&sandbox, 1);
+
+    let refused = critic_on_seat_a(&sandbox, &["--no-queue"]);
+    assert_code(&refused, 3);
+    let error = stderr(&refused);
+    assert!(
+        error.contains(
+            "No seat was admitted: seat-b excluded by --exclude-vendor; seat-a at its cap 1/1\n"
+        ),
+        "{error}"
+    );
+    // Both configured seats are in the chain, so none outside it had room.
+    assert!(!error.contains("route by path"), "{error}");
+
+    let excluded = critic_on_seat_a(&sandbox, &["--exclude-vendor", "seat-a"]);
+    assert_code(&excluded, 3);
+    assert!(waiting(&sandbox).is_empty());
+}
+
 /// Revert: drop the `max_per_project` check from `choose` and the older
 /// `local` ticket takes the slot while `local` already holds a worker.
 #[test]
@@ -502,15 +671,12 @@ fn a_project_at_its_ceiling_with_a_finishing_lane_starts_nothing_until_it_settle
     let mut log = routing_log(&sandbox.project);
     log.push_str(&format!(
         "{}\tevent=started\ttask={finishing}\tpane={pane}\n",
-        mv_core::time::now_stamp()
+        lane_stamp()
     ));
     fs::write(sandbox.project.join(".multiverse/routing.log"), log).unwrap();
     let task = queued_task(&scout(&sandbox, "Inspect the local project"));
 
-    let task_dir = sandbox.project.join(".multiverse/tasks").join(finishing);
-    fs::create_dir_all(&task_dir).unwrap();
-    fs::write(task_dir.join("result.md"), "# Result\nDone.\n").unwrap();
-    fs::write(task_dir.join("status"), "done\n").unwrap();
+    finish_lane(&sandbox.project, finishing);
     let output = reconcile(&sandbox);
     let text = stdout(&output);
     assert!(started_pane(&sandbox.project, &task).is_none(), "{text}");
@@ -625,6 +791,84 @@ fn own_queue_tickets_wait_for_their_own_queue_not_fleet_room() {
     assert!(waiting(&sandbox).is_empty());
 }
 
+/// Card 20261225-b-cca716: `local`'s one own-queue lane wrote its status but
+/// is still working, so the reconcile ahead of the drain leaves it
+/// unrecorded. The ticket must wait, whether `max_lanes` or `seat_caps` is
+/// what the lane fills. Revert: count only tasks with no status file in
+/// `worker_lanes` and the drain starts a second lane.
+#[test]
+fn an_own_queue_with_a_finishing_lane_starts_nothing_until_it_settles() {
+    for (placement, full) in [
+        (
+            "queue = \"own\"\nmax_lanes = 1\nseat = \"seat-a\"",
+            "own queue local 1/1",
+        ),
+        (
+            "queue = \"own\"\nmax_lanes = 3\nseat = \"seat-a\"\nseat_caps = { seat-a = 1 }",
+            "seat-a at its cap 1/1",
+        ),
+    ] {
+        let sandbox = Sandbox::new();
+        // Enqueue against a full `max_lanes` in both cases; `placement` is
+        // what the drain then plans under.
+        configure(
+            &sandbox,
+            4,
+            "",
+            "queue = \"own\"\nmax_lanes = 1\nseat = \"seat-a\"",
+        );
+        let finishing = "20261208-scout-eeeee1";
+        let agent = "local-scou-eeeee1";
+        running_lane(&sandbox.project, "local", finishing, agent);
+        let workspace = sandbox.herdr(&[
+            "workspace",
+            "create",
+            "--label",
+            "finishing",
+            "--cwd",
+            sandbox.root.to_str().unwrap(),
+        ]);
+        let workspace: Value = serde_json::from_slice(&workspace.stdout).unwrap();
+        let pane = workspace["result"]["root_pane"]["pane_id"]
+            .as_str()
+            .unwrap();
+        sandbox.herdr(&["agent", "start", agent, "--pane", pane, "--kind", "codex"]);
+        set_listed_agents_status(&sandbox, "working");
+        let mut log = routing_log(&sandbox.project);
+        log.push_str(&format!(
+            "{}\tevent=started\ttask={finishing}\tpane={pane}\n",
+            lane_stamp()
+        ));
+        fs::write(sandbox.project.join(".multiverse/routing.log"), log).unwrap();
+        let task = queued_task(&scout(&sandbox, "Inspect the local project"));
+        configure(&sandbox, 4, "", placement);
+
+        finish_lane(&sandbox.project, finishing);
+        let output = reconcile(&sandbox);
+        let text = stdout(&output);
+        assert!(started_pane(&sandbox.project, &task).is_none(), "{text}");
+        assert_eq!(waiting(&sandbox).as_slice(), std::slice::from_ref(&task));
+        let skips = telemetry_for(&sandbox, &task, "skip");
+        assert!(
+            skips.iter().any(|line| line["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains(full))),
+            "{placement}: {skips:?}"
+        );
+
+        // The lane settles, so its own-queue lane is free.
+        set_listed_agents_status(&sandbox, "done");
+        let output = reconcile(&sandbox);
+        assert!(
+            started_pane(&sandbox.project, &task).is_some(),
+            "{}\n{}",
+            stdout(&output),
+            stderr(&output)
+        );
+        assert!(waiting(&sandbox).is_empty());
+    }
+}
+
 /// Revert: skip `queue.lock` around the start (or re-plan from a snapshot
 /// read before the lock) and both drains start a ticket into the one slot.
 ///
@@ -728,10 +972,10 @@ fi"#,
 /// log and project lock, task directory, checkout, and agent name. A live
 /// dispatch takes `queue.lock` only when it is capped and enqueues.
 ///
-/// Ordering, not a race. `runner::reserve_dispatch_at` writes the brief
-/// (`prepare`), lists agents for name collisions, then calls
-/// `record_dispatch`, which makes the slot visible to anyone else's
-/// count. The drain's count (`RealDrainHost::start`, which runs
+/// Ordering, not a race. Under the drain's lock,
+/// `runner::reserve_dispatch_at` writes the brief (`prepare`), lists agents
+/// for name collisions, then calls `record_dispatch`, which makes the slot
+/// visible to anyone else's count. The drain's count (`RealDrainHost::start`, which runs
 /// `recheck_admission` itself) comes before that listing. The drain runs
 /// alone first; the wrapper recognizes its pre-record listing by the
 /// ticket's brief in `local` (`MV_RACE_SIDE=drain`), marks it, and parks
@@ -740,6 +984,10 @@ fi"#,
 /// dispatch exits, or after a third of `LOCK_ACQUIRE_TIMEOUT` (30s), so a
 /// live dispatch still waiting on `dispatch.lock` gets it well before its
 /// own acquire times out.
+///
+/// A live dispatch writes its brief before it takes the lock (card
+/// `20261225-b-fcf91a`), so its first listing with a brief on disk is its
+/// admission count. The wrapper marks one made while the drain is parked.
 ///
 /// The drain must go first. A live dispatch holds `dispatch.lock` from
 /// `lock_fleet` through `record_dispatch`, and the drain's
@@ -811,7 +1059,7 @@ if [ "$1" = agent ] && [ "$2" = list ] && [ ! -f '{arrived}-'"$MV_RACE_SIDE" ]; 
       fi ;;
     live)
       for brief in '{live_tasks}'/*/brief.md; do
-        if [ -f "$brief" ]; then : > '{arrived}-live'; fi
+        if [ -f "$brief" ] && [ ! -f '{release}' ]; then : > '{arrived}-live'; fi
       done ;;
   esac
 fi"#,
@@ -927,8 +1175,8 @@ fi"#,
     );
 
     // The premise held: the drain parked between its count and its record,
-    // and the live dispatch could not finish, or even reach its own
-    // pre-record listing, until the drain was released.
+    // and the live dispatch could not finish, or even count under the lock,
+    // until the drain was released.
     assert!(marker("drain").is_file(), "{context}");
     assert!(!live_exited_while_parked, "{context}");
     assert!(!marker("live").exists(), "{context}");
@@ -1297,6 +1545,43 @@ fn a_drained_ticket_with_no_project_pane_opens_a_new_workspace() {
     assert!(!pane.starts_with("w52:"), "{pane} opened beside the caller");
 }
 
+/// Card 20261225-b-244a2f: a start that fails closes the workspace it
+/// opened, so no other ticket may be placed there while it can still fail.
+/// Revert the `round_workspace_panes` check in `RealDrainHost::start` and
+/// the second ticket is dispatched into that workspace before the first has
+/// started.
+#[test]
+fn a_second_ticket_waits_for_the_new_workspace_its_project_just_got() {
+    let sandbox = Sandbox::new();
+    configure(&sandbox, 2, "", "");
+    fill_fleet(&sandbox, 2);
+    let first = queued_task(&scout(&sandbox, "Inspect the local project"));
+    let second = queued_task(&scout(&sandbox, "Inspect the local project"));
+    free_fleet(&sandbox);
+
+    let output = reconcile(&sandbox);
+    let log = routing_log(&sandbox.project);
+    let context = format!("{}\n{}\n{log}", stdout(&output), stderr(&output));
+    let pane = |task: &str| {
+        started_pane(&sandbox.project, task).unwrap_or_else(|| panic!("{task}: {context}"))
+    };
+    let (first_pane, second_pane) = (pane(&first), pane(&second));
+    assert_eq!(
+        first_pane.split(':').next(),
+        second_pane.split(':').next(),
+        "one workspace for both: {context}"
+    );
+    let started = log.find(&format!("event=started\ttask={first}\t"));
+    let dispatched = log.find(&format!("event=dispatch\ttask={second}\t"));
+    assert!(started.is_some() && started < dispatched, "{context}");
+    assert!(
+        !telemetry(&sandbox)
+            .iter()
+            .any(|line| line["event"] == "skip"),
+        "waiting for the next round is not a skip: {context}"
+    );
+}
+
 /// Revert: make `start_dispatch` place an empty pane id the way
 /// `NewWorkspace` does and this live dispatch starts without a pane.
 #[test]
@@ -1433,9 +1718,9 @@ fn workspace_labels(sandbox: &Sandbox) -> Vec<String> {
 
 /// Finding 1: a start that fails after `prepare` created the writer lane
 /// and before `record_dispatch` (its frozen `--input` is gone) records
-/// nothing. Revert the rollback in `RealDrainHost::start` and the lane and
-/// branch stay; revert the pre-start discard too and the retry is refused
-/// as `already in use` on every drain.
+/// nothing. Revert the rollback in `runner::prepare_tentative_lane` and the
+/// lane and branch stay; revert `clear_crashed_lane` too and the retry is
+/// refused as `already in use` on every drain.
 #[test]
 fn an_unrecorded_start_failure_rolls_back_and_the_retry_keeps_the_ticket_id() {
     let sandbox = Sandbox::new();
@@ -1800,10 +2085,7 @@ fn fleet_reconcile_skips_unreadable_history_and_refuses_new_admission() {
             "healthy-task",
             "shared-scou-healthy",
         );
-        let healthy = sandbox.recipient.join(".multiverse/tasks/healthy-task");
-        fs::create_dir_all(&healthy).unwrap();
-        fs::write(healthy.join("status"), "done\n").unwrap();
-        fs::write(healthy.join("result.md"), "# Result\nDone.\n").unwrap();
+        finish_lane(&sandbox.recipient, "healthy-task");
         let args: &[&str] = if named {
             &["tasks", "local", "shared", "--reconcile"]
         } else {
@@ -1913,6 +2195,49 @@ fi"#,
     );
     assert!(started_pane(&sandbox.project, &task).is_none());
     assert!(waiting(&sandbox).is_empty());
+}
+
+/// A drain stopped right after it opened a workspace for a ticket. Revert
+/// `RealDispatchStore::hold_interrupts` and the `local` workspace is left
+/// behind with an idle pane.
+#[test]
+fn an_interrupted_drain_closes_the_workspace_it_opened() {
+    use std::os::unix::process::ExitStatusExt;
+    let sandbox = Sandbox::new();
+    configure(&sandbox, 1, "", "");
+    fill_fleet(&sandbox, 1);
+    let task = queued_task(&scout(&sandbox, "Inspect the local project"));
+    free_fleet(&sandbox);
+    // The wrapper's parent is the draining `multiverse`.
+    let herdr = herdr_wrapper(
+        &sandbox,
+        "interrupting-herdr.sh",
+        r#"if [ "$1" = workspace ] && [ "$2" = create ]; then
+  "$REAL" "$@"
+  kill -TERM $PPID
+  sleep 0.2
+  exit 0
+fi"#,
+    );
+
+    let output = sandbox
+        .command(env!("CARGO_BIN_EXE_multiverse"))
+        .env("HERDR_BIN_PATH", &herdr)
+        .args(["tasks", "--reconcile"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.signal(), Some(15), "{}", stderr(&output));
+    let labels = workspace_labels(&sandbox);
+    assert!(!labels.iter().any(|label| label == "local"), "{labels:?}");
+    let log = routing_log(&sandbox.project);
+    assert!(
+        log.lines()
+            .any(|line| line.contains(&format!("task={task}\t"))
+                && line.contains("state=failed-to-start")
+                && line.ends_with("reason=dispatch interrupted")),
+        "{log}"
+    );
+    assert!(started_pane(&sandbox.project, &task).is_none());
 }
 
 /// Finding 3: a pane listing Herdr cannot give is not "no project pane".
@@ -2074,9 +2399,9 @@ fn drain_warns_to_cancel_a_corrupt_ticket() {
     assert!(started_pane(&sandbox.project, task).is_none());
 }
 
-/// A failed worktree preparation replaces the log after admission. The
-/// queue's failure cleanup must leave the half-created lane and ticket
-/// intact, and must not wait for a FIFO writer.
+/// A failed worktree preparation replaces the log after the ticket was
+/// picked. The queue's failure cleanup must leave the half-created lane and
+/// ticket intact, and must not wait for a FIFO writer.
 #[test]
 fn queued_failure_cleanup_keeps_leftovers_when_history_is_replaced() {
     use std::os::unix::fs::PermissionsExt;
@@ -2150,7 +2475,14 @@ fn queued_failure_cleanup_keeps_leftovers_when_history_is_replaced() {
         );
         assert_eq!(fs::read_to_string(&other).unwrap(), "unrelated history\n");
         assert!(
-            stdout(&output).contains("routing log could not be read to prove the task unrecorded"),
+            stderr(&output).contains("the routing log could not be read to prove it unrecorded"),
+            "{}\n{}",
+            stdout(&output),
+            stderr(&output)
+        );
+        // The lane failed before the locks, so the skip names the history.
+        assert!(
+            stdout(&output).contains(&format!("queue: still queued {task} for local (")),
             "{}\n{}",
             stdout(&output),
             stderr(&output)

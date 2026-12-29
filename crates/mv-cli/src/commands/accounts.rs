@@ -3552,7 +3552,9 @@ config_dir = "<<PLACEHOLDER: path>>"
             for (id, seat, expiry) in [
                 ("grant-seat", Some("scout-1"), now + 3600),
                 ("grant-any", None, now + 3600),
-                ("grant-expired", Some("scout-2"), now),
+                // Already past, not `now`: the reports re-read the wall clock,
+                // which can step back. `grant_store` tests the exact boundary.
+                ("grant-expired", Some("scout-2"), now - 30),
             ] {
                 store.create(
                     mv_state::grant_store::NewGrant {
@@ -6756,6 +6758,7 @@ path = {:?}
         let latest = breaker::write_evidence(
             project.path(),
             "codex:solo",
+            "task",
             now - time::Duration::hours(2),
             "first",
         )
@@ -6763,6 +6766,7 @@ path = {:?}
         breaker::write_evidence(
             project.path(),
             "codex:solo",
+            "task",
             now - time::Duration::days(1),
             "second",
         )
@@ -6772,6 +6776,7 @@ path = {:?}
         breaker::write_evidence(
             project.path(),
             "codex:other",
+            "task",
             now - time::Duration::hours(1),
             "unrelated pool",
         )
@@ -6805,6 +6810,7 @@ path = {:?}
         breaker::write_evidence(
             project.path(),
             "codex:solo",
+            "task",
             now - time::Duration::days(8),
             "stale",
         )

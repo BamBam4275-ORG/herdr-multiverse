@@ -34,6 +34,7 @@ use toml::Value;
 use crate::error::ConfigError;
 use crate::placeholder::MaybePlaceholder;
 use crate::roles::Role;
+use crate::roster::{BlockedRoster, ProjectRoster};
 
 type Table = toml::value::Table;
 
@@ -257,6 +258,8 @@ pub const FORBIDDEN_LIVE_STATE_DIR_SENTINEL: &str = "/MV_TEST_FORBID_REAL_STATE_
 /// present `cli_override` always wins over `$MULTIVERSE_CONFIG` anyway
 /// (see `config_path`), so the forced sentinel is never actually used in
 /// that case and is not worth refusing.
+/// With neither override, refuses legacy fallback when the default Herdr
+/// plugin config directory also exists, naming both paths for the caller.
 pub fn resolve_config_path_from_env(cli_override: Option<&Path>) -> io::Result<PathBuf> {
     let home = home_dir_from_env();
     let env = std::env::var_os("MULTIVERSE_CONFIG").map(PathBuf::from);
@@ -265,9 +268,29 @@ pub fn resolve_config_path_from_env(cli_override: Option<&Path>) -> io::Result<P
             "MULTIVERSE_CONFIG",
         )));
     }
+    if cli_override.is_none() && env.is_none() {
+        check_default_config_fallback(&home)?;
+    }
     let chosen = config_path(cli_override, env.as_deref(), &home);
     let cwd = std::env::current_dir()?;
     Ok(resolve_config_path(&chosen, &cwd))
+}
+
+fn check_default_config_fallback(home: &Path) -> io::Result<()> {
+    let legacy = default_config_path(home);
+    let plugin_dir = home.join(".config/herdr/plugins/config/multiverse");
+    if legacy.is_file() && plugin_dir.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing legacy config fallback to {}: Herdr plugin config directory {} \
+                 also exists; pass --config <path> or set MULTIVERSE_CONFIG explicitly",
+                legacy.display(),
+                plugin_dir.display(),
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// `config_state_dir`, reading `$MULTIVERSE_STATE_DIR` from the real
@@ -1420,6 +1443,8 @@ const PROJECT_KEYS: &[&str] = &[
     "borrow_critic",
     // How `worktrees --merge` lands a lane; parsed by `parse_project_placement`.
     "merge",
+    // OS sandbox for critic and scout lanes; parsed by `parse_project_placement`.
+    "reader_sandbox",
     // Optional GitHub freshness target, parsed by `parse_project_github`.
     "github",
 ];
@@ -1643,6 +1668,10 @@ pub struct ProjectPlacement {
     /// `merge`: how `worktrees --merge` lands a lane. Defaults to
     /// [`ProjectMerge::NoFf`].
     pub merge: ProjectMerge,
+    /// `reader_sandbox`: run critic and scout lanes inside an OS sandbox
+    /// that keeps the project read-only except `.multiverse/`. Off by
+    /// default; a launch that cannot be sandboxed is refused when it is on.
+    pub reader_sandbox: bool,
 }
 
 impl ProjectPlacement {
@@ -1756,6 +1785,7 @@ fn parse_project_placement(
         }
         None => ProjectMerge::NoFf,
     };
+    let reader_sandbox = bool_with_default(table, &scope, "reader_sandbox", false)?;
     Ok(ProjectPlacement {
         seat,
         queue,
@@ -1763,6 +1793,7 @@ fn parse_project_placement(
         seat_caps,
         borrow_critic,
         merge,
+        reader_sandbox,
     })
 }
 
@@ -2433,6 +2464,8 @@ const TOP_LEVEL_KEYS: &[&str] = &[
     "lend_interactive_to_workers",
     "max_concurrent",
     "awaiting_lease_minutes",
+    "start_screen_wait_seconds",
+    "liveness_check_after_minutes",
     "dispatch_min_quota_percent",
     "dispatch_quota",
     "quota_wrap_percent_used",
@@ -2526,10 +2559,11 @@ fn parse_dispatch_quota(
     Ok(policy)
 }
 
-/// Inclusive upper bound for `[heavy] local_slots` and `remote_slots`.
-const HEAVY_SLOT_CAPACITY_MAX: u32 = 4;
+/// Inclusive upper bound for `[heavy]` pool capacities, per-project caps, and
+/// the extra slots of a `heavy grant`.
+pub const HEAVY_SLOT_CAPACITY_MAX: u32 = 8;
 
-/// Heavy command admission. Capacity per pool is `0..=4`; `0` disables the pool.
+/// Heavy command admission. Capacity per pool is `0..=8`; `0` disables the pool.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Heavy {
     pub local_slots: u32,
@@ -2547,6 +2581,9 @@ pub struct Heavy {
     pub remote_max_runtime: Option<std::time::Duration>,
     /// When true, probe `build_host` reachability before enqueueing a remote run.
     pub remote_probe: bool,
+    /// Optional 5-minute load limit on `build_host`, checked before a remote
+    /// `heavy run` takes its slot. `None` is unset/`off`.
+    pub remote_max_load: Option<u32>,
     /// Opt-in operator-owned scripts, keyed by registered project name.
     pub suites: BTreeMap<String, PathBuf>,
     /// Fixed fleet queue location for the privileged suite broker.
@@ -2566,6 +2603,7 @@ impl Default for Heavy {
             local_min_free: None,
             remote_max_runtime: None,
             remote_probe: false,
+            remote_max_load: None,
             suites: BTreeMap::new(),
             suite_state_dir: None,
         }
@@ -2681,6 +2719,7 @@ fn parse_heavy(
             "local_min_free",
             "remote_max_runtime",
             "remote_probe",
+            "remote_max_load",
             "suites",
             "suite_state_dir",
         ],
@@ -2744,6 +2783,21 @@ fn parse_heavy(
         Some(raw) => Some(heavy_wait_duration(&raw)?),
     };
     let remote_probe = bool_with_default(table, "heavy", "remote_probe", false)?;
+    let remote_max_load = match table.get("remote_max_load") {
+        None => None,
+        Some(Value::String(raw)) if raw.eq_ignore_ascii_case("off") => None,
+        Some(value) => Some(
+            value
+                .as_integer()
+                .and_then(|limit| u32::try_from(limit).ok())
+                .filter(|limit| *limit > 0)
+                .ok_or_else(|| {
+                    ConfigError::new(
+                        "heavy: remote_max_load must be a positive whole number such as 48, or \"off\"",
+                    )
+                })?,
+        ),
+    };
     let mut suites = BTreeMap::new();
     if let Some(value) = table.get("suites") {
         for (name, value) in require_table(value, "heavy.suites")? {
@@ -2778,6 +2832,7 @@ fn parse_heavy(
         local_min_free,
         remote_max_runtime,
         remote_probe,
+        remote_max_load,
         suites,
         suite_state_dir,
     })
@@ -2871,6 +2926,11 @@ pub struct Config {
     pub accounts: BTreeMap<String, Account>,
     pub roles: BTreeMap<Role, RoleSettings>,
     pub projects: BTreeMap<String, Project>,
+    /// Projects whose own `.multiverse/roster.toml` still names a retired
+    /// role key, keyed by project name. Such a project's `chains` hold only
+    /// what `config.toml` says, without its unread overrides, so nothing may
+    /// be dispatched on them — see [`Config::blocked_project_refusal`].
+    pub blocked_projects: BTreeMap<String, BlockedRoster>,
     /// `projects`' keys in the order `[projects.<name>]` tables were
     /// declared in `config.toml`, not `projects`' own alphabetical
     /// `BTreeMap` order. Python iterates `config.projects` in
@@ -2885,6 +2945,14 @@ pub struct Config {
     pub lend_interactive_to_workers: bool,
     pub max_concurrent: u32,
     pub awaiting_lease_minutes: u32,
+    /// How much longer, once per dispatch, a start check waits for a pane
+    /// still at a folder-trust or permission screen when its wait ends.
+    /// Default 120; `0` turns that wait off.
+    pub start_screen_wait_seconds: u32,
+    /// Minutes after launch before `sweep` and `workers` read a running
+    /// lane's screen for a shell, a `quote>` line, an unanswered prompt or
+    /// an empty pane. At least 1, default 5. Report only.
+    pub liveness_check_after_minutes: u32,
     pub dispatch_min_quota_percent: u32,
     pub dispatch_quota: DispatchQuota,
     /// Weekly-window percent *used* at or above which `sweep --tick` parks
@@ -2944,7 +3012,10 @@ pub fn load_config(path: &Path) -> Result<Config, ConfigError> {
     load_config_str(&content, path)
 }
 
-fn is_retired_role_key(key: &str) -> bool {
+/// Whether `key` is a retired spelling only. `council`'s key is both legacy
+/// and current (the rename left it unchanged), so `is_legacy_key` alone
+/// would wrongly read it as retired.
+pub(crate) fn is_retired_role_key(key: &str) -> bool {
     Role::is_legacy_key(key) && Role::from_config_key(key).is_err()
 }
 
@@ -3092,6 +3163,12 @@ pub fn load_config_str(content: &str, path: &Path) -> Result<Config, ConfigError
     let awaiting_lease_minutes =
         u32_with_default(&root, "<config>", "awaiting_lease_minutes", 1, 60)
             .map_err(|e| ConfigError::at(path, e.message()))?;
+    let start_screen_wait_seconds =
+        u32_with_default(&root, "<config>", "start_screen_wait_seconds", 0, 120)
+            .map_err(|e| ConfigError::at(path, e.message()))?;
+    let liveness_check_after_minutes =
+        u32_with_default(&root, "<config>", "liveness_check_after_minutes", 1, 5)
+            .map_err(|e| ConfigError::at(path, e.message()))?;
     let dispatch_min_quota_percent =
         u32_with_default(&root, "<config>", "dispatch_min_quota_percent", 0, 5)
             .map_err(|e| ConfigError::at(path, e.message()))?;
@@ -3193,11 +3270,14 @@ pub fn load_config_str(content: &str, path: &Path) -> Result<Config, ConfigError
         accounts,
         roles,
         projects,
+        blocked_projects: BTreeMap::new(),
         project_order,
         lane_env_files,
         lend_interactive_to_workers,
         max_concurrent,
         awaiting_lease_minutes,
+        start_screen_wait_seconds,
+        liveness_check_after_minutes,
         dispatch_min_quota_percent,
         dispatch_quota,
         quota_wrap_percent_used,
@@ -3287,7 +3367,10 @@ fn merge_hub_activity_pairs(config: &mut Config) {
 /// ([`crate::roster`]'s module docs). A project with a placeholder
 /// path is skipped — there is no real directory to read a roster
 /// from — and a project with no roster file, or no override for a
-/// given role, is unaffected for that role.
+/// given role, is unaffected for that role. A roster with a retired role
+/// key blocks its own project ([`Config::blocked_projects`]) and leaves the
+/// rest of the fleet loadable; any other roster error refuses the config,
+/// including when the same file also names a retired key.
 fn merge_project_rosters(config: &mut Config) -> Result<(), ConfigError> {
     let names: Vec<String> = config.projects.keys().cloned().collect();
     for name in names {
@@ -3296,13 +3379,17 @@ fn merge_project_rosters(config: &mut Config) -> Result<(), ConfigError> {
             None => continue,
         };
         let roster_path = Path::new(&raw).join(".multiverse").join("roster.toml");
-        if let Some(roster) = crate::roster::load_roster(&roster_path)? {
-            config
+        match crate::roster::load_project_roster(&roster_path, config, &name)? {
+            ProjectRoster::Absent => {}
+            ProjectRoster::Loaded(roster) => config
                 .projects
                 .get_mut(&name)
                 .expect("name was just read from this map's own keys")
                 .chains
-                .extend(roster.chains);
+                .extend(roster.chains),
+            ProjectRoster::Blocked(blocked) => {
+                config.blocked_projects.insert(name, blocked);
+            }
         }
     }
     Ok(())
@@ -3581,6 +3668,14 @@ fn validate_dashboard_tab_projects(config: &Config, _path: &Path) -> Result<(), 
 }
 
 impl Config {
+    /// The refusal for starting any agent in `project` while its roster
+    /// still names a retired role key, or `None` when it is not blocked.
+    pub fn blocked_project_refusal(&self, project: &str) -> Option<String> {
+        self.blocked_projects
+            .get(project)
+            .map(|blocked| format!("project {project:?} is blocked: {}", blocked.error))
+    }
+
     /// If `old_name` is recorded in some configured project's `previous_names`
     /// (and is not itself an active project name), returns that project's
     /// current name.
@@ -4164,6 +4259,43 @@ scale = "percent"
             default_config_path(home),
             PathBuf::from("/home/user/.config/multiverse/config.toml")
         );
+    }
+
+    #[test]
+    fn default_config_fallback_refuses_only_a_legacy_file_with_a_plugin_directory() {
+        let home = tempdir().unwrap();
+        let legacy = default_config_path(home.path());
+        let plugin_dir = home.path().join(".config/herdr/plugins/config/multiverse");
+        check_default_config_fallback(home.path()).unwrap();
+
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        fs::write(&legacy, "legacy config").unwrap();
+        check_default_config_fallback(home.path()).unwrap();
+
+        fs::create_dir_all(plugin_dir.parent().unwrap()).unwrap();
+        fs::write(&plugin_dir, "not a directory").unwrap();
+        check_default_config_fallback(home.path()).unwrap();
+
+        fs::remove_file(&plugin_dir).unwrap();
+        fs::create_dir(&plugin_dir).unwrap();
+        let err = check_default_config_fallback(home.path()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains(&legacy.display().to_string()));
+        assert!(err.to_string().contains(&plugin_dir.display().to_string()));
+
+        fs::remove_file(&legacy).unwrap();
+        check_default_config_fallback(home.path()).unwrap();
+    }
+
+    #[test]
+    fn default_config_fallback_ignores_the_plugin_state_dir_tail() {
+        let home = tempdir().unwrap();
+        let legacy = default_config_path(home.path());
+        let state_tail = home.path().join(".config/herdr/plugins/multiverse");
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        fs::write(&legacy, "legacy config").unwrap();
+        fs::create_dir_all(&state_tail).unwrap();
+        check_default_config_fallback(home.path()).unwrap();
     }
 
     #[test]
@@ -5536,12 +5668,39 @@ allowlist = "security/.gitleaks.toml"
     }
 
     #[test]
+    fn start_screen_wait_seconds_is_set_or_turned_off_and_never_negative() {
+        let path = Path::new("/config.toml");
+        for (text, seconds) in [("45", 45), ("0", 0)] {
+            let text = format!("start_screen_wait_seconds = {text}\n");
+            let config = load_config_str(&text, path).unwrap();
+            assert_eq!(config.start_screen_wait_seconds, seconds);
+        }
+        let error = load_config_str("start_screen_wait_seconds = -1\n", path)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("start_screen_wait_seconds"), "{error}");
+    }
+
+    #[test]
+    fn liveness_check_after_minutes_is_read_and_must_be_at_least_one() {
+        let config_path = Path::new("config.toml");
+        let config = load_config_str("liveness_check_after_minutes = 12\n", config_path).unwrap();
+        assert_eq!(config.liveness_check_after_minutes, 12);
+        let error = load_config_str("liveness_check_after_minutes = 0\n", config_path)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("liveness_check_after_minutes"), "{error}");
+    }
+
+    #[test]
     fn an_empty_config_loads_with_every_default() {
         let dir = tempdir().unwrap();
         let config_path = dir.path().join("config.toml");
         let config = load_config_str("", &config_path).unwrap();
         assert_eq!(config.max_concurrent, 3);
         assert_eq!(config.awaiting_lease_minutes, 60);
+        assert_eq!(config.start_screen_wait_seconds, 120);
+        assert_eq!(config.liveness_check_after_minutes, 5);
         assert_eq!(config.dispatch_min_quota_percent, 5);
         assert_eq!(config.quota_wrap_percent_used, 90);
         assert!(config.quota_backup_accounts.is_empty());
@@ -6062,29 +6221,113 @@ scout = ["claude-personal"]
         );
     }
 
+    /// Two projects, `alpha` and `bravo`, each with its own roster.toml,
+    /// loaded as one config.
+    fn load_two_rosters(alpha: &str, bravo: &str) -> Result<Config, ConfigError> {
+        let dir = mv_core::test_support::private_tempdir();
+        let mut content = String::from(
+            r#"
+[accounts.codex-seat]
+kind = "codex"
+config_dir_var = "CODEX_HOME"
+config_dir = "<<PLACEHOLDER: x>>"
+
+[accounts.grok-seat]
+kind = "grok"
+config_dir_var = "GROK_HOME"
+config_dir = "<<PLACEHOLDER: x>>"
+"#,
+        );
+        for (name, roster) in [("alpha", alpha), ("bravo", bravo)] {
+            let root = dir.path().join(name);
+            fs::create_dir_all(root.join(".multiverse")).unwrap();
+            fs::write(root.join(".multiverse/roster.toml"), roster).unwrap();
+            content.push_str(&format!(
+                "\n[projects.{name}]\npath = '{}'\n[projects.{name}.chains]\nscout = [\"codex-seat\"]\n",
+                root.display()
+            ));
+        }
+        load_config_str(&content, &dir.path().join("config.toml"))
+    }
+
+    /// Finding A17: one project's retired key used to refuse every project.
     #[test]
-    fn a_retired_role_key_in_a_projects_roster_toml_is_refused_naming_the_migrator() {
-        let dir = tempdir().unwrap();
-        let project_root = dir.path().join("example-project");
-        let multiverse_dir = project_root.join(".multiverse");
-        fs::create_dir_all(&multiverse_dir).unwrap();
-        fs::write(
-            multiverse_dir.join("roster.toml"),
-            "[chains]\nfixer = [\"claude-work\"]\n",
+    fn a_retired_role_key_in_one_roster_blocks_only_that_project() {
+        let config = load_two_rosters(
+            "[chains]\nfixer = [\"grok-seat\"]\nscout = [\"grok-seat\"]\n",
+            "[chains]\nscout = [\"grok-seat\"]\n",
         )
         .unwrap();
 
-        let content = format!(
-            r#"
-[projects.example]
-path = "{path}"
-"#,
-            path = project_root.display()
+        let blocked: Vec<&str> = config.blocked_projects.keys().map(String::as_str).collect();
+        assert_eq!(blocked, ["alpha"]);
+        assert_eq!(config.blocked_projects["alpha"].key, "fixer");
+        let refusal = config.blocked_project_refusal("alpha").unwrap();
+        for needle in [
+            "project \"alpha\" is blocked",
+            "alpha/.multiverse/roster.toml",
+            "\"fixer\" is a retired role key",
+            "multiverse config migrate",
+        ] {
+            assert!(refusal.contains(needle), "{needle}: {refusal}");
+        }
+
+        assert_eq!(config.blocked_project_refusal("bravo"), None);
+        assert_eq!(config.projects["bravo"].chains[&Role::Scout], ["grok-seat"]);
+        // No part of the blocked roster is applied.
+        assert_eq!(
+            config.projects["alpha"].chains[&Role::Scout],
+            ["codex-seat"]
         );
-        let config_path = dir.path().join("config.toml");
-        let err = load_config_str(&content, &config_path).unwrap_err();
-        assert!(err.message().contains("fixer"));
-        assert!(err.message().contains("multiverse config migrate"));
+    }
+
+    /// A retired key used to short-circuit the roster parse, so an
+    /// unknown table, empty current-role chain, unknown current role, or
+    /// unknown account in the same file blocked only that project.
+    #[test]
+    fn a_retired_role_key_does_not_mask_other_roster_errors() {
+        for (alpha, needle) in [
+            (
+                "[chains]\ncritic = []\nfixer = [\"codex-seat\"]\n",
+                "empty chain",
+            ),
+            (
+                "[accounts.sneaky]\n[chains]\nfixer = [\"codex-seat\"]\n",
+                "not permitted",
+            ),
+            (
+                "[chains]\nfixer = [\"codex-seat\"]\nscuot = [\"codex-seat\"]\n",
+                "unknown role",
+            ),
+            (
+                "[chains]\nfixer = [\"codex-seat\"]\nscout = [\"no-such-seat\"]\n",
+                "unknown account",
+            ),
+        ] {
+            let error = load_two_rosters(alpha, "[chains]\n").unwrap_err();
+            assert!(error.message().contains(needle), "{alpha}: {error}");
+        }
+    }
+
+    #[test]
+    fn any_other_roster_error_still_refuses_the_whole_config() {
+        for (alpha, needle) in [
+            ("[chains\n", "malformed TOML"),
+            ("[accounts.sneaky]\n", "not permitted"),
+            ("[chains]\nscuot = [\"codex-seat\"]\n", "unknown role"),
+            ("[chains]\nscout = []\n", "empty chain"),
+            ("[chains]\nscout = [\"no-such-seat\"]\n", "unknown account"),
+        ] {
+            let error = load_two_rosters(alpha, "[chains]\n").unwrap_err();
+            assert!(error.message().contains(needle), "{alpha}: {error}");
+        }
+    }
+
+    #[test]
+    fn council_in_a_roster_is_a_current_key_and_blocks_nothing() {
+        let config =
+            load_two_rosters("[chains]\ncouncil = [\"codex-seat\"]\n", "[chains]\n").unwrap();
+        assert!(config.blocked_projects.is_empty());
     }
 
     // -- finding 6: `~` expansion / abspath on env var overrides ------
@@ -6374,8 +6617,8 @@ mod heavy_tests {
         assert!(config.warnings.is_empty());
         let remote_disabled = parse("[heavy]\nbuild_host = 'build-alias'\nremote_slots = 0\n");
         assert_eq!(remote_disabled.heavy.remote_slots, 0);
-        assert_eq!(parse("[heavy]\nlocal_slots = 4\n").heavy.local_slots, 4);
-        assert_eq!(parse("[heavy]\nremote_slots = 4\n").heavy.remote_slots, 4);
+        assert_eq!(parse("[heavy]\nlocal_slots = 8\n").heavy.local_slots, 8);
+        assert_eq!(parse("[heavy]\nremote_slots = 8\n").heavy.remote_slots, 8);
         assert_eq!(parse("[heavy]\nlocal_slots = 2\n").heavy.local_slots, 2);
         assert_eq!(parse("").heavy.local_min_free, None);
         assert_eq!(
@@ -6466,6 +6709,33 @@ mod heavy_tests {
     }
 
     #[test]
+    fn heavy_remote_max_load_parses_a_limit_and_rejects_malformed() {
+        let parse = |raw: &str| load_config_str(raw, Path::new("config.toml"));
+        assert_eq!(parse("").unwrap().heavy.remote_max_load, None);
+        for (setting, expected) in [
+            ("remote_max_load = 48", Some(48)),
+            ("remote_max_load = 'off'", None),
+            ("remote_max_load = 'OFF'", None),
+        ] {
+            let config = parse(&format!("[heavy]\n{setting}\n")).unwrap();
+            assert_eq!(config.heavy.remote_max_load, expected, "{setting}");
+            assert!(config.warnings.is_empty(), "{:?}", config.warnings);
+        }
+        for setting in [
+            "remote_max_load = 0",
+            "remote_max_load = -1",
+            "remote_max_load = 4294967296",
+            "remote_max_load = 48.5",
+            "remote_max_load = '48'",
+            "remote_max_load = ''",
+            "remote_max_load = true",
+        ] {
+            let err = parse(&format!("[heavy]\n{setting}\n")).expect_err(setting);
+            assert!(err.to_string().contains("remote_max_load"), "{err}");
+        }
+    }
+
+    #[test]
     fn heavy_local_min_free_parses_sizes_and_rejects_malformed() {
         assert_eq!(heavy_size_bytes("1B").unwrap(), 1);
         assert_eq!(heavy_size_bytes("512M").unwrap(), 512 << 20);
@@ -6519,7 +6789,7 @@ mod heavy_tests {
         assert_eq!(defaults.heavy.per_project_held, 1);
         assert_eq!(defaults.heavy.per_project_waiting, 1);
         for key in ["per_project_held", "per_project_waiting"] {
-            for value in ["0", "4"] {
+            for value in ["0", "8"] {
                 let config = load_config_str(
                     &format!("[heavy]\n{key} = {value}\n"),
                     Path::new("config.toml"),
@@ -6533,7 +6803,7 @@ mod heavy_tests {
                 };
                 assert_eq!(actual, value.parse::<u32>().unwrap());
             }
-            for value in ["5", "-1", "true", "'1'", "1.5"] {
+            for value in ["9", "-1", "true", "'1'", "1.5"] {
                 assert!(
                     load_config_str(
                         &format!("[heavy]\n{key} = {value}\n"),
@@ -6549,8 +6819,8 @@ mod heavy_tests {
     #[test]
     fn heavy_rejects_bad_types_capacities_and_waits() {
         for setting in [
-            "local_slots = 5",
-            "remote_slots = 5",
+            "local_slots = 9",
+            "remote_slots = 9",
             "remote_slots = -1",
             "local_slots = true",
             "build_host = ''",
@@ -6566,8 +6836,8 @@ mod heavy_tests {
         ] {
             let err = load_config_str(&format!("[heavy]\n{setting}\n"), Path::new("config.toml"))
                 .expect_err(setting);
-            if setting.contains("= 5") {
-                assert!(err.to_string().contains("0..=4"), "{setting}: {err}");
+            if setting.contains("= 9") {
+                assert!(err.to_string().contains("0..=8"), "{setting}: {err}");
             }
         }
         for raw in [
@@ -6879,6 +7149,21 @@ path = "{b}"
         assert_eq!(beta.max_lanes, Some(5));
     }
 
+    /// Off unless a project turns it on, and only for that project.
+    #[test]
+    fn reader_sandbox_is_off_by_default_and_set_per_project() {
+        let dir = tempdir().unwrap();
+        let config = load_config_str(
+            &placement_config(dir.path(), "reader_sandbox = true", ""),
+            &dir.path().join("config.toml"),
+        )
+        .unwrap();
+        assert!(config.placement("alpha").reader_sandbox);
+        assert!(!config.placement("beta").reader_sandbox);
+        assert!(!config.has_seat_placement());
+        assert!(config.warnings.is_empty(), "{:?}", config.warnings);
+    }
+
     #[test]
     fn bad_placement_values_are_config_errors() {
         let dir = tempdir().unwrap();
@@ -6893,6 +7178,7 @@ path = "{b}"
             ("seat_caps = { seat-one = \"2\" }", "", "seat-one"),
             ("seat_caps = 2", "", "seat_caps"),
             ("borrow_critic = \"yes\"", "", "borrow_critic"),
+            ("reader_sandbox = \"yes\"", "", "reader_sandbox"),
             ("", "[seats.ghost]\nmax_lanes = 1\n", "ghost"),
             ("", "[seats.seat-one]\nmax_lanes = 0\n", "max_lanes"),
             ("", "[seats]\nseat-one = 4\n", "seats.seat-one"),

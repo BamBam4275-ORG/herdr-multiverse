@@ -22,7 +22,7 @@
       "transcript": [],
       "expect": {
         "exit": 3,
-        "stderr": "\nevery account in the Fixer chain for 'sandbox' is unavailable:\n  - seat-a: outage a\n  - seat-b: outage b\n\nFixer's fallback policy is degrade_once, which accepts only one step down the chain before refusing. That step is already spent on the seats above, so any seat further down the chain was never tried.\nMultiverse will not route to an account outside the chain (route by path, never by quota)."
+        "stderr": "\nevery account in the Fixer chain for 'sandbox' is unavailable:\n  - seat-a: outage a\n  - seat-b: outage b\n\nFixer's fallback policy is degrade_once, which accepts only one step down the chain before refusing. That step is already spent on the seats above, so any seat further down the chain was never tried.\nNo seat was admitted: seat-a: outage a; seat-b: outage b"
       }
     }
   ],

@@ -83,7 +83,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -92,7 +92,7 @@ use clap::ArgMatches;
 use rustix::io::Errno;
 use rustix::process::{kill_process_group, test_kill_process_group, Signal};
 use sha2::{Digest, Sha256};
-use signal_hook::consts::signal::{SIGINT, SIGTERM};
+use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM};
 
 use mv_config::load::{
     self, Account, Config, FallbackPolicy as ConfigFallbackPolicy, Project, RoleSettings,
@@ -113,7 +113,6 @@ use mv_engine::selector::{self, LocalLivenessProbe as _, Seat};
 
 use super::board_data::{bounded_git, parse_herdr_listing, HerdrListing, HerdrRecord, NeedsCwd};
 use super::doctor::state_dir_from_config;
-use super::heavy::SignalFlags;
 use crate::exit::{Failure, UNKNOWN};
 
 /// Python's `AUTH_VARS_TO_CLEAR` (`config.py:297-300`): auth tokens the
@@ -161,8 +160,8 @@ pub trait Engine {
     fn plan(&self, request: &Request) -> Result<Plan, EngineError>;
     fn dispatch(&self, request: &Request, plan: Plan) -> Result<Plan, EngineError>;
     /// Park `request` in the fleet dispatch queue after `plan` or
-    /// `dispatch` refused it with [`EngineError::AtCapacity`]. `Ok(None)`
-    /// leaves that refusal standing.
+    /// `dispatch` refused it with [`EngineError::AtCapacity`] or
+    /// [`EngineError::SeatsFull`]. `Ok(None)` leaves that refusal standing.
     fn enqueue(&self, _request: &Request) -> Result<Option<Queued>, EngineError> {
         Ok(None)
     }
@@ -180,7 +179,7 @@ pub struct Queued {
 /// `--role`, `--into`, `--from-revise`, `--input`, `--scope`, `--exclude-vendor`, `--force`,
 /// `--title`, `--reviewing`, `--full`, `--column`, `--timeout`,
 /// `--wait-for-seat`, `--wait-for-seat-seconds`, `--dry-run`, `--commits`,
-/// `--no-queue`.
+/// `--no-queue`, `--covers-card`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Request {
     pub project_path: String,
@@ -221,9 +220,14 @@ pub struct Request {
     /// (`commands::mod::config_override`) instead of only ever honoring
     /// `$MULTIVERSE_CONFIG`/the default (smoke finding 2).
     pub config_override: Option<String>,
-    /// `--no-queue`: refuse at fleet, project, or own-queue cap as before
+    /// `--no-queue`: refuse at fleet, project, own-queue, or seat cap as before
     /// the dispatch queue existed, even with `[queue] enabled = true`.
     pub no_queue: bool,
+    /// `--covers-card`: this lane covers every backlog card it links, so a
+    /// merge closes those cards. The same token in the title or goal also
+    /// counts. Without it, a merge annotates each linked card and leaves
+    /// it open.
+    pub covers_card: bool,
 }
 
 /// A planned dispatch, rendered by `--dry-run` and, once started, returned
@@ -255,10 +259,12 @@ pub struct Plan {
     /// prints this and `branch` unconditionally, not only under `--wait`.
     pub worktree: Option<String>,
     pub branch: Option<String>,
-    /// Backlog ids the goal named and this dispatch linked/failed to link —
-    /// Python's `_record_dispatch_backlog_links` (`cli.py:14118-14144`),
-    /// called only at a real dispatch. Always empty on the `--dry-run`
-    /// preview, which creates nothing to link.
+    /// Backlog ids the title or goal named and this dispatch linked/failed
+    /// to link — `record_dispatch_backlog_links`, called only at a real
+    /// dispatch. Always empty on the `--dry-run` preview, which creates
+    /// nothing to link. Frozen Python's `_record_dispatch_backlog_links`
+    /// (`cli.py:14118-14144`) still matches only a title that is exactly a
+    /// card id.
     pub linked_backlog: Vec<String>,
     pub backlog_link_failures: Vec<(String, String)>,
     /// The selected account's vendor and model, for the `Dispatched … (harness/model)`
@@ -388,6 +394,16 @@ pub enum EngineError {
     /// that stands when the dispatch is not parked; never raised for any
     /// other dispatch, so today's refusals keep their variant and exit.
     AtCapacity(Box<EngineError>),
+    /// The seat-level form of [`Self::AtCapacity`], raised under the same
+    /// conditions: the chain is exhausted, and `seats` are the ones at their
+    /// open-agent cap or quota ceiling
+    /// ([`mv_engine::queue::seats_to_wait_for`]). `causes` names every
+    /// skipped seat's cause on one line, the ticket's first LAST SKIP.
+    SeatsFull {
+        refusal: Box<EngineError>,
+        seats: Vec<String>,
+        causes: String,
+    },
     /// An explicit preference names a configured seat outside this role's chain.
     InvalidPreference(String),
 }
@@ -403,7 +419,9 @@ fn engine_error_text(error: EngineError) -> String {
         | EngineError::Refused(text)
         | EngineError::RoleNotImplemented(text)
         | EngineError::InvalidPreference(text) => text,
-        EngineError::AtCapacity(refusal) => engine_error_text(*refusal),
+        EngineError::AtCapacity(refusal) | EngineError::SeatsFull { refusal, .. } => {
+            engine_error_text(*refusal)
+        }
     }
 }
 
@@ -422,7 +440,9 @@ fn to_failure(error: EngineError) -> Failure {
         }
         EngineError::Refused(message) => Failure::Operation(message),
         EngineError::RoleNotImplemented(message) => Failure::RoleNotImplemented(message),
-        EngineError::AtCapacity(refusal) => to_failure(*refusal),
+        EngineError::AtCapacity(refusal) | EngineError::SeatsFull { refusal, .. } => {
+            to_failure(*refusal)
+        }
     }
 }
 
@@ -906,13 +926,9 @@ fn write_cited_copies(task_dir: &Path, cited: &[CitedResult]) -> std::io::Result
     std::fs::File::open(&dir)?.sync_all()
 }
 
-/// The one shape a minted backlog item id ever has (`backlog._mint_item_id`
-/// / `cli.py:14047-14055`'s own `_ITEM_ID_SHAPE_RE`): an 8-digit date,
-/// `-b-`, six lowercase hex digits.
-fn is_backlog_item_id_shape(s: &str) -> bool {
+fn is_backlog_item_id_bytes(bytes: &[u8]) -> bool {
     // Indexed as bytes throughout, never sliced as `str`, so an input with
     // multi-byte characters can never land this on a non-char-boundary split.
-    let bytes = s.as_bytes();
     bytes.len() == 17
         && bytes[..8].iter().all(u8::is_ascii_digit)
         && &bytes[8..11] == b"-b-"
@@ -921,39 +937,91 @@ fn is_backlog_item_id_shape(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
 }
 
-/// Backlog ids `goal` names — Python's `_ITEM_ID_SHAPE_RE.findall(goal)`
-/// (`cli.py:14123`). That regex is compiled **without** `re.MULTILINE`, so
-/// `^`/`$` anchor to the start/end of the whole string (allowing at most one
-/// trailing newline), not to any embedded line — against free-form goal
-/// prose, `findall` therefore only ever matches when the *entire* goal is a
-/// single backlog id, never when one is merely mentioned inside it.
-/// Confirmed directly against the frozen reference rather than assumed, and
-/// ported as this exact quirk rather than the more generally useful "find
-/// any id anywhere in the text": this task's charter is behavioral parity,
-/// not improving on it.
-fn item_id_candidates(goal: &str) -> Vec<String> {
-    let trimmed = goal.strip_suffix('\n').unwrap_or(goal);
-    if is_backlog_item_id_shape(trimmed) {
-        vec![trimmed.to_string()]
-    } else {
-        Vec::new()
+fn is_hex_digit(b: u8) -> bool {
+    b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
+}
+
+/// Backlog ids named anywhere in `text` (title or goal). First-seen order,
+/// each id once. A window matches only when it is a complete id: the byte
+/// before is not a digit (so a longer number cannot swallow the date) and
+/// the byte after is not a hex digit (so a longer suffix cannot swallow
+/// the six hex digits).
+fn item_id_candidates(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut i = 0;
+    while i + 17 <= bytes.len() {
+        let window = &bytes[i..i + 17];
+        let before_ok = i == 0 || !bytes[i - 1].is_ascii_digit();
+        let after_ok = i + 17 == bytes.len() || !is_hex_digit(bytes[i + 17]);
+        if before_ok && after_ok && is_backlog_item_id_bytes(window) {
+            let id = std::str::from_utf8(window)
+                .expect("backlog id shape is ASCII")
+                .to_string();
+            if seen.insert(id.clone()) {
+                out.push(id);
+            }
+            i += 17;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Title and goal concatenated for id/marker scans. Title first so an
+/// operator `--title` is searched even when the positional goal is a
+/// longer brief.
+fn dispatch_link_haystack(goal: &str, title: Option<&str>) -> String {
+    match title {
+        Some(title) if !title.is_empty() => format!("{title}\n{goal}"),
+        _ => goal.to_string(),
     }
 }
 
-/// Links every known backlog id named in a dispatch brief's goal — Python's
-/// `_record_dispatch_backlog_links` (`cli.py:14118-14144`). Called only at a
-/// real (non-dry-run) dispatch, after the agent has actually started
-/// (mirroring `record_reviewed`'s own "only once a slot is granted" rule —
-/// a dry-run preview creates nothing to link).
+/// Standalone `covers-card` token in title or goal: `--covers-card` in
+/// the brief, or the same marker with a non-alphanumeric neighbour.
+fn text_covers_card(text: &str) -> bool {
+    const MARKER: &[u8] = b"covers-card";
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i + MARKER.len() <= bytes.len() {
+        if &bytes[i..i + MARKER.len()] == MARKER {
+            let before_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            let after = i + MARKER.len();
+            let after_ok = after == bytes.len() || !bytes[after].is_ascii_alphanumeric();
+            if before_ok && after_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Links every known backlog id named in a writer's dispatch title or goal. Called
+/// only at a real (non-dry-run) dispatch, after the agent has actually
+/// started (mirroring `record_reviewed`'s own "only once a slot is granted"
+/// rule — a dry-run preview creates nothing to link). `covers_card` is the
+/// CLI `--covers-card` flag; the same token in the haystack also counts.
 fn record_dispatch_backlog_links(
     project_root: &Path,
+    role: Role,
     goal: &str,
+    title: Option<&str>,
     task_id: &str,
+    covers_card: bool,
 ) -> (Vec<String>, Vec<(String, String)>) {
-    let candidates = item_id_candidates(goal);
+    if !mv_state::tasks::is_writing_role(role.config_key()) {
+        return (Vec::new(), Vec::new());
+    }
+    let haystack = dispatch_link_haystack(goal, title);
+    let candidates = item_id_candidates(&haystack);
     if candidates.is_empty() {
         return (Vec::new(), Vec::new());
     }
+    let covers_card = covers_card || text_covers_card(&haystack);
     let items = match mv_state::backlog::read_items_checked(project_root, false) {
         Ok(items) => items,
         Err(error) => {
@@ -973,7 +1041,7 @@ fn record_dispatch_backlog_links(
         if !known.contains(item_id.as_str()) {
             continue;
         }
-        match mv_state::backlog::link_task(project_root, &item_id, task_id, None) {
+        match mv_state::backlog::link_task(project_root, &item_id, task_id, covers_card, None) {
             Ok(true) => linked.push(item_id),
             Ok(false) => {}
             Err(error) => failures.push((item_id, error.to_string())),
@@ -992,11 +1060,15 @@ fn backlog_link_failure(item_id: &str, failure: &str) -> String {
 /// [`Plan`] to carry failures in, so each goes to `warn`.
 fn record_drained_backlog_links(
     project_root: &Path,
+    role: Role,
     goal: &str,
+    title: Option<&str>,
     task_id: &str,
+    covers_card: bool,
     mut warn: impl FnMut(&str),
 ) {
-    let (_, failures) = record_dispatch_backlog_links(project_root, goal, task_id);
+    let (_, failures) =
+        record_dispatch_backlog_links(project_root, role, goal, title, task_id, covers_card);
     for (item_id, failure) in &failures {
         warn(&format!(
             "warning: dispatch queue: {task_id}: {}",
@@ -1123,6 +1195,7 @@ fn request_from(args: &ArgMatches) -> Request {
         no_reconcile: args.get_flag("no-reconcile"),
         config_override: one(args, "config"),
         no_queue: args.get_flag("no-queue"),
+        covers_card: args.get_flag("covers-card"),
     }
 }
 
@@ -1176,7 +1249,7 @@ pub fn run(args: &ArgMatches, engine: &dyn Engine, out: &mut dyn Write) -> Resul
         eprintln!("{message}");
     }
     let plan = match planned {
-        Err(EngineError::AtCapacity(refusal)) => {
+        Err(EngineError::AtCapacity(refusal) | EngineError::SeatsFull { refusal, .. }) => {
             return enqueue_or_refuse(engine, &request, *refusal, out)
         }
         planned => planned.map_err(to_failure)?,
@@ -1193,7 +1266,7 @@ pub fn run(args: &ArgMatches, engine: &dyn Engine, out: &mut dyn Write) -> Resul
         return Ok(());
     }
     let outcome = match engine.dispatch(&request, plan) {
-        Err(EngineError::AtCapacity(refusal)) => {
+        Err(EngineError::AtCapacity(refusal) | EngineError::SeatsFull { refusal, .. }) => {
             return enqueue_or_refuse(engine, &request, *refusal, out)
         }
         outcome => outcome.map_err(to_failure)?,
@@ -1358,7 +1431,8 @@ fn no_status_report(wait: &WaitOutcome, reason: runner::NoStatusReason) -> Strin
     format!("  {finding}\n  The pane may still be open — read it before drawing a conclusion.")
 }
 
-/// A dispatch refused at cap (card `20261208-b-b9ced6`): parked in the
+/// A dispatch refused at a fleet, project, own-queue, or seat cap, or at its
+/// seats' quota ceilings (card `20261208-b-b9ced6`): parked in the
 /// fleet dispatch queue when [`Engine::enqueue`] takes it, printing only
 /// the [`mv_engine::queue::queued_line`] on stdout and exiting 0, never the
 /// `workers N/CAP; nothing was started` refusal. Otherwise `refusal`
@@ -1987,9 +2061,9 @@ pub(crate) fn reorder_chain_by_preference(
 /// `max_concurrent`: a lane still working (a fix round after its first
 /// `done`) or holding uncommitted `done` work is one `tasks --reconcile`
 /// leaves unrecorded, and the queue drain that follows started a lane past
-/// `max_slots` beside it (card `20261225-b-7005f3`). Own queues keep the
-/// status-file reading alone, the one [`project_worker_lanes`] counts
-/// against `max_lanes`. `live_statuses` of `None` keeps it too.
+/// `max_slots` beside it (card `20261225-b-7005f3`). A `listing` never
+/// asked for keeps the status-file reading alone; one that failed
+/// ([`LaneListing::Unknown`]) frees no terminal lane.
 ///
 /// This reading stays here rather than moving into `mv_state::tasks`:
 /// "finished but unrecorded does not hold a capacity slot" is a
@@ -2007,39 +2081,33 @@ pub(crate) fn reorder_chain_by_preference(
 /// [`fleet_open_counts`] applies to the fleet total (card
 /// `20261210-b-c2904d`): a stranded unrecorded task whose pane the listing
 /// proves gone, and that is past its account's startup grace, does not
-/// hold a project-ceiling slot. `live_statuses` of `None` (listing failed
-/// or never asked) is the conservative history count — an unknown never
-/// frees a slot, no live Herdr call. Role-inclusive: a busy Nexus pane
+/// hold a project-ceiling slot. Without a roster (listing failed or never
+/// asked) every task with no status file counts — an unknown never frees
+/// a slot, no live Herdr call. Role-inclusive: a busy Nexus pane
 /// still occupies a project slot even though it does not occupy a fleet
 /// slot.
-pub(super) fn live_project_open(
+pub(super) fn live_project_open<'a>(
     project_root: &Path,
     config: &Config,
-    live_statuses: Option<&HashMap<String, String>>,
+    listing: impl Into<LaneListing<'a>>,
 ) -> Result<u32, mv_state::log::HistoryUnreadable> {
+    let listing = listing.into();
     let tasks = mv_state::tasks::sweep_tasks_checked(project_root)?;
-    let settling_statuses = live_statuses.filter(|_| {
-        !std::fs::canonicalize(project_root)
-            .is_ok_and(|root| own_queue_projects(config).contains_key(&root))
-    });
-    // A reissued agent name answers only for its newest dispatch.
-    let reissued = |task: &mv_state::tasks::SweepTask| {
-        task.agent.is_some()
-            && tasks.iter().any(|other| {
-                other.agent == task.agent && other.dispatch_ordinal > task.dispatch_ordinal
-            })
-    };
     let mut lanes = super::board_data::LaneProbeCache::new();
     Ok(tasks
         .iter()
         .filter(|task| !task.recorded)
-        .filter(|task| is_task_pane_still_open(config, task, live_statuses))
+        .filter(|task| is_task_pane_still_open(config, task, listing.statuses()))
         .filter(|task| {
             task.file_status.is_none()
-                || settling_statuses.is_some_and(|statuses| {
-                    !reissued(task)
-                        && !terminal_lane_is_settled(project_root, task, statuses, &mut lanes)
-                })
+                || terminal_lane_is_finishing(
+                    project_root,
+                    config,
+                    &tasks,
+                    task,
+                    listing,
+                    &mut lanes,
+                )
         })
         .count() as u32)
 }
@@ -2300,41 +2368,74 @@ fn own_queue_projects(config: &Config) -> HashMap<PathBuf, &str> {
         .collect()
 }
 
-/// Whether `task` holds one of its project's worker lanes: unrecorded,
-/// no status file yet, and not a Nexus — the lanes an own queue's
-/// `max_lanes` and a project's `seat_caps` count.
-fn holds_worker_lane(task: &mv_state::tasks::SweepTask) -> bool {
-    !task.recorded && task.file_status.is_none() && !is_nexus_role(&task.role)
+/// The tasks that hold one of their project's worker lanes, the lanes an
+/// own queue's `max_lanes` and a project's `seat_caps` count: unrecorded,
+/// not a Nexus, and either with no status file yet or, once a listing was
+/// asked for, still finishing ([`terminal_lane_is_finishing`]). A lane in a
+/// fix round after its first `done` used to stop counting, so an own queue
+/// could start one past `max_lanes` beside it (card `20261225-b-cca716`).
+/// A task with no status file counts whether or not Herdr lists it.
+fn worker_lanes<'a>(
+    project_root: &Path,
+    config: &Config,
+    tasks: &'a [mv_state::tasks::SweepTask],
+    listing: LaneListing<'_>,
+) -> Vec<&'a mv_state::tasks::SweepTask> {
+    let mut lanes = super::board_data::LaneProbeCache::new();
+    tasks
+        .iter()
+        .filter(|task| !task.recorded && !is_nexus_role(&task.role))
+        .filter(|task| {
+            task.file_status.is_none()
+                || terminal_lane_is_finishing(
+                    project_root,
+                    config,
+                    tasks,
+                    task,
+                    listing,
+                    &mut lanes,
+                )
+        })
+        .collect()
 }
 
 /// This project's own worker lanes, for an own queue's `max_lanes` (card
-/// `20261207-b-540d0a`). Like [`live_project_open`] with `None`, read from
-/// history with no Herdr call, but a Nexus never takes one of the
-/// project's lanes.
+/// `20261207-b-540d0a`). Makes no Herdr call of its own: `listing` is the
+/// caller's, and [`LaneListing`] says what a missing one counts.
+/// Unlike [`live_project_open`], a Nexus never takes one of the project's
+/// lanes.
 /// Foreign councillors also hold fleet slots; the project's lane ceiling
 /// still covers its whole council, as it does at convene admission.
-pub(super) fn project_worker_lanes(
+pub(super) fn project_worker_lanes<'a>(
     project_root: &Path,
+    config: &Config,
+    listing: impl Into<LaneListing<'a>>,
 ) -> Result<u32, mv_state::log::HistoryUnreadable> {
-    Ok(worker_lane_count(&mv_state::tasks::sweep_tasks_checked(
-        project_root,
-    )?))
+    let tasks = mv_state::tasks::sweep_tasks_checked(project_root)?;
+    Ok(worker_lane_count(project_root, config, &tasks, listing))
 }
 
 /// [`project_worker_lanes`] over an already-read history.
-pub(super) fn worker_lane_count(tasks: &[mv_state::tasks::SweepTask]) -> u32 {
-    tasks.iter().filter(|task| holds_worker_lane(task)).count() as u32
+pub(super) fn worker_lane_count<'a>(
+    project_root: &Path,
+    config: &Config,
+    tasks: &[mv_state::tasks::SweepTask],
+    listing: impl Into<LaneListing<'a>>,
+) -> u32 {
+    worker_lanes(project_root, config, tasks, listing.into()).len() as u32
 }
 
 /// This project's worker lanes per seat (configured account name), for
 /// its `seat_caps` — the same lanes [`project_worker_lanes`] counts,
 /// attributed by [`resolve_task_account`].
-pub(super) fn project_seat_lanes(
+pub(super) fn project_seat_lanes<'a>(
+    project_root: &Path,
     config: &Config,
     tasks: &[mv_state::tasks::SweepTask],
+    listing: impl Into<LaneListing<'a>>,
 ) -> std::collections::BTreeMap<String, u32> {
     let mut lanes = std::collections::BTreeMap::new();
-    for task in tasks.iter().filter(|task| holds_worker_lane(task)) {
+    for task in worker_lanes(project_root, config, tasks, listing.into()) {
         if let Some(account) = resolve_task_account(task, config) {
             *lanes.entry(account.name.clone()).or_insert(0) += 1;
         }
@@ -2507,7 +2608,7 @@ pub(super) fn live_status_for_task<'a>(
 /// Whether `task` has a terminal status file and nothing left in flight, so
 /// it no longer holds a slot though its outcome is unrecorded: its agent is
 /// not working, and a writing role's `done` lane is known clean. Shared by
-/// the fleet count and the project ceiling ([`live_project_open`]).
+/// the fleet count and the project counts ([`terminal_lane_is_finishing`]).
 fn terminal_lane_is_settled(
     root: &Path,
     task: &mv_state::tasks::SweepTask,
@@ -2524,6 +2625,75 @@ fn terminal_lane_is_settled(
         && (task.file_status != Some(mv_state::tasks::TaskStatus::Done)
             || !mv_state::tasks::is_writing_role(&task.role)
             || lane_porcelain_is_known_clean(root, task, cache))
+}
+
+/// What a project count knows of Herdr's roster. "Never asked" and "asked,
+/// no usable answer" are separate states: planning reads the first from
+/// status files alone, while admission must not free a lane on the second
+/// (card `20261225-b-cca716`).
+#[derive(Debug, Clone, Copy)]
+pub(super) enum LaneListing<'a> {
+    /// No listing was asked for, or the caller reads a failed one the same
+    /// way.
+    NotAsked,
+    /// Herdr was asked and gave no usable roster.
+    Unknown,
+    /// Herdr's roster: agent name (or pane id) to raw `agent_status`.
+    Listed(&'a HashMap<String, String>),
+}
+
+impl<'a> LaneListing<'a> {
+    /// The answer to a listing that was asked for: `None` is
+    /// [`Unknown`](Self::Unknown), never [`NotAsked`](Self::NotAsked).
+    fn asked(live_statuses: Option<&'a HashMap<String, String>>) -> Self {
+        live_statuses.map_or(Self::Unknown, Self::Listed)
+    }
+
+    fn statuses(self) -> Option<&'a HashMap<String, String>> {
+        match self {
+            Self::Listed(statuses) => Some(statuses),
+            Self::NotAsked | Self::Unknown => None,
+        }
+    }
+}
+
+/// Plan time's reading: `None` is [`LaneListing::NotAsked`]. Final
+/// admission uses [`LaneListing::asked`] instead.
+impl<'a> From<Option<&'a HashMap<String, String>>> for LaneListing<'a> {
+    fn from(live_statuses: Option<&'a HashMap<String, String>>) -> Self {
+        live_statuses.map_or(Self::NotAsked, Self::Listed)
+    }
+}
+
+/// Whether `task` wrote a terminal status but still holds its project's
+/// slot or lane: its pane is still open and [`terminal_lane_is_settled`]
+/// does not hold yet. `tasks` is the project's whole history, since a
+/// reissued agent name answers only for its newest dispatch. When no
+/// listing was asked for, the status file alone decides, so this is false.
+/// When one was asked for and failed, nothing shows the lane has settled,
+/// so it holds until its outcome is recorded (`tasks --reconcile` records
+/// one without Herdr) or a later listing settles it. Shared by
+/// [`live_project_open`] and [`worker_lanes`].
+fn terminal_lane_is_finishing(
+    root: &Path,
+    config: &Config,
+    tasks: &[mv_state::tasks::SweepTask],
+    task: &mv_state::tasks::SweepTask,
+    listing: LaneListing<'_>,
+    cache: &mut super::board_data::LaneProbeCache,
+) -> bool {
+    if matches!(listing, LaneListing::NotAsked) || task.file_status.is_none() {
+        return false;
+    }
+    let reissued = task.agent.is_some()
+        && tasks.iter().any(|other| {
+            other.agent == task.agent && other.dispatch_ordinal > task.dispatch_ordinal
+        });
+    !reissued
+        && listing.statuses().is_none_or(|statuses| {
+            is_task_pane_still_open(config, task, Some(statuses))
+                && !terminal_lane_is_settled(root, task, statuses, cache)
+        })
 }
 
 /// Whether a writing-role `done` lane is known clean for capacity. A
@@ -3052,12 +3222,157 @@ fn chain_exhausted_skips_are_transient(skipped: &[selector::Skip]) -> bool {
     !skipped.is_empty() && skipped.iter().all(|s| s.transient)
 }
 
+/// Printed only when a seat outside the chain would have had room
+/// ([`RefusalContext::room_outside_chain`]): anywhere else it blames routing
+/// for a refusal that caps, quota, or flags caused. The selector ends its own
+/// generic refusal with this same sentence.
+const ROUTE_BY_PATH: &str =
+    "Multiverse will not route to an account outside the chain (route by path, never by quota).";
+
+/// What a chain-exhausted refusal can say beyond the skips themselves. The
+/// default claims nothing.
+#[derive(Debug, Default)]
+struct RefusalContext {
+    /// The flag that excluded each [`selector::Cause::VendorExcluded`] seat.
+    excluded_by: BTreeMap<String, &'static str>,
+    /// A configured seat the chain does not name would have taken this
+    /// dispatch.
+    room_outside_chain: bool,
+}
+
+/// The flag behind each vendor-excluded seat in `skipped`, read from the
+/// exclusion trail's notes ([`engine_dispatch::author_exclusions`]), which
+/// name the first source that excluded each vendor.
+fn excluding_flags(
+    skipped: &[selector::Skip],
+    config: &Config,
+    notes: &[String],
+) -> BTreeMap<String, &'static str> {
+    skipped
+        .iter()
+        .filter(|skip| skip.cause == selector::Cause::VendorExcluded)
+        .filter_map(|skip| {
+            let prefix = format!("{:?} ", config.accounts.get(&skip.seat)?.vendor);
+            let note = notes.iter().find(|note| note.starts_with(&prefix))?;
+            let flag = if note.ends_with("--reviewing)") {
+                "--reviewing"
+            } else {
+                "--exclude-vendor"
+            };
+            Some((skip.seat.clone(), flag))
+        })
+        .collect()
+}
+
+/// One seat's real cause in a few words: `grok at its cap 6/6`, `codex at its
+/// quota ceiling 93%`, `claude excluded by --exclude-vendor`. Any other skip
+/// keeps the selector's own reason.
+fn skip_cause(skip: &selector::Skip, context: &RefusalContext) -> String {
+    let seat = &skip.seat;
+    let reason = &skip.reason;
+    let cause = match skip.cause {
+        // `seatstate::cap_status`'s two shapes.
+        selector::Cause::AtCapacity => reason
+            .strip_prefix("at cap: ")
+            .and_then(|rest| rest.split_once(" open agents"))
+            .map(|(counts, _)| format!("at its cap {counts}"))
+            .or_else(|| {
+                let (open, rest) = reason.split_once(" counted, cap ")?;
+                let cap = rest.split(' ').next()?;
+                Some(format!("over its cap {open}/{cap}"))
+            }),
+        selector::Cause::Draining => reason
+            .strip_prefix("quota hard ceiling ")
+            .and_then(|rest| rest.split_once("% used"))
+            .map(|(percent, _)| format!("at its quota ceiling {percent}%")),
+        selector::Cause::VendorExcluded => context
+            .excluded_by
+            .get(seat)
+            .map(|flag| format!("excluded by {flag}")),
+        _ => None,
+    };
+    match cause {
+        Some(cause) => format!("{seat} {cause}"),
+        None => format!("{seat}: {reason}"),
+    }
+}
+
+/// Every skipped seat's [`skip_cause`], on one line.
+fn seat_causes(skipped: &[selector::Skip], context: &RefusalContext) -> String {
+    skipped
+        .iter()
+        .map(|skip| skip_cause(skip, context))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// What opens the [`seat_causes`] line of a refusal.
+const NO_SEAT_ADMITTED: &str = "No seat was admitted: ";
+
+/// The [`seat_causes`] line inside a rendered refusal, for a drain's skip
+/// reason. `None` when the seats are not what refused.
+fn refusal_causes(refusal: &str) -> Option<&str> {
+    refusal
+        .lines()
+        .find_map(|line| line.strip_prefix(NO_SEAT_ADMITTED))
+}
+
+/// How every chain-exhausted refusal ends: one line naming each seat's cause,
+/// then [`ROUTE_BY_PATH`] only where it is true.
+fn refusal_tail(skipped: &[selector::Skip], context: &RefusalContext) -> String {
+    let mut tail = format!("{NO_SEAT_ADMITTED}{}", seat_causes(skipped, context));
+    if context.room_outside_chain {
+        tail.push('\n');
+        tail.push_str(ROUTE_BY_PATH);
+    }
+    tail
+}
+
+/// The selector's exhaustion error inside `error`, when the seats are what
+/// refused.
+fn exhausted_chain(
+    error: &mut engine_dispatch::DispatchError,
+) -> Option<&mut selector::ChainExhaustedError> {
+    match error {
+        engine_dispatch::DispatchError::ChainExhausted(err)
+        | engine_dispatch::DispatchError::Wait(selector::WaitError::ChainExhausted(err))
+        | engine_dispatch::DispatchError::Wait(selector::WaitError::TimedOut {
+            error: err, ..
+        }) => Some(err),
+        _ => None,
+    }
+}
+
+/// Ends the selector's own message with [`refusal_tail`] in place of its
+/// unconditional [`ROUTE_BY_PATH`]. The messages without that sentence
+/// (every seat at its cap, a `queue`/`warn` policy stop) already name their
+/// causes on one line and stay as they are.
+fn retail_selector_message(err: &mut selector::ChainExhaustedError, context: &RefusalContext) {
+    if let Some(body) = err.message.strip_suffix(ROUTE_BY_PATH) {
+        err.message = format!("{body}{}", refusal_tail(&err.skipped, context));
+    }
+}
+
+/// The one line a `--wait-for-seat` dispatch prints on stderr before its
+/// first sleep. Without it a caller that gives up on the wait (a tool
+/// timeout, Ctrl-C) sees a dispatch that printed nothing and started nothing.
+fn wait_notice(message: &str, limit_seconds: f64) -> String {
+    let first = message.lines().next().unwrap_or(message);
+    format!("dispatch: nothing started yet (--wait-for-seat, up to {limit_seconds:.0}s): {first}")
+}
+
 fn render_chain_exhausted(
     err: &selector::ChainExhaustedError,
     role_display: &str,
     project: &str,
 ) -> String {
-    render_chain_exhausted_with_source(err, role_display, project, false)
+    render_chain_exhausted_with_source(
+        err,
+        role_display,
+        project,
+        false,
+        &RefusalContext::default(),
+    )
 }
 
 fn chain_source_note(locally_overridden: bool) -> &'static str {
@@ -3073,6 +3388,7 @@ fn render_chain_exhausted_with_source(
     role_display: &str,
     project: &str,
     locally_overridden: bool,
+    context: &RefusalContext,
 ) -> String {
     let bullets = err
         .skipped
@@ -3085,14 +3401,13 @@ fn render_chain_exhausted_with_source(
         chain_source_note(locally_overridden)
     );
     // When every skip is marked transient, the chain is fine and the
-    // seats will free; say so after the bullets and before the existing
-    // "route by path" sentence. Any configuration skip keeps today's
-    // text, byte for byte.
+    // seats will free; say so after the bullets and before the closing
+    // cause line. Any configuration skip gets no such hint.
     //
-    // The fleet dispatch queue does not park chain-exhausted refusals
-    // (`queue::is_capacity_refusal`), so this path still reaches the
-    // operator with `[queue] enabled`; the hint therefore does not name
-    // the queue as an option.
+    // The fleet dispatch queue parks a chain whose seats are at a cap or a
+    // quota ceiling (`queue::seats_to_wait_for`), so the operator reads this
+    // only when the queue was off, declined, or could not help (every seat
+    // fenced); the hint therefore does not name the queue as an option.
     if chain_exhausted_skips_are_transient(&err.skipped) {
         message.push('\n');
         message.push_str(
@@ -3107,9 +3422,7 @@ fn render_chain_exhausted_with_source(
         ));
     }
     message.push('\n');
-    message.push_str(
-        "Multiverse will not route to an account outside the chain (route by path, never by quota).",
-    );
+    message.push_str(&refusal_tail(&err.skipped, context));
     // Python `cli.py:14929` prints AccountSelectionError as
     // `print(f"\n{exc}\n")`, which adds a trailing blank line after this
     // body. The leading `\n` is already in the message; this trailing `\n`
@@ -3499,10 +3812,22 @@ fn render_card(
         account.config_dir.as_raw()
     ));
     out.push_str(&format!(
-        "  env         MULTIVERSE_CONFIG={}\n  env         MULTIVERSE_STATE_DIR={}\n",
+        "  env         MULTIVERSE_CONFIG={}\n  env         MULTIVERSE_STATE_DIR={}\n  env         HERDR_PLUGIN_CONFIG_DIR={}\n  env         HERDR_PLUGIN_STATE_DIR={}\n",
         resolved.config.source_path.display(),
-        resolved.config_dir.display()
+        resolved.config_dir.display(),
+        resolved.config.source_path.parent().unwrap().display(),
+        resolved.config_dir.display(),
     ));
+    let sandboxed = match store.reader_sandbox() {
+        Some(_) => runner::reader_sandbox_applies(resolved.role.config_key(), &account.kind),
+        None => Ok(false),
+    };
+    if let Ok(true) = sandboxed {
+        out.push_str(&format!(
+            "  sandbox     {} runs launch.sh; the project is read-only except .multiverse/\n",
+            runner::SANDBOX_EXEC_PATH
+        ));
+    }
     section(
         &mut out,
         "WOULD LOG  (not written — routing.log is untouched on a dry run)",
@@ -3581,10 +3906,19 @@ fn render_card(
     let native = argv::native_args(&store.model, &account.kind, store.effort.as_deref(), &cwd);
     let multiverse_config = resolved.config.source_path.display().to_string();
     let multiverse_state_dir = resolved.config_dir.display().to_string();
+    let plugin_config_dir = resolved
+        .config
+        .source_path
+        .parent()
+        .unwrap()
+        .display()
+        .to_string();
     let env = [
         (account.config_dir_var.as_str(), account.config_dir.as_raw()),
         ("MULTIVERSE_CONFIG", multiverse_config.as_str()),
         ("MULTIVERSE_STATE_DIR", multiverse_state_dir.as_str()),
+        ("HERDR_PLUGIN_CONFIG_DIR", plugin_config_dir.as_str()),
+        ("HERDR_PLUGIN_STATE_DIR", multiverse_state_dir.as_str()),
     ];
     let mut commands = vec![argv::pane_split(
         &cwd,
@@ -3699,12 +4033,22 @@ fn render_card(
     if mv_config::placeholder::is_placeholder(&account.kind) {
         unresolved.push(format!("accounts.{}.kind = {}", account.name, account.kind));
     }
+    let mut remedy = format!(
+        "Fix accounts.{}.command before dispatching this card.",
+        account.name
+    );
+    if refusal.is_none() {
+        if let Err(error) = &sandboxed {
+            refusal = Some(error.to_string());
+            remedy = format!(
+                "Pick another seat, or remove projects.{}.reader_sandbox.",
+                resolved.project_name
+            );
+        }
+    }
     if let Some(reason) = &refusal {
         section(&mut out, "REFUSED  (the runner would not launch this card)");
-        out.push_str(&format!(
-            "  {reason}\n\n  Fix accounts.{}.command before dispatching this card.\n",
-            account.name
-        ));
+        out.push_str(&format!("  {reason}\n\n  {remedy}\n"));
     }
     if unresolved.is_empty() {
         if refusal.is_none() {
@@ -3886,7 +4230,8 @@ struct FullAtAdmission {
 /// admission found full, then — when it was re-selection rather than the
 /// chain's length that stopped the walk — the selector's own refusal.
 /// Always [`EngineError::Refused`] (`EXIT_ERROR`), the same exit an
-/// admission-time seat-cap refusal had before any fallthrough existed.
+/// admission-time seat-cap refusal had before any fallthrough existed; the
+/// caller wraps it in [`EngineError::AtCapacity`] when the queue may park it.
 fn no_seat_admitted(
     role_display: &str,
     tried: &[FullAtAdmission],
@@ -3909,10 +4254,20 @@ fn no_seat_admitted(
 }
 
 /// Plan-time extras [`RealEngine::resolve_with`] does not take: enqueue
-/// ignores capacity so the parked ticket still names a seat; a drain
-/// round reuses [`mv_engine::queue::DrainHost::begin_round`]'s listing.
+/// ignores capacity, and lifts full seats' limits, so the parked ticket still
+/// names a seat; a drain round reuses
+/// [`mv_engine::queue::DrainHost::begin_round`]'s listing, and its probe,
+/// which holds no lock, only looks.
 struct ResolvePlanOpts<'a> {
     ignore_capacity: bool,
+    /// Chain seats planned as if under their open-agent cap and quota
+    /// ceiling. Only [`RealEngine::enqueue`] names any: the seats its ticket
+    /// waits for ([`EngineError::SeatsFull`]). Every other rule (vendor and
+    /// role exclusions, breakers, availability) still applies to them.
+    lifted: &'a [String],
+    /// Never wait on `dispatch.lock` for the grant state, and never take a
+    /// half-open breaker trial (card `20261225-b-6f856c`).
+    probe: bool,
     round_listing: Option<&'a Result<CommandResult, AgentListError>>,
 }
 
@@ -3974,6 +4329,8 @@ impl RealEngine {
             refresh_providers,
             ResolvePlanOpts {
                 ignore_capacity: false,
+                lifted: &[],
+                probe: false,
                 round_listing: None,
             },
         )
@@ -3983,7 +4340,8 @@ impl RealEngine {
     /// re-plans a dispatch already refused at cap as if the fleet, project,
     /// and own queue had room ([`mv_engine::queue::unbounded_capacity_inputs`]),
     /// so [`RealEngine::enqueue`] learns the seat its frozen brief names;
-    /// every seat-level check still applies (card `20261208-b-b9ced6`).
+    /// every seat-level check still applies (card `20261208-b-b9ced6`),
+    /// except the cap and quota of a seat in [`ResolvePlanOpts::lifted`].
     /// [`ResolvePlanOpts::round_listing`] is the drain round's memo from
     /// [`mv_engine::queue::DrainHost::begin_round`]: occupancy and per-seat
     /// open counts use it instead of a fresh retrying `agent list` (card
@@ -3999,6 +4357,8 @@ impl RealEngine {
     ) -> Result<Resolved, EngineError> {
         let ResolvePlanOpts {
             ignore_capacity,
+            lifted,
+            probe,
             round_listing,
         } = opts;
         if request.from_revise.is_some() && !request.task.trim().is_empty() {
@@ -4027,6 +4387,12 @@ impl RealEngine {
         let project_name = project_name.to_string();
         if let Some(reason) = mv_state::halt::project_halt_refusal(&config_dir, &project_name) {
             return Err(EngineError::ProjectHalted(reason));
+        }
+        // Finding A17: `load_config` keeps the fleet loadable past one
+        // project's retired roster key, so that project is refused here, with
+        // the text and exit code the whole config used to be refused with.
+        if let Some(refusal) = config.blocked_project_refusal(&project_name) {
+            return Err(EngineError::ProjectResolution(refusal));
         }
 
         let from_revise = match &request.from_revise {
@@ -4118,7 +4484,7 @@ impl RealEngine {
         };
         let chain_names = match &pinned_seat {
             Some(seat) => {
-                if already_waited == 0.0 {
+                if already_waited == 0.0 && lifted.is_empty() {
                     if request.prefer.iter().any(|raw| raw != seat) {
                         eprintln!(
                             "note: --prefer ignored: project {project_name:?} is pinned to seat \
@@ -4171,14 +4537,22 @@ impl RealEngine {
                 chain_names.join(" → ")
             )));
         }
+        // Drain-round occupancy uses the memo `begin_round` already took
+        // (card `20261210-b-44e471`); a live dispatch still starts
+        // conservative (`None`) and pays for a listing only when that
+        // count would refuse.
+        let round_live = round_listing
+            .and_then(|listing| listing.as_ref().ok().and_then(checked_agent_statuses));
         // This project's own lanes per seat, for its `seat_caps`. Read once
-        // per chain read (history only, no Herdr call).
+        // per chain read (no Herdr call: a live dispatch's final admission
+        // re-counts them on its own listing).
         let project_seat_lanes_now = || {
             if placement.seat_caps.is_empty() {
                 Ok(std::collections::BTreeMap::new())
             } else {
-                mv_state::tasks::sweep_tasks_checked(&project_root)
-                    .map(|tasks| project_seat_lanes(&config, &tasks))
+                mv_state::tasks::sweep_tasks_checked(&project_root).map(|tasks| {
+                    project_seat_lanes(&project_root, &config, &tasks, round_live.as_ref())
+                })
             }
         };
 
@@ -4204,6 +4578,7 @@ impl RealEngine {
         // when at least one chain entry is actually capped — see
         // `live_open_counts`/`seat_from_account`'s own doc comments.
         let last_quota = std::cell::RefCell::new(None::<selector::QuotaSnapshot>);
+        let last_counts = std::cell::RefCell::new(None::<HashMap<String, u32>>);
         let read_chain = |pin: bool| -> Result<Vec<Seat>, engine_dispatch::DispatchError> {
             mv_state::log::probe_history_for_root(&project_root)?;
             let quota = dispatch_quota_snapshot(&config, &config_dir)?;
@@ -4263,10 +4638,17 @@ impl RealEngine {
                         seat.cap = Some(full.cap);
                         seat.open_count = Some(full.open_now.max(full.cap));
                     }
+                    if lifted.contains(name) {
+                        seat.cap = None;
+                        seat.open_count = None;
+                        seat.quota_primary_percent = None;
+                        seat.quota_secondary_percent = None;
+                    }
                     Ok(seat)
                 })
                 .collect::<Result<Vec<_>, mv_state::breaker_store::StoreError>>()?;
             *last_quota.borrow_mut() = Some(quota);
+            *last_counts.borrow_mut() = live_counts;
             Ok(seats)
         };
         let seats: Vec<Seat> = read_chain(true)
@@ -4310,12 +4692,6 @@ impl RealEngine {
         // every attempt, so a slot a Nexus reconciles mid-wait is seen the
         // next time around rather than only at the moment this dispatch
         // started waiting.
-        // Drain-round occupancy uses the memo `begin_round` already took
-        // (card `20261210-b-44e471`); a live dispatch still starts
-        // conservative (`None`) and pays for a listing only when that
-        // count would refuse.
-        let round_live = round_listing
-            .and_then(|listing| listing.as_ref().ok().and_then(checked_agent_statuses));
         let project_capacity = || {
             Ok::<_, mv_state::log::HistoryUnreadable>(engine_dispatch::FleetCapacityInputs {
                 max_concurrent: config.max_concurrent,
@@ -4338,6 +4714,13 @@ impl RealEngine {
                 ..inputs
             })
         };
+        let load_grants = || {
+            if probe {
+                mv_state::grant_store::load_snapshot(&config_dir).unwrap_or_default()
+            } else {
+                load_grants_for_plan(&config_dir, grant_state_warned)
+            }
+        };
         let mut capacity_source = || {
             if ignore_capacity {
                 return Ok(mv_engine::queue::unbounded_capacity_inputs());
@@ -4347,7 +4730,7 @@ impl RealEngine {
             if let Some(max_lanes) = placement.max_lanes {
                 return Ok(engine_dispatch::own_queue_capacity_inputs(
                     &project_capacity()?,
-                    project_worker_lanes(&project_root)?,
+                    project_worker_lanes(&project_root, &config, round_live.as_ref())?,
                     max_lanes,
                 ));
             }
@@ -4363,12 +4746,12 @@ impl RealEngine {
             // Herdr-free.
             // A drain round already has that live answer in `round_listing`
             // (card `20261210-b-44e471`); never fetch a retrying listing
-            // per Ready ticket under `dispatch.lock`. Admission
+            // per Ready ticket, nor again under `dispatch.lock`. Admission
             // (`RealDispatchStore::recheck_admission`) is the authoritative
             // check and always takes a fresh listing (card
             // `20261123-b-a80bc1`): this plan-time pass cannot see a live
             // worker pane no task history accounts for.
-            let grant_state = load_grants_for_plan(&config_dir, grant_state_warned);
+            let grant_state = load_grants();
             let view = engine_dispatch::grant_capacity_view(
                 &grant_state,
                 &project_name,
@@ -4395,7 +4778,9 @@ impl RealEngine {
             !request.dry_run && (request.wait_for_seat || request.wait_for_seat_seconds.is_some());
         // Card 20261208-b-b9ced6: a cap refusal this dispatch may park in
         // the fleet dispatch queue is returned as `EngineError::AtCapacity`.
-        let queue_gate = !ignore_capacity
+        // One its seats refused is returned as `EngineError::SeatsFull`, also
+        // to `enqueue`'s capacity-blind re-plan, which needs the seats.
+        let seat_gate = lifted.is_empty()
             && mv_engine::queue::EnqueueGate {
                 enabled: config.queue.enabled,
                 dry_run: request.dry_run,
@@ -4403,6 +4788,7 @@ impl RealEngine {
                 no_queue: request.no_queue,
             }
             .allows();
+        let queue_gate = seat_gate && !ignore_capacity;
         // Card `20261130-b-f39dae` slice 6: refuse a quota-parked project
         // (sidecar `quota-pending`/`quota-wrapped`) next to the fleet halt
         // check. `--dry-run` is not exempt; `--force` overrides and we
@@ -4413,7 +4799,7 @@ impl RealEngine {
         if let Some(note) = engine_dispatch::check_quota_park(quota_park.as_ref(), request.force)
             .map_err(|e| to_engine_error(e, &role_display, &project_name))?
         {
-            if already_waited == 0.0 {
+            if already_waited == 0.0 && lifted.is_empty() {
                 eprintln!("{note}");
             }
         }
@@ -4447,7 +4833,8 @@ impl RealEngine {
 
         let breaker = real_breaker(&config_dir)
             .persisting()
-            .with_persistence(!request.dry_run);
+            .with_persistence(!request.dry_run)
+            .with_claim_preview(probe);
         let halt = RealHalt {
             state_dir: &config_dir,
         };
@@ -4486,7 +4873,7 @@ impl RealEngine {
                 .unwrap_or_else(|| read_chain(false))
         };
         let load_grant_view = || -> engine_dispatch::GrantCapacityView {
-            let grant_state = load_grants_for_plan(&config_dir, grant_state_warned);
+            let grant_state = load_grants();
             let view = engine_dispatch::grant_capacity_view(
                 &grant_state,
                 &project_name,
@@ -4500,6 +4887,133 @@ impl RealEngine {
                 view
             }
         };
+        // Whether a configured seat the chain does not name would have taken
+        // this dispatch. Asked only once the chain has refused, and only to
+        // word that refusal: it claims no breaker trial and writes nothing.
+        // Anything it cannot read answers no.
+        let room_outside_chain = |skipped: &[selector::Skip]| -> bool {
+            // A grant's seat target, or unreadable admission state, refuses
+            // every other seat too.
+            if skipped.iter().any(|skip| {
+                matches!(
+                    skip.cause,
+                    selector::Cause::GrantSeatMismatch | selector::Cause::AdmissionState
+                )
+            }) {
+                return false;
+            }
+            let quota = last_quota.borrow().clone();
+            let (Some(quota), Ok(seat_lanes)) = (quota, project_seat_lanes_now()) else {
+                return false;
+            };
+            let counts = last_counts.borrow().clone();
+            let vendors: Vec<String> = exclusions
+                .vendors
+                .iter()
+                .filter(|vendor| pinned_vendor.as_ref() != Some(*vendor))
+                .cloned()
+                .collect();
+            let params = selector::SelectParams {
+                role: req.role,
+                reviewer_role: req.reviewer_role,
+                nexus_role: req.nexus_role,
+                exclude_vendors: &vendors,
+                task_len_chars: req.task_len_chars,
+                floors: selector::QuotaFloors {
+                    reviewer_min_quota_percent: if req.role == req.reviewer_role {
+                        req.review_policy.min_quota_percent
+                    } else {
+                        None
+                    },
+                    fleet_min_quota_percent: req.fleet_min_quota_percent,
+                },
+                policy: req.policy,
+                task_id: req.task_id,
+                trial_token: None,
+                project: req.project,
+            };
+            let reader = real_breaker(&config_dir);
+            // The seats that pass every check, an unread count aside.
+            let willing: Vec<Seat> = config
+                .accounts
+                .values()
+                .filter(|account| {
+                    // What `mv-config` requires of a seat in this role's chain.
+                    !chain_names.contains(&account.name)
+                        && (!account.interactive || config.lend_interactive_to_workers)
+                        && role_settings.is_none_or(|r| r.models.contains_key(&account.kind))
+                        && model_for_account(account, role_settings, &role_display).is_ok()
+                })
+                .filter_map(|account| {
+                    let mut seat = seat_from_account(
+                        account,
+                        &config_dir,
+                        &counts,
+                        &quota,
+                        config.seat_max_lanes(&account.name),
+                    )
+                    .ok()?;
+                    if quota.effective_cap(&seat.pool, seat.cap).is_some() {
+                        seat.open_count = counts
+                            .as_ref()
+                            .map(|counts| counts.get(&account.short).copied().unwrap_or(0));
+                    }
+                    (seat.cap, seat.open_count) = engine_dispatch::bind_project_seat_cap(
+                        seat.cap,
+                        seat.open_count,
+                        placement.seat_caps.get(&account.name).copied(),
+                        seat_lanes.get(&account.name).copied().unwrap_or(0),
+                    );
+                    selector::check_seat_with_quota_and_grants(
+                        &seat,
+                        &params,
+                        &reader,
+                        Instant::now(),
+                        Some(&quota),
+                        None,
+                    )
+                    .is_ok()
+                    .then_some(seat)
+                })
+                .collect();
+            if willing.iter().any(|seat| {
+                seat.open_count.is_some() || quota.effective_cap(&seat.pool, seat.cap).is_none()
+            }) {
+                return true;
+            }
+            // Only capped seats with an unread count are left. One listing
+            // settles them; a drain round never takes a second one.
+            if willing.is_empty() || round_listing.is_some() {
+                return false;
+            }
+            let Some(counts) = live_agent_listing_fresh()
+                .ok()
+                .filter(|listing| checked_agent_statuses(listing).is_some())
+                .and_then(|listing| open_counts_from_listing(&config, &listing).ok())
+            else {
+                return false;
+            };
+            willing.iter().any(|seat| {
+                let open = counts
+                    .get(&config.accounts[&seat.name].short)
+                    .copied()
+                    .unwrap_or(0);
+                quota
+                    .effective_cap(&seat.pool, seat.cap)
+                    .is_none_or(|cap| open < cap)
+            })
+        };
+        // One line per dispatch: a re-plan that has already waited said it.
+        let wait_limit = request
+            .wait_for_seat_seconds
+            .unwrap_or(selector::DEFAULT_SEAT_WAIT_TIMEOUT_SECS);
+        let mut wait_noted = already_waited > 0.0;
+        let mut on_wait = |message: &str| {
+            if !wait_noted {
+                wait_noted = true;
+                eprintln!("{}", wait_notice(message, wait_limit));
+            }
+        };
         let mut sleeper = TallyingSleeper::default();
         let selection = engine_dispatch::plan_dispatch_checked_with_quota_and_grants(
             &req,
@@ -4511,11 +5025,44 @@ impl RealEngine {
             &halt,
             &breaker,
             &mut sleeper,
+            &mut on_wait,
             Instant::now(),
-            &|| last_quota.borrow().clone(),
+            // The hard ceiling, pacing, and soft caps are the snapshot's.
+            &|| {
+                lifted
+                    .is_empty()
+                    .then(|| last_quota.borrow().clone())
+                    .flatten()
+            },
             &load_grant_view,
         )
-        .map_err(|e| {
+        .map_err(|mut e| {
+            let mut context = RefusalContext::default();
+            let mut waits_for = Vec::new();
+            let mut causes = String::new();
+            if let Some(err) = exhausted_chain(&mut e) {
+                context = RefusalContext {
+                    excluded_by: excluding_flags(&err.skipped, &config, &exclusions.notes),
+                    // `enqueue` prints none of this text.
+                    room_outside_chain: !ignore_capacity && room_outside_chain(&err.skipped),
+                };
+                if seat_gate {
+                    waits_for = mv_engine::queue::seats_to_wait_for(err);
+                    causes = seat_causes(&err.skipped, &context);
+                }
+                retail_selector_message(err, &context);
+            }
+            let parkable = |refusal: EngineError| {
+                if waits_for.is_empty() {
+                    refusal
+                } else {
+                    EngineError::SeatsFull {
+                        refusal: Box::new(refusal),
+                        seats: waits_for,
+                        causes,
+                    }
+                }
+            };
             let e = if placement.is_own_queue() {
                 engine_dispatch::own_queue_error(e, &project_name)
             } else {
@@ -4544,7 +5091,13 @@ impl RealEngine {
                     },
                     reason: match &e {
                         engine_dispatch::DispatchError::ChainExhausted(chain_err) => {
-                            render_chain_exhausted(chain_err, &role_display, &project_name)
+                            render_chain_exhausted_with_source(
+                                chain_err,
+                                &role_display,
+                                &project_name,
+                                false,
+                                &context,
+                            )
                         }
                         other => other.to_string(),
                     },
@@ -4552,16 +5105,30 @@ impl RealEngine {
                 (_, e) => e,
             };
             if let engine_dispatch::DispatchError::ChainExhausted(ref chain_err) = e {
-                if locally_overridden {
-                    return EngineError::NeedsConfig(render_chain_exhausted_with_source(
-                        chain_err,
-                        &role_display,
-                        &project_name,
-                        locally_overridden,
+                // Unreadable admission state keeps its own refusal and exit
+                // code in `to_engine_error`.
+                let unreadable = chain_err
+                    .skipped
+                    .iter()
+                    .any(|skip| skip.cause == selector::Cause::AdmissionState);
+                if locally_overridden || !unreadable {
+                    return parkable(EngineError::NeedsConfig(
+                        render_chain_exhausted_with_source(
+                            chain_err,
+                            &role_display,
+                            &project_name,
+                            locally_overridden,
+                            &context,
+                        ),
                     ));
                 }
             }
-            capacity_engine_error(e, queue_gate, &role_display, &project_name)
+            parkable(capacity_engine_error(
+                e,
+                queue_gate,
+                &role_display,
+                &project_name,
+            ))
         })?;
         // `breaker` is an opaque `impl Trait` (closures capturing
         // `&config_dir`); the borrow checker conservatively extends such a
@@ -4777,8 +5344,9 @@ impl Engine for RealEngine {
             }
         }
 
-        // Card 20261208-b-b9ced6: an admission-time fleet-full refusal of a
-        // dispatch the queue may park is returned as `AtCapacity`.
+        // Card 20261208-b-b9ced6: an admission-time fleet-full or seat-full
+        // refusal of a dispatch the queue may park is returned as
+        // `AtCapacity`; `enqueue` re-plans it and finds the seats' causes.
         let queue_gate = mv_engine::queue::EnqueueGate {
             enabled: resolved.config.queue.enabled,
             dry_run: request.dry_run,
@@ -4786,7 +5354,14 @@ impl Engine for RealEngine {
             no_queue: request.no_queue,
         }
         .allows();
-        let mut admission_capped = false;
+        // `warn` rules out capacity waits (`queue::seats_to_wait_for`).
+        let seat_gate = queue_gate
+            && resolved
+                .config
+                .roles
+                .get(&resolved.role)
+                .is_none_or(|r| r.on_exhausted != ConfigFallbackPolicy::Warn);
+        let admission_capped: bool;
 
         let mut store = RealDispatchStore::new(resolved, request);
         let mut herdr = runner::ProcessHerdr;
@@ -4850,6 +5425,12 @@ impl Engine for RealEngine {
                 if !noted_fleet_wait {
                     noted_fleet_wait = true;
                     let summary = full.lines().next().unwrap_or(&full);
+                    // The note below prints only once this dispatch starts;
+                    // an earlier wait has already printed its own line.
+                    if waited == 0.0 {
+                        let message = format!("admission found the fleet full: {summary}");
+                        eprintln!("{}", wait_notice(&message, wait_budget));
+                    }
                     fallthrough_notes.push(format!(
                         "  admission found the fleet full ({summary}); waited for a free slot \
                          (--wait-for-seat)"
@@ -4874,6 +5455,7 @@ impl Engine for RealEngine {
                 .then(|| store.admission_seat_full.take())
                 .flatten()
             else {
+                admission_capped = seat_gate && attempt.is_err() && store.admission_seat_draining;
                 break attempt;
             };
             fallthrough_notes.append(&mut store.reconcile_notes);
@@ -4927,9 +5509,15 @@ impl Engine for RealEngine {
                 // A one-seat chain had nowhere to fall through to: keep
                 // its refusal exactly as it always read.
                 if full_at_admission.len() == 1 {
+                    admission_capped = seat_gate;
                     break attempt;
                 }
-                return Err(no_seat_admitted(&role_display, &full_at_admission, None));
+                let refusal = no_seat_admitted(&role_display, &full_at_admission, None);
+                return Err(if seat_gate {
+                    EngineError::AtCapacity(Box::new(refusal))
+                } else {
+                    refusal
+                });
             }
             let next = match self.resolve_with(
                 request,
@@ -4946,11 +5534,13 @@ impl Engine for RealEngine {
                 ) => return Err(halt),
                 Err(capped @ EngineError::AtCapacity(_)) => return Err(capped),
                 Err(other) => {
-                    return Err(no_seat_admitted(
-                        &role_display,
-                        &full_at_admission,
-                        Some(other),
-                    ))
+                    let parkable = matches!(other, EngineError::SeatsFull { .. });
+                    let refusal = no_seat_admitted(&role_display, &full_at_admission, Some(other));
+                    return Err(if parkable {
+                        EngineError::AtCapacity(Box::new(refusal))
+                    } else {
+                        refusal
+                    });
                 }
             };
             fallthrough_notes.push(format!(
@@ -4971,8 +5561,11 @@ impl Engine for RealEngine {
                 let branch = store.isolated.then(|| store.branch.clone());
                 let (linked_backlog, backlog_link_failures) = record_dispatch_backlog_links(
                     &store.project_root,
+                    store.role,
                     &store.task_text,
+                    store.title.as_deref(),
                     &dispatched.launch.task_id,
+                    store.covers_card,
                 );
                 // Scout-gaps #27, card `20261105-b-5e4d10`: Python's own
                 // placement — after the agent has actually started, never
@@ -5058,7 +5651,11 @@ impl Engine for RealEngine {
                             .strip_prefix("multiverse/")
                             .unwrap_or(&store.branch);
                         LaneHandback {
-                            dirty: mv_state::worktrees::uncommitted_changes(&dispatched.launch.cwd),
+                            dirty: mv_state::worktrees::uncommitted_changes(
+                                &dispatched.launch.cwd,
+                                proc::LONG_GIT_TIMEOUT,
+                            )
+                            .ok(),
                             handback: mv_state::worktrees::handback(
                                 &store.project_root,
                                 lane_task,
@@ -5145,14 +5742,20 @@ impl Engine for RealEngine {
     }
 
     /// Card `20261208-b-b9ced6` slice 2: park a dispatch refused at fleet,
-    /// project, or own-queue cap. Re-plans it with capacity ignored, so
-    /// every seat-level rule still applies: a dispatch that would still
-    /// refuse on its own seats, inputs, or flags is not parked and its cap
-    /// refusal stands (`Ok(None)`). Mints the task id as a live dispatch
-    /// does — its collision rebind, plus any id already queued — renders
-    /// the brief through [`RealDispatchStore::build_brief`], and freezes
-    /// both with a [`mv_engine::queue::FrozenRequest`] under the fleet
-    /// lock. Writes no routing-log line, task directory, worktree, or
+    /// project, or own-queue cap, or by seats at their open-agent cap or
+    /// quota ceiling. Re-plans it with capacity ignored. When its seats
+    /// still refuse and some are only full ([`EngineError::SeatsFull`]), it
+    /// re-plans once more with those seats' limits lifted and records every
+    /// seat's cause as the ticket's first skip reason. All other seat-level
+    /// rules apply both times: a dispatch that would still refuse on its own
+    /// seats, inputs, or flags is not parked and its refusal stands
+    /// (`Ok(None)`). The drain re-checks every limit before it starts the
+    /// ticket.
+    ///
+    /// Mints the task id as a live dispatch does — its collision rebind,
+    /// plus any id already queued — renders the brief through
+    /// [`RealDispatchStore::build_brief`], and freezes both with a
+    /// [`mv_engine::queue::FrozenRequest`] under the fleet lock. Writes no routing-log line, task directory, worktree, or
     /// pane.
     fn enqueue(&self, request: &Request) -> Result<Option<Queued>, EngineError> {
         // Critic finding 9's check, as `dispatch` makes it before anything
@@ -5166,17 +5769,30 @@ impl Engine for RealEngine {
         }
         // `plan` already warned about an unreadable grant state.
         let grant_state_warned = std::cell::Cell::new(true);
-        let resolved = match self.resolve_planned(
-            request,
-            &[],
-            0.0,
-            &grant_state_warned,
-            false,
-            ResolvePlanOpts {
-                ignore_capacity: true,
-                round_listing: None,
-            },
-        ) {
+        let replan = |lifted: &[String]| {
+            self.resolve_planned(
+                request,
+                &[],
+                0.0,
+                &grant_state_warned,
+                false,
+                ResolvePlanOpts {
+                    ignore_capacity: true,
+                    lifted,
+                    probe: false,
+                    round_listing: None,
+                },
+            )
+        };
+        let mut waits_on = None;
+        let replanned = match replan(&[]) {
+            Err(EngineError::SeatsFull { seats, causes, .. }) => {
+                waits_on = Some(causes);
+                replan(&seats)
+            }
+            replanned => replanned,
+        };
+        let resolved = match replanned {
             Ok(resolved) => resolved,
             Err(
                 halt @ (EngineError::FleetHalted(_)
@@ -5231,12 +5847,8 @@ impl Engine for RealEngine {
         // `dispatch.lock` before `queue.lock` (the queue store's lock
         // order): no live dispatch or other enqueue can claim this id
         // between the rebind and the ticket.
-        let _fleet = mv_core::lock::acquire(
-            &config_dir.join(FLEET_LOCK_FILENAME),
-            "fleet",
-            mv_core::lock::LOCK_ACQUIRE_TIMEOUT,
-        )
-        .map_err(|e| EngineError::Refused(format!("fleet lock: {e}")))?;
+        let _fleet = acquire_fleet_lock(&config_dir, "enqueue")
+            .map_err(|e| EngineError::Refused(format!("fleet lock: {e}")))?;
         let queue = mv_state::queue_store::QueueStore::new(&config_dir);
         let queued_ids: HashSet<String> = queue
             .snapshot()
@@ -5274,7 +5886,8 @@ impl Engine for RealEngine {
         });
         let backlog = mv_state::backlog::read_items_checked(&project_root, false)
             .map_err(|error| EngineError::Refused(error.to_string()))?;
-        let card = item_id_candidates(&task_text)
+        let haystack = dispatch_link_haystack(&task_text, request.title.as_deref());
+        let card = item_id_candidates(&haystack)
             .into_iter()
             .find(|id| backlog.iter().any(|item| &item.item == id))
             .unwrap_or_default();
@@ -5323,10 +5936,15 @@ impl Engine for RealEngine {
             title: request.title.clone(),
             wait: request.wait,
             no_reconcile: request.no_reconcile,
+            covers_card: request.covers_card,
         };
         let enqueued = mv_engine::queue::enqueue(&queue, &ticket, &brief, &frozen)
             .map_err(|e| EngineError::Refused(format!("dispatch queue: {e}")))?;
-        if let Some(warning) = enqueued.telemetry_warning {
+        // One warning is enough when the telemetry file cannot be written.
+        let warning = enqueued
+            .telemetry_warning
+            .or_else(|| mv_engine::queue::record_wait(&queue, &ticket, waits_on.as_deref()?));
+        if let Some(warning) = warning {
             eprintln!("warning: dispatch queue telemetry: {warning}");
         }
         Ok(Some(Queued {
@@ -5467,9 +6085,13 @@ fn drain_queue_checked_with_history_warnings(
         config_path: config_path.to_path_buf(),
         state_dir,
         started_this_drain: Vec::new(),
+        reserved_this_drain: HashSet::new(),
+        prompted_this_drain: Mutex::new(HashSet::new()),
+        round_workspace_panes: Vec::new(),
         round_listing: None,
         round_histories: None,
         history_warnings: BTreeSet::new(),
+        prepared: Mutex::new(None),
     };
     let result = mv_engine::queue::drain(&store, settings, &mut host);
     // Keep damaged-history warnings visible even when the drain later fails.
@@ -5641,6 +6263,7 @@ fn drain_request(frozen: &mv_engine::queue::FrozenRequest, config_path: &Path) -
         no_reconcile: true,
         config_override: Some(config_path.display().to_string()),
         no_queue: true,
+        covers_card: frozen.covers_card,
     }
 }
 
@@ -5684,9 +6307,14 @@ fn cwd_inside(record: &HerdrRecord, root: &Path) -> bool {
 /// placement is not "no project pane", and opening a workspace then could
 /// start the ticket in a second workspace beside a live Nexus. Only
 /// well-formed listings that found no project pane open a new workspace.
+///
+/// `admission` is the `agent list` reply admission just read under the same
+/// `dispatch.lock`, reused so the lock is not held for a second one (card
+/// `20261225-b-6f856c`); `None` asks Herdr.
 fn drain_pane_placement(
     project_name: &str,
     project_root: &Path,
+    admission: Option<&CommandResult>,
 ) -> Result<runner::PanePlacement, String> {
     let inside = |record: &HerdrRecord| cwd_inside(record, project_root);
     let is_nexus = |record: &HerdrRecord| {
@@ -5698,7 +6326,12 @@ fn drain_pane_placement(
     };
     let pane_of =
         |record: &HerdrRecord| (!record.pane_id.trim().is_empty()).then(|| record.pane_id.clone());
-    let agents = herdr_records(argv::agent_list(), HerdrListing::Agents)?;
+    let agents = match admission {
+        Some(result) => {
+            parse_herdr_listing(&result.stdout, HerdrListing::Agents, NeedsCwd::Always)?
+        }
+        None => herdr_records(argv::agent_list(), HerdrListing::Agents)?,
+    };
     if let Some(pane) = agents
         .iter()
         .filter(|&record| inside(record) && is_nexus(record))
@@ -5750,6 +6383,16 @@ const LANE_STATE_MARKER_BYTES: &[u8] = b"# Multiverse's own artifacts. Not the p
 # committed is one that vanishes with the checkout.\n\
 !roster.toml\n";
 
+/// Where [`discard_unrecorded_leftovers`] learns whether a pane is inside
+/// the lane. It keeps a lane whose panes could not be listed.
+enum PaneListing {
+    /// Ask Herdr, once a lane is there to ask about.
+    Required,
+    /// The caller asked before it took the project lock, which must not be
+    /// held across a Herdr call.
+    Listed(Result<Vec<HerdrRecord>, String>),
+}
+
 /// Remove what an unrecorded start of a drained ticket left under the
 /// ticket's own id: a reader's task directory, an `--into` lane's task and
 /// input directories for it, or the fresh writer lane `prepare` created,
@@ -5769,6 +6412,7 @@ fn discard_unrecorded_leftovers(
     task_id: &str,
     into: Option<&str>,
     scaffold: &BTreeMap<PathBuf, Vec<u8>>,
+    panes: PaneListing,
 ) -> Result<(), String> {
     let state = project_root.join(".multiverse");
     let mut directories = vec![state.join("tasks").join(task_id)];
@@ -5813,11 +6457,14 @@ fn discard_unrecorded_leftovers(
         if lane_has_uncommitted_changes(&lane, scaffold)? {
             return Err(format!("lane {task_id} has uncommitted changes"));
         }
-        let panes =
-            herdr_records(argv::pane_list(None), HerdrListing::Panes).map_err(|reason| {
-                format!("herdr could not list panes to check lane {task_id}: {reason}")
-            })?;
-        if panes.iter().any(|pane| cwd_inside(pane, &lane)) {
+        let listed = match panes {
+            PaneListing::Required => herdr_records(argv::pane_list(None), HerdrListing::Panes),
+            PaneListing::Listed(listed) => listed,
+        }
+        .map_err(|reason| {
+            format!("herdr could not list panes to check lane {task_id}: {reason}")
+        })?;
+        if listed.iter().any(|pane| cwd_inside(pane, &lane)) {
             return Err(format!("a live pane is inside lane {task_id}"));
         }
         let path = lane
@@ -5913,11 +6560,29 @@ struct RealDrainHost {
     config: Config,
     config_path: PathBuf,
     state_dir: PathBuf,
-    /// Fleet tickets this drain already started (`task_id`, `project`).
-    /// Admission counts them even when a fresh Herdr listing has not
-    /// caught up yet — the live path's post-start grace window, held in
-    /// the drain itself.
+    /// Fleet tickets this drain already reserved (`task_id`, `project`),
+    /// less those whose agent never started. Admission counts them even
+    /// when a fresh Herdr listing has not caught up yet — the live path's
+    /// post-start grace window, held in the drain itself.
     started_this_drain: Vec<(String, String)>,
+    /// Task ids reserved in this drain that have not yet launched. A `-N`
+    /// sibling of one of these is not a failover: closing that pane would
+    /// drop a reservation this round still holds. Cleared at end of round
+    /// (every reservation has launched or been released) so a later-round
+    /// retry of a failed launch or prompt runs
+    /// [`RealDispatchStore::settle_retry_originals`], including
+    /// [`mv_state::tasks::adopt_failed_start`].
+    /// [`mv_engine::queue::DrainHost::release`] also removes a reservation
+    /// whose agent never started.
+    reserved_this_drain: HashSet<String>,
+    /// Successfully prompted tickets remain sibling starts across rounds of
+    /// this drain. A queued sibling must not close their workspace as a
+    /// retry. Failed launches and prompts still use the retry safety path.
+    prompted_this_drain: Mutex<HashSet<String>>,
+    /// Panes of the workspaces this round's reservations opened for
+    /// themselves ([`runner::ReservedDispatch::own_workspace_pane`]). Kept
+    /// when a stale pick lists again: those starts can still fail.
+    round_workspace_panes: Vec<String>,
     /// This round's [`live_agent_listing_fresh`] (no retry). Cleared at
     /// [`mv_engine::queue::DrainHost::begin_round`]. `None` before the
     /// first listing; `Some(Err)` is a failed listing that already ended
@@ -5928,7 +6593,36 @@ struct RealDrainHost {
     round_histories: Option<Result<FleetHistories, mv_state::log::HistoryUnreadable>>,
     /// Distinct damaged-history warnings across every ticket and round of this drain.
     history_warnings: BTreeSet<String>,
+    /// What [`mv_engine::queue::DrainHost::prepare`] made and no start has
+    /// used yet. A `Mutex` only because a host is shared between threads
+    /// while it launches agents, and a store cannot be.
+    prepared: Mutex<Option<PreparedStart>>,
 }
+
+/// A ticket planned for one seat, before that seat is reserved.
+struct DrainAttempt {
+    store: RealDispatchStore,
+    commits: Vec<String>,
+    /// The lane prepared for it without `dispatch.lock`. `None` for a ticket
+    /// that needs none of its own, and where preparing it was pointless
+    /// because admission is about to refuse the ticket.
+    lane: Option<runner::TentativeLane>,
+}
+
+/// A [`DrainAttempt`] made ahead of the drain's locks, or why it failed.
+struct PreparedStart {
+    task_id: String,
+    attempt: Result<DrainAttempt, String>,
+}
+
+/// Why [`RealDrainHost::admit`] reserved no seat.
+enum NotReserved {
+    Skip(String),
+    Drop(String),
+}
+
+/// An id the routing log may already hold must not have anything removed.
+const UNPROVEN_UNRECORDED: &str = "routing log could not be read to prove the task unrecorded";
 
 /// A drained ticket whose seat is reserved: `D` is the dispatch waiting for
 /// its agent ([`runner::ReservedDispatch`]), then for its prompt
@@ -5971,7 +6665,7 @@ impl RealDrainHost {
         listing.as_ref().ok().and_then(checked_agent_statuses)
     }
 
-    /// Fleet occupancy plus workers this drain already started.
+    /// Fleet occupancy plus tickets this drain already reserved.
     fn occupancy_including_drain_starts(
         &mut self,
     ) -> Result<engine_dispatch::OccupiedList, mv_state::log::HistoryUnreadable> {
@@ -5992,8 +6686,26 @@ impl RealDrainHost {
         }
     }
 
+    /// A `-N` ticket whose original (or an earlier suffix) is reserved or
+    /// successfully prompted in this drain is a sibling start, not a
+    /// failover. Keep its pane for this ticket to open beside next round.
+    fn skip_retry_close_for_drain_original(&self, task_id: &str) -> bool {
+        let base = queued_retry_base(task_id);
+        base != task_id
+            && self
+                .reserved_this_drain
+                .iter()
+                .chain(
+                    self.prompted_this_drain
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .iter(),
+                )
+                .any(|id| queued_retry_base(id) == base)
+    }
+
     /// Why a fleet ticket must wait: the fleet is at `max_concurrent`,
-    /// counting workers started earlier in this drain.
+    /// counting tickets reserved earlier in this drain.
     fn fleet_full_reason(&mut self) -> Option<String> {
         let occupied = match self.occupancy_including_drain_starts() {
             Ok(occupied) => occupied,
@@ -6046,9 +6758,12 @@ impl RealDrainHost {
     /// within its frozen chain and pin, every capacity and seat check as a
     /// live dispatch makes them, nothing else. Occupancy and per-seat open
     /// counts use this round's memoized listing, never a fresh `agent list`.
+    /// `probe` only looks ([`ResolvePlanOpts::probe`]): the trial a probe's
+    /// selection names was never claimed, so there is none to release.
     fn plan(
         &self,
         ticket: &mv_state::queue_store::Ticket,
+        probe: bool,
     ) -> Result<(String, Request, Resolved), String> {
         let (brief, frozen) = mv_engine::queue::read_frozen(&self.state_dir, &ticket.task_id)
             .map_err(|e| format!("frozen request unreadable: {e}"))?;
@@ -6064,6 +6779,8 @@ impl RealDrainHost {
                 false,
                 ResolvePlanOpts {
                     ignore_capacity: false,
+                    lifted: &[],
+                    probe,
                     round_listing: self.round_listing.as_ref(),
                 },
             )
@@ -6074,7 +6791,7 @@ impl RealDrainHost {
                 if critic && is_critic_quota_floor(&text) {
                     mv_engine::queue::CRITIC_QUOTA_FLOOR.to_string()
                 } else {
-                    compact_reason(&text)
+                    refusal_causes(&text).map_or_else(|| compact_reason(&text), str::to_string)
                 }
             })?;
         let seat = resolved.selection.seat.name.clone();
@@ -6087,10 +6804,256 @@ impl RealDrainHost {
                 .then(|| format!("seat {seat} is not in the ticket's frozen chain")),
         };
         if let Some(reason) = refusal {
-            release_drain_trial(&mut RealDispatchStore::new(resolved, &request));
+            if !probe {
+                release_drain_trial(&mut RealDispatchStore::new(resolved, &request));
+            }
             return Err(reason);
         }
         Ok((brief, request, resolved))
+    }
+
+    /// A writer without `--into` gets a worktree of its own (card
+    /// `20261225-b-fcf91a`). A reader only gets a task directory.
+    fn needs_lane(&self, ticket: &mv_state::queue_store::Ticket) -> bool {
+        ticket.into.is_none()
+            && Role::from_any_config_key(&ticket.role).is_ok_and(|role| {
+                self.config
+                    .roles
+                    .get(&role)
+                    .is_some_and(|settings| settings.write_scope != "none")
+            })
+    }
+
+    /// [`Self::plan`] `ticket` and build the store that starts it.
+    fn attempt(&self, ticket: &mv_state::queue_store::Ticket) -> Result<DrainAttempt, String> {
+        let (brief, request, resolved) = self.plan(ticket, false)?;
+        let mut store = RealDispatchStore::new(resolved, &request);
+        if store.task_id != ticket.task_id {
+            // The re-plan claimed any half-open trial under the id it
+            // derived itself, which this start no longer uses.
+            release_drain_trial(&mut store);
+        }
+        store.task_id = ticket.task_id.clone();
+        store.task_id_base = ticket.task_id.clone();
+        store.queued_task = Some(ticket.task_id.clone());
+        store.frozen_brief = Some(brief);
+        // A sibling of a reserved or successfully prompted original in
+        // this drain is not a failover. Mark it settled so admission keeps
+        // that pane. The workspace wait in `admit` defers it until the
+        // original finishes; failed launches and prompts still use the
+        // retry path.
+        if self.skip_retry_close_for_drain_original(&ticket.task_id) {
+            store.settled_redispatch = Some(ticket.task_id.clone());
+        }
+        Ok(DrainAttempt {
+            store,
+            commits: request.commits,
+            lane: None,
+        })
+    }
+
+    /// [`Self::attempt`] with its lane prepared. Call it with neither drain
+    /// lock held.
+    fn attempt_with_lane(
+        &self,
+        ticket: &mv_state::queue_store::Ticket,
+    ) -> Result<DrainAttempt, String> {
+        let mut attempt = self.attempt(ticket)?;
+        match self.tentative_lane(ticket, &mut attempt.store) {
+            Ok(lane) => {
+                attempt.lane = lane;
+                Ok(attempt)
+            }
+            Err(reason) => {
+                release_drain_trial(&mut attempt.store);
+                Err(reason)
+            }
+        }
+    }
+
+    /// `None` when admission will refuse the ticket for a reason it reports
+    /// itself.
+    fn tentative_lane(
+        &self,
+        ticket: &mv_state::queue_store::Ticket,
+        store: &mut RealDispatchStore,
+    ) -> Result<Option<runner::TentativeLane>, String> {
+        match routing_log_names_task_checked(&store.project_root, &ticket.task_id) {
+            Some(false) => {}
+            Some(true) => return Ok(None),
+            None => return Err(UNPROVEN_UNRECORDED.to_string()),
+        }
+        if !store.task_id_unused(&ticket.task_id) {
+            self.clear_crashed_lane(ticket, store)?;
+        }
+        runner::prepare_tentative_lane(store)
+            .transpose()
+            .map_err(|error| format!("could not start: {}", compact_reason(&error.to_string())))
+    }
+
+    /// Remove what an earlier, unrecorded start of a writer's `ticket` left
+    /// under its id, or `collision_rebind` refuses the ticket on every drain.
+    ///
+    /// Under the project lock, where every lane is created, and only while
+    /// the ticket is still queued: once it is cancelled its id is free, and
+    /// a live dispatch may be preparing its own lane under it.
+    fn clear_crashed_lane(
+        &self,
+        ticket: &mv_state::queue_store::Ticket,
+        store: &mut RealDispatchStore,
+    ) -> Result<(), String> {
+        let kept = |reason: String| format!("leftovers of an earlier start: {reason}");
+        let panes = PaneListing::Listed(herdr_records(argv::pane_list(None), HerdrListing::Panes));
+        let _project = store
+            .lock_project()
+            .map_err(|error| kept(compact_reason(&error.to_string())))?;
+        let queued = mv_state::queue_store::QueueStore::new(&self.state_dir)
+            .snapshot()
+            .map_err(|error| kept(format!("dispatch queue: {error}")))?
+            .waiting
+            .iter()
+            .any(|entry| entry.ticket == *ticket);
+        if !queued {
+            return Err("the ticket is no longer queued".to_string());
+        }
+        discard_unrecorded_leftovers(
+            &self.state_dir,
+            &store.project_root,
+            &ticket.task_id,
+            None,
+            &store.crashed_start_scaffold(),
+            panes,
+        )
+        .map_err(kept)
+    }
+
+    /// [`Self::attempt`] for a reader or an `--into` ticket, under the
+    /// drain's locks: it creates no lane.
+    fn attempt_without_lane(
+        &self,
+        ticket: &mv_state::queue_store::Ticket,
+    ) -> Result<DrainAttempt, String> {
+        let mut attempt = self.attempt(ticket)?;
+        let store = &attempt.store;
+        // The id is this ticket's own. Whatever an earlier, unrecorded start
+        // of it left behind is not another task's collision; clear it, or
+        // `collision_rebind` refuses the ticket on every drain.
+        let cleared = match routing_log_names_task_checked(&store.project_root, &ticket.task_id) {
+            Some(true) => Ok(()),
+            None => Err(UNPROVEN_UNRECORDED.to_string()),
+            Some(false) => discard_unrecorded_leftovers(
+                &self.state_dir,
+                &store.project_root,
+                &ticket.task_id,
+                store.into.as_deref(),
+                &store.crashed_start_scaffold(),
+                PaneListing::Required,
+            )
+            .map_err(|reason| format!("leftovers of an earlier start: {reason}")),
+        };
+        if let Err(reason) = cleared {
+            release_drain_trial(&mut attempt.store);
+            return Err(reason);
+        }
+        Ok(attempt)
+    }
+
+    fn prepared_slot(&mut self) -> &mut Option<PreparedStart> {
+        self.prepared
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Recount admission for `attempt` and reserve its seat, under the
+    /// drain's locks. A lane prepared for it is left for
+    /// [`mv_engine::queue::DrainHost::discard_prepared`] when that fails.
+    fn admit(
+        &self,
+        ticket: &mv_state::queue_store::Ticket,
+        attempt: &mut DrainAttempt,
+        needs_lane: bool,
+    ) -> Result<runner::ReservedDispatch, NotReserved> {
+        let store = &mut attempt.store;
+        // `FleetLock::AlreadyHeld` skips admission; run it here, under the
+        // drain's own `dispatch.lock`, re-counting as a live dispatch does.
+        store
+            .recheck_admission()
+            .map_err(|error| NotReserved::Skip(compact_reason(&error.to_string())))?;
+        let admission = store.admission_listing.take();
+        let placement =
+            drain_pane_placement(&store.project_name, &store.project_root, admission.as_ref())
+                .map_err(|reason| {
+                    eprintln!(
+                        "warning: placement for {} unknown: {}",
+                        ticket.task_id,
+                        compact_reason(&reason)
+                    );
+                    NotReserved::Skip(mv_engine::queue::PLACEMENT_UNKNOWN.to_string())
+                })?;
+        // A start that fails closes the workspace it opened, and every pane
+        // in it. Wait for the next round, when that start is settled. The
+        // drain never records this reason: the round holds a reservation.
+        if let runner::PanePlacement::Beside(pane) = &placement {
+            if self.round_workspace_panes.contains(pane) {
+                return Err(NotReserved::Skip(format!(
+                    "project {}'s new workspace is still starting",
+                    store.project_name
+                )));
+            }
+        }
+        let mut herdr = runner::ProcessHerdr;
+        let reserved = match &mut attempt.lane {
+            Some(lane) => runner::reserve_tentative_at(store, &mut herdr, &placement, lane),
+            // What kept the lane from being prepared is gone again. The next
+            // drain prepares it; `dispatch.lock` is held now.
+            None if needs_lane => {
+                return Err(NotReserved::Skip(
+                    "could not start: its lane was not prepared".to_string(),
+                ));
+            }
+            None => runner::reserve_dispatch_at(
+                store,
+                &mut herdr,
+                &placement,
+                runner::FleetLock::AlreadyHeld,
+            ),
+        };
+        let error = match reserved {
+            Ok(dispatch) => return Ok(dispatch),
+            Err(error) => compact_reason(&error.to_string()),
+        };
+        // The runner has already given back a trial of its own failed start.
+        store.trial = None;
+        Err(
+            match routing_log_names_task_checked(&store.project_root, &ticket.task_id) {
+                // Recorded failed-to-start: the id is spent, so is the ticket.
+                Some(true) => NotReserved::Drop(format!("failed to start: {error}")),
+                None => {
+                    NotReserved::Skip(format!("could not start: {error}; {UNPROVEN_UNRECORDED}"))
+                }
+                // Nothing recorded: what this attempt created under the
+                // ticket's id goes, so the next drain starts it under that
+                // id. A prepared lane goes once the locks are released.
+                Some(false) => {
+                    if !needs_lane {
+                        if let Err(cleanup) = discard_unrecorded_leftovers(
+                            &self.state_dir,
+                            &store.project_root,
+                            &ticket.task_id,
+                            store.into.as_deref(),
+                            &store.unrecorded_scaffold,
+                            PaneListing::Required,
+                        ) {
+                            eprintln!(
+                                "warning: dispatch queue: {} left leftovers: {cleanup}",
+                                ticket.task_id
+                            );
+                        }
+                    }
+                    NotReserved::Skip(format!("could not start: {error}"))
+                }
+            },
+        )
     }
 }
 
@@ -6156,11 +7119,8 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
                 return mv_engine::queue::Probe::Skip(reason);
             }
         }
-        match self.plan(ticket) {
-            Ok((_, request, resolved)) => {
-                release_drain_trial(&mut RealDispatchStore::new(resolved, &request));
-                mv_engine::queue::Probe::Ready
-            }
+        match self.plan(ticket, true) {
+            Ok(_) => mv_engine::queue::Probe::Ready,
             Err(reason) => mv_engine::queue::Probe::Skip(reason),
         }
     }
@@ -6214,6 +7174,32 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
         self.fleet_full_reason().is_some()
     }
 
+    fn needs_prepare(&self, ticket: &mv_state::queue_store::Ticket) -> bool {
+        self.needs_lane(ticket)
+    }
+
+    fn prepare(&mut self, ticket: &mv_state::queue_store::Ticket) {
+        let attempt = self.attempt_with_lane(ticket);
+        *self.prepared_slot() = Some(PreparedStart {
+            task_id: ticket.task_id.clone(),
+            attempt,
+        });
+    }
+
+    fn discard_prepared(&mut self) {
+        let Some(PreparedStart {
+            attempt: Ok(mut attempt),
+            ..
+        }) = self.prepared_slot().take()
+        else {
+            return;
+        };
+        release_drain_trial(&mut attempt.store);
+        if let Some(lane) = attempt.lane {
+            lane.discard(&mut attempt.store);
+        }
+    }
+
     fn start(
         &mut self,
         ticket: &mv_state::queue_store::Ticket,
@@ -6233,115 +7219,56 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
                 return StartOutcome::Skip(reason);
             }
         }
-        let (brief, request, resolved) = match self.plan(ticket) {
-            Ok(planned) => planned,
+        let needs_lane = self.needs_lane(ticket);
+        let attempt = if needs_lane {
+            match self.prepared_slot().take() {
+                Some(prepared) if prepared.task_id == ticket.task_id => prepared.attempt,
+                other => {
+                    *self.prepared_slot() = other;
+                    Err("could not start: its lane was not prepared".to_string())
+                }
+            }
+        } else {
+            self.attempt_without_lane(ticket)
+        };
+        let mut attempt = match attempt {
+            Ok(attempt) => attempt,
             Err(reason) => return StartOutcome::Skip(reason),
         };
-        let project_name = resolved.project_name.clone();
-        let project_root = resolved.project_root.clone();
-        let into = request.into.clone();
-        let mut store = RealDispatchStore::new(resolved, &request);
-        if store.task_id != ticket.task_id {
-            // The re-plan claimed any half-open trial under the id it
-            // derived itself, which this start no longer uses.
-            release_drain_trial(&mut store);
-        }
-        store.task_id = ticket.task_id.clone();
-        store.task_id_base = ticket.task_id.clone();
-        store.queued_task = Some(ticket.task_id.clone());
-        store.frozen_brief = Some(brief);
-        // The id is this ticket's own. Whatever an earlier, unrecorded start
-        // of it left behind is not another task's collision; clear it, or
-        // `collision_rebind` refuses the ticket on every drain.
-        match routing_log_names_task_checked(&project_root, &ticket.task_id) {
-            Some(true) => {}
-            None => {
-                release_drain_trial(&mut store);
-                return StartOutcome::Skip(
-                    "routing log could not be read to prove the task unrecorded".to_string(),
-                );
+        match self.admit(ticket, &mut attempt, needs_lane) {
+            Ok(dispatch) => {
+                if ticket.pool == "fleet" {
+                    self.started_this_drain
+                        .push((ticket.task_id.clone(), ticket.project.clone()));
+                }
+                self.reserved_this_drain.insert(ticket.task_id.clone());
+                self.round_workspace_panes
+                    .extend(dispatch.own_workspace_pane().map(str::to_owned));
+                StartOutcome::Reserved(DrainPending {
+                    store: attempt.store,
+                    dispatch,
+                    commits: attempt.commits,
+                })
             }
-            Some(false) => {
-                if let Err(reason) = discard_unrecorded_leftovers(
-                    &self.state_dir,
-                    &project_root,
-                    &ticket.task_id,
-                    into.as_deref(),
-                    &store.crashed_start_scaffold(),
-                ) {
-                    release_drain_trial(&mut store);
-                    return StartOutcome::Skip(format!("leftovers of an earlier start: {reason}"));
+            Err(refused) => {
+                release_drain_trial(&mut attempt.store);
+                if needs_lane {
+                    *self.prepared_slot() = Some(PreparedStart {
+                        task_id: ticket.task_id.clone(),
+                        attempt: Ok(attempt),
+                    });
+                }
+                match refused {
+                    NotReserved::Skip(reason) => StartOutcome::Skip(reason),
+                    NotReserved::Drop(reason) => StartOutcome::Drop(reason),
                 }
             }
-        }
-        // `FleetLock::AlreadyHeld` skips admission; run it here, under the
-        // drain's own `dispatch.lock`, re-counting as a live dispatch does.
-        if let Err(error) = store.recheck_admission() {
-            release_drain_trial(&mut store);
-            return StartOutcome::Skip(compact_reason(&error.to_string()));
-        }
-        let placement = match drain_pane_placement(&project_name, &project_root) {
-            Ok(placement) => placement,
-            Err(reason) => {
-                release_drain_trial(&mut store);
-                eprintln!(
-                    "warning: placement for {} unknown: {}",
-                    ticket.task_id,
-                    compact_reason(&reason)
-                );
-                return StartOutcome::Skip(mv_engine::queue::PLACEMENT_UNKNOWN.to_string());
-            }
-        };
-        let mut herdr = runner::ProcessHerdr;
-        match runner::reserve_dispatch_at(
-            &mut store,
-            &mut herdr,
-            &placement,
-            runner::FleetLock::AlreadyHeld,
-        ) {
-            Ok(dispatch) => StartOutcome::Reserved(DrainPending {
-                store,
-                dispatch,
-                commits: request.commits,
-            }),
-            Err(error) => match routing_log_names_task_checked(&project_root, &ticket.task_id) {
-                // Recorded failed-to-start: the id is spent, so is the ticket.
-                Some(true) => StartOutcome::Drop(format!(
-                    "failed to start: {}",
-                    compact_reason(&error.to_string())
-                )),
-                None => StartOutcome::Skip(format!(
-                    "could not start: {}; routing log could not be read to prove the task \
-                     unrecorded",
-                    compact_reason(&error.to_string())
-                )),
-                // Nothing recorded: roll back what this attempt created under
-                // the ticket's id, so the next drain starts it under that id.
-                Some(false) => {
-                    if let Err(cleanup) = discard_unrecorded_leftovers(
-                        &self.state_dir,
-                        &project_root,
-                        &ticket.task_id,
-                        into.as_deref(),
-                        &store.unrecorded_scaffold,
-                    ) {
-                        eprintln!(
-                            "warning: dispatch queue: {} left leftovers: {cleanup}",
-                            ticket.task_id
-                        );
-                    }
-                    StartOutcome::Skip(format!(
-                        "could not start: {}",
-                        compact_reason(&error.to_string())
-                    ))
-                }
-            },
         }
     }
 
     fn launch(
-        &mut self,
-        ticket: &mv_state::queue_store::Ticket,
+        &self,
+        _ticket: &mv_state::queue_store::Ticket,
         reserved: Self::Reserved,
     ) -> Result<Self::Started, String> {
         let DrainPending {
@@ -6357,10 +7284,6 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
             runner::FleetLock::Acquire,
         )
         .map_err(|error| format!("failed to start: {}", compact_reason(&error.to_string())))?;
-        if ticket.pool == "fleet" {
-            self.started_this_drain
-                .push((ticket.task_id.clone(), ticket.project.clone()));
-        }
         Ok(DrainPending {
             store,
             dispatch: started,
@@ -6368,7 +7291,7 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
         })
     }
 
-    fn finish(&mut self, pending: Self::Started) -> Result<String, String> {
+    fn finish(&self, pending: Self::Started) -> Result<String, String> {
         let DrainPending {
             mut store,
             dispatch: started,
@@ -6378,11 +7301,18 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
         let timing = runner::Timing::for_host();
         let dispatched = runner::prompt_dispatch(&mut store, &mut herdr, started, &timing)
             .map_err(|error| error.to_string())?;
+        self.prompted_this_drain
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(dispatched.launch.task_id.clone());
         // What a live dispatch records once its agent has started.
         record_drained_backlog_links(
             &store.project_root,
+            store.role,
             &store.task_text,
+            store.title.as_deref(),
             &dispatched.launch.task_id,
+            store.covers_card,
             |warning| eprintln!("{warning}"),
         );
         if should_record_reviewed(
@@ -6401,6 +7331,17 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
             dispatched.launch.seat,
             dispatched.pane
         ))
+    }
+
+    fn release(&mut self, ticket: &mv_state::queue_store::Ticket) {
+        self.started_this_drain
+            .retain(|(id, _)| *id != ticket.task_id);
+        self.reserved_this_drain.remove(&ticket.task_id);
+    }
+
+    fn end_round(&mut self) {
+        self.round_workspace_panes.clear();
+        self.reserved_this_drain.clear();
     }
 }
 
@@ -6438,6 +7379,18 @@ pub(super) fn dispatch_reason(
     selection.describe_reason(role_display, project_name)
 }
 
+/// Wait in turn for `dispatch.lock`, and time the hold from `phase` on, so
+/// that a long one is reported with where its time went (card
+/// `20261225-b-fcf91a`).
+fn acquire_fleet_lock(
+    config_dir: &Path,
+    phase: &'static str,
+) -> Result<mv_core::lock::TimedGuard, mv_core::lock::LockError> {
+    let path = config_dir.join(FLEET_LOCK_FILENAME);
+    let guard = mv_core::lock::acquire_fair(&path, "fleet", mv_core::lock::LOCK_ACQUIRE_TIMEOUT)?;
+    Ok(mv_core::lock::time_hold(guard, &path, phase))
+}
+
 /// Either lock `DispatchStore::lock_fleet`/`lock_project` can hand back —
 /// a fleet-wide `flock` or the project's own routing-log lock. Opaque to
 /// `mv_engine::runner::dispatch`, which only ever holds and drops it — both
@@ -6445,7 +7398,7 @@ pub(super) fn dispatch_reason(
 /// otherwise never read.
 #[allow(dead_code)]
 pub(super) enum StoreGuard {
-    Fleet(mv_core::lock::LockGuard),
+    Fleet(mv_core::lock::TimedGuard),
     Project(mv_state::log::ProjectLock),
 }
 
@@ -6501,6 +7454,8 @@ pub(super) struct RealDispatchStore {
     /// worktree or task dir ever exists (critic finding 9) and carried as
     /// the routing log's optional `title=` field.
     title: Option<String>,
+    /// `--covers-card`: a merge closes linked backlog cards.
+    covers_card: bool,
     /// `--into <TASK_ID>`: adopt that lane's already-existing worktree
     /// instead of carving a fresh one from HEAD (critic finding 1, card
     /// `20261102-b-0a4062`). Refused at [`RealEngine::dispatch`] before
@@ -6518,6 +7473,9 @@ pub(super) struct RealDispatchStore {
     /// can record `state=lane-setup-failed` instead of the generic
     /// `state=failed-to-start` (critic finding 8).
     lane_setup_failed: bool,
+    /// Held from this dispatch's reservation until its outcome is recorded
+    /// ([`hold_interrupts`](DispatchStore::hold_interrupts)).
+    signal_hold: Option<SignalHold>,
     /// The pool and token [`RealEngine::resolve_with`]'s selection actually
     /// claimed a half-open breaker trial under, if any — carried so
     /// [`release_trial`](DispatchStore::release_trial) can release the
@@ -6546,6 +7504,15 @@ pub(super) struct RealDispatchStore {
     /// falling through to the next chain entry (card `20261122-b-e78b3b`)
     /// rather than returning. `None` for every other refusal.
     admission_seat_full: Option<(u32, u32)>,
+    /// Whether [`recheck_admission`](DispatchStore::recheck_admission) refused
+    /// because this store's own seat ran out of quota after selection. It
+    /// does not fall through, but the dispatch queue may park it.
+    admission_seat_draining: bool,
+    /// The `agent list` reply the last
+    /// [`recheck_admission`](DispatchStore::recheck_admission) counted from,
+    /// for [`drain_pane_placement`] to reuse under the same fleet lock.
+    /// `None` when Herdr could not be asked.
+    admission_listing: Option<CommandResult>,
     /// The refusal text when [`recheck_admission`](DispatchStore::recheck_admission)
     /// refused because the fleet (or this project's slots) was already
     /// full under the fleet lock — the admission refusal a `--wait-for-seat`
@@ -6579,6 +7546,11 @@ pub(super) struct RealDispatchStore {
     /// [`Self::settle_own_lane`] already settled, so admission does not ask
     /// Herdr about it a second time under `dispatch.lock`.
     settled_redispatch: Option<String>,
+    /// Set by [`Self::settle_retry_originals`] when this dispatch is a `-N`
+    /// retry: which run it retries, and why.
+    /// [`record_dispatch`](DispatchStore::record_dispatch) writes it on the
+    /// dispatch line and prints it.
+    retry: Option<RetryRecord>,
     /// Card `20261220-b-9f452d`: the task id [`prepare`](DispatchStore::prepare)
     /// found wholly unused — no task or input directory, lane, or branch
     /// under it — before creating anything. Forced lane removal still
@@ -6590,6 +7562,18 @@ pub(super) struct RealDispatchStore {
     /// Status and launch files are written only after the record, so neither
     /// is disposable during unrecorded-start cleanup.
     unrecorded_scaffold: BTreeMap<PathBuf, Vec<u8>>,
+    /// The task id whose brief, launch id, and cited copies
+    /// [`Self::claim_task_files`] has already written and claimed. Its lane
+    /// was prepared to the end, and nothing has run in it yet.
+    claimed_task_files: Option<String>,
+    /// Whether this store is preparing, or has prepared, its lane before
+    /// admission ([`begin_tentative_lane`](DispatchStore::begin_tentative_lane)).
+    /// Until that lane is recorded, [`Self::settle_own_lane`] must not take
+    /// its own branch and task directory for somebody else's.
+    tentative_lane: bool,
+    /// The trust entry written for the tentative lane.
+    /// [`Self::remove_tentative_lane`] alone withdraws it.
+    tentative_trust: Option<runner::TentativeTrust>,
     /// A drained queue ticket's frozen brief, which
     /// [`prepare`](DispatchStore::prepare) launches instead of rendering a
     /// fresh one. `None` for every live dispatch.
@@ -6597,7 +7581,7 @@ pub(super) struct RealDispatchStore {
     /// Card `20261219-b-888291`: the cited task results
     /// [`prepare`](DispatchStore::prepare) resolved and listed in the brief,
     /// written into the task directory by
-    /// [`record_dispatch`](DispatchStore::record_dispatch) — the first store
+    /// [`lane_prepared`](DispatchStore::lane_prepared) — the first store
     /// hook after `runner::write_brief` has created that directory.
     cited: Vec<CitedResult>,
 }
@@ -6669,10 +7653,12 @@ impl RealDispatchStore {
             outcome,
             reason,
             title,
+            covers_card: request.covers_card,
             into: resolved.into,
             isolated: false,
             branch: String::new(),
             lane_setup_failed: false,
+            signal_hold: None,
             no_reconcile: request.no_reconcile,
             trial: resolved
                 .selection
@@ -6681,6 +7667,8 @@ impl RealDispatchStore {
                 .map(|token| (resolved.selection.seat.pool.clone(), token)),
             reconcile_notes: Vec::new(),
             admission_seat_full: None,
+            admission_seat_draining: false,
+            admission_listing: None,
             admission_fleet_full: None,
             admitted_grant_id: None,
             grant_state_warned: resolved.grant_state_warned,
@@ -6689,8 +7677,12 @@ impl RealDispatchStore {
             pinned_seat: resolved.pinned_seat,
             queued_task: None,
             settled_redispatch: None,
+            retry: None,
             claimed_task: None,
             unrecorded_scaffold: BTreeMap::new(),
+            claimed_task_files: None,
+            tentative_lane: false,
+            tentative_trust: None,
             frozen_brief: None,
             cited: Vec::new(),
         }
@@ -6812,14 +7804,18 @@ impl RealDispatchStore {
             },
             reason,
             title: None,
+            covers_card: false,
             into: None,
             isolated: false,
             branch: String::new(),
             lane_setup_failed: false,
+            signal_hold: None,
             trial: None,
             no_reconcile: false,
             reconcile_notes: Vec::new(),
             admission_seat_full: None,
+            admission_seat_draining: false,
+            admission_listing: None,
             admission_fleet_full: None,
             admitted_grant_id: None,
             grant_state_warned: false,
@@ -6828,8 +7824,12 @@ impl RealDispatchStore {
             pinned_seat: None,
             queued_task: None,
             settled_redispatch: None,
+            retry: None,
             claimed_task: None,
             unrecorded_scaffold: BTreeMap::new(),
+            claimed_task_files: None,
+            tentative_lane: false,
+            tentative_trust: None,
             frozen_brief: None,
             cited: Vec::new(),
         }
@@ -7282,18 +8282,25 @@ impl RealDispatchStore {
     /// before `prepare` created anything; a recorded failed start is kept
     /// for inspection, and an unreadable routing log keeps everything.
     fn discard_unrecorded_attempt(&mut self) {
+        self.discard_claimed_task(PaneListing::Required);
+    }
+
+    /// Returns whether the claimed task was proven unrecorded, and so was
+    /// this attempt's to remove. A lane then kept for its contents is still
+    /// `true`.
+    fn discard_claimed_task(&mut self, panes: PaneListing) -> bool {
         let Some(task_id) = self.claimed_task.take() else {
-            return;
+            return false;
         };
         match routing_log_names_task_checked(&self.project_root, &task_id) {
             Some(false) => {}
-            Some(true) => return,
+            Some(true) => return false,
             None => {
                 eprintln!(
                     "warning: dispatch: kept what {task_id} created: the routing log could not \
                      be read to prove it unrecorded"
                 );
-                return;
+                return false;
             }
         }
         if let Err(reason) = discard_unrecorded_leftovers(
@@ -7302,9 +8309,149 @@ impl RealDispatchStore {
             &task_id,
             self.into.as_deref(),
             &self.unrecorded_scaffold,
+            panes,
         ) {
             eprintln!("warning: dispatch: {task_id} left leftovers: {reason}");
         }
+        true
+    }
+
+    /// Remove the tentative lane, its trust entry, and the `tasks/`
+    /// directory it may have been the first to need. Leaves nothing for a
+    /// second call to do.
+    ///
+    /// Under the project lock, where every lane is created: a live dispatch
+    /// giving up an id that a queue ticket was given meanwhile must not
+    /// remove the lane a drain is making for that ticket. The replacement's
+    /// lane has the same path, so the trust entry goes only when the launch
+    /// id proves the lane is still this attempt's; otherwise it stays.
+    fn remove_tentative_lane(&mut self) {
+        self.tentative_lane = false;
+        let trust = self.tentative_trust.take();
+        let mut panes = Ok(Vec::new());
+        if let Some(id) = &self.claimed_task {
+            let lane = self.project_root.join(".multiverse/worktrees").join(id);
+            // A lane prepared to the end has never had a pane, so a Herdr
+            // that cannot list them is no reason to keep it. One whose
+            // preparation failed part way keeps to the ordinary rules.
+            if lane.exists() {
+                panes = herdr_records(argv::pane_list(None), HerdrListing::Panes);
+                if self.claimed_task_files.as_ref() == Some(id) {
+                    panes = Ok(panes.unwrap_or_default());
+                }
+            }
+        }
+        let _project = match self.lock_project() {
+            Ok(guard) => guard,
+            Err(error) => {
+                if let Some(id) = self.claimed_task.take() {
+                    eprintln!("warning: dispatch: {id} left leftovers: {error}");
+                }
+                return;
+            }
+        };
+        // `None` when either launch id is missing.
+        let same_launch = self.claimed_task.as_ref().and_then(|id| {
+            let written = self.written_launch_id(id)?;
+            let current = self.current_launch_id(id)?;
+            Some(written == current.as_bytes())
+        });
+        if same_launch == Some(false) {
+            self.claimed_task = None;
+        }
+        let unrecorded = self.discard_claimed_task(PaneListing::Listed(panes));
+        if let Some(trust) = trust {
+            if unrecorded && same_launch == Some(true) {
+                trust.withdraw(self);
+            }
+        }
+        // `write_brief` creates this directory under the same lock.
+        let _ = std::fs::remove_dir(self.project_root.join(".multiverse/tasks"));
+    }
+
+    /// The launch id this attempt wrote for `task_id`, if it got that far.
+    fn written_launch_id(&self, task_id: &str) -> Option<&[u8]> {
+        self.unrecorded_scaffold
+            .get(
+                &Path::new(".multiverse/tasks")
+                    .join(task_id)
+                    .join(mv_state::tasks::LAUNCH_ID_FILE),
+            )
+            .map(Vec::as_slice)
+    }
+
+    /// The launch id now in the task directory a fresh `task_id` has.
+    fn current_launch_id(&self, task_id: &str) -> Option<String> {
+        let mut cwd = self.project_root.clone();
+        if self.isolated {
+            cwd = cwd.join(".multiverse/worktrees").join(task_id);
+        }
+        mv_state::tasks::read_launch_id(&cwd.join(".multiverse/tasks").join(task_id))
+    }
+
+    /// Whether the tentative lane's task id is still nobody else's: no
+    /// waiting ticket was given it, and no dispatch was recorded under it,
+    /// between the moment [`prepare`](DispatchStore::prepare) found it free
+    /// and the fleet lock the caller holds now. From here on enqueue and
+    /// every other dispatch see the lane and keep clear of its id. A drained
+    /// ticket's own entry is not another holder of its id, but its drain may
+    /// have replaced a lane it took for a crashed start's: the lane must
+    /// still hold the launch id this attempt wrote.
+    fn tentative_id_is_ours(&self) -> Result<bool, RunnerError> {
+        if self.claimed_task_files.as_ref() != Some(&self.task_id) {
+            return Ok(false);
+        }
+        if let Some(written) = self.written_launch_id(&self.task_id) {
+            let current = self.current_launch_id(&self.task_id);
+            if current.as_deref().map(str::as_bytes) != Some(written) {
+                return Ok(false);
+            }
+        }
+        if self.queued_task.as_ref() == Some(&self.task_id) {
+            return Ok(
+                routing_log_names_task_checked(&self.project_root, &self.task_id) == Some(false),
+            );
+        }
+        let queued = mv_state::queue_store::QueueStore::new(&self.config_dir)
+            .snapshot()
+            .map_err(|e| RunnerError::Refused(format!("dispatch queue: {e}")))?
+            .waiting
+            .iter()
+            .any(|entry| entry.ticket.task_id == self.task_id);
+        Ok(!queued
+            && routing_log_names_task_checked(&self.project_root, &self.task_id) == Some(false))
+    }
+
+    /// Claim the files the runner and this store write into a fresh task
+    /// directory, and write the cited copies among them. Once per launch.
+    fn claim_task_files(&mut self, launch: &PreparedLaunch) -> Result<(), RunnerError> {
+        if self.claimed_task_files.as_ref() == Some(&launch.task_id) {
+            return Ok(());
+        }
+        let relative_task = PathBuf::from(".multiverse/tasks").join(&launch.task_id);
+        self.unrecorded_scaffold.insert(
+            relative_task.join("brief.md"),
+            launch.brief.as_bytes().to_vec(),
+        );
+        let task_dir = launch.cwd.join(&relative_task);
+        if let Some(id) = mv_state::tasks::read_launch_id(&task_dir) {
+            self.unrecorded_scaffold.insert(
+                relative_task.join(mv_state::tasks::LAUNCH_ID_FILE),
+                id.as_bytes().to_vec(),
+            );
+        }
+        write_cited_copies(&task_dir, &self.cited)
+            .map_err(|e| RunnerError::Refused(format!("cited task results: {e}")))?;
+        for entry in &self.cited {
+            if let CitedOutcome::Copied { bytes, .. } = &entry.outcome {
+                self.unrecorded_scaffold.insert(
+                    relative_task.join("cited").join(entry.copy_name()),
+                    bytes.clone(),
+                );
+            }
+        }
+        self.claimed_task_files = Some(launch.task_id.clone());
+        Ok(())
     }
 
     /// `brief` with the task results it cites listed in it, and those
@@ -7656,6 +8803,13 @@ fn reconcile_and_reclaim_fleet(
     // superseded, then lease-expired — in that order, each only when its
     // own count is nonzero.
     let mut notes = Vec::new();
+    if !outcome.adopted.is_empty() {
+        notes.push(format!(
+            "  adopted {} running lane(s) recorded failed-to-start in {dispatching_project} \
+             before dispatching",
+            outcome.adopted.len()
+        ));
+    }
     if !outcome.recorded.is_empty() {
         notes.push(format!(
             "  reconciled {} outcome(s) in {dispatching_project} before dispatching",
@@ -7742,12 +8896,39 @@ fn redispatch_predecessor_ids(task_id: &str, base: &str) -> Vec<String> {
     ids
 }
 
+/// The base id of a queue ticket's `<base>-N` id, or `task_id` itself when it
+/// has no such suffix: [`task_id_for`]'s id ends in six hex digits, and
+/// [`rebind_free_task_id`] adds 2 to 99.
+fn queued_retry_base(task_id: &str) -> &str {
+    let Some((base, suffix)) = task_id.rsplit_once('-') else {
+        return task_id;
+    };
+    let is_suffix = suffix.parse::<u64>().is_ok_and(|n| (2..100).contains(&n));
+    let is_base = base.rsplit_once('-').is_some_and(|(_, digest)| {
+        digest.len() == 6 && digest.bytes().all(|b| b.is_ascii_hexdigit())
+    });
+    if is_suffix && is_base {
+        base
+    } else {
+        task_id
+    }
+}
+
 /// Port of Python's `runner.supersede_open_redispatch` (`runner.py:222-
 /// 372`), called from [`DispatchStore::recheck_admission`] once a collision
 /// rebind has actually happened (`task_id != task_id_base`): settle and
 /// close a still-live predecessor lane before this new, collision-suffixed
 /// dispatch is admitted, so a redispatch of identical material never
 /// leaves two panes open for the same lineage.
+///
+/// A `-N` dispatch never runs beside the run it retries. Every earlier run
+/// under the same base id is probed first ([`probe_retry_originals`]): one
+/// that is alive, or that Herdr cannot answer for, refuses the retry, and a
+/// lane wrongly recorded failed-to-start is adopted on the way. Only then is
+/// an original's pane closed and confirmed gone, whether its agent is idle
+/// ([`close_idle_original`]) or no longer there ([`close_dead_original`]).
+/// The returned [`RetryRecord`] says why the retry runs; it is `None` when
+/// `task_id` is not a retry.
 ///
 /// Safety gates sit in front of the close, using checks this codebase
 /// already established elsewhere rather than inventing new ones (card
@@ -7766,18 +8947,18 @@ fn redispatch_predecessor_ids(task_id: &str, base: &str) -> Vec<String> {
 ///   (mirrors Python's `RedispatchRefusedError`) rather than closing a pane
 ///   over uncommitted work. An unreadable tree (git itself failed) refuses
 ///   the same way as a dirty one: "could not tell" is never read as "safe
-///   to close", matching Python's own `except WorktreeError`.
+///   to close", matching Python's own `except WorktreeError`. The caller
+///   holds `dispatch.lock`, so this and the next gate's `git` calls each get
+///   [`mv_state::worktrees::quick_git_timeout`], and one that runs out of
+///   it refuses naming the lane.
 /// - **Unrescued output, never closed.** [`mv_state::tasks::lanes_holding_unrescued_output`]
 ///   — the exact check `commands::stop` already refuses to close a pane
 ///   over — is consulted before the close here too.
 /// - **Working/blocked/unknown pane, never closed.** Only a pane Herdr
 ///   reports ready for input (`AgentState::is_ready_for_input`, the same
 ///   gate `worktrees::occupant_refusal` already uses for an `--into`
-///   occupant) is closed. A predecessor that is still genuinely working is
-///   left exactly alone: no outcome recorded, no refusal raised, nothing
-///   closed — the new dispatch simply proceeds alongside it, since the
-///   only thing this function's `--no-reconcile`-surviving contract
-///   promises is that it never *destroys* a live predecessor.
+///   occupant) is closed. A predecessor that is still working is left
+///   alone, and the new dispatch is refused rather than run beside it.
 ///
 /// All four gates above run twice: once on the first listing, to decide
 /// whether this predecessor is even worth pursuing, and a second time,
@@ -7832,8 +9013,9 @@ fn redispatch_predecessor_ids(task_id: &str, base: &str) -> Vec<String> {
 /// `cwd` [`mv_state::tasks::AgentPanes::confirm_live`] now also carries.
 /// Either mismatch, or either read failing outright, aborts the close
 /// exactly like every other gate here: no outcome recorded, nothing
-/// closed, the new dispatch simply proceeds alongside whatever is
-/// actually in that pane.
+/// closed, the new dispatch refused. The next one probes again. Only a
+/// label that already named another task at the first probe reads as "the
+/// predecessor's pane is gone".
 ///
 /// What is **not** closed by this: the window between this function's own
 /// last read and the `pane close` call itself (the `20261105-b-bfc75b`
@@ -7851,49 +9033,434 @@ fn supersede_collision_predecessor(
     task_id: &str,
     task_id_base: &str,
     agents: &mut impl mv_state::tasks::AgentPanes,
-) -> Result<(), RunnerError> {
+) -> Result<Option<RetryRecord>, RunnerError> {
     let predecessor_ids = redispatch_predecessor_ids(task_id, task_id_base);
-    if predecessor_ids.is_empty() {
-        return Ok(());
+    let Some(nearest) = predecessor_ids.first() else {
+        return Ok(None);
+    };
+    let originals = probe_retry_originals(root, task_id, &predecessor_ids, agents)?;
+    let mut retry = None;
+    for (original, occupancy) in &originals {
+        let outcome = original_outcome(root, original);
+        let pane = original.pane.as_deref().unwrap_or("");
+        let closed = match occupancy {
+            OriginalPane::Never => None,
+            OriginalPane::Reused => Some(false),
+            OriginalPane::Idle(agent) => {
+                close_idle_original(root, task_id, original, agent, agents)?;
+                Some(true)
+            }
+            OriginalPane::NoAgent => {
+                Some(close_dead_original(root, task_id, original, pane, agents)?)
+            }
+        };
+        let fate = match closed {
+            None => "it never had a pane".to_string(),
+            Some(false) => format!("its pane {pane} was already gone"),
+            Some(true) => format!("its pane {pane} was closed first"),
+        };
+        retry.get_or_insert_with(|| RetryRecord {
+            of: original.task_id.clone(),
+            reason: format!("{} {outcome}; {fate}", original.task_id),
+        });
     }
-    // A failed probe is "nothing known live", never "nothing is live" —
-    // same posture `AgentPanes::list_checked`'s own doc comment requires.
-    // Mirrors Python's own `if live_agents is None: return None`.
+    Ok(Some(retry.unwrap_or_else(|| RetryRecord {
+        of: nearest.clone(),
+        reason: format!("{nearest} was already taken, but no run of it is recorded"),
+    })))
+}
+
+/// Why a `-N` dispatch runs: the earlier run it retries, and what became of
+/// that run and its pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RetryRecord {
+    /// The nearest earlier run's task id.
+    of: String,
+    reason: String,
+}
+
+/// What is in an earlier run's own pane, for a run that is not alive.
+#[derive(Debug)]
+enum OriginalPane {
+    /// The run never recorded a pane.
+    Never,
+    /// Another agent, or another task's label, is on that pane id now.
+    Reused,
+    /// The run's own agent, ready for input.
+    Idle(mv_state::tasks::LiveAgentStatus),
+    /// Herdr lists no agent there. The pane itself may still be open.
+    NoAgent,
+}
+
+/// How long an earlier run that has reported nothing may still be coming up:
+/// the default `startup_grace_seconds`. Its agent starts outside
+/// `dispatch.lock`, so Herdr may not list it yet.
+const ORIGINAL_START_GRACE: time::Duration = time::Duration::minutes(10);
+
+/// How often, and how many times, a closed pane is looked for before the
+/// close counts as unconfirmed.
+const PANE_GONE_POLL: Duration = Duration::from_millis(200);
+const PANE_GONE_PROBES: usize = 10;
+
+/// `task_id` was not started, because `why`.
+fn retry_refused(task_id: &str, why: &str) -> RunnerError {
+    RunnerError::Refused(format!("no retry {task_id} was started: {why}"))
+}
+
+/// Whether a pane's label is the one `runner::pane_label` gave `task_id`'s
+/// own pane. The label ends with the task id, and a retry's id (`<id>-2`)
+/// contains its original's, so a substring is not enough here.
+fn label_ends_with_task(label: Option<&str>, task_id: &str) -> bool {
+    label.is_some_and(|label| label.trim_end().ends_with(task_id))
+}
+
+/// Look at every earlier run of a retry before anything is closed, nearest
+/// first, and refuse the retry if one of them may still be running.
+///
+/// A run recorded failed-to-start whose agent is alive and on its brief is
+/// adopted ([`mv_state::tasks::adopt_failed_start`], the check `tasks` and
+/// `sweep` make): it is recorded as started, and the retry is refused.
+fn probe_retry_originals(
+    root: &Path,
+    task_id: &str,
+    predecessor_ids: &[String],
+    agents: &mut impl mv_state::tasks::AgentPanes,
+) -> Result<Vec<(mv_state::tasks::SweepTask, OriginalPane)>, RunnerError> {
     let live = agents.list_checked();
-    let tasks = mv_state::tasks::sweep_tasks_checked(root)
+    let mut tasks = mv_state::tasks::sweep_tasks_checked(root)
         .map_err(|error| RunnerError::Refused(error.to_string()))?;
-    let Some(live) = live else {
-        return Ok(());
-    };
-    let by_id: HashMap<&str, &mv_state::tasks::SweepTask> = tasks
-        .iter()
-        .map(|task| (task.task_id.as_str(), task))
-        .collect();
-    let same_occupant = |task: &mv_state::tasks::SweepTask,
-                         agent: &mv_state::tasks::LiveAgentStatus| {
-        agent.name.as_deref().unwrap_or("") == task.agent.as_deref().unwrap_or("")
-    };
-    let predecessor = predecessor_ids.iter().find_map(|candidate| {
-        let task = *by_id.get(candidate.as_str())?;
-        let pane = task.pane.as_deref()?;
-        let live_agent = live.iter().find(|agent| agent.pane_id == pane)?;
-        if !same_occupant(task, live_agent) {
-            return None;
+    let own_pane = |task: &mv_state::tasks::SweepTask| task.pane.clone().filter(|p| !p.is_empty());
+    let live = match live {
+        Some(live) => live,
+        None => {
+            let unanswered = tasks
+                .iter()
+                .find(|task| predecessor_ids.contains(&task.task_id) && own_pane(task).is_some());
+            if let Some(original) = unanswered {
+                return Err(retry_refused(
+                    task_id,
+                    &format!(
+                        "herdr could not list its agents, so {} cannot be confirmed gone",
+                        original.task_id
+                    ),
+                ));
+            }
+            Vec::new()
         }
-        Some((task, live_agent.clone()))
-    });
-    let Some((predecessor, live_agent)) = predecessor else {
-        return Ok(());
     };
-    let ready = |agent: &mv_state::tasks::LiveAgentStatus| {
-        agent
-            .status
-            .is_some_and(mv_engine::mv_herdr::envelope::AgentState::is_ready_for_input)
-    };
-    if !ready(&live_agent) {
-        return Ok(());
+    for original in predecessor_ids {
+        use mv_state::tasks::FailedStart;
+        match mv_state::tasks::adopt_failed_start(root, &mut tasks, &live, original, agents) {
+            FailedStart::NotRunning => {}
+            FailedStart::Adopted => {
+                return Err(retry_refused(
+                    task_id,
+                    &format!(
+                        "{original} was recorded failed-to-start, but its agent is alive and on \
+                         its brief; adopted it as started"
+                    ),
+                ));
+            }
+            FailedStart::RunningNotRecorded => {
+                return Err(retry_refused(
+                    task_id,
+                    &format!(
+                        "{original} is alive and on its brief, but could not be recorded as \
+                         started; run `multiverse tasks --reconcile`"
+                    ),
+                ));
+            }
+        }
     }
 
+    let now = time::OffsetDateTime::now_utc();
+    let mut originals = Vec::new();
+    for id in predecessor_ids {
+        let Some(task) = tasks.iter().find(|task| task.task_id == *id) else {
+            continue;
+        };
+        let starting = !task.recorded
+            && task.file_status.is_none()
+            && task
+                .started_at
+                .or(task.dispatched_at)
+                .is_some_and(|since| now - since <= ORIGINAL_START_GRACE);
+        if starting {
+            return Err(retry_refused(
+                task_id,
+                &format!(
+                    "{id} was dispatched within the last {} minutes and has reported nothing \
+                     yet, so it may still be running",
+                    ORIGINAL_START_GRACE.whole_minutes()
+                ),
+            ));
+        }
+        let Some(pane) = own_pane(task) else {
+            originals.push((task.clone(), OriginalPane::Never));
+            continue;
+        };
+        let Some(occupant) = live.iter().find(|agent| agent.pane_id == pane) else {
+            originals.push((task.clone(), OriginalPane::NoAgent));
+            continue;
+        };
+        let name = occupant.name.as_deref().unwrap_or("");
+        let same_name = name == task.agent.as_deref().unwrap_or("");
+        let label = agents.pane_label(&pane);
+        if (!same_name && !name.is_empty())
+            || (label.is_some() && !label_ends_with_task(label.as_deref(), id))
+        {
+            originals.push((task.clone(), OriginalPane::Reused));
+            continue;
+        }
+        if !same_name || !ready_for_input(occupant) {
+            let state = occupant
+                .status
+                .map_or_else(|| "unknown".to_string(), |status| status.to_string());
+            return Err(retry_refused(
+                task_id,
+                &format!(
+                    "the agent of {id} is still in pane {pane} ({state}); wait for it, or close \
+                     that pane if it is stuck"
+                ),
+            ));
+        }
+        originals.push((task.clone(), OriginalPane::Idle(occupant.clone())));
+    }
+    Ok(originals)
+}
+
+fn ready_for_input(agent: &mv_state::tasks::LiveAgentStatus) -> bool {
+    agent.status.is_some_and(AgentState::is_ready_for_input)
+}
+
+/// How an earlier run ended, for a [`RetryRecord`].
+fn original_outcome(root: &Path, original: &mv_state::tasks::SweepTask) -> String {
+    if !original.recorded {
+        return match original.file_status {
+            Some(status) => format!("wrote status {status} but was never recorded"),
+            None => "never reported an outcome".to_string(),
+        };
+    }
+    let status = original
+        .status
+        .map_or_else(|| "with no status".to_string(), |status| status.to_string());
+    let mut text = format!("was recorded {status}");
+    if let Some(state) = original
+        .outcome_state
+        .as_deref()
+        .filter(|state| *state != status)
+    {
+        text.push_str(&format!(", {state}"));
+        if state == mv_state::tasks::FAILED_TO_START {
+            if let Some(tag) = failed_start_tag(root, &original.task_id) {
+                text.push_str(&format!(" ({tag})"));
+            }
+        }
+    }
+    text
+}
+
+/// The `reason=` tag on `task_id`'s newest `event=result`, such as
+/// `never-started`.
+fn failed_start_tag(root: &Path, task_id: &str) -> Option<String> {
+    let (_, snapshot) = mv_state::log::read_history_for_root(root).ok()?;
+    let result = snapshot
+        .records(mv_state::index::Selector::All)
+        .iter()
+        .filter_map(|record| record.parse().ok())
+        .rfind(|record| {
+            record.event() == "result" && record.fields.get("task").is_some_and(|id| id == task_id)
+        })?;
+    result
+        .fields
+        .get("reason")
+        .filter(|tag| !tag.is_empty())
+        .cloned()
+}
+
+/// Refuse to close an earlier run's pane while its lane holds uncommitted
+/// changes or output nobody has rescued, or while `git` does not say in time.
+fn refuse_unrescued_lane(
+    root: &Path,
+    task_id: &str,
+    predecessor: &mv_state::tasks::SweepTask,
+) -> Result<(), RunnerError> {
+    let lane = mv_state::tasks::lane_task_id(predecessor);
+    let lane_root = root.join(".multiverse/worktrees").join(lane);
+    // Runs under `dispatch.lock`.
+    let limit = mv_state::worktrees::quick_git_timeout();
+    let timed_out = |error: &mv_state::worktrees::WorktreeError| {
+        RunnerError::Refused(format!(
+            "refusing to re-dispatch {task_id:?}: a git check timed out before predecessor \
+             {:?}'s lane {lane} was known to be safe to close over ({error}); nothing was \
+             closed. Dispatch again once git answers there.",
+            predecessor.task_id
+        ))
+    };
+    if lane_root.is_dir() {
+        match mv_state::worktrees::uncommitted_changes(&lane_root, limit) {
+            Err(error) if error.timed_out() => return Err(timed_out(&error)),
+            Err(_) => {
+                return Err(RunnerError::Refused(format!(
+                    "cannot safely re-dispatch over {:?}: could not inspect its lane {}. \
+                     Resume or rescue the old task first.",
+                    predecessor.task_id,
+                    lane_root.display()
+                )))
+            }
+            Ok(status) if !status.is_empty() => {
+                return Err(RunnerError::Refused(format!(
+                    "refusing to re-dispatch {task_id:?}: predecessor {:?}'s lane {} has \
+                     uncommitted changes. Resume or rescue the old task first; nothing was \
+                     closed.",
+                    predecessor.task_id,
+                    lane_root.display()
+                )))
+            }
+            Ok(_) => {}
+        }
+    }
+    let held = mv_state::tasks::lanes_holding_unrescued_output(root, limit).map_err(|error| {
+        if error.timed_out() {
+            timed_out(&error)
+        } else {
+            RunnerError::Refused(format!("checking lane output: {error}"))
+        }
+    })?;
+    if held.iter().any(|held| held == lane) {
+        return Err(RunnerError::Refused(format!(
+            "refusing to re-dispatch {task_id:?}: predecessor {:?}'s lane {lane} holds \
+             unrescued task output. Resume or rescue the old task first; nothing was closed.",
+            predecessor.task_id
+        )));
+    }
+    Ok(())
+}
+
+/// Record an earlier run that never got an outcome as superseded, before its
+/// pane is closed. An append that fails refuses the retry.
+fn record_original_superseded(
+    root: &Path,
+    task_id: &str,
+    predecessor: &mv_state::tasks::SweepTask,
+) -> Result<(), RunnerError> {
+    let status = predecessor
+        .file_status
+        .unwrap_or(mv_state::tasks::TaskStatus::Failed);
+    if mv_state::tasks::record_stranded_closure(
+        root,
+        &predecessor.task_id,
+        status,
+        mv_state::tasks::SUPERSEDED_REDISPATCHED,
+        predecessor.pane.as_deref(),
+    ) {
+        return Ok(());
+    }
+    Err(RunnerError::Refused(format!(
+        "refusing to re-dispatch {task_id:?}: could not record predecessor {:?} superseded; \
+         nothing was closed.",
+        predecessor.task_id
+    )))
+}
+
+/// Close an earlier run's pane and wait until Herdr no longer lists it. The
+/// retry must not start on the strength of the close call alone.
+fn close_original_pane(
+    task_id: &str,
+    original: &str,
+    pane: &str,
+    agents: &mut impl mv_state::tasks::AgentPanes,
+) -> Result<(), RunnerError> {
+    let closed = agents.close(pane);
+    let probes = if closed { PANE_GONE_PROBES } else { 1 };
+    for probe in 0..probes {
+        if probe > 0 {
+            thread::sleep(PANE_GONE_POLL);
+        }
+        if agents.probe_pane(pane) == mv_state::tasks::PaneProbe::Gone {
+            return Ok(());
+        }
+    }
+    let what = if closed {
+        "was closed, but herdr does not confirm it is gone"
+    } else {
+        "could not be closed"
+    };
+    Err(RunnerError::Refused(format!(
+        "refusing to re-dispatch {task_id:?}: predecessor {original:?}'s pane {pane:?} {what}. \
+         Investigate the pane manually before retrying; the new dispatch must not be admitted \
+         alongside a predecessor that may still be live."
+    )))
+}
+
+/// Close the pane of an earlier run that has no agent in it, if it is still
+/// open and still labelled for that run. `false` means it was already gone.
+fn close_dead_original(
+    root: &Path,
+    task_id: &str,
+    original: &mv_state::tasks::SweepTask,
+    pane: &str,
+    agents: &mut impl mv_state::tasks::AgentPanes,
+) -> Result<bool, RunnerError> {
+    match agents.probe_pane(pane) {
+        mv_state::tasks::PaneProbe::Gone => return Ok(false),
+        mv_state::tasks::PaneProbe::Unknown => {
+            return Err(retry_refused(
+                task_id,
+                &format!(
+                    "herdr could not list its panes, so pane {pane} of {} cannot be confirmed \
+                     gone",
+                    original.task_id
+                ),
+            ));
+        }
+        // Every dispatched pane carries its task's label, so without it this
+        // is somebody else's pane under a recycled id.
+        mv_state::tasks::PaneProbe::Open { label } => {
+            if !label_ends_with_task(label.as_deref(), &original.task_id) {
+                return Ok(false);
+            }
+        }
+    }
+    if !original.recorded {
+        refuse_unrescued_lane(root, task_id, original)?;
+    }
+    // The agent may have come up since the first listing.
+    let still_empty = agents
+        .list_checked()
+        .is_some_and(|live| !live.iter().any(|agent| agent.pane_id == pane));
+    if !still_empty {
+        return Err(original_changed(task_id, original));
+    }
+    if !original.recorded {
+        record_original_superseded(root, task_id, original)?;
+    }
+    close_original_pane(task_id, &original.task_id, pane, agents)?;
+    Ok(true)
+}
+
+/// An earlier run's pane no longer looks as it did at the first probe.
+fn original_changed(task_id: &str, original: &mv_state::tasks::SweepTask) -> RunnerError {
+    retry_refused(
+        task_id,
+        &format!(
+            "the pane of {} changed while it was being checked, or could not be read again; \
+             nothing was closed. Dispatch again to re-check it",
+            original.task_id
+        ),
+    )
+}
+
+/// Record an earlier run superseded and close its pane, whose own agent is
+/// idle. Every gate [`supersede_collision_predecessor`] documents runs again
+/// just before the close, and one that no longer holds refuses the retry.
+fn close_idle_original(
+    root: &Path,
+    task_id: &str,
+    predecessor: &mv_state::tasks::SweepTask,
+    live_agent: &mv_state::tasks::LiveAgentStatus,
+    agents: &mut impl mv_state::tasks::AgentPanes,
+) -> Result<(), RunnerError> {
     // Card 20261105-b-bfc75b: pane id + agent name read from one `list`/
     // `list_checked` snapshot is not durable identity across time — a
     // pane id is reusable, and (same role/seat) an agent name is
@@ -7907,49 +9474,16 @@ fn supersede_collision_predecessor(
     // wearing the same name, not a stale read of the one found here.
     let agent_name = live_agent.name.clone().unwrap_or_default();
     let Some(baseline) = agents.confirm_live(&live_agent.pane_id, &agent_name) else {
-        return Ok(());
+        return Err(original_changed(task_id, predecessor));
     };
     if !baseline.ready {
-        return Ok(());
+        return Err(original_changed(task_id, predecessor));
     }
 
-    let lane = mv_state::tasks::lane_task_id(predecessor).to_string();
-    let lane_root = root.join(".multiverse/worktrees").join(&lane);
-    let check_dirty = |lane_root: &Path| -> Result<(), RunnerError> {
-        if !lane_root.is_dir() {
-            return Ok(());
-        }
-        match mv_state::worktrees::uncommitted_changes(lane_root) {
-            None => Err(RunnerError::Refused(format!(
-                "cannot safely re-dispatch over {:?}: could not inspect its lane {}. \
-                 Resume or rescue the old task first.",
-                predecessor.task_id,
-                lane_root.display()
-            ))),
-            Some(status) if !status.is_empty() => Err(RunnerError::Refused(format!(
-                "refusing to re-dispatch {task_id:?}: predecessor {:?}'s lane {} has \
-                 uncommitted changes. Resume or rescue the old task first; nothing was \
-                 closed.",
-                predecessor.task_id,
-                lane_root.display()
-            ))),
-            Some(_) => Ok(()),
-        }
-    };
-    let check_unrescued = || -> Result<(), RunnerError> {
-        let held = mv_state::tasks::lanes_holding_unrescued_output(root)
-            .map_err(|e| RunnerError::Refused(format!("checking lane output: {e}")))?;
-        if held.contains(&lane) {
-            return Err(RunnerError::Refused(format!(
-                "refusing to re-dispatch {task_id:?}: predecessor {:?}'s lane {lane} holds \
-                 unrescued task output. Resume or rescue the old task first; nothing was closed.",
-                predecessor.task_id
-            )));
-        }
-        Ok(())
-    };
-    check_dirty(&lane_root)?;
-    check_unrescued()?;
+    let lane_root = root
+        .join(".multiverse/worktrees")
+        .join(mv_state::tasks::lane_task_id(predecessor));
+    refuse_unrescued_lane(root, task_id, predecessor)?;
 
     // Finding 2: re-verify every gate immediately before the close. This
     // used to run under an explicit `_project_lock` ("the project lock
@@ -7977,13 +9511,12 @@ fn supersede_collision_predecessor(
     // is as narrow as this client can make the window without an atomic
     // close-if-name primitive in Herdr itself; Python has the same
     // residual window (card's own note).
-    check_dirty(&lane_root)?;
-    check_unrescued()?;
+    refuse_unrescued_lane(root, task_id, predecessor)?;
     let Some(confirmed) = agents.confirm_live(&live_agent.pane_id, &agent_name) else {
-        return Ok(());
+        return Err(original_changed(task_id, predecessor));
     };
     if !confirmed.ready {
-        return Ok(());
+        return Err(original_changed(task_id, predecessor));
     }
     if let (Some(base_seq), Some(fresh_seq)) =
         (baseline.state_change_seq, confirmed.state_change_seq)
@@ -7991,7 +9524,7 @@ fn supersede_collision_predecessor(
         if fresh_seq < base_seq {
             // A different session is now answering to the same name in
             // the same pane — not the predecessor we found above.
-            return Ok(());
+            return Err(original_changed(task_id, predecessor));
         }
     }
 
@@ -8009,15 +9542,15 @@ fn supersede_collision_predecessor(
     // not — the last two reads before the close, immediately after the
     // identity/readiness/seq confirmation above.
     let Some(label) = agents.pane_label(&live_agent.pane_id) else {
-        return Ok(());
+        return Err(original_changed(task_id, predecessor));
     };
-    if !mv_state::tasks::label_names_task(Some(label.as_str()), &predecessor.task_id) {
-        return Ok(());
+    if !label_ends_with_task(Some(label.as_str()), &predecessor.task_id) {
+        return Err(original_changed(task_id, predecessor));
     }
     if lane_root.is_dir()
         && !mv_state::tasks::cwd_confirms_lane(confirmed.cwd.as_deref(), &lane_root)
     {
-        return Ok(());
+        return Err(original_changed(task_id, predecessor));
     }
 
     let reason = format!(
@@ -8053,34 +9586,10 @@ fn supersede_collision_predecessor(
             ))
         })?;
     } else {
-        let status = predecessor
-            .file_status
-            .unwrap_or(mv_state::tasks::TaskStatus::Failed);
-        if !mv_state::tasks::record_stranded_closure(
-            root,
-            &predecessor.task_id,
-            status,
-            mv_state::tasks::SUPERSEDED_REDISPATCHED,
-            predecessor.pane.as_deref(),
-        ) {
-            return Err(RunnerError::Refused(format!(
-                "refusing to re-dispatch {task_id:?}: could not record predecessor {:?} \
-                 superseded; nothing was closed.",
-                predecessor.task_id
-            )));
-        }
+        record_original_superseded(root, task_id, predecessor)?;
     }
 
-    if !agents.close(&live_agent.pane_id) {
-        return Err(RunnerError::Refused(format!(
-            "refusing to re-dispatch {task_id:?}: predecessor {:?} was recorded superseded but \
-             its live pane {:?} could not be closed. Investigate the pane manually before \
-             retrying; the new dispatch must not be admitted alongside a predecessor that may \
-             still be live.",
-            predecessor.task_id, live_agent.pane_id
-        )));
-    }
-    Ok(())
+    close_original_pane(task_id, &predecessor.task_id, &live_agent.pane_id, agents)
 }
 
 /// Adoption first verifies the lane's registration, then asks this observer
@@ -8182,7 +9691,7 @@ impl RealDispatchStore {
     /// admitted. Runs even under `--no-reconcile`, matching Python's own
     /// `cli.py:3502-3525`; only the broader reconcile/reclaim pass is
     /// skipped under that flag.
-    fn settle_own_lane(&mut self) -> Result<(), RunnerError> {
+    pub(super) fn settle_own_lane(&mut self) -> Result<(), RunnerError> {
         mv_state::log::check_history(&self.project_root).map_err(|error| {
             RunnerError::Refused(format!("project {:?}: {error}", self.project_name))
         })?;
@@ -8193,20 +9702,27 @@ impl RealDispatchStore {
         }
         self.validate_lane_env()?;
         self.admitted_grant_id = None;
-        match &self.into {
+        match self.into.clone() {
             None => {
-                self.task_id = self.collision_rebind(&self.task_id_base)?;
-                if self.task_id != self.task_id_base
-                    && self.settled_redispatch.as_ref() != Some(&self.task_id)
-                {
-                    let mut agents = mv_state::tasks::HerdrAgents;
-                    supersede_collision_predecessor(
-                        &self.project_root,
-                        &self.task_id,
-                        &self.task_id_base,
-                        &mut agents,
-                    )?;
-                    self.settled_redispatch = Some(self.task_id.clone());
+                if self.tentative_lane && !self.tentative_id_is_ours()? {
+                    self.remove_tentative_lane();
+                }
+                if !self.tentative_lane {
+                    self.task_id = self.collision_rebind(&self.task_id_base)?;
+                }
+                self.settle_retry_originals()?;
+                // A predecessor no log names yet can be another
+                // dispatch's tentative lane, recorded before this one
+                // gets the lock. Ask about it again then.
+                if self.settled_redispatch.as_ref() == Some(&self.task_id) {
+                    let all_recorded = redispatch_predecessor_ids(&self.task_id, self.retry_base())
+                        .iter()
+                        .all(|id| {
+                            routing_log_names_task_checked(&self.project_root, id) != Some(false)
+                        });
+                    if !all_recorded {
+                        self.settled_redispatch = None;
+                    }
                 }
             }
             // `--into`'s own liveness probe. `prepare` (which still has to
@@ -8227,6 +9743,26 @@ impl RealDispatchStore {
             // second time; it still re-verifies every local condition
             // `Worktrees::adopt` checks and fails closed if one changed.
             Some(into) => {
+                // Card `20261205-b-7bc954`: `--into` reuses the adopted
+                // lane's branch, but the *task id* is still a same-day hash
+                // of the goal. A previous failed-to-start of this same
+                // material left leftovers under that id; rebind here so
+                // admission sees the real id. Its agent may have come up
+                // late, so ask before `adopt` below refuses the lane as
+                // merely occupied.
+                self.task_id = self.collision_rebind(&self.task_id_base)?;
+                if self.settled_redispatch.as_ref() != Some(&self.task_id) {
+                    let ids = redispatch_predecessor_ids(&self.task_id, self.retry_base());
+                    if !ids.is_empty() {
+                        let mut agents = mv_state::tasks::HerdrAgents;
+                        probe_retry_originals(
+                            &self.project_root,
+                            &self.task_id,
+                            &ids,
+                            &mut agents,
+                        )?;
+                    }
+                }
                 let worktrees = mv_state::worktrees::Worktrees::new(&self.project_root)
                     .map_err(|e| RunnerError::Refused(format!("worktree: {e}")))?;
                 let mut observer = ReclaimingLaneObserver {
@@ -8234,18 +9770,50 @@ impl RealDispatchStore {
                     config: &self.config,
                 };
                 worktrees
-                    .adopt(into, &mut observer)
+                    .adopt(&into, &mut observer)
                     .map_err(|e| RunnerError::Refused(format!("--into {into:?}: {e}")))?;
-                // Card `20261205-b-7bc954`: `--into` reuses the adopted
-                // lane's branch, but the *task id* is still a same-day hash
-                // of the goal. A previous failed-to-start of this same
-                // material left leftovers under that id; rebind here so
-                // admission sees the real id. Do not supersede: those
-                // leftovers are not a live predecessor pane to close.
-                self.task_id = self.collision_rebind(&self.task_id_base)?;
+                // Whatever pane the earlier attempt still has is closed only
+                // once the lane is known to be this dispatch's to take.
+                self.settle_retry_originals()?;
             }
         }
         Ok(())
+    }
+
+    /// The base id this dispatch's `-N` suffix was added to. A queue ticket
+    /// got its suffix when it was queued, so its own id is all it has.
+    fn retry_base(&self) -> &str {
+        match &self.queued_task {
+            Some(ticket) => queued_retry_base(ticket),
+            None => &self.task_id_base,
+        }
+    }
+
+    /// [`supersede_collision_predecessor`] for this dispatch's task id, once
+    /// per id, keeping the [`RetryRecord`] for the dispatch line. Asks Herdr
+    /// nothing when the id is not a retry's.
+    fn settle_retry_originals(&mut self) -> Result<(), RunnerError> {
+        if self.settled_redispatch.as_ref() == Some(&self.task_id) {
+            return Ok(());
+        }
+        self.retry = supersede_collision_predecessor(
+            &self.project_root,
+            &self.task_id,
+            self.retry_base(),
+            &mut mv_state::tasks::HerdrAgents,
+        )?;
+        self.settled_redispatch = self.retry.is_some().then(|| self.task_id.clone());
+        Ok(())
+    }
+
+    /// Say on stderr why this dispatch is a retry, once it is on record.
+    fn announce_retry(&self) {
+        if let Some(retry) = &self.retry {
+            eprintln!(
+                "dispatch: {} is a retry of {}: {}",
+                self.task_id, retry.of, retry.reason
+            );
+        }
     }
 }
 
@@ -8253,10 +9821,13 @@ impl DispatchStore for RealDispatchStore {
     type Guard = StoreGuard;
 
     fn lock_fleet(&mut self) -> Result<StoreGuard, RunnerError> {
-        let path = self.config_dir.join(FLEET_LOCK_FILENAME);
-        let guard = mv_core::lock::acquire(&path, "fleet", mv_core::lock::LOCK_ACQUIRE_TIMEOUT)
+        let guard = acquire_fleet_lock(&self.config_dir, "admission")
             .map_err(|e| RunnerError::Refused(format!("fleet lock: {e}")))?;
         Ok(StoreGuard::Fleet(guard))
+    }
+
+    fn enter_fleet_phase(&mut self, phase: &'static str) {
+        mv_core::lock::enter_hold_phase(&self.config_dir.join(FLEET_LOCK_FILENAME), phase);
     }
 
     fn lock_project(&mut self) -> Result<StoreGuard, RunnerError> {
@@ -8283,6 +9854,7 @@ impl DispatchStore for RealDispatchStore {
         }
         {
             let _fleet = self.lock_fleet()?;
+            self.enter_fleet_phase("settle");
             self.settle_own_lane()?;
         }
         let mut agents = mv_state::tasks::HerdrAgents;
@@ -8328,7 +9900,11 @@ impl DispatchStore for RealDispatchStore {
         // here sleeps on `dispatch.lock` and can succeed with a roster that
         // omits a pane another drain just created.
         let listing = live_agent_listing_fresh();
+        self.admission_listing = listing.as_ref().ok().cloned();
         let live_statuses = listing.as_ref().ok().and_then(checked_agent_statuses);
+        // This listing was asked for, so a failed one is unknown, not plan
+        // time's "never asked": every unrecorded lane keeps its place.
+        let lane_listing = LaneListing::asked(live_statuses.as_ref());
         let grant_state = match mv_state::grant_store::load(&self.config_dir) {
             Ok(state) => state,
             Err(err) => {
@@ -8351,14 +9927,10 @@ impl DispatchStore for RealDispatchStore {
         let mut capacity = engine_dispatch::FleetCapacityInputs {
             max_concurrent: self.config.max_concurrent,
             fleet_open: 0,
-            project_open: live_project_open(
-                &self.project_root,
-                &self.config,
-                live_statuses.as_ref(),
-            )
-            .map_err(|error| {
-                RunnerError::Refused(format!("project {:?}: {error}", self.project_name))
-            })?,
+            project_open: live_project_open(&self.project_root, &self.config, lane_listing)
+                .map_err(|error| {
+                    RunnerError::Refused(format!("project {:?}: {error}", self.project_name))
+                })?,
             project_min_slots: project.min_slots,
             project_max_slots: project.max_slots,
             other_floor_gaps: Vec::new(),
@@ -8387,7 +9959,7 @@ impl DispatchStore for RealDispatchStore {
             Some(max_lanes) => {
                 capacity = engine_dispatch::own_queue_capacity_inputs(
                     &capacity,
-                    project_worker_lanes(&self.project_root)
+                    project_worker_lanes(&self.project_root, &self.config, lane_listing)
                         .map_err(|error| RunnerError::Refused(error.to_string()))?,
                     max_lanes,
                 );
@@ -8483,9 +10055,11 @@ impl DispatchStore for RealDispatchStore {
         // against its own lanes on this seat, binds once it is full.
         if let Some(project_cap) = placement.seat_caps.get(&self.account.name).copied() {
             let project_lanes = project_seat_lanes(
+                &self.project_root,
                 &self.config,
                 &mv_state::tasks::sweep_tasks_checked(&self.project_root)
                     .map_err(|error| RunnerError::Refused(error.to_string()))?,
+                lane_listing,
             )
             .get(&self.account.name)
             .copied()
@@ -8563,6 +10137,7 @@ impl DispatchStore for RealDispatchStore {
                     )));
                 }
             }
+            self.admission_seat_draining = skip.cause == selector::Cause::Draining;
             return Err(RunnerError::Refused(format!(
                 "seat {:?} cannot be admitted: {}",
                 self.account.name, skip.reason
@@ -8586,15 +10161,54 @@ impl DispatchStore for RealDispatchStore {
         self.lane_env_snapshot.as_ref().map(LaneEnvSnapshot::path)
     }
 
+    fn reader_sandbox(&self) -> Option<&Path> {
+        self.config
+            .placement(&self.project_name)
+            .reader_sandbox
+            .then_some(Path::new(runner::SANDBOX_EXEC_PATH))
+    }
+
     fn release_lane_env(&mut self) {
         self.lane_env_snapshot = None;
     }
 
+    /// Not for `--into`: it creates no worktree, and its files would sit in
+    /// a lane other dispatches may adopt meanwhile. Nor when admission is
+    /// already known to refuse, for a reason it then reports itself.
+    fn begin_tentative_lane(&mut self) -> bool {
+        self.tentative_lane = self.into.is_none()
+            && mv_state::log::check_history(&self.project_root).is_ok()
+            && mv_state::halt::project_halt_refusal(&self.config_dir, &self.project_name).is_none()
+            && self
+                .lane_env_file
+                .as_deref()
+                .is_none_or(|path| validate_lane_env_file(path).is_ok());
+        self.tentative_lane
+    }
+
+    fn lane_prepared(&mut self, launch: &PreparedLaunch) -> Result<(), RunnerError> {
+        self.claim_task_files(launch)
+    }
+
+    fn tentative_lane_trusted(&mut self, trust: runner::TentativeTrust) {
+        self.tentative_trust = Some(trust);
+    }
+
+    fn tentative_lane_stands(&mut self) -> bool {
+        self.tentative_lane
+    }
+
+    fn discard_tentative_lane(&mut self) {
+        self.remove_tentative_lane();
+    }
+
     /// Allocate/verify the lane (a fresh worktree for a writer, the shared
     /// checkout for a reader), mint the agent name, and render the brief —
-    /// everything [`PreparedLaunch`] carries. Runs under both locks.
+    /// everything [`PreparedLaunch`] carries. Runs under the project lock,
+    /// and before the fleet lock when [`Self::tentative_lane`] is set.
     fn prepare(&mut self) -> Result<PreparedLaunch, RunnerError> {
         self.unrecorded_scaffold.clear();
+        self.claimed_task_files = None;
         self.snapshot_lane_env()?;
         self.isolated = self.write_scope != "none";
         let cwd = if self.isolated {
@@ -8743,6 +10357,8 @@ impl DispatchStore for RealDispatchStore {
         // pointed elsewhere. Both are already fully resolved, absolute paths
         // this process itself read (`RealEngine::resolve`'s `load_config`
         // and `config_state_dir_from_env`), never a default invented here.
+        // Export the plugin directory names too, on both launch routes,
+        // from these same resolved paths rather than inherited pane values.
         let environment = vec![
             (
                 self.account.config_dir_var.clone(),
@@ -8754,6 +10370,19 @@ impl DispatchStore for RealDispatchStore {
             ),
             (
                 "MULTIVERSE_STATE_DIR".to_string(),
+                self.config_dir.display().to_string(),
+            ),
+            (
+                "HERDR_PLUGIN_CONFIG_DIR".to_string(),
+                self.config
+                    .source_path
+                    .parent()
+                    .unwrap()
+                    .display()
+                    .to_string(),
+            ),
+            (
+                "HERDR_PLUGIN_STATE_DIR".to_string(),
                 self.config_dir.display().to_string(),
             ),
         ];
@@ -8821,6 +10450,14 @@ impl DispatchStore for RealDispatchStore {
                 &self.project_root,
             ));
         }
+        // Task 20261225-builder-ee8c65: critics and scouts run read-only
+        // commands without a prompt, and are denied the forms of them that
+        // write. Empty for every other role and vendor.
+        native_args.extend(mv_engine::trust::read_only_launch_args(
+            &self.account.kind,
+            self.role,
+            &self.project_root,
+        ));
         let short = self
             .config
             .projects
@@ -8914,32 +10551,11 @@ impl DispatchStore for RealDispatchStore {
     /// `branch=`) used to be dropped entirely, so `--title` never reached
     /// the log or the board.
     fn record_dispatch(&mut self, launch: &PreparedLaunch) -> Result<(), RunnerError> {
-        // Card 20261219-b-888291: `write_brief` has just created the task
-        // directory, fresh; the cited copies the brief lists land in it
-        // before anything is logged or any agent exists.
-        let relative_task = PathBuf::from(".multiverse/tasks").join(&launch.task_id);
-        self.unrecorded_scaffold.insert(
-            relative_task.join("brief.md"),
-            launch.brief.as_bytes().to_vec(),
-        );
-        let task_dir = launch.cwd.join(&relative_task);
+        // Card 20261219-b-888291: the cited copies the brief lists are in
+        // the task directory before anything is logged or any agent exists.
+        self.claim_task_files(launch)?;
+        let task_dir = launch.cwd.join(".multiverse/tasks").join(&launch.task_id);
         let launch_id = mv_state::tasks::read_launch_id(&task_dir);
-        if let Some(id) = &launch_id {
-            self.unrecorded_scaffold.insert(
-                relative_task.join(mv_state::tasks::LAUNCH_ID_FILE),
-                id.as_bytes().to_vec(),
-            );
-        }
-        write_cited_copies(&task_dir, &self.cited)
-            .map_err(|e| RunnerError::Refused(format!("cited task results: {e}")))?;
-        for entry in &self.cited {
-            if let CitedOutcome::Copied { bytes, .. } = &entry.outcome {
-                self.unrecorded_scaffold.insert(
-                    relative_task.join("cited").join(entry.copy_name()),
-                    bytes.clone(),
-                );
-            }
-        }
         let when = mv_core::time::now_stamp();
         let mut line = format!(
             "{when}\tevent=dispatch\ttask={task}\tproject={project}\trole={role}\taccount={account}\t\
@@ -8965,6 +10581,13 @@ impl DispatchStore for RealDispatchStore {
         }
         if let Some(id) = &launch_id {
             line.push_str(&format!("\tlaunch_id={id}"));
+        }
+        if let Some(retry) = &self.retry {
+            line.push_str(&format!(
+                "\tretry_of={}\tretry_reason={}",
+                retry.of,
+                json_quote(&retry.reason)
+            ));
         }
         if let Some(grant_id) = self.admitted_grant_id.clone() {
             // Re-verify fleet halt right before consuming the reservation so a
@@ -9016,9 +10639,12 @@ impl DispatchStore for RealDispatchStore {
             })
             .map_err(|err| RunnerError::Refused(format!("grant consumption: {err}")))?;
             self.admitted_grant_id = None;
+            self.announce_retry();
             return Ok(());
         }
-        self.append_routing(&line)
+        self.append_routing(&line)?;
+        self.announce_retry();
+        Ok(())
     }
 
     fn check_halt_before_pane_creation(&mut self) -> Result<(), RunnerError> {
@@ -9044,6 +10670,16 @@ impl DispatchStore for RealDispatchStore {
         };
         engine_dispatch::check_halt_before_pane_creation(&halt, self.force)
             .map_err(|e| RunnerError::Refused(e.to_string()))
+    }
+
+    /// Council only: its seats' panes all open before the first agent
+    /// starts, so the check above cannot see a project halt set in between
+    /// (card `20261225-b-639769`). The fleet halt stays exempt, as above.
+    fn check_halt_before_launch(&mut self) -> Result<(), RunnerError> {
+        if self.role != Role::Council {
+            return Ok(());
+        }
+        self.check_halt_before_pane_creation()
     }
 
     /// `event=pane` — the durable record `DispatchStore::record_pane`'s own
@@ -9123,7 +10759,6 @@ impl DispatchStore for RealDispatchStore {
         pane_text: &str,
         now: time::OffsetDateTime,
     ) -> Result<bool, RunnerError> {
-        let _ = launch;
         breaker::trip(
             &self.config_dir,
             &self.account.pool,
@@ -9136,6 +10771,7 @@ impl DispatchStore for RealDispatchStore {
                 evidence_path: None,
                 pane_text: Some(pane_text),
                 project_root: Some(&self.project_root),
+                task_id: Some(&launch.task_id),
                 manual: false,
                 reset_at: verdict.reset_at,
             },
@@ -9160,10 +10796,16 @@ impl DispatchStore for RealDispatchStore {
         let Some(command) = self.lane_setup.clone().filter(|c| !c.trim().is_empty()) else {
             return Ok(());
         };
-        let run = run_lane_setup(&command, &launch.cwd, LANE_SETUP_TIMEOUT).map_err(|e| {
-            self.lane_setup_failed = true;
-            RunnerError::Refused(format!("lane_setup: {e}"))
-        })?;
+        let run = match run_lane_setup(&command, &launch.cwd, LANE_SETUP_TIMEOUT) {
+            Ok(run) => run,
+            Err(_) if self.signal_hold.as_ref().is_some_and(SignalHold::is_set) => {
+                return Err(RunnerError::Interrupted)
+            }
+            Err(e) => {
+                self.lane_setup_failed = true;
+                return Err(RunnerError::Refused(format!("lane_setup: {e}")));
+            }
+        };
         let mut log = redact_text(&String::from_utf8_lossy(&run.stdout)).into_bytes();
         log.push(b'\n');
         log.extend_from_slice(redact_text(&String::from_utf8_lossy(&run.stderr)).as_bytes());
@@ -9205,8 +10847,38 @@ impl DispatchStore for RealDispatchStore {
         Ok(())
     }
 
+    fn hold_interrupts(&mut self) -> runner::Interrupt {
+        match SignalHold::acquire() {
+            Ok(hold) => {
+                let interrupt = hold.interrupt();
+                self.signal_hold = Some(hold);
+                interrupt
+            }
+            Err(error) => {
+                self.warn(&format!(
+                    "an interrupted dispatch will not clean up: {error}"
+                ));
+                runner::Interrupt::default()
+            }
+        }
+    }
+
+    fn release_interrupts(&mut self) {
+        self.signal_hold = None;
+    }
+
+    /// Not `eprintln!`, which panics when stderr is gone. After the SIGHUP
+    /// of a closed terminal it is, and cleanup still has work to do.
     fn warn(&mut self, message: &str) {
-        eprintln!("warning: {message}");
+        let _ = writeln!(std::io::stderr(), "warning: {message}");
+    }
+
+    fn start_screen_wait(&self) -> Duration {
+        Duration::from_secs(self.config.start_screen_wait_seconds.into())
+    }
+
+    fn note(&mut self, message: &str) {
+        eprintln!("{message}");
     }
 }
 
@@ -9229,11 +10901,12 @@ struct LaneSetupRun {
 /// waited for once [`LANE_SETUP_DRAIN_GRACE`] is spent.
 ///
 /// That group is not the terminal's foreground group, so a Ctrl-C reaches
-/// only this process. A SIGINT or SIGTERM that arrives while the command runs
-/// is passed on to the group, and then ends this process as it would have
-/// without a handler; see [`LaneSetupSignals`].
+/// only this process. A signal that arrives while the command runs is passed
+/// on to the group and ends it; the run is then an `Interrupted` error, and
+/// the signal ends this process once the dispatch has cleaned up and drops
+/// the last [`SignalHold`].
 fn run_lane_setup(command: &str, cwd: &Path, timeout: Duration) -> std::io::Result<LaneSetupRun> {
-    let signals = LaneSetupSignals::install()?;
+    let signals = SignalHold::acquire()?;
     let mut child = std::process::Command::new("sh")
         .arg("-c")
         .arg(command)
@@ -9256,9 +10929,9 @@ fn run_lane_setup(command: &str, cwd: &Path, timeout: Duration) -> std::io::Resu
                 return Err(e);
             }
         }
-        if let Some(signal) = signals.flags.take() {
+        if let Some(signal) = signals.pending() {
             terminate_lane_setup(&mut child, signal);
-            die_by_signal(signal);
+            return Err(std::io::ErrorKind::Interrupted.into());
         }
         if start.elapsed() >= timeout {
             terminate_lane_setup(&mut child, Signal::TERM);
@@ -9276,55 +10949,121 @@ fn run_lane_setup(command: &str, cwd: &Path, timeout: Duration) -> std::io::Resu
     })
 }
 
-/// Holds SIGINT and SIGTERM as flags while a `lane_setup` command runs, and
-/// gives both their default action back when dropped.
+/// Keeps SIGHUP, SIGINT and SIGTERM from ending this process while it is
+/// held, following the flag pattern of `heavy`'s `SignalFlags`. When the last
+/// hold is dropped, the signals get their default action back, and one that
+/// arrived meanwhile ends the process as it would have without a handler.
 ///
-/// Dropping [`SignalFlags`] is not enough for that: `signal-hook` keeps its
-/// handler installed after the last action is unregistered, which leaves the
-/// signal ignored. One pair of default-action handlers therefore stays
-/// registered for the life of the process, switched off only during a run.
-/// It is shared, not per run, because a queue drain starts several lanes from
-/// one process and a leftover handler would end the next run at once.
-struct LaneSetupSignals {
-    flags: SignalFlags,
-    default_action: Arc<AtomicBool>,
+/// Holds are counted per process, because they overlap: `lane_setup` runs
+/// inside its dispatch's hold, a council reserves several seats before it
+/// prompts the first, and a queue drain starts several tickets at once. A
+/// signal stays pending for all of them, so each cleans up its own pane
+/// before the last one lets the process end.
+struct SignalHold {
+    pending: Arc<AtomicUsize>,
 }
 
-impl LaneSetupSignals {
-    fn install() -> std::io::Result<Self> {
-        let default_action = Self::default_action()?;
-        let flags = SignalFlags::install()?;
-        default_action.store(false, Ordering::SeqCst);
+/// The handlers behind every [`SignalHold`], registered on first use and for
+/// the life of the process: `signal-hook` leaves a signal ignored once its
+/// handlers are unregistered, so the default action has to be a handler too,
+/// switched off while anything holds.
+struct HeldSignals {
+    holds: usize,
+    default_action: Arc<AtomicBool>,
+    /// The number of the last signal that arrived during a hold, or 0.
+    pending: Arc<AtomicUsize>,
+}
+
+static HELD_SIGNALS: Mutex<Option<HeldSignals>> = Mutex::new(None);
+
+impl HeldSignals {
+    fn register() -> std::io::Result<Self> {
+        let default_action = Arc::new(AtomicBool::new(true));
+        let pending = Arc::new(AtomicUsize::new(0));
+        for signal in [SIGHUP, SIGINT, SIGTERM] {
+            if starts_ignored(signal) {
+                continue;
+            }
+            // In this order: a signal that takes its default action ends the
+            // process before it could be marked pending.
+            signal_hook::flag::register_conditional_default(signal, Arc::clone(&default_action))?;
+            signal_hook::flag::register_usize(signal, Arc::clone(&pending), signal as usize)?;
+        }
         Ok(Self {
-            flags,
+            holds: 0,
             default_action,
+            pending,
+        })
+    }
+}
+
+/// Whether this process was started with `signal` ignored, as `nohup` does
+/// with SIGHUP and a shell without job control does with SIGINT for a
+/// background command. Such a signal must stay ignored, and a handler would
+/// end that. Reading the disposition needs `unsafe`, which this workspace
+/// forbids, so ask a child: it inherits an ignored signal and survives
+/// sending itself one.
+fn starts_ignored(signal: i32) -> bool {
+    std::process::Command::new("/bin/sh")
+        .args(["-c", &format!("kill -{signal} $$")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+impl SignalHold {
+    fn acquire() -> std::io::Result<Self> {
+        let mut held = HELD_SIGNALS.lock().unwrap_or_else(PoisonError::into_inner);
+        if held.is_none() {
+            *held = Some(HeldSignals::register()?);
+        }
+        let signals = held.as_mut().expect("registered above");
+        signals.holds += 1;
+        signals.default_action.store(false, Ordering::SeqCst);
+        Ok(Self {
+            pending: Arc::clone(&signals.pending),
         })
     }
 
-    /// The switch for the default-action handlers, registered on first use.
-    fn default_action() -> std::io::Result<Arc<AtomicBool>> {
-        static DEFAULT_ACTION: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
-        let mut registered = DEFAULT_ACTION
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(enabled) = registered.as_ref() {
-            return Ok(Arc::clone(enabled));
-        }
-        let enabled = Arc::new(AtomicBool::new(true));
-        for signal in [SIGINT, SIGTERM] {
-            signal_hook::flag::register_conditional_default(signal, Arc::clone(&enabled))?;
-        }
-        *registered = Some(Arc::clone(&enabled));
-        Ok(enabled)
+    fn interrupt(&self) -> runner::Interrupt {
+        runner::Interrupt::new(Arc::clone(&self.pending))
+    }
+
+    fn is_set(&self) -> bool {
+        self.pending().is_some()
+    }
+
+    /// The signal that arrived, if any. It stays pending.
+    fn pending(&self) -> Option<Signal> {
+        pending_signal(&self.pending)
     }
 }
 
-impl Drop for LaneSetupSignals {
-    /// The default action comes back before the last look at the flags, so a
-    /// signal that arrived as the command ended still ends this process.
+fn pending_signal(pending: &AtomicUsize) -> Option<Signal> {
+    match i32::try_from(pending.load(Ordering::SeqCst)) {
+        Ok(SIGHUP) => Some(Signal::HUP),
+        Ok(SIGINT) => Some(Signal::INT),
+        Ok(SIGTERM) => Some(Signal::TERM),
+        _ => None,
+    }
+}
+
+impl Drop for SignalHold {
+    /// The default action comes back before the last look at `pending`, so a
+    /// signal that arrives in between still ends this process.
     fn drop(&mut self) {
-        self.default_action.store(true, Ordering::SeqCst);
-        if let Some(signal) = self.flags.take() {
+        let mut held = HELD_SIGNALS.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(signals) = held.as_mut() else {
+            return;
+        };
+        signals.holds -= 1;
+        if signals.holds > 0 {
+            return;
+        }
+        signals.default_action.store(true, Ordering::SeqCst);
+        if let Some(signal) = pending_signal(&signals.pending) {
             die_by_signal(signal);
         }
     }
@@ -9553,7 +11292,7 @@ mod tests {
         assert!(message.contains("demo"), "{message}");
         assert!(message.contains("routing history unreadable"), "{message}");
         assert!(live_project_open(root.path(), &config, None).is_err());
-        assert!(project_worker_lanes(root.path()).is_err());
+        assert!(project_worker_lanes(root.path(), &config, None).is_err());
         assert!(fleet_worker_occupancy(&config, None).is_err());
     }
 
@@ -9819,6 +11558,7 @@ mod tests {
         assert_eq!(request.wait_for_seat_seconds, Some(12.5));
         assert!(request.wait);
         assert!(!request.dry_run);
+        assert!(!request.covers_card);
     }
 
     #[test]
@@ -10000,6 +11740,7 @@ mod tests {
             no_reconcile: false,
             config_override: None,
             no_queue: false,
+            covers_card: false,
         };
         for role in ["Scout", "Seer", "Archivist", "Critic"] {
             assert_eq!(check_read_only_flags(&request, role, "none").unwrap(), None);
@@ -10074,23 +11815,53 @@ mod tests {
     }
 
     #[test]
-    fn item_id_candidates_only_matches_a_goal_that_is_exactly_one_id() {
+    fn item_id_candidates_finds_ids_embedded_in_title_or_goal() {
         assert_eq!(
             item_id_candidates("20261105-b-1cb911"),
             vec!["20261105-b-1cb911".to_string()]
         );
-        // A single trailing newline is tolerated, same as Python's `$`.
         assert_eq!(
             item_id_candidates("20261105-b-1cb911\n"),
             vec!["20261105-b-1cb911".to_string()]
         );
-        // Embedded in prose — the common case for a real dispatch goal —
-        // never matches: Python's regex has no `re.MULTILINE`, so `^`/`$`
-        // anchor the whole string, not a line within it.
-        assert!(item_id_candidates("Card 20261105-b-1cb911 — fix the gap").is_empty());
-        assert!(item_id_candidates("20261105-b-1cb911\nmore text").is_empty());
+        assert_eq!(
+            item_id_candidates("Card 20261105-b-1cb911 — fix the gap"),
+            vec!["20261105-b-1cb911".to_string()]
+        );
+        assert_eq!(
+            item_id_candidates("20261105-b-1cb911\nmore text"),
+            vec!["20261105-b-1cb911".to_string()]
+        );
+        assert_eq!(
+            item_id_candidates("see 20261105-b-1cb911 and 20261106-b-abcdef"),
+            vec![
+                "20261105-b-1cb911".to_string(),
+                "20261106-b-abcdef".to_string()
+            ]
+        );
         assert!(item_id_candidates("20261105-b-zzzzzz").is_empty());
         assert!(item_id_candidates("").is_empty());
+        assert!(item_id_candidates("120261105-b-1cb911").is_empty());
+        assert!(item_id_candidates("20261105-b-1cb9110").is_empty());
+    }
+
+    #[test]
+    fn text_covers_card_matches_a_standalone_token() {
+        assert!(text_covers_card("covers-card"));
+        assert!(text_covers_card("--covers-card"));
+        assert!(text_covers_card(
+            "Card 20261105-b-1cb911 covers-card: ship it"
+        ));
+        assert!(!text_covers_card(""));
+        assert!(!text_covers_card("this card covers card work"));
+        assert!(!text_covers_card("uncovers-cardinal"));
+    }
+
+    #[test]
+    fn request_from_captures_covers_card() {
+        let args = matches(&["dispatch", "proj", "task", "--covers-card"]);
+        let request = request_from(&args);
+        assert!(request.covers_card);
     }
 
     #[test]
@@ -10099,8 +11870,14 @@ mod tests {
         let root = dir.path().canonicalize().unwrap();
         let log = root.join(".multiverse/routing.log");
         std::fs::create_dir_all(&log).unwrap();
-        let (linked, failures) =
-            record_dispatch_backlog_links(&root, "20261221-b-aaaaaa", "20261221-builder-bbbbbb");
+        let (linked, failures) = record_dispatch_backlog_links(
+            &root,
+            Role::Builder,
+            "20261221-b-aaaaaa",
+            None,
+            "20261221-builder-bbbbbb",
+            false,
+        );
         assert!(linked.is_empty());
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0].0, "20261221-b-aaaaaa");
@@ -10118,8 +11895,11 @@ mod tests {
         let mut warnings = Vec::new();
         record_drained_backlog_links(
             &root,
+            Role::Builder,
             "20261221-b-aaaaaa",
+            None,
             "20261221-builder-bbbbbb",
+            false,
             |warning| warnings.push(warning.to_owned()),
         );
         assert_eq!(warnings.len(), 1, "{warnings:?}");
@@ -10153,15 +11933,120 @@ mod tests {
             None,
         )
         .unwrap();
-        record_drained_backlog_links(&root, &item.item, "20261221-builder-bbbbbb", |warning| {
-            panic!("unexpected warning: {warning}")
-        });
+        record_drained_backlog_links(
+            &root,
+            Role::Builder,
+            &item.item,
+            None,
+            "20261221-builder-bbbbbb",
+            false,
+            |warning| panic!("unexpected warning: {warning}"),
+        );
         let items = mv_state::backlog::read_items_checked(&root, false).unwrap();
         assert_eq!(items[0].task_id, "20261221-builder-bbbbbb");
     }
 
+    fn critic_dispatch_preserves_covering_writer_link(drained: bool) {
+        let dir = mv_core::test_support::private_tempdir();
+        let root = dir.path().canonicalize().unwrap();
+        let writer = "20261226-builder-aaaaaa";
+        let critic = "20261226-critic-bbbbbb";
+        let branch = format!("multiverse/{writer}");
+        git(&root, &["init", "-q", "-b", "main"]);
+        git(&root, &["config", "user.email", "test@example.invalid"]);
+        git(&root, &["config", "user.name", "Test"]);
+        git(&root, &["commit", "-q", "--allow-empty", "-m", "seed"]);
+        git(
+            &root,
+            &[
+                "update-ref",
+                &format!("refs/multiverse/base/{writer}"),
+                "HEAD",
+            ],
+        );
+        git(&root, &["checkout", "-q", "-b", &branch]);
+        std::fs::write(root.join("work.txt"), "work\n").unwrap();
+        git(&root, &["add", "work.txt"]);
+        git(&root, &["commit", "-q", "-m", "work"]);
+        git(&root, &["checkout", "-q", "main"]);
+        std::fs::create_dir_all(root.join(".multiverse")).unwrap();
+        std::fs::write(
+            root.join(".multiverse/routing.log"),
+            format!(
+                "2026-12-26T00:00:00+00:00\tevent=dispatch\ttask={writer}\tbranch={branch}\trole=builder\n\
+                 2026-12-26T00:01:00+00:00\tevent=dispatch\ttask={critic}\tbranch=main\trole=critic\n\
+                 2026-12-26T00:02:00+00:00\tevent=result\ttask={critic}\tstatus=done\tstate=done\n\
+                 2026-12-26T00:03:00+00:00\tevent=result\ttask={writer}\tstatus=done\tstate=done\n"
+            ),
+        )
+        .unwrap();
+        let item = mv_state::backlog::add(
+            &root,
+            "ship the fix",
+            "example",
+            "",
+            None,
+            None,
+            None,
+            "P2",
+            None,
+        )
+        .unwrap();
+        let link = |role, goal: &str, task, covers_card| {
+            if drained {
+                record_drained_backlog_links(
+                    &root,
+                    role,
+                    goal,
+                    None,
+                    task,
+                    covers_card,
+                    |warning| panic!("unexpected warning: {warning}"),
+                );
+            } else {
+                let (_, failures) =
+                    record_dispatch_backlog_links(&root, role, goal, None, task, covers_card);
+                assert!(failures.is_empty(), "{failures:?}");
+            }
+        };
+        link(Role::Builder, &item.item, writer, true);
+        link(
+            Role::Critic,
+            &format!("Review work for {}", item.item),
+            critic,
+            false,
+        );
+        let items = mv_state::backlog::read_items_checked(&root, false).unwrap();
+        assert_eq!(items[0].task_id, writer);
+        assert!(items[0].covers_card);
+
+        git(&root, &["merge", "-q", "--ff-only", &branch]);
+        let tasks = mv_state::tasks::sweep_tasks(&root);
+        let closed = mv_state::tasks::close_merged_backlog_links(&root, &tasks, true);
+        assert_eq!(
+            closed.len(),
+            1,
+            "the Builder's landing must still close its card"
+        );
+        assert_eq!(closed[0].0, item.item);
+        assert!(closed[0].2);
+        let items = mv_state::backlog::read_items_checked(&root, false).unwrap();
+        assert_eq!(items[0].state, "done");
+        assert_eq!(items[0].evidence, closed[0].1);
+    }
+
     #[test]
-    fn record_dispatch_backlog_links_only_links_a_goal_that_is_exactly_a_known_id() {
+    fn live_critic_dispatch_preserves_covering_writer_link_through_merge() {
+        critic_dispatch_preserves_covering_writer_link(false);
+    }
+
+    #[test]
+    fn drained_critic_dispatch_preserves_covering_writer_link_through_merge() {
+        critic_dispatch_preserves_covering_writer_link(true);
+    }
+
+    #[test]
+    fn record_dispatch_backlog_links_links_an_id_embedded_in_title_or_goal() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join(".multiverse")).unwrap();
         let item = mv_state::backlog::add(
@@ -10177,22 +12062,79 @@ mod tests {
         )
         .unwrap();
 
-        let (linked, failures) =
-            record_dispatch_backlog_links(dir.path(), &item.item, "20261102-fixer-abc123");
+        let (linked, failures) = record_dispatch_backlog_links(
+            dir.path(),
+            Role::Builder,
+            &item.item,
+            None,
+            "20261102-fixer-abc123",
+            false,
+        );
+        assert_eq!(linked, vec![item.item.clone()]);
+        assert!(failures.is_empty());
+        let items = mv_state::backlog::read_items_checked(dir.path(), false).unwrap();
+        assert_eq!(items[0].task_id, "20261102-fixer-abc123");
+        assert!(!items[0].covers_card);
+
+        let goal = format!("see {} for context", item.item);
+        let (linked, failures) = record_dispatch_backlog_links(
+            dir.path(),
+            Role::Builder,
+            &goal,
+            None,
+            "20261102-fixer-def456",
+            false,
+        );
         assert_eq!(linked, vec![item.item.clone()]);
         assert!(failures.is_empty());
 
-        // Mentioned inside prose, the same id links nothing — ported quirk.
-        let goal = format!("see {} for context", item.item);
-        let (linked, failures) =
-            record_dispatch_backlog_links(dir.path(), &goal, "20261102-fixer-def456");
-        assert!(linked.is_empty());
+        let title = format!("Card {} step b", item.item);
+        let (linked, failures) = record_dispatch_backlog_links(
+            dir.path(),
+            Role::Builder,
+            "implement the remaining slice",
+            Some(&title),
+            "20261102-fixer-title1",
+            false,
+        );
+        assert_eq!(linked, vec![item.item.clone()]);
         assert!(failures.is_empty());
 
-        // Id-shaped but naming nothing in this project's backlog: no-op,
-        // not a failure.
-        let (linked, failures) =
-            record_dispatch_backlog_links(dir.path(), "20261102-b-ffffff", "20261102-fixer-ghijkl");
+        let (linked, failures) = record_dispatch_backlog_links(
+            dir.path(),
+            Role::Builder,
+            &goal,
+            None,
+            "20261102-fixer-cover1",
+            true,
+        );
+        assert_eq!(linked, vec![item.item.clone()]);
+        assert!(failures.is_empty());
+        let items = mv_state::backlog::read_items_checked(dir.path(), false).unwrap();
+        assert!(items[0].covers_card);
+
+        let marked = format!("{} covers-card: ship the rest", item.item);
+        let (linked, failures) = record_dispatch_backlog_links(
+            dir.path(),
+            Role::Builder,
+            &marked,
+            None,
+            "20261102-fixer-cover2",
+            false,
+        );
+        assert_eq!(linked, vec![item.item.clone()]);
+        assert!(failures.is_empty());
+        let items = mv_state::backlog::read_items_checked(dir.path(), false).unwrap();
+        assert!(items[0].covers_card);
+
+        let (linked, failures) = record_dispatch_backlog_links(
+            dir.path(),
+            Role::Builder,
+            "20261102-b-ffffff",
+            None,
+            "20261102-fixer-ghijkl",
+            false,
+        );
         assert!(linked.is_empty());
         assert!(failures.is_empty());
     }
@@ -10251,7 +12193,16 @@ mod tests {
         let base = format!("refs/multiverse/base/{task}");
         git(&root, &["branch", &branch]);
         git(&root, &["update-ref", &base, "HEAD"]);
-        let discard = || discard_unrecorded_leftovers(&fake, &root, task, None, &BTreeMap::new());
+        let discard = || {
+            discard_unrecorded_leftovers(
+                &fake,
+                &root,
+                task,
+                None,
+                &BTreeMap::new(),
+                PaneListing::Required,
+            )
+        };
         for pattern in [
             "rev-parse --show-toplevel",
             "show-ref *",
@@ -11380,6 +13331,40 @@ review_scope = "repo"
             .exists());
     }
 
+    /// Card `20261226-b-60cb37`: the project's switch, and nothing else,
+    /// makes a real dispatch ask for the sandbox. The preview of a reader
+    /// the runner would refuse (Codex, on any host) is not READY.
+    #[test]
+    fn reader_sandbox_switch_reaches_the_runner_and_the_dry_run() {
+        let _state_dir = StateDirEnvGuard::new();
+        let (dir, request) = parity_fixture("scout");
+        let store = RealDispatchStore::new(RealEngine.resolve(&request).unwrap(), &request);
+        assert_eq!(store.reader_sandbox(), None);
+        assert_eq!(RealEngine.plan(&request).unwrap().dry_run_refusal, None);
+
+        let config = dir.path().join("config.toml");
+        let text = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(
+            &config,
+            text.replacen("short = \"sb\"", "short = \"sb\"\nreader_sandbox = true", 1),
+        )
+        .unwrap();
+        let store = RealDispatchStore::new(RealEngine.resolve(&request).unwrap(), &request);
+        assert_eq!(
+            store.reader_sandbox(),
+            Some(Path::new("/usr/bin/sandbox-exec"))
+        );
+        let plan = RealEngine.plan(&request).unwrap();
+        let refusal = plan.dry_run_refusal.unwrap();
+        assert!(refusal.contains("Codex seat cannot run in it"), "{refusal}");
+        let report = &plan.dry_run_report;
+        assert!(
+            report.contains("  Pick another seat, or remove projects.sandbox.reader_sandbox.\n"),
+            "{report}"
+        );
+        assert!(!report.contains("\nREADY\n"), "{report}");
+    }
+
     /// Dry-run pane-rename line and `runner::pane_label` of the real
     /// [`PreparedLaunch`] for a scout seat whose `command` is `command`.
     fn dry_run_and_real_pane_label(command: &str) -> (String, String) {
@@ -11474,6 +13459,20 @@ review_scope = "repo"
                 ),
                 (
                     "MULTIVERSE_STATE_DIR".to_string(),
+                    store.config_dir.display().to_string(),
+                ),
+                (
+                    "HERDR_PLUGIN_CONFIG_DIR".to_string(),
+                    store
+                        .config
+                        .source_path
+                        .parent()
+                        .unwrap()
+                        .display()
+                        .to_string(),
+                ),
+                (
+                    "HERDR_PLUGIN_STATE_DIR".to_string(),
                     store.config_dir.display().to_string(),
                 ),
             ];
@@ -11622,6 +13621,14 @@ review_scope = "repo"
                     "MULTIVERSE_STATE_DIR".to_string(),
                     state_dir.display().to_string()
                 ),
+                (
+                    "HERDR_PLUGIN_CONFIG_DIR".to_string(),
+                    config_path.parent().unwrap().display().to_string()
+                ),
+                (
+                    "HERDR_PLUGIN_STATE_DIR".to_string(),
+                    state_dir.display().to_string()
+                ),
             ]
         );
     }
@@ -11696,6 +13703,10 @@ review_scope = "repo"
             .map(|e| e.unwrap().path())
             .collect();
         assert_eq!(entries.len(), 1, "{entries:?}");
+        assert!(
+            entries[0].to_string_lossy().ends_with("+task+1.txt"),
+            "{entries:?}"
+        );
         assert_eq!(
             std::fs::read_to_string(entries.remove(0)).unwrap(),
             "usage limit reached banner"
@@ -12291,6 +14302,7 @@ review_scope = "repo"
                 no_reconcile: false,
                 config_override: None,
                 no_queue: false,
+                covers_card: false,
             };
             let error = RealEngine.dispatch(&request, plan()).unwrap_err();
             assert!(matches!(error, EngineError::Refused(_)), "{bad:?}");
@@ -12505,6 +14517,65 @@ review_scope = "repo"
         );
     }
 
+    #[test]
+    fn council_admission_counts_terminal_lanes_until_the_listing_proves_them_settled() {
+        let dir = mv_core::test_support::private_tempdir();
+        let root = dir.path();
+        let task = "20261220-builder-aaaaaa";
+        let task_dir = root.join(".multiverse/tasks").join(task);
+        std::fs::create_dir_all(&task_dir).unwrap();
+        std::fs::write(task_dir.join("status"), "done").unwrap();
+        let log_path = root.join(".multiverse/routing.log");
+        let log = format!(
+            "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask={task}\tproject=p\t\
+             role=builder\taccount=seat\tagent=p-buil-st\tbranch=multiverse/{task}\n"
+        );
+        std::fs::write(&log_path, &log).unwrap();
+        let config = load::load_config_str(
+            &format!(
+                "[projects.p]\npath = {:?}\nqueue = 'own'\nmax_lanes = 2\n\
+             [accounts.seat]\nkind = 'codex'\nshort = 'st'\n\
+             config_dir_var = 'CODEX_HOME'\nconfig_dir = {:?}\npool = 'codex:test'\n",
+                root.to_string_lossy(),
+                root.to_string_lossy(),
+            ),
+            &root.join("config.toml"),
+        )
+        .unwrap();
+        let count = |statuses| {
+            let listing = LaneListing::asked(statuses);
+            let tasks = mv_state::tasks::sweep_tasks_checked(root).unwrap();
+            (
+                live_project_open(root, &config, listing).unwrap(),
+                project_worker_lanes(root, &config, listing).unwrap(),
+                project_seat_lanes(root, &config, &tasks, listing)
+                    .get("seat")
+                    .copied()
+                    .unwrap_or(0),
+            )
+        };
+        let working = HashMap::from([("p-buil-st".into(), "working".into())]);
+        let idle = HashMap::from([("p-buil-st".into(), "done".into())]);
+        assert_eq!(count(None), (1, 1, 1));
+        assert_eq!(count(Some(&working)), (1, 1, 1));
+        // An existing, unreadable lane is not known clean.
+        let lane = root.join(".multiverse/worktrees").join(task);
+        std::fs::create_dir_all(&lane).unwrap();
+        assert_eq!(count(Some(&idle)), (1, 1, 1));
+        std::fs::remove_dir_all(lane).unwrap();
+        assert_eq!(count(Some(&idle)), (0, 0, 0));
+        let empty = HashMap::new();
+        assert_eq!(count(Some(&empty)), (0, 0, 0));
+        // A reissued name answers for the newer task only, even on failure.
+        std::fs::write(
+            &log_path,
+            format!("{log}{}", log.replace("aaaaaa", "bbbbbb")),
+        )
+        .unwrap();
+        assert_eq!(count(None), (1, 1, 1));
+        assert_eq!(count(Some(&working)), (1, 1, 1));
+    }
+
     /// Card `20261225-b-7005f3`: a lane that wrote a terminal status but is
     /// still working, or whose `done` tree is not known clean, holds its
     /// project's slot as it holds a fleet slot. Revert: count only tasks
@@ -12549,12 +14620,16 @@ review_scope = "repo"
         std::fs::remove_dir_all(&lane).unwrap();
         assert_eq!(open(&fleet, Some(&listed("done"))), 0, "settled");
         assert_eq!(open(&fleet, Some(&HashMap::new())), 0, "pane gone");
-        assert_eq!(open(&fleet, None), 0, "no listing");
-        // An own queue's lanes are those with no status file.
+        assert_eq!(open(&fleet, None), 0, "never asked");
+        assert_eq!(
+            live_project_open(root, &fleet, LaneListing::asked(None)).unwrap(),
+            1,
+            "asked, no usable answer"
+        );
         assert_eq!(
             open(&config("queue = \"own\""), Some(&listed("working"))),
-            0,
-            "own queue"
+            1,
+            "an own queue's `max_slots` reads the same lanes"
         );
 
         // The name was reissued: the working pane is the new dispatch's.
@@ -12564,6 +14639,153 @@ review_scope = "repo"
         )
         .unwrap();
         assert_eq!(open(&fleet, Some(&listed("working"))), 1, "reissued name");
+    }
+
+    /// Card `20261225-b-cca716`: a lane that wrote a terminal status but is
+    /// still working, or whose `done` tree is not known clean, holds its own
+    /// queue's lane and its `seat_caps` lane. Revert: count only tasks with
+    /// no status file in `worker_lanes` and the first four readings are 0.
+    #[test]
+    fn worker_lanes_hold_a_terminal_lane_until_it_is_settled() {
+        let dir = mv_core::test_support::private_tempdir();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let task = "20250101-builder-eeeeee";
+        let task_dir = root.join(".multiverse/tasks").join(task);
+        std::fs::create_dir_all(&task_dir).unwrap();
+        let log_path = root.join(".multiverse/routing.log");
+        let log = format!(
+            "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask={task}\tproject=sandbox\t\
+             role=builder\taccount=seat\tagent=sandbox-buil-st\tbranch=multiverse/{task}\n"
+        );
+        std::fs::write(&log_path, &log).unwrap();
+        let toml = format!(
+            "[projects.sandbox]\npath = '{}'\nqueue = \"own\"\nmax_lanes = 1\n\
+             seat_caps = {{ seat = 1 }}\n\
+             [accounts.seat]\nkind = \"codex\"\nshort = \"st\"\n\
+             config_dir_var = \"CODEX_HOME\"\nconfig_dir = '{}'\npool = \"codex:test\"\n",
+            root.display(),
+            root.display(),
+        );
+        let config = load::load_config_str(&toml, &root.join("config.toml")).unwrap();
+        let listed = |status: &str| -> HashMap<String, String> {
+            HashMap::from([("sandbox-buil-st".into(), status.into())])
+        };
+        // `max_lanes` and `seat_caps` must always read the same lanes.
+        let held = |live: Option<&HashMap<String, String>>| {
+            let lanes = project_worker_lanes(&root, &config, live).unwrap();
+            let tasks = mv_state::tasks::sweep_tasks(&root);
+            let on_seat = project_seat_lanes(&root, &config, &tasks, live)
+                .get("seat")
+                .copied()
+                .unwrap_or(0);
+            assert_eq!(lanes, on_seat, "own queue and seat cap disagree");
+            lanes
+        };
+
+        for status in ["done", "blocked", "failed"] {
+            std::fs::write(task_dir.join("status"), status).unwrap();
+            assert_eq!(held(Some(&listed("working"))), 1, "{status}, working");
+        }
+        std::fs::write(task_dir.join("status"), "done").unwrap();
+        // An existing lane directory git cannot read is never known clean.
+        let lane = root.join(".multiverse/worktrees").join(task);
+        std::fs::create_dir_all(&lane).unwrap();
+        assert_eq!(held(Some(&listed("done"))), 1, "not known clean");
+        std::fs::remove_dir_all(&lane).unwrap();
+        assert_eq!(held(Some(&listed("done"))), 0, "settled");
+        assert_eq!(held(Some(&HashMap::new())), 0, "pane gone");
+        assert_eq!(held(None), 0, "never asked");
+        assert_eq!(
+            project_worker_lanes(&root, &config, LaneListing::asked(None)).unwrap(),
+            1,
+            "asked, no usable answer"
+        );
+
+        // The name was reissued: the working pane is the new dispatch's.
+        std::fs::write(
+            &log_path,
+            format!("{log}{}", log.replace("eeeeee", "ffffff")),
+        )
+        .unwrap();
+        assert_eq!(held(Some(&listed("working"))), 1, "reissued name");
+        assert_eq!(
+            project_worker_lanes(&root, &config, LaneListing::asked(None)).unwrap(),
+            1,
+            "reissued name, no usable answer"
+        );
+
+        // With no status file a lane counts whether or not it is listed.
+        std::fs::write(&log_path, &log).unwrap();
+        std::fs::remove_file(task_dir.join("status")).unwrap();
+        assert_eq!(held(Some(&HashMap::new())), 1, "no status file");
+        assert_eq!(held(None), 1, "no status file, no listing");
+    }
+
+    /// Card `20261225-b-d9cf34`: a lane recorded failed-to-start whose agent
+    /// is working costs no slot until reconcile adopts it, then costs one.
+    #[test]
+    fn a_running_lane_recorded_failed_to_start_counts_again_once_adopted() {
+        let dir = mv_core::test_support::private_tempdir();
+        let root = dir.path();
+        let task = "20261220-builder-aaaaaa";
+        let launch_id = "0123456789abcdef0123456789abcdef";
+        let task_dir = root.join(".multiverse/tasks").join(task);
+        std::fs::create_dir_all(&task_dir).unwrap();
+        std::fs::write(task_dir.join(mv_state::tasks::LAUNCH_ID_FILE), launch_id).unwrap();
+        std::fs::write(
+            root.join(".multiverse/routing.log"),
+            format!(
+                "2026-12-20T00:00:00+00:00\tevent=dispatch\ttask={task}\tproject=sandbox\t\
+                 role=builder\taccount=seat\tagent=sandbox-buil-st\t\
+                 branch=multiverse/{task}\tlaunch_id={launch_id}\n\
+                 2026-12-20T00:06:00+00:00\tevent=result\ttask={task}\tstatus=failed\t\
+                 state=failed-to-start\trevisions=0\tpane=w1:p1\treason=not-ready-timeout\n"
+            ),
+        )
+        .unwrap();
+        let toml = format!(
+            "[projects.sandbox]\npath = '{}'\n\
+             [accounts.seat]\nkind = \"codex\"\nshort = \"st\"\n\
+             config_dir_var = \"CODEX_HOME\"\nconfig_dir = '{}'\npool = \"codex:test\"\n",
+            root.display(),
+            root.display(),
+        );
+        let config = load::load_config_str(&toml, &root.join("config.toml")).unwrap();
+        let statuses = HashMap::from([("sandbox-buil-st".to_string(), "working".to_string())]);
+        assert_eq!(
+            live_project_open(root, &config, Some(&statuses)).unwrap(),
+            0
+        );
+
+        let mut agents = FakeFleetAgents {
+            live: vec![mv_state::tasks::LiveAgentStatus {
+                pane_id: "w1:p1".to_string(),
+                name: Some("sandbox-buil-st".to_string()),
+                status: Some(mv_engine::mv_herdr::envelope::AgentState::Working),
+            }],
+            closed: Vec::new(),
+            labels: HashMap::new(),
+            visible: HashMap::new(),
+        }
+        .with_label("w1:p1", &format!("builder seat {task}"));
+        let outcome = mv_state::tasks::reconcile_project(
+            root,
+            mv_state::tasks::ReconcileRequest {
+                only_task: None,
+                close_panes: false,
+                expire_stale: true,
+                lease_minutes: 60,
+                lease_overrides: &HashMap::new(),
+                now: mv_core::time::now_utc(),
+                require_live: true,
+            },
+            &mut agents,
+        );
+        assert_eq!(outcome.adopted, [task]);
+        assert_eq!(
+            live_project_open(root, &config, Some(&statuses)).unwrap(),
+            1
+        );
     }
 
     #[test]
@@ -12977,6 +15199,82 @@ review_scope = "repo"
         assert_eq!(calls, 1, "admission must not retry agent list");
     }
 
+    /// Card `20261225-b-cca716`: when admission's own listing fails, a lane
+    /// that wrote a terminal status still holds its project's `max_lanes`,
+    /// `seat_caps` or `max_slots` place. Recording its outcome frees that
+    /// place with Herdr still down. Revert: read the failed listing as
+    /// "never asked" and every first recheck admits.
+    #[test]
+    fn recheck_admission_counts_a_terminal_lane_when_its_listing_fails() {
+        for body in ["exit 1", r#"printf '%s' '{"result":{}}'"#] {
+            for (placement, status) in [
+                ("seat = \"seat-a\"\nmax_lanes = 1", "done"),
+                (
+                    "seat = \"seat-a\"\nmax_lanes = 2\nseat_caps = { seat-a = 1 }",
+                    "blocked",
+                ),
+                ("max_slots = 1", "failed"),
+            ] {
+                let herdr_dir = tempfile::tempdir().unwrap();
+                let script = counting_fake_herdr(herdr_dir.path(), body, body);
+                let guard = StateDirEnvGuard::with_herdr(&script);
+                let repo = tempfile::tempdir().unwrap();
+                let project = std::fs::canonicalize(repo.path()).unwrap();
+                init_git_project(&project);
+                let lane = "20250101-builder-dddddd";
+                write_routing_log(
+                    &project,
+                    &format!(
+                        "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask={lane}\tproject=demo\t\
+                         role=builder\taccount=seat-a\tpool=codex:a\tagent=demo-buil-sa\t\
+                         branch=multiverse/{lane}\n"
+                    ),
+                );
+                let task_dir = project.join(".multiverse/tasks").join(lane);
+                std::fs::create_dir_all(&task_dir).unwrap();
+                std::fs::write(task_dir.join("status"), status).unwrap();
+                let cfg = tempfile::tempdir().unwrap();
+                let config_path = write_grant_test_config(
+                    cfg.path(),
+                    10,
+                    &format!(
+                        "[projects.demo]\npath = '{}'\n{placement}\n\
+                         [projects.demo.chains]\nscout = [\"seat-a\"]\n",
+                        project.display()
+                    ),
+                    "",
+                );
+                let mut store = reconciling_scout_store(&config_path, guard._dir.path(), &project);
+                let _lock = store.lock_fleet().unwrap();
+
+                let refusal = store.recheck_admission().unwrap_err();
+                assert!(
+                    store.admission_fleet_full.is_some() || store.admission_seat_full.is_some(),
+                    "{placement}, {body}: refused for another reason: {refusal}"
+                );
+
+                // `tasks --reconcile`'s own write leg, listing still failing.
+                let outcome = mv_state::tasks::reconcile_project(
+                    &project,
+                    mv_state::tasks::ReconcileRequest {
+                        only_task: None,
+                        close_panes: true,
+                        expire_stale: false,
+                        lease_minutes: 60,
+                        lease_overrides: &HashMap::new(),
+                        now: mv_core::time::now_utc(),
+                        require_live: false,
+                    },
+                    &mut mv_state::tasks::HerdrAgents,
+                );
+                assert_eq!(outcome.recorded, [lane], "{placement}, {body}");
+                store
+                    .recheck_admission()
+                    .unwrap_or_else(|error| panic!("{placement}, {body}: {error}"));
+            }
+        }
+    }
+
     /// An agent starts outside the fleet lock, so Herdr may not list it yet
     /// when the next dispatch mints a name. Revert: return an empty set and
     /// both dispatches get the same agent name.
@@ -13053,12 +15351,22 @@ review_scope = "repo"
         project_path: &Path,
         config_path: &Path,
     ) {
+        enqueue_fleet(store, task_id, "scout", project_path, config_path);
+    }
+
+    fn enqueue_fleet(
+        store: &mv_state::queue_store::QueueStore,
+        task_id: &str,
+        role: &str,
+        project_path: &Path,
+        config_path: &Path,
+    ) {
         let ticket = mv_state::queue_store::Ticket {
             schema_version: mv_state::queue_store::SCHEMA_VERSION,
             task_id: task_id.to_string(),
             project: "demo".to_string(),
             card: String::new(),
-            role: "scout".to_string(),
+            role: role.to_string(),
             priority: 0,
             enqueued_at: "2026-12-10T00:00:00Z".to_string(),
             seat_chain: vec!["seat-a".to_string()],
@@ -13081,7 +15389,7 @@ review_scope = "repo"
             project_path: project_path.display().to_string(),
             config_path: config_path.display().to_string(),
             task: "Inspect the local project".to_string(),
-            role: "scout".to_string(),
+            role: role.to_string(),
             into: None,
             from_revise: None,
             inputs: Vec::new(),
@@ -13097,6 +15405,7 @@ review_scope = "repo"
             title: None,
             wait: false,
             no_reconcile: true,
+            covers_card: false,
         };
         mv_engine::queue::enqueue(store, &ticket, "# brief\n", &frozen).unwrap();
     }
@@ -13172,9 +15481,13 @@ review_scope = "repo"
             config_path,
             state_dir,
             started_this_drain: Vec::new(),
+            reserved_this_drain: HashSet::new(),
+            prompted_this_drain: Mutex::new(HashSet::new()),
+            round_workspace_panes: Vec::new(),
             round_listing: None,
             round_histories: None,
             history_warnings: BTreeSet::new(),
+            prepared: Mutex::new(None),
         };
         check(&mut host, &store, &project);
     }
@@ -13520,7 +15833,8 @@ review_scope = "repo"
                 true,
                 |warning| printed.push(warning.to_owned()),
             );
-            // All three tickets start in separate rounds that read damaged history.
+            // Every probe of all three tickets, and the round after them,
+            // reads the damaged history.
             assert_eq!(
                 lines
                     .iter()
@@ -13532,6 +15846,20 @@ review_scope = "repo"
             );
             assert!(store.snapshot().unwrap().waiting.is_empty());
             assert_eq!(printed, expected);
+            // Card 20261225-b-244a2f: one round reserved all three before
+            // any agent started. Revert to one ticket per round and the
+            // first `started` record precedes the later dispatches.
+            let log = std::fs::read(project.join(".multiverse/routing.log")).unwrap();
+            let events: Vec<String> = String::from_utf8_lossy(&log)
+                .lines()
+                .filter_map(|line| line.split('\t').find_map(|f| f.strip_prefix("event=")))
+                .filter(|event| matches!(*event, "dispatch" | "started"))
+                .map(str::to_owned)
+                .collect();
+            assert_eq!(
+                events,
+                ["dispatch", "dispatch", "dispatch", "started", "started", "started"]
+            );
 
             // A new drain must still warn, once, even for the same damage.
             enqueue_fleet_scout(store, "20261222-scout-dddddd", project, &host.config_path);
@@ -13651,9 +15979,13 @@ review_scope = "repo"
             config_path: config_path.clone(),
             state_dir: state_dir.clone(),
             started_this_drain: Vec::new(),
+            reserved_this_drain: HashSet::new(),
+            prompted_this_drain: Mutex::new(HashSet::new()),
+            round_workspace_panes: Vec::new(),
             round_listing: None,
             round_histories: None,
             history_warnings: BTreeSet::new(),
+            prepared: Mutex::new(None),
         };
         assert!(
             host.blocked().is_none(),
@@ -13757,9 +16089,13 @@ review_scope = "repo"
             config_path,
             state_dir,
             started_this_drain: Vec::new(),
+            reserved_this_drain: HashSet::new(),
+            prompted_this_drain: Mutex::new(HashSet::new()),
+            round_workspace_panes: Vec::new(),
             round_listing: None,
             round_histories: None,
             history_warnings: BTreeSet::new(),
+            prepared: Mutex::new(None),
         };
         let settings = mv_engine::queue::DrainSettings {
             max_per_project: 1,
@@ -13788,6 +16124,83 @@ review_scope = "repo"
             agent_list_calls(herdr_dir.path()),
             2,
             "blocked() plus one failed fresh listing, no per-ticket retry"
+        );
+    }
+
+    /// Card `20261225-b-6f856c`: `tasks --reconcile`'s drain waits on a slow
+    /// Herdr for its round listing without `dispatch.lock`, so a dispatch
+    /// can take it. Revert: list inside the drain's locks and the acquire
+    /// finds it held.
+    #[test]
+    fn a_slow_reconcile_drain_listing_does_not_hold_the_fleet_lock() {
+        let herdr_dir = mv_core::test_support::private_tempdir();
+        let started = herdr_dir.path().join("started");
+        let release = herdr_dir.path().join("release");
+        // The first listing is the drain's reachability check. The round's
+        // own waits for `release`, for at most 8 seconds.
+        let script = counting_fake_herdr(
+            herdr_dir.path(),
+            EMPTY_AGENT_LIST,
+            &format!(
+                ": > '{}'\n\
+                 tries=0\n\
+                 while [ ! -f '{}' ] && [ \"$tries\" -lt 160 ]; do\n\
+                 sleep 0.05\n\
+                 tries=$((tries + 1))\n\
+                 done\n\
+                 {EMPTY_AGENT_LIST}",
+                started.display(),
+                release.display(),
+            ),
+        );
+        let guard = StateDirEnvGuard::with_herdr(&script);
+        let repo = mv_core::test_support::private_tempdir();
+        let project = std::fs::canonicalize(repo.path()).unwrap();
+        init_git_project(&project);
+        // One running lane fills the fleet, so the drain starts nothing.
+        write_routing_log(
+            &project,
+            &format!(
+                "{}\tevent=dispatch\ttask=20261225-scout-aaaaaa\tproject=demo\trole=scout\t\
+                 account=seat-a\tpool=codex:a\tagent=demo-scou-aaaaaa-sa\n",
+                mv_core::time::now_stamp()
+            ),
+        );
+        let cfg = mv_core::test_support::private_tempdir();
+        std::fs::create_dir_all(cfg.path().join("account-a")).unwrap();
+        let config_path = write_grant_test_config(
+            cfg.path(),
+            1,
+            &format!(
+                "[projects.demo]\npath = '{}'\n[projects.demo.chains]\nscout = [\"seat-a\"]\n",
+                project.display()
+            ),
+            "",
+        );
+        let store = mv_state::queue_store::QueueStore::new(guard._dir.path());
+        let task = "20261225-scout-bbbbbb";
+        enqueue_fleet_scout(&store, task, &project, &config_path);
+
+        let draining = std::thread::spawn(move || drain_queue_for_reconcile(&config_path, None));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !started.exists() && !draining.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let listing_began = started.exists();
+        let lock_was_free = mv_core::lock::acquire(
+            &guard._dir.path().join(FLEET_LOCK_FILENAME),
+            "fleet",
+            Duration::ZERO,
+        )
+        .is_ok();
+        std::fs::write(&release, "").unwrap();
+        let lines = draining.join().unwrap();
+
+        assert!(listing_began, "the round never listed agents: {lines:?}");
+        assert!(lock_was_free, "the drain held dispatch.lock");
+        assert!(
+            lines.len() == 1 && lines[0].contains(&format!("queue: still queued {task} for demo")),
+            "{lines:?}"
         );
     }
 
@@ -15281,6 +17694,7 @@ review_scope = "repo"
             no_reconcile: false,
             config_override: Some(config_path.display().to_string()),
             no_queue: false,
+            covers_card: false,
         };
         let error = RealEngine.plan(&request).unwrap_err();
         match error {
@@ -15348,6 +17762,56 @@ review_scope = "repo"
             "20261102-council-ffffff",
         );
         assert!(council_store.check_halt_before_pane_creation().is_ok());
+    }
+
+    /// Card `20261225-b-639769`: a project halt refuses a council seat
+    /// whose pane is already open, with the same text as before the pane.
+    /// The fleet halt still exempts it, and no other role gains a check.
+    #[test]
+    fn only_a_project_halt_refuses_the_launch_of_a_reserved_council_seat() {
+        let dir = mv_core::test_support::private_tempdir();
+        let project = dir.path().join("project");
+        let state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let mut council = store_for(
+            &project,
+            &state_dir,
+            Role::Council,
+            "20261225-council-ffffff",
+        );
+        let mut builder = store_for(
+            &project,
+            &state_dir,
+            Role::Builder,
+            "20261225-builder-ffffff",
+        );
+
+        std::fs::write(
+            state_dir.join("halt.state"),
+            "true\nmaintenance\n2026-12-25T00:00:00+00:00\n",
+        )
+        .unwrap();
+        assert!(council.check_halt_before_launch().is_ok());
+
+        mv_state::halt::write_project_halt_state(
+            &state_dir,
+            "p",
+            &mv_state::halt::HaltState {
+                halted: true,
+                reason: Some("fleet down: test".into()),
+                at: Some("2026-12-25T00:00:00Z".into()),
+            },
+        )
+        .unwrap();
+        let launch = council.check_halt_before_launch().unwrap_err().to_string();
+        assert!(launch.contains("project p is halted"), "{launch}");
+        let pane = council
+            .check_halt_before_pane_creation()
+            .unwrap_err()
+            .to_string();
+        assert_eq!(launch, pane);
+        assert!(builder.check_halt_before_launch().is_ok());
     }
 
     // --- --into lane adoption (critic finding 1, card 20261102-b-0a4062) --
@@ -15998,6 +18462,147 @@ review_scope = "repo"
             "{line}"
         );
         assert!(line.contains(" '--deny' 'Bash(sudo *)' "), "{line}");
+    }
+
+    // --- task 20261225-builder-ee8c65: the read-only rules, from `prepare`
+
+    /// Every vendor's whole prepared launch, for the two roles that get the
+    /// read-only rules and two that must not: `council` is a reader too, and
+    /// `builder` must stay byte-identical to the launch before this task
+    /// (the vendor args plus the deny args, and nothing after them).
+    /// Falsifier: drop the `read_only_launch_args` call in `prepare`,
+    /// or cut it on `write_scope`.
+    #[test]
+    fn prepare_adds_read_only_rules_for_critics_and_scouts_only() {
+        use mv_core::test_support::private_tempdir;
+        use mv_engine::trust;
+
+        let _cwd = mv_state::worktrees::CwdProbeOverride::none();
+        let _herdr = HerdrEnvGuard::unreachable();
+        let home = private_tempdir();
+        let _home = HomeEnvGuard::set(home.path());
+        let code = private_tempdir();
+        let project = code.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("README.md"), "main\n").unwrap();
+        git(&project, &["init", "-q", "-b", "main"]);
+        git(
+            &project,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t.invalid",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "init",
+            ],
+        );
+        let config_dir = private_tempdir();
+        let seat_home = config_dir.path().join("seat-home");
+        let directives_root = mv_engine::directives::directives_root(config_dir.path());
+
+        for (index, (kind, var)) in [
+            ("claude", "CLAUDE_CONFIG_DIR"),
+            ("codex", "CODEX_HOME"),
+            ("grok", "GROK_HOME"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for role in [Role::Critic, Role::Scout, Role::Council, Role::Builder] {
+                let write_scope = if role == Role::Builder {
+                    "declared"
+                } else {
+                    "none"
+                };
+                let task = format!("20261225-{}-aaaaa{index}", role.config_key());
+                let mut store = store_for(&project, config_dir.path(), role, &task);
+                let toml = format!(
+                    "[accounts.seat]\nkind = \"{kind}\"\nshort = \"se\"\n\
+                     config_dir_var = \"{var}\"\nconfig_dir = \"{}\"\npool = \"{kind}:test\"\n",
+                    seat_home.display()
+                );
+                let account_dir = private_tempdir();
+                let accounts =
+                    load::load_config_str(&toml, &account_dir.path().join("config.toml")).unwrap();
+                store.account = accounts.accounts["seat"].clone();
+                store.write_scope = write_scope.into();
+                let effort = store.effort.clone();
+                let launch = store.prepare().unwrap();
+
+                // The launch before this task: vendor args, then denies.
+                let mut expected =
+                    argv::native_args("test-model", kind, effort.as_deref(), &launch.cwd);
+                expected.extend(match kind {
+                    "claude" => trust::claude_specialist_launch_args(
+                        &seat_home,
+                        home.path(),
+                        &directives_root,
+                        write_scope,
+                        &project,
+                    ),
+                    "grok" => {
+                        trust::grok_specialist_launch_args(home.path(), write_scope, &project)
+                    }
+                    _ => Vec::new(),
+                });
+                let (before, rules) = launch
+                    .native_args
+                    .split_at(expected.len().min(launch.native_args.len()));
+                assert_eq!(before, expected.as_slice(), "{kind} {role:?}");
+
+                let reads = matches!(role, Role::Critic | Role::Scout);
+                let has =
+                    |flag: &str, rule: &str| rules.windows(2).any(|pair| pair == [flag, rule]);
+                match kind {
+                    "claude" if reads => {
+                        assert_eq!(rules[0], "--disallowedTools", "{role:?}");
+                        assert_eq!(rules.len(), 66, "{rules:?}");
+                        let redirect = format!("Edit(/{}/????????????*)", project.display());
+                        for rule in [
+                            "Bash(git diff *--output*)",
+                            "Bash(git grep* -*nO*)",
+                            "Bash(tee *)",
+                            &redirect,
+                        ] {
+                            assert!(rules.iter().any(|a| a == rule), "{rule}: {rules:?}");
+                        }
+                    }
+                    "grok" if reads => {
+                        assert_eq!(rules.len(), 170, "{rules:?}");
+                        for rule in ["Bash(git grep *)", "Bash(head *)", "Bash([l]s)"] {
+                            assert!(has("--allow", rule), "{rule}: {rules:?}");
+                        }
+                        let redirect = format!("Edit({}/????????????*/**)", project.display());
+                        for rule in ["Bash(git diff *--output*)", "Bash(tee *)", &redirect] {
+                            assert!(has("--deny", rule), "{rule}: {rules:?}");
+                        }
+                    }
+                    _ => assert!(rules.is_empty(), "{kind} {role:?}: {rules:?}"),
+                }
+
+                // Codex has no command rule: a critic or scout reads the
+                // checkout unprompted because the `fleet` profile grants it.
+                if kind == "codex" && reads {
+                    assert!(before
+                        .windows(2)
+                        .any(|w| w == ["-c", "default_permissions=\"fleet\""]));
+                    let table = mv_engine::codex_worktree_permissions::codex_worktree_permissions(
+                        &launch.cwd,
+                        &launch.project_root,
+                        &launch.task_id,
+                        None,
+                        None,
+                    )
+                    .unwrap()
+                    .unwrap();
+                    let readme = format!("\"{}\"=\"read\"", project.join("README.md").display());
+                    assert!(table.contains(&readme), "{role:?}: {table}");
+                }
+            }
+        }
     }
 
     // --- lane_setup redaction and distinct failure state (critic finding 8) -
@@ -17041,6 +19646,7 @@ review_scope = "repo"
             no_reconcile: false,
             config_override: Some(config_path.display().to_string()),
             no_queue: false,
+            covers_card: false,
         };
         // A fully resolvable chain proves this is the `--into`/write-scope
         // refusal specifically, not a side effect of some other failure
@@ -17158,6 +19764,7 @@ review_scope = "repo"
             no_reconcile: false,
             config_override: Some(config_path.display().to_string()),
             no_queue: false,
+            covers_card: false,
         };
         let error = RealEngine.plan(&request).unwrap_err();
         match &error {
@@ -17220,6 +19827,11 @@ review_scope = "repo"
         /// a loaded host could run out. `None` (the default) asks nothing.
         close_lock_probe: Option<std::path::PathBuf>,
         lock_free_during_close: Option<bool>,
+        /// Open panes with no agent in them, by id and label. `probe_pane`
+        /// sees them beside `agents`; `close` removes one like any other.
+        empty_panes: Vec<(String, Option<String>)>,
+        /// Herdr answers neither listing.
+        unreachable: bool,
     }
 
     impl FakeLiveAgents {
@@ -17235,6 +19847,8 @@ review_scope = "repo"
                 cwd: None,
                 close_lock_probe: None,
                 lock_free_during_close: None,
+                empty_panes: Vec::new(),
+                unreachable: false,
             }
         }
 
@@ -17260,6 +19874,12 @@ review_scope = "repo"
 
         fn with_cwd(mut self, cwd: impl Into<std::path::PathBuf>) -> Self {
             self.cwd = Some(cwd.into());
+            self
+        }
+
+        fn with_empty_pane(mut self, pane: &str, label: Option<&str>) -> Self {
+            self.empty_panes
+                .push((pane.to_string(), label.map(str::to_string)));
             self
         }
 
@@ -17293,8 +19913,27 @@ review_scope = "repo"
             self.closed.push(pane_id.to_string());
             if self.close_result {
                 self.agents.retain(|agent| agent.pane_id != pane_id);
+                self.empty_panes.retain(|(pane, _)| pane != pane_id);
             }
             self.close_result
+        }
+
+        fn probe_pane(&mut self, pane_id: &str) -> mv_state::tasks::PaneProbe {
+            use mv_state::tasks::PaneProbe;
+            if self.unreachable {
+                return PaneProbe::Unknown;
+            }
+            if self.agents.iter().any(|agent| agent.pane_id == pane_id) {
+                return PaneProbe::Open {
+                    label: self.label.clone(),
+                };
+            }
+            self.empty_panes
+                .iter()
+                .find(|(pane, _)| pane == pane_id)
+                .map_or(PaneProbe::Gone, |(_, label)| PaneProbe::Open {
+                    label: label.clone(),
+                })
         }
 
         fn pane_label(&mut self, _pane_id: &str) -> Option<String> {
@@ -17324,6 +19963,9 @@ review_scope = "repo"
 
         fn list_checked(&mut self) -> Option<Vec<mv_state::tasks::LiveAgentStatus>> {
             self.list_calls += 1;
+            if self.unreachable {
+                return None;
+            }
             if let Some(agents) = self.at_call.get(&self.list_calls) {
                 return Some(agents.clone());
             }
@@ -17469,13 +20111,19 @@ review_scope = "repo"
             },
         ]);
 
-        supersede_collision_predecessor(
+        let error = supersede_collision_predecessor(
             root,
             "20260101-builder-aaaaaa-2",
             "20260101-builder-aaaaaa",
             &mut agents,
         )
-        .unwrap();
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("changed while it was being checked"),
+            "{error}"
+        );
 
         assert!(
             agents.closed.is_empty(),
@@ -17554,6 +20202,81 @@ review_scope = "repo"
         );
     }
 
+    /// (a), when git never answers. Card `20261225-b-fcf91a`: this runs under
+    /// `dispatch.lock`, so each git check must end at the quick limit, and
+    /// then refuse naming the lane rather than close its pane.
+    #[test]
+    fn supersede_collision_predecessor_refuses_when_a_git_check_times_out() {
+        use mv_state::worktrees::test_support;
+        let Some(fake) = test_support::hangable_git_dir() else {
+            let dir = mv_core::test_support::private_tempdir();
+            let path = module_path!();
+            let name = format!(
+                "{}::supersede_collision_predecessor_refuses_when_a_git_check_times_out",
+                path.split_once("::").map_or(path, |(_, rest)| rest)
+            );
+            test_support::rerun_with_hangable_git(&name, dir.path());
+            return;
+        };
+        let root = std::fs::canonicalize(&fake).unwrap().join("project");
+        std::fs::create_dir(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        git(&root, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        std::fs::write(root.join(".git/info/exclude"), ".multiverse/\n").unwrap();
+        write_routing_log(&root, idle_predecessor_log());
+        let lane = mv_state::worktrees::Worktrees::new(&root)
+            .unwrap()
+            .create("20260101-builder-aaaaaa", "HEAD")
+            .unwrap();
+        // The unrescued-output check asks git only about a lane's roster.
+        let roster = ".multiverse/roster.toml";
+        std::fs::create_dir_all(lane.path.join(".multiverse")).unwrap();
+        std::fs::write(lane.path.join(roster), "# committed\n").unwrap();
+        git(&lane.path, &["add", "-f", roster]);
+        git(&lane.path, &["commit", "-q", "-m", "roster"]);
+
+        let retry = |agents: &mut FakeLiveAgents| {
+            supersede_collision_predecessor(
+                &root,
+                "20260101-builder-aaaaaa-2",
+                "20260101-builder-aaaaaa",
+                agents,
+            )
+        };
+        let idle = || {
+            FakeLiveAgents::new(vec![idle_live_agent()])
+                .with_label("builder · 20260101-builder-aaaaaa")
+                .with_cwd(&lane.path)
+        };
+        for pattern in ["status --porcelain", "*ls-files *", "*diff *"] {
+            let mut agents = idle();
+            let started = Instant::now();
+            let error = test_support::while_git_hangs(&fake, pattern, || retry(&mut agents))
+                .unwrap_err()
+                .to_string();
+            // The quick limit is half a second here and 30s in production.
+            assert!(
+                started.elapsed() < Duration::from_secs(25),
+                "{pattern}: held dispatch.lock for {:?}",
+                started.elapsed()
+            );
+            assert!(error.contains("git check timed out"), "{pattern}: {error}");
+            assert!(
+                error.contains("lane 20260101-builder-aaaaaa"),
+                "{pattern}: {error}"
+            );
+            assert!(agents.closed.is_empty(), "{pattern}: pane closed");
+            let log = std::fs::read_to_string(root.join(".multiverse/routing.log")).unwrap();
+            assert!(!log.contains("event=supersede"), "{pattern}: {log}");
+        }
+
+        // The same retry goes ahead once git answers, so nothing but the
+        // hung git refused it.
+        let mut agents = idle();
+        retry(&mut agents).unwrap();
+        assert_eq!(agents.closed, ["w1:p1"]);
+    }
+
     /// (a), the unrescued-output half: reuses
     /// [`mv_state::tasks::lanes_holding_unrescued_output`] — the exact check
     /// `commands::stop` already refuses to close a pane over — rather than
@@ -17621,9 +20344,9 @@ review_scope = "repo"
     }
 
     /// (b): a predecessor pane Herdr reports as anything other than ready
-    /// for input is left exactly alone — no close, no outcome recorded, no
-    /// refusal. The new, collision-suffixed dispatch simply proceeds
-    /// alongside it.
+    /// for input is left exactly alone — no close, no outcome recorded —
+    /// and the new, collision-suffixed dispatch is refused rather than run
+    /// beside it.
     #[test]
     fn supersede_collision_predecessor_never_closes_a_working_or_blocked_predecessor_pane() {
         for status in [
@@ -17640,13 +20363,17 @@ review_scope = "repo"
                 status: Some(status),
             }]);
 
-            supersede_collision_predecessor(
+            let error = supersede_collision_predecessor(
                 root,
                 "20260101-builder-aaaaaa-2",
                 "20260101-builder-aaaaaa",
                 &mut agents,
             )
-            .unwrap();
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("is still in pane w1:p1"),
+                "{error}"
+            );
 
             assert!(
                 agents.closed.is_empty(),
@@ -17692,13 +20419,19 @@ review_scope = "repo"
             }],
         );
 
-        supersede_collision_predecessor(
+        let error = supersede_collision_predecessor(
             root,
             "20260101-builder-aaaaaa-2",
             "20260101-builder-aaaaaa",
             &mut agents,
         )
-        .unwrap();
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("changed while it was being checked"),
+            "{error}"
+        );
 
         assert!(
             agents.closed.is_empty(),
@@ -17731,13 +20464,19 @@ review_scope = "repo"
             }],
         );
 
-        supersede_collision_predecessor(
+        let error = supersede_collision_predecessor(
             root,
             "20260101-builder-aaaaaa-2",
             "20260101-builder-aaaaaa",
             &mut agents,
         )
-        .unwrap();
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("changed while it was being checked"),
+            "{error}"
+        );
 
         assert!(
             agents.closed.is_empty(),
@@ -17811,13 +20550,19 @@ review_scope = "repo"
             closed: Vec::new(),
         };
 
-        supersede_collision_predecessor(
+        let error = supersede_collision_predecessor(
             root,
             "20260101-builder-aaaaaa-2",
             "20260101-builder-aaaaaa",
             &mut agents,
         )
-        .unwrap();
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("changed while it was being checked"),
+            "{error}"
+        );
 
         assert!(
             agents.closed.is_empty(),
@@ -17889,13 +20634,19 @@ review_scope = "repo"
         write_routing_log(root, idle_predecessor_log());
         let mut agents = FakeLiveAgents::new(vec![idle_live_agent()]);
 
-        supersede_collision_predecessor(
+        let error = supersede_collision_predecessor(
             root,
             "20260101-builder-aaaaaa-2",
             "20260101-builder-aaaaaa",
             &mut agents,
         )
-        .unwrap();
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("changed while it was being checked"),
+            "{error}"
+        );
 
         assert!(
             agents.closed.is_empty(),
@@ -17938,13 +20689,19 @@ review_scope = "repo"
             .with_label("builder · 20260101-builder-aaaaaa")
             .with_cwd(elsewhere.path());
 
-        supersede_collision_predecessor(
+        let error = supersede_collision_predecessor(
             &root,
             "20260101-builder-aaaaaa-2",
             "20260101-builder-aaaaaa",
             &mut agents,
         )
-        .unwrap();
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("changed while it was being checked"),
+            "{error}"
+        );
 
         assert!(
             agents.closed.is_empty(),
@@ -17966,6 +20723,7 @@ review_scope = "repo"
     /// (`mv_core::lock`) and so would not actually hang.
     #[test]
     fn recheck_admission_settles_a_live_predecessor_and_frees_the_project_lock_before_prepare() {
+        let state = mv_core::test_support::private_tempdir();
         let marker = tempfile::NamedTempFile::new().unwrap();
         // `.into_temp_path()` closes the `tempfile()` handle immediately:
         // an open write fd on the script (Linux only; not a race) makes
@@ -18013,9 +20771,14 @@ review_scope = "repo"
                  \"foreground_cwd\": \"{}\"}}}}}}' ;;\n  \
                  \"pane get\") printf '%s' '{{\"result\": {{\"pane\": \
                  {{\"pane_id\": \"w1:p1\", \"label\": \"builder - 20261105-builder-aaaaaa\"}}}}}}' ;;\n  \
+                 \"pane close\") : > {closed}; printf '%s' '{{\"result\": {{}}}}' ;;\n  \
+                 \"pane list\") if [ -e {closed} ]; then \
+                 printf '%s' '{{\"result\": {{\"panes\": []}}}}'; else \
+                 printf '%s' '{{\"result\": {{\"panes\": [{{\"pane_id\": \"w1:p1\"}}]}}}}'; fi ;;\n  \
                  *) printf '%s' '{{\"result\": {{}}}}' ;;\nesac\n",
                 marker.path().display(),
                 lane.path.display(),
+                closed = state.path().join("closed").display(),
             ),
         )
         .unwrap();
@@ -18081,6 +20844,398 @@ review_scope = "repo"
             calls.lines().any(|line| line == "pane close w1:p1"),
             "{calls:?}"
         );
+
+        // The dispatch line says which run this retries, and why.
+        store.record_dispatch(&launch).unwrap();
+        let log = std::fs::read_to_string(project.join(".multiverse/routing.log")).unwrap();
+        let line = log.lines().last().unwrap();
+        assert!(
+            line.contains("\tevent=dispatch\ttask=20261105-builder-aaaaaa-2\t")
+                && line.ends_with(
+                    "\tretry_of=20261105-builder-aaaaaa\tretry_reason=\"20261105-builder-aaaaaa \
+                     was recorded done; its pane w1:p1 was closed first\""
+                ),
+            "{line}"
+        );
+    }
+
+    // --- never two lanes on one task (task 20261225-builder-10bfff) ------
+
+    const ORIGINAL: &str = "20260101-builder-aaaaaa";
+    const RETRY: &str = "20260101-builder-aaaaaa-2";
+
+    /// [`ORIGINAL`], recorded failed-to-start in `w1:p1` as agent `a1`, with
+    /// its launch id in its own task directory under `root`.
+    fn write_failed_original(root: &Path) {
+        let launch = "0123456789abcdef0123456789abcdef";
+        write_routing_log(
+            root,
+            &format!(
+                "2026-01-01T00:00:00+00:00\tevent=dispatch\ttask={ORIGINAL}\trole=builder\t\
+                 agent=a1\tbranch=multiverse/{ORIGINAL}\tlaunch_id={launch}\n\
+                 2026-01-01T00:00:01+00:00\tevent=pane\ttask={ORIGINAL}\tpane=w1:p1\n\
+                 2026-01-01T00:05:00+00:00\tevent=result\ttask={ORIGINAL}\tstatus=failed\t\
+                 state=failed-to-start\trevisions=0\tpane=w1:p1\treason=never-started\n"
+            ),
+        );
+        let task_dir = root
+            .join(".multiverse/worktrees")
+            .join(ORIGINAL)
+            .join(".multiverse/tasks")
+            .join(ORIGINAL);
+        std::fs::create_dir_all(&task_dir).unwrap();
+        std::fs::write(task_dir.join(mv_state::tasks::LAUNCH_ID_FILE), launch).unwrap();
+    }
+
+    fn original_agent(status: AgentState) -> mv_state::tasks::LiveAgentStatus {
+        mv_state::tasks::LiveAgentStatus {
+            pane_id: "w1:p1".into(),
+            name: Some("a1".into()),
+            status: Some(status),
+        }
+    }
+
+    fn log_text(root: &Path) -> String {
+        std::fs::read_to_string(root.join(".multiverse/routing.log")).unwrap()
+    }
+
+    /// Revert: drop the `adopt_failed_start` call and the original stays
+    /// recorded failed while it runs.
+    #[test]
+    fn an_original_alive_on_its_brief_is_adopted_and_not_retried() {
+        let dir = mv_core::test_support::private_tempdir();
+        let root = dir.path();
+        write_failed_original(root);
+        let mut agents = FakeLiveAgents::new(vec![original_agent(AgentState::Working)])
+            .with_label(&format!("a1 · codex · m · s · builder {ORIGINAL}"));
+
+        let error =
+            supersede_collision_predecessor(root, RETRY, ORIGINAL, &mut agents).unwrap_err();
+
+        let error = error.to_string();
+        assert!(
+            error.contains(&format!("no retry {RETRY} was started")) && error.contains("adopted"),
+            "{error}"
+        );
+        assert!(agents.closed.is_empty(), "{:?}", agents.closed);
+        let log = log_text(root);
+        assert!(
+            log.ends_with(&format!("\tevent=started\ttask={ORIGINAL}\tpane=w1:p1\n")),
+            "{log}"
+        );
+        assert!(!mv_state::tasks::sweep_tasks_checked(root).unwrap()[0].recorded);
+    }
+
+    /// The same through the store a live dispatch and a queued `-N` ticket
+    /// both use, against a scripted Herdr: nothing is dispatched or opened.
+    #[test]
+    fn admission_starts_no_retry_while_the_original_is_alive() {
+        for queued in [false, true] {
+            let dir = mv_core::test_support::private_tempdir();
+            let project = dir.path().join("project");
+            std::fs::create_dir_all(&project).unwrap();
+            git(&project, &["init", "-q", "-b", "main"]);
+            git(
+                &project,
+                &[
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t.invalid",
+                    "commit",
+                    "--allow-empty",
+                    "-qm",
+                    "init",
+                ],
+            );
+            write_failed_original(&project);
+            let calls = dir.path().join("calls");
+            let script = dir.path().join("herdr");
+            std::fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$1 $2\" in\n  \
+                     \"agent list\") printf '%s' '{{\"result\": {{\"agents\": \
+                     [{{\"pane_id\": \"w1:p1\", \"agent_status\": \"working\", \
+                     \"name\": \"a1\"}}]}}}}' ;;\n  \
+                     \"pane get\") printf '%s' '{{\"result\": {{\"pane\": \
+                     {{\"pane_id\": \"w1:p1\", \"label\": \"builder {ORIGINAL}\"}}}}}}' ;;\n  \
+                     *) printf '%s' '{{\"result\": {{}}}}' ;;\nesac\n",
+                    calls.display(),
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let _guard = HerdrEnvGuard::set(&script);
+            let config_dir = dir.path().join("config");
+            std::fs::create_dir_all(&config_dir).unwrap();
+            let id = if queued { RETRY } else { ORIGINAL };
+            let mut store = store_for(&project, &config_dir, Role::Builder, id);
+            store.write_scope = "declared".into();
+            store.queued_task = queued.then(|| RETRY.to_string());
+
+            let error = store.recheck_admission().unwrap_err().to_string();
+
+            assert!(error.contains("alive and on its brief"), "{error}");
+            assert_eq!(store.task_id, RETRY);
+            let log = log_text(&project);
+            assert!(!log.contains(RETRY), "{log}");
+            assert!(log.contains("\tevent=started\t"), "{log}");
+            let calls = std::fs::read_to_string(&calls).unwrap();
+            assert!(
+                !calls.contains("pane close") && !calls.contains("pane split"),
+                "{calls}"
+            );
+        }
+    }
+
+    /// Revert: leave `reserved_this_drain` populated across `end_round` (or
+    /// skip clearing it after a prompt-failed launch) and the
+    /// later-round `-N` ticket sets `settled_redispatch`, bypasses
+    /// `adopt_failed_start`, and starts beside the live original.
+    #[test]
+    fn a_later_round_queued_retry_adopts_a_live_failed_start_instead_of_starting() {
+        use mv_engine::queue::StartOutcome;
+        let dir = mv_core::test_support::private_tempdir();
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        git(&project, &["init", "-q", "-b", "main"]);
+        git(
+            &project,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t.invalid",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "init",
+            ],
+        );
+        write_failed_original(&project);
+        let calls = dir.path().join("calls");
+        let script = dir.path().join("herdr");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$1 $2\" in\n  \
+                 \"agent list\") printf '%s' '{{\"result\": {{\"agents\": \
+                 [{{\"pane_id\": \"w1:p1\", \"agent_status\": \"working\", \
+                 \"name\": \"a1\"}}]}}}}' ;;\n  \
+                 \"pane get\") printf '%s' '{{\"result\": {{\"pane\": \
+                 {{\"pane_id\": \"w1:p1\", \"label\": \"builder {ORIGINAL}\"}}}}}}' ;;\n  \
+                 *) printf '%s' '{{\"result\": {{}}}}' ;;\nesac\n",
+                calls.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let guard = StateDirEnvGuard::with_herdr(&script);
+        let state_dir = guard._dir.path().to_path_buf();
+        let cfg = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(cfg.path().join("account-a")).unwrap();
+        let config_path = write_grant_test_config(
+            cfg.path(),
+            10,
+            &format!(
+                "[projects.demo]\npath = '{}'\n[projects.demo.chains]\nscout = [\"seat-a\"]\n",
+                project.display(),
+            ),
+            "",
+        );
+        let config = load_config(Some(config_path.to_str().unwrap())).unwrap();
+        let store = mv_state::queue_store::QueueStore::new(&state_dir);
+        enqueue_fleet_scout(&store, RETRY, &project, &config_path);
+        let ticket = store.snapshot().unwrap().waiting.remove(0).ticket;
+        let mut host = RealDrainHost {
+            check_history: false,
+            config,
+            config_path,
+            state_dir,
+            started_this_drain: Vec::new(),
+            reserved_this_drain: HashSet::new(),
+            prompted_this_drain: Mutex::new(HashSet::new()),
+            round_workspace_panes: Vec::new(),
+            round_listing: None,
+            round_histories: None,
+            history_warnings: BTreeSet::new(),
+            prepared: Mutex::new(None),
+        };
+        host.reserved_this_drain.insert(ORIGINAL.to_string());
+        assert!(
+            host.skip_retry_close_for_drain_original(RETRY),
+            "same-round sibling must still skip close of a held reservation"
+        );
+
+        host.end_round();
+
+        assert!(
+            !host.skip_retry_close_for_drain_original(RETRY),
+            "later round must not treat a launched original as still reserved"
+        );
+        let reason = match host.start(&ticket) {
+            StartOutcome::Skip(reason) => reason,
+            StartOutcome::Drop(reason) => {
+                panic!("queued retry must stay queued after adopt, dropped: {reason}")
+            }
+            StartOutcome::Reserved(_) => {
+                panic!("queued retry started beside the live failed-to-start original")
+            }
+        };
+        assert!(
+            reason.contains("alive and on its brief") && reason.contains("adopted"),
+            "{reason}"
+        );
+        let log = log_text(&project);
+        assert!(!log.contains(RETRY), "{log}");
+        assert!(log.contains("\tevent=started\t"), "{log}");
+        let calls = std::fs::read_to_string(&calls).unwrap();
+        assert!(
+            !calls.contains("pane close") && !calls.contains("pane split"),
+            "{calls}"
+        );
+    }
+
+    /// Revert: skip `close_dead_original` and the failed start's kept pane
+    /// stays open beside the retry.
+    #[test]
+    fn a_dead_original_has_its_pane_closed_before_the_retry_and_the_reason_kept() {
+        let dir = mv_core::test_support::private_tempdir();
+        let root = dir.path();
+        write_failed_original(root);
+        let before = log_text(root);
+        let mut agents = FakeLiveAgents::new(Vec::new())
+            .with_empty_pane("w1:p1", Some(&format!("builder {ORIGINAL}")));
+
+        let retry = supersede_collision_predecessor(root, RETRY, ORIGINAL, &mut agents)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(agents.closed, ["w1:p1"]);
+        assert!(agents.empty_panes.is_empty());
+        assert_eq!(retry.of, ORIGINAL);
+        assert_eq!(
+            retry.reason,
+            format!(
+                "{ORIGINAL} was recorded failed, failed-to-start (never-started); its pane \
+                 w1:p1 was closed first"
+            )
+        );
+        assert_eq!(log_text(root), before, "its failure is already on record");
+    }
+
+    /// An original that never got an outcome is recorded before its pane is
+    /// closed, as an idle one is.
+    #[test]
+    fn a_dead_unrecorded_original_is_recorded_superseded_before_its_pane_closes() {
+        let dir = mv_core::test_support::private_tempdir();
+        let root = dir.path();
+        write_routing_log(
+            root,
+            &format!(
+                "2026-01-01T00:00:00+00:00\tevent=dispatch\ttask={ORIGINAL}\trole=scout\t\
+                 agent=a1\tbranch=\n\
+                 2026-01-01T00:00:01+00:00\tevent=started\ttask={ORIGINAL}\tpane=w1:p1\n"
+            ),
+        );
+        let mut agents = FakeLiveAgents::new(Vec::new()).with_empty_pane("w1:p1", Some(ORIGINAL));
+
+        let retry = supersede_collision_predecessor(root, RETRY, ORIGINAL, &mut agents)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(agents.closed, ["w1:p1"]);
+        assert!(
+            retry.reason.contains("never reported an outcome"),
+            "{retry:?}"
+        );
+        assert!(log_text(root).contains("state=superseded-redispatched"));
+    }
+
+    #[test]
+    fn a_pane_that_is_gone_or_somebody_elses_is_not_closed_for_a_retry() {
+        let retry_label = format!("builder {RETRY}");
+        for pane in [None, Some(None), Some(Some(retry_label.as_str()))] {
+            let dir = mv_core::test_support::private_tempdir();
+            let root = dir.path();
+            write_failed_original(root);
+            let mut agents = FakeLiveAgents::new(Vec::new());
+            if let Some(label) = pane {
+                agents = agents.with_empty_pane("w1:p1", label);
+            }
+
+            let retry = supersede_collision_predecessor(root, RETRY, ORIGINAL, &mut agents)
+                .unwrap()
+                .unwrap();
+
+            assert!(agents.closed.is_empty(), "{pane:?}");
+            assert!(retry.reason.contains("was already gone"), "{retry:?}");
+        }
+    }
+
+    /// No proof that the original is gone, no retry.
+    #[test]
+    fn a_retry_is_refused_until_the_original_is_known_to_be_gone() {
+        let dir = mv_core::test_support::private_tempdir();
+        let root = dir.path();
+        write_failed_original(root);
+        let label = format!("builder {ORIGINAL}");
+        let refusal = |agents: &mut FakeLiveAgents| {
+            supersede_collision_predecessor(root, RETRY, ORIGINAL, agents)
+                .unwrap_err()
+                .to_string()
+        };
+
+        let mut agents = FakeLiveAgents::new(Vec::new());
+        agents.unreachable = true;
+        let error = refusal(&mut agents);
+        assert!(error.contains("cannot be confirmed gone"), "{error}");
+
+        let mut agents = FakeLiveAgents::new(Vec::new())
+            .with_empty_pane("w1:p1", Some(&label))
+            .closing_fails();
+        let error = refusal(&mut agents);
+        assert!(error.contains("could not be closed"), "{error}");
+
+        // The agent comes up between the two listings.
+        let mut agents = FakeLiveAgents::new(Vec::new())
+            .then(vec![original_agent(AgentState::Working)])
+            .with_empty_pane("w1:p1", Some(&label));
+        let error = refusal(&mut agents);
+        assert!(
+            error.contains("changed while it was being checked"),
+            "{error}"
+        );
+        assert!(agents.closed.is_empty());
+
+        // Dispatched moments ago, and Herdr does not list its agent yet.
+        let now = mv_core::time::now_stamp();
+        write_routing_log(
+            root,
+            &format!(
+                "{now}\tevent=dispatch\ttask={ORIGINAL}\trole=builder\tagent=a1\t\
+                 branch=multiverse/{ORIGINAL}\n\
+                 {now}\tevent=pane\ttask={ORIGINAL}\tpane=w1:p1\n"
+            ),
+        );
+        let mut agents = FakeLiveAgents::new(Vec::new()).with_empty_pane("w1:p1", Some(&label));
+        let error = refusal(&mut agents);
+        assert!(error.contains("may still be running"), "{error}");
+        assert!(agents.closed.is_empty());
+    }
+
+    #[test]
+    fn a_queued_tickets_base_id_drops_only_a_retry_suffix() {
+        for (ticket, base) in [
+            (RETRY, ORIGINAL),
+            (ORIGINAL, ORIGINAL),
+            ("20260101-builder-123456", "20260101-builder-123456"),
+            ("20260101-builder-000012", "20260101-builder-000012"),
+            ("20260101-builder-123456-12", "20260101-builder-123456"),
+        ] {
+            assert_eq!(queued_retry_base(ticket), base);
+        }
     }
 
     // --- card 20261115-b-078277: --into/supersede must not hold
@@ -18386,7 +21541,7 @@ review_scope = "repo"
                      printf '%s' '{{\"ok\":true,\"result\":{{}}}}'\n\
                      ;;\n\
                    \"agent start\")\n\
-                     PANE=\"w1:p$((COUNT + 1))\"\n\
+                     PANE=$7\n\
                      printf '%s' \"$PANE\" > \"$AGENTS_DIR/$3.pane\"\n\
                      printf '{{\"ok\":true,\"result\":{{\"pane_id\":\"%s\",\"agent_status\":\"idle\"}}}}' \"$PANE\"\n\
                      ;;\n\
@@ -19254,6 +22409,7 @@ review_scope = "repo"
             dry_run,
             config_override: Some(config_path.display().to_string()),
             no_queue: false,
+            covers_card: false,
         }
     }
 
@@ -19384,9 +22540,13 @@ review_scope = "repo"
             config_path,
             state_dir: state.path().to_path_buf(),
             started_this_drain: vec![],
+            reserved_this_drain: HashSet::new(),
+            prompted_this_drain: Mutex::new(HashSet::new()),
+            round_workspace_panes: vec![],
             round_listing: None,
             round_histories: None,
             history_warnings: BTreeSet::new(),
+            prepared: Mutex::new(None),
         };
         assert_eq!(host.drop_reason(&ticket), None);
         assert_eq!(queue.snapshot().unwrap().waiting.len(), 1);
@@ -19576,7 +22736,12 @@ review_scope = "repo"
                 .map(|h| usize::from(h.join().unwrap()))
                 .sum::<usize>();
             assert_eq!(admitted, 1, "{placement}");
-            assert_eq!(project_worker_lanes(&project).unwrap(), 1, "{placement}");
+            let config = load_config(Some(config_path.to_str().unwrap())).unwrap();
+            assert_eq!(
+                project_worker_lanes(&project, &config, None).unwrap(),
+                1,
+                "{placement}"
+            );
         }
         drop(guard);
     }
@@ -19786,6 +22951,575 @@ review_scope = "repo"
         drop(guard);
     }
 
+    /// A fake Herdr that opens panes, lists no agent, and answers `pane
+    /// list` with `pane_list` (POSIX sh). Any `agent list` made while a file
+    /// matching `watched` exists leaves `seen` behind.
+    fn reserving_fake_herdr(dir: &Path, watched: &str, pane_list: &str) -> PathBuf {
+        let script = dir.join("reserving-herdr.sh");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+case "$1 $2" in
+  "agent list")
+    for file in {watched}; do [ -e "$file" ] && : > '{seen}'; done
+    printf '%s' '{{"result":{{"agents":[]}}}}' ;;
+  "pane list") {pane_list} ;;
+  "pane layout") printf '%s' '{{"result":{{"layout":{{"panes":[{{"pane_id":"w1:p0","rect":{{"x":0,"y":0,"width":160,"height":48}}}}]}}}}}}' ;;
+  "pane split") printf '%s' '{{"result":{{"pane":{{"pane_id":"w1:p9"}}}}}}' ;;
+  *) printf '%s' '{{"result":{{}}}}' ;;
+esac
+"#,
+                seen = dir.join("seen").display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    /// A store for `role` admitting into `name`, with no reconcile pass.
+    fn reserving_store(
+        config_path: &Path,
+        state_dir: &Path,
+        name: &str,
+        project: &Path,
+        role: Role,
+        task_id: &str,
+    ) -> RealDispatchStore {
+        let config = load_config(Some(config_path.to_str().unwrap())).unwrap();
+        let account = config.accounts["seat-a"].clone();
+        let mut store = RealDispatchStore::for_seat(
+            config,
+            state_dir.to_path_buf(),
+            name.into(),
+            project.to_path_buf(),
+            role,
+            account,
+            "gpt-test".into(),
+            task_id.into(),
+            "work".into(),
+            "test".into(),
+            false,
+        );
+        store.no_reconcile = true;
+        store
+    }
+
+    fn reserve_live(store: &mut RealDispatchStore) -> Result<(), String> {
+        runner::reserve_dispatch_at(
+            store,
+            &mut runner::ProcessHerdr,
+            &runner::PanePlacement::Beside("w1:p0".into()),
+            runner::FleetLock::Acquire,
+        )
+        .map(drop)
+        .map_err(|error| error.to_string())
+    }
+
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(300);
+        while !done() {
+            assert!(Instant::now() < deadline, "never happened: {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn lane_and_branch_exist(project: &Path, task_id: &str) -> (bool, bool) {
+        let worktrees = mv_state::worktrees::Worktrees::new(project).unwrap();
+        (
+            project.join(".multiverse/worktrees").join(task_id).exists(),
+            worktrees.branch_exists(task_id).unwrap(),
+        )
+    }
+
+    /// Card `20261225-b-fcf91a`: the lane exists when admission counts, and
+    /// a refusal leaves nothing of it, even when Herdr cannot list panes.
+    /// Revert: drop `discard_tentative_lane` from the runner and the
+    /// worktree and branch stay; drop the trust withdrawal and its entry
+    /// stays.
+    #[test]
+    fn a_refused_admission_leaves_no_worktree_branch_task_or_trust_entry() {
+        let task = "20261226-builder-aaaaaa";
+        for pane_list in [
+            r#"printf '%s' '{"result":{"panes":[]}}'"#,
+            "echo 'pane list unavailable' >&2; exit 1",
+        ] {
+            let repo = tempfile::tempdir().unwrap();
+            let project = std::fs::canonicalize(repo.path()).unwrap();
+            init_git_project(&project);
+            let herdr_dir = tempfile::tempdir().unwrap();
+            let brief = project
+                .join(".multiverse/worktrees")
+                .join(task)
+                .join(".multiverse/tasks")
+                .join(task)
+                .join("brief.md");
+            let script = reserving_fake_herdr(
+                herdr_dir.path(),
+                &format!("'{}'", brief.display()),
+                pane_list,
+            );
+            let guard = StateDirEnvGuard::with_herdr(&script);
+            write_routing_log(
+                &project,
+                &format!(
+                    "{}\tevent=dispatch\ttask=20261226-scout-ffffff\tproject=demo\trole=scout\t\
+                     account=seat-a\tpool=codex:a\tagent=demo-scou-ffffff-sa\n",
+                    mv_core::time::now_stamp()
+                ),
+            );
+            let log = std::fs::read(project.join(".multiverse/routing.log")).unwrap();
+            let cfg = tempfile::tempdir().unwrap();
+            let config_path = write_grant_test_config(
+                cfg.path(),
+                1,
+                &format!("[projects.demo]\npath = '{}'\n", project.display()),
+                "",
+            );
+            let mut store = reserving_store(
+                &config_path,
+                guard._dir.path(),
+                "demo",
+                &project,
+                Role::Builder,
+                task,
+            );
+
+            let refusal = reserve_live(&mut store).unwrap_err();
+            assert!(refusal.contains("max_concurrent is 1"), "{refusal}");
+            assert!(
+                herdr_dir.path().join("seen").exists(),
+                "the lane must have been ready when admission counted"
+            );
+            assert_eq!(lane_and_branch_exist(&project, task), (false, false));
+            let base = format!("refs/multiverse/base/{task}");
+            let base_ref = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&project)
+                .args(["show-ref", "--verify", "--quiet", &base])
+                .status()
+                .unwrap();
+            assert!(!base_ref.success(), "the base ref must be gone");
+            assert!(!project.join(".multiverse/tasks").exists());
+            // Written for the tentative lane, then taken back.
+            let trust = std::fs::read_to_string(cfg.path().join("account-a/config.toml")).unwrap();
+            assert!(!trust.contains(task), "{trust}");
+            assert_eq!(
+                std::fs::read(project.join(".multiverse/routing.log")).unwrap(),
+                log
+            );
+            drop(guard);
+        }
+    }
+
+    /// Card `20261225-b-fcf91a`: two dispatches prepare their lanes while
+    /// somebody else holds `dispatch.lock`, then compete for the fleet's one
+    /// free slot. One is admitted, and the other's lane goes. Revert:
+    /// prepare under the lock and neither brief appears while it is held.
+    #[test]
+    fn two_prepared_dispatches_for_the_last_seat_admit_exactly_one() {
+        let repos = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(repos.path()).unwrap();
+        let herdr_dir = tempfile::tempdir().unwrap();
+        let script = reserving_fake_herdr(
+            herdr_dir.path(),
+            "/nonexistent",
+            r#"printf '%s' '{"result":{"panes":[]}}'"#,
+        );
+        let guard = StateDirEnvGuard::with_herdr(&script);
+        let lanes = [
+            ("one", "20261226-builder-aaaaaa"),
+            ("two", "20261226-builder-bbbbbb"),
+        ];
+        let mut projects = String::new();
+        for (name, _) in lanes {
+            init_git_project(&root.join(name));
+            projects.push_str(&format!(
+                "[projects.{name}]\npath = '{}'\n",
+                root.join(name).display()
+            ));
+        }
+        let cfg = tempfile::tempdir().unwrap();
+        let config_path = write_grant_test_config(cfg.path(), 1, &projects, "");
+        let state_dir = guard._dir.path();
+
+        let held = acquire_fleet_lock(state_dir, "test").unwrap();
+        let handles: Vec<_> = lanes
+            .iter()
+            .map(|&(name, task)| {
+                let mut store = reserving_store(
+                    &config_path,
+                    state_dir,
+                    name,
+                    &root.join(name),
+                    Role::Builder,
+                    task,
+                );
+                std::thread::spawn(move || reserve_live(&mut store))
+            })
+            .collect();
+        // Both are queued for the lock with their lanes ready.
+        wait_until("two waiters for dispatch.lock", || {
+            std::fs::read_dir(state_dir.join(format!("{FLEET_LOCK_FILENAME}.queue")))
+                .is_ok_and(|tickets| tickets.count() == 2)
+        });
+        for (name, task) in lanes {
+            assert_eq!(
+                lane_and_branch_exist(&root.join(name), task),
+                (true, true),
+                "{name} must be prepared before it has the lock"
+            );
+        }
+        drop(held);
+        let results: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+
+        let admitted = results.iter().filter(|result| result.is_ok()).count();
+        assert_eq!(admitted, 1, "{results:?}");
+        for ((name, task), result) in lanes.iter().zip(&results) {
+            let project = root.join(name);
+            let kept = result.is_ok();
+            assert_eq!(lane_and_branch_exist(&project, task), (kept, kept));
+            let log = std::fs::read_to_string(project.join(".multiverse/routing.log"))
+                .unwrap_or_default();
+            assert_eq!(log.contains("event=dispatch"), kept, "{log}");
+            if let Err(refusal) = result {
+                assert!(refusal.contains("max_concurrent is 1"), "{refusal}");
+            }
+        }
+        drop(guard);
+    }
+
+    /// Card `20261225-b-fcf91a`: a ticket given the lane's task id between
+    /// `prepare` and the lock keeps it, and the dispatch prepares again
+    /// under the next one. Revert: skip `tentative_id_is_ours` and both go
+    /// by the same id.
+    #[test]
+    fn a_task_id_queued_while_waiting_for_the_lock_is_given_up() {
+        let task = "20261226-scout-aaaaaa";
+        let repo = tempfile::tempdir().unwrap();
+        let project = std::fs::canonicalize(repo.path()).unwrap();
+        init_git_project(&project);
+        let herdr_dir = tempfile::tempdir().unwrap();
+        let script = reserving_fake_herdr(
+            herdr_dir.path(),
+            "/nonexistent",
+            r#"printf '%s' '{"result":{"panes":[]}}'"#,
+        );
+        let guard = StateDirEnvGuard::with_herdr(&script);
+        let cfg = tempfile::tempdir().unwrap();
+        let config_path = write_grant_test_config(
+            cfg.path(),
+            4,
+            &format!("[projects.demo]\npath = '{}'\n", project.display()),
+            "",
+        );
+        let state_dir = guard._dir.path();
+        let mut store =
+            reserving_store(&config_path, state_dir, "demo", &project, Role::Scout, task);
+
+        let held = acquire_fleet_lock(state_dir, "test").unwrap();
+        let dispatching = std::thread::spawn(move || {
+            let result = reserve_live(&mut store);
+            (result, store.task_id)
+        });
+        let tasks = project.join(".multiverse/tasks");
+        wait_until("a waiter for dispatch.lock", || {
+            std::fs::read_dir(state_dir.join(format!("{FLEET_LOCK_FILENAME}.queue")))
+                .is_ok_and(|tickets| tickets.count() == 1)
+        });
+        assert!(tasks.join(task).join("brief.md").is_file());
+        let queue = mv_state::queue_store::QueueStore::new(state_dir);
+        enqueue_fleet_scout(&queue, task, &project, &config_path);
+        drop(held);
+        let (result, task_id) = dispatching.join().unwrap();
+
+        result.unwrap();
+        let rebound = format!("{task}-2");
+        assert_eq!(task_id, rebound);
+        assert!(!tasks.join(task).exists(), "the ticket's id is free again");
+        assert!(tasks.join(&rebound).join("brief.md").is_file());
+        let log = std::fs::read_to_string(project.join(".multiverse/routing.log")).unwrap();
+        assert!(log.contains(&format!("task={rebound}\t")), "{log}");
+        assert!(!log.contains(&format!("task={task}\t")), "{log}");
+        drop(guard);
+    }
+
+    /// A queued Builder ticket whose lane checkout stops in a git hook until
+    /// [`Self::release`], and drains of its queue.
+    struct ParkedDrain {
+        guard: StateDirEnvGuard,
+        dir: tempfile::TempDir,
+        project: PathBuf,
+        config_path: PathBuf,
+    }
+
+    impl ParkedDrain {
+        const TASK: &'static str = "20261229-builder-aaaaaa";
+
+        fn new(max_concurrent: u32) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root = std::fs::canonicalize(dir.path()).unwrap();
+            let project = root.join("project");
+            init_git_project(&project);
+            let hook = project.join(".git/hooks/post-checkout");
+            std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+            // Removing the directory ends the wait too, if the test fails.
+            std::fs::write(
+                &hook,
+                format!(
+                    "#!/bin/sh\n: > '{began}'\n\
+                     while [ -e '{began}' ] && [ ! -e '{release}' ]; do sleep 0.05; done\n",
+                    began = root.join("began").display(),
+                    release = root.join("release").display(),
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let script = reserving_fake_herdr(
+                &root,
+                "/nonexistent",
+                r#"printf '%s' '{"result":{"panes":[]}}'"#,
+            );
+            let guard = StateDirEnvGuard::with_herdr(&script);
+            std::fs::create_dir(root.join("account-a")).unwrap();
+            let config_path = write_grant_test_config(
+                &root,
+                max_concurrent,
+                &format!(
+                    "[projects.demo]\npath = '{}'\n[projects.demo.chains]\nbuilder = [\"seat-a\"]\n",
+                    project.display()
+                ),
+                "",
+            );
+            let parked = Self {
+                guard,
+                dir,
+                project,
+                config_path,
+            };
+            enqueue_fleet(
+                &parked.queue(),
+                Self::TASK,
+                "builder",
+                &parked.project,
+                &parked.config_path,
+            );
+            parked
+        }
+
+        fn queue(&self) -> mv_state::queue_store::QueueStore {
+            mv_state::queue_store::QueueStore::new(self.guard._dir.path())
+        }
+
+        /// A drain on its own thread: the locks are reentrant within one.
+        fn drain(&self) -> std::thread::JoinHandle<Vec<String>> {
+            let config_path = self.config_path.clone();
+            std::thread::spawn(move || drain_queue_checked(&config_path, None, true))
+        }
+
+        fn wait_for_checkout(&self) {
+            wait_until("the lane's checkout", || {
+                self.dir.path().join("began").exists()
+            });
+        }
+
+        fn release(&self) {
+            std::fs::write(self.dir.path().join("release"), "").unwrap();
+        }
+
+        fn assert_nothing_left(&self) {
+            let task = Self::TASK;
+            assert_eq!(lane_and_branch_exist(&self.project, task), (false, false));
+            let base_ref = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&self.project)
+                .args(["show-ref", "--verify", "--quiet"])
+                .arg(format!("refs/multiverse/base/{task}"))
+                .status()
+                .unwrap();
+            assert!(!base_ref.success(), "the base ref must be gone");
+            assert!(!self.project.join(".multiverse/tasks").exists());
+            // Written for the tentative lane, then taken back.
+            let trust = self.dir.path().join("account-a/config.toml");
+            let trust = std::fs::read_to_string(trust).unwrap();
+            assert!(!trust.contains(task), "{trust}");
+            let log = std::fs::read_to_string(self.project.join(".multiverse/routing.log"))
+                .unwrap_or_default();
+            assert!(!log.contains(task), "{log}");
+        }
+    }
+
+    /// Card `20261225-b-fcf91a`: a drain creates a lane while anybody else
+    /// can take `dispatch.lock`, a second drain leaves that lane alone, and
+    /// a ticket cancelled meanwhile leaves nothing of it. Revert: prepare
+    /// the lane in `start` and the lock is held; drop `prepare.lock` and the
+    /// second drain is not turned away; drop `discard_prepared` and the lane
+    /// stays.
+    #[test]
+    fn a_drain_creates_the_lane_without_the_fleet_lock_and_a_cancelled_one_goes() {
+        let parked = ParkedDrain::new(4);
+        let drain = parked.drain();
+        parked.wait_for_checkout();
+        let fleet_lock = parked.guard._dir.path().join(FLEET_LOCK_FILENAME);
+        let free = mv_core::lock::acquire(&fleet_lock, "test", Duration::ZERO).map(drop);
+        assert!(free.is_ok(), "dispatch.lock is held during the checkout");
+
+        let second = parked.drain().join().unwrap();
+        assert_eq!(
+            second,
+            [format!(
+                "queue: nothing started ({})",
+                mv_engine::queue::PREPARE_BUSY
+            )]
+        );
+        let lane = parked.project.join(".multiverse/worktrees");
+        assert!(lane.join(ParkedDrain::TASK).exists());
+
+        parked.queue().cancel(ParkedDrain::TASK).unwrap();
+        parked.release();
+        let lines = drain.join().unwrap();
+        assert!(
+            !lines.iter().any(|line| line.contains("queue: started")),
+            "{lines:?}"
+        );
+        parked.assert_nothing_left();
+    }
+
+    /// Card `20261225-b-fcf91a`: the last slot goes while a drain prepares a
+    /// lane. The recount under the lock refuses the ticket, which stays
+    /// queued with nothing of its lane left. Revert: drop
+    /// `discard_prepared` and the worktree, branch and trust entry stay.
+    #[test]
+    fn a_ticket_refused_after_its_lane_was_prepared_leaves_nothing_and_stays_queued() {
+        let parked = ParkedDrain::new(1);
+        let drain = parked.drain();
+        parked.wait_for_checkout();
+        write_routing_log(
+            &parked.project,
+            &format!(
+                "{}\tevent=dispatch\ttask=20261229-scout-ffffff\tproject=demo\trole=scout\t\
+                 account=seat-a\tpool=codex:a\tagent=demo-scou-ffffff-sa\n",
+                mv_core::time::now_stamp()
+            ),
+        );
+        parked.release();
+        let lines = drain.join().unwrap();
+        assert!(
+            lines.iter().any(|line| {
+                line.starts_with(&format!("queue: still queued {}", ParkedDrain::TASK))
+                    && line.contains("max_concurrent is 1")
+            }),
+            "{lines:?}"
+        );
+        let waiting = parked.queue().snapshot().unwrap().waiting;
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].ticket.task_id, ParkedDrain::TASK);
+        parked.assert_nothing_left();
+    }
+
+    /// Card `20261225-b-fcf91a`: a drain that took a live dispatch's
+    /// tentative lane for a crashed start's made its own under that id. The
+    /// live dispatch neither starts in it nor removes it, and leaves the
+    /// trust entry of the lane path they share. A lane that is still its own
+    /// goes with that entry. Revert: skip the launch id in
+    /// `tentative_id_is_ours` and the lane reads as its own; withdraw the
+    /// trust before `remove_tentative_lane` compares launch ids and the
+    /// replacement's entry is gone.
+    #[test]
+    fn a_tentative_lane_replaced_under_its_id_is_neither_ours_nor_removed() {
+        let parked = ParkedDrain::new(4);
+        parked.release();
+        let trust = parked.dir.path().join("account-a/config.toml");
+        for (task, replaced) in [
+            ("20261229-builder-cccccc", false),
+            ("20261229-builder-bbbbbb", true),
+        ] {
+            let mut store = reserving_store(
+                &parked.config_path,
+                parked.guard._dir.path(),
+                "demo",
+                &parked.project,
+                Role::Builder,
+                task,
+            );
+            let trusted = || std::fs::read_to_string(&trust).unwrap().contains(task);
+            let lane = runner::prepare_tentative_lane(&mut store).unwrap().unwrap();
+            assert!(store.tentative_id_is_ours().unwrap());
+            assert!(trusted(), "{task}");
+            let task_dir = parked
+                .project
+                .join(".multiverse/worktrees")
+                .join(task)
+                .join(".multiverse/tasks")
+                .join(task);
+            if replaced {
+                mv_state::tasks::write_launch_id(&task_dir).unwrap();
+                assert!(!store.tentative_id_is_ours().unwrap());
+            }
+            lane.discard(&mut store);
+            assert_eq!(
+                lane_and_branch_exist(&parked.project, task),
+                (replaced, replaced)
+            );
+            assert_eq!(task_dir.join("brief.md").is_file(), replaced);
+            assert_eq!(trusted(), replaced, "{task}");
+        }
+    }
+
+    /// Card `20261225-b-fcf91a`: a drain clears what is under a ticket's id
+    /// only while the ticket holds that id. Revert: drop the check in
+    /// `clear_crashed_lane` and the cancelled ticket's drain deletes a
+    /// branch that may be a live dispatch's by then.
+    #[test]
+    fn leftovers_are_cleared_only_while_their_ticket_is_queued() {
+        let parked = ParkedDrain::new(4);
+        let task = ParkedDrain::TASK;
+        git(&parked.project, &["branch", &format!("multiverse/{task}")]);
+        let base = format!("refs/multiverse/base/{task}");
+        git(&parked.project, &["update-ref", &base, "HEAD"]);
+        let ticket = parked.queue().snapshot().unwrap().waiting.remove(0).ticket;
+        let host = RealDrainHost {
+            check_history: true,
+            config: load_config(Some(parked.config_path.to_str().unwrap())).unwrap(),
+            config_path: parked.config_path.clone(),
+            state_dir: parked.guard._dir.path().to_path_buf(),
+            started_this_drain: Vec::new(),
+            reserved_this_drain: HashSet::new(),
+            prompted_this_drain: Mutex::new(HashSet::new()),
+            round_workspace_panes: Vec::new(),
+            round_listing: None,
+            round_histories: None,
+            history_warnings: BTreeSet::new(),
+            prepared: Mutex::new(None),
+        };
+        let mut store = reserving_store(
+            &parked.config_path,
+            parked.guard._dir.path(),
+            "demo",
+            &parked.project,
+            Role::Builder,
+            task,
+        );
+        parked.queue().cancel(task).unwrap();
+        let refusal = host.clear_crashed_lane(&ticket, &mut store).unwrap_err();
+        assert!(refusal.contains("no longer queued"), "{refusal}");
+        assert_eq!(lane_and_branch_exist(&parked.project, task), (false, true));
+
+        enqueue_fleet(
+            &parked.queue(),
+            task,
+            "builder",
+            &parked.project,
+            &parked.config_path,
+        );
+        host.clear_crashed_lane(&ticket, &mut store).unwrap();
+        assert_eq!(lane_and_branch_exist(&parked.project, task), (false, false));
+    }
+
     /// Card `20261225-b-fa2b4b`: `plan` waits out the whole
     /// `--wait-for-seat-seconds` budget, then the fleet fills again before
     /// `dispatch`, which must refuse at once. Revert: start `dispatch` from
@@ -19909,8 +23643,9 @@ printf '%s' '{"result":{"agents":[]}}'"#,
                 1,
                 "{placement}{seats}"
             );
+            let config = load_config(Some(config_path.to_str().unwrap())).unwrap();
             assert_eq!(
-                project_worker_lanes(&project).unwrap(),
+                project_worker_lanes(&project, &config, None).unwrap(),
                 1,
                 "{placement}{seats}"
             );
@@ -19984,10 +23719,11 @@ printf '%s' '{"result":{"agents":[]}}'"#,
             .map(|h| usize::from(h.join().unwrap()))
             .sum::<usize>();
         assert_eq!(admitted, 1);
+        let config = load_config(Some(config_path.to_str().unwrap())).unwrap();
         assert_eq!(
             projects
                 .iter()
-                .map(|p| project_worker_lanes(p).unwrap())
+                .map(|p| project_worker_lanes(p, &config, None).unwrap())
                 .sum::<u32>(),
             1
         );
@@ -20377,6 +24113,7 @@ printf '%s' '{"result":{"agents":[]}}'"#,
                 evidence_path: None,
                 pane_text: None,
                 project_root: None,
+                task_id: None,
                 manual: false,
                 reset_at: None,
             },
@@ -20957,11 +24694,10 @@ printf '%s' '{"result":{"agents":[]}}'"#,
         }
     }
 
-    const ROUTE_BY_PATH: &str = "Multiverse will not route to an account outside the chain (route by path, never by quota).";
     const BUSY_HINT: &str = "Every seat in the chain is busy or out of quota, not misconfigured: retry later, or add --wait-for-seat.";
 
     #[test]
-    fn chain_exhausted_all_at_cap_adds_busy_hint_before_route_by_path() {
+    fn chain_exhausted_all_at_cap_adds_busy_hint_before_the_cause_line() {
         let err = chain_exhausted(
             vec![
                 skip(
@@ -20980,23 +24716,23 @@ printf '%s' '{"result":{"agents":[]}}'"#,
         let text = render_chain_exhausted(&err, "Builder", "sandbox");
         assert!(text.contains(BUSY_HINT), "busy hint missing from {text:?}");
         let hint_at = text.find(BUSY_HINT).expect("hint");
-        let route_at = text.find(ROUTE_BY_PATH).expect("route-by-path sentence");
+        let causes_at = text.find("No seat was admitted").expect("cause line");
         assert!(
-            hint_at < route_at,
-            "hint must precede the existing sentence: {text:?}"
+            hint_at < causes_at,
+            "hint must precede the cause line: {text:?}"
         );
         assert_eq!(
             text,
             format!(
                 "\nevery account in the Builder chain for 'sandbox' is unavailable:\n  \
                  - seat-a: at cap: 1/1 open agents\n  - seat-b: at cap: 1/1 open agents\n\
-                 {BUSY_HINT}\n{ROUTE_BY_PATH}\n"
+                 {BUSY_HINT}\nNo seat was admitted: seat-a at its cap 1/1; seat-b at its cap 1/1\n"
             )
         );
     }
 
     #[test]
-    fn chain_exhausted_excluded_vendor_plus_at_cap_matches_today() {
+    fn chain_exhausted_excluded_vendor_plus_at_cap_gets_no_busy_hint() {
         let err = chain_exhausted(
             vec![
                 skip(
@@ -21017,7 +24753,7 @@ printf '%s' '{"result":{"agents":[]}}'"#,
             text,
             "\nevery account in the Builder chain for 'sandbox' is unavailable:\n  \
              - seat-a: vendor 'codex' excluded\n  - seat-b: at cap: 1/1 open agents\n\
-             Multiverse will not route to an account outside the chain (route by path, never by quota).\n"
+             No seat was admitted: seat-a: vendor 'codex' excluded; seat-b at its cap 1/1\n"
         );
     }
 
@@ -21038,11 +24774,11 @@ printf '%s' '{"result":{"agents":[]}}'"#,
              Builder's fallback policy is degrade_once, which accepts only one \
              step down the chain before refusing. That step is already spent on the seats \
              above, so any seat further down the chain was never tried.\n\
-             Multiverse will not route to an account outside the chain (route by path, never by quota).\n"
+             No seat was admitted: seat-a: outage a; seat-b: outage b\n"
         );
         assert!(
             !text.contains(BUSY_HINT),
-            "degrade_once config skips must keep today's text: {text:?}"
+            "degrade_once config skips get no busy hint: {text:?}"
         );
     }
 
@@ -21058,11 +24794,11 @@ printf '%s' '{"result":{"agents":[]}}'"#,
         );
         let text = render_chain_exhausted(&err, "Builder", "sandbox");
         assert!(text.contains(BUSY_HINT), "{text:?}");
-        assert!(text.contains(ROUTE_BY_PATH), "{text:?}");
+        assert!(!text.contains(ROUTE_BY_PATH), "{text:?}");
     }
 
     #[test]
-    fn chain_exhausted_all_unavailable_keeps_today_text() {
+    fn chain_exhausted_all_unavailable_names_each_reason() {
         let err = chain_exhausted(
             vec![
                 skip(
@@ -21079,7 +24815,7 @@ printf '%s' '{"result":{"agents":[]}}'"#,
             text,
             "\nevery account in the Builder chain for 'sandbox' is unavailable:\n  \
              - seat-a: codex quota exhausted\n  - seat-b: login expired\n\
-             Multiverse will not route to an account outside the chain (route by path, never by quota).\n"
+             No seat was admitted: seat-a: codex quota exhausted; seat-b: login expired\n"
         );
     }
 
@@ -21105,23 +24841,24 @@ printf '%s' '{"result":{"agents":[]}}'"#,
         let text = render_chain_exhausted(&err, "Builder", "sandbox");
         assert!(text.contains(BUSY_HINT), "busy hint missing from {text:?}");
         let hint_at = text.find(BUSY_HINT).expect("hint");
-        let route_at = text.find(ROUTE_BY_PATH).expect("route-by-path sentence");
+        let causes_at = text.find("No seat was admitted").expect("cause line");
         assert!(
-            hint_at < route_at,
-            "hint must precede the existing sentence: {text:?}"
+            hint_at < causes_at,
+            "hint must precede the cause line: {text:?}"
         );
         assert_eq!(
             text,
             format!(
                 "\nevery account in the Builder chain for 'sandbox' is unavailable:\n  \
                  - seat-a: breaker open for pool 'codex:a'\n  - seat-b: breaker open for pool 'codex:b'\n\
-                 {BUSY_HINT}\n{ROUTE_BY_PATH}\n"
+                 {BUSY_HINT}\nNo seat was admitted: seat-a: breaker open for pool 'codex:a'; \
+                 seat-b: breaker open for pool 'codex:b'\n"
             )
         );
     }
 
     #[test]
-    fn chain_exhausted_open_breaker_plus_config_unavailable_keeps_today_text() {
+    fn chain_exhausted_open_breaker_plus_config_unavailable_gets_no_busy_hint() {
         let err = chain_exhausted(
             vec![
                 skip_with_transient(
@@ -21143,7 +24880,8 @@ printf '%s' '{"result":{"agents":[]}}'"#,
             text,
             "\nevery account in the Builder chain for 'sandbox' is unavailable:\n  \
              - seat-a: breaker open for pool 'codex:a'\n  - seat-b: marked unavailable in config\n\
-             Multiverse will not route to an account outside the chain (route by path, never by quota).\n"
+             No seat was admitted: seat-a: breaker open for pool 'codex:a'; \
+             seat-b: marked unavailable in config\n"
         );
     }
 
@@ -21163,7 +24901,7 @@ printf '%s' '{"result":{"agents":[]}}'"#,
         );
         let text = render_chain_exhausted(&err, "Builder", "sandbox");
         assert!(text.contains(BUSY_HINT), "{text:?}");
-        assert!(text.contains(ROUTE_BY_PATH), "{text:?}");
+        assert!(!text.contains(ROUTE_BY_PATH), "{text:?}");
     }
 
     #[test]
@@ -21182,7 +24920,7 @@ printf '%s' '{"result":{"agents":[]}}'"#,
         );
         let text = render_chain_exhausted(&err, "Builder", "sandbox");
         assert!(text.contains(BUSY_HINT), "{text:?}");
-        assert!(text.contains(ROUTE_BY_PATH), "{text:?}");
+        assert!(!text.contains(ROUTE_BY_PATH), "{text:?}");
     }
 
     #[test]
@@ -21214,6 +24952,209 @@ printf '%s' '{"result":{"agents":[]}}'"#,
         );
         let hinted_without_hint = hinted.replace(&format!("{BUSY_HINT}\n"), "");
         assert_eq!(hinted_without_hint, plain);
+    }
+
+    /// A seat for [`refused_chain`]: usable, on its own pool.
+    fn refusal_seat(name: &str, vendor: &str) -> Seat {
+        Seat {
+            name: name.into(),
+            vendor: vendor.into(),
+            pool: format!("{vendor}:{name}"),
+            kind: "codex".into(),
+            available: true,
+            unavailable_reason: None,
+            unavailable_until: None,
+            lent: true,
+            has_model: true,
+            roles_allowed: None,
+            max_brief_chars: None,
+            has_command: true,
+            cap: None,
+            open_count: None,
+            quota_primary_percent: None,
+            quota_secondary_percent: None,
+            local_alive: None,
+        }
+    }
+
+    /// The selector's own refusal of a grok seat at its cap, a codex seat at
+    /// the hard quota ceiling, and an excluded claude seat.
+    fn refused_chain(grok_open: u32) -> selector::ChainExhaustedError {
+        let state = mv_core::test_support::private_tempdir();
+        let now = mv_core::time::now_utc();
+        let mut grok = refusal_seat("grok", "xai");
+        grok.cap = Some(6);
+        grok.open_count = Some(grok_open);
+        let codex = refusal_seat("codex", "openai");
+        let claude = refusal_seat("claude", "anthropic");
+        let mut quota = selector::QuotaSnapshot {
+            policy: mv_config::load::DispatchQuota::default(),
+            gauges: Default::default(),
+            breakers: Default::default(),
+            now,
+        };
+        quota.policy.enabled = true;
+        quota.policy.hard_ceiling_percent = 93;
+        quota.gauges.insert(
+            codex.pool.clone(),
+            mv_state::gauge::GaugeEntry {
+                percent_left: Some(2.0),
+                window_minutes: Some(300),
+                observed_at: Some(mv_core::time::format_seconds_utc(now)),
+                resets_at: Some(mv_core::time::format_seconds_utc(
+                    now + time::Duration::hours(2),
+                )),
+                ..Default::default()
+            },
+        );
+        let excluded = ["anthropic".to_string()];
+        let params = selector::SelectParams {
+            role: "builder",
+            reviewer_role: "critic",
+            nexus_role: "nexus",
+            exclude_vendors: &excluded,
+            task_len_chars: 10,
+            floors: selector::QuotaFloors::default(),
+            policy: selector::FallbackPolicy::Degrade,
+            task_id: "20261225-builder-aaaaaa",
+            trial_token: None,
+            project: "sandbox",
+        };
+        let breaker = real_breaker(state.path());
+        selector::select_with_quota(
+            &[grok, codex, claude],
+            &params,
+            &breaker,
+            Instant::now(),
+            Some(&quota),
+        )
+        .unwrap_err()
+    }
+
+    fn excluded_claude(room_outside_chain: bool) -> RefusalContext {
+        RefusalContext {
+            excluded_by: BTreeMap::from([("claude".to_string(), "--exclude-vendor")]),
+            room_outside_chain,
+        }
+    }
+
+    /// The skips come from the real selector, so a reworded cap or ceiling
+    /// reason fails here instead of silently losing its short form.
+    #[test]
+    fn a_refusal_names_the_cap_the_ceiling_and_the_flag_per_seat() {
+        let causes = "No seat was admitted: grok at its cap 6/6; codex at its quota ceiling 93%; \
+                      claude excluded by --exclude-vendor";
+        let err = refused_chain(6);
+        assert_eq!(refusal_tail(&err.skipped, &excluded_claude(false)), causes);
+        assert_eq!(
+            refusal_tail(&err.skipped, &excluded_claude(true)),
+            format!("{causes}\n{ROUTE_BY_PATH}")
+        );
+        let over = refusal_tail(&refused_chain(7).skipped, &excluded_claude(false));
+        assert!(over.contains("grok over its cap 7/6; "), "{over}");
+    }
+
+    /// A `--wait-for-seat` refusal prints the selector's own message. Revert:
+    /// leave that message alone and it ends with the route-by-path sentence
+    /// whatever the cause was.
+    #[test]
+    fn the_selectors_own_refusal_loses_an_untrue_route_by_path_sentence() {
+        let mut err = refused_chain(6);
+        assert!(err.message.ends_with(ROUTE_BY_PATH), "{}", err.message);
+        retail_selector_message(&mut err, &excluded_claude(false));
+        assert!(!err.message.contains(ROUTE_BY_PATH), "{}", err.message);
+        assert!(
+            err.message
+                .ends_with("\nNo seat was admitted: grok at its cap 6/6; codex at its quota ceiling 93%; claude excluded by --exclude-vendor"),
+            "{}",
+            err.message
+        );
+
+        let mut err = refused_chain(6);
+        retail_selector_message(&mut err, &excluded_claude(true));
+        assert!(err.message.ends_with(ROUTE_BY_PATH), "{}", err.message);
+        assert!(
+            err.message.contains("No seat was admitted: "),
+            "{}",
+            err.message
+        );
+    }
+
+    /// The route-by-path sentence follows a seat outside the chain that had
+    /// room, and only that. Revert: set `room_outside_chain` to a constant
+    /// and one of these cases fails.
+    #[test]
+    fn route_by_path_is_printed_only_when_a_seat_outside_the_chain_had_room() {
+        let script = write_fake_herdr_agents("[]");
+        let guard = StateDirEnvGuard::with_herdr(&script);
+        let ceiling = "[seats.seat-b]\nmax_lanes = 1\n";
+        for (seat_b_limit, seat_b_busy, exclude, cause, has_room) in [
+            ("", false, None, "seat-a at its cap 1/1", true),
+            (ceiling, false, None, "seat-a at its cap 1/1", true),
+            (ceiling, true, None, "seat-a at its cap 1/1", false),
+            (
+                "",
+                false,
+                Some("seat-a"),
+                "seat-a excluded by --exclude-vendor",
+                false,
+            ),
+        ] {
+            let repo = mv_core::test_support::private_tempdir();
+            let project = std::fs::canonicalize(repo.path()).unwrap();
+            init_git_project(&project);
+            let cfg = mv_core::test_support::private_tempdir();
+            let config_path = write_grant_test_config(
+                cfg.path(),
+                10,
+                &format!(
+                    "[projects.demo]\npath = '{}'\n[projects.demo.chains]\nscout = [\"seat-a\"]\n\
+                     [seats.seat-a]\nmax_lanes = 1\n{seat_b_limit}",
+                    project.display()
+                ),
+                &format!(
+                    "[accounts.seat-b]\nkind = \"codex\"\nshort = \"sb\"\n\
+                     config_dir_var = \"CODEX_HOME\"\nconfig_dir = '{}'\npool = \"codex:b\"\n",
+                    cfg.path().join("account-b").display()
+                ),
+            );
+            let lane = |id: &str, seat: &str, short: &str| {
+                format!(
+                    "{}\tevent=dispatch\ttask=20261225-scout-{id}\tproject=demo\trole=scout\t\
+                     account={seat}\tpool=codex:{short}\tagent=demo-scou-{id}-{short}\n",
+                    mv_core::time::now_stamp()
+                )
+            };
+            let mut log = lane("aaaaaa", "seat-a", "sa");
+            if seat_b_busy {
+                log.push_str(&lane("bbbbbb", "seat-b", "sb"));
+            }
+            write_routing_log(&project, &log);
+            let mut request = grant_dispatch_request(&project, &config_path, "scout", true);
+            request.exclude_vendor = exclude.map(str::to_string).into_iter().collect();
+
+            let error = RealEngine.plan(&request).unwrap_err();
+            assert!(matches!(error, EngineError::NeedsConfig(_)), "{error:?}");
+            let text = engine_error_text(error);
+            assert!(
+                text.contains(&format!("\nNo seat was admitted: {cause}\n")),
+                "{text}"
+            );
+            assert_eq!(text.contains(ROUTE_BY_PATH), has_room, "{text}");
+        }
+        drop(guard);
+    }
+
+    #[test]
+    fn the_wait_notice_is_one_line_naming_what_is_full() {
+        assert_eq!(
+            wait_notice(
+                "waiting for fleet capacity: workers 6/6: full\ncounted: a, b",
+                1800.0
+            ),
+            "dispatch: nothing started yet (--wait-for-seat, up to 1800s): \
+             waiting for fleet capacity: workers 6/6: full"
+        );
     }
 
     // --- card 20261221-b-31fddd: malformed Herdr records never place ---
@@ -21304,7 +25245,7 @@ printf '%s' '{"result":{"agents":[]}}'"#,
             ),
         ] {
             let (_dir, _guard) = placement_herdr(agents, panes);
-            let placement = drain_pane_placement("demo", &root);
+            let placement = drain_pane_placement("demo", &root, None);
             assert!(
                 placement
                     .as_ref()
@@ -21325,7 +25266,7 @@ printf '%s' '{"result":{"agents":[]}}'"#,
             let (_dir, _guard) =
                 placement_herdr(r#"{"result":{"agents":[]}}"#, r#"{"result":{"panes":[]}}"#);
             assert_eq!(
-                drain_pane_placement("demo", &root),
+                drain_pane_placement("demo", &root, None),
                 Ok(runner::PanePlacement::NewWorkspace {
                     label: "demo".into()
                 })
@@ -21336,8 +25277,33 @@ printf '%s' '{"result":{"agents":[]}}'"#,
         );
         let (_dir, _guard) = placement_herdr(&agents, r#"{"result":{"panes":[]}}"#);
         assert_eq!(
-            drain_pane_placement("demo", &root),
+            drain_pane_placement("demo", &root, None),
             Ok(runner::PanePlacement::Beside("w1:p1".into()))
         );
+    }
+
+    /// Card `20261225-b-6f856c`: under `dispatch.lock`, placement reads the
+    /// listing admission just made. Revert: list again and the second call,
+    /// which fails, leaves placement unknown.
+    #[test]
+    fn placement_reuses_the_admission_listing() {
+        let project = mv_core::test_support::private_tempdir();
+        let root = std::fs::canonicalize(project.path()).unwrap();
+        let herdr_dir = mv_core::test_support::private_tempdir();
+        let script = counting_fake_herdr(
+            herdr_dir.path(),
+            &format!(
+                r#"printf '%s' '{{"result":{{"agents":[{{"pane_id":"w1:p1","name":"demo-nexu-cl","cwd":"{}"}}]}}}}'"#,
+                root.display()
+            ),
+            "exit 1",
+        );
+        let _guard = HerdrEnvGuard::set(&script);
+        let admission = live_agent_listing_fresh().unwrap();
+        assert_eq!(
+            drain_pane_placement("demo", &root, Some(&admission)),
+            Ok(runner::PanePlacement::Beside("w1:p1".into()))
+        );
+        assert_eq!(agent_list_calls(herdr_dir.path()), 1);
     }
 }

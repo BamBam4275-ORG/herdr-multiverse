@@ -29,7 +29,7 @@ Role names on Rust **write** surfaces (config keys, `--role`, help text) use the
 
 ## Command inventory
 
-Python top-level subcommands: 27. Rust top-level subcommands: 38 (`config`, `down`, `grant`, `heavy`, `import-python`, `onboard`, `queue`, `status`, `timer`, `up`, and `upgrade-prep` are Rust-only). Counts exclude clap's generated `help` command. Nested Rust-only leaves: `accounts statusline`, `activity show`, `backlog retitle`, `config migrate`, `heavy run`, `heavy status`, `heavy suite`, `heavy suite-rule`, `heavy suite-serve`, `heavy suite-service install`, `heavy suite-service uninstall`, `heavy suite-service status`, `projects rename`, `queue list`, `queue cancel`, `timer install`, `timer status`, `timer refresh`, and `timer uninstall`.
+Python top-level subcommands: 27. Rust top-level subcommands: 39 (`config`, `down`, `grant`, `heavy`, `import-python`, `onboard`, `pickers`, `queue`, `status`, `timer`, `up`, and `upgrade-prep` are Rust-only). Counts exclude clap's generated `help` command. Nested Rust-only leaves: `accounts statusline`, `activity show`, `backlog retitle`, `config migrate`, `heavy run`, `heavy status`, `heavy suite`, `heavy suite-rule`, `heavy suite-serve`, `heavy suite-service install`, `heavy suite-service uninstall`, `heavy suite-service status`, `projects rename`, `queue list`, `queue cancel`, `timer install`, `timer status`, `timer refresh`, and `timer uninstall`.
 
 | Command | Python | Rust |
 |---|---|---|
@@ -92,6 +92,7 @@ Python top-level subcommands: 27. Rust top-level subcommands: 38 (`config`, `dow
 | `new` | yes | yes |
 | `notify` | yes | yes |
 | `onboard` | — | yes (Rust-only) |
+| `pickers` | — | yes (Rust-only) |
 | `presence` | yes | yes |
 | `projects` | yes | yes |
 | `projects rename` | — | yes (Rust-only) |
@@ -644,6 +645,7 @@ Rust about: Dispatch a scoped task to a worker; execution requires --yes
 |---|---|---|---|
 | `--column` | COLUMN {Execute, Explore, Review} | COLUMN |  |
 | `--commits` | repeat SHA | repeat SHA | Repeatable, oldest first. Warns and ignores unless exactly one `--reviewing` id. |
+| `--covers-card` | — | flag | Rust-only. A merge closes linked backlog cards. A standalone `covers-card` token in the title or goal also counts. |
 | `--dry-run` | flag | flag |  |
 | `--exclude-vendor` | repeat VENDOR | repeat VENDOR |  |
 | `--force` | flag | flag |  |
@@ -861,7 +863,7 @@ Rust about: Queue or flush operator notifications
 |---|---|---|---|
 | `--episode-key` | KEY | KEY |  |
 | `--episode-state` | PATH | PATH | JSON episode file; only used together with `--episode-key`. |
-| `--flush` | flag | flag |  |
+| `--flush` | flag | flag | Rust-only bounds: records over 24 hours old are sent as one summary and logged to `notify-digested.jsonl`, and replays count against the fleet hourly cap. |
 | `--message` | MESSAGE | TEXT |  |
 | `--priority` | VAL {default, high, low, urgent} | PRIORITY |  |
 | `--project` | NAME | PROJECT |  |
@@ -932,7 +934,7 @@ Default verb is `list`. `--json` is accepted on `queue` and on `queue list`.
 |---|---|---|
 | `--json` | flag | One JSON object (`schema_version`, `waiting[]`, `wait_seconds_by_project`) instead of the text table; never includes brief text |
 
-Text columns: POSITION, TASK, PROJECT, ROLE, WAIT, ETA, LAST SKIP. LAST SKIP is the most recent telemetry `skip` reason for that ticket, if any. A drain round recorded it, and `queue list` does not re-probe it, so it is the last observation, not necessarily the current blocker. JSON keeps the field name `skip_reason`. Wait uses `format_elapsed` (the workers AGE formatter). ETA is `median(start wait_seconds) * ceil(position / free_slots)` when telemetry has at least three `start` events and Herdr occupancy is known; otherwise `?`. A zero free-slot count uses 1 for the ceil so ETA is never "now". Missing or empty queue: `queue empty` (text) or `waiting: []` (JSON), exit 0, creates nothing.
+Text columns: POSITION, TASK, PROJECT, ROLE, WAIT, ETA, LAST SKIP. LAST SKIP is the most recent telemetry `skip` reason for that ticket, if any. The enqueue recorded it when full seats queued the ticket, otherwise a drain round did. `queue list` does not re-probe it, so it is the last observation, not necessarily the current blocker. JSON keeps the field name `skip_reason`. Wait uses `format_elapsed` (the workers AGE formatter). ETA is `median(start wait_seconds) * ceil(position / free_slots)` when telemetry has at least three `start` events and Herdr occupancy is known; otherwise `?`. A zero free-slot count uses 1 for the ceil so ETA is never "now". Missing or empty queue: `queue empty` (text) or `waiting: []` (JSON), exit 0, creates nothing.
 
 ### `queue list`
 
@@ -1095,7 +1097,7 @@ Rust about: Inspect or update project tasks
 | `--no-reconcile` | flag | flag |  |
 | `--read-only` | flag | flag |  |
 | `--reason` | TEXT | TEXT |  |
-| `--reclaimable` | flag | flag | Rust adds one skip (card `20261122-b-4ad223`): a recorded Claude lane whose pane footer still shows a running shell, or whose pane text cannot be read, prints `kept … waiting-on-shell` (or the unreadable reason) and is never closed. The pre-dispatch reclaim applies the same skip. |
+| `--reclaimable` | flag | flag | Rust adds one skip (card `20261122-b-4ad223`): a recorded Claude lane whose pane footer still shows a running shell, or whose pane text cannot be read, prints `kept … waiting-on-shell` (or the unreadable reason) and is never closed. The pre-dispatch reclaim applies the same skip. Rust also lists every failed-to-start lane whose pane is still open, with or without an agent in it (task `20261225-builder-d41830`), and keeps one that shows a vendor dialog as `needs a human: <dialog>` (task `20261225-builder-f9a816`). |
 | `--reconcile` | flag | flag |  |
 | `--revisions` | VAL | N |  |
 | `--state` | STATE | STATE |  |
@@ -1185,6 +1187,27 @@ Rust about: Halt dispatch, wrap each open Nexus hub-last, and write the upgrade-
 | `--dry-run` | flag | Show the plan without performing the operation |
 | `--project` | repeat NAME | Project name to prepare; repeatable |
 
+### `pickers`
+
+Rust-only. Python has no matching subcommand.
+
+Rust about: List panes with an open picker; --focus jumps to one without typing into it
+
+No positionals.
+
+| Flag | Shape | Help |
+|---|---|---|
+| `--json` | flag | Emit machine-readable JSON |
+| `--focus` | N\|PANE | Focus picker N (1-based) or this pane id; never types into the pane. Conflicts with `--json`. |
+
+Read-only. One `herdr agent list`, then one `pane read --source visible` per live agent. A pane is listed when its Herdr status is `blocked` or its visible tail matches `pane_has_open_menu` / `parse_orchestrator_picker` (the `done`+menu case). Empty prints `no open pickers` and exits 0. `--focus` runs `herdr agent focus` only — never `agent prompt`, never send-keys, never dismisses the picker. `--watch` is not implemented yet.
+
+`--json` shape (stable script surface). One JSON object, alphabetical keys:
+
+```json
+{"pickers":[{"agent":"sandbox-buil-ts","options":2,"pane":"w1:p1","project":"sandbox","question":"Which fix should ship first?","status":"blocked"}]}
+```
+
 ### `workers`
 
 Rust about: List worker sessions; auto-reconciles unrecorded outcomes unless --read-only
@@ -1198,9 +1221,17 @@ Rust about: List worker sessions; auto-reconciles unrecorded outcomes unless --r
 keys:
 
 ```json
-{"grants": {"active_count": 0, "reservations": [], "reserved_lanes": 0}, "halted": null, "max_concurrent": 3, "nexus_sessions": 0, "projects": [{"ceiling": 3, "name": "sandbox", "open": 0}], "seats": [{"name": "seat-b", "open": 0}], "worker_count": 1, "workers": [{"age": null, "outcome": null, "project": null, "role": "scout", "seat": "seat-b", "status": "working", "task": null}]}
+{"dispatch_health": {"failed_to_start": 1, "retries": 1, "seats": [{"failed_to_start": 1, "name": "seat-b", "retries": 1}], "unreadable_logs": 0, "window_hours": 24}, "grants": {"active_count": 0, "reservations": [], "reserved_lanes": 0}, "halted": null, "max_concurrent": 3, "nexus_sessions": 0, "projects": [{"ceiling": 3, "name": "sandbox", "open": 0}], "seats": [{"name": "seat-b", "open": 0}], "worker_count": 1, "workers": [{"age": null, "outcome": null, "project": null, "role": "scout", "seat": "seat-b", "status": "working", "task": null}]}
 ```
 
+- `dispatch_health` — Rust-only, always present: lanes recorded
+  `failed-to-start` and lanes dispatched under a `-N` retry id within the
+  last `window_hours`, summed over every project's routing log. `seats[]`
+  lists only seats with a nonzero count, by name. `unreadable_logs` counts
+  project logs that could not be read and so are missing from the sums. The
+  text output has the same counts on a `dispatch health` line, printed only
+  when the window holds a dispatch or failed start, or a log is unreadable
+  ([what each count means](cheat-sheet.md#workers-totals)).
 - `grants` — active operator lane grant reservations: `active_count`,
   `reserved_lanes`, and `reservations[]` (one object per active grant with
   `consumed_lanes`, `expires_at`, `id`, `project`, `remaining_lanes`,
@@ -1210,12 +1241,15 @@ keys:
   `seat`/`status`/`task`), or `null` when Herdr was unreachable (an empty,
   reachable fleet is `[]`). A field the text table shows as `\u{2014}`
   (no data joined) is JSON `null`, never `""`.
-- `status` — Herdr's own `agent_status`, except two display-only,
+- `status` — Herdr's own `agent_status`, except these display-only,
   Rust-only overrides read from the pane's text: `waiting-on-shell` (a
   Claude seat's idle/done pane whose footer still shows a running
-  background shell or monitor, card `20261122-b-e98304`), and otherwise
-  `stalled` (pane text unchanged for 30 minutes). Neither changes seat or
-  project occupancy.
+  background shell or monitor, card `20261122-b-e98304`), then
+  `parked-on-prompt` or `dead-launch` (a running lane past
+  `liveness_check_after_minutes` whose pane shows an unanswered prompt, or
+  a bare shell, unfinished shell line or nothing), and otherwise `stalled`
+  (pane text unchanged for 30 minutes). None changes seat or project
+  occupancy.
 - `worker_count` / `max_concurrent` — the `workers N/CAP` line's own two
   numbers; `worker_count` is `null` exactly when `workers` is.
 - `seats` / `projects` — the `seats:`/`projects:` lines, one object per
@@ -1238,14 +1272,14 @@ Rust about: Inspect, prune, rescue, restore, or merge task worktrees
 
 | Flag | Python | Rust | Notes |
 |---|---|---|---|
-| `--deep` | flag | flag | Rust also sweeps the `.multiverse/worktree-state/` quarantine copies of removed lanes. A copy goes once everything in it is saved in the project's `.multiverse/`, or 14 days after its newest write if rescuing it conflicts with nothing. Its regenerable caches are already gone: removing the lane drops them (see [configuration](configuration.md#quarantined-lane-state)). |
+| `--deep` | flag | flag | Rust also sweeps the `.multiverse/worktree-state/` quarantine copies of removed lanes. A copy goes once everything in it is saved in the project's `.multiverse/`, or 14 days after its newest write if rescuing it conflicts with nothing. Its regenerable caches are already gone: removing the lane drops them (see [configuration](configuration.md#quarantined-lane-state)). It then removes `.multiverse/evidence/<task>-failed-to-start.txt` files older than 30 days, except those a breaker entry names or whose task has no recorded outcome (see "Failed-to-start evidence" in [configuration](configuration.md)). |
 | `--dry-run` | flag | flag |  |
 | `--force` | flag | flag |  |
 | `--merge` | — | TASK_ID | Rust-only (commit `6984508`). Scan the lane's commits for secrets (gitleaks, and trufflehog when configured), then merge it into this checkout with `git merge --no-ff -m "Merge lane <task-id>"` (or `--ff-only` when `[projects.<name>] merge = "ff"` and the lane is a descendant of HEAD). Records the landed tip at `refs/multiverse/merged/<task-id>`. Uses the repo's own `user.name`/`user.email`. Refuses on a finding or a missing required scanner. |
 | `--prune` | flag | flag | Rust-only shared-build reclaim, active only when `.cargo/config.toml` (or `CARGO_BUILD_BUILD_DIR`) sets a `build-dir` containing `{workspace-path-hash}` (see [configuration](configuration.md#shared-cargo-build-dir)). Per lane: once a lane has no live pane, every occupant has a terminal status and no process has its cwd there, its build-dir is the hash dir computed from the lane's own manifest path, freed only when that dir's dep-info names the lane; the full shared-root scan runs only when the computed dir does not exist, and the shared root itself and the main checkout's own build-dir are never freed. A lane listed in this project's routing log whose worktree path no longer exists has its computed hash dir freed when that dir's evidence names only paths under the vanished lane. Then a global orphan sweep over every hash dir under the shared root frees one only when its evidence names at least one workspace root, all of them gone; it keeps any dir naming a live workspace, any dir whose relative sources could still belong to an existing workspace root, any dir it could not read in full, and any dir a lane above already reported. Caches are freed only with `--yes` (or `--force`), as the `--yes` row says. Output: per lane `would free build-dir (N bytes)` / `freed build-dir (N bytes)`, or `kept build-dir — <reason>` when a hash dir was resolved but not freed, or `build-dir unresolved — <reason>` when none was found; the sweep prints `cargo shared-build <dir>` followed by `would free build-dir (N bytes)` or `freed build-dir (N bytes)`, or `kept build-dir — <reason>` when a delete failed (`crates/mv-cli/src/commands/worktrees.rs`). Leftover host processes in a kept dead lane are listed (pid, command, cwd) and never signalled. |
 | `--rescue` | flag | flag |  |
 | `--restore` | TASK_ID | TASK_ID |  |
-| `--yes` | flag | flag | With `--prune`, Rust also requires `--yes` (or `--force`) before deleting any Rust-only cache — a lane's `target/` and shared-cache build-dir, the orphaned shared-build sweep, and `--deep`'s `.multiverse/worktree-state/` quarantine removals (card `20261119-b-73759c`); without it each is reported exactly as `--dry-run` reports it ("would free ..."). The regenerable caches in a removed lane's own quarantined state are the exception: they go with the lane, with no `--yes` (card `20261224-b-d4a0e8`). Lane removal, archiving, branch reclaim and `--deep`'s task/scratch sweep keep Python's plain-`--prune` behavior. |
+| `--yes` | flag | flag | With `--prune`, Rust also requires `--yes` (or `--force`) before deleting any Rust-only cache — a lane's `target/` and shared-cache build-dir, the orphaned shared-build sweep, and `--deep`'s `.multiverse/worktree-state/` quarantine and failed-to-start evidence removals (card `20261119-b-73759c`); without it each is reported exactly as `--dry-run` reports it ("would free ..."). The regenerable caches in a removed lane's own quarantined state are the exception: they go with the lane, with no `--yes` (card `20261224-b-d4a0e8`). Lane removal, archiving, branch reclaim and `--deep`'s task/scratch sweep keep Python's plain-`--prune` behavior. |
 
 ### `config`
 
@@ -1323,7 +1357,9 @@ Handlers already reject several of these at runtime; clap is looser than argpars
 - `dispatch --role` / `backlog add --role` / `backlog ask --role`: Python argparse still lists the retired keys (and treats `orchestrator`/`council` as undispatchable on `dispatch`). Rust write surfaces accept current worker names only; unknown and retired names exit 3.
 - `notify --priority` is a closed, case-sensitive `{low, default, high, urgent}` choice on both sides (`crates/mv-cli/src/args.rs:359`) — not free text as this page previously said; Rust treats `urgent` as the bypass and every other value as normal (`commands::notify`).
 - `backlog retitle <id> <title...>` is Rust-only. It updates a non-`done` card's title using existing `event=backlog` (`title=`) and `event=annotation` (`retitled from: <old>`) log records, so older readers continue folding the log unchanged.
+- `dispatch` backlog linking (card `20261226-b-2a0b2f` step b): Rust scans the title and goal for every `YYYYMMDD-b-<6hex>` id and links known cards. Frozen Python still links only when the title *is* exactly a card id. A merge closes a linked card only when the dispatch recorded `covers_card` (`--covers-card`, or a standalone `covers-card` token in the title or goal); otherwise it annotates the card with the merge commit (`by=multiverse`) and leaves it open. `REQUEST_SCHEMA_VERSION` is unchanged; `FrozenRequest.covers_card` defaults false so older tickets still deserialize.
 - `backlog add --source` / `backlog ask --source` widen only the source grammar to `[A-Za-z0-9][A-Za-z0-9._#-]{0,63}`. The routing-log codec splits on tabs and the first `=`, so `#` is stored literally with no quoting or format change and is covered by the existing CRC. Rust backlog history decoding accepts the same grammar and still accepts all old identifier sources and retired role names. This is an intentional divergence from frozen Python's identifier-only source validation; replay `backlog-source-reference` and `dispatch-read-only-input-pointers` against Rust only.
+- Chain-exhausted refusals: Rust ends with `No seat was admitted: <cause per seat>` and prints the "will not route to an account outside the chain" sentence only when a seat outside the chain would have had room. Frozen Python always prints that sentence and has no cause line. Exit codes match. This is an intentional divergence; replay `dispatch-chain-exhausted` and `dispatch-degrade-once-budget` against Rust only. See [When no seat takes a dispatch](configuration.md#when-no-seat-takes-a-dispatch).
 - Routing history damage (card `20261221-b-75433e`): when `routing.log` exists but cannot be read (a directory, a symlink, another non-regular file, mode 000), `tasks`, `tasks --reconcile`, `backlog list`, and backlog item lookup exit 1 with `routing history unreadable: <path>: <reason>`. Frozen Python reads such a log as an empty history and exits 0. `board` still exits 0 but adds `reconcile skipped` to its header and does not reconcile that project. `tasks` and `backlog list` print one `warning: routing log <path> line <n>: ...` line on stderr for each line the folds skip. Readers decode CRLF lines as LF and skip newer-schema (`v=2`+) records. An append completes only a validated v1 routing record missing its newline; unterminated legacy routing and mail-event TSV tails are always quarantined. Fleet `tasks --reconcile` (outside-project cwd, hub cwd, or several named projects) reports unreadable projects, skips them and their queued starts, continues healthy projects, and exits 1 at the end. This is an intentional divergence. No conformance scenario uses a damaged or unreadable log, so `conformance/run_all.py` is unchanged; replay any such scenario against Rust only. See [Architecture](architecture.md) for the full policy.
 - Routing history damage, continued (cards `20261221-b-1996b4`, `20261221-b-136511`): `sweep` prints `<project>: degraded: routing history unreadable: <path>: <reason>; reconcile skipped` for a project whose `routing.log` cannot be read, skips that project's pass and queued starts, sweeps the rest, and exits 0. Per the entry above, frozen Python reads such a log as an empty history. `status` is Rust-only; it reports the condition as an `error` field and `null` history fields. A malformed Herdr `agent list` reply (a zero-exit reply with no `result.agents` array, or a record that is not an object or has no string `pane_id`) makes `sweep` skip reconcile and the queue drain for that tick; the earlier Rust sweep read such a reply as an empty roster. Both are intentional. No conformance scenario uses an unreadable log or a malformed listing, so `conformance/run_all.py` is unchanged.
 - `config migrate` (`--dry-run`, `--backup`) is Rust-only. It rewrites retired role keys so an unmigrated Python `config.toml` can load.
@@ -1386,4 +1422,4 @@ fails during cleanup; a killed process cannot execute rollback.
 
 ## Registered heavy suites
 
-Rust-only opt-in: `heavy suite` accepts only the absolute canonical executable, `--config` and canonical config path, followed by `heavy suite`. It files a request in its own lane and relays sanitized output and a bounded, sanitized result message. The installed host job runs `heavy suite-serve` with no options to claim one request, validate the registered worktree and script, and run it through the remote queue. A cursor in trusted fleet state rotates selection across projects and lanes before execution, including failed or sabotaged requests. Publication errors stay with that lane and scanning continues. Worker ancestry or an incomplete ancestor walk refuses the supervisor before config or state access. `heavy suite-rule` previews an operator rule and writes only with `--install --yes`, validating via an injectable Codex executable. Dispatch leaves rules untouched. Existing `heavy run -- <cmd>` behavior and sandbox grants/denies are unchanged. `heavy suite-serve` honours `[heavy] remote_probe` and `remote_max_runtime`; lane diagnostics hide host endpoints and operator paths while preserving exit codes. See [configuration](configuration.md#registered-remote-suites-for-codex-lanes); process fixtures are in `crates/mv-cli/tests/heavy_suite.rs`.
+Rust-only opt-in: `heavy suite` accepts only the absolute canonical executable, `--config` and canonical config path, followed by `heavy suite`. It files a request in its own lane and relays sanitized output and a bounded, sanitized result message. The installed host job runs `heavy suite-serve` with no options to claim one request, validate the registered worktree and script, and run it through the remote queue. A cursor in trusted fleet state rotates selection across projects and lanes before execution, including failed or sabotaged requests. Publication errors stay with that lane and scanning continues. Worker ancestry or an incomplete ancestor walk refuses the supervisor before config or state access. `heavy suite-rule` previews an operator rule and writes only with `--install --yes`, validating via an injectable Codex executable. Dispatch leaves rules untouched. Existing `heavy run -- <cmd>` behavior and sandbox grants/denies are unchanged. `heavy suite-serve` honours `[heavy] remote_probe`, `remote_max_runtime` and `remote_max_load`; lane diagnostics hide host endpoints and operator paths while preserving exit codes. See [configuration](configuration.md#registered-remote-suites-for-codex-lanes); process fixtures are in `crates/mv-cli/tests/heavy_suite.rs`.

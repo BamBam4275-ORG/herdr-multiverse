@@ -68,6 +68,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use mv_config::load::HEAVY_SLOT_CAPACITY_MAX;
 use mv_config::roles::Role;
 use rustix::fs::{flock, statvfs, FlockOperation};
 use rustix::io::{fcntl_getfd, fcntl_setfd, Errno, FdFlags};
@@ -103,7 +104,7 @@ pub enum StoreError {
     CorruptRecord { path: PathBuf, reason: String },
     #[error("invalid heavy-slot state: {0}")]
     Invalid(String),
-    #[error("project {project} pool {pool} is busy: held {held}/{held_cap}, waiting {waiting}/{waiting_cap} (per-project cap); adjust it with `multiverse heavy grant {project} --slots N --pool {pool} --for 1h` (N=1..=4, replaces any active grant)")]
+    #[error("project {project} pool {pool} is busy: held {held}/{held_cap}, waiting {waiting}/{waiting_cap} (per-project cap); adjust it with `multiverse heavy grant {project} --slots N --pool {pool} --for 1h` (N=1..=8, replaces any active grant)")]
     ProjectBusy {
         project: String,
         pool: String,
@@ -515,8 +516,11 @@ pub struct LocalDiskGate<'a, P> {
     pub probe: P,
 }
 
-/// Why [`Ticket::try_admit_with`] did not take a slot.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A build host's 5-minute load average, or why it could not be read.
+pub type LoadReading = Result<f64, String>;
+
+/// Why an admission attempt did not take a slot.
+#[derive(Debug, Clone, PartialEq)]
 pub enum WaitReason {
     /// FIFO, capacity, or a project held-cap; retry later.
     Queue,
@@ -526,9 +530,15 @@ pub enum WaitReason {
         floor: u64,
         path: PathBuf,
     },
+    /// It is this ticket's turn, but [`Ticket::try_admit_under_load`] was
+    /// given no load reading. Take one, without the queue lock, and retry.
+    LoadUnread,
+    /// The build host is over `[heavy] remote_max_load`, or its load could
+    /// not be read.
+    Load { reading: LoadReading, limit: u32 },
 }
 
-/// One poll of [`Ticket::try_admit_with`].
+/// One poll of [`Ticket::try_admit_with`] or [`Ticket::try_admit_under_load`].
 #[derive(Debug)]
 pub enum AdmitAttempt {
     Admitted(SlotGuard),
@@ -653,6 +663,23 @@ pub fn parse_ssh_g(output: &str) -> Result<ResolvedBuildHost, String> {
     })
 }
 
+/// Parse the 5-minute load from the last line of `/proc/loadavg` or
+/// `sysctl -n vm.loadavg` (`{ 1m 5m 15m }`) output.
+pub fn parse_load5(output: &str) -> LoadReading {
+    output
+        .lines()
+        .rfind(|line| !line.trim().is_empty())
+        .and_then(|line| {
+            line.trim()
+                .trim_start_matches('{')
+                .split_whitespace()
+                .nth(1)
+        })
+        .and_then(|field| field.parse::<f64>().ok())
+        .filter(|load| load.is_finite() && *load >= 0.0)
+        .ok_or_else(|| "no load average in the output".to_string())
+}
+
 /// Resolve `alias` and TCP-connect with injected functions. Never opens an SSH session.
 pub fn probe_build_host<R, C>(
     alias: &str,
@@ -754,6 +781,53 @@ impl Ticket {
     where
         P: FnMut(&Path) -> io::Result<FreeSpace>,
     {
+        self.try_admit_unless(capacity, || {
+            let Some(gate) = disk.as_mut() else {
+                return Ok(None);
+            };
+            let reading = (gate.probe)(gate.path)?;
+            Ok(
+                (reading.available < gate.floor).then_some(WaitReason::Disk {
+                    available: reading.available,
+                    floor: gate.floor,
+                    path: reading.path,
+                }),
+            )
+        })
+    }
+
+    /// Same as [`Self::try_admit`], but only takes a slot while `reading` is
+    /// at or below `limit`. Otherwise the waiter keeps its FIFO position and
+    /// does not lock a slot; an unreadable load counts as over the limit.
+    /// Reading a remote load is slow, so it never happens here under
+    /// `heavy.lock`: with no reading, a ticket whose turn it is gets
+    /// [`WaitReason::LoadUnread`] and the caller retries with one.
+    pub fn try_admit_under_load(
+        &mut self,
+        capacity: u32,
+        limit: u32,
+        reading: Option<&LoadReading>,
+    ) -> Result<AdmitAttempt, StoreError> {
+        self.try_admit_unless(capacity, || {
+            Ok(match reading {
+                None => Some(WaitReason::LoadUnread),
+                Some(Ok(load)) if *load <= f64::from(limit) => None,
+                Some(reading) => Some(WaitReason::Load {
+                    reading: reading.clone(),
+                    limit,
+                }),
+            })
+        })
+    }
+
+    /// Shared admission attempt. `hold` runs under `heavy.lock`, only once
+    /// this ticket would otherwise take a slot; a reason from it leaves the
+    /// ticket queued where it is.
+    fn try_admit_unless(
+        &mut self,
+        capacity: u32,
+        hold: impl FnOnce() -> Result<Option<WaitReason>, StoreError>,
+    ) -> Result<AdmitAttempt, StoreError> {
         let mut queue = Queue::create(&self.state_dir)?;
         let _lock = queue.lock(&self.state_dir)?;
         let dir = queue
@@ -821,15 +895,8 @@ impl Ticket {
         if !our_turn {
             return Ok(AdmitAttempt::Waiting(WaitReason::Queue));
         }
-        if let Some(gate) = disk.as_mut() {
-            let reading = (gate.probe)(gate.path)?;
-            if reading.available < gate.floor {
-                return Ok(AdmitAttempt::Waiting(WaitReason::Disk {
-                    available: reading.available,
-                    floor: gate.floor,
-                    path: reading.path,
-                }));
-            }
+        if let Some(reason) = hold()? {
+            return Ok(AdmitAttempt::Waiting(reason));
         }
         let locked_indices: BTreeSet<u32> = locked.iter().map(|slot| slot.index).collect();
         for index in 0..capacity {
@@ -1256,7 +1323,7 @@ fn grant_path(state_dir: &Path, project: &str) -> Result<PathBuf, StoreError> {
 }
 
 /// Atomically replace a project's grant under the queue mutex. Duration must
-/// be positive and at most 24 hours; extras in either pool must be 0..=4.
+/// be positive and at most 24 hours; extras in either pool must be 0..=8.
 pub fn set_grant(
     state_dir: &Path,
     project: &str,
@@ -1265,14 +1332,14 @@ pub fn set_grant(
     duration: std::time::Duration,
 ) -> Result<ProjectGrant, StoreError> {
     let name = grant_name(project)?;
-    if local_slots > 4
-        || remote_slots > 4
+    if local_slots > HEAVY_SLOT_CAPACITY_MAX
+        || remote_slots > HEAVY_SLOT_CAPACITY_MAX
         || (local_slots == 0 && remote_slots == 0)
         || duration.is_zero()
         || duration > std::time::Duration::from_secs(86_400)
     {
         return Err(invalid(
-            "grant needs 1..=4 extra slots and a positive duration at most 24h",
+            "grant needs 1..=8 extra slots and a positive duration at most 24h",
         ));
     }
     let grant = ProjectGrant {
@@ -1321,7 +1388,10 @@ fn read_grant_locked(
         return Ok(None);
     };
     let grant: ProjectGrant = serde_json::from_slice(&bytes)?;
-    if grant.project != project || grant.local_slots > 4 || grant.remote_slots > 4 {
+    if grant.project != project
+        || grant.local_slots > HEAVY_SLOT_CAPACITY_MAX
+        || grant.remote_slots > HEAVY_SLOT_CAPACITY_MAX
+    {
         return Err(invalid("invalid project grant"));
     }
     let expires = mv_core::time::parse_flexible(&grant.expires_at)
@@ -2429,7 +2499,7 @@ mod tests {
         assert!(!heavy_dir(dir.path()).exists());
         for (project, slots, seconds) in [
             ("../alpha", 1, 60),
-            ("alpha", 5, 60),
+            ("alpha", 9, 60),
             ("alpha", 0, 60),
             ("alpha", 1, 0),
             ("alpha", 1, 86_401),
@@ -2438,10 +2508,21 @@ mod tests {
                 set_grant(dir.path(), project, slots, 0, Duration::from_secs(seconds)).is_err()
             );
         }
+        assert!(set_grant(dir.path(), "alpha", 0, 9, Duration::from_secs(60)).is_err());
         assert!(!heavy_dir(dir.path()).exists());
-        let mut grant = set_grant(dir.path(), "alpha", 4, 4, Duration::from_secs(86_400)).unwrap();
-        grant.expires_at = "2000-01-01T00:00:00Z".into();
+        let mut grant = set_grant(dir.path(), "alpha", 8, 8, Duration::from_secs(86_400)).unwrap();
+        assert_eq!(active_grants(dir.path()).unwrap()["alpha"], grant);
         let path = grant_path(dir.path(), "alpha").unwrap();
+        for (local_slots, remote_slots) in [(9, 0), (0, 9)] {
+            let oversized = ProjectGrant {
+                local_slots,
+                remote_slots,
+                ..grant.clone()
+            };
+            fs::write(&path, serde_json::to_vec(&oversized).unwrap()).unwrap();
+            assert!(active_grants(dir.path()).is_err());
+        }
+        grant.expires_at = "2000-01-01T00:00:00Z".into();
         fs::write(&path, serde_json::to_vec(&grant).unwrap()).unwrap();
         assert!(active_grants(dir.path()).unwrap().is_empty());
         assert!(!path.exists());
@@ -3835,6 +3916,68 @@ mod tests {
         {
             AdmitAttempt::Admitted(_) => {}
             other => panic!("second should admit after first releases: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_loaded_build_host_holds_fifo_position_until_the_load_drops() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let mut first = queue(path, "first");
+        let mut second = queue(path, "second");
+        let over: LoadReading = Ok(53.9);
+        let unread: LoadReading = Err("ssh failed".into());
+        let at_limit: LoadReading = Ok(48.0);
+        let reason = |attempt: AdmitAttempt| match attempt {
+            AdmitAttempt::Waiting(reason) => reason,
+            other => panic!("expected a wait, got {other:?}"),
+        };
+        assert_eq!(
+            reason(first.try_admit_under_load(1, 48, None).unwrap()),
+            WaitReason::LoadUnread
+        );
+        for reading in [&over, &unread] {
+            assert_eq!(
+                reason(first.try_admit_under_load(1, 48, Some(reading)).unwrap()),
+                WaitReason::Load {
+                    reading: reading.clone(),
+                    limit: 48
+                }
+            );
+            // Even with a good reading, the next waiter cannot pass the head.
+            assert_eq!(
+                reason(second.try_admit_under_load(1, 48, Some(&at_limit)).unwrap()),
+                WaitReason::Queue
+            );
+            let snap = local_snapshot(path);
+            assert_eq!(snap.held, 0);
+            assert_eq!(
+                snap.waiting
+                    .iter()
+                    .map(|waiter| waiter.ticket.label.as_str())
+                    .collect::<Vec<_>>(),
+                ["first", "second"]
+            );
+        }
+        assert_eq!(
+            reason(second.try_admit_under_load(1, 48, None).unwrap()),
+            WaitReason::Queue,
+            "a waiter whose turn it is not needs no reading"
+        );
+        match first.try_admit_under_load(1, 48, Some(&at_limit)).unwrap() {
+            AdmitAttempt::Admitted(_) => {}
+            other => panic!("load == limit must admit: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_load5_reads_linux_and_macos_output() {
+        assert_eq!(parse_load5("60.12 53.90 40.01 3/912 4242\n"), Ok(53.9));
+        assert_eq!(parse_load5("{ 1.50 2.25 3.75 }\n"), Ok(2.25));
+        assert_eq!(parse_load5("{1.50 2.25 3.75}\n"), Ok(2.25));
+        assert_eq!(parse_load5("welcome to host\n0.10 0.20 0.30\n\n"), Ok(0.2));
+        for raw in ["", "\n", "1.0", "a b c", "1 nan 2", "1 inf 2", "1 -2 3"] {
+            assert!(parse_load5(raw).is_err(), "{raw:?}");
         }
     }
 

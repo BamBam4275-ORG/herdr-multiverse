@@ -9,6 +9,173 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.85] - 2026-12-26
+
+### Added
+
+- CLI: `sweep` now reads each running lane's pane once per pass, starting
+  `liveness_check_after_minutes` (new top-level key, default 5) after launch,
+  and mails the project's Nexus once per screen when the lane sits at a
+  permission, tool-approval or trust prompt, a bare shell, an unfinished
+  shell line (`quote>`, `>`) or an empty pane. The mail names the lane, the
+  seat and the last three lines, redacted. Report only: nothing is typed,
+  closed, retried or recorded.
+- CLI: `workers` STATUS shows such a lane as `parked-on-prompt` or
+  `dead-launch` instead of `stalled`. Seat and project counts are unchanged.
+- CLI: `workers` prints a `dispatch health (last 24 h)` line: lanes recorded
+  failed to start and lanes dispatched as `-N` retries, across every project,
+  by seat. `workers --json` always carries the same counts as
+  `dispatch_health`. The line is left out when nothing was dispatched in the
+  last 24 hours.
+
+### Changed
+
+- Dispatch: a `dispatch --yes` that no seat can take because its seats are at
+  their open-agent cap or quota ceiling is now queued (exit 0, `queued <task>
+  position <N>`), as at a full fleet. `multiverse queue` shows each seat's
+  cause under LAST SKIP, such as `grok at its cap 6/6; codex at its quota
+  ceiling 93%; claude excluded by --exclude-vendor`, and the drain starts the
+  ticket on its own chain and exclusions when a seat frees. `--no-queue`
+  still refuses.
+- Dispatch: Critic and Scout seats run read-only commands (`grep`, `rg`,
+  `git grep`, `git show`, `git diff`, `git log`, `git status`,
+  `git rev-parse`, `cat`, `head`, `tail`, `wc`, `ls`, and pipes of these)
+  without waiting on a prompt. Grok gets allow rules for them; Claude and
+  Codex need none. Other roles launch exactly as before.
+- Heavy slots: `[heavy] local_slots`, `remote_slots`, `per_project_held` and
+  `per_project_waiting`, and `heavy grant --slots`, now accept up to `8`
+  instead of `4`. Defaults are unchanged.
+
+### Fixed
+
+- Dispatch: a refusal with no seat admitted now ends with one line naming each
+  seat's real cause, such as `grok at its cap 6/6; codex at its quota ceiling
+  93%; claude excluded by --exclude-vendor`. The "will not route to an account
+  outside the chain" sentence prints only when a seat outside the chain would
+  have had room. Exit codes are unchanged.
+- Dispatch: `--wait-for-seat` prints one line on stderr before its first
+  sleep, naming what is full. It used to wait in silence, so a caller that
+  gave up early saw no output and nothing started.
+- `dispatch`: Ctrl-C, SIGTERM or SIGHUP before the lane is recorded as started
+  now closes the pane (or the workspace a queue drain opened), records the lane
+  `failed-to-start` with `reason=dispatch interrupted`, and releases its seat.
+  It used to leave an idle pane with no brief and a seat still counted as busy.
+  A lane already recorded as started is left alone.
+- Board: a card stamped slightly ahead of the host clock (the clock stepped
+  back after the write) keeps its corner clock and shows a `0m` age, instead
+  of dropping both from the card's top border.
+- Release tooling: `scripts/release/install-local.sh` links the install whose
+  binary reports the requested version instead of the one with the newest
+  mtime, so rolling back to an older release works. Re-running after a rollback
+  is a no-op, and no matching install fails without touching the link.
+
+### Security
+
+- Dispatch: Critic and Scout seats on Claude and Grok are now denied the
+  forms of their read-only commands that write a file or run a program
+  (`git diff --output`, `git grep -O`, `rg --pre`, `tee`, ...), and edits
+  and redirects to project files outside `.multiverse/`. Two cases are not
+  denied: a separate directory whose name differs from `.multiverse` only by
+  case, on a case-sensitive disk, and on Claude a redirect target it cannot
+  work out from the command text (`> $D.md`). `git grep -O` is also denied
+  behind other short flags (`-inO<program>`): any number of them on Claude,
+  up to three on Grok. The denies hold even where the vendor approves
+  everything else.
+- Redaction: credentials are now masked in four more log shapes: an option
+  whose value follows a blank (`--password …`), an escaped-quoted value of a
+  bare key (`password=\"…\"`), a quoted value cut off before its closing
+  quote (masked to the end of the line), and a key right after an escaped
+  newline or a `-D` flag (`\npassword=…`, `-Dpassword=…`). The word after
+  such an option is masked even when it starts with a dash or reads as prose.
+
+## [0.1.84] - 2026-12-26
+
+### Fixed
+
+- `tasks --reconcile` and `sweep`: many reconciles draining the dispatch queue
+  at once no longer list and probe it again without end. Each used to start
+  its round over whenever any queued ticket had changed; one reconcile ran for
+  690 seconds, and finished lanes could not be recorded. A round now checks
+  only the ticket it picked, and if that one is gone it decides once more under
+  the locks. A drain that finds `dispatch.lock` held no longer waits for it: it
+  ends with `dispatch.lock is held; the next reconcile continues`.
+
+## [0.1.83] - 2026-12-25
+
+### Changed
+
+- `notify --flush` no longer pages a recovered backlog all at once. Records
+  queued more than 24 hours ago, or with an unreadable `queued_at`, are sent as
+  one default-priority summary and kept in `notify-digested.jsonl` in the state
+  directory. Replayed deliveries now count against the fleet cap of 20 an hour;
+  records over it stay queued, in order, for a later flush.
+
+### Fixed
+
+- `dispatch`: Ctrl-C or SIGTERM while `lane_setup` runs now ends the setup
+  command and everything it started. It used to end only `multiverse` and leave
+  the command running in the lane with no timeout.
+- Notify: a slow push no longer holds the rate-limit lock. Several slow pushes
+  in a row could keep another sender waiting past the lock timeout, and a
+  quota alert from `sweep` was then lost without a message.
+- Sweep: `composer-enter-memory.json` no longer keeps entries for tasks whose
+  outcome is already recorded, so it stops growing with every follow-up.
+- Tests: `heavy_suite` no longer depends on host speed for its exit codes. The
+  fixtures' 1 s `default_wait` also bounded the supervisor's pickup, so a slow
+  start turned an expected exit code into 1; it is now 30m except where expiry
+  is measured. The max-runtime, planted-result, closed-port and `ETXTBSY` races
+  use explicit synchronisation, and a failure names the calling line and prints
+  the stdout and stderr of commands still running.
+- Dispatch: the 24h Critic dispatch budget no longer reads as unused when the
+  hub's mail directory cannot be resolved (a migration tombstone without
+  `mail/`, or forked routing logs). `dispatch` now treats the budget as spent,
+  and `review-policy` reports the error.
+- Docs: the never-started retry in `docs/configuration.md` now says when the
+  retry takes the fleet lock again and when `council` reuses the one it holds.
+- Dispatch, board, status: a hung `git status` in a finished lane is now killed
+  after 30 seconds. It used to hold `dispatch.lock` without limit, so every
+  other dispatch failed to get the lock. An unanswered lane keeps its slot. The
+  same limit covers the git calls that clear an unrecorded queue start.
+- Breaker: two lanes fenced in the same second no longer share one evidence
+  file, which lost the first lane's pane text. Evidence files are now named
+  `.multiverse/evidence/<time>-<pool>+<task>+<n>.txt` and never replace an
+  existing file. Files with the old `<time>-<pool>.txt` name are still read.
+- Dispatch: `--wait` and council seats now accept a `done` task whose
+  `result.md` was left in the nested copy of the task directory, as `sweep` and
+  `tasks` already do. Before, `--wait` exited 1 and left the pane open.
+- Dispatch: the short git queries made while `dispatch.lock` is held (does the
+  branch exist, does it hold commits, what state is the tree in) are now
+  stopped after 30 seconds. One that runs out of time counts as "could not
+  tell", never as no branch, no commits or a clean tree, so nothing is deleted
+  because of it.
+- CI: a push to `main` no longer cancels the previous commit's `conformance`
+  run. As in `ci.yml`, only a pull request's superseded runs are cancelled.
+- CLI: `sweep --dry-run`, a halted sweep and a `MULTIVERSE_READ_ONLY=1` sweep
+  no longer write `.multiverse/stuck-signal-memory.json` or count as one of
+  the two passes that confirm a stuck lane. A preview could make the next real
+  sweep send its resume prompt one pass early.
+- `worktrees --rescue` and `--prune`: a regular file named like a cache, such
+  as `tasks/<id>/target` or `notes.egg-info`, is now rescued. Rescue used to
+  skip it by name, and `--prune --deep` later deleted the only copy. Only a
+  real directory counts as a cache. A symlink with one of those names is now
+  refused like any other symlink, so its lane is kept, and it is never
+  followed.
+- `tasks --reconcile` and `sweep`: the queued-dispatch drain no longer holds
+  `dispatch.lock` while it lists agents and probes every queued ticket. With a
+  slow Herdr it held the lock for 48 seconds, and waiting dispatches failed
+  with a fleet lock timeout. The drain now takes the lock only to re-check the
+  queue, record what it found, and admit and reserve one ticket, and releases
+  it between tickets. If another drain changed the queue in the meantime, it
+  lists and probes again, so no ticket is started or recorded twice.
+- `worktrees --rescue` and `--prune`: a file or symlink that replaces a cache
+  directory while its quarantine copy is being cleaned is no longer deleted,
+  and a symlink that replaces a file while rescue is copying it is refused
+  instead of being followed out of the lane.
+- Release: `collect-changelog.sh` no longer moves `[Unreleased]` headings that
+  are already there. A `### Fixed` placed above `### Added` used to be moved
+  below it, which made an unexpected diff at release time. Only a new heading
+  is now placed in Keep a Changelog order.
+
 ## [0.1.82] - 2026-12-25
 
 ### Changed
