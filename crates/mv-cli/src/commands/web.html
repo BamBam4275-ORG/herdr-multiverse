@@ -44,6 +44,7 @@ p { margin: 0 0 .5rem; }
 <noscript><p>This page needs JavaScript to load the questions.</p></noscript>
 <p id="hub"></p>
 <p id="unreadable" hidden></p>
+<p id="left-out" hidden></p>
 <p id="updated" class="quiet"></p>
 </header>
 <main id="main" hidden>
@@ -96,17 +97,21 @@ function newItem() {
   const root = document.createElement("li");
   root.className = "card";
   const project = add(add(root, "p", "Project: "), "bdi");
-  const question = add(root, "h3");
+  const question = add(add(root, "h3"), "bdi");
   const whyLine = add(root, "p", "Why: ");
   const why = add(whyLine, "bdi");
   const options = add(root, "ol");
   options.className = "options";
   options.setAttribute("aria-label", "Options");
+  const more = add(root, "p", "Not all of this card is shown here. To read all of it, run “multiverse backlog show ");
+  const moreId = add(more, "bdi");
+  more.append("” in a terminal.");
+  const hint = add(more, "strong");
   const facts = add(root, "dl");
   facts.className = "quiet";
   const fact = (name) => { add(facts, "dt", name); return add(facts, "dd"); };
-  const [state, age, id] = [fact("State"), fact("Asked"), fact("Card")];
-  return { root, project, question, whyLine, why, options, state, age, id };
+  const [state, age, id] = [fact("State"), fact("Asked"), add(fact("Card"), "bdi")];
+  return { root, project, question, whyLine, why, options, more, moreId, hint, state, age, id };
 }
 
 function fill(item, card) {
@@ -125,6 +130,10 @@ function fill(item, card) {
     setText(line.children[0], option);
     setText(line.children[1], card.recommended === index + 1 ? " (recommended)" : "");
   });
+  setText(item.moreId, card.id);
+  setText(item.hint, card.recommended > card.options.length
+    ? ` Option ${card.recommended} is recommended.` : "");
+  showIf(item.more, card.shortened);
   setText(item.state, card.state);
   setText(item.id, card.id);
   // The age changes by itself, so it waits while it is part of a selection.
@@ -181,6 +190,8 @@ function show(report) {
     ? `Questions of these projects are missing, because their history could not be read: ${missing.join(", ")}.`
     : "");
   showIf(byId("unreadable"), missing.length > 0);
+  setText(byId("left-out"), `Too many cards to show here. Left out: ${report.left_out}. In a terminal, “multiverse pickers --decisions” lists them all, and “multiverse backlog show ID” shows one in full.`);
+  showIf(byId("left-out"), report.left_out > 0);
   setText(byId("empty"), missing.length
     ? "No open decisions in the projects that could be read."
     : "No open decisions. Nothing is waiting for you.");
@@ -197,9 +208,14 @@ function say(text) {
 const again = "Run “multiverse web” again for a new page.";
 const old = () => (byId("main").hidden ? "" : " What is below is no longer updated.");
 
+// The server wants proof that a request comes from this page. Not every
+// browser sends Sec-Fetch-Site to an http address, and none sends an Origin
+// with a GET to its own server, so everything is a POST. The page's own
+// no-referrer policy could turn that Origin into "null".
 function ask(path, options) {
   return fetch(path, {
-    ...options, cache: "no-store", credentials: "omit", signal: AbortSignal.timeout(GIVE_UP_MS),
+    ...options, method: "POST", referrerPolicy: "same-origin",
+    cache: "no-store", credentials: "omit", signal: AbortSignal.timeout(GIVE_UP_MS),
   });
 }
 
@@ -227,13 +243,12 @@ async function start() {
   if (code) {
     // The code works once; keep it out of the address bar and the history.
     history.replaceState(null, "", "/");
-    // With the page's own no-referrer policy some browsers send no Origin
-    // worth checking on a POST.
-    const reply = await ask("/session", { method: "POST", body: code, referrerPolicy: "same-origin" });
+    const reply = await ask("/session", { body: code });
     if (!reply.ok) {
       say(`This link was already used or has expired. ${again}`);
       return;
     }
+    // Here it survives a reload. A duplicated or restored tab gets a copy.
     sessionStorage.setItem(TOKEN, await reply.text());
   }
   const token = sessionStorage.getItem(TOKEN);

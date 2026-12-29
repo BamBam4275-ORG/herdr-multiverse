@@ -8,27 +8,31 @@
 //! for a session token, and the cards as JSON.
 //!
 //! What keeps others out: the link carries a random code that works once and
-//! for a minute; every request must name this very address and, when a browser
-//! says where a request comes from, come from this page; and the cards need
-//! the session token, which lives in the browser tab and never in a cookie,
-//! since a browser sends those to every port of an address.
+//! for two minutes; every request must name this very address; all but the
+//! empty page must also prove that they come from this page; and the cards
+//! need the session token, which never goes into a cookie, since a browser
+//! sends those to every port of an address. The token lives in the tab's
+//! `sessionStorage`: it survives a reload, and a browser copies it when the
+//! tab is duplicated or restored.
 //!
-//! What it does not keep out: a program that runs as this user. The link is
-//! briefly visible to other programs of the same account, as an argument of
-//! the command that opens it, and such a program can read the cards without
-//! this page anyway. So the page keeps out other websites, other machines and
-//! other accounts, not a program running as the user. One gap in that: where
-//! a system shows every account the arguments of every process (Linux does,
-//! unless /proc is mounted with `hidepid`), another account can also see the
-//! link in the moment before the browser uses it. If it is quicker, the
-//! browser is told that the link was already used. `--no-open` avoids this.
+//! The browser gets the link through a file that only this account can read,
+//! never as an argument, since other accounts can list those.
+//!
+//! What it does not keep out: a program that runs as this user, which can
+//! read that file and the cards on disk anyway. And another account on this
+//! computer cannot read the cards, but it can take up the connections and so
+//! make the page unavailable.
 
-use std::fs::File;
+use std::ffi::OsString;
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -47,8 +51,6 @@ const NONCE_SLOT: &str = "{{nonce}}";
 /// The request header that carries the session token.
 const SESSION_HEADER: &str = "x-multiverse-session";
 
-/// Wrong codes after which the right one is dead too.
-const CODE_TRIES: u32 = 5;
 const MAX_REQUEST_LINE: usize = 1024;
 /// Room for the cookies other programs on 127.0.0.1 leave in the browser.
 const MAX_HEAD: usize = 32 * 1024;
@@ -57,11 +59,22 @@ const MAX_CONNECTIONS: usize = 32;
 /// How often the server looks for a connection, Ctrl-C and the idle limit.
 const POLL: Duration = Duration::from_millis(50);
 
+// What the page shows at most, so that no card can use up the memory. Texts
+// are counted in characters, as they are shown.
+const MAX_CARDS: usize = 200;
+const MAX_WHY: usize = 4000;
+/// Of every other text of a card, and of each option.
+const MAX_FIELD: usize = 500;
+const MAX_OPTIONS: usize = 20;
+
 /// The time limits, so that tests need not wait for the real ones.
 #[derive(Clone, Copy)]
 struct Limits {
     /// How long the link's code works.
     code: Duration,
+    /// How long the browser has to use the code before the link is printed
+    /// as well.
+    late: Duration,
     /// How long the program runs without a request that a session made.
     idle: Duration,
     /// How long a client may take to send a request, and again to read the
@@ -70,7 +83,8 @@ struct Limits {
 }
 
 const LIMITS: Limits = Limits {
-    code: Duration::from_secs(60),
+    code: Duration::from_secs(2 * 60),
+    late: Duration::from_secs(10),
     idle: Duration::from_secs(15 * 60),
     transfer: Duration::from_secs(5),
 };
@@ -106,7 +120,6 @@ impl Secret {
 struct Code {
     secret: Secret,
     dies: Instant,
-    tries_left: u32,
 }
 
 /// Who may see the cards: whoever brings the code once, then that session.
@@ -118,15 +131,11 @@ struct Gate {
 
 impl Gate {
     /// The new session's token, if `given` is the code and it still works.
+    /// Wrong codes are not counted: nobody guesses 256 bits, and a limit
+    /// would only let a stranger use it up.
     fn exchange(&mut self, given: &str, now: Instant) -> io::Result<Option<String>> {
-        let Some(code) = self.code.as_mut().filter(|code| now < code.dies) else {
-            return Ok(None);
-        };
-        if !code.secret.matches(given) {
-            code.tries_left -= 1;
-            if code.tries_left == 0 {
-                self.code = None;
-            }
+        let code = self.code.as_ref().filter(|code| now < code.dies);
+        if !code.is_some_and(|code| code.secret.matches(given)) {
             return Ok(None);
         }
         let token = random_hex()?;
@@ -228,8 +237,10 @@ impl Reply {
              Cache-Control: no-store\r\n\
              Content-Security-Policy: default-src 'none'; {own}\
              frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\n\
+             Cross-Origin-Opener-Policy: same-origin\r\n\
              Referrer-Policy: no-referrer\r\n\
-             X-Content-Type-Options: nosniff\r\n\r\n{}",
+             X-Content-Type-Options: nosniff\r\n\
+             X-Frame-Options: DENY\r\n\r\n{}",
             self.status,
             self.kind,
             self.body.len(),
@@ -405,6 +416,27 @@ impl Write for Timed<'_> {
 // --- server ----------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Route {
+    Page,
+    Session,
+    Cards,
+}
+
+/// Everything there is to ask for.
+const ROUTES: &[(&str, &str, Route)] = &[
+    ("GET", "/", Route::Page),
+    ("POST", "/session", Route::Session),
+    ("POST", "/cards", Route::Cards),
+];
+
+fn route(request: &Request) -> Option<Route> {
+    ROUTES
+        .iter()
+        .find(|(method, target, _)| *method == request.method && *target == request.target)
+        .map(|(_, _, route)| *route)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stopped {
     Asked,
     Idle,
@@ -418,6 +450,8 @@ struct Server {
     connections: AtomicUsize,
     /// Collects the cards, as JSON.
     cards: Box<dyn Fn() -> String + Send + Sync>,
+    /// Held while they are collected, so that only one list is made at a time.
+    collecting: Mutex<()>,
 }
 
 /// One of the [`MAX_CONNECTIONS`]; dropping it frees the place.
@@ -445,7 +479,6 @@ impl Server {
             code: Some(Code {
                 secret: Secret(code),
                 dies: now + limits.code,
-                tries_left: CODE_TRIES,
             }),
             session: None,
             last_used: now,
@@ -457,6 +490,7 @@ impl Server {
             gate: Mutex::new(gate),
             connections: AtomicUsize::new(0),
             cards: Box::new(cards),
+            collecting: Mutex::new(()),
         };
         Ok((Arc::new(server), link))
     }
@@ -465,7 +499,8 @@ impl Server {
         self.gate.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn serve(self: &Arc<Self>, stop: impl Fn() -> bool) -> Stopped {
+    /// Serve until `stop`, which is asked at least every [`POLL`] or so.
+    fn serve(self: &Arc<Self>, mut stop: impl FnMut() -> bool) -> Stopped {
         loop {
             if stop() {
                 return Stopped::Asked;
@@ -520,46 +555,66 @@ impl Server {
         let Some(request) = read_request(input)? else {
             return Ok(None);
         };
-        if !self.is_own(&request)? {
+        let route = route(&request);
+        if !self.is_own(&request, route)? {
             return Err(NOT_OURS);
         }
         let body = read_body(input, &request)?;
-        match (request.method.as_str(), request.target.as_str()) {
-            ("GET", _) if !body.is_empty() => Err(MALFORMED),
+        if !body.is_empty() && route != Some(Route::Session) {
+            return Err(MALFORMED);
+        }
+        match route {
             // Without a session, since it holds no card.
-            ("GET", "/") => Reply::page().map(Some).map_err(|_| NO_RANDOM),
-            ("POST", "/session") => {
+            Some(Route::Page) => Reply::page().map(Some).map_err(|_| NO_RANDOM),
+            Some(Route::Session) => {
                 let token = self.gate().exchange(&body, Instant::now());
                 match token.map_err(|_| NO_RANDOM)? {
                     Some(token) => Ok(Some(Reply::ok("text/plain; charset=utf-8", token))),
                     None => Err(BAD_CODE),
                 }
             }
-            ("GET", "/cards") => {
+            Some(Route::Cards) => {
                 let token = request.header(SESSION_HEADER)?;
                 if !self.gate().admits(token, Instant::now()) {
                     return Err(NO_SESSION);
                 }
+                let _one = self
+                    .collecting
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
                 Ok(Some(Reply::ok("application/json", (self.cards)())))
             }
-            ("GET" | "POST", _) => Err(NOT_FOUND),
-            _ => Err(NO_METHOD),
+            None if matches!(request.method.as_str(), "GET" | "POST") => Err(NOT_FOUND),
+            None => Err(NO_METHOD),
         }
     }
 
     /// Whether the request names this address, which a website that points its
-    /// own name at 127.0.0.1 does not, and comes from this page as far as the
-    /// browser says. `none` is a link the person opened themselves, which is
-    /// how the page is reached and nothing else is.
-    fn is_own(&self, request: &Request) -> Result<bool, Refusal> {
+    /// own name at 127.0.0.1 does not, and comes from this page.
+    ///
+    /// That takes proof: the page's own Origin or `Sec-Fetch-Site:
+    /// same-origin`, and neither of them may say something else. A browser
+    /// that sends neither is refused.
+    ///
+    /// The page itself cannot ask for that, since nothing of it is loaded
+    /// yet. A link the person opened comes as `none`, and one from a file,
+    /// such as [`RedirectFile`], as `cross-site` or with the Origin `null`. A
+    /// website can send the same, but the page holds no card and no secret,
+    /// and the website cannot read it.
+    fn is_own(&self, request: &Request, route: Option<Route>) -> Result<bool, Refusal> {
         let host = format!("127.0.0.1:{}", self.port);
-        let origin = format!("http://{host}");
-        let opens_page = (request.method.as_str(), request.target.as_str()) == ("GET", "/");
-        Ok(request.header("host")? == Some(host.as_str())
-            && request.header("origin")?.is_none_or(|from| from == origin)
-            && request
-                .header("sec-fetch-site")?
-                .is_none_or(|site| site == "same-origin" || (opens_page && site == "none")))
+        let own = format!("http://{host}");
+        let origin = request.header("origin")?;
+        let site = request.header("sec-fetch-site")?;
+        let from_page = if route == Some(Route::Page) {
+            origin.is_none_or(|from| from == own || from == "null")
+                && site.is_none_or(|site| matches!(site, "same-origin" | "none" | "cross-site"))
+        } else {
+            (origin.is_some() || site.is_some())
+                && origin.is_none_or(|from| from == own)
+                && site.is_none_or(|site| site == "same-origin")
+        };
+        Ok(from_page && request.header("host")? == Some(host.as_str()))
     }
 }
 
@@ -595,11 +650,63 @@ fn hide_home(text: &str, home: &str) -> String {
     out + rest
 }
 
-/// Untrusted text as the terminal list cleans it, redacted once more (a card
-/// written by hand never was), and without the home directory's path.
+/// Characters that show nothing themselves, but turn the text around them or
+/// split a word where nobody sees it. Not `heavy`'s list of all format
+/// characters: some of those are visible signs of Arabic and other scripts.
+fn is_hidden(c: char) -> bool {
+    matches!(c,
+        // Bidi marks, embeddings, overrides and isolates.
+        '\u{61c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        // Soft hyphen, zero-width space, word joiner, invisible operators,
+        // the old format controls and the byte order mark.
+        | '\u{ad}' | '\u{34f}' | '\u{180e}' | '\u{200b}' | '\u{2060}'..='\u{2065}'
+        | '\u{206a}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}'
+        // Tags, a second, invisible ASCII.
+        | '\u{e0000}'..='\u{e007f}')
+}
+
+/// The zero-width non-joiner and joiner.
+fn is_joiner(c: char) -> bool {
+    matches!(c, '\u{200c}' | '\u{200d}')
+}
+
+/// `text` without hidden characters. A joiner stays between two characters
+/// that are not ASCII, where emoji, Persian and Indic scripts need it.
+fn strip_hidden(text: &str) -> String {
+    let joins = |near: Option<char>| {
+        near.is_some_and(|c| !c.is_ascii() && !c.is_whitespace() && !is_joiner(c))
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.chars().filter(|c| !is_hidden(*c)).peekable();
+    while let Some(c) = rest.next() {
+        if !is_joiner(c) || (joins(out.chars().next_back()) && joins(rest.peek().copied())) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Untrusted text as the terminal list cleans it, without hidden characters,
+/// redacted once more (a card written by hand never was), and without the
+/// home directory's path. In this order: a hidden character inside a secret
+/// or a path must not keep it from being found.
 fn clean(text: &str, homes: &[String]) -> String {
-    let text = mv_core::redact::redact_text(&mv_board::layout::sanitize_field(text));
+    let text = strip_hidden(&mv_board::layout::sanitize_field(text));
+    let text = mv_core::redact::redact_text(&text);
     homes.iter().fold(text, |text, home| hide_home(&text, home))
+}
+
+/// `text`, or its start and an ellipsis if it has more than `most`
+/// characters; `cut` is set then. For clean text only: a secret cut in half
+/// would not be recognised any more.
+fn clip(mut text: String, most: usize, cut: &mut bool) -> String {
+    let mut starts = text.char_indices().map(|(at, _)| at).skip(most - 1);
+    if let (Some(last), Some(_)) = (starts.next(), starts.next()) {
+        text.truncate(last);
+        text.push('…');
+        *cut = true;
+    }
+    text
 }
 
 fn state_words(state: &str) -> &'static str {
@@ -621,21 +728,56 @@ fn hub_words(hub: HubState) -> &'static str {
 
 fn card_json(row: &DecisionRow, homes: &[String]) -> serde_json::Value {
     let card = &row.card;
-    let options: Vec<String> = card.options.iter().map(|o| clean(o, homes)).collect();
+    let mut cut = card.options.len() > MAX_OPTIONS;
+    let mut shown = |text: &str, most| clip(clean(text, homes), most, &mut cut);
+    let options: Vec<String> = card
+        .options
+        .iter()
+        .take(MAX_OPTIONS)
+        .map(|option| shown(option, MAX_FIELD))
+        .collect();
+    let asked_at = shown(&card.created_at, MAX_FIELD);
+    let id = shown(&card.item, MAX_FIELD);
+    let project = shown(&row.project, MAX_FIELD);
+    let question = shown(&card.title, MAX_FIELD);
+    let why = shown(&card.why, MAX_WHY);
     serde_json::json!({
         "answered": row.answer().is_some(),
-        "asked_at": clean(&card.created_at, homes),
-        "id": clean(&card.item, homes),
+        "asked_at": asked_at,
+        "id": id,
         "options": options,
-        "project": clean(&row.project, homes),
-        "question": clean(&card.title, homes),
+        "project": project,
+        "question": question,
         "recommended": card.recommendation,
+        "shortened": cut,
         "state": state_words(row.state()),
-        "why": clean(&card.why, homes),
+        "why": why,
     })
 }
 
-/// What the page shows, in the terminal list's order.
+/// `rows` come in the terminal list's order, unanswered first, so those are
+/// the ones that stay when there are too many.
+fn report_json(
+    rows: &[DecisionRow],
+    unreadable: &[String],
+    hub: HubState,
+    homes: &[String],
+) -> String {
+    let cards: Vec<serde_json::Value> = rows
+        .iter()
+        .take(MAX_CARDS)
+        .map(|row| card_json(row, homes))
+        .collect();
+    serde_json::json!({
+        "cards": cards,
+        "hub": hub_words(hub),
+        "left_out": rows.len() - cards.len(),
+        "unreadable": unreadable,
+    })
+    .to_string()
+}
+
+/// What the page shows.
 fn cards_json(config: &Config, herdr: &str, homes: &[String]) -> String {
     let (rows, problems) = collect_decisions(config);
     // A problem starts with its project and goes on with the path of a file.
@@ -648,13 +790,7 @@ fn cards_json(config: &Config, herdr: &str, homes: &[String]) -> String {
         })
         .map(|name| clean(name, homes))
         .collect();
-    let cards: Vec<serde_json::Value> = rows.iter().map(|row| card_json(row, homes)).collect();
-    serde_json::json!({
-        "cards": cards,
-        "hub": hub_words(hub_state(config, herdr)),
-        "unreadable": unreadable,
-    })
-    .to_string()
+    report_json(&rows, &unreadable, hub_state(config, herdr), homes)
 }
 
 // --- command ---------------------------------------------------------------
@@ -684,42 +820,137 @@ fn handover(no_open: bool, needs_display: bool, set: impl Fn(&str) -> bool) -> H
     }
 }
 
-/// Whether the system's opener took the link. Some openers stay until the
-/// browser ends, so this can take as long as that. It gets a process group of
-/// its own, or Ctrl-C here would end that browser as well.
-fn open_in_browser(link: &str) -> bool {
-    let opener = if cfg!(target_os = "macos") {
+/// Where a private file can go, best first. On Linux the runtime directory
+/// is this account's alone; on macOS the temporary one is.
+fn private_places(runtime: Option<OsString>) -> Vec<PathBuf> {
+    let runtime = runtime.map(PathBuf::from).filter(|path| path.is_absolute());
+    runtime.into_iter().chain([std::env::temp_dir()]).collect()
+}
+
+/// A page that goes to `link` at once. It holds nothing else.
+fn redirect_page(link: &str) -> String {
+    format!(
+        "<!doctype html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n\
+         <meta http-equiv=\"refresh\" content=\"0; url={link}\">\n\
+         <title>Open decisions</title>\n\
+         <p><a href=\"{link}\">Go to the open decisions</a></p>\n</html>\n"
+    )
+}
+
+/// Write a file that only this account can read. It must be new: with
+/// `create_new` the system neither opens an existing file nor follows a link.
+fn write_private(path: &Path, text: &str) -> io::Result<()> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?
+        .write_all(text.as_bytes())
+}
+
+/// The file that takes the browser to the link, alone in a directory of its
+/// own. Dropping it removes both. A run that is killed leaves them behind,
+/// but the code in there died with its server.
+struct RedirectFile {
+    directory: PathBuf,
+}
+
+impl RedirectFile {
+    fn create(place: &Path, link: &str) -> io::Result<Self> {
+        // An absolute path is never taken for an option of the opener.
+        let place = fs::canonicalize(place)?;
+        let directory = place.join(format!("multiverse-web-{}", &random_hex()?[..16]));
+        DirBuilder::new().mode(0o700).create(&directory)?;
+        let file = Self { directory };
+        write_private(&file.path(), &redirect_page(link))?;
+        Ok(file)
+    }
+
+    fn path(&self) -> PathBuf {
+        self.directory.join("open.html")
+    }
+}
+
+impl Drop for RedirectFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(self.path());
+        let _ = fs::remove_dir(&self.directory);
+    }
+}
+
+/// The command that opens `file` in the browser. Other accounts can see its
+/// arguments, so it must never get the link.
+fn opener(file: &Path) -> Command {
+    let mut command = Command::new(if cfg!(target_os = "macos") {
         "open"
     } else {
         "xdg-open"
-    };
-    Command::new(opener)
-        .arg(link)
+    });
+    // A process group of its own, or Ctrl-C here would end a browser that
+    // the opener started.
+    command
+        .arg(file)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .process_group(0)
-        .status()
-        .is_ok_and(|status| status.success())
+        .process_group(0);
+    command
 }
 
 fn link_text(link: &str, lives: Duration) -> String {
     format!(
-        "Open this link in a browser. It works once, within {} seconds:\n  {link}",
-        lives.as_secs()
+        "Open this link in a browser. It works once, until {} minutes after the start:\n  {link}",
+        lives.as_secs() / 60
     )
 }
 
-/// Open the link, or `say` it: when asked to, when the browser is elsewhere,
-/// or when it did not open and the link still works.
+/// The link on its way to the browser. Dropping it removes the file.
+struct Opening {
+    /// Gone once the code is used or dead.
+    file: Option<RedirectFile>,
+    /// What to print if the browser does not come. Gone once that is printed
+    /// or the code is used or dead.
+    text: Option<String>,
+    /// Whether the opener took the file, once it has ended.
+    opened: Receiver<bool>,
+    late: Instant,
+}
+
+impl Opening {
+    /// To be called again and again while the server runs.
+    fn look(&mut self, server: &Server, now: Instant, say: impl Fn(&str)) {
+        if !server.gate().code_waits(now) {
+            self.file = None;
+            self.text = None;
+            return;
+        }
+        let why = if self.opened.try_recv() == Ok(false) {
+            "No browser opened."
+        } else if now >= self.late {
+            // Some browsers on Linux run in a sandbox that cannot read the
+            // file, and the opener does not know.
+            "The browser has not used the link yet."
+        } else {
+            return;
+        };
+        if let Some(text) = self.text.take() {
+            say(&format!("{why} {text}"));
+        }
+    }
+}
+
+/// Send the browser to the link with `open`, which gets the path of a file
+/// in one of `places`. Or `say` the link: when asked to, when the browser is
+/// elsewhere, or when there is no such file.
 fn hand_over(
-    server: &Arc<Server>,
-    link: String,
+    server: &Server,
+    link: &str,
     how: Handover,
-    open: impl FnOnce(&str) -> bool + Send + 'static,
-    say: impl Fn(&str) + Send + 'static,
-) {
-    let text = link_text(&link, server.limits.code);
+    places: &[PathBuf],
+    open: impl FnOnce(&Path) -> bool + Send + 'static,
+    say: impl Fn(&str),
+) -> Option<Opening> {
+    let text = link_text(link, server.limits.code);
     match how {
         Handover::Print => say(&text),
         Handover::PrintForRemote => {
@@ -730,14 +961,26 @@ fn hand_over(
             ));
         }
         Handover::Open => {
-            let server = Arc::clone(server);
-            thread::spawn(move || {
-                if !open(&link) && server.gate().code_waits(Instant::now()) {
-                    say(&format!("No browser opened. {text}"));
-                }
+            let file = places
+                .iter()
+                .find_map(|place| RedirectFile::create(place, link).ok());
+            let Some(file) = file else {
+                say(&format!("No browser opened. {text}"));
+                return None;
+            };
+            let (tell, opened) = mpsc::channel();
+            let path = file.path();
+            // Some openers stay until the browser ends, so nobody waits here.
+            thread::spawn(move || tell.send(open(&path)));
+            return Some(Opening {
+                file: Some(file),
+                text: Some(text),
+                opened,
+                late: Instant::now() + server.limits.late,
             });
         }
     }
+    None
 }
 
 pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
@@ -760,10 +1003,18 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
         !cfg!(target_os = "macos"),
         |name| std::env::var_os(name).is_some_and(|value| !value.is_empty()),
     );
-    hand_over(&server, link, how, open_in_browser, |text| {
-        println!("{text}")
+    let say = |text: &str| println!("{text}");
+    let places = private_places(std::env::var_os("XDG_RUNTIME_DIR"));
+    let open = |file: &Path| opener(file).status().is_ok_and(|status| status.success());
+    let mut opening = hand_over(&server, &link, how, &places, open, say);
+    let stopped = server.serve(|| {
+        if let Some(opening) = &mut opening {
+            opening.look(&server, Instant::now(), say);
+        }
+        signals.take().is_some()
     });
-    match server.serve(|| signals.take().is_some()) {
+    drop(opening);
+    match stopped {
         Stopped::Asked => println!("stopped."),
         Stopped::Idle => println!("stopped: nobody used the page."),
     }
@@ -773,14 +1024,17 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::pickers::tests::decision;
+    use std::cell::RefCell;
+    use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::AtomicBool;
-    use std::sync::mpsc;
     use std::thread::JoinHandle;
 
     /// Long enough for any loaded machine; a test that reaches it fails.
     const HANG_GUARD: Duration = Duration::from_secs(120);
     const LONG: Limits = Limits {
         code: HANG_GUARD,
+        late: LIMITS.late,
         idle: HANG_GUARD,
         transfer: HANG_GUARD,
     };
@@ -802,11 +1056,15 @@ mod tests {
         }
 
         fn with_cards(limits: Limits, cards: String) -> Self {
+            Self::collecting(limits, move || cards.clone())
+        }
+
+        fn collecting(limits: Limits, cards: impl Fn() -> String + Send + Sync + 'static) -> Self {
             let collected = Arc::new(AtomicUsize::new(0));
             let counter = Arc::clone(&collected);
             let (server, link) = Server::bind(limits, move || {
                 counter.fetch_add(1, Ordering::SeqCst);
-                cards.clone()
+                cards()
             })
             .unwrap();
             let port = server.port;
@@ -846,14 +1104,20 @@ mod tests {
             format!("Host: 127.0.0.1:{}\r\n", self.port)
         }
 
-        /// `headers` are whole lines; the right Host is added.
+        /// The Host and what a browser adds when the page asks.
+        fn own(&self) -> String {
+            let (host, port) = (self.host(), self.port);
+            format!("{host}Origin: http://127.0.0.1:{port}\r\nSec-Fetch-Site: same-origin\r\n")
+        }
+
+        /// A request from the page. `headers` are more whole lines.
         fn send(&self, line: &str, headers: &str, body: &str) -> String {
             let length = match body.len() {
                 0 => String::new(),
                 length => format!("Content-Length: {length}\r\n"),
             };
-            let host = self.host();
-            self.raw(format!("{line} HTTP/1.1\r\n{host}{headers}{length}\r\n{body}").as_bytes())
+            let own = self.own();
+            self.raw(format!("{line} HTTP/1.1\r\n{own}{headers}{length}\r\n{body}").as_bytes())
         }
 
         fn exchange(&self, code: &str) -> String {
@@ -868,7 +1132,7 @@ mod tests {
 
         fn cards(&self, token: &str) -> String {
             self.send(
-                "GET /cards",
+                "POST /cards",
                 &format!("X-Multiverse-Session: {token}\r\n"),
                 "",
             )
@@ -947,26 +1211,17 @@ mod tests {
     }
 
     #[test]
-    fn the_code_is_dead_after_a_few_wrong_tries() {
+    fn wrong_tries_do_not_use_up_the_code() {
         let running = Running::new(LONG);
-        let mut refused = Vec::new();
-        for _ in 0..CODE_TRIES {
-            refused.push(running.exchange("wrong"));
-        }
-        refused.push(running.exchange(&running.code));
-        assert_eq!(status(&refused[0]), "403");
-        assert!(refused.iter().all(|reply| *reply == refused[0]));
-
-        let running = Running::new(LONG);
-        for _ in 1..CODE_TRIES {
-            running.exchange("wrong");
+        for _ in 0..100 {
+            assert_eq!(status(&running.exchange("wrong")), "403");
         }
         running.session();
     }
 
     #[test]
-    fn the_code_dies_after_a_minute() {
-        assert_eq!(LIMITS.code, Duration::from_secs(60));
+    fn the_code_dies_after_two_minutes() {
+        assert_eq!(LIMITS.code, Duration::from_secs(120));
         let (server, link) = Server::bind(LONG, String::new).unwrap();
         let code = link.split_once('#').unwrap().1;
         let mut gate = server.gate();
@@ -1003,58 +1258,94 @@ mod tests {
     fn only_requests_to_this_address_from_this_page_are_served() {
         let running = Running::new(LONG);
         let (port, token) = (running.port, running.session());
-        let try_get = |target: &str, headers: String| {
+        let ask = |line: &str, headers: &str| {
             let session = format!("X-Multiverse-Session: {token}\r\n");
-            running.raw(format!("GET {target} HTTP/1.1\r\n{headers}{session}\r\n").as_bytes())
+            running.raw(format!("{line} HTTP/1.1\r\n{headers}{session}\r\n").as_bytes())
         };
         let host = running.host();
-        for headers in [
-            String::new(),
-            "Host: 127.0.0.1\r\n".to_owned(),
-            format!("Host: localhost:{port}\r\n"),
-            format!("Host: evil.example:{port}\r\n"),
-            format!("Host: 127.0.0.1:{port}.evil.example\r\n"),
-            format!("Host: 127.0.0.1:{}\r\n", port ^ 1),
-            format!("{host}Origin: null\r\n"),
-            format!("{host}Origin: http://evil.example\r\n"),
-            format!("{host}Origin: http://localhost:{port}\r\n"),
-            format!("{host}Origin: http://127.0.0.1:{}\r\n", port ^ 1),
-            format!("{host}Origin: https://127.0.0.1:{port}\r\n"),
-            format!("{host}Sec-Fetch-Site: cross-site\r\n"),
-            format!("{host}Sec-Fetch-Site: same-site\r\n"),
+        let origin = format!("Origin: http://127.0.0.1:{port}\r\n");
+        const SITE: &str = "Sec-Fetch-Site: same-origin\r\n";
+        let refused = |line: &str, headers: &str| {
+            let reply = ask(line, headers);
+            assert_eq!(status(&reply), "403", "{line} {headers:?}: {reply}");
+            assert_eq!(body(&reply), format!("{}\n", NOT_OURS.text));
+        };
+        const DATA: [&str; 3] = ["POST /cards", "POST /session", "GET /nothing"];
+        for line in ["GET /", DATA[0], DATA[1], DATA[2]] {
+            for name in [
+                String::new(),
+                "Host: 127.0.0.1\r\n".to_owned(),
+                format!("Host: localhost:{port}\r\n"),
+                format!("Host: evil.example:{port}\r\n"),
+                format!("Host: 127.0.0.1:{port}.evil.example\r\n"),
+                format!("Host: 127.0.0.1:{}\r\n", port ^ 1),
+            ] {
+                refused(line, &format!("{name}{origin}{SITE}"));
+            }
+            // One right header does not make up for a wrong one.
+            for from in [
+                "http://evil.example".to_owned(),
+                format!("http://localhost:{port}"),
+                format!("http://127.0.0.1:{}", port ^ 1),
+                format!("https://127.0.0.1:{port}"),
+            ] {
+                refused(line, &format!("{host}Origin: {from}\r\n"));
+                refused(line, &format!("{host}Origin: {from}\r\n{SITE}"));
+            }
+            refused(line, &format!("{host}Sec-Fetch-Site: same-site\r\n"));
+            refused(
+                line,
+                &format!("{host}{origin}Sec-Fetch-Site: same-site\r\n"),
+            );
+        }
+        // What a page from a file or a typed link sends opens the page, and
+        // so does an old browser that says nothing. Nothing else opens so.
+        for from in [
+            "",
+            "Origin: null\r\n",
+            "Sec-Fetch-Site: none\r\n",
+            "Sec-Fetch-Site: cross-site\r\n",
+            "Origin: null\r\nSec-Fetch-Site: cross-site\r\n",
         ] {
-            for target in ["/", "/cards", "/nothing"] {
-                let reply = try_get(target, headers.clone());
-                assert_eq!(status(&reply), "403", "{target} {headers:?}: {reply}");
-                assert_eq!(body(&reply), format!("{}\n", NOT_OURS.text));
+            let reply = ask("GET /", &format!("{host}{from}"));
+            assert_eq!(status(&reply), "200", "{from:?}: {reply}");
+            for line in DATA {
+                refused(line, &format!("{host}{from}"));
             }
         }
+        for from in ["Sec-Fetch-Site: none\r\n", "Sec-Fetch-Site: cross-site\r\n"] {
+            refused("POST /cards", &format!("{host}{origin}{from}"));
+        }
+        refused("POST /cards", &format!("{host}Origin: null\r\n{SITE}"));
         // Two of one header: nobody can say which one counts.
-        for twice in ["Host: evil.example\r\n", &host] {
-            let reply = try_get("/cards", format!("{host}{twice}"));
+        for twice in ["Host: evil.example\r\n", &host, &origin, SITE] {
+            let reply = ask("POST /cards", &format!("{host}{origin}{SITE}{twice}"));
             assert_eq!(status(&reply), "400", "{reply}");
         }
-        // `none` opens the page and nothing else.
-        let typed = format!("{host}Sec-Fetch-Site: none\r\n");
-        assert_eq!(status(&try_get("/", typed.clone())), "200");
-        assert_eq!(status(&try_get("/cards", typed)), "403");
         assert_eq!(running.collected(), 0);
 
-        let own =
-            format!("{host}Origin: http://127.0.0.1:{port}\r\nSec-Fetch-Site: same-origin\r\n");
-        let reply = try_get("/cards", own);
-        assert_eq!(status(&reply), "200", "{reply}");
-        assert!(!reply.to_lowercase().contains("access-control"), "{reply}");
+        // Either proof will do: not every browser sends both.
+        for own in [origin.clone(), SITE.to_owned(), format!("{origin}{SITE}")] {
+            let reply = ask("POST /cards", &format!("{host}{own}"));
+            assert_eq!(status(&reply), "200", "{own:?}: {reply}");
+            assert!(!reply.to_lowercase().contains("access-control"), "{reply}");
+        }
     }
 
     #[test]
     fn a_strangers_request_does_not_touch_the_code() {
         let running = Running::new(LONG);
-        for _ in 0..=CODE_TRIES {
-            for code in ["wrong", &running.code] {
-                let reply = running.send("POST /session", "Origin: http://evil.example\r\n", code);
-                assert_eq!(status(&reply), "403");
-            }
+        let (host, code) = (running.host(), &running.code);
+        for from in ["", "Origin: http://evil.example\r\n"] {
+            let length = code.len();
+            let reply = running.raw(
+                format!(
+                    "POST /session HTTP/1.1\r\n{host}{from}Content-Length: {length}\r\n\r\n{code}"
+                )
+                .as_bytes(),
+            );
+            assert_eq!(status(&reply), "403");
+            assert_eq!(body(&reply), format!("{}\n", NOT_OURS.text));
         }
         running.session();
     }
@@ -1066,7 +1357,7 @@ mod tests {
         let page = running.send("GET /", "", "");
         assert_eq!(status(&page), "200");
         assert!(!page.contains("CARD-TEXT"));
-        let refused = running.send("GET /cards", "", "");
+        let refused = running.send("POST /cards", "", "");
         assert_eq!(status(&refused), "403");
         assert!(!refused.contains("CARD-TEXT"));
         // The code is not a token, before or after it was used.
@@ -1076,7 +1367,7 @@ mod tests {
             assert_eq!(running.cards(wrong), refused);
         }
         let cookie = format!("Cookie: session={token}\r\n");
-        assert_eq!(running.send("GET /cards", &cookie, ""), refused);
+        assert_eq!(running.send("POST /cards", &cookie, ""), refused);
         assert_eq!(running.collected(), 0);
         assert_eq!(body(&running.cards(&token)), CARDS);
         assert_eq!(running.collected(), 1);
@@ -1085,6 +1376,15 @@ mod tests {
     // Rule 5.
     #[test]
     fn there_are_three_routes_and_no_other() {
+        // `reply` serves nothing that is not in this table.
+        assert_eq!(
+            ROUTES,
+            [
+                ("GET", "/", Route::Page),
+                ("POST", "/session", Route::Session),
+                ("POST", "/cards", Route::Cards),
+            ]
+        );
         let running = Running::new(LONG);
         let token = running.session();
         let session = format!("X-Multiverse-Session: {token}\r\n");
@@ -1100,8 +1400,8 @@ mod tests {
             "GET /%2e%2e/%2e%2e/etc/hosts",
             "GET /etc/hosts",
             "GET /session",
+            "GET /cards",
             "POST /",
-            "POST /cards",
             "POST /answer",
         ] {
             let reply = running.send(line, &session, "");
@@ -1109,7 +1409,7 @@ mod tests {
             assert_eq!(body(&reply), format!("{}\n", NOT_FOUND.text));
         }
         // A secret in the address would end up in histories and logs.
-        let line = format!("GET /cards?session={token}");
+        let line = format!("POST /cards?session={token}");
         assert_eq!(status(&running.send(&line, "", "")), "404");
         assert_eq!(running.collected(), 0);
     }
@@ -1159,7 +1459,7 @@ mod tests {
     #[test]
     fn malformed_requests_get_a_plain_error_and_the_server_goes_on() {
         let running = Running::new(LONG);
-        let host = running.host();
+        let host = running.own();
         let mut requests: Vec<Vec<u8>> = [
             "\r\n\r\n",
             "GET\r\n\r\n",
@@ -1189,7 +1489,9 @@ mod tests {
         ] {
             requests.push(format!("POST /session HTTP/1.1\r\n{host}{headers}\r\n").into());
         }
-        // A body that no GET has, two longer than announced, and no UTF-8.
+        // Two bodies where none belongs, two longer than announced, and no
+        // UTF-8.
+        requests.push(format!("POST /cards HTTP/1.1\r\n{host}Content-Length: 1\r\n\r\nx").into());
         requests.push(format!("GET / HTTP/1.1\r\n{host}Content-Length: 1\r\n\r\nx").into());
         requests.push(format!("GET / HTTP/1.1\r\n{host}\r\nmore").into());
         requests
@@ -1275,8 +1577,8 @@ mod tests {
         let running = Running::with_cards(limits, "x".repeat(64 * 1024 * 1024));
         let token = running.session();
         let mut stream = running.connect();
-        let host = running.host();
-        let request = format!("GET /cards HTTP/1.1\r\n{host}X-Multiverse-Session: {token}\r\n\r\n");
+        let own = running.own();
+        let request = format!("POST /cards HTTP/1.1\r\n{own}X-Multiverse-Session: {token}\r\n\r\n");
         stream.write_all(request.as_bytes()).unwrap();
         wait_until("the cards were collected", || running.collected() == 1);
         wait_until("the connection was given up", || {
@@ -1307,6 +1609,27 @@ mod tests {
         assert_eq!(status(&running.send("GET /", "", "")), "200");
     }
 
+    #[test]
+    fn one_card_list_is_made_at_a_time() {
+        let (inside, most) = (AtomicUsize::new(0), Arc::new(AtomicUsize::new(0)));
+        let seen = Arc::clone(&most);
+        let running = Running::collecting(LONG, move || {
+            seen.fetch_max(inside.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            // Long enough for the others to come in, if they could.
+            thread::sleep(Duration::from_millis(200));
+            inside.fetch_sub(1, Ordering::SeqCst);
+            CARDS.to_owned()
+        });
+        let token = running.session();
+        thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| assert_eq!(body(&running.cards(&token)), CARDS));
+            }
+        });
+        assert_eq!(running.collected(), 4);
+        assert_eq!(most.load(Ordering::SeqCst), 1);
+    }
+
     // Rule 7.
     #[test]
     fn every_reply_has_the_headers_that_lock_it_down() {
@@ -1329,8 +1652,10 @@ mod tests {
         ] {
             for header in [
                 "Cache-Control: no-store",
+                "Cross-Origin-Opener-Policy: same-origin",
                 "Referrer-Policy: no-referrer",
                 "X-Content-Type-Options: nosniff",
+                "X-Frame-Options: DENY",
             ] {
                 assert!(reply.contains(&format!("\r\n{header}\r\n")), "{reply}");
             }
@@ -1394,9 +1719,32 @@ mod tests {
         ] {
             assert!(!PAGE.contains(banned), "{banned}");
         }
-        // The one POST is the exchange of the code.
-        assert_eq!(PAGE.matches("POST\"").count(), 1);
+        // One place asks, with a POST that carries the page's Origin.
         assert_eq!(PAGE.matches("fetch(").count(), 1);
+        let asking = PAGE.split_once("fetch(").unwrap().1;
+        let asking = asking.split_once(");").unwrap().0;
+        assert!(asking.contains("method: \"POST\", referrerPolicy: \"same-origin\""));
+        assert_eq!(PAGE.matches("await ask(").count(), 2);
+        for route in ["ask(\"/session\"", "ask(\"/cards\""] {
+            assert!(PAGE.contains(route), "{route}");
+        }
+    }
+
+    #[test]
+    fn the_page_keeps_every_card_text_apart_and_says_what_is_missing() {
+        for part in [
+            "add(add(root, \"p\", \"Project: \"), \"bdi\")",
+            "add(add(root, \"h3\"), \"bdi\")",
+            "add(whyLine, \"bdi\")",
+            "add(line, \"bdi\")",
+            "add(more, \"bdi\")",
+            "add(fact(\"Card\"), \"bdi\")",
+            "showIf(item.more, card.shortened)",
+            "showIf(byId(\"left-out\"), report.left_out > 0)",
+        ] {
+            assert_eq!(PAGE.matches(part).count(), 1, "{part}");
+        }
+        assert_eq!(PAGE.matches("multiverse backlog show ").count(), 2);
     }
 
     // Rules 8 and 9.
@@ -1413,6 +1761,141 @@ mod tests {
         );
         assert_eq!(cleaned("/home/me-too /home/men"), "/home/me-too /home/men");
         assert_eq!(clean("/a", &[]), "/a");
+    }
+
+    #[test]
+    fn hidden_characters_are_removed_before_anything_is_looked_for() {
+        let homes = ["/home/me".to_owned()];
+        for hidden in [
+            '\u{ad}',
+            '\u{34f}',
+            '\u{61c}',
+            '\u{180e}',
+            '\u{200b}',
+            '\u{200c}',
+            '\u{200d}',
+            '\u{200e}',
+            '\u{200f}',
+            '\u{202a}',
+            '\u{202b}',
+            '\u{202c}',
+            '\u{202d}',
+            '\u{202e}',
+            '\u{2060}',
+            '\u{2061}',
+            '\u{2064}',
+            '\u{2066}',
+            '\u{2067}',
+            '\u{2068}',
+            '\u{2069}',
+            '\u{206a}',
+            '\u{206f}',
+            '\u{feff}',
+            '\u{fff9}',
+            '\u{e0001}',
+            '\u{e0041}',
+            '\u{e007f}',
+        ] {
+            let cleaned = |text: &str| clean(&text.replace('_', &hidden.to_string()), &homes);
+            assert_eq!(cleaned("_a_b_ _"), "ab ", "{hidden:?}");
+            assert_eq!(cleaned("/ho_me/me/x"), "~/x", "{hidden:?}");
+            let secret = cleaned("pass_word=topsecret_value");
+            assert!(!secret.contains("topsecret"), "{hidden:?}: {secret}");
+        }
+        // Joiners stay where a script or an emoji needs them, one at a time.
+        for needed in [
+            "\u{1f469}\u{200d}\u{1f4bb}",
+            "\u{645}\u{6cc}\u{200c}\u{62e}\u{648}\u{627}\u{647}\u{645}",
+            "\u{915}\u{94d}\u{200d}\u{937}",
+        ] {
+            assert_eq!(clean(needed, &[]), needed);
+        }
+        assert_eq!(clean("é\u{200d}\u{200c}\u{200d}é", &[]), "é\u{200d}é");
+        for alone in ["é\u{200d}", "\u{200d}é", "é\u{200d} é", "a\u{200d}é"] {
+            assert!(!clean(alone, &[]).contains('\u{200d}'), "{alone:?}");
+        }
+        // Visible signs of the same Unicode category are text.
+        assert_eq!(clean("\u{600}\u{661}", &[]), "\u{600}\u{661}");
+    }
+
+    fn shown(rows: &[DecisionRow]) -> serde_json::Value {
+        let homes = ["/home/me".to_owned()];
+        serde_json::from_str(&report_json(rows, &[], HubState::Up, &homes)).unwrap()
+    }
+
+    #[test]
+    fn long_cards_are_shortened_after_cleaning_and_say_so() {
+        let mut row = decision();
+        let at = |most: usize| "ü".repeat(most);
+        row.card.why = at(MAX_WHY);
+        row.card.title = at(MAX_FIELD);
+        row.card.item = at(MAX_FIELD);
+        row.project = at(MAX_FIELD);
+        row.card.options = vec![at(MAX_FIELD); MAX_OPTIONS];
+        let whole = &shown(std::slice::from_ref(&row))["cards"][0];
+        assert_eq!(whole["shortened"], false);
+        assert_eq!(whole["why"], at(MAX_WHY));
+        assert_eq!(whole["options"], serde_json::json!(row.card.options));
+        assert_eq!((MAX_WHY, MAX_FIELD, MAX_OPTIONS), (4000, 500, 20));
+
+        type Change = fn(&mut DecisionRow);
+        let changes: [(&str, usize, Change); 6] = [
+            ("why", MAX_WHY, |row| row.card.why.push('x')),
+            ("question", MAX_FIELD, |row| row.card.title.push('x')),
+            ("id", MAX_FIELD, |row| row.card.item.push('x')),
+            ("project", MAX_FIELD, |row| row.project.push('x')),
+            ("asked_at", MAX_FIELD, |row| {
+                row.card.created_at = "ü".repeat(MAX_FIELD + 1);
+            }),
+            ("options", MAX_FIELD, |row| row.card.options[1].push('x')),
+        ];
+        for (name, most, change) in changes {
+            let mut long = decision();
+            long.project.clone_from(&row.project);
+            long.card.clone_from(&row.card);
+            change(&mut long);
+            let card = &shown(&[long])["cards"][0];
+            assert_eq!(card["shortened"], true, "{name}");
+            let text = match &card[name] {
+                serde_json::Value::Array(options) => &options[1],
+                text => text,
+            };
+            assert_eq!(*text, format!("{}…", at(most - 1)), "{name}");
+        }
+
+        let mut row = decision();
+        row.card.options = (0..=MAX_OPTIONS).map(|n| n.to_string()).collect();
+        let card = &shown(&[row])["cards"][0];
+        assert_eq!(card["options"].as_array().unwrap().len(), MAX_OPTIONS);
+        assert_eq!(card["shortened"], true);
+
+        // A path across the limit is found before the cut, and so is a secret.
+        let mut row = decision();
+        row.card.why = format!("{} /home/me/notes", "x".repeat(MAX_WHY - 5));
+        let why = shown(&[row])["cards"][0]["why"].to_string();
+        assert!(why.ends_with("x ~/n…\""), "{why}");
+    }
+
+    #[test]
+    fn too_many_cards_are_left_out_from_the_end_and_counted() {
+        let rows = |count: usize| {
+            let row = |n: usize| {
+                let mut row = decision();
+                row.card.item = n.to_string();
+                row
+            };
+            (0..count).map(row).collect::<Vec<_>>()
+        };
+        assert_eq!(MAX_CARDS, 200);
+        for (count, left_out) in [(0, 0), (MAX_CARDS, 0), (MAX_CARDS + 3, 3)] {
+            let report = shown(&rows(count));
+            let cards = report["cards"].as_array().unwrap();
+            assert_eq!(cards.len(), count - left_out);
+            assert_eq!(report["left_out"], left_out);
+            for (n, card) in cards.iter().enumerate() {
+                assert_eq!(card["id"], n.to_string());
+            }
+        }
     }
 
     #[test]
@@ -1491,55 +1974,258 @@ mod tests {
         }
     }
 
-    /// What was given to the opener and what was printed.
-    fn handed_over(how: Handover, opens: bool, use_code: bool) -> (Vec<String>, Vec<String>) {
-        let (server, link) = Server::bind(LONG, String::new).unwrap();
-        let (opened, was_opened) = mpsc::channel();
-        let (said, was_said) = mpsc::channel();
-        let gate = Arc::clone(&server);
-        let code = link.split_once('#').unwrap().1.to_owned();
-        let open = move |link: &str| {
-            opened.send(link.replace(&code, "CODE")).unwrap();
-            if use_code {
-                gate.gate().exchange(&code, Instant::now()).unwrap();
+    /// A handover with an opener that only notes what it gets.
+    struct Handed {
+        server: Arc<Server>,
+        link: String,
+        opening: Option<Opening>,
+        opened: Receiver<PathBuf>,
+        said: RefCell<Vec<String>>,
+        place: tempfile::TempDir,
+    }
+
+    impl Handed {
+        fn new(how: Handover, opens: bool) -> Self {
+            Self::with(how, opens, |place| vec![place.to_owned()])
+        }
+
+        fn with(how: Handover, opens: bool, places: impl Fn(&Path) -> Vec<PathBuf>) -> Self {
+            let (server, link) = Server::bind(LONG, String::new).unwrap();
+            let place = tempfile::tempdir().unwrap();
+            let said = RefCell::new(Vec::<String>::new());
+            let (tell, opened) = mpsc::channel();
+            let open = move |file: &Path| {
+                tell.send(file.to_owned()).unwrap();
+                opens
+            };
+            let say = |text: &str| said.borrow_mut().push(text.to_owned());
+            let opening = hand_over(&server, &link, how, &places(place.path()), open, say);
+            Self {
+                server,
+                link,
+                opening,
+                opened,
+                said,
+                place,
             }
-            opens
-        };
-        let (port, secret) = (
-            server.port.to_string(),
-            link.split_once('#').unwrap().1.to_owned(),
-        );
-        hand_over(&server, link, how, open, move |text| {
-            said.send(text.to_owned()).unwrap();
-        });
-        // Both senders are gone once the handover is over.
-        let plain = |text: String| text.replace(&secret, "CODE").replace(&port, "PORT");
-        (
-            was_opened.iter().map(plain).collect(),
-            was_said.iter().map(plain).collect(),
-        )
+        }
+
+        fn code(&self) -> &str {
+            self.link.split_once('#').unwrap().1
+        }
+
+        /// The path that the opener got.
+        fn file(&self) -> PathBuf {
+            self.opened.recv_timeout(HANG_GUARD).unwrap()
+        }
+
+        fn look(&mut self, now: Instant) {
+            let said = &self.said;
+            let say = |text: &str| said.borrow_mut().push(text.to_owned());
+            self.opening.as_mut().unwrap().look(&self.server, now, say);
+        }
+
+        fn late(&self) -> Instant {
+            self.opening.as_ref().unwrap().late
+        }
+
+        fn left_behind(&self) -> usize {
+            fs::read_dir(self.place.path()).unwrap().count()
+        }
+
+        fn use_code(&self) {
+            let used = self.server.gate().exchange(self.code(), Instant::now());
+            assert!(used.unwrap().is_some());
+        }
+    }
+
+    const EARLY: Duration = Duration::from_millis(1);
+
+    #[test]
+    fn the_openers_arguments_never_hold_the_link() {
+        let handed = Handed::new(Handover::Open, true);
+        let file = handed.file();
+        let command = opener(&file);
+        let words: Vec<String> = std::iter::once(command.get_program())
+            .chain(command.get_args())
+            .map(|word| word.to_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(words[1..], [file.to_str().unwrap()]);
+        assert!(file.is_absolute());
+        let port = handed.server.port;
+        for word in words {
+            assert!(!word.contains(handed.code()), "{word}");
+            assert!(!word.contains(&format!("{port}/#")), "{word}");
+            assert!(!word.contains("127.0.0.1"), "{word}");
+        }
+        assert_eq!(command.get_envs().count(), 0);
     }
 
     #[test]
-    fn the_link_is_printed_only_when_no_browser_took_it() {
-        const LINK: &str = "http://127.0.0.1:PORT/#CODE";
-        let link = || vec![LINK.to_owned()];
-        assert_eq!(handed_over(Handover::Open, true, false), (link(), vec![]));
+    fn the_file_is_private_and_only_goes_to_the_link() {
+        let handed = Handed::new(Handover::Open, true);
+        let file = handed.file();
+        let mode = |path: &Path| fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode(&file), 0o600);
+        let directory = file.parent().unwrap();
+        assert_eq!(mode(directory), 0o700);
+        assert_eq!(fs::read_dir(directory).unwrap().count(), 1);
+        let page = fs::read_to_string(&file).unwrap();
+        assert_eq!(page, redirect_page(&handed.link));
+        let link = &handed.link;
+        assert!(page.contains(&format!("http-equiv=\"refresh\" content=\"0; url={link}\"")));
+        assert!(page.contains(&format!("<a href=\"{link}\">")));
+        assert!(!page.contains("<script"), "{page}");
+    }
+
+    #[test]
+    fn a_private_file_is_new_and_no_link_is_followed() {
+        let place = tempfile::tempdir().unwrap();
+        let (target, link) = (place.path().join("target"), place.path().join("link"));
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(write_private(&link, "text").is_err());
+        assert!(!target.exists());
+        fs::write(&target, "before").unwrap();
+        for taken in [&target, &link] {
+            assert!(write_private(taken, "text").is_err());
+        }
+        assert_eq!(fs::read_to_string(&target).unwrap(), "before");
+    }
+
+    #[test]
+    fn the_file_goes_to_a_place_of_this_account() {
+        let places = |runtime: Option<&str>| private_places(runtime.map(OsString::from));
+        let temporary = std::env::temp_dir();
+        assert_eq!(places(None), [temporary.as_path()]);
+        for unusable in ["", "relative"] {
+            assert_eq!(places(Some(unusable)), [temporary.as_path()]);
+        }
+        let runtime = Path::new("/run/user/1000");
+        assert_eq!(places(runtime.to_str()), [runtime, temporary.as_path()]);
+
+        // The opener could take a relative path for an option.
+        let place = tempfile::tempdir().unwrap();
+        let depth = std::env::current_dir().unwrap().components().count();
+        let relative = Path::new(&"../".repeat(depth)).join(
+            place
+                .path()
+                .canonicalize()
+                .unwrap()
+                .strip_prefix("/")
+                .unwrap(),
+        );
+        let file = RedirectFile::create(&relative, "link").unwrap();
+        assert!(file.path().is_absolute() && file.path().is_file());
+
+        // A place that cannot be used is passed over.
+        let handed = Handed::with(Handover::Open, true, |place| {
+            vec![place.join("missing"), place.to_owned()]
+        });
+        assert!(handed.file().is_file());
+        assert_eq!(handed.left_behind(), 1);
+    }
+
+    #[test]
+    fn the_file_is_removed_once_the_code_is_used_or_dead_and_at_every_exit() {
+        let mut handed = Handed::new(Handover::Open, true);
+        let now = Instant::now();
+        handed.look(now);
+        handed.look(handed.late());
+        assert_eq!(handed.left_behind(), 1);
+        handed.use_code();
+        handed.look(now);
+        assert_eq!(handed.left_behind(), 0);
+
+        let mut handed = Handed::new(Handover::Open, true);
+        let dies = handed.server.gate().code.as_ref().unwrap().dies;
+        handed.look(dies - EARLY);
+        assert_eq!(handed.left_behind(), 1);
+        handed.look(dies);
+        assert_eq!(handed.left_behind(), 0);
+
+        // The end of `run`, and an error or a panic on the way there.
+        let mut handed = Handed::new(Handover::Open, true);
+        assert_eq!(handed.left_behind(), 1);
+        drop(handed.opening.take());
+        assert_eq!(handed.left_behind(), 0);
+        let mut handed = Handed::new(Handover::Open, true);
+        let opening = handed.opening.take();
+        let failing = thread::spawn(move || {
+            let _opening = opening;
+            panic!("a test's own panic");
+        });
+        assert!(failing.join().is_err());
+        assert_eq!(handed.left_behind(), 0);
+    }
+
+    #[test]
+    fn a_link_the_browser_did_not_use_is_printed_once_while_it_works() {
+        assert_eq!(LIMITS.late, Duration::from_secs(10));
+        let mut handed = Handed::new(Handover::Open, true);
+        let late = handed.late();
+        handed.look(late - EARLY);
+        assert_eq!(handed.said.borrow().len(), 0);
+        for later in 0..3 {
+            handed.look(late + EARLY * later);
+        }
+        assert_eq!(handed.said.borrow().len(), 1);
+        assert!(handed.said.borrow()[0].contains(&handed.link));
+
+        // Not once the code is used, or dead.
+        let mut handed = Handed::new(Handover::Open, true);
+        handed.use_code();
+        handed.look(handed.late());
+        assert_eq!(handed.said.borrow().len(), 0);
+        let mut handed = Handed::new(Handover::Open, true);
+        let dies = handed.server.gate().code.as_ref().unwrap().dies;
+        handed.look(dies.max(handed.late()));
+        assert_eq!(handed.said.borrow().len(), 0);
+    }
+
+    #[test]
+    fn the_link_is_printed_at_once_when_no_browser_opens() {
+        // The opener ends on its own thread.
+        let mut handed = Handed::new(Handover::Open, false);
+        let now = Instant::now();
+        let guard = now + HANG_GUARD;
+        while handed.said.borrow().is_empty() {
+            assert!(Instant::now() < guard, "never printed");
+            handed.look(now);
+            thread::sleep(EARLY);
+        }
+        handed.look(now);
+        handed.look(handed.late());
+        assert_eq!(handed.said.borrow().len(), 1);
+        assert!(handed.said.borrow()[0].contains(&handed.link));
+
         // An opener that fails only when the browser is closed again.
-        assert_eq!(handed_over(Handover::Open, false, true), (link(), vec![]));
+        let mut handed = Handed::new(Handover::Open, false);
+        handed.file();
+        handed.use_code();
+        handed.look(now);
+        assert_eq!(handed.said.borrow().len(), 0);
 
-        let (opened, said) = handed_over(Handover::Open, false, false);
-        assert_eq!((opened, said.len()), (link(), 1));
-        assert!(said[0].contains(LINK), "{said:?}");
+        // No place for the file: nothing is opened.
+        let handed = Handed::with(Handover::Open, true, |place| vec![place.join("missing")]);
+        assert!(handed.opening.is_none());
+        assert!(handed.opened.recv().is_err());
+        assert!(handed.said.borrow()[0].contains(&handed.link));
+    }
 
-        let (opened, said) = handed_over(Handover::Print, true, false);
-        assert_eq!((opened.len(), said.len()), (0, 1));
-        assert!(said[0].contains(LINK), "{said:?}");
-        assert!(!said[0].contains("ssh"), "{said:?}");
-
-        let (opened, said) = handed_over(Handover::PrintForRemote, true, false);
-        assert_eq!((opened.len(), said.len()), (0, 1));
-        assert!(said[0].contains(LINK), "{said:?}");
-        assert!(said[0].contains("ssh -L PORT:127.0.0.1:PORT USER@HOST"));
+    #[test]
+    fn a_printed_link_opens_nothing_and_leaves_no_file() {
+        for how in [Handover::Print, Handover::PrintForRemote] {
+            let handed = Handed::new(how, true);
+            assert!(handed.opening.is_none());
+            assert!(handed.opened.recv().is_err());
+            assert_eq!(handed.left_behind(), 0);
+            let said = handed.said.borrow();
+            assert_eq!(said.len(), 1);
+            assert!(said[0].contains(&handed.link), "{said:?}");
+            assert!(said[0].contains("2 minutes"), "{said:?}");
+            let port = handed.server.port;
+            let forward = format!("ssh -L {port}:127.0.0.1:{port} USER@HOST");
+            assert_eq!(said[0].contains(&forward), how == Handover::PrintForRemote);
+        }
     }
 }

@@ -1,6 +1,7 @@
 //! Card `20261229-b-7049ce`: `multiverse web` shows the open decision cards
 //! on a local page and changes nothing. These tests drive the built binary
-//! over a loopback socket with `--no-open`, so no browser is ever started.
+//! over a loopback socket, with `--no-open` or with a fake opener as the only
+//! program on its `PATH`, so no browser is ever started.
 //! The rules of the server itself have their tests beside it, in
 //! `src/commands/web.rs`.
 //!
@@ -13,8 +14,10 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpStream};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use mv_state::activity::HUB_PROJECT_NAME;
 use mv_state::backlog::{self, BacklogItem};
@@ -32,7 +35,8 @@ const LATE: OffsetDateTime = datetime!(2026-12-29 09:00:00 UTC);
 struct Web {
     child: Child,
     output: BufReader<ChildStdout>,
-    /// What it printed up to and including the link.
+    /// What it printed up to and including the link, or up to the port when
+    /// the opener got the link.
     printed: String,
     port: u16,
     code: String,
@@ -40,38 +44,97 @@ struct Web {
 
 impl Web {
     fn start(sandbox: &Sandbox, calls: &Path) -> Self {
-        let mut child = sandbox
-            .command(env!("CARGO_BIN_EXE_multiverse"))
+        let mut command = sandbox.command(env!("CARGO_BIN_EXE_multiverse"));
+        command
             .env("MV_FAKE_HERDR_CALLS", calls)
-            .args(["web", "--no-open"])
+            .args(["web", "--no-open"]);
+        let mut web = Self::launch(command);
+        let link = web.read_until("  http://127.0.0.1:");
+        let (port, code) = link.split_once("/#").expect("a code in the fragment");
+        web.port = port.parse().unwrap();
+        code.clone_into(&mut web.code);
+        web
+    }
+
+    /// Without `--no-open`. The opener is a script that writes down its
+    /// arguments, one per line; the path it got is returned as well.
+    fn start_with_opener(sandbox: &Sandbox) -> (Self, PathBuf) {
+        let programs = sandbox.root.join("programs");
+        fs::create_dir(&programs).unwrap();
+        let noted = sandbox.root.join("opened");
+        for name in ["open", "xdg-open"] {
+            let script = "#!/bin/sh\nprintf '%s\\n' \"$@\" >\"$NOTED.new\"\n\
+                          /bin/mv \"$NOTED.new\" \"$NOTED\"\n";
+            let path = programs.join(name);
+            fs::write(&path, script).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut command = sandbox.command(env!("CARGO_BIN_EXE_multiverse"));
+        command
+            .env("PATH", &programs)
+            .env("DISPLAY", ":nowhere")
+            .env("NOTED", &noted)
+            .arg("web");
+        let mut web = Self::launch(command);
+        let rest = web.read_until("The open decisions are on a local page at 127.0.0.1:");
+        web.port = rest.split_once('.').unwrap().0.parse().unwrap();
+        wait_until("the opener ran", || noted.exists());
+        let words = fs::read_to_string(noted).unwrap();
+        let [file] = words.lines().collect::<Vec<_>>()[..] else {
+            panic!("the opener gets one argument: {words}");
+        };
+        let page = fs::read_to_string(file).unwrap();
+        let link = format!("url=http://127.0.0.1:{}/#", web.port);
+        let (_, rest) = page.split_once(&link).expect("a link to this port");
+        rest.split('"').next().unwrap().clone_into(&mut web.code);
+        assert!(!words.contains(&web.code), "{words}");
+        (web, file.into())
+    }
+
+    /// It runs, but its port and code are not known yet.
+    fn launch(mut command: Command) -> Self {
+        let mut child = command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .expect("run built multiverse binary");
-        let mut output = BufReader::new(child.stdout.take().unwrap());
-        let mut printed = String::new();
-        let link = loop {
-            let mut line = String::new();
-            let length = output.read_line(&mut line).unwrap();
-            assert_ne!(length, 0, "it ended before it printed a link: {printed}");
-            printed.push_str(&line);
-            if let Some(link) = line.trim().strip_prefix("http://127.0.0.1:") {
-                break link.to_owned();
-            }
-        };
-        let (port, code) = link.split_once("/#").expect("a code in the fragment");
         Self {
+            output: BufReader::new(child.stdout.take().unwrap()),
             child,
-            output,
-            printed,
-            port: port.parse().unwrap(),
-            code: code.to_owned(),
+            printed: String::new(),
+            port: 0,
+            code: String::new(),
         }
     }
 
-    /// The status and the body of the reply.
+    /// Read up to a line that begins with `start`, and return its rest.
+    fn read_until(&mut self, start: &str) -> String {
+        loop {
+            let mut line = String::new();
+            let length = self.output.read_line(&mut line).unwrap();
+            assert_ne!(length, 0, "it ended before {start:?}: {}", self.printed);
+            self.printed.push_str(&line);
+            if let Some(rest) = line.trim_end().strip_prefix(start) {
+                return rest.to_owned();
+            }
+        }
+    }
+
+    /// What a browser sends when the page asks for `line`, or when a person
+    /// opens the page from the private file. The status and the body of the
+    /// reply.
     fn send(&self, line: &str, headers: &str, body: &str) -> (String, String) {
+        let from = if line == "GET /" {
+            "Sec-Fetch-Site: cross-site\r\n".to_owned()
+        } else {
+            let port = self.port;
+            format!("Origin: http://127.0.0.1:{port}\r\nSec-Fetch-Site: same-origin\r\n")
+        };
+        self.send_raw(line, &format!("{from}{headers}"), body)
+    }
+
+    fn send_raw(&self, line: &str, headers: &str, body: &str) -> (String, String) {
         let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port)).unwrap();
         stream.set_read_timeout(Some(HANG_GUARD)).unwrap();
         write!(
@@ -96,7 +159,7 @@ impl Web {
 
     fn cards(&self, token: &str) -> (String, Value) {
         let session = format!("X-Multiverse-Session: {token}\r\n");
-        let (status, body) = self.send("GET /cards", &session, "");
+        let (status, body) = self.send("POST /cards", &session, "");
         assert_eq!(status, "200", "{body}");
         let report = serde_json::from_str(&body).unwrap();
         (body, report)
@@ -117,6 +180,14 @@ impl Drop for Web {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let guard = Instant::now() + HANG_GUARD;
+    while !done() {
+        assert!(Instant::now() < guard, "never happened: {what}");
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -208,9 +279,12 @@ fn the_page_shows_every_projects_cards_and_changes_nothing() {
     assert_eq!(status, "200");
     assert!(page.contains("Open decisions"));
     assert!(!page.contains("First?"));
-    assert_eq!(web.send("GET /cards", "", "").0, "403");
+    assert_eq!(web.send("POST /cards", "", "").0, "403");
 
     let token = web.session();
+    // The session alone does not prove that the page asks.
+    let session = format!("X-Multiverse-Session: {token}\r\n");
+    assert_eq!(web.send_raw("POST /cards", &session, "").0, "403");
     assert_eq!(web.send("POST /session", "", &web.code).0, "403");
     let (body, report) = web.cards(&token);
     let card = |card: &BacklogItem, project: &str, question: &str, why: &str, state: &str| {
@@ -222,6 +296,7 @@ fn the_page_shows_every_projects_cards_and_changes_nothing() {
             "project": project,
             "question": question,
             "recommended": 2,
+            "shortened": false,
             "state": state,
             "why": why,
         })
@@ -248,6 +323,7 @@ fn the_page_shows_every_projects_cards_and_changes_nothing() {
                 ),
             ],
             "hub": "The hub is not running. Answers wait until it is back.",
+            "left_out": 0,
             "unreadable": [],
         })
     );
@@ -275,6 +351,58 @@ fn the_page_shows_every_projects_cards_and_changes_nothing() {
     for call in calls.lines() {
         let call: Vec<String> = serde_json::from_str(call).unwrap();
         assert_eq!(call[..2], ["agent", "list"], "{call:?}");
+    }
+}
+
+#[test]
+fn a_long_card_is_shortened_and_says_so() {
+    let sandbox = Sandbox::new();
+    let options: Vec<String> = (0..21).map(|n| format!("{n}{}", "o".repeat(500))).collect();
+    let (question, why) = ("q".repeat(501), "w".repeat(4001));
+    backlog::ask(
+        &sandbox.project,
+        &question,
+        &options,
+        21,
+        "sandbox",
+        &why,
+        None,
+        None,
+        "P2",
+        Some(EARLY),
+    )
+    .unwrap();
+    let web = Web::start(&sandbox, &sandbox.root.join("calls.jsonl"));
+    let report = web.cards(&web.session()).1;
+    let card = &report["cards"][0];
+    assert_eq!(card["shortened"], true);
+    assert_eq!(card["question"], format!("{}…", "q".repeat(499)));
+    assert_eq!(card["why"], format!("{}…", "w".repeat(3999)));
+    let options = card["options"].as_array().unwrap();
+    assert_eq!(options.len(), 20);
+    for option in options {
+        assert_eq!(option.as_str().unwrap().chars().count(), 500);
+    }
+}
+
+#[test]
+fn the_opener_gets_a_private_file_that_is_gone_after_use_and_after_ctrl_c() {
+    for use_code in [true, false] {
+        let sandbox = Sandbox::new();
+        let (web, file) = Web::start_with_opener(&sandbox);
+        let directory = file.parent().unwrap().to_owned();
+        assert_eq!(directory.parent(), Some(&*sandbox.root.join("tmp")));
+        for (path, mode) in [(&file, 0o600), (&directory, 0o700)] {
+            let found = fs::symlink_metadata(path).unwrap().permissions().mode();
+            assert_eq!(found & 0o7777, mode, "{}", path.display());
+        }
+        if use_code {
+            web.session();
+            wait_until("the file was removed", || !directory.exists());
+        }
+        let (exit, printed) = web.interrupt();
+        assert_eq!(exit, Some(0), "{printed}");
+        assert!(!directory.exists());
     }
 }
 

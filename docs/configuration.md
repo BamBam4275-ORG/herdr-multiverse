@@ -3292,39 +3292,56 @@ so close its tab to let the program stop. It reads `config.toml` once, at the
 start.
 
 **Getting in.** The command opens your browser with a link that works once,
-within 60 seconds. After 5 wrong codes the link is dead as well. The page
-trades the link's code for a session that lives in that one browser tab, never
-in a cookie. Another tab, or a link that was used or has expired, needs a new
-`multiverse web`.
+within 2 minutes. The page trades the link's code for a session, which it keeps
+in that browser tab, never in a cookie. The session survives a reload, and the
+browser copies it if you duplicate or restore the tab. It ends when the program
+stops. Any other tab needs a new `multiverse web`.
+
+The browser does not get the link itself, because other accounts can list the
+arguments of every process. It gets the path of a small file that only your
+account can read, and that file leads to the link. It is in a new private
+directory under `XDG_RUNTIME_DIR` if that is set, or else under your temporary
+directory. Both are removed when the link is used or expires and when the
+program stops. If the program is killed, they stay behind, but the link in the
+file is dead by then.
 
 The link is printed instead with `--no-open`, over ssh, on Linux without a
-display, or when no browser opened. Over ssh the command also prints an
-`ssh -L` port forward to run on the computer you sit at. Run it first, then
-open the link, both within the 60 seconds.
+display, or when no browser opened. It is printed as well when the browser has
+not used it after 10 seconds: some browsers on Linux run in a sandbox that
+cannot read the file. Over ssh the command also prints an `ssh -L` port forward
+to run on the computer you sit at. Run it first, then open the link, both within
+the 2 minutes.
 
-**What the page keeps out.** It listens on 127.0.0.1 only, on a new port at
-each start, and no option changes that. So other machines cannot reach it.
-Every request must name that exact address and come from the page itself, so
-other websites open in your browser cannot read it. Other accounts on the
-computer can connect, but get no card without the link.
+**What the page keeps out.** Other machines, other websites open in your browser
+and other accounts on the computer cannot read the cards.
+
+- It listens on 127.0.0.1 only, on a new port at each start, and no option
+  changes that.
+- Every request must name that exact address. The session and the cards are also
+  refused unless the browser says that the page itself asks. A browser that
+  sends neither `Origin` nor `Sec-Fetch-Site` with them cannot be used.
+- The cards need the session, and the session needs the link.
 
 **What it does not keep out.**
 
-- A program that runs as you. It can see the link while the browser opens, and
-  can read the cards from disk anyway.
-- On Linux, another account that is quicker than your browser. Linux shows
-  every account the arguments of every process, and so the link, unless
-  `/proc` is mounted with `hidepid`. The page then tells you that the link was
-  already used; treat that as a warning if you did not use it. On a shared
-  computer, use `--no-open` and paste the link into a running browser.
-- Another account that only wants to get in the way. It can use up the 5 tries
-  or the connections (32 at a time).
+- A program that runs as you. It can read the file with the link, and the cards
+  from disk anyway.
+- Another account that only wants to get in the way. It cannot read the cards,
+  but it can use up the connections (32 at a time) and so make the page
+  unavailable.
 
 **What it shows.** Card text is shown as plain text, never as HTML and never
-as a link. Control characters are cleaned as in the terminal list, what looks
-like a secret is [redacted](#redaction), and your home directory is shown as
-`~`. A project whose history cannot be read is named. Pictures and files are
-not served.
+as a link. Control characters are cleaned as in the terminal list. Invisible
+characters that change the direction of text or hide inside a word are removed;
+joiners stay where emoji and some scripts need them. What looks like a secret is
+[redacted](#redaction), and your home directory is shown as `~`. A project whose
+history cannot be read is named. Pictures and files are not served.
+
+It shows at most 200 cards, unanswered ones first. Of each card it shows at most
+4,000 characters of the why, 500 of every other text, and 20 options. The page
+says when something was shortened or left out. `multiverse backlog show ID`
+prints the full card in a terminal, and `multiverse pickers --decisions` lists
+them all.
 
 **Platforms.** macOS and Linux. WSL is not tested. There is no native Windows
 version.

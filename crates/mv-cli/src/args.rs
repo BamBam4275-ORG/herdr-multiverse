@@ -440,7 +440,7 @@ pub fn command() -> Command {
         .subcommand(
             Command::new("web")
                 .about("Show the open decision cards on a local web page")
-                .after_help("Read-only: the page shows the same cards as `pickers --decisions` and has no way to answer one. Runs in the foreground until Ctrl-C, or until nobody used the page for 15 minutes.\n\nIt listens on 127.0.0.1 only, on a new port at each start, and opens the browser itself. It prints the link instead with --no-open, over ssh, without a display, or when no browser opens. The link works once, within 60 seconds. The page keeps out other websites, other machines and, within the limits in docs/configuration.md, other accounts. It does not keep out a program that runs as you. macOS and Linux; not tested on WSL.")
+                .after_help("Read-only: the page shows the same cards as `pickers --decisions` and has no way to answer one. Runs in the foreground until Ctrl-C, or until nobody used the page for 15 minutes.\n\nIt listens on 127.0.0.1 only, on a new port at each start, and opens the browser itself. It prints the link instead with --no-open, over ssh or without a display, and as well when no browser used it within 10 seconds. The link works once, within 2 minutes. Other websites, other machines and other accounts cannot read the cards. A program that runs as you can. macOS and Linux; not tested on WSL.")
                 .arg(flag("no-open", "Print the link instead of opening a browser")),
         )
         .subcommand(queue())

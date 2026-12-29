@@ -954,7 +954,7 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const ASK_USER_QUESTION: &str =
@@ -1041,7 +1041,7 @@ mod tests {
         assert!(!json.contains("send-keys"));
     }
 
-    fn decision() -> DecisionRow {
+    pub(crate) fn decision() -> DecisionRow {
         DecisionRow {
             project: "sandbox".into(),
             root: PathBuf::from("/nonexistent"),
