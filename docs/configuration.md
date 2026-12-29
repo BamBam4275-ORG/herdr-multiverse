@@ -63,9 +63,13 @@ to fall back to `~/.config/multiverse/config.toml` when that file and the
 default Herdr plugin config directory, `~/.config/herdr/plugins/config/multiverse`,
 both exist. It exits 3 with an error naming both paths and asks for an
 explicit `--config` or `MULTIVERSE_CONFIG`. The plugin directory need not
-contain a config file for this refusal. A standalone legacy config still
-works when that plugin directory is absent; explicit overrides keep their
-existing precedence.
+contain a config file for this refusal. When the plugin directory exists and
+`~/.config/multiverse/config.toml` does not, `notify`, which never opens the
+config, uses the plugin's folders and says so on stderr: the topic and token
+from the plugin config directory, and its caps, queue and send log in
+`~/.local/state/herdr/plugins/multiverse` (or `MULTIVERSE_STATE_DIR`). A
+standalone legacy config still works when that plugin directory is
+absent; explicit overrides keep their existing precedence.
 
 Each project's own task history — briefs, results, status files, the
 routing log, worktrees, backlog, and the Nexus seed
@@ -883,6 +887,7 @@ moves its repository directory while keeping history and open cards intact:
 | `<state_dir>/notify-state.json` | `projects.<old>` rate-limit key | **Rewrite** key `<old>` -> `<new>` |
 | `<state_dir>/notify-outbox.jsonl` | `project`, `subject`, `episode_key`, `episode_state` | **Rewrite** matching project name / moved path |
 | `<state_dir>/notify-digested.jsonl` | Append-only log of notices sent as a summary | **Leave** untouched |
+| `<state_dir>/notify-sent.jsonl` | Bounded log of accepted sends | **Leave** untouched |
 | `<hub>/.multiverse/notify-state.json` | `picker_blocked\|<old>\|*` episode keys | **Rewrite** prefix to `picker_blocked\|<new>\|*` |
 | `<state_dir>/breaker-state.json` | `evidence_path`, `trial_project_root`, `trial_artifact_root` | **Rewrite** prefix only when `--path` moves the repo |
 | `<state_dir>/lifecycle/upgrade-resume.json` | `projects[].{name,path,previous_names}`, `pending_asks[].holder`, `heavy_slot_queue`, `dispatch_queue` | **Rewrite** matching project name / moved path; append `<old>` to the snapshot's `previous_names` so upgrade recovery reads pre-rename mail and asks. `pending_asks[].asker` stays the raw log value |

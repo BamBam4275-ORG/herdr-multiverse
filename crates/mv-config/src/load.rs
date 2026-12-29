@@ -276,9 +276,53 @@ pub fn resolve_config_path_from_env(cli_override: Option<&Path>) -> io::Result<P
     Ok(resolve_config_path(&chosen, &cwd))
 }
 
+/// The config directory Herdr gives this plugin by default, as printed by
+/// `herdr plugin config-dir multiverse`.
+fn default_plugin_config_dir(home: &Path) -> PathBuf {
+    home.join(".config/herdr/plugins/config/multiverse")
+}
+
+/// The Herdr plugin's own config file and state directory, which belong
+/// together: see [`plugin_paths_from_env`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginPaths {
+    /// `config.toml` in the plugin config directory. It may not exist.
+    pub config: PathBuf,
+    /// The plugin state directory. It may not exist.
+    pub state_dir: PathBuf,
+}
+
+/// The plugin's paths, for a caller that never opens the config and so would
+/// use the old default folder without noticing that its `config.toml` is gone
+/// (`notify`, card `20261229-b-c7d521`). `None` unless there is no
+/// `cli_override` and no `$MULTIVERSE_CONFIG`, the default config file is
+/// missing, and the default plugin config directory exists.
+/// `$MULTIVERSE_STATE_DIR` still wins for the state directory.
+pub fn plugin_paths_from_env(cli_override: Option<&Path>) -> Option<PluginPaths> {
+    if cli_override.is_some() || std::env::var_os("MULTIVERSE_CONFIG").is_some() {
+        return None;
+    }
+    let mut paths = plugin_paths(&home_dir_from_env())?;
+    if std::env::var_os("MULTIVERSE_STATE_DIR").is_some() {
+        paths.state_dir = config_state_dir_from_env(&paths.config);
+    }
+    Some(paths)
+}
+
+fn plugin_paths(home: &Path) -> Option<PluginPaths> {
+    let config_dir = default_plugin_config_dir(home);
+    if default_config_path(home).is_file() || !config_dir.is_dir() {
+        return None;
+    }
+    Some(PluginPaths {
+        config: config_dir.join("config.toml"),
+        state_dir: home.join(".local/state/herdr/plugins/multiverse"),
+    })
+}
+
 fn check_default_config_fallback(home: &Path) -> io::Result<()> {
     let legacy = default_config_path(home);
-    let plugin_dir = home.join(".config/herdr/plugins/config/multiverse");
+    let plugin_dir = default_plugin_config_dir(home);
     if legacy.is_file() && plugin_dir.is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -4330,6 +4374,30 @@ scale = "percent"
 
         fs::remove_file(&legacy).unwrap();
         check_default_config_fallback(home.path()).unwrap();
+    }
+
+    /// Card `20261229-b-c7d521`: the old folder without its `config.toml`
+    /// gives way to the plugin's config and state together.
+    #[test]
+    fn plugin_paths_replace_only_a_missing_default_config() {
+        let home = tempdir().unwrap();
+        let legacy = default_config_path(home.path());
+        assert_eq!(plugin_paths(home.path()), None);
+
+        let plugin_dir = home.path().join(".config/herdr/plugins/config/multiverse");
+        fs::create_dir_all(&plugin_dir).unwrap();
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        fs::write(legacy.with_file_name("config.toml.legacy-1"), "old").unwrap();
+        assert_eq!(
+            plugin_paths(home.path()),
+            Some(PluginPaths {
+                config: plugin_dir.join("config.toml"),
+                state_dir: home.path().join(".local/state/herdr/plugins/multiverse"),
+            })
+        );
+
+        fs::write(&legacy, "legacy config").unwrap();
+        assert_eq!(plugin_paths(home.path()), None);
     }
 
     #[test]
