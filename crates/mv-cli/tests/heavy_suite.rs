@@ -1213,6 +1213,21 @@ fn forwards_both_signals_and_releases_remote_slot() {
     }
 }
 
+// Moving the lane remote-run guard into the shared suite path must fail:
+// registered suites remain available when ad-hoc remote lane runs are refused.
+#[test]
+fn lane_remote_refuse_leaves_the_registered_suite_available() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    fixture.config("lane_remote = 'refuse'\n", "suite.sh");
+    fixture.script("printf suite-output; exit 7");
+    let output = fixture.suite();
+    code(&output, 7);
+    assert_eq!(output.stdout, b"suite-output");
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("lane_remote"));
+}
+
 #[test]
 fn remote_max_runtime_kills_the_suite_releases_the_slot_and_names_the_bound() {
     let Some(fixture) = Fixture::new() else {

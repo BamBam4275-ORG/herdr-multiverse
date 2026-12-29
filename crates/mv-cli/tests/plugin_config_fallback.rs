@@ -159,6 +159,12 @@ fn codex_native_and_command_dispatches_supply_resolved_plugin_directories() {
                 "command={account_command:?}: {split:?}"
             );
         }
+        assert!(
+            split
+                .windows(2)
+                .any(|pair| pair[0] == "--env" && pair[1] == "MULTIVERSE_PROJECT=sandbox"),
+            "command={account_command:?}: {split:?}"
+        );
         assert!(calls
             .iter()
             .any(|argv| argv.starts_with(&["agent".into(), "prompt".into()])));

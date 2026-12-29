@@ -302,6 +302,44 @@ mod tests {
     // --- The shipped files (Python test_prompts.py, new role names) --
 
     #[test]
+    fn role_and_stage_cleanup_keeps_shared_host_leftovers_for_the_nexus() {
+        let mut prompts: Vec<_> = ["builder", "scout", "critic"]
+            .iter()
+            .map(|role| role_prompt_from(role, &Source::Embedded).unwrap().body())
+            .collect();
+        prompts.push(
+            column_prompt_from("Execute", &Source::Embedded)
+                .unwrap()
+                .body(),
+        );
+        for body in prompts {
+            assert!(body.contains(
+                "Do not connect to the shared build host unless this brief names the exact command\nto run there. Beyond what that exact command does itself, never delete or\noverwrite anything there, including your own leftovers. List leftover paths in\nresult.md; the Nexus removes them.\n"
+            ));
+            assert!(body.contains("local cleanup by"));
+        }
+    }
+
+    // Reverting either prompt to "set it to the remote SSH host" without the
+    // brief condition must fail.
+    #[test]
+    fn load_reproduction_goes_remote_only_when_the_brief_names_that_run() {
+        for role in ["builder", "scout"] {
+            let body = role_prompt_from(role, &Source::Embedded).unwrap().body();
+            assert!(
+                body.contains(
+                    "Leave `LOAD_HOST` empty unless the brief names that\n  remote run; only then set it to the remote SSH host"
+                ),
+                "{role}"
+            );
+            assert!(
+                body.contains("`ssh <host> true`\n  for a remote run the brief names."),
+                "{role}"
+            );
+        }
+    }
+
+    #[test]
     fn scout_role_prompt_ships() {
         let prompt = role_prompt_from("scout", &Source::Embedded).unwrap();
         assert_eq!(

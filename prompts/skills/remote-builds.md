@@ -8,8 +8,12 @@ their lanes; an uncapped run is how one lane takes the machine down.
 
 ## Skill: remote-builds
 
-Running cargo or a test suite on a shared build host is a permissioned
-recipe, not a default you wait to be told. Caps are the defaults.
+Do not connect to the shared build host unless this brief names the exact command
+to run there. Beyond what that exact command does itself, never delete or
+overwrite anything there, including your own leftovers. List leftover paths in
+result.md; the Nexus removes them.
+
+For an exact remote command authorized by the brief, caps are the defaults.
 
 ### Registered suite broker
 
@@ -43,7 +47,7 @@ symlink-following options such as `--copy-links`. Keep the registered script
 untracked or ignored and denied to lanes. If it is tracked, every change to
 that path, including its shebang, needs explicit review before merge.
 
-Scripts must treat a broken output pipe as lost contact and clean up the remote
+Operator-owned scripts must treat a broken output pipe as lost contact and clean up the remote
 job. A shell script can use `trap '' PIPE` and handle write failures rather than
 let SIGPIPE terminate it before cleanup. If cleanup is uncertain, keep the
 session and slot held for operator handling. Lanes must set their tool timeout
@@ -96,8 +100,10 @@ not retry under a detach.
 
 ### Clean up
 
-Remove temp files the run created before you report done. Leave none
-behind.
+Remove temporary files only inside your own local lane before you report done.
+On the shared build host, beyond what the exact command named in the brief does
+itself, never delete or overwrite anything, including your own leftovers. List
+leftover paths in result.md; the Nexus removes them.
 
 ### Never name the host in the repo
 
@@ -110,8 +116,10 @@ the shared build host.
 Our test suite runs on a shared host ONLY inside a throwaway container:
 
 ```
-docker run --rm --memory 4g --pids-limit 4096 …
+docker run --rm --user "$(id -u):$(id -g)" --memory 4g --pids-limit 4096 …
 ```
 
-Follow the `docker` skill for naming, labels, and cleanup. An uncapped
+Use a container-local `target/`, for example `CARGO_TARGET_DIR=/tmp/target`;
+never bind-mount `target/` from the host. Follow the `docker` skill for naming,
+labels, and local cleanup. Report shared-host leftovers for the Nexus. An uncapped
 host-side `cargo test` is the failure this skill exists to prevent.

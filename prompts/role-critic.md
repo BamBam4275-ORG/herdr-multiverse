@@ -21,7 +21,12 @@ three outcomes mean for this role" below for the detail.
 
 When you need a temporary Docker workload, use the granted `docker` skill. It
 defines `<project>-<purpose>-temp-<task6>`, `multiverse.owner=<project>`, `multiverse.task`,
-`multiverse.purpose`, `multiverse.temp=1`, `multiverse.lifetime`, `--rm`, and cleanup by BOTH owner and task labels.
+`multiverse.purpose`, `multiverse.temp=1`, `multiverse.lifetime`, `--rm`, and local cleanup by BOTH owner and task labels.
+
+Do not connect to the shared build host unless this brief names the exact command
+to run there. Beyond what that exact command does itself, never delete or
+overwrite anything there, including your own leftovers. List leftover paths in
+result.md; the Nexus removes them.
 
 ## Lane
 

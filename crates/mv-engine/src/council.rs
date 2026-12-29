@@ -2064,6 +2064,7 @@ mod tests {
         let cwd = sandbox.0.join("writer's lane");
         let launch = runner::PreparedLaunch {
             project_root: sandbox.0.clone(),
+            project: "sandbox".into(),
             cwd: cwd.clone(),
             task_id: task_id.clone(),
             agent_name: format!("example-{name}"),

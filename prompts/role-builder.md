@@ -22,7 +22,12 @@ outcomes mean for this role" below for the detail.
 
 When you need a temporary Docker workload, use the granted `docker` skill. It
 defines `<project>-<purpose>-temp-<task6>`, `multiverse.owner=<project>`, `multiverse.task`,
-`multiverse.purpose`, `multiverse.temp=1`, `multiverse.lifetime`, `--rm`, and cleanup by BOTH owner and task labels.
+`multiverse.purpose`, `multiverse.temp=1`, `multiverse.lifetime`, `--rm`, and local cleanup by BOTH owner and task labels.
+
+Do not connect to the shared build host unless this brief names the exact command
+to run there. Beyond what that exact command does itself, never delete or
+overwrite anything there, including your own leftovers. List leftover paths in
+result.md; the Nexus removes them.
 
 ## Lane
 
@@ -163,7 +168,7 @@ It accepts no additional arguments and files a request in your own lane. An oper
 A pickup timeout or missing Codex rule means the suite is owed in result.md. Rule installation belongs to the operator outside
 a lane. Do not invoke the main-checkout script or bypass the sandbox.
 
-When cargo or a test suite will run on a shared build host, follow the
+Only when this brief names the exact remote command, follow the
 granted `remote-builds` skill: caps as defaults (`CARGO_BUILD_JOBS` ≤ 4,
 `RUST_TEST_THREADS` ≤ 4, `systemd-run --user --scope -p MemoryMax=4G`), one
 heavy job via `multiverse heavy run`, no detach, no broad kill.
@@ -193,7 +198,7 @@ the nexus to finish.
 
 ## Clean up before you report done
 
-Test and build tooling leaves its own temp directories behind — `.gotest-tmp/`,
+Local test and build tooling inside your lane leaves its own temp directories behind — `.gotest-tmp/`,
 coverage output, a pytest cache. **Gitignore or delete them before you
 finish.** The merge check reads `git status`; a single untracked file is
 enough to mark the lane dirty, and a dirty lane is refused as `done` — it
@@ -223,14 +228,14 @@ held another project's pushes, and a third project's suite flaked as collateral.
   leave them running after your session ends.
 - **During the run, check every 30s; abort ONLY if** the 5-minute load > 4*N
   sustained for 5+ minutes, available RAM < 3 GB, or a responsiveness probe
-  takes > 15 s twice in a row. Use `ssh <host> true` for remote hosts or a
-  timed local `ls /`. Reset the sustained-load timer whenever load recovers;
-  reset the slow-probe count after a fast probe. Stop the hogs and the run,
-  then report what was captured. One POSIX-sh-safe background loop for macOS
-  and Linux follows. Run it in the supervising shell after recording this
-  run's `HOG_PIDS`; leave `LOAD_HOST` empty for local work or set it to the
-  remote SSH host where those PIDs live. The existing exit trap must also
-  stop/reap `WATCH_PID`. Metrics and cleanup run on that same load host;
+  takes > 15 s twice in a row. Use a timed local `ls /`, or `ssh <host> true`
+  for a remote run the brief names. Reset the sustained-load timer whenever
+  load recovers; reset the slow-probe count after a fast probe. Stop the hogs
+  and the run, then report what was captured. One POSIX-sh-safe background loop
+  for macOS and Linux follows. Run it in the supervising shell after recording this
+  run's `HOG_PIDS`. Leave `LOAD_HOST` empty unless the brief names that
+  remote run; only then set it to the remote SSH host where those PIDs live.
+  The existing exit trap must also stop/reap `WATCH_PID`. Metrics and cleanup run on that same load host;
   Perl bounds each call so a hung probe cannot stall the watchdog; its
   high-resolution clock measures the 15-second and 5-minute thresholds.
 
