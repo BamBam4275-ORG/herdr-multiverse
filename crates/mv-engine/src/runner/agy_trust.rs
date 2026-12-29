@@ -16,8 +16,11 @@
 use std::fs;
 use std::io;
 use std::path::{Component, Path};
+use std::time::Duration;
 
 use serde_json::Value;
+
+use super::lane_trust::{LaneEntry, LaneRecords, Vendor};
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum TrustError {
@@ -41,26 +44,39 @@ pub(super) fn ensure_trusted(
     task_id: &str,
     hub_root: Option<&Path>,
 ) -> Result<bool, TrustError> {
-    ensure_trusted_with_warning(home, worktree, project_root, task_id, hub_root, &mut |_| {})
+    ensure_trusted_with_warning(
+        home,
+        worktree,
+        project_root,
+        task_id,
+        hub_root,
+        None,
+        &mut |_| {},
+    )
+    .map(|(changed, _)| changed)
 }
 
+/// Whether the settings changed, and the lane's entry when it is
+/// Multiverse's own. `records` and that entry are as for
+/// [`crate::codex_trust::ensure_codex_trusted`].
 pub(super) fn ensure_trusted_with_warning(
     home: &Path,
     worktree: &Path,
     project_root: &Path,
     task_id: &str,
     hub_root: Option<&Path>,
+    records: Option<&LaneRecords>,
     warn: &mut impl FnMut(&str),
-) -> Result<bool, TrustError> {
+) -> Result<(bool, Option<LaneEntry>), TrustError> {
     let mut components = Path::new(task_id).components();
     if !matches!(components.next(), Some(Component::Normal(_))) || components.next().is_some() {
-        return Ok(false);
+        return Ok((false, None));
     }
     let root = fs::canonicalize(project_root)?;
     let lane = fs::canonicalize(worktree)?;
     let expected = root.join(".multiverse/worktrees").join(task_id);
     if lane != expected || !lane.is_dir() {
-        return Ok(false);
+        return Ok((false, None));
     }
     let hub_mail = hub_root
         .and_then(|hub| fs::canonicalize(hub).ok())
@@ -75,14 +91,14 @@ pub(super) fn ensure_trusted_with_warning(
     // Do not replace a linked settings file or create a store for a user who
     // has never trusted the project. Even the lock is created only if eligible.
     match fs::symlink_metadata(&settings) {
-        Ok(meta) if meta.file_type().is_symlink() => return Ok(false),
+        Ok(meta) if meta.file_type().is_symlink() => return Ok((false, None)),
         Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((false, None)),
         Err(e) => return Err(e.into()),
     }
     // JSON strings cannot identify non-UTF-8 paths without lossy collisions.
     let (Some(root), Some(lane)) = (root.to_str(), lane.to_str()) else {
-        return Ok(false);
+        return Ok((false, None));
     };
     let mut skipped_hub_rule = false;
     let warning = "could not add Antigravity hub mail rule: malformed permissions/allow/ask/deny; preserving policy and lane trust";
@@ -98,10 +114,10 @@ pub(super) fn ensure_trusted_with_warning(
         if skipped_hub_rule {
             warn(warning);
         }
-        return Ok(false);
+        return Ok((false, known_entry(records, &settings, lane)));
     }
     // Serialize dispatches sharing this HOME, then re-read the trust decision.
-    let _guard = lock_settings(&settings)?;
+    let _guard = lock_settings(&settings, mv_core::lock::LOCK_ACQUIRE_TIMEOUT)?;
     skipped_hub_rule = false;
     let doc = eligible_settings(
         &settings,
@@ -113,60 +129,119 @@ pub(super) fn ensure_trusted_with_warning(
     if skipped_hub_rule {
         warn(warning);
     }
-    let Some(doc) = doc else {
-        return Ok(false);
+    let Some((doc, lane_added)) = doc else {
+        return Ok((false, known_entry(records, &settings, lane)));
+    };
+    let entry = match records {
+        Some(records) if lane_added => {
+            let store = fs::canonicalize(&settings)?;
+            let entry = LaneEntry {
+                vendor: Vendor::Antigravity,
+                config_dir: store.parent().unwrap_or(&store).to_path_buf(),
+                store,
+                lane: records.lane().to_path_buf(),
+                decided_at: None,
+            };
+            records.add(&entry)?;
+            Some(entry)
+        }
+        _ => known_entry(records, &settings, lane),
     };
     let mut bytes = serde_json::to_vec_pretty(&doc)?;
     bytes.push(b'\n');
     mv_core::atomic::write_atomic(&settings, &bytes)?;
-    Ok(true)
+    Ok((true, entry))
 }
 
-/// Remove `lane`, a canonical path whose worktree this dispatch created and
-/// is now taking back, from the trusted workspaces. The hub mail rule is
-/// shared by every lane, so it stays.
-pub(super) fn forget_lane(home: &Path, lane: &Path) -> Result<(), TrustError> {
-    let settings = home.join(".gemini/antigravity-cli/settings.json");
-    match fs::symlink_metadata(&settings) {
+/// The entry an earlier call recorded for `lane`, when the settings still
+/// hold it.
+fn known_entry(records: Option<&LaneRecords>, settings: &Path, lane: &str) -> Option<LaneEntry> {
+    let entry = records?.known(Vendor::Antigravity, &fs::canonicalize(settings).ok()?)?;
+    let doc: Value = serde_json::from_slice(&fs::read(settings).ok()?).ok()?;
+    is_listed_once(&doc, lane).then_some(entry)
+}
+
+/// Whether the trusted workspaces name `lane` exactly once, as
+/// [`ensure_trusted_with_warning`] leaves them. A second one is not its work.
+fn is_listed_once(doc: &Value, lane: &str) -> bool {
+    doc.get("trustedWorkspaces")
+        .and_then(Value::as_array)
+        .is_some_and(|folders| {
+            folders
+                .iter()
+                .filter(|folder| folder.as_str() == Some(lane))
+                .count()
+                == 1
+        })
+}
+
+/// The Antigravity counterpart of [`crate::codex_trust::remove_codex_lane`].
+/// The hub mail rule is shared by every lane, so it stays.
+pub(super) fn remove_lane(
+    records: &LaneRecords,
+    entry: &LaneEntry,
+    wait: Option<Duration>,
+) -> Result<bool, TrustError> {
+    let settings = &entry.store;
+    match fs::symlink_metadata(settings) {
         Ok(meta) if meta.is_file() => {}
-        // `ensure_trusted` writes through neither of these.
-        Ok(_) => return Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        // `ensure_trusted` writes through no link.
+        Ok(_) => {
+            return Err(io::Error::other("trust store is no longer a regular file").into());
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if wait.is_some() {
+                records.remove(entry)?;
+            }
+            return Ok(false);
+        }
         Err(e) => return Err(e.into()),
     }
-    let _guard = lock_settings(&settings)?;
-    let mut doc: Value = serde_json::from_slice(&fs::read(&settings)?)?;
-    let Some(folders) = doc
-        .get_mut("trustedWorkspaces")
-        .and_then(Value::as_array_mut)
-    else {
-        return Ok(());
-    };
-    let before = folders.len();
-    folders.retain(|folder| folder.as_str().map(Path::new) != Some(lane));
-    if folders.len() == before {
-        return Ok(());
+    let _guard = wait.map(|wait| lock_settings(settings, wait)).transpose()?;
+    // Without its record, nothing says the entry is ours.
+    if records.read(Vendor::Antigravity, settings)?.is_none() {
+        return Ok(false);
     }
-    let mut bytes = serde_json::to_vec_pretty(&doc)?;
-    bytes.push(b'\n');
-    mv_core::atomic::write_atomic(&settings, &bytes)?;
-    Ok(())
+    let mut doc: Value = serde_json::from_slice(&fs::read(settings)?)?;
+    let removed = entry
+        .lane
+        .to_str()
+        .is_some_and(|lane| is_listed_once(&doc, lane));
+    if wait.is_some() {
+        if removed {
+            if let Some(folders) = doc
+                .get_mut("trustedWorkspaces")
+                .and_then(Value::as_array_mut)
+            {
+                folders
+                    .retain(|folder| folder.as_str().map(Path::new) != Some(entry.lane.as_path()));
+            }
+            let mut bytes = serde_json::to_vec_pretty(&doc)?;
+            bytes.push(b'\n');
+            mv_core::atomic::write_atomic(settings, &bytes)?;
+        }
+        records.remove(entry)?;
+    }
+    Ok(removed)
 }
 
-fn lock_settings(settings: &Path) -> Result<mv_core::lock::LockGuard, TrustError> {
-    Ok(mv_core::lock::acquire_default(
+fn lock_settings(settings: &Path, wait: Duration) -> Result<mv_core::lock::LockGuard, TrustError> {
+    Ok(mv_core::lock::acquire(
         &settings.with_file_name(".settings.json.multiverse.lock"),
         "agy-trust",
+        wait,
     )?)
 }
 
+/// The settings to write, and whether the lane is new in them. `None` when
+/// there is nothing to write.
 fn eligible_settings(
     settings: &Path,
     root: &str,
     lane: &str,
     hub_rule: Option<&str>,
     skipped_hub_rule: &mut bool,
-) -> Result<Option<Value>, TrustError> {
+) -> Result<Option<(Value, bool)>, TrustError> {
     let bytes = match fs::read(settings) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -181,13 +256,13 @@ fn eligible_settings(
     {
         return Ok(None);
     }
-    let mut changed = false;
-    if !folders.iter().any(|value| value.as_str() == Some(lane)) {
+    let lane_added = !folders.iter().any(|value| value.as_str() == Some(lane));
+    let mut changed = lane_added;
+    if lane_added {
         doc["trustedWorkspaces"]
             .as_array_mut()
             .expect("checked string array")
             .push(Value::String(lane.to_owned()));
-        changed = true;
     }
     if let Some(rule) = hub_rule {
         let permissions = doc
@@ -197,7 +272,7 @@ fn eligible_settings(
             .or_insert_with(|| serde_json::json!({}));
         let Some(permissions) = permissions.as_object_mut() else {
             *skipped_hub_rule = true;
-            return Ok(changed.then_some(doc));
+            return Ok(changed.then_some((doc, lane_added)));
         };
         // Refuse malformed policy rather than silently replacing it.
         if ["allow", "ask", "deny"].iter().any(|key| {
@@ -208,7 +283,7 @@ fn eligible_settings(
             })
         }) {
             *skipped_hub_rule = true;
-            return Ok(changed.then_some(doc));
+            return Ok(changed.then_some((doc, lane_added)));
         }
         let rules = permissions
             .entry("allow")
@@ -220,7 +295,7 @@ fn eligible_settings(
             changed = true;
         }
     }
-    Ok(changed.then_some(doc))
+    Ok(changed.then_some((doc, lane_added)))
 }
 
 #[cfg(test)]
@@ -310,20 +385,48 @@ mod tests {
         // the hub root, hub `.multiverse`, tune scripts, HEAVY queue, or another lane.
     }
 
+    /// Card `20261229-b-fce3b7`. Revert: remove every entry that names the
+    /// lane, recorded or not, and the one that was there before goes too.
     #[test]
-    fn forgetting_a_lane_keeps_every_other_workspace_and_setting() {
+    fn a_removed_lane_keeps_every_other_workspace_and_setting() {
         let f = Fixture::new();
-        // No settings file: nothing to forget, and none is created.
-        forget_lane(&f.home, &f.lane).unwrap();
+        let state = fs::canonicalize(f._temp.path()).unwrap().join("state");
+        let records = LaneRecords::for_test(&state, &f.lane);
+        let trust = || {
+            ensure_trusted_with_warning(
+                &f.home,
+                &f.lane,
+                &f.root,
+                "own-task",
+                None,
+                Some(&records),
+                &mut |_| {},
+            )
+            .unwrap()
+        };
+        let remove = |entry: &LaneEntry| {
+            remove_lane(&records, entry, Some(Duration::from_secs(30))).unwrap()
+        };
+        // No settings file: nothing to trust, and none is created.
+        assert_eq!(trust(), (false, None));
         assert!(!f.settings.exists());
 
         let before = json!({"trustedWorkspaces": [f.root, "/elsewhere"], "model": "kept"});
         f.seed(before.clone());
-        assert!(f.trust().unwrap());
-        forget_lane(&f.home, &f.lane).unwrap();
+        let (changed, entry) = trust();
+        let entry = entry.unwrap();
+        assert!(changed);
+        assert_eq!(trust(), (false, Some(entry.clone())), "still its own");
+        assert!(remove(&entry));
         let bytes = fs::read(&f.settings).unwrap();
         assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), before);
-        forget_lane(&f.home, &f.lane).unwrap();
+        assert!(!remove(&entry));
+        assert_eq!(fs::read(&f.settings).unwrap(), bytes);
+
+        // Without a record the same entry is somebody else's.
+        let bytes = f.seed(json!({"trustedWorkspaces": [f.root, f.lane]}));
+        assert_eq!(trust(), (false, None));
+        assert!(!remove(&entry));
         assert_eq!(fs::read(&f.settings).unwrap(), bytes);
     }
 
@@ -388,12 +491,13 @@ mod tests {
             f.seed(json!({"trustedWorkspaces": [f.root], "permissions": policy}));
             for already_trusted in [false, true] {
                 let mut warnings = Vec::new();
-                let changed = ensure_trusted_with_warning(
+                let (changed, _) = ensure_trusted_with_warning(
                     &f.home,
                     &f.lane,
                     &f.root,
                     "own-task",
                     Some(&f.root),
+                    None,
                     &mut |message| warnings.push(message.to_owned()),
                 )
                 .unwrap();

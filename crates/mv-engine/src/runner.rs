@@ -28,8 +28,11 @@ use crate::grok_trust;
 use crate::limits;
 
 mod agy_trust;
+pub(crate) mod lane_trust;
 mod reader_sandbox;
 
+pub use lane_trust::{prune_lane_trust, LaneTrustCleanup};
+use lane_trust::{LaneEntry, LaneRecords};
 pub use reader_sandbox::{applies as reader_sandbox_applies, SANDBOX_EXEC_PATH};
 
 /// Errors produced while preparing, starting, or driving a dispatch.
@@ -1080,7 +1083,13 @@ pub fn write_lane_guard(dir: &Path, binaries: &LaneGuardBinaries) -> Result<(), 
 /// The project key is a stable encoding of the absolute root, split into
 /// components so even long paths fit filesystem component limits.
 fn lane_guard_dir(launch: &PreparedLaunch) -> Result<PathBuf, RunnerError> {
-    let state = launch
+    let state = launch_state_dir(launch)?;
+    Ok(lane_guard_task_dir(&state, &launch.project_root, &launch.task_id)?.join(LANE_GUARD_DIR))
+}
+
+/// The absolute fleet state directory dispatch bound to this launch.
+fn launch_state_dir(launch: &PreparedLaunch) -> Result<PathBuf, RunnerError> {
+    launch
         .environment
         .iter()
         .find(|(key, _)| key == "MULTIVERSE_STATE_DIR")
@@ -1091,8 +1100,7 @@ fn lane_guard_dir(launch: &PreparedLaunch) -> Result<PathBuf, RunnerError> {
                 "lane guard requires an absolute MULTIVERSE_STATE_DIR in the launch environment"
                     .into(),
             )
-        })?;
-    Ok(lane_guard_task_dir(&state, &launch.project_root, &launch.task_id)?.join(LANE_GUARD_DIR))
+        })
 }
 
 /// The task's fleet-state guard directory, shared by installation and cleanup.
@@ -1108,27 +1116,46 @@ fn lane_guard_paths(
     project: &Path,
     task: &str,
 ) -> std::io::Result<(PathBuf, PathBuf)> {
-    use std::os::unix::ffi::OsStrExt;
-    use std::path::Component;
-    let mut parts = Path::new(task).components();
-    if !state.is_absolute()
-        || !project.is_absolute()
-        || !matches!(parts.next(), Some(Component::Normal(_)))
-        || parts.next().is_some()
-        || task.contains('/')
-    {
+    if !is_single_name(task) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "invalid lane guard path",
         ));
     }
+    let (root, tasks) = project_state_dirs("lane guard", state, project)?;
+    Ok((root, tasks.join(task)))
+}
+
+/// Whether `name` is one plain path component.
+fn is_single_name(name: &str) -> bool {
+    let mut parts = Path::new(name).components();
+    matches!(parts.next(), Some(std::path::Component::Normal(_)))
+        && parts.next().is_none()
+        && !name.contains('/')
+}
+
+/// Return the fleet-state directory for `kind`, such as `lane-guard` for
+/// "lane guard", and `project`'s `tasks` directory in it, from one canonical
+/// state lookup.
+fn project_state_dirs(
+    kind: &str,
+    state: &Path,
+    project: &Path,
+) -> std::io::Result<(PathBuf, PathBuf)> {
+    use std::os::unix::ffi::OsStrExt;
+    if !state.is_absolute() || !project.is_absolute() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid {kind} path"),
+        ));
+    }
     let state = fs::canonicalize(state).map_err(|error| {
         std::io::Error::new(
             error.kind(),
-            format!("cannot canonicalize lane guard state directory: {error}"),
+            format!("cannot canonicalize {kind} state directory: {error}"),
         )
     })?;
-    let root = state.join("lane-guard");
+    let root = state.join(kind.replace(' ', "-"));
     let mut dir = root.clone();
     let key: String = project
         .as_os_str()
@@ -1139,7 +1166,7 @@ fn lane_guard_paths(
     for chunk in key.as_bytes().chunks(120) {
         dir.push(std::str::from_utf8(chunk).expect("hex project key"));
     }
-    Ok((root, dir.join("tasks").join(task)))
+    Ok((root, dir.join("tasks")))
 }
 
 /// Remove only a removed lane's task guard and its empty project parents.
@@ -1586,14 +1613,21 @@ fn ensure_codex_trust(launch: &PreparedLaunch) -> Result<(), RunnerError> {
                 launch.cwd
             ))
         })?;
-    codex_trust::ensure_codex_trusted(&config_dir, &launch.cwd, &launch.project_root)
-        .map(|_| ())
-        .map_err(|e| {
-            RunnerError::Refused(format!(
-                "could not ensure Codex trust for {}: {e}",
-                launch.cwd.display()
-            ))
-        })
+    let refused = |error: String| {
+        RunnerError::Refused(format!(
+            "could not ensure Codex trust for {}: {error}",
+            launch.cwd.display()
+        ))
+    };
+    let records = LaneRecords::for_launch(launch).map_err(|e| refused(e.to_string()))?;
+    codex_trust::ensure_codex_trusted(
+        &config_dir,
+        &launch.cwd,
+        &launch.project_root,
+        records.as_ref(),
+    )
+    .map(|_| ())
+    .map_err(|e| refused(e.to_string()))
 }
 
 /// The Grok counterpart of [`ensure_codex_trust`] (card
@@ -1619,14 +1653,21 @@ fn ensure_grok_trust(launch: &PreparedLaunch) -> Result<(), RunnerError> {
     else {
         return Ok(());
     };
-    grok_trust::ensure_grok_trusted(&grok_home, &launch.cwd, &launch.project_root)
-        .map(|_| ())
-        .map_err(|e| {
-            RunnerError::Refused(format!(
-                "could not ensure Grok folder trust for {}: {e}",
-                launch.cwd.display()
-            ))
-        })
+    let refused = |error: String| {
+        RunnerError::Refused(format!(
+            "could not ensure Grok folder trust for {}: {error}",
+            launch.cwd.display()
+        ))
+    };
+    let records = LaneRecords::for_launch(launch).map_err(|e| refused(e.to_string()))?;
+    grok_trust::ensure_grok_trusted(
+        &grok_home,
+        &launch.cwd,
+        &launch.project_root,
+        records.as_ref(),
+    )
+    .map(|_| ())
+    .map_err(|e| refused(e.to_string()))
 }
 
 /// The HOME whose settings an Antigravity launch reads, when this module may
@@ -1655,14 +1696,21 @@ fn ensure_agy_trust(store: &mut impl DispatchStore, launch: &PreparedLaunch) {
     };
     let hub_root = resolve_dispatch_hub_root(store);
     let hub_root = prepare_dispatch_hub_mail(store, hub_root);
-    if let Err(error) = agy_trust::ensure_trusted_with_warning(
-        &home,
-        &launch.cwd,
-        &launch.project_root,
-        &launch.task_id,
-        hub_root.as_deref(),
-        &mut |warning| store.warn(warning),
-    ) {
+    let trusted = LaneRecords::for_launch(launch)
+        .map_err(|error| error.to_string())
+        .and_then(|records| {
+            agy_trust::ensure_trusted_with_warning(
+                &home,
+                &launch.cwd,
+                &launch.project_root,
+                &launch.task_id,
+                hub_root.as_deref(),
+                records.as_ref(),
+                &mut |warning| store.warn(warning),
+            )
+            .map_err(|error| error.to_string())
+        });
+    if let Err(error) = trusted {
         store.warn(&format!(
             "could not pre-trust Antigravity lane {}: {error}; leaving any trust dialog for a human",
             launch.cwd.display()
@@ -1674,34 +1722,26 @@ fn ensure_agy_trust(store: &mut impl DispatchStore, launch: &PreparedLaunch) {
 /// It covers the lane's own path only: the project root's entry is shared
 /// with every other dispatch there, so none of them could take it back.
 /// `trust_launch_directories` writes that one after admission.
+///
+/// The entry is recorded in fleet state before the vendor's store has it. A
+/// dispatch killed before [`Self::withdraw`] therefore leaves an entry that
+/// the next dispatch or drain to prepare the lane owns again, and that
+/// [`prune_lane_trust`] removes once the lane is gone.
 pub struct TentativeTrust {
-    kind: TrustKind,
-    /// The directory `kind`'s own store is in.
-    store: PathBuf,
-    /// Canonical, as the stores key it; the worktree may be gone by the
-    /// time the entry is withdrawn.
-    lane: PathBuf,
-}
-
-#[derive(Clone, Copy)]
-enum TrustKind {
-    Codex,
-    Grok,
-    Agy,
+    records: LaneRecords,
+    entry: LaneEntry,
 }
 
 impl TentativeTrust {
-    /// Pre-trust `launch`'s lane, or `None` when this call added no entry
-    /// for it: there is none of its own to write, or the store already had
-    /// one, which is not this attempt's to withdraw. A failure is left for
+    /// Pre-trust `launch`'s lane, or `None` when the store then holds no
+    /// entry of Multiverse's own for it: there is none to write, or one was
+    /// already there that Multiverse has no record of adding, which is not
+    /// this attempt's to withdraw. A failure is left for
     /// [`trust_launch_directories`], which meets it again once the dispatch
     /// is admitted and reports it.
     fn write(launch: &PreparedLaunch) -> Option<Self> {
-        let lane = fs::canonicalize(&launch.cwd).ok()?;
-        let root = fs::canonicalize(&launch.project_root).ok()?;
-        if lane == root {
-            return None;
-        }
+        let records = LaneRecords::for_launch(launch).ok()??;
+        let lane = records.lane();
         let environment = |name: &str| {
             launch
                 .environment
@@ -1709,48 +1749,41 @@ impl TentativeTrust {
                 .find(|(key, _)| key == name)
                 .map(|(_, value)| PathBuf::from(value))
         };
-        let (kind, store) = match launch.kind.as_str() {
-            "codex" => (TrustKind::Codex, environment("CODEX_HOME")?),
-            "grok" => (TrustKind::Grok, environment("GROK_HOME")?),
-            _ => (TrustKind::Agy, agy_trust_home(launch)?),
-        };
-        let added = match kind {
-            TrustKind::Codex => {
-                codex_trust::ensure_codex_trusted(&store, &lane, &lane).unwrap_or(false)
+        let entry = match launch.kind.as_str() {
+            "codex" => {
+                let home = environment("CODEX_HOME")?;
+                codex_trust::ensure_codex_trusted(&home, lane, lane, Some(&records)).ok()?
             }
-            TrustKind::Grok => {
-                grok_trust::ensure_grok_trusted(&store, &lane, &lane).unwrap_or(false)
+            "grok" => {
+                let home = environment("GROK_HOME")?;
+                grok_trust::ensure_grok_trusted(&home, lane, lane, Some(&records)).ok()?
             }
-            // With no hub rule to add, a write is always the lane's entry.
-            TrustKind::Agy => agy_trust::ensure_trusted_with_warning(
-                &store,
-                &lane,
-                &root,
-                &launch.task_id,
-                None,
-                &mut |_| {},
-            )
-            .unwrap_or(false),
-        };
-        added.then_some(Self { kind, store, lane })
+            _ => {
+                let (_, entry) = agy_trust::ensure_trusted_with_warning(
+                    &agy_trust_home(launch)?,
+                    lane,
+                    &launch.project_root,
+                    &launch.task_id,
+                    None,
+                    Some(&records),
+                    &mut |_| {},
+                )
+                .ok()?;
+                entry
+            }
+        }?;
+        Some(Self { records, entry })
     }
 
-    /// Take the entry back. Only for a lane proven to be still the one this
-    /// was written for, with the project lock held since that was proven.
+    /// Take the entry back, and then its record. Only for a lane proven to
+    /// be still the one this was written for, with the project lock held
+    /// since that was proven.
     pub fn withdraw(self, store: &mut impl DispatchStore) {
-        let result = match self.kind {
-            TrustKind::Codex => codex_trust::forget_codex_lane(&self.store, &self.lane)
-                .map_err(|error| error.to_string()),
-            TrustKind::Grok => grok_trust::forget_grok_lane(&self.store, &self.lane)
-                .map_err(|error| error.to_string()),
-            TrustKind::Agy => {
-                agy_trust::forget_lane(&self.store, &self.lane).map_err(|error| error.to_string())
-            }
-        };
-        if let Err(error) = result {
+        let wait = Some(mv_core::lock::LOCK_ACQUIRE_TIMEOUT);
+        if let Err(error) = lane_trust::remove(&self.records, &self.entry, wait) {
             store.warn(&format!(
-                "could not withdraw the trust entry of {}: {error}",
-                self.lane.display()
+                "could not withdraw the trust entry of {}: {error}; the next `worktrees --prune` tries again",
+                self.records.lane().display()
             ));
         }
     }
@@ -13095,6 +13128,113 @@ mod tests {
         }
     }
 
+    /// Give the fixture the lane a real dispatch has: trust is only written
+    /// ahead of admission, and recorded, for one of the project's own.
+    fn use_task_lane(store: &mut Store) {
+        store.launch.cwd = store
+            .launch
+            .project_root
+            .join(".multiverse/worktrees")
+            .join(&store.launch.task_id);
+    }
+
+    /// How many lanes have a trust record in the fixture's fleet state.
+    fn trust_records(sandbox: &Sandbox) -> usize {
+        fn count(dir: &Path) -> usize {
+            fs::read_dir(dir).map_or(0, |entries| {
+                entries
+                    .map(|entry| {
+                        let path = entry.unwrap().path();
+                        if path.is_dir() {
+                            count(&path)
+                        } else {
+                            1
+                        }
+                    })
+                    .sum()
+            })
+        }
+        count(&sandbox.0.join("runtime/lane-trust"))
+    }
+
+    /// Card `20261229-b-fce3b7`: a dispatch killed while its lane was
+    /// tentative left the entry, and the next one to prepare the lane is
+    /// refused. Revert: own only an entry this attempt added and it stays.
+    #[test]
+    fn a_refusal_withdraws_the_entry_a_killed_dispatch_left_for_the_same_lane() {
+        for kind in ["codex", "grok", "antigravity"] {
+            let (sandbox, mut store, mut fake) = agy_fixture();
+            store.launch.kind = kind.into();
+            let config = sandbox.0.join("config").display().to_string();
+            store.launch.environment.extend([
+                ("CODEX_HOME".into(), config.clone()),
+                ("GROK_HOME".into(), config),
+            ]);
+            seed_agy_settings(&sandbox, json!([store.launch.project_root]));
+            let path = sandbox.0.join(match kind {
+                "codex" => "config/config.toml",
+                "grok" => "config/trusted_folders.toml",
+                _ => "home/.gemini/antigravity-cli/settings.json",
+            });
+            let task = store.launch.task_id.clone();
+            let trusted = || fs::read_to_string(&path).unwrap().contains(&task);
+            fs::create_dir_all(&store.launch.cwd).unwrap();
+            drop(TentativeTrust::write(&store.launch).unwrap());
+            fs::remove_dir_all(&store.launch.cwd).unwrap();
+            assert!(trusted(), "{kind}: killed before it could withdraw");
+
+            store.admission_failed = true;
+            let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+            assert!(error.to_string().contains("admission"), "{kind}: {error}");
+            assert!(!trusted(), "{kind}");
+            assert_eq!(trust_records(&sandbox), 0, "{kind}");
+            assert!(store.warnings.is_empty(), "{:?}", store.warnings);
+        }
+    }
+
+    /// An admitted dispatch's entry is recorded even when none was written
+    /// ahead of admission, under the lane's own name for an `--into` round,
+    /// and goes once the worktree does. Revert: pass no records from
+    /// `ensure_codex_trust` or `ensure_grok_trust` and it stays for good.
+    #[test]
+    fn an_admitted_lanes_entry_is_recorded_and_goes_with_its_worktree() {
+        for (kind, home, file) in [
+            ("codex", "CODEX_HOME", "config.toml"),
+            ("grok", "GROK_HOME", "trusted_folders.toml"),
+        ] {
+            let (sandbox, mut store, _fake) = fixture();
+            let config = sandbox.0.join("config");
+            store.launch.kind = kind.into();
+            store.launch.cwd = sandbox.0.join(".multiverse/worktrees/owner");
+            store
+                .launch
+                .environment
+                .retain(|(key, _)| key == "MULTIVERSE_STATE_DIR");
+            store
+                .launch
+                .environment
+                .push((home.into(), config.display().to_string()));
+            fs::create_dir_all(&store.launch.cwd).unwrap();
+            let launch = store.launch.clone();
+            trust_launch_directories(&mut store, &launch).unwrap();
+            assert_eq!(trust_records(&sandbox), 1, "{kind}: only the lane's");
+
+            let state = sandbox.0.join("runtime");
+            let kept = prune_lane_trust(&state, &sandbox.0, None).unwrap();
+            assert!(kept.is_empty(), "{kept:?}");
+            fs::remove_dir_all(&launch.cwd).unwrap();
+            let cleanups = prune_lane_trust(&state, &sandbox.0, None).unwrap();
+
+            assert_eq!(cleanups.len(), 1, "{kind}");
+            assert_eq!(cleanups[0].lane, "owner");
+            assert_eq!(cleanups[0].removed, [config.join(file)]);
+            let text = fs::read_to_string(config.join(file)).unwrap();
+            assert!(!text.contains("worktrees/owner"), "{text}");
+            let root = format!("\"{}\"", sandbox.0.display());
+            assert!(text.contains(&root), "{text}");
+        }
+    }
+
     /// Finding 5: concurrency/project/seat-cap admission is re-verified
     /// against *current* fleet state right after the fleet lock is taken,
     /// not trusted from plan time. Card `20261225-b-fcf91a`: the lane
@@ -13107,8 +13247,16 @@ mod tests {
         ] {
             let (sandbox, mut store, mut fake) = fixture();
             store.launch.kind = kind.into();
+            use_task_lane(&mut store);
             let config = sandbox.0.join("config");
-            store.launch.environment = vec![(home.into(), config.display().to_string())];
+            store
+                .launch
+                .environment
+                .retain(|(key, _)| key == "MULTIVERSE_STATE_DIR");
+            store
+                .launch
+                .environment
+                .push((home.into(), config.display().to_string()));
             store.admission_failed = true;
             let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
             assert!(error.to_string().contains("admission"));
@@ -13118,6 +13266,7 @@ mod tests {
             // The store exists, so the lane was in it until the refusal.
             let trust = fs::read_to_string(config.join(trust_store)).unwrap();
             assert_eq!(trust, "", "{kind}");
+            assert_eq!(trust_records(&sandbox), 0, "{kind}");
             assert!(store.dispatched.is_empty());
             assert!(store.failed_to_start.is_empty());
             assert_eq!(store.released, 1);
@@ -13207,17 +13356,15 @@ mod tests {
             (true, true, Some("interrupted")),
         ] {
             let (sandbox, mut store, mut fake) = fixture();
+            use_task_lane(&mut store);
             store.lane_stands = lane_stands;
             if interrupted {
                 store.signal.store(15, Ordering::SeqCst);
             }
             let placement = PanePlacement::Beside("w52:p1".into());
             let config = sandbox.0.join("config/config.toml");
-            let trusted = || {
-                fs::read_to_string(&config)
-                    .unwrap()
-                    .contains("writer's lane")
-            };
+            let task = store.launch.task_id.clone();
+            let trusted = || fs::read_to_string(&config).unwrap().contains(&task);
 
             let mut lane = prepare_tentative_lane(&mut store).unwrap().unwrap();
             assert!(trusted(), "{refusal:?}");

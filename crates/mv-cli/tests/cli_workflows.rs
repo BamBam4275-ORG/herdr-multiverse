@@ -3241,6 +3241,116 @@ fn worktrees_prune_removes_only_the_removed_lanes_guard() {
     assert!(guard.parent().unwrap().exists());
 }
 
+/// Card `20261229-b-fce3b7`: prune removes the trust entries recorded for the
+/// lane it removes and for one whose dispatch died before its worktree was
+/// admitted. The project root's, a live lane's and an unrecorded one stay. An
+/// unreadable store is a warning, never a reason to keep the lane. Revert:
+/// drop `lane_trust_lines` from `prune` and every entry stays.
+#[test]
+fn worktrees_prune_removes_only_the_recorded_trust_entries_of_gone_lanes() {
+    let sandbox = Sandbox::new();
+    fs::write(sandbox.project.join(".gitignore"), ".multiverse/\n").unwrap();
+    worktree_git(&sandbox, &["add", ".gitignore"]);
+    worktree_git(&sandbox, &["commit", "-m", "ignore fixture state"]);
+    let worktrees = mv_state::worktrees::Worktrees::new(&sandbox.project).unwrap();
+    let (pruned, killed) = ("20261229-builder-aaaaaa", "20261229-builder-bbbbbb");
+    let (live, unrecorded) = ("20261229-builder-cccccc", "20261229-builder-dddddd");
+    let lane = worktrees.create(pruned, "HEAD").unwrap();
+    let live_lane = worktrees.create(live, "HEAD").unwrap();
+    fs::write(live_lane.path.join("README.md"), "uncommitted work\n").unwrap();
+    fs::write(
+        sandbox.project.join(".multiverse/routing.log"),
+        format!("2026-12-29T00:00:00+00:00\tevent=result\ttask={pruned}\tstatus=done\n"),
+    )
+    .unwrap();
+    let project = sandbox.project.canonicalize().unwrap();
+    let lanes = project.join(".multiverse/worktrees");
+    let vendor = mv_core::test_support::private_tempdir();
+    let vendor = vendor.path().canonicalize().unwrap();
+    let store = vendor.join("config.toml");
+    let entry = |path: &std::path::Path| {
+        format!(
+            "\n[projects.\"{}\"]\ntrust_level = \"trusted\"\n",
+            path.display()
+        )
+    };
+    let kept = format!(
+        "# mine\nmodel = \"x\"\n{}{}{}",
+        entry(&project),
+        entry(&lanes.join(live)),
+        entry(&lanes.join(unrecorded))
+    );
+    let before = format!(
+        "{kept}{}{}",
+        entry(&lanes.join(pruned)),
+        entry(&lanes.join(killed))
+    );
+    fs::write(&store, &before).unwrap();
+    let broken = vendor.join("broken");
+    fs::create_dir(&broken).unwrap();
+    fs::write(broken.join("config.toml"), "not [ valid").unwrap();
+
+    let state = sandbox.root.join("runtime");
+    fs::create_dir_all(&state).unwrap();
+    let state = state.canonicalize().unwrap();
+    let record = |lane: &str, config_dir: &std::path::Path| {
+        let guard = mv_engine::runner::lane_guard_task_dir(&state, &project, lane).unwrap();
+        let dir = state
+            .join("lane-trust")
+            .join(guard.strip_prefix(state.join("lane-guard")).unwrap());
+        fs::create_dir_all(&dir).unwrap();
+        let store = config_dir.join("config.toml");
+        let name = mv_core::crc32::crc32_hex(store.to_str().unwrap().as_bytes());
+        let file = dir.join(format!("codex-{name}.json"));
+        let record = serde_json::json!({
+            "vendor": "codex",
+            "config_dir": config_dir,
+            "store": store,
+            "lane": lanes.join(lane),
+        });
+        fs::write(&file, record.to_string()).unwrap();
+        file
+    };
+    let gone = [record(pruned, &vendor), record(killed, &vendor)];
+    let stay = [record(live, &vendor), record(pruned, &broken)];
+
+    let args = ["worktrees", sandbox.project.to_str().unwrap(), "--prune"];
+    let preview = sandbox.cli(&[args[0], args[1], args[2], "--dry-run"]);
+    assert_code(&preview, 0);
+    for lane in [pruned, killed] {
+        let line = format!(
+            "would remove trust entry of {lane} from {}",
+            store.display()
+        );
+        assert!(stdout(&preview).contains(&line), "{}", stdout(&preview));
+    }
+    assert_eq!(fs::read_to_string(&store).unwrap(), before);
+    assert!(!vendor.join(".config.toml.lock").exists());
+    assert!(gone.iter().chain(&stay).all(|file| file.exists()));
+
+    let removed = sandbox.cli(&args);
+    assert_code(&removed, 0);
+    let text = stdout(&removed);
+    assert!(!lane.path.exists(), "{text}");
+    assert!(live_lane.path.exists(), "{text}");
+    for lane in [pruned, killed] {
+        let line = format!("  removed trust entry of {lane} from {}", store.display());
+        assert!(text.contains(&line), "{text}");
+    }
+    let warning = format!("warning: trust entry cleanup failed for {pruned}: ");
+    assert!(text.contains(&warning), "{text}");
+    assert_eq!(fs::read_to_string(&store).unwrap(), kept);
+    assert!(gone.iter().all(|file| !file.exists()));
+    assert!(stay.iter().all(|file| file.exists()));
+
+    // The kept record is tried again, once its store can be read.
+    fs::write(broken.join("config.toml"), entry(&lanes.join(pruned))).unwrap();
+    assert_code(&sandbox.cli(&args), 0);
+    let left = fs::read_to_string(broken.join("config.toml")).unwrap();
+    assert!(!left.contains(pruned), "{left}");
+    assert!(!stay[1].exists());
+}
+
 #[test]
 fn worktrees_prune_warns_and_preserves_symlinked_guards() {
     // State is trusted; task, tasks/, project key, and lane-guard/ are protected.
