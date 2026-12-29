@@ -49,7 +49,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use clap::ArgMatches;
 use mv_config::load::Config;
-use mv_state::backlog::{self, BacklogError, BacklogItem};
+use mv_state::backlog::{self, BacklogError};
 
 use super::board_data::herdr_binary;
 use super::heavy::SignalFlags;
@@ -1424,6 +1424,7 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
 mod tests {
     use super::*;
     use crate::commands::pickers::tests::{answer_on_page, decision};
+    use mv_state::backlog::BacklogItem;
     use std::cell::RefCell;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::AtomicBool;
