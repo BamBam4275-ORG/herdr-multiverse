@@ -606,7 +606,9 @@ pub(crate) fn close_if_wrapped<H: Herdr>(
     project: &Project,
     path: &Path,
 ) -> Result<bool, String> {
-    let held = mv_state::tasks::lanes_holding_unrescued_output(path).map_err(|e| e.to_string())?;
+    let held =
+        mv_state::tasks::lanes_holding_unrescued_output(path, mv_core::proc::LONG_GIT_TIMEOUT)
+            .map_err(|e| e.to_string())?;
     if !held.is_empty() {
         return Err(format!("holds unrescued output: {}", held.join(", ")));
     }

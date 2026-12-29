@@ -4977,10 +4977,15 @@ fn reclaim_lane_is_safe(task: &SweepTask, checks: &HashMap<String, Option<bool>>
 ///
 /// Compare-path failures (a missing, non-regular, or otherwise unreadable
 /// artifact on either side) hold that lane and continue. `Err` remains
-/// for path-guard refusals, worktree listing failures, and directory-walk
-/// I/O from `collect_lane_artifacts`.
+/// for path-guard refusals, worktree listing failures, directory-walk
+/// I/O from `collect_lane_artifacts`, and a `git` stopped at `timeout`,
+/// which names its lane. `timeout` bounds each `git` call that reads a
+/// lane's tree: a caller that holds `dispatch.lock` passes
+/// [`crate::worktrees::quick_git_timeout`], any other
+/// [`proc::LONG_GIT_TIMEOUT`].
 pub fn lanes_holding_unrescued_output(
     root: &Path,
+    timeout: Duration,
 ) -> Result<Vec<String>, crate::worktrees::WorktreeError> {
     use crate::worktrees::{guarded_path, Worktrees};
     let lanes_root = guarded_path(root, Path::new(".multiverse/worktrees"), true)?;
@@ -5009,9 +5014,9 @@ pub fn lanes_holding_unrescued_output(
             .any(|path| path == Path::new(".multiverse/roster.toml"))
         {
             if let (Some(tracked), Some(modified)) = (
-                git_stdout(&lane.path, &["ls-files", "-z", "--", ".multiverse"]),
-                git_stdout(
-                    &lane.path,
+                lane_git_stdout(&lane, &["ls-files", "-z", "--", ".multiverse"], timeout)?,
+                lane_git_stdout(
+                    &lane,
                     &[
                         "diff",
                         "--no-renames",
@@ -5021,7 +5026,8 @@ pub fn lanes_holding_unrescued_output(
                         "--",
                         ".multiverse",
                     ],
-                ),
+                    timeout,
+                )?,
             ) {
                 let modified: HashSet<&str> = modified.split('\0').collect();
                 clean.extend(
@@ -5056,6 +5062,34 @@ pub fn lanes_holding_unrescued_output(
         }
     }
     Ok(held)
+}
+
+/// [`git_stdout`] in `lane` within `timeout`, except that running out of time
+/// is an error naming the lane, never "git could not say".
+fn lane_git_stdout(
+    lane: &crate::worktrees::Lane,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<Option<String>, crate::worktrees::WorktreeError> {
+    use crate::worktrees::WorktreeError;
+    if !has_git(&lane.path) {
+        return Ok(None);
+    }
+    match crate::worktrees::git_output_with("git", &lane.path, args, None, timeout) {
+        Ok(output) if output.status.success() => {
+            Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned()))
+        }
+        Err(WorktreeError::Git {
+            args,
+            message,
+            timed_out: true,
+        }) => Err(WorktreeError::Git {
+            args,
+            message: format!("lane {}: {message}", lane.task),
+            timed_out: true,
+        }),
+        Ok(_) | Err(_) => Ok(None),
+    }
 }
 
 /// Walk `relative` under `root`, appending regular files. `Ok(false)`
@@ -9156,13 +9190,22 @@ mod tests {
         let relative = Path::new(".multiverse/tasks/20260101-builder-bbbbbb/result.md");
         write(&lane.join(relative), "unique output\n");
         assert_eq!(
-            lanes_holding_unrescued_output(&root).unwrap(),
+            lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT).unwrap(),
             ["20260101-builder-aaaaaa"]
         );
         write(&root.join(relative), "different output\n");
-        assert_eq!(lanes_holding_unrescued_output(&root).unwrap().len(), 1);
+        assert_eq!(
+            lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT)
+                .unwrap()
+                .len(),
+            1
+        );
         write(&root.join(relative), "unique output\n");
-        assert!(lanes_holding_unrescued_output(&root).unwrap().is_empty());
+        assert!(
+            lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT)
+                .unwrap()
+                .is_empty()
+        );
         // Inputs and nested lanes are copies/scaffolding, not this lane's output.
         write(&lane.join(".multiverse/input/result.md"), "input\n");
         write(
@@ -9170,7 +9213,11 @@ mod tests {
             "nested\n",
         );
         write(&lane.join(".multiverse/.gitignore"), "*\n");
-        assert!(lanes_holding_unrescued_output(&root).unwrap().is_empty());
+        assert!(
+            lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -9181,9 +9228,54 @@ mod tests {
         write(&lane.join(roster), "# committed lane roster\n");
         git(&lane, &["add", roster]);
         git(&lane, &["commit", "-q", "-m", "lane roster"]);
-        assert!(lanes_holding_unrescued_output(&root).unwrap().is_empty());
+        assert!(
+            lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT)
+                .unwrap()
+                .is_empty()
+        );
         write(&lane.join(roster), "# uncommitted lane roster\n");
-        assert_eq!(lanes_holding_unrescued_output(&root).unwrap().len(), 1);
+        assert_eq!(
+            lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    /// Card `20261225-b-fcf91a`: the caller's limit ends a `git` that never
+    /// answers, and the lane it was asked about is an error, not an answer.
+    #[test]
+    fn a_hung_git_fails_the_unrescued_output_check_naming_its_lane() {
+        use crate::worktrees::test_support;
+        let Some(fake) = test_support::hangable_git_dir() else {
+            let dir = mv_core::test_support::private_tempdir();
+            test_support::rerun_with_hangable_git(
+                "tasks::tests::a_hung_git_fails_the_unrescued_output_check_naming_its_lane",
+                dir.path(),
+            );
+            return;
+        };
+        let root = fake.join("project");
+        std::fs::create_dir(&root).unwrap();
+        let lane = artifact_lane_fixture(&root);
+        let roster = ".multiverse/roster.toml";
+        write(&lane.join(roster), "# committed lane roster\n");
+        git(&lane, &["add", roster]);
+        git(&lane, &["commit", "-q", "-m", "lane roster"]);
+        let check = || lanes_holding_unrescued_output(&root, Duration::from_millis(500));
+        for pattern in ["*ls-files *", "*diff *"] {
+            let error = test_support::while_git_hangs(&fake, pattern, check).unwrap_err();
+            assert!(error.timed_out(), "{pattern}: {error}");
+            assert!(
+                error.to_string().contains("lane 20260101-builder-aaaaaa"),
+                "{pattern}: {error}"
+            );
+        }
+        assert!(
+            lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -9197,7 +9289,7 @@ mod tests {
         // A non-regular rescued copy is unverifiable for this lane, not a
         // project-wide refusal — hold it and return Ok.
         assert_eq!(
-            lanes_holding_unrescued_output(&root).unwrap(),
+            lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT).unwrap(),
             ["20260101-builder-aaaaaa"]
         );
         std::fs::remove_file(root.join(relative)).unwrap();
@@ -9206,7 +9298,7 @@ mod tests {
         // A non-regular source is unverifiable for this lane, not a
         // project-wide refusal — hold it and return Ok.
         assert_eq!(
-            lanes_holding_unrescued_output(&root).unwrap(),
+            lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT).unwrap(),
             ["20260101-builder-aaaaaa"]
         );
     }
@@ -9231,7 +9323,9 @@ mod tests {
         write(&lane.join(task_rel.join("demo.egg-info/PKG-INFO")), "pkg");
 
         assert!(
-            lanes_holding_unrescued_output(&root).unwrap().is_empty(),
+            lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT)
+                .unwrap()
+                .is_empty(),
             "regenerable caches inside .multiverse/tasks/<task>/ must not block close"
         );
     }
@@ -9246,7 +9340,7 @@ mod tests {
         write(&root.join(result_rel), "rescued output\n");
         write(&lane_b.join(".multiverse/.gitignore"), "*\n");
 
-        let without_venv = lanes_holding_unrescued_output(&root).unwrap();
+        let without_venv = lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT).unwrap();
         assert!(
             without_venv.is_empty(),
             "rescued A and clean B hold nothing before the venv exists"
@@ -9256,7 +9350,7 @@ mod tests {
         std::fs::create_dir_all(&venv_bin).unwrap();
         std::os::unix::fs::symlink("python3", venv_bin.join("python")).unwrap();
 
-        let with_venv = lanes_holding_unrescued_output(&root).unwrap();
+        let with_venv = lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT).unwrap();
         assert_eq!(
             with_venv, without_venv,
             "a top-level venv must not change A's held status"
@@ -9267,7 +9361,7 @@ mod tests {
         );
 
         write(&lane_a.join(result_rel), "unrescued output\n");
-        let held = lanes_holding_unrescued_output(&root).unwrap();
+        let held = lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT).unwrap();
         assert_eq!(held, ["20260101-builder-aaaaaa"]);
     }
 
@@ -9281,7 +9375,7 @@ mod tests {
         std::os::unix::fs::symlink("somewhere", task_dir.join("output-link")).unwrap();
         write(&lane_b.join(".multiverse/.gitignore"), "*\n");
 
-        let held = lanes_holding_unrescued_output(&root)
+        let held = lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT)
             .expect("a non-regular task entry must not fail the project-wide scan");
         assert_eq!(held, ["20260101-builder-aaaaaa"]);
     }
@@ -9297,7 +9391,7 @@ mod tests {
         std::os::unix::fs::symlink(lane_a.join(relative), root.join(relative)).unwrap();
         write(&lane_b.join(".multiverse/.gitignore"), "*\n");
 
-        let held = lanes_holding_unrescued_output(&root)
+        let held = lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT)
             .expect("a non-regular rescued copy must not fail the project-wide scan");
         assert_eq!(held, ["20260101-builder-aaaaaa"]);
     }
@@ -9322,7 +9416,7 @@ mod tests {
             return;
         }
 
-        let held = lanes_holding_unrescued_output(&root)
+        let held = lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT)
             .expect("an unreadable source artifact must not fail the project-wide scan");
         assert_eq!(held, ["20260101-builder-aaaaaa"]);
         let _ = std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600));
@@ -9339,7 +9433,9 @@ mod tests {
         );
 
         assert!(
-            lanes_holding_unrescued_output(&root).unwrap().is_empty(),
+            lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT)
+                .unwrap()
+                .is_empty(),
             "top-level __pycache__ and node_modules must not count as unrescued output"
         );
     }
@@ -9355,16 +9451,20 @@ mod tests {
         let relative = Path::new(".multiverse/tasks/20260101-builder-bbbbbb/target");
         write(&lane.join(relative), "a plain file\n");
         assert_eq!(
-            lanes_holding_unrescued_output(&root).unwrap(),
+            lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT).unwrap(),
             ["20260101-builder-aaaaaa"]
         );
         write(&root.join(relative), "a plain file\n");
-        assert!(lanes_holding_unrescued_output(&root).unwrap().is_empty());
+        assert!(
+            lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT)
+                .unwrap()
+                .is_empty()
+        );
 
         std::fs::remove_file(lane.join(relative)).unwrap();
         std::os::unix::fs::symlink("somewhere", lane.join(relative)).unwrap();
         assert_eq!(
-            lanes_holding_unrescued_output(&root).unwrap(),
+            lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT).unwrap(),
             ["20260101-builder-aaaaaa"]
         );
     }

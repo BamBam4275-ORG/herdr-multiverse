@@ -480,23 +480,30 @@ fn lane_base(project_root: &Path, task: &str, branch: &str) -> Result<String> {
 /// Porcelain status of `lane_root`'s own working tree, trimmed — tells a
 /// human what an agent left behind in its lane (`--wait`'s own handback
 /// report). Python's `uncommitted_changes` (`worktrees.py:2073-2109`)
-/// raises rather than letting "could not tell" read as "clean"; this port
-/// reaches for the same posture the rest of this module already uses for
-/// an unreadable tree — `None`, never a false all-clear — rather than add
-/// this module's first fallible-bool return.
-pub fn uncommitted_changes(lane_root: &Path) -> Option<String> {
+/// raises rather than letting "could not tell" read as "clean", and so does
+/// this: a missing lane, a failed `git` and one stopped at `timeout`
+/// ([`WorktreeError::timed_out`]) are each an error. A caller that holds
+/// `dispatch.lock` passes [`quick_git_timeout`], any other
+/// [`proc::LONG_GIT_TIMEOUT`].
+pub fn uncommitted_changes(lane_root: &Path, timeout: Duration) -> Result<String> {
     if !lane_root.is_dir() {
-        return None;
+        return Err(WorktreeError::Refused(format!(
+            "no lane directory at {}",
+            lane_root.display()
+        )));
     }
-    let output = git_output(lane_root, &["status", "--porcelain"], None).ok()?;
+    let args = ["status", "--porcelain"];
+    let output = git_output_with("git", lane_root, &args, None, timeout)?;
     if !output.status.success() {
-        return None;
+        return Err(WorktreeError::Git {
+            args: args.map(String::from).to_vec(),
+            message: String::from_utf8_lossy(&output.stderr).trim().into(),
+            timed_out: false,
+        });
     }
-    Some(
-        String::from_utf8_lossy(&output.stdout)
-            .trim_end()
-            .to_string(),
-    )
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .trim_end()
+        .to_string())
 }
 
 /// Whether the agent committed anything on this lane — Python's
@@ -593,7 +600,8 @@ pub fn multiverse_commit_refusal(project_root: &Path, task: &str) -> Option<Stri
 /// practice, output nobody uses. `lane_root` is the lane's own worktree
 /// checkout; `project_root` is the shared checkout `branch` merges into.
 pub fn handback(project_root: &Path, task: &str, branch: &str, lane_root: &Path) -> Vec<String> {
-    let dirty = uncommitted_changes(lane_root).is_some_and(|status| !status.is_empty());
+    let dirty = uncommitted_changes(lane_root, proc::LONG_GIT_TIMEOUT)
+        .is_ok_and(|status| !status.is_empty());
     let committed = has_commits(project_root, task).unwrap_or(false);
     if dirty && !committed {
         return vec![
@@ -775,7 +783,7 @@ fn git_output(root: &Path, args: &[&str], input: Option<&str>) -> Result<Output>
 /// [`git_output`] with the `git` program and its deadline named, so a test
 /// can hang one without touching `PATH`. Many callers hold the worktree
 /// lock, so a `git` that never ends must become an error, not a wait.
-fn git_output_with(
+pub(crate) fn git_output_with(
     program: &str,
     root: &Path,
     args: &[&str],
@@ -5443,13 +5451,31 @@ impl Worktrees {
     /// registered worktree, say, or its branch was never actually created —
     /// `Lane.branch` is always the canonical `multiverse/<task>` name here,
     /// unlike Python's own per-lane `symbolic-ref` read) degrades toward
-    /// "clean"/"holds nothing" rather than aborting the caller's listing.
+    /// "holds nothing" rather than aborting the caller's listing. The one
+    /// exception is the lane's own `git status`: when that cannot be read,
+    /// the line says so and the lane holds work.
     pub fn lane_summary(&self, lane: &Lane, allow_ignored: bool, regenerable: &[String]) -> String {
-        let dirty = uncommitted_changes(&lane.path).unwrap_or_default();
-        let mut state = if dirty.is_empty() {
-            "clean".to_string()
-        } else {
-            format!("{} uncommitted", dirty.lines().count())
+        self.lane_summary_within(lane, allow_ignored, regenerable, proc::LONG_GIT_TIMEOUT)
+    }
+
+    /// [`Self::lane_summary`] with its `git status` deadline named, so a test
+    /// can hang one.
+    fn lane_summary_within(
+        &self,
+        lane: &Lane,
+        allow_ignored: bool,
+        regenerable: &[String],
+        status_timeout: Duration,
+    ) -> String {
+        let status = uncommitted_changes(&lane.path, status_timeout);
+        let clean = matches!(&status, Ok(status) if status.is_empty());
+        let mut state = match &status {
+            Ok(_) if clean => "clean".to_string(),
+            Ok(status) => format!("{} uncommitted", status.lines().count()),
+            Err(error) if error.timed_out() => {
+                "state could not be read: git status timed out".to_string()
+            }
+            Err(_) => "state could not be read".to_string(),
         };
         let ignored = lane_ignored_files(&lane.path, regenerable);
         if !ignored.is_empty() {
@@ -5466,7 +5492,7 @@ impl Worktrees {
             // the lane on this line's word.
             .unwrap_or_else(|error| !error.timed_out());
         let holds = if merged
-            && dirty.is_empty()
+            && clean
             && (allow_ignored || ignored.is_empty())
             && pending == 0
             && multiverse_commit_refusal(&self.project, &lane.task).is_none()
@@ -9299,20 +9325,22 @@ pub(crate) mod tests {
 
     /// `--wait`'s handback report (scout-gaps #4 remainder, card
     /// `20261105-b-5e4d10`): `uncommitted_changes` must distinguish a clean
-    /// lane (`Some("")`) from one git could not even read (`None`) — never
+    /// lane (`Ok("")`) from one git could not even read (`Err`) — never
     /// let the latter pass for the former.
     #[test]
     fn uncommitted_changes_reports_dirty_and_clean_lanes() {
         let repo = TempRepo::new();
         let store = repo.store();
         let lane = store.create("20261101-fixer-abcdef", "HEAD").unwrap();
-        assert_eq!(uncommitted_changes(&lane.path), Some(String::new()));
+        let limit = proc::LONG_GIT_TIMEOUT;
+        assert_eq!(uncommitted_changes(&lane.path, limit).unwrap(), "");
 
         fs::write(lane.path.join("scratch.txt"), "dirty\n").unwrap();
-        let status = uncommitted_changes(&lane.path).unwrap();
+        let status = uncommitted_changes(&lane.path, limit).unwrap();
         assert!(status.contains("scratch.txt"), "{status}");
 
-        assert_eq!(uncommitted_changes(&repo.0.join("no-such-lane")), None);
+        let missing = uncommitted_changes(&repo.0.join("no-such-lane"), limit).unwrap_err();
+        assert!(!missing.timed_out(), "{missing}");
     }
 
     #[test]
@@ -13238,6 +13266,42 @@ pub(crate) mod tests {
         assert!(store.branch_exists(task).unwrap());
     }
 
+    /// Card `20261225-b-fcf91a`: a lane whose `git status` never answers is
+    /// not a clean one, and the caller's own limit is what ends the wait.
+    #[test]
+    fn a_hung_git_status_never_summarizes_a_lane_as_clean() {
+        let Some(fake) = test_support::hangable_git_dir() else {
+            let dir = mv_core::test_support::private_tempdir();
+            test_support::rerun_with_hangable_git(
+                "worktrees::tests::a_hung_git_status_never_summarizes_a_lane_as_clean",
+                dir.path(),
+            );
+            return;
+        };
+        let limit = Duration::from_millis(500);
+        let repo = TempRepo::new();
+        let store = repo.store();
+        let lane = store.create("20261101-fixer-abcdef", "HEAD").unwrap();
+        let summary = || store.lane_summary_within(&lane, false, &[], limit);
+        assert_eq!(
+            test_support::while_git_hangs(&fake, "status --porcelain", summary),
+            "[state could not be read: git status timed out]  holds work"
+        );
+        let error = test_support::while_git_hangs(&fake, "status --porcelain", || {
+            uncommitted_changes(&lane.path, limit).unwrap_err()
+        });
+        assert!(error.timed_out(), "{error}");
+
+        // Any other failure is no more an answer than a timeout is.
+        fs::write(lane.path.join(".git"), "gitdir: /nonexistent\n").unwrap();
+        let unreadable = store.lane_summary(&lane, false, &[]);
+        assert!(
+            unreadable.starts_with("[state could not be read"),
+            "{unreadable}"
+        );
+        assert!(unreadable.ends_with("holds work"), "{unreadable}");
+    }
+
     /// Finding A9: a scan cut off at its deadline has not passed.
     #[test]
     fn a_scanner_that_never_finishes_fails_the_scan() {
@@ -13507,9 +13571,11 @@ pub(crate) mod tests {
             store.lane_summary(&lane, false, &regenerable),
             "[clean]  holds nothing"
         );
-        assert!(crate::tasks::lanes_holding_unrescued_output(&repo.0)
-            .unwrap()
-            .is_empty());
+        assert!(
+            crate::tasks::lanes_holding_unrescued_output(&repo.0, proc::LONG_GIT_TIMEOUT)
+                .unwrap()
+                .is_empty()
+        );
         assert!(matches!(
             &store
                 .prune(&mut Observer::idle(), true, true, &regenerable)
