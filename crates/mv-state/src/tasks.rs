@@ -3951,13 +3951,14 @@ fn contains_branch_token(text: &str, needle: &str) -> bool {
 /// (`Merge lane <lane_task_id>`, or the branch itself in older merges), or a
 /// commit descended from its recorded cut point carrying an exact
 /// `Task: <lane_task_id>` trailer. All three must be reachable from the
-/// project's own `HEAD`, whatever its trunk is named. Extends
+/// project's own `HEAD`, whatever its trunk is named. Answers the full sha of
+/// the commit that proved it, then the evidence text. Extends
 /// `tasks._pruned_branch_merge_evidence`.
 fn pruned_branch_merge_evidence(
     root: &Path,
     lane_task_id: &str,
     branch: &str,
-) -> Result<Option<String>, WorktreeError> {
+) -> Result<Option<(String, String)>, WorktreeError> {
     if !checked_has_git(root)? {
         return Ok(None);
     }
@@ -3967,8 +3968,9 @@ fn pruned_branch_merge_evidence(
         let tip = tip.trim();
         if checked_git_ok(root, &["merge-base", "--is-ancestor", tip, "HEAD"])? {
             let short = &tip[..tip.len().min(12)];
-            return Ok(Some(format!(
-                "branch '{branch}' was pruned after its merged tip {short} was recorded"
+            return Ok(Some((
+                tip.to_string(),
+                format!("branch '{branch}' was pruned after its merged tip {short} was recorded"),
             )));
         }
     }
@@ -3997,8 +3999,9 @@ fn pruned_branch_merge_evidence(
         if contains_branch_token(message, branch) || contains_branch_token(message, &merge_subject)
         {
             let short = &sha[..sha.len().min(12)];
-            return Ok(Some(format!(
-                "branch '{branch}' was pruned after trunk merge {short} named it"
+            return Ok(Some((
+                sha.to_string(),
+                format!("branch '{branch}' was pruned after trunk merge {short} named it"),
             )));
         }
     }
@@ -4036,8 +4039,9 @@ fn pruned_branch_merge_evidence(
             continue;
         }
         let short = &sha[..sha.len().min(12)];
-        return Ok(Some(format!(
-            "branch '{branch}' was pruned after trunk commit {short} carried '{trailer}'"
+        return Ok(Some((
+            sha.to_string(),
+            format!("branch '{branch}' was pruned after trunk commit {short} carried '{trailer}'"),
         )));
     }
     Ok(None)
@@ -4111,11 +4115,22 @@ fn branch_disposition(
     root: &Path,
     lane_task_id: &str,
 ) -> Result<(BranchVerdict, String), WorktreeError> {
+    branch_landing(root, lane_task_id).map(|(verdict, evidence, _proof)| (verdict, evidence))
+}
+
+/// [`branch_disposition`], plus the full sha of the trunk commit that proved
+/// a landing whose branch is gone. `None` for every other verdict, and for a
+/// branch still here, whose own tip names its landing.
+fn branch_landing(
+    root: &Path,
+    lane_task_id: &str,
+) -> Result<(BranchVerdict, String, Option<String>), WorktreeError> {
     let branch = format!("multiverse/{lane_task_id}");
     let branch_ref = format!("refs/heads/{branch}");
     if !checked_git_ok(root, &["rev-parse", "--verify", "--quiet", &branch_ref])? {
-        if let Some(evidence) = pruned_branch_merge_evidence(root, lane_task_id, &branch)? {
-            return Ok((BranchVerdict::Landed, evidence));
+        if let Some((proof, evidence)) = pruned_branch_merge_evidence(root, lane_task_id, &branch)?
+        {
+            return Ok((BranchVerdict::Landed, evidence, Some(proof)));
         }
         return Ok((
             BranchVerdict::Gone,
@@ -4123,6 +4138,7 @@ fn branch_disposition(
                 "no branch '{branch}' exists in this repository — indistinguishable from one \
                  that landed and was cleaned up afterward; needs a human"
             ),
+            None,
         ));
     }
 
@@ -4143,6 +4159,7 @@ fn branch_disposition(
                 "branch '{branch}' has no commits of its own since its cut point — the lane was \
                  created and never written to"
             ),
+            None,
         ));
     }
 
@@ -4150,52 +4167,64 @@ fn branch_disposition(
         return Ok((
             BranchVerdict::Landed,
             format!("branch '{branch}' has landed (patch-id equivalent to HEAD)"),
+            None,
         ));
     }
     let count = checked_commit_count(root, &format!("HEAD..{branch}"))?;
     Ok((
         BranchVerdict::NotLanded,
         format!("branch '{branch}' has {count} commit(s) not in HEAD"),
+        None,
     ))
 }
+
+/// What [`landing_sha`] answers for a landed lane whose commit nobody can
+/// name. Never today's `HEAD`, which may be an unrelated later commit.
+const LANDING_COMMIT_UNKNOWN: &str = "unknown commit";
 
 /// A short sha identifying `lane_task_id`'s own landing — the concrete
 /// commit evidence a linked backlog item can carry. Mirrors
 /// `tasks.merged_evidence`: `branch_disposition` stays the one authority
-/// for *whether* the branch landed; this supplies the lane's landed tip
-/// (`refs/multiverse/merged/<id>`, else the still-present branch, else
-/// `HEAD` as a last resort), so a delayed sweep after trunk has moved
-/// still names the landing rather than an unrelated later commit. A failed
-/// read supplies no evidence; callers leave the linked card for a later pass.
+/// for *whether* the branch landed; this supplies the commit that proved
+/// it, or the lane's landed tip, so a delayed sweep after trunk has moved
+/// still names the landing rather than an unrelated later commit. A landing
+/// with no known commit reads `unknown commit`. A failed read supplies no
+/// evidence; callers leave the linked card for a later pass.
 pub fn merged_evidence(root: &Path, lane_task_id: &str) -> Option<String> {
-    let (verdict, _evidence) = branch_disposition(root, lane_task_id).ok()?;
+    let (verdict, _evidence, proof) = branch_landing(root, lane_task_id).ok()?;
     if verdict != BranchVerdict::Landed {
         return None;
     }
-    landing_sha(root, lane_task_id).ok()
+    landing_sha(root, lane_task_id, proof.as_deref()).ok()
 }
 
-/// Short sha of the lane's own landed tip. Independent of the moving
-/// trunk: a later commit on `main` must not change this value. Fall back only
-/// for a confirmed missing ref, never for a read that failed or timed out.
-fn landing_sha(root: &Path, lane_task_id: &str) -> Result<String, WorktreeError> {
+/// Short sha of the lane's own landing: `proof`, the commit
+/// [`branch_landing`] found for a pruned branch, else the lane's tip
+/// (`refs/multiverse/merged/<id>`, else the still-present branch), else
+/// [`LANDING_COMMIT_UNKNOWN`]. Independent of the moving trunk: a later commit
+/// on `main` must not change this value. A ref is passed over only when it is
+/// confirmed missing, never for a read that failed or timed out.
+fn landing_sha(
+    root: &Path,
+    lane_task_id: &str,
+    proof: Option<&str>,
+) -> Result<String, WorktreeError> {
+    let short = |spec: &str| {
+        checked_git(root, &["rev-parse", "--verify", "--quiet", "--short", spec])
+            .map(|tip| tip.trim().to_string())
+    };
+    if let Some(proof) = proof {
+        return short(proof);
+    }
     for spec in [
         format!("refs/multiverse/merged/{lane_task_id}"),
         format!("refs/heads/multiverse/{lane_task_id}"),
     ] {
         if checked_git_ok(root, &["rev-parse", "--verify", "--quiet", &spec])? {
-            return checked_git(
-                root,
-                &["rev-parse", "--verify", "--quiet", "--short", &spec],
-            )
-            .map(|tip| tip.trim().to_string());
+            return short(&spec);
         }
     }
-    checked_git(
-        root,
-        &["rev-parse", "--verify", "--quiet", "--short", "HEAD"],
-    )
-    .map(|tip| tip.trim().to_string())
+    Ok(LANDING_COMMIT_UNKNOWN.to_string())
 }
 
 /// Who writes the merge annotation when a linked lane did not cover the
@@ -8714,7 +8743,7 @@ mod tests {
         assert_deadlines(&[rev_parse, rev_parse, rev_list, cherry]);
         assert!(!zero_diff_vs_first_parent(root, &branch).unwrap());
         assert_deadlines(&[rev_parse]);
-        landing_sha(root, lane).unwrap();
+        landing_sha(root, lane, None).unwrap();
         assert_deadlines(&[rev_parse; 3]);
 
         // Once the branch is pruned, only the history can say.
@@ -11630,6 +11659,68 @@ mod tests {
         (root, "20260101-fixer-aaaaaa".to_string())
     }
 
+    /// Card `20261229-b-137a76`: a pruned lane's card cites the commit that
+    /// proved the landing, by merge subject or `Task:` trailer, though trunk
+    /// has moved on since and even when the recorded merged tip is not in
+    /// trunk. Revert: ignore `proof` in `landing_sha`.
+    #[test]
+    fn a_pruned_lanes_card_cites_the_commit_that_proved_its_landing() {
+        for (by_trailer, stale_ref) in [(false, false), (true, false), (true, true)] {
+            let case = format!("by_trailer={by_trailer} stale_ref={stale_ref}");
+            let (root, task) = landed_writer_root("pruned-landing-evidence");
+            let branch = format!("multiverse/{task}");
+            if by_trailer {
+                git(&root, &["reset", "-q", "--hard", "HEAD~1"]);
+                git(&root, &["merge", "--squash", "-q", &branch]);
+                let message = format!("feat: work\n\nTask: {task}");
+                git(&root, &["commit", "-q", "-m", &message]);
+            } else {
+                let subject = format!("Merge lane {task}");
+                git(&root, &["commit", "--amend", "-q", "-m", &subject]);
+            }
+            let landing = git_short(&root, "HEAD");
+            if stale_ref {
+                let merged = format!("refs/multiverse/merged/{task}");
+                git(&root, &["update-ref", &merged, &branch]);
+            }
+            git(&root, &["branch", "-D", &branch]);
+            commit_on_branch(&root, "main", "later.txt", "later\n");
+            assert_ne!(git_short(&root, "HEAD"), landing, "{case}");
+
+            let item = crate::backlog::add(
+                &root,
+                "landed work",
+                "nexus",
+                "tracked",
+                None,
+                None,
+                None,
+                "P2",
+                None,
+            )
+            .unwrap();
+            crate::backlog::link_task(&root, &item.item, &task, true, None).unwrap();
+            let closed = close_merged_backlog_links(&root, &sweep_tasks(&root), true);
+            assert_eq!(closed.len(), 1, "{case}: {closed:?}");
+            assert_eq!(closed[0].1, landing, "{case}");
+            let items = crate::backlog::read_items(&root, false);
+            assert_eq!(items[0].state, "done", "{case}");
+            assert_eq!(items[0].evidence, landing, "{case}");
+        }
+    }
+
+    /// With no proof, no merged ref and no branch there is no commit to cite,
+    /// and `HEAD` is not one. Revert: fall back to `HEAD` in `landing_sha`.
+    #[test]
+    fn a_landing_with_no_known_commit_never_cites_head() {
+        let (root, task) = landed_writer_root("unknown-landing-commit");
+        git(&root, &["branch", "-D", &format!("multiverse/{task}")]);
+        assert_eq!(
+            landing_sha(&root, &task, None).unwrap(),
+            LANDING_COMMIT_UNKNOWN
+        );
+    }
+
     /// A failed landing-SHA read must not silently fall back to a different
     /// ref or to HEAD. Backlog closure keeps the task linked and can retry.
     #[test]
@@ -11650,10 +11741,9 @@ mod tests {
                 (branch_ref, true, false, false),
                 (merged_ref, false, true, false),
                 (merged_ref, true, true, false),
-                ("HEAD", true, false, true),
+                // The landing commit, whose sha is known once it is made.
+                ("", true, false, true),
             ] {
-                let option = if short { "--short " } else { "" };
-                let query = format!("*rev-parse --verify --quiet {option}{spec}");
                 let (root, task) = landed_writer_root("unreadable-landing-sha");
                 let branch = format!("multiverse/{task}");
                 if record_ref {
@@ -11668,7 +11758,7 @@ mod tests {
                 }
                 if prune {
                     // This subject is the durable landing evidence once the
-                    // branch is gone, independent of landing_sha's fallback.
+                    // branch is gone, and the commit landing_sha shortens.
                     git(
                         &root,
                         &[
@@ -11681,6 +11771,13 @@ mod tests {
                     );
                     git(&root, &["branch", "-d", &branch]);
                 }
+                let option = if short { "--short " } else { "" };
+                let spec = if prune {
+                    git_stdout(&root, &["rev-parse", "HEAD"]).unwrap()
+                } else {
+                    spec.to_string()
+                };
+                let query = format!("*rev-parse --verify --quiet {option}{}", spec.trim());
                 let item = crate::backlog::add(
                     &root,
                     "landed work",

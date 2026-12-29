@@ -38,6 +38,16 @@ pub enum TaskOutcome {
     Failed,
 }
 
+/// Why a `done` lane is not known to be clean.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum DirtyDone {
+    /// `git status` listed uncommitted changes: the counts and first paths.
+    Uncommitted(String),
+    /// The lane is on disk but `git status` failed or did not finish, so
+    /// nobody knows whether it holds any.
+    Unreadable,
+}
+
 /// A dispatched task, already resolved by the caller from `mv-state::tasks`
 /// plus a live Herdr `agent list` snapshot. Field names mirror
 /// `board.py`'s `_Card` inputs (`account elapsed [limited ×N]` status text,
@@ -62,8 +72,9 @@ pub struct DispatchedTaskSnapshot {
     pub state_note: Option<String>,
     /// `"stale: pane gone <age>"` past `STALE_AFTER_MINUTES`.
     pub stale_pane_note: Option<String>,
-    /// Set when outcome is `done` but the lane has uncommitted changes.
-    pub dirty_done_detail: Option<String>,
+    /// Set when the status file says `done` but the lane has uncommitted
+    /// changes, or git could not read it.
+    pub dirty_done_detail: Option<DirtyDone>,
     pub acknowledged: bool,
     /// Pre-formatted top-right corner clock, from `finished_at` or
     /// `dispatched_at` (`board.py`'s `_task_card.corner_when`).
@@ -161,14 +172,18 @@ pub fn task_card(snapshot: &DispatchedTaskSnapshot) -> Card {
         notes.push(note.clone());
     }
     // A dirty-done detail always wins over the acknowledged note: once a
-    // lane is flagged for uncommitted changes, showing just "acknowledged"
-    // would hide that it still needs a human decision.
-    if let Some(detail) = &snapshot.dirty_done_detail {
-        notes.push(format!(
+    // lane is flagged for uncommitted changes, or as unreadable, showing just
+    // "acknowledged" would hide that it still needs a human decision.
+    match &snapshot.dirty_done_detail {
+        Some(DirtyDone::Uncommitted(detail)) => notes.push(format!(
             "done but lane has uncommitted changes({detail}): commit, or record failed/superseded"
-        ));
-    } else if snapshot.acknowledged {
-        notes.push("acknowledged".to_string());
+        )),
+        Some(DirtyDone::Unreadable) => notes.push(
+            "done but git could not read the lane: check it for uncommitted work before pruning"
+                .to_string(),
+        ),
+        None if snapshot.acknowledged => notes.push("acknowledged".to_string()),
+        None => {}
     }
     let mut status = status_text(snapshot);
     if !notes.is_empty() {
@@ -385,7 +400,9 @@ mod tests {
     #[test]
     fn a_dirty_done_task_lands_in_blocked_even_with_no_recorded_outcome() {
         let mut t = dispatched(None, None);
-        t.dirty_done_detail = Some("1 modified + 0 untracked: foo.rs".into());
+        t.dirty_done_detail = Some(DirtyDone::Uncommitted(
+            "1 modified + 0 untracked: foo.rs".into(),
+        ));
         let (blocked, in_progress) = split_dispatched(&[t]);
         assert_eq!(blocked.len(), 1);
         assert!(in_progress.is_empty());
@@ -394,6 +411,26 @@ mod tests {
             .as_ref()
             .unwrap()
             .contains("done but lane has uncommitted changes"));
+    }
+
+    /// Card `20261229-b-bb7267`: nobody saw changes in a lane git could not
+    /// read, so its card claims none and does not say to commit. Revert: give
+    /// `Unreadable` the `Uncommitted` wording in `task_card`.
+    #[test]
+    fn a_done_lane_git_could_not_read_has_its_own_wording_in_blocked() {
+        let mut t = dispatched(None, None);
+        t.dirty_done_detail = Some(DirtyDone::Unreadable);
+        t.acknowledged = true;
+        let (blocked, in_progress) = split_dispatched(&[t]);
+        assert_eq!(blocked.len(), 1);
+        assert!(in_progress.is_empty());
+        assert_eq!(
+            blocked[0].status_text.as_deref(),
+            Some(
+                "claude 5m, done but git could not read the lane: check it for uncommitted \
+                 work before pruning"
+            )
+        );
     }
 
     #[test]
