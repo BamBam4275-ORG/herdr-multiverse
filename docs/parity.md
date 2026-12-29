@@ -351,7 +351,7 @@ Rust about: Send a project message
 
 | Flag | Python | Rust | Notes |
 |---|---|---|---|
-| `--ask` | flag | flag |  |
+| `--ask` | flag | flag | Rust sends a fixed phone notice only for a hub recipient, through the shared rate-limited sender with sender deduplication. Other project mail uses the nudge. Ask delivery and exit status are independent of alert failures. |
 | `--id` | ID | ID |  |
 | `--not-a-reply` | flag | flag |  |
 | `--re` | N | SEQ |  |
