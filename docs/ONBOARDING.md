@@ -803,8 +803,8 @@ records a single-line brief path. Both are stored on the grant.
 Creation commits the reservation before attempting hub activity mail and
 a safe Nexus nudge. The notice text reflects what the operator specified:
 
-- `--card` names that card: `You have a granted lane: dispatch <card-id> (<card-title>) now`
-  (or `dispatch <card-id> (<card-title>) using brief <path> now` when `--brief` is also set).
+- `--card` names that card: `You have a granted lane: dispatch <card-id> (<card-title>) --covers-card now`
+  (or `dispatch <card-id> (<card-title>) --covers-card using brief <path> now` when `--brief` is also set).
 - `--brief` alone names the brief path: `You have a granted lane: dispatch brief <path> now`.
 - Neither `--card` nor `--brief`, with a non-default `--reason`, quotes
   the reason without auto-suggesting any backlog card:

@@ -20,16 +20,16 @@
 //!   but was not confirmed is left in flight and never retyped.
 //!
 //! Notice text follows what the operator specified: `--card` names that open
-//! card (with `--brief` if both were given); `--brief` alone names the brief
-//! path; a non-default `--reason` with neither card nor brief quotes the
-//! reason without auto-suggesting any backlog card; only when none of those
-//! were given does the notice suggest the project's top READY backlog card
-//! (open, not linked to a task, ordered by `backlog list`'s `(priority,
-//! created_at)`). While the fleet is halted, or when the fallback has no
-//! READY card (or a granted `--card` is no longer open at `--notify` time),
-//! nothing is claimed or sent; the notices stay pending for `grant --notify
-//! ID`, which also spends the one retry the store allows after a known
-//! failure.
+//! card with `--covers-card` (with `--brief` if both were given) so a merge
+//! closes it; `--brief` alone names the brief path; a non-default `--reason`
+//! with neither card nor brief quotes the reason without auto-suggesting any
+//! backlog card; only when none of those were given does the notice suggest
+//! the project's top READY backlog card (open, not linked to a task, ordered
+//! by `backlog list`'s `(priority, created_at)`), also with `--covers-card`.
+//! While the fleet is halted, or when the fallback has no READY card (or a
+//! granted `--card` is no longer open at `--notify` time), nothing is claimed
+//! or sent; the notices stay pending for `grant --notify ID`, which also
+//! spends the one retry the store allows after a known failure.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -663,7 +663,7 @@ fn has_custom_reason(grant: &Grant) -> bool {
 /// The exact text both notices carry for a backlog card.
 fn notice_text(card: &BacklogItem) -> String {
     format!(
-        "You have a granted lane: dispatch {} ({}) now",
+        "You have a granted lane: dispatch {} ({}) --covers-card now",
         sanitize_title(&card.item),
         sanitize_title(&card.title)
     )
@@ -671,7 +671,7 @@ fn notice_text(card: &BacklogItem) -> String {
 
 fn notice_text_for_card_and_brief(card: &BacklogItem, brief: &str) -> String {
     format!(
-        "You have a granted lane: dispatch {} ({}) using brief {} now",
+        "You have a granted lane: dispatch {} ({}) --covers-card using brief {} now",
         sanitize_title(&card.item),
         sanitize_title(&card.title),
         sanitize_title(brief)
@@ -1186,6 +1186,7 @@ mod tests {
             options: Vec::new(),
             recommendation: None,
             task_id: String::new(),
+            covers_card: false,
         }
     }
 
@@ -1510,11 +1511,26 @@ mod tests {
         };
         let low = add("low", "P3");
         let linked = add("linked", "P1");
-        backlog::link_task(root, &linked.item, "20260101-builder-aaaaaa", None).unwrap();
+        backlog::link_task(root, &linked.item, "20260101-builder-aaaaaa", false, None).unwrap();
         let top = add("top", "P2");
         assert_eq!(top_ready_card(root).unwrap().unwrap().item, top.item);
         backlog::done(root, &top.item, "test", None).unwrap();
         assert_eq!(top_ready_card(root).unwrap().unwrap().item, low.item);
+        backlog::record_uncovered_merge(
+            root,
+            &linked.item,
+            "multiverse",
+            "20260101-builder-aaaaaa",
+            "20260101-builder-aaaaaa",
+            "abc1234",
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            top_ready_card(root).unwrap().unwrap().item,
+            linked.item,
+            "an annotated partial card must be eligible for the next lane"
+        );
     }
 
     #[test]
@@ -1561,7 +1577,7 @@ mod tests {
         assert_eq!(
             resolve_notice_text(&with_card, root).unwrap(),
             format!(
-                "You have a granted lane: dispatch {} (Specific job) now",
+                "You have a granted lane: dispatch {} (Specific job) --covers-card now",
                 specific.item
             )
         );
@@ -1578,7 +1594,7 @@ mod tests {
         assert_eq!(
             resolve_notice_text(&with_both, root).unwrap(),
             format!(
-                "You have a granted lane: dispatch {} (Specific job) using brief docs/job.md now",
+                "You have a granted lane: dispatch {} (Specific job) --covers-card using brief docs/job.md now",
                 specific.item
             )
         );
@@ -1622,7 +1638,7 @@ mod tests {
         assert_eq!(
             resolve_notice_text(&default_grant, root).unwrap(),
             format!(
-                "You have a granted lane: dispatch {} (Top ready card) now",
+                "You have a granted lane: dispatch {} (Top ready card) --covers-card now",
                 top_ready.item
             )
         );
@@ -1659,7 +1675,7 @@ mod tests {
     fn notice_text_is_exact() {
         assert_eq!(
             notice_text(&card("20261206-b-aaaaaa", "Fix the thing")),
-            "You have a granted lane: dispatch 20261206-b-aaaaaa (Fix the thing) now"
+            "You have a granted lane: dispatch 20261206-b-aaaaaa (Fix the thing) --covers-card now"
         );
     }
 
@@ -1841,7 +1857,7 @@ mod tests {
                 "demo-nexu-ca",
                 &live(AgentState::Idle),
                 "claude",
-                "You have a granted lane: dispatch x (t) now",
+                "You have a granted lane: dispatch x (t) --covers-card now",
                 &zero_timing(),
             );
             assert!(matches!(outcome, NudgeOutcome::NotTyped(_)), "{outcome:?}");

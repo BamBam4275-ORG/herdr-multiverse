@@ -127,6 +127,10 @@ pub fn command() -> Command {
                 .arg(flag("wait-for-seat", "Wait for an eligible seat (does not take a value)"))
                 .arg(value("wait-for-seat-seconds", "SECONDS", "Finite, non-negative seat wait limit").allow_hyphen_values(true))
                 .arg(flag("no-queue", "Refuse at a fleet, project, own-queue, or seat cap, or a quota ceiling, instead of queuing ([queue] enabled)"))
+                .arg(flag(
+                    "covers-card",
+                    "This lane covers every backlog card whose id appears in the title or goal; a merge closes those cards. Without it, a merge annotates each linked card and leaves it open. The same token in the title or goal also counts.",
+                ))
                 .arg(role())
                 .arg(value("column", "COLUMN", "Task board column").value_parser(["Explore", "Execute", "Review"]))
                 .arg(flag("full", "Include full context in the brief"))
@@ -1132,6 +1136,7 @@ mod tests {
             "--into",
             "lane",
             "--no-reconcile",
+            "--covers-card",
         ],
         &["halt", "on", "--reason", "maintenance"],
         &["halt", "off"],
