@@ -7571,6 +7571,9 @@ pub(super) struct RealDispatchStore {
     /// Until that lane is recorded, [`Self::settle_own_lane`] must not take
     /// its own branch and task directory for somebody else's.
     tentative_lane: bool,
+    /// The trust entry written for the tentative lane.
+    /// [`Self::remove_tentative_lane`] alone withdraws it.
+    tentative_trust: Option<runner::TentativeTrust>,
     /// A drained queue ticket's frozen brief, which
     /// [`prepare`](DispatchStore::prepare) launches instead of rendering a
     /// fresh one. `None` for every live dispatch.
@@ -7679,6 +7682,7 @@ impl RealDispatchStore {
             unrecorded_scaffold: BTreeMap::new(),
             claimed_task_files: None,
             tentative_lane: false,
+            tentative_trust: None,
             frozen_brief: None,
             cited: Vec::new(),
         }
@@ -7825,6 +7829,7 @@ impl RealDispatchStore {
             unrecorded_scaffold: BTreeMap::new(),
             claimed_task_files: None,
             tentative_lane: false,
+            tentative_trust: None,
             frozen_brief: None,
             cited: Vec::new(),
         }
@@ -8280,19 +8285,22 @@ impl RealDispatchStore {
         self.discard_claimed_task(PaneListing::Required);
     }
 
-    fn discard_claimed_task(&mut self, panes: PaneListing) {
+    /// Returns whether the claimed task was proven unrecorded, and so was
+    /// this attempt's to remove. A lane then kept for its contents is still
+    /// `true`.
+    fn discard_claimed_task(&mut self, panes: PaneListing) -> bool {
         let Some(task_id) = self.claimed_task.take() else {
-            return;
+            return false;
         };
         match routing_log_names_task_checked(&self.project_root, &task_id) {
             Some(false) => {}
-            Some(true) => return,
+            Some(true) => return false,
             None => {
                 eprintln!(
                     "warning: dispatch: kept what {task_id} created: the routing log could not \
                      be read to prove it unrecorded"
                 );
-                return;
+                return false;
             }
         }
         if let Err(reason) = discard_unrecorded_leftovers(
@@ -8305,16 +8313,21 @@ impl RealDispatchStore {
         ) {
             eprintln!("warning: dispatch: {task_id} left leftovers: {reason}");
         }
+        true
     }
 
-    /// Remove the tentative lane, and the `tasks/` directory it may have
-    /// been the first to need. Leaves nothing for a second call to do.
+    /// Remove the tentative lane, its trust entry, and the `tasks/`
+    /// directory it may have been the first to need. Leaves nothing for a
+    /// second call to do.
     ///
     /// Under the project lock, where every lane is created: a live dispatch
     /// giving up an id that a queue ticket was given meanwhile must not
-    /// remove the lane a drain is making for that ticket.
+    /// remove the lane a drain is making for that ticket. The replacement's
+    /// lane has the same path, so the trust entry goes only when the launch
+    /// id proves the lane is still this attempt's; otherwise it stays.
     fn remove_tentative_lane(&mut self) {
         self.tentative_lane = false;
+        let trust = self.tentative_trust.take();
         let mut panes = Ok(Vec::new());
         if let Some(id) = &self.claimed_task {
             let lane = self.project_root.join(".multiverse/worktrees").join(id);
@@ -8337,16 +8350,21 @@ impl RealDispatchStore {
                 return;
             }
         };
-        let replaced = self.claimed_task.as_ref().is_some_and(|id| {
-            match (self.written_launch_id(id), self.current_launch_id(id)) {
-                (Some(written), Some(current)) => written != current.as_bytes(),
-                _ => false,
-            }
+        // `None` when either launch id is missing.
+        let same_launch = self.claimed_task.as_ref().and_then(|id| {
+            let written = self.written_launch_id(id)?;
+            let current = self.current_launch_id(id)?;
+            Some(written == current.as_bytes())
         });
-        if replaced {
+        if same_launch == Some(false) {
             self.claimed_task = None;
         }
-        self.discard_claimed_task(PaneListing::Listed(panes));
+        let unrecorded = self.discard_claimed_task(PaneListing::Listed(panes));
+        if let Some(trust) = trust {
+            if unrecorded && same_launch == Some(true) {
+                trust.withdraw(self);
+            }
+        }
         // `write_brief` creates this directory under the same lock.
         let _ = std::fs::remove_dir(self.project_root.join(".multiverse/tasks"));
     }
@@ -10170,6 +10188,10 @@ impl DispatchStore for RealDispatchStore {
 
     fn lane_prepared(&mut self, launch: &PreparedLaunch) -> Result<(), RunnerError> {
         self.claim_task_files(launch)
+    }
+
+    fn tentative_lane_trusted(&mut self, trust: runner::TentativeTrust) {
+        self.tentative_trust = Some(trust);
     }
 
     fn tentative_lane_stands(&mut self) -> bool {
@@ -23341,34 +23363,51 @@ esac
 
     /// Card `20261225-b-fcf91a`: a drain that took a live dispatch's
     /// tentative lane for a crashed start's made its own under that id. The
-    /// live dispatch neither starts in it nor removes it. Revert: skip the
-    /// launch id in `tentative_id_is_ours` and the lane reads as its own.
+    /// live dispatch neither starts in it nor removes it, and leaves the
+    /// trust entry of the lane path they share. A lane that is still its own
+    /// goes with that entry. Revert: skip the launch id in
+    /// `tentative_id_is_ours` and the lane reads as its own; withdraw the
+    /// trust before `remove_tentative_lane` compares launch ids and the
+    /// replacement's entry is gone.
     #[test]
     fn a_tentative_lane_replaced_under_its_id_is_neither_ours_nor_removed() {
         let parked = ParkedDrain::new(4);
         parked.release();
-        let task = "20261229-builder-bbbbbb";
-        let mut store = reserving_store(
-            &parked.config_path,
-            parked.guard._dir.path(),
-            "demo",
-            &parked.project,
-            Role::Builder,
-            task,
-        );
-        let lane = runner::prepare_tentative_lane(&mut store).unwrap().unwrap();
-        assert!(store.tentative_id_is_ours().unwrap());
-        let task_dir = parked
-            .project
-            .join(".multiverse/worktrees")
-            .join(task)
-            .join(".multiverse/tasks")
-            .join(task);
-        mv_state::tasks::write_launch_id(&task_dir).unwrap();
-        assert!(!store.tentative_id_is_ours().unwrap());
-        lane.discard(&mut store);
-        assert_eq!(lane_and_branch_exist(&parked.project, task), (true, true));
-        assert!(task_dir.join("brief.md").is_file());
+        let trust = parked.dir.path().join("account-a/config.toml");
+        for (task, replaced) in [
+            ("20261229-builder-cccccc", false),
+            ("20261229-builder-bbbbbb", true),
+        ] {
+            let mut store = reserving_store(
+                &parked.config_path,
+                parked.guard._dir.path(),
+                "demo",
+                &parked.project,
+                Role::Builder,
+                task,
+            );
+            let trusted = || std::fs::read_to_string(&trust).unwrap().contains(task);
+            let lane = runner::prepare_tentative_lane(&mut store).unwrap().unwrap();
+            assert!(store.tentative_id_is_ours().unwrap());
+            assert!(trusted(), "{task}");
+            let task_dir = parked
+                .project
+                .join(".multiverse/worktrees")
+                .join(task)
+                .join(".multiverse/tasks")
+                .join(task);
+            if replaced {
+                mv_state::tasks::write_launch_id(&task_dir).unwrap();
+                assert!(!store.tentative_id_is_ours().unwrap());
+            }
+            lane.discard(&mut store);
+            assert_eq!(
+                lane_and_branch_exist(&parked.project, task),
+                (replaced, replaced)
+            );
+            assert_eq!(task_dir.join("brief.md").is_file(), replaced);
+            assert_eq!(trusted(), replaced, "{task}");
+        }
     }
 
     /// Card `20261225-b-fcf91a`: a drain clears what is under a ticket's id
