@@ -3373,8 +3373,12 @@ and `_`. The reason keeps the `fleet down: ` prefix. The fleet marker at
 
 A project halt refuses dispatch, including `--into`, `--force`, queued
 launches and Council, with exit 3 and `project P is halted (<reason>, since
-<time>); run multiverse up P`. Sweep skips that project's Nexus ticks and
-quota resumes. Other projects keep running. An unreadable project record
+<time>); run multiverse up P`. `council` reads the project halt again
+immediately before it starts each seat's agent. A halt set while its seats
+are starting stops every seat not yet started: each is recorded
+`failed-to-start` and its unused pane is closed. Seats already started keep
+running, and the command still exits 3. Sweep skips that project's Nexus
+ticks and quota resumes. Other projects keep running. An unreadable project record
 fails closed for that project. Status, board and other read commands remain
 available. `halt status` and the board list project halts; `status --json`
 adds a `projects` array under `fleet.halt`, with `name`, `halted`, `kind`,

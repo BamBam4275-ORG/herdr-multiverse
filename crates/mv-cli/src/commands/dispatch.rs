@@ -10207,6 +10207,16 @@ impl DispatchStore for RealDispatchStore {
             .map_err(|e| RunnerError::Refused(e.to_string()))
     }
 
+    /// Council only: its seats' panes all open before the first agent
+    /// starts, so the check above cannot see a project halt set in between
+    /// (card `20261225-b-639769`). The fleet halt stays exempt, as above.
+    fn check_halt_before_launch(&mut self) -> Result<(), RunnerError> {
+        if self.role != Role::Council {
+            return Ok(());
+        }
+        self.check_halt_before_pane_creation()
+    }
+
     /// `event=pane` — the durable record `DispatchStore::record_pane`'s own
     /// doc comment calls for, appended the instant the pane exists so a
     /// kill before `event=started` still leaves the pane known.
@@ -16984,6 +16994,56 @@ review_scope = "repo"
             "20261102-council-ffffff",
         );
         assert!(council_store.check_halt_before_pane_creation().is_ok());
+    }
+
+    /// Card `20261225-b-639769`: a project halt refuses a council seat
+    /// whose pane is already open, with the same text as before the pane.
+    /// The fleet halt still exempts it, and no other role gains a check.
+    #[test]
+    fn only_a_project_halt_refuses_the_launch_of_a_reserved_council_seat() {
+        let dir = mv_core::test_support::private_tempdir();
+        let project = dir.path().join("project");
+        let state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let mut council = store_for(
+            &project,
+            &state_dir,
+            Role::Council,
+            "20261225-council-ffffff",
+        );
+        let mut builder = store_for(
+            &project,
+            &state_dir,
+            Role::Builder,
+            "20261225-builder-ffffff",
+        );
+
+        std::fs::write(
+            state_dir.join("halt.state"),
+            "true\nmaintenance\n2026-12-25T00:00:00+00:00\n",
+        )
+        .unwrap();
+        assert!(council.check_halt_before_launch().is_ok());
+
+        mv_state::halt::write_project_halt_state(
+            &state_dir,
+            "p",
+            &mv_state::halt::HaltState {
+                halted: true,
+                reason: Some("fleet down: test".into()),
+                at: Some("2026-12-25T00:00:00Z".into()),
+            },
+        )
+        .unwrap();
+        let launch = council.check_halt_before_launch().unwrap_err().to_string();
+        assert!(launch.contains("project p is halted"), "{launch}");
+        let pane = council
+            .check_halt_before_pane_creation()
+            .unwrap_err()
+            .to_string();
+        assert_eq!(launch, pane);
+        assert!(builder.check_halt_before_launch().is_ok());
     }
 
     // --- --into lane adoption (critic finding 1, card 20261102-b-0a4062) --

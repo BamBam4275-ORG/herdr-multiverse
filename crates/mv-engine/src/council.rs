@@ -877,7 +877,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
     use std::process::Command;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier, Mutex, Weak};
     use std::time::SystemTime;
 
@@ -2121,6 +2121,170 @@ mod tests {
         // The two healthy seats still answered, and that alone is quorate.
         assert!(council.is_quorate());
         assert_eq!(council.answered().count(), 2);
+    }
+
+    /// [`Store`] of a project whose halt is `halted`, read at both of the
+    /// runner's halt checks. `released` gets the `(agent, pane)` of each
+    /// `failed-to-start` record.
+    struct HaltStore {
+        inner: Store,
+        halted: Arc<AtomicBool>,
+        released: Arc<Mutex<Vec<(String, String)>>>,
+    }
+    impl HaltStore {
+        fn check_halt(&self) -> Result<(), RunnerError> {
+            if self.halted.load(Ordering::SeqCst) {
+                return Err(RunnerError::Refused("project p is halted".into()));
+            }
+            Ok(())
+        }
+    }
+    impl DispatchStore for HaltStore {
+        type Guard = ();
+        fn lock_fleet(&mut self) -> Result<(), RunnerError> {
+            self.inner.lock_fleet()
+        }
+        fn lock_project(&mut self) -> Result<(), RunnerError> {
+            self.inner.lock_project()
+        }
+        fn prepare(&mut self) -> Result<runner::PreparedLaunch, RunnerError> {
+            self.inner.prepare()
+        }
+        fn unfinished_agent_names(&mut self) -> Result<HashSet<String>, RunnerError> {
+            self.inner.unfinished_agent_names()
+        }
+        fn check_halt_before_pane_creation(&mut self) -> Result<(), RunnerError> {
+            self.check_halt()
+        }
+        fn check_halt_before_launch(&mut self) -> Result<(), RunnerError> {
+            self.check_halt()
+        }
+        fn record_started(
+            &mut self,
+            launch: &runner::PreparedLaunch,
+            pane: &str,
+            started_at: SystemTime,
+        ) -> Result<(), RunnerError> {
+            self.inner.record_started(launch, pane, started_at)
+        }
+        fn record_failed_to_start(
+            &mut self,
+            launch: &runner::PreparedLaunch,
+            pane: &str,
+        ) -> Result<(), RunnerError> {
+            self.released
+                .lock()
+                .unwrap()
+                .push((launch.agent_name.clone(), pane.to_owned()));
+            Ok(())
+        }
+        fn setup_lane(&mut self, launch: &runner::PreparedLaunch) -> Result<(), RunnerError> {
+            self.inner.setup_lane(launch)
+        }
+        fn release_trial(&mut self) -> Result<(), RunnerError> {
+            self.inner.release_trial()
+        }
+        fn warn(&mut self, message: &str) {
+            self.inner.warn(message);
+        }
+        fn can_type_native_args(&self, launch: &runner::PreparedLaunch) -> bool {
+            self.inner.can_type_native_args(launch)
+        }
+    }
+
+    /// [`Fake`] whose agent start halts the project.
+    struct HaltingHerdr {
+        seat: &'static str,
+        inner: Fake,
+        halted: Arc<AtomicBool>,
+        started: Arc<Mutex<Vec<&'static str>>>,
+    }
+    impl Herdr for HaltingHerdr {
+        fn call(
+            &mut self,
+            command: &HerdrCommand,
+            timeout: Duration,
+        ) -> Result<CommandResult, RunnerError> {
+            let result = self.inner.call(command, timeout);
+            if command.argv[1] == "agent" && command.argv[2] == "start" {
+                self.started.lock().unwrap().push(self.seat);
+                self.halted.store(true, Ordering::SeqCst);
+            }
+            result
+        }
+    }
+
+    /// Card `20261225-b-639769`: a project halt set once seat 1 has started
+    /// stops seat 2 and every seat after it, each released with no pane,
+    /// whether or not their panes were already open. Seat 1 still answers.
+    #[test]
+    fn a_project_halt_set_after_the_first_seat_starts_stops_the_later_seats() {
+        let halted = Arc::new(AtomicBool::new(false));
+        let released = Arc::new(Mutex::new(Vec::new()));
+        let started = Arc::new(Mutex::new(Vec::new()));
+        let mut sandboxes = Vec::new();
+        let mut stores = Vec::new();
+        let mut herdrs = Vec::new();
+        for (seat, vendor) in [("a", "claude"), ("b", "chatgpt"), ("c", "grok")] {
+            let (sandbox, store, fake) = seat_fixture(
+                seat,
+                vendor,
+                None,
+                false,
+                false,
+                Duration::ZERO,
+                Arc::new(AtomicUsize::new(0)),
+                Arc::new(AtomicUsize::new(0)),
+                None,
+            );
+            sandboxes.push(sandbox);
+            stores.push(HaltStore {
+                inner: store,
+                halted: halted.clone(),
+                released: released.clone(),
+            });
+            herdrs.push(HaltingHerdr {
+                seat,
+                inner: fake,
+                halted: halted.clone(),
+                started: started.clone(),
+            });
+        }
+        let mut council = Council {
+            question: "q".into(),
+            councillors: vec![
+                councillor("claude", "anthropic"),
+                councillor("chatgpt", "openai"),
+                councillor("grok", "xai"),
+            ],
+        };
+
+        convene(
+            &mut council,
+            stores,
+            herdrs,
+            "w52:p1",
+            &timing(),
+            Duration::from_secs(5),
+        );
+
+        assert_eq!(*started.lock().unwrap(), ["a"]);
+        assert_eq!(
+            *released.lock().unwrap(),
+            [
+                ("example-b".to_string(), String::new()),
+                ("example-c".to_string(), String::new()),
+            ]
+        );
+        assert_eq!(council.councillors[0].status, Some(TaskStatus::Done));
+        assert_eq!(council.failed().count(), 2);
+        for councillor in &council.councillors[1..] {
+            assert!(
+                councillor.error.contains("project p is halted"),
+                "{}",
+                councillor.error
+            );
+        }
     }
 
     #[test]
