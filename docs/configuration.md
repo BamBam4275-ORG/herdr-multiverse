@@ -2596,6 +2596,25 @@ Limits:
 - Apple marks `sandbox-exec` as deprecated. If a macOS release removes it,
   these launches are refused until the switch is turned off.
 
+## Lane Herdr executable
+
+Lane-side commands still need Herdr: backlog resolves caller identity, activity
+can contact Nexus panes, and scratch opens, reads and closes panes. Before
+creating a pane, dispatch replaces the lane's `HERDR_BIN_PATH` with
+`<fleet-state>/lane-guard/<project-key>/tasks/<task>/guard-bin/herdr-proxy`.
+This POSIX `sh` wrapper has mode `0555` and forwards arguments and the exit
+status to dispatch's original Herdr command. A redirect to `$HERDR_BIN_PATH`
+fails with a permission error instead of overwriting the installed binary.
+
+The wrapper uses the existing guard directory outside the worktree, where
+Codex's fleet permissions allow reads and execution but no writes. Dispatch
+refuses a guard inside the worktree. Both launch routes and the shell startup
+hooks export the proxy path; `launch.sh` carries no original Herdr path.
+Worktree cleanup removes the proxy with the other guard files. As with the
+service-manager guards below, an unsandboxed process running as the same OS
+user can deliberately change permissions or replace files. Tests must create
+their own fake executable inside the worktree and point `HERDR_BIN_PATH` at it.
+
 ## Lane service-manager guard
 
 A lane never needs to change a service manager, and one bad call can do
