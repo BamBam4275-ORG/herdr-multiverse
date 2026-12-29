@@ -5,6 +5,18 @@ use std::path::Path;
 use std::process::Command;
 
 fn doctor(project_name: &str, git_repo: bool, expected_code: i32) -> String {
+    doctor_with(project_name, git_repo, expected_code, "", None)
+}
+
+/// `extra_config` is appended to `config.toml`; `roster` is the project's own
+/// `.multiverse/roster.toml`.
+fn doctor_with(
+    project_name: &str,
+    git_repo: bool,
+    expected_code: i32,
+    extra_config: &str,
+    roster: Option<&str>,
+) -> String {
     let root = tempfile::tempdir().unwrap();
     for directory in ["home", "config", "state", "project"] {
         fs::create_dir(root.path().join(directory)).unwrap();
@@ -16,11 +28,16 @@ fn doctor(project_name: &str, git_repo: bool, expected_code: i32) -> String {
     )
     .unwrap();
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+    if let Some(roster) = roster {
+        let directory = root.path().join("project/.multiverse");
+        fs::create_dir(&directory).unwrap();
+        fs::write(directory.join("roster.toml"), roster).unwrap();
+    }
     let config = root.path().join("config/config.toml");
     fs::write(
         &config,
         format!(
-            "[accounts.test-seat]\nkind = 'codex'\nconfig_dir_var = 'CODEX_HOME'\nconfig_dir = {:?}\n\n[projects.{project_name}]\npath = {:?}\n",
+            "[accounts.test-seat]\nkind = 'codex'\nconfig_dir_var = 'CODEX_HOME'\nconfig_dir = {:?}\n\n[projects.{project_name}]\npath = {:?}\n{extra_config}",
             root.path().join("home"),
             root.path().join("project"),
         ),
@@ -101,4 +118,26 @@ fn home_hub_with_git_still_passes_the_git_check() {
         "{output}"
     );
     assert!(!output.contains("not a git repo"), "{output}");
+}
+
+#[test]
+fn a_roster_vendor_the_fleet_chain_leaves_out_is_a_warning_only() {
+    let chains = "\n[projects.sandbox.chains]\nbuilder = ['test-seat']\n\n\
+        [accounts.grok-seat]\nkind = 'grok'\nconfig_dir_var = 'GROK_HOME'\n\
+        config_dir = '<<PLACEHOLDER: x>>'\n";
+    let roster = "[chains]\nbuilder = ['test-seat', 'grok-seat']\n";
+    let output = doctor_with("sandbox", true, 0, chains, Some(roster));
+    for part in [
+        "warning: project sandbox: roster.toml puts vendor grok in the builder chain",
+        "Fix: Remove grok-seat from `builder` under [chains] in ",
+        "project/.multiverse/roster.toml, or add it to `builder` under [projects.sandbox.chains]",
+        "All checks passed.",
+    ] {
+        assert!(output.contains(part), "missing {part:?}:\n{output}");
+    }
+
+    for roster in [None, Some("[chains]\nbuilder = ['test-seat']\n")] {
+        let output = doctor_with("sandbox", true, 0, chains, roster);
+        assert!(!output.contains("warning:"), "{roster:?}:\n{output}");
+    }
 }

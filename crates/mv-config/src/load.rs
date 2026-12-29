@@ -2960,6 +2960,11 @@ pub struct Config {
     /// what `config.toml` says, without its unread overrides, so nothing may
     /// be dispatched on them — see [`Config::blocked_project_refusal`].
     pub blocked_projects: BTreeMap<String, BlockedRoster>,
+    /// The `config.toml` chains a project's own `.multiverse/roster.toml`
+    /// replaced, keyed by project name. A role `config.toml` gives no chain,
+    /// or an empty one, is absent. For diagnosis only: dispatch reads
+    /// [`Project::chains`]. See [`crate::roster::vendors_outside_fleet_chain`].
+    pub replaced_chains: BTreeMap<String, BTreeMap<Role, Vec<String>>>,
     /// `projects`' keys in the order `[projects.<name>]` tables were
     /// declared in `config.toml`, not `projects`' own alphabetical
     /// `BTreeMap` order. Python iterates `config.projects` in
@@ -3300,6 +3305,7 @@ pub fn load_config_str(content: &str, path: &Path) -> Result<Config, ConfigError
         roles,
         projects,
         blocked_projects: BTreeMap::new(),
+        replaced_chains: BTreeMap::new(),
         project_order,
         lane_env_files,
         lend_interactive_to_workers,
@@ -3410,12 +3416,22 @@ fn merge_project_rosters(config: &mut Config) -> Result<(), ConfigError> {
         let roster_path = Path::new(&raw).join(".multiverse").join("roster.toml");
         match crate::roster::load_project_roster(&roster_path, config, &name)? {
             ProjectRoster::Absent => {}
-            ProjectRoster::Loaded(roster) => config
-                .projects
-                .get_mut(&name)
-                .expect("name was just read from this map's own keys")
-                .chains
-                .extend(roster.chains),
+            ProjectRoster::Loaded(roster) => {
+                let chains = &mut config
+                    .projects
+                    .get_mut(&name)
+                    .expect("name was just read from this map's own keys")
+                    .chains;
+                let mut replaced = BTreeMap::new();
+                for (role, chain) in roster.chains {
+                    if let Some(fleet) = chains.insert(role, chain).filter(|c| !c.is_empty()) {
+                        replaced.insert(role, fleet);
+                    }
+                }
+                if !replaced.is_empty() {
+                    config.replaced_chains.insert(name, replaced);
+                }
+            }
             ProjectRoster::Blocked(blocked) => {
                 config.blocked_projects.insert(name, blocked);
             }
@@ -6308,6 +6324,40 @@ config_dir = "<<PLACEHOLDER: x>>"
             config.projects["alpha"].chains[&Role::Scout],
             ["codex-seat"]
         );
+    }
+
+    #[test]
+    fn a_roster_vendor_the_fleet_chain_leaves_out_is_found() {
+        let found = |alpha: &str| {
+            let mut config = load_two_rosters(alpha, "[chains]\n").unwrap();
+            // A second Codex seat, whose `vendor` defaults to its own name.
+            let mut second = config.accounts["codex-seat"].clone();
+            second.name = "codex-two".to_owned();
+            second.vendor = "codex-two".to_owned();
+            config.accounts.insert("codex-two".to_owned(), second);
+            let alpha = config.projects.get_mut("alpha").unwrap();
+            let scout = alpha.chains.get_mut(&Role::Scout).unwrap();
+            scout.push("codex-two".to_owned());
+            crate::roster::vendors_outside_fleet_chain(&config)
+        };
+        assert_eq!(
+            found("[chains]\nscout = [\"codex-seat\", \"grok-seat\"]\n"),
+            [crate::roster::VendorOutsideFleetChain {
+                project: "alpha".to_owned(),
+                role: Role::Scout,
+                vendor: "grok".to_owned(),
+                seats: vec!["grok-seat".to_owned()],
+            }]
+        );
+        // The fleet's own vendor, a role `config.toml` gives no chain, and a
+        // roster with no chain of its own.
+        for alpha in [
+            "[chains]\nscout = [\"codex-seat\"]\n",
+            "[chains]\ncritic = [\"grok-seat\"]\n",
+            "[chains]\n",
+        ] {
+            assert!(found(alpha).is_empty(), "{alpha}");
+        }
     }
 
     /// A retired key used to short-circuit the roster parse, so an

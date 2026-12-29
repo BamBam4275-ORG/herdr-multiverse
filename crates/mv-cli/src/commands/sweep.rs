@@ -170,6 +170,10 @@
 //! <reason>; <recovery text>; reconcile skipped` in place of its summary line and is
 //! skipped; the drain leaves that project's tickets queued, and the other
 //! projects are swept as usual.
+//!
+//! A project's Nexus parked on a prompt no picker report covers is mailed to
+//! the hub once per episode, from the pane text the tick reads anyway: see
+//! [`report_parked_nexus`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -182,7 +186,8 @@ use mv_engine::mv_herdr::argv as herdr_argv;
 use mv_engine::mv_herdr::envelope::{AgentState, CommandResult};
 use mv_engine::runner::{
     agent_snapshot, attention_reason, deliver_heartbeat, deliver_prompt_to, dialog_or_menu_reason,
-    Heartbeat, Herdr, ProcessHerdr, RunnerError, Timing, DIALOG_MENU_MARKERS,
+    parked_prompt, Heartbeat, Herdr, ProcessHerdr, RunnerError, Timing, DIALOG_MENU_MARKERS,
+    PICKER_PROMPT,
 };
 use mv_state::activity::HUB_PROJECT_NAME;
 use mv_state::gauge::{GaugeEntry, GaugeMap};
@@ -808,11 +813,13 @@ fn tick_live_outcome(
 ) -> String {
     let agent_name = &target.agent_name;
     let live = &target.live;
+    let kind = account.kind.as_str();
     if live.is_working() {
+        report_parked_nexus(project, config, &live.pane_id, None, now, !dry_run);
         return "skipped (working)".to_string();
     }
     if live.is_blocked() {
-        report_blocked_picker(project, config, agent_name, herdr, now, !dry_run);
+        report_blocked_picker(project, config, target, kind, herdr, now, !dry_run);
         return "skipped (blocked)".to_string();
     }
     if !live.is_ready_for_input() {
@@ -827,12 +834,16 @@ fn tick_live_outcome(
     if !read.ok() || read.stdout.trim().is_empty() {
         return "skipped (unreadable)".to_string();
     }
-    let kind = account.kind.as_str();
-    if let Some(reason) = dialog_or_menu_reason(&read.stdout, kind) {
-        if reason == "menu" {
-            report_picker_text(project, config, &read.stdout, now, !dry_run);
-            return "skipped (menu)".to_string();
-        }
+    let reason = dialog_or_menu_reason(&read.stdout, kind);
+    if reason.as_deref() == Some("menu") {
+        report_picker_text(project, config, target, kind, &read.stdout, now, !dry_run);
+        return "skipped (menu)".to_string();
+    }
+    let parked = parked_prompt(&read.stdout, kind);
+    let pane = &live.pane_id;
+    report_parked_nexus(project, config, pane, parked.as_deref(), now, !dry_run);
+    // A login screen is a prompt only `parked_prompt` knows; never type there.
+    if reason.is_some() || parked.is_some() {
         return "skipped (dialog)".to_string();
     }
     close_picker_episode(project, config, !dry_run);
@@ -1020,7 +1031,8 @@ fn push_picker_ntfy(config: &Config, project_name: &str, key: &str, body: &str) 
 fn report_blocked_picker(
     project: &Project,
     config: &Config,
-    agent_name: &str,
+    target: &NexusTarget,
+    kind: &str,
     herdr: &mut impl Herdr,
     now: OffsetDateTime,
     apply: bool,
@@ -1032,7 +1044,7 @@ fn report_blocked_picker(
         return;
     }
     let Ok(read) = herdr.call(
-        &herdr_argv::agent_read(agent_name, Some("visible"), None),
+        &herdr_argv::agent_read(&target.agent_name, Some("visible"), None),
         StdDuration::from_secs(30),
     ) else {
         return;
@@ -1040,7 +1052,7 @@ fn report_blocked_picker(
     if !read.ok() {
         return;
     }
-    report_picker_text(project, config, &read.stdout, now, apply);
+    report_picker_text(project, config, target, kind, &read.stdout, now, apply);
 }
 
 fn close_picker_episode(project: &Project, config: &Config, apply: bool) {
@@ -1051,21 +1063,58 @@ fn close_picker_episode(project: &Project, config: &Config, apply: bool) {
 
 /// Report from the already-read text so a done/menu picker is never
 /// re-read between classification and episode bookkeeping.
+///
+/// A permission, trust, login or other vendor prompt can read as a picker
+/// too. [`report_parked_nexus`] mails the hub about those, so here they only
+/// page the operator; a decision picker is left to this report alone.
 fn report_picker_text(
     project: &Project,
     config: &Config,
+    target: &NexusTarget,
+    kind: &str,
     text: &str,
     now: OffsetDateTime,
     apply: bool,
 ) {
+    report_picker_text_with(project, config, target, kind, text, now, apply, || {
+        super::presence::hid_idle_seconds()
+            .is_some_and(|seconds| seconds >= PICKER_OPERATOR_IDLE_AFTER_SECONDS)
+    });
+}
+
+/// [`report_picker_text`] with the operator-idle probe passed in.
+#[allow(clippy::too_many_arguments)]
+fn report_picker_text_with(
+    project: &Project,
+    config: &Config,
+    target: &NexusTarget,
+    kind: &str,
+    text: &str,
+    now: OffsetDateTime,
+    apply: bool,
+    operator_is_idle: impl FnOnce() -> bool,
+) {
     let Some(hub_path) = config.projects.get(HUB_PROJECT_NAME).and_then(project_path) else {
         return;
     };
-    match parse_orchestrator_picker(text) {
+    let parked = parked_prompt(text, kind);
+    let mailed_as_parked = project.name != HUB_PROJECT_NAME
+        && parked
+            .as_deref()
+            .is_some_and(|prompt| prompt != PICKER_PROMPT);
+    let picker = parse_orchestrator_picker(text);
+    let pane = &target.live.pane_id;
+    match parked.as_deref() {
+        // Blocked on a screen nothing here recognises: no news either way.
+        None => {}
+        Some(PICKER_PROMPT) if picker.is_some() => {
+            report_parked_nexus(project, config, pane, None, now, apply);
+        }
+        prompt => report_parked_nexus(project, config, pane, prompt, now, apply),
+    }
+    match picker {
         Some((question, options, recommended)) => {
-            let operator_idle = apply
-                && super::presence::hid_idle_seconds()
-                    .is_some_and(|seconds| seconds >= PICKER_OPERATOR_IDLE_AFTER_SECONDS);
+            let operator_idle = apply && operator_is_idle();
             let body = picker_alert_body(&project.name, &question, &options, &recommended);
             let key = mv_state::notify_episodes::picker_key(&project.name, &question);
             mv_state::notify_episodes::report_and_alert_picker_episode(
@@ -1075,7 +1124,10 @@ fn report_picker_text(
                 now,
                 apply,
                 operator_idle,
-                || post_picker_activity(config, hub_path, &project.name, &key, &body),
+                || {
+                    mailed_as_parked
+                        || post_picker_activity(config, hub_path, &project.name, &key, &body)
+                },
                 || push_picker_ntfy(config, &project.name, &key, &body),
             );
         }
@@ -3748,6 +3800,7 @@ fn run_with(
                 skip
             } else if !listed {
                 close_picker_episode(project, &config, !dry_run);
+                report_parked_nexus(project, &config, "", None, now, !dry_run);
                 "skipped (no Nexus)".to_string()
             } else {
                 tick_outcome(project, path, &config, herdr, dry_run, &timing, now)
@@ -3936,6 +3989,129 @@ fn mail_lane_screen(
         &id,
         HUB_PROJECT_NAME,
         &project.name,
+        &body,
+        false,
+        None,
+        true,
+        &mv_core::redact::redact_text,
+    )
+    .map(|_| ())
+    .map_err(|error| error.to_string())
+}
+
+/// Keep the hub's record of `project`'s Nexus parked on `prompt` (a kind from
+/// [`parked_prompt`]; `None` when it is not parked, which ends the episode),
+/// and mail the hub once when the same prompt has stood in the same pane for
+/// `liveness_check_after_minutes`. The clock starts at the first tick that
+/// saw it, so the operator can answer a fresh prompt without a mail.
+///
+/// The episode sits beside the picker episodes in the hub's `notify-state.json`
+/// ([`mv_state::notify_episodes`]). A held lock skips this tick; a failed mail
+/// is retried on the next one. The hub's own pane is never reported. It only
+/// reads what the tick already read: nothing is typed, answered or dismissed.
+fn report_parked_nexus(
+    project: &Project,
+    config: &Config,
+    pane: &str,
+    prompt: Option<&str>,
+    now: OffsetDateTime,
+    apply: bool,
+) {
+    use mv_state::notify_episodes as episodes;
+
+    let read_only = std::env::var("MULTIVERSE_READ_ONLY").as_deref() == Ok("1");
+    if !apply || read_only || project.name == HUB_PROJECT_NAME {
+        return;
+    }
+    let Some(hub_path) = config.projects.get(HUB_PROJECT_NAME).and_then(project_path) else {
+        return;
+    };
+    let state_path = episodes::state_path(hub_path);
+    if prompt.is_none() && !state_path.exists() {
+        return;
+    }
+    let lock_path = state_path.with_file_name(episodes::LOCK_FILENAME);
+    let Ok(_guard) = mv_core::lock::acquire(&lock_path, "notify-episodes", StdDuration::ZERO)
+    else {
+        return;
+    };
+    let (mut table, corrupt) = episodes::load(hub_path);
+    let before = table.clone();
+    let current = prompt.map(|prompt| {
+        (
+            format!("nexus_parked|{}|{pane}|{prompt}", project.name),
+            prompt,
+        )
+    });
+    // One episode per project: another pane or prompt, or a name the project
+    // had before a rename, ends the old one.
+    table.retain(|key, _| {
+        current.as_ref().is_some_and(|(current, _)| current == key)
+            || !std::iter::once(&project.name)
+                .chain(&project.previous_names)
+                .any(|name| key.starts_with(&format!("nexus_parked|{name}|")))
+    });
+    if let Some((key, prompt)) = current {
+        let after = time::Duration::minutes(i64::from(config.liveness_check_after_minutes));
+        let due = episodes::process_episode(
+            &mut table,
+            &key,
+            Some(true),
+            now,
+            Some(after),
+            false,
+            corrupt,
+        );
+        if let Some(episode) = table.get_mut(&key).filter(|_| due) {
+            match mail_parked_nexus(
+                hub_path,
+                &project.name,
+                pane,
+                prompt,
+                &episode.first_seen,
+                now,
+            ) {
+                Ok(()) => episode.alerted = true,
+                Err(error) => eprintln!(
+                    "warning: {}: could not mail the hub about its parked Nexus: {error}",
+                    project.name
+                ),
+            }
+        }
+    }
+    if table != before {
+        let _ = episodes::save(hub_path, &table);
+    }
+}
+
+/// The one mail of a parked-Nexus episode, from the hub to itself like the
+/// low-disk notice, so `[activity.pairs]` does not gate it. Its id is fixed
+/// for the episode: a repeat after a lost save is dropped as already sent.
+fn mail_parked_nexus(
+    hub_path: &Path,
+    project_name: &str,
+    pane: &str,
+    prompt: &str,
+    first_seen: &str,
+    now: OffsetDateTime,
+) -> Result<(), String> {
+    let since = mv_core::time::parse_flexible(first_seen).unwrap_or(now);
+    let body = format!(
+        "Nexus check: the Nexus of {project_name} (pane {}) is parked on a prompt: {prompt}. \
+         Seen there for {}, since {first_seen}. It gets no sweep tick until someone answers \
+         it in that pane.\n\
+         Report only: nothing was typed, answered or dismissed. This prompt is mailed once.",
+        mv_board::layout::sanitize_field(pane),
+        mv_state::tasks::format_elapsed(now - since),
+    );
+    let id = mv_state::nudge_memory::fingerprint(&format!(
+        "nexus-parked\n{project_name}\n{pane}\n{prompt}\n{first_seen}"
+    ));
+    mv_state::activity::send_message(
+        &mv_state::activity::ProjectLog::open(HUB_PROJECT_NAME, hub_path),
+        &id,
+        HUB_PROJECT_NAME,
+        HUB_PROJECT_NAME,
         &body,
         false,
         None,
@@ -5831,10 +6007,12 @@ mod tests {
                     fake.prompt_calls,
                     u32::from(!dry_run && expected == "ticked")
                 );
-                assert_eq!(
-                    mv_state::notify_episodes::load(&hub_root).0.is_empty(),
-                    closes && !dry_run
-                );
+                // A menu this report cannot read opens a parked-Nexus episode.
+                let picker_open = mv_state::notify_episodes::load(&hub_root)
+                    .0
+                    .keys()
+                    .any(|key| key.starts_with("picker_blocked|"));
+                assert_eq!(picker_open, !closes || dry_run);
             }
         }
         let _ = std::fs::remove_dir_all(&project_root);
@@ -6035,6 +6213,267 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&project_root);
         let _ = std::fs::remove_dir_all(&hub_root);
+    }
+
+    // --- parked Nexus notice ------------------------------------------------
+
+    const PERMISSION_SCREEN: &str =
+        include_str!("../../../../tests/fixtures/sandbox-dialog/claude-command-permission.txt");
+    const LOGIN_SCREEN: &str = "Select login method:\n\n\
+        ❯ 1. Claude account with subscription\n  2. Anthropic Console account\n";
+
+    /// [`TickFake`] that also counts pane reads.
+    struct ParkedFake {
+        tick: TickFake,
+        reads: usize,
+    }
+
+    impl Herdr for ParkedFake {
+        fn call(
+            &mut self,
+            command: &HerdrCommand,
+            timeout: Duration,
+        ) -> Result<CommandResult, RunnerError> {
+            self.reads += usize::from(command.argv[2] == "read");
+            self.tick.call(command, timeout)
+        }
+    }
+
+    /// A project, its hub, and the project's Nexus on pane `w1:p1`.
+    struct ParkedRig {
+        _dir: tempfile::TempDir,
+        config: Config,
+        hub: PathBuf,
+        project: &'static str,
+        now: OffsetDateTime,
+        fake: ParkedFake,
+    }
+
+    impl ParkedRig {
+        fn new() -> Self {
+            let dir = mv_core::test_support::private_tempdir();
+            let root = dir.path().canonicalize().unwrap();
+            let project_root = root.join("sandbox");
+            std::fs::create_dir_all(&project_root).unwrap();
+            let hub = root.join("hub");
+            let config_path =
+                write_sandbox_config_with_hub(&root.join("config"), &project_root, &hub);
+            Self {
+                config: load_sandbox(&config_path),
+                hub,
+                project: "sandbox",
+                now: time::macros::datetime!(2026-10-28 12:00:00 UTC),
+                fake: ParkedFake {
+                    tick: TickFake {
+                        project_root,
+                        agent_status: "idle",
+                        pane_text: "",
+                        landed_status: "working",
+                        prompt_calls: 0,
+                    },
+                    reads: 0,
+                },
+                _dir: dir,
+            }
+        }
+
+        fn target(state: AgentState) -> NexusTarget {
+            NexusTarget {
+                agent_name: "sandbox-nexu-al".into(),
+                live: mv_engine::fleet_start::LiveAgent {
+                    pane_id: "w1:p1".into(),
+                    state,
+                    state_change_seq: 1,
+                },
+                rename_note: "",
+            }
+        }
+
+        /// One tick on `screen`, then the clock moves on `minutes`.
+        fn tick(&mut self, state: AgentState, screen: &'static str, minutes: i64) -> String {
+            self.pass(state, screen, minutes, false)
+        }
+
+        fn pass(
+            &mut self,
+            state: AgentState,
+            screen: &'static str,
+            minutes: i64,
+            dry_run: bool,
+        ) -> String {
+            self.fake.tick.pane_text = screen;
+            let outcome = tick_live_outcome(
+                &self.config.projects[self.project],
+                &self.config,
+                &mut self.fake,
+                &self.config.accounts["alpha"],
+                &Self::target(state),
+                dry_run,
+                &Timing::default(),
+                self.now,
+            );
+            self.now += time::Duration::minutes(minutes);
+            outcome
+        }
+
+        fn mail(&self) -> Vec<String> {
+            mv_state::activity::ProjectLog::open(HUB_PROJECT_NAME, &self.hub)
+                .inbox_messages()
+                .unwrap()
+                .into_iter()
+                .map(|message| message.body)
+                .collect()
+        }
+    }
+
+    #[test]
+    fn a_parked_nexus_is_mailed_to_the_hub_once_per_episode() {
+        let mut rig = ParkedRig::new();
+        let outcome = rig.tick(AgentState::Blocked, PERMISSION_SCREEN, 5);
+        assert_eq!(outcome, "skipped (blocked)");
+        assert!(rig.mail().is_empty(), "a fresh prompt waits");
+        // Herdr's state may flap; the prompt is still the same one.
+        for state in [AgentState::Blocked, AgentState::Done, AgentState::Blocked] {
+            rig.tick(state, PERMISSION_SCREEN, 5);
+            assert_eq!(rig.mail().len(), 1, "{state:?}");
+        }
+        assert_eq!(rig.fake.reads, 4, "one read per tick");
+        assert_eq!(rig.fake.tick.prompt_calls, 0);
+
+        let mail = &rig.mail()[0];
+        for part in [
+            "Nexus of sandbox",
+            "pane w1:p1",
+            "permission dialog",
+            "for 5 min",
+        ] {
+            assert!(mail.contains(part), "missing {part:?}: {mail}");
+        }
+        for line in PERMISSION_SCREEN.lines().map(str::trim) {
+            assert!(line.is_empty() || !mail.contains(line), "{line:?}: {mail}");
+        }
+
+        // Idle at a clear composer, or working, ends the episode. Idle comes
+        // first: it also closes the picker episode this prompt opened, which
+        // would otherwise reach the age that pages an idle operator.
+        for (sent, state, outcome) in [
+            (2, AgentState::Idle, "ticked"),
+            (3, AgentState::Working, "skipped (working)"),
+        ] {
+            assert_eq!(rig.tick(state, "Ready >", 5), outcome);
+            rig.tick(AgentState::Blocked, PERMISSION_SCREEN, 5);
+            assert_eq!(rig.mail().len(), sent - 1, "a new episode waits again");
+            rig.tick(AgentState::Blocked, PERMISSION_SCREEN, 5);
+            assert_eq!(rig.mail().len(), sent);
+        }
+    }
+
+    #[test]
+    fn each_kind_of_prompt_is_named_and_none_is_typed_into() {
+        for (kind, state, screen, prompt, outcome) in [
+            (
+                "claude",
+                AgentState::Idle,
+                LOGIN_SCREEN,
+                "login prompt",
+                "skipped (dialog)",
+            ),
+            (
+                "claude",
+                AgentState::Idle,
+                include_str!("../../../../tests/fixtures/sandbox-dialog/claude-folder-trust.txt"),
+                "trust dialog",
+                "skipped (dialog)",
+            ),
+            (
+                "codex",
+                AgentState::Done,
+                include_str!("../../../../tests/fixtures/stall-cause/codex-cli-update-prompt.txt"),
+                "update prompt",
+                "skipped (dialog)",
+            ),
+            // A menu the picker report cannot read, so it reports nothing.
+            (
+                "claude",
+                AgentState::Blocked,
+                "Enter to select · Esc to cancel",
+                "picker",
+                "skipped (blocked)",
+            ),
+        ] {
+            let mut rig = ParkedRig::new();
+            rig.config.accounts.get_mut("alpha").unwrap().kind = kind.into();
+            for _ in 0..2 {
+                assert_eq!(rig.tick(state, screen, 5), outcome, "{prompt}");
+            }
+            assert_eq!(rig.fake.tick.prompt_calls, 0, "{prompt}");
+            let mail = rig.mail();
+            assert_eq!(mail.len(), 1, "{prompt}: {mail:?}");
+            assert!(
+                mail[0].contains(&format!("parked on a prompt: {prompt}.")),
+                "{}",
+                mail[0]
+            );
+        }
+    }
+
+    #[test]
+    fn an_idle_nexus_a_reported_picker_the_hub_and_a_preview_are_not_mailed() {
+        for (project, state, screen, dry_run) in [
+            ("sandbox", AgentState::Idle, "Ready >", false),
+            ("sandbox", AgentState::Blocked, PICKER_PANE_TEXT, false),
+            ("sandbox", AgentState::Done, PICKER_PANE_TEXT, false),
+            ("sandbox", AgentState::Blocked, "Slow build...", false),
+            (
+                HUB_PROJECT_NAME,
+                AgentState::Blocked,
+                PERMISSION_SCREEN,
+                false,
+            ),
+            ("sandbox", AgentState::Blocked, PERMISSION_SCREEN, true),
+        ] {
+            let mut rig = ParkedRig::new();
+            rig.project = project;
+            for _ in 0..3 {
+                rig.pass(state, screen, 6, dry_run);
+            }
+            let context = format!("{project} {state:?} {screen}");
+            assert!(rig.mail().is_empty(), "{context}");
+            let table = mv_state::notify_episodes::load(&rig.hub).0;
+            assert!(
+                !table.keys().any(|key| key.starts_with("nexus_parked|")),
+                "{context}: {table:?}"
+            );
+        }
+    }
+
+    /// A permission prompt also reads as a picker. With the operator away past
+    /// the picker threshold the hub still gets one mail for it, and a decision
+    /// picker still gets the picker report's own.
+    #[test]
+    fn one_prompt_never_reaches_the_hub_as_both_a_picker_and_a_parked_nexus() {
+        let _ntfy_url = NtfyUrlGuard::set("http://127.0.0.1:1");
+        for (screen, expected) in [
+            (PERMISSION_SCREEN, "Nexus check: "),
+            (PICKER_PANE_TEXT, "Project: sandbox\nQuestion: "),
+        ] {
+            let rig = ParkedRig::new();
+            for minutes in [0, 10, 40, 50] {
+                report_picker_text_with(
+                    &rig.config.projects["sandbox"],
+                    &rig.config,
+                    &ParkedRig::target(AgentState::Blocked),
+                    "claude",
+                    screen,
+                    rig.now + time::Duration::minutes(minutes),
+                    true,
+                    || true,
+                );
+            }
+            let mail = rig.mail();
+            assert_eq!(mail.len(), 1, "{mail:?}");
+            assert!(mail[0].starts_with(expected), "{}", mail[0]);
+        }
     }
 
     // --- picker alert wiring (card 20261103-b-15d3ca) -----------------------

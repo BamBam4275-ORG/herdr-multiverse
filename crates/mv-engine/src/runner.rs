@@ -2669,6 +2669,37 @@ pub fn human_dialog(text: &str, kind: &str) -> Option<String> {
     attention_reason_for(text, kind).map(str::to_owned)
 }
 
+/// [`parked_prompt`]'s name for a question menu.
+pub const PICKER_PROMPT: &str = "picker";
+
+/// The kind of prompt a Nexus pane is parked on, never its text: what
+/// [`human_dialog`] names, except that a menu is a [`PICKER_PROMPT`] and
+/// Claude's and Codex's permission questions, which it calls a menu, are a
+/// permission dialog. A menu with the question picker's own `Enter to select`
+/// footer is a picker whatever its question mentions. `None` for a shell and
+/// for any screen with no prompt.
+pub fn parked_prompt(text: &str, kind: &str) -> Option<String> {
+    if at_shell_prompt(text) {
+        return None;
+    }
+    let question_menu = blocking_prompt::dialog_region(text)
+        .lines()
+        .rev()
+        .filter(|line| !line.trim().is_empty())
+        .take(DIALOG_MENU_TAIL_LINES)
+        .any(|line| line.to_lowercase().contains("enter to select"));
+    if question_menu {
+        return Some(PICKER_PROMPT.to_owned());
+    }
+    match human_dialog(text, kind) {
+        Some(prompt) if prompt != "menu" => Some(prompt),
+        _ if start_screen(text, kind) == Some(StartScreen::Permission) => {
+            Some("permission dialog".to_owned())
+        }
+        menu => menu.map(|_| PICKER_PROMPT.to_owned()),
+    }
+}
+
 /// Whether `error` is a pane parked on a folder/workspace trust dialog,
 /// whichever read caught it: [`visible`]'s bare [`TRUST_DIALOG`] or
 /// [`dialog_or_menu_reason`]'s `dialog (trust dialog)`. Card
@@ -9286,6 +9317,59 @@ mod tests {
                 store.warnings
             );
             assert_eq!(human_dialog(screen, "").as_deref(), Some(dialog));
+        }
+    }
+
+    #[test]
+    fn a_parked_prompt_is_named_by_kind_and_a_question_picker_is_always_a_picker() {
+        let picker =
+            include_str!("../../../tests/fixtures/sandbox-dialog/ask-user-question-menu.txt");
+        let about_limits = picker.replace("ship first?", "ship after the usage limit resets?");
+        for (kind, screen, expected) in [
+            (
+                "claude",
+                include_str!(
+                    "../../../tests/fixtures/sandbox-dialog/claude-command-permission.txt"
+                ),
+                Some("permission dialog"),
+            ),
+            (
+                "codex",
+                include_str!(
+                    "../../../tests/fixtures/sandbox-dialog/codex-reviewer-loopback-approval.txt"
+                ),
+                Some("permission dialog"),
+            ),
+            (
+                "claude",
+                include_str!("../../../tests/fixtures/sandbox-dialog/claude-folder-trust.txt"),
+                Some("trust dialog"),
+            ),
+            (
+                "codex",
+                include_str!("../../../tests/fixtures/stall-cause/codex-cli-update-prompt.txt"),
+                Some("update prompt"),
+            ),
+            (
+                "claude",
+                "Select login method:\n\n❯ 1. Claude account with subscription\n  \
+                 2. Anthropic Console account\n",
+                Some("login prompt"),
+            ),
+            ("claude", picker, Some(PICKER_PROMPT)),
+            ("claude", about_limits.as_str(), Some(PICKER_PROMPT)),
+            ("claude", CLAUDE_IDLE_TRUST_PROSE, None),
+            (
+                "claude",
+                "Select login method:\nagent@host sandbox % \n",
+                None,
+            ),
+        ] {
+            assert_eq!(
+                parked_prompt(screen, kind).as_deref(),
+                expected,
+                "{kind}: {screen}"
+            );
         }
     }
 
