@@ -658,11 +658,15 @@ gets one message from `multiverse` in its inbox. It names the project, the
 pane, how long the prompt has been there and its kind, never the pane's text.
 Nothing is typed, answered or dismissed, and a Nexus on any of these prompts
 gets no heartbeat (`skipped (dialog)`, `skipped (menu)` or
-`skipped (blocked)`). A login prompt is a vendor's own sign-in screen at the
-bottom of the pane: the `Select login method` menu, Codex's sign-in menu, or
-Claude's request for the browser's code. Login wording alone, as in an answer
-that quotes `authentication required` or `please run /login`, is not one, and
-the heartbeat is sent.
+`skipped (blocked)`). Only a prompt at the bottom of the pane counts: a menu
+with nothing under it but key hints, or a vendor's own screen, such as Claude's
+request for the browser's code or Grok's `y/n` trust question. Wording alone is
+not a prompt, and neither is a prompt quoted above more text or an input box: an
+answer that quotes `please run /login`, or asks `Did the lane stop at the usage
+limit?`, causes no mail and still gets the heartbeat. One older guard is
+stricter. Above an input box the tick does not recognise, a trust or approval
+question, or a quoted vendor dialog, can still hold the heartbeat back, without
+a mail.
 
 An episode is one kind of prompt in one pane. It is mailed once, and ends when
 a tick sees the Nexus working, idle at a clear composer, or gone; after that

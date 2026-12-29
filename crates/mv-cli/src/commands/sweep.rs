@@ -6463,12 +6463,17 @@ mod tests {
         }
     }
 
-    /// Task `20261229-builder-246584`: an answer that quotes a sign-in screen
-    /// is not one, whether or not the input box below it is recognised.
+    /// Tasks `20261229-builder-246584` and `20261229-builder-22ba82`: an answer
+    /// that talks about a prompt, or quotes one, is not one, whether or not the
+    /// input box below it is recognised.
     #[test]
-    fn an_idle_nexus_quoting_login_text_keeps_its_heartbeat() {
-        // Revert mutation: match any of `LOGIN_NEEDLES` in `parked_prompt`.
-        for answer in [
+    fn an_idle_nexus_talking_about_a_prompt_keeps_its_heartbeat_and_is_not_mailed() {
+        // Revert mutation: in `parked_prompt`, match any of `LOGIN_NEEDLES`,
+        // or report a usage, trust or permission question without a live menu;
+        // or drop the live check on a classified dialog or a vendor's menu.
+        let quoted = |screen: &str| format!("The pane shows:\n\n{screen}\nI left it for you.");
+        let ticked = [
+            // Login.
             "The API answered 'authentication required'.",
             "The seat's pane says: enter your API key",
             "Fix it in the pane, then please run /login",
@@ -6477,20 +6482,70 @@ mod tests {
             "The pane shows:\n\n  Select login method:\n  \
              ❯ 1. Claude account with subscription\n    2. Anthropic Console account\n\n  \
              I left it for you.",
-        ] {
-            for composer in ["", "\n❯ \n", "\n› \n", "\n>\n────────\n"] {
+            // Usage limit.
+            "Did the lane stop at the usage limit?",
+            "Should we buy more credits, or wait for the limit to reset?",
+            "The lane is at its usage limit. We can:\n  1. Wait\n  2. Move it",
+            "The pane shows:\n\n  What do you want to do?\n  \
+             ❯ 1. Stop and wait for limit to reset\n    2. Upgrade your plan\n\n  \
+             I left it for you.",
+            // Permission.
+            "Do you want to proceed?\n  1. Yes, merge it\n  2. No, wait",
+            "Would you like to run the following command?\n  1. Yes\n  2. No",
+            "The pane shows:\n\n  Do you want to proceed?\n  ❯ 1. Yes\n    \
+             2. Yes, and don't ask again\n\n  I left it for you.",
+        ]
+        .map(|answer| (answer.to_string(), true));
+        // `dialog_or_menu_reason` has always kept the tick from typing under
+        // these for some vendors, unless it recognises the input box. They
+        // must still cause no mail.
+        let guarded = [
+            "Do you trust the files in this folder?".to_string(),
+            "Permission required for the push. Shall I approve this?".to_string(),
+            quoted(PERMISSION_SCREEN),
+            quoted(include_str!(
+                "../../../../tests/fixtures/sandbox-dialog/claude-folder-trust.txt"
+            )),
+            quoted(include_str!(
+                "../../../../tests/fixtures/sandbox-dialog/codex-reviewer-loopback-approval.txt"
+            )),
+            quoted(include_str!(
+                "../../../../tests/fixtures/sandbox-dialog/grok-reviewer-tool-approval.txt"
+            )),
+            quoted(include_str!(
+                "../../../../tests/fixtures/stall-cause/codex-cli-update-prompt.txt"
+            )),
+            quoted(include_str!(
+                "../../../../tests/fixtures/rate-limit/codex-model-switch-offer.txt"
+            )),
+        ]
+        .map(|answer| (answer, false));
+        for (answer, always_ticked) in ticked.into_iter().chain(guarded) {
+            for (composer, recognised) in [
+                ("", false),
+                ("\n❯ \n", true),
+                ("\n› \n", true),
+                ("\n>\n────────\n", false),
+            ] {
                 for kind in ["claude", "codex", "grok", "antigravity"] {
                     let screen: &'static str = format!("⏺ {answer}\n{composer}").leak();
+                    let outcome = match dialog_or_menu_reason(screen, kind).as_deref() {
+                        _ if always_ticked || recognised => "ticked",
+                        None => "ticked",
+                        Some("menu") => "skipped (menu)",
+                        Some(_) => "skipped (dialog)",
+                    };
                     let mut rig = ParkedRig::new();
                     rig.config.accounts.get_mut("alpha").unwrap().kind = kind.into();
                     for _ in 0..3 {
                         assert_eq!(
                             rig.tick(AgentState::Idle, screen, 5),
-                            "ticked",
+                            outcome,
                             "{kind}: {screen}"
                         );
                     }
-                    assert_eq!(rig.fake.tick.prompt_calls, 3, "{kind}: {screen}");
+                    let sent = if outcome == "ticked" { 3 } else { 0 };
+                    assert_eq!(rig.fake.tick.prompt_calls, sent, "{kind}: {screen}");
                     assert!(rig.mail().is_empty(), "{kind}: {screen}");
                 }
             }
