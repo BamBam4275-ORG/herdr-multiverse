@@ -92,6 +92,8 @@ impl Interrupt {
 #[derive(Debug, Clone)]
 pub struct PreparedLaunch {
     pub project_root: PathBuf,
+    /// Configured project name, the `<name>` of its `[projects.<name>]`.
+    pub project: String,
     pub cwd: PathBuf,
     pub task_id: String,
     pub agent_name: String,
@@ -101,7 +103,8 @@ pub struct PreparedLaunch {
     pub seat: String,
     pub brief: String,
     pub native_args: Vec<String>,
-    /// Account environment; `dispatch` binds MULTIVERSE_TASK_ID to this task.
+    /// Account environment; `dispatch` binds MULTIVERSE_TASK_ID to this task
+    /// and MULTIVERSE_PROJECT to its project.
     pub environment: Vec<(String, String)>,
     pub clear_auth: Vec<String>,
     /// Trusted configuration command, including any leading env assignments.
@@ -4340,10 +4343,11 @@ fn prepare_lane(store: &mut impl DispatchStore) -> Result<PreparedLane, RunnerEr
     store.lane_prepared(&launch)?;
     launch
         .environment
-        .retain(|(key, _)| key != "MULTIVERSE_TASK_ID");
-    launch
-        .environment
-        .push(("MULTIVERSE_TASK_ID".into(), launch.task_id.clone()));
+        .retain(|(key, _)| key != "MULTIVERSE_TASK_ID" && key != "MULTIVERSE_PROJECT");
+    launch.environment.extend([
+        ("MULTIVERSE_TASK_ID".into(), launch.task_id.clone()),
+        ("MULTIVERSE_PROJECT".into(), launch.project.clone()),
+    ]);
     Ok(PreparedLane {
         launch,
         brief,
@@ -7930,6 +7934,7 @@ mod tests {
         let cwd = sandbox.0.join("writer's lane");
         let launch = PreparedLaunch {
             project_root: sandbox.0.clone(),
+            project: "sandbox".into(),
             cwd: cwd.clone(),
             task_id: "20261102-builder-abcdef".into(),
             agent_name: "example-builder".into(),
@@ -8282,6 +8287,46 @@ mod tests {
             task_env,
             vec![format!("MULTIVERSE_TASK_ID={}", task.launch.task_id)]
         );
+    }
+
+    /// `heavy run` reads this to apply the lane's own project policy from any
+    /// cwd. Revert note: dropping the export, or keeping an inherited value,
+    /// fails every route.
+    #[test]
+    fn dispatch_passes_its_own_project_to_the_pane_on_every_route() {
+        for command_route in [false, true] {
+            for new_workspace in [false, true] {
+                let (_sandbox, mut store, mut fake) = fixture();
+                store.launch.project = "example".into();
+                store
+                    .launch
+                    .environment
+                    .push(("MULTIVERSE_PROJECT".into(), "parent-project".into()));
+                if command_route {
+                    store.launch.command = Some("wrapper".into());
+                }
+                let (placement, group, action) = if new_workspace {
+                    // The in-process fake has no workspaces.
+                    fake.subprocess = true;
+                    let label = "example".into();
+                    (PanePlacement::NewWorkspace { label }, "workspace", "create")
+                } else {
+                    (PanePlacement::Beside("w52:p1".into()), "pane", "split")
+                };
+                reserve_dispatch_at(&mut store, &mut fake, &placement, FleetLock::Acquire).unwrap();
+                let created = &fake.called(group, action)[0].argv;
+                let exported: Vec<_> = created
+                    .windows(2)
+                    .filter(|pair| pair[0] == "--env" && pair[1].starts_with("MULTIVERSE_PROJECT="))
+                    .map(|pair| pair[1].as_str())
+                    .collect();
+                assert_eq!(
+                    exported,
+                    ["MULTIVERSE_PROJECT=example"],
+                    "command route {command_route}, new workspace {new_workspace}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -8968,6 +9013,7 @@ mod tests {
         let missing = sandbox.0.join("not-created-yet");
         let mut launch = PreparedLaunch {
             project_root: sandbox.0.clone(),
+            project: "sandbox".into(),
             cwd: missing.clone(),
             task_id: "20261122-builder-a8b112".into(),
             agent_name: "example-builder".into(),
@@ -11777,9 +11823,11 @@ mod tests {
                     .launch
                     .environment
                     .iter()
-                    .filter(|(key, _)| key != "MULTIVERSE_TASK_ID")
                     .cloned()
-                    .chain([("MULTIVERSE_TASK_ID".into(), task.launch.task_id.clone())])
+                    .chain([
+                        ("MULTIVERSE_TASK_ID".into(), task.launch.task_id.clone()),
+                        ("MULTIVERSE_PROJECT".into(), "sandbox".into()),
+                    ])
                     .collect::<Vec<_>>()
             );
             let profile: toml_edit::DocumentMut = task

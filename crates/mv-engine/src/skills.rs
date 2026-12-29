@@ -466,6 +466,10 @@ mod tests {
         assert!(body.contains("docker compose -p"));
         assert!(body.contains("docker rm -f"));
         assert!(body.contains("Never kill by image"));
+        assert!(body.contains(
+            "Do not connect to the shared build host unless this brief names the exact command\nto run there. Beyond what that exact command does itself, never delete or\noverwrite anything there, including your own leftovers. List leftover paths in\nresult.md; the Nexus removes them.\n"
+        ));
+        assert!(body.contains("only to Docker work local to your lane"));
     }
 
     #[test]
@@ -535,7 +539,17 @@ mod tests {
         assert!(body.contains("nohup"));
         assert!(body.contains("kill only your own tracked child or its own process"));
         assert!(body.contains("never by name, pattern or user"));
-        assert!(body.contains("docker run --rm --memory 4g --pids-limit 4096"));
+        assert!(body.contains(
+            r#"docker run --rm --user "$(id -u):$(id -g)" --memory 4g --pids-limit 4096"#
+        ));
+        assert!(body.contains("never bind-mount `target/`"));
         assert!(body.contains("Never name the host in the repo"));
+        assert!(body.contains(
+            "Do not connect to the shared build host unless this brief names the exact command\nto run there. Beyond what that exact command does itself, never delete or\noverwrite anything there, including your own leftovers. List leftover paths in\nresult.md; the Nexus removes them.\n"
+        ));
+        assert!(body.contains("only inside your own local lane"));
+        assert!(body.contains(
+            "beyond what the exact command named in the brief does\nitself, never delete or overwrite anything"
+        ));
     }
 }

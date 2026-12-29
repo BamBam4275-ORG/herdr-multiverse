@@ -1752,6 +1752,7 @@ default_wait = "30m"            # queue wait when --wait is not given
 | `remote_slots` | `0`..=`8` | `1` | Capacity of the `remote` pool, which exists only when `build_host` is set. `0` refuses remote runs (exit 3). A queued remote run or registered suite re-reads it on each admission poll, so a raised value applies to jobs already waiting. |
 | `per_project_held` | `0`..=`8` | `1` | Maximum held slots per configured project in each pool, plus any active grant. `0` prevents admission without a grant. |
 | `per_project_waiting` | `0`..=`8` | `1` | Waiting threshold per configured project in each pool, plus any active grant; a new request is refused once both the held and waiting thresholds are reached. |
+| `lane_remote` | `"allow"` or `"refuse"` | `"allow"` | Accident guard for dispatched lanes using remote `heavy run`. `allow` prints one stderr warning naming the task, once the config, argument and reachability checks have passed, and preserves stdout and exit status. `refuse` exits 1 before queueing, taking a ticket, probing, or starting SSH; config and argument errors keep their own exit codes. `[projects.<name>] lane_remote` overrides this default for that project's lanes, wherever their cwd is. Local runs and `heavy suite` are unchanged. |
 | `build_host` | SSH alias: letters, digits, `.`, `_`, `-`; not starting with `-` | unset | Enables the `remote` pool. A `user@host` or `host:port` form is a config error. |
 | `suite_state_dir` | absolute path without `..` | unset | Fixed fleet state directory required by `heavy suite`; must match ordinary fleet state when installing its rule. |
 | `host_lock` | absolute path | unset (off) | An extra lock file the `local` pool must also hold, so heavy runs from fleets with different state directories on the same host still take turns. |
@@ -1763,7 +1764,7 @@ default_wait = "30m"            # queue wait when --wait is not given
 
 A pool capacity or project cap outside `0`..=`8`, a relative `host_lock`, a
 malformed `build_host`, `default_wait`, `local_min_free`, `remote_max_runtime`,
-`remote_probe`, or `remote_max_load`, or a value of the wrong type is a load-time config error
+`remote_probe`, `remote_max_load`, or `lane_remote`, or a value of the wrong type is a load-time config error
 (exit code 3). An unknown key in `[heavy]` is a warning, like other unknown
 keys. With capacity N, the first N eligible waiters in FIFO order hold slots
 concurrently. A waiter whose project has reached its held cap keeps its
@@ -1783,6 +1784,47 @@ run removes `MULTIVERSE_HEAVY_HOST` from the child's environment. Only the
 `local` pool takes `host_lock`. Only the `local` pool honours
 `local_min_free`. Only the `remote` pool honours `remote_max_runtime`,
 `remote_probe` and `remote_max_load`.
+
+**Lane remote access.** A lane is identified by the presence of
+`MULTIVERSE_TASK_ID` or a cwd inside `.multiverse/worktrees/<task-id>`.
+The guard applies to `--pool remote` and to `--pool auto` when it resolves
+to remote. `--task` alone labels a ticket and does not identify a lane.
+An empty `MULTIVERSE_TASK_ID` still counts as a lane; messages then name the
+task from the cwd when they can.
+The fleet default is `allow`. A project may override it in fleet config:
+
+```toml
+[projects.example]
+path = "<<PLACEHOLDER: absolute project path>>"
+lane_remote = "allow"           # inherits [heavy] lane_remote when omitted
+```
+
+The override comes from the lane's own project, which dispatch exports as
+`MULTIVERSE_PROJECT`, not from its cwd. A lane launched by an older version
+has no such variable, so the project containing its cwd is used. When the
+variable names no configured project, or it is unset and the cwd is outside
+every project, the run is refused if `[heavy]` or any project says `refuse`.
+
+Both settings accept only `allow` and `refuse`; unknown values or wrong types
+are config errors (exit 3). An older binary only warns about the unknown
+`lane_remote` key and does not refuse, so upgrade every binary lanes use
+before relying on `refuse`. An operator may choose `refuse` to have lanes
+list remote checks as owed in result.md for the Nexus. Nexus commands outside
+a lane, the local pool, and the registered `heavy suite` broker keep their
+existing behavior.
+
+Every generated worker brief says to connect to the shared build host only
+when the brief names the exact command to run there. Beyond what that exact
+command does itself, a lane must never delete or overwrite anything there,
+including its own leftovers. It lists leftover
+paths in result.md for the Nexus to remove. Cleanup inside the local lane
+still applies. Authorized container commands use `--user` and a
+container-local `target/`, without a bind-mounted host `target/`.
+
+These prompt rules and the `heavy run` policy are an accident guard, not a
+security boundary. A lane running as the operator can bypass its own lane
+identity or invoke SSH directly. Host permissions and account isolation
+remain necessary for a security boundary.
 
 **Local free space.** When `local_min_free` is set, admission measures
 unprivileged free space (`statvfs` `f_bavail * f_frsize`) on the volume
@@ -2407,7 +2449,8 @@ which accounts a role's chain draws from, per project.
 | `MULTIVERSE_PROMPTS_DIR` | Override embedded `prompts/` | `mv-engine::prompts` |
 | `MULTIVERSE_TEMPLATES_DIR` | Override embedded `templates/` | `mv-engine::prompts` |
 | `MULTIVERSE_DIRECTIVES` | Override the fleet directives directory | `mv-engine::directives` |
-| `MULTIVERSE_TASK_ID` | Full task id a dispatched lane's own session is expected to export; read by `scratch`/`backlog` to find that task's pane/record; `pickers --answer` refuses when it is set | skill playbooks (the docker skill body, `mv-engine::skills`); `mv-engine::runner`'s `PreparedLaunch` does not set it in the launched process's environment — `dispatch --yes` and `start` do not export it today, so a lane must `export MULTIVERSE_TASK_ID` itself before relying on it |
+| `MULTIVERSE_TASK_ID` | Full task id a dispatched lane's own session is expected to export; read by `scratch`/`backlog` to find that task's pane/record; `pickers --answer` refuses when it is set | skill playbooks (the docker skill body, `mv-engine::skills`); `mv-engine::runner` exports it to every dispatched lane's pane |
+| `MULTIVERSE_PROJECT` | Configured project name of a dispatched lane, exported beside `MULTIVERSE_TASK_ID` | set by `mv-engine::runner`; `heavy run` reads it to apply that project's `lane_remote` |
 | `HERDR_BIN_PATH` | Override the `herdr` binary Multiverse shells out to | `mv-herdr`; tests and conformance against `fake-herdr` |
 | `MULTIVERSE_ANTIGRAVITY_USAGE` | Absolute path to Home's Antigravity usage file. Unset or empty keeps `<fleet state dir>/home/.multiverse/seat-usage/antigravity.json` | `mv-engine::usage::antigravity_usage_path`; `accounts usage` / board / dispatch selector |
 | `MULTIVERSE_GROK_USAGE` | Absolute path to Home's Grok usage file when the account does not set `usage_file`. Unset or empty keeps `<fleet state dir>/home/.multiverse/seat-usage/grok.json` | `mv-engine::usage::grok_usage_path`; `accounts` / `accounts usage` / board / `sweep` |
