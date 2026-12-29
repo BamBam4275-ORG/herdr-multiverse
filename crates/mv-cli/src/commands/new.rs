@@ -22,6 +22,7 @@ use clap::ArgMatches;
 
 use super::add::{canonicalize_project_path, register, require_configured_seat};
 use super::doctor::{project_path, resolve_config_path};
+use super::start::StartOneError;
 use super::{is_retired_role_key_error, MIGRATE_FIX_LINE};
 use crate::exit::Failure;
 
@@ -224,7 +225,12 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
 
     match super::start::start_one_by_path(name, &canonical, false, Some(config_path.as_path())) {
         Ok(message) => println!("{message}"),
-        Err(message) => {
+        // Only a project registered before this run can be blocked.
+        Err(StartOneError::Blocked(refusal)) => {
+            println!("note: {name} did not start: {refusal}");
+            return Err(Failure::Reported(crate::exit::NEEDS_CONFIG));
+        }
+        Err(StartOneError::Failed(message)) => {
             println!("note: {name} was created and registered, but did not start: {message}")
         }
     }
