@@ -6081,6 +6081,9 @@ fn drain_queue_checked_with_history_warnings(
         config_path: config_path.to_path_buf(),
         state_dir,
         started_this_drain: Vec::new(),
+        reserved_this_drain: HashSet::new(),
+        prompted_this_drain: Mutex::new(HashSet::new()),
+        round_workspace_panes: Vec::new(),
         round_listing: None,
         round_histories: None,
         history_warnings: BTreeSet::new(),
@@ -6551,11 +6554,29 @@ struct RealDrainHost {
     config: Config,
     config_path: PathBuf,
     state_dir: PathBuf,
-    /// Fleet tickets this drain already started (`task_id`, `project`).
-    /// Admission counts them even when a fresh Herdr listing has not
-    /// caught up yet — the live path's post-start grace window, held in
-    /// the drain itself.
+    /// Fleet tickets this drain already reserved (`task_id`, `project`),
+    /// less those whose agent never started. Admission counts them even
+    /// when a fresh Herdr listing has not caught up yet — the live path's
+    /// post-start grace window, held in the drain itself.
     started_this_drain: Vec<(String, String)>,
+    /// Task ids reserved in this drain that have not yet launched. A `-N`
+    /// sibling of one of these is not a failover: closing that pane would
+    /// drop a reservation this round still holds. Cleared at end of round
+    /// (every reservation has launched or been released) so a later-round
+    /// retry of a failed launch or prompt runs
+    /// [`RealDispatchStore::settle_retry_originals`], including
+    /// [`mv_state::tasks::adopt_failed_start`].
+    /// [`mv_engine::queue::DrainHost::release`] also removes a reservation
+    /// whose agent never started.
+    reserved_this_drain: HashSet<String>,
+    /// Successfully prompted tickets remain sibling starts across rounds of
+    /// this drain. A queued sibling must not close their workspace as a
+    /// retry. Failed launches and prompts still use the retry safety path.
+    prompted_this_drain: Mutex<HashSet<String>>,
+    /// Panes of the workspaces this round's reservations opened for
+    /// themselves ([`runner::ReservedDispatch::own_workspace_pane`]). Kept
+    /// when a stale pick lists again: those starts can still fail.
+    round_workspace_panes: Vec<String>,
     /// This round's [`live_agent_listing_fresh`] (no retry). Cleared at
     /// [`mv_engine::queue::DrainHost::begin_round`]. `None` before the
     /// first listing; `Some(Err)` is a failed listing that already ended
@@ -6609,7 +6630,7 @@ impl RealDrainHost {
         listing.as_ref().ok().and_then(checked_agent_statuses)
     }
 
-    /// Fleet occupancy plus workers this drain already started.
+    /// Fleet occupancy plus tickets this drain already reserved.
     fn occupancy_including_drain_starts(
         &mut self,
     ) -> Result<engine_dispatch::OccupiedList, mv_state::log::HistoryUnreadable> {
@@ -6630,8 +6651,26 @@ impl RealDrainHost {
         }
     }
 
+    /// A `-N` ticket whose original (or an earlier suffix) is reserved or
+    /// successfully prompted in this drain is a sibling start, not a
+    /// failover. Keep its pane for this ticket to open beside next round.
+    fn skip_retry_close_for_drain_original(&self, task_id: &str) -> bool {
+        let base = queued_retry_base(task_id);
+        base != task_id
+            && self
+                .reserved_this_drain
+                .iter()
+                .chain(
+                    self.prompted_this_drain
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .iter(),
+                )
+                .any(|id| queued_retry_base(id) == base)
+    }
+
     /// Why a fleet ticket must wait: the fleet is at `max_concurrent`,
-    /// counting workers started earlier in this drain.
+    /// counting tickets reserved earlier in this drain.
     fn fleet_full_reason(&mut self) -> Option<String> {
         let occupied = match self.occupancy_including_drain_starts() {
             Ok(occupied) => occupied,
@@ -6917,6 +6956,13 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
                 }
             }
         }
+        // A sibling of a reserved or successfully prompted original in
+        // this drain is not a failover. Mark it settled so admission keeps
+        // that pane. The workspace wait below defers it until the original
+        // finishes; failed launches and prompts still use the retry path.
+        if self.skip_retry_close_for_drain_original(&ticket.task_id) {
+            store.settled_redispatch = Some(ticket.task_id.clone());
+        }
         // `FleetLock::AlreadyHeld` skips admission; run it here, under the
         // drain's own `dispatch.lock`, re-counting as a live dispatch does.
         if let Err(error) = store.recheck_admission() {
@@ -6937,6 +6983,17 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
                 return StartOutcome::Skip(mv_engine::queue::PLACEMENT_UNKNOWN.to_string());
             }
         };
+        // A start that fails closes the workspace it opened, and every pane
+        // in it. Wait for the next round, when that start is settled. The
+        // drain never records this reason: the round holds a reservation.
+        if let runner::PanePlacement::Beside(pane) = &placement {
+            if self.round_workspace_panes.contains(pane) {
+                release_drain_trial(&mut store);
+                return StartOutcome::Skip(format!(
+                    "project {project_name}'s new workspace is still starting"
+                ));
+            }
+        }
         let mut herdr = runner::ProcessHerdr;
         match runner::reserve_dispatch_at(
             &mut store,
@@ -6944,11 +7001,20 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
             &placement,
             runner::FleetLock::AlreadyHeld,
         ) {
-            Ok(dispatch) => StartOutcome::Reserved(DrainPending {
-                store,
-                dispatch,
-                commits: request.commits,
-            }),
+            Ok(dispatch) => {
+                if ticket.pool == "fleet" {
+                    self.started_this_drain
+                        .push((ticket.task_id.clone(), ticket.project.clone()));
+                }
+                self.reserved_this_drain.insert(ticket.task_id.clone());
+                self.round_workspace_panes
+                    .extend(dispatch.own_workspace_pane().map(str::to_owned));
+                StartOutcome::Reserved(DrainPending {
+                    store,
+                    dispatch,
+                    commits: request.commits,
+                })
+            }
             Err(error) => match routing_log_names_task_checked(&project_root, &ticket.task_id) {
                 // Recorded failed-to-start: the id is spent, so is the ticket.
                 Some(true) => StartOutcome::Drop(format!(
@@ -6986,8 +7052,8 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
     }
 
     fn launch(
-        &mut self,
-        ticket: &mv_state::queue_store::Ticket,
+        &self,
+        _ticket: &mv_state::queue_store::Ticket,
         reserved: Self::Reserved,
     ) -> Result<Self::Started, String> {
         let DrainPending {
@@ -7003,10 +7069,6 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
             runner::FleetLock::Acquire,
         )
         .map_err(|error| format!("failed to start: {}", compact_reason(&error.to_string())))?;
-        if ticket.pool == "fleet" {
-            self.started_this_drain
-                .push((ticket.task_id.clone(), ticket.project.clone()));
-        }
         Ok(DrainPending {
             store,
             dispatch: started,
@@ -7014,7 +7076,7 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
         })
     }
 
-    fn finish(&mut self, pending: Self::Started) -> Result<String, String> {
+    fn finish(&self, pending: Self::Started) -> Result<String, String> {
         let DrainPending {
             mut store,
             dispatch: started,
@@ -7024,6 +7086,10 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
         let timing = runner::Timing::for_host();
         let dispatched = runner::prompt_dispatch(&mut store, &mut herdr, started, &timing)
             .map_err(|error| error.to_string())?;
+        self.prompted_this_drain
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(dispatched.launch.task_id.clone());
         // What a live dispatch records once its agent has started.
         record_drained_backlog_links(
             &store.project_root,
@@ -7050,6 +7116,17 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
             dispatched.launch.seat,
             dispatched.pane
         ))
+    }
+
+    fn release(&mut self, ticket: &mv_state::queue_store::Ticket) {
+        self.started_this_drain
+            .retain(|(id, _)| *id != ticket.task_id);
+        self.reserved_this_drain.remove(&ticket.task_id);
+    }
+
+    fn end_round(&mut self) {
+        self.round_workspace_panes.clear();
+        self.reserved_this_drain.clear();
     }
 }
 
@@ -10553,9 +10630,10 @@ fn run_lane_setup(command: &str, cwd: &Path, timeout: Duration) -> std::io::Resu
 /// arrived meanwhile ends the process as it would have without a handler.
 ///
 /// Holds are counted per process, because they overlap: `lane_setup` runs
-/// inside its dispatch's hold, and a council reserves several seats before it
-/// prompts the first. A signal stays pending for all of them, so each cleans
-/// up its own pane before the last one lets the process end.
+/// inside its dispatch's hold, a council reserves several seats before it
+/// prompts the first, and a queue drain starts several tickets at once. A
+/// signal stays pending for all of them, so each cleans up its own pane
+/// before the last one lets the process end.
 struct SignalHold {
     pending: Arc<AtomicUsize>,
 }
@@ -15009,6 +15087,9 @@ review_scope = "repo"
             config_path,
             state_dir,
             started_this_drain: Vec::new(),
+            reserved_this_drain: HashSet::new(),
+            prompted_this_drain: Mutex::new(HashSet::new()),
+            round_workspace_panes: Vec::new(),
             round_listing: None,
             round_histories: None,
             history_warnings: BTreeSet::new(),
@@ -15357,7 +15438,8 @@ review_scope = "repo"
                 true,
                 |warning| printed.push(warning.to_owned()),
             );
-            // All three tickets start in separate rounds that read damaged history.
+            // Every probe of all three tickets, and the round after them,
+            // reads the damaged history.
             assert_eq!(
                 lines
                     .iter()
@@ -15369,6 +15451,20 @@ review_scope = "repo"
             );
             assert!(store.snapshot().unwrap().waiting.is_empty());
             assert_eq!(printed, expected);
+            // Card 20261225-b-244a2f: one round reserved all three before
+            // any agent started. Revert to one ticket per round and the
+            // first `started` record precedes the later dispatches.
+            let log = std::fs::read(project.join(".multiverse/routing.log")).unwrap();
+            let events: Vec<String> = String::from_utf8_lossy(&log)
+                .lines()
+                .filter_map(|line| line.split('\t').find_map(|f| f.strip_prefix("event=")))
+                .filter(|event| matches!(*event, "dispatch" | "started"))
+                .map(str::to_owned)
+                .collect();
+            assert_eq!(
+                events,
+                ["dispatch", "dispatch", "dispatch", "started", "started", "started"]
+            );
 
             // A new drain must still warn, once, even for the same damage.
             enqueue_fleet_scout(store, "20261222-scout-dddddd", project, &host.config_path);
@@ -15488,6 +15584,9 @@ review_scope = "repo"
             config_path: config_path.clone(),
             state_dir: state_dir.clone(),
             started_this_drain: Vec::new(),
+            reserved_this_drain: HashSet::new(),
+            prompted_this_drain: Mutex::new(HashSet::new()),
+            round_workspace_panes: Vec::new(),
             round_listing: None,
             round_histories: None,
             history_warnings: BTreeSet::new(),
@@ -15594,6 +15693,9 @@ review_scope = "repo"
             config_path,
             state_dir,
             started_this_drain: Vec::new(),
+            reserved_this_drain: HashSet::new(),
+            prompted_this_drain: Mutex::new(HashSet::new()),
+            round_workspace_panes: Vec::new(),
             round_listing: None,
             round_histories: None,
             history_warnings: BTreeSet::new(),
@@ -20365,6 +20467,113 @@ review_scope = "repo"
         }
     }
 
+    /// Revert: leave `reserved_this_drain` populated across `end_round` (or
+    /// skip clearing it after a prompt-failed launch) and the
+    /// later-round `-N` ticket sets `settled_redispatch`, bypasses
+    /// `adopt_failed_start`, and starts beside the live original.
+    #[test]
+    fn a_later_round_queued_retry_adopts_a_live_failed_start_instead_of_starting() {
+        use mv_engine::queue::StartOutcome;
+        let dir = mv_core::test_support::private_tempdir();
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        git(&project, &["init", "-q", "-b", "main"]);
+        git(
+            &project,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t.invalid",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "init",
+            ],
+        );
+        write_failed_original(&project);
+        let calls = dir.path().join("calls");
+        let script = dir.path().join("herdr");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$1 $2\" in\n  \
+                 \"agent list\") printf '%s' '{{\"result\": {{\"agents\": \
+                 [{{\"pane_id\": \"w1:p1\", \"agent_status\": \"working\", \
+                 \"name\": \"a1\"}}]}}}}' ;;\n  \
+                 \"pane get\") printf '%s' '{{\"result\": {{\"pane\": \
+                 {{\"pane_id\": \"w1:p1\", \"label\": \"builder {ORIGINAL}\"}}}}}}' ;;\n  \
+                 *) printf '%s' '{{\"result\": {{}}}}' ;;\nesac\n",
+                calls.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let guard = StateDirEnvGuard::with_herdr(&script);
+        let state_dir = guard._dir.path().to_path_buf();
+        let cfg = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(cfg.path().join("account-a")).unwrap();
+        let config_path = write_grant_test_config(
+            cfg.path(),
+            10,
+            &format!(
+                "[projects.demo]\npath = '{}'\n[projects.demo.chains]\nscout = [\"seat-a\"]\n",
+                project.display(),
+            ),
+            "",
+        );
+        let config = load_config(Some(config_path.to_str().unwrap())).unwrap();
+        let store = mv_state::queue_store::QueueStore::new(&state_dir);
+        enqueue_fleet_scout(&store, RETRY, &project, &config_path);
+        let ticket = store.snapshot().unwrap().waiting.remove(0).ticket;
+        let mut host = RealDrainHost {
+            check_history: false,
+            config,
+            config_path,
+            state_dir,
+            started_this_drain: Vec::new(),
+            reserved_this_drain: HashSet::new(),
+            prompted_this_drain: Mutex::new(HashSet::new()),
+            round_workspace_panes: Vec::new(),
+            round_listing: None,
+            round_histories: None,
+            history_warnings: BTreeSet::new(),
+        };
+        host.reserved_this_drain.insert(ORIGINAL.to_string());
+        assert!(
+            host.skip_retry_close_for_drain_original(RETRY),
+            "same-round sibling must still skip close of a held reservation"
+        );
+
+        host.end_round();
+
+        assert!(
+            !host.skip_retry_close_for_drain_original(RETRY),
+            "later round must not treat a launched original as still reserved"
+        );
+        let reason = match host.start(&ticket) {
+            StartOutcome::Skip(reason) => reason,
+            StartOutcome::Drop(reason) => {
+                panic!("queued retry must stay queued after adopt, dropped: {reason}")
+            }
+            StartOutcome::Reserved(_) => {
+                panic!("queued retry started beside the live failed-to-start original")
+            }
+        };
+        assert!(
+            reason.contains("alive and on its brief") && reason.contains("adopted"),
+            "{reason}"
+        );
+        let log = log_text(&project);
+        assert!(!log.contains(RETRY), "{log}");
+        assert!(log.contains("\tevent=started\t"), "{log}");
+        let calls = std::fs::read_to_string(&calls).unwrap();
+        assert!(
+            !calls.contains("pane close") && !calls.contains("pane split"),
+            "{calls}"
+        );
+    }
+
     /// Revert: skip `close_dead_original` and the failed start's kept pane
     /// stays open beside the retry.
     #[test]
@@ -20809,7 +21018,7 @@ review_scope = "repo"
                      printf '%s' '{{\"ok\":true,\"result\":{{}}}}'\n\
                      ;;\n\
                    \"agent start\")\n\
-                     PANE=\"w1:p$((COUNT + 1))\"\n\
+                     PANE=$7\n\
                      printf '%s' \"$PANE\" > \"$AGENTS_DIR/$3.pane\"\n\
                      printf '{{\"ok\":true,\"result\":{{\"pane_id\":\"%s\",\"agent_status\":\"idle\"}}}}' \"$PANE\"\n\
                      ;;\n\
@@ -21808,6 +22017,9 @@ review_scope = "repo"
             config_path,
             state_dir: state.path().to_path_buf(),
             started_this_drain: vec![],
+            reserved_this_drain: HashSet::new(),
+            prompted_this_drain: Mutex::new(HashSet::new()),
+            round_workspace_panes: vec![],
             round_listing: None,
             round_histories: None,
             history_warnings: BTreeSet::new(),
