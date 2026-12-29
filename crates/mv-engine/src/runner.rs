@@ -11081,6 +11081,12 @@ mod tests {
                 profile["permissions"]["fleet"]["filesystem"][state.to_str().unwrap()].as_str(),
                 Some("read")
             );
+            // `writer's lane` cannot sit in a deny glob, so the profile lists
+            // the lane's existing siblings, the original binary included.
+            assert_eq!(
+                profile["permissions"]["fleet"]["filesystem"][binary.to_str().unwrap()].as_str(),
+                Some("deny")
+            );
             let splits = fake.called("pane", "split");
             assert!(splits[0].argv.contains(&binding));
             assert!(!splits[0]
@@ -11093,7 +11099,22 @@ mod tests {
                         .unwrap();
                 let script = fs::read_to_string(task_dir(&task.launch).join("launch.sh")).unwrap();
                 assert_eq!(script, guarded_launch_script(&task.launch, &line));
-                assert!(!script.contains(binary.to_str().unwrap()));
+                // Only that deny may name the binary: the same script without
+                // the profile argument never does, and nothing binds it.
+                let other_args: Vec<String> = task
+                    .launch
+                    .native_args
+                    .iter()
+                    .filter(|arg| !arg.starts_with("permissions.fleet.filesystem="))
+                    .cloned()
+                    .collect();
+                let other_line =
+                    command_launch_line(&task.launch.cwd, "wrapper", &other_args).unwrap();
+                assert!(!guarded_launch_script(&task.launch, &other_line)
+                    .contains(binary.to_str().unwrap()));
+                assert!(!script.split("HERDR_BIN_PATH=").skip(1).any(|value| value
+                    .trim_start_matches(['\'', '"'])
+                    .starts_with(binary.to_str().unwrap())));
             }
             // Restore the wrapper even when pane/user startup inherited
             // the original path. No fake or real Herdr is executed here.
