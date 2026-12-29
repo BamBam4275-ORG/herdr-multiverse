@@ -209,10 +209,17 @@ Reload with `herdr server reload-config` after pasting.
 `multiverse-pickers` ("Multiverse: Open pickers") focuses a pickers pane
 already open in the current workspace, or elsewhere in this session, and
 opens the `pickers` pane if none is open. A new pane prints `pickers` once,
-offers a numbered focus prompt on a tty (`Select 1-9, or q to quit`), and
-then leaves an interactive shell, even if the report fails. `--focus N` or
+adds `pickers --decisions` and a prompt on a tty, and then leaves an
+interactive shell, even if a report fails. At the prompt, `1`-`9` focuses
+that picker and `d1`-`d9` answers that decision. `--focus N` or
 `--focus PANE` (from that prompt, or from `multiverse pickers --focus`)
 runs `herdr agent focus` on the chosen agent pane and never types into it.
+Answering runs `pickers --answer CARD`: it shows the card, takes an option
+number or one line of text, and records it on the card once you confirm.
+It refuses in a pane where Herdr lists an agent and in a dispatched lane. That
+and the confirmation stop accidents, not a program acting as you.
+The hub's own session passes the answer on; until then, including while the
+hub is down, the list shows it as `waiting`.
 It never closes or kills a pane. Bind it the same way as the dashboard
 action:
 
@@ -241,7 +248,8 @@ snapshot at invocation time. Read stdout/stderr for either action with
 
 The report actions (`doctor`, `check`, `accounts`, `tasks`, `board`,
 `workers`, `inspect-task`, `reclaim-preview`, `pickers`) and dashboard
-set `MULTIVERSE_READ_ONLY=1`. Once built, reports
+set `MULTIVERSE_READ_ONLY=1`; only answering a decision in the pickers pane
+runs without it. Once built, reports
 should not persist fleet/project changes. A linked checkout's first action
 can still bootstrap a missing binary; Herdr also records command logs.
 `start` deliberately clears the read-only marker: it opens project

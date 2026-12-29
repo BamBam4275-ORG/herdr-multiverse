@@ -784,9 +784,10 @@ fn mark_asked(args: &ArgMatches) -> Result<(), Failure> {
 }
 
 /// `answer`'s target is a human's reply to a backlog `ask`, recorded the
-/// way `has_human_annotation` recognizes one (`by == "human"`) — there is
-/// no dedicated `mv_state::backlog::answer` function, so this is an
+/// way `has_human_annotation` recognizes one (`by == "human"`): an
 /// annotation under that fixed `by`, not the calling project's own name.
+/// `mv_state::backlog::answer` is the stricter write behind
+/// `pickers --answer`; this one still takes a second, different note.
 fn answer(args: &ArgMatches) -> Result<(), Failure> {
     let token = args.get_one::<String>("item").expect("required");
     let note = args.get_one::<String>("note").expect("required");

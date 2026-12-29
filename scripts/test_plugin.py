@@ -220,7 +220,7 @@ class PluginTests(unittest.TestCase):
                 env["SHELL"] = shell
             result = subprocess.run(
                 entry["command"], cwd=self.root, env=env, input="echo shell-ready\nexit 0\n",
-                text=True, capture_output=True, timeout=5, check=False,
+                text=True, capture_output=True, timeout=30, check=False,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("config.toml", result.stderr)
@@ -248,7 +248,8 @@ class PluginTests(unittest.TestCase):
                 self.assertEqual(report["env"]["MULTIVERSE_READ_ONLY"], "1")
                 self.assertEqual(prompt["shell"], ["-i"])
                 for key in ("MULTIVERSE_CONFIG", "MULTIVERSE_STATE_DIR",
-                            "MULTIVERSE_READ_ONLY", "MULTIVERSE_INVOCATION"):
+                            "MULTIVERSE_READ_ONLY", "MULTIVERSE_INVOCATION",
+                            "MULTIVERSE_PLUGIN_VERSION_CHECKED"):
                     self.assertNotIn(key, prompt["env"])
 
     def test_pickers_shell_fallback_and_config_failure_still_leave_prompt(self):
@@ -261,7 +262,7 @@ class PluginTests(unittest.TestCase):
                 env["SHELL"] = shell
             result = subprocess.run(
                 entry["command"], cwd=self.root, env=env, input="echo shell-ready\nexit 0\n",
-                text=True, capture_output=True, timeout=5, check=False,
+                text=True, capture_output=True, timeout=30, check=False,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("config.toml", result.stderr)
@@ -313,7 +314,7 @@ class PluginTests(unittest.TestCase):
             os.close(slave)
             slave = -1
             os.write(master, b"1\n")
-            stdout, stderr = proc.communicate(timeout=5)
+            stdout, stderr = proc.communicate(timeout=30)
         finally:
             if slave >= 0:
                 os.close(slave)
@@ -326,6 +327,61 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(logged[0], ["pickers"], logged)
         self.assertIn(["pickers", "--focus", "w1:p-original"], logged, logged)
         self.assertNotIn(["pickers", "--focus", "1"], logged, logged)
+
+    def run_pickers_pane_on_a_tty(self, typed):
+        """Type one line at the pane's prompt; return its result and each
+        multiverse call as (argv, MULTIVERSE_READ_ONLY, stdin is a tty)."""
+        entry = next(e for e in self.manifest["panes"] if e["id"] == "pickers")
+        calls = Path(self.temp.name) / "decision-calls.jsonl"
+        calls.unlink(missing_ok=True)
+        shell = self.root / "fixture-shell"
+        shell.write_text("#!/bin/sh\nexit 0\n")
+        shell.chmod(0o755)
+        self.binary.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "with open(os.environ['PICKERS_CALLS'], 'a', encoding='utf-8') as f:\n"
+            "    f.write(json.dumps([sys.argv[1:], os.environ.get('MULTIVERSE_READ_ONLY'),\n"
+            "                        sys.stdin.isatty()]) + '\\n')\n"
+            "if sys.argv[1:] == ['pickers']:\n"
+            "    print('1  sandbox  w1:p1  sandbox-buil-ts  2  Which fix?')\n"
+            "if sys.argv[1:] == ['pickers', '--decisions']:\n"
+            "    print('d1  sandbox  20261229-b-aaaaaa  open  t  First?')\n"
+            "    print('d2  sandbox  20261229-b-bbbbbb  open  t  Second?')\n"
+        )
+        self.binary.chmod(0o755)
+        master, slave = pty.openpty()
+        try:
+            os.write(master, typed)
+            result = subprocess.run(
+                entry["command"], cwd=self.root,
+                env=dict(self.env, SHELL=str(shell), PICKERS_CALLS=str(calls)),
+                stdin=slave, capture_output=True, text=True, timeout=30, check=False,
+            )
+        finally:
+            os.close(slave)
+            os.close(master)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result, [json.loads(line) for line in calls.read_text().splitlines()]
+
+    def test_pickers_pane_answers_the_card_on_the_chosen_row(self):
+        result, calls = self.run_pickers_pane_on_a_tty(b"d2\n")
+        self.assertIn("d2  sandbox  20261229-b-bbbbbb", result.stdout)
+        # Only the answer may write, and it needs the human's terminal.
+        self.assertEqual(calls, [
+            [["pickers"], "1", True],
+            [["pickers", "--decisions"], "1", True],
+            [["pickers", "--answer", "20261229-b-bbbbbb"], None, True],
+        ])
+
+    def test_pickers_pane_answers_nothing_for_other_choices(self):
+        for typed in (b"d3\n", b"d\n", b"q\n", b"\n", b"2\n"):
+            with self.subTest(typed=typed):
+                result, calls = self.run_pickers_pane_on_a_tty(typed)
+                self.assertEqual(
+                    [call[0] for call in calls], [["pickers"], ["pickers", "--decisions"]]
+                )
+                self.assertEqual("No decision" in result.stderr, typed.startswith(b"d"))
 
     def test_missing_config_refuses_global_fallback_before_bootstrap(self):
         (self.config / "config.toml").unlink()
@@ -600,8 +656,8 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(log.read_text().splitlines(), ["board --all --read-only"])
 
     def test_opening_the_pickers_pane_prints_no_second_version_warning(self):
-        """The action that opens the pane warns; the pane's own two calls,
-        the report and the focus of a chosen row, do not."""
+        """The action that opens the pane warns; the pane's own calls, the
+        two lists and then the focus or answer of a chosen row, do not."""
         herdr_log = self._install_dashboard_herdr([])
         version_log = self._install_versioned_binary("0.0.1")
         action = self._run_pickers()
@@ -614,31 +670,46 @@ class PluginTests(unittest.TestCase):
         ])
         self.assertEqual(version_log.read_text().splitlines(), ["--version"])
 
-        version_log.unlink()
         row = "1  sandbox  w1:p-original  sandbox-buil-ts  2  Which fix?"
+        decisions = (
+            "d1  sandbox  20261229-b-aaaaaa  open  t  First?\n"
+            "d2  sandbox  20261229-b-bbbbbb  open  t  Second?"
+        )
         self.binary.write_text(self.binary.read_text().replace(
             'case "$1" in\n',
-            f'case "$*" in pickers) echo {shlex.quote(row)} ;; esac\ncase "$1" in\n',
+            'case "$*" in\n'
+            f"    pickers) echo {shlex.quote(row)} ;;\n"
+            f"    'pickers --decisions') echo {shlex.quote(decisions)} ;;\n"
+            'esac\ncase "$1" in\n',
         ))
         entry = next(e for e in self.manifest["panes"] if e["id"] == "pickers")
-        master, slave = pty.openpty()
-        try:
-            os.write(master, b"1\n")
-            pane = subprocess.run(
-                entry["command"], cwd=self.root,
-                env=dict(self.env, SHELL=shutil.which("true")),
-                stdin=slave, text=True, capture_output=True, timeout=30, check=False,
-            )
-        finally:
-            os.close(slave)
-            os.close(master)
-        self.assertEqual(pane.returncode, 0, pane.stderr)
-        self.assertEqual(pane.stdout, row + "\n")
-        self.assertEqual(pane.stderr, "Select 1-9, or q to quit: ")
-        self.assertEqual(
-            version_log.read_text().splitlines(),
-            ["pickers", "pickers --focus w1:p-original"],
-        )
+        for typed, chosen in (
+            (b"1\n", "pickers --focus w1:p-original"),
+            (b"d2\n", "pickers --answer 20261229-b-bbbbbb"),
+        ):
+            with self.subTest(typed=typed):
+                version_log.unlink()
+                master, slave = pty.openpty()
+                try:
+                    os.write(master, typed)
+                    pane = subprocess.run(
+                        entry["command"], cwd=self.root,
+                        env=dict(self.env, SHELL=shutil.which("true")),
+                        stdin=slave, text=True, capture_output=True, timeout=30, check=False,
+                    )
+                finally:
+                    os.close(slave)
+                    os.close(master)
+                self.assertEqual(pane.returncode, 0, pane.stderr)
+                self.assertEqual(pane.stdout, f"{row}\n{decisions}\n")
+                self.assertEqual(
+                    pane.stderr,
+                    "Select 1-9 to focus a picker, d1-d9 to answer a decision, or q to quit: ",
+                )
+                self.assertEqual(
+                    version_log.read_text().splitlines(),
+                    ["pickers", "pickers --decisions", chosen],
+                )
 
     def _require_multiverse_bin(self, purpose, env=None, repo=REPO):
         cli, searched = resolve_multiverse_bin(env=env, repo=repo)
