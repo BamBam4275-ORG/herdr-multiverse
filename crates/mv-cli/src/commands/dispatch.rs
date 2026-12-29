@@ -6091,6 +6091,7 @@ fn drain_queue_checked_with_history_warnings(
         round_listing: None,
         round_histories: None,
         history_warnings: BTreeSet::new(),
+        prepared: Mutex::new(None),
     };
     let result = mv_engine::queue::drain(&store, settings, &mut host);
     // Keep damaged-history warnings visible even when the drain later fails.
@@ -6382,14 +6383,14 @@ const LANE_STATE_MARKER_BYTES: &[u8] = b"# Multiverse's own artifacts. Not the p
 # committed is one that vanishes with the checkout.\n\
 !roster.toml\n";
 
-/// What [`discard_unrecorded_leftovers`] does with a lane when Herdr cannot
-/// say whether a pane is inside it.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Where [`discard_unrecorded_leftovers`] learns whether a pane is inside
+/// the lane. It keeps a lane whose panes could not be listed.
 enum PaneListing {
-    /// Keep the lane.
+    /// Ask Herdr, once a lane is there to ask about.
     Required,
-    /// Remove it: the caller knows that no pane was ever opened for it.
-    BestEffort,
+    /// The caller asked before it took the project lock, which must not be
+    /// held across a Herdr call.
+    Listed(Result<Vec<HerdrRecord>, String>),
 }
 
 /// Remove what an unrecorded start of a drained ticket left under the
@@ -6456,12 +6457,13 @@ fn discard_unrecorded_leftovers(
         if lane_has_uncommitted_changes(&lane, scaffold)? {
             return Err(format!("lane {task_id} has uncommitted changes"));
         }
-        let listed = match herdr_records(argv::pane_list(None), HerdrListing::Panes) {
-            Err(_) if panes == PaneListing::BestEffort => Vec::new(),
-            listed => listed.map_err(|reason| {
-                format!("herdr could not list panes to check lane {task_id}: {reason}")
-            })?,
-        };
+        let listed = match panes {
+            PaneListing::Required => herdr_records(argv::pane_list(None), HerdrListing::Panes),
+            PaneListing::Listed(listed) => listed,
+        }
+        .map_err(|reason| {
+            format!("herdr could not list panes to check lane {task_id}: {reason}")
+        })?;
         if listed.iter().any(|pane| cwd_inside(pane, &lane)) {
             return Err(format!("a live pane is inside lane {task_id}"));
         }
@@ -6591,7 +6593,36 @@ struct RealDrainHost {
     round_histories: Option<Result<FleetHistories, mv_state::log::HistoryUnreadable>>,
     /// Distinct damaged-history warnings across every ticket and round of this drain.
     history_warnings: BTreeSet<String>,
+    /// What [`mv_engine::queue::DrainHost::prepare`] made and no start has
+    /// used yet. A `Mutex` only because a host is shared between threads
+    /// while it launches agents, and a store cannot be.
+    prepared: Mutex<Option<PreparedStart>>,
 }
+
+/// A ticket planned for one seat, before that seat is reserved.
+struct DrainAttempt {
+    store: RealDispatchStore,
+    commits: Vec<String>,
+    /// The lane prepared for it without `dispatch.lock`. `None` for a ticket
+    /// that needs none of its own, and where preparing it was pointless
+    /// because admission is about to refuse the ticket.
+    lane: Option<runner::TentativeLane>,
+}
+
+/// A [`DrainAttempt`] made ahead of the drain's locks, or why it failed.
+struct PreparedStart {
+    task_id: String,
+    attempt: Result<DrainAttempt, String>,
+}
+
+/// Why [`RealDrainHost::admit`] reserved no seat.
+enum NotReserved {
+    Skip(String),
+    Drop(String),
+}
+
+/// An id the routing log may already hold must not have anything removed.
+const UNPROVEN_UNRECORDED: &str = "routing log could not be read to prove the task unrecorded";
 
 /// A drained ticket whose seat is reserved: `D` is the dispatch waiting for
 /// its agent ([`runner::ReservedDispatch`]), then for its prompt
@@ -6780,6 +6811,250 @@ impl RealDrainHost {
         }
         Ok((brief, request, resolved))
     }
+
+    /// A writer without `--into` gets a worktree of its own (card
+    /// `20261225-b-fcf91a`). A reader only gets a task directory.
+    fn needs_lane(&self, ticket: &mv_state::queue_store::Ticket) -> bool {
+        ticket.into.is_none()
+            && Role::from_any_config_key(&ticket.role).is_ok_and(|role| {
+                self.config
+                    .roles
+                    .get(&role)
+                    .is_some_and(|settings| settings.write_scope != "none")
+            })
+    }
+
+    /// [`Self::plan`] `ticket` and build the store that starts it.
+    fn attempt(&self, ticket: &mv_state::queue_store::Ticket) -> Result<DrainAttempt, String> {
+        let (brief, request, resolved) = self.plan(ticket, false)?;
+        let mut store = RealDispatchStore::new(resolved, &request);
+        if store.task_id != ticket.task_id {
+            // The re-plan claimed any half-open trial under the id it
+            // derived itself, which this start no longer uses.
+            release_drain_trial(&mut store);
+        }
+        store.task_id = ticket.task_id.clone();
+        store.task_id_base = ticket.task_id.clone();
+        store.queued_task = Some(ticket.task_id.clone());
+        store.frozen_brief = Some(brief);
+        // A sibling of a reserved or successfully prompted original in
+        // this drain is not a failover. Mark it settled so admission keeps
+        // that pane. The workspace wait in `admit` defers it until the
+        // original finishes; failed launches and prompts still use the
+        // retry path.
+        if self.skip_retry_close_for_drain_original(&ticket.task_id) {
+            store.settled_redispatch = Some(ticket.task_id.clone());
+        }
+        Ok(DrainAttempt {
+            store,
+            commits: request.commits,
+            lane: None,
+        })
+    }
+
+    /// [`Self::attempt`] with its lane prepared. Call it with neither drain
+    /// lock held.
+    fn attempt_with_lane(
+        &self,
+        ticket: &mv_state::queue_store::Ticket,
+    ) -> Result<DrainAttempt, String> {
+        let mut attempt = self.attempt(ticket)?;
+        match self.tentative_lane(ticket, &mut attempt.store) {
+            Ok(lane) => {
+                attempt.lane = lane;
+                Ok(attempt)
+            }
+            Err(reason) => {
+                release_drain_trial(&mut attempt.store);
+                Err(reason)
+            }
+        }
+    }
+
+    /// `None` when admission will refuse the ticket for a reason it reports
+    /// itself.
+    fn tentative_lane(
+        &self,
+        ticket: &mv_state::queue_store::Ticket,
+        store: &mut RealDispatchStore,
+    ) -> Result<Option<runner::TentativeLane>, String> {
+        match routing_log_names_task_checked(&store.project_root, &ticket.task_id) {
+            Some(false) => {}
+            Some(true) => return Ok(None),
+            None => return Err(UNPROVEN_UNRECORDED.to_string()),
+        }
+        if !store.task_id_unused(&ticket.task_id) {
+            self.clear_crashed_lane(ticket, store)?;
+        }
+        runner::prepare_tentative_lane(store)
+            .transpose()
+            .map_err(|error| format!("could not start: {}", compact_reason(&error.to_string())))
+    }
+
+    /// Remove what an earlier, unrecorded start of a writer's `ticket` left
+    /// under its id, or `collision_rebind` refuses the ticket on every drain.
+    ///
+    /// Under the project lock, where every lane is created, and only while
+    /// the ticket is still queued: once it is cancelled its id is free, and
+    /// a live dispatch may be preparing its own lane under it.
+    fn clear_crashed_lane(
+        &self,
+        ticket: &mv_state::queue_store::Ticket,
+        store: &mut RealDispatchStore,
+    ) -> Result<(), String> {
+        let kept = |reason: String| format!("leftovers of an earlier start: {reason}");
+        let panes = PaneListing::Listed(herdr_records(argv::pane_list(None), HerdrListing::Panes));
+        let _project = store
+            .lock_project()
+            .map_err(|error| kept(compact_reason(&error.to_string())))?;
+        let queued = mv_state::queue_store::QueueStore::new(&self.state_dir)
+            .snapshot()
+            .map_err(|error| kept(format!("dispatch queue: {error}")))?
+            .waiting
+            .iter()
+            .any(|entry| entry.ticket == *ticket);
+        if !queued {
+            return Err("the ticket is no longer queued".to_string());
+        }
+        discard_unrecorded_leftovers(
+            &self.state_dir,
+            &store.project_root,
+            &ticket.task_id,
+            None,
+            &store.crashed_start_scaffold(),
+            panes,
+        )
+        .map_err(kept)
+    }
+
+    /// [`Self::attempt`] for a reader or an `--into` ticket, under the
+    /// drain's locks: it creates no lane.
+    fn attempt_without_lane(
+        &self,
+        ticket: &mv_state::queue_store::Ticket,
+    ) -> Result<DrainAttempt, String> {
+        let mut attempt = self.attempt(ticket)?;
+        let store = &attempt.store;
+        // The id is this ticket's own. Whatever an earlier, unrecorded start
+        // of it left behind is not another task's collision; clear it, or
+        // `collision_rebind` refuses the ticket on every drain.
+        let cleared = match routing_log_names_task_checked(&store.project_root, &ticket.task_id) {
+            Some(true) => Ok(()),
+            None => Err(UNPROVEN_UNRECORDED.to_string()),
+            Some(false) => discard_unrecorded_leftovers(
+                &self.state_dir,
+                &store.project_root,
+                &ticket.task_id,
+                store.into.as_deref(),
+                &store.crashed_start_scaffold(),
+                PaneListing::Required,
+            )
+            .map_err(|reason| format!("leftovers of an earlier start: {reason}")),
+        };
+        if let Err(reason) = cleared {
+            release_drain_trial(&mut attempt.store);
+            return Err(reason);
+        }
+        Ok(attempt)
+    }
+
+    fn prepared_slot(&mut self) -> &mut Option<PreparedStart> {
+        self.prepared
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Recount admission for `attempt` and reserve its seat, under the
+    /// drain's locks. A lane prepared for it is left for
+    /// [`mv_engine::queue::DrainHost::discard_prepared`] when that fails.
+    fn admit(
+        &self,
+        ticket: &mv_state::queue_store::Ticket,
+        attempt: &mut DrainAttempt,
+        needs_lane: bool,
+    ) -> Result<runner::ReservedDispatch, NotReserved> {
+        let store = &mut attempt.store;
+        // `FleetLock::AlreadyHeld` skips admission; run it here, under the
+        // drain's own `dispatch.lock`, re-counting as a live dispatch does.
+        store
+            .recheck_admission()
+            .map_err(|error| NotReserved::Skip(compact_reason(&error.to_string())))?;
+        let admission = store.admission_listing.take();
+        let placement =
+            drain_pane_placement(&store.project_name, &store.project_root, admission.as_ref())
+                .map_err(|reason| {
+                    eprintln!(
+                        "warning: placement for {} unknown: {}",
+                        ticket.task_id,
+                        compact_reason(&reason)
+                    );
+                    NotReserved::Skip(mv_engine::queue::PLACEMENT_UNKNOWN.to_string())
+                })?;
+        // A start that fails closes the workspace it opened, and every pane
+        // in it. Wait for the next round, when that start is settled. The
+        // drain never records this reason: the round holds a reservation.
+        if let runner::PanePlacement::Beside(pane) = &placement {
+            if self.round_workspace_panes.contains(pane) {
+                return Err(NotReserved::Skip(format!(
+                    "project {}'s new workspace is still starting",
+                    store.project_name
+                )));
+            }
+        }
+        let mut herdr = runner::ProcessHerdr;
+        let reserved = match &mut attempt.lane {
+            Some(lane) => runner::reserve_tentative_at(store, &mut herdr, &placement, lane),
+            // What kept the lane from being prepared is gone again. The next
+            // drain prepares it; `dispatch.lock` is held now.
+            None if needs_lane => {
+                return Err(NotReserved::Skip(
+                    "could not start: its lane was not prepared".to_string(),
+                ));
+            }
+            None => runner::reserve_dispatch_at(
+                store,
+                &mut herdr,
+                &placement,
+                runner::FleetLock::AlreadyHeld,
+            ),
+        };
+        let error = match reserved {
+            Ok(dispatch) => return Ok(dispatch),
+            Err(error) => compact_reason(&error.to_string()),
+        };
+        // The runner has already given back a trial of its own failed start.
+        store.trial = None;
+        Err(
+            match routing_log_names_task_checked(&store.project_root, &ticket.task_id) {
+                // Recorded failed-to-start: the id is spent, so is the ticket.
+                Some(true) => NotReserved::Drop(format!("failed to start: {error}")),
+                None => {
+                    NotReserved::Skip(format!("could not start: {error}; {UNPROVEN_UNRECORDED}"))
+                }
+                // Nothing recorded: what this attempt created under the
+                // ticket's id goes, so the next drain starts it under that
+                // id. A prepared lane goes once the locks are released.
+                Some(false) => {
+                    if !needs_lane {
+                        if let Err(cleanup) = discard_unrecorded_leftovers(
+                            &self.state_dir,
+                            &store.project_root,
+                            &ticket.task_id,
+                            store.into.as_deref(),
+                            &store.unrecorded_scaffold,
+                            PaneListing::Required,
+                        ) {
+                            eprintln!(
+                                "warning: dispatch queue: {} left leftovers: {cleanup}",
+                                ticket.task_id
+                            );
+                        }
+                    }
+                    NotReserved::Skip(format!("could not start: {error}"))
+                }
+            },
+        )
+    }
 }
 
 impl mv_engine::queue::DrainHost for RealDrainHost {
@@ -6899,6 +7174,32 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
         self.fleet_full_reason().is_some()
     }
 
+    fn needs_prepare(&self, ticket: &mv_state::queue_store::Ticket) -> bool {
+        self.needs_lane(ticket)
+    }
+
+    fn prepare(&mut self, ticket: &mv_state::queue_store::Ticket) {
+        let attempt = self.attempt_with_lane(ticket);
+        *self.prepared_slot() = Some(PreparedStart {
+            task_id: ticket.task_id.clone(),
+            attempt,
+        });
+    }
+
+    fn discard_prepared(&mut self) {
+        let Some(PreparedStart {
+            attempt: Ok(mut attempt),
+            ..
+        }) = self.prepared_slot().take()
+        else {
+            return;
+        };
+        release_drain_trial(&mut attempt.store);
+        if let Some(lane) = attempt.lane {
+            lane.discard(&mut attempt.store);
+        }
+    }
+
     fn start(
         &mut self,
         ticket: &mv_state::queue_store::Ticket,
@@ -6918,93 +7219,23 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
                 return StartOutcome::Skip(reason);
             }
         }
-        let (brief, request, resolved) = match self.plan(ticket, false) {
-            Ok(planned) => planned,
-            Err(reason) => return StartOutcome::Skip(reason),
-        };
-        let project_name = resolved.project_name.clone();
-        let project_root = resolved.project_root.clone();
-        let into = request.into.clone();
-        let mut store = RealDispatchStore::new(resolved, &request);
-        if store.task_id != ticket.task_id {
-            // The re-plan claimed any half-open trial under the id it
-            // derived itself, which this start no longer uses.
-            release_drain_trial(&mut store);
-        }
-        store.task_id = ticket.task_id.clone();
-        store.task_id_base = ticket.task_id.clone();
-        store.queued_task = Some(ticket.task_id.clone());
-        store.frozen_brief = Some(brief);
-        // The id is this ticket's own. Whatever an earlier, unrecorded start
-        // of it left behind is not another task's collision; clear it, or
-        // `collision_rebind` refuses the ticket on every drain.
-        match routing_log_names_task_checked(&project_root, &ticket.task_id) {
-            Some(true) => {}
-            None => {
-                release_drain_trial(&mut store);
-                return StartOutcome::Skip(
-                    "routing log could not be read to prove the task unrecorded".to_string(),
-                );
-            }
-            Some(false) => {
-                if let Err(reason) = discard_unrecorded_leftovers(
-                    &self.state_dir,
-                    &project_root,
-                    &ticket.task_id,
-                    into.as_deref(),
-                    &store.crashed_start_scaffold(),
-                    PaneListing::Required,
-                ) {
-                    release_drain_trial(&mut store);
-                    return StartOutcome::Skip(format!("leftovers of an earlier start: {reason}"));
+        let needs_lane = self.needs_lane(ticket);
+        let attempt = if needs_lane {
+            match self.prepared_slot().take() {
+                Some(prepared) if prepared.task_id == ticket.task_id => prepared.attempt,
+                other => {
+                    *self.prepared_slot() = other;
+                    Err("could not start: its lane was not prepared".to_string())
                 }
             }
-        }
-        // A sibling of a reserved or successfully prompted original in
-        // this drain is not a failover. Mark it settled so admission keeps
-        // that pane. The workspace wait below defers it until the original
-        // finishes; failed launches and prompts still use the retry path.
-        if self.skip_retry_close_for_drain_original(&ticket.task_id) {
-            store.settled_redispatch = Some(ticket.task_id.clone());
-        }
-        // `FleetLock::AlreadyHeld` skips admission; run it here, under the
-        // drain's own `dispatch.lock`, re-counting as a live dispatch does.
-        if let Err(error) = store.recheck_admission() {
-            release_drain_trial(&mut store);
-            return StartOutcome::Skip(compact_reason(&error.to_string()));
-        }
-        let admission = store.admission_listing.take();
-        let placement = match drain_pane_placement(&project_name, &project_root, admission.as_ref())
-        {
-            Ok(placement) => placement,
-            Err(reason) => {
-                release_drain_trial(&mut store);
-                eprintln!(
-                    "warning: placement for {} unknown: {}",
-                    ticket.task_id,
-                    compact_reason(&reason)
-                );
-                return StartOutcome::Skip(mv_engine::queue::PLACEMENT_UNKNOWN.to_string());
-            }
+        } else {
+            self.attempt_without_lane(ticket)
         };
-        // A start that fails closes the workspace it opened, and every pane
-        // in it. Wait for the next round, when that start is settled. The
-        // drain never records this reason: the round holds a reservation.
-        if let runner::PanePlacement::Beside(pane) = &placement {
-            if self.round_workspace_panes.contains(pane) {
-                release_drain_trial(&mut store);
-                return StartOutcome::Skip(format!(
-                    "project {project_name}'s new workspace is still starting"
-                ));
-            }
-        }
-        let mut herdr = runner::ProcessHerdr;
-        match runner::reserve_dispatch_at(
-            &mut store,
-            &mut herdr,
-            &placement,
-            runner::FleetLock::AlreadyHeld,
-        ) {
+        let mut attempt = match attempt {
+            Ok(attempt) => attempt,
+            Err(reason) => return StartOutcome::Skip(reason),
+        };
+        match self.admit(ticket, &mut attempt, needs_lane) {
             Ok(dispatch) => {
                 if ticket.pool == "fleet" {
                     self.started_this_drain
@@ -7014,44 +7245,24 @@ impl mv_engine::queue::DrainHost for RealDrainHost {
                 self.round_workspace_panes
                     .extend(dispatch.own_workspace_pane().map(str::to_owned));
                 StartOutcome::Reserved(DrainPending {
-                    store,
+                    store: attempt.store,
                     dispatch,
-                    commits: request.commits,
+                    commits: attempt.commits,
                 })
             }
-            Err(error) => match routing_log_names_task_checked(&project_root, &ticket.task_id) {
-                // Recorded failed-to-start: the id is spent, so is the ticket.
-                Some(true) => StartOutcome::Drop(format!(
-                    "failed to start: {}",
-                    compact_reason(&error.to_string())
-                )),
-                None => StartOutcome::Skip(format!(
-                    "could not start: {}; routing log could not be read to prove the task \
-                     unrecorded",
-                    compact_reason(&error.to_string())
-                )),
-                // Nothing recorded: roll back what this attempt created under
-                // the ticket's id, so the next drain starts it under that id.
-                Some(false) => {
-                    if let Err(cleanup) = discard_unrecorded_leftovers(
-                        &self.state_dir,
-                        &project_root,
-                        &ticket.task_id,
-                        into.as_deref(),
-                        &store.unrecorded_scaffold,
-                        PaneListing::Required,
-                    ) {
-                        eprintln!(
-                            "warning: dispatch queue: {} left leftovers: {cleanup}",
-                            ticket.task_id
-                        );
-                    }
-                    StartOutcome::Skip(format!(
-                        "could not start: {}",
-                        compact_reason(&error.to_string())
-                    ))
+            Err(refused) => {
+                release_drain_trial(&mut attempt.store);
+                if needs_lane {
+                    *self.prepared_slot() = Some(PreparedStart {
+                        task_id: ticket.task_id.clone(),
+                        attempt: Ok(attempt),
+                    });
                 }
-            },
+                match refused {
+                    NotReserved::Skip(reason) => StartOutcome::Skip(reason),
+                    NotReserved::Drop(reason) => StartOutcome::Drop(reason),
+                }
+            }
         }
     }
 
@@ -8098,30 +8309,90 @@ impl RealDispatchStore {
 
     /// Remove the tentative lane, and the `tasks/` directory it may have
     /// been the first to need. Leaves nothing for a second call to do.
+    ///
+    /// Under the project lock, where every lane is created: a live dispatch
+    /// giving up an id that a queue ticket was given meanwhile must not
+    /// remove the lane a drain is making for that ticket.
     fn remove_tentative_lane(&mut self) {
         self.tentative_lane = false;
-        // A lane prepared to the end has never had a pane, so a Herdr that
-        // cannot list them is no reason to keep it. One whose preparation
-        // failed part way keeps to the ordinary rules.
-        let panes = match &self.claimed_task_files {
-            Some(id) if self.claimed_task.as_ref() == Some(id) => PaneListing::BestEffort,
-            _ => PaneListing::Required,
-        };
-        self.discard_claimed_task(panes);
-        // `write_brief` creates this directory under the same lock.
-        if let Ok(_project) = self.lock_project() {
-            let _ = std::fs::remove_dir(self.project_root.join(".multiverse/tasks"));
+        let mut panes = Ok(Vec::new());
+        if let Some(id) = &self.claimed_task {
+            let lane = self.project_root.join(".multiverse/worktrees").join(id);
+            // A lane prepared to the end has never had a pane, so a Herdr
+            // that cannot list them is no reason to keep it. One whose
+            // preparation failed part way keeps to the ordinary rules.
+            if lane.exists() {
+                panes = herdr_records(argv::pane_list(None), HerdrListing::Panes);
+                if self.claimed_task_files.as_ref() == Some(id) {
+                    panes = Ok(panes.unwrap_or_default());
+                }
+            }
         }
+        let _project = match self.lock_project() {
+            Ok(guard) => guard,
+            Err(error) => {
+                if let Some(id) = self.claimed_task.take() {
+                    eprintln!("warning: dispatch: {id} left leftovers: {error}");
+                }
+                return;
+            }
+        };
+        let replaced = self.claimed_task.as_ref().is_some_and(|id| {
+            match (self.written_launch_id(id), self.current_launch_id(id)) {
+                (Some(written), Some(current)) => written != current.as_bytes(),
+                _ => false,
+            }
+        });
+        if replaced {
+            self.claimed_task = None;
+        }
+        self.discard_claimed_task(PaneListing::Listed(panes));
+        // `write_brief` creates this directory under the same lock.
+        let _ = std::fs::remove_dir(self.project_root.join(".multiverse/tasks"));
+    }
+
+    /// The launch id this attempt wrote for `task_id`, if it got that far.
+    fn written_launch_id(&self, task_id: &str) -> Option<&[u8]> {
+        self.unrecorded_scaffold
+            .get(
+                &Path::new(".multiverse/tasks")
+                    .join(task_id)
+                    .join(mv_state::tasks::LAUNCH_ID_FILE),
+            )
+            .map(Vec::as_slice)
+    }
+
+    /// The launch id now in the task directory a fresh `task_id` has.
+    fn current_launch_id(&self, task_id: &str) -> Option<String> {
+        let mut cwd = self.project_root.clone();
+        if self.isolated {
+            cwd = cwd.join(".multiverse/worktrees").join(task_id);
+        }
+        mv_state::tasks::read_launch_id(&cwd.join(".multiverse/tasks").join(task_id))
     }
 
     /// Whether the tentative lane's task id is still nobody else's: no
     /// waiting ticket was given it, and no dispatch was recorded under it,
     /// between the moment [`prepare`](DispatchStore::prepare) found it free
     /// and the fleet lock the caller holds now. From here on enqueue and
-    /// every other dispatch see the lane and keep clear of its id.
+    /// every other dispatch see the lane and keep clear of its id. A drained
+    /// ticket's own entry is not another holder of its id, but its drain may
+    /// have replaced a lane it took for a crashed start's: the lane must
+    /// still hold the launch id this attempt wrote.
     fn tentative_id_is_ours(&self) -> Result<bool, RunnerError> {
         if self.claimed_task_files.as_ref() != Some(&self.task_id) {
             return Ok(false);
+        }
+        if let Some(written) = self.written_launch_id(&self.task_id) {
+            let current = self.current_launch_id(&self.task_id);
+            if current.as_deref().map(str::as_bytes) != Some(written) {
+                return Ok(false);
+            }
+        }
+        if self.queued_task.as_ref() == Some(&self.task_id) {
+            return Ok(
+                routing_log_names_task_checked(&self.project_root, &self.task_id) == Some(false),
+            );
         }
         let queued = mv_state::queue_store::QueueStore::new(&self.config_dir)
             .snapshot()
@@ -9888,7 +10159,6 @@ impl DispatchStore for RealDispatchStore {
     /// already known to refuse, for a reason it then reports itself.
     fn begin_tentative_lane(&mut self) -> bool {
         self.tentative_lane = self.into.is_none()
-            && self.queued_task.is_none()
             && mv_state::log::check_history(&self.project_root).is_ok()
             && mv_state::halt::project_halt_refusal(&self.config_dir, &self.project_name).is_none()
             && self
@@ -15049,12 +15319,22 @@ review_scope = "repo"
         project_path: &Path,
         config_path: &Path,
     ) {
+        enqueue_fleet(store, task_id, "scout", project_path, config_path);
+    }
+
+    fn enqueue_fleet(
+        store: &mv_state::queue_store::QueueStore,
+        task_id: &str,
+        role: &str,
+        project_path: &Path,
+        config_path: &Path,
+    ) {
         let ticket = mv_state::queue_store::Ticket {
             schema_version: mv_state::queue_store::SCHEMA_VERSION,
             task_id: task_id.to_string(),
             project: "demo".to_string(),
             card: String::new(),
-            role: "scout".to_string(),
+            role: role.to_string(),
             priority: 0,
             enqueued_at: "2026-12-10T00:00:00Z".to_string(),
             seat_chain: vec!["seat-a".to_string()],
@@ -15077,7 +15357,7 @@ review_scope = "repo"
             project_path: project_path.display().to_string(),
             config_path: config_path.display().to_string(),
             task: "Inspect the local project".to_string(),
-            role: "scout".to_string(),
+            role: role.to_string(),
             into: None,
             from_revise: None,
             inputs: Vec::new(),
@@ -15175,6 +15455,7 @@ review_scope = "repo"
             round_listing: None,
             round_histories: None,
             history_warnings: BTreeSet::new(),
+            prepared: Mutex::new(None),
         };
         check(&mut host, &store, &project);
     }
@@ -15672,6 +15953,7 @@ review_scope = "repo"
             round_listing: None,
             round_histories: None,
             history_warnings: BTreeSet::new(),
+            prepared: Mutex::new(None),
         };
         assert!(
             host.blocked().is_none(),
@@ -15781,6 +16063,7 @@ review_scope = "repo"
             round_listing: None,
             round_histories: None,
             history_warnings: BTreeSet::new(),
+            prepared: Mutex::new(None),
         };
         let settings = mv_engine::queue::DrainSettings {
             max_per_project: 1,
@@ -20695,6 +20978,7 @@ review_scope = "repo"
             round_listing: None,
             round_histories: None,
             history_warnings: BTreeSet::new(),
+            prepared: Mutex::new(None),
         };
         host.reserved_this_drain.insert(ORIGINAL.to_string());
         assert!(
@@ -22180,6 +22464,7 @@ review_scope = "repo"
             round_listing: None,
             round_histories: None,
             history_warnings: BTreeSet::new(),
+            prepared: Mutex::new(None),
         };
         assert_eq!(host.drop_reason(&ticket), None);
         assert_eq!(queue.snapshot().unwrap().waiting.len(), 1);
@@ -22879,6 +23164,261 @@ esac
         assert!(log.contains(&format!("task={rebound}\t")), "{log}");
         assert!(!log.contains(&format!("task={task}\t")), "{log}");
         drop(guard);
+    }
+
+    /// A queued Builder ticket whose lane checkout stops in a git hook until
+    /// [`Self::release`], and drains of its queue.
+    struct ParkedDrain {
+        guard: StateDirEnvGuard,
+        dir: tempfile::TempDir,
+        project: PathBuf,
+        config_path: PathBuf,
+    }
+
+    impl ParkedDrain {
+        const TASK: &'static str = "20261229-builder-aaaaaa";
+
+        fn new(max_concurrent: u32) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root = std::fs::canonicalize(dir.path()).unwrap();
+            let project = root.join("project");
+            init_git_project(&project);
+            let hook = project.join(".git/hooks/post-checkout");
+            std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+            // Removing the directory ends the wait too, if the test fails.
+            std::fs::write(
+                &hook,
+                format!(
+                    "#!/bin/sh\n: > '{began}'\n\
+                     while [ -e '{began}' ] && [ ! -e '{release}' ]; do sleep 0.05; done\n",
+                    began = root.join("began").display(),
+                    release = root.join("release").display(),
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let script = reserving_fake_herdr(
+                &root,
+                "/nonexistent",
+                r#"printf '%s' '{"result":{"panes":[]}}'"#,
+            );
+            let guard = StateDirEnvGuard::with_herdr(&script);
+            std::fs::create_dir(root.join("account-a")).unwrap();
+            let config_path = write_grant_test_config(
+                &root,
+                max_concurrent,
+                &format!(
+                    "[projects.demo]\npath = '{}'\n[projects.demo.chains]\nbuilder = [\"seat-a\"]\n",
+                    project.display()
+                ),
+                "",
+            );
+            let parked = Self {
+                guard,
+                dir,
+                project,
+                config_path,
+            };
+            enqueue_fleet(
+                &parked.queue(),
+                Self::TASK,
+                "builder",
+                &parked.project,
+                &parked.config_path,
+            );
+            parked
+        }
+
+        fn queue(&self) -> mv_state::queue_store::QueueStore {
+            mv_state::queue_store::QueueStore::new(self.guard._dir.path())
+        }
+
+        /// A drain on its own thread: the locks are reentrant within one.
+        fn drain(&self) -> std::thread::JoinHandle<Vec<String>> {
+            let config_path = self.config_path.clone();
+            std::thread::spawn(move || drain_queue_checked(&config_path, None, true))
+        }
+
+        fn wait_for_checkout(&self) {
+            wait_until("the lane's checkout", || {
+                self.dir.path().join("began").exists()
+            });
+        }
+
+        fn release(&self) {
+            std::fs::write(self.dir.path().join("release"), "").unwrap();
+        }
+
+        fn assert_nothing_left(&self) {
+            let task = Self::TASK;
+            assert_eq!(lane_and_branch_exist(&self.project, task), (false, false));
+            let base_ref = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&self.project)
+                .args(["show-ref", "--verify", "--quiet"])
+                .arg(format!("refs/multiverse/base/{task}"))
+                .status()
+                .unwrap();
+            assert!(!base_ref.success(), "the base ref must be gone");
+            assert!(!self.project.join(".multiverse/tasks").exists());
+            // Written for the tentative lane, then taken back.
+            let trust = self.dir.path().join("account-a/config.toml");
+            let trust = std::fs::read_to_string(trust).unwrap();
+            assert!(!trust.contains(task), "{trust}");
+            let log = std::fs::read_to_string(self.project.join(".multiverse/routing.log"))
+                .unwrap_or_default();
+            assert!(!log.contains(task), "{log}");
+        }
+    }
+
+    /// Card `20261225-b-fcf91a`: a drain creates a lane while anybody else
+    /// can take `dispatch.lock`, a second drain leaves that lane alone, and
+    /// a ticket cancelled meanwhile leaves nothing of it. Revert: prepare
+    /// the lane in `start` and the lock is held; drop `prepare.lock` and the
+    /// second drain is not turned away; drop `discard_prepared` and the lane
+    /// stays.
+    #[test]
+    fn a_drain_creates_the_lane_without_the_fleet_lock_and_a_cancelled_one_goes() {
+        let parked = ParkedDrain::new(4);
+        let drain = parked.drain();
+        parked.wait_for_checkout();
+        let fleet_lock = parked.guard._dir.path().join(FLEET_LOCK_FILENAME);
+        let free = mv_core::lock::acquire(&fleet_lock, "test", Duration::ZERO).map(drop);
+        assert!(free.is_ok(), "dispatch.lock is held during the checkout");
+
+        let second = parked.drain().join().unwrap();
+        assert_eq!(
+            second,
+            [format!(
+                "queue: nothing started ({})",
+                mv_engine::queue::PREPARE_BUSY
+            )]
+        );
+        let lane = parked.project.join(".multiverse/worktrees");
+        assert!(lane.join(ParkedDrain::TASK).exists());
+
+        parked.queue().cancel(ParkedDrain::TASK).unwrap();
+        parked.release();
+        let lines = drain.join().unwrap();
+        assert!(
+            !lines.iter().any(|line| line.contains("queue: started")),
+            "{lines:?}"
+        );
+        parked.assert_nothing_left();
+    }
+
+    /// Card `20261225-b-fcf91a`: the last slot goes while a drain prepares a
+    /// lane. The recount under the lock refuses the ticket, which stays
+    /// queued with nothing of its lane left. Revert: drop
+    /// `discard_prepared` and the worktree, branch and trust entry stay.
+    #[test]
+    fn a_ticket_refused_after_its_lane_was_prepared_leaves_nothing_and_stays_queued() {
+        let parked = ParkedDrain::new(1);
+        let drain = parked.drain();
+        parked.wait_for_checkout();
+        write_routing_log(
+            &parked.project,
+            &format!(
+                "{}\tevent=dispatch\ttask=20261229-scout-ffffff\tproject=demo\trole=scout\t\
+                 account=seat-a\tpool=codex:a\tagent=demo-scou-ffffff-sa\n",
+                mv_core::time::now_stamp()
+            ),
+        );
+        parked.release();
+        let lines = drain.join().unwrap();
+        assert!(
+            lines.iter().any(|line| {
+                line.starts_with(&format!("queue: still queued {}", ParkedDrain::TASK))
+                    && line.contains("max_concurrent is 1")
+            }),
+            "{lines:?}"
+        );
+        let waiting = parked.queue().snapshot().unwrap().waiting;
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].ticket.task_id, ParkedDrain::TASK);
+        parked.assert_nothing_left();
+    }
+
+    /// Card `20261225-b-fcf91a`: a drain that took a live dispatch's
+    /// tentative lane for a crashed start's made its own under that id. The
+    /// live dispatch neither starts in it nor removes it. Revert: skip the
+    /// launch id in `tentative_id_is_ours` and the lane reads as its own.
+    #[test]
+    fn a_tentative_lane_replaced_under_its_id_is_neither_ours_nor_removed() {
+        let parked = ParkedDrain::new(4);
+        parked.release();
+        let task = "20261229-builder-bbbbbb";
+        let mut store = reserving_store(
+            &parked.config_path,
+            parked.guard._dir.path(),
+            "demo",
+            &parked.project,
+            Role::Builder,
+            task,
+        );
+        let lane = runner::prepare_tentative_lane(&mut store).unwrap().unwrap();
+        assert!(store.tentative_id_is_ours().unwrap());
+        let task_dir = parked
+            .project
+            .join(".multiverse/worktrees")
+            .join(task)
+            .join(".multiverse/tasks")
+            .join(task);
+        mv_state::tasks::write_launch_id(&task_dir).unwrap();
+        assert!(!store.tentative_id_is_ours().unwrap());
+        lane.discard(&mut store);
+        assert_eq!(lane_and_branch_exist(&parked.project, task), (true, true));
+        assert!(task_dir.join("brief.md").is_file());
+    }
+
+    /// Card `20261225-b-fcf91a`: a drain clears what is under a ticket's id
+    /// only while the ticket holds that id. Revert: drop the check in
+    /// `clear_crashed_lane` and the cancelled ticket's drain deletes a
+    /// branch that may be a live dispatch's by then.
+    #[test]
+    fn leftovers_are_cleared_only_while_their_ticket_is_queued() {
+        let parked = ParkedDrain::new(4);
+        let task = ParkedDrain::TASK;
+        git(&parked.project, &["branch", &format!("multiverse/{task}")]);
+        let base = format!("refs/multiverse/base/{task}");
+        git(&parked.project, &["update-ref", &base, "HEAD"]);
+        let ticket = parked.queue().snapshot().unwrap().waiting.remove(0).ticket;
+        let host = RealDrainHost {
+            check_history: true,
+            config: load_config(Some(parked.config_path.to_str().unwrap())).unwrap(),
+            config_path: parked.config_path.clone(),
+            state_dir: parked.guard._dir.path().to_path_buf(),
+            started_this_drain: Vec::new(),
+            reserved_this_drain: HashSet::new(),
+            prompted_this_drain: Mutex::new(HashSet::new()),
+            round_workspace_panes: Vec::new(),
+            round_listing: None,
+            round_histories: None,
+            history_warnings: BTreeSet::new(),
+            prepared: Mutex::new(None),
+        };
+        let mut store = reserving_store(
+            &parked.config_path,
+            parked.guard._dir.path(),
+            "demo",
+            &parked.project,
+            Role::Builder,
+            task,
+        );
+        parked.queue().cancel(task).unwrap();
+        let refusal = host.clear_crashed_lane(&ticket, &mut store).unwrap_err();
+        assert!(refusal.contains("no longer queued"), "{refusal}");
+        assert_eq!(lane_and_branch_exist(&parked.project, task), (false, true));
+
+        enqueue_fleet(
+            &parked.queue(),
+            task,
+            "builder",
+            &parked.project,
+            &parked.config_path,
+        );
+        host.clear_crashed_lane(&ticket, &mut store).unwrap();
+        assert_eq!(lane_and_branch_exist(&parked.project, task), (false, false));
     }
 
     /// Card `20261225-b-fa2b4b`: `plan` waits out the whole

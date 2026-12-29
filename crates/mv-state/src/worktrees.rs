@@ -3245,11 +3245,14 @@ impl Worktrees {
     }
 
     fn registrations(&self) -> Result<BTreeMap<PathBuf, String>> {
-        let output = git(
-            &self.project,
-            &["worktree", "list", "--porcelain", "-z"],
-            None,
-        )?;
+        self.registrations_within(proc::LONG_GIT_TIMEOUT)
+    }
+
+    /// [`Self::registrations`], with `git worktree list` stopped at `timeout`.
+    fn registrations_within(&self, timeout: Duration) -> Result<BTreeMap<PathBuf, String>> {
+        let args = ["worktree", "list", "--porcelain", "-z"];
+        let output = git_output_with("git", &self.project, &args, None, timeout)?;
+        let output = successful_stdout(&args, output)?;
         let mut result = BTreeMap::new();
         let mut path = None;
         for field in output.split('\0') {
@@ -3266,7 +3269,11 @@ impl Worktrees {
     }
 
     fn registered(&self, lane: &Lane) -> Result<()> {
-        if self.registrations()?.get(&lane.path) != Some(&lane.branch) {
+        self.registered_within(lane, proc::LONG_GIT_TIMEOUT)
+    }
+
+    fn registered_within(&self, lane: &Lane, timeout: Duration) -> Result<()> {
+        if self.registrations_within(timeout)?.get(&lane.path) != Some(&lane.branch) {
             return Err(WorktreeError::Refused(
                 "lane is not registered on its owner branch".into(),
             ));
@@ -3372,11 +3379,13 @@ impl Worktrees {
     /// was actually dispatched into but never settled
     /// (`terminal_statuses`), and on a lane some other live process still
     /// has as its cwd; a pristine lane fresh out of `create` — never
-    /// dispatched into at all — is freely adoptable.
+    /// dispatched into at all — is freely adoptable. Dispatch calls this
+    /// under `dispatch.lock`, so its `git` gets [`quick_git_timeout`], and
+    /// one that runs out of time refuses.
     pub fn adopt(&self, task: &str, observer: &mut impl LaneObserver) -> Result<Lane> {
         let _lock = lock(&self.project)?;
         let lane = self.lane(task, false)?;
-        self.registered(&lane)?;
+        self.registered_within(&lane, quick_git_timeout())?;
         observer.check(&lane, false)?;
         // `observer.check` alone "steps aside" on an occupant with no
         // recorded pane at all (same gap
@@ -13242,6 +13251,10 @@ pub(crate) mod tests {
             Worktrees::new(&repo.0).err()
         });
         timed_out("show-ref --verify *", &|| store.branch_exists(task).err());
+        // Card `20261229-b-289c23`: `dispatch --into`.
+        timed_out("worktree list *", &|| {
+            store.adopt(task, &mut Observer::idle()).err()
+        });
         for pattern in [
             "rev-parse --verify --quiet refs/multiverse/base/*",
             "rev-parse --verify refs/multiverse/base/*",

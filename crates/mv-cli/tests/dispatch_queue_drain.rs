@@ -1698,9 +1698,9 @@ fn workspace_labels(sandbox: &Sandbox) -> Vec<String> {
 
 /// Finding 1: a start that fails after `prepare` created the writer lane
 /// and before `record_dispatch` (its frozen `--input` is gone) records
-/// nothing. Revert the rollback in `RealDrainHost::start` and the lane and
-/// branch stay; revert the pre-start discard too and the retry is refused
-/// as `already in use` on every drain.
+/// nothing. Revert the rollback in `runner::prepare_tentative_lane` and the
+/// lane and branch stay; revert `clear_crashed_lane` too and the retry is
+/// refused as `already in use` on every drain.
 #[test]
 fn an_unrecorded_start_failure_rolls_back_and_the_retry_keeps_the_ticket_id() {
     let sandbox = Sandbox::new();
@@ -2382,9 +2382,9 @@ fn drain_warns_to_cancel_a_corrupt_ticket() {
     assert!(started_pane(&sandbox.project, task).is_none());
 }
 
-/// A failed worktree preparation replaces the log after admission. The
-/// queue's failure cleanup must leave the half-created lane and ticket
-/// intact, and must not wait for a FIFO writer.
+/// A failed worktree preparation replaces the log after the ticket was
+/// picked. The queue's failure cleanup must leave the half-created lane and
+/// ticket intact, and must not wait for a FIFO writer.
 #[test]
 fn queued_failure_cleanup_keeps_leftovers_when_history_is_replaced() {
     use std::os::unix::fs::PermissionsExt;
@@ -2458,7 +2458,14 @@ fn queued_failure_cleanup_keeps_leftovers_when_history_is_replaced() {
         );
         assert_eq!(fs::read_to_string(&other).unwrap(), "unrelated history\n");
         assert!(
-            stdout(&output).contains("routing log could not be read to prove the task unrecorded"),
+            stderr(&output).contains("the routing log could not be read to prove it unrecorded"),
+            "{}\n{}",
+            stdout(&output),
+            stderr(&output)
+        );
+        // The lane failed before the locks, so the skip names the history.
+        assert!(
+            stdout(&output).contains(&format!("queue: still queued {task} for local (")),
             "{}\n{}",
             stdout(&output),
             stderr(&output)

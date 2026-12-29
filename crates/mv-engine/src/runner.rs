@@ -158,7 +158,7 @@ pub trait DispatchStore {
     /// and keep the lane's task id through
     /// [`recheck_admission`](Self::recheck_admission). `false`, the
     /// default, prepares it under the lock instead. Only
-    /// [`FleetLock::Acquire`] asks.
+    /// [`FleetLock::Acquire`] and [`prepare_tentative_lane`] ask.
     fn begin_tentative_lane(&mut self) -> bool {
         false
     }
@@ -4285,6 +4285,58 @@ fn prepare_lane(store: &mut impl DispatchStore) -> Result<PreparedLane, RunnerEr
     })
 }
 
+/// [`prepare_lane`] without the fleet lock, once
+/// [`DispatchStore::begin_tentative_lane`] has allowed it. `trust` gets the
+/// entry this wrote, if any. A lane that could not be prepared is removed.
+fn prepare_unadmitted(
+    store: &mut impl DispatchStore,
+    trust: &mut Option<TentativeTrust>,
+) -> Result<PreparedLane, RunnerError> {
+    let lane = prepare_lane(store);
+    match &lane {
+        Ok(lane) => *trust = TentativeTrust::write(&lane.launch),
+        // Out of the way of admission's own look at the task id.
+        Err(_) => store.discard_tentative_lane(),
+    }
+    lane
+}
+
+/// A lane prepared ahead of the fleet lock by a caller that takes that lock
+/// itself ([`prepare_tentative_lane`]). Nothing records it yet: it is either
+/// started ([`reserve_tentative_at`]) or taken back ([`Self::discard`]).
+pub struct TentativeLane {
+    /// `None` once a start has used it.
+    lane: Option<PreparedLane>,
+    trust: Option<TentativeTrust>,
+}
+
+impl TentativeLane {
+    /// Remove the lane and whatever trust entry was written for it. Call it
+    /// without the fleet lock. A lane whose dispatch was recorded is kept.
+    pub fn discard(self, store: &mut impl DispatchStore) {
+        if let Some(trust) = self.trust {
+            trust.withdraw(store);
+        }
+        store.discard_tentative_lane();
+    }
+}
+
+/// What [`reserve_dispatch_at`] does before it takes the fleet lock, for a
+/// caller that takes the lock itself (a queue drain). `None` when
+/// [`DispatchStore::begin_tentative_lane`] says no. A lane that could not be
+/// prepared is already removed.
+pub fn prepare_tentative_lane(
+    store: &mut impl DispatchStore,
+) -> Option<Result<TentativeLane, RunnerError>> {
+    store.begin_tentative_lane().then(|| {
+        let mut trust = None;
+        prepare_unadmitted(store, &mut trust).map(|lane| TentativeLane {
+            lane: Some(lane),
+            trust,
+        })
+    })
+}
+
 /// Everything a start does before its agent runs: prepare the lane, recheck
 /// admission, mint the agent name, record `event=dispatch` (which reserves
 /// the seat), and open the pane. The agent is not started: Herdr can take
@@ -4311,6 +4363,47 @@ pub fn reserve_dispatch_at(
     placement: &PanePlacement,
     lock: FleetLock,
 ) -> Result<ReservedDispatch, RunnerError> {
+    reserve_lane_at(store, herdr, placement, lock, None, &mut None)
+}
+
+/// [`reserve_dispatch_at`] with [`FleetLock::AlreadyHeld`], for a `lane`
+/// prepared before the caller took that lock. It never prepares another: a
+/// lane that is no longer this dispatch's own refuses the start.
+///
+/// On an error the caller discards `lane` once it has released the lock
+/// ([`TentativeLane::discard`]).
+pub fn reserve_tentative_at(
+    store: &mut impl DispatchStore,
+    herdr: &mut impl Herdr,
+    placement: &PanePlacement,
+    lane: &mut TentativeLane,
+) -> Result<ReservedDispatch, RunnerError> {
+    let Some(prepared) = lane.lane.take() else {
+        return Err(RunnerError::Refused(
+            "this lane was already used by another start".into(),
+        ));
+    };
+    reserve_lane_at(
+        store,
+        herdr,
+        placement,
+        FleetLock::AlreadyHeld,
+        Some(prepared),
+        &mut lane.trust,
+    )
+}
+
+/// [`reserve_dispatch_at`] and [`reserve_tentative_at`]. `prepared` is the
+/// latter's lane. `trust` is the entry a tentative lane has, and is `None`
+/// once the dispatch is recorded: from then on the entry stays.
+fn reserve_lane_at(
+    store: &mut impl DispatchStore,
+    herdr: &mut impl Herdr,
+    placement: &PanePlacement,
+    lock: FleetLock,
+    prepared: Option<PreparedLane>,
+    trust: &mut Option<TentativeTrust>,
+) -> Result<ReservedDispatch, RunnerError> {
     let mut owned_pane = None;
     let mut owned_agent = None;
     // Set the instant a `NewWorkspace` placement creates its workspace, so
@@ -4322,8 +4415,8 @@ pub fn reserve_dispatch_at(
     // it a matching `failed-to-start` record (finding 4).
     let mut dispatched: Option<PreparedLaunch> = None;
     let mut interrupt = Interrupt::default();
+    // Whether this call prepared a tentative lane, which it then removes too.
     let mut tentative = false;
-    let mut tentative_trust: Option<TentativeTrust> = None;
     let attempt = (|| {
         if let PanePlacement::Beside(current_pane) = placement {
             if current_pane.trim().is_empty() {
@@ -4332,19 +4425,17 @@ pub fn reserve_dispatch_at(
                 ));
             }
         }
-        if matches!(lock, FleetLock::Acquire) {
-            store.converge_before_admission()?;
-            tentative = store.begin_tentative_lane();
-        }
-        // An error is kept until admission has answered: a full fleet still
-        // refuses first, as when the lane was prepared after it.
-        let early = tentative.then(|| prepare_lane(store));
-        match &early {
-            Some(Ok(lane)) => tentative_trust = TentativeTrust::write(&lane.launch),
-            // Out of the way of admission's own look at the task id.
-            Some(Err(_)) => store.discard_tentative_lane(),
-            None => {}
-        }
+        let early = match lock {
+            FleetLock::Acquire => {
+                store.converge_before_admission()?;
+                tentative = store.begin_tentative_lane();
+                // An error is kept until admission has answered: a full
+                // fleet still refuses first, as when the lane was prepared
+                // after it.
+                tentative.then(|| prepare_unadmitted(store, trust))
+            }
+            FleetLock::AlreadyHeld => prepared.map(Ok),
+        };
         // Held to the end of this closure, and no longer.
         let _fleet = match lock {
             FleetLock::Acquire => Some(store.lock_fleet()?),
@@ -4367,8 +4458,14 @@ pub fn reserve_dispatch_at(
         } = match early {
             Some(Err(error)) => return Err(error),
             Some(Ok(lane)) if store.tentative_lane_stands() => lane,
+            // Preparing another here would hold the caller's lock for it.
+            Some(Ok(_)) if matches!(lock, FleetLock::AlreadyHeld) => {
+                return Err(RunnerError::Refused(
+                    "its lane was removed or replaced before the dispatch was recorded".into(),
+                ));
+            }
             _ => {
-                if let Some(trust) = tentative_trust.take() {
+                if let Some(trust) = trust.take() {
                     trust.withdraw(store);
                 }
                 store.enter_fleet_phase("prepare");
@@ -4397,6 +4494,7 @@ pub fn reserve_dispatch_at(
         // its doing (finding 4; Python's `append_routing_log`).
         store.record_dispatch(&launch)?;
         dispatched = Some(launch.clone());
+        *trust = None;
         store.enter_fleet_phase("pane");
         let pane = create_pane(
             store,
@@ -4432,7 +4530,7 @@ pub fn reserve_dispatch_at(
         store.release_lane_env();
         // The fleet lock went with the closure. Nothing names this lane yet.
         if tentative && dispatched.is_none() {
-            if let Some(trust) = tentative_trust {
+            if let Some(trust) = trust.take() {
                 trust.withdraw(store);
             }
             store.discard_tentative_lane();
@@ -6374,6 +6472,7 @@ mod tests {
             assert_eq!(self.locks.load(Ordering::SeqCst), 1);
             if !self.lane_stands {
                 fs::remove_dir_all(&self.launch.cwd).unwrap();
+                self.created_lane = false;
             }
             self.lane_stands
         }
@@ -12665,6 +12764,55 @@ mod tests {
             assert_eq!(store.prepared_under_fleet, held);
             assert!(task_dir(&task.launch).join("brief.md").is_file());
             assert_eq!(store.dispatched, ["example-builder"]);
+        }
+    }
+
+    /// Card `20261225-b-fcf91a`, a queue drain's start: the caller takes the
+    /// fleet lock after the lane is ready. A start that is refused, or whose
+    /// lane is gone, prepares nothing under that lock, and the lane and its
+    /// trust entry stay until the caller has released it. Revert: fall back
+    /// to preparing under the lock and the second case starts.
+    #[test]
+    fn a_caller_that_takes_the_lock_itself_starts_only_the_lane_it_prepared() {
+        for (lane_stands, interrupted, refusal) in [
+            (true, false, None),
+            (false, false, Some("removed or replaced")),
+            (true, true, Some("interrupted")),
+        ] {
+            let (sandbox, mut store, mut fake) = fixture();
+            store.lane_stands = lane_stands;
+            if interrupted {
+                store.signal.store(15, Ordering::SeqCst);
+            }
+            let placement = PanePlacement::Beside("w52:p1".into());
+            let config = sandbox.0.join("config/config.toml");
+            let trusted = || {
+                fs::read_to_string(&config)
+                    .unwrap()
+                    .contains("writer's lane")
+            };
+
+            let mut lane = prepare_tentative_lane(&mut store).unwrap().unwrap();
+            assert!(trusted(), "{refusal:?}");
+            let result = {
+                let _fleet = store.lock_fleet().unwrap();
+                reserve_tentative_at(&mut store, &mut fake, &placement, &mut lane)
+            };
+            assert_eq!(store.prepared_under_fleet, [false], "{refusal:?}");
+            let Some(refusal) = refusal else {
+                result.unwrap();
+                assert_eq!(store.dispatched, ["example-builder"]);
+                assert!(lane.trust.is_none(), "a recorded lane keeps its entry");
+                continue;
+            };
+            let error = result.err().unwrap().to_string();
+            assert!(error.contains(refusal), "{error}");
+            assert!(store.dispatched.is_empty());
+            assert!(trusted(), "taken back only once the lock is free");
+            lane.discard(&mut store);
+            assert!(!store.launch.cwd.exists());
+            assert!(!trusted());
+            assert!(fake.called("pane", "split").is_empty());
         }
     }
 

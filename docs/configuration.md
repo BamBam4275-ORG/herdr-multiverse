@@ -1246,6 +1246,30 @@ sibling queued in the same drain does not close the original this drain just
 reserved: that original is a sibling start, not a failover, and closing it
 would open a second workspace.
 
+A writer ticket without `--into` gets its worktree, brief and trust entry
+before the drain takes the two locks, as a live dispatch's lane does, so a
+slow checkout holds up no other dispatch. Only the ticket picked to start
+next is prepared. Its seat is chosen then, and admission is counted again
+under the locks. If the ticket is refused, was cancelled, or was started by
+another drain, the worktree, its branch and the trust entry are removed once
+the locks are free, and a ticket that is still queued waits for the next
+drain. A drain that dies halfway leaves the lane, and the next drain removes
+it, unless it holds commits or files the drain did not write.
+
+One drain at a time prepares a lane, holding `dispatch-queue/prepare.lock` in
+the state directory. A drain that finds it, or `dispatch.lock`, taken does
+not wait. It ends with `queue: nothing started (<reason>)`, and the next
+`sweep` or `tasks --reconcile` continues. The reasons are:
+
+- `another drain is preparing a ticket's lane; the next reconcile continues`
+- `dispatch.lock is held; the next reconcile continues`
+- `the queue changed while a lane was being prepared; the next reconcile
+  continues`, when the picked ticket was lost twice in a row
+
+`dispatch --into`, live or queued, adopts its lane under `dispatch.lock`. The
+`git worktree list` that finds the lane gets 30 seconds there. If it runs
+out, the dispatch is refused, and a queued ticket stays queued.
+
 `multiverse queue` (or `queue list`) prints the waiting tickets
 lock-free: position, task, project, role, wait, eta, and the last skip
 reason. `--json` emits `schema_version`, `waiting[]`, and
