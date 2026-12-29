@@ -2338,7 +2338,7 @@ const ASK_STOPWORDS: &[&str] = &[
 /// Lowercased `[a-z0-9]+` runs in `text`, minus [`ASK_STOPWORDS`]. Mirrors
 /// `board._references_ask`'s own `re.findall(r"[a-z0-9]+", ...)` word
 /// extraction.
-fn content_words(text: &str) -> std::collections::HashSet<String> {
+pub(crate) fn content_words(text: &str) -> std::collections::HashSet<String> {
     let mut words = std::collections::HashSet::new();
     let mut current = String::new();
     for ch in text.to_lowercase().chars() {

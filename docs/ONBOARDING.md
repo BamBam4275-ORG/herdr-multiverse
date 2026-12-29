@@ -571,6 +571,7 @@ crates/mv-config/src/load.rs (Account.model, role models) -->
 | `multiverse board [--all]` | BLOCKED / IN PROGRESS / BACKLOG cards plus the seat, mail and Nexus status cards | Any time you want to see the state of the fleet |
 | `multiverse workers` | Every live worker pane: project, task, age, role, seat, STATUS, outcome; plus `workers N/CAP`. Records finished-but-unrecorded outcomes before printing; `--read-only` (or `MULTIVERSE_READ_ONLY=1`) skips that write | A card looks stuck, or the fleet looks full |
 | `multiverse pickers [--focus N\|PANE]` | Panes with an open picker (Herdr `blocked` or a visible AskUserQuestion / menu footer). `--focus` jumps to that pane without typing into it | An agent is waiting on an in-pane menu |
+| `multiverse pickers --decisions` / `multiverse web` | Questions waiting on you across every project, as a list or as a local web page where one click answers an ordinary one | A Nexus filed a question and kept working |
 | `multiverse queue` / `queue list` / `queue cancel <task>` | Waiting dispatch-queue tickets (position, task, project, role, wait, eta, last recorded skip); `--json` for the machine-readable roll-up. `cancel` takes an exact task id | A dispatch printed `queued … position N`, or you need to drop a waiting ticket |
 | `multiverse tasks <project> --reconcile` | Records outcomes that finished after their dispatch gave up | A card says `unrecorded`, or `workers --read-only` still shows `done-unrecorded` |
 | `multiverse backlog list` | Open and asked cards for the project | Deciding what to do next |
@@ -762,7 +763,12 @@ When a Nexus or worker needs a decision from you, it files a backlog
 question with `multiverse backlog ask`. The card sits in **BLOCKED** with
 `asked` on its bottom border until you answer. A Nexus may also title
 such a card `FOR <your name>: ...`; it is the same kind of card. Read it with `multiverse backlog
-show <id>` and answer with `multiverse backlog answer <id> --note "..."`.
+show <id>` and answer with `multiverse backlog answer <id> --note "..."`,
+or list the questions of every project with `multiverse pickers --decisions`.
+`multiverse web` shows the same list in your browser, where one click answers a
+question that its asker marked as ordinary. Everything else is answered in the
+hub pane. See
+[the local decisions page](configuration.md#the-local-decisions-page-multiverse-web).
 An answered card moves to BACKLOG and shows `answered` instead. If an
 open card carries a stale title (for example a `FOR <your name>: ...`
 card that was already decided), update it with `multiverse backlog
@@ -814,6 +820,10 @@ a safe Nexus nudge. The notice text reflects what the operator specified:
 - Only when none of `--card`, `--brief`, or a custom `--reason` is given
   does the notice auto-suggest the project's top READY card (an open card
   not linked to a task, ordered by priority then creation time).
+
+The suggested `--covers-card` closes the card when the lane merges. Drop it
+when the lane will do only part of the card. A card that gained a note after
+the lane was linked stays open either way, with an annotation naming the note.
 
 A fleet halt, no READY card in the default fallback, or a granted `--card`
 that is no longer open at `--notify` time withholds both notices without

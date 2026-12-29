@@ -3873,7 +3873,7 @@ fn resolve_backlog_from(items: &[BacklogItem], now: OffsetDateTime) -> Vec<Backl
                 "P3" => 3,
                 _ => 2,
             };
-            let has_human_annotation = backlog::has_human_annotation(&item);
+            let answered = backlog::answered(&item);
             let overdue = item.is_overdue(&today);
             let elapsed_seconds = mv_core::time::parse_flexible(&item.updated_at)
                 .ok()
@@ -3889,7 +3889,7 @@ fn resolve_backlog_from(items: &[BacklogItem], now: OffsetDateTime) -> Vec<Backl
                 overdue,
                 role_hint,
                 status,
-                has_human_annotation,
+                answered,
                 elapsed_seconds,
                 corner_clock,
                 corner_age,
@@ -5113,6 +5113,7 @@ mod tests {
             "which account should we use?",
             &["A".to_string(), "B".to_string()],
             1,
+            false,
             "claude",
             "",
             None,
@@ -5125,7 +5126,7 @@ mod tests {
         let items = resolve_backlog(&root, now_utc());
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].status, BacklogStatus::Asked);
-        assert!(!items[0].has_human_annotation);
+        assert_eq!(items[0].answered, None);
 
         let (blocked, backlog_cards) = mv_board::card::split_backlog(&items);
         assert_eq!(blocked.len(), 1);

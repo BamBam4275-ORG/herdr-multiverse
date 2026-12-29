@@ -129,7 +129,7 @@ pub fn command() -> Command {
                 .arg(flag("no-queue", "Refuse at a fleet, project, own-queue, or seat cap, or a quota ceiling, instead of queuing ([queue] enabled)"))
                 .arg(flag(
                     "covers-card",
-                    "This lane covers every backlog card whose id appears in the title or goal; a merge closes those cards. Without it, a merge annotates each linked card and leaves it open. The same token in the title or goal also counts.",
+                    "This lane covers every backlog card whose id appears in the title or goal; a merge closes those cards, except one that gained a note after the lane was linked, which is annotated and left open. Without the flag, a merge annotates each linked card and leaves it open. The same token in the title or goal also counts.",
                 ))
                 .arg(role())
                 .arg(value("column", "COLUMN", "Task board column").value_parser(["Explore", "Execute", "Review"]))
@@ -425,8 +425,8 @@ pub fn command() -> Command {
             .arg(json()).arg(read_only()))
         .subcommand(
             Command::new("pickers")
-                .about("List panes with an open picker; --focus jumps to one without typing into it")
-                .after_help("Read-only. Lists Herdr-blocked panes and panes whose visible tail is an AskUserQuestion / menu footer, including done+menu. --focus N (1-based) or --focus PANE runs herdr agent focus only — it never sends keystrokes, never dismisses the picker, and never calls agent prompt. --watch is not implemented yet.")
+                .about("List panes with an open picker, or the open decisions; focus a pane or pass an answer on")
+                .after_help("Read-only, except --pass-on. Lists Herdr-blocked panes and panes whose visible tail is an AskUserQuestion / menu footer, including done+menu. --focus N (1-based) or --focus PANE runs herdr agent focus only — it never sends keystrokes, never dismisses the picker, and never calls agent prompt. --watch is not implemented yet.\n\n--decisions lists every project's asked backlog cards, oldest first, instead of panes: open, waiting (answered on the local page, and the hub has not passed the answer on), sent, recorded (the project recorded an answer itself), or void (the card changed after the answer from the local page, or its record is damaged; answer in the hub's pane). It only lists them; `web` takes answers to ordinary questions, and the hub's pane takes all.\n\n--pass-on CARD sends the answer that waits on CARD to the card's project, once, and prints what it sent. Only the hub's own claimed session may run it.")
                 .arg(json())
                 .arg(
                     value(
@@ -435,7 +435,25 @@ pub fn command() -> Command {
                         "Focus picker N (1-based) or this pane id; never types into the pane",
                     )
                     .conflicts_with("json"),
+                )
+                .arg(
+                    flag("decisions", "List open decision cards instead of pickers")
+                        .conflicts_with("focus"),
+                )
+                .arg(
+                    value(
+                        "pass-on",
+                        "CARD",
+                        "Send the local page's answer on this card to its project; hub session only",
+                    )
+                    .conflicts_with_all(["focus", "decisions", "json"]),
                 ),
+        )
+        .subcommand(
+            Command::new("web")
+                .about("Show the open decision cards on a local web page and answer ordinary ones")
+                .after_help("The page shows the same cards as `pickers --decisions`. A question filed with `backlog ask --ordinary` has a button per option; one click records the answer on the card and leaves a notice for the hub, which passes it on. Every other question, and every one that mentions deleting, spending, credentials, production, a release, publishing or force, is only shown: answer it in the hub pane. An answer is recorded as `answered on the local page`. It does not prove that a person gave it and never approves a delete, spending, credentials, production or a release.\n\nThe page takes answers for 8 hours after the link was used. It only shows the cards when an agent started it (a dispatched lane, or a Herdr pane that lists an agent or cannot be checked) and under MULTIVERSE_READ_ONLY=1.\n\nRuns in the foreground until Ctrl-C, or until nobody used the page for 15 minutes. It listens on 127.0.0.1 only, on a new port at each start, and opens the browser itself. It prints the link instead with --no-open, over ssh or without a display, and as well when no browser used it within 10 seconds. The link works once, within 2 minutes. Other websites, other machines and other accounts cannot read or answer the cards. A program that runs as you can. macOS and Linux; not tested on WSL.")
+                .arg(flag("no-open", "Print the link instead of opening a browser")),
         )
         .subcommand(queue())
         .subcommand(heavy())
@@ -1007,6 +1025,10 @@ fn backlog() -> Command {
                     .required(true)
                     .value_parser(clap::value_parser!(u32)),
                 )
+                .arg(flag(
+                    "ordinary",
+                    "Every option can be undone and none deletes, spends, touches credentials, or changes production or a release; lets the local page (`web`) take the answer",
+                ))
                 .arg(value("why", "TEXT", "Why a decision is needed"))
                 .arg(value(
                     "source",
@@ -1448,6 +1470,7 @@ mod tests {
             "second",
             "--recommend",
             "1",
+            "--ordinary",
             "--why",
             "why",
             "--source",
@@ -1484,6 +1507,9 @@ mod tests {
         &["pickers"],
         &["pickers", "--json"],
         &["pickers", "--focus", "1"],
+        &["pickers", "--decisions", "--json"],
+        &["web"],
+        &["web", "--no-open"],
         &["queue"],
         &["queue", "--json"],
         &["queue", "list", "--json"],
@@ -1539,6 +1565,9 @@ mod tests {
         // Loads config before snapshot or cancel, so the missing scratch
         // config refuses every mode.
         ("queue", 3),
+        // Loads config first, so the missing scratch config refuses before
+        // any port is opened or browser started.
+        ("web", 3),
     ];
 
     /// Commands whose outcome (and so exit code) genuinely depends on
@@ -1741,7 +1770,7 @@ mod tests {
                 .collect::<std::collections::BTreeSet<_>>(),
             expected
         );
-        assert_eq!(expected.len(), 39);
+        assert_eq!(expected.len(), 40);
     }
 
     /// Card `20261110-b-d73da7`: council takes the same global `--config

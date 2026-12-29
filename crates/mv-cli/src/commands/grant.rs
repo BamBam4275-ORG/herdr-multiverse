@@ -1229,6 +1229,8 @@ mod tests {
             recommendation: None,
             task_id: String::new(),
             covers_card: false,
+            ordinary: false,
+            notes_at_link: 0,
         }
     }
 
@@ -1377,6 +1379,7 @@ mod tests {
             "Need answer",
             &["Option A".to_string(), "Option B".to_string()],
             1,
+            false,
             "demo",
             "",
             None,

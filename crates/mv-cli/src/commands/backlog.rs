@@ -214,6 +214,9 @@ fn render_item(item: &BacklogItem) -> String {
     if !item.task_id.is_empty() {
         text.push_str(&render_indented("task", &item.task_id));
     }
+    if item.ordinary {
+        text.push_str(&render_indented("ordinary", "every option can be undone"));
+    }
     text.push_str(&render_indented("created", &item.created_at));
     text.push_str(&render_indented("updated", &item.updated_at));
     if item.annotations.is_empty() {
@@ -221,15 +224,39 @@ fn render_item(item: &BacklogItem) -> String {
     } else {
         text.push_str(&format!("  annotations ({}):\n", item.annotations.len()));
         for annotation in &item.annotations {
+            let (by, note) = if annotation.by == backlog::LOCAL_PAGE {
+                (
+                    "answered on the local page",
+                    page_answer_words(item, annotation),
+                )
+            } else {
+                (annotation.by.as_str(), annotation.note.clone())
+            };
             text.push_str(&format!(
                 "    [{}] {}: {}\n",
                 mv_board::layout::sanitize_title(&annotation.when),
-                mv_board::layout::sanitize_title(&annotation.by),
-                mv_board::layout::sanitize_title(&annotation.note)
+                mv_board::layout::sanitize_title(by),
+                mv_board::layout::sanitize_title(&note)
             ));
         }
     }
     text
+}
+
+/// What an answer from the local page chose, by its own record alone, and why
+/// it does not count if it does not.
+fn page_answer_words(item: &BacklogItem, answer: &backlog::Annotation) -> String {
+    let chosen = match &answer.choice {
+        Some(choice) => format!("option {}, \"{}\"", choice.number, choice.option),
+        None => "no choice on record".to_owned(),
+    };
+    match backlog::page_choice(item, answer) {
+        Ok(_) => chosen,
+        Err(void) => format!(
+            "{chosen} (this answer does not count, because {}; answer in the hub pane)",
+            void.as_str()
+        ),
+    }
 }
 
 fn print_item(item: &BacklogItem) {
@@ -346,14 +373,74 @@ fn add(args: &ArgMatches) -> Result<(), Failure> {
         .map(String::as_str)
         .unwrap_or("");
     let due = args.get_one::<String>("due").map(String::as_str);
-    let source = args.get_one::<String>("source").map(String::as_str);
+    let source = add_source(
+        args.get_one::<String>("source").cloned(),
+        std::env::var("MULTIVERSE_TASK_ID").ok(),
+    );
     let role = args.get_one::<String>("role").map(String::as_str);
     let priority = default_priority(args);
     let (by, root) = current_project(args)?;
-    let item =
-        backlog::add(&root, title, &by, why, due, source, role, &priority, None).map_err(fail)?;
+    let item = backlog::add(
+        &root,
+        title,
+        &by,
+        why,
+        due,
+        source.as_deref(),
+        role,
+        &priority,
+        None,
+    )
+    .map_err(fail)?;
     println!("added {} to {}.", item.item, by);
+    // The card is recorded; nothing from here on may fail the command. An
+    // unreadable log reads as empty and prints no hint. Stderr keeps stdout
+    // the one line callers already parse.
+    eprint!("{}", add_hint(&backlog::read_items(&root, true), &item));
     Ok(())
+}
+
+/// The `source` a new card records: `--source` as given, else the
+/// dispatched task filing it. A task id that is not a valid source is
+/// dropped rather than failing an add the caller did nothing wrong in.
+fn add_source(explicit: Option<String>, task_id: Option<String>) -> Option<String> {
+    explicit.or_else(|| {
+        task_id
+            .map(|id| id.trim().to_owned())
+            .filter(|id| backlog::is_valid_source(id))
+    })
+}
+
+/// What `add` prints after its result: the open count and, when any title
+/// looks alike, where the finding could go instead. Empty when `open` does
+/// not hold the new card, which means the log could not be read back.
+fn add_hint(open: &[BacklogItem], added: &BacklogItem) -> String {
+    if !open.iter().any(|item| item.item == added.item) {
+        return String::new();
+    }
+    let mut text = format!(
+        "{} open card{} in this project.\n",
+        open.len(),
+        if open.len() == 1 { "" } else { "s" }
+    );
+    let similar = backlog::similar_open_items(open, added);
+    if similar.is_empty() {
+        return text;
+    }
+    text.push_str(&format!(
+        "similar open cards (a hint only; {} was added). If one has the same root cause, \
+         put the finding there and report {} as its duplicate:\n",
+        added.item, added.item
+    ));
+    for item in similar {
+        let line = format!("  {} {} {}", item.item, item.priority, item.title);
+        text.push_str(&fit_backlog_list_line(&line, BACKLOG_LIST_WIDTH));
+        text.push_str(&format!(
+            "\n    multiverse backlog annotate {} --note \"<finding>\"\n",
+            item.item
+        ));
+    }
+    text
 }
 
 /// `cli.py::cmd_backlog`'s own fallback for `shutil.get_terminal_size
@@ -387,18 +474,12 @@ fn fit_backlog_list_line(line: &str, width: usize) -> String {
 }
 
 /// `cli.py`'s `_backlog_list_state`: the `[asked]`/`[answered]`/`[done]`
-/// marker, derived from `has_human_annotation` the same way the board uses
+/// marker, derived from [`backlog::answered`] the same way the board uses
 /// it for its own BACKLOG/BLOCKED split.
 fn backlog_list_state(item: &BacklogItem) -> String {
     match item.state.as_str() {
         "open" => String::new(),
-        "asked" => {
-            if backlog::has_human_annotation(item) {
-                " [answered]".to_string()
-            } else {
-                " [asked]".to_string()
-            }
-        }
+        "asked" => format!(" [{}]", backlog::answered(item).unwrap_or("asked")),
         other => format!(" [{other}]"),
     }
 }
@@ -756,6 +837,7 @@ fn ask(args: &ArgMatches) -> Result<(), Failure> {
         question,
         &options,
         recommendation,
+        args.get_flag("ordinary"),
         &by,
         why,
         source,
@@ -783,10 +865,10 @@ fn mark_asked(args: &ArgMatches) -> Result<(), Failure> {
     Ok(())
 }
 
-/// `answer`'s target is a human's reply to a backlog `ask`, recorded the
-/// way `has_human_annotation` recognizes one (`by == "human"`) — there is
-/// no dedicated `mv_state::backlog::answer` function, so this is an
-/// annotation under that fixed `by`, not the calling project's own name.
+/// `answer`'s target is a human's reply to a backlog `ask`, recorded as an
+/// annotation under the fixed `by` [`backlog::HUMAN`], not the calling
+/// project's own name. `mv_state::backlog::answer` is the stricter write
+/// behind the local page; this one still takes a second, different note.
 fn answer(args: &ArgMatches) -> Result<(), Failure> {
     let token = args.get_one::<String>("item").expect("required");
     let note = args.get_one::<String>("note").expect("required");
@@ -798,8 +880,9 @@ fn answer(args: &ArgMatches) -> Result<(), Failure> {
             item.item, item.state
         )));
     }
-    let recorded = backlog::append_annotation_if_absent(&root, &item.item, "human", note, None)
-        .map_err(fail)?;
+    let recorded =
+        backlog::append_annotation_if_absent(&root, &item.item, backlog::HUMAN, note, None)
+            .map_err(fail)?;
     if recorded {
         println!("recorded the answer on {}.", item.item);
     } else {
@@ -877,6 +960,36 @@ mod tests {
         let done = backlog::done(&root, &item.item, "Verified in fixture", None).unwrap();
         assert_eq!(done.state, "done");
         assert_eq!(done.evidence, "Verified in fixture");
+    }
+
+    #[test]
+    fn add_source_prefers_the_flag_and_drops_an_unusable_task_id() {
+        let lane = "20261229-builder-aaaaaa";
+        let source = |explicit: Option<&str>, task: Option<&str>| {
+            add_source(explicit.map(str::to_owned), task.map(str::to_owned))
+        };
+        assert_eq!(source(None, Some(lane)).as_deref(), Some(lane));
+        assert_eq!(
+            source(Some("proj#6000"), Some(lane)).as_deref(),
+            Some("proj#6000")
+        );
+        // An unusable `--source` is the caller's own mistake to hear about.
+        assert_eq!(source(Some(""), Some(lane)).as_deref(), Some(""));
+        for unusable in [None, Some(""), Some("  "), Some("not a task id")] {
+            assert_eq!(source(None, unusable), None, "{unusable:?}");
+        }
+    }
+
+    #[test]
+    fn add_hint_is_silent_when_the_new_card_cannot_be_read_back() {
+        let root = temp_dir("hint-unreadable");
+        let added =
+            backlog::add(&root, "one", "sandbox", "", None, None, None, "P2", None).unwrap();
+        assert_eq!(add_hint(&[], &added), "");
+        assert_eq!(
+            add_hint(&backlog::read_items(&root, true), &added),
+            "1 open card in this project.\n"
+        );
     }
 
     #[test]
@@ -1039,6 +1152,55 @@ mod tests {
         assert!(
             !text.contains("role:") && !text.contains("source:"),
             "show must not print role:/source: lines (Python's show predates both fields): {text}"
+        );
+    }
+
+    #[test]
+    fn an_answer_from_the_local_page_is_shown_as_one_and_never_as_the_humans() {
+        let root = temp_dir("local-page");
+        let options = ["two columns".to_string(), "one column".to_string()];
+        let ask = |ordinary| {
+            backlog::ask(
+                &root,
+                "Which layout?",
+                &options,
+                1,
+                ordinary,
+                "sandbox",
+                "",
+                None,
+                None,
+                "P2",
+                None,
+            )
+            .unwrap()
+        };
+        let item = ask(true);
+        assert_eq!(backlog_list_state(&item), " [asked]");
+        assert!(render_item(&item).contains("\n  ordinary: every option can be undone\n"));
+        assert!(!render_item(&ask(false)).contains("ordinary"));
+
+        let item = backlog::answer(&root, &item, 2, None).unwrap();
+        assert_eq!(backlog_list_state(&item), " [answered on the local page]");
+        let text = render_item(&item);
+        let line = "] answered on the local page: option 2, \"one column\"";
+        assert!(text.contains(&format!("{line}\n")), "{text}");
+        assert!(!text.contains("human"), "{text}");
+
+        // Another text for the option is not what was chosen.
+        let mut changed = item.clone();
+        changed.options[1] = "three columns".to_string();
+        assert_eq!(backlog_list_state(&changed), " [asked]");
+        let text = render_item(&changed);
+        let void = "(this answer does not count, because the card changed after it; \
+                    answer in the hub pane)";
+        assert!(text.contains(&format!("{line} {void}\n")), "{text}");
+        let mut bare = item;
+        bare.annotations[0].choice = None;
+        let text = render_item(&bare);
+        assert!(
+            text.contains("page: no choice on record (this answer does not count, because"),
+            "{text}"
         );
     }
 

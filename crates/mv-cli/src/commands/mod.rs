@@ -45,6 +45,7 @@ mod stop;
 mod sweep;
 mod tasks;
 mod timer;
+mod web;
 /// `pub(crate)`, not private: `args.rs`'s own blanket-invocation test reaches
 /// this module's `herdr_env` lock across the `commands`/`args` module
 /// boundary (task `20261105-fixer-e1b6cc`).
@@ -497,6 +498,7 @@ fn nexus_write(command: &str, args: &ArgMatches) -> bool {
         "worktrees" => ["merge", "prune", "rescue", "restore"]
             .iter()
             .any(|key| supplied(args, key)),
+        "pickers" => supplied(args, "pass-on"),
         "activity" => args.subcommand_name().is_some_and(|name| {
             matches!(
                 name,
@@ -633,6 +635,7 @@ pub fn run(matches: &ArgMatches) -> Result<(), Failure> {
         "directives" => directives::run(args),
         "workers" => workers::run(args),
         "pickers" => pickers::run(args),
+        "web" => web::run(args),
         "queue" => queue::run(args),
         "grant" => grant::run(args),
         "heavy" => heavy::run(args),
@@ -684,6 +687,7 @@ mod nexus_guard_tests {
             vec!["halt", "off"],
             vec!["grant", "demo"],
             vec!["council", ".", "question", "--yes"],
+            vec!["pickers", "--pass-on", "card"],
         ] {
             let mut full = vec!["multiverse"];
             full.extend(argv);
@@ -708,6 +712,10 @@ mod nexus_guard_tests {
             vec!["grant", "--list"],
             vec!["council", ".", "question", "--dry-run"],
             vec!["down", "--dry-run"],
+            vec!["pickers"],
+            vec!["pickers", "--focus", "1"],
+            vec!["pickers", "--decisions"],
+            vec!["web"],
         ] {
             let mut full = vec!["multiverse"];
             full.extend(argv);

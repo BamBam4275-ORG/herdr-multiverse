@@ -1,0 +1,467 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Open decisions</title>
+<style nonce="{{nonce}}">
+:root {
+  color-scheme: light dark;
+  --back: #ffffff; --text: #1b1b1b; --quiet: #565656; --line: #c4c4c4; --alert: #8c1d18;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --back: #161616; --text: #ececec; --quiet: #b0b0b0; --line: #4a4a4a; --alert: #ffb4ab; }
+}
+* { box-sizing: border-box; }
+/* The script keeps the reader's place itself; not every browser does. */
+html { overflow-anchor: none; }
+body {
+  margin: 0 auto; padding: 1rem; max-width: 46rem;
+  background: var(--back); color: var(--text);
+  font: 1rem/1.5 system-ui, sans-serif; overflow-wrap: anywhere;
+}
+h1 { font-size: 1.5rem; margin: 0 0 .5rem; }
+h2 { font-size: 1.2rem; margin: 2rem 0 .5rem; }
+h3 { font-size: 1.05rem; margin: 0 0 .5rem; }
+p { margin: 0 0 .5rem; }
+[hidden] { display: none; }
+#message { color: var(--alert); font-weight: 600; }
+#message:empty { display: none; }
+.quiet { color: var(--quiet); font-size: .9rem; }
+.cards { list-style: none; margin: 0; padding: 0; }
+.card { border: 1px solid var(--line); border-radius: .5rem; padding: 1rem; margin: 0 0 1rem; }
+.options { margin: 0 0 .5rem; padding-left: 2.5rem; }
+.options li { margin: 0 0 .5rem; }
+button {
+  width: 100%; padding: .5rem .75rem; text-align: left; font: inherit; color: inherit;
+  background: transparent; border: 1px solid var(--text); border-radius: .35rem; cursor: pointer;
+}
+button[aria-disabled="true"] { color: var(--quiet); border: 1px dashed var(--line); cursor: default; }
+:focus-visible { outline: 3px solid var(--text); outline-offset: 2px; }
+.note { font-weight: 600; }
+.note:empty { margin: 0; }
+.card dl { margin: 0; display: grid; grid-template-columns: max-content 1fr; gap: 0 .75rem; }
+.card dd { margin: 0; }
+</style>
+</head>
+<body>
+<header>
+<h1 id="title" tabindex="-1">Open decisions</h1>
+<p id="answers"></p>
+<p id="message" role="status"></p>
+<noscript><p>This page needs JavaScript to load the questions.</p></noscript>
+<p id="hub"></p>
+<p id="unreadable" hidden></p>
+<p id="left-out" hidden></p>
+<p id="updated" class="quiet"></p>
+</header>
+<main id="main" hidden>
+<p id="empty" hidden></p>
+<section id="open" aria-labelledby="open-title" hidden>
+<h2 id="open-title">Waiting for you</h2>
+<ul class="cards" role="list"></ul>
+</section>
+<section id="answered" aria-labelledby="answered-title" hidden>
+<h2 id="answered-title">Answered</h2>
+<ul class="cards" role="list"></ul>
+</section>
+</main>
+<script nonce="{{nonce}}">
+"use strict";
+// Card text is untrusted: it only ever becomes the text of an element.
+const REFRESH_MS = 10000;
+const GIVE_UP_MS = 30000;
+// A click this soon after a card came or moved was meant for something else.
+const SETTLE_MS = 500;
+// How long what a click led to has to be on the screen before the card moves.
+const KEEP_MS = 30000;
+const LOOK_MS = 1000;
+const TOKEN = "session";
+const byId = (id) => document.getElementById(id);
+const items = new Map();
+let token = null;
+let [round, busy, wanted, timer] = [0, false, false, 0];
+
+function setText(node, text) {
+  // Writing the same text again would drop a selection in it.
+  if (node.textContent !== text) node.textContent = text;
+}
+
+function showIf(node, shown) {
+  if (node.hidden === shown) node.hidden = !shown;
+}
+
+function add(parent, tag, text) {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  parent.append(node);
+  return node;
+}
+
+function ageText(asked) {
+  const minutes = Math.floor((Date.now() - Date.parse(asked)) / 60000);
+  if (Number.isNaN(minutes)) return "unknown";
+  if (minutes < 1) return "less than a minute";
+  const [count, unit] = minutes < 60 ? [minutes, "minute"]
+    : minutes < 60 * 24 ? [Math.floor(minutes / 60), "hour"]
+    : [Math.floor(minutes / (60 * 24)), "day"];
+  return `${count} ${unit}${count === 1 ? "" : "s"}`;
+}
+
+function newItem() {
+  const root = document.createElement("li");
+  root.className = "card";
+  const project = add(add(root, "p", "Project: "), "bdi");
+  const heading = add(root, "h3");
+  heading.tabIndex = -1;
+  const question = add(heading, "bdi");
+  const whyLine = add(root, "p", "Why: ");
+  const why = add(whyLine, "bdi");
+  const options = add(root, "ol");
+  options.className = "options";
+  options.setAttribute("aria-label", "Options");
+  const refused = add(root, "p");
+  const note = add(root, "p", "");
+  note.className = "note";
+  note.setAttribute("role", "status");
+  const more = add(root, "p", "Not all of this card is shown here. To read all of it, run “multiverse backlog show ");
+  const moreId = add(more, "bdi");
+  more.append("” in a terminal.");
+  const hint = add(more, "strong");
+  const facts = add(root, "dl");
+  facts.className = "quiet";
+  const fact = (name) => { add(facts, "dt", name); return add(facts, "dd"); };
+  const [state, answer] = [fact("State"), add(fact("Answer"), "bdi")];
+  const [age, id] = [fact("Asked"), add(fact("Card"), "bdi")];
+  return {
+    root, project, heading, question, whyLine, why, options, refused, note,
+    more, moreId, hint, facts, state, answer, age, id,
+    // `off` until a list of a later round than `until` shows the card.
+    ticket: null, text: "", moved: 0, off: false, until: 0, unsure: false,
+    // `kept` in its place after a click, `seen` for so long since its note
+    // was written; `done` once the answer is recorded.
+    kept: false, seen: 0, done: false,
+  };
+}
+
+function setOff(item, off) {
+  item.off = off;
+  for (const line of item.options.children) {
+    if (item.ticket) line.firstElementChild.setAttribute("aria-disabled", String(off));
+  }
+}
+
+function newLine(item, index) {
+  const line = add(item.options, "li");
+  // Turned off by aria-disabled, which lets a button keep the focus.
+  const choice = add(line, item.ticket ? "button" : "span");
+  if (item.ticket) {
+    choice.type = "button";
+    choice.addEventListener("click", () => choose(item, index + 1));
+  }
+  add(choice, "bdi");
+  add(choice, "strong");
+  return choice;
+}
+
+function fill(item, card, started) {
+  const text = JSON.stringify([card.question, card.why, card.options, card.recommended]);
+  if (item.text !== text || !item.ticket !== !card.ticket) item.moved = performance.now();
+  if (!item.ticket !== !card.ticket) item.options.replaceChildren();
+  [item.text, item.ticket] = [text, card.ticket];
+  setText(item.project, card.project);
+  setText(item.question, card.question);
+  setText(item.why, card.why);
+  showIf(item.whyLine, card.why !== "");
+  while (item.options.children.length > card.options.length) item.options.lastElementChild.remove();
+  card.options.forEach((option, index) => {
+    const choice = item.options.children[index]?.firstElementChild ?? newLine(item, index);
+    setText(choice.children[0], option);
+    setText(choice.children[1], card.recommended === index + 1 ? " (recommended)" : "");
+  });
+  const seen = started > item.until;
+  if (seen && item.unsure) {
+    item.unsure = false;
+    write(item, card.answer !== null ? `This card has an answer now: ${card.answer}.`
+      : "The list shows no answer for this card. You can choose again.");
+  }
+  setOff(item, item.off && !seen);
+  setText(item.refused, card.refused ?? "");
+  showIf(item.refused, card.refused !== null);
+  setText(item.moreId, card.id);
+  setText(item.hint, card.recommended > card.options.length
+    ? ` Option ${card.recommended} is recommended.` : "");
+  showIf(item.more, card.shortened);
+  setText(item.state, card.state);
+  setText(item.answer, card.answer ?? "");
+  showIf(item.answer.parentElement, card.answer !== null);
+  showIf(item.answer.parentElement.previousElementSibling, card.answer !== null);
+  setText(item.id, card.id);
+  // The age changes by itself, so it waits while it is part of a selection.
+  const selection = getSelection();
+  if (selection.isCollapsed || !selection.containsNode(item.age, true)) {
+    const age = ageText(card.asked_at);
+    setText(item.age, age === "unknown" ? age : `${age} ago`);
+  }
+}
+
+function write(item, text) {
+  setText(item.note, text);
+  item.seen = 0;
+}
+
+// The note takes the room of the facts, and later of the buttons, and the card
+// gets no smaller, so the cards below it stay where they are.
+function keep(item) {
+  item.kept = true;
+  item.root.style.minHeight = `${item.root.getBoundingClientRect().height}px`;
+  showIf(item.facts, false);
+}
+
+function letGo(item) {
+  item.kept = item.done = item.unsure = false;
+  item.root.style.minHeight = "";
+  showIf(item.facts, true);
+  showIf(item.options, true);
+  setText(item.note, "");
+}
+
+function mayGo(item) {
+  return item.until !== Infinity && item.seen > KEEP_MS
+    && !item.root.matches(":hover") && !item.root.contains(document.activeElement);
+}
+
+// Counted in looks, not by the clock: a tab in the background or a computer
+// that sleeps shows nothing.
+setInterval(() => {
+  if (document.hidden) return;
+  for (const item of items.values()) {
+    const { top, bottom } = item.note.getBoundingClientRect();
+    if (item.kept && bottom > 0 && top < innerHeight) item.seen += LOOK_MS;
+  }
+}, LOOK_MS);
+
+// Within a section cards never change places, so only new and gone ones are
+// moved and the rest keep their focus and selection. A kept card is passed by.
+function fillSection(section, cards) {
+  const list = section.querySelector("ul");
+  const kept = new Set([...items.values()].filter((item) => item.kept).map(({ root }) => root));
+  const pass = (node) => {
+    while (kept.has(node)) node = node.nextElementSibling;
+    return node;
+  };
+  let next = pass(list.firstElementChild);
+  for (const card of cards) {
+    const { root } = items.get(card.key);
+    if (kept.has(root)) continue;
+    if (root === next) next = pass(next.nextElementSibling);
+    else list.insertBefore(root, next);
+  }
+  showIf(section, list.firstElementChild !== null);
+}
+
+// The topmost card in view that does not change its list stays where it is on
+// the screen, unless the page is at its top. Cards that moved all the same take
+// no click for a moment.
+function keepPlace(change) {
+  const top = ({ options }) => options.getBoundingClientRect().top;
+  const before = new Map([...items.values()].map((item) => [item, top(item)]));
+  const inView = scrollY > 0
+    ? [...document.querySelectorAll(".card")]
+      .map((node) => ({ node, list: node.parentNode, place: node.getBoundingClientRect() }))
+      .filter(({ place }) => place.bottom > 0)
+    : [];
+  change();
+  const stayed = inView.find(({ node, list }) => node.parentNode === list);
+  if (stayed) scrollBy(0, stayed.node.getBoundingClientRect().top - stayed.place.top);
+  for (const [item, was] of before) {
+    if (Math.abs(top(item) - was) > 1) item.moved = performance.now();
+  }
+}
+
+// A card that changes its section, or loses its buttons, loses the focus.
+function keepFocus(change) {
+  const focused = document.activeElement;
+  const item = [...items.values()].find(({ root }) => root.contains(focused));
+  change();
+  if (!item || document.activeElement === focused) return;
+  const next = focused.isConnected ? focused : item.root.isConnected ? item.heading : byId("title");
+  next.focus({ preventScroll: true });
+}
+
+// A kept card that the list no longer has.
+function fillGone(item, started) {
+  setOff(item, true);
+  if (!item.unsure || started <= item.until) return;
+  item.unsure = false;
+  write(item, "This card is no longer in the list. It is not certain that your answer was saved.");
+}
+
+function show(report, started) {
+  const cards = report.cards.map((card) => ({ ...card, key: `${card.project}\n${card.id}` }));
+  const sections = [byId("open"), byId("answered")];
+  const now = new Map(cards.map((card) => [card.key, sections[card.answered ? 1 : 0]]));
+  for (const [key, item] of items) {
+    if (item.kept && mayGo(item)) letGo(item);
+    if (item.kept) {
+      if (!now.has(key)) fillGone(item, started);
+      continue;
+    }
+    if (!now.get(key)?.contains(item.root)) item.root.remove();
+    if (!now.has(key)) items.delete(key);
+  }
+  for (const card of cards) {
+    if (!items.has(card.key)) items.set(card.key, newItem());
+    const item = items.get(card.key);
+    if (!item.done) fill(item, card, started);
+  }
+  const open = cards.filter((card) => !card.answered);
+  fillSection(sections[0], open);
+  fillSection(sections[1], cards.filter((card) => card.answered));
+
+  const missing = report.unreadable;
+  setText(byId("answers"), report.answers);
+  setText(byId("hub"), report.hub);
+  setText(byId("unreadable"), missing.length
+    ? `Questions of these projects are missing, because their history could not be read: ${missing.join(", ")}.`
+    : "");
+  showIf(byId("unreadable"), missing.length > 0);
+  setText(byId("left-out"), `Too many cards to show here. Left out: ${report.left_out}. In a terminal, “multiverse pickers --decisions” lists them all, and “multiverse backlog show ID” shows one in full.`);
+  showIf(byId("left-out"), report.left_out > 0);
+  setText(byId("empty"), missing.length
+    ? "No open decisions in the projects that could be read."
+    : "No open decisions. Nothing is waiting for you.");
+  showIf(byId("empty"), items.size === 0);
+  setText(byId("updated"), `Last updated at ${new Date().toLocaleTimeString()}. Updates every 10 seconds.`);
+  showIf(byId("main"), true);
+  document.title = `${open.length ? `(${open.length}) ` : ""}Open decisions`;
+}
+
+function say(text) {
+  keepPlace(() => setText(byId("message"), text));
+}
+
+const again = "Run “multiverse web” again for a new page.";
+const old = () => (byId("main").hidden ? "" : " What is below is no longer updated.");
+
+// The server wants proof that a request comes from this page. Not every
+// browser sends Sec-Fetch-Site to an http address, and none sends an Origin
+// with a GET to its own server, so everything is a POST. The page's own
+// no-referrer policy could turn that Origin into "null".
+function ask(path, options) {
+  return fetch(path, {
+    ...options, method: "POST", referrerPolicy: "same-origin",
+    cache: "no-store", credentials: "omit", signal: AbortSignal.timeout(GIVE_UP_MS),
+  });
+}
+
+function tell(item, text) {
+  keepPlace(() => {
+    keep(item);
+    write(item, text);
+  });
+}
+
+// The answer is recorded: its note stands in place of the buttons, and the
+// facts say so in the words the list will use.
+function finish(item, text, state) {
+  item.done = true;
+  if (item.options.contains(document.activeElement)) item.heading.focus({ preventScroll: true });
+  keepPlace(() => {
+    showIf(item.options, false);
+    write(item, text);
+    setText(item.state, state);
+    showIf(item.facts, true);
+  });
+}
+
+async function choose(item, option) {
+  if (item.off || !item.ticket) return;
+  if (performance.now() - item.moved < SETTLE_MS) {
+    tell(item, "This card had just changed or moved, so that click did not count. Choose again.");
+    return;
+  }
+  item.until = Infinity;
+  setOff(item, true);
+  tell(item, "Recording your answer…");
+  try {
+    const reply = await ask("/answer", {
+      headers: { "X-Multiverse-Session": token, "Content-Type": "application/json" },
+      body: JSON.stringify({ ticket: item.ticket, option }),
+    });
+    if (reply.ok) {
+      const done = await reply.json();
+      const hub = done.hub_told ? "The hub will repeat it to you."
+        : "The hub could not be told. The next start of “multiverse web” tries that again.";
+      finish(item, `${done.already ? "Already recorded" : "Recorded"}: ${done.option}. ${hub}`, done.state);
+    } else {
+      tell(item, (await reply.text()).trim());
+    }
+  } catch {
+    item.unsure = true;
+    tell(item, "It is not certain that your answer was saved. The list will show it once it is updated.");
+  }
+  item.until = round;
+  refresh();
+}
+
+// One at a time. Asked for during another one, it starts right after it.
+async function refresh() {
+  wanted = busy;
+  if (busy) return;
+  clearTimeout(timer);
+  busy = true;
+  const started = ++round;
+  try {
+    const reply = await ask("/cards", { headers: { "X-Multiverse-Session": token } });
+    if (reply.status === 403) {
+      sessionStorage.removeItem(TOKEN);
+      token = null;
+      for (const item of items.values()) {
+        item.until = Infinity;
+        setOff(item, true);
+      }
+      say(`This session has ended.${old()} ${again}`);
+      return;
+    }
+    if (!reply.ok) throw new Error("no cards");
+    const report = await reply.json();
+    keepPlace(() => keepFocus(() => show(report, started)));
+    say("");
+  } catch {
+    // Keep asking: a laptop that slept or an ssh connection may come back.
+    say(`The program has stopped or cannot be reached.${old()} ${again}`);
+  }
+  busy = false;
+  timer = setTimeout(refresh, wanted ? 0 : REFRESH_MS);
+}
+
+// A browser slows the timers of a hidden tab, and its buttons get old.
+document.addEventListener("visibilitychange", () => {
+  if (token && !document.hidden) refresh();
+});
+
+async function start() {
+  const code = location.hash.slice(1);
+  if (code) {
+    // The code works once; keep it out of the address bar and the history.
+    history.replaceState(null, "", "/");
+    const reply = await ask("/session", { body: code });
+    if (!reply.ok) {
+      say(`This link was already used or has expired. ${again}`);
+      return;
+    }
+    // Here it survives a reload. A duplicated or restored tab gets a copy.
+    sessionStorage.setItem(TOKEN, await reply.text());
+  }
+  token = sessionStorage.getItem(TOKEN);
+  if (token) await refresh();
+  else say(`There is no session in this tab. ${again}`);
+}
+
+say("Loading…");
+start().catch(() => say(`The page could not start. ${again}`));
+</script>
+</body>
+</html>

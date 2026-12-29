@@ -21,14 +21,18 @@ and limits.
 | `multiverse board [--all]` | BLOCKED / IN PROGRESS / BACKLOG cards plus the seat, mail and Nexus status cards. On a tty, clears the screen before drawing and derives `--limit auto` height from the live window rows on every run | Any time you want to see the state of the fleet |
 | `herdr plugin action invoke multiverse-dashboard --plugin multiverse` | Focus the board pane if it is already open; otherwise print the board once and leave a shell prompt | You want a board pane you can refresh by running the command again |
 | `multiverse pickers [--json] [--focus N\|PANE]` | Panes that currently show an open picker (Herdr `blocked`, or a visible AskUserQuestion / menu footer, including `done`+menu). `--focus` runs `herdr agent focus` only — it never types into the target | You want to jump to an in-pane menu without hunting |
-| `herdr plugin action invoke multiverse-pickers --plugin multiverse` | Focus the pickers pane if it is already open; otherwise list open pickers once, offer a numbered focus prompt on a tty, and leave a shell | You want the picker list in a Herdr pane |
+| `multiverse pickers --decisions [--json]` | Every project's `asked` cards, oldest first: `open`, `recorded` (the project wrote the answer down itself), `waiting` (answered on the local page, not yet passed on by the hub; says when the hub is down), `sent`, or `void` (answered on the local page, but the card changed after that, the record is damaged, or its option holds a phrase that marks the hub's own messages, so the answer does not count) | You want to see every question waiting on you, or whether an answer has gone out |
+| `multiverse pickers --pass-on <card>` | Sends the answer from the local page that waits on this card to its project, once, and prints what it sent. Works only in the hub's own claimed session; see [passing on an answer](#passing-on-an-answer-from-the-local-page) | You are the hub, and a card is `waiting` |
+| `multiverse web [--no-open]` | Opens a small page in your browser with the same cards as `pickers --decisions`: question, why, options, age, state, and whether the hub is running. One click answers an [ordinary question](configuration.md#answering-an-ordinary-question); all others are answered in the hub pane. Runs until Ctrl-C, or 15 minutes without use; see [its limits](configuration.md#the-local-decisions-page-multiverse-web) | You want to read the questions waiting on you in a browser, or answer the ordinary ones |
+| `herdr plugin action invoke multiverse-pickers --plugin multiverse` | Focus the pickers pane if it is already open; otherwise list open pickers and decisions once, offer a prompt on a tty (`N` focuses a picker), and leave a shell | You want both lists in a Herdr pane |
 | Pane action `multiverse-inspect-task` (keybinding: `multiverse.multiverse-inspect-task`) | Focused pane's task ID, role, status, card, worktree, and reclaim preview; read the output in `herdr plugin log list --plugin multiverse` | You want to identify a task pane; reads only, closes nothing |
 | `herdr plugin action invoke multiverse-reclaim-preview --plugin multiverse` | Reclaim preview for every configured project; output in `herdr plugin log list --plugin multiverse` | You want to see which panes could close; reads only, closes nothing |
 | `multiverse workers` | Every live worker pane (project, task, age, role, seat, STATUS, outcome) plus occupancy totals. Auto-reconciles finished-but-unrecorded outcomes before printing; `--read-only` skips that write | A card looks stuck, or the fleet looks full |
 | `multiverse queue` / `queue list` / `queue --json` / `queue cancel <task>` | Waiting fleet dispatch-queue tickets (position, task, project, role, wait, eta, last recorded skip). Empty prints `queue empty` and creates nothing. A ticket whose project is no longer configured stays waiting with a skip reason: restore the project for the next drain, or cancel the ticket. `cancel` needs the exact task id and still works for an unconfigured project, with a note that history was not checked | A dispatch printed `queued … position N`, or you want to drop a waiting ticket |
 | `multiverse tasks <project> --reconcile` | Records outcomes that finished after their dispatch gave up | `workers --read-only` still shows `done-unrecorded`, or you want to reconcile without listing workers |
 | `multiverse backlog list` | Open and asked cards for the project | Deciding what to do next |
-| `multiverse backlog add "<title>" --why "<evidence>"` | Files a durable card | You notice something that should not be lost |
+| `multiverse backlog add "<title>" --why "<evidence>"` | Files a durable card. From a dispatched lane, a missing `--source` is filled with the lane's task id. Then prints, on stderr, the open count and up to three similar open cards as a hint; the card is added either way | You notice something that should not be lost, and `backlog list` shows no card with the same root cause |
+| `multiverse backlog annotate <id> --note "<text>"` | Adds a note to an existing card | The finding shares a root cause with that card, or follows up on it |
 | `multiverse backlog add "<title>" --source 'proj#6000'` | Links a card to a source reference such as a project's activity sequence | Recording where the evidence came from |
 | `multiverse backlog retitle <id> <title...>` | Changes an open or asked card's title and records the old title as an annotation (`retitled from: <old>`) | A card's title is stale (for example an open `FOR ...:` card whose decision is already settled) |
 | `multiverse activity inbox` | Unread messages between projects | The MAIL card shows unread messages |
@@ -47,7 +51,7 @@ and limits.
 | `multiverse dispatch <path> --from-revise <task-id> [--dry-run]` | Re-dispatches a task from its original brief plus its `revise` sidecar, reusing its lane via `--into` when present (`--yes` to run) | A Builder stopped with a `revise` sidecar asking for wider write scope |
 | `multiverse dispatch <path> "<task>" --prefer <seat> [--prefer <seat>...]` | Moves named eligible seats to the front of the role's chain in order for this dispatch (overrides fleet preference); configured seats outside the effective chain refuse with exit 2 and name the chain and source file; ineligible chain seats are skipped with a logged reason. Seat-pinned projects ignore `--prefer` | You want one dispatch to try a specific seat first |
 | `multiverse dispatch <path> "<task>" --role scout --input <file> [--input <file>...]` | Gives Scout, Seer, Archivist and Critic a `Read these inputs:` section naming absolute paths to read in place; writer roles copy inputs into their lane | Passing evidence to a task (`--dry-run` to preview, `--yes` to dispatch) |
-| `multiverse dispatch <path> "<task>" --covers-card` | Links every known backlog card whose id appears in the title or goal, and marks this lane as covering those cards so a merge closes them. A standalone `covers-card` token in the title or goal counts the same way. Without it, a merge annotates each linked card with the merge commit and leaves it open | Dispatching a lane that should close its named card when it lands |
+| `multiverse dispatch <path> "<task>" --covers-card` | Links every known backlog card whose id appears in the title or goal, and marks this lane as covering those cards so a merge closes them. A standalone `covers-card` token in the title or goal counts the same way. Without it, a merge annotates each linked card with the merge commit and leaves it open. A card that gained a note after the lane was linked is never closed by the merge: it is annotated with the merge and that note, and left open | Dispatching a lane that finishes the whole card. Leave the flag off for a part of one |
 | `multiverse accounts prefer <seat>...` / `multiverse accounts prefer --clear` | Sets or clears the fleet-wide ordered default seat preference in `$HERDR_PLUGIN_STATE_DIR` for all dispatches (`--prefer` on `dispatch` overrides it) | Acting on fleet advice like preferring one seat ahead of others without editing `config.toml` |
 
 `workers` auto-reconcile lives in `crates/mv-cli/src/commands/workers.rs`
@@ -97,14 +101,78 @@ checks pass: `from=multiverse`, shown `verified`, no relay tag, and
 `HUMAN (verbatim, via hub)` with quoted human words and their typing time.
 Only those quoted words carry the human's authority, including approvals
 they name. Other projects' mail, unverified or relayed hub mail, hub notes,
-ticks and nudges do not. The hub never marks mail, pastes or other projects'
-text as words the human typed. Approval cannot override seat settings or
-grant a scheduled job or capability they do not already allow; irreversible
-steps need quoted human words naming the step. A relay never proves presence.
+ticks and nudges do not. The hub never marks mail, pastes, other projects'
+text or [an answer from the local page](#passing-on-an-answer-from-the-local-page)
+as words the human typed. Approval cannot override
+seat settings or grant a scheduled job or capability they do not already
+allow; irreversible steps need quoted human words naming the step. A relay
+never proves presence.
 Projects ask through `multiverse activity send multiverse "..." --ask`,
 one question per card with the card id, numbered options and recommendation
 first. The hub presents it in its pane and replies with the human's timed
 verbatim answer; a local project picker is optional.
+
+A click on the [local page](configuration.md#the-local-decisions-page-multiverse-web)
+is recorded on the card as `answered on the local page`, never as the human's
+words, and the hub's inbox gets an unverified pointer to it that does not
+repeat the answer. The answer shows as `waiting` until the hub passes it on,
+and the card stays open until its Nexus closes it. If the pointer was lost, the
+next start of `multiverse web` writes it again.
+
+A click is not proof that a person gave it: any program that runs as you could
+have made it. So it settles that one card only, and it never approves a delete,
+spending, credentials, production or a release.
+
+What a project writes with `backlog answer` is its own note. It shows as
+`recorded`, and the hub never passes it on.
+
+### Passing on an answer from the local page
+
+The hub passes an answer on with one command, run in its own claimed session:
+
+```sh
+multiverse pickers --pass-on 20261229-b-abc123
+```
+
+It does so on a notice in its inbox, which names the card and this command but
+never the answer, and checks once each cycle for any it missed. The command
+sends the card's project one message, the same way as `multiverse activity
+send`, and prints what it sent and to whom:
+
+```text
+ANSWERED ON THE LOCAL PAGE <answered_at> <card>: option <number>, "<option>"
+```
+
+`<option>` is the option's own text as it was when somebody clicked it, so the
+line alone tells the project what was chosen. Everything after
+`option <number>,` is the text of a button, never the human's own words. Nobody
+copies it into a shell: it can hold quotes, `$(...)` or anything else, and the
+command takes it from the card itself. `multiverse pickers --decisions --json`
+shows the same line as `pass_on`.
+
+The command sends nothing when:
+
+- it does not run in the hub's directory with the token of the hub's current
+  claim.
+- the card has no answer from the local page, or it was already passed on.
+- the answer does not count (`void`): the card's question, why, options or
+  recommendation changed after the click, the record of the click is damaged,
+  or the option holds a phrase that marks the hub's own messages. Answer such a
+  question in the hub pane.
+- the card is the hub's own. The hub acts on it and closes it.
+- the line looks like it holds a secret, which would be
+  [redacted](configuration.md#redaction) on the way.
+
+The hub then tells the human which answer it passed on. To change it, tell the
+hub in its pane; it relays those words as usual.
+
+The project takes the line as the choice for that card and nothing else. A
+delete, spending, credentials, production or a release still needs the human's
+own words naming the action and the target, even if the chosen option names it.
+
+The list shows the answer as `sent` once one verified, unrelayed hub message to
+that project holds exactly this line, alone on its line. Any other message
+leaves the answer `waiting`.
 
 ## Where the config lives
 
