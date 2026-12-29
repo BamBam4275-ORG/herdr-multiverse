@@ -27,9 +27,11 @@
 //! held, then holds the fleet `dispatch.lock`, then `queue.lock`, while it
 //! re-checks, picks, and reserves one ticket's seat, and repeats that until
 //! no ticket fits. It lists and probes again under those locks only when the
-//! ticket it picked is gone by then. The agents start after both are
-//! released, all at once. The rules it applies live here; the start itself,
-//! which needs the dispatch command's own store, is a [`DrainHost`].
+//! ticket it picked is gone by then. A ticket that needs a lane of its own
+//! gets it before the locks, one drain at a time ([`prepare_lock_path`]).
+//! The agents start after both are released, all at once. The rules it
+//! applies live here; the start itself, which needs the dispatch command's
+//! own store, is a [`DrainHost`].
 //!
 //! [`list_view`] (slice 4, §2.10-§2.11) is the lock-free roll-up
 //! `multiverse queue` prints: wait, skip reason, ETA, and
@@ -38,13 +40,12 @@
 //! `status --json` `fleet.dispatch_queue`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ops::ControlFlow;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use mv_core::lock::LockError;
+use mv_core::lock::{LockError, LockGuard};
 use mv_state::queue_store::{
     QueueSnapshot, QueueStore, StoreError, TelemetryEvent, TelemetryKind, Ticket,
 };
@@ -301,6 +302,24 @@ pub const ALREADY_STARTED: &str = "already-started";
 /// to the next one.
 pub const LOCK_BUSY: &str = "dispatch.lock is held; the next reconcile continues";
 
+/// [`DrainReport::blocked`] when another drain holds [`prepare_lock_path`]:
+/// the ticket this one would start next is, or is behind, that drain's.
+pub const PREPARE_BUSY: &str =
+    "another drain is preparing a ticket's lane; the next reconcile continues";
+
+/// [`DrainReport::blocked`] when the ticket to start changed under this
+/// drain twice in a row while it prepared a lane.
+pub const QUEUE_CHANGED: &str =
+    "the queue changed while a lane was being prepared; the next reconcile continues";
+
+/// Held by a drain from before it prepares a ticket's lane until that lane
+/// is recorded as dispatched or removed again. A ticket's lane has the
+/// ticket's own id, so two drains preparing one at once would share it. Only
+/// tried, never waited for, and taken before `dispatch.lock`.
+pub fn prepare_lock_path(state_dir: &Path) -> PathBuf {
+    mv_state::queue_store::queue_dir(state_dir).join("prepare.lock")
+}
+
 /// `[queue]`'s drain settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DrainSettings {
@@ -376,6 +395,24 @@ pub trait DrainHost: Sync {
     /// Whether the fleet has no free worker slot, counted as admission
     /// counts them and including tickets this drain already reserved.
     fn at_fleet_capacity(&mut self) -> bool;
+    /// Whether [`Self::prepare`] must have run for `ticket`, with no lock
+    /// held, before [`Self::start`] may be asked about it. The default needs
+    /// no preparation.
+    fn needs_prepare(&self, ticket: &Ticket) -> bool {
+        let _ = ticket;
+        false
+    }
+    /// Do the slow part of `ticket`'s start: `git worktree add` can take
+    /// minutes. Called with neither drain lock held, for the one ticket this
+    /// drain is about to start, while no other drain is preparing any. It
+    /// must record nothing. Whatever stops it is [`Self::start`]'s to answer.
+    fn prepare(&mut self, ticket: &Ticket) {
+        let _ = ticket;
+    }
+    /// After both locks are released: remove what the last
+    /// [`Self::prepare`] made, unless [`Self::start`] reserved a seat for
+    /// it. Called after every `prepare`, whatever became of the ticket.
+    fn discard_prepared(&mut self) {}
     /// Admit `ticket` from its frozen brief and request and reserve its
     /// seat, under the caller's fleet lock (`FleetLock::AlreadyHeld`). It
     /// must not wait for the agent: that can take minutes, and every other
@@ -434,7 +471,8 @@ impl DrainedTicket {
 pub struct DrainReport {
     /// Set when a round starts nothing: read-only mode, a fleet halt,
     /// Herdr unreachable (including a listing that failed after the
-    /// pre-lock [`DrainHost::blocked`] check), or [`LOCK_BUSY`].
+    /// pre-lock [`DrainHost::blocked`] check), [`LOCK_BUSY`],
+    /// [`PREPARE_BUSY`], or [`QUEUE_CHANGED`].
     pub blocked: Option<String>,
     /// In the order the tickets were picked, not the order they came up.
     pub started: Vec<DrainedStart>,
@@ -477,10 +515,19 @@ pub struct DrainReport {
 ///   (tickets reserved earlier in this drain count), without blocking
 ///   `own:` tickets.
 ///
+/// A picked ticket that needs a lane ([`DrainHost::needs_prepare`]) gets it
+/// between the walk and the locks (card `20261225-b-fcf91a`), only that
+/// ticket and only while no other drain is preparing one ([`PREPARE_BUSY`]).
+/// Unless the ticket is then reserved, the lane is removed again after the
+/// locks are released.
+///
 /// When another drain started or removed a ticket since the walk, this one
 /// records nothing for it. If that was the picked ticket, this one walks the
 /// queue again before releasing the locks, so a changing queue costs a round
-/// at most one extra walk per pick (card `20261225-b-51b546`). The picked
+/// at most one extra walk per pick (card `20261225-b-51b546`). If that walk
+/// picks a ticket whose lane is not prepared, the locks are released and the
+/// pick is made once more from the start, or left to the next drain when that
+/// one is lost too ([`QUEUE_CHANGED`]). The picked
 /// ticket's seat is reserved and the ticket removed before the locks are
 /// released. When the host refuses the picked ticket, the locks are released
 /// before the next walk.
@@ -678,7 +725,8 @@ fn still_queued(ticket: &Ticket, now: &QueueSnapshot) -> bool {
 /// so an error later in the round does not lose it. None is added when
 /// nothing is ready, the round is blocked, or `dispatch.lock` is held
 /// elsewhere ([`LOCK_BUSY`]). Each lock hold covers at most one
-/// [`DrainHost::start`].
+/// [`DrainHost::start`]. The picked ticket's lane, if it needs one, is
+/// prepared after the survey and before the locks ([`take_turn`]).
 ///
 /// A surveyed ticket that is gone or rewritten once the locks are held means
 /// another drain (or a cancel) got there first: it is passed over, recording
@@ -686,8 +734,9 @@ fn still_queued(ticket: &Ticket, now: &QueueSnapshot) -> bool {
 /// counts are stale too, so the round lists and surveys once more under the
 /// locks, where the queue can no longer change, and decides on that.
 ///
-/// Every pass of the loop settles a ticket or returns, so other drains
-/// changing the queue cannot keep a round going (card `20261225-b-51b546`).
+/// Every pass of the loop settles a ticket, returns, or is the one repeat
+/// that [`Pass::Unprepared`] allows, so other drains changing the queue
+/// cannot keep a round going (card `20261225-b-51b546`).
 fn round<H: DrainHost>(
     store: &QueueStore,
     settings: DrainSettings,
@@ -705,64 +754,170 @@ fn round<H: DrainHost>(
         return Ok(());
     }
     let mut warn = true;
+    let mut unprepared = false;
     loop {
         let last_started = reserved
             .last()
             .map(|(ticket, _)| ticket.project.clone())
             .or_else(|| last_started.map(str::to_owned));
-        let mut found = survey(store, host, settled)?;
-        // One try: whoever holds the lock is changing what was just
-        // surveyed, and waiting for it only piles up drains.
-        let fleet_lock = mv_state::grant_store::lock_path(store.state_dir());
-        let _fleet = match mv_core::lock::acquire(&fleet_lock, "fleet", Duration::ZERO) {
-            Ok(guard) => mv_core::lock::time_hold(guard, &fleet_lock, "drain"),
-            Err(LockError::Timeout(_)) => {
-                // Reserved tickets are launched first; the next round tries
-                // the lock again.
+        let found = survey(store, host, settled)?;
+        let prepared = found
+            .pick(settings, last_started.as_deref())
+            .filter(|ticket| host.needs_prepare(ticket));
+        // Held until the lane is recorded or removed.
+        let _turn = match &prepared {
+            None => None,
+            Some(ticket) => match take_turn(store, host, ticket)? {
+                Turn::Taken(guard) => Some(guard),
+                Turn::Busy(reason) => {
+                    // As for a held `dispatch.lock` in `locked_pass`.
+                    if reserved.is_empty() {
+                        report.blocked = Some(reason.to_string());
+                    }
+                    return Ok(());
+                }
+            },
+        };
+        let pass = locked_pass(
+            store,
+            settings,
+            host,
+            settled,
+            last_started.as_deref(),
+            report,
+            found,
+            prepared.as_ref(),
+            warn,
+            reserved,
+        );
+        if prepared.is_some() {
+            host.discard_prepared();
+        }
+        match pass? {
+            Pass::Ended => return Ok(()),
+            Pass::Settled => unprepared = false,
+            Pass::Unprepared if unprepared => {
                 if reserved.is_empty() {
-                    report.blocked = Some(LOCK_BUSY.to_string());
+                    report.blocked = Some(QUEUE_CHANGED.to_string());
                 }
                 return Ok(());
             }
-            Err(error) => return Err(error.into()),
-        };
-        let step = store.with_lock(|| -> Result<ControlFlow<()>, StoreError> {
-            let now = store.snapshot()?;
-            let stale = found
-                .pick(settings, last_started.as_deref())
-                .is_some_and(|picked| !still_queued(&picked, &now));
-            if stale {
-                if let Some(reason) = host.begin_round() {
-                    // As for the lock above.
-                    if reserved.is_empty() {
-                        report.blocked = Some(reason);
-                    }
-                    return Ok(ControlFlow::Break(()));
-                }
-                found = survey(store, host, settled)?;
-            } else {
-                found
-                    .tickets
-                    .retain(|(ticket, _)| still_queued(ticket, &now));
-            }
-            let mut previous = read_previous(store, report, warn)?;
-            start_next(
-                store,
-                settings,
-                host,
-                settled,
-                last_started.as_deref(),
-                report,
-                &mut previous,
-                found,
-                reserved,
-            )
-        })?;
-        match step {
-            ControlFlow::Break(()) => return Ok(()),
-            ControlFlow::Continue(()) => warn = false,
+            Pass::Unprepared => unprepared = true,
         }
+        warn = false;
     }
+}
+
+/// [`take_turn`]'s answer.
+enum Turn {
+    /// This drain alone prepares lanes until the guard drops.
+    Taken(LockGuard),
+    /// Why this round picks nothing more.
+    Busy(&'static str),
+}
+
+/// Take this drain's turn to prepare a lane and prepare `ticket`'s.
+fn take_turn<H: DrainHost>(
+    store: &QueueStore,
+    host: &mut H,
+    ticket: &Ticket,
+) -> Result<Turn, StoreError> {
+    let turn_lock = prepare_lock_path(store.state_dir());
+    let turn = match mv_core::lock::acquire(&turn_lock, "queue prepare", Duration::ZERO) {
+        Ok(guard) => guard,
+        Err(LockError::Timeout(_)) => return Ok(Turn::Busy(PREPARE_BUSY)),
+        Err(error) => return Err(error.into()),
+    };
+    // Not worth a lane when this round would only find the lock held.
+    let fleet_lock = mv_state::grant_store::lock_path(store.state_dir());
+    match mv_core::lock::acquire(&fleet_lock, "fleet", Duration::ZERO) {
+        Ok(guard) => drop(guard),
+        Err(LockError::Timeout(_)) => return Ok(Turn::Busy(LOCK_BUSY)),
+        Err(error) => return Err(error.into()),
+    }
+    // The drain that had the turn last may have started this very ticket.
+    if still_queued(ticket, &store.snapshot()?) {
+        host.prepare(ticket);
+    }
+    Ok(Turn::Taken(turn))
+}
+
+/// How one [`locked_pass`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pass {
+    /// The picked ticket was reserved, skipped or dropped, so the rest need
+    /// another survey.
+    Settled,
+    /// The ticket to start still needs [`DrainHost::prepare`], which is
+    /// never run under the locks. Nothing is recorded for it.
+    Unprepared,
+    /// Nothing more fits, or the locks or the host ended the round.
+    Ended,
+}
+
+/// The part of a [`round`] under `dispatch.lock`, then `queue.lock`: check
+/// `found` against the queue as it is now, and [`start_next`].
+#[allow(clippy::too_many_arguments)]
+fn locked_pass<H: DrainHost>(
+    store: &QueueStore,
+    settings: DrainSettings,
+    host: &mut H,
+    settled: &mut HashSet<String>,
+    last_started: Option<&str>,
+    report: &mut DrainReport,
+    mut found: Survey,
+    prepared: Option<&Ticket>,
+    warn: bool,
+    reserved: &mut Vec<(Ticket, H::Reserved)>,
+) -> Result<Pass, StoreError> {
+    // One try: whoever holds the lock is changing what was just surveyed,
+    // and waiting for it only piles up drains.
+    let fleet_lock = mv_state::grant_store::lock_path(store.state_dir());
+    let _fleet = match mv_core::lock::acquire(&fleet_lock, "fleet", Duration::ZERO) {
+        Ok(guard) => mv_core::lock::time_hold(guard, &fleet_lock, "drain"),
+        Err(LockError::Timeout(_)) => {
+            // Reserved tickets are launched first; the next round tries the
+            // lock again.
+            if reserved.is_empty() {
+                report.blocked = Some(LOCK_BUSY.to_string());
+            }
+            return Ok(Pass::Ended);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    store.with_lock(|| -> Result<Pass, StoreError> {
+        let now = store.snapshot()?;
+        let stale = found
+            .pick(settings, last_started)
+            .is_some_and(|picked| !still_queued(&picked, &now));
+        if stale {
+            if let Some(reason) = host.begin_round() {
+                // As for the lock above.
+                if reserved.is_empty() {
+                    report.blocked = Some(reason);
+                }
+                return Ok(Pass::Ended);
+            }
+            found = survey(store, host, settled)?;
+        } else {
+            found
+                .tickets
+                .retain(|(ticket, _)| still_queued(ticket, &now));
+        }
+        let mut previous = read_previous(store, report, warn)?;
+        start_next(
+            store,
+            settings,
+            host,
+            settled,
+            last_started,
+            report,
+            &mut previous,
+            found,
+            prepared,
+            reserved,
+        )
+    })
 }
 
 /// Probe every unsettled ticket, starting and recording nothing. Takes no
@@ -854,9 +1009,9 @@ fn read_previous(
 
 /// The short part of a round, under both locks: record what `survey` found
 /// about its tickets, all still queued, pick one by [`choose`], reserve its
-/// seat, and remove it from the queue. `Continue` means the picked ticket
-/// was reserved, skipped or dropped, so the rest need another survey;
-/// `Break` ends the round's picks, because nothing more fits.
+/// seat, and remove it from the queue. `prepared` is the ticket
+/// [`DrainHost::prepare`] was asked about: any other that needs it is left
+/// alone ([`Pass::Unprepared`]).
 #[allow(clippy::too_many_arguments)]
 fn start_next<H: DrainHost>(
     store: &QueueStore,
@@ -867,8 +1022,9 @@ fn start_next<H: DrainHost>(
     report: &mut DrainReport,
     previous: &mut Vec<TelemetryEvent>,
     survey: Survey,
+    prepared: Option<&Ticket>,
     reserved: &mut Vec<(Ticket, H::Reserved)>,
-) -> Result<ControlFlow<()>, StoreError> {
+) -> Result<Pass, StoreError> {
     let mut ready: Vec<Ticket> = Vec::new();
     for (ticket, answer) in survey.tickets {
         match answer {
@@ -899,8 +1055,11 @@ fn start_next<H: DrainHost>(
         ready = rest;
     }
     let Some(index) = choose(&ready, settings, &survey.workers, last_started) else {
-        return Ok(ControlFlow::Break(()));
+        return Ok(Pass::Ended);
     };
+    if prepared != Some(&ready[index]) && host.needs_prepare(&ready[index]) {
+        return Ok(Pass::Unprepared);
+    }
     for ticket in &ready[..index] {
         // Older tickets that yielded this time: recorded, still queued,
         // and probed afresh next time.
@@ -924,11 +1083,11 @@ fn start_next<H: DrainHost>(
         Ok(true) => {
             let reason = ALREADY_STARTED.to_string();
             remove(store, previous, settled, report, &ticket, reason);
-            return Ok(ControlFlow::Continue(()));
+            return Ok(Pass::Settled);
         }
         Err(reason) => {
             skip(store, previous, settled, report, &ticket, reason);
-            return Ok(ControlFlow::Continue(()));
+            return Ok(Pass::Settled);
         }
     }
     match host.start(&ticket) {
@@ -947,18 +1106,18 @@ fn start_next<H: DrainHost>(
                 ));
             }
             reserved.push((ticket, seat));
-            Ok(ControlFlow::Continue(()))
+            Ok(Pass::Settled)
         }
         // As for `Probe::Skip` above, but this one's turn had come: picking
         // a later ticket instead would jump the queue.
-        StartOutcome::Skip(_) if !reserved.is_empty() => Ok(ControlFlow::Break(())),
+        StartOutcome::Skip(_) if !reserved.is_empty() => Ok(Pass::Ended),
         StartOutcome::Skip(reason) => {
             skip(store, previous, settled, report, &ticket, reason);
-            Ok(ControlFlow::Continue(()))
+            Ok(Pass::Settled)
         }
         StartOutcome::Drop(reason) => {
             remove(store, previous, settled, report, &ticket, reason);
-            Ok(ControlFlow::Continue(()))
+            Ok(Pass::Settled)
         }
     }
 }
@@ -1701,6 +1860,19 @@ mod tests {
         /// A ticket whose [`DrainHost::finish`] waits (at most
         /// [`LAUNCH_WAIT`]) for another ticket's to be done.
         finishes_after: HashMap<String, String>,
+        /// [`DrainHost::needs_prepare`] for every ticket.
+        needs_prepare: bool,
+        /// Tickets given a lane, and whether the drain locks were free then.
+        prepared: Vec<(String, bool)>,
+        /// The ticket whose lane exists and is not started yet.
+        lane: Option<String>,
+        /// Tickets whose lane was removed, and whether the locks were free.
+        discarded: Vec<(String, bool)>,
+        /// Tickets another command removes, one during each
+        /// [`DrainHost::prepare`].
+        cancel_in_prepare: Option<(QueueStore, VecDeque<String>)>,
+        /// The state directory whose locks `prepared` and `discarded` probe.
+        lane_locks: Option<PathBuf>,
         progress: Mutex<Progress>,
         moved: Condvar,
     }
@@ -1804,6 +1976,13 @@ mod tests {
             if let Some(reason) = self.start_skips.get(&ticket.task_id) {
                 return StartOutcome::Skip(reason.clone());
             }
+            if self.needs_prepare {
+                assert_eq!(
+                    self.lane.take().as_deref(),
+                    Some(ticket.task_id.as_str()),
+                    "started without its own lane"
+                );
+            }
             self.started.push(ticket.task_id.clone());
             if ticket.pool == "fleet" {
                 *self.workers.entry(ticket.project.clone()).or_default() += 1;
@@ -1858,6 +2037,26 @@ mod tests {
         }
         fn end_round(&mut self) {
             self.rounds_ended += 1;
+        }
+        fn needs_prepare(&self, _: &Ticket) -> bool {
+            self.needs_prepare
+        }
+        fn prepare(&mut self, ticket: &Ticket) {
+            assert_eq!(self.lane, None, "one lane at a time");
+            let free = self.lane_locks.as_deref().is_some_and(locks_are_free);
+            self.prepared.push((ticket.task_id.clone(), free));
+            self.lane = Some(ticket.task_id.clone());
+            if let Some((store, tasks)) = &mut self.cancel_in_prepare {
+                if let Some(task) = tasks.pop_front() {
+                    store.cancel(&task).unwrap();
+                }
+            }
+        }
+        fn discard_prepared(&mut self) {
+            if let Some(task) = self.lane.take() {
+                let free = self.lane_locks.as_deref().is_some_and(locks_are_free);
+                self.discarded.push((task, free));
+            }
         }
     }
 
@@ -2908,6 +3107,122 @@ mod tests {
         assert!(report.started.is_empty(), "{report:?}");
         assert!(report.skipped.is_empty(), "{report:?}");
         assert_eq!(waiting(&store), [task]);
+    }
+
+    /// Card `20261225-b-fcf91a`: a drain gives lanes only to the tickets it
+    /// starts, each before the locks, and takes back the one it is refused.
+    /// Revert: call [`DrainHost::prepare`] in `start_next` and its locks are
+    /// held; prepare every ready ticket and the third one gets a lane.
+    #[test]
+    fn only_the_ticket_about_to_start_is_prepared_and_with_neither_lock_held() {
+        let dir = mv_core::test_support::private_tempdir();
+        let store = QueueStore::new(dir.path());
+        let refused = "20261229-builder-aaaaaa";
+        let started = "20261229-builder-bbbbbb";
+        let last = "20261229-builder-cccccc";
+        for id in [refused, started, last] {
+            queued(&store, id, "alpha", "fleet");
+        }
+        let mut host = FakeHost {
+            room: 3,
+            cap: Some(1),
+            start_skips: HashMap::from([(refused.into(), "seat full".into())]),
+            needs_prepare: true,
+            lane_locks: Some(dir.path().to_path_buf()),
+            ..FakeHost::default()
+        };
+        let report = drain(&store, settings(), &mut host).unwrap();
+        assert_eq!(host.started, [started]);
+        assert_eq!(
+            host.prepared,
+            [(refused.to_string(), true), (started.to_string(), true)]
+        );
+        assert_eq!(host.discarded, [(refused.to_string(), true)]);
+        assert_eq!(waiting(&store), [refused, last]);
+        let reasons: Vec<_> = report
+            .skipped
+            .iter()
+            .map(|skip| (skip.task_id.as_str(), skip.reason.as_str()))
+            .collect();
+        assert_eq!(reasons, [(refused, "seat full"), (last, WORKERS_FULL)]);
+    }
+
+    /// Card `20261225-b-fcf91a`: a ticket cancelled while its lane was
+    /// prepared loses the lane, and the next one is prepared in turn, not
+    /// started without. The second loss in a row ends the drain. Revert:
+    /// start the re-surveyed pick at once and it has no lane; drop the
+    /// `unprepared` bound and the last ticket is prepared too.
+    #[test]
+    fn a_ticket_cancelled_while_it_is_prepared_loses_its_lane() {
+        let ids = [
+            "20261229-builder-aaaaaa",
+            "20261229-builder-bbbbbb",
+            "20261229-builder-cccccc",
+        ];
+        for (cancelled, started) in [(1, 2), (2, 0)] {
+            let dir = mv_core::test_support::private_tempdir();
+            let store = QueueStore::new(dir.path());
+            for id in ids {
+                queued(&store, id, "alpha", "fleet");
+            }
+            let lost: VecDeque<String> = ids[..cancelled].iter().map(|id| id.to_string()).collect();
+            let mut host = FakeHost {
+                room: 3,
+                needs_prepare: true,
+                lane_locks: Some(dir.path().to_path_buf()),
+                cancel_in_prepare: Some((store.clone(), lost)),
+                ..FakeHost::default()
+            };
+            let report = drain(&store, settings(), &mut host).unwrap();
+            let discarded: Vec<_> = ids[..cancelled]
+                .iter()
+                .map(|id| (id.to_string(), true))
+                .collect();
+            assert_eq!(host.discarded, discarded);
+            assert_eq!(host.started, ids[cancelled..cancelled + started]);
+            assert_eq!(host.prepared.len(), cancelled + started);
+            assert_eq!(
+                report.blocked.as_deref(),
+                (started == 0).then_some(QUEUE_CHANGED)
+            );
+            assert_eq!(waiting(&store), ids[cancelled + started..]);
+            assert!(report.skipped.is_empty(), "{report:?}");
+        }
+    }
+
+    /// Card `20261225-b-fcf91a`: while another drain is preparing a lane, or
+    /// `dispatch.lock` is held, a drain prepares none and ends. Revert: skip
+    /// `take_turn`'s locks and a second lane is made under the same id.
+    #[test]
+    fn a_drain_prepares_no_lane_while_another_does_or_the_fleet_lock_is_held() {
+        let dir = mv_core::test_support::private_tempdir();
+        let store = QueueStore::new(dir.path());
+        let task = "20261229-builder-aaaaaa";
+        queued(&store, task, "alpha", "fleet");
+        for (lock, reason) in [
+            (prepare_lock_path(dir.path()), PREPARE_BUSY),
+            (mv_state::grant_store::lock_path(dir.path()), LOCK_BUSY),
+        ] {
+            let held = mv_core::lock::acquire_default(&lock, "test").unwrap();
+            // On a second thread: the locks are reentrant within one.
+            let draining = {
+                let store = store.clone();
+                std::thread::spawn(move || {
+                    let mut host = FakeHost {
+                        room: 1,
+                        needs_prepare: true,
+                        ..FakeHost::default()
+                    };
+                    let report = drain(&store, settings(), &mut host);
+                    (report, host.prepared)
+                })
+            };
+            let (report, prepared) = draining.join().unwrap();
+            drop(held);
+            assert_eq!(report.unwrap().blocked.as_deref(), Some(reason));
+            assert!(prepared.is_empty(), "{prepared:?}");
+            assert_eq!(waiting(&store), [task]);
+        }
     }
 
     /// Revert: start the agent inside the locked round and the launch

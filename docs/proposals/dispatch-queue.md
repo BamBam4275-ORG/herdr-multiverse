@@ -40,6 +40,7 @@ Chosen: `<HERDR_PLUGIN_STATE_DIR>/dispatch-queue/` (the plugin state dir, same r
 ```
 dispatch-queue/                  mode 0700
   queue.lock                     short mutex: enqueue, cancel, drain pick
+  prepare.lock                   one drain at a time prepares a writer's lane
   tickets/<seq:012>-<task_id>.json
   briefs/<task_id>.md            frozen rendered brief (fsync)
   requests/<task_id>.json        frozen Request fields (see §5)
@@ -57,8 +58,10 @@ Rejected: a single `queue.json` rewritten under `dispatch.lock` (no lock-free sn
 ### 2. Lock ordering
 
 ```
-sweep.lock  →  dispatch.lock  →  queue.lock  →  project lock  →  routing.log.lock
+sweep.lock  →  prepare.lock  →  dispatch.lock  →  queue.lock  →  project lock  →  routing.log.lock
 ```
+
+`prepare.lock` (card `20261225-b-fcf91a`) is held from before a drain creates a writer ticket's lane until that lane is recorded or removed. A ticket's lane has the ticket's own id, so two drains preparing one at once would share it. Drains only try it and never wait for it, and nothing but a drain takes it.
 
 Never reverse any arrow. `queue.lock` is never held with `heavy.lock` (same isolation `heavy_store.rs:32-33` already documents for `dispatch.lock`). `queue.lock` is always nested *inside* `dispatch.lock` on the write/drain path, because admitting a ticket *is* taking a fleet slot, and fleet slots are `dispatch.lock`'s job (`grant_store.rs:1-11`, `runner.rs:2841-2852`).
 

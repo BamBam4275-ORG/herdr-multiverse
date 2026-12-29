@@ -103,8 +103,34 @@ fn configure(sandbox: &Sandbox, max_concurrent: u32, extra: &str, placement: &st
     assert!(config.queue.enabled, "the queue is on by default");
 }
 
-/// Append a fleet lane dispatched now to `root`'s routing log: it holds a
-/// fleet slot through its startup grace whether or not Herdr lists it.
+/// The start of a fixture lane: a minute ago. A status file dated more than
+/// 2 s before its run's start is ignored, so a lane started "now" loses its
+/// status when the host clock steps back before the test writes it. A minute
+/// is still well inside the 600 s startup grace and every other age limit.
+fn lane_stamp() -> String {
+    mv_core::time::format_seconds_utc(mv_core::time::now_utc() - time::Duration::seconds(60))
+}
+
+/// Write `task`'s result and `done` status under `root`. The status is dated
+/// 5 s ago, as after a clock step. Revert: return `now_stamp()` from
+/// [`lane_stamp`] and the lane never reads as finished.
+fn finish_lane(root: &Path, task: &str) {
+    let task_dir = root.join(".multiverse/tasks").join(task);
+    fs::create_dir_all(&task_dir).unwrap();
+    fs::write(task_dir.join("result.md"), "# Result\nDone.\n").unwrap();
+    let status = task_dir.join("status");
+    fs::write(&status, "done\n").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&status)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(5))
+        .unwrap();
+}
+
+/// Append a fleet lane dispatched at [`lane_stamp`] to `root`'s routing log:
+/// it holds a fleet slot through its startup grace whether or not Herdr
+/// lists it.
 fn running_lane(root: &Path, project: &str, task: &str, agent: &str) {
     let log = root.join(".multiverse/routing.log");
     fs::create_dir_all(log.parent().unwrap()).unwrap();
@@ -112,7 +138,7 @@ fn running_lane(root: &Path, project: &str, task: &str, agent: &str) {
     text.push_str(&format!(
         "{}\tevent=dispatch\ttask={task}\tproject={project}\trole=scout\t\
          account=seat-a\tpool=vendor-a:1\tagent={agent}\n",
-        mv_core::time::now_stamp()
+        lane_stamp()
     ));
     fs::write(log, text).unwrap();
 }
@@ -645,15 +671,12 @@ fn a_project_at_its_ceiling_with_a_finishing_lane_starts_nothing_until_it_settle
     let mut log = routing_log(&sandbox.project);
     log.push_str(&format!(
         "{}\tevent=started\ttask={finishing}\tpane={pane}\n",
-        mv_core::time::now_stamp()
+        lane_stamp()
     ));
     fs::write(sandbox.project.join(".multiverse/routing.log"), log).unwrap();
     let task = queued_task(&scout(&sandbox, "Inspect the local project"));
 
-    let task_dir = sandbox.project.join(".multiverse/tasks").join(finishing);
-    fs::create_dir_all(&task_dir).unwrap();
-    fs::write(task_dir.join("result.md"), "# Result\nDone.\n").unwrap();
-    fs::write(task_dir.join("status"), "done\n").unwrap();
+    finish_lane(&sandbox.project, finishing);
     let output = reconcile(&sandbox);
     let text = stdout(&output);
     assert!(started_pane(&sandbox.project, &task).is_none(), "{text}");
@@ -814,16 +837,13 @@ fn an_own_queue_with_a_finishing_lane_starts_nothing_until_it_settles() {
         let mut log = routing_log(&sandbox.project);
         log.push_str(&format!(
             "{}\tevent=started\ttask={finishing}\tpane={pane}\n",
-            mv_core::time::now_stamp()
+            lane_stamp()
         ));
         fs::write(sandbox.project.join(".multiverse/routing.log"), log).unwrap();
         let task = queued_task(&scout(&sandbox, "Inspect the local project"));
         configure(&sandbox, 4, "", placement);
 
-        let task_dir = sandbox.project.join(".multiverse/tasks").join(finishing);
-        fs::create_dir_all(&task_dir).unwrap();
-        fs::write(task_dir.join("result.md"), "# Result\nDone.\n").unwrap();
-        fs::write(task_dir.join("status"), "done\n").unwrap();
+        finish_lane(&sandbox.project, finishing);
         let output = reconcile(&sandbox);
         let text = stdout(&output);
         assert!(started_pane(&sandbox.project, &task).is_none(), "{text}");
@@ -1698,9 +1718,9 @@ fn workspace_labels(sandbox: &Sandbox) -> Vec<String> {
 
 /// Finding 1: a start that fails after `prepare` created the writer lane
 /// and before `record_dispatch` (its frozen `--input` is gone) records
-/// nothing. Revert the rollback in `RealDrainHost::start` and the lane and
-/// branch stay; revert the pre-start discard too and the retry is refused
-/// as `already in use` on every drain.
+/// nothing. Revert the rollback in `runner::prepare_tentative_lane` and the
+/// lane and branch stay; revert `clear_crashed_lane` too and the retry is
+/// refused as `already in use` on every drain.
 #[test]
 fn an_unrecorded_start_failure_rolls_back_and_the_retry_keeps_the_ticket_id() {
     let sandbox = Sandbox::new();
@@ -2065,10 +2085,7 @@ fn fleet_reconcile_skips_unreadable_history_and_refuses_new_admission() {
             "healthy-task",
             "shared-scou-healthy",
         );
-        let healthy = sandbox.recipient.join(".multiverse/tasks/healthy-task");
-        fs::create_dir_all(&healthy).unwrap();
-        fs::write(healthy.join("status"), "done\n").unwrap();
-        fs::write(healthy.join("result.md"), "# Result\nDone.\n").unwrap();
+        finish_lane(&sandbox.recipient, "healthy-task");
         let args: &[&str] = if named {
             &["tasks", "local", "shared", "--reconcile"]
         } else {
@@ -2382,9 +2399,9 @@ fn drain_warns_to_cancel_a_corrupt_ticket() {
     assert!(started_pane(&sandbox.project, task).is_none());
 }
 
-/// A failed worktree preparation replaces the log after admission. The
-/// queue's failure cleanup must leave the half-created lane and ticket
-/// intact, and must not wait for a FIFO writer.
+/// A failed worktree preparation replaces the log after the ticket was
+/// picked. The queue's failure cleanup must leave the half-created lane and
+/// ticket intact, and must not wait for a FIFO writer.
 #[test]
 fn queued_failure_cleanup_keeps_leftovers_when_history_is_replaced() {
     use std::os::unix::fs::PermissionsExt;
@@ -2458,7 +2475,14 @@ fn queued_failure_cleanup_keeps_leftovers_when_history_is_replaced() {
         );
         assert_eq!(fs::read_to_string(&other).unwrap(), "unrelated history\n");
         assert!(
-            stdout(&output).contains("routing log could not be read to prove the task unrecorded"),
+            stderr(&output).contains("the routing log could not be read to prove it unrecorded"),
+            "{}\n{}",
+            stdout(&output),
+            stderr(&output)
+        );
+        // The lane failed before the locks, so the skip names the history.
+        assert!(
+            stdout(&output).contains(&format!("queue: still queued {task} for local (")),
             "{}\n{}",
             stdout(&output),
             stderr(&output)
