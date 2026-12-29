@@ -3101,11 +3101,9 @@ like this:
    shows nothing.
 3. Under the fleet lock, the fleet halt is checked again and a fresh pane
    is opened, which writes a second `event=pane` line to `routing.log`.
-   The agent is then started there under the same name. A dispatch or
-   queue drain released that lock before its first agent start, so the
-   retry takes it again and releases it before this second start.
-   `council` holds the lock until every seat has started, so the retry of
-   a command-routed seat that Herdr never detected reuses it.
+   The agent is then started there under the same name. A dispatch, queue
+   drain or `council` released that lock before its first agent start, so
+   the retry takes it again and releases it before this second start.
 
 If the second pane never starts either, the dispatch is recorded
 `failed-to-start` with `reason=never-started`, and that pane is closed like
@@ -3140,6 +3138,9 @@ suffix.
    shows the closed pane; otherwise it is refused. An idle agent's pane, or
    the pane of a run with no recorded outcome, is not closed while the lane
    has uncommitted changes or unrescued output, and the retry is refused.
+   These checks run under the fleet lock, so each `git` call that reads a
+   lane's files gets 30 seconds. One that runs out also refuses the retry,
+   with `a git check timed out` and the lane's name, and closes nothing.
 3. **The reason is recorded and printed.** The retry's `event=dispatch` line
    ends with `retry_of=<task>` and `retry_reason="..."`, and dispatch prints
    `dispatch: <task>-2 is a retry of <task>: <reason>` on stderr. For
@@ -3147,7 +3148,9 @@ suffix.
    pane w1:p1 was closed first`.
 
 An agent stuck on a dialog counts as alive. Answer it, or close its pane by
-hand, and dispatch again. `council` seats do not go through this check.
+hand, and dispatch again. Convening the same `council` question again on the
+same UTC day makes this check for every seat that will be asked, before any
+seat is reserved. One refusal refuses the whole council.
 
 **Load-scaled budgets.** `dispatch` and `council` stretch the 120 s
 readiness and prompt budgets when the host is overloaded. The

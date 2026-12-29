@@ -5651,7 +5651,11 @@ impl Engine for RealEngine {
                             .strip_prefix("multiverse/")
                             .unwrap_or(&store.branch);
                         LaneHandback {
-                            dirty: mv_state::worktrees::uncommitted_changes(&dispatched.launch.cwd),
+                            dirty: mv_state::worktrees::uncommitted_changes(
+                                &dispatched.launch.cwd,
+                                proc::LONG_GIT_TIMEOUT,
+                            )
+                            .ok(),
                             handback: mv_state::worktrees::handback(
                                 &store.project_root,
                                 lane_task,
@@ -8654,7 +8658,10 @@ fn queued_retry_base(task_id: &str) -> &str {
 ///   (mirrors Python's `RedispatchRefusedError`) rather than closing a pane
 ///   over uncommitted work. An unreadable tree (git itself failed) refuses
 ///   the same way as a dirty one: "could not tell" is never read as "safe
-///   to close", matching Python's own `except WorktreeError`.
+///   to close", matching Python's own `except WorktreeError`. The caller
+///   holds `dispatch.lock`, so this and the next gate's `git` calls each get
+///   [`mv_state::worktrees::quick_git_timeout`], and one that runs out of
+///   it refuses naming the lane.
 /// - **Unrescued output, never closed.** [`mv_state::tasks::lanes_holding_unrescued_output`]
 ///   — the exact check `commands::stop` already refuses to close a pane
 ///   over — is consulted before the close here too.
@@ -8983,7 +8990,7 @@ fn failed_start_tag(root: &Path, task_id: &str) -> Option<String> {
 }
 
 /// Refuse to close an earlier run's pane while its lane holds uncommitted
-/// changes or output nobody has rescued.
+/// changes or output nobody has rescued, or while `git` does not say in time.
 fn refuse_unrescued_lane(
     root: &Path,
     task_id: &str,
@@ -8991,9 +8998,20 @@ fn refuse_unrescued_lane(
 ) -> Result<(), RunnerError> {
     let lane = mv_state::tasks::lane_task_id(predecessor);
     let lane_root = root.join(".multiverse/worktrees").join(lane);
+    // Runs under `dispatch.lock`.
+    let limit = mv_state::worktrees::quick_git_timeout();
+    let timed_out = |error: &mv_state::worktrees::WorktreeError| {
+        RunnerError::Refused(format!(
+            "refusing to re-dispatch {task_id:?}: a git check timed out before predecessor \
+             {:?}'s lane {lane} was known to be safe to close over ({error}); nothing was \
+             closed. Dispatch again once git answers there.",
+            predecessor.task_id
+        ))
+    };
     if lane_root.is_dir() {
-        match mv_state::worktrees::uncommitted_changes(&lane_root) {
-            None => {
+        match mv_state::worktrees::uncommitted_changes(&lane_root, limit) {
+            Err(error) if error.timed_out() => return Err(timed_out(&error)),
+            Err(_) => {
                 return Err(RunnerError::Refused(format!(
                     "cannot safely re-dispatch over {:?}: could not inspect its lane {}. \
                      Resume or rescue the old task first.",
@@ -9001,7 +9019,7 @@ fn refuse_unrescued_lane(
                     lane_root.display()
                 )))
             }
-            Some(status) if !status.is_empty() => {
+            Ok(status) if !status.is_empty() => {
                 return Err(RunnerError::Refused(format!(
                     "refusing to re-dispatch {task_id:?}: predecessor {:?}'s lane {} has \
                      uncommitted changes. Resume or rescue the old task first; nothing was \
@@ -9010,11 +9028,16 @@ fn refuse_unrescued_lane(
                     lane_root.display()
                 )))
             }
-            Some(_) => {}
+            Ok(_) => {}
         }
     }
-    let held = mv_state::tasks::lanes_holding_unrescued_output(root)
-        .map_err(|e| RunnerError::Refused(format!("checking lane output: {e}")))?;
+    let held = mv_state::tasks::lanes_holding_unrescued_output(root, limit).map_err(|error| {
+        if error.timed_out() {
+            timed_out(&error)
+        } else {
+            RunnerError::Refused(format!("checking lane output: {error}"))
+        }
+    })?;
     if held.iter().any(|held| held == lane) {
         return Err(RunnerError::Refused(format!(
             "refusing to re-dispatch {task_id:?}: predecessor {:?}'s lane {lane} holds \
@@ -19872,6 +19895,81 @@ review_scope = "repo"
             !log.contains("event=supersede"),
             "a refused dirty predecessor must never be recorded superseded: {log}"
         );
+    }
+
+    /// (a), when git never answers. Card `20261225-b-fcf91a`: this runs under
+    /// `dispatch.lock`, so each git check must end at the quick limit, and
+    /// then refuse naming the lane rather than close its pane.
+    #[test]
+    fn supersede_collision_predecessor_refuses_when_a_git_check_times_out() {
+        use mv_state::worktrees::test_support;
+        let Some(fake) = test_support::hangable_git_dir() else {
+            let dir = mv_core::test_support::private_tempdir();
+            let path = module_path!();
+            let name = format!(
+                "{}::supersede_collision_predecessor_refuses_when_a_git_check_times_out",
+                path.split_once("::").map_or(path, |(_, rest)| rest)
+            );
+            test_support::rerun_with_hangable_git(&name, dir.path());
+            return;
+        };
+        let root = std::fs::canonicalize(&fake).unwrap().join("project");
+        std::fs::create_dir(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        git(&root, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        std::fs::write(root.join(".git/info/exclude"), ".multiverse/\n").unwrap();
+        write_routing_log(&root, idle_predecessor_log());
+        let lane = mv_state::worktrees::Worktrees::new(&root)
+            .unwrap()
+            .create("20260101-builder-aaaaaa", "HEAD")
+            .unwrap();
+        // The unrescued-output check asks git only about a lane's roster.
+        let roster = ".multiverse/roster.toml";
+        std::fs::create_dir_all(lane.path.join(".multiverse")).unwrap();
+        std::fs::write(lane.path.join(roster), "# committed\n").unwrap();
+        git(&lane.path, &["add", "-f", roster]);
+        git(&lane.path, &["commit", "-q", "-m", "roster"]);
+
+        let retry = |agents: &mut FakeLiveAgents| {
+            supersede_collision_predecessor(
+                &root,
+                "20260101-builder-aaaaaa-2",
+                "20260101-builder-aaaaaa",
+                agents,
+            )
+        };
+        let idle = || {
+            FakeLiveAgents::new(vec![idle_live_agent()])
+                .with_label("builder · 20260101-builder-aaaaaa")
+                .with_cwd(&lane.path)
+        };
+        for pattern in ["status --porcelain", "*ls-files *", "*diff *"] {
+            let mut agents = idle();
+            let started = Instant::now();
+            let error = test_support::while_git_hangs(&fake, pattern, || retry(&mut agents))
+                .unwrap_err()
+                .to_string();
+            // The quick limit is half a second here and 30s in production.
+            assert!(
+                started.elapsed() < Duration::from_secs(25),
+                "{pattern}: held dispatch.lock for {:?}",
+                started.elapsed()
+            );
+            assert!(error.contains("git check timed out"), "{pattern}: {error}");
+            assert!(
+                error.contains("lane 20260101-builder-aaaaaa"),
+                "{pattern}: {error}"
+            );
+            assert!(agents.closed.is_empty(), "{pattern}: pane closed");
+            let log = std::fs::read_to_string(root.join(".multiverse/routing.log")).unwrap();
+            assert!(!log.contains("event=supersede"), "{pattern}: {log}");
+        }
+
+        // The same retry goes ahead once git answers, so nothing but the
+        // hung git refused it.
+        let mut agents = idle();
+        retry(&mut agents).unwrap();
+        assert_eq!(agents.closed, ["w1:p1"]);
     }
 
     /// (a), the unrescued-output half: reuses
