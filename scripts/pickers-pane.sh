@@ -9,7 +9,9 @@
 #
 # On a tty the open decision cards follow the pickers. dN hands that row's
 # card id (column 3) to `pickers --answer`, which shows the card, takes the
-# answer, confirms it and records it; this script never sees the answer.
+# answer, confirms it and records it; this script never sees the answer. That
+# command also refuses to run for an agent. Its checks stop accidents, not a
+# program acting as the user.
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd) || exit 1
 report=$("$SCRIPT_DIR/plugin-action.sh" pickers) || :
 [ -n "$report" ] && printf '%s\n' "$report"

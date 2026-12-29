@@ -39,7 +39,8 @@ export MULTIVERSE_INVOCATION
 # Default every action to read-only; only the three that must write unset it
 # (start: opens an interactive workspace/session, not a dispatch, but still
 # writes session state; import-python: writes config/state files into place;
-# pickers --answer: records the human's confirmed answer on its card).
+# pickers --answer: records a confirmed answer on its card). Read-only stops
+# accidental writes; it does not vouch for who runs an action.
 case "${1:-} ${2:-}" in
     "start "*|"import-python "*|"pickers --answer") unset MULTIVERSE_READ_ONLY ;;
     *) MULTIVERSE_READ_ONLY=1; export MULTIVERSE_READ_ONLY ;;

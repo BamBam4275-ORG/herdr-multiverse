@@ -22,7 +22,7 @@ and limits.
 | `herdr plugin action invoke multiverse-dashboard --plugin multiverse` | Focus the board pane if it is already open; otherwise print the board once and leave a shell prompt | You want a board pane you can refresh by running the command again |
 | `multiverse pickers [--json] [--focus N\|PANE]` | Panes that currently show an open picker (Herdr `blocked`, or a visible AskUserQuestion / menu footer, including `done`+menu). `--focus` runs `herdr agent focus` only — it never types into the target | You want to jump to an in-pane menu without hunting |
 | `multiverse pickers --decisions [--json]` | Every project's `asked` cards, oldest first: `open`, `waiting` (answered, not yet passed on by the hub; says when the hub is down) or `sent` | You want to see every question waiting on you, or whether an answer has gone out |
-| `multiverse pickers --answer CARD` | Shows one card on this terminal, takes an option number or one line of text, and records it on the card as yours once you confirm. Refused if the card was answered, changed or closed meanwhile | You want to answer a question without opening its project |
+| `multiverse pickers --answer CARD` | Shows one card on this terminal, takes an option number or one line of text, and records it on the card once you confirm. Refused if the card changed in any way or was closed meanwhile, and in an agent's pane or lane. On a card whose answer still waits, it only restores a missing hub notice | You want to answer a question without opening its project |
 | `herdr plugin action invoke multiverse-pickers --plugin multiverse` | Focus the pickers pane if it is already open; otherwise list open pickers and decisions once, offer a prompt on a tty (`N` focuses a picker, `dN` answers a decision), and leave a shell | You want both lists in a Herdr pane |
 | Pane action `multiverse-inspect-task` (keybinding: `multiverse.multiverse-inspect-task`) | Focused pane's task ID, role, status, card, worktree, and reclaim preview; read the output in `herdr plugin log list --plugin multiverse` | You want to identify a task pane; reads only, closes nothing |
 | `herdr plugin action invoke multiverse-reclaim-preview --plugin multiverse` | Reclaim preview for every configured project; output in `herdr plugin log list --plugin multiverse` | You want to see which panes could close; reads only, closes nothing |
@@ -112,6 +112,36 @@ hub's inbox gets an unverified pointer to it. That pointer carries no human
 authority and does not repeat the answer. The hub's own session is still the
 only sender a project accepts as the human, so the answer shows as `waiting`
 until the hub passes it on, and the card stays open until its Nexus closes it.
+If the pointer was lost, run `pickers --answer CARD` again: it takes no new
+answer and writes the pointer only if the inbox does not have it.
+
+`pickers --answer` needs a terminal and a confirmation, and it refuses in a
+dispatched lane, and in a Herdr pane that lists an agent or cannot be
+checked. These stop accidents, not a program acting as you: anything running
+as your user can fake a terminal. A recorded answer is not proof that a person
+gave it.
+
+### Passing on a recorded answer
+
+The hub passes an answer on by sending the card's project one message from its
+own claimed session (`multiverse activity send <project> "..."`) in this form:
+
+```text
+HUMAN (verbatim, via hub) <answered_at> <card>: "<answer>"
+```
+
+Copy `answered_at`, `card` and `answer` from `multiverse pickers --decisions
+--json` exactly as printed. Do not convert or shorten the time, and send an
+option number as the number. For example:
+
+```text
+HUMAN (verbatim, via hub) 2026-12-29T10:05:00+00:00 20261229-b-abc123: "2"
+```
+
+The list shows the answer as `sent` only when verified, unrelayed hub mail to
+that project carries all three in one message: the marker
+`HUMAN (verbatim, via hub)`, the card id, and that exact `answered_at`.
+Anything else leaves it `waiting`.
 
 ## Where the config lives
 

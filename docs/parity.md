@@ -1216,7 +1216,18 @@ Read-only except `--answer`. One `herdr agent list`, then one `pane read --sourc
 {"decisions":[{"answer":"2","answered_at":"2026-12-29T10:05:00+00:00","card":"20261229-b-abc123","created_at":"2026-12-29T10:00:00+00:00","options":["the parser","the tests"],"project":"sandbox","question":"Which fix ships first?","recommendation":2,"state":"waiting"}],"hub":"down"}
 ```
 
-`--answer CARD` takes a full card id. It shows the card and reads an option number or one line of text; an option is recorded as its number, text exactly as typed (secrets redacted, as on every card write). Only `y` or `yes`, typed after the confirmation appears, records it as a `by=human` annotation; anything else cancels with exit 0. It exits 1 and writes nothing without a terminal, under `MULTIVERSE_READ_ONLY=1`, or when the card was answered, changed or closed meanwhile. If the answer is recorded but the hub's inbox cannot be written, it exits 1 and says so.
+`--answer CARD` takes a full card id. It shows the card and reads an option number or one line of text; an option is recorded as its number, text exactly as typed. Text that looks like a secret, or is longer than the 4096 bytes a card note holds, is not stored and is asked for again. Only `y` or `yes`, typed after the confirmation appears, records it as a `by=human` annotation; anything else cancels with exit 0. It exits 1 and writes nothing:
+
+- without a terminal, or under `MULTIVERSE_READ_ONLY=1`;
+- in a dispatched lane: `MULTIVERSE_TASK_ID` is set, or the current directory is inside `.multiverse/worktrees`;
+- in a pane (`HERDR_PANE_ID`) where `herdr agent list` shows an agent, or when that listing fails;
+- when any field of the card changed after it was shown, including a card that was closed, reopened and asked again with the same words.
+
+The terminal, the confirmation and these refusals stop accidents. They are not a security boundary: a program running as the user can fake a terminal, so a recorded answer does not prove that a person gave it.
+
+If the answer is recorded but the hub's inbox cannot be written, it exits 1 and says so. Running it again on a card whose answer is still `waiting` takes no new answer. It writes the hub's notice again if it is missing, under the same message id, says whether it did, and exits 0. It exits 1 and writes nothing if the hub already passed the answer on, or if the card was reopened after the answer.
+
+An answer is `sent` when verified, unrelayed hub mail to the project carries, in one message, `HUMAN (verbatim, via hub)`, the card id and the `answered_at` value exactly as `--decisions --json` prints it. See [the form the hub uses](cheat-sheet.md#passing-on-a-recorded-answer).
 
 ### `workers`
 

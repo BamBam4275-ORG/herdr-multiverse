@@ -764,7 +764,8 @@ such a card `FOR <your name>: ...`; it is the same kind of card. Read it with `m
 show <id>` and answer with `multiverse backlog answer <id> --note "..."`,
 or list the questions of every project with `multiverse pickers --decisions`
 and answer one with `multiverse pickers --answer <id>`; the pickers pane
-offers both.
+offers both. `pickers --answer` refuses in an agent's pane or lane, but only
+to stop accidents: any program running as you could still record an answer.
 An answered card moves to BACKLOG and shows `answered` instead. If an
 open card carries a stale title (for example a `FOR <your name>: ...`
 card that was already decided), update it with `multiverse backlog

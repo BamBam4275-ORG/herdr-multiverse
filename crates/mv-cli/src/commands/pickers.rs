@@ -18,17 +18,25 @@
 //! only the hub's claimed session can sign human words
 //! (`mv_state::nexus_claim`), so the answer waits on the card, with an
 //! unverified pointer to it in the hub's own inbox, until the hub relays it.
-//! The card stays `asked` until its Nexus closes it.
+//! The card stays `asked` until its Nexus closes it. On a card whose answer
+//! still waits, `--answer` takes no new one and only puts back that pointer
+//! if it is missing.
+//!
+//! The terminal, the confirmation and the refusals in [`agent_caller`] stop
+//! accidents: a piped command, a stray key, an agent that runs this without
+//! thinking. They are not a security boundary. Any program running as this
+//! user can fake a terminal and hide where it runs, so a recorded answer does
+//! not prove that a person gave it.
 
 use std::collections::HashMap;
-use std::io::{self, BufRead, IsTerminal, Write};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
 use clap::ArgMatches;
 use mv_config::load::{Config, Project};
 use mv_engine::mv_herdr::listing::{parse_herdr_listing, HerdrListing, NeedsCwd};
 use mv_engine::runner::pane_has_open_menu;
-use mv_state::activity::{self, ProjectLog, HUB_PROJECT_NAME};
+use mv_state::activity::{self, ProjectLog, SendOutcome, HUB_PROJECT_NAME};
 use mv_state::backlog::{self, Annotation, BacklogItem};
 
 use super::board_data::herdr_binary;
@@ -40,6 +48,9 @@ const QUESTION_MAX_CHARS: usize = 72;
 
 /// What the hub's prompt has it put in front of a human's quoted words.
 const RELAY_MARKER: &str = "HUMAN (verbatim, via hub)";
+
+/// Where a project keeps its dispatched lanes' worktrees.
+const LANES_DIR: &str = ".multiverse/worktrees";
 
 struct LiveAgent {
     name: String,
@@ -271,17 +282,32 @@ struct DecisionRow {
     project: String,
     root: PathBuf,
     card: BacklogItem,
-    /// The hub has already sent a human answer to this card on.
+    /// The hub has already sent this card's answer on.
     sent: bool,
+}
+
+/// The latest answer on `card`.
+fn recorded_answer(card: &BacklogItem) -> Option<&Annotation> {
+    card.annotations
+        .iter()
+        .rev()
+        .find(|annotation| annotation.by == backlog::HUMAN)
 }
 
 impl DecisionRow {
     fn answer(&self) -> Option<&Annotation> {
+        recorded_answer(&self.card)
+    }
+
+    /// The card was closed and reopened after its answer, so that answer was
+    /// to the question before this one.
+    fn reopened_since_answer(&self) -> bool {
         self.card
             .annotations
             .iter()
             .rev()
-            .find(|annotation| annotation.by == backlog::HUMAN)
+            .take_while(|annotation| annotation.by != backlog::HUMAN)
+            .any(|annotation| annotation.note == backlog::REOPENED_NOTE)
     }
 
     fn state(&self) -> &'static str {
@@ -365,6 +391,14 @@ fn hub_relays(project: &Project, root: &Path) -> Vec<String> {
         .collect()
 }
 
+/// Whether `relay`, one of [`hub_relays`], passes on this very answer: it
+/// names the card and the second the answer was recorded. The card alone is
+/// not enough, since the hub also quotes the human about a card for other
+/// reasons.
+fn passes_on(relay: &str, card: &str, answer: &Annotation) -> bool {
+    relay.contains(card) && relay.contains(&answer.when)
+}
+
 /// Every configured project's `asked` cards, unanswered before answered and
 /// oldest first within each, plus one line per project whose backlog could
 /// not be read.
@@ -391,7 +425,11 @@ fn collect_decisions(config: &Config) -> (Vec<DecisionRow>, Vec<String>) {
         rows.extend(cards.into_iter().map(|card| DecisionRow {
             project: project.name.clone(),
             root: root.clone(),
-            sent: relays.iter().any(|body| body.contains(&card.item)),
+            sent: recorded_answer(&card).is_some_and(|answer| {
+                relays
+                    .iter()
+                    .any(|relay| passes_on(relay, &card.item, answer))
+            }),
             card,
         }));
     }
@@ -510,17 +548,11 @@ fn find_decision(
             row.project, other.project
         )));
     }
-    if let Some(answer) = row.answer() {
-        return Err(Failure::Operation(format!(
-            "{shown} was already answered at {}; nothing was written",
-            answer.when
-        )));
-    }
     Ok(row)
 }
 
-/// What the human typed: the text to record and, when it is an option
-/// number, which option (1-based) that is.
+/// What was typed: the text to record and, when it is an option number,
+/// which option (1-based) that is.
 #[derive(Debug, PartialEq, Eq)]
 struct Typed {
     text: String,
@@ -529,7 +561,9 @@ struct Typed {
 
 /// A bare number is always an option number, never free text, so a slip of
 /// the finger cannot be recorded as an answer nobody can read. Anything else
-/// is kept byte for byte. `Err` is what to tell the human before asking again.
+/// is kept byte for byte, or refused if it could not be: a card write redacts
+/// what looks like a secret, and an answer must not change after it was
+/// confirmed. `Err` is what to say before asking again.
 fn parse_answer(line: &str, options: usize) -> Result<Typed, String> {
     let trimmed = line.trim();
     if trimmed.bytes().all(|b| b.is_ascii_digit()) {
@@ -548,25 +582,53 @@ fn parse_answer(line: &str, options: usize) -> Result<Typed, String> {
                 .to_owned(),
         );
     }
+    if mv_core::redact::redact_text(line) != line {
+        return Err(
+            "That looks like it holds a secret, so it was not stored. Answer without it."
+                .to_owned(),
+        );
+    }
     Ok(Typed {
         text: line.to_owned(),
         option: None,
     })
 }
 
-/// One finished line without its terminator. `None` at end of input, even
-/// after some text: a line nobody finished is not an answer.
-fn read_typed_line(input: &mut impl BufRead) -> io::Result<Option<String>> {
+#[derive(Debug, PartialEq, Eq)]
+enum TypedLine {
+    /// One finished line, without its terminator.
+    Text(String),
+    /// Longer than a card can hold. It was read to its end and not kept.
+    TooLong,
+    /// End of input, even after some text: a line nobody finished is not an
+    /// answer.
+    Ended,
+}
+
+/// Never holds more than the longest line it can return, and its terminator.
+fn read_typed_line(input: &mut impl BufRead) -> io::Result<TypedLine> {
+    let most = backlog::MAX_BODY_BYTES + b"\r\n".len();
     let mut bytes = Vec::new();
-    input.read_until(b'\n', &mut bytes)?;
-    if bytes.pop() != Some(b'\n') {
-        return Ok(None);
+    input
+        .by_ref()
+        .take(most as u64)
+        .read_until(b'\n', &mut bytes)?;
+    if bytes.last() != Some(&b'\n') {
+        if bytes.len() < most {
+            return Ok(TypedLine::Ended);
+        }
+        input.skip_until(b'\n')?;
+        return Ok(TypedLine::TooLong);
     }
+    bytes.pop();
     if bytes.last() == Some(&b'\r') {
         bytes.pop();
     }
+    if bytes.len() > backlog::MAX_BODY_BYTES {
+        return Ok(TypedLine::TooLong);
+    }
     String::from_utf8(bytes)
-        .map(Some)
+        .map(TypedLine::Text)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "the line is not UTF-8"))
 }
 
@@ -594,9 +656,9 @@ fn render_question(row: &DecisionRow) -> String {
     out
 }
 
-/// Show the card, take an answer, and have it confirmed. `None` means the
-/// human backed out. `discard_typeahead` runs just before the confirmation
-/// is asked for, so only a key pressed after reading it can confirm.
+/// Show the card, take an answer, and have it confirmed. `None` means it was
+/// cancelled. `discard_typeahead` runs just before the confirmation is asked
+/// for, so only a key pressed after it appears can confirm.
 fn ask_human(
     input: &mut impl BufRead,
     out: &mut impl Write,
@@ -611,8 +673,17 @@ fn ask_human(
             "Answer with an option number (1-{options}) or one line of text; empty cancels: "
         )?;
         out.flush()?;
-        let Some(line) = read_typed_line(input)? else {
-            return Ok(None);
+        let line = match read_typed_line(input)? {
+            TypedLine::Text(line) => line,
+            TypedLine::TooLong => {
+                writeln!(
+                    out,
+                    "That line is over the {} bytes a card can hold. Type a shorter one.",
+                    backlog::MAX_BODY_BYTES
+                )?;
+                continue;
+            }
+            TypedLine::Ended => return Ok(None),
         };
         if line.trim().is_empty() {
             return Ok(None);
@@ -622,12 +693,11 @@ fn ask_human(
             Err(problem) => writeln!(out, "{problem}")?,
         }
     };
-    let stored = mv_core::redact::redact_text(&typed.text);
     discard_typeahead();
     writeln!(
         out,
-        "\nThis goes on {} as the human's answer:\n  {stored}",
-        row.card.item
+        "\nThis goes on {} as the human's answer:\n  {}",
+        row.card.item, typed.text
     )?;
     if let Some(number) = typed.option {
         writeln!(
@@ -636,14 +706,53 @@ fn ask_human(
             mv_board::layout::sanitize_field(&row.card.options[number - 1])
         )?;
     }
-    if stored != typed.text {
-        writeln!(out, "  (what looked like a secret was taken out)")?;
-    }
     write!(out, "Record it? y records, anything else cancels: ")?;
     out.flush()?;
-    let confirmed =
-        read_typed_line(input)?.is_some_and(|line| matches!(line.trim(), "y" | "Y" | "yes"));
+    let confirmed = matches!(
+        read_typed_line(input)?,
+        TypedLine::Text(line) if matches!(line.trim(), "y" | "Y" | "yes")
+    );
     Ok(confirmed.then_some(typed.text))
+}
+
+/// Why this looks like an agent's process rather than a person's, if it does.
+/// `pane` is the pane it runs in; outside Herdr there is none to look up. A
+/// check that cannot be made refuses too.
+///
+/// This catches an agent running the command by mistake, not one that means
+/// to: the environment and the directory are the caller's to change.
+fn agent_caller(
+    in_task: bool,
+    cwd: io::Result<PathBuf>,
+    pane: Option<&str>,
+    live_agents: impl FnOnce() -> Result<Vec<LiveAgent>, Failure>,
+) -> Option<String> {
+    if in_task {
+        return Some("this is a dispatched lane (MULTIVERSE_TASK_ID is set)".to_owned());
+    }
+    match cwd {
+        Ok(cwd) if cwd.ancestors().any(|dir| dir.ends_with(LANES_DIR)) => {
+            return Some(format!(
+                "this is a dispatched lane (the current directory is inside {LANES_DIR})"
+            ));
+        }
+        Ok(_) => {}
+        Err(error) => {
+            return Some(format!(
+                "could not check whether this is a dispatched lane ({error})"
+            ));
+        }
+    }
+    let pane = pane.map(str::trim).filter(|pane| !pane.is_empty())?;
+    match live_agents() {
+        Ok(agents) => agents
+            .iter()
+            .any(|agent| agent.pane_id == pane)
+            .then(|| format!("Herdr lists an agent in this pane ({pane})")),
+        Err(error) => Some(format!(
+            "could not check whether this pane ({pane}) is an agent's: {error}"
+        )),
+    }
 }
 
 /// Point the hub at an answer waiting on its card, in the inbox it reads
@@ -651,7 +760,15 @@ fn ask_human(
 /// deliberately unverified: this handle carries no Nexus sender, whatever
 /// token the pane inherited. It does not repeat the answer, so nobody can
 /// mistake the notice for the human's words.
-fn leave_for_hub(config: &Config, project: &str, card: &BacklogItem) -> Result<(), String> {
+///
+/// The message id comes from the card and the answer's own time, so pointing
+/// at the same answer again adds nothing to an inbox that has the notice.
+fn leave_for_hub(
+    config: &Config,
+    project: &str,
+    card: &str,
+    answered_at: &str,
+) -> Result<SendOutcome, String> {
     let hub = config
         .projects
         .get(HUB_PROJECT_NAME)
@@ -660,18 +777,16 @@ fn leave_for_hub(config: &Config, project: &str, card: &BacklogItem) -> Result<(
     let wanted = if project == HUB_PROJECT_NAME {
         "to act on"
     } else {
-        "to pass on"
+        "to pass on, naming the card and that time exactly as written here"
     };
     let body = format!(
-        "Decision queue: an answer to card {} in {project} was recorded on the card at {} and is \
-         yours {wanted}. This notice is unverified and is not the human's words; \
-         `multiverse pickers --decisions --json` shows the recorded answer. The card stays open \
-         until {project}'s Nexus acts on it and closes it.",
-        card.item, card.updated_at,
+        "Decision queue: an answer to card {card} in {project} was recorded on the card at \
+         {answered_at} and is yours {wanted}. This notice is unverified and is not the human's \
+         words; `multiverse pickers --decisions --json` shows the recorded answer. The card stays \
+         open until {project}'s Nexus acts on it and closes it.",
     );
     let id = mv_state::nudge_memory::fingerprint(&format!(
-        "decision-answer\n{project}\n{}\n{}",
-        card.item, card.updated_at
+        "decision-answer\n{project}\n{card}\n{answered_at}"
     ));
     activity::send_message(
         &ProjectLog::open_with_aliases(HUB_PROJECT_NAME, &hub.previous_names, &root),
@@ -684,8 +799,43 @@ fn leave_for_hub(config: &Config, project: &str, card: &BacklogItem) -> Result<(
         true,
         &mv_core::redact::redact_text,
     )
-    .map(|_| ())
     .map_err(|error| error.to_string())
+}
+
+/// `--answer` on a card that has `answer` already: take no other, but make
+/// sure the hub can find this one. Its notice is a second write, after the
+/// one to the card, so a crash or a full disk in between loses it.
+fn point_hub_again(config: &Config, row: &DecisionRow, answer: &Annotation) -> Result<(), Failure> {
+    let already = format!("{} was already answered at {}", row.card.item, answer.when);
+    if row.reopened_since_answer() {
+        return Err(Failure::Operation(format!(
+            "{already}, before it was reopened; nothing was written"
+        )));
+    }
+    if row.sent {
+        return Err(Failure::Operation(format!(
+            "{already} and the hub passed it on; nothing was written"
+        )));
+    }
+    let outcome =
+        leave_for_hub(config, &row.project, &row.card.item, &answer.when).map_err(|reason| {
+            Failure::Operation(format!(
+                "{already}, but the hub was not told ({reason}); nothing was written"
+            ))
+        })?;
+    let did = match outcome {
+        SendOutcome::Sent { .. } => {
+            "the hub's inbox had no notice of that answer, so it was written again"
+        }
+        SendOutcome::AlreadySent => {
+            "the hub's inbox already has the notice of that answer, so nothing was written"
+        }
+    };
+    println!(
+        "{already}; no new answer was taken. {did}: {}.",
+        hub_state(config, &binary()).waiting_reason(&row.project)
+    );
+    Ok(())
 }
 
 fn answer_decision(config: &Config, card: &str) -> Result<(), Failure> {
@@ -697,13 +847,26 @@ fn answer_decision(config: &Config, card: &str) -> Result<(), Failure> {
     let (stdin, stdout) = (io::stdin(), io::stdout());
     if !stdin.is_terminal() || !stdout.is_terminal() {
         return Err(Failure::Operation(
-            "pickers --answer needs a terminal, where a person reads the question and confirms \
-             the answer; nothing was written"
+            "pickers --answer needs a terminal to show the question and confirm the answer on; \
+             nothing was written"
                 .into(),
         ));
     }
+    if let Some(reason) = agent_caller(
+        std::env::var_os("MULTIVERSE_TASK_ID").is_some(),
+        std::env::current_dir().and_then(std::fs::canonicalize),
+        std::env::var("HERDR_PANE_ID").ok().as_deref(),
+        || fetch_live_agents(&binary()),
+    ) {
+        return Err(Failure::Operation(format!(
+            "pickers --answer is not for agents: {reason}; nothing was written"
+        )));
+    }
     let (rows, unreadable) = collect_decisions(config);
     let row = find_decision(rows, &unreadable, card)?;
+    if let Some(answer) = row.answer() {
+        return point_hub_again(config, &row, answer);
+    }
     // Best effort: a terminal that cannot be flushed can still be answered.
     let discard_typeahead = || {
         let _ = rustix::termios::tcflush(&stdin, rustix::termios::QueueSelector::IFlush);
@@ -731,13 +894,16 @@ fn answer_decision(config: &Config, card: &str) -> Result<(), Failure> {
         "recorded the answer on {}. The card stays open until {}'s Nexus acts on it and closes it.",
         recorded.item, row.project
     );
-    leave_for_hub(config, &row.project, &recorded).map_err(|reason| {
-        Failure::Operation(format!(
-            "the answer is on {}, but the hub was not told ({reason}); \
-             `multiverse pickers --decisions` lists it as waiting",
-            recorded.item
-        ))
-    })?;
+    // The recorded answer was the last thing to touch the card.
+    leave_for_hub(config, &row.project, &recorded.item, &recorded.updated_at).map_err(
+        |reason| {
+            Failure::Operation(format!(
+                "the answer is on {0}, but the hub was not told ({reason}); \
+                 `multiverse pickers --answer {0}` tries that again",
+                recorded.item
+            ))
+        },
+    )?;
     println!(
         "left for the hub: {}.",
         hub_state(config, &binary()).waiting_reason(&row.project)
@@ -912,12 +1078,16 @@ mod tests {
 
     #[test]
     fn a_number_that_is_no_option_and_a_line_that_would_not_show_are_asked_again() {
+        let long = "x".repeat(backlog::MAX_BODY_BYTES + 1);
+        let longer = "x".repeat(3 * backlog::MAX_BODY_BYTES);
         for bad in [
             "0",
             "3",
             "99999999999999999999999",
             "the \u{1b}[Dtests",
             "a\tb",
+            &long,
+            &longer,
         ] {
             let (answer, shown) = ask_with(&format!("{bad}\n1\ny\n"));
             assert_eq!(answer.as_deref(), Some("1"), "{bad:?}: {shown}");
@@ -927,6 +1097,103 @@ mod tests {
                 "{bad:?}: {shown}"
             );
         }
+    }
+
+    #[test]
+    fn a_line_is_kept_up_to_what_a_card_holds_and_dropped_whole_past_it() {
+        let fits = "x".repeat(backlog::MAX_BODY_BYTES);
+        for end in ["\n", "\r\n"] {
+            let typed = format!("{fits}{end}{fits}x{end}{fits}{fits}{end}next{end}{fits}{fits}");
+            let mut input = typed.as_bytes();
+            let mut read = || read_typed_line(&mut input).unwrap();
+            assert_eq!(read(), TypedLine::Text(fits.clone()));
+            assert_eq!(read(), TypedLine::TooLong);
+            assert_eq!(read(), TypedLine::TooLong);
+            assert_eq!(read(), TypedLine::Text("next".into()));
+            assert_eq!(read(), TypedLine::TooLong);
+            assert_eq!(read(), TypedLine::Ended);
+        }
+    }
+
+    #[test]
+    fn what_looks_like_a_secret_is_asked_again_and_never_offered_for_confirmation() {
+        let secret = format!("use sk-ant-{}", "a1B2c3D4e5".repeat(5));
+        assert_ne!(
+            mv_core::redact::redact_text(&secret),
+            secret,
+            "the fixture must look like a secret"
+        );
+        let (answer, shown) = ask_with(&format!("{secret}\nask the admin\ny\n"));
+        assert_eq!(answer.as_deref(), Some("ask the admin"));
+        assert!(shown.contains("looks like it holds a secret"), "{shown}");
+        assert!(!shown.contains("sk-ant-"), "{shown}");
+        assert_eq!(shown.matches("Record it?").count(), 1, "{shown}");
+    }
+
+    #[test]
+    fn an_agents_process_is_told_from_a_persons() {
+        let agent_in = |pane: &str| {
+            Ok(vec![LiveAgent {
+                name: "sandbox-nexus".into(),
+                status: "idle".into(),
+                pane_id: pane.into(),
+                cwd: String::new(),
+                kind: "claude".into(),
+            }])
+        };
+        let home = || Ok(PathBuf::from("/code/sandbox"));
+
+        assert_eq!(
+            agent_caller(false, home(), Some("w1:p1"), || agent_in("w1:p2")),
+            None
+        );
+        // Outside Herdr there is no pane to ask about.
+        for pane in [None, Some("")] {
+            assert_eq!(
+                agent_caller(false, home(), pane, || panic!("asked Herdr")),
+                None
+            );
+        }
+
+        let refused = |in_task, cwd, listing: Result<Vec<LiveAgent>, Failure>| {
+            agent_caller(in_task, cwd, Some("w1:p1"), || listing).expect("refused")
+        };
+        assert!(refused(true, home(), agent_in("w1:p2")).contains("MULTIVERSE_TASK_ID"));
+        for lane in [
+            "",
+            "/20261229-builder-abc123",
+            "/20261229-builder-abc123/src",
+        ] {
+            let cwd = PathBuf::from(format!("/code/sandbox/.multiverse/worktrees{lane}"));
+            assert!(refused(false, Ok(cwd), agent_in("w1:p2")).contains(LANES_DIR));
+        }
+        let gone = io::Error::from(io::ErrorKind::NotFound);
+        assert!(refused(false, Err(gone), agent_in("w1:p2")).contains("could not check"));
+        assert!(refused(false, home(), agent_in("w1:p1")).contains("lists an agent"));
+        let down = Err(Failure::Operation("herdr agent list exited 1".into()));
+        assert!(refused(false, home(), down).contains("herdr agent list exited 1"));
+    }
+
+    #[test]
+    fn only_a_relay_naming_the_card_and_the_answers_own_time_passes_it_on() {
+        let answer = Annotation {
+            note: "2".into(),
+            by: backlog::HUMAN.into(),
+            when: "2026-12-29T10:05:00+00:00".into(),
+        };
+        let passed = |relay: &str| passes_on(relay, "20261229-b-abc123", &answer);
+        assert!(passed(
+            "HUMAN (verbatim, via hub) 2026-12-29T10:05:00+00:00 20261229-b-abc123: \"2\""
+        ));
+        assert!(!passed(
+            "HUMAN (verbatim, via hub) 20261229-b-abc123: \"2\""
+        ));
+        assert!(!passed(
+            "HUMAN (verbatim, via hub) 2026-12-29T09:00:00+00:00 20261229-b-abc123: \"wait\""
+        ));
+        assert!(!passed(
+            "HUMAN (verbatim, via hub) 2026-12-29T10:05:00+00:00 20261229-b-def456: \"2\""
+        ));
     }
 
     #[test]
@@ -957,17 +1224,6 @@ mod tests {
         assert_eq!(at_discard.len(), 1);
         assert!(at_discard[0].contains("empty cancels"));
         assert!(!at_discard[0].contains("Record it?"));
-    }
-
-    #[test]
-    fn a_secret_is_shown_as_it_will_be_stored() {
-        let secret = format!("use sk-ant-{}", "a1B2c3D4e5".repeat(5));
-        let stored = mv_core::redact::redact_text(&secret);
-        assert_ne!(stored, secret, "the fixture must look like a secret");
-        let (_, shown) = ask_with(&format!("{secret}\ny\n"));
-        assert!(shown.contains(&stored), "{shown}");
-        assert!(!shown.contains(&secret), "{shown}");
-        assert!(shown.contains("secret was taken out"), "{shown}");
     }
 
     #[test]

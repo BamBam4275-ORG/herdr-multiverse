@@ -48,7 +48,13 @@ pub const NO_EVIDENCE_GIVEN: &str = "(no reason given)";
 /// The `by=` an answer carries: what [`has_human_annotation`] looks for.
 pub const HUMAN: &str = "human";
 
-const MAX_BODY_BYTES: usize = 4096;
+/// The most bytes any free-text field, an annotation's note included, may
+/// hold. A reader that takes text for one can stop there.
+pub const MAX_BODY_BYTES: usize = 4096;
+
+/// The note [`reopen`] leaves on a card. An answer older than one is an
+/// answer to the question the card held before.
+pub const REOPENED_NOTE: &str = "reopened";
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -112,13 +118,18 @@ pub enum BacklogError {
     #[error("backlog item '{item_id}' was already answered at {when}; nothing was written")]
     AlreadyAnswered { item_id: String, when: String },
 
-    /// The question changed between being shown to the human and
-    /// [`answer`] taking the lock, so the answer may be to something else.
+    /// The card changed in any way between being shown and [`answer`] taking
+    /// the lock, so the answer may be to something else.
     #[error(
         "backlog item '{item_id}' changed after it was shown; nothing was written. \
          Read the question again before answering"
     )]
     QuestionChanged { item_id: String },
+
+    /// [`answer`] stores text exactly or not at all, so it refuses what every
+    /// other write would redact. The text itself is never repeated.
+    #[error("the answer to '{item_id}' looks like it holds a secret; nothing was written")]
+    AnswerHoldsSecret { item_id: String },
 
     /// The numbered-menu shape an `asked` item requires was not met.
     #[error("{0}")]
@@ -1218,12 +1229,19 @@ pub fn append_annotation_if_absent(
     annotate_checked(project_root, item_id, by, note, when, |_| Ok(()))
 }
 
-/// Record the human's answer to `shown`, the question exactly as it was put
-/// in front of them: the same `by=human` annotation `backlog answer` writes,
-/// refused unless the item is still `asked`, still unanswered, and still the
-/// same question. All three are checked under the project lock that covers
-/// the append, so of two racing answers one is recorded and the other is
-/// refused. The card stays `asked`; closing it is its Nexus's job.
+/// Record an answer to `shown`, the card exactly as it was read for display:
+/// the same `by=human` annotation `backlog answer` writes. That label is the
+/// caller's claim; nothing here can tell who supplied the text.
+///
+/// Refused unless the item is still `asked`, still unanswered, and has not
+/// changed at all since `shown` was read, all checked under the project lock
+/// that covers the append. So of two racing answers one is recorded and the
+/// other is refused, and a card that was closed, reopened and asked again is
+/// refused even if its question reads the same. The card stays `asked`;
+/// closing it is its Nexus's job.
+///
+/// `note` is stored exactly as given. Text the redactor would alter is
+/// refused instead.
 ///
 /// Returns the item as recorded, its last annotation being this answer.
 pub fn answer(
@@ -1232,8 +1250,12 @@ pub fn answer(
     note: &str,
     when: Option<OffsetDateTime>,
 ) -> Result<BacklogItem, BacklogError> {
+    if redact_text(note) != note {
+        return Err(BacklogError::AnswerHoldsSecret {
+            item_id: shown.item.clone(),
+        });
+    }
     let moment = when.unwrap_or_else(now_utc);
-    let mut recorded = shown.clone();
     annotate_checked(
         project_root,
         &shown.item,
@@ -1253,21 +1275,22 @@ pub fn answer(
                     when: earlier.when.clone(),
                 });
             }
-            if (&current.item, &current.title, &current.options)
-                != (&shown.item, &shown.title, &shown.options)
-            {
+            // Every field, not only the displayed ones and `updated_at`: that
+            // stamp has whole seconds, and a card can be closed, reopened and
+            // asked again within one. The note `reopen` leaves still differs.
+            if current != shown {
                 return Err(BacklogError::QuestionChanged {
                     item_id: current.item.clone(),
                 });
             }
-            recorded = current.clone();
             Ok(())
         },
     )?;
     let stamp = format_seconds_utc(moment);
+    let mut recorded = shown.clone();
     recorded.updated_at.clone_from(&stamp);
     recorded.annotations.push(Annotation {
-        note: redact_text(note),
+        note: note.to_string(),
         by: HUMAN.to_string(),
         when: stamp,
     });
@@ -1585,7 +1608,7 @@ pub fn reopen(
         return Err(invalid_identifier("project name", by));
     }
     let stamp = format_seconds_utc(when.unwrap_or_else(now_utc));
-    let note_json = json_encode_str("reopened");
+    let note_json = json_encode_str(REOPENED_NOTE);
 
     with_project_lock(project_root, |lock, records| {
         let (_order, folded) = fold(records);
@@ -1611,7 +1634,7 @@ pub fn reopen(
         updated.state = "open".to_string();
         updated.updated_at = stamp.clone();
         updated.annotations.push(Annotation {
-            note: "reopened".to_string(),
+            note: REOPENED_NOTE.to_string(),
             by: by.to_string(),
             when: stamp.clone(),
         });
@@ -3333,6 +3356,100 @@ mod tests {
                 "{error}"
             );
         }
+        assert_eq!(log_text(&project), before);
+    }
+
+    /// The same words on a card that was closed in between are a new question.
+    #[test]
+    fn an_answer_to_a_card_closed_reopened_and_asked_again_identically_is_refused() {
+        let same_second = datetime!(2026-12-29 10:00:00 UTC);
+        for again in [same_second, datetime!(2026-12-29 11:00:00 UTC)] {
+            let project = TempProject::new();
+            let options = vec!["ship it".to_string(), "hold it".to_string()];
+            let shown = ask(
+                &project.0,
+                "Ship the release?",
+                &options,
+                1,
+                "example",
+                "",
+                None,
+                None,
+                "P1",
+                Some(same_second),
+            )
+            .unwrap();
+            done(&project.0, &shown.item, "", Some(again)).unwrap();
+            reopen(&project.0, &shown.item, "example", Some(again)).unwrap();
+            let now = mark_asked(&project.0, &shown.item, &options, 1, Some(again)).unwrap();
+            assert_eq!(
+                (&now.title, &now.options, now.recommendation),
+                (&shown.title, &shown.options, shown.recommendation)
+            );
+
+            let before = log_text(&project);
+            let error = answer(&project.0, &shown, "1", None).unwrap_err();
+            assert!(
+                matches!(error, BacklogError::QuestionChanged { .. }),
+                "{again}: {error}"
+            );
+            assert_eq!(log_text(&project), before);
+
+            // Read again, the new question can be answered.
+            answer(&project.0, &now, "1", None).unwrap();
+        }
+    }
+
+    /// Each change is stamped with the second the card already had, so only
+    /// the field itself can give it away.
+    #[test]
+    fn a_change_to_any_displayed_field_refuses_the_answer() {
+        let title = json_encode_str("Drop the release?");
+        let why = json_encode_str("the deadline moved");
+        let swapped = json_encode_str_list(&["hold it".to_string(), "ship it".to_string()]);
+        let same = json_encode_str_list(&["ship it".to_string(), "hold it".to_string()]);
+        let changes: [&[(&str, &str)]; 5] = [
+            &[("title", &title)],
+            &[("why", &why)],
+            &[("priority", "P3")],
+            &[("options", &swapped), ("recommendation", "1")],
+            &[("options", &same), ("recommendation", "2")],
+        ];
+        for change in changes {
+            let project = TempProject::new();
+            let shown = asked_card(&project);
+            let mut fields = vec![("item", shown.item.as_str())];
+            fields.extend(change);
+            project
+                .log()
+                .append_versioned(&shown.updated_at, "backlog", &fields)
+                .unwrap();
+            assert_eq!(
+                read_items(&project.0, false)[0].updated_at,
+                shown.updated_at
+            );
+
+            let before = log_text(&project);
+            let error = answer(&project.0, &shown, "1", None).unwrap_err();
+            assert!(
+                matches!(error, BacklogError::QuestionChanged { .. }),
+                "{change:?}: {error}"
+            );
+            assert_eq!(log_text(&project), before);
+        }
+    }
+
+    #[test]
+    fn an_answer_the_redactor_would_alter_is_refused_not_altered() {
+        let project = TempProject::new();
+        let shown = asked_card(&project);
+        let before = log_text(&project);
+        let error = answer(&project.0, &shown, "use password=topsecretvalue", None).unwrap_err();
+        assert!(
+            matches!(error, BacklogError::AnswerHoldsSecret { .. }),
+            "{error}"
+        );
+        assert!(!error.to_string().contains("topsecretvalue"), "{error}");
         assert_eq!(log_text(&project), before);
     }
 

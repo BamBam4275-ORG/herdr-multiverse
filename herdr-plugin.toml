@@ -104,7 +104,7 @@ command = ["scripts/open-dashboard.sh"]
 [[actions]]
 id = "multiverse-pickers"
 title = "Multiverse: Open pickers"
-description = "Focus the pickers pane if it is already open in this workspace or session; otherwise list panes with an open picker and the open decision cards, and leave a shell prompt. Selecting a picker focuses its pane and never types into it. Selecting a decision asks for your answer and records it on the card once you confirm."
+description = "Focus the pickers pane if it is already open in this workspace or session; otherwise list panes with an open picker and the open decision cards, and leave a shell prompt. Selecting a picker focuses its pane and never types into it. Selecting a decision asks for your answer and records it on the card once you confirm; that stops accidents, not a program acting as you."
 contexts = ["global"]
 # Idempotent wrapper around the pickers [[panes]] entrypoint: list, then
 # plugin pane focus or plugin pane open. Never closes or kills a pane.

@@ -216,6 +216,8 @@ that picker and `d1`-`d9` answers that decision. `--focus N` or
 runs `herdr agent focus` on the chosen agent pane and never types into it.
 Answering runs `pickers --answer CARD`: it shows the card, takes an option
 number or one line of text, and records it on the card once you confirm.
+It refuses in a pane where Herdr lists an agent and in a dispatched lane. That
+and the confirmation stop accidents, not a program acting as you.
 The hub's own session passes the answer on; until then, including while the
 hub is down, the list shows it as `waiting`.
 It never closes or kills a pane. Bind it the same way as the dashboard

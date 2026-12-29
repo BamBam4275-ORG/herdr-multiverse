@@ -7,7 +7,8 @@
 //! Card `20261229-b-7049ce`: `--decisions` lists every project's `asked`
 //! cards and `--answer` records a confirmed answer on one. The answering
 //! tests run the real binary on a pseudo-terminal, since it refuses to
-//! answer anywhere else.
+//! answer anywhere else. That they can is why the terminal is a guard
+//! against accidents and not proof that a person answered.
 //!
 //! Run with `cargo test -p mv-cli --test pickers --locked`.
 
@@ -306,9 +307,19 @@ fn on_a_terminal(
     steps: Value,
     args: &[&str],
 ) -> std::process::Output {
+    on_a_terminal_in(&sandbox.project, sandbox, envs, steps, args)
+}
+
+fn on_a_terminal_in(
+    cwd: &Path,
+    sandbox: &Sandbox,
+    envs: &[(&str, &str)],
+    steps: Value,
+    args: &[&str],
+) -> std::process::Output {
     sandbox
         .command("python3")
-        .current_dir(&sandbox.project)
+        .current_dir(cwd)
         .envs(envs.iter().copied())
         .args(["-c", TERMINAL, env!("CARGO_BIN_EXE_multiverse")])
         .arg(steps.to_string())
@@ -380,6 +391,17 @@ fn claimed_hub(sandbox: &Sandbox, pane: &str) -> (std::path::PathBuf, Claim) {
     let claim = Claim::fresh(&hub, "w9", pane, "hub-nexus").unwrap();
     claim.write().unwrap();
     (hub, claim)
+}
+
+/// `--answer` where no question may be shown: nothing is typed.
+fn answer_unasked(sandbox: &Sandbox, card: &str) -> std::process::Output {
+    on_a_terminal(sandbox, &[], json!([]), &["pickers", "--answer", card])
+}
+
+fn hub_inbox(hub: &Path) -> Vec<activity::MessageRecord> {
+    ProjectLog::open(HUB_PROJECT_NAME, hub)
+        .inbox_messages()
+        .unwrap()
 }
 
 fn decisions(sandbox: &Sandbox) -> Value {
@@ -509,6 +531,31 @@ fn free_text_is_recorded_exactly() {
 }
 
 #[test]
+fn what_looks_like_a_secret_is_stored_nowhere_and_asked_again() {
+    let sandbox = Sandbox::new();
+    claimed_hub(&sandbox, "w9:p9");
+    let card = file_card(&sandbox.project, "sandbox", "Which fix?", EARLY);
+    let output = on_a_terminal(
+        &sandbox,
+        &[],
+        json!([
+            ["expect", ASKED],
+            ["type", "use password=topsecretvalue\n"],
+            ["expect", "looks like it holds a secret"],
+            ["expect", ASKED],
+            ["type", "ask the admin\n"],
+            ["expect", CONFIRM],
+            ["type", "y\n"],
+        ]),
+        &["pickers", "--answer", &card.item],
+    );
+    assert_code(&output, 0);
+    assert_eq!(human_notes(&sandbox.project, &card.item), ["ask the admin"]);
+    let log = fs::read_to_string(sandbox.project.join(".multiverse/routing.log")).unwrap();
+    assert!(!log.contains("password"), "{log}");
+}
+
+#[test]
 fn without_a_yes_nothing_is_written() {
     let sandbox = Sandbox::new();
     let (hub, _) = claimed_hub(&sandbox, "w9:p9");
@@ -558,56 +605,192 @@ fn a_yes_typed_before_the_confirmation_is_shown_does_not_count() {
 fn an_answer_that_lost_a_race_is_refused_and_changes_nothing() {
     let sandbox = Sandbox::new();
     let (hub, _) = claimed_hub(&sandbox, "w9:p9");
+    let id = "CARD";
+    let done = json!(["backlog", "done", id, "--evidence", "decided elsewhere"]);
     for (meanwhile, refusal, notes) in [
         (
-            vec!["backlog", "answer", "--note", "the other one"],
+            json!([["backlog", "answer", id, "--note", "the other one"]]),
             "already answered",
             vec!["the other one"],
         ),
+        (json!([done]), "is 'done', not asked", vec![]),
+        // The very same question again is still not the one that was shown.
         (
-            vec!["backlog", "done", "--evidence", "decided elsewhere"],
-            "is 'done', not asked",
+            json!([
+                done,
+                ["backlog", "reopen", id],
+                [
+                    "backlog",
+                    "mark-asked",
+                    id,
+                    "--option",
+                    "the parser",
+                    "--option",
+                    "the tests",
+                    "--recommend",
+                    "2"
+                ],
+            ]),
+            "changed after it was shown",
             vec![],
         ),
     ] {
         let card = file_card(&sandbox.project, "sandbox", "Which fix?", EARLY);
-        let mut meanwhile = meanwhile;
-        meanwhile.insert(2, &card.item);
+        let mut steps = vec![
+            json!(["expect", ASKED]),
+            json!(["type", "1\n"]),
+            json!(["expect", CONFIRM]),
+        ];
+        let meanwhile: Value =
+            serde_json::from_str(&meanwhile.to_string().replace(id, &card.item)).unwrap();
+        for command in meanwhile.as_array().unwrap() {
+            steps.push(json!(["run", command]));
+        }
+        steps.push(json!(["type", "y\n"]));
         let output = on_a_terminal(
             &sandbox,
             &[],
-            json!([
-                ["expect", ASKED],
-                ["type", "1\n"],
-                ["expect", CONFIRM],
-                ["run", meanwhile],
-                ["type", "y\n"],
-            ]),
+            Value::from(steps),
             &["pickers", "--answer", &card.item],
         );
         assert_code(&output, 1);
         assert!(stdout(&output).contains(refusal), "{}", stdout(&output));
         assert!(stdout(&output).contains("nothing was written"));
         assert_eq!(human_notes(&sandbox.project, &card.item), notes);
+    }
+    assert!(hub_inbox(&hub).is_empty());
 
-        // And from a list printed before the card moved on.
-        let late = on_a_terminal(
+    // And from a list printed before the card was closed.
+    let closed = file_card(&sandbox.project, "sandbox", "Which fix?", EARLY);
+    backlog::done(&sandbox.project, &closed.item, "", None).unwrap();
+    let late = answer_unasked(&sandbox, &closed.item);
+    assert_code(&late, 1);
+    assert!(
+        stdout(&late).contains("nothing was written"),
+        "{}",
+        stdout(&late)
+    );
+}
+
+#[test]
+fn a_lost_hub_notice_is_written_again_once_and_no_new_answer_is_taken() {
+    let sandbox = Sandbox::new();
+    let (hub, _) = claimed_hub(&sandbox, "w9:p9");
+
+    // The answer reached the card and the process died before the notice.
+    let lost = file_card(&sandbox.project, "sandbox", "Which fix?", EARLY);
+    backlog::answer(&sandbox.project, &lost, "2", Some(LATE)).unwrap();
+    assert!(hub_inbox(&hub).is_empty());
+
+    let repaired = answer_unasked(&sandbox, &lost.item);
+    assert_code(&repaired, 0);
+    let shown = stdout(&repaired);
+    assert!(shown.contains("no new answer was taken"), "{shown}");
+    assert!(shown.contains("written again"), "{shown}");
+    assert!(!shown.contains(ASKED), "{shown}");
+    let inbox = hub_inbox(&hub);
+    assert_eq!(inbox.len(), 1, "{inbox:?}");
+    assert!(inbox[0].body.contains(&lost.item), "{}", inbox[0].body);
+    assert!(!inbox[0].nexus_verified);
+
+    // The usual path leaves the same notice, and a later note on the card
+    // does not make it look like another one.
+    let told = file_card(&sandbox.project, "sandbox", "And then?", EARLY);
+    assert_code(&answer(&sandbox, &told.item, "1"), 0);
+    for card in [&lost, &told] {
+        backlog::append_annotation_if_absent(
+            &sandbox.project,
+            &card.item,
+            "sandbox",
+            "seen",
+            Some(LATE + time::Duration::days(1)),
+        )
+        .unwrap();
+        let again = answer_unasked(&sandbox, &card.item);
+        assert_code(&again, 0);
+        assert!(
+            stdout(&again).contains("already has the notice"),
+            "{}",
+            stdout(&again)
+        );
+    }
+    assert_eq!(hub_inbox(&hub).len(), 2);
+    assert_eq!(human_notes(&sandbox.project, &lost.item), ["2"]);
+    assert_eq!(human_notes(&sandbox.project, &told.item), ["1"]);
+}
+
+#[test]
+fn an_answer_from_before_the_card_was_reopened_is_not_pointed_at_again() {
+    let sandbox = Sandbox::new();
+    let (hub, _) = claimed_hub(&sandbox, "w9:p9");
+    let card = file_card(&sandbox.project, "sandbox", "Which fix?", EARLY);
+    backlog::answer(&sandbox.project, &card, "2", Some(LATE)).unwrap();
+    backlog::done(&sandbox.project, &card.item, "", None).unwrap();
+    backlog::reopen(&sandbox.project, &card.item, "sandbox", None).unwrap();
+    backlog::mark_asked(&sandbox.project, &card.item, &card.options, 2, None).unwrap();
+    let output = answer_unasked(&sandbox, &card.item);
+    assert_code(&output, 1);
+    assert!(
+        stdout(&output).contains("before it was reopened; nothing was written"),
+        "{}",
+        stdout(&output)
+    );
+    assert!(hub_inbox(&hub).is_empty());
+}
+
+#[test]
+fn an_agent_is_refused_before_it_sees_the_question() {
+    let sandbox = Sandbox::new();
+    let (hub, _) = claimed_hub(&sandbox, "w9:p9");
+    let card = file_card(&sandbox.project, "sandbox", "Which fix?", EARLY);
+    let agent_pane = start_agent(&sandbox, "lane-builder", "sandbox-buil-ts");
+    let lane = sandbox
+        .project
+        .join(".multiverse/worktrees/20261229-builder-abc123/src");
+    fs::create_dir_all(&lane).unwrap();
+    let failing = failing_herdr(&sandbox);
+    let project = sandbox.project.as_path();
+
+    for (cwd, env, reason) in [
+        (
+            project,
+            ("MULTIVERSE_TASK_ID", "20261229-builder-abc123"),
+            "MULTIVERSE_TASK_ID is set",
+        ),
+        (
+            lane.as_path(),
+            ("HERDR_PANE_ID", "w52:p1"),
+            "inside .multiverse/worktrees",
+        ),
+        (
+            project,
+            ("HERDR_PANE_ID", agent_pane.as_str()),
+            "Herdr lists an agent in this pane",
+        ),
+        (
+            project,
+            ("HERDR_BIN_PATH", failing.to_str().unwrap()),
+            "could not check whether this pane",
+        ),
+    ] {
+        let output = on_a_terminal_in(
+            cwd,
             &sandbox,
-            &[],
+            &[env],
             json!([]),
             &["pickers", "--answer", &card.item],
         );
-        assert_code(&late, 1);
-        assert!(
-            stdout(&late).contains("nothing was written"),
-            "{}",
-            stdout(&late)
-        );
+        assert_code(&output, 1);
+        let shown = stdout(&output);
+        assert!(shown.contains(reason), "{reason}: {shown}");
+        assert!(shown.contains("nothing was written"), "{shown}");
+        assert!(!shown.contains("Which fix?"), "{shown}");
     }
-    assert!(ProjectLog::open(HUB_PROJECT_NAME, &hub)
-        .inbox_messages()
-        .unwrap()
-        .is_empty());
+    assert_eq!(card_now(&sandbox.project, &card.item), card);
+    assert!(hub_inbox(&hub).is_empty());
+
+    // The same pane list lets a pane without an agent through.
+    assert_code(&answer(&sandbox, &card.item, "1"), 0);
 }
 
 #[test]
@@ -647,7 +830,11 @@ fn an_answer_waits_until_the_hub_itself_sends_it() {
     assert_eq!(report["hub"], "up");
     assert_eq!(report["decisions"][0]["state"], "waiting");
 
-    let relay = format!("HUMAN (verbatim, via hub) \"1\". Hub note: {}", card.item);
+    let answered_at = report["decisions"][0]["answered_at"].as_str().unwrap();
+    let relay = format!(
+        "HUMAN (verbatim, via hub) {answered_at} {}: \"1\"",
+        card.item
+    );
     let send = |id: &str, token: Option<&str>, body: &str| {
         let log = ProjectLog::open("sandbox", &sandbox.project).with_nexus_sender(
             HUB_PROJECT_NAME,
@@ -667,15 +854,34 @@ fn an_answer_waits_until_the_hub_itself_sends_it() {
         )
         .unwrap();
     };
-    // Neither unsigned mail nor a signed mention is the hub passing it on.
+    // Not the hub passing this answer on: unsigned mail, and signed mail that
+    // lacks the marker, the answer's time, or the card.
+    let token = Some(claim.token.as_str());
+    let marker = "HUMAN (verbatim, via hub)";
     send("unsigned", None, &relay);
-    send("mention", Some(claim.token.as_str()), &card.item);
+    send("unmarked", token, &format!("{answered_at} {}", card.item));
+    send("untimed", token, &format!("{marker} {}: \"1\"", card.item));
+    send(
+        "earlier",
+        token,
+        &format!("{marker} 2026-12-28T09:00:00+00:00 {}: \"wait\"", card.item),
+    );
+    send("uncarded", token, &format!("{marker} {answered_at}: \"1\""));
     assert_eq!(decisions(&sandbox)["decisions"][0]["state"], "waiting");
 
     send("relay", Some(claim.token.as_str()), &relay);
     let report = decisions(&sandbox);
     assert_eq!(report["decisions"][0]["state"], "sent");
     assert_eq!(report["hub"], Value::Null);
+    let told = hub_inbox(&hub).len();
+    let late = answer_unasked(&sandbox, &card.item);
+    assert_code(&late, 1);
+    assert!(
+        stdout(&late).contains("the hub passed it on; nothing was written"),
+        "{}",
+        stdout(&late)
+    );
+    assert_eq!(hub_inbox(&hub).len(), told);
 
     // Only closing the card takes it off the list.
     backlog::done(&sandbox.project, &card.item, "shipped", None).unwrap();
