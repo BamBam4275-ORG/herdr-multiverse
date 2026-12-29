@@ -508,8 +508,17 @@ fn an_option_number_is_confirmed_recorded_and_left_for_a_hub_that_is_down() {
     assert_eq!(inbox.len(), 1, "{inbox:?}");
     assert!(!inbox[0].nexus_verified);
     assert!(!inbox[0].ask);
-    assert!(inbox[0].body.contains(&card.item), "{}", inbox[0].body);
-    assert!(!inbox[0].body.contains("HUMAN ("), "{}", inbox[0].body);
+    // It gives the exact line to send, with no answer in it.
+    let answered_at = card_now(&sandbox.project, &card.item).annotations[0]
+        .when
+        .clone();
+    let form = format!(
+        "`HUMAN (verbatim, via hub) {answered_at} {}: \"<answer>\"`",
+        card.item
+    );
+    assert!(inbox[0].body.contains(&form), "{}", inbox[0].body);
+    assert!(inbox[0].body.contains("unverified"), "{}", inbox[0].body);
+    assert!(!inbox[0].body.contains("\"2\""), "{}", inbox[0].body);
     // The project is sent nothing: that is the hub's to do.
     assert!(ProjectLog::open("sandbox", &sandbox.project)
         .inbox_messages()
@@ -1057,6 +1066,9 @@ fn an_answer_waits_until_the_hub_itself_sends_it() {
     ] {
         let card = file_card(&sandbox.project, "sandbox", "And then?", EARLY);
         assert_code(&answer(&sandbox, &card.item, text), 0);
+        let notice = hub_inbox(&hub).pop().unwrap().body;
+        assert!(notice.contains(&card.item), "{notice}");
+        assert!(!notice.contains(text), "{notice}");
         let row = decisions(&sandbox)["decisions"][0].clone();
         assert_eq!(row["answer"], text);
         let line = format!(

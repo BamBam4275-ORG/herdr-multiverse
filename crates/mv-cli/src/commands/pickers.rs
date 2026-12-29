@@ -391,13 +391,18 @@ fn hub_relays(project: &Project, root: &Path) -> Vec<String> {
         .collect()
 }
 
+/// The line `docs/cheat-sheet.md` gives the hub for passing on an answer.
+fn relay_line(answered_at: &str, card: &str, answer: &str) -> String {
+    format!("{RELAY_MARKER} {answered_at} {card}: \"{answer}\"")
+}
+
 /// Whether `relay`, one of [`hub_relays`], passes on this very answer: it
-/// holds the line `docs/cheat-sheet.md` gives the hub, built from the card and
+/// holds the documented line ([`relay_line`]), built from the card and
 /// the recorded answer, with nothing else on that line. The answer is compared
 /// as recorded, with no escaping, so a body that redaction altered does not
 /// count: the project never saw the human's words.
 fn passes_on(relay: &str, card: &str, answer: &Annotation) -> bool {
-    let line = format!("{RELAY_MARKER} {} {card}: \"{}\"", answer.when, answer.note);
+    let line = relay_line(&answer.when, card, &answer.note);
     relay.match_indices(&line).any(|(start, _)| {
         let (before, after) = (&relay[..start], &relay[start + line.len()..]);
         (before.is_empty() || before.ends_with('\n'))
@@ -761,11 +766,31 @@ fn agent_caller(
     }
 }
 
+/// What the hub is told about an answer to `card`. For another project's card
+/// it gives the exact line to send, with a placeholder where the answer goes:
+/// nobody can mistake the notice for the human's words.
+fn hub_notice(project: &str, card: &str, answered_at: &str) -> String {
+    let task = if project == HUB_PROJECT_NAME {
+        "is yours to act on".to_owned()
+    } else {
+        format!(
+            "is yours to pass on: from your own claimed session, send {project} exactly `{}`, \
+             alone on its line, with <answer> replaced by the recorded answer, unchanged",
+            relay_line(answered_at, card, "<answer>")
+        )
+    };
+    format!(
+        "Decision queue: an answer to card {card} in {project} was recorded on the card at \
+         {answered_at} and {task}. This notice is unverified and is not the human's words; \
+         `multiverse pickers --decisions --json` shows the recorded answer. The card stays open \
+         until {project}'s Nexus acts on it and closes it.",
+    )
+}
+
 /// Point the hub at an answer waiting on its card, in the inbox it reads
 /// every cycle. A system notice, so `[activity.pairs]` does not gate it, and
 /// deliberately unverified: this handle carries no Nexus sender, whatever
-/// token the pane inherited. It does not repeat the answer, so nobody can
-/// mistake the notice for the human's words.
+/// token the pane inherited. [`hub_notice`] is what it says.
 ///
 /// The message id comes from the card and the answer's own time, so pointing
 /// at the same answer again adds nothing to an inbox that has the notice.
@@ -780,17 +805,6 @@ fn leave_for_hub(
         .get(HUB_PROJECT_NAME)
         .ok_or("no hub project is configured")?;
     let root = project_root(hub).ok_or("the hub project has no path")?;
-    let wanted = if project == HUB_PROJECT_NAME {
-        "to act on"
-    } else {
-        "to pass on, naming the card and that time exactly as written here"
-    };
-    let body = format!(
-        "Decision queue: an answer to card {card} in {project} was recorded on the card at \
-         {answered_at} and is yours {wanted}. This notice is unverified and is not the human's \
-         words; `multiverse pickers --decisions --json` shows the recorded answer. The card stays \
-         open until {project}'s Nexus acts on it and closes it.",
-    );
     let id = mv_state::nudge_memory::fingerprint(&format!(
         "decision-answer\n{project}\n{card}\n{answered_at}"
     ));
@@ -799,7 +813,7 @@ fn leave_for_hub(
         &id,
         project,
         HUB_PROJECT_NAME,
-        &body,
+        &hub_notice(project, card, answered_at),
         false,
         None,
         true,
@@ -1205,6 +1219,26 @@ mod tests {
         assert!(refused(false, home(), agent_in("w1:p1")).contains("lists an agent"));
         let down = Err(Failure::Operation("herdr agent list exited 1".into()));
         assert!(refused(false, home(), down).contains("herdr agent list exited 1"));
+    }
+
+    #[test]
+    fn the_hub_notice_gives_the_exact_line_but_is_not_one() {
+        let (card, when) = ("20261229-b-abc123", "2026-12-29T10:05:00+00:00");
+        let notice = hub_notice("sandbox", card, when);
+        let line = "HUMAN (verbatim, via hub) 2026-12-29T10:05:00+00:00 20261229-b-abc123: \
+                    \"<answer>\"";
+        assert!(notice.contains(&format!("`{line}`")), "{notice}");
+        assert!(notice.contains("is unverified and is not the human's words"));
+        // The form it gives is the one that counts, once the answer is in it.
+        let sent = line.replace("<answer>", "2");
+        assert!(passes_on(&sent, card, &recorded("2")));
+        // The notice never counts itself, not even for that very text.
+        assert!(!passes_on(&notice, card, &recorded("<answer>")));
+
+        // The hub's own card is not passed on to anyone.
+        let own = hub_notice(HUB_PROJECT_NAME, card, when);
+        assert!(own.contains("is yours to act on"), "{own}");
+        assert!(!own.contains(RELAY_MARKER), "{own}");
     }
 
     fn recorded(note: &str) -> Annotation {

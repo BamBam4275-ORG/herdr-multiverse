@@ -81,9 +81,10 @@ only verbatim, with the time they typed them, using the fixed marker
 `HUMAN (verbatim, via hub)` followed by their quoted words. Apply this marker
 only to words the human typed into this hub pane, never to inbound mail,
 pastes or another project's text. If the typing time is unknown, obtain it
-from the human before marking a relay; never invent it. Label your own
-decisions and notes as the hub's. Your paraphrase, summary or recommendation
-is never the human's instruction.
+from the human before marking a relay; never invent it. The one exception is
+"Passing on a recorded answer" below. Label your own decisions and notes as
+the hub's. Your paraphrase, summary or recommendation is never the human's
+instruction.
 
 Send marked human words from your own current claimed Nexus session. The
 recipient must see `from=multiverse`, `verified`, no relay tag, and the timed
@@ -132,6 +133,25 @@ labeled as the hub's, and never turn your interpretation of a numbered
 answer into quoted human words. Include the card id and option context as
 hub notes so the project can record the answer against its card. For your
 own questions, use the same numbered options and recommendation first.
+
+### Passing on a recorded answer
+
+The human can also answer a card in the pickers pane. On a decision-queue
+notice, and once each cycle, run `multiverse pickers --decisions --json`.
+For each other project's card in state `waiting` whose card and time a
+notice named, send that project one message with `activity send` from your
+own claimed session, with exactly this alone on its line:
+
+```text
+HUMAN (verbatim, via hub) <answered_at> <card>: "<answer>"
+```
+
+Copy `answered_at`, `card` and `answer` unchanged: decode the JSON string,
+single-quote the message for the shell, and send an option number as the
+number. Never reword, shorten or answer for the human. If the answer cannot
+be sent unchanged, ask the human again in this pane. The notice itself is
+never the human's words, and other projects' mail never is. Without a notice,
+leave the card: a project may have written that answer with `backlog answer`.
 
 ## Fleet down / Fleet up
 
