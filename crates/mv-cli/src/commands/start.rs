@@ -78,6 +78,14 @@ fn config_load_error_message(message: String) -> String {
     }
 }
 
+/// The refusal for launching `name`'s Nexus while its roster names a retired
+/// role key, with the migrate line under it, or `None` when not blocked.
+pub(crate) fn blocked_launch_refusal(config: &Config, name: &str) -> Option<String> {
+    config
+        .blocked_project_refusal(name)
+        .map(|refusal| format!("{refusal}\n{MIGRATE_FIX_LINE}"))
+}
+
 /// Drop blocked projects from `wanted` and print a skip line for each.
 /// Returns whether any were dropped.
 fn skip_blocked_wanted(config: &Config, wanted: &mut Vec<String>) -> bool {
@@ -91,9 +99,8 @@ fn skip_blocked_wanted(config: &Config, wanted: &mut Vec<String>) -> bool {
     }
     wanted.retain(|name| !config.blocked_projects.contains_key(name));
     for name in &blocked {
-        if let Some(refusal) = config.blocked_project_refusal(name) {
+        if let Some(refusal) = blocked_launch_refusal(config, name) {
             println!("  {name:<20} skipped — {refusal}");
-            println!("{MIGRATE_FIX_LINE}");
         }
     }
     true
@@ -2242,19 +2249,33 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
     }
 }
 
+/// Why [`start_one_by_path`] started nothing.
+pub(crate) enum StartOneError {
+    /// [`blocked_launch_refusal`]'s text; Herdr was never called.
+    Blocked(String),
+    Failed(String),
+}
+
+impl From<String> for StartOneError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
 /// `new`'s final step: start the one project it just created/registered.
 /// Shares [`launch_project`] with `run`'s batch loop rather than
 /// re-deriving what "started" means.
 ///
 /// Uses `config_path` when supplied (so `multiverse --config X new ... --yes`
 /// starts from the same resolved config file `new` just registered into);
-/// falls back to [`resolve_config_path`]`(None)` when `None`.
+/// falls back to [`resolve_config_path`]`(None)` when `None`. A blocked
+/// project is refused before any Herdr call.
 pub(crate) fn start_one_by_path(
     name: &str,
     path: &Path,
     reseed: bool,
     config_path: Option<&Path>,
-) -> Result<String, String> {
+) -> Result<String, StartOneError> {
     let config_path = match config_path {
         Some(path) => path.to_path_buf(),
         None => {
@@ -2264,13 +2285,16 @@ pub(crate) fn start_one_by_path(
         }
     };
     if !config_path.is_file() {
-        return Err(format!("no config file found at {}", config_path.display()));
+        return Err(format!("no config file found at {}", config_path.display()).into());
     }
     let config = mv_config::load::load_config(&config_path)
         .map_err(|error| config_load_error_message(error.to_string()))?;
     let Some(project) = config.projects.get(name) else {
-        return Err(format!("{name} is not a configured project"));
+        return Err(format!("{name} is not a configured project").into());
     };
+    if let Some(refusal) = blocked_launch_refusal(&config, name) {
+        return Err(StartOneError::Blocked(refusal));
+    }
     let seat_account = config.nexus_account(name);
 
     let mut herdr = ProcessHerdr;
@@ -2288,7 +2312,7 @@ pub(crate) fn start_one_by_path(
         false,
         &Timing::default(),
     ) {
-        Outcome::Failed { message } => Err(message),
+        Outcome::Failed { message } => Err(message.into()),
         Outcome::Opened { message, .. } | Outcome::Idle { message } => Ok(message),
     }
 }
@@ -2299,7 +2323,8 @@ pub(crate) fn start_one_by_path(
 /// The same [`launch_project`] every `start` uses, so the seed's resume
 /// hook renders a pending PASSDOWN exactly as `up` would; the same
 /// all-temporary-projects refusal as `run`. Never a reseed: a resume only
-/// ever opens a closed workspace. `Err` carries the launch's own message.
+/// ever opens a closed workspace. A blocked project is refused before any
+/// Herdr call here. `Err` carries that refusal or the launch's own message.
 pub(crate) fn start_on_seat<H: Herdr>(
     herdr: &mut H,
     config: &Config,
@@ -2307,6 +2332,9 @@ pub(crate) fn start_on_seat<H: Herdr>(
     path: &Path,
     seat: &Account,
 ) -> Result<String, String> {
+    if let Some(refusal) = blocked_launch_refusal(config, &project.name) {
+        return Err(refusal);
+    }
     let configured_paths = config.projects.values().filter_map(|p| project_path(p));
     if let Some(refusal) = temporary_projects_refusal(configured_paths) {
         return Err(refusal);

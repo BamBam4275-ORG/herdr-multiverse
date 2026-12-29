@@ -592,7 +592,7 @@ damaged file and the project's `passdown.state` unchanged. Unknown
 `key=value` fields in valid records survive rewrites. Sources:
 [record reader/writer](../crates/mv-cli/src/commands/sweep.rs#L2058),
 [hold](../crates/mv-cli/src/commands/sweep.rs#L2452), and
-[final sweep result](../crates/mv-cli/src/commands/sweep.rs#L3758).
+[final sweep result](../crates/mv-cli/src/commands/sweep.rs#L3761).
 
 Moving the record aside releases this read-error hold. If `passdown.state`
 still says `quota-wrapped`, the next tick treats it as a legacy park from
@@ -2350,6 +2350,12 @@ While a project is blocked, none of its roster is applied, and:
 - `start` and `up` print a skip line for that project (with the migrate
   command) and leave its Nexus unopened; other requested projects still
   start. Naming the blocked project explicitly still skips it.
+- `new` on an already registered blocked project prints the same refusal and
+  migrate command, leaves its Nexus unopened, and exits 3.
+- `sweep --tick` does not resume a blocked quota-parked project. It reports
+  the same refusal on that project's line and leaves the park in place, so a
+  later tick can resume it after the migration. Other parked projects still
+  resume.
 
 Run `multiverse config migrate` to fix it (see [Migrations](#migrations)).
 Every other roster error, such as malformed TOML, an unknown table or

@@ -2815,6 +2815,9 @@ fn quota_wrapped(
         ));
     };
     if dry_run {
+        if let Some(refusal) = super::start::blocked_launch_refusal(config, &project.name) {
+            return Ok(format!("{prefix}quota parked: would not resume: {refusal}"));
+        }
         resume
             .resumed
             .entry(park.pool.clone())

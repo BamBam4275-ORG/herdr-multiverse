@@ -2,7 +2,9 @@
 //! blocks that project only. `check`, `dispatch` and `board` report it there,
 //! and every other project keeps working. Card `20261225-b-c4c71b`: `doctor`
 //! reports the block and exits 1; `start`/`up` warn, leave that Nexus
-//! unopened, and still start the healthy project.
+//! unopened, and still start the healthy project. Card `20261229-b-7352a3`:
+//! `new` and `sweep --tick`'s quota resume refuse it too, and its quota park
+//! survives until the key is migrated.
 #[allow(dead_code)]
 mod support;
 
@@ -260,5 +262,106 @@ fn up_warns_skips_blocked_and_starts_the_healthy_one() {
     assert!(
         workspace_is_open(&fixture.sandbox, "bravo"),
         "healthy bravo must still start"
+    );
+}
+
+/// Revert check: without `start_one_by_path`'s refusal, `new alpha` opens
+/// alpha's workspace and exits 0.
+#[test]
+fn new_refuses_the_blocked_project_before_any_herdr_call() {
+    let fixture = Fixture::new();
+    let calls = fixture.sandbox.root.join("fake-herdr-calls.jsonl");
+    let new = |name: &str| {
+        fixture
+            .sandbox
+            .command(env!("CARGO_BIN_EXE_multiverse"))
+            .env("MV_FAKE_HERDR_CALLS", &calls)
+            .args(["new", name, "--path"])
+            .arg(fixture.project(name))
+            .arg("--yes")
+            .output()
+            .unwrap()
+    };
+
+    let output = new("alpha");
+    assert_code(&output, 3);
+    let text = stdout(&output);
+    assert!(text.contains("alpha did not start: "), "{text}");
+    assert!(text.contains("project \"alpha\" is blocked: "), "{text}");
+    assert!(text.contains(RETIRED), "{text}");
+    assert!(text.contains("run: multiverse config migrate"), "{text}");
+    assert!(!calls.exists(), "new must refuse before any Herdr call");
+    assert!(!workspace_is_open(&fixture.sandbox, "alpha"), "{text}");
+
+    let output = new("bravo");
+    assert_code(&output, 0);
+    assert!(calls.exists(), "the call log must record a real start");
+    assert!(
+        workspace_is_open(&fixture.sandbox, "bravo"),
+        "{}",
+        stdout(&output)
+    );
+}
+
+/// Revert check: without `start_on_seat`'s refusal, the first tick opens
+/// alpha's workspace and records `resumed_on` in its park.
+#[test]
+fn quota_resume_keeps_the_blocked_project_parked_until_it_is_migrated() {
+    const PARK: &str = "pool=codex:nexus\nseat=nexus-seat\nresets_at=2026-01-02T00:00:00Z\nparked_at=2026-01-01T00:00:00Z\n";
+    let fixture = Fixture::new();
+    for name in ["alpha", "bravo"] {
+        let dir = fixture.project(name).join(".multiverse");
+        fs::write(dir.join("PASSDOWN.md"), "## STATE\n\nWrapped.\n").unwrap();
+        fs::write(dir.join("passdown.state"), "quota-wrapped").unwrap();
+        fs::write(dir.join("quota-park.state"), PARK).unwrap();
+    }
+    let read = |name: &str, file: &str| {
+        fs::read_to_string(fixture.project(name).join(".multiverse").join(file)).unwrap()
+    };
+    let assert_alpha_parked = |text: &str| {
+        assert!(text.contains("project \"alpha\" is blocked: "), "{text}");
+        assert!(text.contains(RETIRED), "{text}");
+        assert!(text.contains("run: multiverse config migrate"), "{text}");
+        assert!(!text.contains("project \"bravo\" is blocked"), "{text}");
+        assert!(!workspace_is_open(&fixture.sandbox, "alpha"), "{text}");
+        assert_eq!(read("alpha", "passdown.state"), "quota-wrapped", "{text}");
+        assert_eq!(read("alpha", "quota-park.state"), PARK, "{text}");
+    };
+
+    let output = fixture.sandbox.cli(&["sweep", "--tick", "--dry-run"]);
+    assert_code(&output, 0);
+    let text = stdout(&output);
+    assert_alpha_parked(&text);
+    assert!(
+        text.contains("alpha: quota parked: would not resume: "),
+        "{text}"
+    );
+    assert!(
+        text.contains("bravo: quota parked: would resume on nexus-seat"),
+        "{text}"
+    );
+
+    let output = fixture.sandbox.cli(&["sweep", "--tick"]);
+    assert_code(&output, 0);
+    let text = stdout(&output);
+    assert_alpha_parked(&text);
+    assert!(
+        text.contains("bravo: quota resumed on nexus-seat"),
+        "{text}"
+    );
+    assert!(workspace_is_open(&fixture.sandbox, "bravo"), "{text}");
+
+    write_roster(&fixture.project("alpha"), "builder");
+    let output = fixture.sandbox.cli(&["sweep", "--tick"]);
+    assert_code(&output, 0);
+    let text = stdout(&output);
+    assert!(
+        text.contains("alpha: quota resumed on nexus-seat"),
+        "{text}"
+    );
+    assert!(workspace_is_open(&fixture.sandbox, "alpha"), "{text}");
+    assert!(
+        read("alpha", "quota-park.state").contains("resumed_on=nexus-seat"),
+        "{text}"
     );
 }
