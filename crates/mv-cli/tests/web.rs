@@ -1,5 +1,5 @@
 //! Card `20261229-b-7049ce`: `multiverse web` shows the open decision cards
-//! on a local page and changes nothing. These tests drive the built binary
+//! on a local page and records a click on an ordinary one. These tests drive the built binary
 //! over a loopback socket, with `--no-open` or with a fake opener as the only
 //! program on its `PATH`, so no browser is ever started.
 //! The rules of the server itself have their tests beside it, in
@@ -19,9 +19,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use mv_state::activity::HUB_PROJECT_NAME;
+use mv_state::activity::{MessageRecord, ProjectLog, HUB_PROJECT_NAME};
 use mv_state::backlog::{self, BacklogItem};
-use mv_state::nexus_claim::Claim;
+use mv_state::nexus_claim::{Claim, TOKEN_ENV};
 use rustix::process::{kill_process, Pid, Signal};
 use serde_json::{json, Value};
 use support::{assert_code, Sandbox, HANG_GUARD};
@@ -44,9 +44,14 @@ struct Web {
 
 impl Web {
     fn start(sandbox: &Sandbox, calls: &Path) -> Self {
+        Self::start_as(sandbox, &[("MV_FAKE_HERDR_CALLS", calls)], &sandbox.project)
+    }
+
+    fn start_as(sandbox: &Sandbox, envs: &[(&str, &Path)], cwd: &Path) -> Self {
         let mut command = sandbox.command(env!("CARGO_BIN_EXE_multiverse"));
         command
-            .env("MV_FAKE_HERDR_CALLS", calls)
+            .envs(envs.iter().copied())
+            .current_dir(cwd)
             .args(["web", "--no-open"]);
         let mut web = Self::launch(command);
         let link = web.read_until("  http://127.0.0.1:");
@@ -165,6 +170,14 @@ impl Web {
         (body, report)
     }
 
+    /// A click on `option` of the card of `ticket`.
+    fn click(&self, token: &str, ticket: &Value, option: usize) -> (String, String) {
+        let headers =
+            format!("X-Multiverse-Session: {token}\r\nContent-Type: application/json\r\n");
+        let click = json!({ "ticket": ticket, "option": option }).to_string();
+        self.send("POST /answer", &headers, &click)
+    }
+
     /// Ctrl-C, then the exit code and everything printed after the link.
     fn interrupt(mut self) -> (Option<i32>, String) {
         kill_process(Pid::from_child(&self.child), Signal::INT).unwrap();
@@ -204,6 +217,7 @@ fn file_card(
         question,
         &options,
         2,
+        true,
         project,
         why,
         None,
@@ -214,8 +228,9 @@ fn file_card(
     .unwrap()
 }
 
-/// A configured hub whose claim names a pane nothing runs in.
-fn hub_that_is_down(sandbox: &Sandbox) {
+/// A configured hub whose claim names a pane nothing runs in: its directory
+/// and the claim's token.
+fn hub_that_is_down(sandbox: &Sandbox) -> (PathBuf, String) {
     let hub = sandbox.root.join("hub");
     fs::create_dir_all(&hub).unwrap();
     let config_path = sandbox.root.join("config/config.toml");
@@ -227,6 +242,16 @@ fn hub_that_is_down(sandbox: &Sandbox) {
     fs::write(config_path, config).unwrap();
     let claim = Claim::fresh(&hub, "w9", "w9:p9", "hub-nexus").unwrap();
     claim.write().unwrap();
+    (hub, claim.token)
+}
+
+fn inbox(root: &Path, project: &str) -> Vec<MessageRecord> {
+    ProjectLog::open(project, root).inbox_messages().unwrap()
+}
+
+fn only_card(root: &Path) -> BacklogItem {
+    let [card] = <[BacklogItem; 1]>::try_from(backlog::read_items(root, false)).unwrap();
+    card
 }
 
 /// Every file under `directory` with its bytes.
@@ -248,11 +273,18 @@ fn files(directory: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 }
 
 #[test]
-fn the_page_shows_every_projects_cards_and_changes_nothing() {
+fn the_page_shows_every_projects_cards_and_changes_nothing_by_itself() {
     let sandbox = Sandbox::new();
     hub_that_is_down(&sandbox);
     let answered = file_card(&sandbox.project, "sandbox", "Answered?", "", EARLY);
-    backlog::answer(&sandbox.project, &answered, "2", Some(LATE)).unwrap();
+    backlog::append_annotation_if_absent(
+        &sandbox.project,
+        &answered.item,
+        backlog::HUMAN,
+        "2",
+        Some(LATE),
+    )
+    .unwrap();
     let hostile = "<script>alert(1)</script>\u{1b}[31m red\u{7}\nnext <img src=x onerror=a()>";
     let home = sandbox.root.join("home");
     let why = format!("see {}/notes.txt", home.display());
@@ -286,24 +318,43 @@ fn the_page_shows_every_projects_cards_and_changes_nothing() {
     let session = format!("X-Multiverse-Session: {token}\r\n");
     assert_eq!(web.send_raw("POST /cards", &session, "").0, "403");
     assert_eq!(web.send("POST /session", "", &web.code).0, "403");
-    let (body, report) = web.cards(&token);
+    let (body, mut report) = web.cards(&token);
+    // One random button key for each card that can be answered.
+    let tickets: Vec<Value> = report["cards"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .map(|card| card["ticket"].take())
+        .collect();
+    for ticket in &tickets[..2] {
+        assert_eq!(ticket.as_str().unwrap().len(), 64);
+    }
+    assert_ne!(tickets[0], tickets[1]);
+    assert_eq!(tickets[2], Value::Null);
+    let answers = report["answers"].take();
+    assert!(answers.as_str().unwrap().contains("8 hours"), "{answers}");
     let card = |card: &BacklogItem, project: &str, question: &str, why: &str, state: &str| {
+        let answered = state != "waiting for you";
         json!({
-            "answered": state != "waiting for you",
+            "answer": answered.then_some("2"),
+            "answered": answered,
             "asked_at": card.created_at,
             "id": card.item,
             "options": ["the parser", "<b>the tests</b>"],
             "project": project,
             "question": question,
             "recommended": 2,
+            "refused": null,
             "shortened": false,
             "state": state,
+            "ticket": null,
             "why": why,
         })
     };
     assert_eq!(
         report,
         json!({
+            "answers": null,
             // Unanswered first, oldest first, whatever the project.
             "cards": [
                 card(&early, "recipient", "First?", "", "waiting for you"),
@@ -319,7 +370,7 @@ fn the_page_shows_every_projects_cards_and_changes_nothing() {
                     "sandbox",
                     "Answered?",
                     "",
-                    "answered, the hub has not passed it on yet",
+                    "answered, recorded by the project",
                 ),
             ],
             "hub": "The hub is not running. Answers wait until it is back.",
@@ -355,6 +406,139 @@ fn the_page_shows_every_projects_cards_and_changes_nothing() {
 }
 
 #[test]
+fn a_click_is_recorded_as_given_on_the_page_and_the_hub_is_told() {
+    let sandbox = Sandbox::new();
+    let (hub, hub_token) = hub_that_is_down(&sandbox);
+    file_card(&sandbox.project, "sandbox", "Which fix?", "", EARLY);
+    let calls = sandbox.root.join("calls.jsonl");
+    // Even a pane that inherited the hub's own token must not sign.
+    let envs = [
+        ("MV_FAKE_HERDR_CALLS", calls.as_path()),
+        (TOKEN_ENV, Path::new(&hub_token)),
+    ];
+    let web = Web::start_as(&sandbox, &envs, &sandbox.project);
+    assert!(web.printed.contains("for 8 hours"), "{}", web.printed);
+    let token = web.session();
+    let ticket = web.cards(&token).1["cards"][0]["ticket"].clone();
+    for already in [false, true] {
+        let (status, body) = web.click(&token, &ticket, 2);
+        assert_eq!(status, "200", "{body}");
+        let reply: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            reply,
+            json!({ "already": already, "hub_told": true, "option": "<b>the tests</b>" })
+        );
+    }
+
+    let card = only_card(&sandbox.project);
+    assert_eq!(card.state, "asked");
+    assert_eq!(card.annotations.len(), 1, "{card:?}");
+    assert_eq!(card.annotations[0].note, "2");
+    assert_eq!(card.annotations[0].by, backlog::LOCAL_PAGE);
+    let shown = &web.cards(&token).1["cards"][0];
+    assert_eq!(shown["answer"], "<b>the tests</b>");
+    assert_eq!(
+        shown["state"],
+        "answered on the local page, the hub has not passed it on yet"
+    );
+    assert_eq!(web.interrupt().0, Some(0));
+
+    // The hub finds a pointer in its inbox, not a signed answer.
+    let told = inbox(&hub, HUB_PROJECT_NAME);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(!told[0].nexus_verified && !told[0].ask);
+    let form = format!(
+        "`ANSWERED ON THE LOCAL PAGE {} {}: \"<answer>\"`",
+        card.annotations[0].when, card.item
+    );
+    assert!(told[0].body.contains(&form), "{}", told[0].body);
+    assert!(!told[0].body.contains("the tests"), "{}", told[0].body);
+    // The project is sent nothing: that is the hub's to do.
+    assert!(inbox(&sandbox.project, "sandbox").is_empty());
+    for call in fs::read_to_string(calls).unwrap().lines() {
+        let call: Vec<String> = serde_json::from_str(call).unwrap();
+        assert_eq!(call[..2], ["agent", "list"], "{call:?}");
+    }
+}
+
+#[test]
+fn the_next_start_writes_a_lost_hub_notice_once() {
+    let sandbox = Sandbox::new();
+    let (hub, _) = hub_that_is_down(&sandbox);
+    let card = file_card(&sandbox.project, "sandbox", "Which fix?", "", EARLY);
+    // The answer reached the card and the program died before the notice.
+    backlog::answer(&sandbox.project, &card, 1, Some(LATE)).unwrap();
+    assert!(inbox(&hub, HUB_PROJECT_NAME).is_empty());
+    for _ in 0..2 {
+        let web = Web::start(&sandbox, &sandbox.root.join("calls.jsonl"));
+        assert_eq!(web.interrupt().0, Some(0));
+        let told = inbox(&hub, HUB_PROJECT_NAME);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].body.contains(&card.item), "{}", told[0].body);
+    }
+    assert_eq!(only_card(&sandbox.project).annotations.len(), 1);
+}
+
+#[test]
+fn a_page_started_by_an_agent_or_read_only_takes_no_answer() {
+    let sandbox = Sandbox::new();
+    let (hub, _) = hub_that_is_down(&sandbox);
+    let card = file_card(&sandbox.project, "sandbox", "Which fix?", "", EARLY);
+    // An answer whose notice was lost: a page that only shows leaves it so.
+    let other = file_card(&sandbox.recipient, "recipient", "First?", "", EARLY);
+    backlog::answer(&sandbox.recipient, &other, 1, Some(LATE)).unwrap();
+
+    let lane = sandbox
+        .project
+        .join(".multiverse/worktrees/20261229-builder-abc123/src");
+    fs::create_dir_all(&lane).unwrap();
+    let failing = sandbox.root.join("failing-herdr.sh");
+    fs::write(&failing, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&failing, fs::Permissions::from_mode(0o700)).unwrap();
+    let project = sandbox.project.as_path();
+    let task = Path::new("20261229-builder-abc123");
+    for (cwd, env, reason) in [
+        (
+            project,
+            ("MULTIVERSE_READ_ONLY", Path::new("1")),
+            "MULTIVERSE_READ_ONLY=1 is set",
+        ),
+        (
+            project,
+            ("MULTIVERSE_TASK_ID", task),
+            "MULTIVERSE_TASK_ID is set",
+        ),
+        (
+            lane.as_path(),
+            ("HERDR_PANE_ID", Path::new("w52:p1")),
+            "inside .multiverse/worktrees",
+        ),
+        (
+            project,
+            ("HERDR_BIN_PATH", failing.as_path()),
+            "could not check whether this pane",
+        ),
+    ] {
+        let web = Web::start_as(&sandbox, &[env], cwd);
+        assert!(
+            web.printed.contains("It only shows them"),
+            "{}",
+            web.printed
+        );
+        assert!(web.printed.contains(reason), "{reason}: {}", web.printed);
+        let token = web.session();
+        let report = web.cards(&token).1;
+        assert_eq!(report["cards"][0]["id"], card.item);
+        assert_eq!(report["cards"][0]["ticket"], Value::Null);
+        let says = report["answers"].as_str().unwrap();
+        assert!(says.contains("only shows the cards"), "{says}");
+        assert_eq!(web.click(&token, &json!("t"), 1).0, "403");
+    }
+    assert_eq!(only_card(&sandbox.project), card);
+    assert!(inbox(&hub, HUB_PROJECT_NAME).is_empty());
+}
+
+#[test]
 fn a_long_card_is_shortened_and_says_so() {
     let sandbox = Sandbox::new();
     let options: Vec<String> = (0..21).map(|n| format!("{n}{}", "o".repeat(500))).collect();
@@ -364,6 +548,7 @@ fn a_long_card_is_shortened_and_says_so() {
         &question,
         &options,
         21,
+        true,
         "sandbox",
         &why,
         None,
@@ -376,6 +561,8 @@ fn a_long_card_is_shortened_and_says_so() {
     let report = web.cards(&web.session()).1;
     let card = &report["cards"][0];
     assert_eq!(card["shortened"], true);
+    assert_eq!(card["ticket"], Value::Null);
+    assert!(card["refused"].as_str().unwrap().contains("hub pane"));
     assert_eq!(card["question"], format!("{}…", "q".repeat(499)));
     assert_eq!(card["why"], format!("{}…", "w".repeat(3999)));
     let options = card["options"].as_array().unwrap();

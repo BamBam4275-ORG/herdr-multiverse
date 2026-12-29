@@ -803,7 +803,7 @@ mod tests {
             overdue: false,
             role_hint: None,
             status: BacklogStatus::Open,
-            has_human_annotation: false,
+            answered: None,
             elapsed_seconds: None,
             corner_clock: None,
             corner_age: None,
@@ -937,7 +937,7 @@ mod tests {
             status: BacklogStatus::Asked,
             ..item(0, "which account should we use?")
         };
-        asked.has_human_annotation = false;
+        asked.answered = None;
         let card = backlog_card(&asked);
         let lines = render_columns(&[card], &[], &[], 80, 10, false);
         assert!(
@@ -996,7 +996,7 @@ mod tests {
             status: BacklogStatus::Asked,
             ..item(0, "which account should we use?")
         };
-        asked.has_human_annotation = false;
+        asked.answered = None;
         let card = backlog_card(&asked);
         let lines = card_lines(&card, 37, None);
         assert_eq!(

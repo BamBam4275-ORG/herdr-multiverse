@@ -457,6 +457,7 @@ Rust about: Record a question for the operator
 | Flag | Python | Rust | Notes |
 |---|---|---|---|
 | `--option` | repeat TEXT | repeat TEXT |  |
+| `--ordinary` | absent | flag | Rust-only. Every option can be undone and none deletes, spends, touches credentials, or changes production or a release, so the card may be answered with one click on the [local page](configuration.md#answering-an-ordinary-question). |
 | `--priority` | VAL {P1, P2, P3} | PRIORITY |  |
 | `--recommend` | N, required | N |  |
 | `--role` | VAL | ROLE | Python free text; Rust closed worker-role list. |
@@ -1192,7 +1193,7 @@ Rust about: Halt dispatch, wrap each open Nexus hub-last, and write the upgrade-
 
 Rust-only. Python has no matching subcommand.
 
-Rust about: List panes with an open picker, or the open decisions; focus a pane or answer a decision
+Rust about: List panes with an open picker, or the open decisions; focus a pane
 
 No positionals.
 
@@ -1201,9 +1202,8 @@ No positionals.
 | `--json` | flag | Emit machine-readable JSON |
 | `--focus` | N\|PANE | Focus picker N (1-based) or this pane id; never types into the pane. Conflicts with `--json`. |
 | `--decisions` | flag | List open decision cards instead of pickers. Conflicts with `--focus`. |
-| `--answer` | CARD | Answer this decision card on the terminal, after a confirmation. Conflicts with `--json`, `--focus` and `--decisions`. |
 
-Read-only except `--answer`. One `herdr agent list`, then one `pane read --source visible` per live agent. A pane is listed when its Herdr status is `blocked` or its visible tail matches `pane_has_open_menu` / `parse_orchestrator_picker` (the `done`+menu case). Empty prints `no open pickers` and exits 0. `--focus` runs `herdr agent focus` only — never `agent prompt`, never send-keys, never dismisses the picker. `--watch` is not implemented yet.
+Read-only. One `herdr agent list`, then one `pane read --source visible` per live agent. A pane is listed when its Herdr status is `blocked` or its visible tail matches `pane_has_open_menu` / `parse_orchestrator_picker` (the `done`+menu case). Empty prints `no open pickers` and exits 0. `--focus` runs `herdr agent focus` only — never `agent prompt`, never send-keys, never dismisses the picker. `--watch` is not implemented yet.
 
 `--json` shape (stable script surface). One JSON object, alphabetical keys:
 
@@ -1211,30 +1211,19 @@ Read-only except `--answer`. One `herdr agent list`, then one `pane read --sourc
 {"pickers":[{"agent":"sandbox-buil-ts","options":2,"pane":"w1:p1","project":"sandbox","question":"Which fix should ship first?","status":"blocked"}]}
 ```
 
-`--decisions` lists every configured project's `asked` cards, unanswered first and oldest first, as `dN  project  card  state  asked-at  question`. `state` is `open`, `waiting` (answered; the hub has not passed it on) or `sent`. Empty prints `no open decisions` and exits 0. A project whose backlog cannot be read is named on stderr and the command exits 1 after listing the rest. With `--json`, `hub` is `up`, `down`, `unknown`, `not-configured`, or null when no answer waits on it:
+`--decisions` lists every configured project's `asked` cards, unanswered first and oldest first, as `dN  project  card  state  asked-at  question`. `state` is `open`, `recorded` (the project wrote the answer with `backlog answer`), `waiting` (answered on the local page; the hub has not passed it on) or `sent`. `answered_by` says which of the two it was, or is null. Empty prints `no open decisions` and exits 0. A project whose backlog cannot be read is named on stderr and the command exits 1 after listing the rest. With `--json`, `hub` is `up`, `down`, `unknown`, `not-configured`, or null when no answer waits on it:
 
 ```json
-{"decisions":[{"answer":"2","answered_at":"2026-12-29T10:05:00+00:00","card":"20261229-b-abc123","created_at":"2026-12-29T10:00:00+00:00","options":["the parser","the tests"],"project":"sandbox","question":"Which fix ships first?","recommendation":2,"state":"waiting"}],"hub":"down"}
+{"decisions":[{"answer":"2","answered_at":"2026-12-29T10:05:00+00:00","answered_by":"answered on the local page","card":"20261229-b-abc123","created_at":"2026-12-29T10:00:00+00:00","options":["the parser","the tests"],"project":"sandbox","question":"Which fix ships first?","recommendation":2,"state":"waiting"}],"hub":"down"}
 ```
 
-`--answer CARD` takes a full card id. It shows the card and reads an option number or one line of text; an option is recorded as its number, text exactly as typed. Text that looks like a secret, or is longer than the 4096 bytes a card note holds, is not stored and is asked for again. Only `y` or `yes`, typed after the confirmation appears, records it as a `by=human` annotation; anything else cancels with exit 0. It exits 1 and writes nothing:
-
-- without a terminal, or under `MULTIVERSE_READ_ONLY=1`;
-- in a dispatched lane: `MULTIVERSE_TASK_ID` is set, or the current directory is inside `.multiverse/worktrees`;
-- in a pane (`HERDR_PANE_ID`) where `herdr agent list` shows an agent, or when that listing fails;
-- when any field of the card changed after it was shown, including a card that was closed, reopened and asked again with the same words.
-
-The terminal, the confirmation and these refusals stop accidents. They are not a security boundary: a program running as the user can fake a terminal, so a recorded answer does not prove that a person gave it.
-
-If the answer is recorded but the hub's inbox cannot be written, it exits 1 and says so. Running it again on a card whose answer is still `waiting` takes no new answer. It writes the hub's notice again if it is missing, under the same message id, says whether it did, and exits 0. It exits 1 and writes nothing if the hub already passed the answer on, or if the card was reopened after the answer.
-
-An answer is `sent` when one verified, unrelayed hub message to the project holds the line `HUMAN (verbatim, via hub) <answered_at> <card>: "<answer>"`, built from the card's recorded answer and compared character for character, unescaped. The line must stand alone, from the start of the body or of a line to the end of the body or of a line; other lines are allowed around it. Any difference leaves the answer `waiting`, including a body that `activity send` redacted. See [how the hub passes an answer on](cheat-sheet.md#passing-on-a-recorded-answer).
+An answer is `sent` when one verified, unrelayed hub message to the project holds the line `ANSWERED ON THE LOCAL PAGE <answered_at> <card>: "<answer>"`, built from the card's recorded answer and compared character for character, unescaped. The line must stand alone, from the start of the body or of a line to the end of the body or of a line; other lines are allowed around it. Any difference leaves the answer `waiting`, including a body that `activity send` redacted. See [how the hub passes an answer on](cheat-sheet.md#passing-on-an-answer-from-the-local-page).
 
 ### `web`
 
 Rust-only. Python has no matching subcommand.
 
-Rust about: Show the open decision cards on a local web page
+Rust about: Show the open decision cards on a local web page and answer ordinary ones
 
 No positionals.
 
@@ -1242,7 +1231,7 @@ No positionals.
 |---|---|---|
 | `--no-open` | flag | Print the link instead of opening a browser |
 
-Read-only. Shows the cards of `pickers --decisions` on a page at `http://127.0.0.1:<port>/`, on a port the system picks at each start. Runs in the foreground and exits 0 on Ctrl-C, `SIGTERM`, or after 15 minutes without a request from a session. Exits 1 if it cannot listen and 3 if the config cannot be loaded. The routes and the JSON behind the page are not a script surface; scripts use `pickers --decisions --json`. Limits: [the local decisions page](configuration.md#the-local-decisions-page-multiverse-web).
+Shows the cards of `pickers --decisions` on a page at `http://127.0.0.1:<port>/`, on a port the system picks at each start. One click answers a card filed with `backlog ask --ordinary`: it is recorded as an annotation with `by=local-page` whose note is the option's number, and the hub's inbox gets a notice. Only shows the cards when an agent started it or under `MULTIVERSE_READ_ONLY=1`. Runs in the foreground and exits 0 on Ctrl-C, `SIGTERM`, or after 15 minutes without a request from a session. Exits 1 if it cannot listen and 3 if the config cannot be loaded. The routes and the JSON behind the page are not a script surface; scripts use `pickers --decisions --json`. Limits: [the local decisions page](configuration.md#the-local-decisions-page-multiverse-web).
 
 ### `workers`
 

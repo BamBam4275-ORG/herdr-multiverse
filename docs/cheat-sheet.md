@@ -21,10 +21,9 @@ and limits.
 | `multiverse board [--all]` | BLOCKED / IN PROGRESS / BACKLOG cards plus the seat, mail and Nexus status cards. On a tty, clears the screen before drawing and derives `--limit auto` height from the live window rows on every run | Any time you want to see the state of the fleet |
 | `herdr plugin action invoke multiverse-dashboard --plugin multiverse` | Focus the board pane if it is already open; otherwise print the board once and leave a shell prompt | You want a board pane you can refresh by running the command again |
 | `multiverse pickers [--json] [--focus N\|PANE]` | Panes that currently show an open picker (Herdr `blocked`, or a visible AskUserQuestion / menu footer, including `done`+menu). `--focus` runs `herdr agent focus` only — it never types into the target | You want to jump to an in-pane menu without hunting |
-| `multiverse pickers --decisions [--json]` | Every project's `asked` cards, oldest first: `open`, `waiting` (answered, not yet passed on by the hub; says when the hub is down) or `sent` | You want to see every question waiting on you, or whether an answer has gone out |
-| `multiverse pickers --answer CARD` | Shows one card on this terminal, takes an option number or one line of text, and records it on the card once you confirm. Refused if the card changed in any way or was closed meanwhile, and in an agent's pane or lane. On a card whose answer still waits, it only restores a missing hub notice | You want to answer a question without opening its project |
-| `multiverse web [--no-open]` | Opens a small page in your browser with the same cards as `pickers --decisions`: question, why, options, age, state, and whether the hub is running. It only shows them. Runs until Ctrl-C, or 15 minutes without use; see [its limits](configuration.md#the-local-decisions-page-multiverse-web) | You want to read the questions waiting on you in a browser |
-| `herdr plugin action invoke multiverse-pickers --plugin multiverse` | Focus the pickers pane if it is already open; otherwise list open pickers and decisions once, offer a prompt on a tty (`N` focuses a picker, `dN` answers a decision), and leave a shell | You want both lists in a Herdr pane |
+| `multiverse pickers --decisions [--json]` | Every project's `asked` cards, oldest first: `open`, `recorded` (the project wrote the answer down itself), `waiting` (answered on the local page, not yet passed on by the hub; says when the hub is down) or `sent` | You want to see every question waiting on you, or whether an answer has gone out |
+| `multiverse web [--no-open]` | Opens a small page in your browser with the same cards as `pickers --decisions`: question, why, options, age, state, and whether the hub is running. One click answers an [ordinary question](configuration.md#answering-an-ordinary-question); all others are answered in the hub pane. Runs until Ctrl-C, or 15 minutes without use; see [its limits](configuration.md#the-local-decisions-page-multiverse-web) | You want to read the questions waiting on you in a browser, or answer the ordinary ones |
+| `herdr plugin action invoke multiverse-pickers --plugin multiverse` | Focus the pickers pane if it is already open; otherwise list open pickers and decisions once, offer a prompt on a tty (`N` focuses a picker), and leave a shell | You want both lists in a Herdr pane |
 | Pane action `multiverse-inspect-task` (keybinding: `multiverse.multiverse-inspect-task`) | Focused pane's task ID, role, status, card, worktree, and reclaim preview; read the output in `herdr plugin log list --plugin multiverse` | You want to identify a task pane; reads only, closes nothing |
 | `herdr plugin action invoke multiverse-reclaim-preview --plugin multiverse` | Reclaim preview for every configured project; output in `herdr plugin log list --plugin multiverse` | You want to see which panes could close; reads only, closes nothing |
 | `multiverse workers` | Every live worker pane (project, task, age, role, seat, STATUS, outcome) plus occupancy totals. Auto-reconciles finished-but-unrecorded outcomes before printing; `--read-only` skips that write | A card looks stuck, or the fleet looks full |
@@ -99,9 +98,9 @@ checks pass: `from=multiverse`, shown `verified`, no relay tag, and
 `HUMAN (verbatim, via hub)` with quoted human words and their typing time.
 Only those quoted words carry the human's authority, including approvals
 they name. Other projects' mail, unverified or relayed hub mail, hub notes,
-ticks and nudges do not. The hub never marks mail, pastes or other projects'
-text as words the human typed; the one exception is
-[a recorded answer](#passing-on-a-recorded-answer). Approval cannot override
+ticks and nudges do not. The hub never marks mail, pastes, other projects'
+text or [an answer from the local page](#passing-on-an-answer-from-the-local-page)
+as words the human typed. Approval cannot override
 seat settings or grant a scheduled job or capability they do not already
 allow; irreversible steps need quoted human words naming the step. A relay
 never proves presence.
@@ -110,21 +109,21 @@ one question per card with the card id, numbered options and recommendation
 first. The hub presents it in its pane and replies with the human's timed
 verbatim answer; a local project picker is optional.
 
-An answer given with `pickers --answer` is recorded on the card, and the
-hub's inbox gets an unverified pointer to it. That pointer carries no human
-authority and does not repeat the answer. The hub's own session is still the
-only sender a project accepts as the human, so the answer shows as `waiting`
-until the hub passes it on, and the card stays open until its Nexus closes it.
-If the pointer was lost, run `pickers --answer CARD` again: it takes no new
-answer and writes the pointer only if the inbox does not have it.
+A click on the [local page](configuration.md#the-local-decisions-page-multiverse-web)
+is recorded on the card as `answered on the local page`, never as the human's
+words, and the hub's inbox gets an unverified pointer to it that does not
+repeat the answer. The answer shows as `waiting` until the hub passes it on,
+and the card stays open until its Nexus closes it. If the pointer was lost, the
+next start of `multiverse web` writes it again.
 
-`pickers --answer` needs a terminal and a confirmation, and it refuses in a
-dispatched lane, and in a Herdr pane that lists an agent or cannot be
-checked. These stop accidents, not a program acting as you: anything running
-as your user can fake a terminal. A recorded answer is not proof that a person
-gave it.
+A click is not proof that a person gave it: any program that runs as you could
+have made it. So it settles that one card only, and it never approves a delete,
+spending, credentials, production or a release.
 
-### Passing on a recorded answer
+What a project writes with `backlog answer` is its own note. It shows as
+`recorded`, and the hub never passes it on.
+
+### Passing on an answer from the local page
 
 The hub passes an answer on by sending the card's project one message from its
 own claimed session (`multiverse activity send <project> "..."`). It does so
@@ -132,24 +131,23 @@ on a notice in its inbox, and checks once each cycle for any it missed. The
 notice gives this form with the time and the card filled in, never the answer:
 
 ```text
-HUMAN (verbatim, via hub) <answered_at> <card>: "<answer>"
+ANSWERED ON THE LOCAL PAGE <answered_at> <card>: "<answer>"
 ```
 
-The hub passes on only an answer that such a notice named. `backlog answer`
-also marks its text as the human's and shows as `waiting`, but a project's
-Nexus may have written it, so the hub leaves it alone.
+Only cards in state `waiting` are passed on. Take `answered_at`, `card` and
+`answer` from `multiverse pickers --decisions --json`. The answer is the number
+of the option. Do not convert or shorten the time. For example:
 
-The project takes the line as the answer to that card and nothing else. An
-irreversible step still needs the human's own words naming the action and the
-target; a bare option number counts only for what that option's text says.
-
-Take `answered_at`, `card` and `answer` from `multiverse pickers --decisions
---json`. Do not convert or shorten the time, and send an option number as the
-number. For example:
-
-```text
-HUMAN (verbatim, via hub) 2026-12-29T10:05:00+00:00 20261229-b-abc123: "2"
+```sh
+multiverse activity send sandbox 'ANSWERED ON THE LOCAL PAGE 2026-12-29T10:05:00+00:00 20261229-b-abc123: "2"'
 ```
+
+The hub then tells the human which answer it passed on. To change it, tell the
+hub in its pane; it relays those words as usual.
+
+The project takes the line as the choice for that card and nothing else. A
+delete, spending, credentials, production or a release still needs the human's
+own words naming the action and the target, even if the chosen option names it.
 
 The list shows the answer as `sent` only when one verified, unrelayed hub
 message to that project holds exactly this line, with the answer recorded on
@@ -158,33 +156,10 @@ Other text may go on the lines before and after it. Anything else leaves the
 answer `waiting`: fields in another order, words in between, a missing colon,
 space or quote, or a different answer.
 
-Send the answer's own characters:
-
-- `--json` escapes `"`, `\` and line breaks inside the answer. Decode the JSON
-  string first, and do not escape anything in the message. The answer
-  `wait for "Friday"` is sent as `<card>: "wait for "Friday""`. Keep spaces at
-  either end. If the answer has several lines, keep its line breaks.
-- In double quotes the shell changes `"`, `$`, `` ` `` and `\`. Put the message
-  in single quotes, and write each `'` in it as `'\''`:
-
-  ```sh
-  multiverse activity send sandbox 'HUMAN (verbatim, via hub) 2026-12-29T10:05:00+00:00 20261229-b-abc123: "it'\''s "Friday" or $0"'
-  ```
-
-`activity send` stores a message as given, except that it masks what looks like
-a secret (`…[redacted]`), and it refuses one over 4096 bytes, this line's other
-fields included. So a few answers cannot be passed on: one close to 4096 bytes,
-or one that only looks like it holds a secret once it stands in the line, such
-as an answer ending in `--password` and a space.
-
 Run `pickers --decisions` after sending. If the answer still shows as
 `waiting`, look at what was stored: `multiverse activity inbox --replay-last 1
---json`, run in that project's directory, acknowledges nothing. If the shell or
-a typing slip changed the line, send it again. If `activity send` masked or
-refused it, do not reword, shorten or split the answer under the marker. Ask
-the human to say it another way in the hub's own pane, and pass those words on
-as usual. The recorded answer then stays `waiting` until the project's Nexus
-closes the card.
+--json`, run in that project's directory, acknowledges nothing. If a typing
+slip changed the line, send it again.
 
 ## Where the config lives
 

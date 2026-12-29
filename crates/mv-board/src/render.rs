@@ -767,7 +767,7 @@ mod tests {
             overdue: false,
             role_hint: None,
             status,
-            has_human_annotation: false,
+            answered: None,
             elapsed_seconds: None,
             corner_clock: None,
             corner_age: None,

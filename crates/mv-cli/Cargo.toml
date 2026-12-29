@@ -30,7 +30,7 @@ anyhow = { workspace = true }
 toml_edit = { workspace = true }
 time = { workspace = true }
 sha2 = { workspace = true }
-rustix = { workspace = true, features = ["termios"] }
+rustix = { workspace = true }
 signal-hook = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

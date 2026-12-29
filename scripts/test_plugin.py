@@ -364,24 +364,15 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return result, [json.loads(line) for line in calls.read_text().splitlines()]
 
-    def test_pickers_pane_answers_the_card_on_the_chosen_row(self):
-        result, calls = self.run_pickers_pane_on_a_tty(b"d2\n")
-        self.assertIn("d2  sandbox  20261229-b-bbbbbb", result.stdout)
-        # Only the answer may write, and it needs the human's terminal.
-        self.assertEqual(calls, [
-            [["pickers"], "1", True],
-            [["pickers", "--decisions"], "1", True],
-            [["pickers", "--answer", "20261229-b-bbbbbb"], None, True],
-        ])
-
-    def test_pickers_pane_answers_nothing_for_other_choices(self):
-        for typed in (b"d3\n", b"d\n", b"q\n", b"\n", b"2\n"):
+    def test_pickers_pane_lists_the_decisions_and_answers_none(self):
+        for typed in (b"d2\n", b"d3\n", b"d\n", b"q\n", b"\n", b"2\n"):
             with self.subTest(typed=typed):
                 result, calls = self.run_pickers_pane_on_a_tty(typed)
-                self.assertEqual(
-                    [call[0] for call in calls], [["pickers"], ["pickers", "--decisions"]]
-                )
-                self.assertEqual("No decision" in result.stderr, typed.startswith(b"d"))
+                self.assertIn("d2  sandbox  20261229-b-bbbbbb", result.stdout)
+                self.assertEqual(calls, [
+                    [["pickers"], "1", True],
+                    [["pickers", "--decisions"], "1", True],
+                ])
 
     def test_missing_config_refuses_global_fallback_before_bootstrap(self):
         (self.config / "config.toml").unlink()
@@ -657,7 +648,7 @@ class PluginTests(unittest.TestCase):
 
     def test_opening_the_pickers_pane_prints_no_second_version_warning(self):
         """The action that opens the pane warns; the pane's own calls, the
-        two lists and then the focus or answer of a chosen row, do not."""
+        two lists and then the focus of a chosen row, do not."""
         herdr_log = self._install_dashboard_herdr([])
         version_log = self._install_versioned_binary("0.0.1")
         action = self._run_pickers()
@@ -684,8 +675,8 @@ class PluginTests(unittest.TestCase):
         ))
         entry = next(e for e in self.manifest["panes"] if e["id"] == "pickers")
         for typed, chosen in (
-            (b"1\n", "pickers --focus w1:p-original"),
-            (b"d2\n", "pickers --answer 20261229-b-bbbbbb"),
+            (b"1\n", ["pickers --focus w1:p-original"]),
+            (b"d2\n", []),
         ):
             with self.subTest(typed=typed):
                 version_log.unlink()
@@ -704,11 +695,11 @@ class PluginTests(unittest.TestCase):
                 self.assertEqual(pane.stdout, f"{row}\n{decisions}\n")
                 self.assertEqual(
                     pane.stderr,
-                    "Select 1-9 to focus a picker, d1-d9 to answer a decision, or q to quit: ",
+                    "Select 1-9 to focus a picker, or q to quit: ",
                 )
                 self.assertEqual(
                     version_log.read_text().splitlines(),
-                    ["pickers", "pickers --decisions", chosen],
+                    ["pickers", "pickers --decisions", *chosen],
                 )
 
     def _require_multiverse_bin(self, purpose, env=None, repo=REPO):

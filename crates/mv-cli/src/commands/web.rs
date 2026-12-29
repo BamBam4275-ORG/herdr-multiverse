@@ -1,11 +1,20 @@
 //! `multiverse web`: a small page on this computer that shows the open
-//! decision cards, the same ones as `pickers --decisions`. It only shows
-//! them: there is no route that answers, records, sends or changes anything.
+//! decision cards, the same ones as `pickers --decisions`, and takes a click
+//! as the answer to an ordinary question.
 //!
 //! The server is std's `TcpListener` and as little HTTP/1.1 as one page
 //! needs. It listens on 127.0.0.1, on a port the system picks at each start,
-//! and serves three fixed routes: the page, the exchange of the link's code
-//! for a session token, and the cards as JSON.
+//! and serves four fixed routes: the page, the exchange of the link's code
+//! for a session token, the cards as JSON, and an answer.
+//!
+//! What may be answered is decided here, never in the page: [`refused`] looks
+//! at the card when it makes the list, and [`mv_state::backlog::answer`]
+//! refuses, under the project's lock, a card that is not exactly the one the
+//! list was made from. The page gets a random [`Tickets`] entry for each card
+//! it may answer, and sends back only that and the option's number. An answer
+//! is written to the card, and a notice to the hub's inbox; nothing else is
+//! written, sent or run. It is recorded as given on this page, which does not
+//! prove that a person gave it.
 //!
 //! What keeps others out: the link carries a random code that works once and
 //! for two minutes; every request must name this very address; all but the
@@ -19,10 +28,11 @@
 //! never as an argument, since other accounts can list those.
 //!
 //! What it does not keep out: a program that runs as this user, which can
-//! read that file and the cards on disk anyway. And another account on this
+//! read that file, and read and write the cards on disk anyway. And another account on this
 //! computer cannot read the cards, but it can take up the connections and so
 //! make the page unavailable.
 
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -35,14 +45,18 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use clap::ArgMatches;
 use mv_config::load::Config;
+use mv_state::backlog::{self, BacklogError, BacklogItem};
 
 use super::board_data::herdr_binary;
 use super::heavy::SignalFlags;
-use super::pickers::{collect_decisions, hub_state, DecisionRow, HubState};
+use super::pickers::{
+    agent_caller, collect_decisions, fetch_live_agents, hub_state, leave_for_hub, repair_notices,
+    DecisionRow, HubState,
+};
 use crate::exit::Failure;
 
 const PAGE: &str = include_str!("web.html");
@@ -65,7 +79,17 @@ const MAX_CARDS: usize = 200;
 const MAX_WHY: usize = 4000;
 /// Of every other text of a card, and of each option.
 const MAX_FIELD: usize = 500;
-const MAX_OPTIONS: usize = 20;
+const MAX_OPTIONS: usize = backlog::MAX_PAGE_OPTIONS;
+
+/// How long a session takes answers. After that it only shows the cards.
+const ANSWERING: Duration = Duration::from_secs(8 * 60 * 60);
+/// How long a button works.
+const TICKET: Duration = Duration::from_secs(10 * 60);
+/// How long it still works once a newer list was made, which the page may
+/// wait for that long.
+const OVERLAP: Duration = Duration::from_secs(30);
+/// The most lists whose buttons are kept, however many tabs ask.
+const MAX_LISTS: usize = 8;
 
 /// The time limits, so that tests need not wait for the real ones.
 #[derive(Clone, Copy)]
@@ -107,6 +131,30 @@ fn difference(left: &[u8], right: &[u8]) -> u8 {
     })
 }
 
+/// A moment by both clocks. The steady one stands still while some computers
+/// sleep, and the other one can be set back.
+#[derive(Debug, Clone, Copy)]
+struct Moment {
+    steady: Instant,
+    wall: SystemTime,
+}
+
+impl Moment {
+    fn now() -> Self {
+        Self {
+            steady: Instant::now(),
+            wall: SystemTime::now(),
+        }
+    }
+
+    /// The longer of what the two clocks say.
+    fn since(self, earlier: Self) -> Duration {
+        let steady = self.steady.saturating_duration_since(earlier.steady);
+        let wall = self.wall.duration_since(earlier.wall).unwrap_or_default();
+        steady.max(wall)
+    }
+}
+
 /// The link's code or the session token. It has no `Debug`, `Display` or
 /// `PartialEq`, so it cannot end up in a message or in a quick comparison.
 struct Secret(String);
@@ -122,10 +170,15 @@ struct Code {
     dies: Instant,
 }
 
+struct Session {
+    token: Secret,
+    began: Moment,
+}
+
 /// Who may see the cards: whoever brings the code once, then that session.
 struct Gate {
     code: Option<Code>,
-    session: Option<Secret>,
+    session: Option<Session>,
     last_used: Instant,
 }
 
@@ -140,20 +193,32 @@ impl Gate {
         }
         let token = random_hex()?;
         self.code = None;
-        self.session = Some(Secret(token.clone()));
+        self.session = Some(Session {
+            token: Secret(token.clone()),
+            began: Moment {
+                steady: now,
+                wall: SystemTime::now(),
+            },
+        });
         self.last_used = now;
         Ok(Some(token))
     }
 
     fn admits(&mut self, token: Option<&str>, now: Instant) -> bool {
         let admitted = match (&self.session, token) {
-            (Some(session), Some(token)) => session.matches(token),
+            (Some(session), Some(token)) => session.token.matches(token),
             _ => false,
         };
         if admitted {
             self.last_used = now;
         }
         admitted
+    }
+
+    /// Whether the session is still young enough to answer.
+    fn answers(&self, now: Moment) -> bool {
+        let session = self.session.as_ref();
+        session.is_some_and(|session| now.since(session.began) < ANSWERING)
     }
 
     fn code_waits(&self, now: Instant) -> bool {
@@ -184,9 +249,51 @@ const NOT_OURS: Refusal = refusal("403 Forbidden", "This request is not from thi
 /// For a used, a wrong, an expired and a dead code alike.
 const BAD_CODE: Refusal = refusal("403 Forbidden", "This link does not work, or not any more.");
 const NO_SESSION: Refusal = refusal("403 Forbidden", "There is no session.");
+// Why the page only shows the cards. The page says these as well.
+const BY_AGENT: Refusal = refusal(
+    "403 Forbidden",
+    "This page only shows the cards, because an agent started it or that could not be ruled out. \
+     Give your answers in the hub pane.",
+);
+const READ_ONLY: Refusal = refusal(
+    "403 Forbidden",
+    "This page only shows the cards, because it was started with MULTIVERSE_READ_ONLY=1. \
+     Give your answers in the hub pane.",
+);
+const TOO_OLD: Refusal = refusal(
+    "403 Forbidden",
+    "This page only shows the cards now, because the link was used more than 8 hours ago. \
+     Run \u{201c}multiverse web\u{201d} again, or give your answers in the hub pane.",
+);
+// Why a click recorded nothing.
+const STALE: Refusal = refusal(
+    "409 Conflict",
+    "This button was out of date, so nothing was recorded. Look at the card again and choose.",
+);
+const CHANGED: Refusal = refusal(
+    "409 Conflict",
+    "This card changed after it was shown, so nothing was recorded. Read it again before you choose.",
+);
+const CLOSED: Refusal = refusal(
+    "409 Conflict",
+    "This card no longer waits for an answer, so nothing was recorded.",
+);
+const ANSWERED: Refusal = refusal(
+    "409 Conflict",
+    "This card already has an answer, so nothing new was recorded.",
+);
+const NOT_HERE: Refusal = refusal(
+    "409 Conflict",
+    "This card cannot be answered here, so nothing was recorded. Answer it in the hub pane.",
+);
+const NOT_SAVED: Refusal = refusal(
+    "500 Internal Server Error",
+    "Your answer could not be saved. The list will show whether anything was recorded.",
+);
 const NOT_FOUND: Refusal = refusal("404 Not Found", "There is nothing here.");
 const TOO_SLOW: Refusal = refusal("408 Request Timeout", "The request took too long.");
 const LONG_BODY: Refusal = refusal("413 Content Too Large", "The request is too long.");
+const NOT_JSON: Refusal = refusal("415 Unsupported Media Type", "An answer is sent as JSON.");
 const LONG_LINE: Refusal = refusal("414 URI Too Long", "The request line is too long.");
 const LONG_HEAD: Refusal = refusal(
     "431 Request Header Fields Too Large",
@@ -379,6 +486,15 @@ fn read_body(input: &mut impl Read, request: &Request) -> Result<String, Refusal
     String::from_utf8(body).map_err(|_| MALFORMED)
 }
 
+/// The ticket and the option's number, and nothing else.
+fn read_click(body: &str) -> Option<(String, usize)> {
+    let click: serde_json::Value = serde_json::from_str(body).ok()?;
+    let fields = click.as_object().filter(|fields| fields.len() == 2)?;
+    let ticket = fields.get("ticket")?.as_str()?;
+    let option = fields.get("option")?.as_u64()?;
+    Some((ticket.to_owned(), option.try_into().ok()?))
+}
+
 /// A connection that fails once `until` has passed, however the bytes trickle.
 struct Timed<'a> {
     stream: &'a TcpStream,
@@ -420,6 +536,7 @@ enum Route {
     Page,
     Session,
     Cards,
+    Answer,
 }
 
 /// Everything there is to ask for.
@@ -427,6 +544,7 @@ const ROUTES: &[(&str, &str, Route)] = &[
     ("GET", "/", Route::Page),
     ("POST", "/session", Route::Session),
     ("POST", "/cards", Route::Cards),
+    ("POST", "/answer", Route::Answer),
 ];
 
 fn route(request: &Request) -> Option<Route> {
@@ -442,15 +560,25 @@ enum Stopped {
     Idle,
 }
 
+/// What the server shows and what it does with a click.
+trait Desk: Send + Sync {
+    /// The cards as JSON, with tickets unless `answers` says why not.
+    fn list(&self, answers: Result<(), Refusal>) -> String;
+    /// Record that `option` (1-based) was chosen for the card of `ticket`.
+    fn answer(&self, ticket: &str, option: usize) -> Result<String, Refusal>;
+}
+
 struct Server {
     listener: TcpListener,
     port: u16,
     limits: Limits,
     gate: Mutex<Gate>,
     connections: AtomicUsize,
-    /// Collects the cards, as JSON.
-    cards: Box<dyn Fn() -> String + Send + Sync>,
-    /// Held while they are collected, so that only one list is made at a time.
+    desk: Box<dyn Desk>,
+    /// Why this server takes no answers, if it was started so.
+    shows_only: Option<Refusal>,
+    /// Held while the cards are collected, so that only one list is made at a
+    /// time.
     collecting: Mutex<()>,
 }
 
@@ -467,7 +595,8 @@ impl Server {
     /// The server, not yet serving, and the link that opens it once.
     fn bind(
         limits: Limits,
-        cards: impl Fn() -> String + Send + Sync + 'static,
+        shows_only: Option<Refusal>,
+        desk: impl Desk + 'static,
     ) -> io::Result<(Arc<Self>, String)> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         listener.set_nonblocking(true)?;
@@ -489,7 +618,8 @@ impl Server {
             limits,
             gate: Mutex::new(gate),
             connections: AtomicUsize::new(0),
-            cards: Box::new(cards),
+            desk: Box::new(desk),
+            shows_only,
             collecting: Mutex::new(()),
         };
         Ok((Arc::new(server), link))
@@ -497,6 +627,15 @@ impl Server {
 
     fn gate(&self) -> MutexGuard<'_, Gate> {
         self.gate.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether a click counts now.
+    fn answers(&self, now: Moment) -> Result<(), Refusal> {
+        match self.shows_only {
+            Some(why) => Err(why),
+            None if self.gate().answers(now) => Ok(()),
+            None => Err(TOO_OLD),
+        }
     }
 
     /// Serve until `stop`, which is asked at least every [`POLL`] or so.
@@ -559,8 +698,13 @@ impl Server {
         if !self.is_own(&request, route)? {
             return Err(NOT_OURS);
         }
+        // No form and no plain cross-site request can send this type.
+        let is_json = request.header("content-type")? == Some("application/json");
+        if route == Some(Route::Answer) && !is_json {
+            return Err(NOT_JSON);
+        }
         let body = read_body(input, &request)?;
-        if !body.is_empty() && route != Some(Route::Session) {
+        if !body.is_empty() && !matches!(route, Some(Route::Session | Route::Answer)) {
             return Err(MALFORMED);
         }
         match route {
@@ -573,16 +717,23 @@ impl Server {
                     None => Err(BAD_CODE),
                 }
             }
-            Some(Route::Cards) => {
+            Some(route @ (Route::Cards | Route::Answer)) => {
                 let token = request.header(SESSION_HEADER)?;
                 if !self.gate().admits(token, Instant::now()) {
                     return Err(NO_SESSION);
+                }
+                let answers = self.answers(Moment::now());
+                if route == Route::Answer {
+                    answers?;
+                    let (ticket, option) = read_click(&body).ok_or(MALFORMED)?;
+                    let recorded = self.desk.answer(&ticket, option)?;
+                    return Ok(Some(Reply::ok("application/json", recorded)));
                 }
                 let _one = self
                     .collecting
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                Ok(Some(Reply::ok("application/json", (self.cards)())))
+                Ok(Some(Reply::ok("application/json", self.desk.list(answers))))
             }
             None if matches!(request.method.as_str(), "GET" | "POST") => Err(NOT_FOUND),
             None => Err(NO_METHOD),
@@ -712,8 +863,9 @@ fn clip(mut text: String, most: usize, cut: &mut bool) -> String {
 fn state_words(state: &str) -> &'static str {
     match state {
         "open" => "waiting for you",
-        "waiting" => "answered, the hub has not passed it on yet",
-        _ => "passed on",
+        "waiting" => "answered on the local page, the hub has not passed it on yet",
+        "sent" => "answered on the local page, passed on",
+        _ => "answered, recorded by the project",
     }
 }
 
@@ -726,7 +878,58 @@ fn hub_words(hub: HubState) -> &'static str {
     }
 }
 
-fn card_json(row: &DecisionRow, homes: &[String]) -> serde_json::Value {
+/// Why `card` cannot be answered on the page, in one sentence and what to do
+/// instead; `None` when it can. What is stored has to be ordinary
+/// ([`backlog::not_for_page`]), and so has what is shown: a hidden character
+/// can split a word that the page then shows whole.
+fn refused(card: &BacklogItem, homes: &[String]) -> Option<String> {
+    let texts = || [&card.title, &card.why].into_iter().chain(&card.options);
+    let fits = |text: &str, most| clean(text, homes).chars().count() <= most;
+    let why = if backlog::answered(card).is_some() {
+        "was asked again after an earlier answer".to_owned()
+    } else if let Some(reason) = backlog::not_for_page(card) {
+        reason.to_string()
+    } else if let Some(word) = texts().find_map(|text| backlog::sensitive_word(&clean(text, homes)))
+    {
+        backlog::NotForPage::Word(word).to_string()
+    } else if card
+        .options
+        .iter()
+        .any(|option| clean(option, homes) != *option)
+    {
+        "has an option that cannot be shown exactly as it is".to_owned()
+    } else if !fits(&card.title, MAX_FIELD)
+        || !fits(&card.why, MAX_WHY)
+        || !card.options.iter().all(|option| fits(option, MAX_FIELD))
+    {
+        "is too long to be shown in full".to_owned()
+    } else {
+        return None;
+    };
+    Some(format!(
+        "This question {why}, so it cannot be answered here. Answer it in the hub pane."
+    ))
+}
+
+/// The recorded answer as the page shows it: an option by its text, where the
+/// page recorded its number.
+fn answer_text(row: &DecisionRow, homes: &[String], cut: &mut bool) -> Option<String> {
+    let answer = row.answer()?;
+    let option = (answer.by == backlog::LOCAL_PAGE)
+        .then(|| answer.note.parse::<usize>().ok()?.checked_sub(1))
+        .flatten()
+        .and_then(|index| row.card.options.get(index));
+    let text = clean(option.unwrap_or(&answer.note), homes);
+    Some(clip(text, MAX_FIELD, cut))
+}
+
+/// `ticket` makes the buttons of a card that may be answered.
+fn card_json(
+    row: &DecisionRow,
+    homes: &[String],
+    refused: Option<String>,
+    ticket: Option<&str>,
+) -> serde_json::Value {
     let card = &row.card;
     let mut cut = card.options.len() > MAX_OPTIONS;
     let mut shown = |text: &str, most| clip(clean(text, homes), most, &mut cut);
@@ -741,7 +944,9 @@ fn card_json(row: &DecisionRow, homes: &[String]) -> serde_json::Value {
     let project = shown(&row.project, MAX_FIELD);
     let question = shown(&card.title, MAX_FIELD);
     let why = shown(&card.why, MAX_WHY);
+    let answer = answer_text(row, homes, &mut cut);
     serde_json::json!({
+        "answer": answer,
         "answered": row.answer().is_some(),
         "asked_at": asked_at,
         "id": id,
@@ -749,48 +954,206 @@ fn card_json(row: &DecisionRow, homes: &[String]) -> serde_json::Value {
         "project": project,
         "question": question,
         "recommended": card.recommendation,
+        "refused": refused,
         "shortened": cut,
         "state": state_words(row.state()),
+        "ticket": ticket,
         "why": why,
     })
 }
 
+/// What the page says when it takes answers.
+const ANSWERS: &str = "Choose an option to answer an ordinary question. This works for 8 hours \
+    after the link was used; then the page only shows the cards. An answer given here never \
+    approves a delete, spending, credentials, production or a release.";
+
+/// The list, and the cards that may be answered from it by their tickets.
 /// `rows` come in the terminal list's order, unanswered first, so those are
 /// the ones that stay when there are too many.
-fn report_json(
-    rows: &[DecisionRow],
+fn report(
+    mut rows: Vec<DecisionRow>,
     unreadable: &[String],
     hub: HubState,
     homes: &[String],
-) -> String {
-    let cards: Vec<serde_json::Value> = rows
-        .iter()
-        .take(MAX_CARDS)
-        .map(|row| card_json(row, homes))
-        .collect();
-    serde_json::json!({
+    answers: Result<(), Refusal>,
+) -> (String, HashMap<String, DecisionRow>) {
+    let left_out = rows.len().saturating_sub(MAX_CARDS);
+    rows.truncate(MAX_CARDS);
+    let mut offers = HashMap::new();
+    let mut cards = Vec::new();
+    for row in rows {
+        let is_open = row.state() == "open";
+        let refused = is_open.then(|| refused(&row.card, homes)).flatten();
+        // Without random numbers there is no button.
+        let ticket = (is_open && refused.is_none() && answers.is_ok())
+            .then(|| random_hex().ok())
+            .flatten();
+        cards.push(card_json(&row, homes, refused, ticket.as_deref()));
+        if let Some(ticket) = ticket {
+            offers.insert(ticket, row);
+        }
+    }
+    let list = serde_json::json!({
+        "answers": answers.map_or_else(|why| why.text, |()| ANSWERS),
         "cards": cards,
         "hub": hub_words(hub),
-        "left_out": rows.len() - cards.len(),
+        "left_out": left_out,
         "unreadable": unreadable,
-    })
-    .to_string()
+    });
+    (list.to_string(), offers)
 }
 
-/// What the page shows.
-fn cards_json(config: &Config, herdr: &str, homes: &[String]) -> String {
-    let (rows, problems) = collect_decisions(config);
-    // A problem starts with its project and goes on with the path of a file.
-    let unreadable: Vec<String> = config
-        .projects
-        .keys()
-        .filter(|name| {
-            let start = format!("{name}: ");
-            problems.iter().any(|problem| problem.starts_with(&start))
-        })
-        .map(|name| clean(name, homes))
-        .collect();
-    report_json(&rows, &unreadable, hub_state(config, herdr), homes)
+// --- answers ---------------------------------------------------------------
+
+/// A card that the page may answer once.
+enum Offer {
+    /// Exactly as it was when the list was made.
+    Open(Box<DecisionRow>),
+    /// What the page was told when it was answered.
+    Used { option: String, hub_told: bool },
+}
+
+struct List {
+    made: Moment,
+    replaced: Option<Moment>,
+    offers: HashMap<String, Offer>,
+}
+
+impl List {
+    fn works(&self, now: Moment) -> bool {
+        now.since(self.made) < TICKET && self.replaced.is_none_or(|at| now.since(at) < OVERLAP)
+    }
+}
+
+/// What the buttons of the last lists stand for.
+#[derive(Default)]
+struct Tickets(VecDeque<List>);
+
+impl Tickets {
+    fn add(&mut self, offers: HashMap<String, DecisionRow>, made: Moment) {
+        if let Some(last) = self.0.back_mut() {
+            last.replaced = Some(made);
+        }
+        let open = |(ticket, row)| (ticket, Offer::Open(Box::new(row)));
+        self.0.push_back(List {
+            made,
+            replaced: None,
+            offers: offers.into_iter().map(open).collect(),
+        });
+        self.0.retain(|list| list.works(made));
+        while self.0.len() > MAX_LISTS {
+            self.0.pop_front();
+        }
+    }
+
+    /// The offers that `ticket` is among, if it still works.
+    fn with(&mut self, ticket: &str, now: Moment) -> Option<&mut HashMap<String, Offer>> {
+        let mut lists = self.0.iter_mut().filter(|list| list.works(now));
+        lists
+            .find(|list| list.offers.contains_key(ticket))
+            .map(|list| &mut list.offers)
+    }
+}
+
+/// The real [`Desk`]: the configured projects' cards.
+struct Cards {
+    config: Config,
+    herdr: String,
+    homes: Vec<String>,
+    /// Held until an answer is written, so of two clicks on one button the
+    /// second finds it used.
+    tickets: Mutex<Tickets>,
+}
+
+impl Cards {
+    fn new(config: Config, herdr: String, homes: Vec<String>) -> Self {
+        Self {
+            config,
+            herdr,
+            homes,
+            tickets: Mutex::default(),
+        }
+    }
+
+    fn tickets(&self) -> MutexGuard<'_, Tickets> {
+        self.tickets.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn answer_at(&self, ticket: &str, option: usize, now: Moment) -> Result<String, Refusal> {
+        let mut tickets = self.tickets();
+        let offers = tickets.with(ticket, now).ok_or(STALE)?;
+        let row = match offers.get(ticket) {
+            Some(Offer::Used { option, hub_told }) => {
+                return Ok(recorded_json(option, *hub_told, true));
+            }
+            Some(Offer::Open(row)) => row,
+            None => return Err(STALE),
+        };
+        let chosen = option
+            .checked_sub(1)
+            .and_then(|index| row.card.options.get(index))
+            .ok_or(MALFORMED)?
+            .clone();
+        let answered = match backlog::answer(&row.root, &row.card, option, None) {
+            Ok(answered) => answered,
+            Err(error) => {
+                offers.remove(ticket);
+                return Err(why_not(&error));
+            }
+        };
+        // The recorded answer was the last thing to touch the card.
+        let when = &answered.updated_at;
+        let hub_told = leave_for_hub(&self.config, &row.project, &answered.item, when).is_ok();
+        let reply = recorded_json(&chosen, hub_told, false);
+        let used = Offer::Used {
+            option: chosen,
+            hub_told,
+        };
+        offers.insert(ticket.to_owned(), used);
+        Ok(reply)
+    }
+}
+
+/// `option` was shown exactly as it is stored, or there was no button for it.
+fn recorded_json(option: &str, hub_told: bool, already: bool) -> String {
+    serde_json::json!({ "already": already, "hub_told": hub_told, "option": option }).to_string()
+}
+
+fn why_not(error: &BacklogError) -> Refusal {
+    match error {
+        BacklogError::QuestionChanged { .. } => CHANGED,
+        BacklogError::ItemNotAsked { .. } | BacklogError::UnknownItem { .. } => CLOSED,
+        BacklogError::AlreadyAnswered { .. } => ANSWERED,
+        BacklogError::NotForPage { .. } => NOT_HERE,
+        _ => NOT_SAVED,
+    }
+}
+
+impl Desk for Cards {
+    fn list(&self, answers: Result<(), Refusal>) -> String {
+        let made = Moment::now();
+        let (rows, problems) = collect_decisions(&self.config);
+        // A problem starts with its project and goes on with the path of a
+        // file.
+        let unreadable: Vec<String> = self
+            .config
+            .projects
+            .keys()
+            .filter(|name| {
+                let start = format!("{name}: ");
+                problems.iter().any(|problem| problem.starts_with(&start))
+            })
+            .map(|name| clean(name, &self.homes))
+            .collect();
+        let hub = hub_state(&self.config, &self.herdr);
+        let (list, offers) = report(rows, &unreadable, hub, &self.homes, answers);
+        self.tickets().add(offers, made);
+        list
+    }
+
+    fn answer(&self, ticket: &str, option: usize) -> Result<String, Refusal> {
+        self.answer_at(ticket, option, Moment::now())
+    }
 }
 
 // --- command ---------------------------------------------------------------
@@ -983,17 +1346,49 @@ fn hand_over(
     None
 }
 
+/// Why a page started like this takes no answers, and that for the terminal.
+fn starts_showing_only(read_only: bool, agent: Option<String>) -> Option<(Refusal, String)> {
+    if read_only {
+        let why = "MULTIVERSE_READ_ONLY=1 is set".to_owned();
+        return Some((READ_ONLY, why));
+    }
+    agent.map(|why| (BY_AGENT, why))
+}
+
 pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
     let config = super::load_config(args)?;
     let failed = |error: io::Error| {
         Failure::Operation(format!("could not start the local decisions page: {error}"))
     };
     let (herdr, homes) = (herdr_binary(), home_spellings());
+    let read_only = std::env::var("MULTIVERSE_READ_ONLY").as_deref() == Ok("1");
+    let agent = agent_caller(
+        std::env::var_os("MULTIVERSE_TASK_ID").is_some(),
+        std::env::current_dir().and_then(fs::canonicalize),
+        std::env::var("HERDR_PANE_ID").ok().as_deref(),
+        || fetch_live_agents(&herdr),
+    );
+    let shows_only = starts_showing_only(read_only, agent);
+    let answers = match &shows_only {
+        Some((_, why)) => {
+            format!("It only shows them: {why}. Give your answers in the hub pane.")
+        }
+        None => {
+            for problem in repair_notices(&config) {
+                eprintln!("the hub was not told of the answer to {problem}");
+            }
+            format!(
+                "It takes answers to ordinary questions for {} hours after the link is used.",
+                ANSWERING.as_secs() / 3600
+            )
+        }
+    };
+    let desk = Cards::new(config, herdr, homes);
     let (server, link) =
-        Server::bind(LIMITS, move || cards_json(&config, &herdr, &homes)).map_err(failed)?;
+        Server::bind(LIMITS, shows_only.map(|(why, _)| why), desk).map_err(failed)?;
     let signals = SignalFlags::install().map_err(failed)?;
     println!(
-        "The open decisions are on a local page at 127.0.0.1:{}. It only shows them.\n\
+        "The open decisions are on a local page at 127.0.0.1:{}. {answers}\n\
          Press Ctrl-C here to stop it. It stops by itself after {} minutes without use.",
         server.port,
         LIMITS.idle.as_secs() / 60
@@ -1039,6 +1434,22 @@ mod tests {
         transfer: HANG_GUARD,
     };
     const CARDS: &str = r#"{"cards":"CARD-TEXT"}"#;
+    const JSON_TYPE: &str = "Content-Type: application/json\r\n";
+
+    fn click_body(ticket: &str, option: usize) -> String {
+        serde_json::json!({ "ticket": ticket, "option": option }).to_string()
+    }
+
+    /// A desk that only shows what it is given, and repeats a click.
+    impl<F: Fn() -> String + Send + Sync> Desk for F {
+        fn list(&self, _: Result<(), Refusal>) -> String {
+            self()
+        }
+
+        fn answer(&self, ticket: &str, option: usize) -> Result<String, Refusal> {
+            Ok(format!("{ticket} {option}"))
+        }
+    }
 
     /// A server that really listens, stopped when dropped.
     struct Running {
@@ -1062,11 +1473,19 @@ mod tests {
         fn collecting(limits: Limits, cards: impl Fn() -> String + Send + Sync + 'static) -> Self {
             let collected = Arc::new(AtomicUsize::new(0));
             let counter = Arc::clone(&collected);
-            let (server, link) = Server::bind(limits, move || {
+            Self::with_desk(limits, None, collected, move || {
                 counter.fetch_add(1, Ordering::SeqCst);
                 cards()
             })
-            .unwrap();
+        }
+
+        fn with_desk(
+            limits: Limits,
+            shows_only: Option<Refusal>,
+            collected: Arc<AtomicUsize>,
+            desk: impl Desk + 'static,
+        ) -> Self {
+            let (server, link) = Server::bind(limits, shows_only, desk).unwrap();
             let port = server.port;
             let code = link
                 .strip_prefix(&format!("http://127.0.0.1:{port}/#"))
@@ -1135,6 +1554,15 @@ mod tests {
                 "POST /cards",
                 &format!("X-Multiverse-Session: {token}\r\n"),
                 "",
+            )
+        }
+
+        /// A click as the page sends it.
+        fn click(&self, token: &str, ticket: &str, option: usize) -> String {
+            self.send(
+                "POST /answer",
+                &format!("X-Multiverse-Session: {token}\r\n{JSON_TYPE}"),
+                &click_body(ticket, option),
             )
         }
 
@@ -1222,7 +1650,7 @@ mod tests {
     #[test]
     fn the_code_dies_after_two_minutes() {
         assert_eq!(LIMITS.code, Duration::from_secs(120));
-        let (server, link) = Server::bind(LONG, String::new).unwrap();
+        let (server, link) = Server::bind(LONG, None, String::new).unwrap();
         let code = link.split_once('#').unwrap().1;
         let mut gate = server.gate();
         let dies = gate.code.as_ref().unwrap().dies;
@@ -1270,8 +1698,13 @@ mod tests {
             assert_eq!(status(&reply), "403", "{line} {headers:?}: {reply}");
             assert_eq!(body(&reply), format!("{}\n", NOT_OURS.text));
         };
-        const DATA: [&str; 3] = ["POST /cards", "POST /session", "GET /nothing"];
-        for line in ["GET /", DATA[0], DATA[1], DATA[2]] {
+        const DATA: [&str; 4] = [
+            "POST /cards",
+            "POST /session",
+            "POST /answer",
+            "GET /nothing",
+        ];
+        for line in ["GET /", DATA[0], DATA[1], DATA[2], DATA[3]] {
             for name in [
                 String::new(),
                 "Host: 127.0.0.1\r\n".to_owned(),
@@ -1313,10 +1746,12 @@ mod tests {
                 refused(line, &format!("{host}{from}"));
             }
         }
-        for from in ["Sec-Fetch-Site: none\r\n", "Sec-Fetch-Site: cross-site\r\n"] {
-            refused("POST /cards", &format!("{host}{origin}{from}"));
+        for line in ["POST /cards", "POST /answer"] {
+            for from in ["Sec-Fetch-Site: none\r\n", "Sec-Fetch-Site: cross-site\r\n"] {
+                refused(line, &format!("{host}{origin}{from}"));
+            }
+            refused(line, &format!("{host}Origin: null\r\n{SITE}"));
         }
-        refused("POST /cards", &format!("{host}Origin: null\r\n{SITE}"));
         // Two of one header: nobody can say which one counts.
         for twice in ["Host: evil.example\r\n", &host, &origin, SITE] {
             let reply = ask("POST /cards", &format!("{host}{origin}{SITE}{twice}"));
@@ -1375,7 +1810,7 @@ mod tests {
 
     // Rule 5.
     #[test]
-    fn there_are_three_routes_and_no_other() {
+    fn there_are_four_routes_and_no_other() {
         // `reply` serves nothing that is not in this table.
         assert_eq!(
             ROUTES,
@@ -1383,6 +1818,7 @@ mod tests {
                 ("GET", "/", Route::Page),
                 ("POST", "/session", Route::Session),
                 ("POST", "/cards", Route::Cards),
+                ("POST", "/answer", Route::Answer),
             ]
         );
         let running = Running::new(LONG);
@@ -1401,8 +1837,11 @@ mod tests {
             "GET /etc/hosts",
             "GET /session",
             "GET /cards",
+            "GET /answer",
             "POST /",
-            "POST /answer",
+            "POST /answer/",
+            "POST /answer?option=1",
+            "POST /answers",
         ] {
             let reply = running.send(line, &session, "");
             assert_eq!(status(&reply), "404", "{line}: {reply}");
@@ -1420,7 +1859,7 @@ mod tests {
         let running = Running::new(LONG);
         let session = format!("X-Multiverse-Session: {}\r\n", running.session());
         for method in ["PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "CONNECT"] {
-            for target in ["/", "/cards", "/session"] {
+            for target in ["/", "/cards", "/session", "/answer"] {
                 let reply = running.send(&format!("{method} {target}"), &session, "");
                 assert_eq!(status(&reply), "501", "{method} {target}: {reply}");
             }
@@ -1724,8 +2163,8 @@ mod tests {
         let asking = PAGE.split_once("fetch(").unwrap().1;
         let asking = asking.split_once(");").unwrap().0;
         assert!(asking.contains("method: \"POST\", referrerPolicy: \"same-origin\""));
-        assert_eq!(PAGE.matches("await ask(").count(), 2);
-        for route in ["ask(\"/session\"", "ask(\"/cards\""] {
+        assert_eq!(PAGE.matches("await ask(").count(), 3);
+        for route in ["ask(\"/session\"", "ask(\"/cards\"", "ask(\"/answer\""] {
             assert!(PAGE.contains(route), "{route}");
         }
     }
@@ -1734,9 +2173,10 @@ mod tests {
     fn the_page_keeps_every_card_text_apart_and_says_what_is_missing() {
         for part in [
             "add(add(root, \"p\", \"Project: \"), \"bdi\")",
-            "add(add(root, \"h3\"), \"bdi\")",
+            "add(heading, \"bdi\")",
             "add(whyLine, \"bdi\")",
-            "add(line, \"bdi\")",
+            "add(choice, \"bdi\")",
+            "add(fact(\"Answer\"), \"bdi\")",
             "add(more, \"bdi\")",
             "add(fact(\"Card\"), \"bdi\")",
             "showIf(item.more, card.shortened)",
@@ -1820,7 +2260,8 @@ mod tests {
 
     fn shown(rows: &[DecisionRow]) -> serde_json::Value {
         let homes = ["/home/me".to_owned()];
-        serde_json::from_str(&report_json(rows, &[], HubState::Up, &homes)).unwrap()
+        let (list, _) = report(rows.to_vec(), &[], HubState::Up, &homes, Ok(()));
+        serde_json::from_str(&list).unwrap()
     }
 
     #[test]
@@ -1903,9 +2344,535 @@ mod tests {
         assert_eq!(state_words("open"), "waiting for you");
         assert_eq!(
             state_words("waiting"),
-            "answered, the hub has not passed it on yet"
+            "answered on the local page, the hub has not passed it on yet"
         );
-        assert_eq!(state_words("sent"), "passed on");
+        assert_eq!(state_words("sent"), "answered on the local page, passed on");
+        assert_eq!(state_words("recorded"), "answered, recorded by the project");
+    }
+
+    // What the page may answer.
+    /// A project and a hub on disk, and the desk over them.
+    struct Place {
+        root: PathBuf,
+        hub: PathBuf,
+        desk: Cards,
+        _directory: tempfile::TempDir,
+    }
+
+    impl Place {
+        fn new() -> Self {
+            Self::with_hub(true)
+        }
+
+        fn with_hub(configured: bool) -> Self {
+            let directory = tempfile::tempdir().unwrap();
+            let base = directory.path().canonicalize().unwrap();
+            let (root, hub) = (base.join("project"), base.join("hub"));
+            let mut toml = format!("[projects.sandbox]\npath = \"{}\"\n", root.display());
+            fs::create_dir(&root).unwrap();
+            fs::create_dir(&hub).unwrap();
+            if configured {
+                let name = mv_state::activity::HUB_PROJECT_NAME;
+                toml += &format!("[projects.{name}]\npath = \"{}\"\n", hub.display());
+            }
+            let config = mv_config::load::load_config_str(&toml, &base.join("config.toml"));
+            // No Herdr is there to be asked.
+            let herdr = base.join("no-herdr").to_str().unwrap().to_owned();
+            Self {
+                root,
+                hub,
+                desk: Cards::new(config.unwrap(), herdr, Vec::new()),
+                _directory: directory,
+            }
+        }
+
+        fn ask_as(&self, options: &[&str], ordinary: bool) -> BacklogItem {
+            let options: Vec<String> = options.iter().map(ToString::to_string).collect();
+            backlog::ask(
+                &self.root,
+                "Which fix comes first?",
+                &options,
+                2,
+                ordinary,
+                "sandbox",
+                "Both are ready.",
+                None,
+                None,
+                "P2",
+                None,
+            )
+            .unwrap()
+        }
+
+        fn ask(&self) -> BacklogItem {
+            self.ask_as(&["the parser", "the tests"], true)
+        }
+
+        fn cards(&self) -> Vec<serde_json::Value> {
+            let list: serde_json::Value = serde_json::from_str(&self.desk.list(Ok(()))).unwrap();
+            list["cards"].as_array().unwrap().clone()
+        }
+
+        /// The ticket of the only card, from a new list.
+        fn ticket(&self) -> String {
+            let cards = self.cards();
+            assert_eq!(cards.len(), 1);
+            cards[0]["ticket"].as_str().expect("a ticket").to_owned()
+        }
+
+        fn click(&self, ticket: &str, option: usize) -> Result<serde_json::Value, Refusal> {
+            let reply = self.desk.answer(ticket, option)?;
+            Ok(serde_json::from_str(&reply).unwrap())
+        }
+
+        fn log(&self) -> String {
+            fs::read_to_string(self.root.join(".multiverse/routing.log")).unwrap()
+        }
+
+        /// Every answer that this page recorded.
+        fn recorded(&self) -> Vec<String> {
+            let items = backlog::read_items(&self.root, false);
+            let notes = items.into_iter().flat_map(|item| item.annotations);
+            notes
+                .filter(|note| note.by == backlog::LOCAL_PAGE)
+                .map(|note| note.note)
+                .collect()
+        }
+
+        fn hub_mail(&self) -> Vec<String> {
+            let hub = mv_state::activity::ProjectLog::open("multiverse", &self.hub);
+            let messages = hub.inbox_messages().unwrap_or_default();
+            messages.into_iter().map(|message| message.body).collect()
+        }
+    }
+
+    fn recorded(option: &str, already: bool, hub_told: bool) -> serde_json::Value {
+        serde_json::json!({ "already": already, "hub_told": hub_told, "option": option })
+    }
+
+    #[test]
+    fn a_click_is_recorded_once_and_the_hub_is_told_once() {
+        let place = Place::new();
+        let card = place.ask();
+        let ticket = place.ticket();
+        let first = place.click(&ticket, 2);
+        assert_eq!(first, Ok(recorded("the tests", false, true)));
+        let after = place.log();
+        // The same button again, or its neighbour, writes nothing.
+        for option in [2, 1, 2] {
+            let again = place.click(&ticket, option);
+            assert_eq!(again, Ok(recorded("the tests", true, true)));
+        }
+        assert_eq!(place.log(), after);
+        assert_eq!(place.recorded(), ["2"]);
+        let mail = place.hub_mail();
+        assert_eq!(mail.len(), 1);
+        assert!(mail[0].contains(&card.item), "{mail:?}");
+        assert!(!mail[0].contains("HUMAN ("), "{mail:?}");
+
+        let shown = &place.cards()[0];
+        assert_eq!(shown["answer"], "the tests");
+        assert_eq!(shown["answered"], true);
+        for gone in ["ticket", "refused"] {
+            assert_eq!(shown[gone], serde_json::Value::Null);
+        }
+        assert_eq!(shown["state"], state_words("waiting"));
+    }
+
+    #[test]
+    fn of_two_simultaneous_answers_one_is_recorded() {
+        // On one button, and on the buttons of two lists.
+        for same in [true, false] {
+            let place = Place::new();
+            place.ask();
+            let one = place.ticket();
+            let two = if same { one.clone() } else { place.ticket() };
+            let start = std::sync::Barrier::new(2);
+            let click = |ticket: &str, option| {
+                start.wait();
+                place.click(ticket, option)
+            };
+            let replies = thread::scope(|scope| {
+                let first = scope.spawn(|| click(&one, 1));
+                let second = scope.spawn(|| click(&two, 2));
+                [first.join().unwrap(), second.join().unwrap()]
+            });
+            let first = |reply: &Result<serde_json::Value, Refusal>| {
+                reply.as_ref().is_ok_and(|reply| reply["already"] == false)
+            };
+            assert_eq!(replies.iter().filter(|reply| first(reply)).count(), 1);
+            let late = replies.iter().find(|reply| !first(reply)).unwrap();
+            match late {
+                Ok(reply) => assert!(same && reply["already"] == true),
+                Err(refusal) => assert!(!same && *refusal == ANSWERED),
+            }
+            assert_eq!(place.recorded().len(), 1);
+            assert_eq!(place.hub_mail().len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_ticket_works_for_ten_minutes_and_a_moment_after_a_newer_list() {
+        assert_eq!(TICKET, Duration::from_secs(600));
+        let start = Moment::now();
+        // By either clock: the steady one may stand still in a sleep.
+        let steady = |after| Moment {
+            steady: start.steady + after,
+            ..start
+        };
+        let wall = |after| Moment {
+            wall: start.wall + after,
+            ..start
+        };
+        let offers = |ticket: &str| HashMap::from([(ticket.to_owned(), decision())]);
+        for later in [&steady as &dyn Fn(Duration) -> Moment, &wall] {
+            let mut tickets = Tickets::default();
+            tickets.add(offers("one"), start);
+            assert!(tickets.with("two", start).is_none());
+            assert!(tickets.with("one", later(TICKET - EARLY)).is_some());
+            assert!(tickets.with("one", later(TICKET)).is_none());
+
+            tickets.add(offers("two"), later(EARLY));
+            assert!(tickets.with("one", later(OVERLAP)).is_some());
+            assert!(tickets.with("one", later(OVERLAP + EARLY)).is_none());
+            assert!(tickets.with("two", later(OVERLAP + EARLY)).is_some());
+        }
+        // However many lists are asked for, few are kept.
+        let mut tickets = Tickets::default();
+        for n in 0..=MAX_LISTS {
+            tickets.add(offers(&n.to_string()), start);
+        }
+        assert_eq!(tickets.0.len(), MAX_LISTS);
+        assert!(tickets.with("0", start).is_none());
+        assert!(tickets.with("1", start).is_some());
+    }
+
+    #[test]
+    fn a_ticket_that_does_not_work_records_nothing() {
+        let place = Place::new();
+        place.ask();
+        let (old, now) = (place.ticket(), Moment::now());
+        let late = Moment {
+            wall: now.wall + TICKET,
+            ..now
+        };
+        assert_eq!(place.desk.answer_at(&old, 1, late), Err(STALE));
+        for wrong in ["", "x", &"0".repeat(64)] {
+            assert_eq!(place.click(wrong, 1), Err(STALE));
+        }
+        for wrong in [0, 3, usize::MAX] {
+            assert_eq!(place.click(&old, wrong), Err(MALFORMED));
+        }
+        assert_eq!(place.recorded().len(), 0);
+        // During a refresh the last button still works.
+        assert_ne!(place.ticket(), old);
+        assert!(place.click(&old, 1).is_ok());
+        assert_eq!(place.recorded(), ["1"]);
+    }
+
+    #[test]
+    fn a_card_that_changed_after_the_list_is_refused() {
+        type Change = fn(&Path, &BacklogItem);
+        fn edit(root: &Path, card: &BacklogItem, title: &str) {
+            backlog::retitle(root, &card.item, title, "sandbox", None).unwrap();
+        }
+        let changes: [(&str, Change, Refusal); 6] = [
+            (
+                "a sensitive word",
+                |root, card| edit(root, card, "Then delete the other one."),
+                CHANGED,
+            ),
+            (
+                "another reason",
+                |root, card| edit(root, card, "x"),
+                CHANGED,
+            ),
+            (
+                "a note",
+                |root, card| {
+                    backlog::append_annotation_if_absent(root, &card.item, "sandbox", "x", None)
+                        .unwrap();
+                },
+                CHANGED,
+            ),
+            (
+                "closed",
+                |root, card| {
+                    backlog::done(root, &card.item, "", None).unwrap();
+                },
+                CLOSED,
+            ),
+            (
+                "reopened",
+                |root, card| {
+                    backlog::done(root, &card.item, "", None).unwrap();
+                    backlog::reopen(root, &card.item, "sandbox", None).unwrap();
+                },
+                CLOSED,
+            ),
+            (
+                "answered",
+                |root, card| {
+                    backlog::append_annotation_if_absent(root, &card.item, "human", "1", None)
+                        .unwrap();
+                },
+                ANSWERED,
+            ),
+        ];
+        for (what, change, refusal) in changes {
+            let place = Place::new();
+            let card = place.ask();
+            let ticket = place.ticket();
+            change(&place.root, &card);
+            let changed = place.log();
+            assert_eq!(place.click(&ticket, 1), Err(refusal), "{what}");
+            // The ticket is used up.
+            assert_eq!(place.click(&ticket, 1), Err(STALE), "{what}");
+            assert_eq!(place.log(), changed, "{what}");
+            assert_eq!(place.hub_mail().len(), 0, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_failed_hub_notice_is_said_and_the_next_start_repairs_it() {
+        let place = Place::new();
+        place.ask();
+        // A file where the hub's records would go.
+        let blocked = place.hub.join(".multiverse");
+        fs::write(&blocked, "").unwrap();
+        let ticket = place.ticket();
+        let reply = place.click(&ticket, 1);
+        assert_eq!(reply, Ok(recorded("the parser", false, false)));
+        let again = place.click(&ticket, 1);
+        assert_eq!(again, Ok(recorded("the parser", true, false)));
+        assert_eq!(repair_notices(&place.desk.config).len(), 1);
+        fs::remove_file(&blocked).unwrap();
+        for _ in 0..2 {
+            assert_eq!(repair_notices(&place.desk.config).len(), 0);
+            assert_eq!(place.hub_mail().len(), 1);
+        }
+        assert_eq!(place.recorded(), ["1"]);
+
+        let place = Place::with_hub(false);
+        place.ask();
+        let reply = place.click(&place.ticket(), 1);
+        assert_eq!(reply, Ok(recorded("the parser", false, false)));
+    }
+
+    #[test]
+    fn only_a_card_that_is_ordinary_as_shown_gets_a_ticket() {
+        let homes = ["/home/me".to_owned()];
+        let why = |change: fn(&mut BacklogItem)| {
+            let mut row = decision();
+            change(&mut row.card);
+            let (list, offers) = report(vec![row], &[], HubState::Up, &homes, Ok(()));
+            let list: serde_json::Value = serde_json::from_str(&list).unwrap();
+            let card = &list["cards"][0];
+            assert_eq!(card["ticket"].is_string(), card["refused"].is_null());
+            assert_eq!(offers.len(), usize::from(card["ticket"].is_string()));
+            card["refused"].as_str().unwrap_or_default().to_owned()
+        };
+        assert_eq!(why(|_| ()), "");
+        assert_eq!(
+            why(|card| card.ordinary = false),
+            "This question is not marked as ordinary, so it cannot be answered here. \
+             Answer it in the hub pane."
+        );
+        type Change = fn(&mut BacklogItem);
+        let changes: [(Change, &str); 13] = [
+            (
+                |card| {
+                    let note = |by: &str, note: &str| backlog::Annotation {
+                        note: note.into(),
+                        by: by.into(),
+                        when: card.updated_at.clone(),
+                    };
+                    let answer = note(backlog::LOCAL_PAGE, "1");
+                    card.annotations = vec![answer, note("sandbox", backlog::REOPENED_NOTE)];
+                },
+                "after an earlier answer",
+            ),
+            (
+                |card| card.title = "Delete it?".into(),
+                "\u{201c}delete\u{201d}",
+            ),
+            (
+                |card| card.why = "a RELEASE".into(),
+                "\u{201c}release\u{201d}",
+            ),
+            (
+                |card| card.options[1] = "use the password".into(),
+                "\u{201c}password\u{201d}",
+            ),
+            // Shown whole, and only shown whole: a hidden character in it.
+            (
+                |card| card.title = "Del\u{200b}ete it?".into(),
+                "\u{201c}delete\u{201d}",
+            ),
+            (
+                |card| card.options[0] = "a\u{200b}b".into(),
+                "exactly as it is",
+            ),
+            (|card| card.options[0] = "a\tb".into(), "exactly as it is"),
+            (
+                |card| card.options[0] = "/home/me/a".into(),
+                "exactly as it is",
+            ),
+            (
+                |card| card.options[0] = "x".repeat(MAX_FIELD + 1),
+                "too long",
+            ),
+            (|card| card.title = "x".repeat(MAX_FIELD + 1), "too long"),
+            (|card| card.why = "x".repeat(MAX_WHY + 1), "too long"),
+            (|card| card.options.truncate(1), "2 to 20 options"),
+            (
+                |card| card.options = (0..=MAX_OPTIONS).map(|n| n.to_string()).collect(),
+                "2 to 20 options",
+            ),
+        ];
+        for (change, part) in changes {
+            let why = why(change);
+            assert!(why.contains(part), "{part}: {why}");
+            assert!(why.ends_with("Answer it in the hub pane."), "{why}");
+        }
+        // A path in the question may be shortened, since nobody chooses it.
+        assert_eq!(why(|card| card.title = "Use /home/me/a?".into()), "");
+        assert_eq!(why(|card| card.options[0] = "x".repeat(MAX_FIELD)), "");
+        assert_eq!(
+            why(|card| card.options = (1..=MAX_OPTIONS).map(|n| n.to_string()).collect()),
+            ""
+        );
+    }
+
+    #[test]
+    fn an_unmarked_card_and_one_answered_before_get_no_ticket() {
+        let place = Place::new();
+        let unmarked = place.ask_as(&["the parser", "the tests"], false);
+        assert!(place.cards()[0]["ticket"].is_null());
+        backlog::done(&place.root, &unmarked.item, "", None).unwrap();
+
+        let card = place.ask();
+        place.click(&place.ticket(), 1).unwrap();
+        backlog::done(&place.root, &card.item, "", None).unwrap();
+        backlog::reopen(&place.root, &card.item, "sandbox", None).unwrap();
+        backlog::mark_asked(&place.root, &card.item, &card.options, 2, None).unwrap();
+        let shown = &place.cards()[0];
+        assert_eq!(shown["state"], state_words("open"));
+        assert!(shown["ticket"].is_null());
+        let why = shown["refused"].as_str().unwrap();
+        assert!(why.contains("after an earlier answer"), "{why}");
+    }
+
+    #[test]
+    fn a_list_that_only_shows_holds_no_tickets_and_says_why() {
+        for why in [BY_AGENT, READ_ONLY, TOO_OLD] {
+            let (list, offers) = report(vec![decision()], &[], HubState::Up, &[], Err(why));
+            let list: serde_json::Value = serde_json::from_str(&list).unwrap();
+            assert_eq!(offers.len(), 0);
+            assert_eq!(list["cards"][0]["ticket"], serde_json::Value::Null);
+            assert_eq!(list["answers"], why.text);
+            assert!(why.text.contains("only shows the cards"));
+            assert!(why.text.contains("hub pane"));
+        }
+        assert!(ANSWERS.contains("8 hours") && ANSWERS.contains("never approves"));
+    }
+
+    // Who may answer.
+    #[test]
+    fn an_answer_needs_the_session_the_type_and_exactly_two_fields() {
+        let running = Running::new(LONG);
+        let token = running.session();
+        assert_eq!(body(&running.click(&token, "t", 2)), "t 2");
+        for wrong in ["", &running.code, &token[1..]] {
+            let reply = running.click(wrong, "t", 2);
+            assert_eq!(status(&reply), "403");
+            assert_eq!(body(&reply), format!("{}\n", NO_SESSION.text));
+        }
+        let session = format!("X-Multiverse-Session: {token}\r\n");
+        let send = |headers: &str, body: &str| {
+            running.send("POST /answer", &format!("{session}{headers}"), body)
+        };
+        let click = click_body("t", 2);
+        for kind in [
+            "",
+            "Content-Type: text/plain\r\n",
+            "Content-Type: application/x-www-form-urlencoded\r\n",
+            "Content-Type: application/json; charset=utf-8\r\n",
+        ] {
+            assert_eq!(status(&send(kind, &click)), "415", "{kind:?}");
+        }
+        for wrong in [
+            "",
+            "2",
+            "[]",
+            "{}",
+            r#"{"ticket":"t"}"#,
+            r#"{"option":2}"#,
+            r#"{"ticket":"t","option":"2"}"#,
+            r#"{"ticket":"t","option":-1}"#,
+            r#"{"ticket":"t","option":1.5}"#,
+            r#"{"ticket":2,"option":2}"#,
+            r#"{"ticket":"t","option":2,"answer":"free text"}"#,
+        ] {
+            assert_eq!(status(&send(JSON_TYPE, wrong)), "400", "{wrong}");
+        }
+        let long = click_body(&"t".repeat(MAX_BODY), 2);
+        assert_eq!(status(&send(JSON_TYPE, &long)), "413");
+        // A real one fits.
+        let real = click_body(&"f".repeat(64), MAX_OPTIONS);
+        assert_eq!(status(&send(JSON_TYPE, &real)), "200");
+    }
+
+    #[test]
+    fn a_session_answers_for_eight_hours_and_then_only_shows() {
+        assert_eq!(ANSWERING, Duration::from_secs(8 * 60 * 60));
+        let place = Place::new();
+        place.ask();
+        let (root, counter) = (place.root.clone(), Arc::default());
+        let running = Running::with_desk(LONG, None, counter, place.desk);
+        let token = running.session();
+        let list = |running: &Running| -> serde_json::Value {
+            serde_json::from_str(body(&running.cards(&token))).unwrap()
+        };
+        let young = list(&running);
+        assert_eq!(young["answers"], ANSWERS);
+        let ticket = young["cards"][0]["ticket"].as_str().unwrap();
+
+        let began = running.server.gate().session.as_ref().unwrap().began;
+        let at = |after| Moment {
+            wall: began.wall + after,
+            ..began
+        };
+        assert_eq!(running.server.answers(at(ANSWERING - EARLY)), Ok(()));
+        assert_eq!(running.server.answers(at(ANSWERING)), Err(TOO_OLD));
+
+        running.server.gate().session.as_mut().unwrap().began.wall -= ANSWERING;
+        let reply = running.click(&token, ticket, 1);
+        assert_eq!(status(&reply), "403");
+        assert_eq!(body(&reply), format!("{}\n", TOO_OLD.text));
+        let old = list(&running);
+        assert_eq!(old["answers"], TOO_OLD.text);
+        assert!(old["cards"][0]["ticket"].is_null());
+        assert!(!backlog::read_items(&root, false)
+            .iter()
+            .any(|item| backlog::answered(item).is_some()));
+    }
+
+    #[test]
+    fn a_server_that_only_shows_takes_no_answer() {
+        for why in [BY_AGENT, READ_ONLY] {
+            let running = Running::with_desk(LONG, Some(why), Arc::default(), String::new);
+            let token = running.session();
+            let reply = running.click(&token, "t", 1);
+            assert_eq!(status(&reply), "403");
+            assert_eq!(body(&reply), format!("{}\n", why.text));
+        }
+        let agent = || Some("this pane runs an agent".to_owned());
+        let only = |read_only, agent| starts_showing_only(read_only, agent).map(|(why, _)| why);
+        assert_eq!(only(false, None), None);
+        assert_eq!(only(false, agent()), Some(BY_AGENT));
+        assert_eq!(only(true, None), Some(READ_ONLY));
+        assert_eq!(only(true, agent()), Some(READ_ONLY));
     }
 
     // The command.
@@ -1990,7 +2957,7 @@ mod tests {
         }
 
         fn with(how: Handover, opens: bool, places: impl Fn(&Path) -> Vec<PathBuf>) -> Self {
-            let (server, link) = Server::bind(LONG, String::new).unwrap();
+            let (server, link) = Server::bind(LONG, None, String::new).unwrap();
             let place = tempfile::tempdir().unwrap();
             let said = RefCell::new(Vec::<String>::new());
             let (tell, opened) = mpsc::channel();

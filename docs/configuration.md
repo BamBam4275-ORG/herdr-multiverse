@@ -1068,8 +1068,7 @@ Unclaimed projects are checked without creating `.multiverse/` or `start.lock`.
 A session carrying the token must still match the claim before `dispatch`,
 task outcome writes and `--reconcile`, backlog writes, worktree merge,
 prune, rescue or restore, activity send, reply, close, broadcast, nudge or
-update, lifecycle commands, `halt on/off`, `grant` writes, `council`, or
-`pickers --answer`.
+update, lifecycle commands, `halt on/off`, `grant` writes, or `council`.
 The hub checks its own claim when acting for the fleet. A leaf session also
 checks any explicitly selected target project. A mismatch refuses before
 writes with exit `2`:
@@ -1105,9 +1104,10 @@ Inbox/replay show `multiverse (verified)`; show prints `verified` on its own
 line. Only the quoted words carry the same authority as standing directives,
 including approvals they name. The hub labels its own notes and decisions
 as the hub's and never marks inbound mail, pastes or other projects' text as
-human words. The one exception is an answer recorded with `pickers --answer`,
-[passed on unchanged](cheat-sheet.md#passing-on-a-recorded-answer): it answers
-its own card only and does not prove that a person gave it. Other projects'
+human words. An answer clicked on the local page has
+[a line of its own](cheat-sheet.md#passing-on-an-answer-from-the-local-page):
+it settles its own card only, does not prove that a person gave it, and never
+approves a delete, spending, credentials, production or a release. Other projects'
 mail and unverified or relayed hub messages are never the human. A worker lane
 or pasted command under the hub directory can produce `from=multiverse` but
 cannot produce `verified`.
@@ -2447,12 +2447,12 @@ which accounts a role's chain draws from, per project.
 | `MULTIVERSE_CONFIG` | Absolute config-file path. Plugin wrapper sets it from `$HERDR_PLUGIN_CONFIG_DIR/config.toml`; `dispatch`/`council` set it on every worker or council pane to the dispatcher's already-resolved path, so a worker's own `multiverse` uses the dispatcher's config. Direct `bin/multiverse` invocations also use it as a development/testing override. | plugin wrapper; `RealDispatchStore::prepare` / `render_card`; `mv_config::load::resolve_config_path_from_env` |
 | `MULTIVERSE_STATE_DIR` | Absolute fleet state directory. Plugin wrapper sets it from `$HERDR_PLUGIN_STATE_DIR`; `dispatch`/`council` set it on every worker or council pane to the dispatcher's already-resolved state dir, so a worker's own `multiverse` uses the dispatcher's state. Direct `bin/multiverse` invocations also use it as a development/testing override. | plugin wrapper; `RealDispatchStore::prepare` / `render_card`; `mv_config::load::config_state_dir_from_env` |
 | `MULTIVERSE_INVOCATION` | The command a pane uses to re-invoke Multiverse; set by the start action | plugin wrapper, Nexus seed renderer |
-| `MULTIVERSE_READ_ONLY` | Set on every plugin action except `start`, `import-python`, or answering a decision (`pickers --answer`, which it refuses with exit 1). When `1`, `board` skips reconciliation, `claude-token-scan-cache.tsv` writes (still reading the cache if present), and Codex gauge recording; `sweep --tick` skips live `grok` probes; `status --write` is refused with exit 1 before refreshing usage providers or writing `status.json`; `check` skips its newer-release lookup; `heavy run` still joins the FIFO queue | plugin wrapper; `board`; `accounts`; `tasks`; `workers`; `sweep`; `timer`; `status`; `check`; `heavy` |
+| `MULTIVERSE_READ_ONLY` | Set on every plugin action except `start` and `import-python`. When `1`, `board` skips reconciliation, `claude-token-scan-cache.tsv` writes (still reading the cache if present), and Codex gauge recording; `sweep --tick` skips live `grok` probes; `status --write` is refused with exit 1 before refreshing usage providers or writing `status.json`; `check` skips its newer-release lookup; `web` only shows the cards; `heavy run` still joins the FIFO queue | plugin wrapper; `board`; `accounts`; `tasks`; `workers`; `sweep`; `timer`; `status`; `check`; `web`; `heavy` |
 | `MULTIVERSE_ALLOW_TEMP_PROJECTS` | `1` lets `start` run when every configured project is under a temporary directory; only test and rehearsal sandboxes set it. `check` also skips its newer-release lookup when it is `1` | `start`; `check`; test harnesses |
 | `MULTIVERSE_PROMPTS_DIR` | Override embedded `prompts/` | `mv-engine::prompts` |
 | `MULTIVERSE_TEMPLATES_DIR` | Override embedded `templates/` | `mv-engine::prompts` |
 | `MULTIVERSE_DIRECTIVES` | Override the fleet directives directory | `mv-engine::directives` |
-| `MULTIVERSE_TASK_ID` | Full task id a dispatched lane's own session is expected to export; read by `scratch`/`backlog` to find that task's pane/record; `pickers --answer` refuses when it is set | skill playbooks (the docker skill body, `mv-engine::skills`); `mv-engine::runner` exports it to every dispatched lane's pane |
+| `MULTIVERSE_TASK_ID` | Full task id a dispatched lane's own session is expected to export; read by `scratch`/`backlog` to find that task's pane/record; `web` only shows the cards when it is set | skill playbooks (the docker skill body, `mv-engine::skills`); `mv-engine::runner` exports it to every dispatched lane's pane |
 | `MULTIVERSE_PROJECT` | Configured project name of a dispatched lane, exported beside `MULTIVERSE_TASK_ID` | set by `mv-engine::runner`; `heavy run` reads it to apply that project's `lane_remote` |
 | `HERDR_BIN_PATH` | Override the `herdr` binary Multiverse shells out to | `mv-herdr`; tests and conformance against `fake-herdr` |
 | `MULTIVERSE_ANTIGRAVITY_USAGE` | Absolute path to Home's Antigravity usage file. Unset or empty keeps `<fleet state dir>/home/.multiverse/seat-usage/antigravity.json` | `mv-engine::usage::antigravity_usage_path`; `accounts usage` / board / dispatch selector |
@@ -3282,9 +3282,9 @@ prompt fails the start as soon as it is seen.
 ## The local decisions page (`multiverse web`)
 
 `multiverse web` shows the open decision cards of every configured project on
-a small web page on your own computer. The page only shows them: it cannot
-answer, record, send or change anything. For now, give your answers in the hub
-pane. There is nothing to configure; the limits below are fixed.
+a small web page on your own computer. An ordinary question can be answered
+there with one click; all others are answered in the hub pane. The page can do
+nothing else. There is nothing to configure; the limits below are fixed.
 
 It runs in the foreground. It stops on Ctrl-C, or by itself after 15 minutes
 in which no open page asked for the cards. An open page asks every 10 seconds,
@@ -3313,24 +3313,100 @@ to run on the computer you sit at. Run it first, then open the link, both within
 the 2 minutes.
 
 **What the page keeps out.** Other machines, other websites open in your browser
-and other accounts on the computer cannot read the cards.
+and other accounts on the computer cannot read or answer the cards.
 
 - It listens on 127.0.0.1 only, on a new port at each start, and no option
   changes that.
-- Every request must name that exact address. The session and the cards are also
-  refused unless the browser says that the page itself asks. A browser that
+- Every request must name that exact address. The session, the cards and an
+  answer are also refused unless the browser says that the page itself asks. A browser that
   sends neither `Origin` nor `Sec-Fetch-Site` with them cannot be used.
-- The cards need the session, and the session needs the link.
+- The cards and an answer need the session, and the session needs the link.
 
 **What it does not keep out.**
 
-- A program that runs as you. It can read the file with the link, and the cards
-  from disk anyway.
+- A program that runs as you. It can read the file with the link, and read and
+  write the cards on disk anyway. So an answer from the page is never taken as
+  proof that a person gave it.
 - Another account that only wants to get in the way. It cannot read the cards,
   but it can use up the connections (32 at a time) and so make the page
   unavailable.
 
-**What it shows.** Card text is shown as plain text, never as HTML and never
+### Answering an ordinary question
+
+A question has a button for each option when all of this is true. The program
+checks it for the list and again when you click:
+
+- Whoever asked it used `multiverse backlog ask --ordinary`. That says that
+  every option can be undone, and that none deletes, spends, touches
+  credentials, or changes production or a release. Changing the question or
+  its options without that flag removes the mark, and older cards have none.
+- Its question, its why and its options hold none of
+  [the words below](#words-that-keep-a-question-off-the-page).
+- It has 2 to 20 options, and all of its text can be shown in full. The options
+  must also need no cleaning or redaction.
+- It was never answered before.
+
+Any other card is shown without buttons and says why. Answer it in the hub
+pane. The page takes no free text.
+
+One click records the answer; there is no second question. The page then shows
+`Recorded`, or says in plain words why nothing was recorded. A click within half
+a second after a card appeared or moved does not count. A button works once, for
+10 minutes, and 30 seconds after a newer list was made, which the page asks for
+every 10 seconds. An answer is refused if anything on the card changed after it
+was shown, a note included, or if the card was answered, closed or reopened. Of
+two clicks at the same time, one is recorded.
+
+The answer is written to the card as the number of the option, marked `answered
+on the local page`. A notice goes to the hub's inbox, and nothing else is sent
+or run. If the notice cannot be written, the page says so, and the next start of
+`multiverse web` that takes answers writes it. The hub
+[passes the answer on](cheat-sheet.md#passing-on-an-answer-from-the-local-page)
+and repeats it to you; to change it, tell the hub. An answer from the page never
+approves a delete, spending, credentials, production or a release.
+
+**When the page only shows the cards.** The page and the terminal say so:
+
+- 8 hours after the link was used. Start `multiverse web` again to answer.
+- When an agent started it: `MULTIVERSE_TASK_ID` is set, the directory is inside
+  `.multiverse/worktrees`, or Herdr lists an agent in the pane or cannot be
+  asked. This stops accidents, not a program acting as you.
+- Under `MULTIVERSE_READ_ONLY=1`.
+
+### Words that keep a question off the page
+
+These count as whole words, in capitals or not, even in a question marked
+`--ordinary`. A false alarm only sends you to the hub pane.
+
+<!-- sensitive-words:start -->
+- Deleting: delete, deletes, deleted, deleting, deletion, deletions, remove,
+  removes, removed, removing, removal, removals, erase, erases, erased,
+  erasing, wipe, wipes, wiped, wiping, purge, purges, purged, purging, prune,
+  prunes, pruned, pruning, destroy, destroys, destroyed, destroying,
+  destructive, drop, drops, dropped, dropping, discard, discards, discarded,
+  discarding, truncate, truncates, truncated, truncating, overwrite,
+  overwrites, overwritten, overwriting, rm.
+- Spending: spend, spends, spending, spent, pay, pays, paid, paying, payment,
+  payments, buy, buys, buying, bought, purchase, purchases, purchased,
+  purchasing, cost, costs, price, prices, money, budget, budgets, bill, bills,
+  billed, billing, charge, charges, charged, charging, subscribe, subscribes,
+  subscribed, subscribing, subscription, subscriptions.
+- Credentials: credential, credentials, password, passwords, passphrase,
+  passphrases, passkey, passkeys, secret, secrets, token, tokens, key, keys,
+  certificate, certificates, login, logins.
+- Production: production, prod, live, deploy, deploys, deployed, deploying,
+  deployment, deployments, rollout, rollouts.
+- Release and publishing: release, releases, released, releasing, ship, ships,
+  shipped, shipping, publish, publishes, published, publishing, publication,
+  public, push, pushes, pushed, pushing, tag, tags, tagged, tagging.
+- Force and irreversible steps: force, forces, forced, forcing, forcibly,
+  bypass, bypasses, bypassed, bypassing, irreversible, irreversibly,
+  irrevocable, irrevocably, permanent, permanently, unrecoverable, forever.
+<!-- sensitive-words:end -->
+
+### What the page shows
+
+Card text is shown as plain text, never as HTML and never
 as a link. Control characters are cleaned as in the terminal list. Invisible
 characters that change the direction of text or hide inside a word are removed;
 joiners stay where emoji and some scripts need them. What looks like a secret is

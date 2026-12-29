@@ -413,8 +413,8 @@ pub fn command() -> Command {
             .arg(json()).arg(read_only()))
         .subcommand(
             Command::new("pickers")
-                .about("List panes with an open picker, or the open decisions; focus a pane or answer a decision")
-                .after_help("Read-only except --answer. Lists Herdr-blocked panes and panes whose visible tail is an AskUserQuestion / menu footer, including done+menu. --focus N (1-based) or --focus PANE runs herdr agent focus only — it never sends keystrokes, never dismisses the picker, and never calls agent prompt. --watch is not implemented yet.\n\n--decisions lists every project's asked backlog cards, oldest first, instead of panes: open, waiting (answered, and the hub has not passed the answer on) or sent. --answer CARD shows one card on this terminal, takes an option number or one line of text, asks for confirmation, and records it on the card with by=human. It never sends the answer itself: the hub's own session does, and the card stays open until its Nexus closes it. It exits 1 without writing if the card changed in any way or was closed after it was shown. If the card has an answer that still waits, --answer takes no new one; it only writes the hub's notice of that answer again if it is missing. Text that looks like a secret is not stored, and is asked for again.\n\n--answer needs a terminal, and refuses in a dispatched lane (MULTIVERSE_TASK_ID is set, or the current directory is inside .multiverse/worktrees), and in a Herdr pane that lists an agent or cannot be checked. These checks and the confirmation stop accidents. They do not stop a program that runs as you, so a recorded answer does not prove that a person gave it.")
+                .about("List panes with an open picker, or the open decisions; focus a pane")
+                .after_help("Read-only. Lists Herdr-blocked panes and panes whose visible tail is an AskUserQuestion / menu footer, including done+menu. --focus N (1-based) or --focus PANE runs herdr agent focus only — it never sends keystrokes, never dismisses the picker, and never calls agent prompt. --watch is not implemented yet.\n\n--decisions lists every project's asked backlog cards, oldest first, instead of panes: open, waiting (answered on the local page, and the hub has not passed the answer on), sent, or recorded (the project recorded an answer itself). It only lists them; `web` takes answers to ordinary questions, and the hub's pane takes all.")
                 .arg(json())
                 .arg(
                     value(
@@ -427,20 +427,12 @@ pub fn command() -> Command {
                 .arg(
                     flag("decisions", "List open decision cards instead of pickers")
                         .conflicts_with("focus"),
-                )
-                .arg(
-                    value(
-                        "answer",
-                        "CARD",
-                        "Answer this decision card on the terminal, after a confirmation",
-                    )
-                    .conflicts_with_all(["json", "focus", "decisions"]),
                 ),
         )
         .subcommand(
             Command::new("web")
-                .about("Show the open decision cards on a local web page")
-                .after_help("Read-only: the page shows the same cards as `pickers --decisions` and has no way to answer one. Runs in the foreground until Ctrl-C, or until nobody used the page for 15 minutes.\n\nIt listens on 127.0.0.1 only, on a new port at each start, and opens the browser itself. It prints the link instead with --no-open, over ssh or without a display, and as well when no browser used it within 10 seconds. The link works once, within 2 minutes. Other websites, other machines and other accounts cannot read the cards. A program that runs as you can. macOS and Linux; not tested on WSL.")
+                .about("Show the open decision cards on a local web page and answer ordinary ones")
+                .after_help("The page shows the same cards as `pickers --decisions`. A question filed with `backlog ask --ordinary` has a button per option; one click records the answer on the card and leaves a notice for the hub, which passes it on. Every other question, and every one that mentions deleting, spending, credentials, production, a release, publishing or force, is only shown: answer it in the hub pane. An answer is recorded as `answered on the local page`. It does not prove that a person gave it and never approves a delete, spending, credentials, production or a release.\n\nThe page takes answers for 8 hours after the link was used. It only shows the cards when an agent started it (a dispatched lane, or a Herdr pane that lists an agent or cannot be checked) and under MULTIVERSE_READ_ONLY=1.\n\nRuns in the foreground until Ctrl-C, or until nobody used the page for 15 minutes. It listens on 127.0.0.1 only, on a new port at each start, and opens the browser itself. It prints the link instead with --no-open, over ssh or without a display, and as well when no browser used it within 10 seconds. The link works once, within 2 minutes. Other websites, other machines and other accounts cannot read or answer the cards. A program that runs as you can. macOS and Linux; not tested on WSL.")
                 .arg(flag("no-open", "Print the link instead of opening a browser")),
         )
         .subcommand(queue())
@@ -1013,6 +1005,10 @@ fn backlog() -> Command {
                     .required(true)
                     .value_parser(clap::value_parser!(u32)),
                 )
+                .arg(flag(
+                    "ordinary",
+                    "Every option can be undone and none deletes, spends, touches credentials, or changes production or a release; lets the local page (`web`) take the answer",
+                ))
                 .arg(value("why", "TEXT", "Why a decision is needed"))
                 .arg(value(
                     "source",
@@ -1454,6 +1450,7 @@ mod tests {
             "second",
             "--recommend",
             "1",
+            "--ordinary",
             "--why",
             "why",
             "--source",
@@ -1491,7 +1488,6 @@ mod tests {
         &["pickers", "--json"],
         &["pickers", "--focus", "1"],
         &["pickers", "--decisions", "--json"],
-        &["pickers", "--answer", "20261229-b-abc123"],
         &["web"],
         &["web", "--no-open"],
         &["queue"],

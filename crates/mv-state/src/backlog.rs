@@ -45,12 +45,58 @@ const DEFAULT_PRIORITY_STR: &str = "P2";
 /// a blank a reader has to interpret.
 pub const NO_EVIDENCE_GIVEN: &str = "(no reason given)";
 
-/// The `by=` an answer carries: what [`has_human_annotation`] looks for.
+/// The `by=` of an answer that `backlog answer` recorded. A project's Nexus
+/// runs that command too, so it is the project's word for what the human said.
 pub const HUMAN: &str = "human";
 
-/// The most bytes any free-text field, an annotation's note included, may
-/// hold. A reader that takes text for one can stop there.
-pub const MAX_BODY_BYTES: usize = 4096;
+/// The `by=` of an answer given on the local page ([`answer`]). Never
+/// [`HUMAN`]: nothing proves that a person clicked. No other write may use it.
+pub const LOCAL_PAGE: &str = "local-page";
+
+/// The most options a question may have to be answered on the local page.
+pub const MAX_PAGE_OPTIONS: usize = 20;
+
+/// Words that keep a question off the local page even when its asker calls it
+/// ordinary: deleting, spending, credentials, production, release, publishing,
+/// force and irreversible steps. A false alarm only sends the person to the
+/// hub pane. `docs/configuration.md` repeats this list, and a test compares.
+#[rustfmt::skip]
+pub const SENSITIVE_WORDS: &[&str] = &[
+    // Deleting.
+    "delete", "deletes", "deleted", "deleting", "deletion", "deletions",
+    "remove", "removes", "removed", "removing", "removal", "removals",
+    "erase", "erases", "erased", "erasing", "wipe", "wipes", "wiped", "wiping",
+    "purge", "purges", "purged", "purging", "prune", "prunes", "pruned", "pruning",
+    "destroy", "destroys", "destroyed", "destroying", "destructive",
+    "drop", "drops", "dropped", "dropping", "discard", "discards", "discarded", "discarding",
+    "truncate", "truncates", "truncated", "truncating",
+    "overwrite", "overwrites", "overwritten", "overwriting", "rm",
+    // Spending.
+    "spend", "spends", "spending", "spent", "pay", "pays", "paid", "paying", "payment", "payments",
+    "buy", "buys", "buying", "bought", "purchase", "purchases", "purchased", "purchasing",
+    "cost", "costs", "price", "prices", "money", "budget", "budgets", "bill", "bills", "billed", "billing",
+    "charge", "charges", "charged", "charging", "subscribe", "subscribes", "subscribed", "subscribing",
+    "subscription", "subscriptions",
+    // Credentials.
+    "credential", "credentials", "password", "passwords", "passphrase", "passphrases",
+    "passkey", "passkeys", "secret", "secrets", "token", "tokens", "key", "keys",
+    "certificate", "certificates", "login", "logins",
+    // Production.
+    "production", "prod", "live", "deploy", "deploys", "deployed", "deploying",
+    "deployment", "deployments", "rollout", "rollouts",
+    // Release and publishing.
+    "release", "releases", "released", "releasing", "ship", "ships", "shipped", "shipping",
+    "publish", "publishes", "published", "publishing", "publication", "public",
+    "push", "pushes", "pushed", "pushing", "tag", "tags", "tagged", "tagging",
+    // Force and irreversible steps.
+    "force", "forces", "forced", "forcing", "forcibly", "bypass", "bypasses", "bypassed", "bypassing",
+    "irreversible", "irreversibly", "irrevocable", "irrevocably", "permanent", "permanently",
+    "unrecoverable", "forever",
+];
+
+/// `activity._validate_body`'s limit on every free-text field, an
+/// annotation's note included.
+const MAX_BODY_BYTES: usize = 4096;
 
 /// The note [`reopen`] leaves on a card. An answer older than one is an
 /// answer to the question the card held before.
@@ -114,7 +160,7 @@ pub enum BacklogError {
     #[error("backlog item '{item_id}' is '{state}', not asked; nothing was written")]
     ItemNotAsked { item_id: String, state: String },
 
-    /// [`answer`] never adds a second human answer to a question.
+    /// [`answer`] never adds a second answer to a card.
     #[error("backlog item '{item_id}' was already answered at {when}; nothing was written")]
     AlreadyAnswered { item_id: String, when: String },
 
@@ -126,10 +172,9 @@ pub enum BacklogError {
     )]
     QuestionChanged { item_id: String },
 
-    /// [`answer`] stores text exactly or not at all, so it refuses what every
-    /// other write would redact. The text itself is never repeated.
-    #[error("the answer to '{item_id}' looks like it holds a secret; nothing was written")]
-    AnswerHoldsSecret { item_id: String },
+    /// [`answer`] only takes answers to ordinary questions.
+    #[error("backlog item '{item_id}' {reason}, so it cannot be answered on the local page; nothing was written")]
+    NotForPage { item_id: String, reason: NotForPage },
 
     /// The numbered-menu shape an `asked` item requires was not met.
     #[error("{0}")]
@@ -218,7 +263,8 @@ fn normalize_priority(value: &str) -> Result<String, BacklogError> {
 pub struct Annotation {
     /// The free-text note itself, already redacted before it was stored.
     pub note: String,
-    /// The identifier (role, project name, or `human`) that wrote this note.
+    /// The identifier (role, project name, [`HUMAN`] or [`LOCAL_PAGE`]) that
+    /// wrote this note.
     pub by: String,
     /// When this annotation was recorded, as the shared UTC-seconds stamp.
     pub when: String,
@@ -270,6 +316,11 @@ pub struct BacklogItem {
     /// the card only when this is true; otherwise it annotates and leaves
     /// the card open. Last-wins with `task_id`. False when never set.
     pub covers_card: bool,
+    /// The asker's word that every option can be undone and that none
+    /// deletes, spends, touches credentials, or changes production or a
+    /// release. False when never given, and after any later change to the
+    /// title, the why or the options.
+    pub ordinary: bool,
 }
 
 impl BacklogItem {
@@ -291,9 +342,64 @@ impl BacklogItem {
     }
 }
 
-/// Whether `item` has an annotation recorded as the human's reply.
-pub fn has_human_annotation(item: &BacklogItem) -> bool {
-    item.annotations.iter().any(|a| a.by == HUMAN)
+/// Whether `annotation` is an answer rather than a note.
+pub fn is_answer(annotation: &Annotation) -> bool {
+    annotation.by == HUMAN || annotation.by == LOCAL_PAGE
+}
+
+/// How `item` was answered, in the words every list shows: `answered`, or
+/// where the answer came from when that was the local page. `None` for an
+/// item without an answer. The latest answer counts.
+pub fn answered(item: &BacklogItem) -> Option<&'static str> {
+    let latest = item.annotations.iter().rev().find(|a| is_answer(a))?;
+    Some(if latest.by == LOCAL_PAGE {
+        "answered on the local page"
+    } else {
+        "answered"
+    })
+}
+
+/// Why a question cannot be answered on the local page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotForPage {
+    /// Nobody said that every option can be undone.
+    NotOrdinary,
+    /// It holds one of [`SENSITIVE_WORDS`], whatever its asker said.
+    Word(&'static str),
+    /// It does not have 2 to [`MAX_PAGE_OPTIONS`] options.
+    OptionCount,
+}
+
+impl std::fmt::Display for NotForPage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotOrdinary => f.write_str("is not marked as ordinary"),
+            Self::Word(word) => write!(f, "mentions \u{201c}{word}\u{201d}"),
+            Self::OptionCount => write!(f, "does not have 2 to {MAX_PAGE_OPTIONS} options"),
+        }
+    }
+}
+
+/// The first of [`SENSITIVE_WORDS`] in `text`, as a whole word in any case.
+pub fn sensitive_word(text: &str) -> Option<&'static str> {
+    text.split(|c: char| !c.is_alphanumeric()).find_map(|word| {
+        let word = word.to_lowercase();
+        SENSITIVE_WORDS.iter().copied().find(|&known| known == word)
+    })
+}
+
+/// Why `item`'s question, as stored, is not one for the local page; `None`
+/// when it is.
+pub fn not_for_page(item: &BacklogItem) -> Option<NotForPage> {
+    if !item.ordinary {
+        return Some(NotForPage::NotOrdinary);
+    }
+    let mut texts = [&item.title, &item.why].into_iter().chain(&item.options);
+    if let Some(word) = texts.find_map(|text| sensitive_word(text)) {
+        return Some(NotForPage::Word(word));
+    }
+    let count = item.options.len();
+    (!(2..=MAX_PAGE_OPTIONS).contains(&count)).then_some(NotForPage::OptionCount)
 }
 
 /// Exact id, else a unique prefix of one.
@@ -329,6 +435,15 @@ where
 // crc32, timestamps, and redaction all come from `mv-core`; this is the
 // part none of that owns: free-text size limits and a date-only badge.)
 // ---------------------------------------------------------------------------
+
+/// Whoever signs a note, but not as [`LOCAL_PAGE`]: a project of that name
+/// could otherwise write answers without a click.
+fn validate_author(by: &str) -> Result<(), BacklogError> {
+    if !is_valid_identifier(by) || by == LOCAL_PAGE {
+        return Err(invalid_identifier("project name", by));
+    }
+    Ok(())
+}
 
 /// `activity._validate_body`: refuse a NUL byte or a body over 4 KiB,
 /// re-raised here naming the failing field (mirrors `_validate_field`).
@@ -508,6 +623,7 @@ struct DecodedBacklog {
     covers_card: Option<bool>,
     options: Option<Vec<String>>,
     recommendation: Option<u32>,
+    ordinary: bool,
 }
 
 fn classify_backlog(record: &LogRecord) -> Option<DecodedBacklog> {
@@ -536,6 +652,7 @@ fn classify_backlog(record: &LogRecord) -> Option<DecodedBacklog> {
         covers_card: None,
         options: None,
         recommendation: None,
+        ordinary: fields.get("ordinary").is_some_and(|raw| raw == "true"),
     };
 
     if let Some(state) = fields.get("state") {
@@ -662,6 +779,7 @@ struct FoldedEntry {
     covers_card: bool,
     options: Option<Vec<String>>,
     recommendation: Option<u32>,
+    ordinary: bool,
     created_at: String,
     updated_at: String,
     annotations: Vec<Annotation>,
@@ -693,6 +811,11 @@ fn fold(records: &[LogRecord]) -> (Vec<String>, HashMap<String, FoldedEntry>) {
             }
             if let Some(v) = decoded.priority {
                 entry.priority = v;
+            }
+            // The mark is for the exact words it was given with. Here and not
+            // in the writers, so that a version without it clears it as well.
+            if decoded.title.is_some() || decoded.why.is_some() || decoded.options.is_some() {
+                entry.ordinary = decoded.ordinary;
             }
             if decoded.title.is_some() {
                 entry.title = decoded.title;
@@ -765,6 +888,7 @@ fn item_from_entry(item_id: String, entry: &FoldedEntry) -> BacklogItem {
         recommendation: entry.recommendation,
         task_id: entry.task.clone().unwrap_or_default(),
         covers_card: entry.covers_card,
+        ordinary: entry.ordinary,
     }
 }
 
@@ -1000,6 +1124,7 @@ pub fn add(
             recommendation: None,
             task_id: String::new(),
             covers_card: false,
+            ordinary: false,
         })
     })
 }
@@ -1071,9 +1196,7 @@ pub fn retitle(
     if !is_valid_identifier(item_id) {
         return Err(invalid_identifier("item id", item_id));
     }
-    if !is_valid_identifier(by) {
-        return Err(invalid_identifier("project name", by));
-    }
+    validate_author(by)?;
     if title.trim().is_empty() {
         return Err(BacklogError::InvalidField {
             field: "title".to_string(),
@@ -1118,6 +1241,7 @@ pub fn retitle(
 
         let mut updated = entry.clone();
         updated.title = Some(title_r.clone());
+        updated.ordinary = false;
         updated.updated_at = stamp.clone();
         updated.annotations.push(Annotation {
             note: note_r,
@@ -1226,41 +1350,42 @@ pub fn append_annotation_if_absent(
     note: &str,
     when: Option<OffsetDateTime>,
 ) -> Result<bool, BacklogError> {
+    validate_author(by)?;
     annotate_checked(project_root, item_id, by, note, when, |_| Ok(()))
 }
 
-/// Record an answer to `shown`, the card exactly as it was read for display:
-/// the same `by=human` annotation `backlog answer` writes. That label is the
-/// caller's claim; nothing here can tell who supplied the text.
+/// Record that `option` (1-based) was chosen on the local page for `shown`,
+/// the card exactly as it was read for display. The note is the option's
+/// number, under [`LOCAL_PAGE`]: it does not say that a person chose it.
 ///
-/// Refused unless the item is still `asked`, still unanswered, and has not
-/// changed at all since `shown` was read, all checked under the project lock
-/// that covers the append. So of two racing answers one is recorded and the
-/// other is refused, and a card that was closed, reopened and asked again is
-/// refused even if its question reads the same. The card stays `asked`;
-/// closing it is its Nexus's job.
-///
-/// `note` is stored exactly as given. Text the redactor would alter is
-/// refused instead.
+/// Refused unless the item is still `asked`, has no answer yet, has not
+/// changed at all since `shown` was read, and is a question for the page
+/// ([`not_for_page`]), all checked under the project lock that covers the
+/// append. So of two racing answers one is recorded and the other is refused,
+/// and a card that was closed, reopened and asked again is refused even if its
+/// question reads the same. The card stays `asked`; closing it is its Nexus's
+/// job.
 ///
 /// Returns the item as recorded, its last annotation being this answer.
 pub fn answer(
     project_root: &Path,
     shown: &BacklogItem,
-    note: &str,
+    option: usize,
     when: Option<OffsetDateTime>,
 ) -> Result<BacklogItem, BacklogError> {
-    if redact_text(note) != note {
-        return Err(BacklogError::AnswerHoldsSecret {
-            item_id: shown.item.clone(),
-        });
+    if !(1..=shown.options.len()).contains(&option) {
+        return Err(BacklogError::InvalidQuestion(format!(
+            "option {option} is not one of 1-{}; nothing was written",
+            shown.options.len()
+        )));
     }
+    let note = option.to_string();
     let moment = when.unwrap_or_else(now_utc);
     annotate_checked(
         project_root,
         &shown.item,
-        HUMAN,
-        note,
+        LOCAL_PAGE,
+        &note,
         Some(moment),
         |current| {
             if current.state != "asked" {
@@ -1269,7 +1394,7 @@ pub fn answer(
                     state: current.state.clone(),
                 });
             }
-            if let Some(earlier) = current.annotations.iter().find(|a| a.by == HUMAN) {
+            if let Some(earlier) = current.annotations.iter().find(|a| is_answer(a)) {
                 return Err(BacklogError::AlreadyAnswered {
                     item_id: current.item.clone(),
                     when: earlier.when.clone(),
@@ -1283,6 +1408,12 @@ pub fn answer(
                     item_id: current.item.clone(),
                 });
             }
+            if let Some(reason) = not_for_page(current) {
+                return Err(BacklogError::NotForPage {
+                    item_id: current.item.clone(),
+                    reason,
+                });
+            }
             Ok(())
         },
     )?;
@@ -1290,8 +1421,8 @@ pub fn answer(
     let mut recorded = shown.clone();
     recorded.updated_at.clone_from(&stamp);
     recorded.annotations.push(Annotation {
-        note: note.to_string(),
-        by: HUMAN.to_string(),
+        note,
+        by: LOCAL_PAGE.to_string(),
         when: stamp,
     });
     Ok(recorded)
@@ -1379,9 +1510,7 @@ pub fn record_uncovered_merge(
     if !is_valid_identifier(item_id) {
         return Err(invalid_identifier("item id", item_id));
     }
-    if !is_valid_identifier(by) {
-        return Err(invalid_identifier("project name", by));
-    }
+    validate_author(by)?;
     if !is_valid_identifier(linked_task_id) {
         return Err(invalid_identifier("task id", linked_task_id));
     }
@@ -1461,12 +1590,14 @@ fn validate_options(options: &[String], recommendation: u32) -> Result<Vec<Strin
 /// on the board in BLOCKED the instant it is written, never passing
 /// through `open` at all.
 /// `role`, when supplied, must be a current role key, as in [`add`].
+/// `ordinary` is what [`BacklogItem::ordinary`] says.
 #[allow(clippy::too_many_arguments)]
 pub fn ask(
     project_root: &Path,
     question: &str,
     options: &[String],
     recommendation: u32,
+    ordinary: bool,
     by: &str,
     why: &str,
     source: Option<&str>,
@@ -1519,6 +1650,9 @@ pub fn ask(
         if let Some(s) = source {
             fields.push(("source", s));
         }
+        if ordinary {
+            fields.push(("ordinary", "true"));
+        }
         fields.push(("by", by));
         lock.append_versioned(&stamp, "backlog", &fields)?;
 
@@ -1540,6 +1674,7 @@ pub fn ask(
             recommendation: Some(recommendation),
             task_id: String::new(),
             covers_card: false,
+            ordinary,
         })
     })
 }
@@ -1585,6 +1720,7 @@ pub fn mark_asked(
         let mut updated = entry.clone();
         updated.state = "asked".to_string();
         updated.options = Some(options_r.clone());
+        updated.ordinary = false;
         updated.recommendation = Some(recommendation);
         updated.updated_at = stamp.clone();
         Ok(item_from_entry(resolved_id, &updated))
@@ -1604,9 +1740,7 @@ pub fn reopen(
     if !is_valid_identifier(item_id) {
         return Err(invalid_identifier("item id", item_id));
     }
-    if !is_valid_identifier(by) {
-        return Err(invalid_identifier("project name", by));
-    }
+    validate_author(by)?;
     let stamp = format_seconds_utc(when.unwrap_or_else(now_utc));
     let note_json = json_encode_str(REOPENED_NOTE);
 
@@ -1783,6 +1917,7 @@ mod tests {
             "Check password=question-secret",
             &options,
             1,
+            false,
             "project",
             "password=why-secret",
             None,
@@ -1885,6 +2020,7 @@ mod tests {
                 "ship?",
                 &["yes".into(), "no".into()],
                 1,
+                false,
                 "example",
                 "",
                 None,
@@ -1928,6 +2064,7 @@ mod tests {
             "ship?",
             &["yes".into(), "no".into()],
             1,
+            false,
             "example",
             "",
             Some("proj#6000"),
@@ -1983,6 +2120,7 @@ mod tests {
                     "ship?",
                     &["yes".into(), "no".into()],
                     1,
+                    false,
                     "example",
                     "",
                     Some(source),
@@ -2534,6 +2672,7 @@ mod tests {
             recommendation: None,
             task_id: String::new(),
             covers_card: false,
+            ordinary: false,
         };
         let open_past = base.clone();
         let mut open_today = base.clone();
@@ -2557,6 +2696,7 @@ mod tests {
             "which account?",
             &options,
             2,
+            false,
             "example",
             "",
             None,
@@ -2584,6 +2724,7 @@ mod tests {
             "which account?",
             &options,
             1,
+            false,
             "example",
             "",
             None,
@@ -2604,6 +2745,7 @@ mod tests {
             "which account?",
             &options,
             1,
+            false,
             "example",
             "",
             None,
@@ -2624,6 +2766,7 @@ mod tests {
             "which account?",
             &options,
             3,
+            false,
             "example",
             "",
             None,
@@ -2644,6 +2787,7 @@ mod tests {
             "which account?",
             &options,
             1,
+            false,
             "example",
             "",
             None,
@@ -2738,6 +2882,7 @@ mod tests {
             "which account?",
             &options,
             1,
+            false,
             "example",
             "",
             None,
@@ -2780,6 +2925,7 @@ mod tests {
             "which account?",
             &options,
             1,
+            false,
             "example",
             "",
             None,
@@ -3188,6 +3334,7 @@ mod tests {
             "FOR OPERATOR: old question",
             &options,
             1,
+            false,
             "example",
             "",
             None,
@@ -3254,23 +3401,33 @@ mod tests {
         assert!(matches!(err, BacklogError::TerminalItem { .. }));
     }
 
-    // --- answer ----------------------------------------------------------
+    // --- the local page ----------------------------------------------------
 
-    fn asked_card(project: &TempProject) -> BacklogItem {
-        let options = vec!["ship it".to_string(), "hold it".to_string()];
+    fn page_options() -> Vec<String> {
+        vec!["two columns".to_string(), "one column".to_string()]
+    }
+
+    fn ask_layout(project: &TempProject, ordinary: bool, when: OffsetDateTime) -> BacklogItem {
         ask(
             &project.0,
-            "Ship the release?",
-            &options,
+            "Which layout?",
+            &page_options(),
             1,
+            ordinary,
             "example",
-            "",
+            "the list is long",
             None,
             None,
             "P1",
-            None,
+            Some(when),
         )
         .unwrap()
+    }
+
+    const ASKED_AT: OffsetDateTime = datetime!(2026-12-29 10:00:00 UTC);
+
+    fn asked_card(project: &TempProject) -> BacklogItem {
+        ask_layout(project, true, ASKED_AT)
     }
 
     fn log_text(project: &TempProject) -> String {
@@ -3278,13 +3435,10 @@ mod tests {
     }
 
     #[test]
-    fn answer_records_the_exact_text_as_the_humans_and_leaves_the_card_asked() {
+    fn an_answer_is_the_options_number_under_its_own_source_and_leaves_the_card_asked() {
         let project = TempProject::new();
         let shown = asked_card(&project);
-        let text = "  hold it until \"Friday\", then ship  ";
-        let when = datetime!(2026-12-29 10:00:00 UTC);
-
-        let recorded = answer(&project.0, &shown, text, Some(when)).unwrap();
+        let recorded = answer(&project.0, &shown, 2, Some(ASKED_AT)).unwrap();
 
         let items = read_items(&project.0, false);
         assert_eq!(items, [recorded]);
@@ -3292,28 +3446,85 @@ mod tests {
         assert_eq!(
             items[0].annotations,
             [Annotation {
-                note: text.to_string(),
-                by: "human".to_string(),
+                note: "2".to_string(),
+                by: "local-page".to_string(),
                 when: "2026-12-29T10:00:00+00:00".to_string(),
             }]
         );
+        assert_eq!(answered(&items[0]), Some("answered on the local page"));
     }
 
     #[test]
-    fn a_second_answer_is_refused_even_with_the_same_text() {
+    fn the_latest_answer_says_how_a_card_was_answered() {
         let project = TempProject::new();
         let shown = asked_card(&project);
-        answer(&project.0, &shown, "1", None).unwrap();
-        let before = log_text(&project);
+        assert_eq!(answered(&shown), None);
+        append_annotation_if_absent(&project.0, &shown.item, "example", "a note", None).unwrap();
+        let noted = read_items(&project.0, false).remove(0);
+        assert_eq!(answered(&noted), None);
+        answer(&project.0, &noted, 1, None).unwrap();
+        append_annotation_if_absent(&project.0, &shown.item, HUMAN, "2 after all", None).unwrap();
+        let both = read_items(&project.0, false).remove(0);
+        assert_eq!(answered(&both), Some("answered"));
+    }
 
-        for text in ["2", "1"] {
-            let error = answer(&project.0, &shown, text, None).unwrap_err();
+    #[test]
+    fn no_other_write_can_sign_as_the_local_page() {
+        let project = TempProject::new();
+        let card = asked_card(&project);
+        let id = card.item.as_str();
+        let before = log_text(&project);
+        let by = LOCAL_PAGE;
+        for refused in [
+            append_annotation_if_absent(&project.0, id, by, "1", None).map(|_| ()),
+            retitle(&project.0, id, "Other", by, None).map(|_| ()),
+            record_uncovered_merge(&project.0, id, by, "t1", "t2", "abc", None).map(|_| ()),
+        ] {
             assert!(
-                matches!(error, BacklogError::AlreadyAnswered { .. }),
-                "{error}"
+                matches!(refused, Err(BacklogError::InvalidIdentifier(_))),
+                "{refused:?}"
             );
         }
         assert_eq!(log_text(&project), before);
+        done(&project.0, id, "", None).unwrap();
+        assert!(reopen(&project.0, id, by, None).is_err());
+    }
+
+    #[test]
+    fn only_one_of_the_cards_options_is_an_answer() {
+        let project = TempProject::new();
+        let shown = asked_card(&project);
+        let before = log_text(&project);
+        for option in [0, 3, usize::MAX] {
+            let error = answer(&project.0, &shown, option, None).unwrap_err();
+            assert!(matches!(error, BacklogError::InvalidQuestion(_)), "{error}");
+        }
+        assert_eq!(log_text(&project), before);
+    }
+
+    #[test]
+    fn a_second_answer_is_refused_whoever_gave_the_first() {
+        for first in [HUMAN, LOCAL_PAGE] {
+            let project = TempProject::new();
+            let shown = asked_card(&project);
+            if first == HUMAN {
+                append_annotation_if_absent(&project.0, &shown.item, HUMAN, "1", None).unwrap();
+            } else {
+                answer(&project.0, &shown, 1, None).unwrap();
+            }
+            let now = read_items(&project.0, false).remove(0);
+            let before = log_text(&project);
+            for card in [&shown, &now] {
+                for option in [2, 1] {
+                    let error = answer(&project.0, card, option, None).unwrap_err();
+                    assert!(
+                        matches!(error, BacklogError::AlreadyAnswered { .. }),
+                        "{error}"
+                    );
+                }
+            }
+            assert_eq!(log_text(&project), before);
+        }
     }
 
     #[test]
@@ -3323,7 +3534,7 @@ mod tests {
         done(&project.0, &shown.item, "decided elsewhere", None).unwrap();
         for state in ["done", "open"] {
             let before = log_text(&project);
-            let error = answer(&project.0, &shown, "1", None).unwrap_err();
+            let error = answer(&project.0, &shown, 1, None).unwrap_err();
             assert!(
                 matches!(&error, BacklogError::ItemNotAsked { state: found, .. } if found == state),
                 "{error}"
@@ -3335,102 +3546,85 @@ mod tests {
         }
     }
 
+    /// The same words on a card that was closed in between are a new question,
+    /// even within one second. `mark-asked` has no mark to give, so it is not
+    /// one for the page either.
     #[test]
-    fn an_answer_to_a_question_that_changed_since_it_was_shown_is_refused() {
+    fn an_answer_to_a_card_closed_reopened_and_asked_again_identically_is_refused() {
         let project = TempProject::new();
-        let retitled = asked_card(&project);
-        retitle(&project.0, &retitled.item, "Drop it?", "example", None).unwrap();
-
-        // Same card and title, but option 1 now means something else.
-        let reasked = asked_card(&project);
-        done(&project.0, &reasked.item, "", None).unwrap();
-        reopen(&project.0, &reasked.item, "example", None).unwrap();
-        let options = vec!["delete it".to_string(), "hold it".to_string()];
-        mark_asked(&project.0, &reasked.item, &options, 1, None).unwrap();
+        let shown = asked_card(&project);
+        let (root, id, when) = (&project.0, &shown.item, Some(ASKED_AT));
+        done(root, id, "", when).unwrap();
+        reopen(root, id, "example", when).unwrap();
+        let now = mark_asked(root, id, &shown.options, 1, when).unwrap();
+        assert_eq!(
+            (&now.title, &now.options, now.recommendation),
+            (&shown.title, &shown.options, shown.recommendation)
+        );
+        assert_eq!(read_items(root, false)[0], now);
 
         let before = log_text(&project);
-        for shown in [retitled, reasked] {
-            let error = answer(&project.0, &shown, "1", None).unwrap_err();
-            assert!(
-                matches!(error, BacklogError::QuestionChanged { .. }),
-                "{error}"
-            );
-        }
+        let error = answer(root, &shown, 1, None).unwrap_err();
+        assert!(
+            matches!(error, BacklogError::QuestionChanged { .. }),
+            "{error}"
+        );
+        let error = answer(root, &now, 1, None).unwrap_err();
+        assert!(matches!(error, BacklogError::NotForPage { .. }), "{error}");
         assert_eq!(log_text(&project), before);
     }
 
-    /// The same words on a card that was closed in between are a new question.
+    /// Each change is stamped with the second the card already had and keeps
+    /// the mark, so only the field itself can give it away. The last two are
+    /// a sensitive word and a note that came after the card was shown.
     #[test]
-    fn an_answer_to_a_card_closed_reopened_and_asked_again_identically_is_refused() {
-        let same_second = datetime!(2026-12-29 10:00:00 UTC);
-        for again in [same_second, datetime!(2026-12-29 11:00:00 UTC)] {
-            let project = TempProject::new();
-            let options = vec!["ship it".to_string(), "hold it".to_string()];
-            let shown = ask(
-                &project.0,
-                "Ship the release?",
-                &options,
-                1,
-                "example",
-                "",
-                None,
-                None,
-                "P1",
-                Some(same_second),
-            )
-            .unwrap();
-            done(&project.0, &shown.item, "", Some(again)).unwrap();
-            reopen(&project.0, &shown.item, "example", Some(again)).unwrap();
-            let now = mark_asked(&project.0, &shown.item, &options, 1, Some(again)).unwrap();
-            assert_eq!(
-                (&now.title, &now.options, now.recommendation),
-                (&shown.title, &shown.options, shown.recommendation)
-            );
-
-            let before = log_text(&project);
-            let error = answer(&project.0, &shown, "1", None).unwrap_err();
-            assert!(
-                matches!(error, BacklogError::QuestionChanged { .. }),
-                "{again}: {error}"
-            );
-            assert_eq!(log_text(&project), before);
-
-            // Read again, the new question can be answered.
-            answer(&project.0, &now, "1", None).unwrap();
-        }
-    }
-
-    /// Each change is stamped with the second the card already had, so only
-    /// the field itself can give it away.
-    #[test]
-    fn a_change_to_any_displayed_field_refuses_the_answer() {
-        let title = json_encode_str("Drop the release?");
-        let why = json_encode_str("the deadline moved");
-        let swapped = json_encode_str_list(&["hold it".to_string(), "ship it".to_string()]);
-        let same = json_encode_str_list(&["ship it".to_string(), "hold it".to_string()]);
-        let changes: [&[(&str, &str)]; 5] = [
-            &[("title", &title)],
-            &[("why", &why)],
-            &[("priority", "P3")],
-            &[("options", &swapped), ("recommendation", "1")],
-            &[("options", &same), ("recommendation", "2")],
+    fn any_change_since_the_card_was_shown_refuses_the_answer() {
+        let text = json_encode_str;
+        let list = |options: [&str; 2]| json_encode_str_list(&options.map(str::to_string));
+        let (title, why) = (text("Which colour?"), text("the list is short"));
+        let (same, swapped) = (
+            list(["two columns", "one column"]),
+            list(["one column", "two columns"]),
+        );
+        let (deleting, note) = (text("Delete the list?"), text("option 1 changed"));
+        let changes: [(&str, &[(&str, &str)]); 7] = [
+            ("backlog", &[("title", &title), ("ordinary", "true")]),
+            ("backlog", &[("why", &why), ("ordinary", "true")]),
+            ("backlog", &[("priority", "P3")]),
+            (
+                "backlog",
+                &[
+                    ("options", &swapped),
+                    ("recommendation", "1"),
+                    ("ordinary", "true"),
+                ],
+            ),
+            (
+                "backlog",
+                &[
+                    ("options", &same),
+                    ("recommendation", "2"),
+                    ("ordinary", "true"),
+                ],
+            ),
+            ("backlog", &[("title", &deleting), ("ordinary", "true")]),
+            ("annotation", &[("note", &note), ("by", "example")]),
         ];
-        for change in changes {
+        for (event, change) in changes {
             let project = TempProject::new();
             let shown = asked_card(&project);
             let mut fields = vec![("item", shown.item.as_str())];
             fields.extend(change);
             project
                 .log()
-                .append_versioned(&shown.updated_at, "backlog", &fields)
+                .append_versioned(&shown.updated_at, event, &fields)
                 .unwrap();
-            assert_eq!(
-                read_items(&project.0, false)[0].updated_at,
-                shown.updated_at
-            );
+            let now = read_items(&project.0, false).remove(0);
+            assert_eq!(now.updated_at, shown.updated_at);
+            assert!(now.ordinary, "{change:?}");
 
             let before = log_text(&project);
-            let error = answer(&project.0, &shown, "1", None).unwrap_err();
+            let error = answer(&project.0, &shown, 1, None).unwrap_err();
             assert!(
                 matches!(error, BacklogError::QuestionChanged { .. }),
                 "{change:?}: {error}"
@@ -3439,76 +3633,20 @@ mod tests {
         }
     }
 
-    /// Stamped with the second the card already had, so only the note itself
-    /// can give it away.
-    #[test]
-    fn a_note_added_since_the_card_was_shown_refuses_the_answer() {
-        let when = datetime!(2026-12-29 10:00:00 UTC);
-        let project = TempProject::new();
-        let shown = ask(
-            &project.0,
-            "Ship the release?",
-            &["ship it".to_string(), "hold it".to_string()],
-            1,
-            "example",
-            "",
-            None,
-            None,
-            "P1",
-            Some(when),
-        )
-        .unwrap();
-        append_annotation_if_absent(
-            &project.0,
-            &shown.item,
-            "example",
-            "option 1 now also drops the old API",
-            Some(when),
-        )
-        .unwrap();
-        let now = read_items(&project.0, false).remove(0);
-        assert_eq!(now.updated_at, shown.updated_at);
-
-        let before = log_text(&project);
-        let error = answer(&project.0, &shown, "1", None).unwrap_err();
-        assert!(
-            matches!(error, BacklogError::QuestionChanged { .. }),
-            "{error}"
-        );
-        assert_eq!(log_text(&project), before);
-
-        // Shown with the note, the card can be answered.
-        answer(&project.0, &now, "1", None).unwrap();
-    }
-
-    #[test]
-    fn an_answer_the_redactor_would_alter_is_refused_not_altered() {
-        let project = TempProject::new();
-        let shown = asked_card(&project);
-        let before = log_text(&project);
-        let error = answer(&project.0, &shown, "use password=topsecretvalue", None).unwrap_err();
-        assert!(
-            matches!(error, BacklogError::AnswerHoldsSecret { .. }),
-            "{error}"
-        );
-        assert!(!error.to_string().contains("topsecretvalue"), "{error}");
-        assert_eq!(log_text(&project), before);
-    }
-
     #[test]
     fn of_many_racing_answers_exactly_one_is_recorded() {
         let project = TempProject::new();
         let shown = asked_card(&project);
         let start = std::sync::Barrier::new(8);
-        let won: Vec<String> = std::thread::scope(|scope| {
+        let won: Vec<usize> = std::thread::scope(|scope| {
             let racers: Vec<_> = (0..8)
                 .map(|n| {
                     let (root, shown, start) = (&project.0, &shown, &start);
                     scope.spawn(move || {
-                        let text = format!("answer {n}");
+                        let option = n % 2 + 1;
                         start.wait();
-                        match answer(root, shown, &text, None) {
-                            Ok(_) => Some(text),
+                        match answer(root, shown, option, None) {
+                            Ok(_) => Some(option),
                             Err(BacklogError::AlreadyAnswered { .. }) => None,
                             Err(error) => panic!("{error}"),
                         }
@@ -3523,6 +3661,188 @@ mod tests {
         assert_eq!(won.len(), 1, "{won:?}");
         let items = read_items(&project.0, false);
         assert_eq!(items[0].annotations.len(), 1);
-        assert_eq!(items[0].annotations[0].note, won[0]);
+        assert_eq!(items[0].annotations[0].note, won[0].to_string());
+    }
+
+    #[test]
+    fn a_question_is_ordinary_only_when_its_asker_says_so() {
+        let project = TempProject::new();
+        let marked = ask_layout(&project, true, ASKED_AT);
+        let unmarked = ask_layout(&project, false, ASKED_AT);
+        let items = read_items(&project.0, false);
+        assert_eq!((&items[0], &items[1]), (&marked, &unmarked));
+        assert_eq!((marked.ordinary, unmarked.ordinary), (true, false));
+        // A card without the mark is written as it always was.
+        let log = log_text(&project);
+        let lines: Vec<&str> = log.lines().collect();
+        assert!(lines[0].contains("\tordinary=true\t"), "{log}");
+        assert!(!lines[1].contains("ordinary"), "{log}");
+
+        assert_eq!(not_for_page(&marked), None);
+        assert_eq!(not_for_page(&unmarked), Some(NotForPage::NotOrdinary));
+        let error = answer(&project.0, &unmarked, 1, None).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                BacklogError::NotForPage {
+                    reason: NotForPage::NotOrdinary,
+                    ..
+                }
+            ),
+            "{error}"
+        );
+        assert_eq!(log_text(&project), log);
+    }
+
+    #[test]
+    fn a_change_to_the_question_the_why_or_the_options_clears_the_mark() {
+        let project = TempProject::new();
+        let root = &project.0;
+        let read = |id: &str| {
+            let items = read_items(root, false);
+            items.into_iter().find(|item| item.item == id).unwrap()
+        };
+        let retitled = asked_card(&project).item;
+        let outcome = retitle(root, &retitled, "Which one?", "example", None).unwrap();
+        assert!(!outcome.item.ordinary);
+        assert!(!read(&retitled).ordinary);
+
+        // As any version writes them, or with a value nobody writes.
+        let text = json_encode_str("other words");
+        let options = json_encode_str_list(&page_options());
+        for change in [("title", &text), ("why", &text), ("options", &options)] {
+            for mark in [None, Some("yes"), Some("")] {
+                let id = asked_card(&project).item;
+                let mut fields = vec![("item", id.as_str()), (change.0, change.1.as_str())];
+                fields.extend(mark.map(|value| ("ordinary", value)));
+                let log = project.log();
+                log.append_versioned("2026-12-29T11:00:00+00:00", "backlog", &fields)
+                    .unwrap();
+                assert!(!read(&id).ordinary, "{change:?} {mark:?}");
+            }
+        }
+
+        // Anything else leaves it, and cannot set it.
+        let kept = asked_card(&project).item;
+        reprioritize(root, &kept, "P3", None).unwrap();
+        append_annotation_if_absent(root, &kept, "example", "a note", None).unwrap();
+        assert!(read(&kept).ordinary);
+        let plain = ask_layout(&project, false, ASKED_AT).item;
+        let fields = [("item", plain.as_str()), ("ordinary", "true")];
+        let log = project.log();
+        log.append_versioned("2026-12-29T11:00:00+00:00", "backlog", &fields)
+            .unwrap();
+        assert!(!read(&plain).ordinary);
+    }
+
+    #[test]
+    fn a_sensitive_word_keeps_a_marked_question_off_the_page_wherever_it_stands() {
+        type Change = fn(&mut BacklogItem);
+        let project = TempProject::new();
+        let card = asked_card(&project);
+        let changes: [(&str, Change); 4] = [
+            ("delete", |card| card.title = "Delete it?".into()),
+            ("spend", |card| card.why = "we may spend more".into()),
+            ("force", |card| card.options[0] = "git --FORCE".into()),
+            ("production", |card| {
+                card.options[1] = "only (Production)".into()
+            }),
+        ];
+        for (word, change) in changes {
+            let mut card = card.clone();
+            change(&mut card);
+            assert_eq!(not_for_page(&card), Some(NotForPage::Word(word)));
+        }
+
+        // The write refuses it as well, whatever the caller checked.
+        let options = ["two columns".to_string(), "Release it".to_string()];
+        let asked = ask(
+            &project.0,
+            "Which layout?",
+            &options,
+            1,
+            true,
+            "example",
+            "",
+            None,
+            None,
+            "P1",
+            None,
+        )
+        .unwrap();
+        let before = log_text(&project);
+        let error = answer(&project.0, &asked, 1, None).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("mentions \u{201c}release\u{201d}"),
+            "{error}"
+        );
+        assert_eq!(log_text(&project), before);
+    }
+
+    #[test]
+    fn the_documented_sensitive_words_are_the_ones_that_count() {
+        let page = include_str!("../../../docs/configuration.md");
+        let (_, list) = page.split_once("<!-- sensitive-words:start -->").unwrap();
+        let (list, _) = list.split_once("<!-- sensitive-words:end -->").unwrap();
+        let documented: Vec<&str> = list
+            .split("\n- ")
+            .filter_map(|group| group.split_once(':'))
+            .flat_map(|(_, words)| words.split([',', '.']))
+            .map(str::trim)
+            .filter(|word| !word.is_empty())
+            .collect();
+        assert_eq!(documented, SENSITIVE_WORDS);
+    }
+
+    #[test]
+    fn sensitive_words_are_whole_words_in_any_case() {
+        for known in SENSITIVE_WORDS {
+            assert_eq!(*known, known.to_lowercase());
+            assert!(known.chars().all(char::is_alphanumeric), "{known}");
+            for text in [
+                known.to_uppercase(),
+                format!("so, {known}!"),
+                format!("a_{known}_b"),
+                format!("pre-{known}"),
+                format!("\u{ab}{known}\u{bb}"),
+            ] {
+                assert_eq!(sensitive_word(&text), Some(*known), "{text}");
+            }
+            // Part of a longer word is another word.
+            assert_eq!(sensitive_word(&format!("zz{known}")), None, "{known}");
+        }
+        assert_eq!(sensitive_word("Which layout is easier to read?"), None);
+        assert_eq!(sensitive_word(""), None);
+        // One of each kind the list promises.
+        for word in [
+            "delete",
+            "spend",
+            "credentials",
+            "production",
+            "release",
+            "publish",
+            "force",
+            "irreversible",
+        ] {
+            assert!(SENSITIVE_WORDS.contains(&word), "{word}");
+        }
+    }
+
+    #[test]
+    fn a_question_for_the_page_has_two_to_twenty_options() {
+        let project = TempProject::new();
+        let mut card = asked_card(&project);
+        for (count, reason) in [
+            (0, Some(NotForPage::OptionCount)),
+            (1, Some(NotForPage::OptionCount)),
+            (2, None),
+            (20, None),
+            (21, Some(NotForPage::OptionCount)),
+        ] {
+            card.options = vec!["fine".to_string(); count];
+            assert_eq!(not_for_page(&card), reason, "{count}");
+        }
     }
 }

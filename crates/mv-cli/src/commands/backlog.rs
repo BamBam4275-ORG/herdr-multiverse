@@ -214,6 +214,9 @@ fn render_item(item: &BacklogItem) -> String {
     if !item.task_id.is_empty() {
         text.push_str(&render_indented("task", &item.task_id));
     }
+    if item.ordinary {
+        text.push_str(&render_indented("ordinary", "every option can be undone"));
+    }
     text.push_str(&render_indented("created", &item.created_at));
     text.push_str(&render_indented("updated", &item.updated_at));
     if item.annotations.is_empty() {
@@ -221,10 +224,15 @@ fn render_item(item: &BacklogItem) -> String {
     } else {
         text.push_str(&format!("  annotations ({}):\n", item.annotations.len()));
         for annotation in &item.annotations {
+            let by = if annotation.by == backlog::LOCAL_PAGE {
+                "answered on the local page"
+            } else {
+                annotation.by.as_str()
+            };
             text.push_str(&format!(
                 "    [{}] {}: {}\n",
                 mv_board::layout::sanitize_title(&annotation.when),
-                mv_board::layout::sanitize_title(&annotation.by),
+                mv_board::layout::sanitize_title(by),
                 mv_board::layout::sanitize_title(&annotation.note)
             ));
         }
@@ -387,18 +395,12 @@ fn fit_backlog_list_line(line: &str, width: usize) -> String {
 }
 
 /// `cli.py`'s `_backlog_list_state`: the `[asked]`/`[answered]`/`[done]`
-/// marker, derived from `has_human_annotation` the same way the board uses
+/// marker, derived from [`backlog::answered`] the same way the board uses
 /// it for its own BACKLOG/BLOCKED split.
 fn backlog_list_state(item: &BacklogItem) -> String {
     match item.state.as_str() {
         "open" => String::new(),
-        "asked" => {
-            if backlog::has_human_annotation(item) {
-                " [answered]".to_string()
-            } else {
-                " [asked]".to_string()
-            }
-        }
+        "asked" => format!(" [{}]", backlog::answered(item).unwrap_or("asked")),
         other => format!(" [{other}]"),
     }
 }
@@ -756,6 +758,7 @@ fn ask(args: &ArgMatches) -> Result<(), Failure> {
         question,
         &options,
         recommendation,
+        args.get_flag("ordinary"),
         &by,
         why,
         source,
@@ -783,11 +786,10 @@ fn mark_asked(args: &ArgMatches) -> Result<(), Failure> {
     Ok(())
 }
 
-/// `answer`'s target is a human's reply to a backlog `ask`, recorded the
-/// way `has_human_annotation` recognizes one (`by == "human"`): an
-/// annotation under that fixed `by`, not the calling project's own name.
-/// `mv_state::backlog::answer` is the stricter write behind
-/// `pickers --answer`; this one still takes a second, different note.
+/// `answer`'s target is a human's reply to a backlog `ask`, recorded as an
+/// annotation under the fixed `by` [`backlog::HUMAN`], not the calling
+/// project's own name. `mv_state::backlog::answer` is the stricter write
+/// behind the local page; this one still takes a second, different note.
 fn answer(args: &ArgMatches) -> Result<(), Failure> {
     let token = args.get_one::<String>("item").expect("required");
     let note = args.get_one::<String>("note").expect("required");
@@ -799,8 +801,9 @@ fn answer(args: &ArgMatches) -> Result<(), Failure> {
             item.item, item.state
         )));
     }
-    let recorded = backlog::append_annotation_if_absent(&root, &item.item, "human", note, None)
-        .map_err(fail)?;
+    let recorded =
+        backlog::append_annotation_if_absent(&root, &item.item, backlog::HUMAN, note, None)
+            .map_err(fail)?;
     if recorded {
         println!("recorded the answer on {}.", item.item);
     } else {
@@ -1041,6 +1044,38 @@ mod tests {
             !text.contains("role:") && !text.contains("source:"),
             "show must not print role:/source: lines (Python's show predates both fields): {text}"
         );
+    }
+
+    #[test]
+    fn an_answer_from_the_local_page_is_shown_as_one_and_never_as_the_humans() {
+        let root = temp_dir("local-page");
+        let options = ["two columns".to_string(), "one column".to_string()];
+        let ask = |ordinary| {
+            backlog::ask(
+                &root,
+                "Which layout?",
+                &options,
+                1,
+                ordinary,
+                "sandbox",
+                "",
+                None,
+                None,
+                "P2",
+                None,
+            )
+            .unwrap()
+        };
+        let item = ask(true);
+        assert_eq!(backlog_list_state(&item), " [asked]");
+        assert!(render_item(&item).contains("\n  ordinary: every option can be undone\n"));
+        assert!(!render_item(&ask(false)).contains("ordinary"));
+
+        let item = backlog::answer(&root, &item, 2, None).unwrap();
+        assert_eq!(backlog_list_state(&item), " [answered on the local page]");
+        let text = render_item(&item);
+        assert!(text.contains("] answered on the local page: 2\n"), "{text}");
+        assert!(!text.contains("human"), "{text}");
     }
 
     #[test]
