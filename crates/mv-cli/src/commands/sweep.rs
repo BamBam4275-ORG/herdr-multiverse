@@ -61,7 +61,7 @@
 //! [`mv_state::notify_episodes::report_and_alert_picker_episode`]'s own
 //! hub activity post ([`post_picker_activity`], `mv_state::activity::
 //! send_message`) and ntfy push ([`push_picker_ntfy`], reusing
-//! `commands::notify`'s own `push_with_token` / `resolve_topic` /
+//! `commands::notify`'s own `deliver_recorded` / `resolve_topic` /
 //! `resolve_token`), gated on the
 //! operator-idle presence check (`cli.py:11093-11108`, one-minute
 //! threshold — [`PICKER_OPERATOR_IDLE_AFTER_SECONDS`], reusing
@@ -982,11 +982,16 @@ fn push_picker_ntfy(config: &Config, project_name: &str, key: &str, body: &str) 
         &state_dir,
         &record,
         mv_state::notify::Priority::Normal,
-        &mut |record| match token.as_deref() {
-            Some(token) => {
-                super::notify::push_with_token(topic.as_deref(), Some(token), record, "high", &[])
-            }
-            None => super::notify::push(topic.as_deref(), record, "high", &[]),
+        &mut |record| {
+            let delivery = super::notify::deliver_recorded(
+                &state_dir,
+                topic.as_deref(),
+                token.as_deref(),
+                record,
+                "high",
+                &[],
+            );
+            matches!(delivery, super::notify::Delivery::Accepted(_))
         },
     )
     .is_ok_and(|result| !matches!(result.outcome, mv_state::notify::Outcome::Suppressed))
@@ -2329,13 +2334,15 @@ fn push_quota_notify(config: &Config, key: &str, title: &str, body: &str, urgent
             mv_state::notify::Priority::Normal
         },
         &mut |record| {
-            super::notify::push_with_token(
+            let delivery = super::notify::deliver_recorded(
+                &state_dir,
                 topic.as_deref(),
                 token.as_deref(),
                 record,
                 priority,
                 &[],
-            )
+            );
+            matches!(delivery, super::notify::Delivery::Accepted(_))
         },
     );
 }
@@ -3756,6 +3763,12 @@ fn run_with(
         }
     }
     if tick && !dry_run && !read_only {
+        // Card `20261229-b-d0ff99`: nothing else empties the alert queue by
+        // itself. After the pass, so this tick's own alerts have first call
+        // on the hourly cap. A halt stops work, not alerts.
+        for line in super::notify::replay_on_tick(&config.source_path, &state_dir) {
+            println!("{line}");
+        }
         super::status::write_tick(&config, &state_dir)?;
     }
     if quota.store_error || !admission_store_errors.is_empty() {

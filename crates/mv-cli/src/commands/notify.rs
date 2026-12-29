@@ -3,13 +3,25 @@
 //! (Python `cmd_notify`). Missing `--project`/`--title`/`--message` without
 //! `--flush` is a usage error and exits 2. Missing topic configuration
 //! never starts a subprocess or network request.
+//!
+//! Card `20261229-b-d0ff99`: "sent" means the server answered 2xx with a
+//! message id, which is printed and kept in the state folder's send log
+//! ([`notify::SEND_LOG_FILENAME`]). A 2xx without a readable id is not queued
+//! again, since it would arrive twice. Every failure is named
+//! ([`PushFailure`]). `sweep --tick` empties the queue a few alerts at a time
+//! ([`replay_on_tick`]), and `--check` asks the server what it holds.
 
+use std::fmt;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use clap::ArgMatches;
-use mv_state::notify::{self, Outcome, Priority, QueuedNotification, SendResult};
+use mv_state::notify::{
+    self, NotifyError, Outcome, Priority, Push, QueuedNotification, SendResult,
+};
+use serde_json::Value;
+use time::OffsetDateTime;
 
 use super::doctor::{resolve_config_path, state_dir_from_config};
 use crate::exit::{Failure, UNKNOWN};
@@ -37,12 +49,270 @@ fn ntfy_url_from(raw: Option<&str>) -> String {
     base.trim_end_matches('/').to_string()
 }
 
-/// Curl configuration goes over stdin so message/topic data is absent from
-/// the process argv. This adapter owns I/O; rate/dedup/outbox rules live in
-/// state. `pub(super)` (card `20261103-b-15d3ca`): `commands::sweep`'s own
-/// picker alert reuses this exact push rather than a second curl
-/// invocation of its own — via [`push`], which carries no token (that lane
-/// does not own wiring an authenticated push through `sweep.rs`).
+/// ntfy's own error code for "daily message quota reached". Every other 429
+/// is a shorter-lived limit.
+const NTFY_DAILY_QUOTA_CODE: u64 = 42908;
+
+/// Most queued alerts one `sweep --tick` pushes, the summary of old ones
+/// included.
+const TICK_REPLAY_MAX: usize = 5;
+
+/// Why a request to the ntfy server came to nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PushFailure {
+    /// No topic configured; nothing was attempted.
+    NoTopic,
+    /// `curl` could not be found on `PATH`.
+    CurlMissing,
+    /// 429, and the server says the day's messages are used up.
+    DailyLimit,
+    /// Any other 429.
+    RateLimit,
+    /// 401 or 403.
+    Refused(u16),
+    /// 5xx.
+    Server(u16),
+    /// Any other answer that is not 2xx, e.g. a request ntfy cannot read.
+    Status(u16),
+    Timeout,
+    /// The server's name did not resolve or nothing accepted the connection.
+    NoNetwork,
+    /// `curl` failed some other way before an answer, with its exit code.
+    Curl(Option<i32>),
+}
+
+impl PushFailure {
+    /// Whether the next queued alert would meet the same failure. Only an
+    /// answer about this one message is worth trying the next one after. A
+    /// missing topic costs nothing to repeat.
+    fn stops_replay(self) -> bool {
+        !matches!(self, Self::NoTopic | Self::Status(_))
+    }
+}
+
+impl fmt::Display for PushFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            // Python's one line for every failure, still pinned by the
+            // conformance scenarios for this case.
+            Self::NoTopic => write!(f, "ntfy unreachable"),
+            Self::CurlMissing => write!(f, "curl was not found on PATH"),
+            Self::DailyLimit => write!(f, "ntfy daily message limit reached (HTTP 429)"),
+            Self::RateLimit => write!(f, "ntfy rate limit reached (HTTP 429)"),
+            Self::Refused(status) => write!(f, "ntfy refused the request (HTTP {status})"),
+            Self::Server(status) => write!(f, "ntfy server error (HTTP {status})"),
+            Self::Status(status) => write!(f, "ntfy did not accept the request (HTTP {status})"),
+            Self::Timeout => write!(f, "ntfy timed out"),
+            Self::NoNetwork => write!(f, "no network connection to ntfy"),
+            Self::Curl(Some(code)) => write!(f, "curl failed (exit {code})"),
+            Self::Curl(None) => write!(f, "curl failed"),
+        }
+    }
+}
+
+/// The server's proof that it took a message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Receipt {
+    /// `None` when the reply had no readable id.
+    id: Option<String>,
+    /// The server's own time for the message, else when the reply was read.
+    time: String,
+    status: u16,
+}
+
+impl Receipt {
+    fn from_reply(reply: &Reply) -> Self {
+        let body: Value = serde_json::from_slice(&reply.body).unwrap_or_default();
+        Self {
+            id: body["id"]
+                .as_str()
+                .filter(|id| is_message_id(id))
+                .map(str::to_string),
+            time: body["time"]
+                .as_i64()
+                .and_then(stamp)
+                .unwrap_or_else(mv_core::time::now_stamp),
+            status: reply.status,
+        }
+    }
+}
+
+impl fmt::Display for Receipt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.id {
+            Some(id) => write!(f, "sent id={id}")?,
+            None => write!(f, "accepted, no id")?,
+        }
+        write!(f, " time={} status={}", self.time, self.status)
+    }
+}
+
+/// ntfy ids are short and alphanumeric. Anything else is not one, and must
+/// not reach a terminal or the send log.
+fn is_message_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn stamp(unix_seconds: i64) -> Option<String> {
+    OffsetDateTime::from_unix_timestamp(unix_seconds)
+        .ok()
+        .map(mv_core::time::format_seconds_utc)
+}
+
+/// What one push came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Delivery {
+    /// The server answered 2xx, with or without a readable id.
+    Accepted(Receipt),
+    Failed(PushFailure),
+}
+
+/// Push `record` once. Curl configuration goes over stdin so message/topic
+/// data is absent from the process argv. This adapter owns I/O;
+/// rate/dedup/outbox rules live in state.
+fn deliver(
+    topic: Option<&str>,
+    token: Option<&str>,
+    record: &QueuedNotification,
+    priority: &str,
+    tags: &[String],
+) -> Delivery {
+    let Some(topic) = topic else {
+        return Delivery::Failed(PushFailure::NoTopic);
+    };
+    match curl(&curl_config(
+        &ntfy_url(),
+        topic,
+        token,
+        record,
+        priority,
+        tags,
+    )) {
+        Ok(reply) => Delivery::Accepted(Receipt::from_reply(&reply)),
+        Err(failure) => Delivery::Failed(failure),
+    }
+}
+
+/// [`deliver`], keeping an accepted push in `state_dir`'s send log. A log
+/// that cannot be written is only a warning: the alert itself went out.
+pub(crate) fn deliver_recorded(
+    state_dir: &Path,
+    topic: Option<&str>,
+    token: Option<&str>,
+    record: &QueuedNotification,
+    priority: &str,
+    tags: &[String],
+) -> Delivery {
+    let delivery = deliver(topic, token, record, priority, tags);
+    if let Delivery::Accepted(receipt) = &delivery {
+        let kept = notify::record_sent(
+            state_dir,
+            record,
+            receipt.id.as_deref(),
+            &receipt.time,
+            receipt.status,
+        );
+        if let Err(error) = kept {
+            eprintln!(
+                "notify: could not add this send to {}: {error}",
+                notify::SEND_LOG_FILENAME
+            );
+        }
+    }
+    delivery
+}
+
+/// An HTTP answer with a 2xx status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Reply {
+    status: u16,
+    body: Vec<u8>,
+    /// Whether `curl` read the body to its end.
+    complete: bool,
+}
+
+/// Run one `curl` request described by `config`, a `curl -K -` text.
+fn curl(config: &str) -> Result<Reply, PushFailure> {
+    let mut child = match Command::new("curl")
+        .args([
+            "--silent",
+            "--max-time",
+            "10",
+            // `read_reply` takes the status from the last line.
+            "--write-out",
+            "\\n%{http_code}",
+            "-K",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(PushFailure::CurlMissing);
+        }
+        Err(_) => return Err(PushFailure::Curl(None)),
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        // A `curl` that stopped reading says why through its exit code.
+        let _ = stdin.write_all(config.as_bytes());
+    }
+    match child.wait_with_output() {
+        Ok(output) => read_reply(output.status.code(), &output.stdout),
+        Err(_) => Err(PushFailure::Curl(None)),
+    }
+}
+
+/// Split `curl`'s output into the body and the status line after it, and name
+/// the failure if the answer was not 2xx. The status decides before the exit
+/// code does: a 2xx whose body was cut short was still accepted.
+fn read_reply(exit: Option<i32>, stdout: &[u8]) -> Result<Reply, PushFailure> {
+    let stdout = stdout.trim_ascii_end();
+    let (body, status) = match stdout.iter().rposition(|byte| *byte == b'\n') {
+        Some(at) => (&stdout[..at], &stdout[at + 1..]),
+        None => (&stdout[..0], stdout),
+    };
+    let status = std::str::from_utf8(status)
+        .ok()
+        .and_then(|status| status.trim().parse::<u16>().ok())
+        .unwrap_or(0);
+    if (200..300).contains(&status) {
+        return Ok(Reply {
+            status,
+            body: body.to_vec(),
+            complete: exit == Some(0),
+        });
+    }
+    Err(match status {
+        429 => {
+            let error: Value = serde_json::from_slice(body).unwrap_or_default();
+            if error["code"].as_u64() == Some(NTFY_DAILY_QUOTA_CODE) {
+                PushFailure::DailyLimit
+            } else {
+                PushFailure::RateLimit
+            }
+        }
+        401 | 403 => PushFailure::Refused(status),
+        500..=599 => PushFailure::Server(status),
+        100.. => PushFailure::Status(status),
+        // `curl` prints 000 when no answer came.
+        _ => match exit {
+            Some(28) => PushFailure::Timeout,
+            // Could not resolve the proxy, resolve the host, or connect.
+            Some(5..=7) => PushFailure::NoNetwork,
+            exit => PushFailure::Curl(exit),
+        },
+    })
+}
+
+/// [`push_with_token`] without a token. No send log is kept, since the caller
+/// names no state folder: prefer [`deliver_recorded`].
+#[allow(dead_code)] // Signature kept for callers in other modules.
 pub(crate) fn push(
     topic: Option<&str>,
     record: &QueuedNotification,
@@ -56,8 +326,7 @@ pub(crate) fn push(
 /// the failure precisely (card `20261115-b-51cb75`: `activity send --ask`
 /// must tell the operator the notify hook itself was missing, not just that
 /// nothing happened). [`push_with_token`] keeps its existing bool-only
-/// contract for its own callers (`commands::sweep`) by collapsing this down
-/// to `Sent`/not.
+/// contract by collapsing this down to `Sent`/not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PushOutcome {
     /// No topic configured; nothing was attempted.
@@ -66,6 +335,7 @@ pub(crate) enum PushOutcome {
     HookMissing,
     /// The hook ran but did not report success (network, auth, ...).
     Failed,
+    /// The server answered 2xx, with or without a readable message id.
     Sent,
 }
 
@@ -75,6 +345,7 @@ pub(crate) enum PushOutcome {
 /// applied again here even though [`notify::send`] already bounded the
 /// record, since a delivered send's body can grow past the limit again once
 /// the suppressed-streak suffix is appended.
+#[allow(dead_code)] // Signature kept for callers in other modules.
 pub(crate) fn push_with_token(
     topic: Option<&str>,
     token: Option<&str>,
@@ -96,43 +367,15 @@ pub(crate) fn push_with_token_detailed(
     priority: &str,
     tags: &[String],
 ) -> PushOutcome {
-    let Some(topic) = topic else {
-        return PushOutcome::NoTopic;
-    };
-    let config = curl_config(&ntfy_url(), topic, token, record, priority, tags);
-    let mut child = match Command::new("curl")
-        .args([
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--max-time",
-            "10",
-            "-K",
-            "-",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return PushOutcome::HookMissing;
-        }
-        Err(_) => return PushOutcome::Failed,
-    };
-    let wrote = child
-        .stdin
-        .take()
-        .is_some_and(|mut stdin| stdin.write_all(config.as_bytes()).is_ok());
-    if wrote && child.wait().is_ok_and(|status| status.success()) {
-        PushOutcome::Sent
-    } else {
-        PushOutcome::Failed
+    match deliver(topic, token, record, priority, tags) {
+        Delivery::Accepted(_) => PushOutcome::Sent,
+        Delivery::Failed(PushFailure::NoTopic) => PushOutcome::NoTopic,
+        Delivery::Failed(PushFailure::CurlMissing) => PushOutcome::HookMissing,
+        Delivery::Failed(_) => PushOutcome::Failed,
     }
 }
 
-/// The `curl -K -` config text itself, pulled out of [`push_with_token`] so
+/// The `curl -K -` config text itself, pulled out of [`deliver`] so
 /// it can be checked without spawning a real `curl` or reaching any
 /// network — this crate never sends a real ntfy push from a test.
 fn curl_config(
@@ -197,16 +440,107 @@ pub(crate) fn resolve_token(config_path: &Path) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-fn outcome(result: SendResult) -> &'static str {
+/// The words for one settled send. Names on stderr why a push that failed is
+/// queued.
+fn outcome(result: SendResult, delivery: Option<&Delivery>) -> String {
     if result.unreachable {
-        eprintln!("notify: ntfy unreachable, queued to outbox");
+        if let Some(Delivery::Failed(failure)) = delivery {
+            eprintln!("notify: {failure}, queued to outbox");
+        }
     }
-    match result.outcome {
-        Outcome::Sent => "sent",
-        Outcome::Suppressed => "suppressed",
-        Outcome::Queued => "queued",
-        Outcome::Stale => "stale",
+    match (result.outcome, delivery) {
+        (Outcome::Sent, Some(Delivery::Accepted(receipt))) => receipt.to_string(),
+        (Outcome::Sent, _) => "sent".to_string(),
+        (Outcome::Suppressed, _) => "suppressed".to_string(),
+        (Outcome::Queued, _) => "queued".to_string(),
+        (Outcome::Stale, _) => "stale".to_string(),
     }
+}
+
+/// One settled record of a replay, with what its own push came to (`None`
+/// when nothing was pushed for it).
+type Replayed = (QueuedNotification, SendResult, Option<Delivery>);
+
+/// Replay the queue through `transport`, at most `max_attempts` pushes and
+/// none after a failure the next alert would meet too.
+fn replay(
+    state_dir: &Path,
+    max_attempts: usize,
+    transport: &mut impl FnMut(&QueuedNotification) -> Delivery,
+) -> Result<Vec<Replayed>, NotifyError> {
+    let mut deliveries = Vec::new();
+    let results = notify::flush_bounded(
+        state_dir,
+        max_attempts,
+        &mut |record: &QueuedNotification| {
+            let delivery = transport(record);
+            let pushed = match &delivery {
+                Delivery::Accepted(_) => Push::Delivered,
+                Delivery::Failed(failure) if failure.stops_replay() => Push::Stopped,
+                Delivery::Failed(_) => Push::Failed,
+            };
+            deliveries.push(delivery);
+            pushed
+        },
+    )?;
+    // Results come back in push order, with the records nothing was pushed
+    // for in between.
+    let mut deliveries = deliveries.into_iter();
+    Ok(results
+        .into_iter()
+        .map(|(record, result)| {
+            let pushed = result.outcome == Outcome::Sent || result.unreachable;
+            let delivery = if pushed { deliveries.next() } else { None };
+            (record, result, delivery)
+        })
+        .collect())
+}
+
+/// `sweep --tick`'s own flush: push at most [`TICK_REPLAY_MAX`] queued alerts
+/// and return the lines to print. Nothing is touched, and nothing printed,
+/// when no topic is configured or the queue is empty.
+pub(crate) fn replay_on_tick(config_path: &Path, state_dir: &Path) -> Vec<String> {
+    let topic = resolve_topic(config_path);
+    if topic.is_none() || !notify::replay_pending(state_dir) {
+        return Vec::new();
+    }
+    let token = resolve_token(config_path);
+    replay_lines(state_dir, &mut |record: &QueuedNotification| {
+        deliver_recorded(
+            state_dir,
+            topic.as_deref(),
+            token.as_deref(),
+            record,
+            &record.priority,
+            &record.tags,
+        )
+    })
+}
+
+fn replay_lines(
+    state_dir: &Path,
+    transport: &mut impl FnMut(&QueuedNotification) -> Delivery,
+) -> Vec<String> {
+    let replayed = match replay(state_dir, TICK_REPLAY_MAX, transport) {
+        Ok(replayed) => replayed,
+        Err(error) => return vec![format!("notify queue: not replayed: {error}")],
+    };
+    let mut lines = Vec::new();
+    for (record, result, delivery) in &replayed {
+        let words = match (result.outcome, delivery) {
+            (Outcome::Queued, Some(Delivery::Failed(failure))) => format!("queued ({failure})"),
+            // Not tried this time: counted below.
+            (Outcome::Queued, _) => continue,
+            (_, delivery) => outcome(*result, delivery.as_ref()),
+        };
+        lines.push(format!("notify queue: {}", flush_line(record, &words)));
+    }
+    let waiting =
+        notify::load_outbox(&state_dir.join("notify-outbox.jsonl")).map_or(0, |queue| queue.len());
+    if waiting > 0 {
+        lines.push(format!("notify queue: {waiting} waiting for a later tick"));
+    }
+    lines
 }
 
 /// Queued notifications carry project/title straight from whatever queued
@@ -228,7 +562,8 @@ fn missing_notify_fields(args: &ArgMatches) -> bool {
 
 fn usage_missing_fields() -> Failure {
     eprintln!(
-        "notify: --project, --title, and --message are all required (or pass --flush on its own)"
+        "notify: --project, --title, and --message are all required (or pass --flush or --check \
+         on its own)"
     );
     Failure::Reported(UNKNOWN)
 }
@@ -236,14 +571,14 @@ fn usage_missing_fields() -> Failure {
 fn run_with_state(
     args: &ArgMatches,
     state_dir: &Path,
-    transport: &mut impl FnMut(&QueuedNotification) -> bool,
+    transport: &mut impl FnMut(&QueuedNotification) -> Delivery,
 ) -> Result<(), Failure> {
     if args.get_flag("flush") {
-        for (record, result) in notify::flush(state_dir, transport)
+        for (record, result, delivery) in replay(state_dir, usize::MAX, transport)
             .map_err(|error| Failure::Operation(error.to_string()))?
         {
-            let outcome_str = outcome(result);
-            println!("{}", flush_line(&record, outcome_str));
+            let words = outcome(result, delivery.as_ref());
+            println!("{}", flush_line(&record, &words));
         }
         return Ok(());
     }
@@ -290,37 +625,160 @@ fn run_with_state(
     } else {
         Priority::Normal
     };
-    let result = notify::send(state_dir, &record, priority, transport)
-        .map_err(|error| Failure::Operation(error.to_string()))?;
-    println!("notify: {}", outcome(result));
+    let mut delivery = None;
+    let result = notify::send(
+        state_dir,
+        &record,
+        priority,
+        &mut |record: &QueuedNotification| {
+            let pushed = transport(record);
+            let accepted = matches!(pushed, Delivery::Accepted(_));
+            delivery = Some(pushed);
+            accepted
+        },
+    )
+    .map_err(|error| Failure::Operation(error.to_string()))?;
+    println!("notify: {}", outcome(result, delivery.as_ref()));
     Ok(())
 }
 
+/// The `curl -K -` config text of an authenticated GET.
+fn get_config(url: &str, token: Option<&str>) -> String {
+    let mut config = format!("url = \"{}\"\n", curl_quote(url));
+    if let Some(token) = token {
+        config.push_str(&format!(
+            "header = \"Authorization: Bearer {}\"\n",
+            curl_quote(token)
+        ));
+    }
+    config
+}
+
+/// `notify --check`: the lines naming the messages the server holds for
+/// `topic` and how many it still takes today. Reads only, from the server and
+/// on disk, and never names the topic.
+fn check_lines(
+    ntfy_url: &str,
+    topic: Option<&str>,
+    token: Option<&str>,
+    fetch: &mut impl FnMut(&str) -> Result<Reply, PushFailure>,
+) -> Vec<String> {
+    let Some(topic) = topic else {
+        return vec!["notify: no ntfy topic is configured".to_string()];
+    };
+    let mut lines = Vec::new();
+    let held_url = format!("{ntfy_url}/{topic}/json?poll=1&since=all");
+    match fetch(&get_config(&held_url, token)) {
+        Ok(reply) => {
+            let held = held_messages(&reply.body);
+            lines.push(format!(
+                "messages ntfy holds for this topic: {}",
+                held.len()
+            ));
+            lines.extend(held);
+            if !reply.complete {
+                lines.push("  (the reply was cut short; there may be more)".to_string());
+            }
+        }
+        Err(failure) => lines.push(format!(
+            "messages ntfy holds for this topic: unknown ({failure})"
+        )),
+    }
+    let left = match fetch(&get_config(&format!("{ntfy_url}/v1/account"), token)) {
+        Ok(reply) => {
+            let account: Value = serde_json::from_slice(&reply.body).unwrap_or_default();
+            let left = account["stats"]["messages_remaining"].as_i64();
+            match (left, account["limits"]["messages"].as_i64()) {
+                (Some(left), Some(limit)) => format!("{left} of {limit}"),
+                (Some(left), None) => left.to_string(),
+                (None, _) => "unknown (the reply has no count)".to_string(),
+            }
+        }
+        Err(failure) => format!("unknown ({failure})"),
+    };
+    lines.push(format!("messages left today: {left}"));
+    lines
+}
+
+/// One line per message in an ntfy poll reply, which is one JSON object per
+/// line. Other events and lines that do not parse are skipped.
+fn held_messages(body: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(body);
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|message| message["event"].as_str() == Some("message"))
+        .map(|message| {
+            let time = message["time"]
+                .as_i64()
+                .and_then(stamp)
+                .unwrap_or_else(|| "unknown time".to_string());
+            // ntfy leaves the default priority, 3, out of its replies.
+            let priority = match message["priority"].as_i64() {
+                Some(1) => "min",
+                Some(2) => "low",
+                Some(4) => "high",
+                Some(5) => "urgent",
+                _ => "default",
+            };
+            let title = message["title"].as_str().unwrap_or("(no title)");
+            let title = mv_board::layout::sanitize_title(title);
+            format!("  {time}  {priority:<7}  {title}")
+        })
+        .collect()
+}
+
+/// The config path (for the topic and token beside it) and the state folder.
+/// Notify never opens the config, so nothing else would notice that the old
+/// default folder has lost its `config.toml` and the fleet now lives in the
+/// plugin folders (card `20261229-b-c7d521`). An alert must not be lost over
+/// that: use the plugin folders and say so.
+fn resolve_paths(args: &ArgMatches) -> Result<(PathBuf, PathBuf), Failure> {
+    let explicit = args.get_one::<String>("config").map(String::as_str);
+    let given = explicit.filter(|value| !value.trim().is_empty());
+    if let Some(plugin) = mv_config::load::plugin_paths_from_env(given.map(Path::new)) {
+        eprintln!(
+            "notify: the default config file is missing; using the Herdr plugin's config {} \
+             and state folder {}",
+            plugin.config.display(),
+            plugin.state_dir.display()
+        );
+        return Ok((plugin.config, plugin.state_dir));
+    }
+    let (config_path, _) = resolve_config_path(explicit)?;
+    let state_dir = state_dir_from_config(&config_path);
+    Ok((config_path, state_dir))
+}
+
 /// The `multiverse notify` entry point: validates the field trio (or
-/// `--flush`) before touching config, then resolves the topic/token and
-/// delegates to [`run_with_state`] with a transport closure that posts
-/// through [`push_with_token`]. Delivery/network/I/O failures are
+/// `--flush`/`--check`) before touching config, then resolves the topic/token
+/// and delegates to [`run_with_state`] with a transport closure that posts
+/// through [`deliver_recorded`]. Delivery/network/I/O failures are
 /// swallowed to stderr and exit 0, per this module's own doc comment —
 /// only a usage refusal propagates as an `Err`.
 pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
     // Usage is decided before config: Python `cmd_notify` never calls
     // `_load(args)`, and a missing trio must exit 2 even when no fleet
     // config exists. Delivery/network/I/O stay exit 0.
-    if !args.get_flag("flush") && missing_notify_fields(args) {
+    let check = args.get_flag("check");
+    if !check && !args.get_flag("flush") && missing_notify_fields(args) {
         return Err(usage_missing_fields());
     }
     // Notify accepts a bare project string and does not load project config.
     let result = (|| {
-        let (config_path, _) =
-            resolve_config_path(args.get_one::<String>("config").map(String::as_str))?;
-        let state_dir = state_dir_from_config(&config_path);
+        let (config_path, state_dir) = resolve_paths(args)?;
         let topic = resolve_topic(&config_path);
         let token = resolve_token(&config_path);
+        if check {
+            for line in check_lines(&ntfy_url(), topic.as_deref(), token.as_deref(), &mut curl) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
         let tags: Vec<String> = args
             .get_many::<String>("tag")
             .map(|values| values.cloned().collect())
             .unwrap_or_default();
-        run_with_state(args, &state_dir, &mut |record| {
+        run_with_state(args, &state_dir, &mut |record: &QueuedNotification| {
             // A flushed record carries its own originally-chosen priority
             // (`record.priority`); a fresh (non-flush) send's record was
             // just built from this same `args`, so reading it back off the
@@ -332,7 +790,8 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
             } else {
                 record.tags.as_slice()
             };
-            push_with_token(
+            deliver_recorded(
+                &state_dir,
                 topic.as_deref(),
                 token.as_deref(),
                 record,
@@ -353,7 +812,149 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
 
 #[cfg(test)]
 mod tests {
+    use super::{Delivery, PushFailure, Receipt, Reply};
     use crate::args;
+
+    const OFFLINE: Delivery = Delivery::Failed(PushFailure::NoNetwork);
+
+    fn reply(body: &str) -> Reply {
+        Reply {
+            status: 200,
+            body: body.as_bytes().to_vec(),
+            complete: true,
+        }
+    }
+
+    /// Card `20261229-b-d0ff99`: each failure has its own name. Revert that
+    /// fails it: any one arm of `read_reply`.
+    #[test]
+    fn read_reply_names_each_failure() {
+        let daily = r#"{"code":42908,"http":429,"error":"limit reached"}"#;
+        for (exit, stdout, expected) in [
+            (0, format!("{daily}\n429"), PushFailure::DailyLimit),
+            (0, "{\"code\":42901}\n429".into(), PushFailure::RateLimit),
+            (0, "not json\n429".into(), PushFailure::RateLimit),
+            (0, "{}\n401".into(), PushFailure::Refused(401)),
+            (0, "{}\n403".into(), PushFailure::Refused(403)),
+            (0, "\n503".into(), PushFailure::Server(503)),
+            (0, "\n301".into(), PushFailure::Status(301)),
+            (0, "{}\n400".into(), PushFailure::Status(400)),
+            (28, "\n000".into(), PushFailure::Timeout),
+            (6, "\n000".into(), PushFailure::NoNetwork),
+            (7, "\n000".into(), PushFailure::NoNetwork),
+            (35, "\n000".into(), PushFailure::Curl(Some(35))),
+            (2, String::new(), PushFailure::Curl(Some(2))),
+        ] {
+            assert_eq!(
+                super::read_reply(Some(exit), stdout.as_bytes()),
+                Err(expected),
+                "exit {exit}, output {stdout:?}"
+            );
+        }
+        // Accepted before the time ran out: sending again would ring twice.
+        let cut = super::read_reply(Some(28), b"{\"id\":\"ab\n200").unwrap();
+        assert_eq!((cut.status, cut.complete), (200, false));
+    }
+
+    #[test]
+    fn a_receipt_needs_a_readable_id() {
+        let sent = Receipt::from_reply(&reply(
+            r#"{"id":"hwQ2YpKdmg","time":1798578000,"topic":"private-topic"}"#,
+        ));
+        assert_eq!(
+            sent.to_string(),
+            "sent id=hwQ2YpKdmg time=2026-12-29T21:00:00+00:00 status=200"
+        );
+        for body in [
+            "",
+            "<html>",
+            "[]",
+            "{}",
+            r#"{"id":""}"#,
+            r#"{"id":7}"#,
+            r#"{"id":"a\u001b[2J"}"#,
+        ] {
+            let accepted = Receipt::from_reply(&reply(body));
+            assert_eq!(accepted.id, None, "{body}");
+            assert!(accepted.to_string().starts_with("accepted, no id"));
+        }
+    }
+
+    /// Card `20261229-b-d0ff99`: an accepted message without an id would
+    /// arrive twice if it were queued. Revert that fails it: treat a missing
+    /// id as a failed push.
+    #[test]
+    fn an_accepted_send_without_an_id_is_not_queued() {
+        let state = tempfile::tempdir().unwrap();
+        let matches = args::command()
+            .try_get_matches_from([
+                "multiverse",
+                "notify",
+                "--project",
+                "p",
+                "--title",
+                "t",
+                "--message",
+                "m",
+            ])
+            .unwrap();
+        let sub = matches.subcommand_matches("notify").unwrap();
+        super::run_with_state(sub, state.path(), &mut |_| {
+            Delivery::Accepted(Receipt::from_reply(&reply("")))
+        })
+        .unwrap();
+        assert!(!mv_state::notify::replay_pending(state.path()));
+    }
+
+    /// Card `20261229-b-d0ff99`: `--check` shows time, priority and title,
+    /// never the topic or a body.
+    #[test]
+    fn check_lists_held_messages_and_the_number_left() {
+        let held = concat!(
+            r#"{"id":"a1","time":1798578000,"event":"message","topic":"private-topic","title":"disk low","message":"private body","priority":5}"#,
+            "\n",
+            r#"{"id":"a2","time":1798578060,"event":"message","topic":"private-topic","message":"private body"}"#,
+            "\n",
+            r#"{"id":"a3","time":1798578060,"event":"message_delete","topic":"private-topic"}"#,
+            "\n",
+        );
+        let account = r#"{"limits":{"messages":250},"stats":{"messages_remaining":243}}"#;
+        let mut configs = Vec::new();
+        let lines = super::check_lines(
+            "https://ntfy.example.com",
+            Some("private-topic"),
+            Some("private-token"),
+            &mut |config: &str| {
+                configs.push(config.to_string());
+                Ok(reply(if configs.len() == 1 { held } else { account }))
+            },
+        );
+        assert_eq!(
+            lines,
+            [
+                "messages ntfy holds for this topic: 2",
+                "  2026-12-29T21:00:00+00:00  urgent   disk low",
+                "  2026-12-29T21:01:00+00:00  default  (no title)",
+                "messages left today: 243 of 250",
+            ]
+        );
+        assert!(configs[0].contains("/private-topic/json?poll=1&since=all\""));
+        assert!(configs[1].contains("https://ntfy.example.com/v1/account\""));
+        assert!(configs
+            .iter()
+            .all(|config| config.contains("Bearer private-token") && !config.contains("data")));
+
+        let failed = super::check_lines("https://ntfy.example.com", Some("t"), None, &mut |_| {
+            Err(PushFailure::Timeout)
+        });
+        assert_eq!(
+            failed,
+            [
+                "messages ntfy holds for this topic: unknown (ntfy timed out)",
+                "messages left today: unknown (ntfy timed out)",
+            ]
+        );
+    }
 
     #[test]
     fn notify_queues_and_flushes_in_isolated_state() {
@@ -366,7 +967,7 @@ mod tests {
                 .try_get_matches_from(std::iter::once("multiverse").chain(argv))
                 .unwrap();
             let sub = matches.subcommand_matches("notify").unwrap();
-            assert!(super::run_with_state(sub, state.path(), &mut |_| false).is_ok());
+            assert!(super::run_with_state(sub, state.path(), &mut |_| OFFLINE).is_ok());
         }
         let queued =
             mv_state::notify::load_outbox(&state.path().join("notify-outbox.jsonl")).unwrap();
@@ -390,7 +991,7 @@ mod tests {
         assert_eq!(error.code(), 2);
 
         let state = tempfile::tempdir().unwrap();
-        let error = super::run_with_state(sub, state.path(), &mut |_| false)
+        let error = super::run_with_state(sub, state.path(), &mut |_| OFFLINE)
             .expect_err("run_with_state must refuse the missing trio");
         assert!(matches!(
             error,
@@ -467,7 +1068,7 @@ mod tests {
             ])
             .unwrap();
         let sub = matches.subcommand_matches("notify").unwrap();
-        super::run_with_state(sub, state.path(), &mut |_| false).unwrap();
+        super::run_with_state(sub, state.path(), &mut |_| OFFLINE).unwrap();
         let queued =
             mv_state::notify::load_outbox(&state.path().join("notify-outbox.jsonl")).unwrap();
         assert_eq!(queued[0].tags, vec!["a", "b"]);
@@ -490,7 +1091,7 @@ mod tests {
             ])
             .unwrap();
         let sub = matches.subcommand_matches("notify").unwrap();
-        super::run_with_state(sub, state.path(), &mut |_| false).unwrap();
+        super::run_with_state(sub, state.path(), &mut |_| OFFLINE).unwrap();
         let queued =
             mv_state::notify::load_outbox(&state.path().join("notify-outbox.jsonl")).unwrap();
         assert!(queued[0].episode_key.is_none());

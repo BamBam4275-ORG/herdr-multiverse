@@ -857,18 +857,24 @@ The final `start` runs in-process from the same resolved config file, so a globa
 
 ### `notify`
 
-Rust about: Queue or flush operator notifications
+Rust about: Queue, flush or check operator notifications
 
 | Flag | Python | Rust | Notes |
 |---|---|---|---|
+| `--check` | — | flag | Rust-only and read-only: lists the messages ntfy holds for the topic (time, priority, title) and the number left today. Conflicts with `--flush` and with `--project`, `--title`, `--message`, `--tag` and the episode flags. |
 | `--episode-key` | KEY | KEY |  |
 | `--episode-state` | PATH | PATH | JSON episode file; only used together with `--episode-key`. |
-| `--flush` | flag | flag | Rust-only bounds: records over 24 hours old are sent as one summary and logged to `notify-digested.jsonl`, and replays count against the fleet hourly cap. |
+| `--flush` | flag | flag | Rust-only bounds: records over 24 hours old are sent as one summary and logged to `notify-digested.jsonl`, and replays count against the fleet hourly cap. It stops at the first 429, refusal, server error, timeout or network failure. `sweep --tick` runs it too, at most five pushes per tick. |
 | `--message` | MESSAGE | TEXT |  |
 | `--priority` | VAL {default, high, low, urgent} | PRIORITY |  |
 | `--project` | NAME | PROJECT |  |
 | `--tag` | repeat TAG | repeat TAG | Repeatable; joined with commas on the ntfy `Tags` header. |
 | `--title` | TITLE | TITLE |  |
+
+Rust-only output: `sent` is followed by the server's message id, time and HTTP
+status; a 2xx without a readable id prints `accepted, no id` and is not queued;
+stderr names why a failed push was queued. With no topic configured both sides
+still print `ntfy unreachable, queued to outbox`.
 
 ### `onboard`
 
