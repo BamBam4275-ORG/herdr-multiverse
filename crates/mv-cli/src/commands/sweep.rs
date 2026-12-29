@@ -61,7 +61,7 @@
 //! [`mv_state::notify_episodes::report_and_alert_picker_episode`]'s own
 //! hub activity post ([`post_picker_activity`], `mv_state::activity::
 //! send_message`) and ntfy push ([`push_picker_ntfy`], reusing
-//! `commands::notify`'s own `push_with_token` / `resolve_topic` /
+//! `commands::notify`'s own `deliver_recorded` / `resolve_topic` /
 //! `resolve_token`), gated on the
 //! operator-idle presence check (`cli.py:11093-11108`, one-minute
 //! threshold — [`PICKER_OPERATOR_IDLE_AFTER_SECONDS`], reusing
@@ -171,6 +171,10 @@
 //! <reason>; <recovery text>; reconcile skipped` in place of its summary line and is
 //! skipped; the drain leaves that project's tickets queued, and the other
 //! projects are swept as usual.
+//!
+//! A project's Nexus parked on a prompt no picker report covers is mailed to
+//! the hub once per episode, from the pane text the tick reads anyway: see
+//! [`report_parked_nexus`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -183,7 +187,8 @@ use mv_engine::mv_herdr::argv as herdr_argv;
 use mv_engine::mv_herdr::envelope::{AgentState, CommandResult};
 use mv_engine::runner::{
     agent_snapshot, attention_reason, deliver_heartbeat, deliver_prompt_to, dialog_or_menu_reason,
-    Heartbeat, Herdr, ProcessHerdr, RunnerError, Timing, DIALOG_MENU_MARKERS,
+    parked_prompt, Heartbeat, Herdr, ProcessHerdr, RunnerError, Timing, DIALOG_MENU_MARKERS,
+    PICKER_PROMPT,
 };
 use mv_state::activity::HUB_PROJECT_NAME;
 use mv_state::gauge::{GaugeEntry, GaugeMap};
@@ -809,11 +814,13 @@ fn tick_live_outcome(
 ) -> String {
     let agent_name = &target.agent_name;
     let live = &target.live;
+    let kind = account.kind.as_str();
     if live.is_working() {
+        report_parked_nexus(project, config, &live.pane_id, None, now, !dry_run);
         return "skipped (working)".to_string();
     }
     if live.is_blocked() {
-        report_blocked_picker(project, config, agent_name, herdr, now, !dry_run);
+        report_blocked_picker(project, config, target, kind, herdr, now, !dry_run);
         return "skipped (blocked)".to_string();
     }
     if !live.is_ready_for_input() {
@@ -828,12 +835,18 @@ fn tick_live_outcome(
     if !read.ok() || read.stdout.trim().is_empty() {
         return "skipped (unreadable)".to_string();
     }
-    let kind = account.kind.as_str();
-    if let Some(reason) = dialog_or_menu_reason(&read.stdout, kind) {
-        if reason == "menu" {
-            report_picker_text(project, config, &read.stdout, now, !dry_run);
-            return "skipped (menu)".to_string();
-        }
+    let reason = dialog_or_menu_reason(&read.stdout, kind);
+    let parked = parked_prompt(&read.stdout, kind);
+    let menu = reason.as_deref() == Some("menu");
+    // A picker worded like a permission question reads as a dialog, not a menu.
+    if menu || parked.as_deref() == Some(PICKER_PROMPT) {
+        report_picker_text(project, config, target, kind, &read.stdout, now, !dry_run);
+        return format!("skipped ({})", if menu { "menu" } else { "dialog" });
+    }
+    let pane = &live.pane_id;
+    report_parked_nexus(project, config, pane, parked.as_deref(), now, !dry_run);
+    // A login screen is a prompt only `parked_prompt` knows; never type there.
+    if reason.is_some() || parked.is_some() {
         return "skipped (dialog)".to_string();
     }
     close_picker_episode(project, config, !dry_run);
@@ -983,11 +996,16 @@ fn push_picker_ntfy(config: &Config, project_name: &str, key: &str, body: &str) 
         &state_dir,
         &record,
         mv_state::notify::Priority::Normal,
-        &mut |record| match token.as_deref() {
-            Some(token) => {
-                super::notify::push_with_token(topic.as_deref(), Some(token), record, "high", &[])
-            }
-            None => super::notify::push(topic.as_deref(), record, "high", &[]),
+        &mut |record| {
+            let delivery = super::notify::deliver_recorded(
+                &state_dir,
+                topic.as_deref(),
+                token.as_deref(),
+                record,
+                "high",
+                &[],
+            );
+            matches!(delivery, super::notify::Delivery::Accepted(_))
         },
     )
     .is_ok_and(|result| !matches!(result.outcome, mv_state::notify::Outcome::Suppressed))
@@ -1021,7 +1039,8 @@ fn push_picker_ntfy(config: &Config, project_name: &str, key: &str, body: &str) 
 fn report_blocked_picker(
     project: &Project,
     config: &Config,
-    agent_name: &str,
+    target: &NexusTarget,
+    kind: &str,
     herdr: &mut impl Herdr,
     now: OffsetDateTime,
     apply: bool,
@@ -1033,7 +1052,7 @@ fn report_blocked_picker(
         return;
     }
     let Ok(read) = herdr.call(
-        &herdr_argv::agent_read(agent_name, Some("visible"), None),
+        &herdr_argv::agent_read(&target.agent_name, Some("visible"), None),
         StdDuration::from_secs(30),
     ) else {
         return;
@@ -1041,7 +1060,7 @@ fn report_blocked_picker(
     if !read.ok() {
         return;
     }
-    report_picker_text(project, config, &read.stdout, now, apply);
+    report_picker_text(project, config, target, kind, &read.stdout, now, apply);
 }
 
 fn close_picker_episode(project: &Project, config: &Config, apply: bool) {
@@ -1051,22 +1070,57 @@ fn close_picker_episode(project: &Project, config: &Config, apply: bool) {
 }
 
 /// Report from the already-read text so a done/menu picker is never
-/// re-read between classification and episode bookkeeping.
+/// re-read between classification and episode bookkeeping. A vendor's own
+/// prompt can read as a picker too: [`report_parked_nexus`] mails the hub
+/// about it, and this report only pages the operator.
 fn report_picker_text(
     project: &Project,
     config: &Config,
+    target: &NexusTarget,
+    kind: &str,
     text: &str,
     now: OffsetDateTime,
     apply: bool,
 ) {
+    report_picker_text_with(project, config, target, kind, text, now, apply, || {
+        super::presence::hid_idle_seconds()
+            .is_some_and(|seconds| seconds >= PICKER_OPERATOR_IDLE_AFTER_SECONDS)
+    });
+}
+
+/// [`report_picker_text`] with the operator-idle probe passed in.
+#[allow(clippy::too_many_arguments)]
+fn report_picker_text_with(
+    project: &Project,
+    config: &Config,
+    target: &NexusTarget,
+    kind: &str,
+    text: &str,
+    now: OffsetDateTime,
+    apply: bool,
+    operator_is_idle: impl FnOnce() -> bool,
+) {
     let Some(hub_path) = config.projects.get(HUB_PROJECT_NAME).and_then(project_path) else {
         return;
     };
-    match parse_orchestrator_picker(text) {
+    let parked = parked_prompt(text, kind);
+    let mailed_as_parked = project.name != HUB_PROJECT_NAME
+        && parked
+            .as_deref()
+            .is_some_and(|prompt| prompt != PICKER_PROMPT);
+    let picker = parse_orchestrator_picker(text);
+    let pane = &target.live.pane_id;
+    match parked.as_deref() {
+        // Blocked on a screen nothing here recognises: no news either way.
+        None => {}
+        Some(PICKER_PROMPT) if picker.is_some() => {
+            report_parked_nexus(project, config, pane, None, now, apply);
+        }
+        prompt => report_parked_nexus(project, config, pane, prompt, now, apply),
+    }
+    match picker {
         Some((question, options, recommended)) => {
-            let operator_idle = apply
-                && super::presence::hid_idle_seconds()
-                    .is_some_and(|seconds| seconds >= PICKER_OPERATOR_IDLE_AFTER_SECONDS);
+            let operator_idle = apply && operator_is_idle();
             let body = picker_alert_body(&project.name, &question, &options, &recommended);
             let key = mv_state::notify_episodes::picker_key(&project.name, &question);
             mv_state::notify_episodes::report_and_alert_picker_episode(
@@ -1076,7 +1130,10 @@ fn report_picker_text(
                 now,
                 apply,
                 operator_idle,
-                || post_picker_activity(config, hub_path, &project.name, &key, &body),
+                || {
+                    mailed_as_parked
+                        || post_picker_activity(config, hub_path, &project.name, &key, &body)
+                },
                 || push_picker_ntfy(config, &project.name, &key, &body),
             );
         }
@@ -2330,13 +2387,15 @@ fn push_quota_notify(config: &Config, key: &str, title: &str, body: &str, urgent
             mv_state::notify::Priority::Normal
         },
         &mut |record| {
-            super::notify::push_with_token(
+            let delivery = super::notify::deliver_recorded(
+                &state_dir,
                 topic.as_deref(),
                 token.as_deref(),
                 record,
                 priority,
                 &[],
-            )
+            );
+            matches!(delivery, super::notify::Delivery::Accepted(_))
         },
     );
 }
@@ -3749,6 +3808,7 @@ fn run_with(
                 skip
             } else if !listed {
                 close_picker_episode(project, &config, !dry_run);
+                report_parked_nexus(project, &config, "", None, now, !dry_run);
                 "skipped (no Nexus)".to_string()
             } else {
                 tick_outcome(project, path, &config, herdr, dry_run, &timing, now)
@@ -3757,6 +3817,12 @@ fn run_with(
         }
     }
     if tick && !dry_run && !read_only {
+        // Card `20261229-b-d0ff99`: nothing else empties the alert queue by
+        // itself. After the pass, so this tick's own alerts have first call
+        // on the hourly cap. A halt stops work, not alerts.
+        for line in super::notify::replay_on_tick(&config.source_path, &state_dir) {
+            println!("{line}");
+        }
         super::status::write_tick(&config, &state_dir)?;
     }
     if quota.store_error || !admission_store_errors.is_empty() {
@@ -3937,6 +4003,129 @@ fn mail_lane_screen(
         &id,
         HUB_PROJECT_NAME,
         &project.name,
+        &body,
+        false,
+        None,
+        true,
+        &mv_core::redact::redact_text,
+    )
+    .map(|_| ())
+    .map_err(|error| error.to_string())
+}
+
+/// Keep the hub's record of `project`'s Nexus parked on `prompt` (a kind from
+/// [`parked_prompt`]; `None` when it is not parked, which ends the episode),
+/// and mail the hub once when the same prompt has stood in the same pane for
+/// `liveness_check_after_minutes`. The clock starts at the first tick that
+/// saw it, so the operator can answer a fresh prompt without a mail.
+///
+/// The episode sits beside the picker episodes in the hub's `notify-state.json`
+/// ([`mv_state::notify_episodes`]). A held lock skips this tick; a failed mail
+/// is retried on the next one. The hub's own pane is never reported. It only
+/// reads what the tick already read: nothing is typed, answered or dismissed.
+fn report_parked_nexus(
+    project: &Project,
+    config: &Config,
+    pane: &str,
+    prompt: Option<&str>,
+    now: OffsetDateTime,
+    apply: bool,
+) {
+    use mv_state::notify_episodes as episodes;
+
+    let read_only = std::env::var("MULTIVERSE_READ_ONLY").as_deref() == Ok("1");
+    if !apply || read_only || project.name == HUB_PROJECT_NAME {
+        return;
+    }
+    let Some(hub_path) = config.projects.get(HUB_PROJECT_NAME).and_then(project_path) else {
+        return;
+    };
+    let state_path = episodes::state_path(hub_path);
+    if prompt.is_none() && !state_path.exists() {
+        return;
+    }
+    let lock_path = state_path.with_file_name(episodes::LOCK_FILENAME);
+    let Ok(_guard) = mv_core::lock::acquire(&lock_path, "notify-episodes", StdDuration::ZERO)
+    else {
+        return;
+    };
+    let (mut table, corrupt) = episodes::load(hub_path);
+    let before = table.clone();
+    let current = prompt.map(|prompt| {
+        (
+            format!("nexus_parked|{}|{pane}|{prompt}", project.name),
+            prompt,
+        )
+    });
+    // One episode per project: another pane or prompt, or a name the project
+    // had before a rename, ends the old one.
+    table.retain(|key, _| {
+        current.as_ref().is_some_and(|(current, _)| current == key)
+            || !std::iter::once(&project.name)
+                .chain(&project.previous_names)
+                .any(|name| key.starts_with(&format!("nexus_parked|{name}|")))
+    });
+    if let Some((key, prompt)) = current {
+        let after = time::Duration::minutes(i64::from(config.liveness_check_after_minutes));
+        let due = episodes::process_episode(
+            &mut table,
+            &key,
+            Some(true),
+            now,
+            Some(after),
+            false,
+            corrupt,
+        );
+        if let Some(episode) = table.get_mut(&key).filter(|_| due) {
+            match mail_parked_nexus(
+                hub_path,
+                &project.name,
+                pane,
+                prompt,
+                &episode.first_seen,
+                now,
+            ) {
+                Ok(()) => episode.alerted = true,
+                Err(error) => eprintln!(
+                    "warning: {}: could not mail the hub about its parked Nexus: {error}",
+                    project.name
+                ),
+            }
+        }
+    }
+    if table != before {
+        let _ = episodes::save(hub_path, &table);
+    }
+}
+
+/// The one mail of a parked-Nexus episode, from the hub to itself like the
+/// low-disk notice, so `[activity.pairs]` does not gate it. Its id is fixed
+/// for the episode: a repeat after a lost save is dropped as already sent.
+fn mail_parked_nexus(
+    hub_path: &Path,
+    project_name: &str,
+    pane: &str,
+    prompt: &str,
+    first_seen: &str,
+    now: OffsetDateTime,
+) -> Result<(), String> {
+    let since = mv_core::time::parse_flexible(first_seen).unwrap_or(now);
+    let body = format!(
+        "Nexus check: the Nexus of {project_name} (pane {}) is parked on a prompt: {prompt}. \
+         Seen there for {}, since {first_seen}. It gets no sweep tick until someone answers \
+         it in that pane.\n\
+         Report only: nothing was typed, answered or dismissed. This prompt is mailed once.",
+        mv_board::layout::sanitize_field(pane),
+        mv_state::tasks::format_elapsed(now - since),
+    );
+    let id = mv_state::nudge_memory::fingerprint(&format!(
+        "nexus-parked\n{project_name}\n{pane}\n{prompt}\n{first_seen}"
+    ));
+    mv_state::activity::send_message(
+        &mv_state::activity::ProjectLog::open(HUB_PROJECT_NAME, hub_path),
+        &id,
+        HUB_PROJECT_NAME,
+        HUB_PROJECT_NAME,
         &body,
         false,
         None,
@@ -5832,10 +6021,12 @@ mod tests {
                     fake.prompt_calls,
                     u32::from(!dry_run && expected == "ticked")
                 );
-                assert_eq!(
-                    mv_state::notify_episodes::load(&hub_root).0.is_empty(),
-                    closes && !dry_run
-                );
+                // A menu this report cannot read opens a parked-Nexus episode.
+                let picker_open = mv_state::notify_episodes::load(&hub_root)
+                    .0
+                    .keys()
+                    .any(|key| key.starts_with("picker_blocked|"));
+                assert_eq!(picker_open, !closes || dry_run);
             }
         }
         let _ = std::fs::remove_dir_all(&project_root);
@@ -6036,6 +6227,529 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&project_root);
         let _ = std::fs::remove_dir_all(&hub_root);
+    }
+
+    // --- parked Nexus notice ------------------------------------------------
+
+    const PERMISSION_SCREEN: &str =
+        include_str!("../../../../tests/fixtures/sandbox-dialog/claude-command-permission.txt");
+    const LOGIN_SCREEN: &str = "Select login method:\n\n\
+        ❯ 1. Claude account with subscription\n  2. Anthropic Console account\n";
+
+    /// [`TickFake`] that also counts pane reads.
+    struct ParkedFake {
+        tick: TickFake,
+        reads: usize,
+    }
+
+    impl Herdr for ParkedFake {
+        fn call(
+            &mut self,
+            command: &HerdrCommand,
+            timeout: Duration,
+        ) -> Result<CommandResult, RunnerError> {
+            self.reads += usize::from(command.argv[2] == "read");
+            self.tick.call(command, timeout)
+        }
+    }
+
+    /// A project, its hub, and the project's Nexus on pane `w1:p1`.
+    struct ParkedRig {
+        _dir: tempfile::TempDir,
+        config: Config,
+        hub: PathBuf,
+        project: &'static str,
+        now: OffsetDateTime,
+        fake: ParkedFake,
+    }
+
+    impl ParkedRig {
+        fn new() -> Self {
+            let dir = mv_core::test_support::private_tempdir();
+            let root = dir.path().canonicalize().unwrap();
+            let project_root = root.join("sandbox");
+            std::fs::create_dir_all(&project_root).unwrap();
+            let hub = root.join("hub");
+            let config_path =
+                write_sandbox_config_with_hub(&root.join("config"), &project_root, &hub);
+            Self {
+                config: load_sandbox(&config_path),
+                hub,
+                project: "sandbox",
+                now: time::macros::datetime!(2026-10-28 12:00:00 UTC),
+                fake: ParkedFake {
+                    tick: TickFake {
+                        project_root,
+                        agent_status: "idle",
+                        pane_text: "",
+                        landed_status: "working",
+                        prompt_calls: 0,
+                    },
+                    reads: 0,
+                },
+                _dir: dir,
+            }
+        }
+
+        fn target(state: AgentState) -> NexusTarget {
+            NexusTarget {
+                agent_name: "sandbox-nexu-al".into(),
+                live: mv_engine::fleet_start::LiveAgent {
+                    pane_id: "w1:p1".into(),
+                    state,
+                    state_change_seq: 1,
+                },
+                rename_note: "",
+            }
+        }
+
+        /// One tick on `screen`, then the clock moves on `minutes`.
+        fn tick(&mut self, state: AgentState, screen: &'static str, minutes: i64) -> String {
+            self.pass(state, screen, minutes, false)
+        }
+
+        fn pass(
+            &mut self,
+            state: AgentState,
+            screen: &'static str,
+            minutes: i64,
+            dry_run: bool,
+        ) -> String {
+            self.fake.tick.pane_text = screen;
+            let outcome = tick_live_outcome(
+                &self.config.projects[self.project],
+                &self.config,
+                &mut self.fake,
+                &self.config.accounts["alpha"],
+                &Self::target(state),
+                dry_run,
+                &Timing::default(),
+                self.now,
+            );
+            self.now += time::Duration::minutes(minutes);
+            outcome
+        }
+
+        fn mail(&self) -> Vec<String> {
+            mv_state::activity::ProjectLog::open(HUB_PROJECT_NAME, &self.hub)
+                .inbox_messages()
+                .unwrap()
+                .into_iter()
+                .map(|message| message.body)
+                .collect()
+        }
+    }
+
+    #[test]
+    fn a_parked_nexus_is_mailed_to_the_hub_once_per_episode() {
+        let mut rig = ParkedRig::new();
+        let outcome = rig.tick(AgentState::Blocked, PERMISSION_SCREEN, 5);
+        assert_eq!(outcome, "skipped (blocked)");
+        assert!(rig.mail().is_empty(), "a fresh prompt waits");
+        // Herdr's state may flap; the prompt is still the same one.
+        for state in [AgentState::Blocked, AgentState::Done, AgentState::Blocked] {
+            rig.tick(state, PERMISSION_SCREEN, 5);
+            assert_eq!(rig.mail().len(), 1, "{state:?}");
+        }
+        assert_eq!(rig.fake.reads, 4, "one read per tick");
+        assert_eq!(rig.fake.tick.prompt_calls, 0);
+
+        let mail = &rig.mail()[0];
+        for part in [
+            "Nexus of sandbox",
+            "pane w1:p1",
+            "permission dialog",
+            "for 5 min",
+        ] {
+            assert!(mail.contains(part), "missing {part:?}: {mail}");
+        }
+        for line in PERMISSION_SCREEN.lines().map(str::trim) {
+            assert!(line.is_empty() || !mail.contains(line), "{line:?}: {mail}");
+        }
+
+        // Idle at a clear composer, or working, ends the episode. Idle comes
+        // first: it also closes the picker episode this prompt opened, which
+        // would otherwise reach the age that pages an idle operator.
+        for (sent, state, outcome) in [
+            (2, AgentState::Idle, "ticked"),
+            (3, AgentState::Working, "skipped (working)"),
+        ] {
+            assert_eq!(rig.tick(state, "Ready >", 5), outcome);
+            rig.tick(AgentState::Blocked, PERMISSION_SCREEN, 5);
+            assert_eq!(rig.mail().len(), sent - 1, "a new episode waits again");
+            rig.tick(AgentState::Blocked, PERMISSION_SCREEN, 5);
+            assert_eq!(rig.mail().len(), sent);
+        }
+    }
+
+    #[test]
+    fn each_kind_of_prompt_is_named_and_none_is_typed_into() {
+        for (kind, state, screen, prompt, outcome) in [
+            (
+                "claude",
+                AgentState::Idle,
+                LOGIN_SCREEN,
+                "login prompt",
+                "skipped (dialog)",
+            ),
+            (
+                "codex",
+                AgentState::Done,
+                "Welcome to Codex\n\n> 1. Sign in with ChatGPT\n  \
+                 2. Provide your own API key\n\n  Press enter to continue\n",
+                "login prompt",
+                "skipped (dialog)",
+            ),
+            (
+                "claude",
+                AgentState::Idle,
+                "Use the url below to sign in\n\nhttps://example.com/oauth\n\n\
+                 Paste code here if prompted >\n",
+                "login prompt",
+                "skipped (dialog)",
+            ),
+            (
+                "claude",
+                AgentState::Idle,
+                include_str!("../../../../tests/fixtures/sandbox-dialog/claude-folder-trust.txt"),
+                "trust dialog",
+                "skipped (dialog)",
+            ),
+            (
+                "codex",
+                AgentState::Done,
+                include_str!("../../../../tests/fixtures/stall-cause/codex-cli-update-prompt.txt"),
+                "update prompt",
+                "skipped (dialog)",
+            ),
+            // A menu the picker report cannot read, so it reports nothing.
+            (
+                "claude",
+                AgentState::Blocked,
+                "Enter to select · Esc to cancel",
+                "picker",
+                "skipped (blocked)",
+            ),
+        ] {
+            let mut rig = ParkedRig::new();
+            rig.config.accounts.get_mut("alpha").unwrap().kind = kind.into();
+            for _ in 0..2 {
+                assert_eq!(rig.tick(state, screen, 5), outcome, "{prompt}");
+            }
+            assert_eq!(rig.fake.tick.prompt_calls, 0, "{prompt}");
+            let mail = rig.mail();
+            assert_eq!(mail.len(), 1, "{prompt}: {mail:?}");
+            assert!(
+                mail[0].contains(&format!("parked on a prompt: {prompt}.")),
+                "{}",
+                mail[0]
+            );
+        }
+    }
+
+    #[test]
+    fn an_idle_nexus_a_reported_picker_the_hub_and_a_preview_are_not_mailed() {
+        for (project, state, screen, dry_run) in [
+            ("sandbox", AgentState::Idle, "Ready >", false),
+            ("sandbox", AgentState::Blocked, PICKER_PANE_TEXT, false),
+            ("sandbox", AgentState::Done, PICKER_PANE_TEXT, false),
+            ("sandbox", AgentState::Blocked, "Slow build...", false),
+            (
+                HUB_PROJECT_NAME,
+                AgentState::Blocked,
+                PERMISSION_SCREEN,
+                false,
+            ),
+            ("sandbox", AgentState::Blocked, PERMISSION_SCREEN, true),
+        ] {
+            let mut rig = ParkedRig::new();
+            rig.project = project;
+            for _ in 0..3 {
+                rig.pass(state, screen, 6, dry_run);
+            }
+            let context = format!("{project} {state:?} {screen}");
+            assert!(rig.mail().is_empty(), "{context}");
+            let table = mv_state::notify_episodes::load(&rig.hub).0;
+            assert!(
+                !table.keys().any(|key| key.starts_with("nexus_parked|")),
+                "{context}: {table:?}"
+            );
+        }
+    }
+
+    /// Tasks `20261229-builder-246584` and `20261229-builder-22ba82`: an answer
+    /// that talks about a prompt, or quotes one, is not one, whether or not the
+    /// input box below it is recognised.
+    #[test]
+    fn an_idle_nexus_talking_about_a_prompt_keeps_its_heartbeat_and_is_not_mailed() {
+        // Revert mutation: in `parked_prompt`, match any of `LOGIN_NEEDLES`,
+        // or report a usage, trust or permission question without a live menu;
+        // or drop the live check on a classified dialog or a vendor's menu.
+        let quoted = |screen: &str| format!("The pane shows:\n\n{screen}\nI left it for you.");
+        let ticked = [
+            // Login.
+            "The API answered 'authentication required'.",
+            "The seat's pane says: enter your API key",
+            "Fix it in the pane, then please run /login",
+            "It shows 'authentication required'. To fix it:\n  1. Open the pane\n  \
+             2. Please run /login",
+            "The pane shows:\n\n  Select login method:\n  \
+             ❯ 1. Claude account with subscription\n    2. Anthropic Console account\n\n  \
+             I left it for you.",
+            // Usage limit.
+            "Did the lane stop at the usage limit?",
+            "Should we buy more credits, or wait for the limit to reset?",
+            "The lane is at its usage limit. We can:\n  1. Wait\n  2. Move it",
+            "The pane shows:\n\n  What do you want to do?\n  \
+             ❯ 1. Stop and wait for limit to reset\n    2. Upgrade your plan\n\n  \
+             I left it for you.",
+            // Permission.
+            "Do you want to proceed?\n  1. Yes, merge it\n  2. No, wait",
+            "Would you like to run the following command?\n  1. Yes\n  2. No",
+            "The pane shows:\n\n  Do you want to proceed?\n  ❯ 1. Yes\n    \
+             2. Yes, and don't ask again\n\n  I left it for you.",
+        ]
+        .map(|answer| (answer.to_string(), true));
+        // `dialog_or_menu_reason` has always kept the tick from typing under
+        // these for some vendors, unless it recognises the input box. They
+        // must still cause no mail.
+        let guarded = [
+            "Do you trust the files in this folder?".to_string(),
+            "Permission required for the push. Shall I approve this?".to_string(),
+            quoted(PERMISSION_SCREEN),
+            quoted(include_str!(
+                "../../../../tests/fixtures/sandbox-dialog/claude-folder-trust.txt"
+            )),
+            quoted(include_str!(
+                "../../../../tests/fixtures/sandbox-dialog/codex-reviewer-loopback-approval.txt"
+            )),
+            quoted(include_str!(
+                "../../../../tests/fixtures/sandbox-dialog/grok-reviewer-tool-approval.txt"
+            )),
+            quoted(include_str!(
+                "../../../../tests/fixtures/stall-cause/codex-cli-update-prompt.txt"
+            )),
+            quoted(include_str!(
+                "../../../../tests/fixtures/rate-limit/codex-model-switch-offer.txt"
+            )),
+        ]
+        .map(|answer| (answer, false));
+        for (answer, always_ticked) in ticked.into_iter().chain(guarded) {
+            for (composer, recognised) in [
+                ("", false),
+                ("\n❯ \n", true),
+                ("\n› \n", true),
+                ("\n>\n────────\n", false),
+            ] {
+                for kind in ["claude", "codex", "grok", "antigravity"] {
+                    let screen: &'static str = format!("⏺ {answer}\n{composer}").leak();
+                    let outcome = match dialog_or_menu_reason(screen, kind).as_deref() {
+                        _ if always_ticked || recognised => "ticked",
+                        None => "ticked",
+                        Some("menu") => "skipped (menu)",
+                        Some(_) => "skipped (dialog)",
+                    };
+                    let mut rig = ParkedRig::new();
+                    rig.config.accounts.get_mut("alpha").unwrap().kind = kind.into();
+                    for _ in 0..3 {
+                        assert_eq!(
+                            rig.tick(AgentState::Idle, screen, 5),
+                            outcome,
+                            "{kind}: {screen}"
+                        );
+                    }
+                    let sent = if outcome == "ticked" { 3 } else { 0 };
+                    assert_eq!(rig.fake.tick.prompt_calls, sent, "{kind}: {screen}");
+                    assert!(rig.mail().is_empty(), "{kind}: {screen}");
+                }
+            }
+        }
+    }
+
+    impl ParkedRig {
+        /// Report `screen` with the operator away, past the picker threshold.
+        fn report_while_away(&self, kind: &str, screen: &str) {
+            for minutes in [0, 10, 40, 50] {
+                report_picker_text_with(
+                    &self.config.projects["sandbox"],
+                    &self.config,
+                    &Self::target(AgentState::Blocked),
+                    kind,
+                    screen,
+                    self.now + time::Duration::minutes(minutes),
+                    true,
+                    || true,
+                );
+            }
+        }
+    }
+
+    /// Task `20261229-builder-246584`: the hub needs a decision picker's
+    /// question and options, whatever its footer and however its question is
+    /// worded.
+    #[test]
+    fn a_decision_picker_worded_like_a_vendor_prompt_keeps_its_detailed_report() {
+        // Revert mutation: in `parked_prompt`, call only an `enter to select`
+        // menu a picker; or in `tick_live_outcome`, report only a "menu".
+        let _ntfy_url = NtfyUrlGuard::set("http://127.0.0.1:1");
+        let questions = [
+            ("claude", "Do you want to proceed?", "Ship now", "Wait"),
+            ("claude", "Do you want to create a branch?", "Yes", "No"),
+            ("claude", "Would you like to proceed?", "Yes", "No"),
+            ("codex", "Would you like to allow this host?", "Yes", "No"),
+            (
+                "codex",
+                "Would you like to run the following command?",
+                "Yes",
+                "No",
+            ),
+            (
+                "claude",
+                "Should CI trust this directory?",
+                "Always",
+                "Never",
+            ),
+            (
+                "claude",
+                "Ship after the usage limit resets?",
+                "Ship now",
+                "Wait",
+            ),
+            (
+                "codex",
+                "Should we request increase of the usage limit?",
+                "Yes",
+                "No",
+            ),
+            (
+                "grok",
+                "Which is cheaper: buy more credits?",
+                "Buy",
+                "Upgrade your plan",
+            ),
+            (
+                "antigravity",
+                "How would you like to authenticate users?",
+                "Sign in with Google",
+                "Sign in with ChatGPT",
+            ),
+        ];
+        for footer in DIALOG_MENU_MARKERS {
+            for (kind, question, first, second) in questions {
+                let screen: &'static str =
+                    format!("{question}\n❯ 1. {first}\n  2. {second}\n\n{footer}\n").leak();
+                let mut rig = ParkedRig::new();
+                rig.config.accounts.get_mut("alpha").unwrap().kind = kind.into();
+                // The tick hands it to the picker report in either state.
+                for state in [AgentState::Done, AgentState::Blocked, AgentState::Done] {
+                    let outcome = rig.tick(state, screen, 6);
+                    assert!(outcome.starts_with("skipped ("), "{outcome}: {screen}");
+                    let table = mv_state::notify_episodes::load(&rig.hub).0;
+                    assert_eq!(
+                        table.keys().collect::<Vec<_>>(),
+                        [&mv_state::notify_episodes::picker_key("sandbox", question)],
+                        "{kind} {state:?}: {screen}"
+                    );
+                }
+                assert_eq!(rig.fake.tick.prompt_calls, 0, "{screen}");
+                assert!(rig.mail().is_empty(), "{screen}");
+
+                rig.report_while_away(kind, screen);
+                let mail = rig.mail();
+                assert_eq!(mail.len(), 1, "{kind}: {screen}: {mail:?}");
+                assert!(
+                    mail[0].starts_with(&format!(
+                        "Project: sandbox\nQuestion: {question}\nOptions:\n- {first}\n- {second}\n"
+                    )),
+                    "{kind}: {screen}: {}",
+                    mail[0]
+                );
+            }
+        }
+    }
+
+    /// A vendor's own prompt can also read as a picker. With the operator away
+    /// past the picker threshold the hub still gets one mail for it, the
+    /// generic one, and a decision picker still gets the picker report's own.
+    #[test]
+    fn one_prompt_never_reaches_the_hub_as_both_a_picker_and_a_parked_nexus() {
+        // Revert mutation: drop the `vendor_prompt` or `classified_dialog`
+        // call in `parked_prompt`.
+        let _ntfy_url = NtfyUrlGuard::set("http://127.0.0.1:1");
+        let parked = |prompt: &str| format!("parked on a prompt: {prompt}.");
+        for (kind, screen, expected) in [
+            ("claude", PERMISSION_SCREEN, parked("permission dialog")),
+            (
+                "claude",
+                "Do you want to make this edit to notes.md?\n ❯ 1. Yes\n   \
+                 2. Yes, allow all edits during this session (shift+tab)\n   \
+                 3. No, and tell Claude what to do differently (esc)\n\n Esc to cancel\n",
+                parked("permission dialog"),
+            ),
+            (
+                "codex",
+                include_str!(
+                    "../../../../tests/fixtures/sandbox-dialog/codex-reviewer-loopback-approval.txt"
+                ),
+                parked("permission dialog"),
+            ),
+            (
+                "codex",
+                "Would you like to make the following edits?\n\n  src/main.rs (+1 -1)\n\n\
+                 › 1. Yes, proceed (y)\n  2. Yes, and don't ask again for these files (a)\n  \
+                 3. No, and tell Codex what to do differently (esc)\n\n  \
+                 Press enter to confirm or esc to cancel\n",
+                parked("permission dialog"),
+            ),
+            (
+                "grok",
+                include_str!(
+                    "../../../../tests/fixtures/sandbox-dialog/grok-reviewer-tool-approval.txt"
+                ),
+                parked("permission dialog"),
+            ),
+            (
+                "claude",
+                include_str!("../../../../tests/fixtures/sandbox-dialog/claude-folder-trust.txt"),
+                parked("trust dialog"),
+            ),
+            (
+                "codex",
+                include_str!(
+                    "../../../../tests/fixtures/sandbox-dialog/codex-directory-trust-prompt.txt"
+                ),
+                parked("trust dialog"),
+            ),
+            (
+                "claude",
+                "What do you want to do?\n\n❯ 1. Stop and wait for limit to reset\n  \
+                 2. Upgrade your plan\n\nEnter to confirm · Esc to cancel\n",
+                parked("usage-limit prompt"),
+            ),
+            (
+                "codex",
+                include_str!("../../../../tests/fixtures/rate-limit/codex-out-of-credits.txt"),
+                parked("usage-limit prompt"),
+            ),
+            (
+                "claude",
+                "Which account?\n\nSelect login method:\n\n\
+                 ❯ 1. Claude account with subscription\n  2. Anthropic Console account\n\n\
+                 Esc to cancel\n",
+                parked("login prompt"),
+            ),
+            (
+                "claude",
+                PICKER_PANE_TEXT,
+                "Project: sandbox\nQuestion: ".to_string(),
+            ),
+        ] {
+            let rig = ParkedRig::new();
+            rig.report_while_away(kind, screen);
+            let mail = rig.mail();
+            assert_eq!(mail.len(), 1, "{kind}: {screen}: {mail:?}");
+            assert!(mail[0].contains(&expected), "{kind}: {}", mail[0]);
+        }
     }
 
     // --- picker alert wiring (card 20261103-b-15d3ca) -----------------------

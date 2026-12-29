@@ -591,28 +591,51 @@ fn ask_notify_warning(outcome: super::notify::PushOutcome) -> Option<&'static st
     }
 }
 
-/// Best-effort alert for a freshly sent `--ask` (card `20261115-b-51cb75`):
-/// an open ask blocks someone, the same reason `NUDGE_PROMPT` above exists,
-/// so it is worth trying to notify through the same channel the project's
-/// own prompts already point operators at (`multiverse notify`, never curl
-/// directly). Called only after `send_message` has already appended the
-/// message, so nothing here can cost the post itself — a missing hook
-/// binary, an unconfigured topic, or a failed push all just print a warning
-/// and return.
-fn notify_ask_posted(args: &ArgMatches, to: &str, from: &str, body: &str) {
+/// Only hub asks warrant a phone alert; other project mail uses the nudge.
+/// Called after the ask lands, so notification failures remain advisory.
+fn notify_ask_posted(args: &ArgMatches, to: &str, from: &str) {
+    if to != activity::HUB_PROJECT_NAME {
+        return;
+    }
     let Ok((config_path, _source)) =
         resolve_config_path(args.get_one::<String>("config").map(String::as_str))
     else {
         return;
     };
-    let topic = super::notify::resolve_topic(&config_path);
+    let Some(topic) = super::notify::resolve_topic(&config_path) else {
+        return;
+    };
     let token = super::notify::resolve_token(&config_path);
+    let state_dir = state_dir_from_config(&config_path);
+    for message in send_ask_alert(&state_dir, from, &mut |record| {
+        super::notify::push_with_token_detailed(
+            Some(&topic),
+            token.as_deref(),
+            record,
+            &record.priority,
+            &record.tags,
+        )
+    }) {
+        println!("  {message}");
+    }
+}
+
+/// Keep the ask body out of both the transport and the outbox. Inject the
+/// transport so rate decisions and advisory messages can be tested offline.
+fn send_ask_alert(
+    state_dir: &Path,
+    from: &str,
+    push: &mut impl FnMut(&mv_state::notify::QueuedNotification) -> super::notify::PushOutcome,
+) -> Vec<&'static str> {
+    use super::notify::PushOutcome;
+    use mv_state::notify::{self, Outcome, Priority};
+
     let record = mv_state::notify::QueuedNotification {
-        project: to.to_string(),
+        project: from.to_string(),
         title: format!("ask from {from}"),
-        message: body.to_string(),
+        message: format!("{from} has an ask waiting in the hub's mail."),
         priority: "default".to_string(),
-        dedup_key: None,
+        dedup_key: Some(format!("hub-ask:{from}")),
         queued_at: mv_core::time::now_stamp(),
         kind: None,
         subject: None,
@@ -621,16 +644,30 @@ fn notify_ask_posted(args: &ArgMatches, to: &str, from: &str, body: &str) {
         episode_state: None,
         extra: Default::default(),
     };
-    let outcome = super::notify::push_with_token_detailed(
-        topic.as_deref(),
-        token.as_deref(),
-        &record,
-        "default",
-        &[],
-    );
-    if let Some(warning) = ask_notify_warning(outcome) {
-        println!("  {warning}");
+    let mut push_outcome = PushOutcome::NoTopic;
+    let result = notify::send(state_dir, &record, Priority::Normal, &mut |record| {
+        push_outcome = push(record);
+        push_outcome == PushOutcome::Sent
+    });
+    let mut messages = Vec::new();
+    if let Some(warning) = ask_notify_warning(push_outcome) {
+        messages.push(warning);
     }
+    match result {
+        Ok(result) => match result.outcome {
+            Outcome::Suppressed => {
+                messages
+                    .push("ask alert held back by notification limits; the ask was still sent.");
+            }
+            Outcome::Queued => {
+                messages.push("ask alert queued to outbox; the ask was still sent.");
+            }
+            Outcome::Sent | Outcome::Stale => {}
+        },
+        Err(_) => messages
+            .push("could not prepare or queue the alert about this ask; the ask was still sent."),
+    }
+    messages
 }
 
 fn send(args: &ArgMatches) -> Result<(), Failure> {
@@ -761,7 +798,7 @@ fn send(args: &ArgMatches) -> Result<(), Failure> {
             SendOutcome::Sent { .. } => {
                 println!("sent to {}.", sanitize_field(to));
                 if ask {
-                    notify_ask_posted(args, to, &from, body);
+                    notify_ask_posted(args, to, &from);
                 }
             }
             SendOutcome::AlreadySent => println!(
@@ -1888,6 +1925,119 @@ mod tests {
         assert!(ask_notify_warning(PushOutcome::Failed).is_some());
         assert_eq!(ask_notify_warning(PushOutcome::NoTopic), None);
         assert_eq!(ask_notify_warning(PushOutcome::Sent), None);
+    }
+
+    #[test]
+    fn hub_ask_alert_is_fixed_and_deduplicated_per_sending_project() {
+        use crate::commands::notify::PushOutcome;
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().canonicalize().unwrap();
+        let mut pushed = Vec::new();
+        let mut push = |record: &mv_state::notify::QueuedNotification| {
+            pushed.push(record.clone());
+            PushOutcome::Sent
+        };
+        assert!(send_ask_alert(&state, "sender", &mut push).is_empty());
+        let held = send_ask_alert(&state, "sender", &mut push);
+        assert_eq!(held.len(), 1);
+        assert!(held[0].contains("held back"));
+        assert!(send_ask_alert(&state, "other", &mut push).is_empty());
+        assert_eq!(pushed.len(), 2);
+        assert_eq!(pushed[0].project, "sender");
+        assert_eq!(pushed[0].title, "ask from sender");
+        assert_eq!(
+            pushed[0].message,
+            "sender has an ask waiting in the hub's mail."
+        );
+        assert_eq!(pushed[0].dedup_key.as_deref(), Some("hub-ask:sender"));
+        assert_eq!(pushed[1].dedup_key.as_deref(), Some("hub-ask:other"));
+        assert!(!state.join("notify-outbox.jsonl").exists());
+    }
+
+    #[test]
+    fn hub_ask_alert_obeys_project_and_fleet_caps_without_calling_transport() {
+        use mv_state::notify::{self, NotifyState, Outcome, Priority};
+        for fleet_cap in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let state_dir = temp.path().canonicalize().unwrap();
+            let mut state = NotifyState::default();
+            let now = time::OffsetDateTime::now_utc();
+            let count = if fleet_cap {
+                notify::FLEET_HOURLY_CAP
+            } else {
+                notify::PER_PROJECT_HOURLY_CAP
+            };
+            for index in 0..count {
+                let project = if fleet_cap {
+                    format!("other-{index}")
+                } else {
+                    "sender".to_string()
+                };
+                assert_eq!(
+                    notify::decide_and_record(
+                        &mut state,
+                        &project,
+                        &format!("previous-{index}"),
+                        Priority::Normal,
+                        now,
+                    ),
+                    Outcome::Sent
+                );
+            }
+            state.save(&state_dir.join("notify-state.json")).unwrap();
+            let held = send_ask_alert(&state_dir, "sender", &mut |_| {
+                panic!("a capped ask alert must not reach the transport")
+            });
+            assert_eq!(held.len(), 1);
+            assert!(held[0].contains("held back"));
+            assert!(!state_dir.join("notify-outbox.jsonl").exists());
+        }
+    }
+
+    #[test]
+    fn hub_ask_alert_queues_failed_pushes_and_keeps_specific_warnings() {
+        use crate::commands::notify::PushOutcome;
+        for failure in [PushOutcome::HookMissing, PushOutcome::Failed] {
+            let temp = tempfile::tempdir().unwrap();
+            let state_dir = temp.path().canonicalize().unwrap();
+            let messages = send_ask_alert(&state_dir, "sender", &mut |_| failure);
+            assert_eq!(messages.len(), 2);
+            assert_eq!(Some(messages[0]), ask_notify_warning(failure));
+            assert!(messages[1].contains("queued to outbox"));
+            let queued =
+                mv_state::notify::load_outbox(&state_dir.join("notify-outbox.jsonl")).unwrap();
+            assert_eq!(queued.len(), 1);
+            assert_eq!(
+                queued[0].message,
+                "sender has an ask waiting in the hub's mail."
+            );
+            assert_eq!(queued[0].dedup_key.as_deref(), Some("hub-ask:sender"));
+            let held = send_ask_alert(&state_dir, "sender", &mut |_| {
+                panic!("a queued attempt must retain its dedup credit")
+            });
+            assert!(held[0].contains("held back"));
+        }
+    }
+
+    #[test]
+    fn hub_ask_alert_redacts_sender_before_push_and_queue() {
+        use crate::commands::notify::PushOutcome;
+        let temp = tempfile::tempdir().unwrap();
+        let state_dir = temp.path().canonicalize().unwrap();
+        let sender = "ghp_exampleCredential1234567890";
+        let messages = send_ask_alert(&state_dir, sender, &mut |record| {
+            for field in [&record.project, &record.title, &record.message] {
+                assert!(!field.contains(sender));
+            }
+            assert!(!record.dedup_key.as_deref().unwrap().contains(sender));
+            PushOutcome::Failed
+        });
+        assert!(messages[1].contains("queued to outbox"));
+        for file in ["notify-state.json", "notify-outbox.jsonl"] {
+            assert!(!std::fs::read_to_string(state_dir.join(file))
+                .unwrap()
+                .contains(sender));
+        }
     }
 
     #[test]

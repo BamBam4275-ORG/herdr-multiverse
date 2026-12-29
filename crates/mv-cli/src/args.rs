@@ -368,7 +368,7 @@ pub fn command() -> Command {
                 .subcommand(Command::new("status").about("Report whether the host timer is installed and loaded, and its last run")),
         )
         .subcommand(
-            Command::new("notify").about("Queue or flush operator notifications")
+            Command::new("notify").about("Queue, flush or check operator notifications")
                 .arg(value("project", "PROJECT", "Source project"))
                 .arg(value("title", "TITLE", "Notification title"))
                 .arg(value("message", "TEXT", "Notification message"))
@@ -379,6 +379,18 @@ pub fn command() -> Command {
                     "An ntfy tag; repeat for more than one",
                 ))
                 .arg(flag("flush", "Flush queued notifications"))
+                .arg(
+                    flag("check", "Read-only: list the messages ntfy holds for the topic and the number left today")
+                        .conflicts_with_all([
+                            "flush",
+                            "project",
+                            "title",
+                            "message",
+                            "tag",
+                            "episode-key",
+                            "episode-state",
+                        ]),
+                )
                 .arg(value("episode-key", "KEY", "Deduplication episode key"))
                 .arg(value(
                     "episode-state",

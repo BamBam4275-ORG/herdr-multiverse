@@ -351,7 +351,7 @@ Rust about: Send a project message
 
 | Flag | Python | Rust | Notes |
 |---|---|---|---|
-| `--ask` | flag | flag |  |
+| `--ask` | flag | flag | Rust sends a fixed phone notice only for a hub recipient, through the shared rate-limited sender with sender deduplication. Other project mail uses the nudge. Ask delivery and exit status are independent of alert failures. |
 | `--id` | ID | ID |  |
 | `--not-a-reply` | flag | flag |  |
 | `--re` | N | SEQ |  |
@@ -694,6 +694,10 @@ Rust about: Check installation prerequisites (exit 0 pass, 1 fail)
 
 No flags besides global `--config` / `--help`.
 
+Rust-only: a `warning:` line, not counted as an issue, for each vendor a
+project's `roster.toml` puts in a role chain that `config.toml`'s chain for
+that role leaves out (see [Roster files](configuration.md#roster-files)).
+
 ### `down`
 
 Rust-only. Python has no matching subcommand.
@@ -857,18 +861,24 @@ The final `start` runs in-process from the same resolved config file, so a globa
 
 ### `notify`
 
-Rust about: Queue or flush operator notifications
+Rust about: Queue, flush or check operator notifications
 
 | Flag | Python | Rust | Notes |
 |---|---|---|---|
+| `--check` | — | flag | Rust-only and read-only: lists the messages ntfy holds for the topic (time, priority, title) and the number left today. Conflicts with `--flush` and with `--project`, `--title`, `--message`, `--tag` and the episode flags. |
 | `--episode-key` | KEY | KEY |  |
 | `--episode-state` | PATH | PATH | JSON episode file; only used together with `--episode-key`. |
-| `--flush` | flag | flag | Rust-only bounds: records over 24 hours old are sent as one summary and logged to `notify-digested.jsonl`, and replays count against the fleet hourly cap. |
+| `--flush` | flag | flag | Rust-only bounds: records over 24 hours old are sent as one summary and logged to `notify-digested.jsonl`, and replays count against the fleet hourly cap. It stops at the first 429, refusal, server error, timeout or network failure. `sweep --tick` runs it too, at most five pushes per tick. |
 | `--message` | MESSAGE | TEXT |  |
 | `--priority` | VAL {default, high, low, urgent} | PRIORITY |  |
 | `--project` | NAME | PROJECT |  |
 | `--tag` | repeat TAG | repeat TAG | Repeatable; joined with commas on the ntfy `Tags` header. |
 | `--title` | TITLE | TITLE |  |
+
+Rust-only output: `sent` is followed by the server's message id, time and HTTP
+status; a 2xx without a readable id prints `accepted, no id` and is not queued;
+stderr names why a failed push was queued. With no topic configured both sides
+still print `ntfy unreachable, queued to outbox`.
 
 ### `onboard`
 

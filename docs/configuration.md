@@ -63,9 +63,13 @@ to fall back to `~/.config/multiverse/config.toml` when that file and the
 default Herdr plugin config directory, `~/.config/herdr/plugins/config/multiverse`,
 both exist. It exits 3 with an error naming both paths and asks for an
 explicit `--config` or `MULTIVERSE_CONFIG`. The plugin directory need not
-contain a config file for this refusal. A standalone legacy config still
-works when that plugin directory is absent; explicit overrides keep their
-existing precedence.
+contain a config file for this refusal. When the plugin directory exists and
+`~/.config/multiverse/config.toml` does not, `notify`, which never opens the
+config, uses the plugin's folders and says so on stderr: the topic and token
+from the plugin config directory, and its caps, queue and send log in
+`~/.local/state/herdr/plugins/multiverse` (or `MULTIVERSE_STATE_DIR`). A
+standalone legacy config still works when that plugin directory is
+absent; explicit overrides keep their existing precedence.
 
 Each project's own task history — briefs, results, status files, the
 routing log, worktrees, backlog, and the Nexus seed
@@ -87,7 +91,8 @@ intended fleet-wide schema:
   `start_screen_wait_seconds` (integer >= 0, default `120`; see
   [Start screens](#start-screens)),
   `liveness_check_after_minutes` (integer >= 1, default `5`; see
-  [Lane screen check](#lane-screen-check)),
+  [Lane screen check](#lane-screen-check) and
+  [Parked Nexus](#parked-nexus)),
   `dispatch_min_quota_percent` (integer 0–100, default `5`),
   `lend_interactive_to_workers` (boolean, default `false`),
   `quota_wrap_percent_used` (integer 1–100, default `90`),
@@ -590,9 +595,9 @@ file or a missing `pool=` line) keeps the project held. The tick prints
 the other projects and its tick snapshot, then exits 1. It leaves the
 damaged file and the project's `passdown.state` unchanged. Unknown
 `key=value` fields in valid records survive rewrites. Sources:
-[record reader/writer](../crates/mv-cli/src/commands/sweep.rs#L2058),
-[hold](../crates/mv-cli/src/commands/sweep.rs#L2452), and
-[final sweep result](../crates/mv-cli/src/commands/sweep.rs#L3761).
+[record reader/writer](../crates/mv-cli/src/commands/sweep.rs#L2110),
+[hold](../crates/mv-cli/src/commands/sweep.rs#L2504), and
+[final sweep result](../crates/mv-cli/src/commands/sweep.rs#L3814).
 
 Moving the record aside releases this read-error hold. If `passdown.state`
 still says `quota-wrapped`, the next tick treats it as a legacy park from
@@ -646,6 +651,46 @@ landed; host sleep is not subtracted.
 exited has no row there, because Herdr no longer lists it; look for it in
 the `sweep` line or the mail. Known gap: a themed shell prompt that is only
 `❯` looks like Claude's composer and is not reported.
+
+<a id="parked-nexus"></a>
+**Parked Nexus.** `sweep --tick` reads the pane of each project's Nexus
+unless Herdr says it is working. When that pane sits on a prompt (login,
+usage-limit or upgrade, CLI update, model switch, folder trust, permission,
+or a menu the picker report cannot read), and the same prompt has been there
+for `liveness_check_after_minutes` since the first tick that saw it, the hub
+gets one message from `multiverse` in its inbox. It names the project, the
+pane, how long the prompt has been there and its kind, never the pane's text.
+Nothing is typed, answered or dismissed, and a Nexus on any of these prompts
+gets no heartbeat (`skipped (dialog)`, `skipped (menu)` or
+`skipped (blocked)`). Only a prompt at the bottom of the pane counts: a menu
+with nothing under it but key hints, or a vendor's own screen, such as Claude's
+request for the browser's code or Grok's `y/n` trust question. Wording alone is
+not a prompt, and neither is a prompt quoted above more text or an input box: an
+answer that quotes `please run /login`, or asks `Did the lane stop at the usage
+limit?`, causes no mail and still gets the heartbeat. One older guard is
+stricter. Above an input box the tick does not recognise, a trust or approval
+question, or a quoted vendor dialog, can still hold the heartbeat back, without
+a mail.
+
+An episode is one kind of prompt in one pane. It is mailed once, and ends when
+a tick sees the Nexus working, idle at a clear composer, or gone; after that
+the same prompt is a new episode. It is kept in the hub's
+`.multiverse/notify-state.json`, beside the picker episodes. A failed read, or
+a `blocked` pane showing nothing recognised, changes nothing. After
+`projects rename` the next tick starts a new episode. If `notify-state.json`
+cannot be read, it is moved aside, and prompts already on screen are not
+mailed until they clear and come back: the lost file can no longer say which
+of them were mailed.
+
+Not mailed: the hub's own pane, an idle Nexus, and a decision picker, which
+the picker report already sends to the hub with its question and options, even
+when it is worded like a permission or usage question. A login, usage-limit,
+trust or permission prompt with the vendor's own options or key hints that
+also reads as a picker still pages the operator's phone through that report,
+but reaches the hub only as this message. `--dry-run` and `MULTIVERSE_READ_ONLY=1` send and record nothing. A
+Nexus is not read, so not reported, by a `sweep` without `--tick`, during a
+fleet or project halt, while its project is held by a quota park, or on a
+`--stale-only` tick that skips it as fresh.
 
 **Waiting on a shell.** A Claude lane back at its prompt while a
 background shell or monitor it started is still running shows a footer
@@ -842,6 +887,7 @@ moves its repository directory while keeping history and open cards intact:
 | `<state_dir>/notify-state.json` | `projects.<old>` rate-limit key | **Rewrite** key `<old>` -> `<new>` |
 | `<state_dir>/notify-outbox.jsonl` | `project`, `subject`, `episode_key`, `episode_state` | **Rewrite** matching project name / moved path |
 | `<state_dir>/notify-digested.jsonl` | Append-only log of notices sent as a summary | **Leave** untouched |
+| `<state_dir>/notify-sent.jsonl` | Bounded log of accepted sends | **Leave** untouched |
 | `<hub>/.multiverse/notify-state.json` | `picker_blocked\|<old>\|*` episode keys | **Rewrite** prefix to `picker_blocked\|<new>\|*` |
 | `<state_dir>/breaker-state.json` | `evidence_path`, `trial_project_root`, `trial_artifact_root` | **Rewrite** prefix only when `--path` moves the repo |
 | `<state_dir>/lifecycle/upgrade-resume.json` | `projects[].{name,path,previous_names}`, `pending_asks[].holder`, `heavy_slot_queue`, `dispatch_queue` | **Rewrite** matching project name / moved path; append `<old>` to the snapshot's `previous_names` so upgrade recovery reads pre-rename mail and asks. `pending_asks[].asker` stays the raw log value |
@@ -1118,6 +1164,19 @@ either. Projects send human questions to the hub with
 card id, numbered options, recommendation first. The hub presents the ask
 and replies from its own Nexus session with the timed verbatim answer and
 marker. A picker in the project pane is optional and never the only route.
+
+After a new `activity send --ask` reaches `multiverse`, a configured
+notification topic enables a best-effort phone notice: who asked and that
+an ask waits in the hub's mail. The question body never enters the alert or
+its outbox record. Other project recipients use the mail nudge without a
+phone alert. Hub notices use the shared notification sender with normal
+priority, redaction, a dedup key per sending project (30-minute window),
+and the per-project (6/hour) and fleet (20/hour) caps. A burst from one
+project gives one alert; every ask still lands. A failed push queues to the
+fleet outbox for the normal flush path. Missing curl and failed-push
+warnings remain advisory; held and queued alerts are reported. No configured
+topic means no alert attempt or notification state write. Notification
+failures do not change a successful ask's exit code.
 
 ### Critic review on a pinned project
 
@@ -2399,6 +2458,14 @@ that role has a local override. An unknown top-level table
 there is a hard error, not a warning or a silently ignored key. A
 worker chain may not name an `interactive = true` account unless
 `lend_interactive_to_workers` is true; the Nexus chain may.
+
+A fallback never leaves a role's chain, so a vendor taken out of
+`[projects.<name>.chains]` in `config.toml` still gets that role's work where
+the project's roster lists it. `doctor` prints a `warning:` line for each
+such project, role and vendor (the seat's `kind`), naming the seats and both
+files to edit. It is a warning only: the exit code and the issue count do not
+change. A role the roster does not name, or one with no seats in
+`config.toml`, is not compared.
 
 A retired role key in a roster's `[chains]` (for example `fixer = [...]`)
 blocks that project only; the rest of the fleet loads and works as usual.

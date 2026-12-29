@@ -345,6 +345,53 @@ pub fn is_locally_overridden(roster: Option<&RosterOverride>, role: Role) -> boo
     roster.is_some_and(|r| r.chains.contains_key(&role))
 }
 
+/// A vendor that a project's `roster.toml` puts in a role's chain and the
+/// `config.toml` chain it replaces has no seat of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VendorOutsideFleetChain {
+    pub project: String,
+    pub role: Role,
+    /// The seats' `kind`. An account's own `vendor` defaults to its pool's
+    /// prefix, and so to its name, which would tell two seats of one vendor
+    /// apart.
+    pub vendor: String,
+    /// The roster chain's seats of that vendor, in chain order.
+    pub seats: Vec<String>,
+}
+
+/// Every [`VendorOutsideFleetChain`], by project, role, then chain order.
+/// The selector never leaves a role's chain, so a vendor the operator took
+/// out of `config.toml` keeps getting that role's work in a project whose
+/// roster still names it. Nothing is reported for a role the roster does not
+/// name, or one `config.toml` gives no seats.
+pub fn vendors_outside_fleet_chain(config: &Config) -> Vec<VendorOutsideFleetChain> {
+    let vendor_of = |seat: &String| config.accounts.get(seat).map(|a| a.kind.as_str());
+    let mut found: Vec<VendorOutsideFleetChain> = Vec::new();
+    for (project, replaced) in &config.replaced_chains {
+        for (role, fleet) in replaced {
+            let first = found.len();
+            for seat in &config.projects[project].chains[role] {
+                let Some(vendor) = vendor_of(seat) else {
+                    continue;
+                };
+                if fleet.iter().any(|other| vendor_of(other) == Some(vendor)) {
+                    continue;
+                }
+                match found[first..].iter_mut().find(|f| f.vendor == vendor) {
+                    Some(known) => known.seats.push(seat.clone()),
+                    None => found.push(VendorOutsideFleetChain {
+                        project: project.clone(),
+                        role: *role,
+                        vendor: vendor.to_owned(),
+                        seats: vec![seat.clone()],
+                    }),
+                }
+            }
+        }
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

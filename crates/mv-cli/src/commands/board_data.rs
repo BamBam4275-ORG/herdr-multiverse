@@ -96,7 +96,8 @@ use time::OffsetDateTime;
 
 use mv_board::accounts::{AccountSnapshot, AccountState};
 use mv_board::card::{
-    BacklogItemSnapshot, BacklogStatus, DispatchedTaskSnapshot, LiveAgentStatus, TaskOutcome,
+    BacklogItemSnapshot, BacklogStatus, DirtyDone, DispatchedTaskSnapshot, LiveAgentStatus,
+    TaskOutcome,
 };
 use mv_board::render::{BoardSnapshot, FleetHealth, FleetSnapshot, ProjectSnapshot};
 use mv_board::status_cards::{
@@ -3350,8 +3351,8 @@ fn describe_dirty(porcelain: &str) -> String {
 /// `.multiverse` audit state never counts — the same
 /// [`mv_state::tasks::without_lane_state`] rule `tasks --reconcile`'s
 /// gate applies, so the board and the reconcile gate agree (card
-/// `20261219-b-1288cd`). A lane still on disk that `git` could not read has
-/// a detail saying so: it is not known to be clean (card
+/// `20261219-b-1288cd`). A lane still on disk that `git` could not read is
+/// [`DirtyDone::Unreadable`]: it is not known to be clean (card
 /// `20261229-b-b74759`).
 pub(super) fn dirty_lane_detail(
     root: &Path,
@@ -3359,7 +3360,7 @@ pub(super) fn dirty_lane_detail(
     branch: Option<&str>,
     task_id: &str,
     lane_probe_cache: &mut LaneProbeCache,
-) -> Option<String> {
+) -> Option<DirtyDone> {
     if !is_writing_role(role) {
         return None;
     }
@@ -3367,15 +3368,13 @@ pub(super) fn dirty_lane_detail(
         .and_then(|b| b.strip_prefix("multiverse/"))
         .unwrap_or(task_id);
     let Some(porcelain) = cached_lane_porcelain(root, lane_task_id, lane_probe_cache) else {
-        return lane_is_unreadable(root, lane_task_id).then(|| {
-            "git status could not be read, so uncommitted work cannot be ruled out".to_string()
-        });
+        return lane_is_unreadable(root, lane_task_id).then_some(DirtyDone::Unreadable);
     };
     let porcelain = mv_state::tasks::without_lane_state(&porcelain);
     if porcelain.is_empty() {
         return None;
     }
-    Some(describe_dirty(&porcelain))
+    Some(DirtyDone::Uncommitted(describe_dirty(&porcelain)))
 }
 
 fn read_pane_visible(binary: &str, pane: &str) -> Option<String> {
@@ -3681,9 +3680,9 @@ fn resolve_one_task(
             (true, _, _) => Some(
                 "unrecorded, but its pane is still working \u{2014} not --reconcile's".to_string(),
             ),
-            // `dirty_done_detail` already carries the "lane has
-            // uncommitted changes" note (`card::task_card`); a generic
-            // state note here would just repeat it.
+            // `dirty_done_detail` already carries the card's note on the
+            // lane (`card::task_card`); a generic state note here would
+            // just repeat it.
             (false, true, _) => None,
             (false, false, true) => Some(format!("pane gone, status {}", status.as_str())),
             (false, false, false) => Some("unrecorded, needs --reconcile".to_string()),
@@ -6662,12 +6661,12 @@ cat "$(dirname "$0")/pane-text""#,
         let tasks = resolve_tasks(&root, None, now_utc());
         assert_eq!(tasks.len(), 1);
         let task = &tasks[0];
-        assert!(task.dirty_done_detail.is_some(), "{task:?}");
-        assert!(task
-            .dirty_done_detail
-            .as_deref()
-            .unwrap()
-            .contains("untracked"));
+        assert_eq!(
+            task.dirty_done_detail,
+            Some(DirtyDone::Uncommitted(
+                "0 modified + 1 untracked: uncommitted.txt".into()
+            ))
+        );
 
         let (blocked, in_progress) = mv_board::card::split_dispatched(&tasks);
         assert_eq!(blocked.len(), 1);
@@ -6704,8 +6703,10 @@ cat "$(dirname "$0")/pane-text""#,
 
     /// Card `20261229-b-b74759`: a `done` lane whose `git status` fails or
     /// hangs says so on the board and sits in BLOCKED, for the one probe it
-    /// always cost. A lane whose directory is gone shows nothing. Revert:
-    /// answer `None` from `dirty_lane_detail` when the probe does.
+    /// always cost. Its card does not say it has uncommitted changes (card
+    /// `20261229-b-bb7267`). A lane whose directory is gone shows nothing.
+    /// Revert: answer `None`, or `Uncommitted`, from `dirty_lane_detail` when
+    /// the probe answers `None`.
     #[test]
     fn a_done_lane_git_cannot_read_says_so_on_the_board() {
         use mv_state::worktrees::test_support;
@@ -6744,12 +6745,12 @@ cat "$(dirname "$0")/pane-text""#,
         set_lane_git_timeout(Duration::from_millis(500));
         let hung = test_support::while_git_hangs(&fake, status, board);
         for tasks in [failed, hung] {
-            assert_eq!(
-                tasks[0].dirty_done_detail.as_deref(),
-                Some("git status could not be read, so uncommitted work cannot be ruled out")
-            );
+            assert_eq!(tasks[0].dirty_done_detail, Some(DirtyDone::Unreadable));
             let (blocked, in_progress) = mv_board::card::split_dispatched(&tasks);
             assert_eq!((blocked.len(), in_progress.len()), (1, 0));
+            let card = blocked[0].status_text.as_deref().unwrap();
+            assert!(card.contains("git could not read the lane"), "{card}");
+            assert!(!card.contains("has uncommitted changes"), "{card}");
         }
 
         std::fs::remove_dir_all(&lane_root).unwrap();
@@ -6794,8 +6795,10 @@ cat "$(dirname "$0")/pane-text""#,
         std::fs::write(lane_root.join("notes.txt"), "scratch\n").unwrap();
         let tasks = resolve_tasks(&root, None, now_utc());
         assert_eq!(
-            tasks[0].dirty_done_detail.as_deref(),
-            Some("0 modified + 1 untracked: notes.txt")
+            tasks[0].dirty_done_detail,
+            Some(DirtyDone::Uncommitted(
+                "0 modified + 1 untracked: notes.txt".into()
+            ))
         );
     }
 
