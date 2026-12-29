@@ -65,7 +65,7 @@ fn s(args: &[&str]) -> Vec<String> {
 fn cases(project: &str) -> Vec<Case> {
     vec![
         Case {
-            source: "prompts/role-scout.md:39, prompts/role-builder.md:39, prompts/README.md:46",
+            source: "prompts/role-scout.md:44, prompts/role-builder.md:44, prompts/README.md:46",
             expect: "multiverse start",
             args: s(&["start"]),
         },
@@ -74,7 +74,7 @@ fn cases(project: &str) -> Vec<Case> {
             // watcher,archivist,artisan,critic,builder}.md (file-a-finding
             // boilerplate); `<title>`/the `--why` text differ only in
             // prose, never in flag shape.
-            source: "prompts/role-scout.md:61 (and 6 sibling role prompts)",
+            source: "prompts/role-scout.md:66 (and 6 sibling role prompts)",
             expect: "multiverse backlog add",
             args: s(&[
                 "backlog",
@@ -88,7 +88,7 @@ fn cases(project: &str) -> Vec<Case> {
             // Every sibling mentions `--role` as optional ("--role if you
             // know whose it is"); this case is this test's own addition
             // covering that combination, not a second literal quote.
-            source: "prompts/role-scout.md:61 (and siblings) + their `--role` addendum",
+            source: "prompts/role-scout.md:66 (and siblings) + their `--role` addendum",
             expect: "multiverse backlog add",
             args: s(&[
                 "backlog",
@@ -101,12 +101,12 @@ fn cases(project: &str) -> Vec<Case> {
             ]),
         },
         Case {
-            source: "prompts/role-scout.md:246, prompts/role-builder.md:325",
+            source: "prompts/role-scout.md:251, prompts/role-builder.md:330",
             expect: "multiverse notify",
             args: s(&["notify"]),
         },
         Case {
-            source: "prompts/role-critic.md:41,106; prompts/role-nexus.md:279,491",
+            source: "prompts/role-critic.md:46,111; prompts/role-nexus.md:279,491",
             expect: "multiverse sweep",
             args: s(&["sweep"]),
         },
@@ -156,7 +156,7 @@ fn cases(project: &str) -> Vec<Case> {
             // the shape above" — references the subcommand, not a full
             // invocation; its required `question`, and the `--option`
             // pair plus `--recommend` index the surrounding prose (same
-            // file, lines 359-373) teaches every menu needs, are filled
+            // file, lines 439-455) teaches every menu needs, are filled
             // in here.
             source: "prompts/role-nexus.md:450",
             expect: "multiverse backlog ask",
@@ -273,7 +273,7 @@ fn cases(project: &str) -> Vec<Case> {
         },
         Case {
             // "Land a finished lane with `multiverse worktrees <path>
-            // --merge <task>`" (and the merge-step parenthetical at 799)
+            // --merge <task>`" (and the merge-step parenthetical at 896)
             // names the flag and the task; the path is filled in with
             // this sandbox's own project, matching the --prune case.
             source: "prompts/role-nexus.md:896,950",
@@ -291,17 +291,17 @@ fn cases(project: &str) -> Vec<Case> {
         Case {
             // "`multiverse scratch open|read|close`" names three
             // subcommands with alternation notation; tested separately.
-            source: "prompts/role-artisan.md:126, prompts/role-builder.md:155 (open)",
+            source: "prompts/role-artisan.md:126, prompts/role-builder.md:160 (open)",
             expect: "multiverse scratch open|read|close",
             args: s(&["scratch", "open"]),
         },
         Case {
-            source: "prompts/role-artisan.md:126, prompts/role-builder.md:155 (read)",
+            source: "prompts/role-artisan.md:126, prompts/role-builder.md:160 (read)",
             expect: "multiverse scratch open|read|close",
             args: s(&["scratch", "read"]),
         },
         Case {
-            source: "prompts/role-artisan.md:126, prompts/role-builder.md:155 (close)",
+            source: "prompts/role-artisan.md:126, prompts/role-builder.md:160 (close)",
             expect: "multiverse scratch open|read|close",
             args: s(&["scratch", "close"]),
         },
