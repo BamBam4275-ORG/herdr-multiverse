@@ -4272,6 +4272,7 @@ mod tests {
                 options: Vec::new(),
                 recommendation: None,
                 task_id: String::new(),
+                covers_card: false,
             }
         }
 
@@ -7028,7 +7029,8 @@ mod tests {
             None,
         )
         .unwrap();
-        mv_state::backlog::link_task(&root, &item.item, "20260101-fixer-aaaaaa", None).unwrap();
+        mv_state::backlog::link_task(&root, &item.item, "20260101-fixer-aaaaaa", true, None)
+            .unwrap();
 
         let args = matches(&["tasks"]);
         assert!(list(&root, None, &args, &mut FakeAgents::new(&[]), None).is_ok());

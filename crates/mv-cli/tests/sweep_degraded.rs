@@ -90,6 +90,7 @@ fn seed_queued_scout(sandbox: &Sandbox) -> String {
         title: None,
         wait: false,
         no_reconcile: true,
+        covers_card: false,
     };
     mv_engine::queue::enqueue(
         &mv_state::queue_store::QueueStore::new(&sandbox.root.join("runtime")),

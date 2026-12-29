@@ -232,8 +232,14 @@ pub struct BacklogItem {
     /// 1-based index into `options`. `None` when there is no question.
     pub recommendation: Option<u32>,
     /// The dispatched task currently working this item, when a dispatch
-    /// goal named the item id. Empty when never linked.
+    /// goal named the item id. Empty when never linked, or after a
+    /// partial merge cleared the finished task so the card is ready for
+    /// another lane (`task=` last-wins, including a blank value).
     pub task_id: String,
+    /// Whether the linked dispatch covers this whole card. A merge closes
+    /// the card only when this is true; otherwise it annotates and leaves
+    /// the card open. Last-wins with `task_id`. False when never set.
+    pub covers_card: bool,
 }
 
 impl BacklogItem {
@@ -469,6 +475,7 @@ struct DecodedBacklog {
     source: Option<String>,
     by: Option<String>,
     task: Option<String>,
+    covers_card: Option<bool>,
     options: Option<Vec<String>>,
     recommendation: Option<u32>,
 }
@@ -496,6 +503,7 @@ fn classify_backlog(record: &LogRecord) -> Option<DecodedBacklog> {
         source: None,
         by: None,
         task: None,
+        covers_card: None,
         options: None,
         recommendation: None,
     };
@@ -533,17 +541,32 @@ fn classify_backlog(record: &LogRecord) -> Option<DecodedBacklog> {
         }
         decoded.source = Some(raw.clone());
     }
-    for (key, slot) in [
-        ("role", &mut decoded.role),
-        ("by", &mut decoded.by),
-        ("task", &mut decoded.task),
-    ] {
+    for (key, slot) in [("role", &mut decoded.role), ("by", &mut decoded.by)] {
         if let Some(raw) = fields.get(key) {
             if !is_valid_identifier(raw) {
                 return None;
             }
             *slot = Some(raw.clone());
         }
+    }
+    // A blank `task=` is the explicit unlink a partial merge writes so
+    // the card is ready for another lane. Other empty identifier fields
+    // still drop the record: only this field has a documented clear.
+    if let Some(raw) = fields.get("task") {
+        if raw.is_empty() {
+            decoded.task = Some(String::new());
+        } else if !is_valid_identifier(raw) {
+            return None;
+        } else {
+            decoded.task = Some(raw.clone());
+        }
+    }
+    if let Some(raw) = fields.get("covers_card") {
+        decoded.covers_card = match raw.as_str() {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        };
     }
     if let Some(raw) = fields.get("options") {
         decoded.options = Some(json_decode_str_list(raw).ok()?);
@@ -606,6 +629,7 @@ struct FoldedEntry {
     by: Option<String>,
     evidence: Option<String>,
     task: Option<String>,
+    covers_card: bool,
     options: Option<Vec<String>>,
     recommendation: Option<u32>,
     created_at: String,
@@ -664,6 +688,9 @@ fn fold(records: &[LogRecord]) -> (Vec<String>, HashMap<String, FoldedEntry>) {
             if decoded.task.is_some() {
                 entry.task = decoded.task;
             }
+            if let Some(v) = decoded.covers_card {
+                entry.covers_card = v;
+            }
             if decoded.options.is_some() {
                 entry.options = decoded.options;
             }
@@ -707,6 +734,7 @@ fn item_from_entry(item_id: String, entry: &FoldedEntry) -> BacklogItem {
         options: entry.options.clone().unwrap_or_default(),
         recommendation: entry.recommendation,
         task_id: entry.task.clone().unwrap_or_default(),
+        covers_card: entry.covers_card,
     }
 }
 
@@ -941,16 +969,18 @@ pub fn add(
             options: Vec::new(),
             recommendation: None,
             task_id: String::new(),
+            covers_card: false,
         })
     })
 }
 
 /// Record that a dispatched task is working a backlog item. Idempotent for
-/// the same `(item, task)` pair.
+/// the same `(item, task, covers_card)` triple.
 pub fn link_task(
     project_root: &Path,
     item_id: &str,
     task_id: &str,
+    covers_card: bool,
     when: Option<OffsetDateTime>,
 ) -> Result<bool, BacklogError> {
     if !is_valid_identifier(item_id) {
@@ -960,17 +990,22 @@ pub fn link_task(
         return Err(invalid_identifier("task id", task_id));
     }
     let stamp = format_seconds_utc(when.unwrap_or_else(now_utc));
+    let covers_value = if covers_card { "true" } else { "false" };
 
     with_project_lock(project_root, |lock, records| {
         let (_order, folded) = fold(records);
         let (resolved_id, entry) = lookup_folded(&folded, item_id)?;
-        if entry.task.as_deref() == Some(task_id) {
+        if entry.task.as_deref() == Some(task_id) && entry.covers_card == covers_card {
             return Ok(false);
         }
         lock.append_versioned(
             &stamp,
             "backlog",
-            &[("item", &resolved_id), ("task", task_id)],
+            &[
+                ("item", &resolved_id),
+                ("task", task_id),
+                ("covers_card", covers_value),
+            ],
         )?;
         Ok(true)
     })
@@ -1201,6 +1236,87 @@ pub fn append_annotation_if_absent(
     })
 }
 
+/// Suffix of the merge annotation a linked lane writes when it did not
+/// cover the whole card. Dedup matches this together with `({lane})` so
+/// a later `HEAD` does not append a second note for the same landing.
+const UNCOVERED_MERGE_NOTE_SUFFIX: &str = "; lane did not cover the whole card";
+
+fn uncovered_merge_note(evidence: &str, lane_task_id: &str) -> String {
+    format!("merged {evidence} ({lane_task_id}){UNCOVERED_MERGE_NOTE_SUFFIX}")
+}
+
+fn is_uncovered_merge_note(note: &str, lane_task_id: &str) -> bool {
+    note.ends_with(UNCOVERED_MERGE_NOTE_SUFFIX) && note.contains(&format!("({lane_task_id})"))
+}
+
+/// Record that `lane_task_id` landed without covering this card: append
+/// one merge annotation (idempotent on the lane, not on the moving tip)
+/// and clear `task=` only if it still matches `linked_task_id`, so a
+/// newer dispatch keeps its link. The linked task can be an `--into`
+/// round distinct from the lane owner. Both writes share the project lock.
+pub fn record_uncovered_merge(
+    project_root: &Path,
+    item_id: &str,
+    by: &str,
+    linked_task_id: &str,
+    lane_task_id: &str,
+    evidence: &str,
+    when: Option<OffsetDateTime>,
+) -> Result<bool, BacklogError> {
+    if !is_valid_identifier(item_id) {
+        return Err(invalid_identifier("item id", item_id));
+    }
+    if !is_valid_identifier(by) {
+        return Err(invalid_identifier("project name", by));
+    }
+    if !is_valid_identifier(linked_task_id) {
+        return Err(invalid_identifier("task id", linked_task_id));
+    }
+    if !is_valid_identifier(lane_task_id) {
+        return Err(invalid_identifier("task id", lane_task_id));
+    }
+    if evidence.trim().is_empty() {
+        return Err(BacklogError::InvalidField {
+            field: "evidence".to_string(),
+            reason: "merge evidence must not be blank".to_string(),
+        });
+    }
+    validate_field(evidence, "evidence")?;
+    let note = uncovered_merge_note(evidence, lane_task_id);
+    validate_field(&note, "note")?;
+
+    let stamp = format_seconds_utc(when.unwrap_or_else(now_utc));
+    let note_r = redact_text(&note);
+    let note_json = json_encode_str(&note_r);
+
+    with_project_lock(project_root, |lock, records| {
+        let (_order, folded) = fold(records);
+        let (resolved_id, entry) = lookup_folded(&folded, item_id)?;
+        let already_annotated = entry
+            .annotations
+            .iter()
+            .any(|a| a.by == by && is_uncovered_merge_note(&a.note, lane_task_id));
+        let still_linked = entry.task.as_deref() == Some(linked_task_id);
+        if already_annotated && !still_linked {
+            return Ok(false);
+        }
+        let mut wrote = false;
+        if !already_annotated {
+            lock.append_versioned(
+                &stamp,
+                "annotation",
+                &[("item", &resolved_id), ("note", &note_json), ("by", by)],
+            )?;
+            wrote = true;
+        }
+        if still_linked {
+            lock.append_versioned(&stamp, "backlog", &[("item", &resolved_id), ("task", "")])?;
+            wrote = true;
+        }
+        Ok(wrote)
+    })
+}
+
 /// The numbered-menu shape every question carries: at least two options,
 /// none blank, and `recommendation` a valid 1-based index into them.
 fn validate_options(options: &[String], recommendation: u32) -> Result<Vec<String>, BacklogError> {
@@ -1310,6 +1426,7 @@ pub fn ask(
             options: options_r.clone(),
             recommendation: Some(recommendation),
             task_id: String::new(),
+            covers_card: false,
         })
     })
 }
@@ -1945,10 +2062,125 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(link_task(&project.0, &item.item, "20261021-fixer-abc123", None).unwrap());
-        assert!(!link_task(&project.0, &item.item, "20261021-fixer-abc123", None).unwrap());
+        assert!(link_task(&project.0, &item.item, "20261021-fixer-abc123", false, None).unwrap());
+        assert!(!link_task(&project.0, &item.item, "20261021-fixer-abc123", false, None).unwrap());
         let items = read_items(&project.0, false);
         assert_eq!(items[0].task_id, "20261021-fixer-abc123");
+        assert!(!items[0].covers_card);
+        assert!(link_task(&project.0, &item.item, "20261021-fixer-abc123", true, None).unwrap());
+        let items = read_items(&project.0, false);
+        assert!(items[0].covers_card);
+    }
+
+    #[test]
+    fn record_uncovered_merge_annotates_and_clears_the_finished_task() {
+        let project = TempProject::new();
+        let item = add(
+            &project.0,
+            "ship the rest",
+            "example",
+            "",
+            None,
+            None,
+            None,
+            "P2",
+            None,
+        )
+        .unwrap();
+        assert!(link_task(
+            &project.0,
+            &item.item,
+            "20261226-builder-abc456",
+            false,
+            None
+        )
+        .unwrap());
+        assert!(record_uncovered_merge(
+            &project.0,
+            &item.item,
+            "multiverse",
+            "20261226-builder-abc456",
+            "20261021-fixer-abc123",
+            "abc1234",
+            None,
+        )
+        .unwrap());
+        let items = read_items(&project.0, false);
+        assert_eq!(items[0].state, "open");
+        assert!(items[0].task_id.is_empty());
+        assert_eq!(items[0].annotations.len(), 1);
+        assert_eq!(items[0].annotations[0].by, "multiverse");
+        assert_eq!(
+            items[0].annotations[0].note,
+            "merged abc1234 (20261021-fixer-abc123); lane did not cover the whole card"
+        );
+        assert!(!record_uncovered_merge(
+            &project.0,
+            &item.item,
+            "multiverse",
+            "20261226-builder-abc456",
+            "20261021-fixer-abc123",
+            "def5678",
+            None,
+        )
+        .unwrap());
+        let items = read_items(&project.0, false);
+        assert_eq!(items[0].annotations.len(), 1);
+        assert_eq!(
+            items[0].annotations[0].note,
+            "merged abc1234 (20261021-fixer-abc123); lane did not cover the whole card"
+        );
+        assert!(items[0].task_id.is_empty());
+    }
+
+    #[test]
+    fn record_uncovered_merge_preserves_a_newer_task_link() {
+        let project = TempProject::new();
+        let item = add(
+            &project.0,
+            "ship the rest",
+            "example",
+            "",
+            None,
+            None,
+            None,
+            "P2",
+            None,
+        )
+        .unwrap();
+        let finished = "20261226-builder-aaaaaa";
+        let newer = "20261226-builder-bbbbbb";
+        link_task(&project.0, &item.item, finished, false, None).unwrap();
+        let snapshot = read_items(&project.0, false).remove(0);
+        link_task(&project.0, &item.item, newer, true, None).unwrap();
+
+        assert!(record_uncovered_merge(
+            &project.0,
+            &item.item,
+            "multiverse",
+            &snapshot.task_id,
+            finished,
+            "abc1234",
+            None,
+        )
+        .unwrap());
+        let items = read_items(&project.0, false);
+        assert_eq!(items[0].task_id, newer);
+        assert!(items[0].covers_card);
+        assert_eq!(items[0].annotations.len(), 1);
+        assert!(!record_uncovered_merge(
+            &project.0,
+            &item.item,
+            "multiverse",
+            &snapshot.task_id,
+            finished,
+            "abc1234",
+            None,
+        )
+        .unwrap());
+        let items = read_items(&project.0, false);
+        assert_eq!(items[0].task_id, newer);
+        assert!(items[0].covers_card);
     }
 
     #[test]
@@ -2188,6 +2420,7 @@ mod tests {
             options: Vec::new(),
             recommendation: None,
             task_id: String::new(),
+            covers_card: false,
         };
         let open_past = base.clone();
         let mut open_today = base.clone();
