@@ -835,11 +835,13 @@ fn tick_live_outcome(
         return "skipped (unreadable)".to_string();
     }
     let reason = dialog_or_menu_reason(&read.stdout, kind);
-    if reason.as_deref() == Some("menu") {
-        report_picker_text(project, config, target, kind, &read.stdout, now, !dry_run);
-        return "skipped (menu)".to_string();
-    }
     let parked = parked_prompt(&read.stdout, kind);
+    let menu = reason.as_deref() == Some("menu");
+    // A picker worded like a permission question reads as a dialog, not a menu.
+    if menu || parked.as_deref() == Some(PICKER_PROMPT) {
+        report_picker_text(project, config, target, kind, &read.stdout, now, !dry_run);
+        return format!("skipped ({})", if menu { "menu" } else { "dialog" });
+    }
     let pane = &live.pane_id;
     report_parked_nexus(project, config, pane, parked.as_deref(), now, !dry_run);
     // A login screen is a prompt only `parked_prompt` knows; never type there.
@@ -1062,11 +1064,9 @@ fn close_picker_episode(project: &Project, config: &Config, apply: bool) {
 }
 
 /// Report from the already-read text so a done/menu picker is never
-/// re-read between classification and episode bookkeeping.
-///
-/// A permission, trust, login or other vendor prompt can read as a picker
-/// too. [`report_parked_nexus`] mails the hub about those, so here they only
-/// page the operator; a decision picker is left to this report alone.
+/// re-read between classification and episode bookkeeping. A vendor's own
+/// prompt can read as a picker too: [`report_parked_nexus`] mails the hub
+/// about it, and this report only pages the operator.
 fn report_picker_text(
     project: &Project,
     config: &Config,
@@ -6379,6 +6379,22 @@ mod tests {
                 "skipped (dialog)",
             ),
             (
+                "codex",
+                AgentState::Done,
+                "Welcome to Codex\n\n> 1. Sign in with ChatGPT\n  \
+                 2. Provide your own API key\n\n  Press enter to continue\n",
+                "login prompt",
+                "skipped (dialog)",
+            ),
+            (
+                "claude",
+                AgentState::Idle,
+                "Use the url below to sign in\n\nhttps://example.com/oauth\n\n\
+                 Paste code here if prompted >\n",
+                "login prompt",
+                "skipped (dialog)",
+            ),
+            (
                 "claude",
                 AgentState::Idle,
                 include_str!("../../../../tests/fixtures/sandbox-dialog/claude-folder-trust.txt"),
@@ -6447,32 +6463,223 @@ mod tests {
         }
     }
 
-    /// A permission prompt also reads as a picker. With the operator away past
-    /// the picker threshold the hub still gets one mail for it, and a decision
-    /// picker still gets the picker report's own.
+    /// Task `20261229-builder-246584`: an answer that quotes a sign-in screen
+    /// is not one, whether or not the input box below it is recognised.
     #[test]
-    fn one_prompt_never_reaches_the_hub_as_both_a_picker_and_a_parked_nexus() {
-        let _ntfy_url = NtfyUrlGuard::set("http://127.0.0.1:1");
-        for (screen, expected) in [
-            (PERMISSION_SCREEN, "Nexus check: "),
-            (PICKER_PANE_TEXT, "Project: sandbox\nQuestion: "),
+    fn an_idle_nexus_quoting_login_text_keeps_its_heartbeat() {
+        // Revert mutation: match any of `LOGIN_NEEDLES` in `parked_prompt`.
+        for answer in [
+            "The API answered 'authentication required'.",
+            "The seat's pane says: enter your API key",
+            "Fix it in the pane, then please run /login",
+            "It shows 'authentication required'. To fix it:\n  1. Open the pane\n  \
+             2. Please run /login",
+            "The pane shows:\n\n  Select login method:\n  \
+             ❯ 1. Claude account with subscription\n    2. Anthropic Console account\n\n  \
+             I left it for you.",
         ] {
-            let rig = ParkedRig::new();
+            for composer in ["", "\n❯ \n", "\n› \n", "\n>\n────────\n"] {
+                for kind in ["claude", "codex", "grok", "antigravity"] {
+                    let screen: &'static str = format!("⏺ {answer}\n{composer}").leak();
+                    let mut rig = ParkedRig::new();
+                    rig.config.accounts.get_mut("alpha").unwrap().kind = kind.into();
+                    for _ in 0..3 {
+                        assert_eq!(
+                            rig.tick(AgentState::Idle, screen, 5),
+                            "ticked",
+                            "{kind}: {screen}"
+                        );
+                    }
+                    assert_eq!(rig.fake.tick.prompt_calls, 3, "{kind}: {screen}");
+                    assert!(rig.mail().is_empty(), "{kind}: {screen}");
+                }
+            }
+        }
+    }
+
+    impl ParkedRig {
+        /// Report `screen` with the operator away, past the picker threshold.
+        fn report_while_away(&self, kind: &str, screen: &str) {
             for minutes in [0, 10, 40, 50] {
                 report_picker_text_with(
-                    &rig.config.projects["sandbox"],
-                    &rig.config,
-                    &ParkedRig::target(AgentState::Blocked),
-                    "claude",
+                    &self.config.projects["sandbox"],
+                    &self.config,
+                    &Self::target(AgentState::Blocked),
+                    kind,
                     screen,
-                    rig.now + time::Duration::minutes(minutes),
+                    self.now + time::Duration::minutes(minutes),
                     true,
                     || true,
                 );
             }
+        }
+    }
+
+    /// Task `20261229-builder-246584`: the hub needs a decision picker's
+    /// question and options, whatever its footer and however its question is
+    /// worded.
+    #[test]
+    fn a_decision_picker_worded_like_a_vendor_prompt_keeps_its_detailed_report() {
+        // Revert mutation: in `parked_prompt`, call only an `enter to select`
+        // menu a picker; or in `tick_live_outcome`, report only a "menu".
+        let _ntfy_url = NtfyUrlGuard::set("http://127.0.0.1:1");
+        let questions = [
+            ("claude", "Do you want to proceed?", "Ship now", "Wait"),
+            ("claude", "Do you want to create a branch?", "Yes", "No"),
+            ("claude", "Would you like to proceed?", "Yes", "No"),
+            ("codex", "Would you like to allow this host?", "Yes", "No"),
+            (
+                "codex",
+                "Would you like to run the following command?",
+                "Yes",
+                "No",
+            ),
+            (
+                "claude",
+                "Should CI trust this directory?",
+                "Always",
+                "Never",
+            ),
+            (
+                "claude",
+                "Ship after the usage limit resets?",
+                "Ship now",
+                "Wait",
+            ),
+            (
+                "codex",
+                "Should we request increase of the usage limit?",
+                "Yes",
+                "No",
+            ),
+            (
+                "grok",
+                "Which is cheaper: buy more credits?",
+                "Buy",
+                "Upgrade your plan",
+            ),
+            (
+                "antigravity",
+                "How would you like to authenticate users?",
+                "Sign in with Google",
+                "Sign in with ChatGPT",
+            ),
+        ];
+        for footer in DIALOG_MENU_MARKERS {
+            for (kind, question, first, second) in questions {
+                let screen: &'static str =
+                    format!("{question}\n❯ 1. {first}\n  2. {second}\n\n{footer}\n").leak();
+                let mut rig = ParkedRig::new();
+                rig.config.accounts.get_mut("alpha").unwrap().kind = kind.into();
+                // The tick hands it to the picker report in either state.
+                for state in [AgentState::Done, AgentState::Blocked, AgentState::Done] {
+                    let outcome = rig.tick(state, screen, 6);
+                    assert!(outcome.starts_with("skipped ("), "{outcome}: {screen}");
+                    let table = mv_state::notify_episodes::load(&rig.hub).0;
+                    assert_eq!(
+                        table.keys().collect::<Vec<_>>(),
+                        [&mv_state::notify_episodes::picker_key("sandbox", question)],
+                        "{kind} {state:?}: {screen}"
+                    );
+                }
+                assert_eq!(rig.fake.tick.prompt_calls, 0, "{screen}");
+                assert!(rig.mail().is_empty(), "{screen}");
+
+                rig.report_while_away(kind, screen);
+                let mail = rig.mail();
+                assert_eq!(mail.len(), 1, "{kind}: {screen}: {mail:?}");
+                assert!(
+                    mail[0].starts_with(&format!(
+                        "Project: sandbox\nQuestion: {question}\nOptions:\n- {first}\n- {second}\n"
+                    )),
+                    "{kind}: {screen}: {}",
+                    mail[0]
+                );
+            }
+        }
+    }
+
+    /// A vendor's own prompt can also read as a picker. With the operator away
+    /// past the picker threshold the hub still gets one mail for it, the
+    /// generic one, and a decision picker still gets the picker report's own.
+    #[test]
+    fn one_prompt_never_reaches_the_hub_as_both_a_picker_and_a_parked_nexus() {
+        // Revert mutation: drop the `vendor_prompt` or `classified_dialog`
+        // call in `parked_prompt`.
+        let _ntfy_url = NtfyUrlGuard::set("http://127.0.0.1:1");
+        let parked = |prompt: &str| format!("parked on a prompt: {prompt}.");
+        for (kind, screen, expected) in [
+            ("claude", PERMISSION_SCREEN, parked("permission dialog")),
+            (
+                "claude",
+                "Do you want to make this edit to notes.md?\n ❯ 1. Yes\n   \
+                 2. Yes, allow all edits during this session (shift+tab)\n   \
+                 3. No, and tell Claude what to do differently (esc)\n\n Esc to cancel\n",
+                parked("permission dialog"),
+            ),
+            (
+                "codex",
+                include_str!(
+                    "../../../../tests/fixtures/sandbox-dialog/codex-reviewer-loopback-approval.txt"
+                ),
+                parked("permission dialog"),
+            ),
+            (
+                "codex",
+                "Would you like to make the following edits?\n\n  src/main.rs (+1 -1)\n\n\
+                 › 1. Yes, proceed (y)\n  2. Yes, and don't ask again for these files (a)\n  \
+                 3. No, and tell Codex what to do differently (esc)\n\n  \
+                 Press enter to confirm or esc to cancel\n",
+                parked("permission dialog"),
+            ),
+            (
+                "grok",
+                include_str!(
+                    "../../../../tests/fixtures/sandbox-dialog/grok-reviewer-tool-approval.txt"
+                ),
+                parked("permission dialog"),
+            ),
+            (
+                "claude",
+                include_str!("../../../../tests/fixtures/sandbox-dialog/claude-folder-trust.txt"),
+                parked("trust dialog"),
+            ),
+            (
+                "codex",
+                include_str!(
+                    "../../../../tests/fixtures/sandbox-dialog/codex-directory-trust-prompt.txt"
+                ),
+                parked("trust dialog"),
+            ),
+            (
+                "claude",
+                "What do you want to do?\n\n❯ 1. Stop and wait for limit to reset\n  \
+                 2. Upgrade your plan\n\nEnter to confirm · Esc to cancel\n",
+                parked("usage-limit prompt"),
+            ),
+            (
+                "codex",
+                include_str!("../../../../tests/fixtures/rate-limit/codex-out-of-credits.txt"),
+                parked("usage-limit prompt"),
+            ),
+            (
+                "claude",
+                "Which account?\n\nSelect login method:\n\n\
+                 ❯ 1. Claude account with subscription\n  2. Anthropic Console account\n\n\
+                 Esc to cancel\n",
+                parked("login prompt"),
+            ),
+            (
+                "claude",
+                PICKER_PANE_TEXT,
+                "Project: sandbox\nQuestion: ".to_string(),
+            ),
+        ] {
+            let rig = ParkedRig::new();
+            rig.report_while_away(kind, screen);
             let mail = rig.mail();
-            assert_eq!(mail.len(), 1, "{mail:?}");
-            assert!(mail[0].starts_with(expected), "{}", mail[0]);
+            assert_eq!(mail.len(), 1, "{kind}: {screen}: {mail:?}");
+            assert!(mail[0].contains(&expected), "{kind}: {}", mail[0]);
         }
     }
 

@@ -658,20 +658,28 @@ gets one message from `multiverse` in its inbox. It names the project, the
 pane, how long the prompt has been there and its kind, never the pane's text.
 Nothing is typed, answered or dismissed, and a Nexus on any of these prompts
 gets no heartbeat (`skipped (dialog)`, `skipped (menu)` or
-`skipped (blocked)`).
+`skipped (blocked)`). A login prompt is a vendor's own sign-in screen at the
+bottom of the pane: the `Select login method` menu, Codex's sign-in menu, or
+Claude's request for the browser's code. Login wording alone, as in an answer
+that quotes `authentication required` or `please run /login`, is not one, and
+the heartbeat is sent.
 
 An episode is one kind of prompt in one pane. It is mailed once, and ends when
 a tick sees the Nexus working, idle at a clear composer, or gone; after that
 the same prompt is a new episode. It is kept in the hub's
 `.multiverse/notify-state.json`, beside the picker episodes. A failed read, or
 a `blocked` pane showing nothing recognised, changes nothing. After
-`projects rename` the next tick starts a new episode.
+`projects rename` the next tick starts a new episode. If `notify-state.json`
+cannot be read, it is moved aside, and prompts already on screen are not
+mailed until they clear and come back: the lost file can no longer say which
+of them were mailed.
 
 Not mailed: the hub's own pane, an idle Nexus, and a decision picker, which
-the picker report already sends to the hub with its question and options. A
-permission or trust prompt that also reads as a picker still pages the
-operator's phone through that report, but reaches the hub only as this
-message. `--dry-run` and `MULTIVERSE_READ_ONLY=1` send and record nothing. A
+the picker report already sends to the hub with its question and options, even
+when it is worded like a permission or usage question. A login, usage-limit,
+trust or permission prompt with the vendor's own options or key hints that
+also reads as a picker still pages the operator's phone through that report,
+but reaches the hub only as this message. `--dry-run` and `MULTIVERSE_READ_ONLY=1` send and record nothing. A
 Nexus is not read, so not reported, by a `sweep` without `--tick`, during a
 fleet or project halt, while its project is held by a quota park, or on a
 `--stale-only` tick that skips it as fresh.
