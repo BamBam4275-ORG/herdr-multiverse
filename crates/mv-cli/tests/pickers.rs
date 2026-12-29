@@ -317,11 +317,24 @@ fn on_a_terminal_in(
     steps: Value,
     args: &[&str],
 ) -> std::process::Output {
+    let binary = Path::new(env!("CARGO_BIN_EXE_multiverse"));
+    run_on_a_terminal(binary, cwd, sandbox, envs, steps, args)
+}
+
+fn run_on_a_terminal(
+    program: &Path,
+    cwd: &Path,
+    sandbox: &Sandbox,
+    envs: &[(&str, &str)],
+    steps: Value,
+    args: &[&str],
+) -> std::process::Output {
     sandbox
         .command("python3")
         .current_dir(cwd)
         .envs(envs.iter().copied())
-        .args(["-c", TERMINAL, env!("CARGO_BIN_EXE_multiverse")])
+        .args(["-c", TERMINAL])
+        .arg(program)
         .arg(steps.to_string())
         .args(args)
         .output()
@@ -673,6 +686,36 @@ fn an_answer_that_lost_a_race_is_refused_and_changes_nothing() {
 }
 
 #[test]
+fn a_note_added_while_the_question_is_on_screen_refuses_the_answer() {
+    let sandbox = Sandbox::new();
+    let (hub, _) = claimed_hub(&sandbox, "w9:p9");
+    let card = file_card(&sandbox.project, "sandbox", "Which fix?", EARLY);
+    let note = "the parser fix landed meanwhile";
+    let output = on_a_terminal(
+        &sandbox,
+        &[],
+        json!([
+            ["expect", ASKED],
+            ["run", ["backlog", "annotate", card.item, "--note", note]],
+            ["type", "1\n"],
+            ["expect", CONFIRM],
+            ["type", "y\n"],
+        ]),
+        &["pickers", "--answer", &card.item],
+    );
+    assert_code(&output, 1);
+    let shown = stdout(&output);
+    assert!(shown.contains("changed after it was shown"), "{shown}");
+    assert!(shown.contains("nothing was written"), "{shown}");
+
+    let now = card_now(&sandbox.project, &card.item);
+    assert_eq!(now.annotations.len(), 1, "{now:?}");
+    assert_eq!(now.annotations[0].note, note);
+    assert_ne!(now.annotations[0].by, "human");
+    assert!(hub_inbox(&hub).is_empty());
+}
+
+#[test]
 fn a_lost_hub_notice_is_written_again_once_and_no_new_answer_is_taken() {
     let sandbox = Sandbox::new();
     let (hub, _) = claimed_hub(&sandbox, "w9:p9");
@@ -793,6 +836,109 @@ fn an_agent_is_refused_before_it_sees_the_question() {
     assert_code(&answer(&sandbox, &card.item, "1"), 0);
 }
 
+/// The `multiverse-pickers` action, as Herdr runs it: the pane it opened.
+fn open_pickers_pane(sandbox: &Sandbox, plugin: &Path) -> String {
+    let output = sandbox
+        .command(plugin.join("scripts/open-pickers.sh"))
+        .current_dir(plugin)
+        .output()
+        .unwrap();
+    assert_code(&output, 0);
+    let shown = stdout(&output);
+    let reply = shown.lines().last().expect("Herdr's reply");
+    let reply: Value = serde_json::from_str(reply).expect("JSON reply");
+    assert_eq!(reply["result"]["entrypoint"], "pickers");
+    reply["result"]["pane"]["pane_id"]
+        .as_str()
+        .expect("plugin pane open returns a pane id")
+        .to_string()
+}
+
+/// Herdr can give a new pane the id of a closed one. What an agent did under
+/// that id must not keep a person from answering in the pane that has it now.
+#[test]
+fn the_pickers_pane_answers_under_a_pane_id_an_agent_used_before() {
+    let sandbox = Sandbox::new();
+    let (hub, _) = claimed_hub(&sandbox, "w9:p9");
+    let card = file_card(&sandbox.project, "sandbox", "Which fix?", EARLY);
+
+    // A linked plugin checkout whose bin/ is the real binary.
+    let plugin = sandbox.root.join("plugin");
+    fs::create_dir_all(plugin.join("scripts")).unwrap();
+    fs::create_dir_all(plugin.join("bin")).unwrap();
+    let scripts = support::manifest_dir().join("../../scripts");
+    for script in ["open-pickers.sh", "pickers-pane.sh", "plugin-action.sh"] {
+        fs::copy(scripts.join(script), plugin.join("scripts").join(script)).unwrap();
+    }
+    std::os::unix::fs::symlink(
+        env!("CARGO_BIN_EXE_multiverse"),
+        plugin.join("bin/multiverse"),
+    )
+    .unwrap();
+    // The shell the pane leaves behind ends at once.
+    let shell = sandbox.root.join("shell.sh");
+    fs::write(&shell, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&shell, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let pane = open_pickers_pane(&sandbox, &plugin);
+    let in_pane = [
+        ("HERDR_PANE_ID", pane.as_str()),
+        ("SHELL", shell.to_str().unwrap()),
+    ];
+
+    // While an agent holds the id, the command refuses.
+    sandbox.herdr(&[
+        "agent",
+        "start",
+        "sandbox-buil-ts",
+        "--pane",
+        &pane,
+        "--kind",
+        "codex",
+    ]);
+    let held = on_a_terminal(
+        &sandbox,
+        &in_pane,
+        json!([]),
+        &["pickers", "--answer", &card.item],
+    );
+    assert_code(&held, 1);
+    assert!(
+        stdout(&held).contains("Herdr lists an agent in this pane"),
+        "{}",
+        stdout(&held)
+    );
+
+    // The agent's pane closes and the action opens another under its id. The
+    // fake counts ids up, so step it back to the one it gave last.
+    sandbox.herdr(&["pane", "close", &pane]);
+    let mut state = read_fake_state(&sandbox);
+    state["next_pane"] = json!(state["next_pane"].as_u64().unwrap() - 1);
+    write_fake_state(&sandbox, &state);
+    assert_eq!(open_pickers_pane(&sandbox, &plugin), pane);
+
+    let output = run_on_a_terminal(
+        &plugin.join("scripts/pickers-pane.sh"),
+        &plugin,
+        &sandbox,
+        &in_pane,
+        json!([
+            ["expect", "or q to quit: "],
+            ["type", "d1\n"],
+            ["expect", "Which fix?"],
+            ["expect", ASKED],
+            ["type", "1\n"],
+            ["expect", CONFIRM],
+            ["type", "y\n"],
+            ["expect", "recorded the answer"],
+        ]),
+        &[],
+    );
+    assert_code(&output, 0);
+    assert_eq!(human_notes(&sandbox.project, &card.item), ["1"]);
+    assert_eq!(hub_inbox(&hub).len(), 1);
+}
+
 #[test]
 fn answering_needs_a_terminal_and_write_access() {
     let sandbox = Sandbox::new();
@@ -850,12 +996,13 @@ fn an_answer_waits_until_the_hub_itself_sends_it() {
             false,
             None,
             true,
-            &|text: &str| text.to_string(),
+            &mv_core::redact::redact_text,
         )
         .unwrap();
     };
     // Not the hub passing this answer on: unsigned mail, and signed mail that
-    // lacks the marker, the answer's time, or the card.
+    // lacks the marker, the answer's time, or the card, or that has them all
+    // but is not the documented line with this answer.
     let token = Some(claim.token.as_str());
     let marker = "HUMAN (verbatim, via hub)";
     send("unsigned", None, &relay);
@@ -867,9 +1014,24 @@ fn an_answer_waits_until_the_hub_itself_sends_it() {
         &format!("{marker} 2026-12-28T09:00:00+00:00 {}: \"wait\"", card.item),
     );
     send("uncarded", token, &format!("{marker} {answered_at}: \"1\""));
+    send(
+        "prose",
+        token,
+        &format!(
+            "{marker} note about {}; original answer was recorded at {answered_at}",
+            card.item
+        ),
+    );
+    send(
+        "reordered",
+        token,
+        &format!("{marker} {} {answered_at}: \"1\"", card.item),
+    );
+    send("other-answer", token, &relay.replace("\"1\"", "\"2\""));
+    send("in-a-sentence", token, &format!("{relay} is not final"));
     assert_eq!(decisions(&sandbox)["decisions"][0]["state"], "waiting");
 
-    send("relay", Some(claim.token.as_str()), &relay);
+    send("relay", token, &format!("Decision queue:\n{relay}\nGo."));
     let report = decisions(&sandbox);
     assert_eq!(report["decisions"][0]["state"], "sent");
     assert_eq!(report["hub"], Value::Null);
@@ -886,4 +1048,24 @@ fn an_answer_waits_until_the_hub_itself_sends_it() {
     // Only closing the card takes it off the list.
     backlog::done(&sandbox.project, &card.item, "shipped", None).unwrap();
     assert_eq!(decisions(&sandbox)["decisions"], json!([]));
+
+    // The line survives the mail with quotes in the answer. An answer that
+    // redaction alters once it is in the line never counts as passed on.
+    for (text, state) in [
+        ("wait for \"Friday\" \\ caf\u{e9}", "sent"),
+        ("use --password ", "waiting"),
+    ] {
+        let card = file_card(&sandbox.project, "sandbox", "And then?", EARLY);
+        assert_code(&answer(&sandbox, &card.item, text), 0);
+        let row = decisions(&sandbox)["decisions"][0].clone();
+        assert_eq!(row["answer"], text);
+        let line = format!(
+            "{marker} {} {}: \"{text}\"",
+            row["answered_at"].as_str().unwrap(),
+            card.item
+        );
+        send(&format!("relay-{}", card.item), token, &line);
+        assert_eq!(decisions(&sandbox)["decisions"][0]["state"], state);
+        backlog::done(&sandbox.project, &card.item, "", None).unwrap();
+    }
 }

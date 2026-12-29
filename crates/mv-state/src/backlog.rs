@@ -3439,6 +3439,48 @@ mod tests {
         }
     }
 
+    /// Stamped with the second the card already had, so only the note itself
+    /// can give it away.
+    #[test]
+    fn a_note_added_since_the_card_was_shown_refuses_the_answer() {
+        let when = datetime!(2026-12-29 10:00:00 UTC);
+        let project = TempProject::new();
+        let shown = ask(
+            &project.0,
+            "Ship the release?",
+            &["ship it".to_string(), "hold it".to_string()],
+            1,
+            "example",
+            "",
+            None,
+            None,
+            "P1",
+            Some(when),
+        )
+        .unwrap();
+        append_annotation_if_absent(
+            &project.0,
+            &shown.item,
+            "example",
+            "option 1 now also drops the old API",
+            Some(when),
+        )
+        .unwrap();
+        let now = read_items(&project.0, false).remove(0);
+        assert_eq!(now.updated_at, shown.updated_at);
+
+        let before = log_text(&project);
+        let error = answer(&project.0, &shown, "1", None).unwrap_err();
+        assert!(
+            matches!(error, BacklogError::QuestionChanged { .. }),
+            "{error}"
+        );
+        assert_eq!(log_text(&project), before);
+
+        // Shown with the note, the card can be answered.
+        answer(&project.0, &now, "1", None).unwrap();
+    }
+
     #[test]
     fn an_answer_the_redactor_would_alter_is_refused_not_altered() {
         let project = TempProject::new();

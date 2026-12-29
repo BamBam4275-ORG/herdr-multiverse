@@ -392,11 +392,17 @@ fn hub_relays(project: &Project, root: &Path) -> Vec<String> {
 }
 
 /// Whether `relay`, one of [`hub_relays`], passes on this very answer: it
-/// names the card and the second the answer was recorded. The card alone is
-/// not enough, since the hub also quotes the human about a card for other
-/// reasons.
+/// holds the line `docs/cheat-sheet.md` gives the hub, built from the card and
+/// the recorded answer, with nothing else on that line. The answer is compared
+/// as recorded, with no escaping, so a body that redaction altered does not
+/// count: the project never saw the human's words.
 fn passes_on(relay: &str, card: &str, answer: &Annotation) -> bool {
-    relay.contains(card) && relay.contains(&answer.when)
+    let line = format!("{RELAY_MARKER} {} {card}: \"{}\"", answer.when, answer.note);
+    relay.match_indices(&line).any(|(start, _)| {
+        let (before, after) = (&relay[..start], &relay[start + line.len()..]);
+        (before.is_empty() || before.ends_with('\n'))
+            && (after.is_empty() || after.starts_with('\n'))
+    })
 }
 
 /// Every configured project's `asked` cards, unanswered before answered and
@@ -1115,6 +1121,33 @@ mod tests {
         }
     }
 
+    /// The limit counts bytes, so it can fall inside a character. That line is
+    /// dropped whole, and the one after it is still read from its start.
+    #[test]
+    fn a_character_may_end_at_the_limit_but_not_cross_it() {
+        let next = "caf\u{e9} \u{1f980}";
+        for end in ["\n", "\r\n"] {
+            // The last is also cut in half where the bounded read stops.
+            for last in ["\u{e9}", "\u{20ac}", "\u{1f980}"] {
+                let read_two = |line: &str| {
+                    let typed = format!("{line}{end}{next}{end}");
+                    let mut input = typed.as_bytes();
+                    let first = read_typed_line(&mut input).unwrap();
+                    (first, read_typed_line(&mut input).unwrap())
+                };
+                let next = || TypedLine::Text(next.into());
+
+                let ends_at = "x".repeat(backlog::MAX_BODY_BYTES - last.len()) + last;
+                assert_eq!(ends_at.len(), backlog::MAX_BODY_BYTES);
+                assert_eq!(read_two(&ends_at), (TypedLine::Text(ends_at), next()));
+
+                let crosses = "x".repeat(backlog::MAX_BODY_BYTES - 1) + last;
+                assert!(!crosses.is_char_boundary(backlog::MAX_BODY_BYTES));
+                assert_eq!(read_two(&crosses), (TypedLine::TooLong, next()));
+            }
+        }
+    }
+
     #[test]
     fn what_looks_like_a_secret_is_asked_again_and_never_offered_for_confirmation() {
         let secret = format!("use sk-ant-{}", "a1B2c3D4e5".repeat(5));
@@ -1174,26 +1207,98 @@ mod tests {
         assert!(refused(false, home(), down).contains("herdr agent list exited 1"));
     }
 
-    #[test]
-    fn only_a_relay_naming_the_card_and_the_answers_own_time_passes_it_on() {
-        let answer = Annotation {
-            note: "2".into(),
+    fn recorded(note: &str) -> Annotation {
+        Annotation {
+            note: note.into(),
             by: backlog::HUMAN.into(),
             when: "2026-12-29T10:05:00+00:00".into(),
-        };
+        }
+    }
+
+    #[test]
+    fn only_the_documented_line_with_this_very_answer_passes_it_on() {
+        let answer = recorded("2");
         let passed = |relay: &str| passes_on(relay, "20261229-b-abc123", &answer);
-        assert!(passed(
-            "HUMAN (verbatim, via hub) 2026-12-29T10:05:00+00:00 20261229-b-abc123: \"2\""
-        ));
-        assert!(!passed(
-            "HUMAN (verbatim, via hub) 20261229-b-abc123: \"2\""
-        ));
-        assert!(!passed(
-            "HUMAN (verbatim, via hub) 2026-12-29T09:00:00+00:00 20261229-b-abc123: \"wait\""
-        ));
-        assert!(!passed(
-            "HUMAN (verbatim, via hub) 2026-12-29T10:05:00+00:00 20261229-b-def456: \"2\""
-        ));
+        let line = "HUMAN (verbatim, via hub) 2026-12-29T10:05:00+00:00 20261229-b-abc123: \"2\"";
+        for relay in [
+            line.to_owned(),
+            format!("{line}\n"),
+            format!("From the decision queue:\n{line}\nHub note: go ahead."),
+            // One message may pass on several answers, or name the line first.
+            format!("{} \n{line}", line.replace("\"2\"", "\"1\"")),
+            format!("not yet: {line}\n{line}"),
+        ] {
+            assert!(passed(&relay), "{relay:?}");
+        }
+        for relay in [
+            // Every field, in another order or with words in between.
+            "HUMAN (verbatim, via hub) 20261229-b-abc123 2026-12-29T10:05:00+00:00: \"2\"",
+            "HUMAN (verbatim, via hub) note about 20261229-b-abc123; original answer was \
+             recorded at 2026-12-29T10:05:00+00:00: \"2\"",
+            "HUMAN (verbatim, via hub) at 2026-12-29T10:05:00+00:00 20261229-b-abc123: \"2\"",
+            "HUMAN (verbatim, via hub) 2026-12-29T10:05:00+00:00 on 20261229-b-abc123: \"2\"",
+            "HUMAN (verbatim, via hub) 2026-12-29T10:05:00+00:00 20261229-b-abc123: says \"2\"",
+            "HUMAN (verbatim, via hub)\n2026-12-29T10:05:00+00:00 20261229-b-abc123: \"2\"",
+            // Another answer, time or card.
+            "HUMAN (verbatim, via hub) 2026-12-29T10:05:00+00:00 20261229-b-abc123: \"1\"",
+            "HUMAN (verbatim, via hub) 2026-12-29T10:05:00+00:00 20261229-b-abc123: \"2.\"",
+            "HUMAN (verbatim, via hub) 2026-12-29T09:00:00+00:00 20261229-b-abc123: \"2\"",
+            "HUMAN (verbatim, via hub) 2026-12-29T10:05:00+00:00 20261229-b-def456: \"2\"",
+            // A part or a separator missing.
+            "HUMAN (verbatim, via hub) 20261229-b-abc123: \"2\"",
+            "HUMAN (verbatim, via hub) 2026-12-29T10:05:00+00:00: \"2\"",
+            "HUMAN (verbatim, via hub) 2026-12-29T10:05:00+00:00 20261229-b-abc123 \"2\"",
+            "HUMAN (verbatim, via hub) 2026-12-29T10:05:00+00:00 20261229-b-abc123:\"2\"",
+            "HUMAN (verbatim, via hub) 2026-12-29T10:05:00+00:00 20261229-b-abc123: 2",
+            "HUMAN (verbatim, via hub) 2026-12-29T10:05:00+00:00 20261229-b-abc123",
+        ] {
+            assert!(!passed(relay), "{relay:?}");
+        }
+        // The line itself, but not alone on its line.
+        for relay in [
+            format!("Not decided: {line}"),
+            format!(" {line}"),
+            format!("> {line}"),
+            format!("{line} or \"1\""),
+            format!("{line}."),
+        ] {
+            assert!(!passed(&relay), "{relay:?}");
+        }
+    }
+
+    #[test]
+    fn an_answer_is_passed_on_as_recorded_or_not_at_all() {
+        let line = |note: &str| {
+            format!(
+                "HUMAN (verbatim, via hub) 2026-12-29T10:05:00+00:00 20261229-b-abc123: \"{note}\""
+            )
+        };
+        let passed =
+            |relay: &str, note: &str| passes_on(relay, "20261229-b-abc123", &recorded(note));
+
+        // Quotes and backslashes are not escaped, and nothing is trimmed.
+        for (note, altered) in [
+            ("wait for \"Friday\"", "wait for \\\"Friday\\\""),
+            ("it's C:\\new", "it's C:\\\\new"),
+            ("  neither  ", "neither"),
+            ("caf\u{e9} & $HOME `x`", "caf\\u00e9 & $HOME `x`"),
+            // `backlog answer` can record more than one line.
+            ("the parser\nthen the tests", "the parser\\nthen the tests"),
+        ] {
+            assert!(passed(&line(note), note), "{note:?}");
+            assert!(!passed(&line(altered), note), "{altered:?}");
+        }
+        // A longer answer that starts or ends like this one is another answer.
+        assert!(!passed(&line("2\" or \"1"), "2"));
+        assert!(!passed(&line("1\" or \"2"), "2"));
+
+        // Redaction leaves this answer alone, but not the line around it: the
+        // closing quote reads as the option's value.
+        let note = "use --password ";
+        assert_eq!(mv_core::redact::redact_text(note), note);
+        let stored = mv_core::redact::redact_text(&line(note));
+        assert_ne!(stored, line(note));
+        assert!(!passed(&stored, note), "{stored:?}");
     }
 
     #[test]

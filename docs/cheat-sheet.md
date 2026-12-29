@@ -130,18 +130,48 @@ own claimed session (`multiverse activity send <project> "..."`) in this form:
 HUMAN (verbatim, via hub) <answered_at> <card>: "<answer>"
 ```
 
-Copy `answered_at`, `card` and `answer` from `multiverse pickers --decisions
---json` exactly as printed. Do not convert or shorten the time, and send an
-option number as the number. For example:
+Take `answered_at`, `card` and `answer` from `multiverse pickers --decisions
+--json`. Do not convert or shorten the time, and send an option number as the
+number. For example:
 
 ```text
 HUMAN (verbatim, via hub) 2026-12-29T10:05:00+00:00 20261229-b-abc123: "2"
 ```
 
-The list shows the answer as `sent` only when verified, unrelayed hub mail to
-that project carries all three in one message: the marker
-`HUMAN (verbatim, via hub)`, the card id, and that exact `answered_at`.
-Anything else leaves it `waiting`.
+The list shows the answer as `sent` only when one verified, unrelayed hub
+message to that project holds exactly this line, with the answer recorded on
+the card. Nothing else may stand on the line, not even a space or a full stop.
+Other text may go on the lines before and after it. Anything else leaves the
+answer `waiting`: fields in another order, words in between, a missing colon,
+space or quote, or a different answer.
+
+Send the answer's own characters:
+
+- `--json` escapes `"`, `\` and line breaks inside the answer. Decode the JSON
+  string first, and do not escape anything in the message. The answer
+  `wait for "Friday"` is sent as `<card>: "wait for "Friday""`. Keep spaces at
+  either end. If the answer has several lines, keep its line breaks.
+- In double quotes the shell changes `"`, `$`, `` ` `` and `\`. Put the message
+  in single quotes, and write each `'` in it as `'\''`:
+
+  ```sh
+  multiverse activity send sandbox 'HUMAN (verbatim, via hub) 2026-12-29T10:05:00+00:00 20261229-b-abc123: "it'\''s "Friday" or $0"'
+  ```
+
+`activity send` stores a message as given, except that it masks what looks like
+a secret (`…[redacted]`), and it refuses one over 4096 bytes, this line's other
+fields included. So a few answers cannot be passed on: one close to 4096 bytes,
+or one that only looks like it holds a secret once it stands in the line, such
+as an answer ending in `--password` and a space.
+
+Run `pickers --decisions` after sending. If the answer still shows as
+`waiting`, look at what was stored: `multiverse activity inbox --replay-last 1
+--json`, run in that project's directory, acknowledges nothing. If the shell or
+a typing slip changed the line, send it again. If `activity send` masked or
+refused it, do not reword, shorten or split the answer under the marker. Ask
+the human to say it another way in the hub's own pane, and pass those words on
+as usual. The recorded answer then stays `waiting` until the project's Nexus
+closes the card.
 
 ## Where the config lives
 

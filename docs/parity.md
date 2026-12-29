@@ -1227,7 +1227,7 @@ The terminal, the confirmation and these refusals stop accidents. They are not a
 
 If the answer is recorded but the hub's inbox cannot be written, it exits 1 and says so. Running it again on a card whose answer is still `waiting` takes no new answer. It writes the hub's notice again if it is missing, under the same message id, says whether it did, and exits 0. It exits 1 and writes nothing if the hub already passed the answer on, or if the card was reopened after the answer.
 
-An answer is `sent` when verified, unrelayed hub mail to the project carries, in one message, `HUMAN (verbatim, via hub)`, the card id and the `answered_at` value exactly as `--decisions --json` prints it. See [the form the hub uses](cheat-sheet.md#passing-on-a-recorded-answer).
+An answer is `sent` when one verified, unrelayed hub message to the project holds the line `HUMAN (verbatim, via hub) <answered_at> <card>: "<answer>"`, built from the card's recorded answer and compared character for character, unescaped. The line must stand alone, from the start of the body or of a line to the end of the body or of a line; other lines are allowed around it. Any difference leaves the answer `waiting`, including a body that `activity send` redacted. See [how the hub passes an answer on](cheat-sheet.md#passing-on-a-recorded-answer).
 
 ### `workers`
 
