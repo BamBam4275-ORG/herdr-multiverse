@@ -17,6 +17,12 @@ need.
 | Linux | x86_64 | `x86_64-unknown-linux-gnu` |
 | Linux | aarch64 | `aarch64-unknown-linux-gnu` |
 
+The Linux release binaries need glibc 2.31 or newer (Ubuntu 20.04,
+Debian 11, RHEL 9, or later). The release workflow builds them in an Ubuntu
+20.04 image pinned by digest. Check a host with `ldd --version`. On an older
+glibc, or on musl, the prebuilt binary does not run and the build hook falls
+back to a locked Cargo source build.
+
 CI runs `cargo deny check` with all features against these four release
 targets, as configured in `deny.toml`'s `[graph]` section. Dependencies used
 only on other platforms are outside this policy check. Keep that target list

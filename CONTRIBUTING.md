@@ -131,8 +131,9 @@ git tag -a vX.Y.Z -m vX.Y.Z
 git push origin vX.Y.Z
 ```
 
-The tag starts the Release workflow. The separate public-checkout export
-flow is retired. See the [publishing checklist](docs/release/publishing-checklist.md)
+The tag starts the Release workflow, which publishes only when the tagged
+commit is on `main` and its CI and conformance runs passed. The separate
+public-checkout export flow is retired. See the [publishing checklist](docs/release/publishing-checklist.md)
 and [release scripts guide](scripts/release/README.md) for the full process.
 
 ## Commit and PR conventions
