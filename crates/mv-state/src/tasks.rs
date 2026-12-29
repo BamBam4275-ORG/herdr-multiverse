@@ -4114,31 +4114,54 @@ fn branch_disposition(root: &Path, lane_task_id: &str) -> (BranchVerdict, String
     )
 }
 
-/// A short main-branch sha when `lane_task_id`'s own branch has landed —
-/// the concrete commit evidence a linked backlog item can carry. Mirrors
+/// A short sha identifying `lane_task_id`'s own landing — the concrete
+/// commit evidence a linked backlog item can carry. Mirrors
 /// `tasks.merged_evidence`: `branch_disposition` stays the one authority
-/// for *whether* the branch landed; this only supplies `HEAD`'s own sha,
-/// read by the same sweep that made that determination.
+/// for *whether* the branch landed; this supplies the lane's landed tip
+/// (`refs/multiverse/merged/<id>`, else the still-present branch, else
+/// `HEAD` as a last resort), so a delayed sweep after trunk has moved
+/// still names the landing rather than an unrelated later commit.
 pub fn merged_evidence(root: &Path, lane_task_id: &str) -> Option<String> {
     let (verdict, _evidence) = branch_disposition(root, lane_task_id);
     if verdict != BranchVerdict::Landed {
         return None;
     }
-    let tip = git_stdout(root, &["rev-parse", "--short", "HEAD"])?;
-    let tip = tip.trim();
-    if tip.is_empty() {
-        None
-    } else {
-        Some(tip.to_string())
-    }
+    landing_sha(root, lane_task_id)
 }
 
-/// Close backlog items whose linked writer is genuinely `done` and whose
-/// branch has independently landed. Mirrors `cli._close_merged_backlog_links`
-/// so `tasks` listing (and, next, board) share one implementation.
+/// Short sha of the lane's own landed tip. Independent of the moving
+/// trunk: a later commit on `main` must not change this value.
+fn landing_sha(root: &Path, lane_task_id: &str) -> Option<String> {
+    let short = |spec: &str| -> Option<String> {
+        let tip = git_stdout(root, &["rev-parse", "--verify", "--quiet", "--short", spec])?;
+        let tip = tip.trim();
+        if tip.is_empty() {
+            None
+        } else {
+            Some(tip.to_string())
+        }
+    };
+    short(&format!("refs/multiverse/merged/{lane_task_id}"))
+        .or_else(|| short(&format!("refs/heads/multiverse/{lane_task_id}")))
+        .or_else(|| short("HEAD"))
+}
+
+/// Who writes the merge annotation when a linked lane did not cover the
+/// whole card. A valid routing-log identifier, not a role name.
+const MERGED_BACKLOG_ANNOTATOR: &str = "multiverse";
+
+/// Close, or annotate, backlog items whose linked writer is genuinely
+/// `done` and whose branch has independently landed.
 ///
-/// Returns `(item id, evidence sha, recorded)` for every item closed (or,
-/// under `apply=false`, that would be).
+/// A merge **closes** a linked card only when the dispatch recorded
+/// `covers_card` (CLI `--covers-card`, or a `covers-card` brief marker).
+/// Otherwise it annotates the card with the lane's landed tip, clears
+/// the finished `task=`, and leaves the card open so the next lane can
+/// pick it up.
+///
+/// Returns `(item id, evidence sha, recorded)` for every item **closed**
+/// (or, under `apply=false`, that would be). Annotations are a side
+/// effect and are not in this list.
 pub fn close_merged_backlog_links(
     root: &Path,
     tasks: &[SweepTask],
@@ -4183,6 +4206,20 @@ pub fn close_merged_backlog_links_from_items(
         let Some(evidence) = merged_evidence(root, lane_task_id(task)) else {
             continue;
         };
+        if !item.covers_card {
+            if apply {
+                let _ = backlog::record_uncovered_merge(
+                    root,
+                    &item.item,
+                    MERGED_BACKLOG_ANNOTATOR,
+                    &item.task_id,
+                    lane_task_id(task),
+                    &evidence,
+                    None,
+                );
+            }
+            continue;
+        }
         let mut recorded = false;
         if apply {
             match backlog::done(root, &item.item, &evidence, None) {
@@ -4940,10 +4977,15 @@ fn reclaim_lane_is_safe(task: &SweepTask, checks: &HashMap<String, Option<bool>>
 ///
 /// Compare-path failures (a missing, non-regular, or otherwise unreadable
 /// artifact on either side) hold that lane and continue. `Err` remains
-/// for path-guard refusals, worktree listing failures, and directory-walk
-/// I/O from `collect_lane_artifacts`.
+/// for path-guard refusals, worktree listing failures, directory-walk
+/// I/O from `collect_lane_artifacts`, and a `git` stopped at `timeout`,
+/// which names its lane. `timeout` bounds each `git` call that reads a
+/// lane's tree: a caller that holds `dispatch.lock` passes
+/// [`crate::worktrees::quick_git_timeout`], any other
+/// [`proc::LONG_GIT_TIMEOUT`].
 pub fn lanes_holding_unrescued_output(
     root: &Path,
+    timeout: Duration,
 ) -> Result<Vec<String>, crate::worktrees::WorktreeError> {
     use crate::worktrees::{guarded_path, Worktrees};
     let lanes_root = guarded_path(root, Path::new(".multiverse/worktrees"), true)?;
@@ -4972,9 +5014,9 @@ pub fn lanes_holding_unrescued_output(
             .any(|path| path == Path::new(".multiverse/roster.toml"))
         {
             if let (Some(tracked), Some(modified)) = (
-                git_stdout(&lane.path, &["ls-files", "-z", "--", ".multiverse"]),
-                git_stdout(
-                    &lane.path,
+                lane_git_stdout(&lane, &["ls-files", "-z", "--", ".multiverse"], timeout)?,
+                lane_git_stdout(
+                    &lane,
                     &[
                         "diff",
                         "--no-renames",
@@ -4984,7 +5026,8 @@ pub fn lanes_holding_unrescued_output(
                         "--",
                         ".multiverse",
                     ],
-                ),
+                    timeout,
+                )?,
             ) {
                 let modified: HashSet<&str> = modified.split('\0').collect();
                 clean.extend(
@@ -5019,6 +5062,34 @@ pub fn lanes_holding_unrescued_output(
         }
     }
     Ok(held)
+}
+
+/// [`git_stdout`] in `lane` within `timeout`, except that running out of time
+/// is an error naming the lane, never "git could not say".
+fn lane_git_stdout(
+    lane: &crate::worktrees::Lane,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<Option<String>, crate::worktrees::WorktreeError> {
+    use crate::worktrees::WorktreeError;
+    if !has_git(&lane.path) {
+        return Ok(None);
+    }
+    match crate::worktrees::git_output_with("git", &lane.path, args, None, timeout) {
+        Ok(output) if output.status.success() => {
+            Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned()))
+        }
+        Err(WorktreeError::Git {
+            args,
+            message,
+            timed_out: true,
+        }) => Err(WorktreeError::Git {
+            args,
+            message: format!("lane {}: {message}", lane.task),
+            timed_out: true,
+        }),
+        Ok(_) | Err(_) => Ok(None),
+    }
 }
 
 /// Walk `relative` under `root`, appending regular files. `Ok(false)`
@@ -9119,13 +9190,22 @@ mod tests {
         let relative = Path::new(".multiverse/tasks/20260101-builder-bbbbbb/result.md");
         write(&lane.join(relative), "unique output\n");
         assert_eq!(
-            lanes_holding_unrescued_output(&root).unwrap(),
+            lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT).unwrap(),
             ["20260101-builder-aaaaaa"]
         );
         write(&root.join(relative), "different output\n");
-        assert_eq!(lanes_holding_unrescued_output(&root).unwrap().len(), 1);
+        assert_eq!(
+            lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT)
+                .unwrap()
+                .len(),
+            1
+        );
         write(&root.join(relative), "unique output\n");
-        assert!(lanes_holding_unrescued_output(&root).unwrap().is_empty());
+        assert!(
+            lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT)
+                .unwrap()
+                .is_empty()
+        );
         // Inputs and nested lanes are copies/scaffolding, not this lane's output.
         write(&lane.join(".multiverse/input/result.md"), "input\n");
         write(
@@ -9133,7 +9213,11 @@ mod tests {
             "nested\n",
         );
         write(&lane.join(".multiverse/.gitignore"), "*\n");
-        assert!(lanes_holding_unrescued_output(&root).unwrap().is_empty());
+        assert!(
+            lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -9144,9 +9228,54 @@ mod tests {
         write(&lane.join(roster), "# committed lane roster\n");
         git(&lane, &["add", roster]);
         git(&lane, &["commit", "-q", "-m", "lane roster"]);
-        assert!(lanes_holding_unrescued_output(&root).unwrap().is_empty());
+        assert!(
+            lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT)
+                .unwrap()
+                .is_empty()
+        );
         write(&lane.join(roster), "# uncommitted lane roster\n");
-        assert_eq!(lanes_holding_unrescued_output(&root).unwrap().len(), 1);
+        assert_eq!(
+            lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    /// Card `20261225-b-fcf91a`: the caller's limit ends a `git` that never
+    /// answers, and the lane it was asked about is an error, not an answer.
+    #[test]
+    fn a_hung_git_fails_the_unrescued_output_check_naming_its_lane() {
+        use crate::worktrees::test_support;
+        let Some(fake) = test_support::hangable_git_dir() else {
+            let dir = mv_core::test_support::private_tempdir();
+            test_support::rerun_with_hangable_git(
+                "tasks::tests::a_hung_git_fails_the_unrescued_output_check_naming_its_lane",
+                dir.path(),
+            );
+            return;
+        };
+        let root = fake.join("project");
+        std::fs::create_dir(&root).unwrap();
+        let lane = artifact_lane_fixture(&root);
+        let roster = ".multiverse/roster.toml";
+        write(&lane.join(roster), "# committed lane roster\n");
+        git(&lane, &["add", roster]);
+        git(&lane, &["commit", "-q", "-m", "lane roster"]);
+        let check = || lanes_holding_unrescued_output(&root, Duration::from_millis(500));
+        for pattern in ["*ls-files *", "*diff *"] {
+            let error = test_support::while_git_hangs(&fake, pattern, check).unwrap_err();
+            assert!(error.timed_out(), "{pattern}: {error}");
+            assert!(
+                error.to_string().contains("lane 20260101-builder-aaaaaa"),
+                "{pattern}: {error}"
+            );
+        }
+        assert!(
+            lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -9160,7 +9289,7 @@ mod tests {
         // A non-regular rescued copy is unverifiable for this lane, not a
         // project-wide refusal — hold it and return Ok.
         assert_eq!(
-            lanes_holding_unrescued_output(&root).unwrap(),
+            lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT).unwrap(),
             ["20260101-builder-aaaaaa"]
         );
         std::fs::remove_file(root.join(relative)).unwrap();
@@ -9169,7 +9298,7 @@ mod tests {
         // A non-regular source is unverifiable for this lane, not a
         // project-wide refusal — hold it and return Ok.
         assert_eq!(
-            lanes_holding_unrescued_output(&root).unwrap(),
+            lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT).unwrap(),
             ["20260101-builder-aaaaaa"]
         );
     }
@@ -9194,7 +9323,9 @@ mod tests {
         write(&lane.join(task_rel.join("demo.egg-info/PKG-INFO")), "pkg");
 
         assert!(
-            lanes_holding_unrescued_output(&root).unwrap().is_empty(),
+            lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT)
+                .unwrap()
+                .is_empty(),
             "regenerable caches inside .multiverse/tasks/<task>/ must not block close"
         );
     }
@@ -9209,7 +9340,7 @@ mod tests {
         write(&root.join(result_rel), "rescued output\n");
         write(&lane_b.join(".multiverse/.gitignore"), "*\n");
 
-        let without_venv = lanes_holding_unrescued_output(&root).unwrap();
+        let without_venv = lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT).unwrap();
         assert!(
             without_venv.is_empty(),
             "rescued A and clean B hold nothing before the venv exists"
@@ -9219,7 +9350,7 @@ mod tests {
         std::fs::create_dir_all(&venv_bin).unwrap();
         std::os::unix::fs::symlink("python3", venv_bin.join("python")).unwrap();
 
-        let with_venv = lanes_holding_unrescued_output(&root).unwrap();
+        let with_venv = lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT).unwrap();
         assert_eq!(
             with_venv, without_venv,
             "a top-level venv must not change A's held status"
@@ -9230,7 +9361,7 @@ mod tests {
         );
 
         write(&lane_a.join(result_rel), "unrescued output\n");
-        let held = lanes_holding_unrescued_output(&root).unwrap();
+        let held = lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT).unwrap();
         assert_eq!(held, ["20260101-builder-aaaaaa"]);
     }
 
@@ -9244,7 +9375,7 @@ mod tests {
         std::os::unix::fs::symlink("somewhere", task_dir.join("output-link")).unwrap();
         write(&lane_b.join(".multiverse/.gitignore"), "*\n");
 
-        let held = lanes_holding_unrescued_output(&root)
+        let held = lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT)
             .expect("a non-regular task entry must not fail the project-wide scan");
         assert_eq!(held, ["20260101-builder-aaaaaa"]);
     }
@@ -9260,7 +9391,7 @@ mod tests {
         std::os::unix::fs::symlink(lane_a.join(relative), root.join(relative)).unwrap();
         write(&lane_b.join(".multiverse/.gitignore"), "*\n");
 
-        let held = lanes_holding_unrescued_output(&root)
+        let held = lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT)
             .expect("a non-regular rescued copy must not fail the project-wide scan");
         assert_eq!(held, ["20260101-builder-aaaaaa"]);
     }
@@ -9285,7 +9416,7 @@ mod tests {
             return;
         }
 
-        let held = lanes_holding_unrescued_output(&root)
+        let held = lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT)
             .expect("an unreadable source artifact must not fail the project-wide scan");
         assert_eq!(held, ["20260101-builder-aaaaaa"]);
         let _ = std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600));
@@ -9302,7 +9433,9 @@ mod tests {
         );
 
         assert!(
-            lanes_holding_unrescued_output(&root).unwrap().is_empty(),
+            lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT)
+                .unwrap()
+                .is_empty(),
             "top-level __pycache__ and node_modules must not count as unrescued output"
         );
     }
@@ -9318,16 +9451,20 @@ mod tests {
         let relative = Path::new(".multiverse/tasks/20260101-builder-bbbbbb/target");
         write(&lane.join(relative), "a plain file\n");
         assert_eq!(
-            lanes_holding_unrescued_output(&root).unwrap(),
+            lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT).unwrap(),
             ["20260101-builder-aaaaaa"]
         );
         write(&root.join(relative), "a plain file\n");
-        assert!(lanes_holding_unrescued_output(&root).unwrap().is_empty());
+        assert!(
+            lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT)
+                .unwrap()
+                .is_empty()
+        );
 
         std::fs::remove_file(lane.join(relative)).unwrap();
         std::os::unix::fs::symlink("somewhere", lane.join(relative)).unwrap();
         assert_eq!(
-            lanes_holding_unrescued_output(&root).unwrap(),
+            lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT).unwrap(),
             ["20260101-builder-aaaaaa"]
         );
     }
@@ -10818,5 +10955,276 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(state.join("sweep.lock")).unwrap())
                 .unwrap();
         assert_eq!(marker["pid"].as_u64(), Some(u64::from(std::process::id())));
+    }
+
+    fn landed_writer_root(tag: &str) -> (TempDir, String) {
+        let root = temp_dir(tag);
+        git(&root, &["init", "-q", "-b", "main"]);
+        git(&root, &["config", "user.email", "main@example.invalid"]);
+        git(&root, &["config", "user.name", "Main Test"]);
+        std::fs::write(root.join("README"), "seed\n").unwrap();
+        git(&root, &["add", "README"]);
+        git(&root, &["commit", "-q", "-m", "seed"]);
+        let base = crate::worktrees::test_support::git()
+            .arg("-C")
+            .arg(&*root)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        let base = String::from_utf8_lossy(&base.stdout).trim().to_string();
+        git(
+            &root,
+            &["branch", "multiverse/20260101-fixer-aaaaaa", &base],
+        );
+        git(
+            &root,
+            &[
+                "update-ref",
+                "refs/multiverse/base/20260101-fixer-aaaaaa",
+                &base,
+            ],
+        );
+        git(
+            &root,
+            &["checkout", "-q", "multiverse/20260101-fixer-aaaaaa"],
+        );
+        std::fs::write(root.join("work.txt"), "a\n").unwrap();
+        git(&root, &["add", "work.txt"]);
+        git(&root, &["commit", "-q", "-m", "work"]);
+        git(&root, &["checkout", "-q", "main"]);
+        git(
+            &root,
+            &[
+                "merge",
+                "--no-ff",
+                "-q",
+                "-m",
+                "merge lane",
+                "multiverse/20260101-fixer-aaaaaa",
+            ],
+        );
+        std::fs::create_dir_all(root.join(".multiverse")).unwrap();
+        std::fs::write(
+            root.join(".multiverse/routing.log"),
+            "2026-01-01T00:00:00+00:00\tevent=dispatch\ttask=20260101-fixer-aaaaaa\tbranch=multiverse/20260101-fixer-aaaaaa\trole=fixer\n\
+             2026-01-01T00:05:00+00:00\tevent=result\ttask=20260101-fixer-aaaaaa\tstatus=done\tstate=done\trevisions=0\tpane=w1:p1\n",
+        )
+        .unwrap();
+        (root, "20260101-fixer-aaaaaa".to_string())
+    }
+
+    #[test]
+    fn close_merged_backlog_links_closes_only_when_the_lane_covers_the_card() {
+        let (root, task) = landed_writer_root("covers-card-close");
+        let item = crate::backlog::add(
+            &root,
+            "port auto_supersede",
+            "nexus",
+            "tracked",
+            None,
+            None,
+            None,
+            "P2",
+            None,
+        )
+        .unwrap();
+        crate::backlog::link_task(&root, &item.item, &task, true, None).unwrap();
+
+        let tasks = sweep_tasks(&root);
+        let closed = close_merged_backlog_links(&root, &tasks, true);
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].0, item.item);
+        assert!(closed[0].2);
+
+        let items = crate::backlog::read_items(&root, false);
+        let reread = items.iter().find(|i| i.item == item.item).unwrap();
+        assert_eq!(reread.state, "done");
+        assert_eq!(reread.evidence, closed[0].1);
+    }
+
+    #[test]
+    fn close_merged_backlog_links_annotates_when_the_lane_does_not_cover_the_card() {
+        let (root, task) = landed_writer_root("covers-card-annotate");
+        let item = crate::backlog::add(
+            &root,
+            "port auto_supersede",
+            "nexus",
+            "tracked",
+            None,
+            None,
+            None,
+            "P2",
+            None,
+        )
+        .unwrap();
+        crate::backlog::link_task(&root, &item.item, &task, false, None).unwrap();
+
+        let tasks = sweep_tasks(&root);
+        let closed = close_merged_backlog_links(&root, &tasks, true);
+        assert!(
+            closed.is_empty(),
+            "without covers_card a merge must not close"
+        );
+
+        let items = crate::backlog::read_items(&root, false);
+        let reread = items.iter().find(|i| i.item == item.item).unwrap();
+        assert_eq!(reread.state, "open");
+        assert!(
+            reread.task_id.is_empty(),
+            "partial merge must clear the finished task_id so grant can select the card"
+        );
+        assert_eq!(reread.annotations.len(), 1);
+        assert_eq!(reread.annotations[0].by, "multiverse");
+        assert!(
+            reread.annotations[0].note.starts_with("merged ")
+                && reread.annotations[0].note.contains(&format!("({task})"))
+                && reread.annotations[0]
+                    .note
+                    .ends_with("; lane did not cover the whole card"),
+            "{}",
+            reread.annotations[0].note
+        );
+    }
+
+    #[test]
+    fn close_merged_backlog_links_unlinks_the_round_without_unlinking_a_newer_task() {
+        let (root, owner) = landed_writer_root("covers-card-round");
+        let mut round = sweep_tasks(&root).remove(0);
+        round.task_id = "20261226-builder-aaaaaa".to_string();
+        assert_ne!(round.task_id, owner);
+        let item = crate::backlog::add(
+            &root,
+            "ship the rest",
+            "example",
+            "",
+            None,
+            None,
+            None,
+            "P2",
+            None,
+        )
+        .unwrap();
+        crate::backlog::link_task(&root, &item.item, &round.task_id, false, None).unwrap();
+        let snapshot = crate::backlog::read_items(&root, false);
+        let tasks = [round];
+        assert!(close_merged_backlog_links_from_items(&root, &tasks, &snapshot, true).is_empty());
+        let items = crate::backlog::read_items(&root, false);
+        assert!(
+            items[0].task_id.is_empty(),
+            "unlink the round, not the lane owner"
+        );
+        assert_eq!(items[0].annotations.len(), 1);
+        assert!(items[0].annotations[0].note.contains(&format!("({owner})")));
+
+        let newer = "20261226-builder-bbbbbb";
+        crate::backlog::link_task(&root, &item.item, newer, true, None).unwrap();
+        assert!(close_merged_backlog_links_from_items(&root, &tasks, &snapshot, true).is_empty());
+        let items = crate::backlog::read_items(&root, false);
+        assert_eq!(items[0].task_id, newer);
+        assert!(items[0].covers_card);
+        assert_eq!(items[0].annotations.len(), 1);
+    }
+
+    fn git_short(root: &Path, spec: &str) -> String {
+        let output = crate::worktrees::test_support::git()
+            .arg("-C")
+            .arg(root)
+            .args(["rev-parse", "--verify", "--quiet", "--short", spec])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git rev-parse --short {spec} failed"
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn close_merged_backlog_links_leaves_an_uncovered_card_ready_for_the_next_lane() {
+        let (root, task) = landed_writer_root("covers-card-ready");
+        let item = crate::backlog::add(
+            &root,
+            "port auto_supersede",
+            "nexus",
+            "tracked",
+            None,
+            None,
+            None,
+            "P2",
+            None,
+        )
+        .unwrap();
+        crate::backlog::link_task(&root, &item.item, &task, false, None).unwrap();
+        let before = crate::backlog::read_items(&root, false)
+            .into_iter()
+            .find(|i| i.item == item.item)
+            .unwrap();
+        assert!(before.is_open());
+        assert_eq!(before.task_id, task);
+
+        let closed = close_merged_backlog_links(&root, &sweep_tasks(&root), true);
+        assert!(closed.is_empty());
+
+        let after = crate::backlog::read_items(&root, false)
+            .into_iter()
+            .find(|i| i.item == item.item)
+            .unwrap();
+        assert!(after.is_open());
+        assert!(
+            after.task_id.is_empty(),
+            "grant top_ready_card selects open cards with an empty task_id"
+        );
+        assert_eq!(after.annotations.len(), 1);
+    }
+
+    #[test]
+    fn close_merged_backlog_links_does_not_reannotate_after_another_commit_reaches_main() {
+        let (root, task) = landed_writer_root("covers-card-resweep");
+        let item = crate::backlog::add(
+            &root,
+            "port auto_supersede",
+            "nexus",
+            "tracked",
+            None,
+            None,
+            None,
+            "P2",
+            None,
+        )
+        .unwrap();
+        crate::backlog::link_task(&root, &item.item, &task, false, None).unwrap();
+
+        let merge_head = git_short(&root, "HEAD");
+        let landing = git_short(&root, &format!("refs/heads/multiverse/{task}"));
+        std::fs::write(root.join("later.txt"), "later\n").unwrap();
+        git(&root, &["add", "later.txt"]);
+        git(&root, &["commit", "-q", "-m", "later on main"]);
+        let delayed_head = git_short(&root, "HEAD");
+        assert_ne!(delayed_head, landing);
+        assert_ne!(delayed_head, merge_head);
+
+        let closed = close_merged_backlog_links(&root, &sweep_tasks(&root), true);
+        assert!(closed.is_empty());
+        let first = crate::backlog::read_items(&root, false)
+            .into_iter()
+            .find(|i| i.item == item.item)
+            .unwrap();
+        assert_eq!(first.annotations.len(), 1);
+        let expected = format!("merged {landing} ({task}); lane did not cover the whole card");
+        assert_eq!(first.annotations[0].note, expected);
+        assert_ne!(landing, delayed_head);
+
+        std::fs::write(root.join("later2.txt"), "again\n").unwrap();
+        git(&root, &["add", "later2.txt"]);
+        git(&root, &["commit", "-q", "-m", "another on main"]);
+        let closed = close_merged_backlog_links(&root, &sweep_tasks(&root), true);
+        assert!(closed.is_empty());
+        let second = crate::backlog::read_items(&root, false)
+            .into_iter()
+            .find(|i| i.item == item.item)
+            .unwrap();
+        assert_eq!(second.annotations.len(), 1);
+        assert_eq!(second.annotations[0].note, first.annotations[0].note);
+        assert!(second.task_id.is_empty());
     }
 }

@@ -25,11 +25,11 @@
 //! under `sweep.lock`) and `multiverse tasks --reconcile` — never from a
 //! read-only command. It lists agents and probes every ticket with no lock
 //! held, then holds the fleet `dispatch.lock`, then `queue.lock`, while it
-//! re-checks, picks, and reserves one ticket's seat. It lists and probes
-//! again under those locks only when the ticket it picked is gone by then.
-//! The agent starts after both are released. The rules it applies live
-//! here; the start itself, which needs the dispatch command's own store, is
-//! a [`DrainHost`].
+//! re-checks, picks, and reserves one ticket's seat, and repeats that until
+//! no ticket fits. It lists and probes again under those locks only when the
+//! ticket it picked is gone by then. The agents start after both are
+//! released, all at once. The rules it applies live here; the start itself,
+//! which needs the dispatch command's own store, is a [`DrainHost`].
 //!
 //! [`list_view`] (slice 4, §2.10-§2.11) is the lock-free roll-up
 //! `multiverse queue` prints: wait, skip reason, ETA, and
@@ -197,6 +197,10 @@ pub struct FrozenRequest {
     pub title: Option<String>,
     pub wait: bool,
     pub no_reconcile: bool,
+    /// `--covers-card`: a merge closes linked cards. Default false so an
+    /// older frozen ticket still deserializes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub covers_card: bool,
 }
 
 /// What [`enqueue`] did.
@@ -339,18 +343,20 @@ pub enum StartOutcome<S> {
 /// `queue.lock`. Every other call is normally made with neither held, so its
 /// answer can be stale by the time a ticket is picked: `start` must admit
 /// again. After a stale pick, [`DrainHost::begin_round`] and the probes and
-/// counts are repeated once with both held.
-pub trait DrainHost {
+/// counts are repeated once with both held. `launch` and `finish` run on one
+/// thread per reserved ticket, so they share the host.
+pub trait DrainHost: Sync {
     /// A ticket whose seat is reserved, waiting for its agent to start.
-    type Reserved;
+    type Reserved: Send;
     /// A started ticket waiting for its prompt.
     type Started;
     /// Why nothing may start at all right now (a fleet halt, Herdr
     /// unreachable), checked once before any lock is taken.
     fn blocked(&mut self) -> Option<String>;
     /// Start of one round, before any lock, and again under both when the
-    /// round's pick was stale. `Some` ends that round as blocked without
-    /// probing (a live listing that failed after [`Self::blocked`]). The
+    /// round's pick was stale; the round's reservations still stand then.
+    /// `Some` ends that round without probing (a live listing that failed
+    /// after [`Self::blocked`]), as blocked if it reserved nothing. The
     /// default does nothing.
     fn begin_round(&mut self) -> Option<String> {
         None
@@ -364,28 +370,34 @@ pub trait DrainHost {
     /// beside other drains' starts, so it must claim nothing.
     fn probe(&mut self, ticket: &Ticket) -> Probe;
     /// Running fleet workers attributed to `project`, counted as admission
-    /// counts them (an own queue's on-pin lanes are not fleet workers).
+    /// counts them (an own queue's on-pin lanes are not fleet workers) and
+    /// including tickets this drain already reserved.
     fn fleet_workers(&mut self, project: &str) -> u32;
     /// Whether the fleet has no free worker slot, counted as admission
-    /// counts them and including workers this drain already started.
+    /// counts them and including tickets this drain already reserved.
     fn at_fleet_capacity(&mut self) -> bool;
     /// Admit `ticket` from its frozen brief and request and reserve its
     /// seat, under the caller's fleet lock (`FleetLock::AlreadyHeld`). It
     /// must not wait for the agent: that can take minutes, and every other
-    /// dispatch gives up on these locks after 30 seconds.
+    /// dispatch gives up on these locks after 30 seconds. From here on every
+    /// count includes the ticket, until [`Self::release`]. A
+    /// [`StartOutcome::Skip`] while the round already holds reservations
+    /// ends that round's picks; the ticket is asked about again next round.
     fn start(&mut self, ticket: &Ticket) -> StartOutcome<Self::Reserved>;
     /// After both locks are released: start the reserved ticket's agent.
     /// `Err` is why it never started (the dispatch is already recorded
     /// failed-to-start, which releases the seat).
-    fn launch(
-        &mut self,
-        ticket: &Ticket,
-        reserved: Self::Reserved,
-    ) -> Result<Self::Started, String>;
+    fn launch(&self, ticket: &Ticket, reserved: Self::Reserved) -> Result<Self::Started, String>;
     /// After [`Self::launch`]: deliver the started ticket's prompt.
     /// `Ok` is a one-line summary of where it runs; `Err` why the prompt
     /// failed (the dispatch is already recorded failed-to-start).
-    fn finish(&mut self, started: Self::Started) -> Result<String, String>;
+    fn finish(&self, started: Self::Started) -> Result<String, String>;
+    /// `ticket`'s [`Self::launch`] failed: stop counting its reservation.
+    /// Called before the next round, once every launch of this one is done.
+    fn release(&mut self, ticket: &Ticket);
+    /// End of one round: every ticket it reserved has started or been
+    /// released. The default does nothing.
+    fn end_round(&mut self) {}
 }
 
 /// One ticket [`drain`] started.
@@ -424,6 +436,7 @@ pub struct DrainReport {
     /// Herdr unreachable (including a listing that failed after the
     /// pre-lock [`DrainHost::blocked`] check), or [`LOCK_BUSY`].
     pub blocked: Option<String>,
+    /// In the order the tickets were picked, not the order they came up.
     pub started: Vec<DrainedStart>,
     /// Removed without starting, or because the agent never started.
     pub dropped: Vec<DrainedTicket>,
@@ -439,13 +452,15 @@ pub struct DrainReport {
 ///
 /// Takes no lock and touches nothing when the queue is empty. Otherwise
 /// does nothing under `MULTIVERSE_READ_ONLY=1` or while
-/// [`DrainHost::blocked`]. Each round walks the queue in `seq` order with
-/// no lock held (card `20261225-b-6f856c`: the listing and the probes can
-/// outlast every other dispatch's 30-second acquire), then takes
-/// `dispatch.lock` and `queue.lock` to act on what it found, after checking
-/// that the ticket it picked is still queued. It tries `dispatch.lock` once:
-/// while another drain or dispatch holds it, this drain ends as
-/// [`LOCK_BUSY`]. It:
+/// [`DrainHost::blocked`]. Each round reserves tickets one at a time until
+/// none fits. For each it walks the queue in `seq` order with no lock held
+/// (card `20261225-b-6f856c`: the listing and the probes can outlast every
+/// other dispatch's 30-second acquire), counting the round's earlier
+/// reservations, then takes `dispatch.lock` and `queue.lock` to act on what
+/// it found, after checking that the ticket it picked is still queued. It
+/// tries `dispatch.lock` once: while another drain or dispatch holds it, a
+/// round with no reservation ends this drain as [`LOCK_BUSY`], and any other
+/// round goes on to launch what it reserved. It:
 ///
 /// - drops a ticket whose id the routing log already names as dispatched
 ///   or started ([`DrainHost::already_started`], [`ALREADY_STARTED`]);
@@ -455,11 +470,11 @@ pub struct DrainReport {
 /// - among the rest, starts the oldest that need not yield: a `fleet`
 ///   ticket yields while another project has a ready fleet ticket and its
 ///   own project already holds `max_per_project` running fleet workers,
-///   or (with `round_robin`) was the last project started. When every
+///   or (with `round_robin`) was the last project picked. When every
 ///   ready ticket would yield, the oldest starts anyway. `own:<project>`
 ///   tickets never yield; their own `max_lanes` is the host's to check.
 /// - skips remaining fleet tickets when [`DrainHost::at_fleet_capacity`]
-///   (workers started earlier in this drain count), without blocking
+///   (tickets reserved earlier in this drain count), without blocking
 ///   `own:` tickets.
 ///
 /// When another drain started or removed a ticket since the walk, this one
@@ -467,16 +482,23 @@ pub struct DrainReport {
 /// queue again before releasing the locks, so a changing queue costs a round
 /// at most one extra walk per pick (card `20261225-b-51b546`). The picked
 /// ticket's seat is reserved and the ticket removed before the locks are
-/// released; its agent is then started and prompted with neither held. When
-/// the host refuses the picked ticket, the locks are released before the
-/// next walk.
-/// An agent that never starts is reported as a dropped ticket. A failed
-/// removal is retried once, and a ticket still left behind is dropped as
-/// [`ALREADY_STARTED`] by the next drain rather than started twice. Rounds
-/// repeat until nothing is ready, the fleet is at cap, `dispatch.lock` is
-/// held, or [`DrainHost::begin_round`] blocks. A ticket skipped or dropped
-/// once is not retried in the same drain, so the walk is bounded by the
-/// queue's length.
+/// released. When the host refuses the picked ticket, the locks are released
+/// before the next walk.
+///
+/// The round's agents are then started and prompted with neither lock held,
+/// each on its own thread. Every reservation holds a slot that was free, so
+/// there are never more of those threads than free slots. An agent that
+/// never starts is reported as a dropped ticket and frees its slot for the
+/// next round; the others are unaffected. A failed removal is retried once,
+/// and a ticket still left behind is dropped as [`ALREADY_STARTED`] by the
+/// next drain rather than started twice.
+///
+/// Rounds repeat until one reserves nothing: nothing is ready, the fleet is
+/// at cap, `dispatch.lock` is held, or [`DrainHost::begin_round`] blocks. A
+/// ticket that has no room once its round holds a reservation is left for
+/// the next round to decide and record, because that reservation's launch
+/// can still fail. Any other ticket skipped or dropped is not retried in the
+/// same drain, so the walk is bounded by the queue's length.
 ///
 /// An error once a ticket has been started or dropped ends the drain with
 /// that report, the error among its warnings: what this drain already did
@@ -501,17 +523,44 @@ pub fn drain<H: DrainHost>(
     let mut settled: HashSet<String> = HashSet::new();
     let mut last_started: Option<String> = None;
     loop {
-        let picked = round(
+        let mut reserved = Vec::new();
+        let ended = round(
             store,
             settings,
             host,
             &mut settled,
             last_started.as_deref(),
             &mut report,
+            &mut reserved,
         );
-        let (ticket, reserved) = match picked {
-            Ok(Some(picked)) => picked,
-            Ok(None) => return Ok(report),
+        let done = reserved.is_empty();
+        // Launched even when the round then failed: these seats are taken.
+        for launched in launch_all(store, host, reserved) {
+            let Launched {
+                ticket,
+                outcome,
+                warnings,
+            } = launched;
+            report.warnings.extend(warnings);
+            match outcome {
+                Ok(outcome) => {
+                    last_started = Some(ticket.project.clone());
+                    report.started.push(DrainedStart {
+                        task_id: ticket.task_id,
+                        project: ticket.project,
+                        outcome,
+                    });
+                }
+                Err(reason) => {
+                    host.release(&ticket);
+                    report.dropped.push(DrainedTicket::new(&ticket, reason));
+                }
+            }
+        }
+        host.end_round();
+        match ended {
+            Ok(()) if done => return Ok(report),
+            Ok(()) => {}
             Err(error) if report.started.is_empty() && report.dropped.is_empty() => {
                 return Err(error)
             }
@@ -519,29 +568,73 @@ pub fn drain<H: DrainHost>(
                 report.warnings.push(format!("dispatch queue: {error}"));
                 return Ok(report);
             }
-        };
-        let started = match host.launch(&ticket, reserved) {
-            Ok(started) => started,
-            Err(reason) => {
-                record(
-                    store,
-                    &mut report,
-                    &ticket,
-                    TelemetryKind::Drop,
-                    Some(&reason),
-                );
-                report.dropped.push(DrainedTicket::new(&ticket, reason));
-                continue;
-            }
-        };
-        record(store, &mut report, &ticket, TelemetryKind::Start, None);
-        let outcome = host.finish(started);
-        last_started = Some(ticket.project.clone());
-        report.started.push(DrainedStart {
-            task_id: ticket.task_id,
-            project: ticket.project,
-            outcome,
-        });
+        }
+    }
+}
+
+/// What became of one reserved ticket.
+struct Launched {
+    ticket: Ticket,
+    /// [`DrainHost::finish`]'s answer, or why the agent never started.
+    outcome: Result<Result<String, String>, String>,
+    /// Telemetry that could not be appended.
+    warnings: Vec<String>,
+}
+
+/// Launch and finish every reserved ticket at once, one thread each, and
+/// wait for them all. The answers keep `reserved`'s order.
+fn launch_all<H: DrainHost>(
+    store: &QueueStore,
+    host: &H,
+    reserved: Vec<(Ticket, H::Reserved)>,
+) -> Vec<Launched> {
+    std::thread::scope(|scope| {
+        let launches: Vec<_> = reserved
+            .into_iter()
+            .map(|(ticket, reserved)| {
+                scope.spawn(move || launch_one(store, host, ticket, reserved))
+            })
+            .collect();
+        launches
+            .into_iter()
+            .map(|launch| {
+                launch
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect()
+    })
+}
+
+/// Start one reserved ticket's agent, record that it started or why not,
+/// and deliver its prompt.
+fn launch_one<H: DrainHost>(
+    store: &QueueStore,
+    host: &H,
+    ticket: Ticket,
+    reserved: H::Reserved,
+) -> Launched {
+    let mut warnings = Vec::new();
+    let outcome = match host.launch(&ticket, reserved) {
+        Ok(started) => {
+            record(store, &mut warnings, &ticket, TelemetryKind::Start, None);
+            Ok(host.finish(started))
+        }
+        Err(reason) => {
+            record(
+                store,
+                &mut warnings,
+                &ticket,
+                TelemetryKind::Drop,
+                Some(&reason),
+            );
+            Err(reason)
+        }
+    };
+    Launched {
+        ticket,
+        outcome,
+        warnings,
     }
 }
 
@@ -580,10 +673,12 @@ fn still_queued(ticket: &Ticket, now: &QueueSnapshot) -> bool {
 }
 
 /// One drain round: [`DrainHost::begin_round`], then [`survey`] with no lock
-/// held and [`start_next`] with `dispatch.lock`, then `queue.lock`, until a
-/// ticket is reserved. `None` when nothing is ready, the round is blocked,
-/// or `dispatch.lock` is held elsewhere ([`LOCK_BUSY`]). Each lock hold
-/// covers at most one [`DrainHost::start`].
+/// held and [`start_next`] with `dispatch.lock`, then `queue.lock`, until
+/// nothing more fits. Each reservation is added to `reserved` as it is made,
+/// so an error later in the round does not lose it. None is added when
+/// nothing is ready, the round is blocked, or `dispatch.lock` is held
+/// elsewhere ([`LOCK_BUSY`]). Each lock hold covers at most one
+/// [`DrainHost::start`].
 ///
 /// A surveyed ticket that is gone or rewritten once the locks are held means
 /// another drain (or a cancel) got there first: it is passed over, recording
@@ -600,15 +695,21 @@ fn round<H: DrainHost>(
     settled: &mut HashSet<String>,
     last_started: Option<&str>,
     report: &mut DrainReport,
-) -> Result<Option<(Ticket, H::Reserved)>, StoreError> {
-    // Not once per survey: a refused ticket changes no occupancy, and
-    // admission makes its own fresh listing.
+    reserved: &mut Vec<(Ticket, H::Reserved)>,
+) -> Result<(), StoreError> {
+    // Not once per survey: only this round's own reservations change
+    // occupancy, the host counts those itself, and admission makes its own
+    // fresh listing.
     if let Some(reason) = host.begin_round() {
         report.blocked = Some(reason);
-        return Ok(None);
+        return Ok(());
     }
     let mut warn = true;
     loop {
+        let last_started = reserved
+            .last()
+            .map(|(ticket, _)| ticket.project.clone())
+            .or_else(|| last_started.map(str::to_owned));
         let mut found = survey(store, host, settled)?;
         // One try: whoever holds the lock is changing what was just
         // surveyed, and waiting for it only piles up drains.
@@ -616,20 +717,27 @@ fn round<H: DrainHost>(
         let _fleet = match mv_core::lock::acquire(&fleet_lock, "fleet", Duration::ZERO) {
             Ok(guard) => mv_core::lock::time_hold(guard, &fleet_lock, "drain"),
             Err(LockError::Timeout(_)) => {
-                report.blocked = Some(LOCK_BUSY.to_string());
-                return Ok(None);
+                // Reserved tickets are launched first; the next round tries
+                // the lock again.
+                if reserved.is_empty() {
+                    report.blocked = Some(LOCK_BUSY.to_string());
+                }
+                return Ok(());
             }
             Err(error) => return Err(error.into()),
         };
-        let step = store.with_lock(|| -> Result<Step<H>, StoreError> {
+        let step = store.with_lock(|| -> Result<ControlFlow<()>, StoreError> {
             let now = store.snapshot()?;
             let stale = found
-                .pick(settings, last_started)
+                .pick(settings, last_started.as_deref())
                 .is_some_and(|picked| !still_queued(&picked, &now));
             if stale {
                 if let Some(reason) = host.begin_round() {
-                    report.blocked = Some(reason);
-                    return Ok(ControlFlow::Break(None));
+                    // As for the lock above.
+                    if reserved.is_empty() {
+                        report.blocked = Some(reason);
+                    }
+                    return Ok(ControlFlow::Break(()));
                 }
                 found = survey(store, host, settled)?;
             } else {
@@ -643,14 +751,15 @@ fn round<H: DrainHost>(
                 settings,
                 host,
                 settled,
-                last_started,
+                last_started.as_deref(),
                 report,
                 &mut previous,
                 found,
+                reserved,
             )
         })?;
         match step {
-            ControlFlow::Break(picked) => return Ok(picked),
+            ControlFlow::Break(()) => return Ok(()),
             ControlFlow::Continue(()) => warn = false,
         }
     }
@@ -743,15 +852,11 @@ fn read_previous(
     Ok(previous)
 }
 
-/// How [`start_next`] leaves a round: over, with the ticket it reserved if
-/// any, or in need of another survey.
-type Step<H> = ControlFlow<Option<(Ticket, <H as DrainHost>::Reserved)>>;
-
 /// The short part of a round, under both locks: record what `survey` found
 /// about its tickets, all still queued, pick one by [`choose`], reserve its
-/// seat, and remove it from the queue. `Break` ends the round with that
-/// ticket, or with none when nothing is ready; `Continue` means the picked
-/// ticket was skipped or dropped, so the rest need another survey.
+/// seat, and remove it from the queue. `Continue` means the picked ticket
+/// was reserved, skipped or dropped, so the rest need another survey;
+/// `Break` ends the round's picks, because nothing more fits.
 #[allow(clippy::too_many_arguments)]
 fn start_next<H: DrainHost>(
     store: &QueueStore,
@@ -762,11 +867,15 @@ fn start_next<H: DrainHost>(
     report: &mut DrainReport,
     previous: &mut Vec<TelemetryEvent>,
     survey: Survey,
-) -> Result<Step<H>, StoreError> {
+    reserved: &mut Vec<(Ticket, H::Reserved)>,
+) -> Result<ControlFlow<()>, StoreError> {
     let mut ready: Vec<Ticket> = Vec::new();
     for (ticket, answer) in survey.tickets {
         match answer {
             Probe::Ready => ready.push(ticket),
+            // It may only lack the room this round just reserved, and that
+            // launch can still fail: the next round decides.
+            Probe::Skip(_) if !reserved.is_empty() => {}
             Probe::Skip(reason) => skip(store, previous, settled, report, &ticket, reason),
             Probe::Drop(reason) => remove(store, previous, settled, report, &ticket, reason),
         }
@@ -774,20 +883,23 @@ fn start_next<H: DrainHost>(
     if survey.at_capacity {
         let (fleet, rest): (Vec<_>, Vec<_>) =
             ready.into_iter().partition(|ticket| ticket.pool == "fleet");
-        for ticket in fleet {
-            skip(
-                store,
-                previous,
-                settled,
-                report,
-                &ticket,
-                WORKERS_FULL.to_string(),
-            );
+        // As for `Probe::Skip` above.
+        if reserved.is_empty() {
+            for ticket in fleet {
+                skip(
+                    store,
+                    previous,
+                    settled,
+                    report,
+                    &ticket,
+                    WORKERS_FULL.to_string(),
+                );
+            }
         }
         ready = rest;
     }
     let Some(index) = choose(&ready, settings, &survey.workers, last_started) else {
-        return Ok(ControlFlow::Break(None));
+        return Ok(ControlFlow::Break(()));
     };
     for ticket in &ready[..index] {
         // Older tickets that yielded this time: recorded, still queued,
@@ -820,7 +932,7 @@ fn start_next<H: DrainHost>(
         }
     }
     match host.start(&ticket) {
-        StartOutcome::Reserved(reserved) => {
+        StartOutcome::Reserved(seat) => {
             settled.insert(ticket.task_id.clone());
             // The seat is taken whatever happens here, so its agent is
             // still started: never return early and strand it.
@@ -834,8 +946,12 @@ fn start_next<H: DrainHost>(
                     ticket.task_id
                 ));
             }
-            Ok(ControlFlow::Break(Some((ticket, reserved))))
+            reserved.push((ticket, seat));
+            Ok(ControlFlow::Continue(()))
         }
+        // As for `Probe::Skip` above, but this one's turn had come: picking
+        // a later ticket instead would jump the queue.
+        StartOutcome::Skip(_) if !reserved.is_empty() => Ok(ControlFlow::Break(())),
         StartOutcome::Skip(reason) => {
             skip(store, previous, settled, report, &ticket, reason);
             Ok(ControlFlow::Continue(()))
@@ -939,16 +1055,16 @@ fn telemetry(
     {
         return;
     }
-    if let Some(event) = record(store, report, ticket, event, reason) {
+    if let Some(event) = record(store, &mut report.warnings, ticket, event, reason) {
         previous.push(event);
     }
 }
 
-/// Append one telemetry line for `ticket` and return it, or warn in
-/// `report`. Needs no lock held: the append takes `queue.lock` itself.
+/// Append one telemetry line for `ticket` and return it, or add to
+/// `warnings`. Needs no lock held: the append takes `queue.lock` itself.
 fn record(
     store: &QueueStore,
-    report: &mut DrainReport,
+    warnings: &mut Vec<String>,
     ticket: &Ticket,
     event: TelemetryKind,
     reason: Option<&str>,
@@ -968,9 +1084,7 @@ fn record(
     match store.append_telemetry(&event) {
         Ok(()) => Some(event),
         Err(error) => {
-            report
-                .warnings
-                .push(format!("dispatch queue telemetry: {error}"));
+            warnings.push(format!("dispatch queue telemetry: {error}"));
             None
         }
     }
@@ -1262,6 +1376,7 @@ mod tests {
             title: None,
             wait: false,
             no_reconcile: false,
+            covers_card: false,
         }
     }
 
@@ -1535,7 +1650,8 @@ mod tests {
     /// reason, `room` caps how many starts succeed, `workers` is each
     /// project's running fleet count, and `cap` is the drain-level fleet
     /// ceiling [`DrainHost::at_fleet_capacity`] consults (`workers` rises
-    /// after a fleet start and falls again if its launch fails).
+    /// after a fleet start and falls again once its failed launch is
+    /// released).
     #[derive(Default)]
     struct FakeHost {
         skip: HashMap<String, String>,
@@ -1559,12 +1675,12 @@ mod tests {
         /// State directory whose locks each [`DrainHost::launch`] and
         /// [`DrainHost::finish`] probes into `locks_free`.
         probe_locks: Option<std::path::PathBuf>,
-        locks_free: Vec<bool>,
+        locks_free: Mutex<Vec<bool>>,
         /// Written as an unparsable ticket once an agent has launched.
         corrupt_ticket: Option<std::path::PathBuf>,
         /// A slow listing: [`DrainHost::begin_round`] sends on the first
         /// channel, then waits for the second.
-        slow_listing: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+        slow_listing: Option<Mutex<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
         /// State directory whose locks each [`DrainHost::probe`],
         /// [`DrainHost::at_fleet_capacity`] and
         /// [`DrainHost::fleet_workers`] probes into `survey_locks_free`.
@@ -1572,9 +1688,21 @@ mod tests {
         survey_locks_free: Vec<bool>,
         /// Calls to [`DrainHost::begin_round`].
         listings: usize,
+        /// Calls to [`DrainHost::end_round`].
+        rounds_ended: usize,
         /// Tickets another command removes, one at the end of each survey
         /// ([`DrainHost::at_fleet_capacity`] is its last question).
         cancel_after_survey: Option<(QueueStore, VecDeque<String>)>,
+        /// Written as an unparsable ticket once a seat is reserved.
+        corrupt_after_start: Option<std::path::PathBuf>,
+        /// Each [`DrainHost::launch`] waits (at most [`LAUNCH_WAIT`]) until
+        /// this many have run at the same time.
+        overlap: usize,
+        /// A ticket whose [`DrainHost::finish`] waits (at most
+        /// [`LAUNCH_WAIT`]) for another ticket's to be done.
+        finishes_after: HashMap<String, String>,
+        progress: Mutex<Progress>,
+        moved: Condvar,
     }
 
     /// Whether another process could take both drain locks right now.
@@ -1593,10 +1721,24 @@ mod tests {
         .unwrap()
     }
 
+    /// Long enough for a loaded host to start a few threads; reached only
+    /// when launches do not overlap, which then fails an assertion.
+    const LAUNCH_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// What the launch threads of a [`FakeHost`] have done.
+    #[derive(Default)]
+    struct Progress {
+        launching: usize,
+        /// The most launches that ever ran at the same time.
+        peak: usize,
+        finished: Vec<String>,
+    }
+
     impl FakeHost {
-        fn probe_locks(&mut self) {
+        fn probe_locks(&self) {
             if let Some(state_dir) = &self.probe_locks {
-                self.locks_free.push(locks_are_free(state_dir));
+                let free = locks_are_free(state_dir);
+                self.locks_free.lock().unwrap().push(free);
             }
         }
 
@@ -1615,7 +1757,9 @@ mod tests {
         }
         fn begin_round(&mut self) -> Option<String> {
             self.listings += 1;
-            if let Some((listing, release)) = &self.slow_listing {
+            if let Some(channels) = &self.slow_listing {
+                let channels = channels.lock().unwrap();
+                let (listing, release) = &*channels;
                 listing.send(()).unwrap();
                 release
                     .recv_timeout(std::time::Duration::from_secs(20))
@@ -1664,27 +1808,56 @@ mod tests {
             if ticket.pool == "fleet" {
                 *self.workers.entry(ticket.project.clone()).or_default() += 1;
             }
+            if let Some(path) = &self.corrupt_after_start {
+                std::fs::write(path, "not a ticket").unwrap();
+            }
             StartOutcome::Reserved(ticket.task_id.clone())
         }
-        fn launch(&mut self, ticket: &Ticket, reserved: String) -> Result<String, String> {
+        fn launch(&self, ticket: &Ticket, reserved: String) -> Result<String, String> {
             self.probe_locks();
             if let Some(path) = &self.corrupt_ticket {
                 std::fs::write(path, "not a ticket").unwrap();
             }
+            let mut progress = self.progress.lock().unwrap();
+            progress.launching += 1;
+            progress.peak = progress.peak.max(progress.launching);
+            self.moved.notify_all();
+            let (mut progress, _) = self
+                .moved
+                .wait_timeout_while(progress, LAUNCH_WAIT, |progress| {
+                    progress.peak < self.overlap
+                })
+                .unwrap();
+            progress.launching -= 1;
+            drop(progress);
+            // A failure is recorded failed-to-start, which releases the seat.
             match self.launch_failures.get(&ticket.task_id) {
-                Some(reason) => {
-                    // Recorded failed-to-start, which releases the seat.
-                    if ticket.pool == "fleet" {
-                        *self.workers.get_mut(&ticket.project).unwrap() -= 1;
-                    }
-                    Err(reason.clone())
-                }
+                Some(reason) => Err(reason.clone()),
                 None => Ok(reserved),
             }
         }
-        fn finish(&mut self, started: String) -> Result<String, String> {
+        fn finish(&self, started: String) -> Result<String, String> {
             self.probe_locks();
+            let mut progress = self.progress.lock().unwrap();
+            if let Some(other) = self.finishes_after.get(&started) {
+                (progress, _) = self
+                    .moved
+                    .wait_timeout_while(progress, LAUNCH_WAIT, |progress| {
+                        !progress.finished.contains(other)
+                    })
+                    .unwrap();
+            }
+            progress.finished.push(started.clone());
+            self.moved.notify_all();
             Ok(format!("prompted {started}"))
+        }
+        fn release(&mut self, ticket: &Ticket) {
+            if ticket.pool == "fleet" {
+                *self.workers.get_mut(&ticket.project).unwrap() -= 1;
+            }
+        }
+        fn end_round(&mut self) {
+            self.rounds_ended += 1;
         }
     }
 
@@ -2263,7 +2436,7 @@ mod tests {
                 "20261225-builder-aaaaaa".to_string(),
                 "workers full".to_string(),
             )]),
-            slow_listing: Some((listing, released)),
+            slow_listing: Some(Mutex::new((listing, released))),
             ..FakeHost::default()
         };
         let draining = {
@@ -2296,9 +2469,10 @@ mod tests {
         };
         let report = drain(&store, settings(), &mut host).unwrap();
         assert_eq!(report.started.len(), 1, "{report:?}");
-        // Two probes, one capacity count and two worker counts in the first
-        // round; one probe and one capacity count in the second.
-        assert_eq!(host.survey_locks_free, [true; 7]);
+        // Two probes, one capacity count and two worker counts for the first
+        // pick; one probe and one capacity count for the pick after it, and
+        // again in the second round.
+        assert_eq!(host.survey_locks_free, [true; 9]);
     }
 
     /// One of two drains over a shared fleet with room for every ticket.
@@ -2341,12 +2515,13 @@ mod tests {
             self.fleet.lock().unwrap().push(ticket.task_id.clone());
             StartOutcome::Reserved(())
         }
-        fn launch(&mut self, _: &Ticket, (): ()) -> Result<(), String> {
+        fn launch(&self, _: &Ticket, (): ()) -> Result<(), String> {
             Ok(())
         }
-        fn finish(&mut self, (): ()) -> Result<String, String> {
+        fn finish(&self, (): ()) -> Result<String, String> {
             Ok("prompted".to_string())
         }
+        fn release(&mut self, _: &Ticket) {}
     }
 
     /// Card `20261225-b-6f856c`: two reconciles both find the same tickets
@@ -2476,8 +2651,8 @@ mod tests {
         }
     }
 
-    /// The most listings one round may make: its own, and one more after a
-    /// stale pick.
+    /// The most listings between two starts: a round's own, and one more
+    /// after a stale pick.
     const ROUND_LISTINGS: usize = 2;
 
     /// Drain `id` of a [`Relay`].
@@ -2486,7 +2661,8 @@ mod tests {
         relay: Arc<Relay>,
         /// The first ready ticket of the survey under way.
         pick: Option<String>,
-        /// Calls to [`DrainHost::begin_round`] in each round.
+        /// Calls to [`DrainHost::begin_round`] before each start, and after
+        /// the last.
         listings: Vec<usize>,
         /// Surveys whose pick was gone before this drain took the locks.
         overtaken: usize,
@@ -2500,12 +2676,12 @@ mod tests {
         fn blocked(&mut self) -> Option<String> {
             None
         }
-        /// Ends a round that lists too often, so a drain that would go on
+        /// Blocks a round that lists too often, so a drain that would go on
         /// listing fails the test instead of hanging it.
         fn begin_round(&mut self) -> Option<String> {
             let listings = self.listings.last_mut().unwrap();
             *listings += 1;
-            (*listings > ROUND_LISTINGS).then(|| format!("listing {listings} of one round"))
+            (*listings > ROUND_LISTINGS).then(|| format!("listing {listings} without a start"))
         }
         fn already_started(&mut self, ticket: &Ticket) -> Result<bool, String> {
             Ok(self.relay.fleet.lock().unwrap().contains(&ticket.task_id))
@@ -2542,17 +2718,18 @@ mod tests {
             self.listings.push(0);
             StartOutcome::Reserved(())
         }
-        fn launch(&mut self, _: &Ticket, (): ()) -> Result<(), String> {
+        fn launch(&self, _: &Ticket, (): ()) -> Result<(), String> {
             Ok(())
         }
-        fn finish(&mut self, (): ()) -> Result<String, String> {
+        fn finish(&self, (): ()) -> Result<String, String> {
             Ok("prompted".to_string())
         }
+        fn release(&mut self, _: &Ticket) {}
     }
 
     /// Card `20261225-b-51b546`: in every round of every drain, the ticket
     /// it picked is gone before it takes the locks. Each drain still ends,
-    /// within [`ROUND_LISTINGS`] per round, and together they start exactly
+    /// within [`ROUND_LISTINGS`] per start, and together they start exactly
     /// what the fleet has room for, oldest first. Revert: list again, with
     /// no lock held, whenever the queue changed, and every drain is still in
     /// its first round at its third listing; start the next ticket on the
@@ -2655,9 +2832,10 @@ mod tests {
         let report = drain(&store, settings(), &mut host).unwrap();
         assert_eq!(host.started, [oldest]);
         assert_eq!(host.listings, 2, "one per round: {report:?}");
-        // The second round finds the fleet full and leaves the rest queued.
-        assert_eq!(waiting(&store), removed[2..]);
-        assert_eq!(report.skipped.len(), removed.len() - 2, "{report:?}");
+        // Three surveys: the start's, the one after it, and the second
+        // round's, which finds the fleet full and leaves the rest queued.
+        assert_eq!(waiting(&store), removed[3..]);
+        assert_eq!(report.skipped.len(), removed.len() - 3, "{report:?}");
         assert!(report.dropped.is_empty(), "{report:?}");
     }
 
@@ -2747,7 +2925,11 @@ mod tests {
         };
         let report = drain(&store, settings(), &mut host).unwrap();
         assert_eq!(report.started.len(), 1, "{report:?}");
-        assert_eq!(host.locks_free, [true, true], "launch, then finish");
+        assert_eq!(
+            *host.locks_free.lock().unwrap(),
+            [true, true],
+            "launch, then finish"
+        );
     }
 
     /// Revert: record the start at reservation, or end the drain on a
@@ -2801,6 +2983,227 @@ mod tests {
                 ),
                 (healthy.to_string(), TelemetryKind::Start, None),
             ]
+        );
+    }
+
+    /// Card 20261225-b-244a2f. Revert: launch each ticket before reserving
+    /// the next and no two launches ever overlap (`peak` stays 1). Reserve
+    /// past the free slots and `peak`, or the started list, exceeds two.
+    /// Report in completion order and the second ticket comes first.
+    #[test]
+    fn two_free_slots_launch_two_tickets_at_once_and_report_them_in_pick_order() {
+        let dir = mv_core::test_support::private_tempdir();
+        let store = QueueStore::new(dir.path());
+        let ids = [
+            "20261225-builder-aaaaaa",
+            "20261225-builder-bbbbbb",
+            "20261225-builder-cccccc",
+            "20261225-builder-dddddd",
+        ];
+        for id in ids {
+            queued(&store, id, "alpha", "fleet");
+        }
+        let mut host = FakeHost {
+            room: 4,
+            cap: Some(2),
+            overlap: 2,
+            finishes_after: HashMap::from([(ids[0].to_string(), ids[1].to_string())]),
+            ..FakeHost::default()
+        };
+        let report = drain(&store, settings(), &mut host).unwrap();
+        {
+            let progress = host.progress.lock().unwrap();
+            assert_eq!(progress.peak, 2, "one launch per free slot, at once");
+            assert_eq!(progress.finished, [ids[1], ids[0]]);
+        }
+        assert_eq!(host.started, ids[..2]);
+        let started: Vec<&str> = report
+            .started
+            .iter()
+            .map(|start| start.task_id.as_str())
+            .collect();
+        assert_eq!(started, ids[..2], "{report:?}");
+        assert!(report.dropped.is_empty(), "{report:?}");
+        assert!(report.warnings.is_empty(), "{report:?}");
+        assert_eq!(waiting(&store), ids[2..]);
+        let events = store.read_telemetry().unwrap();
+        for id in &ids[2..] {
+            assert_eq!(last_skip_reason(&events, id).as_deref(), Some(WORKERS_FULL));
+        }
+    }
+
+    /// Revert: pick a round's later tickets against the counts it began
+    /// with (or leave `last_started` alone between picks) and alpha's second
+    /// ticket takes the slot that is beta's.
+    #[test]
+    fn caps_and_fairness_count_the_reservations_of_the_same_round() {
+        let first = "20261225-builder-aaaaaa";
+        let second = "20261225-builder-bbbbbb";
+        let beta = "20261225-builder-cccccc";
+        for settings in [
+            DrainSettings {
+                max_per_project: 1,
+                round_robin: false,
+            },
+            DrainSettings {
+                max_per_project: 0,
+                round_robin: true,
+            },
+        ] {
+            let dir = mv_core::test_support::private_tempdir();
+            let store = QueueStore::new(dir.path());
+            queued(&store, first, "alpha", "fleet");
+            queued(&store, second, "alpha", "fleet");
+            queued(&store, beta, "beta", "fleet");
+            let mut host = FakeHost {
+                room: 3,
+                cap: Some(2),
+                overlap: 2,
+                ..FakeHost::default()
+            };
+            let report = drain(&store, settings, &mut host).unwrap();
+            assert_eq!(host.started, [first, beta], "{settings:?}");
+            assert_eq!(waiting(&store), [second]);
+            let reasons: Vec<&str> = report
+                .skipped
+                .iter()
+                .map(|skipped| skipped.reason.as_str())
+                .collect();
+            assert_eq!(reasons, [FAIRNESS, WORKERS_FULL], "{report:?}");
+        }
+    }
+
+    /// Revert: let one launch's failure end the batch, or keep its slot
+    /// counted, and the healthy ticket or the one behind it does not start.
+    #[test]
+    fn a_failed_launch_leaves_the_others_running_and_frees_its_slot() {
+        let dir = mv_core::test_support::private_tempdir();
+        let store = QueueStore::new(dir.path());
+        let failing = "20261225-builder-aaaaaa";
+        let healthy = "20261225-builder-bbbbbb";
+        let behind = "20261225-builder-cccccc";
+        for id in [failing, healthy, behind] {
+            queued(&store, id, "alpha", "fleet");
+        }
+        let reason = "failed to start: never detected";
+        let mut host = FakeHost {
+            room: 3,
+            cap: Some(2),
+            overlap: 2,
+            launch_failures: HashMap::from([(failing.into(), reason.into())]),
+            ..FakeHost::default()
+        };
+        let report = drain(&store, settings(), &mut host).unwrap();
+        assert_eq!(host.progress.lock().unwrap().peak, 2);
+        assert_eq!(host.started, [failing, healthy, behind]);
+        assert_eq!(report.dropped.len(), 1, "{report:?}");
+        assert_eq!(report.dropped[0].task_id, failing);
+        assert_eq!(report.dropped[0].reason, reason);
+        let started: Vec<_> = report
+            .started
+            .iter()
+            .map(|start| (start.task_id.as_str(), start.outcome.is_ok()))
+            .collect();
+        assert_eq!(started, [(healthy, true), (behind, true)], "{report:?}");
+        assert!(report.skipped.is_empty(), "{report:?}");
+        assert!(waiting(&store).is_empty());
+        let events = store.read_telemetry().unwrap();
+        let of = |id: &str| -> Vec<TelemetryKind> {
+            events
+                .iter()
+                .filter(|event| event.task_id == id && event.event != TelemetryKind::Enqueue)
+                .map(|event| event.event)
+                .collect()
+        };
+        assert_eq!(of(failing), [TelemetryKind::Drop]);
+        assert_eq!(of(healthy), [TelemetryKind::Start]);
+        assert_eq!(of(behind), [TelemetryKind::Start]);
+    }
+
+    /// Cards `20261225-b-244a2f` and `20261225-b-51b546` together: a pick
+    /// lost behind a reservation lists again inside the same round, which
+    /// still fills the next slot before anything launches. Revert: end the
+    /// round at the stale pick and the launches never overlap; end it for the
+    /// host at that second listing and `rounds_ended` is three.
+    #[test]
+    fn a_pick_lost_behind_a_reservation_is_replaced_in_the_same_round() {
+        let dir = mv_core::test_support::private_tempdir();
+        let store = QueueStore::new(dir.path());
+        let first = "20261225-builder-aaaaaa";
+        let lost = "20261225-builder-bbbbbb";
+        let last = "20261225-builder-cccccc";
+        for id in [first, lost, last] {
+            queued(&store, id, "alpha", "fleet");
+        }
+        // The first survey loses nothing that is queued, the second its pick.
+        let removals = ["20261225-builder-ffffff", lost].map(str::to_string);
+        let mut host = FakeHost {
+            room: 3,
+            overlap: 2,
+            cancel_after_survey: Some((store.clone(), VecDeque::from(removals))),
+            ..FakeHost::default()
+        };
+        let report = drain(&store, settings(), &mut host).unwrap();
+        assert_eq!(host.started, [first, last]);
+        assert_eq!(host.progress.lock().unwrap().peak, 2, "one round");
+        assert_eq!(host.listings, 3, "two rounds and one stale pick");
+        assert_eq!(host.rounds_ended, 2);
+        assert_eq!(report.started.len(), 2, "{report:?}");
+        assert!(report.skipped.is_empty(), "{report:?}");
+        assert!(waiting(&store).is_empty());
+    }
+
+    /// Revert: pass over a ticket refused behind a reservation and the
+    /// later one is picked in the first round, ahead of its turn; settle it
+    /// there and its skip is recorded while that launch can still fail.
+    #[test]
+    fn a_start_refused_behind_a_reservation_is_decided_next_round() {
+        let dir = mv_core::test_support::private_tempdir();
+        let store = QueueStore::new(dir.path());
+        let first = "20261225-builder-aaaaaa";
+        let refused = "20261225-builder-bbbbbb";
+        let last = "20261225-builder-cccccc";
+        for id in [first, refused, last] {
+            queued(&store, id, "alpha", "fleet");
+        }
+        let mut host = FakeHost {
+            room: 3,
+            start_skips: HashMap::from([(refused.into(), "seat full".into())]),
+            ..FakeHost::default()
+        };
+        let report = drain(&store, settings(), &mut host).unwrap();
+        assert_eq!(host.started, [first, last]);
+        assert_eq!(host.progress.lock().unwrap().peak, 1, "separate rounds");
+        assert_eq!(waiting(&store), [refused]);
+        assert_eq!(report.skipped.len(), 1, "{report:?}");
+        assert_eq!(report.skipped[0].task_id, refused);
+        assert_eq!(report.skipped[0].reason, "seat full");
+    }
+
+    /// Revert: return a round's error before launching what it reserved and
+    /// the reserved ticket is left without an agent or a report line.
+    #[test]
+    fn an_error_later_in_the_round_still_launches_what_it_reserved() {
+        let dir = mv_core::test_support::private_tempdir();
+        let store = QueueStore::new(dir.path());
+        let task = "20261225-builder-aaaaaa";
+        queued(&store, task, "alpha", "fleet");
+        let corrupt = mv_state::queue_store::tickets_dir(dir.path())
+            .join("000000000099-20261225-builder-cccccc.json");
+        let mut host = FakeHost {
+            room: 2,
+            corrupt_after_start: Some(corrupt),
+            ..FakeHost::default()
+        };
+        let report = drain(&store, settings(), &mut host).unwrap();
+        assert_eq!(report.started.len(), 1, "{report:?}");
+        assert_eq!(report.started[0].task_id, task);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("20261225-builder-cccccc")),
+            "{report:?}"
         );
     }
 

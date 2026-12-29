@@ -431,6 +431,7 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
             .collect();
         let held = match mv_state::tasks::lanes_holding_unrescued_output(
             project_path(project).expect("open project has a configured path"),
+            mv_core::proc::LONG_GIT_TIMEOUT,
         ) {
             Ok(held) => held,
             Err(error) => {
