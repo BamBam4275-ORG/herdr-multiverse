@@ -27,8 +27,9 @@ skill: use `<project>-<purpose>-temp-<task6>`, `multiverse.owner=<project>`, `mu
 BOTH owner and task labels before completion.
 
 Do not connect to the shared build host unless this brief names the exact command
-to run there. Never delete or overwrite anything there, including your own
-leftovers. List leftover paths in result.md; the Nexus removes them.
+to run there. Beyond what that exact command does itself, never delete or
+overwrite anything there, including your own leftovers. List leftover paths in
+result.md; the Nexus removes them.
 
 ## This stage writes — inside a declared scope, and nowhere else
 

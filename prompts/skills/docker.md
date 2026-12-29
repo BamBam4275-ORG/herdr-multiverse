@@ -67,8 +67,9 @@ services:
 ### Local cleanup before finishing
 
 Do not connect to the shared build host unless this brief names the exact command
-to run there. Never delete or overwrite anything there, including your own
-leftovers. List leftover paths in result.md; the Nexus removes them.
+to run there. Beyond what that exact command does itself, never delete or
+overwrite anything there, including your own leftovers. List leftover paths in
+result.md; the Nexus removes them.
 
 The cleanup recipe below applies only to Docker work local to your lane.
 Whoever starts a local test/temp container removes it, also after a failure. `--rm`

@@ -9,8 +9,9 @@ their lanes; an uncapped run is how one lane takes the machine down.
 ## Skill: remote-builds
 
 Do not connect to the shared build host unless this brief names the exact command
-to run there. Never delete or overwrite anything there, including your own
-leftovers. List leftover paths in result.md; the Nexus removes them.
+to run there. Beyond what that exact command does itself, never delete or
+overwrite anything there, including your own leftovers. List leftover paths in
+result.md; the Nexus removes them.
 
 For an exact remote command authorized by the brief, caps are the defaults.
 
@@ -100,8 +101,9 @@ not retry under a detach.
 ### Clean up
 
 Remove temporary files only inside your own local lane before you report done.
-On the shared build host, never delete or overwrite anything, including your
-own leftovers. List leftover paths in result.md; the Nexus removes them.
+On the shared build host, beyond what the exact command named in the brief does
+itself, never delete or overwrite anything, including your own leftovers. List
+leftover paths in result.md; the Nexus removes them.
 
 ### Never name the host in the repo
 

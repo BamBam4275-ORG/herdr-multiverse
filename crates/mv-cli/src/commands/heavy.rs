@@ -708,6 +708,30 @@ fn label(args: &ArgMatches, argv: &[OsString]) -> Result<String, Failure> {
     Ok(clean)
 }
 
+/// The `lane_remote` policy for the calling lane. `MULTIVERSE_PROJECT`, which
+/// the runner exports beside the task id, names the lane's own project wherever
+/// its cwd is. A lane launched by an older version has no such variable and
+/// falls back to `cwd_project`. When the project is still unknown, a `refuse`
+/// anywhere in the config applies.
+fn lane_remote_policy(config: &Config, cwd_project: Option<&str>) -> LaneRemote {
+    let project = match std::env::var_os("MULTIVERSE_PROJECT") {
+        Some(name) => name.to_str().and_then(|name| config.projects.get(name)),
+        None => cwd_project.and_then(|name| config.projects.get(name)),
+    };
+    let fleet = config.heavy.lane_remote;
+    match project {
+        Some(project) => project.lane_remote.unwrap_or(fleet),
+        None if config
+            .projects
+            .values()
+            .any(|project| project.lane_remote == Some(LaneRemote::Refuse)) =>
+        {
+            LaneRemote::Refuse
+        }
+        None => fleet,
+    }
+}
+
 fn run_command(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), Failure> {
     let requested_pool = args
         .get_one::<String>("pool")
@@ -730,25 +754,14 @@ fn run_command(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), F
     let project = cwd
         .as_deref()
         .and_then(|cwd| super::project_for_path(config, cwd).map(|(name, _)| name.to_owned()));
-    let lane_task = std::env::var_os("MULTIVERSE_TASK_ID")
-        .map(|task| task.to_string_lossy().into_owned())
-        .or_else(|| cwd.as_deref().and_then(task_id_from_cwd));
-    if pool == "remote" {
-        if let Some(task) = lane_task {
-            let policy = project
-                .as_ref()
-                .and_then(|name| config.projects[name].lane_remote)
-                .unwrap_or(config.heavy.lane_remote);
-            if policy == LaneRemote::Refuse {
-                return Err(operation(format!(
-                    "task {task:?}: lane_remote = \"refuse\" forbids remote heavy run from a dispatched lane; list the remote check as owed in result.md for the Nexus; no command was run"
-                )));
-            }
-            eprintln!(
-                "heavy: warning: task {task:?} is using the remote pool with lane_remote = \"allow\""
-            );
-        }
-    }
+    let env_task =
+        std::env::var_os("MULTIVERSE_TASK_ID").map(|task| task.to_string_lossy().into_owned());
+    // An empty id still marks a lane; the cwd then names the task if it can.
+    let lane_task = env_task
+        .clone()
+        .filter(|task| !task.is_empty())
+        .or_else(|| cwd.as_deref().and_then(task_id_from_cwd))
+        .or(env_task);
     let build_host = match pool {
         "local" => {
             if config.heavy.local_slots == 0 {
@@ -768,9 +781,6 @@ fn run_command(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), F
                 return Err(Failure::Config(
                     "heavy: remote_slots = 0 disables remote builds; no command was run".into(),
                 ));
-            }
-            if config.heavy.remote_probe {
-                refuse_unreachable_build_host(alias)?;
             }
             Some(alias)
         }
@@ -800,6 +810,26 @@ fn run_command(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), F
         eprintln!("heavy: --task must be a valid task identifier");
         return Err(Failure::Reported(2));
     }
+    let run_label = label(args, &argv)?;
+    // Config and argument errors above keep their own exit codes. A refusal
+    // comes before the probe, and the warning only once the run will queue.
+    if let Some(alias) = build_host {
+        if let Some(task) = &lane_task {
+            if lane_remote_policy(config, project.as_deref()) == LaneRemote::Refuse {
+                return Err(operation(format!(
+                    "task {task:?}: lane_remote = \"refuse\" forbids remote heavy run from a dispatched lane; list the remote check as owed in result.md for the Nexus; no command was run"
+                )));
+            }
+        }
+        if config.heavy.remote_probe {
+            refuse_unreachable_build_host(alias)?;
+        }
+        if let Some(task) = &lane_task {
+            eprintln!(
+                "heavy: warning: task {task:?} is using the remote pool with lane_remote = \"allow\""
+            );
+        }
+    }
     let task = explicit_task.or_else(|| cwd.as_deref().and_then(task_id_from_cwd));
     let role = task.as_deref().and_then(role_from_task_id);
     let disk_path = if pool == "local" && config.heavy.local_min_free.is_some() {
@@ -816,7 +846,7 @@ fn run_command(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), F
         project,
         task_id: task,
         role,
-        label: label(args, &argv)?,
+        label: run_label,
         deadline: Some(deadline),
     };
     let signals = SignalFlags::install().map_err(operation)?;

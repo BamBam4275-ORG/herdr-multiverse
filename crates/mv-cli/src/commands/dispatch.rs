@@ -3931,6 +3931,7 @@ fn render_card(
     let command = launch_command(account);
     let launch = PreparedLaunch {
         project_root: resolved.project_root.clone(),
+        project: resolved.project_name.clone(),
         cwd: cwd.clone(),
         task_id: resolved.task_id.clone(),
         agent_name: name.clone(),
@@ -8067,7 +8068,7 @@ impl RealDispatchStore {
             );
         }
         constraints.push(
-            "Do not connect to the shared build host unless this brief names the exact command to run there. Never delete or overwrite anything there, including your own leftovers. List leftover paths in result.md; the Nexus removes them."
+            "Do not connect to the shared build host unless this brief names the exact command to run there. Beyond what that exact command does itself, never delete or overwrite anything there, including your own leftovers. List leftover paths in result.md; the Nexus removes them."
                 .to_string(),
         );
         constraints.push("Do not refactor beyond the stated scope.".to_string());
@@ -10493,6 +10494,7 @@ impl DispatchStore for RealDispatchStore {
 
         Ok(PreparedLaunch {
             project_root: self.project_root.clone(),
+            project: self.project_name.clone(),
             cwd,
             task_id: self.task_id.clone(),
             agent_name,
@@ -12957,7 +12959,7 @@ review_scope = "repo"
                             store.role.display_name(),
                         )
                         .unwrap();
-                    let rule = "Do not connect to the shared build host unless this brief names the exact command to run there. Never delete or overwrite anything there, including your own leftovers. List leftover paths in result.md; the Nexus removes them.";
+                    let rule = "Do not connect to the shared build host unless this brief names the exact command to run there. Beyond what that exact command does itself, never delete or overwrite anything there, including your own leftovers. List leftover paths in result.md; the Nexus removes them.";
                     assert_eq!(
                         brief
                             .constraints
@@ -13659,6 +13661,7 @@ review_scope = "repo"
             .to_string();
         let mut store = RealDispatchStore::new(resolved, &request);
         let launch = store.prepare().unwrap();
+        assert_eq!(launch.project, "sandbox");
         assert_eq!(
             launch.environment,
             vec![
@@ -13715,6 +13718,7 @@ review_scope = "repo"
         let mut store = RealDispatchStore::new(resolved, &request);
         let launch = PreparedLaunch {
             project_root: project_root.clone(),
+            project: "sandbox".into(),
             cwd: project_root.clone(),
             task_id: "task".into(),
             agent_name: "agent".into(),
@@ -13776,6 +13780,7 @@ review_scope = "repo"
         let mut store = RealDispatchStore::new(resolved, &request);
         let launch = PreparedLaunch {
             project_root: project_root.clone(),
+            project: "sandbox".into(),
             cwd: project_root,
             task_id: "task".into(),
             agent_name: "agent".into(),
@@ -18676,6 +18681,7 @@ review_scope = "repo"
 
         let launch = PreparedLaunch {
             project_root: project.clone(),
+            project: "sandbox".into(),
             cwd: project.clone(),
             task_id: "20261102-builder-eeeeee".into(),
             agent_name: "a".into(),
@@ -18729,6 +18735,7 @@ review_scope = "repo"
         );
         let launch = PreparedLaunch {
             project_root: project.clone(),
+            project: "sandbox".into(),
             cwd: project.clone(),
             task_id: task_id.into(),
             agent_name: "a".into(),
@@ -18822,6 +18829,7 @@ review_scope = "repo"
         );
         let launch = PreparedLaunch {
             project_root: project.clone(),
+            project: "sandbox".into(),
             cwd: project.clone(),
             task_id: "20261102-builder-dddddd".into(),
             agent_name: "a".into(),
@@ -18868,6 +18876,7 @@ review_scope = "repo"
         );
         let launch = PreparedLaunch {
             project_root: project.clone(),
+            project: "sandbox".into(),
             cwd: project.clone(),
             task_id: "20261102-builder-eeeeee".into(),
             agent_name: "a".into(),
@@ -18905,6 +18914,7 @@ review_scope = "repo"
         let mut store = store_for(&project, config_dir.path(), Role::Builder, task);
         let launch = PreparedLaunch {
             project_root: project.clone(),
+            project: "sandbox".into(),
             cwd: project.clone(),
             task_id: task.into(),
             agent_name: "a".into(),
@@ -18957,6 +18967,7 @@ review_scope = "repo"
         store.lane_setup = Some("exit 1".into());
         let launch = PreparedLaunch {
             project_root: project.clone(),
+            project: "sandbox".into(),
             cwd: project.clone(),
             task_id: "20261102-scout-ffffff".into(),
             agent_name: "a".into(),

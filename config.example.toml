@@ -826,7 +826,8 @@ scout = ["claude-personal"]
 # naming a lane that uses remote heavy run; refuse stops it before queueing or SSH.
 # Local runs, Nexus runs outside lanes, and heavy suite are unchanged.
 # lane_remote = "allow"
-# Override with lane_remote = "allow" or "refuse" under [projects.<name>].
+# Override with lane_remote = "allow" or "refuse" under [projects.<name>]; it
+# follows the lane's own project, not its cwd. Older binaries only warn about this key.
 # Local pool capacity: 0..=8; default 1 (0 disables local runs).
 # local_slots = 1
 # Remote pool capacity with build_host set: 0..=8; default 1.

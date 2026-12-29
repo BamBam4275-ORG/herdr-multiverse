@@ -412,6 +412,244 @@ fn lane_remote_refuse_leaves_local_auto_local_and_nexus_runs_unchanged() {
     }
 }
 
+const LANE_TASK: &str = "20261229-builder-abcdef";
+
+/// Fleet, `sandbox` and `other` policies, with `elsewhere/` outside both
+/// projects.
+fn lane_policy_sandbox(fleet: &str, own: &str, other: &str) -> Sandbox {
+    let sandbox = Sandbox::new(&format!(
+        "lane_remote = '{own}'\n[heavy]\nbuild_host = 'fixture-host'\nlane_remote = '{fleet}'\n"
+    ));
+    sandbox.add_project("other", "other");
+    let config = sandbox.path("config/config.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(&config, format!("{text}lane_remote = '{other}'\n")).unwrap();
+    fs::create_dir(sandbox.path("elsewhere")).unwrap();
+    sandbox
+}
+
+/// A remote run by a lane with `cwd` and, if given, an exported project.
+fn lane_remote_run(sandbox: &Sandbox, project: Option<&str>, cwd: &str) -> Output {
+    let mut command = sandbox.command(&[
+        "heavy",
+        "run",
+        "--pool",
+        "remote",
+        "--",
+        "/bin/sh",
+        "-c",
+        "printf child-output",
+    ]);
+    command
+        .env("PATH", stub_ssh_load(sandbox))
+        .env("MULTIVERSE_TASK_ID", LANE_TASK)
+        .current_dir(sandbox.path(cwd));
+    if let Some(project) = project {
+        command.env("MULTIVERSE_PROJECT", project);
+    }
+    command.output().unwrap()
+}
+
+fn assert_lane_remote(sandbox: &Sandbox, output: &Output, refused: bool, case: &str) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(i32::from(refused)),
+        "{case}: {stderr}"
+    );
+    let child_output: &[u8] = if refused { b"" } else { b"child-output" };
+    assert_eq!(output.stdout, child_output, "{case}");
+    assert_eq!(
+        stderr.contains("heavy: warning:"),
+        !refused,
+        "{case}: {stderr}"
+    );
+    assert_eq!(
+        stderr.contains("lane_remote = \"refuse\""),
+        refused,
+        "{case}: {stderr}"
+    );
+    assert!(!sandbox.path("ssh-calls").exists(), "{case}");
+    assert_eq!(sandbox.path("state/heavy").exists(), !refused, "{case}");
+}
+
+// Taking the policy from cwd again fails here: outside every project the
+// allowed lane is refused, and inside `other` both directions flip.
+#[test]
+fn lane_remote_follows_the_lanes_own_project_from_any_cwd() {
+    for (fleet, own, refused) in [("allow", "refuse", true), ("refuse", "allow", false)] {
+        for cwd in ["elsewhere", "other", "project"] {
+            // `other` always disagrees with the lane's own project.
+            let sandbox = lane_policy_sandbox(fleet, own, fleet);
+            let output = lane_remote_run(&sandbox, Some("sandbox"), cwd);
+            let case = format!("fleet {fleet}, project {own}, cwd {cwd}");
+            assert_lane_remote(&sandbox, &output, refused, &case);
+        }
+    }
+}
+
+// An unknown project must take a refusal from anywhere in the config. Using
+// only the fleet value, or cwd for a name that matches nothing, fails here;
+// so does dropping the cwd fallback of lanes without the variable.
+#[test]
+fn lane_remote_refuses_an_unknown_project_when_anything_refuses() {
+    let gone = Some("renamed-away");
+    for (project, cwd, fleet, own, other, refused) in [
+        (gone, "elsewhere", "allow", "refuse", "allow", true),
+        (gone, "elsewhere", "refuse", "allow", "allow", true),
+        (gone, "elsewhere", "allow", "allow", "allow", false),
+        (gone, "other", "allow", "refuse", "allow", true),
+        (gone, "other", "refuse", "allow", "allow", true),
+        (Some(""), "other", "allow", "refuse", "allow", true),
+        (None, "elsewhere", "allow", "refuse", "allow", true),
+        (None, "elsewhere", "refuse", "allow", "allow", true),
+        (None, "elsewhere", "allow", "allow", "allow", false),
+        (None, "other", "refuse", "refuse", "allow", false),
+        (None, "other", "allow", "allow", "refuse", true),
+    ] {
+        let sandbox = lane_policy_sandbox(fleet, own, other);
+        let output = lane_remote_run(&sandbox, project, cwd);
+        let case =
+            format!("variable {project:?}, cwd {cwd}, fleet {fleet}, own {own}, other {other}");
+        assert_lane_remote(&sandbox, &output, refused, &case);
+    }
+}
+
+// Checking the policy before the config or arguments turns these exits into 1
+// under refuse, and warns about remote use that never happens under allow.
+#[test]
+fn lane_remote_leaves_config_and_argument_errors_alone() {
+    const HOST: &str = "build_host = 'fixture-host'\nremote_probe = true\n";
+    for policy in ["allow", "refuse"] {
+        for (heavy, flag, expected) in [
+            ("", None, 3),
+            (
+                "build_host = 'fixture-host'\nremote_slots = 0\nremote_probe = true\n",
+                None,
+                3,
+            ),
+            (HOST, Some(["--wait", "nonsense"]), 2),
+            (HOST, Some(["--task", "not/an/id"]), 2),
+            (HOST, Some(["--label", " "]), 2),
+        ] {
+            let sandbox = Sandbox::new(&format!("[heavy]\nlane_remote = '{policy}'\n{heavy}"));
+            let mut args = vec!["heavy", "run", "--pool", "remote"];
+            args.extend(flag.iter().flatten());
+            args.extend(["--", "touch", "must-not-exist"]);
+            let output = sandbox
+                .command(&args)
+                .env("PATH", path_with_stub(&stub_ssh_load(&sandbox)))
+                .env("MULTIVERSE_TASK_ID", LANE_TASK)
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let case = format!("{policy}, {heavy:?}, {flag:?}: {stderr}");
+            assert_eq!(output.status.code(), Some(expected), "{case}");
+            assert!(!stderr.contains("heavy: warning:"), "{case}");
+            assert!(!stderr.contains("lane_remote"), "{case}");
+            assert!(!sandbox.path("ssh-calls").exists(), "{case}");
+            assert!(!sandbox.path("state/heavy").exists(), "{case}");
+            assert!(!sandbox.path("project/must-not-exist").exists(), "{case}");
+        }
+    }
+}
+
+// Printing the warning before the probe reports a remote use that failed.
+#[test]
+fn lane_remote_allow_does_not_warn_when_the_build_host_is_unreachable() {
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let sandbox = Sandbox::new("[heavy]\nbuild_host = 'fixture-host'\nremote_probe = true\n");
+    let stub = stub_ssh_g(&sandbox, "127.0.0.1", port);
+    let output = sandbox
+        .command(&["heavy", "run", "--pool", "remote", "--", "true"])
+        .env("PATH", path_with_stub(&stub))
+        .env("MULTIVERSE_TASK_ID", LANE_TASK)
+        .output()
+        .unwrap();
+    code(&output, 1);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("build_host fixture-host unreachable"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("heavy: warning:"), "{stderr}");
+}
+
+// Treating an empty id as no lane lets the project-root run through; taking
+// the name from the variable alone loses the task in the worktree run.
+#[test]
+fn an_empty_task_id_is_still_a_lane_and_takes_its_name_from_cwd() {
+    for (policy, refused) in [("allow", false), ("refuse", true)] {
+        for (cwd, name) in [
+            (
+                format!("project/.multiverse/worktrees/{LANE_TASK}"),
+                LANE_TASK,
+            ),
+            ("project".into(), ""),
+        ] {
+            let sandbox = lane_policy_sandbox(policy, policy, policy);
+            fs::create_dir_all(sandbox.path(&cwd)).unwrap();
+            let output = sandbox
+                .command(&["heavy", "run", "--pool", "remote", "--"])
+                .args(["/bin/sh", "-c", "printf child-output"])
+                .env("PATH", stub_ssh_load(&sandbox))
+                .env("MULTIVERSE_TASK_ID", "")
+                .current_dir(sandbox.path(&cwd))
+                .output()
+                .unwrap();
+            let case = format!("{policy}, cwd {cwd}");
+            assert_lane_remote(&sandbox, &output, refused, &case);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains(&format!("task {name:?}")),
+                "{case}: {stderr}"
+            );
+        }
+    }
+}
+
+// The project is registered through one symlink and the lane entered through
+// another. Trusting PWD, or comparing the registered path unresolved, loses
+// the task or the project; the allowed direction then turns into a refusal.
+#[test]
+fn a_symlinked_cwd_still_finds_the_lane_and_its_project() {
+    for (fleet, own, refused) in [("allow", "refuse", true), ("refuse", "allow", false)] {
+        let sandbox = lane_policy_sandbox(fleet, own, fleet);
+        let lane = sandbox.path(&format!("project/.multiverse/worktrees/{LANE_TASK}/src"));
+        fs::create_dir_all(&lane).unwrap();
+        let registered = sandbox.path("registered");
+        std::os::unix::fs::symlink(sandbox.path("project"), &registered).unwrap();
+        let link = sandbox.path("elsewhere/lane");
+        std::os::unix::fs::symlink(&lane, &link).unwrap();
+        let config = sandbox.path("config/config.toml");
+        let text = fs::read_to_string(&config).unwrap();
+        let direct = format!("path = {:?}", sandbox.path("project"));
+        assert!(text.contains(&direct), "{text}");
+        fs::write(
+            &config,
+            text.replace(&direct, &format!("path = {registered:?}")),
+        )
+        .unwrap();
+        let output = sandbox
+            .command(&["heavy", "run", "--pool", "remote", "--"])
+            .args(["/bin/sh", "-c", "printf child-output"])
+            .env("PATH", stub_ssh_load(&sandbox))
+            .env("PWD", &link)
+            .current_dir(&link)
+            .output()
+            .unwrap();
+        let case = format!("fleet {fleet}, project {own}");
+        assert_lane_remote(&sandbox, &output, refused, &case);
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(LANE_TASK),
+            "{case}"
+        );
+    }
+}
+
 fn stub_ssh_g(sandbox: &Sandbox, host: &str, port: u16) -> PathBuf {
     let stub_bin = sandbox.path("stub-bin");
     fs::create_dir_all(&stub_bin).unwrap();

@@ -313,10 +313,29 @@ mod tests {
                 .body(),
         );
         for body in prompts {
-            assert!(body.contains("exact command\nto run there"));
-            assert!(body.contains("Never delete or overwrite anything there"));
-            assert!(body.contains("List leftover paths in result.md; the Nexus removes them."));
+            assert!(body.contains(
+                "Do not connect to the shared build host unless this brief names the exact command\nto run there. Beyond what that exact command does itself, never delete or\noverwrite anything there, including your own leftovers. List leftover paths in\nresult.md; the Nexus removes them.\n"
+            ));
             assert!(body.contains("local cleanup by"));
+        }
+    }
+
+    // Reverting either prompt to "set it to the remote SSH host" without the
+    // brief condition must fail.
+    #[test]
+    fn load_reproduction_goes_remote_only_when_the_brief_names_that_run() {
+        for role in ["builder", "scout"] {
+            let body = role_prompt_from(role, &Source::Embedded).unwrap().body();
+            assert!(
+                body.contains(
+                    "Leave `LOAD_HOST` empty unless the brief names that\n  remote run; only then set it to the remote SSH host"
+                ),
+                "{role}"
+            );
+            assert!(
+                body.contains("`ssh <host> true`\n  for a remote run the brief names."),
+                "{role}"
+            );
         }
     }
 

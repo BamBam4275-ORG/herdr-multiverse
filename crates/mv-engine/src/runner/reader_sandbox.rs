@@ -397,6 +397,7 @@ mod tests {
     fn launch(root: &Path, kind: &str) -> PreparedLaunch {
         PreparedLaunch {
             project_root: root.join("project"),
+            project: "sandbox".into(),
             cwd: root.join("project"),
             task_id: "20261226-critic-abcdef".into(),
             agent_name: "example-critic".into(),

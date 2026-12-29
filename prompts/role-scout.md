@@ -24,8 +24,9 @@ defines `<project>-<purpose>-temp-<task6>`, `multiverse.owner=<project>`, `multi
 `multiverse.purpose`, `multiverse.temp=1`, `multiverse.lifetime`, `--rm`, and local cleanup by BOTH owner and task labels.
 
 Do not connect to the shared build host unless this brief names the exact command
-to run there. Never delete or overwrite anything there, including your own
-leftovers. List leftover paths in result.md; the Nexus removes them.
+to run there. Beyond what that exact command does itself, never delete or
+overwrite anything there, including your own leftovers. List leftover paths in
+result.md; the Nexus removes them.
 
 ## Lane
 
@@ -144,14 +145,14 @@ held another project's pushes, and a third project's suite flaked as collateral.
   leave them running after your session ends.
 - **During the run, check every 30s; abort ONLY if** the 5-minute load > 4*N
   sustained for 5+ minutes, available RAM < 3 GB, or a responsiveness probe
-  takes > 15 s twice in a row. Use `ssh <host> true` for remote hosts or a
-  timed local `ls /`. Reset the sustained-load timer whenever load recovers;
-  reset the slow-probe count after a fast probe. Stop the hogs and the run,
-  then report what was captured. One POSIX-sh-safe background loop for macOS
-  and Linux follows. Run it in the supervising shell after recording this
-  run's `HOG_PIDS`; leave `LOAD_HOST` empty for local work or set it to the
-  remote SSH host where those PIDs live. The existing exit trap must also
-  stop/reap `WATCH_PID`. Metrics and cleanup run on that same load host;
+  takes > 15 s twice in a row. Use a timed local `ls /`, or `ssh <host> true`
+  for a remote run the brief names. Reset the sustained-load timer whenever
+  load recovers; reset the slow-probe count after a fast probe. Stop the hogs
+  and the run, then report what was captured. One POSIX-sh-safe background loop
+  for macOS and Linux follows. Run it in the supervising shell after recording this
+  run's `HOG_PIDS`. Leave `LOAD_HOST` empty unless the brief names that
+  remote run; only then set it to the remote SSH host where those PIDs live.
+  The existing exit trap must also stop/reap `WATCH_PID`. Metrics and cleanup run on that same load host;
   Perl bounds each call so a hung probe cannot stall the watchdog; its
   high-resolution clock measures the 15-second and 5-minute thresholds.
 
