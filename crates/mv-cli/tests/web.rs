@@ -47,8 +47,9 @@ impl Web {
         Self::start_as(sandbox, &[("MV_FAKE_HERDR_CALLS", calls)], &sandbox.project)
     }
 
+    /// As a person starts it, unless `envs` says otherwise.
     fn start_as(sandbox: &Sandbox, envs: &[(&str, &Path)], cwd: &Path) -> Self {
-        let mut command = sandbox.command(env!("CARGO_BIN_EXE_multiverse"));
+        let mut command = Self::by_a_person(sandbox);
         command
             .envs(envs.iter().copied())
             .current_dir(cwd)
@@ -59,6 +60,14 @@ impl Web {
         web.port = port.parse().unwrap();
         code.clone_into(&mut web.code);
         web
+    }
+
+    /// Outside Herdr: the sandbox's own pane is one that the fake Herdr lists
+    /// as an agent's.
+    fn by_a_person(sandbox: &Sandbox) -> Command {
+        let mut command = sandbox.command(env!("CARGO_BIN_EXE_multiverse"));
+        command.env_remove("HERDR_PANE_ID");
+        command
     }
 
     /// Without `--no-open`. The opener is a script that writes down its
@@ -74,7 +83,7 @@ impl Web {
             fs::write(&path, script).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let mut command = sandbox.command(env!("CARGO_BIN_EXE_multiverse"));
+        let mut command = Self::by_a_person(sandbox);
         command
             .env("PATH", &programs)
             .env("DISPLAY", ":nowhere")
@@ -448,7 +457,7 @@ fn a_click_is_recorded_as_given_on_the_page_and_the_hub_is_told() {
     assert_eq!(told.len(), 1, "{told:?}");
     assert!(!told[0].nexus_verified && !told[0].ask);
     let form = format!(
-        "`ANSWERED ON THE LOCAL PAGE {} {}: \"<answer>\"`",
+        "`ANSWERED ON THE LOCAL PAGE {} {}: option <number>, \"<option>\"`",
         card.annotations[0].when, card.item
     );
     assert!(told[0].body.contains(&form), "{}", told[0].body);
@@ -497,29 +506,34 @@ fn a_page_started_by_an_agent_or_read_only_takes_no_answer() {
     fs::set_permissions(&failing, fs::Permissions::from_mode(0o700)).unwrap();
     let project = sandbox.project.as_path();
     let task = Path::new("20261229-builder-abc123");
-    for (cwd, env, reason) in [
+    let agents_pane = ("HERDR_PANE_ID", Path::new("w52:p1"));
+    let own_pane = ("HERDR_PANE_ID", Path::new("w52:p9"));
+    // Each reason alone: nothing else about these starts is an agent's.
+    let cases: [(&Path, &[(&str, &Path)], &str); 5] = [
         (
             project,
-            ("MULTIVERSE_READ_ONLY", Path::new("1")),
+            &[("MULTIVERSE_READ_ONLY", Path::new("1"))],
             "MULTIVERSE_READ_ONLY=1 is set",
         ),
         (
             project,
-            ("MULTIVERSE_TASK_ID", task),
+            &[("MULTIVERSE_TASK_ID", task)],
             "MULTIVERSE_TASK_ID is set",
         ),
+        (&lane, &[], "inside .multiverse/worktrees"),
         (
-            lane.as_path(),
-            ("HERDR_PANE_ID", Path::new("w52:p1")),
-            "inside .multiverse/worktrees",
+            project,
+            &[agents_pane],
+            "Herdr lists an agent in this pane (w52:p1)",
         ),
         (
             project,
-            ("HERDR_BIN_PATH", failing.as_path()),
-            "could not check whether this pane",
+            &[own_pane, ("HERDR_BIN_PATH", &failing)],
+            "could not check whether this pane (w52:p9)",
         ),
-    ] {
-        let web = Web::start_as(&sandbox, &[env], cwd);
+    ];
+    for (cwd, envs, reason) in cases {
+        let web = Web::start_as(&sandbox, envs, cwd);
         assert!(
             web.printed.contains("It only shows them"),
             "{}",
@@ -536,6 +550,12 @@ fn a_page_started_by_an_agent_or_read_only_takes_no_answer() {
     }
     assert_eq!(only_card(&sandbox.project), card);
     assert!(inbox(&hub, HUB_PROJECT_NAME).is_empty());
+
+    // The same pane, with a Herdr that lists no agent in it, is a person's.
+    let web = Web::start_as(&sandbox, &[own_pane], project);
+    assert!(web.printed.contains("It takes answers"), "{}", web.printed);
+    let report = web.cards(&web.session()).1;
+    assert!(report["cards"][0]["ticket"].is_string(), "{report}");
 }
 
 #[test]

@@ -40,7 +40,7 @@ button {
 button[aria-disabled="true"] { color: var(--quiet); border: 1px dashed var(--line); cursor: default; }
 :focus-visible { outline: 3px solid var(--text); outline-offset: 2px; }
 .note { font-weight: 600; }
-.note:empty, #gone:empty { margin: 0; }
+.note:empty { margin: 0; }
 .card dl { margin: 0; display: grid; grid-template-columns: max-content 1fr; gap: 0 .75rem; }
 .card dd { margin: 0; }
 </style>
@@ -50,7 +50,6 @@ button[aria-disabled="true"] { color: var(--quiet); border: 1px dashed var(--lin
 <h1 id="title" tabindex="-1">Open decisions</h1>
 <p id="answers"></p>
 <p id="message" role="status"></p>
-<p id="gone" role="status"></p>
 <noscript><p>This page needs JavaScript to load the questions.</p></noscript>
 <p id="hub"></p>
 <p id="unreadable" hidden></p>
@@ -75,6 +74,9 @@ const REFRESH_MS = 10000;
 const GIVE_UP_MS = 30000;
 // A click this soon after a card came or moved was meant for something else.
 const SETTLE_MS = 500;
+// How long what a click led to has to be on the screen before the card moves.
+const KEEP_MS = 30000;
+const LOOK_MS = 1000;
 const TOKEN = "session";
 const byId = (id) => document.getElementById(id);
 const items = new Map();
@@ -134,9 +136,12 @@ function newItem() {
   const [age, id] = [fact("Asked"), add(fact("Card"), "bdi")];
   return {
     root, project, heading, question, whyLine, why, options, refused, note,
-    more, moreId, hint, state, answer, age, id,
-    // `off` until a list of a later round than this one shows the card.
-    ticket: null, text: "", answered: false, moved: 0, off: false, until: 0, unsure: false,
+    more, moreId, hint, facts, state, answer, age, id,
+    // `off` until a list of a later round than `until` shows the card.
+    ticket: null, text: "", moved: 0, off: false, until: 0, unsure: false,
+    // `kept` in its place after a click, `seen` for so long since its note
+    // was written; `done` once the answer is recorded.
+    kept: false, seen: 0, done: false,
   };
 }
 
@@ -164,8 +169,7 @@ function fill(item, card, started) {
   const text = JSON.stringify([card.question, card.why, card.options, card.recommended]);
   if (item.text !== text || !item.ticket !== !card.ticket) item.moved = performance.now();
   if (!item.ticket !== !card.ticket) item.options.replaceChildren();
-  if (item.answered && !card.answered) setText(item.note, "");
-  [item.text, item.ticket, item.answered] = [text, card.ticket, card.answered];
+  [item.text, item.ticket] = [text, card.ticket];
   setText(item.project, card.project);
   setText(item.question, card.question);
   setText(item.why, card.why);
@@ -179,7 +183,8 @@ function fill(item, card, started) {
   const seen = started > item.until;
   if (seen && item.unsure) {
     item.unsure = false;
-    setText(item.note, card.answered ? "This card has an answer now." : "The list shows no answer for this card. You can choose again.");
+    write(item, card.answered ? `This card has an answer now: ${card.answer}.`
+      : "The list shows no answer for this card. You can choose again.");
   }
   setOff(item, item.off && !seen);
   setText(item.refused, card.refused ?? "");
@@ -201,30 +206,75 @@ function fill(item, card, started) {
   }
 }
 
-// Within a section cards never change places, so only new and gone ones are
-// moved and the rest keep their focus and selection.
-function fillSection(section, cards) {
-  const list = section.querySelector("ul");
-  let next = list.firstElementChild;
-  for (const card of cards) {
-    const { root } = items.get(card.key);
-    if (root === next) next = next.nextElementSibling;
-    else list.insertBefore(root, next);
-  }
-  showIf(section, cards.length > 0);
+function write(item, text) {
+  setText(item.note, text);
+  item.seen = 0;
 }
 
-// The topmost card in view stays where it is on the screen, unless the page
-// is at its top. Cards that moved all the same take no click for a moment.
+// The note takes the room of the facts, and later of the buttons, and the card
+// gets no smaller, so the cards below it stay where they are.
+function keep(item) {
+  item.kept = true;
+  item.root.style.minHeight = `${item.root.getBoundingClientRect().height}px`;
+  showIf(item.facts, false);
+}
+
+function letGo(item) {
+  item.kept = item.done = item.unsure = false;
+  item.root.style.minHeight = "";
+  showIf(item.facts, true);
+  showIf(item.options, true);
+  setText(item.note, "");
+}
+
+function mayGo(item) {
+  return item.until !== Infinity && item.seen > KEEP_MS
+    && !item.root.matches(":hover") && !item.root.contains(document.activeElement);
+}
+
+// Counted in looks, not by the clock: a tab in the background or a computer
+// that sleeps shows nothing.
+setInterval(() => {
+  if (document.hidden) return;
+  for (const item of items.values()) {
+    const { top, bottom } = item.note.getBoundingClientRect();
+    if (item.kept && bottom > 0 && top < innerHeight) item.seen += LOOK_MS;
+  }
+}, LOOK_MS);
+
+// Within a section cards never change places, so only new and gone ones are
+// moved and the rest keep their focus and selection. A kept card is passed by.
+function fillSection(section, cards) {
+  const list = section.querySelector("ul");
+  const kept = new Set([...items.values()].filter((item) => item.kept).map(({ root }) => root));
+  const pass = (node) => {
+    while (kept.has(node)) node = node.nextElementSibling;
+    return node;
+  };
+  let next = pass(list.firstElementChild);
+  for (const card of cards) {
+    const { root } = items.get(card.key);
+    if (kept.has(root)) continue;
+    if (root === next) next = pass(next.nextElementSibling);
+    else list.insertBefore(root, next);
+  }
+  showIf(section, list.firstElementChild !== null);
+}
+
+// The topmost card in view that does not change its list stays where it is on
+// the screen, unless the page is at its top. Cards that moved all the same take
+// no click for a moment.
 function keepPlace(change) {
   const top = ({ options }) => options.getBoundingClientRect().top;
   const before = new Map([...items.values()].map((item) => [item, top(item)]));
   const inView = scrollY > 0
-    ? [...document.querySelectorAll(".card")].find((node) => node.getBoundingClientRect().bottom > 0)
-    : undefined;
-  const place = inView?.getBoundingClientRect().top;
+    ? [...document.querySelectorAll(".card")]
+      .map((node) => ({ node, list: node.parentNode, place: node.getBoundingClientRect() }))
+      .filter(({ place }) => place.bottom > 0)
+    : [];
   change();
-  if (inView?.isConnected) scrollBy(0, inView.getBoundingClientRect().top - place);
+  const stayed = inView.find(({ node, list }) => node.parentNode === list);
+  if (stayed) scrollBy(0, stayed.node.getBoundingClientRect().top - stayed.place.top);
   for (const [item, was] of before) {
     if (Math.abs(top(item) - was) > 1) item.moved = performance.now();
   }
@@ -240,14 +290,12 @@ function keepFocus(change) {
   next.focus({ preventScroll: true });
 }
 
-// What was said on a card stays when the card goes.
-function keepNote(item) {
-  if (!item.note.textContent) return;
-  const gone = byId("gone");
-  gone.replaceChildren("The question “");
-  add(gone, "bdi", item.question.textContent);
-  gone.append("” is no longer in the list. ");
-  add(gone, "bdi", item.note.textContent);
+// A kept card that the list no longer has.
+function fillGone(item, started) {
+  setOff(item, true);
+  if (!item.unsure || started <= item.until) return;
+  item.unsure = false;
+  write(item, "This card is no longer in the list. It is not certain that your answer was saved.");
 }
 
 function show(report, started) {
@@ -255,15 +303,18 @@ function show(report, started) {
   const sections = [byId("open"), byId("answered")];
   const now = new Map(cards.map((card) => [card.key, sections[card.answered ? 1 : 0]]));
   for (const [key, item] of items) {
-    if (!now.get(key)?.contains(item.root)) item.root.remove();
-    if (!now.has(key)) {
-      items.delete(key);
-      keepNote(item);
+    if (item.kept && mayGo(item)) letGo(item);
+    if (item.kept) {
+      if (!now.has(key)) fillGone(item, started);
+      continue;
     }
+    if (!now.get(key)?.contains(item.root)) item.root.remove();
+    if (!now.has(key)) items.delete(key);
   }
   for (const card of cards) {
     if (!items.has(card.key)) items.set(card.key, newItem());
-    fill(items.get(card.key), card, started);
+    const item = items.get(card.key);
+    if (!item.done) fill(item, card, started);
   }
   const open = cards.filter((card) => !card.answered);
   fillSection(sections[0], open);
@@ -281,7 +332,7 @@ function show(report, started) {
   setText(byId("empty"), missing.length
     ? "No open decisions in the projects that could be read."
     : "No open decisions. Nothing is waiting for you.");
-  showIf(byId("empty"), cards.length === 0);
+  showIf(byId("empty"), items.size === 0);
   setText(byId("updated"), `Last updated at ${new Date().toLocaleTimeString()}. Updates every 10 seconds.`);
   showIf(byId("main"), true);
   document.title = `${open.length ? `(${open.length}) ` : ""}Open decisions`;
@@ -307,8 +358,18 @@ function ask(path, options) {
 
 function tell(item, text) {
   keepPlace(() => {
-    setText(item.note, text);
-    if (!item.root.isConnected) keepNote(item);
+    keep(item);
+    write(item, text);
+  });
+}
+
+// The answer is recorded: its note stands in place of the buttons.
+function finish(item, text) {
+  item.done = true;
+  if (item.options.contains(document.activeElement)) item.heading.focus({ preventScroll: true });
+  keepPlace(() => {
+    showIf(item.options, false);
+    write(item, text);
   });
 }
 
@@ -320,7 +381,6 @@ async function choose(item, option) {
   }
   item.until = Infinity;
   setOff(item, true);
-  byId("gone").replaceChildren();
   tell(item, "Recording your answer…");
   try {
     const reply = await ask("/answer", {
@@ -331,7 +391,7 @@ async function choose(item, option) {
       const done = await reply.json();
       const hub = done.hub_told ? "The hub will repeat it to you."
         : "The hub could not be told. The next start of “multiverse web” tries that again.";
-      tell(item, `${done.already ? "Already recorded" : "Recorded"}: ${done.option}. ${hub} To change it, tell the hub.`);
+      finish(item, `${done.already ? "Already recorded" : "Recorded"}: ${done.option}. ${hub}`);
     } else {
       tell(item, (await reply.text()).trim());
     }

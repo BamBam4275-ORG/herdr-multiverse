@@ -3349,13 +3349,16 @@ checks it for the list and again when you click:
 Any other card is shown without buttons and says why. Answer it in the hub
 pane. The page takes no free text.
 
-One click records the answer; there is no second question. The page then shows
-`Recorded`, or says in plain words why nothing was recorded. A click within half
-a second after a card appeared or moved does not count. A button works once, for
-10 minutes, and 30 seconds after a newer list was made, which the page asks for
-every 10 seconds. An answer is refused if anything on the card changed after it
-was shown, a note included, or if the card was answered, closed or reopened. Of
-two clicks at the same time, one is recorded.
+One click records the answer; there is no second question. The card then stays
+where it is and shows `Recorded` with your option in place of its buttons, or
+says in plain words why nothing was recorded. No other card moves because of it.
+The card moves to `Answered` when you reload the page, or once that text was on
+the screen for 30 seconds and neither the pointer nor the focus is on the card.
+A click within half a second after a card appeared or moved does not count. A
+button works once, for 10 minutes, and 30 seconds after a newer list was made,
+which the page asks for every 10 seconds. An answer is refused if anything on
+the card changed after it was shown, a note included, or if the card was
+answered, closed or reopened. Of two clicks at the same time, one is recorded.
 
 The answer is written to the card as the number of the option, marked `answered
 on the local page`. A notice goes to the hub's inbox, and nothing else is sent
@@ -3376,7 +3379,8 @@ approves a delete, spending, credentials, production or a release.
 ### Words that keep a question off the page
 
 These count as whole words, in capitals or not, even in a question marked
-`--ordinary`. A false alarm only sends you to the hub pane.
+`--ordinary`. A false alarm only sends you to the hub pane. The word `cost` is
+not among them, because an option may well say what it costs.
 
 <!-- sensitive-words:start -->
 - Deleting: delete, deletes, deleted, deleting, deletion, deletions, remove,
@@ -3388,17 +3392,18 @@ These count as whole words, in capitals or not, even in a question marked
   overwrites, overwritten, overwriting, rm.
 - Spending: spend, spends, spending, spent, pay, pays, paid, paying, payment,
   payments, buy, buys, buying, bought, purchase, purchases, purchased,
-  purchasing, cost, costs, price, prices, money, budget, budgets, bill, bills,
-  billed, billing, charge, charges, charged, charging, subscribe, subscribes,
-  subscribed, subscribing, subscription, subscriptions.
+  purchasing, price, prices, invoice, invoices, invoiced, invoicing, money,
+  budget, budgets, bill, bills, billed, billing, charge, charges, charged,
+  charging, subscribe, subscribes, subscribed, subscribing, subscription,
+  subscriptions.
 - Credentials: credential, credentials, password, passwords, passphrase,
   passphrases, passkey, passkeys, secret, secrets, token, tokens, key, keys,
   certificate, certificates, login, logins.
-- Production: production, prod, live, deploy, deploys, deployed, deploying,
+- Production: production, prod, deploy, deploys, deployed, deploying,
   deployment, deployments, rollout, rollouts.
 - Release and publishing: release, releases, released, releasing, ship, ships,
   shipped, shipping, publish, publishes, published, publishing, publication,
-  public, push, pushes, pushed, pushing, tag, tags, tagged, tagging.
+  public, push, pushes, pushed, pushing.
 - Force and irreversible steps: force, forces, forced, forcing, forcibly,
   bypass, bypasses, bypassed, bypassing, irreversible, irreversibly,
   irrevocable, irrevocably, permanent, permanently, unrecoverable, forever.

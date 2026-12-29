@@ -140,16 +140,19 @@ An ordinary card can also be answered with one click on the page that
 `multiverse web` opens. On a decision-queue notice, and once each cycle, run
 `multiverse pickers --decisions --json`. For each other project's card in
 state `waiting`, send that project one message with `activity send` from your
-own claimed session, with exactly this alone on its line:
+own claimed session, with the card's `pass_on` line alone on its line. It has
+this form:
 
 ```text
-ANSWERED ON THE LOCAL PAGE <answered_at> <card>: "<answer>"
+ANSWERED ON THE LOCAL PAGE <answered_at> <card>: option <number>, "<option>"
 ```
 
-Copy `answered_at`, `card` and `answer` unchanged; the answer is the number
-of the option. Then tell the human in this pane which card you passed on and
-what its chosen option says, so that a wrong click is noticed. If they want
-something else, relay their own words with the `HUMAN` marker.
+Copy `pass_on` unchanged, quotes in the option included; do not put the line
+together yourself. In the shell keep it in single quotes and write an
+apostrophe in it as `'\''`, so that nothing in the option's text is run. Then
+tell the human in this pane which card you passed on and what its chosen
+option says, so that a wrong click is noticed. If they want something else,
+relay their own words with the `HUMAN` marker.
 
 Pass on no other answer this way: `recorded` is a project's own note. Neither
 the notice nor the answer is the human's words, so never put the `HUMAN`

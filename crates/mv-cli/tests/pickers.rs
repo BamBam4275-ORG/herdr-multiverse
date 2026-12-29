@@ -425,9 +425,11 @@ fn an_answer_waits_until_the_hub_itself_sends_it() {
 
     let answered_at = report["decisions"][0]["answered_at"].as_str().unwrap();
     let relay = format!(
-        "ANSWERED ON THE LOCAL PAGE {answered_at} {}: \"1\"",
-        card.item
+        "ANSWERED ON THE LOCAL PAGE {answered_at} {}: option 1, \"{}\"",
+        card.item, card.options[0]
     );
+    // The list gives the hub this very line.
+    assert_eq!(report["decisions"][0]["pass_on"], relay);
     let send = |id: &str, token: Option<&str>, body: &str| {
         let log = ProjectLog::open("sandbox", &sandbox.project).with_nexus_sender(
             HUB_PROJECT_NAME,
@@ -459,13 +461,27 @@ fn an_answer_waits_until_the_hub_itself_sends_it() {
         token,
         &relay.replace(marker, "HUMAN (verbatim, via hub)"),
     );
-    send("untimed", token, &format!("{marker} {}: \"1\"", card.item));
+    send(
+        "untimed",
+        token,
+        &relay.replace(&format!("{answered_at} "), ""),
+    );
+    // The form before the option's text was in it.
+    send(
+        "number-only",
+        token,
+        &format!("{marker} {answered_at} {}: \"1\"", card.item),
+    );
     send(
         "earlier",
         token,
-        &format!("{marker} 2026-12-28T09:00:00+00:00 {}: \"wait\"", card.item),
+        &relay.replace(answered_at, "2026-12-28T09:00:00+00:00"),
     );
-    send("uncarded", token, &format!("{marker} {answered_at}: \"1\""));
+    send(
+        "uncarded",
+        token,
+        &relay.replace(&format!(" {}", card.item), ""),
+    );
     send(
         "prose",
         token,
@@ -477,15 +493,23 @@ fn an_answer_waits_until_the_hub_itself_sends_it() {
     send(
         "reordered",
         token,
-        &format!("{marker} {} {answered_at}: \"1\"", card.item),
+        &relay.replace(
+            &format!("{answered_at} {}", card.item),
+            &format!("{} {answered_at}", card.item),
+        ),
     );
-    send("other-answer", token, &relay.replace("\"1\"", "\"2\""));
+    send(
+        "other-answer",
+        token,
+        &relay.replace("option 1", "option 2"),
+    );
     send("in-a-sentence", token, &format!("{relay} is not final"));
     assert_eq!(decisions(&sandbox)["decisions"][0]["state"], "waiting");
 
     send("relay", token, &format!("Decision queue:\n{relay}\nGo."));
     let report = decisions(&sandbox);
     assert_eq!(report["decisions"][0]["state"], "sent");
+    assert_eq!(report["decisions"][0]["pass_on"], Value::Null);
     assert_eq!(report["hub"], Value::Null);
     // Only closing the card takes it off the list.
     backlog::done(&sandbox.project, &card.item, "shipped", None).unwrap();

@@ -131,16 +131,21 @@ on a notice in its inbox, and checks once each cycle for any it missed. The
 notice gives this form with the time and the card filled in, never the answer:
 
 ```text
-ANSWERED ON THE LOCAL PAGE <answered_at> <card>: "<answer>"
+ANSWERED ON THE LOCAL PAGE <answered_at> <card>: option <number>, "<option>"
 ```
 
-Only cards in state `waiting` are passed on. Take `answered_at`, `card` and
-`answer` from `multiverse pickers --decisions --json`. The answer is the number
-of the option. Do not convert or shorten the time. For example:
+`<option>` is the option's own text, so the line alone tells the project what
+was chosen. Do not put the line together yourself: `multiverse pickers
+--decisions --json` holds it as `pass_on` for every other project's card in
+state `waiting`, and only those are passed on. Send it unchanged, quotes in the
+option included. For example:
 
 ```sh
-multiverse activity send sandbox 'ANSWERED ON THE LOCAL PAGE 2026-12-29T10:05:00+00:00 20261229-b-abc123: "2"'
+multiverse activity send sandbox 'ANSWERED ON THE LOCAL PAGE 2026-12-29T10:05:00+00:00 20261229-b-abc123: option 2, "the tests"'
 ```
+
+Keep the single quotes, so that the shell does not run anything in the option's
+text. Write an apostrophe in it as `'\''`.
 
 The hub then tells the human which answer it passed on. To change it, tell the
 hub in its pane; it relays those words as usual.
@@ -150,11 +155,12 @@ delete, spending, credentials, production or a release still needs the human's
 own words naming the action and the target, even if the chosen option names it.
 
 The list shows the answer as `sent` only when one verified, unrelayed hub
-message to that project holds exactly this line, with the answer recorded on
-the card. Nothing else may stand on the line, not even a space or a full stop.
-Other text may go on the lines before and after it. Anything else leaves the
-answer `waiting`: fields in another order, words in between, a missing colon,
-space or quote, or a different answer.
+message to that project holds exactly this line, with the number and the text of
+the option recorded on the card. Nothing else may stand on the line, not even a
+space or a full stop. Other text may go on the lines before and after it.
+Anything else leaves the answer `waiting`: fields in another order, words in
+between, a missing colon, space or quote, the number or the text alone, or a
+different answer.
 
 Run `pickers --decisions` after sending. If the answer still shows as
 `waiting`, look at what was stored: `multiverse activity inbox --replay-last 1

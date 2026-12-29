@@ -54,8 +54,8 @@ use mv_state::backlog::{self, BacklogError, BacklogItem};
 use super::board_data::herdr_binary;
 use super::heavy::SignalFlags;
 use super::pickers::{
-    agent_caller, collect_decisions, fetch_live_agents, hub_state, leave_for_hub, repair_notices,
-    DecisionRow, HubState,
+    agent_caller, chosen_option, collect_decisions, fetch_live_agents, hub_state, leave_for_hub,
+    repair_notices, DecisionRow, HubState,
 };
 use crate::exit::Failure;
 
@@ -916,9 +916,8 @@ fn refused(card: &BacklogItem, homes: &[String]) -> Option<String> {
 fn answer_text(row: &DecisionRow, homes: &[String], cut: &mut bool) -> Option<String> {
     let answer = row.answer()?;
     let option = (answer.by == backlog::LOCAL_PAGE)
-        .then(|| answer.note.parse::<usize>().ok()?.checked_sub(1))
-        .flatten()
-        .and_then(|index| row.card.options.get(index));
+        .then(|| chosen_option(&row.card, answer))
+        .flatten();
     let text = clean(option.unwrap_or(&answer.note), homes);
     Some(clip(text, MAX_FIELD, cut))
 }
@@ -2185,6 +2184,21 @@ mod tests {
             assert_eq!(PAGE.matches(part).count(), 1, "{part}");
         }
         assert_eq!(PAGE.matches("multiverse backlog show ").count(), 2);
+    }
+
+    #[test]
+    fn the_page_says_on_the_card_itself_that_an_answer_was_recorded() {
+        for part in [
+            "\"Already recorded\" : \"Recorded\"}: ${done.option}. ${hub}`",
+            "\"The hub will repeat it to you.\"",
+            // It stands there long enough to be seen.
+            "const KEEP_MS = 30000;",
+            "item.seen > KEEP_MS",
+            "!item.root.matches(\":hover\")",
+            "!item.root.contains(document.activeElement)",
+        ] {
+            assert_eq!(PAGE.matches(part).count(), 1, "{part}");
+        }
     }
 
     // Rules 8 and 9.

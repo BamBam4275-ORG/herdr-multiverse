@@ -74,7 +74,7 @@ pub const SENSITIVE_WORDS: &[&str] = &[
     // Spending.
     "spend", "spends", "spending", "spent", "pay", "pays", "paid", "paying", "payment", "payments",
     "buy", "buys", "buying", "bought", "purchase", "purchases", "purchased", "purchasing",
-    "cost", "costs", "price", "prices", "money", "budget", "budgets", "bill", "bills", "billed", "billing",
+    "price", "prices", "invoice", "invoices", "invoiced", "invoicing", "money", "budget", "budgets", "bill", "bills", "billed", "billing",
     "charge", "charges", "charged", "charging", "subscribe", "subscribes", "subscribed", "subscribing",
     "subscription", "subscriptions",
     // Credentials.
@@ -82,12 +82,12 @@ pub const SENSITIVE_WORDS: &[&str] = &[
     "passkey", "passkeys", "secret", "secrets", "token", "tokens", "key", "keys",
     "certificate", "certificates", "login", "logins",
     // Production.
-    "production", "prod", "live", "deploy", "deploys", "deployed", "deploying",
+    "production", "prod", "deploy", "deploys", "deployed", "deploying",
     "deployment", "deployments", "rollout", "rollouts",
     // Release and publishing.
     "release", "releases", "released", "releasing", "ship", "ships", "shipped", "shipping",
     "publish", "publishes", "published", "publishing", "publication", "public",
-    "push", "pushes", "pushed", "pushing", "tag", "tags", "tagged", "tagging",
+    "push", "pushes", "pushed", "pushing",
     // Force and irreversible steps.
     "force", "forces", "forced", "forcing", "forcibly", "bypass", "bypasses", "bypassed", "bypassing",
     "irreversible", "irreversibly", "irrevocable", "irrevocably", "permanent", "permanently",
@@ -3814,15 +3814,23 @@ mod tests {
             assert_eq!(sensitive_word(&format!("zz{known}")), None, "{known}");
         }
         assert_eq!(sensitive_word("Which layout is easier to read?"), None);
+        // Our own prompts ask for each option's cost, and these name no step.
+        assert_eq!(sensitive_word("Costs a day; cost: low. Live tags"), None);
         assert_eq!(sensitive_word(""), None);
         // One of each kind the list promises.
         for word in [
             "delete",
             "spend",
+            "pay",
+            "buy",
+            "purchase",
+            "price",
+            "invoice",
             "credentials",
             "production",
             "release",
             "publish",
+            "push",
             "force",
             "irreversible",
         ] {

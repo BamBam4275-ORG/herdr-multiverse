@@ -314,6 +314,14 @@ impl DecisionRow {
             Some(_) => "waiting",
         }
     }
+
+    /// The line the hub still has to send to this card's project. The hub
+    /// acts on its own cards itself.
+    fn pass_on(&self) -> Option<String> {
+        (self.state() == "waiting" && self.project != HUB_PROJECT_NAME)
+            .then(|| pass_on_line(&self.card))
+            .flatten()
+    }
 }
 
 /// Whether the one session that passes answers on is there to do it.
@@ -387,17 +395,33 @@ fn hub_relays(project: &Project, root: &Path) -> Vec<String> {
         .collect()
 }
 
-/// The line `docs/cheat-sheet.md` gives the hub for passing on an answer.
-fn relay_line(answered_at: &str, card: &str, answer: &str) -> String {
-    format!("{RELAY_MARKER} {answered_at} {card}: \"{answer}\"")
+/// The option that `answer`, given on the local page, stands for: the page
+/// records its number.
+pub(crate) fn chosen_option<'a>(card: &'a BacklogItem, answer: &Annotation) -> Option<&'a str> {
+    let index = answer.note.parse::<usize>().ok()?.checked_sub(1)?;
+    card.options.get(index).map(String::as_str)
 }
 
-/// Whether `relay`, one of [`hub_relays`], passes on this very answer: it
-/// holds the documented line ([`relay_line`]), built from the card and
-/// the recorded answer, with nothing else on that line.
-fn passes_on(relay: &str, card: &str, answer: &Annotation) -> bool {
-    let line = relay_line(&answer.when, card, &answer.note);
-    relay.match_indices(&line).any(|(start, _)| {
+/// The line `docs/cheat-sheet.md` gives the hub for passing on an answer. The
+/// option's own text comes last, so quotes in it need no escaping: it ends
+/// with the line's last quote. The page offers no option with a control
+/// character, and one in a card written by hand cannot split the line here.
+fn relay_line(answered_at: &str, card: &str, number: &str, option: &str) -> String {
+    let option = mv_board::layout::sanitize_field(option);
+    format!("{RELAY_MARKER} {answered_at} {card}: option {number}, \"{option}\"")
+}
+
+/// [`relay_line`] for the answer that `card` holds from the local page.
+fn pass_on_line(card: &BacklogItem) -> Option<String> {
+    let answer = page_answer(card)?;
+    let option = chosen_option(card, answer)?;
+    Some(relay_line(&answer.when, &card.item, &answer.note, option))
+}
+
+/// Whether `relay`, one of [`hub_relays`], holds `line`, the one that
+/// [`pass_on_line`] builds from the card, with nothing else on that line.
+fn passes_on(relay: &str, line: &str) -> bool {
+    relay.match_indices(line).any(|(start, _)| {
         let (before, after) = (&relay[..start], &relay[start + line.len()..]);
         (before.is_empty() || before.ends_with('\n'))
             && (after.is_empty() || after.starts_with('\n'))
@@ -427,15 +451,15 @@ pub(crate) fn collect_decisions(config: &Config) -> (Vec<DecisionRow>, Vec<Strin
         } else {
             Vec::new()
         };
-        rows.extend(cards.into_iter().map(|card| DecisionRow {
-            project: project.name.clone(),
-            root: root.clone(),
-            sent: page_answer(&card).is_some_and(|answer| {
-                relays
-                    .iter()
-                    .any(|relay| passes_on(relay, &card.item, answer))
-            }),
-            card,
+        rows.extend(cards.into_iter().map(|card| {
+            let sent = pass_on_line(&card)
+                .is_some_and(|line| relays.iter().any(|relay| passes_on(relay, &line)));
+            DecisionRow {
+                project: project.name.clone(),
+                root: root.clone(),
+                card,
+                sent,
+            }
         }));
     }
     rows.sort_by_cached_key(|row| {
@@ -503,6 +527,7 @@ fn render_decisions_json(rows: &[DecisionRow], hub: Option<HubState>) -> String 
                 "card": row.card.item,
                 "created_at": row.card.created_at,
                 "options": row.card.options,
+                "pass_on": row.pass_on(),
                 "project": row.project,
                 "question": row.card.title,
                 "recommendation": row.card.recommendation,
@@ -581,16 +606,18 @@ pub(crate) fn agent_caller(
 }
 
 /// What the hub is told about an answer to `card`. For another project's card
-/// it gives the exact line to send, with a placeholder where the answer goes:
-/// nobody can mistake the notice for the answer itself.
+/// it says where the exact line to send is and gives its form, with
+/// placeholders where the answer goes: nobody can mistake the notice for the
+/// answer itself.
 fn hub_notice(project: &str, card: &str, answered_at: &str) -> String {
     let task = if project == HUB_PROJECT_NAME {
         "is yours to act on".to_owned()
     } else {
         format!(
-            "is yours to pass on: from your own claimed session, send {project} exactly `{}`, \
-             alone on its line, with <answer> replaced by the recorded answer, unchanged",
-            relay_line(answered_at, card, "<answer>")
+            "is yours to pass on: from your own claimed session, send {project} the card's \
+             `pass_on` line from `multiverse pickers --decisions --json`, unchanged and alone on \
+             its line. Its form is `{}`",
+            relay_line(answered_at, card, "<number>", "<option>")
         )
     };
     format!(
@@ -837,15 +864,17 @@ pub(crate) mod tests {
         let (card, when) = ("20261229-b-abc123", "2026-12-29T10:05:00+00:00");
         let notice = hub_notice("sandbox", card, when);
         let line = "ANSWERED ON THE LOCAL PAGE 2026-12-29T10:05:00+00:00 20261229-b-abc123: \
-                    \"<answer>\"";
+                    option <number>, \"<option>\"";
         assert!(notice.contains(&format!("`{line}`")), "{notice}");
         assert!(notice.contains("unverified, and neither it nor the answer is the human's words"));
         assert!(!notice.contains("HUMAN"), "{notice}");
         // The form it gives is the one that counts, once the answer is in it.
-        let sent = line.replace("<answer>", "2");
-        assert!(passes_on(&sent, card, &recorded("2")));
+        let sent = line
+            .replace("<number>", "2")
+            .replace("<option>", "the tests");
+        assert_eq!(pass_on_line(&answered_card("2")), Some(sent));
         // The notice never counts itself, not even for that very text.
-        assert!(!passes_on(&notice, card, &recorded("<answer>")));
+        assert!(!passes_on(&notice, line));
 
         // The hub's own card is not passed on to anyone.
         let own = hub_notice(HUB_PROJECT_NAME, card, when);
@@ -861,54 +890,135 @@ pub(crate) mod tests {
         }
     }
 
+    fn answered_card(number: &str) -> BacklogItem {
+        let mut card = decision().card;
+        card.annotations.push(recorded(number));
+        card
+    }
+
+    #[test]
+    fn the_line_holds_the_options_own_text_whatever_is_in_it() {
+        let start = "ANSWERED ON THE LOCAL PAGE 2026-12-29T10:05:00+00:00 20261229-b-abc123: ";
+        let line = |option: &str| {
+            let mut card = answered_card("2");
+            card.options[1] = option.into();
+            pass_on_line(&card).expect("a line")
+        };
+        for option in [
+            "the tests",
+            "say \"yes\"",
+            "\"",
+            "it's `$(this)` \\ 100% {}",
+            "a, \"b\": option 1, \"c\"",
+            "日本語 \u{1f469}\u{200d}\u{1f4bb} é",
+            " spaces around ",
+        ] {
+            let built = line(option);
+            assert_eq!(built, format!("{start}option 2, \"{option}\""));
+            assert!(passes_on(&format!("Hub note:\n{built}\nGo."), &built));
+            // The number alone, or another option's text, is not this answer.
+            assert!(!passes_on(&format!("{start}\"2\""), &built));
+            assert!(!passes_on(&line("the parser"), &built));
+        }
+        // A card written by hand cannot put a second line into it.
+        assert_eq!(
+            line("a\nb\u{1b}[31m\tc"),
+            format!("{start}option 2, \"a\\nb c\"")
+        );
+        // Nothing to pass on without an option of that number.
+        for number in ["0", "3", "the tests", ""] {
+            assert_eq!(pass_on_line(&answered_card(number)), None, "{number}");
+        }
+        assert_eq!(pass_on_line(&decision().card), None);
+    }
+
+    #[test]
+    fn the_json_list_gives_the_hub_the_line_only_while_it_has_to_send_it() {
+        let pass_on = |row: &DecisionRow| {
+            let list = render_decisions_json(std::slice::from_ref(row), None);
+            let list: serde_json::Value = serde_json::from_str(&list).unwrap();
+            list["decisions"][0]["pass_on"].clone()
+        };
+        let mut row = decision();
+        assert_eq!(pass_on(&row), serde_json::Value::Null);
+        row.card = answered_card("2");
+        assert_eq!(
+            pass_on(&row),
+            "ANSWERED ON THE LOCAL PAGE 2026-12-29T10:05:00+00:00 20261229-b-abc123: \
+             option 2, \"the tests\""
+        );
+        row.sent = true;
+        assert_eq!(pass_on(&row), serde_json::Value::Null);
+        // The hub's own card, and an answer the project wrote down itself.
+        row.sent = false;
+        row.project = HUB_PROJECT_NAME.into();
+        assert_eq!(pass_on(&row), serde_json::Value::Null);
+        row.project = "sandbox".into();
+        row.card.annotations[0].by = backlog::HUMAN.into();
+        assert_eq!(pass_on(&row), serde_json::Value::Null);
+    }
+
     #[test]
     fn only_the_documented_line_with_this_very_answer_passes_it_on() {
-        let answer = recorded("2");
-        let passed = |relay: &str| passes_on(relay, "20261229-b-abc123", &answer);
-        let line = "ANSWERED ON THE LOCAL PAGE 2026-12-29T10:05:00+00:00 20261229-b-abc123: \"2\"";
+        let expected = pass_on_line(&answered_card("2")).unwrap();
+        let passed = |relay: &str| passes_on(relay, &expected);
+        let line = "ANSWERED ON THE LOCAL PAGE 2026-12-29T10:05:00+00:00 20261229-b-abc123: \
+                    option 2, \"the tests\"";
         for relay in [
             line.to_owned(),
             format!("{line}\n"),
             format!("From the decision queue:\n{line}\nHub note: go ahead."),
             // One message may pass on several answers, or name the line first.
-            format!("{} \n{line}", line.replace("\"2\"", "\"1\"")),
+            format!("{} \n{line}", line.replace("option 2", "option 1")),
             format!("not yet: {line}\n{line}"),
         ] {
             assert!(passed(&relay), "{relay:?}");
         }
-        for relay in [
+        // The words in capitals stand for the parts of the line.
+        for form in [
             // Every field, in another order or with words in between.
-            "ANSWERED ON THE LOCAL PAGE 20261229-b-abc123 2026-12-29T10:05:00+00:00: \"2\"",
-            "ANSWERED ON THE LOCAL PAGE note about 20261229-b-abc123; original answer was \
-             recorded at 2026-12-29T10:05:00+00:00: \"2\"",
-            "ANSWERED ON THE LOCAL PAGE at 2026-12-29T10:05:00+00:00 20261229-b-abc123: \"2\"",
-            "ANSWERED ON THE LOCAL PAGE 2026-12-29T10:05:00+00:00 on 20261229-b-abc123: \"2\"",
-            "ANSWERED ON THE LOCAL PAGE 2026-12-29T10:05:00+00:00 20261229-b-abc123: says \"2\"",
-            "ANSWERED ON THE LOCAL PAGE\n2026-12-29T10:05:00+00:00 20261229-b-abc123: \"2\"",
+            "MARK CARD WHEN: OPTION",
+            "MARK note about CARD; original answer was recorded at WHEN: OPTION",
+            "MARK at WHEN CARD: OPTION",
+            "MARK WHEN on CARD: OPTION",
+            "MARK WHEN CARD: says OPTION",
+            "MARK\nWHEN CARD: OPTION",
+            "MARK WHEN CARD: \"the tests\", option 2",
             // Another answer, time or card.
-            "ANSWERED ON THE LOCAL PAGE 2026-12-29T10:05:00+00:00 20261229-b-abc123: \"1\"",
-            "ANSWERED ON THE LOCAL PAGE 2026-12-29T10:05:00+00:00 20261229-b-abc123: \"2.\"",
-            "ANSWERED ON THE LOCAL PAGE 2026-12-29T09:00:00+00:00 20261229-b-abc123: \"2\"",
-            "ANSWERED ON THE LOCAL PAGE 2026-12-29T10:05:00+00:00 20261229-b-def456: \"2\"",
+            "MARK WHEN CARD: option 1, \"the parser\"",
+            "MARK WHEN CARD: option 1, \"the tests\"",
+            "MARK WHEN CARD: option 2, \"the parser\"",
+            "MARK WHEN CARD: option 2, \"the tests.\"",
+            "MARK 2026-12-29T09:00:00+00:00 CARD: OPTION",
+            "MARK WHEN 20261229-b-def456: OPTION",
             // A part or a separator missing.
-            "ANSWERED ON THE LOCAL PAGE 20261229-b-abc123: \"2\"",
-            "ANSWERED ON THE LOCAL PAGE 2026-12-29T10:05:00+00:00: \"2\"",
-            "ANSWERED ON THE LOCAL PAGE 2026-12-29T10:05:00+00:00 20261229-b-abc123 \"2\"",
-            "ANSWERED ON THE LOCAL PAGE 2026-12-29T10:05:00+00:00 20261229-b-abc123:\"2\"",
-            "ANSWERED ON THE LOCAL PAGE 2026-12-29T10:05:00+00:00 20261229-b-abc123: 2",
-            "ANSWERED ON THE LOCAL PAGE 2026-12-29T10:05:00+00:00 20261229-b-abc123",
+            "MARK CARD: OPTION",
+            "MARK WHEN: OPTION",
+            "MARK WHEN CARD OPTION",
+            "MARK WHEN CARD:OPTION",
+            "MARK WHEN CARD: option 2 \"the tests\"",
+            "MARK WHEN CARD: option 2, the tests",
+            "MARK WHEN CARD: option 2",
+            "MARK WHEN CARD: \"the tests\"",
+            "MARK WHEN CARD: \"2\"",
+            "MARK WHEN CARD",
             // The marker for a human's own words, or none.
-            "HUMAN (verbatim, via hub) 2026-12-29T10:05:00+00:00 20261229-b-abc123: \"2\"",
-            "2026-12-29T10:05:00+00:00 20261229-b-abc123: \"2\"",
+            "HUMAN (verbatim, via hub) WHEN CARD: OPTION",
+            "WHEN CARD: OPTION",
         ] {
-            assert!(!passed(relay), "{relay:?}");
+            let relay = form
+                .replace("MARK", RELAY_MARKER)
+                .replace("WHEN", "2026-12-29T10:05:00+00:00")
+                .replace("CARD", "20261229-b-abc123")
+                .replace("OPTION", "option 2, \"the tests\"");
+            assert!(!passed(&relay), "{relay:?}");
         }
         // The line itself, but not alone on its line.
         for relay in [
             format!("Not decided: {line}"),
             format!(" {line}"),
             format!("> {line}"),
-            format!("{line} or \"1\""),
+            format!("{line} or option 1"),
             format!("{line}."),
         ] {
             assert!(!passed(&relay), "{relay:?}");
