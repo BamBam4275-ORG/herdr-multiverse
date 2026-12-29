@@ -8066,6 +8066,10 @@ impl RealDispatchStore {
                     .to_string(),
             );
         }
+        constraints.push(
+            "Do not connect to the shared build host unless this brief names the exact command to run there. Never delete or overwrite anything there, including your own leftovers. List leftover paths in result.md; the Nexus removes them."
+                .to_string(),
+        );
         constraints.push("Do not refactor beyond the stated scope.".to_string());
         constraints.push(
             "Reference paths and line numbers; do not paste file contents into the result."
@@ -12921,6 +12925,52 @@ review_scope = "repo"
             config.to_str().unwrap(),
         ]);
         (dir, request_from(&args))
+    }
+
+    // Revert the unconditional constraint or gate it by vendor, role or write
+    // scope: this must fail even when the role or skill text also has the rule.
+    #[test]
+    fn every_vendor_and_worker_role_gets_the_shared_build_host_constraint() {
+        let _state_dir = StateDirEnvGuard::new();
+        let (_dir, request) = parity_fixture("builder");
+        for vendor in ["codex", "claude", "grok", "antigravity"] {
+            for role in [
+                "scout",
+                "builder",
+                "archivist",
+                "critic",
+                "seer",
+                "council",
+                "artisan",
+                "watcher",
+            ] {
+                for scope in ["none", "declared"] {
+                    let mut store =
+                        RealDispatchStore::new(RealEngine.resolve(&request).unwrap(), &request);
+                    store.account.kind = vendor.to_owned();
+                    store.role = Role::from_config_key(role).unwrap();
+                    store.write_scope = scope.to_owned();
+                    let brief = store
+                        .build_brief(
+                            Path::new(&request.project_path),
+                            Vec::new(),
+                            store.role.display_name(),
+                        )
+                        .unwrap();
+                    let rule = "Do not connect to the shared build host unless this brief names the exact command to run there. Never delete or overwrite anything there, including your own leftovers. List leftover paths in result.md; the Nexus removes them.";
+                    assert_eq!(
+                        brief
+                            .constraints
+                            .iter()
+                            .filter(|line| line.as_str() == rule)
+                            .count(),
+                        1,
+                        "{vendor}/{role}/{scope}"
+                    );
+                    assert!(brief.render().contains(&format!("- {rule}")));
+                }
+            }
+        }
     }
 
     #[test]

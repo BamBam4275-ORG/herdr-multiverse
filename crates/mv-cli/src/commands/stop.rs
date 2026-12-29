@@ -563,6 +563,7 @@ mod tests {
 
     fn project(name: &str, path: &str) -> Project {
         Project {
+            lane_remote: None,
             name: name.to_string(),
             path: MaybePlaceholder::parse(path),
             chains: Map::new(),

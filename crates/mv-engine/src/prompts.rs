@@ -302,6 +302,25 @@ mod tests {
     // --- The shipped files (Python test_prompts.py, new role names) --
 
     #[test]
+    fn role_and_stage_cleanup_keeps_shared_host_leftovers_for_the_nexus() {
+        let mut prompts: Vec<_> = ["builder", "scout", "critic"]
+            .iter()
+            .map(|role| role_prompt_from(role, &Source::Embedded).unwrap().body())
+            .collect();
+        prompts.push(
+            column_prompt_from("Execute", &Source::Embedded)
+                .unwrap()
+                .body(),
+        );
+        for body in prompts {
+            assert!(body.contains("exact command\nto run there"));
+            assert!(body.contains("Never delete or overwrite anything there"));
+            assert!(body.contains("List leftover paths in result.md; the Nexus removes them."));
+            assert!(body.contains("local cleanup by"));
+        }
+    }
+
+    #[test]
     fn scout_role_prompt_ships() {
         let prompt = role_prompt_from("scout", &Source::Embedded).unwrap();
         assert_eq!(

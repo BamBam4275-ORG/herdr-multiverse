@@ -822,6 +822,11 @@ scout = ["claude-personal"]
 # Optional; the commented table leaves the effective config unchanged.
 #
 # [heavy]
+# Accident guard, not a security boundary. Default allow warns once on stderr
+# naming a lane that uses remote heavy run; refuse stops it before queueing or SSH.
+# Local runs, Nexus runs outside lanes, and heavy suite are unchanged.
+# lane_remote = "allow"
+# Override with lane_remote = "allow" or "refuse" under [projects.<name>].
 # Local pool capacity: 0..=8; default 1 (0 disables local runs).
 # local_slots = 1
 # Remote pool capacity with build_host set: 0..=8; default 1.

@@ -1751,6 +1751,7 @@ default_wait = "30m"            # queue wait when --wait is not given
 | `remote_slots` | `0`..=`8` | `1` | Capacity of the `remote` pool, which exists only when `build_host` is set. `0` refuses remote runs (exit 3). A queued remote run or registered suite re-reads it on each admission poll, so a raised value applies to jobs already waiting. |
 | `per_project_held` | `0`..=`8` | `1` | Maximum held slots per configured project in each pool, plus any active grant. `0` prevents admission without a grant. |
 | `per_project_waiting` | `0`..=`8` | `1` | Waiting threshold per configured project in each pool, plus any active grant; a new request is refused once both the held and waiting thresholds are reached. |
+| `lane_remote` | `"allow"` or `"refuse"` | `"allow"` | Accident guard for dispatched lanes using remote `heavy run`. `allow` prints one stderr warning naming the task and preserves stdout and exit status. `refuse` exits 1 before queueing, taking a ticket, probing, or starting SSH. `[projects.<name>] lane_remote` overrides this default for that project's cwd. Local runs and `heavy suite` are unchanged. |
 | `build_host` | SSH alias: letters, digits, `.`, `_`, `-`; not starting with `-` | unset | Enables the `remote` pool. A `user@host` or `host:port` form is a config error. |
 | `suite_state_dir` | absolute path without `..` | unset | Fixed fleet state directory required by `heavy suite`; must match ordinary fleet state when installing its rule. |
 | `host_lock` | absolute path | unset (off) | An extra lock file the `local` pool must also hold, so heavy runs from fleets with different state directories on the same host still take turns. |
@@ -1762,7 +1763,7 @@ default_wait = "30m"            # queue wait when --wait is not given
 
 A pool capacity or project cap outside `0`..=`8`, a relative `host_lock`, a
 malformed `build_host`, `default_wait`, `local_min_free`, `remote_max_runtime`,
-`remote_probe`, or `remote_max_load`, or a value of the wrong type is a load-time config error
+`remote_probe`, `remote_max_load`, or `lane_remote`, or a value of the wrong type is a load-time config error
 (exit code 3). An unknown key in `[heavy]` is a warning, like other unknown
 keys. With capacity N, the first N eligible waiters in FIFO order hold slots
 concurrently. A waiter whose project has reached its held cap keeps its
@@ -1782,6 +1783,36 @@ run removes `MULTIVERSE_HEAVY_HOST` from the child's environment. Only the
 `local` pool takes `host_lock`. Only the `local` pool honours
 `local_min_free`. Only the `remote` pool honours `remote_max_runtime`,
 `remote_probe` and `remote_max_load`.
+
+**Lane remote access.** A lane is identified by the presence of
+`MULTIVERSE_TASK_ID` or a cwd inside `.multiverse/worktrees/<task-id>`.
+The guard applies to `--pool remote` and to `--pool auto` when it resolves
+to remote. `--task` alone labels a ticket and does not identify a lane.
+The fleet default is `allow`. A project may override it in fleet config:
+
+```toml
+[projects.example]
+path = "<<PLACEHOLDER: absolute project path>>"
+lane_remote = "allow"           # inherits [heavy] lane_remote when omitted
+```
+
+Both settings accept only `allow` and `refuse`; unknown values or wrong types
+are config errors (exit 3). An operator may choose `refuse` to have lanes
+list remote checks as owed in result.md for the Nexus. Nexus commands outside
+a lane, the local pool, and the registered `heavy suite` broker keep their
+existing behavior.
+
+Every generated worker brief says to connect to the shared build host only
+when the brief names the exact command to run there. A lane must never delete
+or overwrite anything there, including its own leftovers. It lists leftover
+paths in result.md for the Nexus to remove. Cleanup inside the local lane
+still applies. Authorized container commands use `--user` and a
+container-local `target/`, without a bind-mounted host `target/`.
+
+These prompt rules and the `heavy run` policy are an accident guard, not a
+security boundary. A lane running as the operator can bypass its own lane
+identity or invoke SSH directly. Host permissions and account isolation
+remain necessary for a security boundary.
 
 **Local free space.** When `local_min_free` is set, admission measures
 unprivileged free space (`statvfs` `f_bavail * f_frsize`) on the volume

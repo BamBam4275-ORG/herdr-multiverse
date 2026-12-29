@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clap::ArgMatches;
-use mv_config::load::{format_heavy_size, heavy_wait_duration, Config};
+use mv_config::load::{format_heavy_size, heavy_wait_duration, Config, LaneRemote};
 use mv_state::heavy_store::{
     self, AdmitAttempt, FreeSpace, HeavySnapshot, LoadReading, LocalDiskGate, ProbeError,
     ResolvedBuildHost, StoreError, Ticket, TicketMeta, WaitReason,
@@ -722,6 +722,33 @@ fn run_command(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), F
     } else {
         requested_pool
     };
+    let cwd_raw = std::env::current_dir().ok();
+    let cwd = cwd_raw
+        .as_ref()
+        .and_then(|cwd| cwd.canonicalize().ok())
+        .or_else(|| cwd_raw.clone());
+    let project = cwd
+        .as_deref()
+        .and_then(|cwd| super::project_for_path(config, cwd).map(|(name, _)| name.to_owned()));
+    let lane_task = std::env::var_os("MULTIVERSE_TASK_ID")
+        .map(|task| task.to_string_lossy().into_owned())
+        .or_else(|| cwd.as_deref().and_then(task_id_from_cwd));
+    if pool == "remote" {
+        if let Some(task) = lane_task {
+            let policy = project
+                .as_ref()
+                .and_then(|name| config.projects[name].lane_remote)
+                .unwrap_or(config.heavy.lane_remote);
+            if policy == LaneRemote::Refuse {
+                return Err(operation(format!(
+                    "task {task:?}: lane_remote = \"refuse\" forbids remote heavy run from a dispatched lane; list the remote check as owed in result.md for the Nexus; no command was run"
+                )));
+            }
+            eprintln!(
+                "heavy: warning: task {task:?} is using the remote pool with lane_remote = \"allow\""
+            );
+        }
+    }
     let build_host = match pool {
         "local" => {
             if config.heavy.local_slots == 0 {
@@ -773,16 +800,8 @@ fn run_command(args: &ArgMatches, config: &Config, state: &Path) -> Result<(), F
         eprintln!("heavy: --task must be a valid task identifier");
         return Err(Failure::Reported(2));
     }
-    let cwd_raw = std::env::current_dir().ok();
-    let cwd = cwd_raw
-        .as_ref()
-        .and_then(|cwd| cwd.canonicalize().ok())
-        .or_else(|| cwd_raw.clone());
     let task = explicit_task.or_else(|| cwd.as_deref().and_then(task_id_from_cwd));
     let role = task.as_deref().and_then(role_from_task_id);
-    let project = cwd
-        .as_deref()
-        .and_then(|cwd| super::project_for_path(config, cwd).map(|(name, _)| name.to_owned()));
     let disk_path = if pool == "local" && config.heavy.local_min_free.is_some() {
         Some(cwd.clone().ok_or_else(|| {
             operation("could not determine the working directory to measure free space")

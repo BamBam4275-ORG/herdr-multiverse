@@ -1411,6 +1411,8 @@ fn parse_role_settings(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Project {
     pub name: String,
+    /// Override the fleet's accident guard for lane remote runs.
+    pub lane_remote: Option<LaneRemote>,
     pub path: MaybePlaceholder,
     pub chains: BTreeMap<Role, Vec<String>>,
     pub short: Option<String>,
@@ -1426,6 +1428,7 @@ pub struct Project {
 }
 
 const PROJECT_KEYS: &[&str] = &[
+    "lane_remote",
     "path",
     "chains",
     "short",
@@ -1583,6 +1586,7 @@ fn parse_project(
 
     Ok(Project {
         name: name.to_string(),
+        lane_remote: parse_lane_remote(table, &scope)?,
         path,
         chains,
         short,
@@ -2563,9 +2567,31 @@ fn parse_dispatch_quota(
 /// the extra slots of a `heavy grant`.
 pub const HEAVY_SLOT_CAPACITY_MAX: u32 = 8;
 
+/// Accident guard for remote `heavy run` calls from dispatched lanes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LaneRemote {
+    #[default]
+    Allow,
+    Refuse,
+}
+
+fn parse_lane_remote(table: &Table, scope: &str) -> Result<Option<LaneRemote>, ConfigError> {
+    optional_str(table, scope, "lane_remote")?
+        .map(|raw| match raw.as_str() {
+            "allow" => Ok(LaneRemote::Allow),
+            "refuse" => Ok(LaneRemote::Refuse),
+            _ => Err(ConfigError::new(format!(
+                "{scope}: lane_remote must be \"allow\" or \"refuse\", got {raw:?}"
+            ))),
+        })
+        .transpose()
+}
+
 /// Heavy command admission. Capacity per pool is `0..=8`; `0` disables the pool.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Heavy {
+    /// Fleet default; a project's `lane_remote` overrides it.
+    pub lane_remote: LaneRemote,
     pub local_slots: u32,
     pub remote_slots: u32,
     pub per_project_held: u32,
@@ -2593,6 +2619,7 @@ pub struct Heavy {
 impl Default for Heavy {
     fn default() -> Self {
         Self {
+            lane_remote: LaneRemote::Allow,
             local_slots: 1,
             remote_slots: 1,
             per_project_held: 1,
@@ -2711,6 +2738,7 @@ fn parse_heavy(
         &[
             "local_slots",
             "remote_slots",
+            "lane_remote",
             "per_project_held",
             "per_project_waiting",
             "build_host",
@@ -2822,6 +2850,7 @@ fn parse_heavy(
         }
     }
     Ok(Heavy {
+        lane_remote: parse_lane_remote(table, "heavy")?.unwrap_or_default(),
         local_slots,
         remote_slots,
         per_project_held,
@@ -6604,6 +6633,36 @@ unavailable_until = "{value}"
 #[cfg(test)]
 mod heavy_tests {
     use super::*;
+
+    #[test]
+    fn lane_remote_defaults_overrides_and_invalid_values() {
+        let parse = |s: &str| load_config_str(s, Path::new("config.toml")).unwrap();
+        assert_eq!(parse("").heavy.lane_remote, LaneRemote::Allow);
+        for (raw, policy) in [("allow", LaneRemote::Allow), ("refuse", LaneRemote::Refuse)] {
+            let config = parse(&format!("[heavy]\nlane_remote = '{raw}'\n[projects.example]\npath = '/isolated/project'\nlane_remote = '{raw}'\n"));
+            assert_eq!(config.heavy.lane_remote, policy);
+            assert_eq!(config.projects["example"].lane_remote, Some(policy));
+            assert!(config.warnings.is_empty());
+        }
+        assert_eq!(
+            parse("[projects.example]\npath = '/isolated/project'\n").projects["example"]
+                .lane_remote,
+            None
+        );
+        for scope in [
+            "[heavy]\n",
+            "[projects.example]\npath = '/isolated/project'\n",
+        ] {
+            for value in ["'deny'", "'ALLOW'", "''", "true", "1", "[]"] {
+                let error = load_config_str(
+                    &format!("{scope}lane_remote = {value}\n"),
+                    Path::new("config.toml"),
+                )
+                .unwrap_err();
+                assert!(error.to_string().contains("lane_remote"), "{error}");
+            }
+        }
+    }
 
     #[test]
     fn heavy_defaults_and_operator_settings() {

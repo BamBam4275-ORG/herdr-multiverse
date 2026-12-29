@@ -64,9 +64,14 @@ services:
       multiverse.lifetime: 1h
 ```
 
-### Cleanup before finishing
+### Local cleanup before finishing
 
-Whoever starts a test/temp container removes it, also after a failure. `--rm`
+Do not connect to the shared build host unless this brief names the exact command
+to run there. Never delete or overwrite anything there, including your own
+leftovers. List leftover paths in result.md; the Nexus removes them.
+
+The cleanup recipe below applies only to Docker work local to your lane.
+Whoever starts a local test/temp container removes it, also after a failure. `--rm`
 is required, but cleanup is still part of completion. Before writing `done`,
 remove only this task's containers using BOTH the owner and task labels. Owner
 alone now matches every lane of the project:
