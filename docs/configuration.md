@@ -3279,6 +3279,56 @@ The extra time is bounded:
 `start_screen_wait_seconds = 0` turns all of this off, and a permission
 prompt fails the start as soon as it is seen.
 
+## The local decisions page (`multiverse web`)
+
+`multiverse web` shows the open decision cards of every configured project on
+a small web page on your own computer. The page only shows them: it cannot
+answer, record, send or change anything. For now, give your answers in the hub
+pane. There is nothing to configure; the limits below are fixed.
+
+It runs in the foreground. It stops on Ctrl-C, or by itself after 15 minutes
+in which no open page asked for the cards. An open page asks every 10 seconds,
+so close its tab to let the program stop. It reads `config.toml` once, at the
+start.
+
+**Getting in.** The command opens your browser with a link that works once,
+within 60 seconds. After 5 wrong codes the link is dead as well. The page
+trades the link's code for a session that lives in that one browser tab, never
+in a cookie. Another tab, or a link that was used or has expired, needs a new
+`multiverse web`.
+
+The link is printed instead with `--no-open`, over ssh, on Linux without a
+display, or when no browser opened. Over ssh the command also prints an
+`ssh -L` port forward to run on the computer you sit at. Run it first, then
+open the link, both within the 60 seconds.
+
+**What the page keeps out.** It listens on 127.0.0.1 only, on a new port at
+each start, and no option changes that. So other machines cannot reach it.
+Every request must name that exact address and come from the page itself, so
+other websites open in your browser cannot read it. Other accounts on the
+computer can connect, but get no card without the link.
+
+**What it does not keep out.**
+
+- A program that runs as you. It can see the link while the browser opens, and
+  can read the cards from disk anyway.
+- On Linux, another account that is quicker than your browser. Linux shows
+  every account the arguments of every process, and so the link, unless
+  `/proc` is mounted with `hidepid`. The page then tells you that the link was
+  already used; treat that as a warning if you did not use it. On a shared
+  computer, use `--no-open` and paste the link into a running browser.
+- Another account that only wants to get in the way. It can use up the 5 tries
+  or the connections (32 at a time).
+
+**What it shows.** Card text is shown as plain text, never as HTML and never
+as a link. Control characters are cleaned as in the terminal list, what looks
+like a secret is [redacted](#redaction), and your home directory is shown as
+`~`. A project whose history cannot be read is named. Pictures and files are
+not served.
+
+**Platforms.** macOS and Linux. WSL is not tested. There is no native Windows
+version.
+
 ## Redaction
 
 Config and state files may contain account identifiers or paths that

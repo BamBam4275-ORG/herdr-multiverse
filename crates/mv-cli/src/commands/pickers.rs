@@ -278,10 +278,10 @@ fn resolve_focus<'a>(rows: &'a [PickerRow], token: &str) -> Result<&'a PickerRow
 }
 
 /// One `asked` card, from whichever configured project filed it.
-struct DecisionRow {
-    project: String,
+pub(crate) struct DecisionRow {
+    pub(crate) project: String,
     root: PathBuf,
-    card: BacklogItem,
+    pub(crate) card: BacklogItem,
     /// The hub has already sent this card's answer on.
     sent: bool,
 }
@@ -295,7 +295,7 @@ fn recorded_answer(card: &BacklogItem) -> Option<&Annotation> {
 }
 
 impl DecisionRow {
-    fn answer(&self) -> Option<&Annotation> {
+    pub(crate) fn answer(&self) -> Option<&Annotation> {
         recorded_answer(&self.card)
     }
 
@@ -310,7 +310,7 @@ impl DecisionRow {
             .any(|annotation| annotation.note == backlog::REOPENED_NOTE)
     }
 
-    fn state(&self) -> &'static str {
+    pub(crate) fn state(&self) -> &'static str {
         match (self.answer(), self.sent) {
             (None, _) => "open",
             (Some(_), false) => "waiting",
@@ -321,7 +321,7 @@ impl DecisionRow {
 
 /// Whether the one session that may sign human words is there to do it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HubState {
+pub(crate) enum HubState {
     Up,
     Down,
     Unknown,
@@ -356,7 +356,7 @@ fn project_root(project: &Project) -> Option<PathBuf> {
 
 /// Up means an agent is live in the pane the hub's current claim names: a
 /// hub pane without the claim could not send verified mail.
-fn hub_state(config: &Config, binary: &str) -> HubState {
+pub(crate) fn hub_state(config: &Config, binary: &str) -> HubState {
     let Some(root) = config.projects.get(HUB_PROJECT_NAME).and_then(project_root) else {
         return HubState::NotConfigured;
     };
@@ -413,7 +413,7 @@ fn passes_on(relay: &str, card: &str, answer: &Annotation) -> bool {
 /// Every configured project's `asked` cards, unanswered before answered and
 /// oldest first within each, plus one line per project whose backlog could
 /// not be read.
-fn collect_decisions(config: &Config) -> (Vec<DecisionRow>, Vec<String>) {
+pub(crate) fn collect_decisions(config: &Config) -> (Vec<DecisionRow>, Vec<String>) {
     let mut rows = Vec::new();
     let mut unreadable = Vec::new();
     for project in config.projects.values() {

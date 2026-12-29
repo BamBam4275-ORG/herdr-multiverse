@@ -29,7 +29,7 @@ Role names on Rust **write** surfaces (config keys, `--role`, help text) use the
 
 ## Command inventory
 
-Python top-level subcommands: 27. Rust top-level subcommands: 39 (`config`, `down`, `grant`, `heavy`, `import-python`, `onboard`, `pickers`, `queue`, `status`, `timer`, `up`, and `upgrade-prep` are Rust-only). Counts exclude clap's generated `help` command. Nested Rust-only leaves: `accounts statusline`, `activity show`, `backlog retitle`, `config migrate`, `heavy run`, `heavy status`, `heavy suite`, `heavy suite-rule`, `heavy suite-serve`, `heavy suite-service install`, `heavy suite-service uninstall`, `heavy suite-service status`, `projects rename`, `queue list`, `queue cancel`, `timer install`, `timer status`, `timer refresh`, and `timer uninstall`.
+Python top-level subcommands: 27. Rust top-level subcommands: 40 (`config`, `down`, `grant`, `heavy`, `import-python`, `onboard`, `pickers`, `queue`, `status`, `timer`, `up`, `upgrade-prep`, and `web` are Rust-only). Counts exclude clap's generated `help` command. Nested Rust-only leaves: `accounts statusline`, `activity show`, `backlog retitle`, `config migrate`, `heavy run`, `heavy status`, `heavy suite`, `heavy suite-rule`, `heavy suite-serve`, `heavy suite-service install`, `heavy suite-service uninstall`, `heavy suite-service status`, `projects rename`, `queue list`, `queue cancel`, `timer install`, `timer status`, `timer refresh`, and `timer uninstall`.
 
 | Command | Python | Rust |
 |---|---|---|
@@ -119,6 +119,7 @@ Python top-level subcommands: 27. Rust top-level subcommands: 39 (`config`, `dow
 | `timer uninstall` | — | yes (Rust-only) |
 | `up` | — | yes (Rust-only) |
 | `upgrade-prep` | — | yes (Rust-only) |
+| `web` | — | yes (Rust-only) |
 | `workers` | yes | yes |
 | `worktrees` | yes | yes |
 | `config` | — | yes (Rust-only) |
@@ -1228,6 +1229,20 @@ The terminal, the confirmation and these refusals stop accidents. They are not a
 If the answer is recorded but the hub's inbox cannot be written, it exits 1 and says so. Running it again on a card whose answer is still `waiting` takes no new answer. It writes the hub's notice again if it is missing, under the same message id, says whether it did, and exits 0. It exits 1 and writes nothing if the hub already passed the answer on, or if the card was reopened after the answer.
 
 An answer is `sent` when one verified, unrelayed hub message to the project holds the line `HUMAN (verbatim, via hub) <answered_at> <card>: "<answer>"`, built from the card's recorded answer and compared character for character, unescaped. The line must stand alone, from the start of the body or of a line to the end of the body or of a line; other lines are allowed around it. Any difference leaves the answer `waiting`, including a body that `activity send` redacted. See [how the hub passes an answer on](cheat-sheet.md#passing-on-a-recorded-answer).
+
+### `web`
+
+Rust-only. Python has no matching subcommand.
+
+Rust about: Show the open decision cards on a local web page
+
+No positionals.
+
+| Flag | Shape | Help |
+|---|---|---|
+| `--no-open` | flag | Print the link instead of opening a browser |
+
+Read-only. Shows the cards of `pickers --decisions` on a page at `http://127.0.0.1:<port>/`, on a port the system picks at each start. Runs in the foreground and exits 0 on Ctrl-C, `SIGTERM`, or after 15 minutes without a request from a session. Exits 1 if it cannot listen and 3 if the config cannot be loaded. The routes and the JSON behind the page are not a script surface; scripts use `pickers --decisions --json`. Limits: [the local decisions page](configuration.md#the-local-decisions-page-multiverse-web).
 
 ### `workers`
 

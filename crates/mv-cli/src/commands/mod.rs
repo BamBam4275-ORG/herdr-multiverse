@@ -45,6 +45,7 @@ mod stop;
 mod sweep;
 mod tasks;
 mod timer;
+mod web;
 /// `pub(crate)`, not private: `args.rs`'s own blanket-invocation test reaches
 /// this module's `herdr_env` lock across the `commands`/`args` module
 /// boundary (task `20261105-fixer-e1b6cc`).
@@ -634,6 +635,7 @@ pub fn run(matches: &ArgMatches) -> Result<(), Failure> {
         "directives" => directives::run(args),
         "workers" => workers::run(args),
         "pickers" => pickers::run(args),
+        "web" => web::run(args),
         "queue" => queue::run(args),
         "grant" => grant::run(args),
         "heavy" => heavy::run(args),
@@ -713,6 +715,7 @@ mod nexus_guard_tests {
             vec!["pickers"],
             vec!["pickers", "--focus", "1"],
             vec!["pickers", "--decisions"],
+            vec!["web"],
         ] {
             let mut full = vec!["multiverse"];
             full.extend(argv);

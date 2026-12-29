@@ -437,6 +437,12 @@ pub fn command() -> Command {
                     .conflicts_with_all(["json", "focus", "decisions"]),
                 ),
         )
+        .subcommand(
+            Command::new("web")
+                .about("Show the open decision cards on a local web page")
+                .after_help("Read-only: the page shows the same cards as `pickers --decisions` and has no way to answer one. Runs in the foreground until Ctrl-C, or until nobody used the page for 15 minutes.\n\nIt listens on 127.0.0.1 only, on a new port at each start, and opens the browser itself. It prints the link instead with --no-open, over ssh, without a display, or when no browser opens. The link works once, within 60 seconds. The page keeps out other websites, other machines and, within the limits in docs/configuration.md, other accounts. It does not keep out a program that runs as you. macOS and Linux; not tested on WSL.")
+                .arg(flag("no-open", "Print the link instead of opening a browser")),
+        )
         .subcommand(queue())
         .subcommand(heavy())
         .subcommand(grant())
@@ -1486,6 +1492,8 @@ mod tests {
         &["pickers", "--focus", "1"],
         &["pickers", "--decisions", "--json"],
         &["pickers", "--answer", "20261229-b-abc123"],
+        &["web"],
+        &["web", "--no-open"],
         &["queue"],
         &["queue", "--json"],
         &["queue", "list", "--json"],
@@ -1541,6 +1549,9 @@ mod tests {
         // Loads config before snapshot or cancel, so the missing scratch
         // config refuses every mode.
         ("queue", 3),
+        // Loads config first, so the missing scratch config refuses before
+        // any port is opened or browser started.
+        ("web", 3),
     ];
 
     /// Commands whose outcome (and so exit code) genuinely depends on
@@ -1743,7 +1754,7 @@ mod tests {
                 .collect::<std::collections::BTreeSet<_>>(),
             expected
         );
-        assert_eq!(expected.len(), 39);
+        assert_eq!(expected.len(), 40);
     }
 
     /// Card `20261110-b-d73da7`: council takes the same global `--config
