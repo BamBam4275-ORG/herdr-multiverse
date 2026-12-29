@@ -394,13 +394,22 @@ pub fn lane_touched_files(project_root: &Path, task: &str) -> Result<Vec<String>
         )));
     }
 
-    let base = lane_base(project_root, task, &branch)?;
+    let base_ref = format!("refs/multiverse/base/{task}");
+    // Not [`lane_base`]: its quick deadline is for callers that hold a lock,
+    // and this walk grows with the history.
+    let base = if ref_exists(project_root, &base_ref)? {
+        base_ref
+    } else {
+        checked_git(project_root, &["merge-base", "HEAD", &branch])?
+            .trim()
+            .to_string()
+    };
     changed_paths(project_root, &format!("{base}..{branch}"))
 }
 
 /// Whether `name`, a full ref name, exists. Only exit 1 means it does not:
 /// any other failure, or no answer within [`quick_git_timeout`], is an error.
-pub(crate) fn ref_exists(root: &Path, name: &str) -> Result<bool> {
+fn ref_exists(root: &Path, name: &str) -> Result<bool> {
     let args = ["rev-parse", "--verify", "--quiet", name];
     let output = quick_git_output(root, &args)?;
     if output.status.code() == Some(1) {
@@ -824,6 +833,11 @@ pub(crate) fn git_output_with(
     input: Option<&str>,
     timeout: Duration,
 ) -> Result<Output> {
+    #[cfg(test)]
+    GIT_DEADLINES.with(|calls| {
+        let subcommand = args.first().copied().unwrap_or_default().to_string();
+        calls.borrow_mut().push((subcommand, timeout));
+    });
     let mut command = proc::git_command_at(program);
     command.current_dir(root).args(args);
     proc::run_bounded(
@@ -839,6 +853,14 @@ pub(crate) fn git_output_with(
     })
 }
 
+// Each [`git_output_with`] call's subcommand and deadline, thread-local
+// because parallel tests run git too.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static GIT_DEADLINES: std::cell::RefCell<Vec<(String, Duration)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn unfinished(timeout: Duration) -> String {
     format!(
         "did not finish within {}s and was stopped",
@@ -851,8 +873,9 @@ fn unfinished(timeout: Duration) -> String {
 /// [`proc::git_timeout`] would keep every other dispatch waiting too long.
 const QUICK_GIT_TIMEOUT: Duration = Duration::from_secs(30);
 
-// Shortens [`QUICK_GIT_TIMEOUT`], and [`lane_read_timeout`], on the calling
-// test's own thread; see `test_support::while_git_hangs`.
+// Shortens [`QUICK_GIT_TIMEOUT`], [`lane_read_timeout`] and
+// [`checked_git_output`]'s deadline on the calling test's own thread; see
+// `test_support::while_git_hangs`.
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static TEST_QUICK_GIT_TIMEOUT: std::cell::Cell<Option<Duration>> =
@@ -879,13 +902,29 @@ fn lane_read_timeout() -> Duration {
     proc::LONG_GIT_TIMEOUT
 }
 
+/// [`git_output`] for a read that may walk the project's history: the same
+/// [`proc::git_timeout`], or the calling test's own shorter deadline.
+pub(crate) fn checked_git_output(root: &Path, args: &[&str]) -> Result<Output> {
+    let timeout = proc::git_timeout(args);
+    #[cfg(any(test, feature = "test-support"))]
+    let timeout = TEST_QUICK_GIT_TIMEOUT
+        .with(std::cell::Cell::get)
+        .unwrap_or(timeout);
+    git_output_with("git", root, args, None, timeout)
+}
+
+/// [`git`] through [`checked_git_output`].
+pub(crate) fn checked_git(root: &Path, args: &[&str]) -> Result<String> {
+    successful_stdout(args, checked_git_output(root, args)?)
+}
+
 /// [`git_output`] within [`quick_git_timeout`].
 fn quick_git_output(root: &Path, args: &[&str]) -> Result<Output> {
     git_output_with("git", root, args, None, quick_git_timeout())
 }
 
 /// [`git`] within [`quick_git_timeout`].
-pub(crate) fn quick_git(root: &Path, args: &[&str]) -> Result<String> {
+fn quick_git(root: &Path, args: &[&str]) -> Result<String> {
     successful_stdout(args, quick_git_output(root, args)?)
 }
 
@@ -9602,6 +9641,33 @@ pub(crate) mod tests {
         git(&lane.path, &["commit", "-m", "work"], None).unwrap();
         let refusal = multiverse_commit_refusal(&repo.0, task).unwrap().unwrap();
         assert!(refusal.ends_with(": .multiverse/no\\ttes.md"), "{refusal}");
+    }
+
+    /// Finding the cut point of a lane with no recorded base walks the
+    /// history, so it keeps `git_timeout`'s deadline, not the quick one.
+    /// Revert: take the base from `lane_base`.
+    #[test]
+    fn lane_touched_files_gives_merge_base_more_than_the_quick_deadline() {
+        let repo = TempRepo::new();
+        let task = "20261101-fixer-abcdef";
+        let lane = repo.store().create(task, "HEAD").unwrap();
+        fs::write(lane.path.join("work.rs"), "done\n").unwrap();
+        git(&lane.path, &["add", "."], None).unwrap();
+        git(&lane.path, &["commit", "-m", "work"], None).unwrap();
+        let base_ref = format!("refs/multiverse/base/{task}");
+        git(&repo.0, &["update-ref", "-d", &base_ref], None).unwrap();
+
+        GIT_DEADLINES.with(std::cell::RefCell::take);
+        assert_eq!(lane_touched_files(&repo.0, task).unwrap(), ["work.rs"]);
+        let calls = GIT_DEADLINES.with(std::cell::RefCell::take);
+        assert!(
+            calls.contains(&("merge-base".to_string(), proc::GIT_TIMEOUT)),
+            "{calls:?}"
+        );
+        assert!(
+            calls.contains(&("diff".to_string(), proc::LONG_GIT_TIMEOUT)),
+            "{calls:?}"
+        );
     }
 
     #[test]

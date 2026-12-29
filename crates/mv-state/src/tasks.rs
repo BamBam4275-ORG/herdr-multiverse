@@ -24,7 +24,7 @@ use time::OffsetDateTime;
 use crate::backlog::{self, json_encode_str, BacklogError};
 use crate::index::{records as index_records, IndexedRecord, Selector};
 use crate::log::{with_lock_retry, LogError, ProjectLog};
-use crate::worktrees::{quick_git, ref_exists, WorktreeError};
+use crate::worktrees::{checked_git, checked_git_output, WorktreeError};
 
 /// The three values a specialist may write to its status file.
 ///
@@ -3877,17 +3877,25 @@ fn git_output(root: &Path, args: &[&str]) -> Option<Output> {
         .finished()
 }
 
-/// An ancestry probe with the same bounded, fallible reads as ref lookup.
-/// Exit 1 alone means "not an ancestor"; every other failure is unreadable.
-fn checked_ancestor(root: &Path, ancestor: &str, rev: &str) -> Result<bool, WorktreeError> {
-    let args = ["merge-base", "--is-ancestor", ancestor, rev];
-    let output = crate::worktrees::git_output_with(
-        "git",
-        root,
-        &args,
-        None,
-        crate::worktrees::quick_git_timeout(),
-    )?;
+/// [`has_git`] for a caller that must tell "no repository" from one it could
+/// not read: any `.git` entry counts, even a broken link, and a failed lookup
+/// is an error.
+fn checked_has_git(root: &Path) -> Result<bool, WorktreeError> {
+    match std::fs::symlink_metadata(root.join(".git")) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The answer of a yes/no `git` probe (ref existence, ancestry): exit 1 alone
+/// means no, and every other failure is unreadable. A `root` that is no git
+/// checkout answers no without starting `git`.
+fn checked_git_ok(root: &Path, args: &[&str]) -> Result<bool, WorktreeError> {
+    if !checked_has_git(root)? {
+        return Ok(false);
+    }
+    let output = checked_git_output(root, args)?;
     match output.status.code() {
         Some(0) => Ok(true),
         Some(1) => Ok(false),
@@ -3901,7 +3909,7 @@ fn checked_ancestor(root: &Path, ancestor: &str, rev: &str) -> Result<bool, Work
 
 /// A failed or malformed count is unknown, never an empty lane.
 fn checked_commit_count(root: &Path, range: &str) -> Result<u64, WorktreeError> {
-    let count = quick_git(root, &["rev-list", "--count", range])?;
+    let count = checked_git(root, &["rev-list", "--count", range])?;
     count.trim().parse().map_err(|_| {
         WorktreeError::Refused(format!(
             "git rev-list --count {range}: invalid count {count:?}"
@@ -3950,11 +3958,14 @@ fn pruned_branch_merge_evidence(
     lane_task_id: &str,
     branch: &str,
 ) -> Result<Option<String>, WorktreeError> {
+    if !checked_has_git(root)? {
+        return Ok(None);
+    }
     let merged_ref = format!("refs/multiverse/merged/{lane_task_id}");
-    if ref_exists(root, &merged_ref)? {
-        let tip = quick_git(root, &["rev-parse", "--verify", "--quiet", &merged_ref])?;
+    if checked_git_ok(root, &["rev-parse", "--verify", "--quiet", &merged_ref])? {
+        let tip = checked_git(root, &["rev-parse", "--verify", "--quiet", &merged_ref])?;
         let tip = tip.trim();
-        if checked_ancestor(root, tip, "HEAD")? {
+        if checked_git_ok(root, &["merge-base", "--is-ancestor", tip, "HEAD"])? {
             let short = &tip[..tip.len().min(12)];
             return Ok(Some(format!(
                 "branch '{branch}' was pruned after its merged tip {short} was recorded"
@@ -3963,7 +3974,7 @@ fn pruned_branch_merge_evidence(
     }
 
     let merge_subject = format!("Merge lane {lane_task_id}");
-    let merges = quick_git(
+    let merges = checked_git(
         root,
         &[
             "log",
@@ -3993,14 +4004,14 @@ fn pruned_branch_merge_evidence(
     }
 
     let base_ref = format!("refs/multiverse/base/{lane_task_id}");
-    if !ref_exists(root, &base_ref)? {
+    if !checked_git_ok(root, &["rev-parse", "--verify", "--quiet", &base_ref])? {
         return Ok(None);
     }
-    let cut_point = quick_git(root, &["rev-parse", "--verify", "--quiet", &base_ref])?;
+    let cut_point = checked_git(root, &["rev-parse", "--verify", "--quiet", &base_ref])?;
     let cut_point = cut_point.trim();
 
     let trailer = format!("Task: {lane_task_id}");
-    let commits = quick_git(
+    let commits = checked_git(
         root,
         &[
             "log",
@@ -4021,7 +4032,7 @@ fn pruned_branch_merge_evidence(
         if !message.lines().any(|line| line == trailer) {
             continue;
         }
-        if !checked_ancestor(root, cut_point, sha)? {
+        if !checked_git_ok(root, &["merge-base", "--is-ancestor", cut_point, sha])? {
             continue;
         }
         let short = &sha[..sha.len().min(12)];
@@ -4037,7 +4048,7 @@ fn pruned_branch_merge_evidence(
 /// `git cherry` prints it `+` (no patch-id to match). Mirrors
 /// `worktrees._zero_diff_vs_first_parent`.
 fn zero_diff_vs_first_parent(root: &Path, sha: &str) -> Result<bool, WorktreeError> {
-    let output = quick_git(
+    let output = checked_git(
         root,
         &[
             "rev-parse",
@@ -4059,7 +4070,7 @@ fn zero_diff_vs_first_parent(root: &Path, sha: &str) -> Result<bool, WorktreeErr
 /// here the same way `tasks.branch_disposition` calls it: against `HEAD`
 /// in `root`'s own shared checkout, never a live worktree.
 fn landed_by_patch_id(root: &Path, branch: &str) -> Result<bool, WorktreeError> {
-    let output = quick_git(root, &["cherry", "HEAD", branch])?;
+    let output = checked_git(root, &["cherry", "HEAD", branch])?;
     for line in output.lines() {
         if line.trim().is_empty() {
             continue;
@@ -4092,15 +4103,17 @@ enum BranchVerdict {
 /// Whether `lane_task_id`'s own branch shows its work landed, and the
 /// evidence for it — the one fact left, for a stranded task, that is not
 /// a guess. Mirrors `tasks.branch_disposition`; only ever called for a
-/// writing role (`close_stranded` asks that first). Every Git read uses the
-/// quick deadline; an error supplies no verdict and leaves the lane pending.
+/// writing role (`close_stranded` asks that first). Every Git read has
+/// [`proc::git_timeout`]'s deadline, long for `git cherry`; an error supplies
+/// no verdict and leaves the lane pending. A `root` that is no git checkout
+/// has no branch, so its lanes are [`BranchVerdict::Gone`].
 fn branch_disposition(
     root: &Path,
     lane_task_id: &str,
 ) -> Result<(BranchVerdict, String), WorktreeError> {
     let branch = format!("multiverse/{lane_task_id}");
     let branch_ref = format!("refs/heads/{branch}");
-    if !ref_exists(root, &branch_ref)? {
+    if !checked_git_ok(root, &["rev-parse", "--verify", "--quiet", &branch_ref])? {
         if let Some(evidence) = pruned_branch_merge_evidence(root, lane_task_id, &branch)? {
             return Ok((BranchVerdict::Landed, evidence));
         }
@@ -4114,7 +4127,7 @@ fn branch_disposition(
     }
 
     let base_ref = format!("refs/multiverse/base/{lane_task_id}");
-    let cut_point = if ref_exists(root, &base_ref)? {
+    let cut_point = if checked_git_ok(root, &["rev-parse", "--verify", "--quiet", &base_ref])? {
         base_ref
     } else {
         // No recorded cut point (a lane older than the ref this build
@@ -4170,15 +4183,15 @@ fn landing_sha(root: &Path, lane_task_id: &str) -> Result<String, WorktreeError>
         format!("refs/multiverse/merged/{lane_task_id}"),
         format!("refs/heads/multiverse/{lane_task_id}"),
     ] {
-        if ref_exists(root, &spec)? {
-            return quick_git(
+        if checked_git_ok(root, &["rev-parse", "--verify", "--quiet", &spec])? {
+            return checked_git(
                 root,
                 &["rev-parse", "--verify", "--quiet", "--short", &spec],
             )
             .map(|tip| tip.trim().to_string());
         }
     }
-    quick_git(
+    checked_git(
         root,
         &["rev-parse", "--verify", "--quiet", "--short", "HEAD"],
     )
@@ -8664,6 +8677,101 @@ mod tests {
         }
     }
 
+    /// A `git cherry` cut off early leaves a lane in a large repository
+    /// unreadable for ever, so it needs the same deadline as `worktrees`' own
+    /// patch-id check. Every other read keeps the one [`proc::git_timeout`]
+    /// gives it. Revert: read any of them within `quick_git_timeout`.
+    #[test]
+    fn landed_by_patch_id_gives_git_cherry_the_long_deadline() {
+        use crate::worktrees::GIT_DEADLINES;
+        let dir = mv_core::test_support::private_tempdir();
+        let root = dir.path();
+        let lane = "20260101-builder-cccccc";
+        let branch = format!("multiverse/{lane}");
+        init_main_repo(root);
+        create_lane_branch(root, lane);
+        commit_on_branch(root, &branch, "work.txt", "c\n");
+        // Moves `main` on first, so the picked commit gets a new sha.
+        commit_on_branch(root, "main", "other.txt", "o\n");
+        git(root, &["cherry-pick", &branch]);
+
+        let assert_deadlines = |expected: &[(&str, Duration)]| {
+            let calls = GIT_DEADLINES.with(std::cell::RefCell::take);
+            let calls: Vec<_> = calls.iter().map(|(name, t)| (name.as_str(), *t)).collect();
+            assert_eq!(calls, expected);
+        };
+        let rev_parse = ("rev-parse", proc::GIT_TIMEOUT);
+        let rev_list = ("rev-list", proc::GIT_TIMEOUT);
+        let log = ("log", proc::GIT_TIMEOUT);
+        let ancestry = ("merge-base", proc::GIT_TIMEOUT);
+        let cherry = ("cherry", proc::LONG_GIT_TIMEOUT);
+
+        GIT_DEADLINES.with(std::cell::RefCell::take);
+        assert!(landed_by_patch_id(root, &branch).unwrap());
+        assert_deadlines(&[cherry]);
+        let verdict = || branch_disposition(root, lane).unwrap().0;
+        assert_eq!(verdict(), BranchVerdict::Landed);
+        assert_deadlines(&[rev_parse, rev_parse, rev_list, cherry]);
+        assert!(!zero_diff_vs_first_parent(root, &branch).unwrap());
+        assert_deadlines(&[rev_parse]);
+        landing_sha(root, lane).unwrap();
+        assert_deadlines(&[rev_parse; 3]);
+
+        // Once the branch is pruned, only the history can say.
+        git(root, &["branch", "-D", &branch]);
+        assert_eq!(verdict(), BranchVerdict::Gone);
+        assert_deadlines(&[rev_parse, rev_parse, log, rev_parse, rev_parse, log]);
+        let merged = format!("refs/multiverse/merged/{lane}");
+        git(root, &["update-ref", &merged, "main"]);
+        assert_eq!(verdict(), BranchVerdict::Landed);
+        assert_deadlines(&[rev_parse, rev_parse, rev_parse, ancestry]);
+    }
+
+    /// A project directory that is not a git repository has no branches, so
+    /// its stranded writer is recorded without starting `git`. One whose
+    /// `.git` exists but cannot be read stays unrecorded. Revert: drop either
+    /// `checked_has_git` check and the first half fails; skip on any `.git`
+    /// that does not resolve and the second does.
+    #[test]
+    fn close_stranded_reads_no_branch_in_a_project_without_git() {
+        use crate::worktrees::GIT_DEADLINES;
+        let task = "20260101-builder-aaaaaa";
+        let project = |tag: &str| {
+            let root = temp_dir(tag);
+            let branch = format!("multiverse/{task}");
+            let line = dispatch_line("2026-01-01T00:00:00+00:00", task, "builder", &branch);
+            write(&root.join(".multiverse/routing.log"), &line);
+            root
+        };
+        let recorded = format!("event=result\ttask={task}");
+
+        let root = project("close-stranded-no-git");
+        GIT_DEADLINES.with(std::cell::RefCell::take);
+        assert_eq!(merged_evidence(&root, task), None);
+        let closures = close_stranded(&root, true, &mut FakeAgents::new(&[]));
+        let calls = GIT_DEADLINES.with(std::cell::RefCell::take);
+        assert!(calls.is_empty(), "{calls:?}");
+        assert_eq!(closures.len(), 1, "{closures:?}");
+        assert_eq!(closures[0].state, UNKNOWN_NEEDS_HUMAN, "{closures:?}");
+        assert!(closures[0].recorded, "{closures:?}");
+        assert!(routing_log(&root).contains(&recorded));
+
+        for broken_link in [false, true] {
+            let root = project("close-stranded-broken-git");
+            let dot_git = root.join(".git");
+            if broken_link {
+                std::os::unix::fs::symlink("missing", &dot_git).unwrap();
+            } else {
+                write(&dot_git, "gitdir: missing\n");
+            }
+            let closures = close_stranded(&root, true, &mut FakeAgents::new(&[]));
+            assert_eq!(closures.len(), 1, "{closures:?}");
+            assert_eq!(closures[0].state, LANE_UNREADABLE, "{closures:?}");
+            assert!(!closures[0].recorded, "{closures:?}");
+            assert!(!routing_log(&root).contains(&recorded));
+        }
+    }
+
     /// Finding A15: a pruned lane's landing is proven by the ref every merge
     /// records, or by our own merge subject, on a trunk of any name.
     #[test]
@@ -8973,8 +9081,8 @@ mod tests {
         );
     }
 
-    /// Every remaining read behind disposition uses the quick deadline and
-    /// propagates failure rather than letting a later read invent a verdict.
+    /// Every remaining read behind disposition propagates failure rather than
+    /// letting a later read invent a verdict.
     #[test]
     fn close_stranded_keeps_other_failed_or_hung_history_reads_unrecorded() {
         use crate::worktrees::test_support;
