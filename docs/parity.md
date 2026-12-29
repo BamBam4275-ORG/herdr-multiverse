@@ -694,6 +694,10 @@ Rust about: Check installation prerequisites (exit 0 pass, 1 fail)
 
 No flags besides global `--config` / `--help`.
 
+Rust-only: a `warning:` line, not counted as an issue, for each vendor a
+project's `roster.toml` puts in a role chain that `config.toml`'s chain for
+that role leaves out (see [Roster files](configuration.md#roster-files)).
+
 ### `down`
 
 Rust-only. Python has no matching subcommand.

@@ -440,12 +440,12 @@ leaves its records in the outbox and out of the digest file.
 [check-stores]: ../crates/mv-cli/src/commands/check.rs#L1617
 [prep-stores]: ../crates/mv-cli/src/commands/lifecycle.rs#L1353
 [seat-status]: ../crates/mv-cli/src/commands/status.rs#L1331
-[sweep-stores]: ../crates/mv-cli/src/commands/sweep.rs#L3589
+[sweep-stores]: ../crates/mv-cli/src/commands/sweep.rs#L3641
 [passdown-read]: ../crates/mv-engine/src/nexus_seed.rs#L247
 [passdown-lifecycle]: ../crates/mv-cli/src/commands/lifecycle.rs#L939
 [passdown-status]: ../crates/mv-cli/src/commands/status.rs#L1596
-[quota-read]: ../crates/mv-cli/src/commands/sweep.rs#L2058
-[quota-decisions]: ../crates/mv-cli/src/commands/sweep.rs#L2442
+[quota-read]: ../crates/mv-cli/src/commands/sweep.rs#L2110
+[quota-decisions]: ../crates/mv-cli/src/commands/sweep.rs#L2494
 [ticket-format]: ../crates/mv-state/src/queue_store.rs#L86
 [ticket-read]: ../crates/mv-state/src/queue_store.rs#L556
 [queue-board]: ../crates/mv-cli/src/commands/board_data.rs#L2707
