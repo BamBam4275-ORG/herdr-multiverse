@@ -1231,6 +1231,21 @@ admission does, and walks tickets oldest first:
   is ready, the yield lifts. An `own:<project>` ticket competes only with
   that project's `max_lanes`, never with fleet room.
 
+One drain round reserves a ticket for every free slot before it starts any
+agent. The rules above are applied again for each pick, with the tickets
+already reserved counted as running, and each pick takes the two locks only
+for its own reservation. With neither held, the drain then starts and prompts
+the reserved agents at the same time, never more of them than there were free
+slots, so one slow start does not hold up the others. If an agent never
+starts, only its own ticket is dropped, and the next round can use its slot.
+The next round begins once every start of this one has finished or failed.
+The `queue: started` lines are in the order the tickets were picked. A ticket
+waits for the next round if it would open in a workspace that this round just
+created for its project, because a failed start closes that workspace. A `-N`
+sibling queued in the same drain does not close the original this drain just
+reserved: that original is a sibling start, not a failover, and closing it
+would open a second workspace.
+
 `multiverse queue` (or `queue list`) prints the waiting tickets
 lock-free: position, task, project, role, wait, eta, and the last skip
 reason. `--json` emits `schema_version`, `waiting[]`, and
