@@ -51,9 +51,11 @@ in the right place.
    The final argument is optional; omitting it preserves any existing gate
    setting. The installer sets `multiverse.cutoverRoot` and the optional
    `multiverse.prePushGate`, then copies the hook into the common Git hooks
-   directory or the configured `core.hooksPath`. It refuses a directory with tracked files and refuses
-   to overwrite a different hook unless `--force` is supplied (saving a
-   backup). See [hook installation](scripts/github-direct/README.md) when
+   directory or the configured `core.hooksPath`. It refuses a
+   `core.hooksPath` outside the repository unless
+   `--allow-outside-hooks-path` is supplied, refuses a directory with
+   tracked files, and refuses to overwrite a different hook unless
+   `--force` is supplied (saving a backup). See [hook installation](scripts/github-direct/README.md) when
    replacing an older hook setup.
 
    The hook requires gitleaks on `PATH`, checks that every pushed commit

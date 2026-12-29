@@ -83,6 +83,7 @@ class PluginTests(unittest.TestCase):
         shutil.copy2(REPO / "scripts/inspect-task.sh", self.root / "scripts")
         shutil.copy2(REPO / "scripts/reclaim-preview.sh", self.root / "scripts")
         shutil.copy2(REPO / "scripts/reconcile-event.sh", self.root / "scripts")
+        shutil.copy2(REPO / "scripts/warn-version-drift.sh", self.root / "scripts")
         self.manifest = tomllib.loads((REPO / "herdr-plugin.toml").read_text())
         self.config = Path(self.temp.name) / "plugin config"
         self.state = Path(self.temp.name) / "plugin state"
@@ -532,6 +533,112 @@ class PluginTests(unittest.TestCase):
         self.assertIn("preview first", result.stdout)
         self.assertIn("preview last", result.stdout)
         self.assertIn("reclaim-preview: broken failed (exit 3)", result.stderr)
+
+    def _install_versioned_binary(self, version, version_exit=0):
+        """Give the checkout the real manifest and a binary that reports
+        `version` and logs its argv; returns the log."""
+        shutil.copy2(REPO / "herdr-plugin.toml", self.root)
+        log = Path(self.temp.name) / "versioned-argv.log"
+        log.unlink(missing_ok=True)
+        self.binary.write_text(
+            "#!/bin/sh\n"
+            f"printf '%s\\n' \"$*\" >> {shlex.quote(str(log))}\n"
+            'case "$1" in\n'
+            f"    --version) echo 'multiverse {version}'; exit {version_exit} ;;\n"
+            "    projects) printf 'first\\nsecond\\n' ;;\n"
+            "esac\n"
+            'exit "${FIXTURE_EXIT:-0}"\n'
+        )
+        return log
+
+    def test_every_action_warns_once_about_a_stale_linked_binary(self):
+        self._install_dashboard_herdr([])
+        for entry in self.manifest["actions"]:
+            with self.subTest(entry=entry["id"]):
+                log = self._install_versioned_binary("0.0.1")
+                result = self.run_entry(entry)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr.count("warning:"), 1, result.stderr)
+                self.assertIn('"multiverse 0.0.1"', result.stderr)
+                self.assertIn(f"version {self.manifest['version']};", result.stderr)
+                self.assertNotIn("warning:", result.stdout)
+                self.assertEqual(log.read_text().splitlines().count("--version"), 1)
+
+    def test_version_check_is_silent_when_there_is_nothing_to_report(self):
+        entry = self._action("multiverse-doctor")
+        for name, version, version_exit in (
+            ("same version", self.manifest["version"], 0),
+            ("--version fails", "0.0.1", 9),
+        ):
+            with self.subTest(name):
+                log = self._install_versioned_binary(version, version_exit)
+                result = self.run_entry(entry)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, "")
+                self.assertEqual(log.read_text().splitlines(), ["--version", "doctor"])
+        for name in ("herdr-plugin.toml", "scripts/warn-version-drift.sh"):
+            with self.subTest(missing=name):
+                log = self._install_versioned_binary("0.0.1")
+                (self.root / name).unlink()
+                result = self.run_entry(entry)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, "")
+                self.assertEqual(log.read_text().splitlines(), ["doctor"])
+
+    def test_version_warning_keeps_the_exit_status_and_skips_the_pane(self):
+        self._install_versioned_binary("0.0.1")
+        self.env["FIXTURE_EXIT"] = "7"
+        result = self.run_entry(self._action("multiverse-doctor"))
+        self.assertEqual(result.returncode, 7, result.stderr)
+        self.assertEqual(result.stderr.count("warning:"), 1, result.stderr)
+
+        # The board clears the pane's screen, so the pane does not check.
+        log = self._install_versioned_binary("0.0.1")
+        self.env["SHELL"] = shutil.which("true")
+        result = self.run_entry(self.manifest["panes"][0])
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(log.read_text().splitlines(), ["board --all --read-only"])
+
+    def test_opening_the_pickers_pane_prints_no_second_version_warning(self):
+        """The action that opens the pane warns; the pane's own two calls,
+        the report and the focus of a chosen row, do not."""
+        herdr_log = self._install_dashboard_herdr([])
+        version_log = self._install_versioned_binary("0.0.1")
+        action = self._run_pickers()
+        self.assertEqual(action.returncode, 0, action.stderr)
+        self.assertEqual(action.stderr.count("warning:"), 1, action.stderr)
+        self.assertEqual(action.stdout, "open-pickers: opening multiverse pickers\n")
+        self.assertEqual(herdr_log.read_text().splitlines(), [
+            "pane list",
+            "plugin pane open --plugin multiverse --entrypoint pickers",
+        ])
+        self.assertEqual(version_log.read_text().splitlines(), ["--version"])
+
+        version_log.unlink()
+        row = "1  sandbox  w1:p-original  sandbox-buil-ts  2  Which fix?"
+        self.binary.write_text(self.binary.read_text().replace(
+            'case "$1" in\n',
+            f'case "$*" in pickers) echo {shlex.quote(row)} ;; esac\ncase "$1" in\n',
+        ))
+        entry = next(e for e in self.manifest["panes"] if e["id"] == "pickers")
+        master, slave = pty.openpty()
+        try:
+            os.write(master, b"1\n")
+            pane = subprocess.run(
+                entry["command"], cwd=self.root,
+                env=dict(self.env, SHELL=shutil.which("true")),
+                stdin=slave, text=True, capture_output=True, timeout=30, check=False,
+            )
+        finally:
+            os.close(slave)
+            os.close(master)
+        self.assertEqual(pane.returncode, 0, pane.stderr)
+        self.assertEqual(pane.stdout, row + "\n")
+        self.assertEqual(pane.stderr, "Select 1-9, or q to quit: ")
+        self.assertEqual(
+            version_log.read_text().splitlines(),
+            ["pickers", "pickers --focus w1:p-original"],
+        )
 
     def _require_multiverse_bin(self, purpose, env=None, repo=REPO):
         cli, searched = resolve_multiverse_bin(env=env, repo=repo)

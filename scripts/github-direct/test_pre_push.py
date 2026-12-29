@@ -172,11 +172,13 @@ class GithubDirectPrePushTests(unittest.TestCase):
     def combined(self, result):
         return result.stdout + result.stderr
 
-    def install(self, repo, root, gate=None, force=False, extra=None):
+    def install(self, repo, root, gate=None, force=False, extra=None, allow_outside=False):
         """Run install.sh against `repo`."""
         cmd = ["sh", str(INSTALL)]
         if force:
             cmd.append("--force")
+        if allow_outside:
+            cmd.append("--allow-outside-hooks-path")
         cmd.extend([str(repo), root])
         if gate is not None:
             cmd.append(gate)
@@ -456,6 +458,92 @@ class GithubDirectPrePushTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, self.combined(result))
         self.assertTrue((repo / "my-hooks/pre-push").is_file())
         self.assertEqual(list(shared.iterdir()), [])
+
+    def test_install_refuses_hooks_path_outside_the_repository(self):
+        """A repository-local core.hooksPath that resolves outside the
+        repository is refused before anything is written there, however it
+        is spelled; --allow-outside-hooks-path installs there."""
+        repo, root = self.make_repo(cutover=False)
+        outside = self.work / "outside"
+        # Shares the repository's path as a string prefix, but is not inside.
+        sibling = self.work / "repo-hooks"
+        (repo / "link").symlink_to(outside)
+        (repo / "dangling").symlink_to(self.work / "missing")
+        cases = {
+            "absolute": (str(outside), outside),
+            "relative": ("../outside", outside),
+            "home": ("~/hooks", self.home / "hooks"),
+            "symlink": ("link", outside),
+            "below a symlink": ("link/new/hooks", outside / "new/hooks"),
+            "parent of a missing directory": ("new/../../outside", outside),
+            "sibling with the same prefix": (str(sibling), sibling),
+        }
+        for name, (value, target) in cases.items():
+            with self.subTest(name):
+                outside.mkdir()
+                self.git(repo, ["config", "core.hooksPath", value])
+                result = self.install(repo, root, gate="true")
+                self.assertEqual(result.returncode, 2, self.combined(result))
+                self.assertIn("outside this repository", result.stderr)
+                self.assertIn("--allow-outside-hooks-path", result.stderr)
+                self.assertIn("multiverse.cutoverRoot is set to", result.stderr)
+                self.assertFalse((target / "pre-push").exists())
+                self.assertEqual(list(outside.iterdir()), [])
+                self.assertFalse((repo / "new").exists())
+
+                result = self.install(repo, root, allow_outside=True)
+                self.assertEqual(result.returncode, 0, self.combined(result))
+                self.assertEqual((target / "pre-push").read_text(), HOOK.read_text())
+                shutil.rmtree(outside)
+                shutil.rmtree(repo / "new", ignore_errors=True)
+        self.git(repo, ["config", "core.hooksPath", "dangling"])
+        result = self.install(repo, root)
+        self.assertEqual(result.returncode, 2, self.combined(result))
+        self.assertFalse((self.work / "missing").exists())
+
+    def test_install_allow_outside_keeps_the_other_refusals(self):
+        """--allow-outside-hooks-path covers only a repository-local path: a
+        global one is still refused, and a different hook still needs
+        --force."""
+        repo, root = self.make_repo(cutover=False)
+        outside = self.work / "outside"
+        outside.mkdir()
+        global_config = self.work / "global.gitconfig"
+        global_config.write_text(f'[core]\n\thooksPath = "{outside}"\n')
+        result = self.install(
+            repo, root, extra={"GIT_CONFIG_GLOBAL": str(global_config)}, allow_outside=True,
+        )
+        self.assertEqual(result.returncode, 2, self.combined(result))
+        self.assertIn("outside this repository's own config", result.stderr)
+        self.assertEqual(list(outside.iterdir()), [])
+
+        self.git(repo, ["config", "core.hooksPath", str(outside)])
+        (outside / "pre-push").write_text("#!/bin/sh\nexit 0\n")
+        result = self.install(repo, root, allow_outside=True)
+        self.assertEqual(result.returncode, 1, self.combined(result))
+        self.assertIn("existing pre-push", result.stderr)
+        self.assertEqual((outside / "pre-push").read_text(), "#!/bin/sh\nexit 0\n")
+
+    def test_install_accepts_hooks_paths_of_the_same_repository(self):
+        """A linked worktree may use hooks in its own tree, in the main
+        worktree or in the common Git directory, and an absolute path may
+        reach the repository through a symlink."""
+        repo, root = self.make_repo(cutover=False)
+        lane = self.work / "lane"
+        self.git(repo, ["worktree", "add", "-q", str(lane)])
+        alias = self.work / "alias"
+        alias.symlink_to(repo)
+        for value, target in (
+            ("lane-hooks/new", lane / "lane-hooks/new"),
+            (str(repo / "main-hooks"), repo / "main-hooks"),
+            (str(repo / ".git/own-hooks"), repo / ".git/own-hooks"),
+            (str(alias / "alias-hooks"), repo / "alias-hooks"),
+        ):
+            with self.subTest(value):
+                self.git(repo, ["config", "core.hooksPath", value])
+                result = self.install(lane, root)
+                self.assertEqual(result.returncode, 0, self.combined(result))
+                self.assertTrue((target / "pre-push").is_file())
 
     def test_install_hooks_path_tracked_exits_2(self):
         """core.hooksPath pointing at a tracked directory exits 2 and does

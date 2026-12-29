@@ -5,6 +5,9 @@ set -eu
 
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 projects=$("$SCRIPT_DIR/plugin-action.sh" projects --names)
+# That call has already warned about a version mismatch (warn-version-drift.sh).
+MULTIVERSE_PLUGIN_VERSION_CHECKED=1
+export MULTIVERSE_PLUGIN_VERSION_CHECKED
 if [ -z "$projects" ]; then
     echo "reclaim-preview: no projects configured"
     exit 0
