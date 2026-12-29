@@ -523,6 +523,17 @@ jobs:
         for crate in nested:
             self.assertRegex((REPO / crate / "Cargo.toml").read_text(), r"(?m)^license = ")
 
+    def test_ci_has_no_private_names_job(self):
+        """CI has no deny list, so a private-names job there can only pass.
+        The checklist must not list one either."""
+        for path in workflow_files():
+            with self.subTest(workflow=path.name):
+                text = strip_yaml_comments(path.read_text())
+                self.assertNotIn("private-names", [job_id for job_id, _, _ in collect_jobs(text)])
+                self.assertNotIn("check-private-names.sh", text)
+        section = CHECKLIST.read_text().split("## 3. CI and release workflows", 1)[1]
+        self.assertNotIn("private-names", section.split("\n## 4.", 1)[0])
+
     def test_workflows_directory_has_yaml(self):
         self.assertTrue(WORKFLOWS.is_dir(), f"missing {WORKFLOWS}")
         self.assertGreater(len(workflow_files()), 0, "no workflow files found")
@@ -532,7 +543,7 @@ jobs:
         job = re.search(r"(?ms)^  deny:\n(.*?)(?=^  \S)", text).group(1)
         version = re.search(r'(?m)^ +DENY_VERSION: "([^"]+)"$', job).group(1)
         section = CHECKLIST.read_text().split("## 3. CI and release workflows", 1)[1]
-        deny = " ".join(section.split("`deny` (", 1)[1].split("`private-names`", 1)[0].split())
+        deny = " ".join(section.split("`deny` (", 1)[1].split("`secrets`", 1)[0].split())
         self.assertIn(f"exactly `cargo-deny {version}`; otherwise", deny)
         self.assertNotIn("cargo install", deny)
         for detail in (

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """check-private-names.sh exit-code regressions.
 
-Fails closed: a git grep error (e.g. an invalid ERE in the deny-list) must
-exit 2, never read as "no hits". Run with:
+Fails closed: a git grep error (e.g. an invalid ERE in the deny-list), or a
+configured deny-list that is missing or empty, must exit 2, never read as
+"no hits". Run with:
     python3 scripts/tests/test_private_names.py
 """
 
@@ -111,21 +112,27 @@ class CheckPrivateNamesTests(unittest.TestCase):
         result = self.run_check(self.deny_list(INVALID_ERE), clean)
         self.assertEqual(result.returncode, 2, result.stderr)
 
-    def test_missing_deny_list_skips(self):
-        """MV_PRIVATE_NAMES pointing at a nonexistent file skips the check."""
+    def test_missing_deny_list_refused(self):
+        """MV_PRIVATE_NAMES pointing at a nonexistent file exits 2."""
         result = self.run_check(self.work / "does-not-exist.txt")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("skipping", result.stderr)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("not found", result.stderr)
+        self.assertNotIn("skipping", result.stderr)
 
-    def test_empty_deny_list_skips(self):
-        """A deny-list with only comments/blank lines skips the check."""
-        result = self.run_check(self.deny_list("# nothing but comments", ""))
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("skipping", result.stderr)
+    def test_empty_deny_list_refused(self):
+        """A deny-list with no bytes, or only comments/blank lines, exits 2."""
+        empty = self.work / "empty.txt"
+        empty.write_text("")
+        for deny_list in (empty, self.deny_list("# nothing but comments", "")):
+            with self.subTest(deny_list=deny_list.name):
+                result = self.run_check(deny_list)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("has no entries", result.stderr)
+                self.assertNotIn("skipping", result.stderr)
 
     def test_unset_env_skips(self):
-        """With MV_PRIVATE_NAMES unset entirely, the check skips -- this is
-        CI's default (and every push without the var set locally)."""
+        """With MV_PRIVATE_NAMES unset entirely, the check skips -- the
+        case for a contributor who has no list."""
         result = subprocess.run(
             ["sh", str(SCRIPT)],
             cwd=self.repo,

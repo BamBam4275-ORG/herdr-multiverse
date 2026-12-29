@@ -78,11 +78,13 @@ on them.
   The direct-push hook does not infer a private-names list or run the old
   hook's `MV_REQUIRE_GATE` receipt checks automatically.
 - **Existing name checks**: `scripts/check-private-names.sh` accepts an
-  external `MV_PRIVATE_NAMES` list and skips with a notice when it is
-  unavailable. CI's `private-names` job supplies no list. The signed local
-  gate (`scripts/ci/gate.sh`) requires a non-empty list, falling back to
-  the operator's configured default. It is separate from the optional
-  direct-push gate command.
+  external `MV_PRIVATE_NAMES` list. When the variable is set but the file is
+  missing or has no entries, it exits 2, and `scripts/hooks/pre-push`
+  refuses the push. It skips with a notice only when the variable is unset.
+  CI has no private-names job, because it has no copy of the list. The
+  signed local gate (`scripts/ci/gate.sh`) refuses in all three cases,
+  after falling back to the operator's configured default. It is separate
+  from the optional direct-push gate command.
 
 ## 3. CI and release workflows
 
@@ -118,8 +120,7 @@ tags.
   directory to PATH through `$GITHUB_PATH`, then `cargo deny check`.
   Update `DENY_VERSION` and `DENY_LINUX_X64_SHA256` together when bumping
   the version in `ci.yml`),
-  `private-names` (`scripts/check-private-names.sh`, a no-op gate in CI
-  per section 2), and `secrets` (gitleaks release pinned in
+  and `secrets` (gitleaks release pinned in
   `scripts/release/gitleaks-version.sh`, verified against both the pinned
   SHA-256 and the release's own checksums file, then
   `gitleaks git --redact --config .gitleaks.toml`) all run on
@@ -394,10 +395,9 @@ GitHub repository settings, set by hand, outside of version control.
   require review from `CODEOWNERS`) before or at first publish, rather
   than leaving it as an open gap discovered later — it was still unset as
   of the state recorded in section 6.
-- Run the private-names check in CI with a deny list actually populated,
-  rather than relying on an operator's local list; as configured today,
-  CI's `private-names` job always passes regardless of what the tree
-  contains. Configure the external private-names command through
+- Don't add a CI job for a check whose input CI cannot have. The former
+  private-names job had no deny list, so it passed whatever the tree
+  contained. Configure the external private-names command through
   `multiverse.prePushGate` for direct pushes (section 2).
 - Document the two publication steps up front: push `main`, then create
   and push the annotated release tag. The hook checks both pushes.
