@@ -866,7 +866,7 @@ fn state_words(state: &str, void: bool) -> &'static str {
         "open" => "waiting for you",
         "void" => "waiting for you: the answer on the local page does not count",
         "waiting" => "answered on the local page, the hub has not passed it on yet",
-        "sent" if void => "answered on the local page, passed on, but the card changed after it",
+        "sent" if void => "answered on the local page, passed on, but it does not count any more",
         "sent" => "answered on the local page, passed on",
         _ => "answered, recorded by the project",
     }
@@ -1119,8 +1119,15 @@ impl Cards {
 }
 
 /// `option` was shown exactly as it is stored, or there was no button for it.
+/// `state` is what the card says until the page lists it again.
 fn recorded_json(option: &str, hub_told: bool, already: bool) -> String {
-    serde_json::json!({ "already": already, "hub_told": hub_told, "option": option }).to_string()
+    serde_json::json!({
+        "already": already,
+        "hub_told": hub_told,
+        "option": option,
+        "state": state_words("waiting", false),
+    })
+    .to_string()
 }
 
 fn why_not(error: &BacklogError) -> Refusal {
@@ -2197,6 +2204,9 @@ mod tests {
         for part in [
             "\"Already recorded\" : \"Recorded\"}: ${done.option}. ${hub}`",
             "\"The hub will repeat it to you.\"",
+            // The facts below it say so too.
+            "${done.option}. ${hub}`, done.state);",
+            "setText(item.state, state);\n    showIf(item.facts, true);",
             // It stands there long enough to be seen.
             "const KEEP_MS = 30000;",
             "item.seen > KEEP_MS",
@@ -2377,7 +2387,7 @@ mod tests {
             (
                 "sent",
                 true,
-                "answered on the local page, passed on, but the card changed after it",
+                "answered on the local page, passed on, but it does not count any more",
             ),
             ("recorded", false, "answered, recorded by the project"),
         ] {
@@ -2482,7 +2492,12 @@ mod tests {
     }
 
     fn recorded(option: &str, already: bool, hub_told: bool) -> serde_json::Value {
-        serde_json::json!({ "already": already, "hub_told": hub_told, "option": option })
+        serde_json::json!({
+            "already": already,
+            "hub_told": hub_told,
+            "option": option,
+            "state": "answered on the local page, the hub has not passed it on yet",
+        })
     }
 
     #[test]

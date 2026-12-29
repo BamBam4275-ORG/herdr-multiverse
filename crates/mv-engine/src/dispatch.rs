@@ -2198,7 +2198,7 @@ pub fn recent_reviewer_dispatch_count(
 /// Backlog items in `project_root` that were answered but nobody closed yet —
 /// Python's `dispatch._unclosed_answered_items` (`dispatch.py:394-407`):
 /// `state == "asked"` with at least one annotation recorded `by == "human"`,
-/// or an answer from the local page.
+/// or an answer from the local page, since the card was last reopened.
 /// An item merely `asked`, with no answer yet, is excluded on
 /// purpose (matching Python's own docstring) — it is waiting on the human's
 /// own response time, not the project's, and blocking dispatch on it would

@@ -21,7 +21,7 @@ and limits.
 | `multiverse board [--all]` | BLOCKED / IN PROGRESS / BACKLOG cards plus the seat, mail and Nexus status cards. On a tty, clears the screen before drawing and derives `--limit auto` height from the live window rows on every run | Any time you want to see the state of the fleet |
 | `herdr plugin action invoke multiverse-dashboard --plugin multiverse` | Focus the board pane if it is already open; otherwise print the board once and leave a shell prompt | You want a board pane you can refresh by running the command again |
 | `multiverse pickers [--json] [--focus N\|PANE]` | Panes that currently show an open picker (Herdr `blocked`, or a visible AskUserQuestion / menu footer, including `done`+menu). `--focus` runs `herdr agent focus` only — it never types into the target | You want to jump to an in-pane menu without hunting |
-| `multiverse pickers --decisions [--json]` | Every project's `asked` cards, oldest first: `open`, `recorded` (the project wrote the answer down itself), `waiting` (answered on the local page, not yet passed on by the hub; says when the hub is down), `sent`, or `void` (answered on the local page, but the card changed after that or the record is damaged, so the answer does not count) | You want to see every question waiting on you, or whether an answer has gone out |
+| `multiverse pickers --decisions [--json]` | Every project's `asked` cards, oldest first: `open`, `recorded` (the project wrote the answer down itself), `waiting` (answered on the local page, not yet passed on by the hub; says when the hub is down), `sent`, or `void` (answered on the local page, but the card changed after that, the record is damaged, or its option holds a phrase that marks the hub's own messages, so the answer does not count) | You want to see every question waiting on you, or whether an answer has gone out |
 | `multiverse pickers --pass-on <card>` | Sends the answer from the local page that waits on this card to its project, once, and prints what it sent. Works only in the hub's own claimed session; see [passing on an answer](#passing-on-an-answer-from-the-local-page) | You are the hub, and a card is `waiting` |
 | `multiverse web [--no-open]` | Opens a small page in your browser with the same cards as `pickers --decisions`: question, why, options, age, state, and whether the hub is running. One click answers an [ordinary question](configuration.md#answering-an-ordinary-question); all others are answered in the hub pane. Runs until Ctrl-C, or 15 minutes without use; see [its limits](configuration.md#the-local-decisions-page-multiverse-web) | You want to read the questions waiting on you in a browser, or answer the ordinary ones |
 | `herdr plugin action invoke multiverse-pickers --plugin multiverse` | Focus the pickers pane if it is already open; otherwise list open pickers and decisions once, offer a prompt on a tty (`N` focuses a picker), and leave a shell | You want both lists in a Herdr pane |
@@ -144,10 +144,11 @@ ANSWERED ON THE LOCAL PAGE <answered_at> <card>: option <number>, "<option>"
 ```
 
 `<option>` is the option's own text as it was when somebody clicked it, so the
-line alone tells the project what was chosen. Nobody copies it into a shell: it
-can hold quotes, `$(...)` or anything else, and the command takes it from the
-card itself. `multiverse pickers --decisions --json` shows the same line as
-`pass_on`.
+line alone tells the project what was chosen. Everything after
+`option <number>,` is the text of a button, never the human's own words. Nobody
+copies it into a shell: it can hold quotes, `$(...)` or anything else, and the
+command takes it from the card itself. `multiverse pickers --decisions --json`
+shows the same line as `pass_on`.
 
 The command sends nothing when:
 
@@ -155,8 +156,9 @@ The command sends nothing when:
   claim.
 - the card has no answer from the local page, or it was already passed on.
 - the answer does not count (`void`): the card's question, why, options or
-  recommendation changed after the click, or the record of the click is
-  damaged. Answer such a question in the hub pane.
+  recommendation changed after the click, the record of the click is damaged,
+  or the option holds a phrase that marks the hub's own messages. Answer such a
+  question in the hub pane.
 - the card is the hub's own. The hub acts on it and closes it.
 - the line looks like it holds a secret, which would be
   [redacted](configuration.md#redaction) on the way.

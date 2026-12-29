@@ -363,13 +363,16 @@ function tell(item, text) {
   });
 }
 
-// The answer is recorded: its note stands in place of the buttons.
-function finish(item, text) {
+// The answer is recorded: its note stands in place of the buttons, and the
+// facts say so in the words the list will use.
+function finish(item, text, state) {
   item.done = true;
   if (item.options.contains(document.activeElement)) item.heading.focus({ preventScroll: true });
   keepPlace(() => {
     showIf(item.options, false);
     write(item, text);
+    setText(item.state, state);
+    showIf(item.facts, true);
   });
 }
 
@@ -391,7 +394,7 @@ async function choose(item, option) {
       const done = await reply.json();
       const hub = done.hub_told ? "The hub will repeat it to you."
         : "The hub could not be told. The next start of “multiverse web” tries that again.";
-      finish(item, `${done.already ? "Already recorded" : "Recorded"}: ${done.option}. ${hub}`);
+      finish(item, `${done.already ? "Already recorded" : "Recorded"}: ${done.option}. ${hub}`, done.state);
     } else {
       tell(item, (await reply.text()).trim());
     }

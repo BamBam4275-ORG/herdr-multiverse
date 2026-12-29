@@ -436,7 +436,12 @@ fn a_click_is_recorded_as_given_on_the_page_and_the_hub_is_told() {
         let reply: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(
             reply,
-            json!({ "already": already, "hub_told": true, "option": "<b>the tests</b>" })
+            json!({
+                "already": already,
+                "hub_told": true,
+                "option": "<b>the tests</b>",
+                "state": "answered on the local page, the hub has not passed it on yet",
+            })
         );
     }
 

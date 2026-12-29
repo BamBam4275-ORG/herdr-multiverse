@@ -3463,7 +3463,9 @@ checks it for the list and again when you click:
   its options without that flag removes the mark, and older cards have none.
 - Its question, its why and its options hold none of
   [the words below](#words-that-keep-a-question-off-the-page), and no letters or
-  hidden characters that this check cannot read.
+  hidden characters that this check cannot read. They also hold neither of the
+  phrases that mark the hub's own messages, `HUMAN (verbatim, via hub)` and
+  `ANSWERED ON THE LOCAL PAGE`, however these are spaced or punctuated.
 - It has 2 to 20 options, and all of its text can be shown in full. The options
   must also need no cleaning or redaction.
 - It was never answered before.
