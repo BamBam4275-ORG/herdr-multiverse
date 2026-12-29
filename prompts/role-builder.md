@@ -97,6 +97,16 @@ So before you report done, file it: `multiverse backlog add "<title>" --why
 durable record; the result is the audit trail pointing at it. `--role` is
 settable on `backlog add` if you know who the finding belongs to.
 
+Look before you file: run `multiverse backlog list` first. If an open card
+already has the same root cause, or the finding is a follow-up of the card
+your lane is on, add a note to that card instead of filing a new one:
+`multiverse backlog annotate <card-id> --note "<what, where, what it costs>"`.
+Otherwise file one card per root cause, not one per symptom. Write "not
+reproduced" in the note or card when you only read it and did not see it
+happen. A severe or urgent finding still gets its own card. A note added while
+a lane is on the card keeps that card open after the merge, so note only what
+is still unfixed there, never progress.
+
 This is not licence to widen your own scope — you are filing the finding, not
 fixing it, and the boundary above still holds. Nor is it an invitation to
 card everything you noticed in passing: a card that restates a preference

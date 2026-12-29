@@ -126,7 +126,8 @@
 //!   branch has independently landed is closed with that commit as evidence
 //!   only when the dispatch covered the whole card (`--covers-card` or the
 //!   `covers-card` brief marker). Otherwise the card is annotated with the
-//!   merge commit and left open.
+//!   merge commit and left open, as is a covered card that gained a note
+//!   after the lane was linked.
 //! - `closed: ...` / `possibly answered by ...` —
 //!   [`mv_state::activity::find_unlinked_replies`] (`cli.py:12900-12936`):
 //!   an open ask this project holds that a later, unlinked ordinary

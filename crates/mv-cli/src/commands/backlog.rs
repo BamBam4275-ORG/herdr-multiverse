@@ -346,14 +346,74 @@ fn add(args: &ArgMatches) -> Result<(), Failure> {
         .map(String::as_str)
         .unwrap_or("");
     let due = args.get_one::<String>("due").map(String::as_str);
-    let source = args.get_one::<String>("source").map(String::as_str);
+    let source = add_source(
+        args.get_one::<String>("source").cloned(),
+        std::env::var("MULTIVERSE_TASK_ID").ok(),
+    );
     let role = args.get_one::<String>("role").map(String::as_str);
     let priority = default_priority(args);
     let (by, root) = current_project(args)?;
-    let item =
-        backlog::add(&root, title, &by, why, due, source, role, &priority, None).map_err(fail)?;
+    let item = backlog::add(
+        &root,
+        title,
+        &by,
+        why,
+        due,
+        source.as_deref(),
+        role,
+        &priority,
+        None,
+    )
+    .map_err(fail)?;
     println!("added {} to {}.", item.item, by);
+    // The card is recorded; nothing from here on may fail the command. An
+    // unreadable log reads as empty and prints no hint. Stderr keeps stdout
+    // the one line callers already parse.
+    eprint!("{}", add_hint(&backlog::read_items(&root, true), &item));
     Ok(())
+}
+
+/// The `source` a new card records: `--source` as given, else the
+/// dispatched task filing it. A task id that is not a valid source is
+/// dropped rather than failing an add the caller did nothing wrong in.
+fn add_source(explicit: Option<String>, task_id: Option<String>) -> Option<String> {
+    explicit.or_else(|| {
+        task_id
+            .map(|id| id.trim().to_owned())
+            .filter(|id| backlog::is_valid_source(id))
+    })
+}
+
+/// What `add` prints after its result: the open count and, when any title
+/// looks alike, where the finding could go instead. Empty when `open` does
+/// not hold the new card, which means the log could not be read back.
+fn add_hint(open: &[BacklogItem], added: &BacklogItem) -> String {
+    if !open.iter().any(|item| item.item == added.item) {
+        return String::new();
+    }
+    let mut text = format!(
+        "{} open card{} in this project.\n",
+        open.len(),
+        if open.len() == 1 { "" } else { "s" }
+    );
+    let similar = backlog::similar_open_items(open, added);
+    if similar.is_empty() {
+        return text;
+    }
+    text.push_str(&format!(
+        "similar open cards (a hint only; {} was added). If one has the same root cause, \
+         put the finding there and report {} as its duplicate:\n",
+        added.item, added.item
+    ));
+    for item in similar {
+        let line = format!("  {} {} {}", item.item, item.priority, item.title);
+        text.push_str(&fit_backlog_list_line(&line, BACKLOG_LIST_WIDTH));
+        text.push_str(&format!(
+            "\n    multiverse backlog annotate {} --note \"<finding>\"\n",
+            item.item
+        ));
+    }
+    text
 }
 
 /// `cli.py::cmd_backlog`'s own fallback for `shutil.get_terminal_size
@@ -877,6 +937,36 @@ mod tests {
         let done = backlog::done(&root, &item.item, "Verified in fixture", None).unwrap();
         assert_eq!(done.state, "done");
         assert_eq!(done.evidence, "Verified in fixture");
+    }
+
+    #[test]
+    fn add_source_prefers_the_flag_and_drops_an_unusable_task_id() {
+        let lane = "20261229-builder-aaaaaa";
+        let source = |explicit: Option<&str>, task: Option<&str>| {
+            add_source(explicit.map(str::to_owned), task.map(str::to_owned))
+        };
+        assert_eq!(source(None, Some(lane)).as_deref(), Some(lane));
+        assert_eq!(
+            source(Some("proj#6000"), Some(lane)).as_deref(),
+            Some("proj#6000")
+        );
+        // An unusable `--source` is the caller's own mistake to hear about.
+        assert_eq!(source(Some(""), Some(lane)).as_deref(), Some(""));
+        for unusable in [None, Some(""), Some("  "), Some("not a task id")] {
+            assert_eq!(source(None, unusable), None, "{unusable:?}");
+        }
+    }
+
+    #[test]
+    fn add_hint_is_silent_when_the_new_card_cannot_be_read_back() {
+        let root = temp_dir("hint-unreadable");
+        let added =
+            backlog::add(&root, "one", "sandbox", "", None, None, None, "P2", None).unwrap();
+        assert_eq!(add_hint(&[], &added), "");
+        assert_eq!(
+            add_hint(&backlog::read_items(&root, true), &added),
+            "1 open card in this project.\n"
+        );
     }
 
     #[test]
