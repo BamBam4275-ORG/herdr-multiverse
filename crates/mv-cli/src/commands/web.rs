@@ -54,8 +54,8 @@ use mv_state::backlog::{self, BacklogError, BacklogItem};
 use super::board_data::herdr_binary;
 use super::heavy::SignalFlags;
 use super::pickers::{
-    agent_caller, chosen_option, collect_decisions, fetch_live_agents, hub_state, leave_for_hub,
-    repair_notices, DecisionRow, HubState,
+    agent_caller, collect_decisions, fetch_live_agents, hub_state, leave_for_hub, repair_notices,
+    DecisionRow, HubState,
 };
 use crate::exit::Failure;
 
@@ -860,10 +860,13 @@ fn clip(mut text: String, most: usize, cut: &mut bool) -> String {
     text
 }
 
-fn state_words(state: &str) -> &'static str {
+/// `void` says that the answer from the local page does not count.
+fn state_words(state: &str, void: bool) -> &'static str {
     match state {
         "open" => "waiting for you",
+        "void" => "waiting for you: the answer on the local page does not count",
         "waiting" => "answered on the local page, the hub has not passed it on yet",
+        "sent" if void => "answered on the local page, passed on, but the card changed after it",
         "sent" => "answered on the local page, passed on",
         _ => "answered, recorded by the project",
     }
@@ -878,20 +881,21 @@ fn hub_words(hub: HubState) -> &'static str {
     }
 }
 
-/// Why `card` cannot be answered on the page, in one sentence and what to do
-/// instead; `None` when it can. What is stored has to be ordinary
-/// ([`backlog::not_for_page`]), and so has what is shown: a hidden character
-/// can split a word that the page then shows whole.
-fn refused(card: &BacklogItem, homes: &[String]) -> Option<String> {
-    let texts = || [&card.title, &card.why].into_iter().chain(&card.options);
+/// Why the question of `row` cannot be answered on the page, in one sentence
+/// and what to do instead; `None` when it can. What is stored has to be
+/// ordinary ([`backlog::not_for_page`]) and shown as it is.
+fn refused(row: &DecisionRow, homes: &[String]) -> Option<String> {
+    let card = &row.card;
     let fits = |text: &str, most| clean(text, homes).chars().count() <= most;
-    let why = if backlog::answered(card).is_some() {
+    let why = if let Some(void) = row.void() {
+        format!(
+            "has an answer that does not count, because {}",
+            void.as_str()
+        )
+    } else if card.annotations.iter().any(backlog::is_answer) {
         "was asked again after an earlier answer".to_owned()
     } else if let Some(reason) = backlog::not_for_page(card) {
         reason.to_string()
-    } else if let Some(word) = texts().find_map(|text| backlog::sensitive_word(&clean(text, homes)))
-    {
-        backlog::NotForPage::Word(word).to_string()
     } else if card
         .options
         .iter()
@@ -911,15 +915,16 @@ fn refused(card: &BacklogItem, homes: &[String]) -> Option<String> {
     ))
 }
 
-/// The recorded answer as the page shows it: an option by its text, where the
-/// page recorded its number.
+/// The recorded answer as the page shows it: for one given here the option's
+/// text from the answer's own record, or nothing if that does not say it.
 fn answer_text(row: &DecisionRow, homes: &[String], cut: &mut bool) -> Option<String> {
     let answer = row.answer()?;
-    let option = (answer.by == backlog::LOCAL_PAGE)
-        .then(|| chosen_option(&row.card, answer))
-        .flatten();
-    let text = clean(option.unwrap_or(&answer.note), homes);
-    Some(clip(text, MAX_FIELD, cut))
+    let text = if answer.by == backlog::LOCAL_PAGE {
+        &row.choice()?.option
+    } else {
+        &answer.note
+    };
+    Some(clip(clean(text, homes), MAX_FIELD, cut))
 }
 
 /// `ticket` makes the buttons of a card that may be answered.
@@ -946,7 +951,7 @@ fn card_json(
     let answer = answer_text(row, homes, &mut cut);
     serde_json::json!({
         "answer": answer,
-        "answered": row.answer().is_some(),
+        "answered": !row.needs_answer(),
         "asked_at": asked_at,
         "id": id,
         "options": options,
@@ -955,7 +960,7 @@ fn card_json(
         "recommended": card.recommendation,
         "refused": refused,
         "shortened": cut,
-        "state": state_words(row.state()),
+        "state": state_words(row.state(), row.void().is_some()),
         "ticket": ticket,
         "why": why,
     })
@@ -967,8 +972,8 @@ const ANSWERS: &str = "Choose an option to answer an ordinary question. This wor
     approves a delete, spending, credentials, production or a release.";
 
 /// The list, and the cards that may be answered from it by their tickets.
-/// `rows` come in the terminal list's order, unanswered first, so those are
-/// the ones that stay when there are too many.
+/// `rows` come in the terminal list's order, those that need an answer first,
+/// so those are the ones that stay when there are too many.
 fn report(
     mut rows: Vec<DecisionRow>,
     unreadable: &[String],
@@ -981,10 +986,10 @@ fn report(
     let mut offers = HashMap::new();
     let mut cards = Vec::new();
     for row in rows {
-        let is_open = row.state() == "open";
-        let refused = is_open.then(|| refused(&row.card, homes)).flatten();
+        let asks = row.needs_answer();
+        let refused = asks.then(|| refused(&row, homes)).flatten();
         // Without random numbers there is no button.
-        let ticket = (is_open && refused.is_none() && answers.is_ok())
+        let ticket = (asks && refused.is_none() && answers.is_ok())
             .then(|| random_hex().ok())
             .flatten();
         cards.push(card_json(&row, homes, refused, ticket.as_deref()));
@@ -1418,7 +1423,7 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::pickers::tests::decision;
+    use crate::commands::pickers::tests::{answer_on_page, decision};
     use std::cell::RefCell;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::AtomicBool;
@@ -2355,13 +2360,28 @@ mod tests {
 
     #[test]
     fn a_state_is_said_in_plain_words() {
-        assert_eq!(state_words("open"), "waiting for you");
-        assert_eq!(
-            state_words("waiting"),
-            "answered on the local page, the hub has not passed it on yet"
-        );
-        assert_eq!(state_words("sent"), "answered on the local page, passed on");
-        assert_eq!(state_words("recorded"), "answered, recorded by the project");
+        for (state, void, words) in [
+            ("open", false, "waiting for you"),
+            (
+                "void",
+                true,
+                "waiting for you: the answer on the local page does not count",
+            ),
+            (
+                "waiting",
+                false,
+                "answered on the local page, the hub has not passed it on yet",
+            ),
+            ("sent", false, "answered on the local page, passed on"),
+            (
+                "sent",
+                true,
+                "answered on the local page, passed on, but the card changed after it",
+            ),
+            ("recorded", false, "answered, recorded by the project"),
+        ] {
+            assert_eq!(state_words(state, void), words);
+        }
     }
 
     // What the page may answer.
@@ -2490,7 +2510,66 @@ mod tests {
         for gone in ["ticket", "refused"] {
             assert_eq!(shown[gone], serde_json::Value::Null);
         }
-        assert_eq!(shown["state"], state_words("waiting"));
+        assert_eq!(shown["state"], state_words("waiting", false));
+    }
+
+    #[test]
+    fn a_card_that_changed_after_the_click_shows_what_was_clicked_and_needs_an_answer() {
+        for reopened in [false, true] {
+            let place = Place::new();
+            let card = place.ask();
+            place.click(&place.ticket(), 2).unwrap();
+            let log = mv_state::log::ProjectLog::new(&place.root);
+            let write = |event: &str, fields: &[(&str, &str)]| {
+                let mut all = vec![("item", card.item.as_str())];
+                all.extend(fields);
+                log.append_versioned(&card.created_at, event, &all).unwrap();
+            };
+            if reopened {
+                write("annotation", &[("note", "\"reopened\""), ("by", "sandbox")]);
+            }
+            write(
+                "backlog",
+                &[
+                    ("options", r#"["the parser", "the docs"]"#),
+                    ("recommendation", "2"),
+                    ("ordinary", "true"),
+                ],
+            );
+            let shown = &place.cards()[0];
+            assert_eq!(shown["options"][1], "the docs");
+            assert_eq!(shown["answered"], false);
+            assert!(shown["ticket"].is_null());
+            let refused = shown["refused"].as_str().unwrap();
+            assert!(refused.ends_with("Answer it in the hub pane."), "{refused}");
+            if reopened {
+                // A new question, which had an answer before.
+                assert_eq!(shown["answer"], serde_json::Value::Null);
+                assert_eq!(shown["state"], state_words("open", false));
+                assert!(refused.contains("after an earlier answer"), "{refused}");
+            } else {
+                assert_eq!(shown["answer"], "the tests");
+                assert_eq!(shown["state"], state_words("void", true));
+                assert!(refused.contains("the card changed after it"), "{refused}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_answer_without_a_record_of_the_choice_shows_none() {
+        let mut row = decision();
+        answer_on_page(&mut row.card, 2);
+        let before = shown(std::slice::from_ref(&row));
+        assert_eq!(before["cards"][0]["answer"], "the tests");
+        row.card.annotations[0].choice = None;
+        let list = shown(&[row]);
+        let card = &list["cards"][0];
+        assert_eq!(card["answer"], serde_json::Value::Null);
+        let refused = card["refused"].as_str().unwrap();
+        assert!(
+            refused.contains("does not say what was chosen"),
+            "{refused}"
+        );
     }
 
     #[test]
@@ -2696,13 +2775,13 @@ mod tests {
         let changes: [(Change, &str); 13] = [
             (
                 |card| {
-                    let note = |by: &str, note: &str| backlog::Annotation {
-                        note: note.into(),
-                        by: by.into(),
+                    answer_on_page(card, 1);
+                    card.annotations.push(backlog::Annotation {
+                        note: backlog::REOPENED_NOTE.into(),
+                        by: "sandbox".into(),
                         when: card.updated_at.clone(),
-                    };
-                    let answer = note(backlog::LOCAL_PAGE, "1");
-                    card.annotations = vec![answer, note("sandbox", backlog::REOPENED_NOTE)];
+                        choice: None,
+                    });
                 },
                 "after an earlier answer",
             ),
@@ -2718,14 +2797,15 @@ mod tests {
                 |card| card.options[1] = "use the password".into(),
                 "\u{201c}password\u{201d}",
             ),
-            // Shown whole, and only shown whole: a hidden character in it.
+            // The page would show the first one whole, the second one is
+            // Cyrillic in one letter.
             (
                 |card| card.title = "Del\u{200b}ete it?".into(),
-                "\u{201c}delete\u{201d}",
+                "letters or hidden characters",
             ),
             (
-                |card| card.options[0] = "a\u{200b}b".into(),
-                "exactly as it is",
+                |card| card.options[0] = "d\u{435}lete it".into(),
+                "letters or hidden characters",
             ),
             (|card| card.options[0] = "a\tb".into(), "exactly as it is"),
             (
@@ -2771,7 +2851,7 @@ mod tests {
         backlog::reopen(&place.root, &card.item, "sandbox", None).unwrap();
         backlog::mark_asked(&place.root, &card.item, &card.options, 2, None).unwrap();
         let shown = &place.cards()[0];
-        assert_eq!(shown["state"], state_words("open"));
+        assert_eq!(shown["state"], state_words("open", false));
         assert!(shown["ticket"].is_null());
         let why = shown["refused"].as_str().unwrap();
         assert!(why.contains("after an earlier answer"), "{why}");

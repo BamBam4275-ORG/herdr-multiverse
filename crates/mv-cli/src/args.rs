@@ -413,8 +413,8 @@ pub fn command() -> Command {
             .arg(json()).arg(read_only()))
         .subcommand(
             Command::new("pickers")
-                .about("List panes with an open picker, or the open decisions; focus a pane")
-                .after_help("Read-only. Lists Herdr-blocked panes and panes whose visible tail is an AskUserQuestion / menu footer, including done+menu. --focus N (1-based) or --focus PANE runs herdr agent focus only — it never sends keystrokes, never dismisses the picker, and never calls agent prompt. --watch is not implemented yet.\n\n--decisions lists every project's asked backlog cards, oldest first, instead of panes: open, waiting (answered on the local page, and the hub has not passed the answer on), sent, or recorded (the project recorded an answer itself). It only lists them; `web` takes answers to ordinary questions, and the hub's pane takes all.")
+                .about("List panes with an open picker, or the open decisions; focus a pane or pass an answer on")
+                .after_help("Read-only, except --pass-on. Lists Herdr-blocked panes and panes whose visible tail is an AskUserQuestion / menu footer, including done+menu. --focus N (1-based) or --focus PANE runs herdr agent focus only — it never sends keystrokes, never dismisses the picker, and never calls agent prompt. --watch is not implemented yet.\n\n--decisions lists every project's asked backlog cards, oldest first, instead of panes: open, waiting (answered on the local page, and the hub has not passed the answer on), sent, recorded (the project recorded an answer itself), or void (the card changed after the answer from the local page, or its record is damaged; answer in the hub's pane). It only lists them; `web` takes answers to ordinary questions, and the hub's pane takes all.\n\n--pass-on CARD sends the answer that waits on CARD to the card's project, once, and prints what it sent. Only the hub's own claimed session may run it.")
                 .arg(json())
                 .arg(
                     value(
@@ -427,6 +427,14 @@ pub fn command() -> Command {
                 .arg(
                     flag("decisions", "List open decision cards instead of pickers")
                         .conflicts_with("focus"),
+                )
+                .arg(
+                    value(
+                        "pass-on",
+                        "CARD",
+                        "Send the local page's answer on this card to its project; hub session only",
+                    )
+                    .conflicts_with_all(["focus", "decisions", "json"]),
                 ),
         )
         .subcommand(

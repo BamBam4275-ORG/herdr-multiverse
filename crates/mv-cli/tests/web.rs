@@ -328,18 +328,19 @@ fn the_page_shows_every_projects_cards_and_changes_nothing_by_itself() {
     assert_eq!(web.send_raw("POST /cards", &session, "").0, "403");
     assert_eq!(web.send("POST /session", "", &web.code).0, "403");
     let (body, mut report) = web.cards(&token);
-    // One random button key for each card that can be answered.
+    // One random button key for each card that can be answered: not the one
+    // with control characters in its question.
     let tickets: Vec<Value> = report["cards"]
         .as_array_mut()
         .unwrap()
         .iter_mut()
         .map(|card| card["ticket"].take())
         .collect();
-    for ticket in &tickets[..2] {
-        assert_eq!(ticket.as_str().unwrap().len(), 64);
-    }
-    assert_ne!(tickets[0], tickets[1]);
-    assert_eq!(tickets[2], Value::Null);
+    assert_eq!(tickets[0].as_str().unwrap().len(), 64);
+    assert_eq!(tickets[1..], [Value::Null, Value::Null]);
+    let refused = report["cards"][1]["refused"].take();
+    let why = refused.as_str().unwrap();
+    assert!(why.contains("letters or hidden characters"), "{why}");
     let answers = report["answers"].take();
     assert!(answers.as_str().unwrap().contains("8 hours"), "{answers}");
     let card = |card: &BacklogItem, project: &str, question: &str, why: &str, state: &str| {
@@ -444,6 +445,8 @@ fn a_click_is_recorded_as_given_on_the_page_and_the_hub_is_told() {
     assert_eq!(card.annotations.len(), 1, "{card:?}");
     assert_eq!(card.annotations[0].note, "2");
     assert_eq!(card.annotations[0].by, backlog::LOCAL_PAGE);
+    let choice = card.annotations[0].choice.as_ref().unwrap();
+    assert_eq!((choice.number, &*choice.option), (2, "<b>the tests</b>"));
     let shown = &web.cards(&token).1["cards"][0];
     assert_eq!(shown["answer"], "<b>the tests</b>");
     assert_eq!(
@@ -456,11 +459,8 @@ fn a_click_is_recorded_as_given_on_the_page_and_the_hub_is_told() {
     let told = inbox(&hub, HUB_PROJECT_NAME);
     assert_eq!(told.len(), 1, "{told:?}");
     assert!(!told[0].nexus_verified && !told[0].ask);
-    let form = format!(
-        "`ANSWERED ON THE LOCAL PAGE {} {}: option <number>, \"<option>\"`",
-        card.annotations[0].when, card.item
-    );
-    assert!(told[0].body.contains(&form), "{}", told[0].body);
+    let command = format!("`multiverse pickers --pass-on {}`", card.item);
+    assert!(told[0].body.contains(&command), "{}", told[0].body);
     assert!(!told[0].body.contains("the tests"), "{}", told[0].body);
     // The project is sent nothing: that is the hub's to do.
     assert!(inbox(&sandbox.project, "sandbox").is_empty());

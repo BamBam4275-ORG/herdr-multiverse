@@ -15,8 +15,10 @@
 //! lists them. What it knows about answers is here for [`super::web`] too,
 //! the one place that takes them: an answer given there waits on the card,
 //! with an unverified pointer to it in the hub's own inbox, until the hub's
-//! claimed session (`mv_state::nexus_claim`) passes it on. The card stays
-//! `asked` until its Nexus closes it.
+//! claimed session (`mv_state::nexus_claim`) passes it on with
+//! `--pass-on CARD`. That sends the line itself, so that no option's text
+//! ever goes through a shell. The card stays `asked` until its Nexus closes
+//! it.
 //!
 //! [`agent_caller`] stops accidents: an agent that starts the page without
 //! thinking. It is not a security boundary. Any program running as this user
@@ -32,8 +34,9 @@ use mv_config::load::{Config, Project};
 use mv_engine::mv_herdr::listing::{parse_herdr_listing, HerdrListing, NeedsCwd};
 use mv_engine::runner::pane_has_open_menu;
 use mv_state::activity::{self, ProjectLog, SendOutcome, HUB_PROJECT_NAME};
-use mv_state::backlog::{self, Annotation, BacklogItem};
+use mv_state::backlog::{self, Annotation, BacklogItem, Choice, VoidAnswer};
 
+use super::activity::HubSession;
 use super::board_data::herdr_binary;
 use super::sweep::parse_orchestrator_picker;
 use super::{project_for_path, run_herdr};
@@ -306,13 +309,30 @@ impl DecisionRow {
         current_answer(&self.card)
     }
 
+    /// What the answer from the local page chose, by its own record.
+    pub(crate) fn choice(&self) -> Option<&Choice> {
+        page_answer(&self.card)?.choice.as_ref()
+    }
+
+    /// Why the answer from the local page does not count, if it does not.
+    pub(crate) fn void(&self) -> Option<VoidAnswer> {
+        backlog::page_choice(&self.card, page_answer(&self.card)?).err()
+    }
+
     pub(crate) fn state(&self) -> &'static str {
         match self.answer() {
             None => "open",
             Some(answer) if answer.by != backlog::LOCAL_PAGE => "recorded",
             Some(_) if self.sent => "sent",
+            Some(_) if self.void().is_some() => "void",
             Some(_) => "waiting",
         }
+    }
+
+    /// Whether the question still needs a person: nobody answered it, or the
+    /// answer does not count.
+    pub(crate) fn needs_answer(&self) -> bool {
+        matches!(self.state(), "open" | "void")
     }
 
     /// The line the hub still has to send to this card's project. The hub
@@ -395,27 +415,22 @@ fn hub_relays(project: &Project, root: &Path) -> Vec<String> {
         .collect()
 }
 
-/// The option that `answer`, given on the local page, stands for: the page
-/// records its number.
-pub(crate) fn chosen_option<'a>(card: &'a BacklogItem, answer: &Annotation) -> Option<&'a str> {
-    let index = answer.note.parse::<usize>().ok()?.checked_sub(1)?;
-    card.options.get(index).map(String::as_str)
-}
-
-/// The line `docs/cheat-sheet.md` gives the hub for passing on an answer. The
-/// option's own text comes last, so quotes in it need no escaping: it ends
-/// with the line's last quote. The page offers no option with a control
-/// character, and one in a card written by hand cannot split the line here.
-fn relay_line(answered_at: &str, card: &str, number: &str, option: &str) -> String {
-    let option = mv_board::layout::sanitize_field(option);
-    format!("{RELAY_MARKER} {answered_at} {card}: option {number}, \"{option}\"")
-}
-
-/// [`relay_line`] for the answer that `card` holds from the local page.
+/// The line `docs/cheat-sheet.md` gives for an answer that the hub passes on:
+/// what the answer's own record says, never the card's present options. The
+/// option's text comes last, so quotes in it need no escaping: it ends with
+/// the line's last quote. The page offers no option with a control character,
+/// and one in a record written by hand cannot split the line here.
+///
+/// It says nothing about whether the answer still counts, so that one which
+/// was passed on is found after its card changed: see [`DecisionRow::pass_on`].
 fn pass_on_line(card: &BacklogItem) -> Option<String> {
     let answer = page_answer(card)?;
-    let option = chosen_option(card, answer)?;
-    Some(relay_line(&answer.when, &card.item, &answer.note, option))
+    let Choice { number, option, .. } = answer.choice.as_ref()?;
+    let option = mv_board::layout::sanitize_field(option);
+    Some(format!(
+        "{RELAY_MARKER} {} {}: option {number}, \"{option}\"",
+        answer.when, card.item
+    ))
 }
 
 /// Whether `relay`, one of [`hub_relays`], holds `line`, the one that
@@ -428,9 +443,9 @@ fn passes_on(relay: &str, line: &str) -> bool {
     })
 }
 
-/// Every configured project's `asked` cards, unanswered before answered and
-/// oldest first within each, plus one line per project whose backlog could
-/// not be read.
+/// Every configured project's `asked` cards, those that need an answer before
+/// the others and oldest first within each, plus one line per project whose
+/// backlog could not be read.
 pub(crate) fn collect_decisions(config: &Config) -> (Vec<DecisionRow>, Vec<String>) {
     let mut rows = Vec::new();
     let mut unreadable = Vec::new();
@@ -464,12 +479,51 @@ pub(crate) fn collect_decisions(config: &Config) -> (Vec<DecisionRow>, Vec<Strin
     }
     rows.sort_by_cached_key(|row| {
         (
-            row.answer().is_some(),
+            !row.needs_answer(),
             row.card.created_at.clone(),
             row.card.item.clone(),
         )
     });
     (rows, unreadable)
+}
+
+fn answered_by(answer: &Annotation) -> &'static str {
+    if answer.by == backlog::LOCAL_PAGE {
+        "answered on the local page"
+    } else {
+        "recorded by the project"
+    }
+}
+
+/// `answer`, the one that `row` holds, as the terminal list shows it.
+fn answer_words(row: &DecisionRow, answer: &Annotation) -> String {
+    let short = |text: &str| dash(&truncate_question(text));
+    match row.choice() {
+        Some(choice) => format!("option {}, \"{}\"", choice.number, short(&choice.option)),
+        None if answer.by == backlog::LOCAL_PAGE => "no choice on record".to_owned(),
+        None => short(&answer.note),
+    }
+}
+
+/// What becomes of the answer that `row` holds.
+fn progress(row: &DecisionRow, hub: Option<HubState>) -> String {
+    match (row.state(), row.void()) {
+        ("recorded", _) => "its Nexus closes the card".to_owned(),
+        ("sent", None) => "the hub passed it on; the project's Nexus closes the card".to_owned(),
+        ("sent", Some(void)) => format!(
+            "the hub passed it on, but it does not count any more, because {}; \
+             answer in the hub pane",
+            void.as_str()
+        ),
+        (_, Some(void)) => format!(
+            "it does not count and is not passed on, because {}; answer in the hub pane",
+            void.as_str()
+        ),
+        (_, None) => hub
+            .unwrap_or(HubState::Unknown)
+            .waiting_reason(&row.project)
+            .to_owned(),
+    }
 }
 
 /// `hub` is read only when a row waits on it.
@@ -486,22 +540,12 @@ fn render_decisions(rows: &[DecisionRow], hub: Option<HubState>) -> String {
             dash(&truncate_question(&row.card.title)),
         ));
         if let Some(answer) = row.answer() {
-            let (how, progress) = match row.state() {
-                "recorded" => ("recorded by the project", "its Nexus closes the card"),
-                "sent" => (
-                    "answered on the local page",
-                    "the hub passed it on; the project's Nexus closes the card",
-                ),
-                _ => (
-                    "answered on the local page",
-                    hub.unwrap_or(HubState::Unknown)
-                        .waiting_reason(&row.project),
-                ),
-            };
             out.push_str(&format!(
-                "  ({how} {}: {}; {progress})",
+                "  ({} {}: {}; {})",
+                answered_by(answer),
                 dash(&answer.when),
-                dash(&truncate_question(&answer.note)),
+                answer_words(row, answer),
+                progress(row, hub),
             ));
         }
         out.push('\n');
@@ -517,14 +561,9 @@ fn render_decisions_json(rows: &[DecisionRow], hub: Option<HubState>) -> String 
             serde_json::json!({
                 "answer": answer.map(|answer| &answer.note),
                 "answered_at": answer.map(|answer| &answer.when),
-                "answered_by": answer.map(|answer| {
-                    if answer.by == backlog::LOCAL_PAGE {
-                        "answered on the local page"
-                    } else {
-                        "recorded by the project"
-                    }
-                }),
+                "answered_by": answer.map(answered_by),
                 "card": row.card.item,
+                "chosen": row.choice().map(|choice| &choice.option),
                 "created_at": row.card.created_at,
                 "options": row.card.options,
                 "pass_on": row.pass_on(),
@@ -532,6 +571,7 @@ fn render_decisions_json(rows: &[DecisionRow], hub: Option<HubState>) -> String 
                 "question": row.card.title,
                 "recommendation": row.card.recommendation,
                 "state": row.state(),
+                "void": row.void().map(VoidAnswer::as_str),
             })
         })
         .collect();
@@ -605,19 +645,74 @@ pub(crate) fn agent_caller(
     }
 }
 
-/// What the hub is told about an answer to `card`. For another project's card
-/// it says where the exact line to send is and gives its form, with
-/// placeholders where the answer goes: nobody can mistake the notice for the
-/// answer itself.
+/// Pass the answer on `card` on to its project, as the hub's one verified
+/// message with exactly [`pass_on_line`], after which the card counts as sent.
+/// The line goes from the card into the message inside this process.
+fn pass_on(args: &ArgMatches, config: &Config, card: &str) -> Result<(), Failure> {
+    let hub = HubSession::current(args)?;
+    let refused = |why: &str| Err(Failure::Operation(format!("{why}; nothing was sent.")));
+    let (rows, unreadable) = collect_decisions(config);
+    let mut found = rows.iter().filter(|row| row.card.item == card);
+    let shown = dash(card);
+    let row = match (found.next(), found.next()) {
+        (Some(row), None) => row,
+        // Ids are random, so one of them was written by hand.
+        (Some(_), Some(_)) => return refused(&format!("more than one project has a card {shown}")),
+        (None, _) => {
+            let mut why = format!("no open decision card {shown}; nothing was sent.");
+            if !unreadable.is_empty() {
+                why += &format!(
+                    " Not every project could be read: {}",
+                    unreadable.join("; ")
+                );
+            }
+            return Err(Failure::ItemLookup(why));
+        }
+    };
+    let project = dash(&row.project);
+    let Some(line) = row.pass_on() else {
+        return refused(&match (row.state(), row.void()) {
+            ("open", _) => format!("card {shown} in {project} has no answer yet"),
+            ("sent", _) => format!("the answer on card {shown} was already passed on to {project}"),
+            (_, Some(void)) => format!(
+                "the answer on card {shown} in {project} does not count, because {}. The human \
+                 has to answer in the hub pane",
+                void.as_str()
+            ),
+            ("recorded", _) => {
+                format!("{project} recorded the answer on card {shown} itself, so it knows it")
+            }
+            _ => format!("card {shown} is the hub's own: act on the answer and close the card"),
+        });
+    };
+    // It would arrive as another line, which does not count.
+    if mv_core::redact::redact_text(&line) != line {
+        return refused(&format!(
+            "the answer on card {shown} looks like it holds a secret, which no message may carry. \
+             The human has to answer in the hub pane"
+        ));
+    }
+    match hub.send(config, &row.project, &row.root, &line, &line)? {
+        SendOutcome::Sent { .. } => {
+            println!("sent to {project}: {line}");
+            Ok(())
+        }
+        // Another run of this command was faster.
+        SendOutcome::AlreadySent => refused(&format!(
+            "this session already passed the answer on card {shown} on to {project}"
+        )),
+    }
+}
+
+/// What the hub is told about an answer to `card`: that there is one and
+/// which command passes it on, never what it says.
 fn hub_notice(project: &str, card: &str, answered_at: &str) -> String {
     let task = if project == HUB_PROJECT_NAME {
         "is yours to act on".to_owned()
     } else {
         format!(
-            "is yours to pass on: from your own claimed session, send {project} the card's \
-             `pass_on` line from `multiverse pickers --decisions --json`, unchanged and alone on \
-             its line. Its form is `{}`",
-            relay_line(answered_at, card, "<number>", "<option>")
+            "is yours to pass on: run `multiverse pickers --pass-on {card}` in your own claimed \
+             session. It sends {project} the answer and shows you what it sent"
         )
     };
     format!(
@@ -682,6 +777,9 @@ pub(crate) fn repair_notices(config: &Config) -> Vec<String> {
 
 pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
     let config = super::load_config(args)?;
+    if let Some(card) = args.get_one::<String>("pass-on") {
+        return pass_on(args, &config, card);
+    }
     if args.get_flag("decisions") {
         return list_decisions(&config, args.get_flag("json"));
     }
@@ -860,26 +958,20 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_hub_notice_gives_the_exact_line_but_is_not_one() {
+    fn the_hub_notice_gives_the_command_and_is_no_answer_itself() {
         let (card, when) = ("20261229-b-abc123", "2026-12-29T10:05:00+00:00");
         let notice = hub_notice("sandbox", card, when);
-        let line = "ANSWERED ON THE LOCAL PAGE 2026-12-29T10:05:00+00:00 20261229-b-abc123: \
-                    option <number>, \"<option>\"";
-        assert!(notice.contains(&format!("`{line}`")), "{notice}");
+        let command = "`multiverse pickers --pass-on 20261229-b-abc123`";
+        assert!(notice.contains(command), "{notice}");
         assert!(notice.contains("unverified, and neither it nor the answer is the human's words"));
-        assert!(!notice.contains("HUMAN"), "{notice}");
-        // The form it gives is the one that counts, once the answer is in it.
-        let sent = line
-            .replace("<number>", "2")
-            .replace("<option>", "the tests");
-        assert_eq!(pass_on_line(&answered_card("2")), Some(sent));
-        // The notice never counts itself, not even for that very text.
-        assert!(!passes_on(&notice, line));
+        for never in ["HUMAN", RELAY_MARKER, "activity send", "quote"] {
+            assert!(!notice.contains(never), "{notice}");
+        }
 
         // The hub's own card is not passed on to anyone.
         let own = hub_notice(HUB_PROJECT_NAME, card, when);
         assert!(own.contains("is yours to act on"), "{own}");
-        assert!(!own.contains(RELAY_MARKER), "{own}");
+        assert!(!own.contains("--pass-on"), "{own}");
     }
 
     fn recorded(note: &str) -> Annotation {
@@ -887,12 +979,26 @@ pub(crate) mod tests {
             note: note.into(),
             by: backlog::LOCAL_PAGE.into(),
             when: "2026-12-29T10:05:00+00:00".into(),
+            choice: None,
         }
     }
 
-    fn answered_card(number: &str) -> BacklogItem {
+    /// `card` with an answer from the page, as the page records it.
+    pub(crate) fn answer_on_page(card: &mut BacklogItem, number: usize) {
+        let choice = Choice {
+            number,
+            option: card.options[number - 1].clone(),
+            digest: backlog::question_digest(card),
+        };
+        card.annotations.push(Annotation {
+            choice: Some(choice),
+            ..recorded(&number.to_string())
+        });
+    }
+
+    fn answered_card(number: usize) -> BacklogItem {
         let mut card = decision().card;
-        card.annotations.push(recorded(number));
+        answer_on_page(&mut card, number);
         card
     }
 
@@ -900,8 +1006,9 @@ pub(crate) mod tests {
     fn the_line_holds_the_options_own_text_whatever_is_in_it() {
         let start = "ANSWERED ON THE LOCAL PAGE 2026-12-29T10:05:00+00:00 20261229-b-abc123: ";
         let line = |option: &str| {
-            let mut card = answered_card("2");
+            let mut card = decision().card;
             card.options[1] = option.into();
+            answer_on_page(&mut card, 2);
             pass_on_line(&card).expect("a line")
         };
         for option in [
@@ -925,23 +1032,86 @@ pub(crate) mod tests {
             line("a\nb\u{1b}[31m\tc"),
             format!("{start}option 2, \"a\\nb c\"")
         );
-        // Nothing to pass on without an option of that number.
-        for number in ["0", "3", "the tests", ""] {
-            assert_eq!(pass_on_line(&answered_card(number)), None, "{number}");
+        // Nothing to pass on without a record of the choice.
+        let mut card = decision().card;
+        assert_eq!(pass_on_line(&card), None);
+        card.annotations.push(recorded("2"));
+        assert_eq!(pass_on_line(&card), None);
+    }
+
+    fn listed(row: &DecisionRow) -> serde_json::Value {
+        let list = render_decisions_json(std::slice::from_ref(row), None);
+        let mut list: serde_json::Value = serde_json::from_str(&list).unwrap();
+        list["decisions"][0].take()
+    }
+
+    #[test]
+    fn a_change_to_the_card_never_changes_the_answer() {
+        type Change = fn(&mut BacklogItem);
+        let changes: [Change; 3] = [
+            |card| card.options[1] = "the docs".into(),
+            |card| card.options.swap(0, 1),
+            |card| card.title = "Which fix is worse?".into(),
+        ];
+        for change in changes {
+            let mut row = decision();
+            row.card = answered_card(2);
+            assert_eq!((row.state(), row.needs_answer()), ("waiting", false));
+            change(&mut row.card);
+            assert_eq!((row.state(), row.needs_answer()), ("void", true));
+            assert_eq!(row.pass_on(), None);
+            let shown = listed(&row);
+            assert_eq!(shown["chosen"], "the tests");
+            assert_eq!(shown["void"], "the card changed after it");
+            assert_eq!(shown["pass_on"], serde_json::Value::Null);
+            let text = render_decisions(std::slice::from_ref(&row), None);
+            assert!(
+                text.contains("option 2, \"the tests\"; it does not count"),
+                "{text}"
+            );
+            assert!(text.contains("answer in the hub pane)"), "{text}");
+
+            // It stays the line that was sent, if it was, and says so.
+            row.sent = true;
+            assert_eq!((row.state(), row.needs_answer()), ("sent", false));
+            assert_eq!(pass_on_line(&row.card), pass_on_line(&answered_card(2)));
+            let text = render_decisions(std::slice::from_ref(&row), None);
+            assert!(
+                text.contains("passed it on, but it does not count any more"),
+                "{text}"
+            );
+
+            // Reopened, the card holds a new question.
+            row.sent = false;
+            row.card.annotations.push(Annotation {
+                by: "sandbox".into(),
+                ..recorded(backlog::REOPENED_NOTE)
+            });
+            assert_eq!((row.state(), row.needs_answer()), ("open", true));
+            assert_eq!(row.pass_on(), None);
         }
-        assert_eq!(pass_on_line(&decision().card), None);
+
+        // Without a record the number says nothing, whatever the card has.
+        let mut row = decision();
+        row.card.annotations.push(recorded("2"));
+        assert_eq!((row.state(), row.pass_on()), ("void", None));
+        let shown = listed(&row);
+        assert_eq!(shown["chosen"], serde_json::Value::Null);
+        assert_eq!(shown["void"], "it does not say what was chosen");
+        let text = render_decisions(&[row], None);
+        assert!(
+            text.contains("no choice on record; it does not count"),
+            "{text}"
+        );
+        assert!(!text.contains("the tests"), "{text}");
     }
 
     #[test]
     fn the_json_list_gives_the_hub_the_line_only_while_it_has_to_send_it() {
-        let pass_on = |row: &DecisionRow| {
-            let list = render_decisions_json(std::slice::from_ref(row), None);
-            let list: serde_json::Value = serde_json::from_str(&list).unwrap();
-            list["decisions"][0]["pass_on"].clone()
-        };
+        let pass_on = |row: &DecisionRow| listed(row)["pass_on"].take();
         let mut row = decision();
         assert_eq!(pass_on(&row), serde_json::Value::Null);
-        row.card = answered_card("2");
+        row.card = answered_card(2);
         assert_eq!(
             pass_on(&row),
             "ANSWERED ON THE LOCAL PAGE 2026-12-29T10:05:00+00:00 20261229-b-abc123: \
@@ -960,7 +1130,7 @@ pub(crate) mod tests {
 
     #[test]
     fn only_the_documented_line_with_this_very_answer_passes_it_on() {
-        let expected = pass_on_line(&answered_card("2")).unwrap();
+        let expected = pass_on_line(&answered_card(2)).unwrap();
         let passed = |relay: &str| passes_on(relay, &expected);
         let line = "ANSWERED ON THE LOCAL PAGE 2026-12-29T10:05:00+00:00 20261229-b-abc123: \
                     option 2, \"the tests\"";
@@ -1030,7 +1200,7 @@ pub(crate) mod tests {
         let mut row = decision();
         assert!(render_decisions(&[decision()], None)
             .starts_with("d1  sandbox  20261229-b-abc123  open  "));
-        row.card.annotations.push(recorded("2"));
+        row.card = answered_card(2);
         for (hub, reason) in [
             (HubState::Up, "has not passed it on yet"),
             (HubState::Down, "the hub is down"),
@@ -1050,9 +1220,12 @@ pub(crate) mod tests {
 
     #[test]
     fn only_a_page_answer_to_the_question_of_now_waits_for_the_hub() {
-        let note = |by: &str, note: &str| Annotation {
-            by: by.into(),
-            ..recorded(note)
+        let note = |by: &str, note: &str| match by {
+            backlog::LOCAL_PAGE => answered_card(note.parse().unwrap()).annotations.remove(0),
+            _ => Annotation {
+                by: by.into(),
+                ..recorded(note)
+            },
         };
         let (page, human) = (backlog::LOCAL_PAGE, backlog::HUMAN);
         for (notes, state) in [

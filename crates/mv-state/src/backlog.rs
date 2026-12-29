@@ -22,9 +22,11 @@
 //! `event=backlog`/`event=annotation` field decoding and folding, the
 //! state-transition rules, and the numbered-question shape.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::RangeInclusive;
 use std::path::Path;
 
+use sha2::{Digest, Sha256};
 use time::{OffsetDateTime, UtcOffset};
 
 use mv_config::roles::Role;
@@ -57,9 +59,11 @@ pub const LOCAL_PAGE: &str = "local-page";
 pub const MAX_PAGE_OPTIONS: usize = 20;
 
 /// Words that keep a question off the local page even when its asker calls it
-/// ordinary: deleting, spending, credentials, production, release, publishing,
-/// force and irreversible steps. A false alarm only sends the person to the
-/// hub pane. `docs/configuration.md` repeats this list, and a test compares.
+/// ordinary: deleting, stopping, spending, credentials, production, release,
+/// publishing, force and irreversible steps. A false alarm only sends the
+/// person to the hub pane. This is the second safeguard: an answer from the
+/// page never approves such a step, whatever its card says.
+/// `docs/configuration.md` repeats this list, and a test compares.
 #[rustfmt::skip]
 pub const SENSITIVE_WORDS: &[&str] = &[
     // Deleting.
@@ -68,19 +72,27 @@ pub const SENSITIVE_WORDS: &[&str] = &[
     "erase", "erases", "erased", "erasing", "wipe", "wipes", "wiped", "wiping",
     "purge", "purges", "purged", "purging", "prune", "prunes", "pruned", "pruning",
     "destroy", "destroys", "destroyed", "destroying", "destructive",
+    "nuke", "nukes", "nuked", "nuking", "shred", "shreds", "shredded", "shredding",
     "drop", "drops", "dropped", "dropping", "discard", "discards", "discarded", "discarding",
     "truncate", "truncates", "truncated", "truncating",
-    "overwrite", "overwrites", "overwritten", "overwriting", "rm",
+    "overwrite", "overwrites", "overwritten", "overwriting", "reset", "resets", "resetting",
+    "uninstall", "uninstalls", "uninstalled", "uninstalling", "rm",
+    // Stopping.
+    "terminate", "terminates", "terminated", "terminating", "termination",
+    "kill", "kills", "killed", "killing", "shut", "shuts", "shutting", "shutdown", "shutdowns",
     // Spending.
     "spend", "spends", "spending", "spent", "pay", "pays", "paid", "paying", "payment", "payments",
     "buy", "buys", "buying", "bought", "purchase", "purchases", "purchased", "purchasing",
     "price", "prices", "invoice", "invoices", "invoiced", "invoicing", "money", "budget", "budgets", "bill", "bills", "billed", "billing",
     "charge", "charges", "charged", "charging", "subscribe", "subscribes", "subscribed", "subscribing",
     "subscription", "subscriptions",
+    "transfer", "transfers", "transferred", "transferring",
+    "refund", "refunds", "refunded", "refunding", "withdraw", "withdraws", "withdrawn", "withdrawing",
     // Credentials.
     "credential", "credentials", "password", "passwords", "passphrase", "passphrases",
     "passkey", "passkeys", "secret", "secrets", "token", "tokens", "key", "keys",
     "certificate", "certificates", "login", "logins",
+    "revoke", "revokes", "revoked", "revoking", "revocation",
     // Production.
     "production", "prod", "deploy", "deploys", "deployed", "deploying",
     "deployment", "deployments", "rollout", "rollouts",
@@ -92,6 +104,90 @@ pub const SENSITIVE_WORDS: &[&str] = &[
     "force", "forces", "forced", "forcing", "forcibly", "bypass", "bypasses", "bypassed", "bypassing",
     "irreversible", "irreversibly", "irrevocable", "irrevocably", "permanent", "permanently",
     "unrecoverable", "forever",
+];
+
+/// The letters beyond ASCII that a question for the local page may hold, in
+/// lower case, and the plain letters that [`SENSITIVE_WORDS`] are compared
+/// with. These are the letters of Latin-1, Latin Extended-A and -B, Latin
+/// Extended Additional and the Latin ligatures that Unicode's compatibility
+/// decomposition (NFKD) turns into a-z and accents, and by hand the ones of
+/// European languages that it leaves alone: ß æ œ ø đ ð þ ł ħ ı ŋ ŧ ĸ ƒ. Every other
+/// letter is refused, so one that is missing here is a false alarm.
+const LATIN_LETTERS: &[(&str, &str)] = &[
+    ("a", "ªàáâãäåāăąǎǟǡǻȁȃȧḁạảấầẩẫậắằẳẵặ"),
+    ("b", "ḃḅḇ"),
+    ("c", "çćĉċčḉ"),
+    ("d", "ðďđḋḍḏḑḓ"),
+    ("e", "èéêëēĕėęěȅȇȩḕḗḙḛḝẹẻẽếềểễệ"),
+    ("f", "ƒḟ"),
+    ("g", "ĝğġģǧǵḡ"),
+    ("h", "ĥħȟḣḥḧḩḫẖ"),
+    ("i", "ìíîïĩīĭįıǐȉȋḭḯỉị"),
+    ("j", "ĵǰ"),
+    ("k", "ķĸǩḱḳḵ"),
+    ("l", "ĺļľłḷḹḻḽ"),
+    ("m", "ḿṁṃ"),
+    ("n", "ñńņňŉŋǹṅṇṉṋ"),
+    ("o", "ºòóôõöøōŏőơǒǫǭǿȍȏȫȭȯȱṍṏṑṓọỏốồổỗộớờởỡợ"),
+    ("p", "ṕṗ"),
+    ("r", "ŕŗřȑȓṙṛṝṟ"),
+    ("s", "śŝşšſșṡṣṥṧṩẛ"),
+    ("t", "ţťŧțṫṭṯṱẗ"),
+    ("u", "ùúûüũūŭůűųưǔǖǘǚǜȕȗṳṵṷṹṻụủứừửữự"),
+    ("v", "ṽṿ"),
+    ("w", "ŵẁẃẅẇẉẘ"),
+    ("x", "ẋẍ"),
+    ("y", "ýÿŷȳẏẙỳỵỷỹ"),
+    ("z", "źżžẑẓẕ"),
+    ("ae", "æǣǽ"),
+    ("dz", "ǆǳ"),
+    ("ff", "ﬀ"),
+    ("fi", "ﬁ"),
+    ("fl", "ﬂ"),
+    ("ij", "ĳ"),
+    ("lj", "ǉ"),
+    ("nj", "ǌ"),
+    ("oe", "œ"),
+    ("ss", "ß"),
+    ("st", "ﬅﬆ"),
+    ("th", "þ"),
+    ("ffi", "ﬃ"),
+    ("ffl", "ﬄ"),
+];
+
+/// The visible signs beyond ASCII that it may hold; they separate words.
+/// Letters among them are looked up in [`LATIN_LETTERS`] all the same.
+/// Whatever is not listed is refused: hidden and direction-changing
+/// characters, and signs that look like letters.
+const SIGNS: &[RangeInclusive<char>] = &[
+    // Latin-1 without the soft hyphen.
+    '\u{a0}'..='\u{ac}',
+    '\u{ae}'..='\u{bf}',
+    '\u{d7}'..='\u{d7}',
+    '\u{f7}'..='\u{f7}',
+    // Dashes, quotes, bullets, ellipsis, primes; raised and lowered digits.
+    '\u{2010}'..='\u{2027}',
+    '\u{2030}'..='\u{205e}',
+    '\u{2070}'..='\u{208e}',
+    // Currencies, ℃, ℉, №, ™ and fractions.
+    '\u{20a0}'..='\u{20c0}',
+    '\u{2103}'..='\u{2103}',
+    '\u{2109}'..='\u{2109}',
+    '\u{2116}'..='\u{2116}',
+    '\u{2122}'..='\u{2122}',
+    '\u{2150}'..='\u{215f}',
+    // Arrows, mathematics, technical signs, numbers in circles, boxes,
+    // symbols and dingbats, up to the braille patterns and after them.
+    '\u{2190}'..='\u{23ff}',
+    '\u{2460}'..='\u{249b}',
+    '\u{24ea}'..='\u{27ff}',
+    '\u{2900}'..='\u{2bff}',
+    // Emoji, but no letters in boxes, which also make up the flags.
+    '\u{1f300}'..='\u{1f64f}',
+    '\u{1f680}'..='\u{1f6ff}',
+    '\u{1f7e0}'..='\u{1f7eb}',
+    '\u{1f900}'..='\u{1f9ff}',
+    '\u{1fa70}'..='\u{1faff}',
 ];
 
 /// `activity._validate_body`'s limit on every free-text field, an
@@ -258,6 +354,18 @@ fn normalize_priority(value: &str) -> Result<String, BacklogError> {
 // Public data shapes
 // ---------------------------------------------------------------------------
 
+/// What a click on the local page chose. It is kept with the answer, so that
+/// no later change to the card can give the answer another meaning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Choice {
+    /// The option's number, from 1.
+    pub number: usize,
+    /// The option's exact text.
+    pub option: String,
+    /// [`question_digest`] of the card that was shown.
+    pub digest: String,
+}
+
 /// One append-only note against an existing item, never a mutation of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Annotation {
@@ -268,6 +376,9 @@ pub struct Annotation {
     pub by: String,
     /// When this annotation was recorded, as the shared UTC-seconds stamp.
     pub when: String,
+    /// What an answer from the local page chose. `None` for every other note,
+    /// and for such an answer whose record is not whole.
+    pub choice: Option<Choice>,
 }
 
 /// One backlog item, folded from every `event=backlog` line naming it,
@@ -347,16 +458,64 @@ pub fn is_answer(annotation: &Annotation) -> bool {
     annotation.by == HUMAN || annotation.by == LOCAL_PAGE
 }
 
+/// The question as a person decides on it: a digest of the title, the why,
+/// the options and the recommendation, each told apart from the next.
+pub fn question_digest(item: &BacklogItem) -> String {
+    let asked = serde_json::json!([item.title, item.why, item.options, item.recommendation]);
+    let digest = Sha256::digest(asked.to_string().as_bytes());
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Why an answer from the local page does not count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoidAnswer {
+    /// Its record does not say what was chosen.
+    NoChoice,
+    /// The card is not the one that was answered any more.
+    CardChanged,
+}
+
+impl VoidAnswer {
+    /// The reason in plain words, for after "because".
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NoChoice => "it does not say what was chosen",
+            Self::CardChanged => "the card changed after it",
+        }
+    }
+}
+
+/// What `answer`, one that `item` holds from the local page, chose. Only its
+/// own record says so; the card's present options are compared with it and
+/// never stand in for it.
+pub fn page_choice<'a>(
+    item: &BacklogItem,
+    answer: &'a Annotation,
+) -> Result<&'a Choice, VoidAnswer> {
+    let choice = answer.choice.as_ref().ok_or(VoidAnswer::NoChoice)?;
+    let option = choice
+        .number
+        .checked_sub(1)
+        .and_then(|n| item.options.get(n));
+    if option != Some(&choice.option) || choice.digest != question_digest(item) {
+        return Err(VoidAnswer::CardChanged);
+    }
+    Ok(choice)
+}
+
 /// How `item` was answered, in the words every list shows: `answered`, or
-/// where the answer came from when that was the local page. `None` for an
-/// item without an answer. The latest answer counts.
+/// where the answer came from when that was the local page. The latest answer
+/// counts. `None` for an item without an answer, and when the latest came from
+/// the page and does not count ([`page_choice`]): that question still waits
+/// for a person.
 pub fn answered(item: &BacklogItem) -> Option<&'static str> {
     let latest = item.annotations.iter().rev().find(|a| is_answer(a))?;
-    Some(if latest.by == LOCAL_PAGE {
-        "answered on the local page"
-    } else {
-        "answered"
-    })
+    if latest.by != LOCAL_PAGE {
+        return Some("answered");
+    }
+    page_choice(item, latest)
+        .is_ok()
+        .then_some("answered on the local page")
 }
 
 /// Why a question cannot be answered on the local page.
@@ -366,6 +525,8 @@ pub enum NotForPage {
     NotOrdinary,
     /// It holds one of [`SENSITIVE_WORDS`], whatever its asker said.
     Word(&'static str),
+    /// It holds a character that could hide such a word.
+    Unreadable,
     /// It does not have 2 to [`MAX_PAGE_OPTIONS`] options.
     OptionCount,
 }
@@ -375,17 +536,62 @@ impl std::fmt::Display for NotForPage {
         match self {
             Self::NotOrdinary => f.write_str("is not marked as ordinary"),
             Self::Word(word) => write!(f, "mentions \u{201c}{word}\u{201d}"),
+            Self::Unreadable => {
+                f.write_str("has letters or hidden characters that the word check cannot read")
+            }
             Self::OptionCount => write!(f, "does not have 2 to {MAX_PAGE_OPTIONS} options"),
         }
     }
 }
 
-/// The first of [`SENSITIVE_WORDS`] in `text`, as a whole word in any case.
-pub fn sensitive_word(text: &str) -> Option<&'static str> {
-    text.split(|c: char| !c.is_alphanumeric()).find_map(|word| {
-        let word = word.to_lowercase();
-        SENSITIVE_WORDS.iter().copied().find(|&known| known == word)
-    })
+/// An accent that stands after its letter. Not U+034F, which shows nothing.
+fn is_accent(c: char) -> bool {
+    matches!(c, '\u{300}'..='\u{34e}' | '\u{350}'..='\u{36f}')
+}
+
+/// `text` in plain lower-case letters, without accents and compatibility
+/// forms; `None` if it has a character that is neither ASCII nor known to
+/// [`LATIN_LETTERS`] or [`SIGNS`].
+fn plain_letters(text: &str) -> Option<String> {
+    let mut plain = String::with_capacity(text.len());
+    for c in text.chars().filter(|c| !is_accent(*c)) {
+        let c = match c {
+            // The fullwidth forms repeat ASCII in its order.
+            '\u{ff01}'..='\u{ff5e}' => char::from_u32(u32::from(c) - 0xfee0)?,
+            _ => c,
+        };
+        if matches!(c, ' '..='~' | '\n' | '\r' | '\t') {
+            plain.push(c.to_ascii_lowercase());
+        } else if c.is_alphabetic() {
+            // One capital can become a small letter and its accent.
+            for low in c.to_lowercase().filter(|low| !is_accent(*low)) {
+                if low.is_ascii() {
+                    plain.push(low);
+                } else {
+                    let known = |(_, letters): &&(&str, &str)| letters.contains(low);
+                    plain.push_str(LATIN_LETTERS.iter().find(known)?.0);
+                }
+            }
+        } else if SIGNS.iter().any(|signs| signs.contains(&c)) {
+            plain.push(' ');
+        } else {
+            return None;
+        }
+    }
+    Some(plain)
+}
+
+/// Why `text` keeps its question off the page: a character that
+/// [`plain_letters`] cannot read, or one of [`SENSITIVE_WORDS`] as a whole
+/// word.
+fn refused_text(text: &str) -> Option<NotForPage> {
+    let Some(plain) = plain_letters(text) else {
+        return Some(NotForPage::Unreadable);
+    };
+    plain
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .find_map(|word| SENSITIVE_WORDS.iter().copied().find(|&known| known == word))
+        .map(NotForPage::Word)
 }
 
 /// Why `item`'s question, as stored, is not one for the local page; `None`
@@ -395,8 +601,8 @@ pub fn not_for_page(item: &BacklogItem) -> Option<NotForPage> {
         return Some(NotForPage::NotOrdinary);
     }
     let mut texts = [&item.title, &item.why].into_iter().chain(&item.options);
-    if let Some(word) = texts.find_map(|text| sensitive_word(text)) {
-        return Some(NotForPage::Word(word));
+    if let Some(reason) = texts.find_map(|text| refused_text(text)) {
+        return Some(reason);
     }
     let count = item.options.len();
     (!(2..=MAX_PAGE_OPTIONS).contains(&count)).then_some(NotForPage::OptionCount)
@@ -740,6 +946,18 @@ struct DecodedAnnotation {
     note: String,
     by: String,
     when: String,
+    choice: Option<Choice>,
+}
+
+/// The record that [`answer`] keeps beside the option's number. An answer in
+/// which any of it is missing or damaged has no choice at all.
+fn decode_choice(note: &str, fields: &BTreeMap<String, String>) -> Option<Choice> {
+    let number = note.parse().ok()?;
+    Some(Choice {
+        number,
+        option: json_decode_str(fields.get("option")?).ok()?,
+        digest: fields.get("digest")?.clone(),
+    })
 }
 
 fn classify_annotation(record: &LogRecord) -> Option<DecodedAnnotation> {
@@ -756,8 +974,12 @@ fn classify_annotation(record: &LogRecord) -> Option<DecodedAnnotation> {
     if by.is_empty() || !is_valid_identifier(by) {
         return None;
     }
+    let choice = (by == LOCAL_PAGE)
+        .then(|| decode_choice(&note, fields))
+        .flatten();
     Some(DecodedAnnotation {
         item: item_id.to_string(),
+        choice,
         note,
         by: by.to_string(),
         when: record.when.clone(),
@@ -862,6 +1084,7 @@ fn fold(records: &[LogRecord]) -> (Vec<String>, HashMap<String, FoldedEntry>) {
                     note: annotated.note,
                     by: annotated.by,
                     when: annotated.when,
+                    choice: annotated.choice,
                 });
             }
         }
@@ -1247,6 +1470,7 @@ pub fn retitle(
             note: note_r,
             by: by.to_string(),
             when: stamp.clone(),
+            choice: None,
         });
         Ok(RetitleOutcome {
             item: item_from_entry(resolved_id, &updated),
@@ -1351,12 +1575,13 @@ pub fn append_annotation_if_absent(
     when: Option<OffsetDateTime>,
 ) -> Result<bool, BacklogError> {
     validate_author(by)?;
-    annotate_checked(project_root, item_id, by, note, when, |_| Ok(()))
+    annotate_checked(project_root, item_id, by, note, &[], when, |_| Ok(()))
 }
 
 /// Record that `option` (1-based) was chosen on the local page for `shown`,
 /// the card exactly as it was read for display. The note is the option's
-/// number, under [`LOCAL_PAGE`]: it does not say that a person chose it.
+/// number, under [`LOCAL_PAGE`]: it does not say that a person chose it. Two
+/// more fields, which older readers skip, keep the rest of the [`Choice`].
 ///
 /// Refused unless the item is still `asked`, has no answer yet, has not
 /// changed at all since `shown` was read, and is a question for the page
@@ -1373,12 +1598,17 @@ pub fn answer(
     option: usize,
     when: Option<OffsetDateTime>,
 ) -> Result<BacklogItem, BacklogError> {
-    if !(1..=shown.options.len()).contains(&option) {
+    let Some(text) = option.checked_sub(1).and_then(|n| shown.options.get(n)) else {
         return Err(BacklogError::InvalidQuestion(format!(
             "option {option} is not one of 1-{}; nothing was written",
             shown.options.len()
         )));
-    }
+    };
+    let choice = Choice {
+        number: option,
+        option: text.clone(),
+        digest: question_digest(shown),
+    };
     let note = option.to_string();
     let moment = when.unwrap_or_else(now_utc);
     annotate_checked(
@@ -1386,6 +1616,11 @@ pub fn answer(
         &shown.item,
         LOCAL_PAGE,
         &note,
+        // As the card has it, so already redacted when it was asked.
+        &[
+            ("option", &json_encode_str(&choice.option)),
+            ("digest", &choice.digest),
+        ],
         Some(moment),
         |current| {
             if current.state != "asked" {
@@ -1424,18 +1659,21 @@ pub fn answer(
         note,
         by: LOCAL_PAGE.to_string(),
         when: stamp,
+        choice: Some(choice),
     });
     Ok(recorded)
 }
 
 /// The one annotation writer behind [`append_annotation_if_absent`] and
-/// [`answer`]. `check` sees the item as folded under the lock, before the
-/// duplicate test, and refuses the write by returning an error.
+/// [`answer`]. `more` are fields to write after the note's own. `check` sees
+/// the item as folded under the lock, before the duplicate test, and refuses
+/// the write by returning an error.
 fn annotate_checked(
     project_root: &Path,
     item_id: &str,
     by: &str,
     note: &str,
+    more: &[(&str, &str)],
     when: Option<OffsetDateTime>,
     check: impl FnOnce(&BacklogItem) -> Result<(), BacklogError>,
 ) -> Result<bool, BacklogError> {
@@ -1471,11 +1709,13 @@ fn annotate_checked(
         {
             return Ok(false);
         }
-        lock.append_versioned(
-            &stamp,
-            "annotation",
-            &[("item", &resolved_id), ("note", &note_json), ("by", by)],
-        )?;
+        let mut fields = vec![
+            ("item", resolved_id.as_str()),
+            ("note", note_json.as_str()),
+            ("by", by),
+        ];
+        fields.extend(more);
+        lock.append_versioned(&stamp, "annotation", &fields)?;
         Ok(true)
     })
 }
@@ -1771,6 +2011,7 @@ pub fn reopen(
             note: REOPENED_NOTE.to_string(),
             by: by.to_string(),
             when: stamp.clone(),
+            choice: None,
         });
         Ok(item_from_entry(resolved_id, &updated))
     })
@@ -3435,7 +3676,7 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_is_the_options_number_under_its_own_source_and_leaves_the_card_asked() {
+    fn an_answer_keeps_what_was_chosen_under_its_own_source_and_leaves_the_card_asked() {
         let project = TempProject::new();
         let shown = asked_card(&project);
         let recorded = answer(&project.0, &shown, 2, Some(ASKED_AT)).unwrap();
@@ -3449,9 +3690,146 @@ mod tests {
                 note: "2".to_string(),
                 by: "local-page".to_string(),
                 when: "2026-12-29T10:00:00+00:00".to_string(),
+                choice: Some(Choice {
+                    number: 2,
+                    option: "one column".to_string(),
+                    digest: question_digest(&shown),
+                }),
             }]
         );
         assert_eq!(answered(&items[0]), Some("answered on the local page"));
+
+        // A reader from before the choice was kept takes these fields, in
+        // this order, and skips what comes after them.
+        let log = log_text(&project);
+        let start = format!(
+            "\tevent=annotation\titem={}\tnote=\"2\"\tby=local-page\toption=\"one column\"\tdigest=",
+            shown.item
+        );
+        assert!(log.lines().last().unwrap().contains(&start), "{log}");
+    }
+
+    /// Write `fields` to `item` as nobody but a person with an editor does.
+    fn write_by_hand(project: &TempProject, event: &str, item: &str, fields: &[(&str, &str)]) {
+        let mut all = vec![("item", item)];
+        all.extend(fields);
+        let log = project.log();
+        log.append_versioned("2026-12-29T11:00:00+00:00", event, &all)
+            .unwrap();
+    }
+
+    #[test]
+    fn an_answer_keeps_its_meaning_and_stops_counting_when_the_card_changes() {
+        let text = json_encode_str;
+        let list = |options: [&str; 2]| json_encode_str_list(&options.map(str::to_string));
+        let (title, why) = (text("Which colour?"), text("the list is short"));
+        let same = list(["two columns", "one column"]);
+        // The option that was chosen, the other one, and the recommendation.
+        let chosen = list(["two columns", "three columns"]);
+        let other = list(["three columns", "one column"]);
+        let changes: [&[(&str, &str)]; 5] = [
+            &[("title", &title)],
+            &[("why", &why)],
+            &[("options", &chosen)],
+            &[("options", &other)],
+            &[("options", &same), ("recommendation", "2")],
+        ];
+        for change in changes {
+            let project = TempProject::new();
+            let shown = asked_card(&project);
+            answer(&project.0, &shown, 2, None).unwrap();
+            // What does not belong to the question leaves the answer alone.
+            write_by_hand(&project, "backlog", &shown.item, &[("priority", "P3")]);
+            let now = read_items(&project.0, false).remove(0);
+            let choice = page_choice(&now, &now.annotations[0]).unwrap();
+            assert_eq!((choice.number, choice.option.as_str()), (2, "one column"));
+
+            write_by_hand(&project, "backlog", &shown.item, change);
+            let now = read_items(&project.0, false).remove(0);
+            let kept = &now.annotations[0];
+            assert_eq!(kept.choice.as_ref().unwrap().option, "one column");
+            assert_eq!(
+                page_choice(&now, kept),
+                Err(VoidAnswer::CardChanged),
+                "{change:?}"
+            );
+            // The question waits for a person again.
+            assert_eq!(answered(&now), None);
+        }
+    }
+
+    #[test]
+    fn an_answer_without_a_whole_record_says_nothing() {
+        let option = json_encode_str("one column");
+        let whole = |digest| {
+            [
+                ("note", "\"2\""),
+                ("by", LOCAL_PAGE),
+                ("option", option.as_str()),
+                ("digest", digest),
+            ]
+        };
+        let project = TempProject::new();
+        let shown = asked_card(&project);
+        let digest = question_digest(&shown);
+        let read = |fields: &[(&str, &str)]| {
+            write_by_hand(&project, "annotation", &shown.item, fields);
+            let now = read_items(&project.0, false).remove(0);
+            let last = now.annotations.last().unwrap();
+            page_choice(&now, last).map(|choice| choice.option.clone())
+        };
+        let mut fields = whole(&digest);
+        assert_eq!(read(&fields), Ok("one column".to_string()));
+        for missing in [
+            &fields[..2],
+            &fields[..3],
+            &[fields[0], fields[1], fields[3]],
+        ] {
+            assert_eq!(read(missing), Err(VoidAnswer::NoChoice), "{missing:?}");
+        }
+        fields[2].1 = "one column";
+        assert_eq!(read(&fields), Err(VoidAnswer::NoChoice));
+        // A number that does not go with the text, or is none.
+        fields = whole(&digest);
+        fields[0].1 = "\"1\"";
+        assert_eq!(read(&fields), Err(VoidAnswer::CardChanged));
+        fields[0].1 = "\"0\"";
+        assert_eq!(read(&fields), Err(VoidAnswer::CardChanged));
+        fields[0].1 = "\"one column\"";
+        assert_eq!(read(&fields), Err(VoidAnswer::NoChoice));
+        // Nobody else's note is a choice.
+        fields = whole(&digest);
+        fields[1].1 = "example";
+        assert_eq!(read(&fields), Err(VoidAnswer::NoChoice));
+    }
+
+    #[test]
+    fn the_digest_tells_every_part_of_the_question_apart() {
+        type Change = fn(&mut BacklogItem);
+        let project = TempProject::new();
+        let card = asked_card(&project);
+        let changes: [Change; 6] = [
+            |_| (),
+            |card| card.title.push('x'),
+            |card| card.why.push('x'),
+            |card| card.options = vec!["two columns\",\"one column".to_string()],
+            |card| card.recommendation = Some(2),
+            |card| card.recommendation = None,
+        ];
+        let digests: HashSet<String> = changes
+            .iter()
+            .map(|change| {
+                let mut card = card.clone();
+                change(&mut card);
+                question_digest(&card)
+            })
+            .collect();
+        assert_eq!(digests.len(), changes.len());
+        // Nothing else is part of it.
+        let mut noted = card.clone();
+        noted.priority = "P3".to_string();
+        noted.updated_at.clear();
+        assert_eq!(question_digest(&noted), question_digest(&card));
     }
 
     #[test]
@@ -3799,42 +4177,176 @@ mod tests {
     #[test]
     fn sensitive_words_are_whole_words_in_any_case() {
         for known in SENSITIVE_WORDS {
-            assert_eq!(*known, known.to_lowercase());
-            assert!(known.chars().all(char::is_alphanumeric), "{known}");
+            assert!(known.chars().all(|c| c.is_ascii_lowercase()), "{known}");
             for text in [
                 known.to_uppercase(),
                 format!("so, {known}!"),
                 format!("a_{known}_b"),
                 format!("pre-{known}"),
                 format!("\u{ab}{known}\u{bb}"),
+                format!("\u{1f642}{known}\u{2026}"),
             ] {
-                assert_eq!(sensitive_word(&text), Some(*known), "{text}");
+                assert_eq!(refused_text(&text), Some(NotForPage::Word(known)), "{text}");
             }
             // Part of a longer word is another word.
-            assert_eq!(sensitive_word(&format!("zz{known}")), None, "{known}");
+            assert_eq!(refused_text(&format!("zz{known}")), None, "{known}");
         }
-        assert_eq!(sensitive_word("Which layout is easier to read?"), None);
+        assert_eq!(refused_text("Which layout is easier to read?"), None);
         // Our own prompts ask for each option's cost, and these name no step.
-        assert_eq!(sensitive_word("Costs a day; cost: low. Live tags"), None);
-        assert_eq!(sensitive_word(""), None);
-        // One of each kind the list promises.
+        assert_eq!(refused_text("Costs a day; cost: low. Live tags"), None);
+        assert_eq!(refused_text(""), None);
+        // One of each kind the list promises, and the plain verbs.
         for word in [
             "delete",
+            "nuke",
+            "wipe",
+            "purge",
+            "erase",
+            "destroy",
+            "drop",
+            "truncate",
+            "overwrite",
+            "reset",
+            "terminate",
+            "shut",
+            "shutdown",
             "spend",
             "pay",
             "buy",
             "purchase",
             "price",
             "invoice",
+            "transfer",
+            "refund",
             "credentials",
+            "revoke",
             "production",
+            "deploy",
             "release",
+            "ship",
             "publish",
             "push",
             "force",
             "irreversible",
         ] {
             assert!(SENSITIVE_WORDS.contains(&word), "{word}");
+        }
+        assert_eq!(
+            refused_text("Shut it down?"),
+            Some(NotForPage::Word("shut"))
+        );
+    }
+
+    #[test]
+    fn a_sensitive_word_is_found_under_accents_and_compatibility_forms() {
+        for (text, word) in [
+            ("d\u{e9}l\u{e8}t\u{ea} it", "delete"),
+            ("D\u{c9}L\u{c8}T\u{ca} it", "delete"),
+            ("de\u{301}le\u{300}\u{327}te it", "delete"),
+            // Fullwidth letters, small and capital.
+            (
+                "\u{ff44}\u{ff45}\u{ff4c}\u{ff45}\u{ff54}\u{ff45} it",
+                "delete",
+            ),
+            ("\u{ff24}\u{ff32}\u{ff2f}\u{ff30} it", "drop"),
+            // Ligatures, a long s, a dotted capital I, the Kelvin sign.
+            ("de\u{fb06}roy", "destroy"),
+            ("re\u{17f}et", "reset"),
+            ("W\u{130}PE", "wipe"),
+            ("nu\u{212a}e", "nuke"),
+            ("\u{111}r\u{f8}p", "drop"),
+        ] {
+            assert_eq!(refused_text(text), Some(NotForPage::Word(word)), "{text}");
+        }
+        let ligatures = plain_letters("\u{fb00}\u{fb01}\u{fb02}\u{fb03}\u{fb04}\u{fb05}\u{c6}");
+        assert_eq!(ligatures.as_deref(), Some("fffiflffifflstae"));
+        // Ordinary text with accents, and with common signs, stays.
+        for text in [
+            "Welche Gr\u{f6}\u{df}e f\u{fc}r \u{c4}pfel?",
+            "\u{c7}a va, c\u{153}ur na\u{ef}f\u{a0}?",
+            "Kt\u{f3}ry uk\u{142}ad: \u{17c}\u{f3}\u{142}ty czy \u{15b}wiat\u{142}o?",
+            "Tr\u{1b0}\u{1edd}ng n\u{e0}o \u{111}\u{1eb9}p h\u{1a1}n?",
+            "\u{201c}A\u{201d} \u{2013} 5\u{20ac}, 20\u{a0}\u{b0}C \u{2192} \u{2705} \u{1f642}\u{2026}",
+            "two\nlines\tand a tab\r\n",
+        ] {
+            assert_eq!(refused_text(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_character_that_could_hide_a_word_keeps_the_question_off_the_page() {
+        type Change = fn(&mut BacklogItem, &str);
+        let project = TempProject::new();
+        let asked = asked_card(&project);
+        for text in [
+            // Letters of other scripts, alone or among Latin ones.
+            "d\u{435}lete the list",
+            "\u{443}\u{434}\u{430}\u{43b}\u{438}\u{442}\u{44c}",
+            "dr\u{3bf}p it",
+            "\u{524a}\u{9664}",
+            "\u{5de}\u{5d7}\u{5e7}",
+            "\u{13a0}",
+            // Latin ones that only look like the plain letter.
+            "\u{1d05}\u{1d07}\u{29f}\u{1d07}\u{1d1b}\u{1d07}",
+            "\u{501}elete",
+            "d\u{1dd}lete",
+            // Letters as signs: mathematical, circled, bracketed, boxed, flags.
+            "\u{1d41d}\u{1d41e}",
+            "\u{24d3}\u{24d4}",
+            "\u{249f}\u{24a0}",
+            "\u{1f133}\u{1f134}",
+            "\u{1f1e9}\u{1f1ea}",
+            "d\u{212e}lete",
+            // Hidden and direction-changing characters.
+            "de\u{ad}lete",
+            "de\u{34f}lete",
+            "de\u{200b}lete",
+            "de\u{200c}lete",
+            "de\u{200d}lete",
+            "de\u{2060}lete",
+            "de\u{fe0f}lete",
+            "de\u{feff}lete",
+            "de\u{2800}lete",
+            "de\u{3164}lete",
+            "de\u{e0020}lete",
+            "de\u{200a}lete",
+            "\u{202e}eteled",
+            "\u{2066}a\u{2069}",
+            "a\u{200f}b",
+            "de\u{1b}[0mlete",
+            "de\u{0}lete",
+            "de\u{7f}lete",
+            "de\u{85}lete",
+            // A mark of another script, and one nobody assigned.
+            "de\u{5bf}lete",
+            "de\u{e000}lete",
+        ] {
+            assert_eq!(refused_text(text), Some(NotForPage::Unreadable), "{text:?}");
+            let changes: [Change; 3] = [
+                |card, text| card.title = text.into(),
+                |card, text| card.why = text.into(),
+                |card, text| card.options[1] = text.into(),
+            ];
+            for change in changes {
+                let mut card = asked.clone();
+                change(&mut card, text);
+                assert_eq!(not_for_page(&card), Some(NotForPage::Unreadable));
+            }
+        }
+        let reason = NotForPage::Unreadable.to_string();
+        assert!(reason.contains("letters or hidden characters"), "{reason}");
+    }
+
+    #[test]
+    fn the_letter_table_holds_each_letter_once_and_only_in_lower_case() {
+        let mut seen = HashSet::new();
+        for (plain, letters) in LATIN_LETTERS {
+            assert!(plain.chars().all(|c| c.is_ascii_lowercase()), "{plain}");
+            for letter in letters.chars() {
+                assert!(!letter.is_ascii() && letter.is_alphabetic(), "{letter}");
+                assert!(letter.to_lowercase().eq([letter]), "{letter}");
+                assert!(seen.insert(letter), "{letter}");
+            }
         }
     }
 

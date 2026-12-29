@@ -224,20 +224,39 @@ fn render_item(item: &BacklogItem) -> String {
     } else {
         text.push_str(&format!("  annotations ({}):\n", item.annotations.len()));
         for annotation in &item.annotations {
-            let by = if annotation.by == backlog::LOCAL_PAGE {
-                "answered on the local page"
+            let (by, note) = if annotation.by == backlog::LOCAL_PAGE {
+                (
+                    "answered on the local page",
+                    page_answer_words(item, annotation),
+                )
             } else {
-                annotation.by.as_str()
+                (annotation.by.as_str(), annotation.note.clone())
             };
             text.push_str(&format!(
                 "    [{}] {}: {}\n",
                 mv_board::layout::sanitize_title(&annotation.when),
                 mv_board::layout::sanitize_title(by),
-                mv_board::layout::sanitize_title(&annotation.note)
+                mv_board::layout::sanitize_title(&note)
             ));
         }
     }
     text
+}
+
+/// What an answer from the local page chose, by its own record alone, and why
+/// it does not count if it does not.
+fn page_answer_words(item: &BacklogItem, answer: &backlog::Annotation) -> String {
+    let chosen = match &answer.choice {
+        Some(choice) => format!("option {}, \"{}\"", choice.number, choice.option),
+        None => "no choice on record".to_owned(),
+    };
+    match backlog::page_choice(item, answer) {
+        Ok(_) => chosen,
+        Err(void) => format!(
+            "{chosen} (this answer does not count, because {}; answer in the hub pane)",
+            void.as_str()
+        ),
+    }
 }
 
 fn print_item(item: &BacklogItem) {
@@ -1074,8 +1093,25 @@ mod tests {
         let item = backlog::answer(&root, &item, 2, None).unwrap();
         assert_eq!(backlog_list_state(&item), " [answered on the local page]");
         let text = render_item(&item);
-        assert!(text.contains("] answered on the local page: 2\n"), "{text}");
+        let line = "] answered on the local page: option 2, \"one column\"";
+        assert!(text.contains(&format!("{line}\n")), "{text}");
         assert!(!text.contains("human"), "{text}");
+
+        // Another text for the option is not what was chosen.
+        let mut changed = item.clone();
+        changed.options[1] = "three columns".to_string();
+        assert_eq!(backlog_list_state(&changed), " [asked]");
+        let text = render_item(&changed);
+        let void = "(this answer does not count, because the card changed after it; \
+                    answer in the hub pane)";
+        assert!(text.contains(&format!("{line} {void}\n")), "{text}");
+        let mut bare = item;
+        bare.annotations[0].choice = None;
+        let text = render_item(&bare);
+        assert!(
+            text.contains("page: no choice on record (this answer does not count, because"),
+            "{text}"
+        );
     }
 
     #[test]

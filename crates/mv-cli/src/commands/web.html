@@ -183,7 +183,7 @@ function fill(item, card, started) {
   const seen = started > item.until;
   if (seen && item.unsure) {
     item.unsure = false;
-    write(item, card.answered ? `This card has an answer now: ${card.answer}.`
+    write(item, card.answer !== null ? `This card has an answer now: ${card.answer}.`
       : "The list shows no answer for this card. You can choose again.");
   }
   setOff(item, item.off && !seen);

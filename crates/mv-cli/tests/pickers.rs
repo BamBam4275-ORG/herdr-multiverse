@@ -5,8 +5,9 @@
 //! picker. Driven against the repository's `fake-herdr`.
 //!
 //! Card `20261229-b-7049ce`: `--decisions` lists every project's `asked`
-//! cards and what became of an answer given on the local page. Giving one is
-//! tested in `tests/web.rs`.
+//! cards and what became of an answer given on the local page, and
+//! `--pass-on` sends one to its project. Giving one is tested in
+//! `tests/web.rs`.
 //!
 //! Run with `cargo test -p mv-cli --test pickers --locked`.
 
@@ -16,10 +17,11 @@ mod support;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::process::Output;
 
 use mv_state::activity::{self, ProjectLog, HUB_PROJECT_NAME};
 use mv_state::backlog::{self, BacklogItem};
-use mv_state::nexus_claim::Claim;
+use mv_state::nexus_claim::{Claim, TOKEN_ENV};
 use serde_json::{json, Value};
 use support::{assert_code, stderr, stdout, Sandbox};
 use time::macros::datetime;
@@ -368,6 +370,7 @@ fn a_page_answer_is_listed_as_waiting_for_a_hub_that_is_down() {
     let row = &report["decisions"][0];
     assert_eq!(row["state"], "waiting");
     assert_eq!(row["answer"], "2");
+    assert_eq!(row["chosen"], "the tests");
     assert_eq!(row["answered_by"], "answered on the local page");
     let listed = stdout(&sandbox.cli(&["pickers", "--decisions"]));
     assert!(listed.contains("  waiting  "), "{listed}");
@@ -514,4 +517,253 @@ fn an_answer_waits_until_the_hub_itself_sends_it() {
     // Only closing the card takes it off the list.
     backlog::done(&sandbox.project, &card.item, "shipped", None).unwrap();
     assert_eq!(decisions(&sandbox)["decisions"], json!([]));
+}
+
+/// `pickers --pass-on card` in `cwd`, with `token` as the pane's own.
+fn pass_on(sandbox: &Sandbox, cwd: &Path, token: Option<&str>, card: &str) -> Output {
+    sandbox
+        .command(env!("CARGO_BIN_EXE_multiverse"))
+        .current_dir(cwd)
+        .env("MV_FAKE_HERDR_CALLS", sandbox.root.join("calls.jsonl"))
+        .envs(token.map(|token| (TOKEN_ENV, token)))
+        .args(["pickers", "--pass-on", card])
+        .output()
+        .expect("run built multiverse binary")
+}
+
+fn project_inbox(sandbox: &Sandbox) -> Vec<activity::MessageRecord> {
+    ProjectLog::open("sandbox", &sandbox.project)
+        .inbox_messages()
+        .unwrap()
+}
+
+/// Whether any file below `directory` is called `name`.
+fn has_file(directory: &Path, name: &str) -> bool {
+    fs::read_dir(directory).unwrap().any(|entry| {
+        let entry = entry.unwrap();
+        entry.file_name() == name
+            || (entry.file_type().unwrap().is_dir() && has_file(&entry.path(), name))
+    })
+}
+
+#[test]
+fn passing_an_answer_on_sends_the_options_text_unchanged_once_and_runs_nothing() {
+    let options = [
+        "it's the parser's",
+        "a $(touch pwned) b",
+        "a `touch pwned` b",
+        "'; touch pwned; '",
+        "\"; touch pwned; \"",
+        "back\\slash \\n \\\\ end\\",
+        "--re 1",
+        "-x $HOME ${PWD} * ~ !! & | > pwned",
+    ]
+    .map(str::to_string);
+    let sandbox = Sandbox::new();
+    let (hub, claim) = claimed_hub(&sandbox, "w9:p9");
+    let token = Some(claim.token.as_str());
+    for number in 1..=options.len() {
+        let card = backlog::ask(
+            &sandbox.project,
+            "Which one?",
+            &options,
+            1,
+            true,
+            "sandbox",
+            "",
+            None,
+            None,
+            "P2",
+            Some(EARLY),
+        )
+        .unwrap();
+        answer(&sandbox, &card, number);
+        let line = format!(
+            "ANSWERED ON THE LOCAL PAGE 2026-12-29T09:00:00+00:00 {}: option {number}, \"{}\"",
+            card.item,
+            options[number - 1]
+        );
+
+        let output = pass_on(&sandbox, &hub, token, &card.item);
+        assert_code(&output, 0);
+        assert_eq!(stdout(&output), format!("sent to sandbox: {line}\n"));
+        let row = decisions(&sandbox)["decisions"][0].clone();
+        assert_eq!(row["state"], "sent");
+        assert_eq!(row["pass_on"], Value::Null);
+
+        let again = pass_on(&sandbox, &hub, token, &card.item);
+        assert_code(&again, 1);
+        let says = stderr(&again);
+        assert!(says.contains("already passed on"), "{says}");
+
+        let inbox = project_inbox(&sandbox);
+        assert_eq!(inbox.len(), number, "{inbox:?}");
+        let sent = inbox.last().unwrap();
+        assert_eq!(sent.body, line);
+        assert_eq!(sent.from_project, HUB_PROJECT_NAME);
+        assert!(sent.nexus_verified && sent.relayed_by.is_none());
+        assert!(!sent.ask && sent.reply_to.is_none());
+        // The next one is the only card in the list.
+        backlog::done(&sandbox.project, &card.item, "", None).unwrap();
+    }
+    assert!(!has_file(&sandbox.root, "pwned"));
+    // Nobody was typed at, and no pane was opened.
+    assert!(read_calls(&sandbox.root.join("calls.jsonl")).is_empty());
+}
+
+#[test]
+fn only_the_hubs_own_claimed_session_passes_an_answer_on() {
+    let sandbox = Sandbox::new();
+    let (hub, claim) = claimed_hub(&sandbox, "w9:p9");
+    let card = file_card(&sandbox.project, "sandbox", "Which fix?", EARLY);
+    answer(&sandbox, &card, 2);
+    // The project's own session is claimed as well, but it is not the hub's.
+    let own = Claim::fresh(&sandbox.project, "w1", "w1:p1", "sandbox-nexus").unwrap();
+    own.write().unwrap();
+    let token = claim.token.as_str();
+    // A token that is not the directory's own is refused before the command
+    // starts, as for every other write of a Nexus.
+    let retired = "is no longer the Nexus for";
+    let not_hub = "only the hub's own claimed session";
+    for (cwd, token, code, reason) in [
+        (&hub, None, 1, not_hub),
+        (&hub, Some(""), 1, not_hub),
+        (&hub, Some("wrong"), 2, retired),
+        (&hub, Some(own.token.as_str()), 2, retired),
+        (&sandbox.project, Some(own.token.as_str()), 1, not_hub),
+        (&sandbox.project, Some(token), 2, retired),
+        (&sandbox.recipient, Some(token), 1, not_hub),
+    ] {
+        let output = pass_on(&sandbox, cwd, token, &card.item);
+        assert_code(&output, code);
+        let says = stderr(&output);
+        assert!(says.contains(reason), "{says}");
+        assert!(project_inbox(&sandbox).is_empty(), "{cwd:?} {token:?}");
+    }
+    assert_eq!(decisions(&sandbox)["decisions"][0]["state"], "waiting");
+
+    // A session that was replaced is not the hub any more; the new one is.
+    let newer = Claim::fresh(&hub, "w9", "w9:p8", "hub-nexus").unwrap();
+    newer.write().unwrap();
+    assert_code(&pass_on(&sandbox, &hub, Some(token), &card.item), 2);
+    assert!(project_inbox(&sandbox).is_empty());
+    let output = pass_on(&sandbox, &hub, Some(&newer.token), &card.item);
+    assert_code(&output, 0);
+    assert_eq!(project_inbox(&sandbox).len(), 1);
+}
+
+#[test]
+fn there_has_to_be_an_answer_that_counts_to_pass_on() {
+    let sandbox = Sandbox::new();
+    let (hub, claim) = claimed_hub(&sandbox, "w9:p9");
+    let refused = |card: &str, code: i32, reason: &str| {
+        let output = pass_on(&sandbox, &hub, Some(&claim.token), card);
+        assert_code(&output, code);
+        let says = stderr(&output);
+        assert!(says.contains(reason), "{reason}: {says}");
+        assert!(says.contains("nothing was sent"), "{says}");
+        assert!(project_inbox(&sandbox).is_empty(), "{reason}");
+    };
+    refused("20261229-b-000000", 3, "no open decision card");
+
+    let open = file_card(&sandbox.project, "sandbox", "Open?", EARLY);
+    refused(&open.item, 1, "has no answer yet");
+
+    let noted = file_card(&sandbox.project, "sandbox", "Noted?", EARLY);
+    backlog::append_annotation_if_absent(&sandbox.project, &noted.item, "human", "2", None)
+        .unwrap();
+    refused(&noted.item, 1, "recorded the answer");
+
+    // Filed by the program, which knows where the hub keeps its records.
+    let filed = sandbox.cli_in(
+        &hub,
+        &[
+            "backlog",
+            "ask",
+            "Own?",
+            "--option",
+            "a",
+            "--option",
+            "b",
+            "--recommend",
+            "1",
+            "--ordinary",
+        ],
+    );
+    assert_code(&filed, 0);
+    let own = backlog::read_items(&hub, false).remove(0);
+    backlog::answer(&hub, &own, 1, Some(LATE)).unwrap();
+    refused(&own.item, 1, "is the hub's own");
+
+    // The card changed after the answer.
+    let log = mv_state::log::ProjectLog::new(&sandbox.project);
+    let changed = file_card(&sandbox.project, "sandbox", "Changed?", EARLY);
+    answer(&sandbox, &changed, 2);
+    let options = r#"["the parser", "the docs"]"#;
+    let fields = [
+        ("item", changed.item.as_str()),
+        ("options", options),
+        ("recommendation", "2"),
+    ];
+    log.append_versioned("2026-12-29T09:30:00+00:00", "backlog", &fields)
+        .unwrap();
+    refused(&changed.item, 1, "the card changed after it");
+
+    // An answer from the page that does not say what was chosen.
+    let bare = file_card(&sandbox.project, "sandbox", "Bare?", EARLY);
+    let fields = [
+        ("item", bare.item.as_str()),
+        ("note", "\"2\""),
+        ("by", backlog::LOCAL_PAGE),
+    ];
+    log.append_versioned("2026-12-29T09:30:00+00:00", "annotation", &fields)
+        .unwrap();
+    refused(&bare.item, 1, "does not say what was chosen");
+
+    // The same id in a second project, which only a hand can write.
+    let twin = file_card(&sandbox.project, "sandbox", "Twin?", EARLY);
+    answer(&sandbox, &twin, 1);
+    let fields = [
+        ("item", twin.item.as_str()),
+        ("state", "asked"),
+        ("title", "\"Twin?\""),
+    ];
+    mv_state::log::ProjectLog::new(&sandbox.recipient)
+        .append_versioned("2026-12-29T09:30:00+00:00", "backlog", &fields)
+        .unwrap();
+    refused(&twin.item, 1, "more than one project");
+}
+
+#[test]
+fn an_answer_shows_what_was_clicked_after_the_card_changed() {
+    let sandbox = Sandbox::new();
+    claimed_hub(&sandbox, "w9:p9");
+    let card = file_card(&sandbox.project, "sandbox", "Which fix?", EARLY);
+    answer(&sandbox, &card, 2);
+    let options = r#"["the parser", "the docs"]"#;
+    mv_state::log::ProjectLog::new(&sandbox.project)
+        .append_versioned(
+            "2026-12-29T09:30:00+00:00",
+            "backlog",
+            &[
+                ("item", &card.item),
+                ("options", options),
+                ("recommendation", "2"),
+            ],
+        )
+        .unwrap();
+    let row = decisions(&sandbox)["decisions"][0].clone();
+    assert_eq!(row["state"], "void");
+    assert_eq!(row["chosen"], "the tests");
+    assert_eq!(row["pass_on"], Value::Null);
+    let listed = sandbox.cli(&["pickers", "--decisions"]);
+    let shown = sandbox.cli(&["backlog", "show", &card.item]);
+    for output in [listed, shown] {
+        assert_code(&output, 0);
+        let text = stdout(&output);
+        assert!(text.contains("option 2, \"the tests\""), "{text}");
+        assert!(text.contains("the card changed after it"), "{text}");
+        assert!(text.contains("answer in the hub pane"), "{text}");
+        assert!(!text.contains("option 2, \"the docs\""), "{text}");
+    }
 }

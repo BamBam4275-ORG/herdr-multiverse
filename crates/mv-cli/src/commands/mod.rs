@@ -498,6 +498,7 @@ fn nexus_write(command: &str, args: &ArgMatches) -> bool {
         "worktrees" => ["merge", "prune", "rescue", "restore"]
             .iter()
             .any(|key| supplied(args, key)),
+        "pickers" => supplied(args, "pass-on"),
         "activity" => args.subcommand_name().is_some_and(|name| {
             matches!(
                 name,
@@ -686,6 +687,7 @@ mod nexus_guard_tests {
             vec!["halt", "off"],
             vec!["grant", "demo"],
             vec!["council", ".", "question", "--yes"],
+            vec!["pickers", "--pass-on", "card"],
         ] {
             let mut full = vec!["multiverse"];
             full.extend(argv);

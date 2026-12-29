@@ -3341,7 +3341,8 @@ checks it for the list and again when you click:
   credentials, or changes production or a release. Changing the question or
   its options without that flag removes the mark, and older cards have none.
 - Its question, its why and its options hold none of
-  [the words below](#words-that-keep-a-question-off-the-page).
+  [the words below](#words-that-keep-a-question-off-the-page), and no letters or
+  hidden characters that this check cannot read.
 - It has 2 to 20 options, and all of its text can be shown in full. The options
   must also need no cleaning or redaction.
 - It was never answered before.
@@ -3360,13 +3361,19 @@ which the page asks for every 10 seconds. An answer is refused if anything on
 the card changed after it was shown, a note included, or if the card was
 answered, closed or reopened. Of two clicks at the same time, one is recorded.
 
-The answer is written to the card as the number of the option, marked `answered
-on the local page`. A notice goes to the hub's inbox, and nothing else is sent
-or run. If the notice cannot be written, the page says so, and the next start of
-`multiverse web` that takes answers writes it. The hub
-[passes the answer on](cheat-sheet.md#passing-on-an-answer-from-the-local-page)
-and repeats it to you; to change it, tell the hub. An answer from the page never
-approves a delete, spending, credentials, production or a release.
+The answer is written to the card, marked `answered on the local page`: the
+number of the option, its exact text, and a digest of the question, the why, the
+options and the recommendation you saw. Everything that shows or passes on the
+answer uses this record, never the card's present options. If any of these
+changes later, or the record is damaged, the answer does not count. It is then
+shown with that reason and not passed on, and the question waits for you in the
+hub pane. If the hub had already passed it on, the list says that too. A notice
+goes to the hub's inbox, and nothing else is sent or run. If the notice cannot
+be written, the page says so, and the next start of `multiverse web` that takes
+answers writes it. The hub [passes the answer
+on](cheat-sheet.md#passing-on-an-answer-from-the-local-page) and repeats it to
+you; to change it, tell the hub. An answer from the page never approves a
+delete, spending, credentials, production or a release.
 
 **When the page only shows the cards.** The page and the terminal say so:
 
@@ -3382,23 +3389,42 @@ These count as whole words, in capitals or not, even in a question marked
 `--ordinary`. A false alarm only sends you to the hub pane. The word `cost` is
 not among them, because an option may well say what it costs.
 
+Accents, fullwidth letters and ligatures make no difference: `délète` counts as
+`delete`. A question with a letter outside the Latin script, or with an
+invisible or direction-changing character, never gets buttons, since such a
+character can hide a word. The same goes for rare Latin letters, for signs that
+look like letters, and for emoji that contain an invisible character.
+
+This list is only the second safeguard. It is in English and cannot know every
+way to name a step, and the project that asks also writes the text and sets
+`--ordinary`. The first safeguard does not depend on the text: an answer from
+the page never approves a delete, spending, credentials, production or a
+release, whatever the card says. Nexuses are told to ask for your own words for
+those. There is no separate check that a project cannot influence.
+
 <!-- sensitive-words:start -->
 - Deleting: delete, deletes, deleted, deleting, deletion, deletions, remove,
-  removes, removed, removing, removal, removals, erase, erases, erased,
-  erasing, wipe, wipes, wiped, wiping, purge, purges, purged, purging, prune,
-  prunes, pruned, pruning, destroy, destroys, destroyed, destroying,
-  destructive, drop, drops, dropped, dropping, discard, discards, discarded,
-  discarding, truncate, truncates, truncated, truncating, overwrite,
-  overwrites, overwritten, overwriting, rm.
+  removes, removed, removing, removal, removals, erase, erases, erased, erasing,
+  wipe, wipes, wiped, wiping, purge, purges, purged, purging, prune, prunes,
+  pruned, pruning, destroy, destroys, destroyed, destroying, destructive, nuke,
+  nukes, nuked, nuking, shred, shreds, shredded, shredding, drop, drops,
+  dropped, dropping, discard, discards, discarded, discarding, truncate,
+  truncates, truncated, truncating, overwrite, overwrites, overwritten,
+  overwriting, reset, resets, resetting, uninstall, uninstalls, uninstalled,
+  uninstalling, rm.
+- Stopping: terminate, terminates, terminated, terminating, termination, kill,
+  kills, killed, killing, shut, shuts, shutting, shutdown, shutdowns.
 - Spending: spend, spends, spending, spent, pay, pays, paid, paying, payment,
   payments, buy, buys, buying, bought, purchase, purchases, purchased,
   purchasing, price, prices, invoice, invoices, invoiced, invoicing, money,
   budget, budgets, bill, bills, billed, billing, charge, charges, charged,
   charging, subscribe, subscribes, subscribed, subscribing, subscription,
-  subscriptions.
+  subscriptions, transfer, transfers, transferred, transferring, refund,
+  refunds, refunded, refunding, withdraw, withdraws, withdrawn, withdrawing.
 - Credentials: credential, credentials, password, passwords, passphrase,
   passphrases, passkey, passkeys, secret, secrets, token, tokens, key, keys,
-  certificate, certificates, login, logins.
+  certificate, certificates, login, logins, revoke, revokes, revoked, revoking,
+  revocation.
 - Production: production, prod, deploy, deploys, deployed, deploying,
   deployment, deployments, rollout, rollouts.
 - Release and publishing: release, releases, released, releasing, ship, ships,
@@ -3418,11 +3444,11 @@ joiners stay where emoji and some scripts need them. What looks like a secret is
 [redacted](#redaction), and your home directory is shown as `~`. A project whose
 history cannot be read is named. Pictures and files are not served.
 
-It shows at most 200 cards, unanswered ones first. Of each card it shows at most
-4,000 characters of the why, 500 of every other text, and 20 options. The page
-says when something was shortened or left out. `multiverse backlog show ID`
-prints the full card in a terminal, and `multiverse pickers --decisions` lists
-them all.
+It shows at most 200 cards, those that need an answer first. Of each card it
+shows at most 4,000 characters of the why, 500 of every other text, and 20
+options. The page says when something was shortened or left out. `multiverse
+backlog show ID` prints the full card in a terminal, and `multiverse pickers
+--decisions` lists them all.
 
 **Platforms.** macOS and Linux. WSL is not tested. There is no native Windows
 version.
