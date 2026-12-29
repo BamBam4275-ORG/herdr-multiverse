@@ -178,6 +178,25 @@ impl<'a> ChainSelector<'a> {
     }
 }
 
+/// Council knows only its configured chain. Without checking an outside
+/// account it cannot blame routing for a cap, quota or eligibility refusal.
+fn refusal_message(error: selector::ChainExhaustedError) -> String {
+    const ROUTE_BY_PATH: &str =
+        "Multiverse will not route to an account outside the chain (route by path, never by quota).";
+    match error.message.strip_suffix(ROUTE_BY_PATH) {
+        Some(body) => format!(
+            "{body}No seat was admitted: {}",
+            error
+                .skipped
+                .iter()
+                .map(|skip| format!("{}: {}", skip.seat, skip.reason))
+                .collect::<Vec<_>>()
+                .join("; ")
+        ),
+        None => error.message,
+    }
+}
+
 impl Selector for ChainSelector<'_> {
     fn select(
         &mut self,
@@ -199,14 +218,15 @@ impl Selector for ChainSelector<'_> {
         };
         let selection =
             selector::select(self.chain, &params, self.breaker, self.now).map_err(|error| {
-                if error
+                let admission_failed = error
                     .skipped
                     .iter()
-                    .any(|skip| skip.cause == selector::Cause::AdmissionState)
-                {
-                    self.admission_error = Some(error.to_string());
+                    .any(|skip| skip.cause == selector::Cause::AdmissionState);
+                let message = refusal_message(error);
+                if admission_failed {
+                    self.admission_error = Some(message.clone());
                 }
-                error.message
+                message
             })?;
         let seat = Seat {
             vendor: selection.seat.vendor.clone(),
@@ -250,14 +270,15 @@ impl Selector for ChainSelector<'_> {
         )
         .map(|_| ())
         .map_err(|error| {
-            if error
+            let admission_failed = error
                 .skipped
                 .iter()
-                .any(|skip| skip.cause == selector::Cause::AdmissionState)
-            {
-                self.admission_error = Some(error.to_string());
+                .any(|skip| skip.cause == selector::Cause::AdmissionState);
+            let message = refusal_message(error);
+            if admission_failed {
+                self.admission_error = Some(message.clone());
             }
-            error.message
+            message
         })
     }
 }
@@ -737,12 +758,42 @@ pub fn convene<S, H>(
 /// was active when this function was called.
 pub fn convene_with_admission<S, H, E>(
     council: &mut Council,
-    mut stores: Vec<S>,
+    stores: Vec<S>,
     herdrs: Vec<H>,
     current_pane: &str,
     timing: &Timing,
     timeout: Duration,
     admit: impl FnOnce(&mut Council) -> Result<(), E>,
+) -> Result<(), E>
+where
+    S: DispatchStore + Send,
+    H: Herdr + Send,
+{
+    convene_with_store_admission(
+        council,
+        stores,
+        herdrs,
+        current_pane,
+        timing,
+        timeout,
+        |council, _| admit(council),
+    )
+}
+
+/// [`convene_with_admission`], with access to the stores in their original
+/// active-seat order. The caller can settle earlier runs of each seat under
+/// the fleet lock, before any project lock or reservation exists.
+///
+/// # Panics
+/// If there is not exactly one store and Herdr per initially active seat.
+pub fn convene_with_store_admission<S, H, E>(
+    council: &mut Council,
+    mut stores: Vec<S>,
+    herdrs: Vec<H>,
+    current_pane: &str,
+    timing: &Timing,
+    timeout: Duration,
+    admit: impl FnOnce(&mut Council, &mut [S]) -> Result<(), E>,
 ) -> Result<(), E>
 where
     S: DispatchStore + Send,
@@ -775,7 +826,7 @@ where
                 // must happen under the same lock acquisition, never a
                 // fresh one.
                 let _held = held;
-                admit(council)?;
+                admit(council, &mut stores)?;
                 let mut kept_stores = Vec::new();
                 let mut kept_herdrs = Vec::new();
                 for ((idx, store), herdr) in store_for.into_iter().zip(stores).zip(herdrs) {
@@ -1470,6 +1521,57 @@ mod tests {
             quota_secondary_percent: None,
             local_alive: None,
         }
+    }
+
+    #[test]
+    fn chain_selector_refusals_name_caps_quota_and_exclusions_without_blame_for_routing() {
+        let mut capped = selector_seat("capped", "claude");
+        capped.cap = Some(1);
+        capped.open_count = Some(1);
+        let mut scarce = selector_seat("scarce", "chatgpt");
+        scarce.quota_primary_percent = Some(0.0);
+        let chain = [capped, scarce, selector_seat("excluded", "grok")];
+        let breaker = AlwaysClosed;
+        let mut adapter = ChainSelector::new(
+            &chain,
+            "sandbox",
+            "critic",
+            "nexus",
+            selector::QuotaFloors {
+                fleet_min_quota_percent: Some(5.0),
+                reviewer_min_quota_percent: None,
+            },
+            selector::FallbackPolicy::Degrade,
+            "20261226-council-refusal",
+            &breaker,
+            Instant::now(),
+        );
+        let error = adapter
+            .select(Some("q"), &HashSet::from(["grok".into()]))
+            .unwrap_err();
+        assert!(error.contains("capped: at cap"), "{error}");
+        assert!(
+            error.contains("scarce:") && error.contains("quota"),
+            "{error}"
+        );
+        assert!(
+            error.contains("excluded:") && error.contains("vendor"),
+            "{error}"
+        );
+        assert!(error.contains("No seat was admitted:"), "{error}");
+        assert!(!error.contains("route by path"), "{error}");
+
+        let error = adapter
+            .recheck(&Seat {
+                account: "scarce".into(),
+                vendor: "chatgpt".into(),
+            })
+            .unwrap_err();
+        assert!(
+            error.contains("scarce:") && error.contains("quota"),
+            "{error}"
+        );
+        assert!(!error.contains("route by path"), "{error}");
     }
 
     #[test]
