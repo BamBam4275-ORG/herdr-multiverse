@@ -1,6 +1,6 @@
 {
   "id": "backlog-configured-prefix",
-  "description": "All cwd-scoped backlog verbs select the longest configured root, including from a nested lane directory with its own .multiverse directory. The configured root is the parent of the sandbox git repo (`{{PROJECT:sandbox}}/..`), so neither the git toplevel nor the nearest `.multiverse` ancestor of `src/deep` is the right answer: `show` and `add` run from `src/deep` must read and append the configured root's routing log, and nothing may land in the repo's or the lane's own `.multiverse`. The tree checks reach the configured root through `../` because it is not itself a declared project.",
+  "description": "All cwd-scoped backlog verbs select the longest configured root, including from a nested lane directory with its own .multiverse directory. The configured root is the parent of the sandbox git repo (`{{PROJECT:sandbox}}/..`), so neither the git toplevel nor the nearest `.multiverse` ancestor of `src/deep` is the right answer: `show` and `add` run from `src/deep` must read and append the configured root's routing log, and nothing may land in the repo's or the lane's own `.multiverse`. The tree checks reach the configured root through `../` because it is not itself a declared project. The open-card count `add` prints on stderr (steps 0 and 2) is Rust-only, an intentional divergence listed in `conformance/README.md`; the count of 2 from `src/deep` also shows it reads the configured root.",
   "projects": {
     "sandbox": {
       "git": true,
@@ -29,7 +29,7 @@
       "expect": {
         "exit": 0,
         "stdout": "added <ID> to sandbox.",
-        "stderr": ""
+        "stderr": "1 open card in this project."
       }
     },
     {
@@ -61,7 +61,7 @@
       "expect": {
         "exit": 0,
         "stdout": "added <ID> to sandbox.",
-        "stderr": ""
+        "stderr": "2 open cards in this project."
       }
     }
   ],

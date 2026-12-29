@@ -370,10 +370,25 @@ this is a pointer to that mechanism, not a second copy of it.
 After a merge, let the same housekeeping pass finish the bookkeeping. A
 recorded BLOCKED/AWAITING task whose branch is now landed is corrected with an
 append-only superseded outcome; a live human-blocked pane is never cleared by
-this automation. If a dispatch brief named a backlog id, sweep records that
-task link and closes the item only after the branch lands, using the observed
-merge sha as evidence. If the link or merge evidence cannot be recorded, leave
-the item open and report the follow-up instead of claiming completion.
+this automation. If a dispatch names a backlog id in its title or goal, that
+lane is linked to the card. A merge does not close a linked card by itself:
+
+- **Pass `--covers-card` when the lane finishes the whole card.** Once the
+  branch lands, sweep closes the card with the merge sha as evidence. The flag
+  covers every card the title and goal name, so pass it only when the lane
+  finishes all of them.
+- **Leave it off when the lane does only part of the card,** or names it just
+  for context. Sweep then notes the merge on the card and leaves it open for
+  the next lane. The bare words `covers-card` in a title or goal count as the
+  flag, so do not write them there unless you mean it.
+- **A note added after the lane was linked keeps the card open, even with the
+  flag.** Sweep notes the merge, names the note, and leaves the card for you:
+  dispatch what is left, or close it with `backlog done --evidence` when the
+  note needs nothing. The log cannot tell a progress note from a finding, so
+  keep progress notes off a card while its lane runs.
+
+If the link or merge evidence cannot be recorded, leave the item open and
+report the follow-up instead of claiming completion.
 
 ### Reclaim
 

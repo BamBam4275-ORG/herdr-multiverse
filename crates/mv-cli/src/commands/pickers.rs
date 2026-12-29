@@ -909,6 +909,7 @@ pub(crate) mod tests {
                 task_id: String::new(),
                 covers_card: false,
                 ordinary: true,
+                notes_at_link: 0,
             },
         }
     }

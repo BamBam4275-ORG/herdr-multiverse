@@ -101,6 +101,22 @@ fn cases(project: &str) -> Vec<Case> {
             ]),
         },
         Case {
+            source: "prompts/role-scout.md (and 6 sibling role prompts)",
+            expect: "multiverse backlog list",
+            args: s(&["backlog", "list"]),
+        },
+        Case {
+            source: "prompts/role-scout.md (and 6 sibling role prompts)",
+            expect: "multiverse backlog annotate <card-id> --note",
+            args: s(&[
+                "backlog",
+                "annotate",
+                "20260101-b-aaaaaa",
+                "--note",
+                "Placeholder: what, where, what it costs",
+            ]),
+        },
+        Case {
             source: "prompts/role-scout.md, prompts/role-builder.md",
             expect: "multiverse notify",
             args: s(&["notify"]),
@@ -491,4 +507,61 @@ fn prompt_command_labels_point_at_their_command() {
             );
         }
     }
+}
+
+/// A prompt's text with its line wraps folded, so a phrase is found
+/// wherever the paragraph happens to break.
+fn unwrapped_prompt(name: &str) -> String {
+    let path = support::manifest_dir().join("../../prompts").join(name);
+    fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Card `20261226-b-2a0b2f`: every role that files findings is told to look
+/// first and to annotate a card that already covers the finding.
+#[test]
+fn every_filing_role_is_told_to_look_before_it_files() {
+    for role in [
+        "builder",
+        "critic",
+        "scout",
+        "seer",
+        "archivist",
+        "artisan",
+        "watcher",
+    ] {
+        let text = unwrapped_prompt(&format!("role-{role}.md"));
+        for rule in [
+            "run `multiverse backlog list` first",
+            "already has the same root cause, or the finding is a follow-up of the card your lane \
+             is on, add a note to that card instead of filing a new one: \
+             `multiverse backlog annotate <card-id> --note",
+            "Otherwise file one card per root cause",
+            "Write \"not reproduced\" in the note or card when you only read it",
+            "A severe or urgent finding still gets its own card.",
+        ] {
+            assert!(text.contains(rule), "role-{role}.md lost: {rule}");
+        }
+    }
+}
+
+/// A merge closes a card only with `--covers-card`; the Nexus prompt must
+/// say when to pass it, and must not promise a close without it.
+#[test]
+fn the_nexus_prompt_says_when_to_pass_covers_card() {
+    let text = unwrapped_prompt("role-nexus.md");
+    for rule in [
+        "Pass `--covers-card` when the lane finishes the whole card.",
+        "Leave it off when the lane does only part of the card,",
+        "A note added after the lane was linked keeps the card open, even with the flag.",
+    ] {
+        assert!(text.contains(rule), "role-nexus.md lost: {rule}");
+    }
+    assert!(
+        !text.contains("closes the item only after the branch lands"),
+        "role-nexus.md still says any named card closes"
+    );
 }

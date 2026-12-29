@@ -1188,6 +1188,7 @@ mod tests {
             task_id: String::new(),
             covers_card: false,
             ordinary: false,
+            notes_at_link: 0,
         }
     }
 
