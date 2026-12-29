@@ -2594,7 +2594,10 @@ const USAGE_LIMIT_NEEDLES: &[&str] = &[
 ];
 
 /// Wording only a sign-in screen shows. `tests/fixtures` has no capture of
-/// one, so this list is not checked against a real screen.
+/// one, so this list is not checked against a real screen. One phrase is
+/// enough for [`human_dialog`], where it only keeps a failed start's pane open;
+/// [`parked_prompt`] can meet the same words in a healthy pane's last answer
+/// and needs a [`login_form`].
 const LOGIN_NEEDLES: &[&str] = &[
     "select login method",
     "sign in with chatgpt",
@@ -2632,6 +2635,25 @@ fn at_shell_prompt(text: &str) -> bool {
     cut || line == "%" || line.ends_with(" %") || line.ends_with('$')
 }
 
+/// [`blocking_prompt::classify_prompt`]'s exact captured shapes, named for the
+/// operator. An empty `kind` tries every vendor.
+fn classified_dialog(text: &str, kind: &str) -> Option<String> {
+    let prompt = if kind.is_empty() {
+        ["codex", "grok"]
+            .into_iter()
+            .find_map(|vendor| blocking_prompt::classify_prompt(text, vendor))
+    } else {
+        blocking_prompt::classify_prompt(text, kind)
+    }?;
+    Some(match prompt.rule.as_str() {
+        rule if rule.ends_with("_limit_reached") => "usage-limit prompt".to_owned(),
+        rule if rule.ends_with("_permission_request") => "permission dialog".to_owned(),
+        "codex_model_switch_offer" => "model-switch prompt".to_owned(),
+        "codex_cli_update_prompt" => "update prompt".to_owned(),
+        rule => format!("prompt ({rule})"),
+    })
+}
+
 /// The vendor dialog `text` shows waiting for a human, named for the
 /// operator: a usage-limit, login, trust or permission prompt, or any other
 /// dialog or menu [`dialog_or_menu_reason`] knows. `None` for a dead launch
@@ -2642,21 +2664,8 @@ pub fn human_dialog(text: &str, kind: &str) -> Option<String> {
     if at_shell_prompt(text) {
         return None;
     }
-    let prompt = if kind.is_empty() {
-        ["codex", "grok"]
-            .into_iter()
-            .find_map(|vendor| blocking_prompt::classify_prompt(text, vendor))
-    } else {
-        blocking_prompt::classify_prompt(text, kind)
-    };
-    if let Some(prompt) = prompt {
-        return Some(match prompt.rule.as_str() {
-            rule if rule.ends_with("_limit_reached") => "usage-limit prompt".to_owned(),
-            rule if rule.ends_with("_permission_request") => "permission dialog".to_owned(),
-            "codex_model_switch_offer" => "model-switch prompt".to_owned(),
-            "codex_cli_update_prompt" => "update prompt".to_owned(),
-            rule => format!("prompt ({rule})"),
-        });
+    if let Some(prompt) = classified_dialog(text, kind) {
+        return Some(prompt);
     }
     let region = blocking_prompt::dialog_region(text);
     if region_has_shaped_dialog(region, USAGE_LIMIT_NEEDLES) {
@@ -2667,6 +2676,240 @@ pub fn human_dialog(text: &str, kind: &str) -> Option<String> {
         return Some("login prompt".to_owned());
     }
     attention_reason_for(text, kind).map(str::to_owned)
+}
+
+/// [`parked_prompt`]'s name for a question menu.
+pub const PICKER_PROMPT: &str = "picker";
+
+/// Whether `row` starts with a menu's cursor.
+fn has_menu_cursor(row: &str) -> bool {
+    row.trim_start_matches(['│', '┃', ' '])
+        .starts_with(['❯', '›', '>'])
+}
+
+/// The row a menu starts at: the last option numbered 1, else, for a menu
+/// without numbers, the first row with a cursor.
+fn menu_start(rows: &[&str]) -> Option<usize> {
+    let first_option = |row: &&str| {
+        row.trim_start_matches(['│', '┃', '❯', '›', '>', ' '])
+            .strip_prefix('1')
+            .is_some_and(|rest| rest.starts_with(['.', ')']))
+    };
+    rows.iter()
+        .rposition(first_option)
+        .or_else(|| rows.iter().position(|row| has_menu_cursor(row)))
+}
+
+/// Whether `row` is a key hint under a menu, not a sentence.
+fn is_key_hint(row: &str) -> bool {
+    let lower = row.trim().to_lowercase();
+    ["press enter to continue", "press enter to confirm"]
+        .iter()
+        .any(|hint| lower.starts_with(hint))
+        // Grok's two footer rows.
+        || ["↑/↓ navigate", "tab:next "]
+            .iter()
+            .chain(DIALOG_MENU_MARKERS)
+            .any(|marker| lower.contains(marker))
+}
+
+/// The rows of `text`'s dialog region that are not blank, not even inside a
+/// box's borders.
+fn dialog_rows(text: &str) -> Vec<&str> {
+    blocking_prompt::dialog_region(text)
+        .lines()
+        .filter(|line| !line.replace(['│', '┃'], " ").trim().is_empty())
+        .collect()
+}
+
+/// Whether the option at `rows[last]` is at the bottom of the pane: under it
+/// there are only its own description, indented past its start, and key hints.
+fn is_last_on_screen(rows: &[&str], last: usize) -> bool {
+    let option = rows[last].chars().position(char::is_alphanumeric);
+    rows[last + 1..].iter().all(|row| {
+        let text = row.chars().position(|c| !matches!(c, '│' | '┃' | ' '));
+        is_key_hint(row) || (text > option && !has_menu_cursor(row))
+    })
+}
+
+/// Whether the last numbered option in `rows` is at the bottom of the pane.
+/// For a screen its wording already identifies: Grok numbers its options
+/// without a dot and shows no cursor, so [`is_live_menu`] misses them.
+fn options_end_pane(rows: &[&str]) -> bool {
+    let is_option = |row: &&str| {
+        let row = row.trim_start_matches(['│', '┃', '❯', '›', '>', ' ']);
+        let rest = row.trim_start_matches(|c: char| c.is_ascii_digit());
+        rest.len() < row.len() && rest.starts_with(['.', ')', ' '])
+    };
+    rows.iter()
+        .rposition(is_option)
+        .is_some_and(|last| is_last_on_screen(rows, last))
+}
+
+/// Whether `menu` (non-blank rows from [`menu_start`] on) is the numbered menu
+/// the pane is on now: it has a cursor, and its last option is at the bottom.
+/// A menu quoted in an answer has more text, or an input box, below it.
+fn is_live_menu(menu: &[&str]) -> bool {
+    let is_option =
+        |row: &&str| line_is_numbered_option(row.trim_start_matches(['│', '┃', '❯', ' ']));
+    let Some(last) = menu.iter().rposition(is_option) else {
+        return false;
+    };
+    menu.iter()
+        .any(|row| is_option(row) && has_menu_cursor(row))
+        && is_last_on_screen(menu, last)
+}
+
+/// Whether `rows` end in Grok's weekly-limit menu as a live pane draws it,
+/// `1 (○) Upgrade tier`. [`classified_dialog`] knows only its plain form.
+fn grok_limit_menu(rows: &[&str]) -> bool {
+    let shows = |start: &str| {
+        rows.iter().any(|row| {
+            row.trim_start_matches(['│', '┃', ' '])
+                .to_lowercase()
+                .starts_with(start)
+        })
+    };
+    shows("you hit your weekly limit.") && shows("2 (○) buy more credits") && options_end_pane(rows)
+}
+
+/// Whether `rows` end in a folder-trust screen without numbered options:
+/// Grok's y/n question, or Antigravity's two answers.
+fn unnumbered_trust_screen(rows: &[&str]) -> bool {
+    let find = |start: &str| {
+        rows.iter()
+            .rposition(|row| row.trim().to_lowercase().starts_with(start))
+    };
+    let grok = find("do you trust the contents of this directory?").is_some()
+        && rows
+            .last()
+            .is_some_and(|row| row.trim().to_lowercase().starts_with("y:trust"));
+    let antigravity = find("> yes, i trust this folder").is_some_and(|yes| {
+        find("no, i don't trust this folder")
+            .is_some_and(|no| no == yes + 1 && is_last_on_screen(rows, no))
+    });
+    grok || antigravity
+}
+
+/// Whether `rows` (the non-blank rows of the dialog region) end in a vendor's
+/// own sign-in screen: the `Select login method` menu, Codex's sign-in menu,
+/// or Claude's request for the browser's code.
+fn login_form(rows: &[&str]) -> bool {
+    let lower = |row: &str| row.trim().to_lowercase();
+    let asks_for_code = rows
+        .iter()
+        .rev()
+        .find(|row| !is_key_hint(row))
+        .is_some_and(|row| lower(row).starts_with("paste code here if prompted"))
+        && rows
+            .iter()
+            .any(|row| lower(row).contains("use the url below to sign in"));
+    let menu = menu_start(rows).is_some_and(|start| {
+        let (above, menu) = rows.split_at(start);
+        let titled = above
+            .last()
+            .is_some_and(|row| lower(row).trim_end_matches(':') == "select login method");
+        let codex = lower(menu[0]).ends_with("1. sign in with chatgpt")
+            && menu
+                .iter()
+                .any(|row| lower(row).contains("provide your own api key"));
+        (titled || codex) && is_live_menu(menu)
+    });
+    asks_for_code || menu
+}
+
+/// The prompt `text` shows when it carries a vendor's own marks, so that it
+/// cannot be a decision picker with similar wording: a [`login_form`], or a
+/// live usage, trust or permission menu whose options or key hints are the
+/// vendor's. [`classified_dialog`] has the exact captured shapes.
+fn vendor_prompt(rows: &[&str], kind: &str) -> Option<&'static str> {
+    if login_form(rows) {
+        return Some("login prompt");
+    }
+    if unnumbered_trust_screen(rows) {
+        return Some(TRUST_DIALOG);
+    }
+    if grok_limit_menu(rows) {
+        return Some("usage-limit prompt");
+    }
+    let (above, menu) = rows.split_at(menu_start(rows)?);
+    if !is_live_menu(menu) {
+        return None;
+    }
+    let menu = menu
+        .iter()
+        .flat_map(|row| row.split_whitespace())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    let offers = |marks: &[&str]| marks.iter().any(|mark| menu.contains(mark));
+    let asks = |questions: &[&str]| {
+        above.iter().any(|row| {
+            let row = row.trim_start_matches(['│', '┃', ' ']).to_lowercase();
+            questions.iter().any(|question| row.starts_with(question))
+        })
+    };
+    if offers(&["stop and wait for limit to reset"]) {
+        return Some("usage-limit prompt");
+    }
+    if offers(&["yes, i trust this folder"])
+        || (asks(&["do you trust the ", "trust this folder?"])
+            && offers(&["trust and continue", "no, exit", "no, quit"]))
+    {
+        return Some(TRUST_DIALOG);
+    }
+    let permission = match kind {
+        "claude" => {
+            asks(CLAUDE_PERMISSION_NEEDLES)
+                && offers(&[
+                    "tab to amend",
+                    "yes, and don't ask again",
+                    "tell claude what to do differently",
+                ])
+        }
+        "codex" => {
+            asks(CODEX_PERMISSION_NEEDLES)
+                && offers(&[
+                    "yes, grant these permissions",
+                    "yes, and don't ask again",
+                    "tell codex what to do differently",
+                ])
+        }
+        _ => false,
+    };
+    permission.then_some("permission dialog")
+}
+
+/// The kind of prompt a Nexus pane is parked on, never its text. Only a prompt
+/// at the bottom of the pane counts: wording alone, or a prompt quoted above
+/// more text or an input box, is an ordinary answer. A screen with a vendor's
+/// own marks is that vendor's prompt. Any other menu is a [`PICKER_PROMPT`],
+/// even one worded like a permission or usage question, so that a decision
+/// picker keeps its detailed report. `None` for a shell and for any screen
+/// with no prompt.
+pub fn parked_prompt(text: &str, kind: &str) -> Option<String> {
+    if at_shell_prompt(text) {
+        return None;
+    }
+    let rows = dialog_rows(text);
+    let classified = classified_dialog(text, kind);
+    if classified.is_some() && options_end_pane(&rows) {
+        return classified;
+    }
+    if let Some(prompt) = vendor_prompt(&rows, kind) {
+        return Some(prompt.to_owned());
+    }
+    let region = blocking_prompt::dialog_region(text);
+    let open_menu =
+        menu_reason_for(region, kind) && rows.last().is_some_and(|row| is_key_hint(row));
+    // A menu whose footer is not drawn yet counts only when it asks for something.
+    let asks = || {
+        region_has_shaped_dialog(region, USAGE_LIMIT_NEEDLES)
+            || attention_reason_for(text, kind).is_some()
+            || start_screen(text, kind) == Some(StartScreen::Permission)
+    };
+    let live_menu = || menu_start(&rows).is_some_and(|start| is_live_menu(&rows[start..]));
+    (open_menu || (asks() && live_menu())).then(|| PICKER_PROMPT.to_owned())
 }
 
 /// Whether `error` is a pane parked on a folder/workspace trust dialog,
@@ -9286,6 +9529,162 @@ mod tests {
                 store.warnings
             );
             assert_eq!(human_dialog(screen, "").as_deref(), Some(dialog));
+        }
+    }
+
+    #[test]
+    fn a_parked_prompt_is_named_by_kind_and_a_question_picker_is_always_a_picker() {
+        let picker =
+            include_str!("../../../tests/fixtures/sandbox-dialog/ask-user-question-menu.txt");
+        let about_limits = picker.replace("ship first?", "ship after the usage limit resets?");
+        for (kind, screen, expected) in [
+            (
+                "claude",
+                include_str!(
+                    "../../../tests/fixtures/sandbox-dialog/claude-command-permission.txt"
+                ),
+                Some("permission dialog"),
+            ),
+            (
+                "codex",
+                include_str!(
+                    "../../../tests/fixtures/sandbox-dialog/codex-reviewer-loopback-approval.txt"
+                ),
+                Some("permission dialog"),
+            ),
+            (
+                "claude",
+                include_str!("../../../tests/fixtures/sandbox-dialog/claude-folder-trust.txt"),
+                Some("trust dialog"),
+            ),
+            (
+                "codex",
+                include_str!("../../../tests/fixtures/stall-cause/codex-cli-update-prompt.txt"),
+                Some("update prompt"),
+            ),
+            (
+                "claude",
+                "Select login method:\n\n❯ 1. Claude account with subscription\n  \
+                 2. Anthropic Console account\n",
+                Some("login prompt"),
+            ),
+            ("codex", CODEX_TRUST, Some("trust dialog")),
+            ("grok", GROK_TRUST, Some("trust dialog")),
+            ("antigravity", AGY_TRUST, Some("trust dialog")),
+            ("grok", GROK_APPROVAL, Some("permission dialog")),
+            ("codex", CODEX_MODEL_SWITCH, Some("model-switch prompt")),
+            ("codex", CODEX_EXHAUSTED, Some("usage-limit prompt")),
+            ("grok", GROK_EXHAUSTED, Some("usage-limit prompt")),
+            (
+                "grok",
+                include_str!("../../../tests/fixtures/rate-limit/grok-weekly-limit-live-pane.txt"),
+                Some("usage-limit prompt"),
+            ),
+            // Its last option wraps.
+            (
+                "codex",
+                "Would you like to make the following edits?\n\n› 1. Yes, proceed (y)\n  \
+                 2. No, and tell Codex what to do differently\n     (esc)\n",
+                Some("permission dialog"),
+            ),
+            ("claude", picker, Some(PICKER_PROMPT)),
+            ("claude", about_limits.as_str(), Some(PICKER_PROMPT)),
+            // Its footer is not drawn yet.
+            (
+                "claude",
+                "Do you want to proceed?\n❯ 1. Ship now\n  2. Wait\n",
+                Some(PICKER_PROMPT),
+            ),
+            ("claude", CLAUDE_IDLE_TRUST_PROSE, None),
+            (
+                "claude",
+                "Select login method:\nagent@host sandbox % \n",
+                None,
+            ),
+        ] {
+            assert_eq!(
+                parked_prompt(screen, kind).as_deref(),
+                expected,
+                "{kind}: {screen}"
+            );
+        }
+    }
+
+    /// Task `20261229-builder-246584`: a vendor's own sign-in screen at the
+    /// bottom of the pane is a login prompt; the same words, or the same
+    /// screen with an answer's text or an input box under it, are not.
+    #[test]
+    fn only_a_vendors_own_sign_in_screen_is_a_parked_login_prompt() {
+        // Revert mutation: match any of `LOGIN_NEEDLES` in `parked_prompt`
+        // (the quotes), or drop `login_form` from `vendor_prompt` (the forms).
+        const CLAUDE_MENU: &str = "Select login method:\n\n\
+            ❯ 1. Claude account with subscription · Pro, Max, Team, or\n     Enterprise\n\n  \
+            2. Anthropic Console account · API usage billing\n     Billed by use\n";
+        const CODEX_MENU: &str = "Welcome to Codex\n\n\
+            > 1. Sign in with ChatGPT\n     Usage included with paid plans\n\n  \
+            2. Provide your own API key\n     Pay for what you use\n";
+        const CLAUDE_CODE: &str = "Browser didn't open? Use the url below to sign in\n\n\
+            https://example.com/oauth\n\nPaste code here if prompted >\n";
+        for form in [CLAUDE_MENU, CODEX_MENU, CLAUDE_CODE] {
+            for hint in ["", "\n  Press enter to continue\n", "\n Esc to cancel\n"] {
+                let screen = format!("⏺ An earlier answer.\n\n{form}{hint}");
+                for kind in ["claude", "codex", "grok", "antigravity"] {
+                    assert_eq!(
+                        parked_prompt(&screen, kind).as_deref(),
+                        Some("login prompt"),
+                        "{kind}: {screen}"
+                    );
+                }
+            }
+            for below in ["I left it for you.\n", ">\n────────\n", "> \n"] {
+                let screen = format!("⏺ The pane shows:\n\n{form}\n{below}");
+                for kind in ["claude", "codex", "grok", "antigravity"] {
+                    assert_eq!(parked_prompt(&screen, kind), None, "{kind}: {screen}");
+                }
+            }
+        }
+        for needle in LOGIN_NEEDLES {
+            let screen = format!("⏺ The pane said \"{needle}\". Shall I retry?\n  1. Yes\n");
+            assert_eq!(parked_prompt(&screen, "claude"), None, "{screen}");
+            // A failed start's pane is still kept on the words alone.
+            assert_eq!(
+                human_dialog(&screen, "claude").as_deref(),
+                Some("login prompt"),
+                "{screen}"
+            );
+        }
+    }
+
+    /// Task `20261229-builder-22ba82`: a real prompt quoted above an answer's
+    /// text or an input box is not one the pane is parked on, for any vendor.
+    #[test]
+    fn a_quoted_vendor_prompt_is_not_a_parked_prompt() {
+        // Revert mutation: drop `options_end_pane`, `is_live_menu`
+        // or `unnumbered_trust_screen`'s bottom check, or `open_menu`'s last
+        // row check.
+        for screen in [
+            include_str!("../../../tests/fixtures/sandbox-dialog/claude-command-permission.txt"),
+            include_str!("../../../tests/fixtures/sandbox-dialog/claude-folder-trust.txt"),
+            include_str!("../../../tests/fixtures/sandbox-dialog/ask-user-question-menu.txt"),
+            include_str!("../../../tests/fixtures/stall-cause/codex-cli-update-prompt.txt"),
+            CODEX_TRUST,
+            CODEX_APPROVAL,
+            CODEX_MODEL_SWITCH,
+            CODEX_EXHAUSTED,
+            GROK_TRUST,
+            GROK_APPROVAL,
+            GROK_EXHAUSTED,
+            include_str!("../../../tests/fixtures/rate-limit/grok-weekly-limit-live-pane.txt"),
+            AGY_TRUST,
+            "What do you want to do?\n\n❯ 1. Stop and wait for limit to reset\n  \
+             2. Upgrade your plan\n\nEnter to confirm · Esc to cancel\n",
+        ] {
+            for below in ["I left it for you.\n", ">\n────────\n", "│ > │\n"] {
+                let screen = format!("⏺ The pane shows:\n\n{screen}\n{below}");
+                for kind in ["claude", "codex", "grok", "antigravity"] {
+                    assert_eq!(parked_prompt(&screen, kind), None, "{kind}: {screen}");
+                }
+            }
         }
     }
 

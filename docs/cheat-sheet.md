@@ -177,6 +177,9 @@ Nexus lookups add no calls. Dry runs preview without renaming or sending.
 Activity nudges, grant notices, reseeding, and lifecycle prompts use the
 same lookup.
 
+A Nexus the tick finds parked on a prompt is mailed to the hub once per
+episode; see [Parked Nexus](configuration.md#parked-nexus).
+
 ## `check` wording
 
 Printed by `crates/mv-cli/src/commands/check.rs` `run`:
@@ -310,8 +313,8 @@ seat state. Sweep finishes other work and exits 1 for unreadable breaker
 state (including dry-run/read-only passes) or a quota tick's damaged park
 record. A routing-history skip alone still leaves sweep at exit 0. Sources:
 [check](../crates/mv-cli/src/commands/check.rs#L1617),
-[sweep store checks](../crates/mv-cli/src/commands/sweep.rs#L3589),
-[final sweep result](../crates/mv-cli/src/commands/sweep.rs#L3761), and
+[sweep store checks](../crates/mv-cli/src/commands/sweep.rs#L3641),
+[final sweep result](../crates/mv-cli/src/commands/sweep.rs#L3814), and
 [routing skips](../crates/mv-cli/src/commands/sweep.rs#L165).
 The [reader-policy table](architecture.md#damaged-state-reader-policy) also
 covers heavy, notification outbox, and lifecycle files and their recovery.
@@ -327,8 +330,8 @@ covers heavy, notification outbox, and lifecycle files and their recovery.
 | Dispatch-queue telemetry lines skipped ([reader](../crates/mv-state/src/queue_store.rs#L385), [status](../crates/mv-cli/src/commands/status.rs#L687)) | — | — (the board does not read telemetry) | `fleet.degraded.damaged_telemetry_lines` (`null` when the file cannot be read); text `degraded: dispatch-queue telemetry <path>: skipped N unreadable line(s) (line 3); wait and ETA figures may be incomplete`, or `degraded: cannot read dispatch-queue path <path>: <reason>; wait and ETA figures may be incomplete` |
 | Breaker store damaged or unreadable (`breaker-state.json`; [reader](../crates/mv-state/src/breaker_store.rs#L158), [display](../crates/mv-cli/src/commands/board_data.rs#L761)) | `degraded: admission state unreadable: <path>: <reason>; move <path> aside to reset`; Nexus holds and park state stay in place; finishes other work, then exits 1 | Same sanitized degraded note in header, never board stderr | Plain degraded note; JSON per-seat `degraded`, breaker `state: "unknown"` ([status](../crates/mv-cli/src/commands/status.rs#L1331)); check and admission refuse with exit 1 |
 | Seat state damaged or unreadable (`seat-state.json`; [reader](../crates/mv-state/src/seatstate_store.rs#L73), [display](../crates/mv-cli/src/commands/board_data.rs#L761)) | No separate unconditional seat-store check; quota admission can report a hold | `degraded: admission state unreadable: <path>: <reason>; move <path> aside to reset` in header | Same plain note; JSON per-seat `degraded`, `cap_unknown: true`, `cap: null`, `available: false` ([status](../crates/mv-cli/src/commands/status.rs#L1331)); check and admission refuse with exit 1. Unknown per-entry fields survive rewrites |
-| Passdown sidecar unreadable or unknown/empty (`passdown.state`; [lifecycle reader](../crates/mv-cli/src/commands/lifecycle.rs#L218), [tick](../crates/mv-cli/src/commands/sweep.rs#L2442)) | `quota held: passdown.state unreadable at <path>: <reason>; inspect it, then remove it or restore a known value`; leaves that project's quota work alone; finishes other projects and the tick snapshot, then exits 1 (also 1 in dry-run) | No dedicated sidecar-error header | Sidecar `unreadable` ([status](../crates/mv-cli/src/commands/status.rs#L1596)); dispatch refusal includes `inspect it, then remove it or restore a known value` ([checked reader](../crates/mv-engine/src/nexus_seed.rs#L247)) |
-| Quota park record damaged, unreadable, or non-regular (`quota-park.state`; [reader](../crates/mv-cli/src/commands/sweep.rs#L2074), [tick](../crates/mv-cli/src/commands/sweep.rs#L2452)) | `quota held: quota-park.state unreadable at <path>: <reason>; inspect <path>; to release the hold, fix it or move it aside (a missing record uses a legacy park if passdown.state is quota-wrapped, otherwise no recorded park)`; preserves bytes and sidecar, finishes other projects and tick snapshot, then exits 1 | No dedicated park-store header | No dedicated park-store degradation field; inspect the tick diagnostic and [quota recovery](configuration.md#configtoml) |
+| Passdown sidecar unreadable or unknown/empty (`passdown.state`; [lifecycle reader](../crates/mv-cli/src/commands/lifecycle.rs#L218), [tick](../crates/mv-cli/src/commands/sweep.rs#L2494)) | `quota held: passdown.state unreadable at <path>: <reason>; inspect it, then remove it or restore a known value`; leaves that project's quota work alone; finishes other projects and the tick snapshot, then exits 1 (also 1 in dry-run) | No dedicated sidecar-error header | Sidecar `unreadable` ([status](../crates/mv-cli/src/commands/status.rs#L1596)); dispatch refusal includes `inspect it, then remove it or restore a known value` ([checked reader](../crates/mv-engine/src/nexus_seed.rs#L247)) |
+| Quota park record damaged, unreadable, or non-regular (`quota-park.state`; [reader](../crates/mv-cli/src/commands/sweep.rs#L2126), [tick](../crates/mv-cli/src/commands/sweep.rs#L2504)) | `quota held: quota-park.state unreadable at <path>: <reason>; inspect <path>; to release the hold, fix it or move it aside (a missing record uses a legacy park if passdown.state is quota-wrapped, otherwise no recorded park)`; preserves bytes and sidecar, finishes other projects and tick snapshot, then exits 1 | No dedicated park-store header | No dedicated park-store degradation field; inspect the tick diagnostic and [quota recovery](configuration.md#configtoml) |
 
 A failed reconcile, auto-supersede or lease-expiry append preserves the task's
 prior routing state, so the next sweep with a Herdr listing retries the same
