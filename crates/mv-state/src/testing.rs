@@ -4,7 +4,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::worktrees::{test_support, Worktrees};
+use crate::worktrees::test_support;
+#[cfg(unix)]
+use crate::worktrees::Worktrees;
 
 /// Assert that the entry has exactly this mode. On Windows, which has no mode
 /// bits, a mode without a bit for group or others means private: a protected
@@ -175,6 +177,8 @@ impl TempRepo {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+    // Unix only, as the lane tests that use it.
+    #[cfg(unix)]
     pub(crate) fn store(&self) -> Worktrees {
         Worktrees::new(&self.0).unwrap()
     }
