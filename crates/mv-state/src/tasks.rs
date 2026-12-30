@@ -9441,7 +9441,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     fn empty_stranded_branch() -> TempDir {
         let root = temp_dir("stranded-branch-read");
         init_main_repo(&root);
