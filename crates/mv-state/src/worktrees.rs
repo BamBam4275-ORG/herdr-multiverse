@@ -7367,7 +7367,8 @@ fn record_prune_outcomes_with(
 /// the ledger is scanned once for the whole call rather than once per task.
 /// Test-only since card `20261219-b-98a734`: every production caller now
 /// reads a shared [`TaskLedger`] instead.
-#[cfg(test)]
+// Unix only, as the tests that use it.
+#[cfg(all(test, unix))]
 fn has_terminal_outcome(project: &Path, task: &str) -> bool {
     let Ok(log) = crate::log::routing_log_path_for_root(project) else {
         return false;
@@ -8515,6 +8516,8 @@ pub const CWD_PROBE_OVERRIDE_ENV: &str = "MULTIVERSE_TEST_CWD_PROBE";
 /// overrides), no holders for `none`, and a refusal for anything else, so
 /// a mistyped override fails closed rather than silently probing the host.
 #[cfg(any(test, feature = "test-support"))]
+// Under `test` only its own tests call it, and those are Unix only.
+#[cfg_attr(all(test, windows), allow(dead_code))]
 fn cwd_probe_override(value: Option<&std::ffi::OsStr>) -> Result<Option<Vec<(u32, PathBuf)>>> {
     match value {
         None => Ok(None),
@@ -8574,6 +8577,8 @@ impl CwdProbeOverride {
 
     /// This thread's override's holders at or under `lane`, or `None`
     /// when no override is installed.
+    // As for `cwd_probe_override`.
+    #[cfg_attr(all(test, windows), allow(dead_code))]
     fn holders_under(lane: &Path) -> Option<Vec<(u32, PathBuf)>> {
         CWD_PROBE.with(|probe| {
             probe.borrow().as_ref().map(|holders| {
