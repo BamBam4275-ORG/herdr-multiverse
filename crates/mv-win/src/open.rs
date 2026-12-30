@@ -96,10 +96,10 @@ mod handles {
     };
     use windows_sys::Win32::Storage::FileSystem::{
         GetDriveTypeW, GetVolumeNameForVolumeMountPointW, DELETE, FILE_ACCESS_RIGHTS,
-        FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
-        FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        FILE_TRAVERSE, READ_CONTROL, SYNCHRONIZE, WRITE_DAC,
+        FILE_ADD_SUBDIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY,
+        FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FILE_TRAVERSE, READ_CONTROL, SYNCHRONIZE, WRITE_DAC,
     };
     use windows_sys::Win32::System::WindowsProgramming::DRIVE_REMOTE;
     use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
@@ -189,7 +189,11 @@ mod handles {
         Restrict,
         /// Also [`Directory::names`], and reading and replacing its access list.
         Manage,
-        /// Also [`Directory::names`] and [`crate::remove_entry`]. Windows
+        /// Also creating folders in it. No function here needs the right on its
+        /// handle; opening the folder for it tells whether this user has it.
+        AddFolder,
+        /// Also [`Directory::names`], [`crate::remove_entry`] and
+        /// [`crate::rename_folder`]. Windows
         /// refuses this while a program has the folder open without sharing
         /// deletion, as it does for a process's current folder.
         Remove,
@@ -267,6 +271,7 @@ mod handles {
                 DirectoryUse::List => FILE_LIST_DIRECTORY,
                 DirectoryUse::Restrict => READ_CONTROL | WRITE_DAC,
                 DirectoryUse::Manage => FILE_LIST_DIRECTORY | READ_CONTROL | WRITE_DAC,
+                DirectoryUse::AddFolder => FILE_ADD_SUBDIRECTORY,
                 DirectoryUse::Remove => FILE_LIST_DIRECTORY | DELETE,
             };
             self.open_entry(

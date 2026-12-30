@@ -29,6 +29,8 @@ mod rename;
 #[cfg(windows)]
 mod session;
 #[cfg(windows)]
+mod table;
+#[cfg(windows)]
 mod time;
 
 #[cfg(windows)]
@@ -52,9 +54,11 @@ pub use process::{environment_name_eq, environment_name_has_prefix};
 #[cfg(windows)]
 pub use process::{spawn_apart, spawn_with_own_streams, JobChild, Pipes};
 #[cfg(windows)]
-pub use rename::{create_unpublished_file, NameHandle};
+pub use rename::{create_unpublished_file, rename_folder, NameHandle};
 #[cfg(windows)]
 pub use session::{current_logon_session, logon_session_exists};
+#[cfg(windows)]
+pub use table::{end_process, CreationTime, EndOutcome, Parent, ProcessEntry, ProcessTable};
 #[cfg(windows)]
 pub use time::{LocalTime, TimeZone};
 
