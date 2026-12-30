@@ -101,6 +101,9 @@ class PluginTests(unittest.TestCase):
             # The same guard every cargo run sets: no script may fall back
             # to a real herdr on PATH from inside this harness.
             "MV_TEST_FORBID_REAL_HERDR": "1",
+            # The test folder is inside this repository. Without it the status
+            # snapshot asks this repository's own remote about each project.
+            "GIT_CEILING_DIRECTORIES": self.temp.name,
             "HERDR_PLUGIN_CONFIG_DIR": str(self.config),
             "HERDR_PLUGIN_STATE_DIR": str(self.state),
             "HERDR_PLUGIN_CONTEXT_JSON": json.dumps({"focused_pane_id": "w1:p1"}),
