@@ -19,12 +19,12 @@
 //! model_provider` (`spec-seats-quotas.md`, "Pool model").
 
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::OnceLock;
 use std::time::Duration;
 
 use mv_config::load::Account;
-use mv_core::proc::{GroupChild, Limits};
+use mv_core::proc::{ChildStreams, GroupChild, Limits};
 use regex::Regex;
 use serde_json::Value;
 use time::OffsetDateTime;
@@ -535,11 +535,8 @@ fn run_codex_recovery_probe(
     command
         .args(CODEX_RECOVERY_PROBE_ARGS)
         .current_dir(cwd.path())
-        .env(config_dir_var, config_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    if let Ok(child) = GroupChild::spawn(&mut command) {
+        .env(config_dir_var, config_dir);
+    if let Ok(child) = GroupChild::spawn(&mut command, ChildStreams::NULL) {
         let _ = child.finish(None, Limits::within(timeout));
     }
 }

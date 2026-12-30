@@ -38,7 +38,7 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use mv_core::proc::{Capture, GroupChild, Limits};
+use mv_core::proc::{Capture, ChildStream, ChildStreams, GroupChild, Limits};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1683,16 +1683,17 @@ pub fn run_grok_usage_command(
     timeout: Duration,
 ) -> Option<String> {
     let mut cmd = Command::new(binary);
-    cmd.args(["usage", "--json"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+    cmd.args(["usage", "--json"]);
     if let (Some(var), Some(dir)) = (config_dir_var, config_dir) {
         if !var.trim().is_empty() && !dir.trim().is_empty() {
             cmd.env(var, dir);
         }
     }
-    let spawned = GroupChild::spawn(&mut cmd);
+    let streams = ChildStreams {
+        stdout: ChildStream::Piped,
+        ..ChildStreams::NULL
+    };
+    let spawned = GroupChild::spawn(&mut cmd, streams);
     #[cfg(test)]
     if let Err(error) = &spawned {
         eprintln!("grok usage spawn failed for {}: {error}", binary.display());

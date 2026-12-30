@@ -11,10 +11,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::{Output, Stdio};
+use std::process::Output;
 use std::time::Duration;
 
-use mv_core::proc::{self, Capture, GroupChild, Limits};
+use mv_core::proc::{self, Capture, ChildStream, ChildStreams, GroupChild, Limits};
 use mv_core::time::{format_seconds_utc, now_utc};
 use mv_herdr::envelope::AgentState;
 use mv_herdr::listing::{parse_herdr_listing, HerdrListing, NeedsCwd};
@@ -2028,10 +2028,8 @@ fn lane_porcelain_with(
     command
         .arg("-C")
         .arg(&lane_root)
-        .args(["status", "--porcelain"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .args(["status", "--porcelain"]);
+    let streams = ChildStreams::capture(ChildStream::Null);
     let limits = Limits {
         stdout: Capture::First(argv::MAX_OUTPUT_BYTES),
         stderr: Capture::First(argv::MAX_OUTPUT_BYTES),
@@ -2039,11 +2037,9 @@ fn lane_porcelain_with(
     };
     // Retried like a Herdr call: a spawn lost to a brief resource shortage
     // would otherwise leave a finished lane unrecorded for another pass.
-    let output = GroupChild::spawn_with(&mut command, |command| {
-        run::spawn_with_retry(|| command.spawn(), git)
-    })
-    .ok()
-    .and_then(|child| child.finish(None, limits).ok());
+    let output = run::spawn_with_retry(|| GroupChild::spawn(&mut command, streams), git)
+        .ok()
+        .and_then(|child| child.finish(None, limits).ok());
     if output.as_ref().is_some_and(|output| output.truncated) {
         return Some(LANE_STATUS_UNFINISHED.to_string());
     }

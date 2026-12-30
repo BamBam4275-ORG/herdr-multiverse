@@ -5,7 +5,6 @@
 //! recursive deletion in `windows_guarded.rs`.
 #![cfg(windows)]
 
-use std::cell::Cell;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -83,26 +82,11 @@ fn every_unported_filesystem_entry_point_refuses_without_changes() {
 }
 
 #[test]
-fn process_entry_points_refuse_before_spawning_or_invoking_callbacks() {
+fn process_entry_points_that_need_unix_identities_refuse() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let before = snapshot(root);
-    let mut command = std::process::Command::new("cmd.exe");
-    command
-        .args(["/D", "/C", "echo changed>created"])
-        .current_dir(root);
     refused(root, &before, proc::current_uid());
-    refused(root, &before, proc::GroupChild::spawn(&mut command));
-    let called = Cell::new(false);
-    refused(
-        root,
-        &before,
-        proc::GroupChild::spawn_with(&mut command, |command| {
-            called.set(true);
-            command.spawn()
-        }),
-    );
-    assert!(!called.get());
     for pid in [0, 1, std::process::id(), u32::MAX] {
         for result in [
             proc::kill_own_group_pid(pid),
