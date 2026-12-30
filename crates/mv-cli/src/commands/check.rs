@@ -1137,6 +1137,24 @@ fn stale_seed_note(
     )
 }
 
+/// A project whose seed was written but whose Nexus was never told to read
+/// it. The seed itself is current then, so [`seed_note`] has nothing to say.
+fn owed_repoint_note(name: &str, root: &Path) -> Option<String> {
+    let name = sanitize_field(name);
+    match nexus_seed::repoint_is_owed(&nexus_seed::seed_path(root)) {
+        Ok(false) => None,
+        Ok(true) => Some(format!(
+            "note: {name}'s Nexus is still owed a re-point — its seed was written, but no \
+             prompt to read it has landed. Run `multiverse start {name} --reseed`, or \
+             `multiverse start {name}` if it is not open."
+        )),
+        Err(error) => Some(format!(
+            "warning: {name}: cannot tell whether its Nexus is owed a re-point: {}",
+            sanitize_multiline(&error.to_string())
+        )),
+    }
+}
+
 /// Build the same [`SeedContext`] `start` writes a project seed from, and
 /// hand it to `action` with the seed's on-disk path.
 fn with_seed_context<T>(
@@ -1894,6 +1912,12 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
                 blocks.push(with_onboarding_link(format!("note: {} has {awaiting} task(s) awaiting with no live agent, still inside their {}m lease. `multiverse tasks {} --close-stranded` classifies one right now; left alone, `sweep` records it `failed` once the lease expires.", sanitize_field(&project.name), config.awaiting_lease_minutes, sanitize_field(&project.name)), NoteKind::Awaiting));
             }
         }
+    }
+
+    // One file lookup per project, so a plain `check` says it too.
+    for project in &projects {
+        let note = project_path(project).and_then(|root| owed_repoint_note(&project.name, root));
+        blocks.extend(note.map(|note| with_onboarding_link(note, NoteKind::StaleSeed)));
     }
 
     if verbose {

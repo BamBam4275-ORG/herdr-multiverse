@@ -742,8 +742,10 @@ nothing was sent`. The tick prints it as `skipped (…)`, sweep as `not nudged:
 as not reached. A held prompt is not counted as sent and uses up no once-only
 nudge and no grant notice attempt. The next sweep or tick tries again. Commands
 that run once (`activity nudge`, `grant --notify`, `start --reseed`, `down`,
-`upgrade-prep`) must be run again. A dispatch whose first brief is held ends as
-a failed start and [leaves the pane open](#held-first-brief).
+`upgrade-prep`) must be run again; for `start --reseed`, `check` names the
+project until [its re-point lands](#owed-re-points). A dispatch whose first
+brief is held ends as a failed start and [leaves the pane
+open](#held-first-brief).
 
 A draft left in the box therefore holds back every prompt for that agent until
 someone submits or clears it. If a Nexus shows one of these reasons on tick after
@@ -966,7 +968,7 @@ moves its repository directory while keeping history and open cards intact:
 | `<state_dir>/dispatch-queue/telemetry.jsonl` | Append-only enqueue/skip/start/cancel/drop history | **Leave** untouched (readers see pre-rename names, matching `routing.log`) |
 | `<state_dir>/{gauge,seat}-state.json`, `halt`, `pane-watch.json`, `heavy/`, `status/status.json` | Keyed by pool/seat/pane or ephemeral snapshot | **Leave** untouched |
 | `<project>/.multiverse/routing.log` (+ `.index.fp`, and `.index` from earlier versions) | Append-only CRC32 log (`from`/`to`, backlog cards, task rows) | **Leave** untouched; readers resolve `<old>` via `[projects.<new>].previous_names` |
-| `<project>/.multiverse/activity.{cursor,lastseen,lastack}`, `tasks/`, `evidence/`, `roster.toml`, nudge/hostsleep markers, `nexus.md` | Per-project state inside repo dir | **Leave** untouched (moves with repo on `--path`; `nexus.md` refreshes on next `start`) |
+| `<project>/.multiverse/activity.{cursor,lastseen,lastack}`, `tasks/`, `evidence/`, `roster.toml`, nudge/hostsleep markers, `nexus.md`, `nexus.md.repoint` | Per-project state inside repo dir | **Leave** untouched (moves with repo on `--path`; `nexus.md` refreshes on next `start`) |
 | `<project>/.multiverse/worktrees/*` & `.git/worktrees/*` | Absolute worktree `gitdir` pointers | **Move + repair** on `--path` via `fs::rename` then `git -C <new-dir> worktree repair` |
 | Herdr workspace label | Workspace `label` | **Rename** via `herdr workspace rename` if open (warn-only on failure) |
 | Herdr agent names | Live Nexus and lane `name`s minted from `<old>` | **Rename** via `herdr agent rename <pane> <new>` using the start/dispatch naming helper (warn-only on failure; agents whose names do not match the old slug are left untouched) |
@@ -1164,6 +1166,38 @@ upgrade wrap prompts, `activity nudge`, grant notices, `sweep --tick`,
 never resumes on a `quota_backup_accounts` seat: it resumes on its own seat
 once that seat's reset has passed, and its seat needs no `nexus_slots` for
 its own Nexus.
+
+### Owed re-points
+
+Before `start` writes a seed for a Nexus, it creates
+`<project>/.multiverse/nexus.md.repoint` (mode `0600`; the hub's is in its own
+home directory). The file means that the Nexus was not yet told to read
+`nexus.md`. It is removed when the prompt of `start --reseed` lands or a
+fresh start hands a new Nexus its seed. A refusal, a failed send, a fresh
+Nexus that comes up unseeded and a crash all leave it.
+
+While it exists, `start --reseed` prompts the Nexus even when `nexus.md` is
+current, after the same checks as for a stale one, and does not write the
+seed again. `check` names the project. Without it, a current seed is reported
+as `already current — not re-pointed` and nothing is sent. Only its presence
+counts. Deleting it by hand drops the reminder and changes nothing else.
+
+With `--reseed` the closing line counts what happened, for example
+`reloaded 1 of 3; 1 already current, 1 refused, 0 failed, 0 not open`:
+
+| Count | Meaning |
+|---|---|
+| `reloaded` | The prompt landed |
+| `already current` | The file is current and no re-point is owed; nothing was sent |
+| `refused` | Nothing was typed: the pane is blocked, unreadable, on a dialog or menu, or its input line holds text or could not be read |
+| `failed` | There was no pane to send to, the send did not land, or the project reported `FAILED` |
+| `not open` | No open workspace, so nothing to reseed |
+
+A refused or failed re-point does not change the exit code; a project that
+reports `FAILED` exits 1 as before. Without `--reseed` the line stays
+`opened X of Y`. (`launch_project` and `closing_line` in
+`crates/mv-cli/src/commands/start.rs`; `owe_repoint`, `repoint_is_owed` and
+`clear_repoint` in `crates/mv-engine/src/nexus_seed.rs`.)
 
 ### Current Nexus session
 

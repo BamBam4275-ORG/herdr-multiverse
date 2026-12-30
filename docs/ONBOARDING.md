@@ -614,6 +614,16 @@ without `--reseed` does not regenerate a stale seed on an already-open
 workspace (bare `start` focuses the open Nexus pane; `start <project>` skips
 it). A seed `check` cannot read is reported as a warning naming the file.
 
+`start <project> --reseed` writes the new file and then prompts the open
+Nexus to read it. When that prompt does not land (the pane is blocked,
+unreadable, on a dialog or menu, or holds a half-typed line, or the send
+fails), the re-point stays owed. Every `check`, with or without
+`--verbose`, then says `<project>'s Nexus is still owed a re-point`. Clear
+the pane and run `multiverse start <project> --reseed` again: it makes the
+same checks and sends the prompt although the file is already current. If the
+project is not open, `multiverse start <project>` settles it too. See
+[Owed re-points](configuration.md#owed-re-points).
+
 ### Prunable lanes
 
 Finished lanes keep their worktree and branch until you reclaim them.
@@ -632,7 +642,7 @@ keeps everything else; `--prune --deep --yes` clears old copies. See
 
 <!-- source: crates/mv-cli/src/args.rs (start, board, workers, tasks,
 backlog, activity, check, down, up, stop, worktrees),
-crates/mv-cli/src/commands/check.rs (stale_seed_note, prunable_count) -->
+crates/mv-cli/src/commands/check.rs (stale_seed_note, owed_repoint_note, prunable_count) -->
 
 ## Board legend
 

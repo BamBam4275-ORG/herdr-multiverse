@@ -1054,7 +1054,7 @@ keeps the configured-projects listing and adds a one-line hint.
 |---|---|---|---|
 | `--all` | flag | flag |  |
 | `--dashboard` | flag | flag |  |
-| `--reseed` | flag | flag |  |
+| `--reseed` | flag | flag | Rust also re-points a Nexus on a current seed when an earlier prompt never landed, and closes with `reloaded X of Y; ...` instead of `opened X of Y` ([Owed re-points](configuration.md#owed-re-points)) |
 
 ### `status`
 
