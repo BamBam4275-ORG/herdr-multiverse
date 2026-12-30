@@ -11,12 +11,43 @@ pub(super) fn check_supported() -> io::Result<()> {
 }
 
 pub(super) fn try_lock_exclusive(file: &File) -> io::Result<bool> {
-    match flock(file, FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => Ok(true),
+    locked(
+        flock(file, FlockOperation::NonBlockingLockExclusive),
+        Denied::Busy,
+    )
+}
+
+pub(super) fn try_lock_exclusive_strict(file: &File) -> io::Result<bool> {
+    locked(
+        flock(file, FlockOperation::NonBlockingLockExclusive),
+        Denied::Error,
+    )
+}
+
+pub(super) fn try_lock_shared(file: &File) -> io::Result<bool> {
+    locked(
+        flock(file, FlockOperation::NonBlockingLockShared),
+        Denied::Busy,
+    )
+}
+
+/// What `EACCES` from a non-blocking flock means to the caller.
+#[derive(Clone, Copy)]
+enum Denied {
+    /// Somebody has the lock. This also covers systems with mandatory locking
+    /// enabled.
+    Busy,
+    /// This process may not lock the file, and nothing is known about others.
+    Error,
+}
+
+/// Whether a non-blocking flock took the lock, or somebody else has it.
+fn locked(result: rustix::io::Result<()>, denied: Denied) -> io::Result<bool> {
+    match (result, denied) {
+        (Ok(()), _) => Ok(true),
         // EWOULDBLOCK equals EAGAIN on the supported Unix targets.
-        // EACCES also covers systems with mandatory locking enabled.
-        Err(Errno::AGAIN) | Err(Errno::ACCESS) => Ok(false),
-        Err(errno) => Err(io::Error::from(errno)),
+        (Err(Errno::AGAIN), _) | (Err(Errno::ACCESS), Denied::Busy) => Ok(false),
+        (Err(errno), _) => Err(io::Error::from(errno)),
     }
 }
 
@@ -117,4 +148,25 @@ pub(super) fn remove_ticket(path: &Path, _file: &File) -> io::Result<()> {
 pub(super) fn hold_ticket(file: &File) -> io::Result<()> {
     let _ = try_lock_exclusive(file);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Fails if a refusal passes for another holder where the caller asked for an
+    /// error, if it stops doing so where it always did, or if any other error is
+    /// taken for either.
+    #[test]
+    fn only_a_caller_that_asks_for_it_takes_eacces_for_a_holder() {
+        for denied in [Denied::Busy, Denied::Error] {
+            assert!(locked(Ok(()), denied).unwrap());
+            assert!(!locked(Err(Errno::WOULDBLOCK), denied).unwrap());
+            let error = locked(Err(Errno::BADF), denied).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(Errno::BADF.raw_os_error()));
+        }
+        assert!(!locked(Err(Errno::ACCESS), Denied::Busy).unwrap());
+        let error = locked(Err(Errno::ACCESS), Denied::Error).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
 }

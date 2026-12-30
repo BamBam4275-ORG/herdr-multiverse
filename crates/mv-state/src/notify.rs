@@ -1373,7 +1373,7 @@ pub fn rename_project_in_outbox_text(
             let moved = object
                 .get("episode_state")
                 .and_then(|v| v.as_str())
-                .and_then(|state| Path::new(state).strip_prefix(old_p).ok())
+                .and_then(|state| crate::names::below(Path::new(state), old_p))
                 .map(|rel| new_p.join(rel).to_string_lossy().into_owned());
             if let Some(moved) = moved {
                 object.insert("episode_state".into(), serde_json::Value::from(moved));
@@ -1511,7 +1511,12 @@ pub fn claim_outbox(path: &Path) -> Result<Option<PathBuf>, NotifyError> {
         }
     }
     fs::rename(path, &claimed)?;
-    fs::File::open(&claimed)?.set_modified(std::time::SystemTime::now())?;
+    // Windows asks for a handle that may write; Unix only for the owner.
+    fs::OpenOptions::new()
+        .read(true)
+        .write(cfg!(windows))
+        .open(&claimed)?
+        .set_modified(std::time::SystemTime::now())?;
     Ok(Some(claimed))
 }
 
@@ -1872,18 +1877,20 @@ fn append_digest_log(
     len: u64,
     records: &[QueuedNotification],
 ) -> io::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::FileExt;
+    use std::io::{Read, Seek, SeekFrom, Write};
 
     let mut bytes = Vec::new();
     if len > 0 {
         let mut last = [0_u8; 1];
-        log.read_exact_at(&mut last, len - 1)?;
+        log.seek(SeekFrom::Start(len - 1))?;
+        log.read_exact(&mut last)?;
         if last != *b"\n" {
             bytes.push(b'\n');
         }
     }
     bytes.extend(serialize_outbox(records));
+    // Only a Unix handle appends by itself: see `mv_core::private::open_file`.
+    log.seek(SeekFrom::Start(len))?;
     log.write_all(&bytes)?;
     log.sync_all()
 }
@@ -3118,7 +3125,6 @@ mod tests {
     /// numbers, or rewrite the outbox without the `.corrupt-` copy.
     #[test]
     fn outbox_matrix_names_damage_and_enqueue_keeps_damaged_bytes() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = crate::gauge::target_tempdir();
         let path = dir.path().join("notify-outbox.jsonl");
         let good = serde_json::to_string(&sample("demo-app", "ok")).unwrap();
@@ -3151,21 +3157,22 @@ mod tests {
         let copies = corrupt_copies(dir.path(), "notify-outbox.jsonl");
         assert_eq!(copies.len(), 1);
         assert_eq!(fs::read(&copies[0]).unwrap(), bytes, "damaged bytes kept");
-        assert_eq!(
-            fs::metadata(&copies[0]).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        crate::testing::assert_mode(&copies[0], 0o600);
         assert_eq!(load_outbox(&path).unwrap().len(), 3);
         // A clean outbox makes no further copy.
         enqueue(&path, sample("demo-app", "newer")).unwrap();
         assert_eq!(corrupt_copies(dir.path(), "notify-outbox.jsonl"), copies);
 
-        // Symlink: followed, like the writers' own open.
-        let elsewhere = dir.path().join("elsewhere.jsonl");
-        fs::write(&elsewhere, format!("{good}\n")).unwrap();
-        fs::remove_file(&path).unwrap();
-        std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
-        assert_eq!(load_outbox_checked(&path).unwrap().records.len(), 1);
+        // Symlink: followed, like the writers' own open. A junction, all that
+        // Windows lets everybody make, cannot lead to a file.
+        #[cfg(unix)]
+        {
+            let elsewhere = dir.path().join("elsewhere.jsonl");
+            fs::write(&elsewhere, format!("{good}\n")).unwrap();
+            fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+            assert_eq!(load_outbox_checked(&path).unwrap().records.len(), 1);
+        }
         fs::remove_file(&path).unwrap();
 
         // Directory: an error naming the file, and enqueue refuses.
@@ -3179,22 +3186,22 @@ mod tests {
         assert!(path.is_dir());
         fs::remove_dir(&path).unwrap();
 
-        if crate::gauge::mode_000_is_readable(dir.path()) {
+        fs::write(&path, format!("{good}\n")).unwrap();
+        let Some(unreadable) = crate::testing::Unreadable::new(&path) else {
             eprintln!(
                 "note: skipping notify-outbox mode-000 case; this process reads mode-000 files"
             );
             return;
-        }
-        fs::write(&path, format!("{good}\n")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        };
         let error = load_outbox_checked(&path).unwrap_err();
+        #[cfg(unix)]
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert!(
             error.to_string().contains(&path.display().to_string()),
             "{error}"
         );
         assert!(enqueue(&path, sample("demo-app", "x")).is_err());
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        drop(unreadable);
         assert_eq!(fs::read_to_string(&path).unwrap(), format!("{good}\n"));
     }
 
@@ -3233,7 +3240,7 @@ mod tests {
         enqueue(&outbox, sample("demo-app", "one")).unwrap();
         let stale = claim_outbox(&outbox).unwrap().unwrap();
         let old = std::time::SystemTime::now() - STALE_CLAIM_AFTER - Duration::from_secs(60);
-        fs::File::open(&stale).unwrap().set_modified(old).unwrap();
+        crate::testing::set_modified(&stale, old);
         assert!(!outbox.exists());
 
         // What a crash inside the transport would leave behind.
@@ -3387,7 +3394,7 @@ mod tests {
         let claim = claim_path(&outbox, 4242);
         save_outbox(&claim, &records).unwrap();
         let stale = std::time::SystemTime::now() - STALE_CLAIM_AFTER - Duration::from_secs(60);
-        fs::File::open(&claim).unwrap().set_modified(stale).unwrap();
+        crate::testing::set_modified(&claim, stale);
 
         let (pushed, expired) = flush_with_hub(dir.path(), hub.path());
 
@@ -3868,17 +3875,13 @@ mod tests {
 
     #[test]
     fn old_outbox_claim_is_fresh_and_concurrent_reclaim_leaves_it() {
-        use std::os::unix::fs::PermissionsExt;
         use std::time::SystemTime;
 
-        let dir = tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-        let path = root.join("notify-outbox.jsonl");
+        let dir = mv_core::test_support::private_tempdir();
+        let path = dir.path().join("notify-outbox.jsonl");
         enqueue(&path, sample("demo-app", "one")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         let old = SystemTime::now() - STALE_CLAIM_AFTER - Duration::from_secs(60);
-        fs::File::open(&path).unwrap().set_modified(old).unwrap();
+        crate::testing::set_modified(&path, old);
         let before = fs::read(&path).unwrap();
 
         let before_claim = SystemTime::now();
@@ -3927,17 +3930,15 @@ mod tests {
         assert!(!new.exists());
     }
 
-    #[cfg(unix)]
     #[test]
     fn claim_preserves_a_dangling_pid_claim_and_occupied_suffix() {
-        use std::os::unix::fs::symlink;
-
         let dir = tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let path = root.join("notify-outbox.jsonl");
         let old = claim_path(&path, std::process::id());
         let target = root.join("missing");
-        symlink(&target, &old).unwrap();
+        // Windows makes a junction without asking whether its target is there.
+        mv_core::test_support::link_dir(&target, &old);
         enqueue(&path, sample("demo-app", "one")).unwrap();
         let first = claim_outbox(&path).unwrap().unwrap();
         let before = fs::read(&first).unwrap();
@@ -3945,6 +3946,8 @@ mod tests {
         let second = claim_outbox(&path).unwrap().unwrap();
         assert_ne!(first, second);
         assert_eq!(fs::read(&first).unwrap(), before);
+        assert!(fs::symlink_metadata(&old).unwrap().is_symlink());
+        #[cfg(unix)]
         assert_eq!(fs::read_link(&old).unwrap(), target);
         assert_eq!(load_outbox(&second).unwrap()[0].title, "two");
     }
@@ -4388,9 +4391,10 @@ mod tests {
         assert_eq!(rewritten["project"], "beta");
         assert_eq!(rewritten["subject"], "beta");
         assert_eq!(rewritten["episode_key"], "picker_blocked|beta|q");
+        // Compared as a path: Windows joins the new root with its own separator.
         assert_eq!(
-            rewritten["episode_state"],
-            "/repo/new/.multiverse/notify-state.json"
+            Path::new(rewritten["episode_state"].as_str().unwrap()),
+            Path::new("/repo/new/.multiverse/notify-state.json")
         );
         assert_eq!(rewritten["unknown_key"], serde_json::json!([1, "two"]));
         assert_eq!(lines[4], "");

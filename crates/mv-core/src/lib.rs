@@ -7,8 +7,12 @@ pub mod atomic;
 pub mod crc32;
 pub mod error;
 pub mod exit;
+#[cfg(windows)]
+pub mod folder;
+pub mod host;
 pub mod id;
 pub mod lock;
+pub mod private;
 pub mod proc;
 pub mod redact;
 pub mod secure_open;

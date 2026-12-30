@@ -1,7 +1,7 @@
 //! The current Nexus session for a project. Writers hold the project's start.lock.
 
-use std::fs::{self, File};
-use std::io::{self, Read};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -53,7 +53,7 @@ pub fn read(root: &Path) -> io::Result<Option<Claim>> {
 impl Claim {
     pub fn fresh(root: &Path, workspace: &str, pane: &str, agent: &str) -> io::Result<Self> {
         let mut bytes = [0u8; 32];
-        File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+        mv_core::host::random_bytes(&mut bytes)?;
         Ok(Self {
             project_root: fs::canonicalize(root)?,
             workspace_id: workspace.into(),
@@ -101,7 +101,7 @@ pub fn verified(root: &Path, token: Option<&str>) -> bool {
 pub fn remove_if_token(root: &Path, token: &str) -> io::Result<bool> {
     if read(root)?.is_some_and(|c| c.token == token) {
         fs::remove_file(path(root)).map_err(|e| error(root, e))?;
-        mv_core::atomic::fsync_dir(&root.join(".multiverse"))?;
+        mv_core::atomic::flush_entries(&root.join(".multiverse"))?;
         return Ok(true);
     }
     Ok(false)
@@ -135,14 +135,7 @@ mod tests {
         let first = Claim::fresh(&root, "w1", "w1:p1", "demo-nexus").unwrap();
         first.write().unwrap();
         assert_eq!(read(&root).unwrap(), Some(first.clone()));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                fs::metadata(path(&root)).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
-        }
+        crate::testing::assert_mode(&path(&root), 0o600);
         let second = Claim::fresh(&root, "w2", "w2:p1", "demo-nexus").unwrap();
         assert_ne!(first.token, second.token);
         second.write().unwrap();

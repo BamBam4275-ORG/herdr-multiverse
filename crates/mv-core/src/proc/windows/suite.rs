@@ -27,19 +27,22 @@
 //!
 //! Outside the promise is what is outside the job: a process that a service
 //! starts on request, for example through WMI, a scheduled task or `runas`.
+//!
+//! A slot is a name in a [`Folder`] that the caller holds, never a path. So
+//! nobody can lead a look or an attempt to another slot, or a new slot file to
+//! another place, by moving the folder or putting a junction there.
 
 use std::fs::File;
 use std::io::{self, BufRead, PipeWriter, Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::AsHandle;
 use std::os::windows::process::ExitStatusExt;
-use std::path::Path;
 use std::process::{Command, ExitStatus};
 use std::time::{Duration, Instant};
 
 use mv_win::{Job, Process};
 
-use crate::lock::{open_to_look, open_unshared};
+use crate::folder::{FileUse, Folder};
 
 /// What Windows answers while someone has the file open in a way that excludes
 /// this opening.
@@ -83,15 +86,17 @@ pub enum SlotState {
     CutOff,
 }
 
-/// Look at the slot without taking it or creating its file.
+/// Look at the slot `name` in `folder` without taking it or creating its file.
+/// Only a missing file, or one without a mark that nobody has open, is a free
+/// slot; what cannot be looked at is an error.
 ///
 /// The file is open for a moment, in which a taker sees it as held. So a
 /// waiter that polls loses at most the attempt that falls into that moment. Do
 /// not call this without a pause between calls.
-pub fn slot_state(path: &Path) -> io::Result<SlotState> {
-    let file = match open_to_look(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(SlotState::Free),
+pub fn slot_state(folder: &Folder, name: &str) -> io::Result<SlotState> {
+    let file = match folder.open_file(name, FileUse::Read) {
+        Ok(Some(file)) => file,
+        Ok(None) => return Ok(SlotState::Free),
         Err(error) if is_held(&error) => return Ok(SlotState::Held),
         Err(error) => return Err(error),
     };
@@ -110,19 +115,26 @@ pub fn slot_state(path: &Path) -> io::Result<SlotState> {
 #[derive(Debug)]
 pub struct Slot {
     file: File,
+    /// Whether this attempt created the file. Then the handle may remove it.
+    created: bool,
 }
 
 impl Slot {
-    /// Try once to take the slot whose file is `path`. The file is created
-    /// privately if it is missing; its folder must exist. It belongs to this
-    /// module alone: nobody can read it while the slot is held, so what others
-    /// want to know about the holder has to be in another file.
-    pub fn try_take(path: &Path) -> io::Result<TakeSlot> {
-        let file = match open_unshared(path) {
-            Ok(file) => file,
+    /// Try once to take the slot whose file is `name` in `folder`. The file is
+    /// created privately if it is missing. It belongs to this module alone:
+    /// nobody can read it while the slot is held, so what others want to know
+    /// about the holder has to be in another file.
+    ///
+    /// Unless this gives [`TakeSlot::Taken`], it leaves no new file.
+    pub fn try_take(folder: &Folder, name: &str) -> io::Result<TakeSlot> {
+        let (file, created) = match folder.open_unshared(name) {
+            Ok(opened) => opened,
             Err(error) if is_held(&error) => return Ok(TakeSlot::Held),
             Err(error) => return Err(error),
         };
+        if created {
+            return Ok(TakeSlot::Taken(Self { file, created }));
+        }
         let mark = read_mark(&file)?;
         if may_be_alive(&mark)? {
             return Ok(TakeSlot::CutOff);
@@ -130,7 +142,16 @@ impl Slot {
         if !mark.is_empty() {
             file.set_len(0)?;
         }
-        Ok(TakeSlot::Taken(Self { file }))
+        Ok(TakeSlot::Taken(Self { file, created }))
+    }
+
+    /// Give the slot back as if nobody had asked for it: if this attempt created
+    /// the file, it is removed, wherever its folder is by now.
+    pub fn abandon(self) -> io::Result<()> {
+        if self.created {
+            mv_win::remove_entry(self.file.as_handle())?;
+        }
+        Ok(())
     }
 
     /// Start `command` as the suite of this slot, with this process's own
@@ -402,13 +423,84 @@ fn parse_mark(mark: &[u8]) -> Option<u64> {
     u64::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
 }
 
+/// Also when the file's present user is only being asked to share it (an oplock),
+/// which a look does not wait for.
 fn is_held(error: &io::Error) -> bool {
-    error.raw_os_error() == Some(SHARING_VIOLATION)
+    error.raw_os_error() == Some(SHARING_VIOLATION) || error.kind() == io::ErrorKind::WouldBlock
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+
+    /// Fails if a slot is looked at, created or removed by the path of its folder
+    /// instead of in the folder that is held: another folder, or a junction to
+    /// one, has that path by then, with a free slot in it.
+    #[test]
+    fn a_slot_is_found_in_the_held_folder_whatever_has_its_path() {
+        for link in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (slots, moved) = (dir.path().join("slots"), dir.path().join("moved"));
+            let outside = dir.path().join("outside");
+            fs::create_dir(&slots).unwrap();
+            fs::create_dir(&outside).unwrap();
+            fs::write(slots.join("cut-off"), "damaged").unwrap();
+            let folder = Folder::open(&slots).unwrap();
+            fs::rename(&slots, &moved).unwrap();
+            if link {
+                // Relative names, so the temporary path never needs cmd quoting.
+                let output = Command::new("cmd.exe")
+                    .args(["/D", "/C", "mklink", "/J", "slots", "outside"])
+                    .current_dir(dir.path())
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "mklink failed: {output:?}");
+            } else {
+                fs::create_dir(&slots).unwrap();
+            }
+
+            let state = slot_state(&folder, "cut-off").unwrap();
+            assert_eq!(state, SlotState::CutOff);
+            let cut_off = Slot::try_take(&folder, "cut-off").unwrap();
+            assert!(matches!(cut_off, TakeSlot::CutOff), "{cut_off:?}");
+            for keep in [false, true] {
+                assert_eq!(slot_state(&folder, "new").unwrap(), SlotState::Free);
+                let TakeSlot::Taken(slot) = Slot::try_take(&folder, "new").unwrap() else {
+                    panic!("a missing slot was not given out");
+                };
+                assert_eq!(slot_state(&folder, "new").unwrap(), SlotState::Held);
+                assert!(moved.join("new").exists());
+                if keep {
+                    drop(slot);
+                } else {
+                    slot.abandon().unwrap();
+                }
+                assert_eq!(moved.join("new").exists(), keep);
+            }
+            for elsewhere in [&slots, &outside] {
+                assert_eq!(fs::read_dir(elsewhere).unwrap().count(), 0);
+            }
+        }
+    }
+
+    /// Fails if giving back a slot whose file was there before removes the file.
+    #[test]
+    fn an_older_slot_file_survives_an_abandoned_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("slot"), "").unwrap();
+        let folder = Folder::open(dir.path()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        // A virus scanner may have the new file open for a moment.
+        let slot = loop {
+            match Slot::try_take(&folder, "slot").unwrap() {
+                TakeSlot::Taken(slot) => break slot,
+                other => assert!(Instant::now() < deadline, "{other:?}"),
+            }
+        };
+        slot.abandon().unwrap();
+        assert!(dir.path().join("slot").exists());
+    }
 
     /// Fails if a line of another version, a cut one or a longer one gives
     /// handle numbers.

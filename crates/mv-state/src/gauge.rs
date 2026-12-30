@@ -181,6 +181,7 @@ fn read_or_quarantine(path: &Path) -> Result<GaugeMap, support::StoreError> {
 /// "absent" from "damaged". `O_NONBLOCK` keeps a FIFO from stalling the
 /// open; it and any other special file are then refused unread. Shared by
 /// this crate's tolerant display readers.
+#[cfg(unix)]
 pub(crate) fn read_nofollow(path: &Path) -> io::Result<Vec<u8>> {
     use rustix::fs::{Mode, OFlags};
     use std::io::Read;
@@ -200,6 +201,28 @@ pub(crate) fn read_nofollow(path: &Path) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
     Ok(bytes)
+}
+
+/// The Windows form: any reparse point at the final component counts as a
+/// link, and every refusal says what it found.
+#[cfg(windows)]
+pub(crate) fn read_nofollow(path: &Path) -> io::Result<Vec<u8>> {
+    use mv_core::secure_open::{open_plain, Plain};
+    use std::io::Read;
+    let refused = |kind, message: &str| Err(io::Error::new(kind, message.to_owned()));
+    match open_plain(path)? {
+        Plain::File(mut file) => {
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        }
+        Plain::Link => refused(
+            io::ErrorKind::InvalidInput,
+            "is a link; refusing to follow it",
+        ),
+        Plain::Directory => refused(io::ErrorKind::IsADirectory, "is a folder"),
+        Plain::Other => refused(io::ErrorKind::InvalidInput, "not a regular file"),
+    }
 }
 
 /// One [`read`] of the gauge store: the map a display reader uses, plus a
@@ -309,20 +332,6 @@ pub(crate) fn target_tempdir() -> tempfile::TempDir {
     tempfile::tempdir_in(base).unwrap()
 }
 
-/// Whether this process can still read a mode-000 file (root, or a
-/// sandbox that ignores modes). Mode-000 cases skip with a note when so.
-#[cfg(test)]
-pub(crate) fn mode_000_is_readable(dir: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    let probe = dir.join(".mode-000-probe");
-    fs::write(&probe, b"x").unwrap();
-    fs::set_permissions(&probe, fs::Permissions::from_mode(0o000)).unwrap();
-    let readable = fs::read(&probe).is_ok();
-    fs::set_permissions(&probe, fs::Permissions::from_mode(0o600)).unwrap();
-    fs::remove_file(&probe).unwrap();
-    readable
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -331,7 +340,6 @@ mod tests {
     /// naming the file, and the read leaves the bytes exactly as found.
     #[test]
     fn damaged_store_matrix_fails_open_visibly_and_never_rewrites() {
-        use std::os::unix::fs::PermissionsExt;
         let good =
             br#"{"claude": {"percent_left": 40, "observed_at": "2026-12-01T00:00:00+00:00"}}"#;
 
@@ -377,13 +385,13 @@ mod tests {
         fs::remove_file(&path).unwrap();
         let target = dir.path().join("elsewhere.json");
         fs::write(&target, good).unwrap();
-        std::os::unix::fs::symlink(&target, &path).unwrap();
+        crate::testing::link(&target, &path);
         let got = read(dir.path());
         assert!(got.map.is_empty(), "symlink");
         assert!(got.warning.unwrap().contains("unreadable"), "symlink");
         assert!(path.symlink_metadata().unwrap().file_type().is_symlink());
         assert_eq!(fs::read(&target).unwrap(), good);
-        fs::remove_file(&path).unwrap();
+        crate::testing::unlink(&path);
 
         // Directory.
         fs::create_dir(&path).unwrap();
@@ -394,20 +402,21 @@ mod tests {
         fs::remove_dir(&path).unwrap();
 
         // Mode 000.
-        if mode_000_is_readable(dir.path()) {
+        fs::write(&path, good).unwrap();
+        let Some(unreadable) = crate::testing::Unreadable::new(&path) else {
             eprintln!("note: skipping gauge mode-000 case; this process reads mode-000 files");
             return;
-        }
-        fs::write(&path, good).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        };
         let got = read(dir.path());
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        drop(unreadable);
         assert!(got.map.is_empty(), "mode 000");
         assert!(got.warning.unwrap().contains("unreadable"), "mode 000");
         assert_eq!(fs::read(&path).unwrap(), good);
     }
 
     /// Finding A33: opening a FIFO with no writer used to block forever.
+    /// Windows keeps its pipes under names of their own, not in folders.
+    #[cfg(unix)]
     #[test]
     fn a_fifo_store_is_refused_instead_of_hanging_the_reader() {
         let dir = mv_core::test_support::private_tempdir();

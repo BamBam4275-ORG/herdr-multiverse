@@ -36,7 +36,7 @@ use windows as platform;
 pub use platform::open_lock_file;
 use platform::{check_supported, create_private_dir, create_private_dir_all};
 #[cfg(windows)]
-pub(crate) use windows::{open_to_look, open_unshared};
+pub(crate) use windows::tighten;
 
 /// The one conservative, process-wide default timeout every named lock in
 /// the Python original uses unless a caller asks for a shorter one in
@@ -387,6 +387,45 @@ fn tickets(dir: &Path) -> impl Iterator<Item = (u64, PathBuf)> {
         .flatten()
         .flatten()
         .filter_map(|entry| Some((entry.file_name().to_str()?.parse().ok()?, entry.path())))
+}
+
+/// Try once to take the exclusive lock on an open file, without the reentry
+/// table and without waiting. `false` means that another handle has the file
+/// locked. The lock ends when the last copy of this handle is closed, also if
+/// the process dies.
+///
+/// It is the same lock that [`acquire`] takes: flock on Unix, and on Windows the
+/// reserved far byte, so the contents stay readable for everyone meanwhile.
+///
+/// On Unix a refusal with `EACCES` counts as locked too, as in [`acquire`]. For a
+/// caller that would then report a holder who may not exist, there is
+/// [`try_lock_file_strict`].
+pub fn try_lock_file(file: &File) -> io::Result<bool> {
+    platform::try_lock_exclusive(file)
+}
+
+/// [`try_lock_file`], where `false` means only that another handle has the file
+/// locked. When the system does not let this process lock the file at all, which
+/// is `EACCES` on Unix, that is an error.
+pub fn try_lock_file_strict(file: &File) -> io::Result<bool> {
+    platform::try_lock_exclusive_strict(file)
+}
+
+/// Give back the lock that [`try_lock_file`] took through this handle, or a copy
+/// of it, without waiting for the last copy to be closed.
+pub fn unlock_file(file: &File) -> io::Result<()> {
+    platform::unlock(file)
+}
+
+/// Whether another handle has the exclusive lock on an open file now. The
+/// probe takes a shared lock for a moment and gives it back, so it can make one
+/// attempt of [`try_lock_file`] elsewhere fail.
+pub fn is_file_locked(file: &File) -> io::Result<bool> {
+    if platform::try_lock_shared(file)? {
+        let _ = platform::unlock(file);
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 /// How long a lock has been held, split into named phases.

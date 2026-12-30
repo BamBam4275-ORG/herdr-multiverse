@@ -23,22 +23,36 @@
 //! as already retired. That last commit must still be on some ref.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mv_config::load::{resolve_home_dir, ProjectMerge, SecretsScan};
-use mv_core::atomic::{fsync_dir, write_atomic, write_atomic_new, write_atomic_with_mode};
+use mv_core::atomic::{flush_entries, write_atomic, write_atomic_new};
 use mv_core::lock::{self, LockGuard};
 use mv_core::proc::{self, Limits};
 use mv_core::redact::redact_text;
+use mv_core::secure_open::FileStamp;
 
 use crate::breaker_store::BreakerMap;
 use crate::tasks::is_failed_start;
+
+#[cfg(unix)]
+mod unix;
+#[cfg(windows)]
+mod windows;
+#[cfg(unix)]
+use unix as platform;
+#[cfg(windows)]
+use windows as platform;
+
+use platform::{
+    current_user, deep_prune_remove, drop_quarantined_caches, open_rescue_source, refuse_foreign,
+    write_atomic_keeping_mode, write_gitleaks_overlay,
+};
 
 /// This module's own error type: a deliberate refusal to act
 /// (`Refused`, e.g. a dirty lane, a missing archive authority, an
@@ -736,24 +750,7 @@ fn io_at(path: &Path, error: io::Error) -> WorktreeError {
 }
 
 pub(crate) fn private_dir(path: &Path) -> io::Result<()> {
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(path)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-}
-
-/// Restrict the overlay directory before creating any config contents.
-fn write_gitleaks_overlay(dir: &Path, contents: &[u8]) -> io::Result<()> {
-    private_dir(dir)?;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(dir.join("config.toml"))?;
-    // Creation modes are masked by umask; restore owner access explicitly.
-    file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    file.write_all(contents)
+    mv_core::private::ensure_dir(path)
 }
 
 /// Marker written into a fresh `.multiverse/.gitignore`: everything under
@@ -800,21 +797,6 @@ pub(crate) fn ensure_state_dir(root: &Path) -> io::Result<()> {
         }
         Err(e) => Err(e),
     }
-}
-
-/// [`write_atomic_with_mode`], preserving the permission bits a regular
-/// file already at `path` had so the mode is part of the atomic commit:
-/// a concurrent reader sees either the old bytes or the new ones — never
-/// a truncated file and never a transient `0600` mode — and a crash
-/// cannot leave `path` with the wrong permissions. A missing file, or a
-/// symlink (replaced, never followed), uses `0600`.
-fn write_atomic_keeping_mode(path: &Path, contents: &[u8]) -> io::Result<()> {
-    let mode = fs::symlink_metadata(path)
-        .ok()
-        .filter(|meta| meta.file_type().is_file())
-        .map(|meta| meta.permissions().mode() & 0o7777)
-        .unwrap_or(0o600);
-    write_atomic_with_mode(path, contents, mode)
 }
 
 /// Deadline for one secrets scan: a lane's whole history, plus TruffleHog's
@@ -1292,13 +1274,7 @@ fn lock(root: &Path) -> Result<WorktreeLock> {
     // Open (never truncate yet) before acquiring: truncating ahead of the
     // lock would let a second, lock-losing process race the content a
     // first process is about to write, and creating here ensures mode 0600.
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(&path)?;
+    let file = platform::open_pid_file(&path)?;
     let guard = lock::acquire_default(&path, "worktree").map_err(|error| match error {
         lock::LockError::Io(error) => WorktreeError::Io(error),
         error => WorktreeError::Refused(format!("worktree lock unavailable: {error}")),
@@ -1716,99 +1692,6 @@ fn deep_prune_finished(task: &Path, records: &BTreeMap<String, DeepPruneRecord>)
     })
 }
 
-/// Open every ancestor relative to a pinned directory, refusing symlinks.
-/// Recursion also uses directory handles, so renaming/replacing an ancestor
-/// cannot redirect an unlink into a symlink target outside the owner.
-fn deep_prune_remove(path: &Path, root: &Path) -> Result<()> {
-    use rustix::fs::{open, openat, Mode, OFlags};
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let relative = path
-        .strip_prefix(root)
-        .map_err(|_| WorktreeError::Refused("cleanup path escapes root".into()))?;
-    let mut directory = open(root, flags, Mode::empty()).map_err(io::Error::from)?;
-    let mut components = relative.components().peekable();
-    while let Some(component) = components.next() {
-        let Component::Normal(name) = component else {
-            return Err(WorktreeError::Refused("cleanup path escapes root".into()));
-        };
-        if components.peek().is_none() {
-            deep_prune_remove_at(&directory, name)?;
-        } else {
-            directory = openat(&directory, name, flags, Mode::empty()).map_err(io::Error::from)?;
-        }
-    }
-    Ok(())
-}
-
-fn deep_prune_remove_at(parent: &std::os::fd::OwnedFd, name: &std::ffi::OsStr) -> io::Result<()> {
-    use rustix::fs::{openat, statat, unlinkat, AtFlags, FileType, Mode, OFlags};
-    let info = statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
-    if FileType::from_raw_mode(info.st_mode) == FileType::Directory {
-        let child = openat(
-            parent,
-            name,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?;
-        deep_prune_remove_opened(parent, name, &child)?;
-    } else {
-        unlinkat(parent, name, AtFlags::empty())?;
-    }
-    Ok(())
-}
-
-/// Empties the directory already open as `child`, then removes its `name`
-/// from `parent` with `rmdir` only: a file or symlink that has taken the
-/// name since the open is an error, never deleted.
-fn deep_prune_remove_opened(
-    parent: &std::os::fd::OwnedFd,
-    name: &std::ffi::OsStr,
-    child: &std::os::fd::OwnedFd,
-) -> io::Result<()> {
-    use rustix::fs::{unlinkat, AtFlags, Dir};
-    use std::os::unix::ffi::OsStrExt;
-    for entry in Dir::read_from(child)? {
-        let entry = entry?;
-        let name = entry.file_name().to_bytes();
-        if name != b"." && name != b".." {
-            deep_prune_remove_at(child, std::ffi::OsStr::from_bytes(name))?;
-        }
-    }
-    unlinkat(parent, name, AtFlags::REMOVEDIR)?;
-    Ok(())
-}
-
-/// [`deep_prune_newest_mtime`] of a directory already open, read through its
-/// handle so a swapped path cannot point the walk anywhere else.
-fn deep_prune_newest_mtime_at(directory: &std::os::fd::OwnedFd) -> io::Result<SystemTime> {
-    use rustix::fs::{openat, statat, AtFlags, Dir, FileType, Mode, OFlags};
-    let mut newest = File::from(directory.try_clone()?).metadata()?.modified()?;
-    for entry in Dir::read_from(directory)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if name.to_bytes() == b"." || name.to_bytes() == b".." {
-            continue;
-        }
-        let info = statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)?;
-        let modified = if FileType::from_raw_mode(info.st_mode) == FileType::Directory {
-            let child = openat(
-                directory,
-                name,
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            )?;
-            deep_prune_newest_mtime_at(&child)?
-        } else {
-            // The integer types of these fields differ between platforms.
-            let seconds = u64::try_from(i128::from(info.st_mtime)).unwrap_or(0);
-            let nanos = u32::try_from(i128::from(info.st_mtime_nsec)).unwrap_or(0);
-            UNIX_EPOCH + Duration::new(seconds, nanos)
-        };
-        newest = newest.max(modified);
-    }
-    Ok(newest)
-}
-
 /// Which side of an open [`race_window`] stands on.
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1846,149 +1729,6 @@ fn race_window(window: RaceWindow, path: &Path) {
     if let Some(due) = due {
         (due.swap)();
     }
-}
-
-/// Removes every regenerable cache tree from the quarantine copy at `copy`,
-/// and nothing else: the directories that [`rescue_skip`] calls
-/// `Regenerable`, the same ones rescue skips. A regular file or symlink with
-/// a cache's name is not a cache tree, so it stays. Every step is relative
-/// to a directory handle opened without following symlinks, as in
-/// [`deep_prune_remove`], and a cache is emptied through the same handle that
-/// proved it is a directory: an entry swapped for a file or symlink after its
-/// lstat is left alone. One cache that cannot be removed does not stop the
-/// rest; the first error is returned.
-///
-/// Nothing inside a git repository is touched: a `target` there can be tracked
-/// source, or a part of a ref's name. A cache with a repository somewhere in
-/// it stays whole.
-fn drop_quarantined_caches(copy: &Path) -> io::Result<()> {
-    use rustix::fs::{open, Mode, OFlags};
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let root = open(copy, flags, Mode::empty())?;
-    drop_quarantined_caches_at(&root, copy, Path::new(""))
-}
-
-fn drop_quarantined_caches_at(
-    directory: &std::os::fd::OwnedFd,
-    path: &Path,
-    relative: &Path,
-) -> io::Result<()> {
-    use rustix::fs::{openat, statat, AtFlags, Dir, FileType, Mode, OFlags};
-    use rustix::io::Errno;
-    use std::os::unix::ffi::OsStrExt;
-    let mut names = Vec::new();
-    for entry in Dir::read_from(directory)? {
-        let entry = entry?;
-        let name = entry.file_name().to_bytes();
-        if name != b"." && name != b".." {
-            names.push(std::ffi::OsStr::from_bytes(name).to_os_string());
-        }
-    }
-    if repository_kind(&names).is_some() {
-        return Ok(());
-    }
-    let held = File::from(directory.try_clone()?);
-    // `prune_quarantine` ages a copy by its newest mtime, directories and
-    // caches included. Carry the newest one dropped here onto this
-    // directory, so the files left keep the retention they already had.
-    let mut newest = Some(held.metadata()?.modified()?);
-    let mut dropped = false;
-    let mut failed = None;
-    for name in names {
-        let kind = match statat(directory, name.as_os_str(), AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(info) => FileType::from_raw_mode(info.st_mode),
-            Err(error) => {
-                failed = failed.or(Some(io::Error::from(error)));
-                continue;
-            }
-        };
-        if kind != FileType::Directory {
-            continue;
-        }
-        let child = join_relative(relative, &name);
-        let regenerable = match rescue_skip(&name, &child, true) {
-            RescueSkip::Excluded => continue,
-            RescueSkip::Regenerable => true,
-            RescueSkip::None => false,
-        };
-        #[cfg(test)]
-        race_window(RaceWindow::BeforeOpen, &path.join(&name));
-        let opened = match openat(
-            directory,
-            name.as_os_str(),
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) {
-            Ok(opened) => opened,
-            // No longer a directory, so no longer a cache: leave it.
-            Err(Errno::NOTDIR | Errno::LOOP) => continue,
-            Err(error) => {
-                failed = failed.or(Some(io::Error::from(error)));
-                continue;
-            }
-        };
-        #[cfg(test)]
-        race_window(RaceWindow::AfterOpen, &path.join(&name));
-        let result = if regenerable {
-            match holds_repository_at(&opened) {
-                Ok(false) => {}
-                Ok(true) => continue,
-                Err(error) => {
-                    failed = failed.or(Some(error));
-                    continue;
-                }
-            }
-            newest = newest
-                .zip(deep_prune_newest_mtime_at(&opened).ok())
-                .map(|(a, b)| a.max(b));
-            dropped = true;
-            deep_prune_remove_opened(directory, &name, &opened)
-        } else {
-            drop_quarantined_caches_at(&opened, &path.join(&name), &child)
-        };
-        if let Err(error) = result {
-            failed = failed.or(Some(error));
-        }
-    }
-    if let (true, Some(newest)) = (dropped, newest) {
-        held.set_modified(newest)?;
-    }
-    failed.map_or(Ok(()), Err)
-}
-
-/// Whether the directory already open as `directory` is a git repository or
-/// has one anywhere below it, read through handles as in
-/// [`deep_prune_newest_mtime_at`].
-fn holds_repository_at(directory: &std::os::fd::OwnedFd) -> io::Result<bool> {
-    use rustix::fs::{openat, statat, AtFlags, Dir, FileType, Mode, OFlags};
-    use std::os::unix::ffi::OsStrExt;
-    let mut names = Vec::new();
-    for entry in Dir::read_from(directory)? {
-        let entry = entry?;
-        let name = entry.file_name().to_bytes();
-        if name != b"." && name != b".." {
-            names.push(std::ffi::OsStr::from_bytes(name).to_os_string());
-        }
-    }
-    if repository_kind(&names).is_some() {
-        return Ok(true);
-    }
-    for name in &names {
-        let info = statat(directory, name.as_os_str(), AtFlags::SYMLINK_NOFOLLOW)?;
-        if FileType::from_raw_mode(info.st_mode) != FileType::Directory {
-            continue;
-        }
-        let child = openat(
-            directory,
-            name.as_os_str(),
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?;
-        if holds_repository_at(&child)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 /// The two shapes a git repository has on disk.
@@ -2081,12 +1821,13 @@ struct NestedGit {
 
 impl NestedGit {
     fn open(root: &Path, kind: RepositoryKind) -> Result<Self> {
+        let no_hooks = platform::no_hooks_path()?;
         let mut git = Self {
             root: root.to_path_buf(),
             kind,
             config: [
                 ("core.fsmonitor", "false"),
-                ("core.hooksPath", "/dev/null"),
+                ("core.hooksPath", no_hooks.as_str()),
                 ("core.quotePath", "true"),
             ]
             .map(|(key, value)| (key.to_string(), value.to_string()))
@@ -2154,23 +1895,6 @@ impl NestedGit {
     }
 }
 
-/// Refuses `path` when it is a symlink or does not belong to `uid`. Git has
-/// its own ownership check, which the operator's `safe.directory` can turn off.
-fn refuse_foreign(path: &Path, uid: u32) -> Result<()> {
-    let meta = fs::symlink_metadata(path).map_err(|e| io_at(path, e))?;
-    let problem = if meta.file_type().is_symlink() {
-        "is a symlink"
-    } else if meta.uid() != uid {
-        "belongs to another user"
-    } else {
-        return Ok(());
-    };
-    Err(WorktreeError::Refused(format!(
-        "{} {problem}",
-        path.display()
-    )))
-}
-
 /// What the repository at `path` holds that is nowhere else, one entry per
 /// kind of work; empty when it can go. Every `Err` means it could not be
 /// judged. `judged` collects the git directory of each repository read, so
@@ -2185,7 +1909,7 @@ fn repository_work(
     if judged.contains(&real) {
         return Ok(Vec::new());
     }
-    let uid = rustix::process::geteuid().as_raw();
+    let uid = current_user();
     refuse_foreign(path, uid)?;
     if kind == RepositoryKind::Checkout {
         refuse_foreign(&path.join(".git"), uid)?;
@@ -3663,9 +3387,9 @@ impl Worktrees {
     /// is anchored at the top level, never at whatever directory a caller
     /// happened to pass in.
     pub fn new(project: impl AsRef<Path>) -> Result<Self> {
-        let project = fs::canonicalize(project)?;
+        let project = crate::names::canonical(project)?;
         let top = quick_git(&project, &["rev-parse", "--show-toplevel"])?;
-        if fs::canonicalize(top.trim())? != project {
+        if crate::names::canonical(top.trim())? != project {
             return Err(WorktreeError::Refused(
                 "expected the project repository root".into(),
             ));
@@ -4799,6 +4523,7 @@ impl Worktrees {
         branchless: bool,
         regenerable: &[String],
     ) -> Result<Option<PathBuf>> {
+        platform::can_remove_lanes()?;
         self.clean_lane(
             lane,
             allow_state_commits,
@@ -4825,7 +4550,7 @@ impl Worktrees {
             fs::rename(&state, &path)?;
             // Redirect writers holding the old pathname while Git removes the
             // checkout. Git unlinks this symlink; it cannot traverse its target.
-            if let Err(error) = std::os::unix::fs::symlink(&path, &state) {
+            if let Err(error) = platform::redirect(&path, &state) {
                 fs::rename(&path, &state)?;
                 return Err(error.into());
             }
@@ -6385,10 +6110,7 @@ impl Worktrees {
         }
         let serialized = toml::to_string(&config)
             .map_err(|error| malformed(&format!("cannot serialize overlay: {error}")))?;
-        let dir = tempfile::Builder::new()
-            .prefix("mv-gitleaks-")
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir()?;
+        let dir = platform::gitleaks_overlay_dir()?;
         write_gitleaks_overlay(dir.path(), serialized.as_bytes())?;
         Ok(Some(dir))
     }
@@ -7150,7 +6872,7 @@ impl RoutingLogFacts {
 /// The opened routing log's own `fstat` identity: device, inode, size, and
 /// modification/change times. The ledger is append-only, so any append
 /// changes the size; a rotation or replacement changes the inode.
-type RoutingLogKey = (u64, u64, u64, i64, i64, i64, i64);
+type RoutingLogKey = FileStamp;
 
 /// How many bytes at each end of a decoded prefix [`RoutingLogMemo`]
 /// keeps, and compares against the file again, before it trusts that
@@ -7195,21 +6917,17 @@ impl RoutingLogDecoded {
     /// including an I/O error re-reading a sample — answers `false`, and
     /// the caller decodes the whole log instead.
     fn extended_by(&self, file: &File, key: RoutingLogKey) -> bool {
-        use std::os::unix::fs::FileExt;
-        let (dev, ino, size, ..) = key;
-        if (dev, ino) != (self.key.0, self.key.1)
-            || size <= self.len
+        if (key.dev, key.ino) != (self.key.dev, self.key.ino)
+            || key.len <= self.len
             || self.tail.last() != Some(&b'\n')
         {
             return false;
         }
         let mut head = vec![0; self.head.len()];
         let mut tail = vec![0; self.tail.len()];
-        file.read_exact_at(&mut head, 0).is_ok()
+        read_exact_from(file, &mut head, 0).is_ok()
             && head == self.head
-            && file
-                .read_exact_at(&mut tail, self.len - self.tail.len() as u64)
-                .is_ok()
+            && read_exact_from(file, &mut tail, self.len - self.tail.len() as u64).is_ok()
             && tail == self.tail
     }
 
@@ -7227,6 +6945,14 @@ impl RoutingLogDecoded {
         self.len += bytes.len() as u64;
         self.key = key;
     }
+}
+
+/// Fill `bytes` from `start` of `file`. This moves its position, which both
+/// readers of the log set again before they read on.
+fn read_exact_from(mut file: &File, bytes: &mut [u8], start: u64) -> io::Result<()> {
+    use std::io::{Seek, SeekFrom};
+    file.seek(SeekFrom::Start(start))?;
+    file.read_exact(bytes)
 }
 
 /// One decoded [`RoutingLogFacts`], reused for as long as the routing log
@@ -7276,22 +7002,13 @@ impl RoutingLogMemo {
         let relative = log
             .strip_prefix(project)
             .unwrap_or(Path::new(".multiverse/routing.log"));
-        let (mut file, opened, limit) = open_regular(project, relative)?;
-        let key = (
-            opened.dev(),
-            opened.ino(),
-            opened.len(),
-            opened.mtime(),
-            opened.mtime_nsec(),
-            opened.ctime(),
-            opened.ctime_nsec(),
-        );
+        let (mut file, key, limit) = open_regular(project, relative)?;
         let mut memo = self
             .decoded
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let decoded = match memo.take() {
-            Some(cached) if cached.key == key && cached.len == key.2 => cached,
+            Some(cached) if cached.key == key && cached.len == key.len => cached,
             Some(mut cached) if cached.extended_by(&file, key) => {
                 match read_appended(&mut file, cached.len, limit) {
                     Some(appended) => {
@@ -7650,7 +7367,8 @@ fn record_prune_outcomes_with(
 /// the ledger is scanned once for the whole call rather than once per task.
 /// Test-only since card `20261219-b-98a734`: every production caller now
 /// reads a shared [`TaskLedger`] instead.
-#[cfg(test)]
+// Unix only, as the tests that use it.
+#[cfg(all(test, unix))]
 fn has_terminal_outcome(project: &Path, task: &str) -> bool {
     let Ok(log) = crate::log::routing_log_path_for_root(project) else {
         return false;
@@ -7952,9 +7670,8 @@ pub(crate) fn read_regular(root: &Path, relative: &Path) -> Result<String> {
 /// own `fstat` (the identity [`RoutingLogMemo`] keys on), and the byte limit
 /// [`read_opened`] must apply. Every refusal `read_regular` can raise before
 /// reading a byte is raised here, identically.
-fn open_regular(root: &Path, relative: &Path) -> Result<(File, fs::Metadata, u64)> {
+fn open_regular(root: &Path, relative: &Path) -> Result<(File, FileStamp, u64)> {
     let path = guarded_path(root, relative, false)?;
-    let before = fs::symlink_metadata(&path).map_err(|e| io_at(&path, e))?;
     // Task artifacts are bounded; the append-only ledger grows with history.
     let limit = if relative == Path::new(".multiverse/routing.log")
         || relative == Path::new(".multiverse/mail/routing.log")
@@ -7963,27 +7680,7 @@ fn open_regular(root: &Path, relative: &Path) -> Result<(File, fs::Metadata, u64
     } else {
         4 * 1024 * 1024
     };
-    if !before.is_file() || before.nlink() != 1 || before.len() > limit {
-        return Err(WorktreeError::Refused(
-            "expected a regular, unlinked file".into(),
-        ));
-    }
-    let file = File::open(&path).map_err(|e| io_at(&path, e))?;
-    let opened = file.metadata()?;
-    let after = fs::symlink_metadata(&path).map_err(|e| io_at(&path, e))?;
-    // Re-check identity after opening: the first stat and the open are two
-    // separate syscalls, so the path could have been unlinked and
-    // recreated (same name, different file) in between. Comparing the
-    // opened fd's own (dev, ino) against the pre-open stat, and re-reading
-    // the path's current (ino, file type) afterward, catches a swap on
-    // either side of the open rather than trusting either stat alone.
-    if opened.dev() != before.dev()
-        || opened.ino() != before.ino()
-        || after.ino() != before.ino()
-        || after.file_type().is_symlink()
-    {
-        return Err(WorktreeError::Refused("file changed during open".into()));
-    }
+    let (file, opened) = platform::open_unswapped(&path, limit)?;
     Ok((file, opened, limit))
 }
 
@@ -7995,7 +7692,7 @@ fn read_opened(file: File, limit: u64) -> Result<String> {
     Ok(text)
 }
 
-fn nonce() -> String {
+pub(crate) fn nonce() -> String {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -8437,33 +8134,6 @@ fn unique_rescue_dest(path: &Path) -> Result<PathBuf> {
     )))
 }
 
-/// Opens a rescue source its caller's lstat called a file. A symlink swapped
-/// in since is refused, never followed, and so is anything else whose open
-/// handle is not a regular file; `NONBLOCK` keeps a FIFO from hanging the
-/// open.
-fn open_rescue_source(src: &Path) -> Result<File> {
-    use rustix::fs::{open, Mode, OFlags};
-    use rustix::io::Errno;
-    #[cfg(test)]
-    race_window(RaceWindow::BeforeOpen, src);
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let file = match open(src, flags, Mode::empty()) {
-        Ok(opened) => File::from(opened),
-        Err(Errno::LOOP) => {
-            let kind = fs::symlink_metadata(src)?.file_type();
-            return Err(unsafe_state_artifact(src, kind));
-        }
-        Err(error) => return Err(io::Error::from(error).into()),
-    };
-    #[cfg(test)]
-    race_window(RaceWindow::AfterOpen, src);
-    let kind = file.metadata()?.file_type();
-    if !kind.is_file() {
-        return Err(unsafe_state_artifact(src, kind));
-    }
-    Ok(file)
-}
-
 /// Copies `src` to a `dst` that does not exist yet. `dst` only ever appears
 /// complete ([`write_atomic_new`]): a crash or a full disk partway leaves no
 /// truncated artifact for a reader to trust, or for the next rescue to
@@ -8573,7 +8243,7 @@ fn copy_without_overwrite_from(
             copy_rescue_file(&src, &dst, &name, &child, &mut copied)?;
         }
     }
-    fsync_dir(destination)?;
+    flush_entries(destination)?;
     Ok(RescueReport { copied, skipped })
 }
 
@@ -8667,7 +8337,7 @@ const CWD_LSOF_MAX_TIMEOUT: Duration = Duration::from_secs(20);
 /// [`CWD_LSOF_TIME_PER_PID`]): that much each, clamped to
 /// `[base, CWD_LSOF_MAX_TIMEOUT]` (a test's tiny injected `base` stays tiny
 /// for a small pid list).
-#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+#[cfg_attr(not(any(all(test, unix), target_os = "macos")), allow(dead_code))]
 fn cwd_lsof_timeout(base: Duration, pids: usize) -> Duration {
     let per_pid = CWD_LSOF_TIME_PER_PID.saturating_mul(u32::try_from(pids).unwrap_or(u32::MAX));
     per_pid.clamp(base, CWD_LSOF_MAX_TIMEOUT.max(base))
@@ -8681,7 +8351,7 @@ enum DeadlineRun {
     TimedOut {
         /// Direct child, already SIGKILL'd and reaped. Tests assert it is
         /// gone; production only cares that the wait ended.
-        #[cfg_attr(not(test), allow(dead_code))]
+        #[cfg_attr(not(all(test, unix)), allow(dead_code))]
         pid: u32,
     },
 }
@@ -8711,7 +8381,7 @@ fn probe_deadline<T>(result: io::Result<T>, what: &str) -> Result<T> {
     })
 }
 
-#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+#[cfg_attr(not(any(all(test, unix), target_os = "macos")), allow(dead_code))]
 fn timed_out(program: &str) -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, format!("{program} timed out"))
 }
@@ -8846,6 +8516,8 @@ pub const CWD_PROBE_OVERRIDE_ENV: &str = "MULTIVERSE_TEST_CWD_PROBE";
 /// overrides), no holders for `none`, and a refusal for anything else, so
 /// a mistyped override fails closed rather than silently probing the host.
 #[cfg(any(test, feature = "test-support"))]
+// Under `test` only its own tests call it, and those are Unix only.
+#[cfg_attr(all(test, windows), allow(dead_code))]
 fn cwd_probe_override(value: Option<&std::ffi::OsStr>) -> Result<Option<Vec<(u32, PathBuf)>>> {
     match value {
         None => Ok(None),
@@ -8905,6 +8577,8 @@ impl CwdProbeOverride {
 
     /// This thread's override's holders at or under `lane`, or `None`
     /// when no override is installed.
+    // As for `cwd_probe_override`.
+    #[cfg_attr(all(test, windows), allow(dead_code))]
     fn holders_under(lane: &Path) -> Option<Vec<(u32, PathBuf)>> {
         CWD_PROBE.with(|probe| {
             probe.borrow().as_ref().map(|holders| {
@@ -8928,6 +8602,7 @@ impl Drop for CwdProbeOverride {
 /// The host's own answer for [`process_cwd_holders`]: `/proc` on Linux,
 /// [`lsof_lane_cwds`] on macOS.
 #[cfg_attr(test, allow(dead_code))]
+#[cfg(unix)]
 fn host_lane_cwd_pids(lane: &Path) -> Result<Vec<(u32, PathBuf)>> {
     let own = std::process::id();
     let mut found: Vec<(u32, PathBuf)> = Vec::new();
@@ -8949,6 +8624,7 @@ fn host_lane_cwd_pids(lane: &Path) -> Result<Vec<(u32, PathBuf)>> {
         // that pid's uid at all in that case, but the same reasoning
         // applies: a process a denial like this hides from us could
         // never be a process we started, so it is skipped the same way.
+        use std::os::unix::fs::MetadataExt;
         let own_uid = fs::metadata("/proc/self")?.uid();
         for entry in fs::read_dir("/proc")? {
             let entry = entry?;
@@ -9002,6 +8678,16 @@ fn host_lane_cwd_pids(lane: &Path) -> Result<Vec<(u32, PathBuf)>> {
     Ok(found)
 }
 
+/// Windows documents no way to ask for the current folder of another process, so
+/// no lane is ever known to be free there.
+#[cfg_attr(test, allow(dead_code))]
+#[cfg(windows)]
+fn host_lane_cwd_pids(_lane: &Path) -> Result<Vec<(u32, PathBuf)>> {
+    Err(WorktreeError::Refused(
+        "process cwd inspection unsupported".into(),
+    ))
+}
+
 /// One `lsof` run as [`lsof_lane_cwds`] judges it: its exit code (`None`
 /// when a signal ended it), stdout and stderr.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -9033,7 +8719,7 @@ trait LsofProbe {
 
 /// This process's own effective uid and every pid `ps` listed with it
 /// (see [`same_uid_pids`]).
-#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+#[cfg_attr(not(any(all(test, unix), target_os = "macos")), allow(dead_code))]
 #[derive(Debug, PartialEq, Eq)]
 struct SameUidPids {
     uid: u32,
@@ -9086,14 +8772,14 @@ impl LsofProbe for HostLsof {
 /// No host, port or login-name lookups: none appears in `-Fn` cwd output,
 /// and each can stall on a loaded host. Never `-w` — a warning on stderr
 /// is one of the ways [`lsof_lane_cwds`] keeps the lane.
-#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+#[cfg_attr(not(any(all(test, unix), target_os = "macos")), allow(dead_code))]
 const LSOF_NO_LOOKUPS: [&str; 3] = ["-n", "-P", "-l"];
 
 /// The host-wide pass's `lsof` argv and deadline: the cwd of every
 /// process of `same_uid.uid`, bounded by [`cwd_lsof_timeout`] over
 /// `same_uid.pids` (card `20261124-b-e08803`; see
 /// [`CWD_LSOF_TIME_PER_PID`]).
-#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+#[cfg_attr(not(any(all(test, unix), target_os = "macos")), allow(dead_code))]
 fn host_wide_lsof(base: Duration, same_uid: &SameUidPids) -> (Vec<String>, Duration) {
     let args = LSOF_NO_LOOKUPS
         .into_iter()
@@ -9106,7 +8792,7 @@ fn host_wide_lsof(base: Duration, same_uid: &SameUidPids) -> (Vec<String>, Durat
 
 /// The per-pid recheck's `lsof` argv and deadline: the cwd of exactly
 /// `pids`, bounded by [`cwd_lsof_timeout`] over them.
-#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+#[cfg_attr(not(any(all(test, unix), target_os = "macos")), allow(dead_code))]
 fn recheck_lsof(base: Duration, pids: &[u32]) -> (Vec<String>, Duration) {
     let list = pids
         .iter()
@@ -9128,7 +8814,7 @@ fn recheck_lsof(base: Duration, pids: &[u32]) -> (Vec<String>, Duration) {
 /// A uid is read as signed: macOS `ps` prints `nobody` as -2, a readable
 /// row of another user that is skipped like any other (card
 /// `20261130-b-6a6549`).
-#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+#[cfg_attr(not(any(all(test, unix), target_os = "macos")), allow(dead_code))]
 fn same_uid_pids(ps: &str, own: u32) -> io::Result<SameUidPids> {
     let mut rows = Vec::new();
     for line in ps.lines().filter(|line| !line.trim().is_empty()) {
@@ -9308,6 +8994,9 @@ fn lsof_cwds(
 /// cannot name it (already exited, or no `ps` at all). Descriptive only:
 /// nothing decides anything from it.
 fn process_command(pid: u32) -> String {
+    if cfg!(windows) {
+        return String::new();
+    }
     let mut command = Command::new("ps");
     command.args(["-o", "command=", "-p", &pid.to_string()]);
     match run_with_deadline(&mut command, CWD_PROBE_TIMEOUT) {
@@ -9325,7 +9014,6 @@ fn process_command(pid: u32) -> String {
 /// release build never contains it.
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::time::{Duration, Instant};
@@ -9355,11 +9043,11 @@ pub mod test_support {
         command
     }
 
-    /// Set in the child [`rerun_with_hangable_git`] starts: the directory
+    /// Set in the child `rerun_with_hangable_git` starts: the directory
     /// holding its fake `git`.
     const HANGABLE_GIT_ENV: &str = "MV_TEST_HANGABLE_GIT";
 
-    /// The fake `git`'s directory in a [`rerun_with_hangable_git`] child,
+    /// The fake `git`'s directory in a `rerun_with_hangable_git` child,
     /// `None` in the test process that has to start one.
     pub fn hangable_git_dir() -> Option<PathBuf> {
         std::env::var_os(HANGABLE_GIT_ENV).map(PathBuf::from)
@@ -9371,7 +9059,10 @@ pub mod test_support {
     /// [`while_git_fails`] says otherwise. A `git.once` file beside it limits
     /// that to the next matching call.
     /// A child, because `PATH` is process-wide and parallel tests run git.
+    /// Unix only: the stand-in is a shell script.
+    #[cfg(unix)]
     pub fn rerun_with_hangable_git(test: &str, dir: &Path) {
+        use std::os::unix::fs::PermissionsExt;
         let git = dir.join("git");
         std::fs::write(
             &git,
@@ -9452,7 +9143,9 @@ pub mod test_support {
     /// matched by inode through `/dev/fd` (macOS reports its own device
     /// number there, so only the inode is compared). A missing file or an
     /// unreadable `/dev/fd` counts as none.
+    #[cfg(unix)]
     pub fn open_descriptors(path: &Path) -> usize {
+        use std::os::unix::fs::MetadataExt;
         let Ok(target) = std::fs::metadata(path) else {
             return 0;
         };
@@ -9471,6 +9164,7 @@ pub mod test_support {
     /// before it polls the held `flock`. A waiter that never takes the
     /// lock never opens the file, so this fails after 30s instead of a
     /// short sleep passing whether or not the waiter was blocked.
+    #[cfg(unix)]
     pub fn wait_for_open_descriptors(path: &Path, count: usize) {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
@@ -9488,77 +9182,25 @@ pub mod test_support {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "../../../tests/support/process_inspection.rs"]
 mod process_inspection;
 
-#[cfg(test)]
-pub(crate) mod tests {
+#[cfg(all(test, windows))]
+mod windows_tests;
+
+// Unix only: most of these remove a lane, which Windows refuses (see
+// `windows::can_remove_lanes`), or use shell scripts, modes, FIFOs and plain
+// links. `windows_tests` has what the module does there.
+#[cfg(all(test, unix))]
+mod tests {
     use super::*;
+    use crate::testing::TempRepo;
+    use mv_core::atomic::write_atomic_with_mode;
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::thread;
     use std::time::Duration;
-
-    pub(crate) struct TempRepo(pub PathBuf);
-    impl TempRepo {
-        pub(crate) fn new() -> Self {
-            Self::with_initial_branch("main")
-        }
-
-        fn with_initial_branch(branch: &str) -> Self {
-            let path =
-                std::env::temp_dir().join(format!("mv-lanes-{}-{}", std::process::id(), nonce()));
-            fs::create_dir(&path).unwrap();
-            Self::init(fs::canonicalize(path).unwrap(), branch)
-        }
-
-        /// A repository in `path`, an existing canonical directory.
-        fn init(path: PathBuf, branch: &str) -> Self {
-            let repo = Self(path);
-            repo.fixture_git(&["init", "-b", branch]);
-            // Card `20261212-b-dd1ba7`: repo-local, so the production git
-            // calls under test (lane worktrees, merges, reflog rewrites)
-            // never start a detached auto gc or maintenance that could race
-            // Drop's `remove_dir_all` or prune a vanished lane's metadata.
-            for (key, value) in [
-                ("user.name", "Lane Test"),
-                ("user.email", "lane@example.invalid"),
-                ("commit.gpgsign", "false"),
-                ("gc.auto", "0"),
-                ("maintenance.auto", "false"),
-                ("gc.worktreePruneExpire", "never"),
-            ] {
-                repo.fixture_git(&["config", key, value]);
-            }
-            fs::write(repo.0.join(".gitignore"), ".multiverse/\nignored/\n").unwrap();
-            fs::write(repo.0.join("README.md"), "initial\n").unwrap();
-            repo.fixture_git(&["add", "."]);
-            repo.fixture_git(&["commit", "-m", "initial"]);
-            repo
-        }
-        /// The fixture's own git, isolated from the host's config by
-        /// [`test_support::git`].
-        fn fixture_git(&self, args: &[&str]) {
-            let output = test_support::git()
-                .arg("-C")
-                .arg(&self.0)
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "git {args:?}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-        fn store(&self) -> Worktrees {
-            Worktrees::new(&self.0).unwrap()
-        }
-    }
-    impl Drop for TempRepo {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
 
     fn outcome_task(outcome: &PruneOutcome) -> &str {
         match outcome {
