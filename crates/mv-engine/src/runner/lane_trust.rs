@@ -12,10 +12,12 @@
 //!
 //! Only a recorded entry, for exactly this lane's path, still as it was
 //! written, is ever removed. A project root's entry is never recorded.
+//!
+//! On Windows no entry is added yet, so none is recorded: see
+//! [`codex_trust::ensure_codex_trusted`].
 
 use std::fs;
 use std::io::{self, Read};
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -105,7 +107,7 @@ impl LaneRecords {
     }
 
     fn path(&self, vendor: Vendor, store: &Path) -> PathBuf {
-        let store = mv_core::crc32::crc32_hex(store.as_os_str().as_bytes());
+        let store = mv_core::crc32::crc32_hex(store.as_os_str().as_encoded_bytes());
         self.dir.join(format!("{}-{store}.json", vendor.name()))
     }
 
@@ -209,7 +211,7 @@ fn invalid_record(names: &str) -> io::Error {
 }
 
 fn lanes_dir(project: &Path) -> PathBuf {
-    project.join(".multiverse/worktrees")
+    project.join(".multiverse").join("worktrees")
 }
 
 /// The lane's name when `path` is directly below the canonical `project`'s
@@ -355,7 +357,60 @@ pub fn prune_lane_trust(
     Ok(cleanups)
 }
 
+/// What needs no entry in a vendor's store, so it runs on Windows too.
 #[cfg(test)]
+mod record_tests {
+    use super::*;
+
+    #[test]
+    fn a_record_is_private_and_read_only_for_its_own_lane_and_store() {
+        let state = mv_core::test_support::private_tempdir();
+        let lane = state.path().join("project").join("lane");
+        let records = LaneRecords::for_test(state.path(), &lane);
+        let entry = LaneEntry {
+            vendor: Vendor::Grok,
+            config_dir: state.path().join("seat"),
+            store: state.path().join("seat").join("trusted_folders.toml"),
+            lane,
+            decided_at: Some(1),
+        };
+        assert_eq!(records.read(Vendor::Grok, &entry.store).unwrap(), None);
+
+        records.add(&entry).unwrap();
+
+        let read = records.read(Vendor::Grok, &entry.store).unwrap();
+        assert_eq!(read.as_ref(), Some(&entry));
+        assert_eq!(records.read(Vendor::Codex, &entry.store).unwrap(), None);
+        let listed = records.list().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(mv_core::test_support::is_private(&records.dir));
+        assert!(mv_core::test_support::is_private(&listed[0].0));
+        let other = LaneRecords::for_test(state.path(), state.path());
+        let error = other.read(Vendor::Grok, &entry.store).unwrap_err();
+        assert!(error.to_string().contains("another lane"), "{error}");
+
+        records.remove(&entry).unwrap();
+        assert!(!records.dir.exists());
+    }
+
+    #[test]
+    fn only_a_folder_directly_below_the_worktrees_is_a_lane() {
+        let root = mv_core::test_support::private_tempdir();
+        let lanes = lanes_dir(root.path());
+        assert_eq!(lane_name(root.path(), &lanes.join("own")), Some("own"));
+        for outside in [
+            root.path().to_path_buf(),
+            lanes.clone(),
+            lanes.join("own").join("nested"),
+        ] {
+            assert_eq!(lane_name(root.path(), &outside), None, "{outside:?}");
+        }
+    }
+}
+
+// Unix only: each of these adds entries to vendor stores, which Windows does
+// not do yet.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use serde_json::{json, Value};

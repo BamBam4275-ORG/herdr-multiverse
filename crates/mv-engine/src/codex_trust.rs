@@ -19,6 +19,7 @@
 
 use std::fs;
 use std::io::{self, Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -74,6 +75,9 @@ const CONFIG_FILENAME: &str = "config.toml";
 ///
 /// Returns the lane's entry when it is Multiverse's own: added by this call,
 /// or recorded by an earlier one and still as that call wrote it.
+///
+/// On Windows only an entry that is already there is used. A missing one is an
+/// error, because the form in which Codex writes a folder there is not known.
 pub fn ensure_codex_trusted(
     config_dir: &Path,
     worktree: &Path,
@@ -102,7 +106,7 @@ pub fn ensure_codex_trusted(
         let mut changed = false;
         let mut lane_entry = None;
         for path in &paths {
-            let key = path.to_string_lossy().into_owned();
+            let key = entry_key(projects, path)?;
             let records = records.filter(|records| records.lane() == path);
             match projects.get_mut(&key) {
                 Some(item) => {
@@ -125,6 +129,7 @@ pub fn ensure_codex_trusted(
                     }
                 }
                 None => {
+                    refuse_new_entry("Codex", path)?;
                     if let Some(records) = records {
                         let entry = LaneEntry {
                             vendor: Vendor::Codex,
@@ -150,6 +155,63 @@ pub fn ensure_codex_trusted(
 
         Ok((Some(doc.to_string().into_bytes()), lane_entry))
     })
+}
+
+/// The key of the entry for `path` in a vendor's table of folders: the text of
+/// the path. On Windows, where one folder has several spellings, it is the key
+/// that is there and [spells](spells_on_windows) the path; two such keys are an
+/// error, since they may disagree.
+pub(crate) fn entry_key(entries: &dyn TableLike, path: &Path) -> io::Result<String> {
+    let text = path.to_string_lossy().into_owned();
+    if !cfg!(windows) {
+        return Ok(text);
+    }
+    let keys: Vec<&str> = entries
+        .iter()
+        .map(|(key, _)| key)
+        .filter(|key| spells_on_windows(key, &text))
+        .collect();
+    match keys.as_slice() {
+        [] => Ok(text),
+        [key] => Ok(key.to_string()),
+        [one, other, ..] => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("two entries name the same folder: {one:?} and {other:?}"),
+        )),
+    }
+}
+
+/// Whether two texts are spellings of one absolute Windows path: with either
+/// separator, with or without `\\?\` in front of a drive and a separator at the
+/// end, and in any case. By text alone, so a link is another path.
+pub(crate) fn spells_on_windows(one: &str, other: &str) -> bool {
+    fn folded(text: &str) -> String {
+        let text = text.replace('/', r"\");
+        let plain = match text.strip_prefix(r"\\?\") {
+            Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest,
+            _ => text.as_str(),
+        };
+        plain.trim_end_matches('\\').to_lowercase()
+    }
+    folded(one) == folded(other)
+}
+
+/// Refuse to add an entry for `path` on Windows. The key would have to be in the
+/// form in which the vendor writes it there. That form is not known for sure,
+/// and an entry in another one could be ignored, or trust something else.
+pub(crate) fn refuse_new_entry(vendor: &str, path: &Path) -> io::Result<()> {
+    if cfg!(windows) {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "adding {} to the folders {vendor} trusts is not supported on Windows yet; \
+                 trust it in {vendor} itself",
+                path.display()
+            ),
+        ))
+    } else {
+        Ok(())
+    }
 }
 
 /// Whether a project's table says it is trusted and nothing else, as
@@ -286,7 +348,8 @@ impl TrustStore {
         // Stat before any lock-file open or store read: a FIFO must never
         // block a launch, and an invalid target must leave no sidecars.
         let metadata = fs::symlink_metadata(&resolved)?;
-        validate_symlink_target(&path, &resolved, &metadata, mv_core::proc::current_uid())?;
+        let foreign = mv_core::private::belongs_to_another_user(&resolved)?;
+        validate_symlink_target(&path, &resolved, &metadata, foreign)?;
         Ok(Self {
             path: resolved,
             linked: true,
@@ -348,22 +411,20 @@ impl TrustStore {
 
     /// Keep bytes and inode identity together: an atomic replacement with
     /// identical text is still a new source and needs a fresh edit. Missing
-    /// local stores read as empty. Linked stores keep their ordinary mode;
-    /// local stores are written with 0600.
+    /// local stores read as empty. On Unix linked stores keep their ordinary
+    /// mode; local stores are written with 0600. For Windows see
+    /// [`StoreAccess`].
     fn read(&self) -> io::Result<StoreSnapshot> {
         self.check_target()?;
         let mut snapshot = StoreSnapshot {
             text: String::new(),
-            mode: 0o600,
+            access: NEW_STORE_ACCESS,
             identity: None,
         };
         match mv_core::atomic::open_owned_regular(&self.path) {
             Ok(mut file) => {
-                let metadata = file.metadata()?;
-                snapshot.identity = Some((metadata.dev(), metadata.ino(), metadata.mode()));
-                if self.linked {
-                    snapshot.mode = metadata.mode() & 0o777;
-                }
+                snapshot.identity = Some(store_identity(&file)?);
+                snapshot.access = self.access(&file)?;
                 file.read_to_string(&mut snapshot.text)?;
             }
             Err(e) if !self.linked && e.kind() == io::ErrorKind::NotFound => {}
@@ -373,6 +434,25 @@ impl TrustStore {
         #[cfg(test)]
         publish_test_hook::run(&self.path, publish_test_hook::Event::Read);
         Ok(snapshot)
+    }
+
+    /// What a replacement of the open store must keep.
+    #[cfg(unix)]
+    fn access(&self, file: &fs::File) -> io::Result<StoreAccess> {
+        Ok(if self.linked {
+            file.metadata()?.mode() & 0o777
+        } else {
+            NEW_STORE_ACCESS
+        })
+    }
+
+    /// What a replacement of the open store must keep.
+    #[cfg(windows)]
+    fn access(&self, file: &fs::File) -> io::Result<StoreAccess> {
+        Ok(match mv_core::secure_open::validate_private_file(file) {
+            Ok(()) => StoreAccess::Private,
+            Err(error) => StoreAccess::Other(error.to_string()),
+        })
     }
 
     /// Prepare and sync the replacement before checking the source again.
@@ -394,28 +474,22 @@ impl TrustStore {
             let Some(bytes) = bytes else {
                 return Ok(result);
             };
-            let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-            temp.write_all(&bytes)?;
-            temp.as_file()
-                .set_permissions(fs::Permissions::from_mode(source.mode))?;
-            temp.as_file().sync_all()?;
+            let replacement = Replacement::prepare(&self.path, dir, &bytes, &source)?;
             #[cfg(test)]
             publish_test_hook::run(&self.path, publish_test_hook::Event::BeforePublish);
             let current = self.read()?;
             // The path may have been replaced while the final descriptor
             // was being read. Verify it still names the inode just read.
-            let identity = match fs::symlink_metadata(&self.path) {
-                Ok(meta) => Some((meta.dev(), meta.ino(), meta.mode())),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-                Err(e) => return Err(e.into()),
-            };
+            let identity = named_store_identity(&self.path)?;
             if current != source || identity != source.identity {
                 continue;
             }
-            temp.persist(&self.path).map_err(|error| error.error)?;
+            replacement.publish(&self.path)?;
             #[cfg(test)]
             publish_test_hook::run(&self.path, publish_test_hook::Event::Published);
-            mv_core::atomic::fsync_dir(dir)?;
+            // On Windows a loss of power can bring the old store back; the next
+            // launch or prune then makes the same change again.
+            mv_core::atomic::flush_entries(dir)?;
             return Ok(result);
         }
         Err(io::Error::other("trust store kept changing before publication; left unchanged").into())
@@ -425,8 +499,132 @@ impl TrustStore {
 #[derive(PartialEq, Eq)]
 struct StoreSnapshot {
     text: String,
-    mode: u32,
-    identity: Option<(u64, u64, u32)>,
+    access: StoreAccess,
+    identity: Option<StoreIdentity>,
+}
+
+/// The permission bits of the replacement.
+#[cfg(unix)]
+type StoreAccess = u32;
+#[cfg(unix)]
+const NEW_STORE_ACCESS: StoreAccess = 0o600;
+
+/// Whether a replacement, which is always private, has the access of the store.
+#[cfg(windows)]
+#[derive(PartialEq, Eq)]
+enum StoreAccess {
+    /// It does, or there is no store yet.
+    Private,
+    /// It would not, for this reason.
+    Other(String),
+}
+#[cfg(windows)]
+const NEW_STORE_ACCESS: StoreAccess = StoreAccess::Private;
+
+/// Device, inode and mode, so that a changed mode is a new source too.
+#[cfg(unix)]
+type StoreIdentity = (u64, u64, u32);
+#[cfg(windows)]
+type StoreIdentity = mv_core::secure_open::FileIdentity;
+
+#[cfg(unix)]
+fn store_identity(file: &fs::File) -> io::Result<StoreIdentity> {
+    let metadata = file.metadata()?;
+    Ok((metadata.dev(), metadata.ino(), metadata.mode()))
+}
+
+#[cfg(windows)]
+fn store_identity(file: &fs::File) -> io::Result<StoreIdentity> {
+    mv_core::secure_open::file_identity(file)
+}
+
+/// The identity of what the name `path` leads to now, or `None` for nothing.
+#[cfg(unix)]
+fn named_store_identity(path: &Path) -> io::Result<Option<StoreIdentity>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some((meta.dev(), meta.ino(), meta.mode()))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The identity of what the name `path` leads to now, or `None` for nothing.
+#[cfg(windows)]
+fn named_store_identity(path: &Path) -> io::Result<Option<StoreIdentity>> {
+    use mv_core::secure_open::{open_plain, Plain};
+    match open_plain(path) {
+        Ok(Plain::File(file)) => store_identity(&file).map(Some),
+        Ok(Plain::Link | Plain::Directory | Plain::Other) => {
+            Err(io::Error::other("trust store is no longer a regular file"))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// A complete new store beside the old one, removed unless it is published.
+#[cfg(unix)]
+struct Replacement(tempfile::NamedTempFile);
+
+#[cfg(unix)]
+impl Replacement {
+    fn prepare(_: &Path, dir: &Path, bytes: &[u8], source: &StoreSnapshot) -> io::Result<Self> {
+        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+        temp.write_all(bytes)?;
+        temp.as_file()
+            .set_permissions(fs::Permissions::from_mode(source.access))?;
+        temp.as_file().sync_all()?;
+        Ok(Self(temp))
+    }
+
+    fn publish(self, path: &Path) -> io::Result<()> {
+        self.0.persist(path).map_err(|error| error.error)?;
+        Ok(())
+    }
+}
+
+/// A complete new store beside the old one, removed unless it is published.
+#[cfg(windows)]
+struct Replacement {
+    staged: mv_core::folder::Staged,
+    folder: mv_core::folder::Folder,
+    /// Whether there was a store. A new one never replaces what came meanwhile.
+    replaces: bool,
+}
+
+#[cfg(windows)]
+impl Replacement {
+    /// Refuses a store with an access list of its own: the vendor or the user
+    /// chose it, and a replacement cannot take it over yet.
+    fn prepare(path: &Path, dir: &Path, bytes: &[u8], source: &StoreSnapshot) -> io::Result<Self> {
+        if let StoreAccess::Other(reason) = &source.access {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "{} was not changed: keeping the access list of an existing file when it \
+                     is replaced is not supported on Windows yet ({reason})",
+                    path.display()
+                ),
+            ));
+        }
+        let folder = mv_core::folder::Folder::open(dir)?;
+        let (mut file, staged) = folder.stage()?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(Self {
+            staged,
+            folder,
+            replaces: source.identity.is_some(),
+        })
+    }
+
+    fn publish(self, path: &Path) -> io::Result<()> {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| io::Error::other("store has no UTF-8 filename"))?;
+        self.folder.publish(&self.staged, name, self.replaces)
+    }
 }
 
 /// Per-thread deterministic seam, shared by all vendor tests. The guard
@@ -495,9 +693,9 @@ pub(crate) fn validate_symlink_target(
     link: &Path,
     target: &Path,
     metadata: &fs::Metadata,
-    uid: u32,
+    foreign: bool,
 ) -> io::Result<()> {
-    if !metadata.is_file() || metadata.uid() != uid {
+    if !metadata.is_file() || foreign {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
@@ -514,11 +712,13 @@ pub(crate) fn validate_symlink_target(
 mod tests {
     use super::*;
 
+    // Unix only: on Windows no entry is added yet.
+    #[cfg(unix)]
     #[test]
     fn adds_entries_for_both_paths_without_disturbing_unrelated_content() {
-        let home = tempfile::tempdir().unwrap();
+        let home = mv_core::test_support::private_tempdir();
         let config_path = home.path().join("config.toml");
-        let existing = tempfile::tempdir().unwrap();
+        let existing = mv_core::test_support::private_tempdir();
         let existing_resolved = fs::canonicalize(existing.path()).unwrap();
         fs::write(
             &config_path,
@@ -529,8 +729,8 @@ mod tests {
         )
         .unwrap();
 
-        let project = tempfile::tempdir().unwrap();
-        let lane = tempfile::tempdir().unwrap();
+        let project = mv_core::test_support::private_tempdir();
+        let lane = mv_core::test_support::private_tempdir();
 
         ensure_codex_trusted(home.path(), lane.path(), project.path(), None).unwrap();
 
@@ -549,11 +749,13 @@ mod tests {
         }
     }
 
+    // Unix only: on Windows no entry is added yet.
+    #[cfg(unix)]
     #[test]
     fn a_second_call_is_a_byte_identical_no_op() {
-        let home = tempfile::tempdir().unwrap();
-        let project = tempfile::tempdir().unwrap();
-        let lane = tempfile::tempdir().unwrap();
+        let home = mv_core::test_support::private_tempdir();
+        let project = mv_core::test_support::private_tempdir();
+        let lane = mv_core::test_support::private_tempdir();
 
         ensure_codex_trusted(home.path(), lane.path(), project.path(), None).unwrap();
         let first = fs::read(home.path().join("config.toml")).unwrap();
@@ -565,15 +767,17 @@ mod tests {
 
     /// Card `20261229-b-fce3b7`. Revert: drop the comment, extra-key or
     /// record check and an entry somebody else owns goes with the lane.
+    // Unix only: on Windows no entry is added yet.
+    #[cfg(unix)]
     #[test]
     fn a_removed_lane_loses_only_its_own_recorded_plain_entry() {
-        let home = tempfile::tempdir().unwrap();
+        let home = mv_core::test_support::private_tempdir();
         let config_path = home.path().join("config.toml");
         fs::write(&config_path, "# kept\nmodel = \"x\"\n").unwrap();
-        let project = tempfile::tempdir().unwrap();
-        let lane = tempfile::tempdir().unwrap();
+        let project = mv_core::test_support::private_tempdir();
+        let lane = mv_core::test_support::private_tempdir();
         let lane = fs::canonicalize(lane.path()).unwrap();
-        let state = tempfile::tempdir().unwrap();
+        let state = mv_core::test_support::private_tempdir();
         let state = fs::canonicalize(state.path()).unwrap();
         let records = LaneRecords::for_test(&state, &lane);
         let trust = |root: &Path| {
@@ -620,10 +824,12 @@ mod tests {
         }
     }
 
+    // Unix only: on Windows no entry is added yet.
+    #[cfg(unix)]
     #[test]
     fn a_reader_dispatch_with_one_path_adds_exactly_one_entry() {
-        let home = tempfile::tempdir().unwrap();
-        let project = tempfile::tempdir().unwrap();
+        let home = mv_core::test_support::private_tempdir();
+        let project = mv_core::test_support::private_tempdir();
 
         ensure_codex_trusted(home.path(), project.path(), project.path(), None).unwrap();
 
@@ -634,12 +840,12 @@ mod tests {
 
     #[test]
     fn refuses_an_explicit_untrusted_entry_rather_than_overriding_it() {
-        let home = tempfile::tempdir().unwrap();
-        let project = tempfile::tempdir().unwrap();
+        let home = mv_core::test_support::private_tempdir();
+        let project = mv_core::test_support::private_tempdir();
         fs::write(
             home.path().join("config.toml"),
             format!(
-                "[projects.\"{}\"]\ntrust_level = \"untrusted\"\n",
+                "[projects.'{}']\ntrust_level = \"untrusted\"\n",
                 fs::canonicalize(project.path()).unwrap().display()
             ),
         )
@@ -653,11 +859,13 @@ mod tests {
         assert!(rendered.contains("\"untrusted\""));
     }
 
+    // Unix only: on Windows no entry is added yet.
+    #[cfg(unix)]
     #[test]
     fn creates_config_dir_and_file_when_neither_exists() {
-        let home = tempfile::tempdir().unwrap();
+        let home = mv_core::test_support::private_tempdir();
         let config_dir = home.path().join("nested").join("codex-home");
-        let project = tempfile::tempdir().unwrap();
+        let project = mv_core::test_support::private_tempdir();
 
         ensure_codex_trusted(&config_dir, project.path(), project.path(), None).unwrap();
 
@@ -854,11 +1062,9 @@ mod tests {
         let link = root_path.join("config.toml");
         std::os::unix::fs::symlink(&target, &link).unwrap();
         let metadata = fs::symlink_metadata(&target).unwrap();
-        assert!(validate_symlink_target(&link, &target, &metadata, metadata.uid()).is_ok());
+        assert!(validate_symlink_target(&link, &target, &metadata, false).is_ok());
 
-        let error =
-            validate_symlink_target(&link, &target, &metadata, metadata.uid().wrapping_add(1))
-                .unwrap_err();
+        let error = validate_symlink_target(&link, &target, &metadata, true).unwrap_err();
 
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(
@@ -943,5 +1149,125 @@ mod tests {
             Some("trusted"),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn windows_spellings_of_one_folder_are_told_from_other_folders() {
+        let lane = r"\\?\C:\Code\lane";
+        for same in [r"C:\Code\lane", r"\\?\c:\code\LANE\", "c:/Code/lane/", lane] {
+            assert!(spells_on_windows(same, lane), "{same}");
+        }
+        for other in [
+            r"C:\Code\lane2",
+            r"C:\Code",
+            r"D:\Code\lane",
+            r"Code\lane",
+            r"\\?\UNC\C\Code\lane",
+        ] {
+            assert!(!spells_on_windows(other, lane), "{other}");
+        }
+    }
+
+    /// A store with `text`, private like one this program wrote.
+    fn private_store(home: &Path, text: &str) -> PathBuf {
+        let store = home.join(CONFIG_FILENAME);
+        mv_core::atomic::create_owner_read_write_only(&store, text.as_bytes()).unwrap();
+        store
+    }
+
+    /// The project has its table already, so no system adds an entry. Revert:
+    /// publish without looking again and the vendor's change is lost.
+    #[test]
+    fn a_store_changed_or_replaced_before_publication_is_read_again() {
+        use publish_test_hook::Event;
+        let project = mv_core::test_support::private_tempdir();
+        let undecided = format!("[projects.'{}']\n", project.path().display());
+        let changed = format!("model = \"theirs\"\n{undecided}");
+        for replaced in [undecided.clone(), changed] {
+            let home = mv_core::test_support::private_tempdir();
+            let store = private_store(home.path(), &undecided);
+            let theirs = replaced.clone();
+            let attempts = std::rc::Rc::new(std::cell::Cell::new(0));
+            let seen = attempts.clone();
+            let _guard = publish_test_hook::install(move |path, event| {
+                if event == Event::BeforePublish {
+                    seen.set(seen.get() + 1);
+                    if seen.get() == 1 {
+                        mv_core::atomic::write_atomic(path, theirs.as_bytes()).unwrap();
+                    }
+                }
+            });
+
+            ensure_codex_trusted(home.path(), project.path(), project.path(), None).unwrap();
+
+            assert_eq!(attempts.get(), 2);
+            let written = fs::read_to_string(&store).unwrap();
+            assert!(written.starts_with(&replaced), "{written}");
+            assert!(written.contains("trust_level = \"trusted\""), "{written}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_refuses_to_add_an_entry_and_changes_nothing() {
+        let home = mv_core::test_support::private_tempdir();
+        let store = private_store(home.path(), "model = \"x\"\n");
+        let lane = mv_core::test_support::private_tempdir();
+        let lane = fs::canonicalize(lane.path()).unwrap();
+        let state = mv_core::test_support::private_tempdir();
+        let records = LaneRecords::for_test(state.path(), &lane);
+
+        let error = ensure_codex_trusted(home.path(), &lane, &lane, Some(&records)).unwrap_err();
+
+        let error = error.to_string();
+        assert!(error.contains("not supported on Windows yet"), "{error}");
+        assert_eq!(fs::read_to_string(&store).unwrap(), "model = \"x\"\n");
+        let store = fs::canonicalize(&store).unwrap();
+        assert!(records.read(Vendor::Codex, &store).unwrap().is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_goes_by_an_entry_in_another_spelling() {
+        let home = mv_core::test_support::private_tempdir();
+        let project = mv_core::test_support::private_tempdir();
+        let spelling = project.path().to_str().unwrap().to_uppercase();
+        let spelling = spelling.trim_start_matches(r"\\?\").replace('\\', "/");
+        let trusted = format!("[projects.'{spelling}']\ntrust_level = \"trusted\"\n");
+        let store = private_store(home.path(), &trusted);
+        let ensure = || ensure_codex_trusted(home.path(), project.path(), project.path(), None);
+
+        assert!(ensure().unwrap().is_none());
+        assert_eq!(fs::read_to_string(&store).unwrap(), trusted);
+
+        fs::write(&store, trusted.replace("trusted\"", "untrusted\"")).unwrap();
+        let error = ensure().unwrap_err();
+        assert!(
+            matches!(error, CodexTrustError::ExplicitlyUntrusted { .. }),
+            "{error}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_replaces_a_private_store_and_no_other() {
+        let project = mv_core::test_support::private_tempdir();
+        let undecided = format!("[projects.'{}']\n", project.path().display());
+        let ensure = |home: &Path| ensure_codex_trusted(home, project.path(), project.path(), None);
+
+        let home = mv_core::test_support::private_tempdir();
+        let store = private_store(home.path(), &undecided);
+        ensure(home.path()).unwrap();
+        let written = fs::read_to_string(&store).unwrap();
+        assert!(written.contains("trust_level = \"trusted\""), "{written}");
+        assert!(mv_core::test_support::is_private(&store));
+
+        // This one has the list it inherits from its folder, as a vendor's has.
+        let home = mv_core::test_support::private_tempdir();
+        let store = home.path().join(CONFIG_FILENAME);
+        fs::write(&store, &undecided).unwrap();
+        let error = ensure(home.path()).unwrap_err().to_string();
+        assert!(error.contains("keeping the access list"), "{error}");
+        assert_eq!(fs::read_to_string(&store).unwrap(), undecided);
     }
 }

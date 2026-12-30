@@ -123,13 +123,75 @@ pub fn claude_never_list(home: &Path, directives_root: &Path) -> Vec<String> {
         "Bash(sudo *)".to_string(),
         "Bash(multiverse dispatch *)".to_string(),
         format!(
-            "Edit(/{})",
-            home.join(".claude").join("settings.json").display()
+            "Edit({})",
+            claude_path(&home.join(".claude").join("settings.json"))
         ),
-        format!("Edit(/{})", home.join(".ssh").join("**").display()),
-        format!("Edit(/{})", home.join(".gitconfig").display()),
-        format!("Edit(/{}/**)", directives_root.display()),
+        format!("Edit({})", claude_path(&home.join(".ssh").join("**"))),
+        format!("Edit({})", claude_path(&home.join(".gitconfig"))),
+        format!("Edit({}/**)", claude_path(directives_root)),
     ]
+}
+
+/// An absolute path as a Claude `Edit` or `Read` rule names it, with a second
+/// `/` in front.
+pub fn claude_path(path: &Path) -> String {
+    let text = path.display().to_string();
+    if cfg!(windows) {
+        format!("/{}", claude_windows_path(&text))
+    } else {
+        format!("/{text}")
+    }
+}
+
+/// `C:\a` as `/c/a`, the form Claude gives a Windows path before it compares it
+/// with a rule (its documentation, "Configure permissions", on `//path`). That
+/// page names no form for a network path, so one keeps its backslashes and
+/// [`check_path_rules`] refuses it.
+fn claude_windows_path(text: &str) -> String {
+    let plain = match text.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest,
+        _ => text,
+    };
+    if plain.starts_with(r"\\") {
+        return plain.to_string();
+    }
+    let slashed = plain.replace('\\', "/");
+    match slashed.as_bytes() {
+        [letter, b':', b'/', ..] if letter.is_ascii_alphabetic() => {
+            let letter = char::from(letter.to_ascii_lowercase());
+            format!("/{letter}{}", &slashed[2..])
+        }
+        _ => slashed,
+    }
+}
+
+/// Refuse a launch on Windows whose path rules the vendor may not match: such a
+/// deny would be passed and protect nothing. Only Claude's form is known there,
+/// so a grok launch, whose rules always name a path, is refused.
+pub fn check_path_rules(kind: &str, args: &[String]) -> Result<(), String> {
+    match args.iter().find(|arg| !names_a_known_windows_path(arg)) {
+        Some(rule) if cfg!(windows) => Err(format!(
+            "the permission rule {rule} is not supported on Windows yet: the form in which \
+             {kind} compares this path is not known, so the rule could protect nothing"
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Whether `arg` is no path rule, or one with Claude's form of a path on a
+/// Windows drive: `//c/...`.
+fn names_a_known_windows_path(arg: &str) -> bool {
+    let Some(path) = ["Edit(", "Read("]
+        .iter()
+        .find_map(|tool| arg.strip_prefix(tool))
+    else {
+        return true;
+    };
+    !path.contains('\\')
+        && matches!(
+            path.as_bytes(),
+            [b'/', b'/', letter, b'/', ..] if letter.is_ascii_lowercase()
+        )
 }
 
 /// `launchctl` subcommands that change launchd state (card
@@ -434,8 +496,8 @@ pub const CLAUDE_READER_NEVER_LIST: &[&str] = &["Bash(rm *)"];
 /// because the two harnesses do not share a pattern syntax.
 pub fn claude_reader_worktrees_deny(project_root: &Path) -> String {
     format!(
-        "Edit(/{}/**)",
-        project_root.join(".multiverse").join("worktrees").display()
+        "Edit({}/**)",
+        claude_path(&project_root.join(".multiverse").join("worktrees"))
     )
 }
 
@@ -461,7 +523,7 @@ pub fn claude_config_dir_is_default(config_dir: &Path, home: &Path) -> bool {
 pub fn claude_settings_denies(config_dir: &Path) -> Vec<String> {
     ["settings.json", "settings.local.json"]
         .iter()
-        .map(|name| format!("Edit(/{})", config_dir.join(name).display()))
+        .map(|name| format!("Edit({})", claude_path(&config_dir.join(name))))
         .collect()
 }
 
@@ -727,22 +789,25 @@ pub fn read_only_launch_args(kind: &str, role: Role, project_root: &Path) -> Vec
         return Vec::new();
     }
     let options = READ_ONLY_OPTION_DENIES.iter().map(|rule| rule.to_string());
-    let project = project_root.display();
     match kind {
-        "claude" => std::iter::once(CLAUDE_DISALLOWED_TOOLS_FLAG.to_string())
-            .chain(options)
-            .chain(
-                CLAUDE_CLUSTERED_PAGER_FLAGS
-                    .chars()
-                    .map(|flag| format!("Bash(git grep* -*{flag}O*)")),
-            )
-            .chain(
-                read_only_protected_entries(claude_other_than)
-                    .into_iter()
-                    .map(|entry| format!("Edit(/{project}/{entry})")),
-            )
-            .collect(),
+        "claude" => {
+            let project = claude_path(project_root);
+            std::iter::once(CLAUDE_DISALLOWED_TOOLS_FLAG.to_string())
+                .chain(options)
+                .chain(
+                    CLAUDE_CLUSTERED_PAGER_FLAGS
+                        .chars()
+                        .map(|flag| format!("Bash(git grep* -*{flag}O*)")),
+                )
+                .chain(
+                    read_only_protected_entries(claude_other_than)
+                        .into_iter()
+                        .map(|entry| format!("Edit({project}/{entry})")),
+                )
+                .collect()
+        }
         "grok" => {
+            let project = project_root.display();
             let allows = READ_ONLY_COMMANDS.iter().flat_map(|command| {
                 let (first, rest) = command.split_at(1);
                 [
@@ -1346,9 +1411,83 @@ mod tests {
         }
     }
 
+    /// Fails if a Windows path in a Claude rule keeps a form that Claude does
+    /// not compare with, or if a network path is taken for a known form.
+    #[test]
+    fn a_claude_rule_names_a_windows_path_as_claude_compares_it() {
+        for (path, form) in [
+            (r"C:\Users\demo\.ssh\**", "/c/Users/demo/.ssh/**"),
+            (r"\\?\D:\work", "/d/work"),
+            ("C:/Users/demo", "/c/Users/demo"),
+            (r"\\host\share\x", r"\\host\share\x"),
+            (r"\\?\UNC\host\share", r"\\?\UNC\host\share"),
+        ] {
+            assert_eq!(claude_windows_path(path), form);
+        }
+    }
+
+    /// Fails if a rule in an unknown form counts as known, so that a launch on
+    /// Windows would carry a deny that protects nothing.
+    #[test]
+    fn a_path_rule_in_an_unknown_windows_form_is_told_apart() {
+        for known in [
+            "--deny",
+            "Bash(rm *)",
+            "MCPTool(gmail__*)",
+            "Edit(//c/Users/demo/.ssh/**)",
+        ] {
+            assert!(names_a_known_windows_path(known), "{known}");
+        }
+        for unknown in [
+            r"Edit(C:\Users\demo\.ssh\**)",
+            "Edit(C:/Users/demo/.gitconfig)",
+            r"Read(/\\host\share\**)",
+            r"Edit(//c/Users\demo)",
+            "Edit(//home/demo/.ssh/**)",
+            "Edit(/home/demo/.ssh/**)",
+        ] {
+            assert!(!names_a_known_windows_path(unknown), "{unknown}");
+        }
+    }
+
+    /// Fails if a grok launch passes on Windows, if a claude launch with the
+    /// known form does not, or if Unix refuses either.
+    #[test]
+    fn only_windows_refuses_a_path_rule_in_an_unknown_form() {
+        let project = std::env::temp_dir().join("project");
+        let home = std::env::temp_dir().join("home");
+        let claude = claude_specialist_launch_args(
+            &home.join("other-config"),
+            &home,
+            &home.join("directives"),
+            "none",
+            &project,
+        );
+        assert_eq!(check_path_rules("claude", &claude), Ok(()));
+        let grok = grok_specialist_launch_args(&home, "none", &project);
+        let refused = check_path_rules("grok", &grok);
+        if cfg!(windows) {
+            let error = refused.unwrap_err();
+            assert!(error.contains("not supported on Windows yet"), "{error}");
+        } else {
+            assert_eq!(refused, Ok(()));
+        }
+    }
+
+    /// `Edit(<path>)` or `Read(<path>)` with the parts joined as the system does.
+    fn path_rule(tool: &str, root: &str, parts: &[&str]) -> String {
+        let mut path = std::path::PathBuf::from(root);
+        path.extend(parts);
+        format!("{tool}({})", path.display())
+    }
+
     #[test]
     fn grok_never_list_matches_the_oracle_verbatim() {
         let home = Path::new("/home/demo");
+        let config = path_rule("Edit", "/home/demo", &[".grok", "config.toml"]);
+        let edit_ssh = path_rule("Edit", "/home/demo", &[".ssh", "**"]);
+        let read_ssh = path_rule("Read", "/home/demo", &[".ssh", "**"]);
+        let gitconfig = path_rule("Edit", "/home/demo", &[".gitconfig"]);
         assert_eq!(
             grok_oracle_never_list(home),
             vec![
@@ -1357,10 +1496,10 @@ mod tests {
                 "Bash(sudo *)",
                 "Bash(herdr)",
                 "Bash(herdr *)",
-                "Edit(/home/demo/.grok/config.toml)",
-                "Edit(/home/demo/.ssh/**)",
-                "Read(/home/demo/.ssh/**)",
-                "Edit(/home/demo/.gitconfig)",
+                config.as_str(),
+                &edit_ssh,
+                &read_ssh,
+                &gitconfig,
                 "MCPTool(gmail__*)",
                 "MCPTool(robinhood__*)",
                 "MCPTool(google_drive__*)",
@@ -1684,9 +1823,10 @@ mod tests {
 
     #[test]
     fn grok_reader_worktrees_deny_names_the_given_project_root_absolutely() {
+        let root = Path::new("/projects/demo").join(".multiverse");
         assert_eq!(
             grok_reader_worktrees_deny(Path::new("/projects/demo")),
-            "Edit(/projects/demo/.multiverse/worktrees/**)"
+            format!("Edit({}/**)", root.join("worktrees").display())
         );
     }
 
@@ -1727,7 +1867,7 @@ mod tests {
                 "--deny",
                 "Bash(rm *)",
                 "--deny",
-                "Edit(/projects/demo/.multiverse/worktrees/**)",
+                &grok_reader_worktrees_deny(project),
             ]
         );
     }

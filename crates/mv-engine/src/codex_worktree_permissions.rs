@@ -259,6 +259,23 @@ impl std::fmt::Display for UnrepresentablePath {
 
 impl std::error::Error for UnrepresentablePath {}
 
+/// Why a launch that needs the fleet table gets none. The launch is refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PermissionsError {
+    /// A grant that no key can express.
+    #[error(transparent)]
+    Path(#[from] UnrepresentablePath),
+    /// The form in which Codex compares a path in this table on Windows is not
+    /// known for sure. A `deny` in another form would protect nothing, and
+    /// Codex says nothing about it.
+    #[error(
+        "the Codex fleet permission profile for {} is not supported on Windows yet; \
+         dispatch this task to a non-Codex seat",
+        .0.display()
+    )]
+    Windows(PathBuf),
+}
+
 /// Escape `value` for use inside a TOML basic string's quotes. Paths are
 /// the only input here, and POSIX allows `"`, `\`, and C0 controls in a
 /// filename. Unescaped, a newline or quote would break the inline table
@@ -616,7 +633,8 @@ fn git_file_descendant_denies(path: &Path) -> Vec<String> {
 /// # Errors
 ///
 /// [`UnrepresentablePath`] when a path the table must grant `read` or
-/// `write` holds a character Codex reads as a glob. The caller must
+/// `write` holds a character Codex reads as a glob, and always
+/// [`PermissionsError::Windows`] on Windows. The caller must
 /// refuse the launch: without the table the lane would run with no
 /// denies at all.
 pub fn codex_worktree_permissions(
@@ -625,7 +643,10 @@ pub fn codex_worktree_permissions(
     task_id: &str,
     hub_root: Option<&Path>,
     fleet_state: Option<&Path>,
-) -> Result<Option<String>, UnrepresentablePath> {
+) -> Result<Option<String>, PermissionsError> {
+    if cfg!(windows) {
+        return Err(PermissionsError::Windows(worktree.to_path_buf()));
+    }
     permissions_table(
         worktree,
         project_root,
@@ -635,6 +656,7 @@ pub fn codex_worktree_permissions(
         hub_root,
         fleet_state,
     )
+    .map_err(PermissionsError::from)
 }
 
 fn permissions_table(
@@ -922,7 +944,22 @@ fn permissions_table(
     Ok(Some(format!("permissions.fleet.filesystem={{{entries}}}")))
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn a_lane_gets_no_table_that_could_protect_nothing() {
+        let project = mv_core::test_support::private_tempdir();
+        let error = codex_worktree_permissions(project.path(), project.path(), "own", None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("not supported on Windows yet"), "{error}");
+    }
+}
+
+// Unix only: each of these looks at the table, which Windows refuses to build.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -2334,6 +2371,13 @@ mod tests {
         );
     }
 
+    fn refused_grant(worktree: &Path, project: &Path, task_id: &str) -> UnrepresentablePath {
+        match codex_worktree_permissions(worktree, project, task_id, None, None) {
+            Err(PermissionsError::Path(refused)) => refused,
+            other => panic!("not a refused grant: {other:?}"),
+        }
+    }
+
     /// Card `20261124-b-2498b4`: a `read` or `write` on a path Codex would
     /// read as a glob cannot be expressed, so the table is refused rather
     /// than emitted wrong or dropped (which would launch with no denies).
@@ -2348,7 +2392,7 @@ mod tests {
         add_worktrees(&project, &worktrees, &["lane"]);
         let lane = worktrees.join("lane");
 
-        let refused = codex_worktree_permissions(&lane, &project, TASK, None, None).unwrap_err();
+        let refused = refused_grant(&lane, &project, TASK);
         assert_eq!(refused.access, "write");
         assert_eq!(refused.path, lane);
         assert!(
@@ -2360,7 +2404,7 @@ mod tests {
         let reader = code_root.join("reader");
         std::fs::create_dir_all(reader.join("x[1]")).unwrap();
         init_repo(&reader);
-        let refused = codex_worktree_permissions(&reader, &reader, TASK, None, None).unwrap_err();
+        let refused = refused_grant(&reader, &reader, TASK);
         assert_eq!(refused.access, "read");
         assert_eq!(refused.path, reader.join("x[1]"));
 
@@ -2381,9 +2425,7 @@ mod tests {
                 worktrees.join("lane").to_str().unwrap(),
             ],
         );
-        let refused =
-            codex_worktree_permissions(&worktrees.join("lane"), &project, "lane]", None, None)
-                .unwrap_err();
+        let refused = refused_grant(&worktrees.join("lane"), &project, "lane]");
         assert_eq!(refused.access, "write");
         assert_eq!(
             refused.path,

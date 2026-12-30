@@ -89,6 +89,8 @@ pub(crate) fn valid_project_name(project: &str) -> bool {
         && !project
             .chars()
             .any(|c| matches!(c, '/' | '\\') || c.is_control())
+        // On Windows `a:b.md` is a hidden stream of the file `a`.
+        && !(cfg!(windows) && project.contains(':'))
 }
 
 fn verify_path(root: &Path, path: &Path) -> Result<(), DirectivesError> {
@@ -208,7 +210,7 @@ fn write_checked(
     let lock_path = directive_lock_path(&path);
     verify_path(root, &lock_path)?;
     fs::create_dir_all(root).map_err(|e| io_error(root, e))?;
-    set_mode(root, 0o700).map_err(|e| io_error(root, e))?;
+    mv_core::private::restrict_dir(root).map_err(|e| io_error(root, e))?;
     let _lock = mv_core::lock::acquire_default(&lock_path, "directives").map_err(|error| {
         let source = match error {
             mv_core::lock::LockError::Timeout(timeout) => {
@@ -237,17 +239,6 @@ pub fn digest(root: &Path, project: &str) -> Result<String, DirectivesError> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(NO_DIRECTIVE_DIGEST.into()),
         Err(e) => Err(io_error(&path, e)),
     }
-}
-
-fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
-    }
-    #[cfg(not(unix))]
-    let _ = (path, mode);
-    Ok(())
 }
 
 // Adapt the directive format's date-only, naive, and reduced-precision inputs
@@ -361,24 +352,12 @@ pub(crate) fn content_digest(bytes: &[u8]) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, UNIX_EPOCH};
 
     pub(crate) struct TempDir(pub PathBuf);
     impl TempDir {
         pub(crate) fn new() -> Self {
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            let path = std::env::temp_dir().join(format!(
-                "mv-engine-{}-{}-{}",
-                std::process::id(),
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            fs::create_dir(&path).unwrap();
-            Self(path)
+            Self(mv_core::test_support::private_tempdir().keep())
         }
     }
     impl Drop for TempDir {
@@ -492,6 +471,49 @@ pub(crate) mod tests {
         }
     }
 
+    /// Fails if a write leaves the folder or the file readable for others.
+    #[test]
+    fn a_write_makes_the_folder_and_the_file_private() {
+        let dir = TempDir::new();
+        let root = dir.0.join("directives");
+        fs::create_dir(&root).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = write_checked(&root, "demo", "text", None, false).unwrap();
+        assert!(mv_core::test_support::is_private(&root));
+        assert!(mv_core::test_support::is_private(&path));
+    }
+
+    /// Fails if a directive is read or written through a link. A folder link
+    /// needs no extra right on Windows, so this form runs on every system.
+    #[test]
+    fn refuses_a_folder_link_in_place_of_a_directive() {
+        let dir = TempDir::new();
+        let outside = dir.0.join("outside");
+        let root = dir.0.join("directives");
+        fs::create_dir(&outside).unwrap();
+        fs::create_dir(&root).unwrap();
+        mv_core::test_support::link_dir(&outside, &root.join("alias.md"));
+        assert!(matches!(
+            read(&root, "alias"),
+            Err(DirectivesError::SymlinkRefusal(_))
+        ));
+        assert!(write_checked(&root, "alias", "changed", None, false).is_err());
+        assert!(digest(&root, "alias").is_err());
+    }
+
+    /// Fails if Windows takes a name for a hidden stream of another file, or if
+    /// Unix loses a name it has always kept.
+    #[test]
+    fn a_colon_in_a_project_name_is_refused_on_windows_only() {
+        assert_eq!(valid_project_name("a:b"), !cfg!(windows));
+        assert!(valid_project_name("a.b-c"));
+    }
+
+    // Unix only: modes and plain links; the two tests above cover Windows.
     #[cfg(unix)]
     #[test]
     fn refuses_even_dangling_or_inside_root_symlinks_and_sets_modes() {
@@ -597,10 +619,10 @@ pub(crate) mod tests {
         assert_eq!(active_dir.body, body_a);
         assert_eq!(digest(&root, "demo").unwrap(), digest_a);
 
+        let file_path = directives_path(&root, "demo").unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let file_path = directives_path(&root, "demo").unwrap();
             assert_eq!(
                 fs::metadata(&file_path).unwrap().permissions().mode() & 0o777,
                 0o600
@@ -610,6 +632,8 @@ pub(crate) mod tests {
                 0o700
             );
         }
+        assert!(mv_core::test_support::is_private(&file_path));
+        assert!(mv_core::test_support::is_private(&root));
     }
 
     #[test]
@@ -633,6 +657,8 @@ pub(crate) mod tests {
         // Card `20261212-b-dd1ba7`: a positive signal that the writer opened
         // the lock file inside `acquire` (one that skipped the lock never
         // does, and this wait fails), then a short window for it to poll.
+        // Windows has no such count; there only the window is left.
+        #[cfg(unix)]
         mv_state::worktrees::test_support::wait_for_open_descriptors(&lock_path, 2);
         thread::sleep(Duration::from_millis(100));
         assert!(

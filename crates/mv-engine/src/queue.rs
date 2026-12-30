@@ -1684,7 +1684,7 @@ mod tests {
     /// the assertions on disk fail.
     #[test]
     fn enqueue_freezes_the_brief_request_and_a_telemetry_line() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let store = QueueStore::new(dir.path());
         let first = enqueue(
             &store,
@@ -1805,7 +1805,7 @@ mod tests {
 
     #[test]
     fn enqueue_keeps_the_ticket_and_warns_when_telemetry_fails() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let store = QueueStore::new(dir.path());
         // Inject an open failure without depending on permissions or
         // contacting Herdr. Telemetry errors remain best effort.
@@ -2112,7 +2112,7 @@ mod tests {
     /// empty check and the state directory gains files.
     #[test]
     fn an_empty_queue_drains_without_touching_disk() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let store = QueueStore::new(dir.path());
         let mut host = FakeHost {
             room: 3,
@@ -2128,7 +2128,7 @@ mod tests {
     /// [`DrainHost::at_fleet_capacity`] filter) and both tickets start.
     #[test]
     fn a_host_whose_fleet_count_rises_after_a_start_starts_exactly_one() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let store = QueueStore::new(dir.path());
         queued(&store, "20261209-builder-aaaaaa", "alpha", "fleet");
         queued(&store, "20261209-builder-bbbbbb", "alpha", "fleet");
@@ -2152,7 +2152,7 @@ mod tests {
     /// skip) and the tickets start or are recorded skipped.
     #[test]
     fn begin_round_blocked_starts_nothing_and_keeps_tickets() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let store = QueueStore::new(dir.path());
         queued(&store, "20261209-builder-aaaaaa", "alpha", "fleet");
         queued(&store, "20261209-builder-bbbbbb", "alpha", "fleet");
@@ -2184,7 +2184,7 @@ mod tests {
     /// newest first, and the started list changes.
     #[test]
     fn one_slot_starts_only_the_oldest_ticket_and_removes_it() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let store = QueueStore::new(dir.path());
         queued(&store, "20261209-builder-aaaaaa", "alpha", "fleet");
         queued(&store, "20261209-builder-bbbbbb", "alpha", "fleet");
@@ -2273,7 +2273,7 @@ mod tests {
     /// starts; drop a skipped ticket and the head disappears.
     #[test]
     fn a_skipped_head_does_not_block_the_tail_and_a_dropped_ticket_is_removed() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let store = QueueStore::new(dir.path());
         queued(&store, "20261209-critic-aaaaaa", "alpha", "fleet");
         queued(&store, "20261209-builder-bbbbbb", "alpha", "fleet");
@@ -2314,12 +2314,8 @@ mod tests {
     /// compare raw reasons and a changed second line also appends.
     #[test]
     fn drain_records_only_changes_to_normalized_skip_reasons() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let store = QueueStore::new(&root);
+        let dir = mv_core::test_support::private_tempdir();
+        let store = QueueStore::new(dir.path());
         let task = "20261222-builder-aaaaaa";
         queued(&store, task, "alpha", "fleet");
         for (reason, count) in [
@@ -2430,12 +2426,8 @@ mod tests {
     /// Fairness skips bypass `skip` and may repeat inside a retry round.
     #[test]
     fn fairness_and_final_admission_skips_record_each_unchanged_reason_once() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let store = QueueStore::new(&root);
+        let dir = mv_core::test_support::private_tempdir();
+        let store = QueueStore::new(dir.path());
         let alpha = "20261222-builder-aaaaaa";
         let beta = ["20261222-builder-bbbbbb", "20261222-builder-cccccc"];
         queued(&store, alpha, "alpha", "fleet");
@@ -2496,7 +2488,7 @@ mod tests {
     /// ticket starts ahead of beta's.
     #[test]
     fn a_project_at_its_limit_yields_to_another_and_the_skip_lifts_when_alone() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let store = QueueStore::new(dir.path());
         queued(&store, "20261209-builder-aaaaaa", "alpha", "fleet");
         queued(&store, "20261209-builder-bbbbbb", "beta", "fleet");
@@ -2559,7 +2551,7 @@ mod tests {
     /// and it is not started while the fleet is full.
     #[test]
     fn own_queue_tickets_ignore_fleet_room_and_fairness() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let store = QueueStore::new(dir.path());
         queued(&store, "20261209-builder-aaaaaa", "beta", "fleet");
         queued(&store, "20261209-builder-bbbbbb", "alpha", "own:alpha");
@@ -2576,7 +2568,7 @@ mod tests {
     /// recorded ticket is started a second time (and stays queued).
     #[test]
     fn a_ticket_already_recorded_as_started_is_dropped_not_started_again() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let store = QueueStore::new(dir.path());
         queued(&store, "20261209-builder-aaaaaa", "alpha", "fleet");
         queued(&store, "20261209-builder-bbbbbb", "alpha", "fleet");
@@ -2610,7 +2602,7 @@ mod tests {
 
     #[test]
     fn unreadable_start_history_keeps_ticket_and_allows_other_tickets() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let root = dir.path().canonicalize().unwrap();
         let store = QueueStore::new(&root);
         let unreadable = "20261222-builder-aaaaaa";
@@ -3549,7 +3541,7 @@ mod tests {
     /// Revert: drop the `blocked` check and a halted fleet starts work.
     #[test]
     fn a_blocked_fleet_starts_nothing_and_keeps_every_ticket() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let store = QueueStore::new(dir.path());
         queued(&store, "20261209-builder-aaaaaa", "alpha", "fleet");
         let mut host = FakeHost {

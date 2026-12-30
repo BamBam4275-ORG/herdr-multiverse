@@ -12,6 +12,9 @@
 //! HOME. Existing ask/deny rules still take precedence. See the
 //! [sandbox documentation](https://antigravity.google/docs/sandbox/?tab=cli)
 //! and [permission rules](https://antigravity.google/docs/permissions/?tab=cli).
+//!
+//! On Windows only a folder or a rule that is already there is used. A missing
+//! one is an error, because the form Antigravity compares there is not known.
 
 use std::fs;
 use std::io;
@@ -21,7 +24,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use super::lane_trust::{LaneEntry, LaneRecords, Vendor};
-use crate::codex_trust::TrustStore;
+use crate::codex_trust::{refuse_new_entry, spells_on_windows, TrustStore};
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum TrustError {
@@ -75,7 +78,7 @@ pub(super) fn ensure_trusted_with_warning(
     }
     let root = fs::canonicalize(project_root)?;
     let lane = fs::canonicalize(worktree)?;
-    let expected = root.join(".multiverse/worktrees").join(task_id);
+    let expected = root.join(".multiverse").join("worktrees").join(task_id);
     if lane != expected || !lane.is_dir() {
         return Ok((false, None));
     }
@@ -88,7 +91,10 @@ pub(super) fn ensure_trusted_with_warning(
         let path = mail.to_str()?;
         (!path.contains(['(', ')', '*', '\n', '\r'])).then(|| format!("write_file({path})"))
     });
-    let settings = home.join(".gemini/antigravity-cli/settings.json");
+    let settings = home
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("settings.json");
     // Do not replace a linked settings file or create a store for a user who
     // has never trusted the project. Even the lock is created only if eligible.
     match fs::symlink_metadata(&settings) {
@@ -259,6 +265,45 @@ fn eligible_settings(
     edit_settings(&bytes, root, lane, hub_rule, skipped_hub_rule)
 }
 
+/// Whether a trusted workspace is `folder`: by its exact text, and on Windows
+/// in any spelling.
+fn names_folder(workspace: &Value, folder: &str) -> bool {
+    workspace
+        .as_str()
+        .is_some_and(|text| text == folder || (cfg!(windows) && spells_on_windows(text, folder)))
+}
+
+/// Whether an entry of `permissions.allow` is `rule`, with the path in it
+/// compared like [`names_folder`] does.
+fn is_rule(entry: &Value, rule: &str) -> bool {
+    fn path(rule: &str) -> Option<&str> {
+        rule.strip_prefix("write_file(")?.strip_suffix(')')
+    }
+    entry.as_str().is_some_and(|text| {
+        text == rule
+            || (cfg!(windows)
+                && path(text)
+                    .zip(path(rule))
+                    .is_some_and(|(one, other)| spells_on_windows(one, other)))
+    })
+}
+
+/// Refuse to add `rule` on Windows, for the reason
+/// [`refuse_new_entry`] has for a folder.
+fn refuse_new_rule(rule: &str) -> io::Result<()> {
+    if cfg!(windows) {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "adding the Antigravity permission {rule} is not supported on Windows yet; \
+                 add it to permissions.allow in Antigravity's settings"
+            ),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 fn edit_settings(
     bytes: &[u8],
     root: &str,
@@ -271,13 +316,14 @@ fn edit_settings(
         return Ok(None);
     };
     if folders.iter().any(|value| !value.is_string())
-        || !folders.iter().any(|value| value.as_str() == Some(root))
+        || !folders.iter().any(|value| names_folder(value, root))
     {
         return Ok(None);
     }
-    let lane_added = !folders.iter().any(|value| value.as_str() == Some(lane));
+    let lane_added = !folders.iter().any(|value| names_folder(value, lane));
     let mut changed = lane_added;
     if lane_added {
+        refuse_new_entry("Antigravity", Path::new(lane))?;
         doc["trustedWorkspaces"]
             .as_array_mut()
             .expect("checked string array")
@@ -309,7 +355,8 @@ fn edit_settings(
             .or_insert_with(|| serde_json::json!([]))
             .as_array_mut()
             .expect("checked rule array");
-        if !rules.iter().any(|value| value.as_str() == Some(rule)) {
+        if !rules.iter().any(|value| is_rule(value, rule)) {
+            refuse_new_rule(rule)?;
             rules.push(Value::String(rule.to_owned()));
             changed = true;
         }
@@ -332,14 +379,17 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
-            let temp = tempfile::tempdir().unwrap();
+            let temp = mv_core::test_support::private_tempdir();
             let home = temp.path().join("home");
             let root = temp.path().join("project");
-            let lane = root.join(".multiverse/worktrees/own-task");
+            let lane = root.join(".multiverse").join("worktrees").join("own-task");
             fs::create_dir_all(&lane).unwrap();
             let root = fs::canonicalize(root).unwrap();
             let lane = fs::canonicalize(lane).unwrap();
-            let settings = home.join(".gemini/antigravity-cli/settings.json");
+            let settings = home
+                .join(".gemini")
+                .join("antigravity-cli")
+                .join("settings.json");
             Self {
                 _temp: temp,
                 home,
@@ -362,6 +412,8 @@ mod tests {
     }
 
     // Revert note: mounting hub `.multiverse` instead of `.multiverse/mail` fails the exact rule assertion.
+    // Unix only: on Windows no workspace and no rule is added yet.
+    #[cfg(unix)]
     #[test]
     fn hub_mail_mount_preserves_trust_and_existing_policy() {
         let f = Fixture::new();
@@ -380,7 +432,10 @@ mod tests {
         f.seed(before.clone());
         // A previously trusted lane must still acquire the new mail mount.
         assert!(ensure_trusted(&f.home, &f.lane, &f.root, "own-task", Some(&hub)).unwrap());
-        let expected_rule = format!("write_file({})", hub.join(".multiverse/mail").display());
+        let expected_rule = format!(
+            "write_file({})",
+            hub.join(".multiverse").join("mail").display()
+        );
         let forbidden_root_rule = format!("write_file({})", hub.join(".multiverse").display());
         let mut expected = before;
         expected["permissions"]["allow"]
@@ -406,6 +461,8 @@ mod tests {
 
     /// Card `20261229-b-fce3b7`. Revert: remove every entry that names the
     /// lane, recorded or not, and the one that was there before goes too.
+    // Unix only: on Windows no workspace and no rule is added yet.
+    #[cfg(unix)]
     #[test]
     fn a_removed_lane_keeps_every_other_workspace_and_setting() {
         let f = Fixture::new();
@@ -450,6 +507,8 @@ mod tests {
     }
 
     // Revert note: emitting a rule for an unresolved hub breaks the no-policy assertion.
+    // Unix only: on Windows no workspace and no rule is added yet.
+    #[cfg(unix)]
     #[test]
     fn unresolved_hub_adds_no_mail_policy() {
         let f = Fixture::new();
@@ -463,6 +522,8 @@ mod tests {
     }
 
     // Revert note: emitting anything other than the single `mail/` write_file rule fails the exact settings assertion.
+    // Unix only: on Windows no workspace and no rule is added yet.
+    #[cfg(unix)]
     #[test]
     fn new_lane_and_hub_mount_are_added_together() {
         let f = Fixture::new();
@@ -477,7 +538,7 @@ mod tests {
             json!({
                 "trustedWorkspaces": [f.root, f.lane],
                 "model": "kept",
-                "permissions": {"allow": [format!("write_file({})", hub.join(".multiverse/mail").display())]}
+                "permissions": {"allow": [format!("write_file({})", hub.join(".multiverse").join("mail").display())]}
             })
         );
     }
@@ -498,6 +559,8 @@ mod tests {
     }
 
     // Revert note: returning None for malformed policy drops lane trust; rewriting policy or warning twice fails these assertions.
+    // Unix only: on Windows no workspace and no rule is added yet.
+    #[cfg(unix)]
     #[test]
     fn malformed_policy_preserves_lane_trust_and_warns_once() {
         let f = Fixture::new();
@@ -533,6 +596,8 @@ mod tests {
     }
 
     // Revert note: filtering out the project's own hub omits its live mail mount.
+    // Unix only: on Windows no workspace and no rule is added yet.
+    #[cfg(unix)]
     #[test]
     fn same_project_hub_adds_mail_policy() {
         let f = Fixture::new();
@@ -543,11 +608,13 @@ mod tests {
             doc,
             json!({
                 "trustedWorkspaces": [f.root, f.lane],
-                "permissions": {"allow": [format!("write_file({})", f.root.join(".multiverse/mail").display())]}
+                "permissions": {"allow": [format!("write_file({})", f.root.join(".multiverse").join("mail").display())]}
             })
         );
     }
 
+    // Unix only: on Windows no workspace and no rule is added yet.
+    #[cfg(unix)]
     #[test]
     fn trusted_project_adds_only_its_lane_and_preserves_all_settings() {
         let f = Fixture::new();
@@ -614,9 +681,15 @@ mod tests {
         for path in [
             f.root.clone(),
             f.root.join("outside"),
-            f.root.join(".multiverse/worktrees/sibling-task"),
+            f.root
+                .join(".multiverse")
+                .join("worktrees")
+                .join("sibling-task"),
             f.lane.join("nested"),
-            f.home.join(".multiverse/worktrees/own-task"),
+            f.home
+                .join(".multiverse")
+                .join("worktrees")
+                .join("own-task"),
         ] {
             fs::create_dir_all(&path).unwrap();
             assert!(!ensure_trusted(&f.home, &path, &f.root, "own-task", None).unwrap());
@@ -629,18 +702,30 @@ mod tests {
 
     #[test]
     fn symlinked_lane_or_worktrees_directory_cannot_escape_the_project() {
-        use std::os::unix::fs::symlink;
+        use mv_core::test_support::link_dir;
         let f = Fixture::new();
         let before = f.seed(json!({"trustedWorkspaces": [f.root]}));
+        // Not `f.lane`, whose text is in a form that no link can be made in.
+        let worktrees = f
+            ._temp
+            .path()
+            .join("project")
+            .join(".multiverse")
+            .join("worktrees");
+        let lane = worktrees.join("own-task");
         let elsewhere = f.home.join("elsewhere");
         fs::create_dir_all(&elsewhere).unwrap();
-        fs::remove_dir(&f.lane).unwrap();
-        symlink(&elsewhere, &f.lane).unwrap();
+        fs::remove_dir(&lane).unwrap();
+        link_dir(&elsewhere, &lane);
         assert!(!f.trust().unwrap());
-        fs::remove_file(&f.lane).unwrap();
-        fs::remove_dir(f.lane.parent().unwrap()).unwrap();
+        // Removes the link: a junction is a kind of folder.
+        #[cfg(windows)]
+        fs::remove_dir(&lane).unwrap();
+        #[cfg(unix)]
+        fs::remove_file(&lane).unwrap();
+        fs::remove_dir(&worktrees).unwrap();
         fs::create_dir(elsewhere.join("own-task")).unwrap();
-        symlink(&elsewhere, f.lane.parent().unwrap()).unwrap();
+        link_dir(&elsewhere, &worktrees);
         assert!(!f.trust().unwrap());
         assert_eq!(fs::read(&f.settings).unwrap(), before);
     }
@@ -671,7 +756,7 @@ mod tests {
         let root = f
             .home
             .join(std::ffi::OsString::from_vec(b"project-\xff".to_vec()));
-        let lane = root.join(".multiverse/worktrees/own-task");
+        let lane = root.join(".multiverse").join("worktrees").join("own-task");
         fs::create_dir_all(&lane).unwrap();
         let root = fs::canonicalize(root).unwrap();
         let before = f.seed(json!({"trustedWorkspaces": [root.to_string_lossy()]}));
@@ -679,6 +764,8 @@ mod tests {
         assert_eq!(fs::read(&f.settings).unwrap(), before);
     }
 
+    // Unix only: a link to a file needs a right on Windows; see the folder link below.
+    #[cfg(unix)]
     #[test]
     fn linked_settings_are_left_untouched() {
         use std::os::unix::fs::symlink;
@@ -695,11 +782,17 @@ mod tests {
         assert_eq!(fs::read(&linked).unwrap(), before);
     }
 
+    // Unix only: on Windows no workspace and no rule is added yet.
+    #[cfg(unix)]
     #[test]
     fn concurrent_dispatches_preserve_each_others_lane_entries() {
         let f = Fixture::new();
         f.seed(json!({"trustedWorkspaces": [f.root]}));
-        let other = f.root.join(".multiverse/worktrees/other-task");
+        let other = f
+            .root
+            .join(".multiverse")
+            .join("worktrees")
+            .join("other-task");
         fs::create_dir_all(&other).unwrap();
         let barrier = std::sync::Barrier::new(2);
         let run = |lane: &Path, task: &str| {
@@ -716,5 +809,51 @@ mod tests {
         for path in [&f.root, &f.lane, &other] {
             assert!(folders.contains(&json!(path)));
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_uses_what_the_settings_hold_and_adds_nothing() {
+        let f = Fixture::new();
+        let hub = f.home.join("hub");
+        fs::create_dir_all(&hub).unwrap();
+        let ensure =
+            |hub: Option<&Path>| ensure_trusted(&f.home, &f.lane, &f.root, "own-task", hub);
+        // As a person would write it.
+        let plain = |path: &Path| {
+            let text = path.to_str().unwrap().to_lowercase();
+            text.trim_start_matches(r"\\?\").to_owned()
+        };
+
+        let before = f.seed(json!({"trustedWorkspaces": [plain(&f.root)]}));
+        let error = ensure(None).unwrap_err().to_string();
+        assert!(error.contains("not supported on Windows yet"), "{error}");
+        assert_eq!(fs::read(&f.settings).unwrap(), before);
+
+        let folders = [plain(&f.root), plain(&f.lane)];
+        let before = f.seed(json!({"trustedWorkspaces": folders}));
+        assert!(!ensure(None).unwrap());
+        let error = ensure(Some(&hub)).unwrap_err().to_string();
+        assert!(error.contains("write_file("), "{error}");
+        assert_eq!(fs::read(&f.settings).unwrap(), before);
+
+        let mail = hub.join(".multiverse").join("mail");
+        let before = f.seed(json!({
+            "trustedWorkspaces": folders,
+            "permissions": {"allow": [format!("write_file({})", plain(&mail))]}
+        }));
+        assert!(!ensure(Some(&hub)).unwrap());
+        assert_eq!(fs::read(&f.settings).unwrap(), before);
+    }
+
+    #[test]
+    fn a_folder_link_in_place_of_the_settings_is_left_alone() {
+        let f = Fixture::new();
+        fs::create_dir_all(f.settings.parent().unwrap()).unwrap();
+        let linked = f.home.join("linked");
+        fs::create_dir(&linked).unwrap();
+        mv_core::test_support::link_dir(&linked, &f.settings);
+        assert!(!f.trust().unwrap());
+        assert_eq!(fs::read_dir(&linked).unwrap().count(), 0);
     }
 }
