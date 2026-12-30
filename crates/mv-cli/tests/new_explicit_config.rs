@@ -10,6 +10,9 @@
 //!
 //! Run with `cargo test -p mv-cli --test new_explicit_config --locked`.
 
+// Unix only: its tests start agents, which is not supported on Windows yet.
+#![cfg(unix)]
+
 #[allow(dead_code)]
 mod support;
 

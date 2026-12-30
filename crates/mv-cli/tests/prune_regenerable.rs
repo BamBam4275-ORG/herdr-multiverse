@@ -1,4 +1,8 @@
 //! Project-declared ignored output must pass the same prune and summary gates.
+
+// Unix only: its tests remove worktrees, which is not supported on Windows yet.
+#![cfg(unix)]
+
 #[allow(dead_code)]
 mod support;
 

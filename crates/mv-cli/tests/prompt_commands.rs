@@ -25,9 +25,8 @@
 mod support;
 
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::fs;
-use std::os::unix::ffi::OsStrExt;
 
 use support::Sandbox;
 
@@ -247,6 +246,18 @@ fn arguments(command: &str) -> Vec<String> {
 /// Clap's message for [`rejection`]'s own `--config` value.
 const ACCEPTED: &str = "invalid UTF-8 was detected in one or more arguments";
 
+/// An argument that is not Unicode, which no command takes.
+#[cfg(unix)]
+fn not_unicode() -> OsString {
+    std::os::unix::ffi::OsStringExt::from_vec(b"\xff".to_vec())
+}
+
+/// Half of a surrogate pair.
+#[cfg(windows)]
+fn not_unicode() -> OsString {
+    std::os::windows::ffi::OsStringExt::from_wide(&[0xd800])
+}
+
 /// Why the CLI's parser rejects `args`, or `None` when it accepts them. No
 /// command runs either way. The binary gets `--config` with a value that is
 /// not UTF-8, which the parser always refuses. It looks at that value only
@@ -262,7 +273,7 @@ fn rejection<S: AsRef<str>>(sandbox: &Sandbox, args: &[S]) -> Option<String> {
     let output = sandbox
         .command(env!("CARGO_BIN_EXE_multiverse"))
         .arg("--config")
-        .arg(OsStr::from_bytes(b"\xff"))
+        .arg(not_unicode())
         .args(&args)
         .output()
         .expect("run built multiverse binary");

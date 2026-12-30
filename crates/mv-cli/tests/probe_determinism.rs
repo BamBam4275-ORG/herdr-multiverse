@@ -36,6 +36,9 @@
 //!
 //! Run with `cargo test -p mv-cli --test probe_determinism --locked`.
 
+// Unix only: its tests start agents, which is not supported on Windows yet.
+#![cfg(unix)]
+
 // This test only needs `Sandbox::new`/`cli`/`command`/`task_dirs`/
 // `assert_code`; `support`'s other helpers exist for other integration
 // binaries' own coverage and would otherwise warn as unused here, as

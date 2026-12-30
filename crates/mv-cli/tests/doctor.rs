@@ -1,4 +1,8 @@
 //! Project Git checks with isolated config, state, HOME and fake Herdr.
+
+// Unix only: its fake programs are shell scripts.
+#![cfg(unix)]
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;

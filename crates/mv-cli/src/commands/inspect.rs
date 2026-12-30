@@ -11,12 +11,17 @@
 //! matcher, so `--lines`/`--match` were added to this task's one permitted
 //! edit there (see `result.md`).
 
-use std::fs::{File, Permissions};
+use std::ffi::OsStr;
+use std::fs::File;
+#[cfg(unix)]
+use std::fs::Permissions;
 use std::io::{self, BufRead, Write};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use clap::ArgMatches;
+#[cfg(unix)]
 use rustix::fs::{mkdirat, openat, Mode, OFlags, CWD};
 
 use mv_engine::gateway::{
@@ -57,11 +62,13 @@ impl Matcher for ContainsMatcher {
 /// `openat`/`O_NOFOLLOW` so a planted symlink is refused rather than
 /// followed, and `fchmod` runs only on a directory or file this call
 /// just created (never on an existing `.multiverse` or a symlink target).
+/// Windows does the same below held folders, for a link of any kind.
 struct FileAudit {
     path: PathBuf,
     project: String,
 }
 
+#[cfg(unix)]
 fn symlink_refusal(error: rustix::io::Errno, label: &str) -> io::Error {
     if error == rustix::io::Errno::LOOP {
         io::Error::new(
@@ -73,7 +80,8 @@ fn symlink_refusal(error: rustix::io::Errno, label: &str) -> io::Error {
     }
 }
 
-fn open_audit_dir(root: &File, name: &std::ffi::OsStr) -> io::Result<File> {
+#[cfg(unix)]
+fn open_audit_dir(root: &File, name: &OsStr) -> io::Result<File> {
     match openat(
         root,
         name,
@@ -120,7 +128,8 @@ fn open_audit_dir(root: &File, name: &std::ffi::OsStr) -> io::Result<File> {
     }
 }
 
-fn open_audit_log(dir: &File, name: &std::ffi::OsStr) -> io::Result<File> {
+#[cfg(unix)]
+fn open_audit_log(dir: &File, name: &OsStr) -> io::Result<File> {
     let create_flags = OFlags::CLOEXEC
         | OFlags::WRONLY
         | OFlags::APPEND
@@ -155,6 +164,51 @@ fn open_audit_log(dir: &File, name: &std::ffi::OsStr) -> io::Result<File> {
     }
 }
 
+/// The log `file_name` in the folder `dir_name` of `root`, open for one append.
+#[cfg(unix)]
+fn open_audit(root: &Path, dir_name: &OsStr, file_name: &OsStr) -> io::Result<File> {
+    let root = File::from(
+        openat(
+            CWD,
+            root,
+            OFlags::CLOEXEC | OFlags::RDONLY | OFlags::DIRECTORY,
+            Mode::empty(),
+        )
+        .map_err(io::Error::from)?,
+    );
+    let dir = open_audit_dir(&root, dir_name)?;
+    open_audit_log(&dir, file_name)
+}
+
+/// The log `file_name` in the folder `dir_name` of `root`, open for one append.
+/// Windows writes at the position of the handle, so the log stays locked until
+/// the handle is closed: two commands at once must not write over each other.
+#[cfg(windows)]
+fn open_audit(root: &Path, dir_name: &OsStr, file_name: &OsStr) -> io::Result<File> {
+    use mv_core::folder::{Folder, FolderUse};
+    use std::io::{Seek, SeekFrom};
+    use std::time::{Duration, Instant};
+
+    let (dir_name, file_name) = (dir_name.to_string_lossy(), file_name.to_string_lossy());
+    let named =
+        |name: &str, error: io::Error| io::Error::new(error.kind(), format!("{name}: {error}"));
+    let dir = Folder::open(root)?
+        .child_or_create(&dir_name, FolderUse::Look)
+        .map_err(|error| named(&dir_name, error))?;
+    let mut file = dir
+        .open_or_create_file(&file_name)
+        .map_err(|error| named(&file_name, error))?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !mv_core::lock::try_lock_file_strict(&file)? {
+        if Instant::now() >= deadline {
+            return Err(named(&file_name, io::ErrorKind::TimedOut.into()));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    file.seek(SeekFrom::End(0))?;
+    Ok(file)
+}
+
 impl AuditSink for FileAudit {
     fn append(&mut self, record: &InspectAudit) -> io::Result<()> {
         let parent = self.path.parent().ok_or_else(|| {
@@ -182,17 +236,7 @@ impl AuditSink for FileAudit {
             )
         })?;
 
-        let root = File::from(
-            openat(
-                CWD,
-                grandparent,
-                OFlags::CLOEXEC | OFlags::RDONLY | OFlags::DIRECTORY,
-                Mode::empty(),
-            )
-            .map_err(io::Error::from)?,
-        );
-        let dir = open_audit_dir(&root, dir_name)?;
-        let mut file = open_audit_log(&dir, file_name)?;
+        let mut file = open_audit(grandparent, dir_name, file_name)?;
         let line = format!(
             "{}\tevent=inspect\tproject={}\tpaths={}\tbytes={}\treason={}\toutcome={}\n",
             utc_timestamp(),
@@ -236,20 +280,20 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
         .map_err(|error| Failure::Config(error.to_string()))?;
 
     let cwd =
-        std::env::current_dir().map_err(|error| Failure::Operation(format!("inspect: {error}")))?;
+        super::current_dir().map_err(|error| Failure::Operation(format!("inspect: {error}")))?;
     let project = config
         .projects
         .values()
         .find(|project| {
             project_path(project)
-                .and_then(|path| std::fs::canonicalize(path).ok())
+                .and_then(|path| super::canonical(path).ok())
                 .is_some_and(|path| cwd == path || cwd.starts_with(path))
         })
         .ok_or_else(|| {
             Failure::Config("inspect must run from inside a configured project".to_string())
         })?;
     let project_root = project_path(project)
-        .and_then(|path| std::fs::canonicalize(path).ok())
+        .and_then(|path| super::canonical(path).ok())
         .ok_or_else(|| Failure::Config(format!("{}: path is not configured", project.name)))?;
 
     let paths: Vec<PathBuf> = args
@@ -304,7 +348,7 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use mv_core::test_support::{is_private, link_dir, private_tempdir};
 
     #[test]
     fn parse_line_range_accepts_a_single_number_or_a_range() {
@@ -333,7 +377,7 @@ mod tests {
 
     #[test]
     fn real_files_reads_a_plain_file_through_the_openat_chain() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         std::fs::create_dir_all(dir.path().join("sub")).unwrap();
         std::fs::write(dir.path().join("sub/file.txt"), "hello\n").unwrap();
 
@@ -346,9 +390,12 @@ mod tests {
         assert_eq!(text, "hello\n");
     }
 
+    // Unix only: Windows gives a plain user no link to a file. The next test
+    // makes a folder link everywhere.
+    #[cfg(unix)]
     #[test]
     fn real_files_refuses_a_symlinked_final_component_not_followed() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let outside = dir.path().join("outside.txt");
         std::fs::write(&outside, "secret elsewhere").unwrap();
         std::os::unix::fs::symlink(&outside, dir.path().join("link.txt")).unwrap();
@@ -363,11 +410,11 @@ mod tests {
 
     #[test]
     fn real_files_refuses_a_symlinked_intermediate_directory_not_followed() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let outside = dir.path().join("outside");
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(outside.join("secret.txt"), "secret elsewhere").unwrap();
-        std::os::unix::fs::symlink(&outside, dir.path().join("alias")).unwrap();
+        link_dir(&outside, &dir.path().join("alias"));
 
         let files = RealFiles { root: dir.path() };
         let error = match files.open_regular(Path::new("alias/secret.txt")) {
@@ -379,7 +426,7 @@ mod tests {
 
     #[test]
     fn file_audit_creates_the_log_at_owner_only_dir_and_file_modes() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let log_path = dir.path().join(".multiverse/inspect.log");
         let mut audit = FileAudit {
             path: log_path.clone(),
@@ -395,14 +442,20 @@ mod tests {
 
         audit.append(&record).unwrap();
 
-        let dir_mode = std::fs::metadata(log_path.parent().unwrap())
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        let file_mode = std::fs::metadata(&log_path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(dir_mode, 0o700);
-        assert_eq!(file_mode, 0o600);
+        assert!(is_private(log_path.parent().unwrap()));
+        assert!(is_private(&log_path));
+        #[cfg(unix)]
+        {
+            let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(log_path.parent().unwrap()), 0o700);
+            assert_eq!(mode(&log_path), 0o600);
+        }
+        // The next record goes below the first, also where a handle does not
+        // append by itself.
+        audit.append(&record).unwrap();
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        assert_eq!(log.matches("event=inspect").count(), 2);
+        assert_eq!(log.lines().count(), 2);
     }
 
     fn sample_audit_record() -> InspectAudit {
@@ -415,9 +468,12 @@ mod tests {
         }
     }
 
+    // Unix only: Windows gives a plain user no link to a file. The next test
+    // makes a folder link everywhere.
+    #[cfg(unix)]
     #[test]
     fn file_audit_refuses_a_symlinked_inspect_log_and_leaves_the_target() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         std::fs::create_dir_all(dir.path().join(".multiverse")).unwrap();
         let victim = dir.path().join("victim");
         std::fs::write(&victim, "keep me\n").unwrap();
@@ -440,11 +496,11 @@ mod tests {
 
     #[test]
     fn file_audit_refuses_a_symlinked_multiverse_dir() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let outside = dir.path().join("outside");
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(outside.join("inspect.log"), "keep me\n").unwrap();
-        std::os::unix::fs::symlink(&outside, dir.path().join(".multiverse")).unwrap();
+        link_dir(&outside, &dir.path().join(".multiverse"));
 
         let mut audit = FileAudit {
             path: dir.path().join(".multiverse/inspect.log"),
@@ -462,9 +518,11 @@ mod tests {
         );
     }
 
+    // Unix only: it is about the mode bits.
+    #[cfg(unix)]
     #[test]
     fn file_audit_does_not_chmod_an_existing_multiverse_dir_or_log() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let state = dir.path().join(".multiverse");
         std::fs::create_dir_all(&state).unwrap();
         let log_path = state.join("inspect.log");

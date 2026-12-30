@@ -34,12 +34,11 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -118,7 +117,7 @@ const LIMITS: Limits = Limits {
 /// 256 random bits as hex.
 fn random_hex() -> io::Result<String> {
     let mut bytes = [0u8; 32];
-    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    mv_core::host::random_bytes(&mut bytes)?;
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
@@ -779,9 +778,21 @@ fn home_spellings() -> Vec<String> {
     let mut spellings: Vec<String> = [std::fs::canonicalize(&home).ok(), Some(home)]
         .into_iter()
         .flatten()
-        .map(|path| path.to_string_lossy().trim_end_matches('/').to_owned())
+        .map(|path| {
+            path.to_string_lossy()
+                .trim_end_matches(std::path::is_separator)
+                .to_owned()
+        })
         .filter(|path| !path.is_empty())
         .collect();
+    if cfg!(windows) {
+        // Git and many other tools write `/` there.
+        let slashes: Vec<String> = spellings
+            .iter()
+            .map(|path| path.replace('\\', "/"))
+            .collect();
+        spellings.extend(slashes);
+    }
     spellings.sort_by_key(|path| std::cmp::Reverse(path.len()));
     spellings
 }
@@ -1211,15 +1222,10 @@ fn redirect_page(link: &str) -> String {
     )
 }
 
-/// Write a file that only this account can read. It must be new: with
-/// `create_new` the system neither opens an existing file nor follows a link.
+/// Write a file that only this account can read. It must be new: the system
+/// neither opens an existing file nor follows a link.
 fn write_private(path: &Path, text: &str) -> io::Result<()> {
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)?
-        .write_all(text.as_bytes())
+    mv_core::atomic::create_owner_read_write_only(path, text.as_bytes())
 }
 
 /// The file that takes the browser to the link, alone in a directory of its
@@ -1234,7 +1240,7 @@ impl RedirectFile {
         // An absolute path is never taken for an option of the opener.
         let place = fs::canonicalize(place)?;
         let directory = place.join(format!("multiverse-web-{}", &random_hex()?[..16]));
-        DirBuilder::new().mode(0o700).create(&directory)?;
+        mv_core::private::create_dir(&directory)?;
         let file = Self { directory };
         write_private(&file.path(), &redirect_page(link))?;
         Ok(file)
@@ -1254,7 +1260,9 @@ impl Drop for RedirectFile {
 
 /// The command that opens `file` in the browser. Other accounts can see its
 /// arguments, so it must never get the link.
+#[cfg(unix)]
 fn opener(file: &Path) -> Command {
+    use std::os::unix::process::CommandExt;
     let mut command = Command::new(if cfg!(target_os = "macos") {
         "open"
     } else {
@@ -1269,6 +1277,19 @@ fn opener(file: &Path) -> Command {
         .stderr(Stdio::null())
         .process_group(0);
     command
+}
+
+/// Open `file` in the browser, and tell whether the opener took it.
+#[cfg(unix)]
+fn open_in_browser(file: &Path) -> bool {
+    opener(file).status().is_ok_and(|status| status.success())
+}
+
+/// Nothing opens a browser on Windows yet, so the link is printed at once, as
+/// after an opener that failed.
+#[cfg(windows)]
+fn open_in_browser(_file: &Path) -> bool {
+    false
 }
 
 fn link_text(link: &str, lives: Duration) -> String {
@@ -1406,13 +1427,12 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
     );
     let how = handover(
         args.get_flag("no-open"),
-        !cfg!(target_os = "macos"),
+        !cfg!(any(target_os = "macos", windows)),
         |name| std::env::var_os(name).is_some_and(|value| !value.is_empty()),
     );
     let say = |text: &str| println!("{text}");
     let places = private_places(std::env::var_os("XDG_RUNTIME_DIR"));
-    let open = |file: &Path| opener(file).status().is_ok_and(|status| status.success());
-    let mut opening = hand_over(&server, &link, how, &places, open, say);
+    let mut opening = hand_over(&server, &link, how, &places, open_in_browser, say);
     let stopped = server.serve(|| {
         if let Some(opening) = &mut opening {
             opening.look(&server, Instant::now(), say);
@@ -1433,7 +1453,6 @@ mod tests {
     use crate::commands::pickers::tests::{answer_on_page, decision};
     use mv_state::backlog::BacklogItem;
     use std::cell::RefCell;
-    use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::AtomicBool;
     use std::thread::JoinHandle;
 
@@ -2485,15 +2504,15 @@ mod tests {
         }
 
         fn with_hub(configured: bool) -> Self {
-            let directory = tempfile::tempdir().unwrap();
-            let base = directory.path().canonicalize().unwrap();
+            let directory = mv_core::test_support::private_tempdir();
+            let base = directory.path().to_owned();
             let (root, hub) = (base.join("project"), base.join("hub"));
-            let mut toml = format!("[projects.sandbox]\npath = \"{}\"\n", root.display());
+            let mut toml = format!("[projects.sandbox]\npath = {:?}\n", root.to_str().unwrap());
             fs::create_dir(&root).unwrap();
             fs::create_dir(&hub).unwrap();
             if configured {
                 let name = mv_state::activity::HUB_PROJECT_NAME;
-                toml += &format!("[projects.{name}]\npath = \"{}\"\n", hub.display());
+                toml += &format!("[projects.{name}]\npath = {:?}\n", hub.to_str().unwrap());
             }
             let config = mv_config::load::load_config_str(&toml, &base.join("config.toml"));
             // No Herdr is there to be asked.
@@ -3214,6 +3233,8 @@ mod tests {
 
     const EARLY: Duration = Duration::from_millis(1);
 
+    // Unix only: Windows has no opener yet.
+    #[cfg(unix)]
     #[test]
     fn the_openers_arguments_never_hold_the_link() {
         let handed = Handed::new(Handover::Open, true);
@@ -3238,10 +3259,18 @@ mod tests {
     fn the_file_is_private_and_only_goes_to_the_link() {
         let handed = Handed::new(Handover::Open, true);
         let file = handed.file();
-        let mode = |path: &Path| fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777;
-        assert_eq!(mode(&file), 0o600);
         let directory = file.parent().unwrap();
-        assert_eq!(mode(directory), 0o700);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode =
+                |path: &Path| fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(mode(&file), 0o600);
+            assert_eq!(mode(directory), 0o700);
+        }
+        for path in [file.as_path(), directory] {
+            assert!(mv_core::test_support::is_private(path));
+        }
         assert_eq!(fs::read_dir(directory).unwrap().count(), 1);
         let page = fs::read_to_string(&file).unwrap();
         assert_eq!(page, redirect_page(&handed.link));
@@ -3251,6 +3280,8 @@ mod tests {
         assert!(!page.contains("<script"), "{page}");
     }
 
+    // Unix only: a link to a file needs a special right on Windows.
+    #[cfg(unix)]
     #[test]
     fn a_private_file_is_new_and_no_link_is_followed() {
         let place = tempfile::tempdir().unwrap();
@@ -3265,6 +3296,8 @@ mod tests {
         assert_eq!(fs::read_to_string(&target).unwrap(), "before");
     }
 
+    // Unix only: the paths it writes out are Unix paths.
+    #[cfg(unix)]
     #[test]
     fn the_file_goes_to_a_place_of_this_account() {
         let places = |runtime: Option<&str>| private_places(runtime.map(OsString::from));

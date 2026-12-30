@@ -475,6 +475,8 @@ fn conflicting_claim_and_label_are_ambiguous() {
         .any(|args| args.starts_with(&["agent".into(), "rename".into()])));
 }
 
+// Unix only: starts an agent, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn labelled_pane_without_a_roster_agent_is_addressed_by_pane_id() {
     let (sandbox, pane) = fixture();

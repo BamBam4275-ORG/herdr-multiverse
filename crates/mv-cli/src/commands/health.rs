@@ -41,6 +41,7 @@ pub fn run(args: &ArgMatches) -> Result<(), Failure> {
         args.get_one::<String>("config").map(std::path::Path::new),
     )
     .map_err(|error| Failure::Config(error.to_string()))?;
+    super::doctor::check_state_dir(&path)?;
     let config =
         mv_config::load::load_config(&path).map_err(|error| Failure::Config(error.to_string()))?;
     run_with(args, &LiveFleet(config))

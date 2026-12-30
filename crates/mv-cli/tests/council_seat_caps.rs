@@ -11,6 +11,9 @@
 //! failure is the observable proof a council was admitted; a refused one
 //! never reaches it.
 
+// Unix only: its fake programs are shell scripts.
+#![cfg(unix)]
+
 #[allow(dead_code)]
 mod support;
 

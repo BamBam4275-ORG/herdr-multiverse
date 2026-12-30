@@ -4,6 +4,9 @@
 //!
 //! Run: cargo test -p mv-cli --test breaker_auto_close --locked
 
+// Unix only: its fake programs are scripts that run by their first line.
+#![cfg(unix)]
+
 #[allow(dead_code)]
 mod support;
 

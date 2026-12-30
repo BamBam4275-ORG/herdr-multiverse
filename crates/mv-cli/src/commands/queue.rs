@@ -266,7 +266,7 @@ fn already_started(
                 format!("project {} path is unresolved", project.name),
             )
         })?;
-        let root = root.canonicalize().map_err(|error| {
+        let root = super::canonical(root).map_err(|error| {
             unreadable(
                 root.join(".multiverse"),
                 format!("cannot resolve project path: {error}"),
@@ -395,7 +395,7 @@ mod tests {
     }
 
     fn config_with_project(root: &Path) -> mv_config::load::Config {
-        mv_config::load::load_config_str(
+        crate::commands::load_config_str(
             &format!("[projects.sandbox]\npath = {:?}\n", root.to_str().unwrap()),
             &root.join("config.toml"),
         )
@@ -491,9 +491,9 @@ mod tests {
     #[test]
     fn cancel_guard_refuses_unreadable_routing_history() {
         let _env = crate::commands::worktrees::herdr_env::lock();
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let log = root.join(".multiverse/routing.log");
+        let dir = mv_core::test_support::private_tempdir();
+        let root = crate::commands::canonical(dir.path()).unwrap();
+        let log = root.join(".multiverse").join("routing.log");
         std::fs::create_dir_all(&log).unwrap();
         let config = config_with_project(&root);
         let store = QueueStore::new(&root.join("state"));
@@ -516,8 +516,8 @@ mod tests {
 
     #[test]
     fn cancel_guard_refuses_unresolved_project_paths() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
+        let root = crate::commands::canonical(dir.path()).unwrap();
         let mut config = config_with_project(&root);
         let missing = root.join("missing");
         config.projects.get_mut("sandbox").unwrap().path =
@@ -540,8 +540,8 @@ mod tests {
 
     #[test]
     fn cancel_guard_distinguishes_missing_history_and_exact_started_task() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
+        let root = crate::commands::canonical(dir.path()).unwrap();
         let config = config_with_project(&root);
         let task = "20261209-builder-aaaaaa";
         assert!(!already_started(&config, task, Some("sandbox")).unwrap());
@@ -564,7 +564,7 @@ mod tests {
     }
 
     fn config_with_other_project(root: &Path, other: &Path) -> mv_config::load::Config {
-        mv_config::load::load_config_str(
+        crate::commands::load_config_str(
             &format!(
                 "[projects.sandbox]\npath = {:?}\n[projects.other]\npath = {:?}\n",
                 root.to_str().unwrap(),
@@ -577,10 +577,10 @@ mod tests {
 
     #[test]
     fn cancel_guard_ignores_non_utf8_in_another_project() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let other_dir = tempfile::tempdir().unwrap();
-        let other = other_dir.path().canonicalize().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
+        let root = crate::commands::canonical(dir.path()).unwrap();
+        let other_dir = mv_core::test_support::private_tempdir();
+        let other = crate::commands::canonical(other_dir.path()).unwrap();
         let log = other.join(".multiverse/routing.log");
         std::fs::create_dir_all(log.parent().unwrap()).unwrap();
         let task = "20261209-builder-aaaaaa";
@@ -596,10 +596,10 @@ mod tests {
 
     #[test]
     fn cancel_guard_ignores_unreadable_or_unresolved_other_projects() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let other_dir = tempfile::tempdir().unwrap();
-        let other = other_dir.path().canonicalize().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
+        let root = crate::commands::canonical(dir.path()).unwrap();
+        let other_dir = mv_core::test_support::private_tempdir();
+        let other = crate::commands::canonical(other_dir.path()).unwrap();
         std::fs::create_dir_all(other.join(".multiverse/routing.log")).unwrap();
         let mut config = config_with_other_project(&root, &other);
         let task = "20261209-builder-aaaaaa";
@@ -611,8 +611,8 @@ mod tests {
 
     #[test]
     fn cancel_guard_skips_non_utf8_in_ticket_project_without_a_start() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
+        let root = crate::commands::canonical(dir.path()).unwrap();
         let config = config_with_project(&root);
         let log = root.join(".multiverse/routing.log");
         std::fs::create_dir_all(log.parent().unwrap()).unwrap();
@@ -630,8 +630,8 @@ mod tests {
 
     #[test]
     fn cancel_guard_detects_start_after_non_utf8_in_ticket_project() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
+        let root = crate::commands::canonical(dir.path()).unwrap();
         let config = config_with_project(&root);
         let log = root.join(".multiverse/routing.log");
         std::fs::create_dir_all(log.parent().unwrap()).unwrap();
@@ -649,8 +649,8 @@ mod tests {
 
     #[test]
     fn cancel_guard_skips_invalid_and_future_start_records() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
+        let root = crate::commands::canonical(dir.path()).unwrap();
         let config = config_with_project(&root);
         let log = root.join(".multiverse/routing.log");
         std::fs::create_dir_all(log.parent().unwrap()).unwrap();
@@ -667,8 +667,8 @@ mod tests {
 
     #[test]
     fn cancel_guard_checks_all_projects_without_ticket_details() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
+        let root = crate::commands::canonical(dir.path()).unwrap();
         let config = config_with_project(&root);
         let log = root.join(".multiverse/routing.log");
         std::fs::create_dir_all(log.parent().unwrap()).unwrap();
@@ -688,21 +688,13 @@ mod tests {
 
     #[test]
     fn cancel_removes_an_unconfigured_ticket_project_with_note_and_exit_zero() {
-        use std::os::unix::fs::PermissionsExt;
-
         let _env = crate::commands::worktrees::herdr_env::lock();
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
+        let root = crate::commands::canonical(dir.path()).unwrap();
         let config = config_with_project(&root);
         // Unrelated unreadable history must not prevent removing this ticket.
-        std::fs::create_dir_all(root.join(".multiverse/routing.log")).unwrap();
-        for dir in [
-            root.clone(),
-            root.join(".multiverse"),
-            root.join(".multiverse/routing.log"),
-        ] {
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
+        let history = root.join(".multiverse").join("routing.log");
+        mv_core::test_support::private_dir_all(history).unwrap();
         let store = QueueStore::new(&root.join("state"));
         let task = "20261209-builder-aaaaaa";
         enqueue_ticket(&store, task, "unknown");

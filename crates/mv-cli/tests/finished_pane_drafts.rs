@@ -1,4 +1,8 @@
 //! Finished panes check background work and input text together before closing.
+
+// Unix only: its fake programs are scripts that run by their first line.
+#![cfg(unix)]
+
 #[allow(dead_code)]
 mod support;
 

@@ -1,4 +1,60 @@
 # cfg expression(s)	file	test (includes enclosing module cfgs)
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::a_failed_bootstrap_leaves_no_plist_behind
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::a_failed_linux_install_removes_only_the_units_it_added
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::a_failed_linux_reinstall_restores_and_restarts_the_previous_units
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::a_failed_macos_reinstall_restores_and_reloads_the_previous_plist
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::a_failed_rollback_bootout_keeps_the_sweep_tick_plist_and_says_so
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::a_failed_status_job_bootstrap_rolls_back_the_sweep_tick_too
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::a_failed_status_job_restores_the_sweep_tick_it_reinstalled
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::a_macos_reinstall_that_cannot_reload_the_previous_plist_says_so
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::a_same_named_file_without_the_marker_is_never_touched
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::a_same_named_status_job_file_without_the_marker_is_never_touched
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::a_symlinked_invocation_is_written_as_is_for_launchd_and_systemd
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::an_invocation_the_job_cannot_run_without_a_shell_is_refused
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::command_words_follow_posix_quoting
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::crontab_schedules_cover_divisors_and_refuse_the_rest
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::dry_run_prints_the_files_and_commands_and_writes_nothing
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::dry_run_with_the_status_flag_prints_both_units_and_writes_nothing
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::find_on_path_returns_the_first_unresolved_match
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::hostile_paths_are_escaped_for_each_format
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::install_and_uninstall_refuse_under_the_read_only_marker
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::install_with_the_status_flag_writes_and_loads_both_units
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::linux_honors_an_absolute_xdg_config_home
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::linux_install_writes_the_service_and_timer_and_enables_it
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::linux_refresh_issues_daemon_reload_plus_start
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::linux_refresh_without_systemd_is_a_noop_when_units_exist
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::linux_status_ends_with_the_backup_tick_verdict
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::linux_without_systemd_prints_a_crontab_line_and_writes_nothing
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::linux_without_systemd_prints_both_crontab_lines_or_nothing
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::macos_install_names_the_label_and_recovery_when_bootstrap_keeps_failing
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::macos_install_retries_a_failed_bootstrap_and_keeps_success_stdout
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::macos_install_waits_for_print_to_drop_the_label_before_bootstrap
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::macos_install_writes_the_launch_agent_with_program_env_interval_and_log
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::macos_refresh_dry_run_prints_bootout_bootstrap_and_kickstart_without_k
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::macos_refresh_names_an_unloaded_label_and_continues_with_the_next_job
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::macos_refresh_rebootstrap_then_kickstart_without_rewriting_the_plist
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::macos_refresh_retries_a_failed_bootstrap_and_keeps_success_stdout
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::macos_refresh_waits_for_print_to_drop_the_label_before_bootstrap
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::macos_status_flags_a_stale_lwcr_and_is_byte_identical_without_it
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::macos_status_reports_installed_loaded_and_last_run
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::macos_status_when_not_installed
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::multiverse_invocation_wins_over_this_binary_when_set
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::refresh_refuses_while_a_tick_is_running
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::refresh_refuses_while_sweep_lock_is_held
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::refresh_with_no_timer_installed_exits_0_and_issues_nothing
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::reinstalling_boots_out_the_loaded_agent_first
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::status_reports_both_units_before_the_verdict
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::the_backup_tick_is_needed_unless_a_loaded_timer_ran_recently
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::the_default_interval_is_sixty_minutes
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::the_interval_is_validated_by_clap
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::the_job_path_is_minimal_ordered_and_without_duplicates
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::the_status_interval_is_validated_by_clap
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::the_status_job_never_carries_multiverse_read_only
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::uninstall_dry_run_removes_nothing
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::uninstall_removes_a_status_job_installed_without_the_sweep_files
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::uninstall_removes_exactly_what_install_wrote
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::uninstall_removes_exactly_what_install_wrote_for_both_jobs
+all (test, unix)	crates/mv-cli/src/commands/timer.rs	tests::without_the_status_flag_install_writes_and_loads_only_the_sweep_tick
 all (test, unix)	crates/mv-core/src/lock.rs	tests::a_dead_or_stopped_waiter_holds_nobody_up
 all (test, unix)	crates/mv-core/src/lock.rs	tests::a_fair_acquire_is_reentrant_and_queues_no_ticket
 all (test, unix)	crates/mv-core/src/lock.rs	tests::a_fair_waiter_times_out_like_any_other_and_leaves_the_queue
@@ -567,6 +623,7 @@ all (test, unix) && unix	crates/mv-core/src/lock.rs	tests::a_lock_path_occupied_
 all (test, unix) && unix	crates/mv-core/src/lock.rs	tests::a_symlinked_lock_path_is_refused_and_its_target_is_untouched
 all (test, unix) && unix	crates/mv-core/src/lock.rs	tests::an_existing_lock_file_is_tightened_to_mode_0600
 all (test, unix) && unix	crates/mv-state/src/worktrees.rs	tests::utf8_path_refuses_a_non_utf8_lane_path
+all (test, windows)	crates/mv-cli/src/commands/mod.rs	windows_tests::what_windows_cannot_do_yet_is_refused_first
 all (test, windows)	crates/mv-config/src/load.rs	windows_tests::aliases_share_the_default_by_identity
 all (test, windows)	crates/mv-config/src/load.rs	windows_tests::an_identity_error_is_never_a_different_file
 all (test, windows)	crates/mv-config/src/load.rs	windows_tests::auth_file_requires_a_private_owned_handle_without_reading_contents
@@ -639,11 +696,8 @@ feature = "test-support" && unix && test	crates/mv-core/src/test_support/unix.rs
 feature = "test-support" && unix && test	crates/mv-core/src/test_support/unix.rs	tests::private_tempdirs_are_private_and_canonical_under_umask
 feature = "test-support" && windows && test	crates/mv-core/src/test_support/windows.rs	tests::fixture_folders_are_private_and_have_plain_paths
 test && not (target_os = "macos")	crates/mv-cli/src/commands/presence.rs	tests::non_macos_has_no_probe_and_always_reports_unknown
-test && target_os = "linux"	crates/mv-cli/src/commands/board_data.rs	tests::agent_list_survives_a_transient_executable_file_busy_on_the_herdr_binary
 test && target_os = "linux"	crates/mv-cli/src/commands/doctor.rs	tests::herdr_probe_survives_a_transient_executable_file_busy_on_the_herdr_binary
 test && target_os = "linux"	crates/mv-cli/src/commands/stop.rs	tests::workspace_list_survives_a_transient_executable_file_busy_on_the_herdr_binary
-test && target_os = "linux"	crates/mv-cli/src/commands/workers.rs	tests::agent_list_survives_a_transient_executable_file_busy_on_the_herdr_binary
-test && target_os = "linux"	crates/mv-cli/src/commands/workers.rs	tests::pane_read_survives_a_transient_executable_file_busy_on_the_herdr_binary
 test && target_os = "linux"	crates/mv-engine/src/hostdisk.rs	tests::linux_fixed_temp_root_is_tmp
 test && target_os = "linux"	crates/mv-engine/src/runner/agy_trust.rs	tests::non_utf8_paths_cannot_borrow_trust_from_a_lossy_string
 test && target_os = "linux"	crates/mv-herdr/src/run.rs	tests::run_retries_past_a_transient_executable_file_busy_and_still_succeeds
@@ -654,33 +708,307 @@ test && target_os = "macos"	crates/mv-engine/src/runner/platform.rs	tests::a_san
 test && target_os = "macos"	crates/mv-engine/src/runner/platform.rs	tests::a_sandboxed_reader_cannot_write_a_project_file_or_a_computed_path
 test && target_os = "macos"	crates/mv-engine/src/runner/platform.rs	tests::a_sandboxed_reader_gains_nothing_from_a_case_variant
 test && target_os = "macos"	crates/mv-engine/src/runner/platform.rs	tests::a_sandboxed_reader_writes_project_state_and_its_own_seat_state
+test && unix	crates/mv-board/src/watch.rs	tests::terminal_cleanup_child
+test && unix	crates/mv-board/src/watch.rs	tests::terminal_restores_after_setup_failure_error_and_render_panic
+test && unix	crates/mv-cli/src/commands/accounts.rs	tests::capped_same_vendor_main_and_sibling_rows_show_their_own_gauge_state
+test && unix	crates/mv-cli/src/commands/accounts.rs	tests::grok_usage_read_paths_never_spawn_grok_bin_while_plain_usage_does
+test && unix	crates/mv-cli/src/commands/accounts.rs	tests::listing_a_capped_seat_calls_herdr_agent_list_exactly_once
+test && unix	crates/mv-cli/src/commands/accounts.rs	tests::listing_four_capped_same_vendor_seats_calls_herdr_agent_list_once
+test && unix	crates/mv-cli/src/commands/accounts.rs	tests::listing_four_capped_same_vendor_seats_with_unreachable_herdr_shows_unknown_once
+test && unix	crates/mv-cli/src/commands/accounts.rs	tests::listing_names_nonzero_exit_when_both_agent_list_attempts_fail
+test && unix	crates/mv-cli/src/commands/accounts.rs	tests::listing_recovers_counts_after_one_failed_agent_list
+test && unix	crates/mv-cli/src/commands/accounts.rs	tests::reset_calls_herdr_agent_list_fail_open
+test && unix	crates/mv-cli/src/commands/accounts.rs	tests::reset_does_not_snapshot_a_working_pane
+test && unix	crates/mv-cli/src/commands/accounts.rs	tests::reset_snapshots_a_parked_pane_and_prints_the_exemption_line
+test && unix	crates/mv-cli/src/commands/accounts.rs	tests::usage_surfaces_a_stored_provider_error_without_spawning_or_writing
+test && unix	crates/mv-cli/src/commands/add.rs	tests::add_waits_for_config_sidecar_then_loads_the_latest_config
 test && unix	crates/mv-cli/src/commands/add.rs	tests::lock_config_creates_private_missing_directory
 test && unix	crates/mv-cli/src/commands/add.rs	tests::lock_config_preserves_existing_directory_mode
+test && unix	crates/mv-cli/src/commands/add.rs	tests::register_escapes_a_quote_in_the_project_path_so_reload_succeeds
 test && unix	crates/mv-cli/src/commands/add.rs	tests::register_keeps_a_symlinked_config_a_symlink_and_writes_its_target
 test && unix	crates/mv-cli/src/commands/add.rs	tests::register_replaces_the_live_config_by_atomic_rename_never_in_place
+test && unix	crates/mv-cli/src/commands/board_data.rs	tests::a_claude_pane_with_a_running_shell_footer_reads_as_waiting_on_shell
+test && unix	crates/mv-cli/src/commands/board_data.rs	tests::a_done_lane_git_cannot_read_says_so_on_the_board
+test && unix	crates/mv-cli/src/commands/board_data.rs	tests::a_malformed_agent_list_marks_herdr_unavailable_and_skips_reconcile
+test && unix	crates/mv-cli/src/commands/board_data.rs	tests::an_acknowledged_outcome_at_a_prompt_herdr_calls_idle_is_blocked
+test && unix	crates/mv-cli/src/commands/board_data.rs	tests::an_agy_pane_with_a_running_background_task_reads_as_waiting_on_task
+test && unix	crates/mv-cli/src/commands/board_data.rs	tests::an_approval_worded_claude_picker_is_blocked_when_herdr_reports_idle_or_done
+test && unix	crates/mv-cli/src/commands/board_data.rs	tests::an_explicit_empty_agent_list_is_an_empty_roster_and_reconciles
+test && unix	crates/mv-cli/src/commands/board_data.rs	tests::an_idle_lane_with_a_half_typed_line_is_in_progress
+test && unix	crates/mv-cli/src/commands/board_data.rs	tests::an_open_ask_user_question_picker_is_blocked_when_herdr_reports_idle_or_done
+test && unix	crates/mv-cli/src/commands/board_data.rs	tests::board_frame_names_damaged_and_directory_admission_stores_in_header
+test && unix	crates/mv-cli/src/commands/board_data.rs	tests::board_frame_over_a_damaged_gauge_store_writes_nothing_to_stderr
+test && unix	crates/mv-cli/src/commands/board_data.rs	tests::board_frame_over_damaged_admission_stores_writes_nothing_to_stderr
+test && unix	crates/mv-cli/src/commands/board_data.rs	tests::board_frame_over_unavailable_capacity_history_writes_nothing_to_stderr
+test && unix	crates/mv-cli/src/commands/board_data.rs	tests::board_never_spawns_grok_bin_and_uses_stored_or_file_gauge
+test && unix	crates/mv-cli/src/commands/board_data.rs	tests::board_read_only_leaves_state_dir_tree_unchanged
 test && unix	crates/mv-cli/src/commands/board_data.rs	tests::board_watch_poll_loop_never_spawns_provider_or_writes_gauge_state
+test && unix	crates/mv-cli/src/commands/board_data.rs	tests::card_corner_rendering_does_not_spawn_a_process_per_card
+test && unix	crates/mv-cli/src/commands/board_data.rs	tests::card_corner_uses_system_local_timezone
+test && unix	crates/mv-cli/src/commands/board_data.rs	tests::claude_tokens_24h_read_only_reads_existing_cache_without_writing
+test && unix	crates/mv-cli/src/commands/board_data.rs	tests::claude_tokens_24h_skips_jsonl_older_than_24h
+test && unix	crates/mv-cli/src/commands/board_data.rs	tests::codex_directory_trust_prompt_is_classified_as_a_blocking_prompt
+test && unix	crates/mv-cli/src/commands/board_data.rs	tests::codex_trust_prose_above_an_idle_composer_is_not_a_blocking_prompt
+test && unix	crates/mv-cli/src/commands/board_data.rs	tests::damaged_and_newer_schema_lines_are_labelled_and_good_records_render
+test && unix	crates/mv-cli/src/commands/board_data.rs	tests::damaged_gauge_store_is_one_header_line_from_one_read_per_poll
+test && unix	crates/mv-cli/src/commands/board_data.rs	tests::frame_cache_advancing_the_clock_past_the_tick_reloads_every_entry
+test && unix	crates/mv-cli/src/commands/board_data.rs	tests::frame_cache_append_reloads_only_the_changed_project_and_shows_the_task
+test && unix	crates/mv-cli/src/commands/board_data.rs	tests::frame_cache_damaged_close_leaves_the_ask_owed
+test && unix	crates/mv-cli/src/commands/board_data.rs	tests::frame_cache_first_poll_loads_each_project_log_once
+test && unix	crates/mv-cli/src/commands/board_data.rs	tests::frame_cache_status_file_change_without_log_write_updates_the_card
+test && unix	crates/mv-cli/src/commands/board_data.rs	tests::frame_cache_unchanged_poll_loads_nothing
+test && unix	crates/mv-cli/src/commands/board_data.rs	tests::header_labels_damaged_lines_and_a_pending_retry_only_when_present
 test && unix	crates/mv-cli/src/commands/board_data.rs	tests::header_names_a_reconcile_append_this_frame_could_not_make
+test && unix	crates/mv-cli/src/commands/board_data.rs	tests::large_fleet_snapshot_resolves_every_task_and_renders_bounded_output
+test && unix	crates/mv-cli/src/commands/board_data.rs	tests::last_cycle_parked_detects_an_idle_or_done_nexus_picker_without_dispatch_history
+test && unix	crates/mv-cli/src/commands/board_data.rs	tests::last_cycle_parked_reaches_end_to_end_from_a_blocked_orchestrator_pane
+test && unix	crates/mv-cli/src/commands/board_data.rs	tests::probe_task_prompt_falls_back_to_the_pane_event_when_started_never_landed
+test && unix	crates/mv-cli/src/commands/board_data.rs	tests::row33_active_filters_named_and_all_scopes_by_workspace_labels
+test && unix	crates/mv-cli/src/commands/board_data.rs	tests::row37_one_shot_board_stamps_both_orchestrator_pass_legs
+test && unix	crates/mv-cli/src/commands/board_data.rs	tests::row38_stuck_needs_two_sweeps_and_board_renders_never_write
+test && unix	crates/mv-cli/src/commands/board_data.rs	tests::row7_default_board_records_settled_tasks_closes_idle_and_expires_awaiting
+test && unix	crates/mv-cli/src/commands/board_data.rs	tests::row7_legacy_dispatch_without_agent_leaves_pane_open
+test && unix	crates/mv-cli/src/commands/board_data.rs	tests::row7_read_modes_and_unreachable_herdr_skip_reconcile
+test && unix	crates/mv-cli/src/commands/board_data.rs	tests::row8_idle_done_unknown_dialogs_are_blocked_without_limit_writes
+test && unix	crates/mv-cli/src/commands/board_data.rs	tests::unreadable_routing_history_labels_the_board_and_skips_reconcile
+test && unix	crates/mv-cli/src/commands/board_data.rs	tests::watch_mode_caches_tokens_24h_per_tick_without_caching_herdr_state
+test && unix	crates/mv-cli/src/commands/check.rs	tests::check_plain_advisories_sanitize_project_names_and_paths
+test && unix	crates/mv-cli/src/commands/check.rs	tests::idle_sleep_warning_reports_unknown_instead_of_dropping_on_timeout
+test && unix	crates/mv-cli/src/commands/check.rs	tests::lookup_latest_release_fails_soft_and_parses_a_fake_git
+test && unix	crates/mv-cli/src/commands/check.rs	tests::tmp_scratch_warning_names_a_project_copy_above_the_threshold
+test && unix	crates/mv-cli/src/commands/council.rs	tests::council_convene_keeps_terminal_lanes_when_its_listing_fails
+test && unix	crates/mv-cli/src/commands/council.rs	tests::council_convene_keeps_terminal_lanes_when_listing_is_unusable
+test && unix	crates/mv-cli/src/commands/council.rs	tests::council_reconvene_closes_a_dead_original_first_and_records_why_it_retries
+test && unix	crates/mv-cli/src/commands/council.rs	tests::council_reconvene_refuses_a_live_original_before_any_seat_is_reserved
+test && unix	crates/mv-cli/src/commands/council.rs	tests::fleet_capacity_inputs_frees_a_stranded_worker_once_a_live_listing_says_it_is_gone
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::a_cap1_seat_admits_when_a_pane_only_task_is_gone_past_grace
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::a_cap1_seat_refuses_the_next_dispatch_for_a_pane_only_working_task
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::a_colliding_reader_task_id_rebinds_to_the_next_free_suffix
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::a_colliding_writer_task_id_rebinds_to_the_next_free_suffix
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::a_dead_original_has_its_pane_closed_before_the_retry_and_the_reason_kept
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::a_dead_unrecorded_original_is_recorded_superseded_before_its_pane_closes
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::a_drain_creates_the_lane_without_the_fleet_lock_and_a_cancelled_one_goes
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::a_hung_git_cannot_hold_the_admission_recount
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::a_hung_git_never_reads_as_clean_unused_or_already_discarded
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::a_lane_replaced_as_the_project_lock_is_released_keeps_everything
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::a_later_round_queued_retry_adopts_a_live_failed_start_instead_of_starting
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::a_malformed_placement_listing_is_reported_not_a_new_workspace
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::a_pane_that_is_gone_or_somebody_elses_is_not_closed_for_a_retry
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::a_readers_brief_keeps_its_citation_of_the_shared_checkout
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::a_refused_admission_leaves_no_worktree_branch_task_or_trust_entry
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::a_refused_drain_withdraws_the_trust_entry_a_killed_one_left
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::a_retry_is_refused_until_the_original_is_known_to_be_gone
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::a_retry_keeps_a_finished_originals_draft_without_refusing_its_new_lane
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::a_retry_starts_beside_a_held_original_somebody_is_using
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::a_retry_starts_beside_an_ordinary_failed_start_only_for_typed_text
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::a_slow_reconcile_drain_listing_does_not_hold_the_fleet_lock
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::a_slow_reconcile_listing_does_not_hold_the_fleet_lock
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::a_task_id_queued_while_waiting_for_the_lock_is_given_up
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::a_tentative_lane_replaced_under_its_id_is_neither_ours_nor_removed
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::a_ticket_refused_after_its_lane_was_prepared_leaves_nothing_and_stays_queued
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::a_title_with_an_embedded_tab_or_newline_is_refused_before_resolving_config
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::a_writers_brief_names_each_cited_input_where_its_copy_is
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::admission_starts_no_retry_while_the_original_is_alive
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::admission_under_the_fleet_lock_makes_one_listing_whatever_the_project_count
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::an_answered_unclosed_backlog_item_refuses_both_the_dry_run_and_the_real_dispatch
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::an_original_alive_on_its_brief_is_adopted_and_not_retried
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::borrowed_critic_records_explicit_exception
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::check_cited_inputs_refuses_a_citation_nothing_stages
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::cited_results_refuse_a_link_to_a_file_not_named_result_md
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::cited_results_stop_copying_at_the_file_cap_and_name_the_rest
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::concurrent_dispatches_from_two_projects_admit_one_under_a_global_seat_ceiling_of_one
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::concurrent_own_queue_dispatches_recheck_lane_and_project_seat_caps
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::dispatch_does_not_wait_again_for_seconds_plan_already_waited
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::drain_deduplicates_five_removed_project_skips_across_three_drains
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::drain_drops_started_ticket_despite_non_utf8_history_line
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::drain_keeps_ticket_with_visible_note_when_history_is_directory
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::drain_keeps_unconfigured_ticket_across_two_drains_with_visible_reason
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::drain_prints_each_history_warning_once_across_tickets_and_rounds
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::drain_round_listing_failure_blocks_without_starting
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::drain_round_lists_agents_once_plus_admission_recheck
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::drain_start_skips_unconfigured_project
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::drain_starts_unrecorded_ticket_despite_non_utf8_history_line
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::drain_starts_waiting_ticket_after_project_is_restored
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::drain_still_drops_tickets_for_closed_cards
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::dry_run_pane_rename_falls_back_to_kind_when_command_is_empty
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::dry_run_pane_rename_label_matches_real_launch_for_a_command_seat
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::enqueue_refuses_history_swapped_after_resolution_without_writing_a_ticket
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::final_admission_refuses_foreign_history_for_off_pin_and_capped_seats
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::fleet_open_counts_ignores_done_lane_state_but_holds_untracked_work
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::from_revise_live_dispatch_chooses_into_when_lane_exists_under_fake_herdr
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::grant_allows_overage_and_consumes_atomically_on_launch_but_not_on_dry_run
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::grant_fake_herdr_agents_pane_layout_uses_nested_rect_shape
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::grant_floor_gaps_and_project_ceiling_bypass_only_matching_role_and_seat
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::grant_is_not_consumed_on_failed_safety_checks_or_failed_prepare
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::grant_not_consumed_when_herdr_is_unreachable_or_grant_state_is_corrupt
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::grant_other_project_reservation_blocks_ordinary_dispatch_at_plan_and_admission
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::grant_roles_allowed_bypass_requires_explicit_role_not_wildcard_or_force
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::into_adopt_never_calls_herdr_while_prepares_project_lock_is_held
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::into_adopts_the_existing_lanes_worktree_instead_of_creating_a_fresh_one
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::into_is_refused_for_a_read_only_role_with_an_otherwise_valid_chain
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::into_rebinding_skips_a_failed_to_start_id_and_mints_a_suffix
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::into_round_copies_a_result_cited_from_the_adopted_lane
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::lane_env_launch_sources_the_validated_snapshot_not_a_swapped_live_file
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::lane_env_open_refuses_symlink_directory_fifo_and_missing_file
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::lane_env_snapshot_fails_closed_without_a_private_directory
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::lane_env_stale_snapshots_are_swept_and_fresh_ones_kept
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::lane_remote_refuse_adds_the_direct_ssh_denies_and_nothing_else
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::lane_setup_is_skipped_entirely_for_a_reader
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::lane_setup_redacts_secrets_before_writing_the_log_and_marks_lane_setup_failed
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::lane_setup_returns_while_a_backgrounded_child_still_holds_its_pipes
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::lane_setup_timeout_kills_a_grandchild_that_outlives_the_shell
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::lane_setup_timeout_sends_term_before_kill
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::leftovers_are_cleared_only_while_their_ticket_is_queued
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::live_open_counts_names_nonzero_exit_when_both_attempts_fail
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::live_open_counts_recovers_after_one_failed_agent_list
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::matching_grant_never_exceeds_project_seat_caps_or_the_global_seat_ceiling
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::matching_grant_refuses_full_own_queue_at_plan_and_final_admission
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::missing_agents_array_on_both_attempts_fails_closed_for_the_fleet_count
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::on_pin_own_queue_ignores_an_unavailable_foreign_project
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::ordinary_dispatch_proceeds_under_ordinary_caps_with_corrupt_grant_state
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::placement_reuses_the_admission_listing
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::prepare_adds_read_only_rules_for_critics_and_scouts_only
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::prepare_gives_a_claude_seat_the_same_trust_args_whether_dispatch_or_council_built_it
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::prepare_gives_a_grok_reader_the_never_list_and_reader_denies
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::prepare_gives_a_grok_writer_the_never_list_quoted_into_launch_sh
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::prepare_uses_native_route_when_command_is_empty
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::prepare_with_home_unset_anchors_claude_deny_rules_at_the_passwd_home_not_root
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::prepared_launch_carries_the_resolved_config_path_and_state_dir_alongside_the_auth_dir_var
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::queue_cancel_removes_ticket_after_unconfigured_project_drain
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::read_only_inputs_reach_preview_and_launch_as_absolute_pointers_without_copies
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::recheck_admission_counts_a_terminal_lane_when_its_listing_fails
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::recheck_admission_does_not_retry_agent_list_under_the_fleet_lock
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::recheck_admission_settles_a_live_predecessor_and_frees_the_project_lock_before_prepare
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::reclaim_stale_panes_closes_a_pane_confirmed_idle_under_the_same_agent
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::reclaim_stale_panes_keeps_a_held_pane_until_its_input_line_is_empty
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::reclaim_stale_panes_keeps_a_pane_reused_since_its_first_listing
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::reclaim_stale_panes_keeps_an_ordinary_failed_start_only_for_typed_text
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::reclaim_stale_panes_keeps_panes_still_waiting_on_background_work
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::reclaim_stale_panes_keeps_panes_when_history_becomes_unreadable
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::reclaim_stale_panes_never_closes_a_reused_pane_under_an_unrelated_agent
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::reconcile_and_reclaim_fleet_lease_expires_a_stranded_awaiting_task
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::reconcile_and_reclaim_fleet_reconciles_its_own_project_only_and_reclaims_every_others
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::route_by_path_is_printed_only_when_a_seat_outside_the_chain_had_room
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::second_live_dispatch_uses_pane_layout_to_stack_and_equalize_right_column
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::supersede_collision_predecessor_aborts_when_readiness_is_lost_strictly_before_the_close
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::supersede_collision_predecessor_aborts_when_state_change_seq_goes_backwards_before_close
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::supersede_collision_predecessor_aborts_when_the_pane_is_reused_by_a_different_name_before_close
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::supersede_collision_predecessor_aborts_when_the_predecessor_stops_being_ready_before_close
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::supersede_collision_predecessor_closes_a_clean_idle_recorded_predecessor
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::supersede_collision_predecessor_never_closes_a_dirty_predecessor_lane
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::supersede_collision_predecessor_never_closes_a_lane_holding_unrescued_output
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::supersede_collision_predecessor_never_closes_a_predecessor_pane_under_an_unrelated_agent
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::supersede_collision_predecessor_never_closes_a_working_or_blocked_predecessor_pane
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::supersede_collision_predecessor_never_closes_when_the_close_time_label_is_missing
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::supersede_collision_predecessor_never_closes_when_the_close_time_label_names_a_different_task
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::supersede_collision_predecessor_never_closes_when_the_live_cwd_is_outside_the_predecessors_lane
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::supersede_collision_predecessor_never_holds_the_project_lock_across_the_close_call
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::supersede_collision_predecessor_refuses_history_swapped_after_check
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::supersede_collision_predecessor_refuses_when_a_git_check_times_out
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::supersede_collision_predecessor_refuses_when_the_pane_close_itself_fails
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::the_ssh_guard_covers_the_production_hosts_of_every_project
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::two_dispatchers_past_their_reconcile_pass_cannot_both_take_the_last_seat
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::two_prepared_dispatches_for_the_last_seat_admit_exactly_one
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::unrecorded_attempt_cleanup_keeps_artifacts_for_symlink_and_fifo_history
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::wait_never_reports_an_unreadable_lane_as_a_clean_one
+test && unix	crates/mv-cli/src/commands/dispatch.rs	tests::well_formed_placement_listings_still_place
+test && unix	crates/mv-cli/src/commands/doctor.rs	tests::raw_usage_provider_fallback_flags_group_readable_auth_file_without_echoing_secrets
+test && unix	crates/mv-cli/src/commands/doctor.rs	tests::usage_provider_diagnostics_check_command_file_and_last_error_allowlist
+test && unix	crates/mv-cli/src/commands/doctor.rs	tests::usage_provider_diagnostics_flag_group_readable_and_missing_auth_file_without_reading_contents
+test && unix	crates/mv-cli/src/commands/doctor.rs	tests::usage_provider_diagnostics_report_http_json_curl_auth_env_and_never_leak_token
 test && unix	crates/mv-cli/src/commands/import_python.rs	tests::a_dangling_symlinked_destination_is_refused_not_followed
 test && unix	crates/mv-cli/src/commands/import_python.rs	tests::a_symlinked_destination_is_refused_then_replaced_not_written_through
 test && unix	crates/mv-cli/src/commands/import_python.rs	tests::a_symlinked_source_is_copied_as_its_target_bytes
+test && unix	crates/mv-cli/src/commands/import_python.rs	tests::files_are_mode_0600_and_directories_are_mode_0700
 test && unix	crates/mv-cli/src/commands/import_python.rs	tests::force_replaces_by_rename_so_an_open_reader_keeps_the_old_bytes
+test && unix	crates/mv-cli/src/commands/inspect.rs	tests::file_audit_does_not_chmod_an_existing_multiverse_dir_or_log
+test && unix	crates/mv-cli/src/commands/inspect.rs	tests::file_audit_refuses_a_symlinked_inspect_log_and_leaves_the_target
+test && unix	crates/mv-cli/src/commands/inspect.rs	tests::real_files_refuses_a_symlinked_final_component_not_followed
+test && unix	crates/mv-cli/src/commands/lifecycle.rs	tests::compare_and_write_sidecar_rechecks_after_waiting_for_lock
 test && unix	crates/mv-cli/src/commands/lifecycle.rs	tests::ensure_pending_sidecar_refuses_symlink_even_when_target_is_wrapped_and_preserves_modes
+test && unix	crates/mv-cli/src/commands/lifecycle.rs	tests::ensure_pending_sidecar_serializes_behind_lock_and_never_rewinds_wrapped
 test && unix	crates/mv-cli/src/commands/lifecycle.rs	tests::symlinked_passdown_is_a_sidecar_error_without_reading_or_changing_target
+test && unix	crates/mv-cli/src/commands/lifecycle.rs	tests::write_sidecar_refuses_a_symlinked_sidecar_file_and_leaves_the_target_untouched
+test && unix	crates/mv-cli/src/commands/migrate.rs	tests::a_writing_migrate_waits_for_the_config_lock_and_keeps_a_concurrent_add
 test && unix	crates/mv-cli/src/commands/migrate.rs	tests::backup_is_written_at_mode_0600_regardless_of_umask
 test && unix	crates/mv-cli/src/commands/migrate.rs	tests::backup_keeps_a_symlinked_config_a_symlink
 test && unix	crates/mv-cli/src/commands/migrate.rs	tests::backup_preserves_existing_config_directory_mode
 test && unix	crates/mv-cli/src/commands/migrate.rs	tests::migrate_file_preserves_symlink_target_directory_mode
 test && unix	crates/mv-cli/src/commands/new.rs	tests::new_preserves_existing_config_directory_mode
-test && unix	crates/mv-cli/src/commands/onboard.rs	tests::a_missing_config_is_created_from_the_example_in_a_new_private_directory
+test && unix	crates/mv-cli/src/commands/new.rs	tests::new_waits_for_the_config_lock_and_keeps_a_concurrent_add
+test && unix	crates/mv-cli/src/commands/onboard.rs	tests::a_failed_start_exits_non_zero_with_a_reason
 test && unix	crates/mv-cli/src/commands/onboard.rs	tests::a_symlinked_config_stays_a_symlink_through_a_merge
+test && unix	crates/mv-cli/src/commands/onboard.rs	tests::no_chain_project_write_waits_for_the_config_sidecar
 test && unix	crates/mv-cli/src/commands/onboard.rs	tests::onboard_keeps_an_existing_config_parent_at_mode_0755
+test && unix	crates/mv-cli/src/commands/onboard.rs	tests::onboard_main_write_waits_for_the_config_sidecar_lock
 test && unix	crates/mv-cli/src/commands/onboard.rs	tests::write_config_creates_only_new_parents_at_mode_0700
+test && unix	crates/mv-cli/src/commands/result.rs	tests::a_symlinked_result_file_is_refused_not_followed
+test && unix	crates/mv-cli/src/commands/review_policy.rs	tests::reviewer_seat_display_excludes_a_busy_nexus_pane_from_its_cap
+test && unix	crates/mv-cli/src/commands/seat.rs	tests::show_excludes_a_busy_nexus_pane_from_its_open_count
+test && unix	crates/mv-cli/src/commands/seat.rs	tests::show_renders_the_worker_nexus_split_for_a_seat_with_nexus_slots
+test && unix	crates/mv-cli/src/commands/start.rs	tests::a_fresh_start_owes_a_repoint_only_when_its_nexus_came_up_unseeded
+test && unix	crates/mv-cli/src/commands/start.rs	tests::nexus_launch_script_never_launches_claude_bare_when_home_is_missing_or_empty
+test && unix	crates/mv-cli/src/commands/status.rs	tests::counts_only_flags_a_done_lane_git_cannot_read
+test && unix	crates/mv-cli/src/commands/status.rs	tests::counts_only_ignores_done_lane_state_but_not_untracked_work
 test && unix	crates/mv-cli/src/commands/status.rs	tests::next_generation_refuses_symlinked_generation_sidecar
 test && unix	crates/mv-cli/src/commands/status.rs	tests::passdown_state_refuses_a_symlink_to_a_known_value
+test && unix	crates/mv-cli/src/commands/status.rs	tests::status_uses_one_checked_snapshot_after_a_routing_log_swap
 test && unix	crates/mv-cli/src/commands/sweep.rs	tests::a_dry_run_never_spends_a_codex_recovery_probe
+test && unix	crates/mv-cli/src/commands/sweep.rs	tests::a_lane_asleep_through_most_of_its_window_is_never_capped_on_a_later_pass_critic_3c0098_finding_1
+test && unix	crates/mv-cli/src/commands/sweep.rs	tests::a_sweep_leaves_a_failed_start_with_text_in_its_input_line_open
 test && unix	crates/mv-cli/src/commands/sweep.rs	tests::a_tick_pass_probes_a_drained_codex_pool_once_and_refreshes_its_gauge
+test && unix	crates/mv-cli/src/commands/sweep.rs	tests::card_fd9159_a_dry_run_never_persists_the_hostsleep_markers
+test && unix	crates/mv-cli/src/commands/sweep.rs	tests::card_fd9159_hostsleep_report_runs_once_host_wide_against_the_hub_project
+test && unix	crates/mv-cli/src/commands/sweep.rs	tests::sweep_damaged_quota_park_keeps_hold_finishes_tick_and_exits_one
+test && unix	crates/mv-cli/src/commands/sweep.rs	tests::sweep_directory_quota_park_keeps_hold_finishes_tick_and_exits_one
+test && unix	crates/mv-cli/src/commands/sweep.rs	tests::sweep_empty_passdown_keeps_bytes_finishes_tick_and_exits_one
+test && unix	crates/mv-cli/src/commands/sweep.rs	tests::sweep_empty_quota_park_keeps_hold_finishes_tick_and_exits_one
+test && unix	crates/mv-cli/src/commands/sweep.rs	tests::sweep_non_utf8_quota_park_keeps_hold_finishes_tick_and_exits_one
+test && unix	crates/mv-cli/src/commands/sweep.rs	tests::sweep_pool_less_quota_park_keeps_hold_finishes_tick_and_exits_one
 test && unix	crates/mv-cli/src/commands/sweep.rs	tests::sweep_symlink_quota_park_keeps_hold_finishes_tick_and_exits_one
+test && unix	crates/mv-cli/src/commands/sweep.rs	tests::sweep_unknown_passdown_keeps_bytes_finishes_tick_and_exits_one
+test && unix	crates/mv-cli/src/commands/sweep.rs	tests::sweep_unreadable_passdown_keeps_hold_finishes_tick_and_exits_one
+test && unix	crates/mv-cli/src/commands/sweep.rs	tests::sweep_uses_checked_task_and_mail_snapshots_after_a_log_swap
 test && unix	crates/mv-cli/src/commands/sweep.rs	tests::the_public_wrapper_honors_the_codex_binary_env_override
+test && unix	crates/mv-cli/src/commands/tasks.rs	tests::close_stranded_confirms_a_recorded_pane_idle_with_a_fresh_probe_before_closing
+test && unix	crates/mv-cli/src/commands/tasks.rs	tests::reclaimable_lists_a_stale_lane_leftover_and_signals_nothing
+test && unix	crates/mv-cli/src/commands/tasks.rs	tests::reclaimable_lists_ssh_mux_and_w_proxy_and_never_signals
+test && unix	crates/mv-cli/src/commands/tasks.rs	tests::reclaimable_without_yes_never_signals_a_leftover
+test && unix	crates/mv-cli/src/commands/tasks.rs	tests::reclaimable_without_yes_previews_and_signals_nothing
+test && unix	crates/mv-cli/src/commands/tasks.rs	tests::reclaimable_yes_closes_the_pane_and_leaves_the_lane_leftover
+test && unix	crates/mv-cli/src/commands/tasks.rs	tests::reclaimable_yes_closes_the_pane_and_leaves_the_lane_process
+test && unix	crates/mv-cli/src/commands/tasks.rs	tests::unreadable_routing_history_fails_tasks_and_reconcile_naming_the_file
+test && unix	crates/mv-cli/src/commands/web.rs	tests::a_private_file_is_new_and_no_link_is_followed
+test && unix	crates/mv-cli/src/commands/web.rs	tests::the_file_goes_to_a_place_of_this_account
+test && unix	crates/mv-cli/src/commands/web.rs	tests::the_openers_arguments_never_hold_the_link
+test && unix	crates/mv-cli/src/commands/workers.rs	tests::a_malformed_agent_list_is_unreadable_not_zero_workers
+test && unix	crates/mv-cli/src/commands/workers.rs	tests::an_explicit_empty_agent_list_is_zero_workers
+test && unix	crates/mv-cli/src/commands/worktrees.rs	tests::cli_merge_does_not_refuse_an_ignored_egg_info_directory
+test && unix	crates/mv-cli/src/commands/worktrees.rs	tests::cli_merge_exits_needs_config_when_configured_trufflehog_is_missing_and_required
+test && unix	crates/mv-cli/src/commands/worktrees.rs	tests::cli_merge_exits_needs_config_when_gitleaks_is_missing_and_required
+test && unix	crates/mv-cli/src/commands/worktrees.rs	tests::cli_merge_ff_falls_back_to_no_ff_when_head_has_moved_on
+test && unix	crates/mv-cli/src/commands/worktrees.rs	tests::cli_merge_ff_fast_forwards_a_descendant_lane
+test && unix	crates/mv-cli/src/commands/worktrees.rs	tests::cli_merge_honors_a_supersede_of_an_abandoned_lane
+test && unix	crates/mv-cli/src/commands/worktrees.rs	tests::cli_merge_honors_the_projects_declared_regenerable_paths
+test && unix	crates/mv-cli/src/commands/worktrees.rs	tests::cli_merge_merges_a_clean_lane_and_prints_the_merge_sha
+test && unix	crates/mv-cli/src/commands/worktrees.rs	tests::cli_merge_of_an_adopted_task_id_lands_the_adopted_lanes_branch
+test && unix	crates/mv-cli/src/commands/worktrees.rs	tests::cli_merge_refusal_names_the_live_cwd_holder_pid
+test && unix	crates/mv-cli/src/commands/worktrees.rs	tests::cli_merge_refuses_on_a_gitleaks_finding_and_leaves_main_unchanged
+test && unix	crates/mv-cli/src/commands/worktrees.rs	tests::cli_merge_refuses_when_trunk_is_mid_merge_and_leaves_it_unchanged
+test && unix	crates/mv-cli/src/commands/worktrees.rs	tests::cli_merge_uses_the_repos_own_identity
+test && unix	crates/mv-cli/src/commands/worktrees.rs	tests::cli_prune_keeps_a_merged_lane_with_a_live_process_and_signals_nothing
+test && unix	crates/mv-cli/src/commands/worktrees.rs	tests::cli_prune_lists_a_dead_unmerged_lane_leftover_and_keeps_the_lane
+test && unix	crates/mv-cli/src/commands/worktrees.rs	tests::cli_prune_lists_ssh_holders_and_signals_none
+test && unix	crates/mv-cli/src/commands/worktrees.rs	tests::cli_rescue_skips_a_task_dir_venv_and_copies_artifacts
+test && unix	crates/mv-cli/src/commands/worktrees.rs	tests::confirm_line_repeats_the_options_of_the_plan
+test && unix	crates/mv-cli/src/commands/worktrees.rs	tests::herdr_lane_observer_allows_a_settled_lane_once_its_pane_is_gone
+test && unix	crates/mv-cli/src/commands/worktrees.rs	tests::herdr_lane_observer_keeps_a_settled_lane_whose_pane_is_still_live
+test && unix	crates/mv-cli/src/commands/worktrees.rs	tests::herdr_lane_observer_keeps_an_unsettled_lane_with_a_live_pane_even_with_force
+test && unix	crates/mv-cli/src/commands/worktrees.rs	tests::reap_lane_notes_lists_a_leftover_shell_only_in_a_dead_lane
+test && unix	crates/mv-cli/src/commands/worktrees.rs	tests::reap_lane_notes_names_the_pid_command_and_cwd_and_signals_nothing
+test && unix	crates/mv-cli/src/commands/worktrees.rs	tests::reap_lane_notes_never_matches_a_sibling_prefix_directory
+test && unix	crates/mv-cli/src/commands/worktrees.rs	tests::reap_lane_notes_never_reaps_a_pid_in_the_ancestor_list
+test && unix	crates/mv-cli/src/commands/worktrees.rs	tests::reap_lane_notes_never_reaps_an_ssh_session_and_names_its_command
 test && unix	crates/mv-config/src/lane_env.rs	tests::rejects_permissions_owner_and_limits
 test && unix	crates/mv-config/src/lane_env.rs	tests::unix_reservations_stay_case_sensitive
 test && unix	crates/mv-config/src/load.rs	tests::usage_http_validates_url_auth_and_private_file_permissions
@@ -873,6 +1201,14 @@ test && unix	crates/mv-state/src/tasks.rs	tests::stop_artifact_gate_holds_a_non_
 test && unix	crates/mv-state/src/tasks.rs	tests::stop_artifact_gate_holds_a_symlink_destination_per_lane
 test && unix	crates/mv-state/src/tasks.rs	tests::stop_artifact_gate_refuses_unsafe_source_and_rescued_paths
 test && unix	crates/mv-state/src/tasks.rs	tests::sweep_lock_refuses_a_symlinked_lock_path_and_leaves_its_target_untouched
+test && unix && target_os = "linux"	crates/mv-cli/src/commands/board_data.rs	tests::agent_list_survives_a_transient_executable_file_busy_on_the_herdr_binary
+test && unix && target_os = "linux"	crates/mv-cli/src/commands/workers.rs	tests::agent_list_survives_a_transient_executable_file_busy_on_the_herdr_binary
+test && unix && target_os = "linux"	crates/mv-cli/src/commands/workers.rs	tests::pane_read_survives_a_transient_executable_file_busy_on_the_herdr_binary
+test && windows	crates/mv-cli/src/commands/council.rs	tests::windows_refuses_to_start_an_agent
+test && windows	crates/mv-cli/src/commands/dispatch.rs	tests::windows_refuses_to_start_an_agent
+test && windows	crates/mv-cli/src/commands/heavy.rs	tests::windows_refuses_every_command_that_needs_processes
+test && windows	crates/mv-cli/src/commands/tasks.rs	tests::windows_refuses_to_close_anything
+test && windows	crates/mv-cli/src/commands/worktrees.rs	tests::windows_refuses_to_remove_a_lane
 test && windows	crates/mv-config/src/lane_env.rs	tests::windows_enforces_limits_and_refuses_crlf
 test && windows	crates/mv-config/src/lane_env.rs	tests::windows_reserves_mixed_case_environment_selectors
 test && windows	crates/mv-config/src/lane_env.rs	tests::windows_validation_refuses_a_public_handle_even_after_its_name_changes
@@ -909,10 +1245,709 @@ test && windows	crates/mv-state/src/log.rs	tests::hub_mail_migration_skips_only_
 test && windows	crates/mv-state/src/names.rs	tests::windows_keeps_the_encoded_names
 test && windows	crates/mv-state/src/queue_store.rs	tests::telemetry_archive_that_is_a_folder_or_a_junction_stays
 test && windows	crates/mv-state/src/tasks.rs	tests::sweep_lock_refuses_a_junction_under_its_name
-unix	crates/mv-cli/tests/cli_workflows.rs	doctor_reports_plugin_config_dir_failure_separately_from_version
-unix	crates/mv-cli/tests/finished_pane_drafts.rs	successful_wait_and_council_turns_keep_background_work_for_a_later_reclaim
+unix	crates/mv-cli/tests/account_cap_counts.rs	lowered_cap_reports_known_overage_and_refuses_new_dispatch
+unix	crates/mv-cli/tests/account_cap_counts.rs	routed_worker_cap_matrix_agrees_with_accounts_and_dispatch
+unix	crates/mv-cli/tests/autostart_dormant.rs	bare_up_real_run_makes_no_herdr_start_call_for_dormant_project
+unix	crates/mv-cli/tests/autostart_dormant.rs	sweep_tick_never_launches_or_quota_resumes_dormant_projects_while_autostart_sibling_resumes
+unix	crates/mv-cli/tests/board_watch.rs	watch_restores_terminal_and_quits_during_blocked_refresh
+unix	crates/mv-cli/tests/breaker_auto_close.rs	a_fresh_eighty_percent_gauge_leaves_a_manual_fence_open
+unix	crates/mv-cli/tests/breaker_auto_close.rs	admission_recheck_persists_a_close_after_selection
+unix	crates/mv-cli/tests/breaker_auto_close.rs	dispatch_selects_the_recovered_seat_and_persists_the_close
+unix	crates/mv-cli/tests/breaker_auto_close.rs	previews_leave_recoverable_breaker_bytes_unchanged
+unix	crates/mv-cli/tests/breaker_auto_close.rs	read_only_environment_leaves_recoverable_breaker_bytes_unchanged
+unix	crates/mv-cli/tests/breaker_auto_close.rs	status_json_and_read_only_board_leave_recoverable_breaker_bytes_unchanged
+unix	crates/mv-cli/tests/breaker_auto_close.rs	sweep_closes_recovered_automatic_fences_on_bare_tick_and_halted_passes
+unix	crates/mv-cli/tests/breaker_auto_close.rs	sweep_does_not_close_from_a_positive_reading_older_than_its_short_window
+unix	crates/mv-cli/tests/breaker_auto_close.rs	sweep_does_not_retrip_from_a_zero_reading_after_its_window_reset
+unix	crates/mv-cli/tests/breaker_auto_close.rs	sweep_ignores_an_old_zero_reading_with_a_future_reset
+unix	crates/mv-cli/tests/check_doctor_usage_providers.rs	check_and_accounts_agree_on_provider_seat_and_spawn_no_provider
+unix	crates/mv-cli/tests/check_doctor_usage_providers.rs	check_and_doctor_provider_diagnostics_flag_issues_without_printing_secrets
+unix	crates/mv-cli/tests/check_doctor_usage_providers.rs	provider_auth_over_plain_http_exits_3_unless_the_host_is_loopback
+unix	crates/mv-cli/tests/check_doctor_usage_providers.rs	shared_pool_provider_and_builtin_seats_agree_across_check_and_accounts_in_both_orders
+unix	crates/mv-cli/tests/cli_workflows.rs	a_claude_statusline_install_feeds_accounts_usage_without_a_pane
+unix	crates/mv-cli/tests/cli_workflows.rs	a_colliding_redispatch_rebinds_to_a_fresh_task_id_over_an_already_closed_predecessor
+unix	crates/mv-cli/tests/cli_workflows.rs	a_seat_filled_between_selection_and_admission_falls_through_the_chain
+unix	crates/mv-cli/tests/cli_workflows.rs	accounts_usage_read_only_returns_codex_gauge_without_writing_it
+unix	crates/mv-cli/tests/cli_workflows.rs	activity_broadcast_ask_reaches_every_recipient_as_its_own_open_ask
+unix	crates/mv-cli/tests/cli_workflows.rs	activity_hub_ask_burst_lands_every_ask_and_queues_only_one_alert
+unix	crates/mv-cli/tests/cli_workflows.rs	activity_hub_ask_survives_notification_state_failure
+unix	crates/mv-cli/tests/cli_workflows.rs	activity_inbox_replay_accepts_as_nexus_and_still_never_acknowledges
+unix	crates/mv-cli/tests/cli_workflows.rs	activity_nudge_refusals_exit_with_their_exact_codes
+unix	crates/mv-cli/tests/cli_workflows.rs	activity_reply_refuses_a_relay_the_askers_own_pair_does_not_permit
+unix	crates/mv-cli/tests/cli_workflows.rs	activity_reply_refuses_project_hash_seq_for_an_uninvolved_caller
+unix	crates/mv-cli/tests/cli_workflows.rs	activity_reply_refuses_sender_hash_seq_for_a_project_the_ask_never_reached
+unix	crates/mv-cli/tests/cli_workflows.rs	activity_reply_resolves_a_bare_seq_against_the_holders_own_log
+unix	crates/mv-cli/tests/cli_workflows.rs	activity_reply_resolves_a_hub_sent_ask_via_project_hash_seq
+unix	crates/mv-cli/tests/cli_workflows.rs	activity_reply_resolves_a_recipients_bare_or_sender_qualified_seq
+unix	crates/mv-cli/tests/cli_workflows.rs	activity_send_ask_between_projects_never_attempts_a_phone_alert
+unix	crates/mv-cli/tests/cli_workflows.rs	activity_send_ask_delivers_and_warns_when_the_notify_hook_binary_is_missing
+unix	crates/mv-cli/tests/cli_workflows.rs	activity_send_ask_names_a_missing_topic_and_queues_the_alert
+unix	crates/mv-cli/tests/cli_workflows.rs	activity_send_auto_routes_through_reply_when_it_answers_one_open_ask
+unix	crates/mv-cli/tests/cli_workflows.rs	activity_send_delivers_despite_the_sender_s_own_unacked_mail
+unix	crates/mv-cli/tests/cli_workflows.rs	activity_send_is_durable_idempotent_and_peek_keeps_message_visible
+unix	crates/mv-cli/tests/cli_workflows.rs	activity_send_question_prints_the_ask_hint
+unix	crates/mv-cli/tests/cli_workflows.rs	activity_send_refusals_exit_with_their_exact_codes
+unix	crates/mv-cli/tests/cli_workflows.rs	activity_send_refuses_a_missing_recipient_directory
+unix	crates/mv-cli/tests/cli_workflows.rs	activity_send_refuses_rather_than_guess_among_several_open_asks
+unix	crates/mv-cli/tests/cli_workflows.rs	activity_send_writes_the_sender_s_own_lastseen_marker
+unix	crates/mv-cli/tests/cli_workflows.rs	activity_show_and_close_lookups_exit_three
+unix	crates/mv-cli/tests/cli_workflows.rs	activity_show_prints_one_message_in_full_without_acking
+unix	crates/mv-cli/tests/cli_workflows.rs	activity_show_reads_another_projects_log_via_project_hash_seq
+unix	crates/mv-cli/tests/cli_workflows.rs	activity_show_refuses_an_unknown_seq
+unix	crates/mv-cli/tests/cli_workflows.rs	activity_update_refuses_an_unknown_card
+unix	crates/mv-cli/tests/cli_workflows.rs	add_non_git_refusal_keeps_config_and_project_unchanged
+unix	crates/mv-cli/tests/cli_workflows.rs	an_unreadable_seat_count_at_admission_warns_and_keeps_the_selected_seat
+unix	crates/mv-cli/tests/cli_workflows.rs	backlog_add_fills_a_missing_source_from_the_task_id_and_an_explicit_one_wins
+unix	crates/mv-cli/tests/cli_workflows.rs	backlog_add_list_show_and_done_persist_a_card
+unix	crates/mv-cli/tests/cli_workflows.rs	backlog_add_names_similar_open_cards_and_still_adds
+unix	crates/mv-cli/tests/cli_workflows.rs	backlog_retitle_rejects_empty_titles_unknown_ids_and_done_cards
+unix	crates/mv-cli/tests/cli_workflows.rs	backlog_retitle_updates_list_records_annotation_and_survives_log_replay
+unix	crates/mv-cli/tests/cli_workflows.rs	backlog_uses_configured_project_from_subdirectories_and_lanes
+unix	crates/mv-cli/tests/cli_workflows.rs	check_reports_oversized_logs_docker_context_and_idle_sleep_without_writes
+unix	crates/mv-cli/tests/cli_workflows.rs	check_reports_unresolved_claude_chain_as_needs_config
+unix	crates/mv-cli/tests/cli_workflows.rs	check_verbose_reports_a_stale_nexus_seed
+unix	crates/mv-cli/tests/cli_workflows.rs	close_stranded_leaves_a_lane_git_cannot_read_unrecorded
+unix	crates/mv-cli/tests/cli_workflows.rs	close_stranded_leaves_a_live_idle_task_with_no_status_file_unrecorded
+unix	crates/mv-cli/tests/cli_workflows.rs	council_refuses_a_fleet_an_untracked_worker_pane_fills
+unix	crates/mv-cli/tests/cli_workflows.rs	council_requires_yes_before_any_side_effect
+unix	crates/mv-cli/tests/cli_workflows.rs	dispatch_dry_run_prints_plan_without_creating_files_or_panes
+unix	crates/mv-cli/tests/cli_workflows.rs	dispatch_refuses_a_fleet_workers_reads_as_full
+unix	crates/mv-cli/tests/cli_workflows.rs	dispatch_releases_the_project_lock_before_pane_creation
+unix	crates/mv-cli/tests/cli_workflows.rs	dispatch_requires_yes_before_any_side_effect
+unix	crates/mv-cli/tests/cli_workflows.rs	dispatch_trips_breaker_writes_evidence_and_falls_back_to_the_next_seat
+unix	crates/mv-cli/tests/cli_workflows.rs	doctor_reports_herdr_reachable_against_the_fake_binary
+unix	crates/mv-cli/tests/cli_workflows.rs	every_seat_filled_before_admission_queues_and_names_each_seats_cap
+unix	crates/mv-cli/tests/cli_workflows.rs	every_seat_filled_before_admission_still_refuses_and_names_each_seat_tried
+unix	crates/mv-cli/tests/cli_workflows.rs	fake_dispatch_writes_brief_creates_pane_and_reads_terminal_status
+unix	crates/mv-cli/tests/cli_workflows.rs	fake_fixture_completes_only_a_brief_inside_the_sandbox
+unix	crates/mv-cli/tests/cli_workflows.rs	halt_on_status_and_off_round_trip_only_in_isolated_runtime_state
+unix	crates/mv-cli/tests/cli_workflows.rs	halt_refuses_dispatch_and_force_overrides_without_clearing_halt
+unix	crates/mv-cli/tests/cli_workflows.rs	reconcile_never_reports_a_live_agent_named_for_a_different_project
+unix	crates/mv-cli/tests/cli_workflows.rs	reconcile_never_reports_a_recorded_lanes_pane_as_an_orphan
+unix	crates/mv-cli/tests/cli_workflows.rs	reconcile_reports_an_orphan_pane_past_the_old_nine_instance_cap
+unix	crates/mv-cli/tests/cli_workflows.rs	reconcile_reports_an_orphan_when_a_recorded_panes_agent_no_longer_matches
+unix	crates/mv-cli/tests/cli_workflows.rs	reconcile_reports_nothing_when_there_are_no_orphan_panes
+unix	crates/mv-cli/tests/cli_workflows.rs	reconcile_reports_one_orphan_pane_for_a_live_agent_with_no_task_record
+unix	crates/mv-cli/tests/cli_workflows.rs	result_reads_completed_legacy_role_artifact_without_rewriting_it
+unix	crates/mv-cli/tests/cli_workflows.rs	retired_role_inputs_exit_three_and_hint_at_current_names
+unix	crates/mv-cli/tests/cli_workflows.rs	start_all_skips_a_project_with_autostart_false_and_names_it
+unix	crates/mv-cli/tests/cli_workflows.rs	start_named_project_still_starts_despite_autostart_false
+unix	crates/mv-cli/tests/cli_workflows.rs	start_releases_the_log_lock_across_workspace_create
+unix	crates/mv-cli/tests/cli_workflows.rs	start_with_a_duplicated_project_name_opens_only_one_workspace
+unix	crates/mv-cli/tests/cli_workflows.rs	sweep_prints_no_halt_banner_when_the_fleet_is_not_halted
+unix	crates/mv-cli/tests/cli_workflows.rs	tasks_reads_completed_legacy_role_history_without_rewriting_it
+unix	crates/mv-cli/tests/cli_workflows.rs	wait_dispatch_records_its_own_settled_outcome_without_a_later_reconcile_pass
+unix	crates/mv-cli/tests/cli_workflows.rs	wait_for_seat_on_a_fleet_over_its_cap_waits_for_the_count_to_drop
+unix	crates/mv-cli/tests/cli_workflows.rs	wait_for_seat_on_a_fleet_over_its_cap_with_a_short_limit_reports_the_wait
+unix	crates/mv-cli/tests/cli_workflows.rs	wait_for_seat_on_a_fleet_that_stays_full_refuses_saying_how_long_it_waited
+unix	crates/mv-cli/tests/cli_workflows.rs	wait_for_seat_on_a_seat_that_stays_full_refuses_saying_how_long_it_waited
+unix	crates/mv-cli/tests/cli_workflows.rs	wait_for_seat_picks_up_a_capped_seat_that_frees_mid_wait
+unix	crates/mv-cli/tests/cli_workflows.rs	wait_for_seat_waits_on_a_fleet_workers_reads_as_full
+unix	crates/mv-cli/tests/cli_workflows.rs	wait_for_seat_waits_when_admission_finds_its_only_seat_full_then_starts
+unix	crates/mv-cli/tests/cli_workflows.rs	wait_for_seat_waits_when_admission_finds_the_fleet_full_then_starts
+unix	crates/mv-cli/tests/cli_workflows.rs	worktrees_deep_requires_prune_before_any_side_effect
+unix	crates/mv-cli/tests/cli_workflows.rs	worktrees_lane_without_prune_is_a_usage_error
+unix	crates/mv-cli/tests/cli_workflows.rs	worktrees_prune_confirmation_allows_ignored_files_but_never_tracked_changes
+unix	crates/mv-cli/tests/cli_workflows.rs	worktrees_prune_deep_lane_leaves_another_lanes_copy_alone
+unix	crates/mv-cli/tests/cli_workflows.rs	worktrees_prune_deep_removes_a_quarantine_copy_only_with_yes
+unix	crates/mv-cli/tests/cli_workflows.rs	worktrees_prune_deep_removes_expired_start_evidence_only_with_yes_and_breaker_state
+unix	crates/mv-cli/tests/cli_workflows.rs	worktrees_prune_force_removes_a_rescued_lane_missing_its_result
+unix	crates/mv-cli/tests/cli_workflows.rs	worktrees_prune_frees_an_orphaned_build_dir_only_with_yes
+unix	crates/mv-cli/tests/cli_workflows.rs	worktrees_prune_is_a_plan_until_yes
+unix	crates/mv-cli/tests/cli_workflows.rs	worktrees_prune_lane_dry_run_changes_nothing
+unix	crates/mv-cli/tests/cli_workflows.rs	worktrees_prune_lane_frees_its_own_build_dir_and_no_orphaned_one
+unix	crates/mv-cli/tests/cli_workflows.rs	worktrees_prune_lane_keeps_an_unmerged_or_dirty_lane_for_the_same_reason
+unix	crates/mv-cli/tests/cli_workflows.rs	worktrees_prune_lane_removes_nothing_when_one_name_is_wrong
+unix	crates/mv-cli/tests/cli_workflows.rs	worktrees_prune_lane_removes_only_the_named_lane
+unix	crates/mv-cli/tests/cli_workflows.rs	worktrees_prune_lane_removes_the_trust_entries_of_the_lanes_it_removed
+unix	crates/mv-cli/tests/cli_workflows.rs	worktrees_prune_lane_takes_two_names
+unix	crates/mv-cli/tests/cli_workflows.rs	worktrees_prune_leads_with_the_live_occupant_refusal
+unix	crates/mv-cli/tests/cli_workflows.rs	worktrees_prune_names_the_nested_repository_that_keeps_a_lane
+unix	crates/mv-cli/tests/cli_workflows.rs	worktrees_prune_removes_only_the_recorded_trust_entries_of_gone_lanes
+unix	crates/mv-cli/tests/cli_workflows.rs	worktrees_prune_removes_only_the_removed_lanes_guard
+unix	crates/mv-cli/tests/cli_workflows.rs	worktrees_prune_reports_a_removed_lanes_build_dir_once_per_run
+unix	crates/mv-cli/tests/cli_workflows.rs	worktrees_prune_reports_an_orphaned_build_dir_it_failed_to_delete_as_kept
+unix	crates/mv-cli/tests/cli_workflows.rs	worktrees_prune_says_a_lanes_build_dir_is_unresolved_without_naming_the_shared_root
+unix	crates/mv-cli/tests/cli_workflows.rs	worktrees_prune_says_it_kept_a_lanes_resolved_build_dir_without_naming_the_shared_root
+unix	crates/mv-cli/tests/cli_workflows.rs	worktrees_prune_says_that_artifacts_are_saved_first
+unix	crates/mv-cli/tests/cli_workflows.rs	worktrees_prune_sweeps_recorded_orphans_without_deleting_unique_work
+unix	crates/mv-cli/tests/cli_workflows.rs	worktrees_prune_warns_and_preserves_symlinked_guards
+unix	crates/mv-cli/tests/command_exit_codes.rs	bare_start_outside_a_project_with_herdr_unreachable_exits_one
+unix	crates/mv-cli/tests/command_exit_codes.rs	halt_off_when_the_marker_cannot_be_removed_exits_one
+unix	crates/mv-cli/tests/command_exit_codes.rs	halt_on_with_an_unwritable_state_dir_exits_one
+unix	crates/mv-cli/tests/command_exit_codes.rs	halt_with_an_unresolvable_config_path_exits_three
+unix	crates/mv-cli/tests/command_exit_codes.rs	inspect_outside_a_configured_project_exits_three
+unix	crates/mv-cli/tests/command_exit_codes.rs	inspect_refused_by_the_gateway_exits_one
+unix	crates/mv-cli/tests/command_exit_codes.rs	inspect_with_a_malformed_line_range_exits_one
+unix	crates/mv-cli/tests/command_exit_codes.rs	inspect_with_an_invalid_config_exits_three
+unix	crates/mv-cli/tests/command_exit_codes.rs	inspect_without_a_config_file_exits_three
+unix	crates/mv-cli/tests/command_exit_codes.rs	result_outside_a_configured_project_exits_three
+unix	crates/mv-cli/tests/command_exit_codes.rs	result_with_an_empty_result_file_exits_one
+unix	crates/mv-cli/tests/command_exit_codes.rs	result_with_an_invalid_task_id_exits_one
+unix	crates/mv-cli/tests/command_exit_codes.rs	result_with_an_unrecognized_status_exits_one
+unix	crates/mv-cli/tests/command_exit_codes.rs	result_with_an_unresolvable_config_path_exits_three
+unix	crates/mv-cli/tests/command_exit_codes.rs	result_with_no_status_file_exits_one
+unix	crates/mv-cli/tests/command_exit_codes.rs	result_without_a_config_file_exits_three
+unix	crates/mv-cli/tests/command_exit_codes.rs	start_a_named_project_with_herdr_unreachable_exits_one
+unix	crates/mv-cli/tests/command_exit_codes.rs	start_all_combined_with_named_projects_exits_one
+unix	crates/mv-cli/tests/command_exit_codes.rs	start_an_unknown_project_exits_three
+unix	crates/mv-cli/tests/command_exit_codes.rs	start_names_the_hub_fix_when_the_unconfigured_hub_is_requested
+unix	crates/mv-cli/tests/command_exit_codes.rs	start_refuses_all_temporary_projects_with_exit_one
+unix	crates/mv-cli/tests/command_exit_codes.rs	start_reseed_without_targets_exits_one
+unix	crates/mv-cli/tests/command_exit_codes.rs	start_with_an_invalid_config_exits_three
+unix	crates/mv-cli/tests/command_exit_codes.rs	start_with_an_unresolvable_config_path_exits_three
+unix	crates/mv-cli/tests/command_exit_codes.rs	start_with_no_projects_configured_exits_three
+unix	crates/mv-cli/tests/command_exit_codes.rs	start_without_a_config_file_exits_three
+unix	crates/mv-cli/tests/command_exit_codes.rs	status_text_view_without_a_config_file_exits_three
+unix	crates/mv-cli/tests/command_exit_codes.rs	status_with_an_invalid_config_exits_three
+unix	crates/mv-cli/tests/command_exit_codes.rs	status_with_an_unresolvable_config_path_exits_three
+unix	crates/mv-cli/tests/command_exit_codes.rs	status_without_a_config_file_exits_three
+unix	crates/mv-cli/tests/command_exit_codes.rs	status_without_json_or_write_prints_the_text_view_and_exits_zero
+unix	crates/mv-cli/tests/command_exit_codes.rs	status_write_under_read_only_exits_one
+unix	crates/mv-cli/tests/command_exit_codes.rs	status_write_with_an_unusable_snapshot_dir_exits_one
+unix	crates/mv-cli/tests/command_exit_codes.rs	stop_reports_a_failed_workspace_close_and_exits_one
+unix	crates/mv-cli/tests/command_exit_codes.rs	stop_with_an_invalid_config_exits_three
+unix	crates/mv-cli/tests/command_exit_codes.rs	stop_with_an_unresolvable_config_path_exits_three
+unix	crates/mv-cli/tests/command_exit_codes.rs	stop_with_herdr_unreachable_keeps_the_project_and_exits_one
+unix	crates/mv-cli/tests/command_exit_codes.rs	stop_with_no_matching_project_exits_one
+unix	crates/mv-cli/tests/command_exit_codes.rs	stop_without_a_config_file_exits_three
+unix	crates/mv-cli/tests/command_exit_codes.rs	sweep_with_an_invalid_config_exits_three
+unix	crates/mv-cli/tests/command_exit_codes.rs	sweep_with_an_unresolvable_config_path_exits_three
+unix	crates/mv-cli/tests/command_exit_codes.rs	sweep_with_no_projects_configured_exits_three
+unix	crates/mv-cli/tests/command_exit_codes.rs	sweep_without_a_config_file_exits_three
+unix	crates/mv-cli/tests/council_seat_caps.rs	a_pinned_project_convenes_a_cross_vendor_council_whose_foreign_seat_obeys_the_fleet_cap
+unix	crates/mv-cli/tests/council_seat_caps.rs	a_projects_seat_caps_entry_binds_its_council
+unix	crates/mv-cli/tests/council_seat_caps.rs	a_projects_seat_caps_limit_filled_after_planning_skips_the_seat_at_convene_time
+unix	crates/mv-cli/tests/council_seat_caps.rs	a_seat_at_its_seats_max_lanes_is_not_seated
+unix	crates/mv-cli/tests/council_seat_caps.rs	a_seats_max_lanes_limit_filled_after_planning_skips_the_seat_at_convene_time
+unix	crates/mv-cli/tests/council_seat_caps.rs	a_stale_unrecorded_dispatch_does_not_fill_the_project_ceiling_when_the_listing_is_empty
+unix	crates/mv-cli/tests/council_seat_caps.rs	a_stale_unrecorded_dispatch_still_fills_the_project_ceiling_when_the_listing_fails
+unix	crates/mv-cli/tests/council_seat_caps.rs	a_two_vendor_council_refuses_below_quorum_at_convene_time_when_one_seat_fills_after_planning
+unix	crates/mv-cli/tests/council_seat_caps.rs	a_two_vendor_council_refuses_below_quorum_when_one_seat_is_at_its_project_seat_cap
+unix	crates/mv-cli/tests/council_seat_caps.rs	an_own_queue_council_is_admitted_while_the_fleet_is_full_and_refused_at_its_own_max_lanes
+unix	crates/mv-cli/tests/dispatch_chain_source.rs	exhausted_chain_never_uses_free_off_chain_seat_for_fresh_or_into_dispatch
+unix	crates/mv-cli/tests/dispatch_chain_source.rs	from_revise_checks_preference_before_writing_a_new_task
+unix	crates/mv-cli/tests/dispatch_chain_source.rs	in_chain_preference_reorders_and_off_chain_fleet_default_is_ignored
+unix	crates/mv-cli/tests/dispatch_chain_source.rs	off_chain_explicit_preference_refuses_before_any_launch_or_queue_write
+unix	crates/mv-cli/tests/dispatch_chain_source.rs	pinned_project_ignores_off_chain_preference_and_proceeds
+unix	crates/mv-cli/tests/dispatch_chain_source.rs	roster_card_and_routing_reason_name_override_only_for_overridden_role
+unix	crates/mv-cli/tests/dispatch_cited_results.rs	a_brief_citing_no_task_ids_has_no_cited_section
+unix	crates/mv-cli/tests/dispatch_cited_results.rs	a_queued_dispatch_copies_cited_results_at_launch_not_at_enqueue
+unix	crates/mv-cli/tests/dispatch_cited_results.rs	cited_main_checkout_and_lane_results_are_copied_read_only_and_listed
+unix	crates/mv-cli/tests/dispatch_cited_results.rs	dry_run_previews_cited_copies_without_writing_them
+unix	crates/mv-cli/tests/dispatch_cited_results.rs	oversized_results_are_truncated_and_escaping_symlinks_are_refused
+unix	crates/mv-cli/tests/dispatch_dry_run_refusal.rs	malformed_account_command_dry_run_exits_with_real_dispatch_code_and_message
+unix	crates/mv-cli/tests/dispatch_dry_run_refusal.rs	valid_account_command_dry_run_exits_zero_and_matches_real_dispatch
+unix	crates/mv-cli/tests/dispatch_empty_brief.rs	empty_brief_exits_two_and_creates_no_dispatch_artifacts
+unix	crates/mv-cli/tests/dispatch_empty_brief.rs	into_with_an_empty_brief_leaves_the_target_lane_untouched
+unix	crates/mv-cli/tests/dispatch_empty_brief.rs	nonempty_brief_is_not_the_empty_brief_usage_error
+unix	crates/mv-cli/tests/dispatch_empty_brief.rs	whitespace_only_brief_exits_two_and_creates_no_dispatch_artifacts
+unix	crates/mv-cli/tests/dispatch_failed_start_redispatch.rs	from_revise_after_failed_start_mints_a_fresh_id
+unix	crates/mv-cli/tests/dispatch_failed_start_redispatch.rs	into_a_clean_lane_twice_after_failed_start_mints_a_fresh_id
+unix	crates/mv-cli/tests/dispatch_into_reclaim.rs	into_dry_run_leaves_terminal_pane_open
+unix	crates/mv-cli/tests/dispatch_into_reclaim.rs	into_keeps_a_dirty_lane_pane
+unix	crates/mv-cli/tests/dispatch_into_reclaim.rs	into_keeps_a_finished_draft_then_reclaims_it_once_cleared
+unix	crates/mv-cli/tests/dispatch_into_reclaim.rs	into_keeps_blocked_unknown_or_unreadable_agent_states
+unix	crates/mv-cli/tests/dispatch_into_reclaim.rs	into_never_closes_a_pane_without_terminal_status
+unix	crates/mv-cli/tests/dispatch_into_reclaim.rs	into_never_closes_a_reused_pane_or_mismatched_label
+unix	crates/mv-cli/tests/dispatch_into_reclaim.rs	into_never_closes_a_working_pane_even_with_force
+unix	crates/mv-cli/tests/dispatch_into_reclaim.rs	into_reclaims_terminal_idle_or_done_pane_and_dispatches_without_force
+unix	crates/mv-cli/tests/dispatch_queue_cli.rs	a_damaged_ticket_fails_queue_closed_while_status_degrades
+unix	crates/mv-cli/tests/dispatch_queue_drain.rs	a_crashed_writer_lane_with_other_content_is_kept
+unix	crates/mv-cli/tests/dispatch_queue_drain.rs	a_crashed_writer_start_does_not_strand_its_ticket
+unix	crates/mv-cli/tests/dispatch_queue_drain.rs	a_critic_below_the_review_floor_is_skipped_and_a_builder_behind_it_starts
+unix	crates/mv-cli/tests/dispatch_queue_drain.rs	a_dispatch_at_its_seats_cap_queues_with_the_cause_and_starts_when_the_seat_frees
+unix	crates/mv-cli/tests/dispatch_queue_drain.rs	a_dispatch_at_its_seats_quota_ceiling_queues_and_starts_when_quota_returns
+unix	crates/mv-cli/tests/dispatch_queue_drain.rs	a_drained_ticket_opens_beside_its_projects_nexus_pane
+unix	crates/mv-cli/tests/dispatch_queue_drain.rs	a_drained_ticket_with_no_project_pane_opens_a_new_workspace
+unix	crates/mv-cli/tests/dispatch_queue_drain.rs	a_failed_placement_listing_opens_no_workspace_and_keeps_the_ticket
+unix	crates/mv-cli/tests/dispatch_queue_drain.rs	a_finished_worker_reconciled_away_starts_the_next_ticket
+unix	crates/mv-cli/tests/dispatch_queue_drain.rs	a_full_fleet_whose_seat_is_also_full_queues_naming_the_seat
+unix	crates/mv-cli/tests/dispatch_queue_drain.rs	a_halted_fleet_starts_nothing_and_keeps_every_ticket
+unix	crates/mv-cli/tests/dispatch_queue_drain.rs	a_has_commits_error_skips_the_ticket_and_keeps_the_leftover_branch
+unix	crates/mv-cli/tests/dispatch_queue_drain.rs	a_head_at_its_project_ceiling_leaves_the_slot_to_another_project
+unix	crates/mv-cli/tests/dispatch_queue_drain.rs	a_head_with_no_seat_is_skipped_and_the_tail_starts
+unix	crates/mv-cli/tests/dispatch_queue_drain.rs	a_live_dispatch_without_herdr_pane_id_is_still_refused
+unix	crates/mv-cli/tests/dispatch_queue_drain.rs	a_new_workspace_with_no_root_pane_is_closed_and_the_ticket_dropped
+unix	crates/mv-cli/tests/dispatch_queue_drain.rs	a_project_at_its_ceiling_with_a_finishing_lane_starts_nothing_until_it_settles
+unix	crates/mv-cli/tests/dispatch_queue_drain.rs	a_project_at_its_limit_yields_the_slot_to_another_project
+unix	crates/mv-cli/tests/dispatch_queue_drain.rs	a_reconcile_in_one_project_folds_another_projects_still_queued_ticket
+unix	crates/mv-cli/tests/dispatch_queue_drain.rs	a_second_ticket_waits_for_the_new_workspace_its_project_just_got
+unix	crates/mv-cli/tests/dispatch_queue_drain.rs	a_sweep_tick_with_no_nexus_pane_starts_a_ticket
+unix	crates/mv-cli/tests/dispatch_queue_drain.rs	a_ticket_already_recorded_as_started_is_removed_not_started_again
+unix	crates/mv-cli/tests/dispatch_queue_drain.rs	a_ticket_for_a_closed_card_is_dropped_not_started
+unix	crates/mv-cli/tests/dispatch_queue_drain.rs	a_tickets_own_unrecorded_leftovers_do_not_refuse_it
+unix	crates/mv-cli/tests/dispatch_queue_drain.rs	an_interrupted_drain_closes_the_workspace_it_opened
+unix	crates/mv-cli/tests/dispatch_queue_drain.rs	an_own_queue_with_a_finishing_lane_starts_nothing_until_it_settles
+unix	crates/mv-cli/tests/dispatch_queue_drain.rs	an_unreadable_routing_log_after_a_reader_prepare_keeps_artifacts
+unix	crates/mv-cli/tests/dispatch_queue_drain.rs	an_unreadable_routing_log_after_an_into_prepare_keeps_artifacts
+unix	crates/mv-cli/tests/dispatch_queue_drain.rs	an_unreadable_routing_log_before_a_reader_start_keeps_artifacts
+unix	crates/mv-cli/tests/dispatch_queue_drain.rs	an_unreadable_routing_log_before_an_into_start_keeps_artifacts
+unix	crates/mv-cli/tests/dispatch_queue_drain.rs	an_unrecorded_start_failure_rolls_back_and_the_retry_keeps_the_ticket_id
+unix	crates/mv-cli/tests/dispatch_queue_drain.rs	check_warns_when_the_queue_is_on_and_the_sweep_timer_is_missing
+unix	crates/mv-cli/tests/dispatch_queue_drain.rs	direct_dispatch_refuses_unreadable_history_in_any_project
+unix	crates/mv-cli/tests/dispatch_queue_drain.rs	direct_dispatch_refuses_unreadable_history_with_project_seat_caps
+unix	crates/mv-cli/tests/dispatch_queue_drain.rs	drain_and_live_dispatch_with_one_free_slot_start_exactly_one
+unix	crates/mv-cli/tests/dispatch_queue_drain.rs	drain_warns_to_cancel_a_corrupt_ticket
+unix	crates/mv-cli/tests/dispatch_queue_drain.rs	fleet_reconcile_skips_unreadable_history_and_refuses_new_admission
+unix	crates/mv-cli/tests/dispatch_queue_drain.rs	frozen_reviewing_and_into_survive_into_the_started_brief
+unix	crates/mv-cli/tests/dispatch_queue_drain.rs	no_queue_and_an_all_excluded_chain_still_refuse_at_the_seats
+unix	crates/mv-cli/tests/dispatch_queue_drain.rs	one_free_slot_starts_only_the_oldest_ticket_and_removes_it
+unix	crates/mv-cli/tests/dispatch_queue_drain.rs	own_queue_drain_starts_next_to_unreadable_foreign_history
+unix	crates/mv-cli/tests/dispatch_queue_drain.rs	own_queue_off_pin_dispatch_refuses_unreadable_foreign_history
+unix	crates/mv-cli/tests/dispatch_queue_drain.rs	own_queue_on_pin_dispatch_ignores_unreadable_foreign_history
+unix	crates/mv-cli/tests/dispatch_queue_drain.rs	own_queue_on_pin_dispatch_refuses_unreadable_own_history
+unix	crates/mv-cli/tests/dispatch_queue_drain.rs	own_queue_on_pin_seat_cap_refuses_unreadable_foreign_history
+unix	crates/mv-cli/tests/dispatch_queue_drain.rs	own_queue_tickets_wait_for_their_own_queue_not_fleet_room
+unix	crates/mv-cli/tests/dispatch_queue_drain.rs	queued_failure_cleanup_keeps_leftovers_when_history_is_replaced
+unix	crates/mv-cli/tests/dispatch_queue_drain.rs	two_concurrent_drains_with_one_free_slot_start_exactly_one
+unix	crates/mv-cli/tests/dispatch_queue_enqueue.rs	a_borrowed_critic_at_a_full_fleet_queues_in_the_fleet_with_its_pin
+unix	crates/mv-cli/tests/dispatch_queue_enqueue.rs	a_council_at_cap_still_refuses_and_queues_nothing
+unix	crates/mv-cli/tests/dispatch_queue_enqueue.rs	a_critic_reviewing_and_a_builder_into_freeze_briefs_naming_the_lane
+unix	crates/mv-cli/tests/dispatch_queue_enqueue.rs	a_dry_run_at_cap_queues_nothing
+unix	crates/mv-cli/tests/dispatch_queue_enqueue.rs	a_failed_telemetry_append_still_queues_with_one_warning
+unix	crates/mv-cli/tests/dispatch_queue_enqueue.rs	a_full_fleet_parks_a_frozen_ticket_instead_of_refusing
+unix	crates/mv-cli/tests/dispatch_queue_enqueue.rs	a_live_dispatch_never_takes_a_queued_tickets_id
+unix	crates/mv-cli/tests/dispatch_queue_enqueue.rs	an_explicitly_disabled_queue_keeps_todays_refusal
+unix	crates/mv-cli/tests/dispatch_queue_enqueue.rs	an_own_queue_on_pin_at_max_lanes_queues_in_its_own_pool
+unix	crates/mv-cli/tests/dispatch_queue_enqueue.rs	an_unknown_tie_order_is_a_config_error
+unix	crates/mv-cli/tests/dispatch_queue_enqueue.rs	no_queue_restores_todays_refusal_byte_for_byte
+unix	crates/mv-cli/tests/dispatch_queue_enqueue.rs	wait_for_seat_still_times_out_and_queues_nothing
+unix	crates/mv-cli/tests/dispatch_quota_park.rs	dispatch_does_not_refuse_a_fleet_wrapped_sidecar
+unix	crates/mv-cli/tests/dispatch_quota_park.rs	dispatch_dry_run_reports_the_quota_park_refusal
+unix	crates/mv-cli/tests/dispatch_quota_park.rs	dispatch_force_overrides_a_quota_park_and_prints_the_reason
+unix	crates/mv-cli/tests/dispatch_quota_park.rs	dispatch_refuses_a_quota_pending_project
+unix	crates/mv-cli/tests/dispatch_quota_park.rs	dispatch_refuses_a_quota_wrapped_project
+unix	crates/mv-cli/tests/dispatch_quota_v1.rs	claude_pool_opt_in_keeps_an_independent_sidecar_and_dispatch_uses_pool_capacity
+unix	crates/mv-cli/tests/dispatch_quota_v1.rs	dispatch_dry_run_logs_v1_projection_slowdown_rate_limit_skip_and_reverts_cleanly
+unix	crates/mv-cli/tests/dispatch_setup_interrupt.rs	a_dispatch_started_with_sighup_ignored_keeps_ignoring_it
+unix	crates/mv-cli/tests/dispatch_setup_interrupt.rs	a_signal_after_the_lane_started_ends_dispatch_and_keeps_the_pane
+unix	crates/mv-cli/tests/dispatch_setup_interrupt.rs	a_signal_during_a_slow_herdr_call_after_lane_setup_still_ends_dispatch
+unix	crates/mv-cli/tests/dispatch_setup_interrupt.rs	a_signal_during_lane_setup_ends_its_whole_group_and_dispatch
+unix	crates/mv-cli/tests/dispatch_setup_interrupt.rs	a_signal_in_any_phase_before_started_closes_the_pane_and_records_it
+unix	crates/mv-cli/tests/dispatch_unrecorded_cleanup.rs	a_half_created_lane_is_rolled_back_when_nothing_was_recorded
+unix	crates/mv-cli/tests/dispatch_unrecorded_cleanup.rs	a_lane_a_live_pane_is_inside_is_kept
+unix	crates/mv-cli/tests/dispatch_unrecorded_cleanup.rs	a_lane_holding_a_commit_is_kept
+unix	crates/mv-cli/tests/dispatch_unrecorded_cleanup.rs	a_lane_is_kept_when_git_status_fails
+unix	crates/mv-cli/tests/dispatch_unrecorded_cleanup.rs	a_lane_is_kept_when_herdr_cannot_list_panes
+unix	crates/mv-cli/tests/dispatch_unrecorded_cleanup.rs	a_lane_with_uncommitted_changes_is_kept
+unix	crates/mv-cli/tests/dispatch_unrecorded_cleanup.rs	a_modified_dispatch_brief_keeps_the_lane
+unix	crates/mv-cli/tests/dispatch_unrecorded_cleanup.rs	a_readers_task_directory_is_removed_when_record_dispatch_fails
+unix	crates/mv-cli/tests/dispatch_unrecorded_cleanup.rs	a_recorded_failed_start_keeps_its_lane
+unix	crates/mv-cli/tests/dispatch_unrecorded_cleanup.rs	a_writer_lane_with_its_brief_is_rolled_back_when_record_dispatch_fails
+unix	crates/mv-cli/tests/dispatch_unrecorded_cleanup.rs	an_unreadable_routing_log_keeps_all_artifacts
+unix	crates/mv-cli/tests/dispatch_unrecorded_cleanup.rs	unrelated_multiverse_files_keep_the_lane
+unix	crates/mv-cli/tests/doctor.rs	a_roster_vendor_the_fleet_chain_leaves_out_is_a_warning_only
+unix	crates/mv-cli/tests/doctor.rs	home_hub_with_git_still_passes_the_git_check
+unix	crates/mv-cli/tests/doctor.rs	home_hub_without_git_is_informational_and_passes
+unix	crates/mv-cli/tests/doctor.rs	ordinary_project_without_git_remains_an_issue
+unix	crates/mv-cli/tests/finished_pane_drafts.rs	every_finished_close_path_keeps_background_work_until_a_later_reclaim
+unix	crates/mv-cli/tests/finished_pane_drafts.rs	finished_drafts_survive_listings_and_close_on_a_later_reclaim
+unix	crates/mv-cli/tests/finished_pane_drafts.rs	listings_leave_a_recorded_idle_claude_pane_with_a_running_shell_open
+unix	crates/mv-cli/tests/fleet_settled_capacity.rs	workers_status_and_dispatch_agree_on_foreign_done_unrecorded_lanes
+unix	crates/mv-cli/tests/grant_state_unreadable.rs	real_dispatch_proceeds_under_ordinary_caps_with_single_warning_when_grant_state_is_corrupt
+unix	crates/mv-cli/tests/heavy.rs	a_bounded_remote_orphan_records_the_childs_own_process_group
+unix	crates/mv-cli/tests/heavy.rs	a_lanes_allowed_remote_run_passes_the_ssh_wrapper_and_warns_once
+unix	crates/mv-cli/tests/heavy.rs	a_lanes_local_run_still_meets_the_ssh_wrapper
+unix	crates/mv-cli/tests/heavy.rs	a_loaded_build_host_keeps_the_remote_queue_in_order_until_the_load_drops
+unix	crates/mv-cli/tests/heavy.rs	a_non_writable_state_dir_names_the_heavy_queue_grant
+unix	crates/mv-cli/tests/heavy.rs	a_queued_remote_waiter_uses_slots_added_by_raising_capacity
+unix	crates/mv-cli/tests/heavy.rs	a_stalled_load_probe_does_not_delay_no_wait
+unix	crates/mv-cli/tests/heavy.rs	a_stalled_load_probe_does_not_overrun_the_wait_deadline
+unix	crates/mv-cli/tests/heavy.rs	a_symlinked_cwd_still_finds_the_lane_and_its_project
+unix	crates/mv-cli/tests/heavy.rs	an_empty_task_id_is_still_a_lane_and_takes_its_name_from_cwd
+unix	crates/mv-cli/tests/heavy.rs	an_orphaned_slot_names_its_last_admission_and_process_group
+unix	crates/mv-cli/tests/heavy.rs	an_over_limit_or_unreadable_load_refuses_no_wait_without_taking_a_slot
+unix	crates/mv-cli/tests/heavy.rs	an_unset_or_off_load_limit_never_contacts_the_build_host
+unix	crates/mv-cli/tests/heavy.rs	auto_resolves_to_remote_with_build_host_and_exports_env_without_ssh
+unix	crates/mv-cli/tests/heavy.rs	busy_and_timeout_do_not_execute_the_command
+unix	crates/mv-cli/tests/heavy.rs	concurrent_command_intervals_do_not_overlap
+unix	crates/mv-cli/tests/heavy.rs	ctrl_c_and_sigterm_to_wrapper_stop_child_and_release_slot
+unix	crates/mv-cli/tests/heavy.rs	default_label_uses_only_executable_and_first_argument
+unix	crates/mv-cli/tests/heavy.rs	exit_codes_signals_and_spawn_failures_pass_through
+unix	crates/mv-cli/tests/heavy.rs	heavy_grant_and_cap_validation_preserve_usage_and_config_exit_codes
+unix	crates/mv-cli/tests/heavy.rs	heavy_grant_audit_failure_warns_without_undoing_the_grant
+unix	crates/mv-cli/tests/heavy.rs	heavy_grants_are_audited_replaced_expired_and_revoked
+unix	crates/mv-cli/tests/heavy.rs	heavy_slot_appears_in_status_with_multiverse_state_dir
+unix	crates/mv-cli/tests/heavy.rs	heavy_status_shows_remote_holder_age_against_the_bound
+unix	crates/mv-cli/tests/heavy.rs	killing_the_wrapped_child_releases_the_slot
+unix	crates/mv-cli/tests/heavy.rs	killing_wrapper_keeps_slot_until_its_inheriting_child_exits
+unix	crates/mv-cli/tests/heavy.rs	labels_are_short_redacted_and_never_scan_past_flags
+unix	crates/mv-cli/tests/heavy.rs	lane_remote_allow_does_not_warn_when_the_build_host_is_unreachable
+unix	crates/mv-cli/tests/heavy.rs	lane_remote_allow_warns_once_and_preserves_stdout_and_exit_code
+unix	crates/mv-cli/tests/heavy.rs	lane_remote_follows_the_lanes_own_project_from_any_cwd
+unix	crates/mv-cli/tests/heavy.rs	lane_remote_leaves_config_and_argument_errors_alone
+unix	crates/mv-cli/tests/heavy.rs	lane_remote_refuse_leaves_local_auto_local_and_nexus_runs_unchanged
+unix	crates/mv-cli/tests/heavy.rs	lane_remote_refuse_stops_remote_and_auto_before_ssh_or_queueing
+unix	crates/mv-cli/tests/heavy.rs	lane_remote_refuses_an_unknown_project_when_anything_refuses
+unix	crates/mv-cli/tests/heavy.rs	local_and_remote_hold_slots_concurrently_and_both_appear_in_status
+unix	crates/mv-cli/tests/heavy.rs	local_min_free_does_not_affect_remote_runs
+unix	crates/mv-cli/tests/heavy.rs	local_min_free_holds_without_a_slot_and_times_out_naming_the_floor
+unix	crates/mv-cli/tests/heavy.rs	malformed_local_min_free_is_a_config_error
+unix	crates/mv-cli/tests/heavy.rs	malformed_remote_runtime_and_probe_are_config_errors
+unix	crates/mv-cli/tests/heavy.rs	malformed_state_is_an_error_and_bad_arguments_create_no_state
+unix	crates/mv-cli/tests/heavy.rs	optional_host_lock_is_inherited_and_status_does_not_create_it
+unix	crates/mv-cli/tests/heavy.rs	project_caps_refuse_second_waiter_without_affecting_other_projects_or_pools
+unix	crates/mv-cli/tests/heavy.rs	project_lane_remote_overrides_the_fleet_in_both_directions
+unix	crates/mv-cli/tests/heavy.rs	racing_cli_requests_allow_exactly_one_waiter_per_project
+unix	crates/mv-cli/tests/heavy.rs	remote_max_runtime_is_ignored_for_local_runs
+unix	crates/mv-cli/tests/heavy.rs	remote_max_runtime_kills_the_group_releases_the_slot_and_names_the_bound
+unix	crates/mv-cli/tests/heavy.rs	remote_probe_admits_a_listening_local_port
+unix	crates/mv-cli/tests/heavy.rs	remote_probe_refuses_a_closed_port_without_taking_a_slot
+unix	crates/mv-cli/tests/heavy.rs	remote_runtime_observation_requires_holder_metadata
+unix	crates/mv-cli/tests/heavy.rs	remote_without_build_host_exits_3_and_never_runs_locally
+unix	crates/mv-cli/tests/heavy.rs	status_text_shows_two_of_two_held_on_a_capacity_two_pool
+unix	crates/mv-cli/tests/heavy.rs	status_under_read_only_creates_nothing_and_run_still_joins_the_queue
+unix	crates/mv-cli/tests/heavy.rs	task_id_comes_from_the_worktree_cwd_unless_task_is_passed
+unix	crates/mv-cli/tests/heavy.rs	unconfigured_working_directory_bypasses_zero_project_caps
+unix	crates/mv-cli/tests/heavy.rs	waiters_are_visible_and_admitted_in_fifo_order
+unix	crates/mv-cli/tests/heavy_suite.rs	a_loaded_build_host_holds_a_registered_suite_without_taking_a_slot
+unix	crates/mv-cli/tests/heavy_suite.rs	a_queued_suite_uses_slots_added_by_raising_capacity
+unix	crates/mv-cli/tests/heavy_suite.rs	broker_without_a_supervisor_times_out_and_withdraws
+unix	crates/mv-cli/tests/heavy_suite.rs	calling_codex_lane_binds_broker_cwd_before_any_ticket_or_marker
+unix	crates/mv-cli/tests/heavy_suite.rs	dispatch_distinguishes_stale_upgrade_from_missing_rule_without_writing
+unix	crates/mv-cli/tests/heavy_suite.rs	dispatch_never_writes_rules_and_brief_only_offers_installed_broker
+unix	crates/mv-cli/tests/heavy_suite.rs	forged_broker_lock_returns_errno_at_deadline_or_on_other_errors
+unix	crates/mv-cli/tests/heavy_suite.rs	forged_broker_lock_waits_for_a_retained_descriptor_to_close
+unix	crates/mv-cli/tests/heavy_suite.rs	forged_broker_unlock_releases_retained_descriptors
+unix	crates/mv-cli/tests/heavy_suite.rs	forwards_both_signals_and_releases_remote_slot
+unix	crates/mv-cli/tests/heavy_suite.rs	interpreter_allowlist_uses_open_descriptor_and_keeps_offset_zero
+unix	crates/mv-cli/tests/heavy_suite.rs	lane_remote_refuse_leaves_the_registered_suite_available
+unix	crates/mv-cli/tests/heavy_suite.rs	loader_variables_refuse_before_any_ticket_or_script
+unix	crates/mv-cli/tests/heavy_suite.rs	missing_state_binding_refuses_without_creating_either_queue
+unix	crates/mv-cli/tests/heavy_suite.rs	raw_argv_refuses_suffixes_reordering_repeated_config_and_alias_paths
+unix	crates/mv-cli/tests/heavy_suite.rs	remote_max_runtime_kills_the_suite_releases_the_slot_and_names_the_bound
+unix	crates/mv-cli/tests/heavy_suite.rs	remote_probe_admits_a_listening_local_port
+unix	crates/mv-cli/tests/heavy_suite.rs	remote_probe_refuses_a_closed_port_without_taking_a_slot
+unix	crates/mv-cli/tests/heavy_suite.rs	remote_queue_has_fifo_caps_default_wait_and_exit_passthrough
+unix	crates/mv-cli/tests/heavy_suite.rs	rule_and_broker_refuse_either_binding_under_heavy_state
+unix	crates/mv-cli/tests/heavy_suite.rs	rule_pins_one_command_and_installer_checks_exactly_that_command
+unix	crates/mv-cli/tests/heavy_suite.rs	rule_refuses_both_paths_in_any_project_worktree_or_cargo_shared_build
+unix	crates/mv-cli/tests/heavy_suite.rs	rule_refuses_state_binding_that_differs_from_ordinary_commands
+unix	crates/mv-cli/tests/heavy_suite.rs	rule_refuses_writable_executable_config_and_ancestors_including_sticky_parents
+unix	crates/mv-cli/tests/heavy_suite.rs	rule_requires_both_switches_validates_and_refuses_conflicts_and_lanes
+unix	crates/mv-cli/tests/heavy_suite.rs	selects_main_script_and_ignores_hostile_environment
+unix	crates/mv-cli/tests/heavy_suite.rs	separate_state_directory_shares_the_ordinary_remote_queue
+unix	crates/mv-cli/tests/heavy_suite.rs	spawn_with_busy_retry_does_not_retry_other_io_errors
+unix	crates/mv-cli/tests/heavy_suite.rs	spawn_with_busy_retry_retries_injected_executable_file_busy_then_succeeds
+unix	crates/mv-cli/tests/heavy_suite.rs	spawn_with_busy_retry_returns_busy_after_the_budget_is_spent
+unix	crates/mv-cli/tests/heavy_suite.rs	standalone_config_in_state_supports_preview_install_and_broker_admission
+unix	crates/mv-cli/tests/heavy_suite.rs	suite_codex_parent
+unix	crates/mv-cli/tests/heavy_suite.rs	suite_operator_parent
+unix	crates/mv-cli/tests/heavy_suite.rs	suite_serve_rejects_task_option_before_config_or_service_access
+unix	crates/mv-cli/tests/heavy_suite.rs	suite_serve_runs_only_outside_lanes_and_reports_nothing_pending
+unix	crates/mv-cli/tests/heavy_suite.rs	suite_service_previews_installs_reports_and_uninstalls_through_the_injected_manager
+unix	crates/mv-cli/tests/heavy_suite.rs	suite_service_refuses_from_lanes_before_touching_home_or_the_service_manager
+unix	crates/mv-cli/tests/heavy_suite.rs	supervisor_cursor_serves_later_lane_despite_first_lane_refiling_and_failing
+unix	crates/mv-cli/tests/heavy_suite.rs	supervisor_ignores_malformed_symlinked_and_abandoned_requests
+unix	crates/mv-cli/tests/heavy_suite.rs	supervisor_publication_tampering_stays_with_the_lane_and_advances_cursor
+unix	crates/mv-cli/tests/heavy_suite.rs	supervisor_recovers_corrupt_cursor_and_keeps_serving
+unix	crates/mv-cli/tests/heavy_suite.rs	supervisor_refuses_a_job_running_another_program_config_or_definition
+unix	crates/mv-cli/tests/heavy_suite.rs	supervisor_refuses_a_matching_systemd_job_with_another_main_pid_before_config_or_state
+unix	crates/mv-cli/tests/heavy_suite.rs	supervisor_refuses_daemonized_worker_with_pty_or_old_marker
+unix	crates/mv-cli/tests/heavy_suite.rs	supervisor_refuses_noninteractive_caller_even_with_a_self_set_host_marker
+unix	crates/mv-cli/tests/heavy_suite.rs	supervisor_refuses_unregistered_or_moved_lanes_before_any_ticket
+unix	crates/mv-cli/tests/heavy_suite.rs	supervisor_refuses_worker_ancestry_after_cwd_and_environment_are_cleared
+unix	crates/mv-cli/tests/heavy_suite.rs	supervisor_skips_precreated_result_names_without_spending_a_slot
+unix	crates/mv-cli/tests/heavy_suite.rs	supervisor_validation_and_store_result_messages_hide_operator_paths
+unix	crates/mv-cli/tests/heavy_suite.rs	swapping_script_path_while_queued_does_not_change_open_file
+unix	crates/mv-cli/tests/heavy_suite.rs	test_feature_builds_refuse_to_install_or_remove_without_an_injected_manager
+unix	crates/mv-cli/tests/heavy_suite.rs	truncated_stdout_and_stderr_produce_one_notice
+unix	crates/mv-cli/tests/heavy_suite.rs	unsafe_registrations_refuse_before_enqueue
+unix	crates/mv-cli/tests/heavy_suite.rs	upgrade_replaces_only_complete_generated_rules_after_validation
+unix	crates/mv-cli/tests/heavy_suite.rs	waiting_broker_ignores_planted_success_until_failing_suite_publishes
+unix	crates/mv-cli/tests/heavy_suite.rs	waiting_broker_rejects_planted_success_when_staging_is_removed
+unix	crates/mv-cli/tests/input_and_source.rs	read_only_dispatch_saves_input_pointers_without_copying
+unix	crates/mv-cli/tests/input_and_source.rs	writer_dispatch_keeps_copying_inputs_into_its_lane
+unix	crates/mv-cli/tests/lane_env_file.rs	a_seat_without_a_command_sources_the_path_after_clearing_nexus_token
+unix	crates/mv-cli/tests/lane_env_file.rs	check_reports_only_the_path_key_count_or_validation_error
+unix	crates/mv-cli/tests/lane_env_file.rs	into_launch_sources_the_project_environment
+unix	crates/mv-cli/tests/lane_env_file.rs	invalid_lane_env_refuses_before_any_sandbox_changes
+unix	crates/mv-cli/tests/lane_env_file.rs	queued_launch_revalidates_the_file_and_keeps_values_out_of_queue_records
+unix	crates/mv-cli/tests/lane_env_file.rs	valid_lane_env_preview_and_launch_contain_only_the_path
+unix	crates/mv-cli/tests/legacy_name_guard.rs	backlog_done_refusal_as_a_dispatched_caller_never_leaks_a_retired_role_name
+unix	crates/mv-cli/tests/legacy_name_guard.rs	backlog_reopen_refusal_as_a_dispatched_caller_never_leaks_a_retired_role_name
+unix	crates/mv-cli/tests/legacy_name_guard.rs	start_project_and_hub_batch_never_leaks_a_retired_role_name
+unix	crates/mv-cli/tests/legacy_name_guard.rs	workers_listing_never_leaks_a_retired_role_name
+unix	crates/mv-cli/tests/lifecycle_down_up.rs	down_closes_an_already_wrapped_project_and_exits_ok
+unix	crates/mv-cli/tests/lifecycle_down_up.rs	down_delivers_one_wrap_prompt_to_a_labelled_but_unrenamed_nexus_pane
+unix	crates/mv-cli/tests/lifecycle_down_up.rs	down_does_not_wait_on_an_unreachable_project
+unix	crates/mv-cli/tests/lifecycle_down_up.rs	down_dry_run_writes_no_halt_file_and_no_sidecar
+unix	crates/mv-cli/tests/lifecycle_down_up.rs	down_halts_writes_pending_sidecar_delivers_one_wrap_prompt_then_times_out
+unix	crates/mv-cli/tests/lifecycle_down_up.rs	down_keeps_the_workspace_open_while_a_second_agent_is_still_working
+unix	crates/mv-cli/tests/lifecycle_down_up.rs	down_on_an_unknown_project_exits_three
+unix	crates/mv-cli/tests/lifecycle_down_up.rs	down_refuses_a_symlinked_multiverse_directory_and_leaves_its_target_untouched
+unix	crates/mv-cli/tests/lifecycle_down_up.rs	down_refuses_a_symlinked_sidecar_and_leaves_its_target_untouched
+unix	crates/mv-cli/tests/lifecycle_down_up.rs	down_skips_a_project_with_no_open_nexus_and_exits_nonzero
+unix	crates/mv-cli/tests/lifecycle_down_up.rs	up_corrupt_manifest_names_path_and_recovery_without_rewriting
+unix	crates/mv-cli/tests/lifecycle_down_up.rs	up_does_not_clear_a_maintenance_halt
+unix	crates/mv-cli/tests/lifecycle_down_up.rs	up_on_an_unknown_project_exits_three
+unix	crates/mv-cli/tests/lifecycle_upgrade_prep.rs	down_for_upgrade_alias_writes_ready_manifest_and_safe_shutdown_line
+unix	crates/mv-cli/tests/lifecycle_upgrade_prep.rs	manifest_version_and_file_type_refusals_name_path_and_recovery
+unix	crates/mv-cli/tests/lifecycle_upgrade_prep.rs	ordinary_activity_nudge_still_refuses_unrelated_halt_without_waking_nexus
+unix	crates/mv-cli/tests/lifecycle_upgrade_prep.rs	upgrade_prep_and_down_for_upgrade_dry_run_are_write_free
+unix	crates/mv-cli/tests/lifecycle_upgrade_prep.rs	upgrade_prep_busy_agent_still_prevents_close_after_rescue
+unix	crates/mv-cli/tests/lifecycle_upgrade_prep.rs	upgrade_prep_corrupt_manifest_names_path_and_recovery_without_rewriting
+unix	crates/mv-cli/tests/lifecycle_upgrade_prep.rs	upgrade_prep_exit_codes_stay_in_0_1_2_3
+unix	crates/mv-cli/tests/lifecycle_upgrade_prep.rs	upgrade_prep_falsifier_conflict_keeps_lane_and_workspace_and_never_claims_safe_shutdown
+unix	crates/mv-cli/tests/lifecycle_upgrade_prep.rs	upgrade_prep_falsifier_continues_second_project_and_never_claims_safe_shutdown
+unix	crates/mv-cli/tests/lifecycle_upgrade_prep.rs	upgrade_prep_identical_lane_artifacts_are_idempotent
+unix	crates/mv-cli/tests/lifecycle_upgrade_prep.rs	upgrade_prep_missing_nexus_and_sidecar_error_continue_other_projects
+unix	crates/mv-cli/tests/lifecycle_upgrade_prep.rs	upgrade_prep_never_types_into_blocked_or_dialog_panes
+unix	crates/mv-cli/tests/lifecycle_upgrade_prep.rs	upgrade_prep_preserves_operator_halt_and_refuses_corrupt_manifest
+unix	crates/mv-cli/tests/lifecycle_upgrade_prep.rs	upgrade_prep_repeated_seed_resume_replays_originals_without_new_asks_or_annotations
+unix	crates/mv-cli/tests/lifecycle_upgrade_prep.rs	upgrade_prep_rescues_lane_artifact_skips_regenerable_caches_and_closes
+unix	crates/mv-cli/tests/lifecycle_upgrade_prep.rs	upgrade_prep_sets_halt_before_any_prompt_and_writes_ready_manifest
+unix	crates/mv-cli/tests/lifecycle_upgrade_prep.rs	upgrade_prep_snapshots_waiting_tickets_without_brief_text_and_resume_warns_if_one_is_gone
+unix	crates/mv-cli/tests/lifecycle_upgrade_prep.rs	upgrade_prep_wraps_and_closes_hub_last
+unix	crates/mv-cli/tests/lifecycle_upgrade_prep.rs	upgrade_prod_backup_failure_falsifier_and_destructive_compose_refusal
+unix	crates/mv-cli/tests/lifecycle_upgrade_prep.rs	upgrade_prod_default_project_receives_no_stop_instruction
+unix	crates/mv-cli/tests/lifecycle_upgrade_prep.rs	upgrade_prod_opt_in_records_backup_before_down_and_survives_prep_retry
+unix	crates/mv-cli/tests/lifecycle_upgrade_prep.rs	upgrade_resume_bare_up_opens_only_recorded_autostart_projects_hub_first
+unix	crates/mv-cli/tests/lifecycle_upgrade_prep.rs	upgrade_resume_falsifier
+unix	crates/mv-cli/tests/lifecycle_upgrade_prep.rs	upgrade_resume_hub_timeout_blocks_other_starts_and_interrupted_resume_retries
+unix	crates/mv-cli/tests/lifecycle_upgrade_prep.rs	upgrade_resume_invalid_manifest_or_config_refuses_before_any_writes
+unix	crates/mv-cli/tests/lifecycle_upgrade_prep.rs	upgrade_resume_partial_failure_keeps_halt_and_retries_without_duplicate_workspaces
+unix	crates/mv-cli/tests/lifecycle_upgrade_prep.rs	upgrade_resume_preserves_operator_and_replacement_halts
+unix	crates/mv-cli/tests/lifecycle_upgrade_prep.rs	upgrade_resume_requires_explicit_up_even_when_passdown_is_missing
+unix	crates/mv-cli/tests/new_explicit_config.rs	new_with_explicit_config_starts_explicit_fleet_when_default_also_has_same_name
+unix	crates/mv-cli/tests/new_explicit_config.rs	new_with_explicit_config_starts_from_explicit_config_and_leaves_default_untouched
+unix	crates/mv-cli/tests/new_explicit_config.rs	new_without_explicit_config_registers_and_starts_from_default_config
 unix	crates/mv-cli/tests/new_path_spelling.rs	new_symlink_to_registered_project_takes_already_registered_path
+unix	crates/mv-cli/tests/nexus_claim.rs	a_retired_hub_token_cannot_act_on_a_different_project
+unix	crates/mv-cli/tests/nexus_claim.rs	current_and_tokenless_dispatch_work_and_lanes_clear_the_token
+unix	crates/mv-cli/tests/nexus_claim.rs	down_removes_the_captured_claim_after_wrapped_close
+unix	crates/mv-cli/tests/nexus_claim.rs	down_without_a_claim_does_not_create_a_start_lock
+unix	crates/mv-cli/tests/nexus_claim.rs	failed_close_preserves_the_claim_and_a_replacement_during_close_survives
+unix	crates/mv-cli/tests/nexus_claim.rs	guarded_writes_refuse_without_changes_and_readers_remain_available
+unix	crates/mv-cli/tests/nexus_claim.rs	messages_verify_only_the_current_sender_and_never_a_relay
+unix	crates/mv-cli/tests/nexus_claim.rs	nexus_launch_passes_token_in_creation_environment_never_in_typed_text
+unix	crates/mv-cli/tests/nexus_claim.rs	old_token_dispatch_refuses_before_any_write
+unix	crates/mv-cli/tests/nexus_claim.rs	start_claim_is_private_preserved_on_reseed_and_rotated_after_pane_loss
+unix	crates/mv-cli/tests/nexus_claim.rs	stop_removes_only_the_claim_of_the_closed_session
+unix	crates/mv-cli/tests/nexus_seat_pin.rs	a_pinned_park_waits_on_its_pin_while_an_unpinned_park_resumes_on_the_backup
+unix	crates/mv-cli/tests/nexus_seat_pin.rs	new_with_a_seat_pin_starts_its_nexus_on_the_pinned_seat
+unix	crates/mv-cli/tests/notify_delivery.rs	a_send_prints_and_keeps_the_servers_proof_and_nothing_private
+unix	crates/mv-cli/tests/notify_delivery.rs	a_sweep_tick_empties_the_queue_a_few_at_a_time_and_never_sends_an_old_alert
+unix	crates/mv-cli/tests/notify_delivery.rs	a_tick_without_a_topic_lets_old_alerts_expire_and_pushes_nothing
+unix	crates/mv-cli/tests/notify_delivery.rs	an_accepted_alert_without_an_id_is_never_sent_twice
+unix	crates/mv-cli/tests/notify_delivery.rs	an_alert_is_sent_from_one_place_in_every_combination_of_the_folders
+unix	crates/mv-cli/tests/notify_delivery.rs	an_alert_without_a_usable_topic_is_named_and_waits_where_the_flush_looks
+unix	crates/mv-cli/tests/notify_delivery.rs	an_old_alert_without_a_hub_to_tell_stays_queued
+unix	crates/mv-cli/tests/notify_delivery.rs	check_reads_what_ntfy_holds_and_changes_nothing
+unix	crates/mv-cli/tests/notify_delivery.rs	each_failure_is_named_and_the_alert_is_queued
+unix	crates/mv-cli/tests/notify_delivery.rs	expired_alerts_in_the_plugin_folder_are_mailed_to_the_hub_there
+unix	crates/mv-cli/tests/own_queue_council_fleet.rs	a_borrowed_critic_is_refused_at_admission_by_a_live_fleet_worker
+unix	crates/mv-cli/tests/own_queue_council_fleet.rs	a_borrowed_critic_is_refused_when_the_fleet_is_full
+unix	crates/mv-cli/tests/own_queue_council_fleet.rs	a_borrowed_critic_preserves_another_projects_unmet_floor
+unix	crates/mv-cli/tests/own_queue_council_fleet.rs	a_convened_foreign_councillor_keeps_the_last_fleet_slot
+unix	crates/mv-cli/tests/own_queue_council_fleet.rs	an_admitted_borrowed_critic_counts_once_in_the_fleet
+unix	crates/mv-cli/tests/own_queue_council_fleet.rs	an_on_pin_dispatch_is_admitted_while_the_fleet_is_full
+unix	crates/mv-cli/tests/own_queue_council_fleet.rs	an_on_pin_lane_leaves_the_fleet_slot_free
+unix	crates/mv-cli/tests/own_queue_council_fleet.rs	an_unknown_seat_counts_only_in_a_pinned_own_queue
+unix	crates/mv-cli/tests/own_queue_council_fleet.rs	an_unpinned_own_queue_keeps_all_councillors_outside_the_fleet
+unix	crates/mv-cli/tests/own_queue_council_fleet.rs	foreign_councillors_still_use_the_projects_total_lane_ceiling
+unix	crates/mv-cli/tests/own_queue_council_fleet.rs	live_panes_and_old_records_without_accounts_use_the_same_pin_rule
+unix	crates/mv-cli/tests/own_queue_council_fleet.rs	tracked_foreign_workers_agree_with_the_board_and_workers_summary
+unix	crates/mv-cli/tests/own_queue_council_fleet.rs	two_own_queue_entries_cannot_share_one_checkout
+unix	crates/mv-cli/tests/pickers.rs	a_page_answer_is_listed_as_waiting_for_a_hub_that_is_down
+unix	crates/mv-cli/tests/pickers.rs	an_answer_from_before_the_card_was_reopened_does_not_count_anywhere
+unix	crates/mv-cli/tests/pickers.rs	an_answer_shows_what_was_clicked_after_the_card_changed
+unix	crates/mv-cli/tests/pickers.rs	an_answer_waits_until_the_hub_itself_sends_it
+unix	crates/mv-cli/tests/pickers.rs	an_unreadable_backlog_is_reported_and_does_not_hide_the_other_projects
+unix	crates/mv-cli/tests/pickers.rs	bad_focus_and_herdr_failure_exit_1
+unix	crates/mv-cli/tests/pickers.rs	blocked_pane_is_listed_without_a_menu
+unix	crates/mv-cli/tests/pickers.rs	decisions_are_listed_oldest_first_across_projects_and_only_on_request
+unix	crates/mv-cli/tests/pickers.rs	done_plus_menu_is_listed
+unix	crates/mv-cli/tests/pickers.rs	empty_list_prints_no_open_pickers
+unix	crates/mv-cli/tests/pickers.rs	focus_by_pane_id_matches_the_listed_row
+unix	crates/mv-cli/tests/pickers.rs	focus_runs_agent_focus_and_never_prompts
+unix	crates/mv-cli/tests/pickers.rs	json_lists_pickers_without_a_prompt_field
+unix	crates/mv-cli/tests/pickers.rs	non_menu_working_pane_is_omitted
+unix	crates/mv-cli/tests/pickers.rs	only_the_hubs_own_claimed_session_passes_an_answer_on
+unix	crates/mv-cli/tests/pickers.rs	passing_an_answer_on_sends_the_options_text_unchanged_once_and_runs_nothing
+unix	crates/mv-cli/tests/pickers.rs	there_has_to_be_an_answer_that_counts_to_pass_on
+unix	crates/mv-cli/tests/pickers.rs	there_is_no_answering_in_the_terminal
+unix	crates/mv-cli/tests/pickers.rs	what_the_project_recorded_itself_never_waits_for_the_hub
+unix	crates/mv-cli/tests/pinned_nexus.rs	a_quota_parked_pinned_project_waits_for_its_own_seat_never_a_backup
+unix	crates/mv-cli/tests/pinned_nexus.rs	start_opens_a_pinned_nexus_on_its_seat_and_an_unpinned_one_on_the_interactive_seat
+unix	crates/mv-cli/tests/plugin_commands.rs	an_event_without_a_finished_task_does_nothing
+unix	crates/mv-cli/tests/plugin_commands.rs	an_inherited_read_only_marker_is_replaced
+unix	crates/mv-cli/tests/plugin_commands.rs	commands_for_herdrs_fleet_refuse_a_config_flag
+unix	crates/mv-cli/tests/plugin_commands.rs	dispatch_and_council_still_need_yes
+unix	crates/mv-cli/tests/plugin_commands.rs	six_events_at_once_give_one_reconcile
+unix	crates/mv-cli/tests/plugin_commands.rs	the_nexus_guard_applies_to_the_action
+unix	crates/mv-cli/tests/plugin_commands.rs	the_script_and_the_command_at_once_record_one_outcome
+unix	crates/mv-cli/tests/plugin_commands.rs	the_script_and_the_command_respect_each_others_stamp
+unix	crates/mv-cli/tests/plugin_config_fallback.rs	codex_native_and_command_dispatches_supply_resolved_plugin_directories
+unix	crates/mv-cli/tests/probe_determinism.rs	experiment_a_probe_calls_are_identical_across_repeated_reads
+unix	crates/mv-cli/tests/probe_determinism.rs	experiment_b_fake_herdr_has_no_settle_timer
+unix	crates/mv-cli/tests/probe_determinism.rs	experiment_c_working_gate_skips_the_extra_read
+unix	crates/mv-cli/tests/probe_determinism.rs	experiment_d_status_file_gates_the_extra_read
+unix	crates/mv-cli/tests/probe_determinism.rs	experiment_e_board_reads_a_finished_run_only_in_its_own_live_pane
+unix	crates/mv-cli/tests/project_halt.rs	halted_dispatch_into_wait_force_and_council_refuse_without_writes
+unix	crates/mv-cli/tests/project_halt.rs	named_up_clears_only_its_project_and_bare_up_clears_all_down_halts
+unix	crates/mv-cli/tests/project_halt.rs	queued_halted_project_yields_a_free_seat_to_the_other_project
+unix	crates/mv-cli/tests/project_halt.rs	sweep_does_not_resume_a_quota_wrapped_halted_project
+unix	crates/mv-cli/tests/project_halt.rs	sweep_ticks_only_the_project_without_a_halt
+unix	crates/mv-cli/tests/project_halt.rs	unreadable_project_record_fails_closed_only_for_that_project
+unix	crates/mv-cli/tests/project_halt.rs	up_preserves_operator_reasons_and_dry_run_preserves_down_records
+unix	crates/mv-cli/tests/projects_rename.rs	dry_run_prints_plan_and_leaves_tree_byte_identical
+unix	crates/mv-cli/tests/projects_rename.rs	midway_failure_restores_every_file_byte_identically
+unix	crates/mv-cli/tests/projects_rename.rs	rename_preserves_all_history_open_cards_grants_directives_and_workspace
+unix	crates/mv-cli/tests/projects_rename.rs	rename_preview_includes_dispatch_queue_ticket_rewrite_count
+unix	crates/mv-cli/tests/projects_rename.rs	rename_with_path_moves_repo_and_repairs_worktrees
+unix	crates/mv-cli/tests/projects_rename.rs	running_lane_refuses_and_wait_succeeds_once_finished
+unix	crates/mv-cli/tests/prune_regenerable.rs	prune_names_undeclared_or_nonmatching_ignored_output_and_takes_it_only_with_yes
+unix	crates/mv-cli/tests/prune_regenerable.rs	prune_uses_roster_regenerable_paths_and_reclaimable_agrees
+unix	crates/mv-cli/tests/reclaim_pane_label.rs	background_work_guards_reclaim_and_workers_under_fake_herdr
+unix	crates/mv-cli/tests/reclaim_pane_label.rs	reclaimable_keeps_a_failed_start_pane_on_a_usage_limit_dialog
+unix	crates/mv-cli/tests/reclaim_pane_label.rs	reclaimable_lists_an_unrecorded_lane_parked_on_a_trust_dialog
+unix	crates/mv-cli/tests/reclaim_pane_label.rs	reclaimable_lists_and_closes_an_agentless_failed_start_pane
+unix	crates/mv-cli/tests/roster_retired_key.rs	council_refuses_the_blocked_project
+unix	crates/mv-cli/tests/roster_retired_key.rs	dispatch_refuses_the_blocked_project_and_starts_the_other
+unix	crates/mv-cli/tests/roster_retired_key.rs	new_refuses_the_blocked_project_before_any_herdr_call
+unix	crates/mv-cli/tests/roster_retired_key.rs	quota_resume_keeps_the_blocked_project_parked_until_it_is_migrated
+unix	crates/mv-cli/tests/roster_retired_key.rs	start_warns_skips_blocked_and_starts_the_healthy_one
+unix	crates/mv-cli/tests/roster_retired_key.rs	up_warns_skips_blocked_and_starts_the_healthy_one
+unix	crates/mv-cli/tests/seat_caps_unknown.rs	a_malformed_agent_listing_warns_instead_of_becoming_a_zero_count
+unix	crates/mv-cli/tests/seat_caps_unknown.rs	accounts_reports_unknown_instead_of_at_cap_when_agent_list_fails
+unix	crates/mv-cli/tests/seat_caps_unknown.rs	dispatch_selects_a_capped_seat_with_a_warning_when_agent_list_fails
+unix	crates/mv-cli/tests/seat_caps_unknown.rs	unknown_seat_count_does_not_bypass_a_full_fleet
+unix	crates/mv-cli/tests/single_seat_projects.rs	a_config_without_placement_keys_prints_workers_exactly_as_before
+unix	crates/mv-cli/tests/single_seat_projects.rs	a_fleet_project_is_not_refused_for_own_queue_lanes
+unix	crates/mv-cli/tests/single_seat_projects.rs	a_pinned_critic_reviews_on_its_seat_unless_it_may_borrow
+unix	crates/mv-cli/tests/single_seat_projects.rs	a_pinned_project_at_its_seat_cap_refuses_naming_the_seat_and_never_borrows
+unix	crates/mv-cli/tests/single_seat_projects.rs	a_pinned_project_never_dispatches_to_another_seat_even_with_prefer_and_fleet_prefer
+unix	crates/mv-cli/tests/single_seat_projects.rs	a_project_seat_cap_lower_than_the_global_ceiling_wins
+unix	crates/mv-cli/tests/single_seat_projects.rs	a_seat_ceiling_of_four_with_three_fleet_lanes_admits_exactly_one_pinned_lane
+unix	crates/mv-cli/tests/single_seat_projects.rs	accounts_limit_writes_state_only_and_leaves_config_byte_identical
+unix	crates/mv-cli/tests/single_seat_projects.rs	bad_placement_config_exits_3
+unix	crates/mv-cli/tests/single_seat_projects.rs	own_queue_lanes_do_not_count_toward_the_fleet_max_concurrent
+unix	crates/mv-cli/tests/single_seat_projects.rs	status_board_and_workers_agree_on_fleet_usage_with_an_active_own_queue
+unix	crates/mv-cli/tests/single_seat_projects.rs	workers_and_status_show_seat_caps_project_caps_and_own_queues
+unix	crates/mv-cli/tests/single_seat_projects.rs	workers_status_and_dispatch_agree_on_a_mixed_fleet_and_refusal_lists_counted_ids
+unix	crates/mv-cli/tests/single_seat_surfaces.rs	new_with_an_unknown_seat_exits_2_before_creating_anything
+unix	crates/mv-cli/tests/single_seat_surfaces.rs	new_with_seat_registers_the_project_pinned
+unix	crates/mv-cli/tests/start_bare.rs	bare_start_in_hub_home_starts_then_focuses_hub
+unix	crates/mv-cli/tests/start_bare.rs	bare_start_in_registered_project_with_no_nexus_starts_it
+unix	crates/mv-cli/tests/start_bare.rs	bare_start_in_unknown_cwd_lists_projects_with_hint
+unix	crates/mv-cli/tests/start_bare.rs	bare_start_when_nexus_is_already_open_focuses_it_without_opening_a_new_pane
+unix	crates/mv-cli/tests/start_bare.rs	bare_start_when_open_without_interactive_seat_focuses_workspace
+unix	crates/mv-cli/tests/start_reseed.rs	the_closing_line_of_a_reseed_counts_closed_and_failed_projects
+unix	crates/mv-cli/tests/status_feed.rs	blocked_agent_with_failed_pane_read_still_emits_other_entry
+unix	crates/mv-cli/tests/status_feed.rs	blocked_agents_read_each_blocked_pane_once_and_classify_without_leaking_text
+unix	crates/mv-cli/tests/status_feed.rs	corrupt_dispatch_queue_is_null_not_empty
+unix	crates/mv-cli/tests/status_feed.rs	corrupt_grant_state_gives_null_grants_without_failing_status
+unix	crates/mv-cli/tests/status_feed.rs	corrupt_heavy_state_gives_null_heavy_slots_without_failing_status
+unix	crates/mv-cli/tests/status_feed.rs	heavy_slots_attribute_an_orphan_from_its_holder_record
+unix	crates/mv-cli/tests/status_feed.rs	heavy_slots_json_bytes_match_the_golden
+unix	crates/mv-cli/tests/status_feed.rs	heavy_slots_report_an_external_host_lock_holder_not_an_orphan
+unix	crates/mv-cli/tests/status_feed.rs	heavy_slots_report_an_orphaned_slot
+unix	crates/mv-cli/tests/status_feed.rs	heavy_slots_report_the_live_holder_and_waiters_in_queue_order
+unix	crates/mv-cli/tests/status_feed.rs	read_only_status_write_is_refused_before_any_provider_or_write
+unix	crates/mv-cli/tests/status_feed.rs	slice_5c_read_paths_never_spawn_providers_curl_or_grok_and_never_write_gauge_state
+unix	crates/mv-cli/tests/status_feed.rs	slice_5c_write_paths_refresh_once_per_min_interval_keep_old_on_failure_and_converge_readers
+unix	crates/mv-cli/tests/status_feed.rs	status_emits_no_canary_secret_path_host_or_content
+unix	crates/mv-cli/tests/status_feed.rs	status_json_matches_the_v1_golden_shape_and_values
+unix	crates/mv-cli/tests/status_feed.rs	status_p95_stays_under_budget_on_many_projects
+unix	crates/mv-cli/tests/status_feed.rs	status_write_matches_json_bytes_and_replaces_the_file_atomically
+unix	crates/mv-cli/tests/status_feed.rs	status_write_records_a_periodic_writers_interval
+unix	crates/mv-cli/tests/status_feed.rs	status_write_refuses_a_status_directory_symlink_outside_state
+unix	crates/mv-cli/tests/status_feed.rs	status_writes_nothing_and_never_spawns_grok
+unix	crates/mv-cli/tests/status_feed.rs	sweep_grok_probe_honours_test_timeout_override
+unix	crates/mv-cli/tests/status_feed.rs	sweep_tick_refreshes_snapshot_even_halted_but_previews_and_reads_do_not
+unix	crates/mv-cli/tests/status_feed.rs	unreachable_herdr_gives_null_not_zero_for_every_herdr_derived_field
+unix	crates/mv-cli/tests/status_writer_order.rs	newer_writer_replaces_older_snapshot
+unix	crates/mv-cli/tests/status_writer_order.rs	older_status_write_does_not_overwrite_newer_sweep_tick_snapshot
+unix	crates/mv-cli/tests/status_writer_order.rs	older_writer_that_finishes_last_does_not_overwrite_newer_snapshot
+unix	crates/mv-cli/tests/support/mod.rs	kill_on_drop_kills_a_still_running_child
+unix	crates/mv-cli/tests/sweep_degraded.rs	a_failed_append_leaves_a_retry_marker_the_next_clean_sweep_clears
+unix	crates/mv-cli/tests/sweep_degraded.rs	a_healthy_fleet_prints_no_degraded_output
+unix	crates/mv-cli/tests/sweep_degraded.rs	a_malformed_agent_listing_skips_reconcile_instead_of_reading_empty
+unix	crates/mv-cli/tests/sweep_degraded.rs	damaged_routing_lines_are_counted_by_board_and_status
+unix	crates/mv-cli/tests/sweep_degraded.rs	dispatch_refuses_unreadable_review_history_with_exit_one_and_the_path
+unix	crates/mv-cli/tests/sweep_degraded.rs	failed_supersede_and_expiry_appends_are_degraded_and_retried
+unix	crates/mv-cli/tests/sweep_degraded.rs	herdr_unavailable_is_named_by_sweep_status_and_board
+unix	crates/mv-cli/tests/sweep_degraded.rs	unreadable_history_skips_that_project_and_sweeps_the_rest
+unix	crates/mv-cli/tests/sweep_quota_park.rs	a_50_percent_weekly_sidecar_parks_nothing
+unix	crates/mv-cli/tests/sweep_quota_park.rs	a_91_percent_weekly_sidecar_parks_every_project_on_the_pool
+unix	crates/mv-cli/tests/sweep_quota_park.rs	a_halted_fleet_parks_nothing
+unix	crates/mv-cli/tests/sweep_quota_park.rs	a_healthy_backup_seat_resumes_the_park_immediately_and_is_judged_by_its_own_pool
+unix	crates/mv-cli/tests/sweep_quota_park.rs	a_passed_reset_with_no_backup_resumes_on_the_same_seat
+unix	crates/mv-cli/tests/sweep_quota_park.rs	a_pending_project_inside_the_timeout_is_left_pending_without_a_stub
+unix	crates/mv-cli/tests/sweep_quota_park.rs	a_project_pending_past_the_timeout_gets_a_stub_passdown_and_quota_wrapped
+unix	crates/mv-cli/tests/sweep_quota_park.rs	a_quota_wrapped_project_with_idle_agents_closes_on_the_next_tick
+unix	crates/mv-cli/tests/sweep_quota_park.rs	a_resume_with_no_reset_clock_holds_off_a_re_park_for_sixty_minutes
+unix	crates/mv-cli/tests/sweep_quota_park.rs	a_resumed_project_with_a_still_high_pre_reset_reading_is_not_parked_again
+unix	crates/mv-cli/tests/sweep_quota_park.rs	a_session_only_95_percent_notifies_but_parks_nothing
+unix	crates/mv-cli/tests/sweep_quota_park.rs	a_stale_weekly_gauge_parks_nothing
+unix	crates/mv-cli/tests/sweep_quota_park.rs	dry_run_prints_the_park_plan_and_writes_nothing
+unix	crates/mv-cli/tests/sweep_quota_park.rs	plain_start_still_launches_on_the_interactive_seat_with_a_backup_configured
+unix	crates/mv-cli/tests/sweep_quota_park.rs	read_only_parks_nothing
+unix	crates/mv-cli/tests/timer_dry_run.rs	a_missing_config_is_needs_config_before_anything_else
+unix	crates/mv-cli/tests/timer_dry_run.rs	dry_run_bakes_the_absolute_fleet_env_and_this_binary_and_writes_nothing
+unix	crates/mv-cli/tests/timer_dry_run.rs	dry_run_runs_multiverse_invocation_when_set
+unix	crates/mv-cli/tests/timer_dry_run.rs	dry_run_through_a_symlink_writes_the_symlink_and_a_minimal_path
+unix	crates/mv-cli/tests/timer_dry_run.rs	refresh_with_no_timer_exits_0_and_writes_nothing
+unix	crates/mv-cli/tests/unnamed_nexus.rs	labelled_pane_without_a_roster_agent_is_addressed_by_pane_id
+unix	crates/mv-cli/tests/web.rs	a_click_is_recorded_as_given_on_the_page_and_the_hub_is_told
+unix	crates/mv-cli/tests/web.rs	a_long_card_is_shortened_and_says_so
+unix	crates/mv-cli/tests/web.rs	a_page_started_by_an_agent_or_read_only_takes_no_answer
+unix	crates/mv-cli/tests/web.rs	an_unreadable_project_is_named_without_its_path
+unix	crates/mv-cli/tests/web.rs	the_next_start_writes_a_lost_hub_notice_once
+unix	crates/mv-cli/tests/web.rs	the_opener_gets_a_private_file_that_is_gone_after_use_and_after_ctrl_c
+unix	crates/mv-cli/tests/web.rs	the_page_shows_every_projects_cards_and_changes_nothing_by_itself
+unix	crates/mv-cli/tests/web.rs	without_a_config_no_page_is_started
 unix	crates/mv-state/tests/scale_history.rs	release_scale_budgets
+unix && test	crates/mv-cli/src/commands/heavy.rs	unix::tests::a_cwd_inside_a_worktree_records_the_lane_id_and_role
+unix && test	crates/mv-cli/src/commands/heavy.rs	unix::tests::a_cwd_outside_any_worktree_records_no_task_id
+unix && test	crates/mv-cli/src/commands/heavy.rs	unix::tests::a_leftover_descendant_cannot_hold_a_finished_suite
+unix && test	crates/mv-cli/src/commands/heavy.rs	unix::tests::a_load_hold_rereads_after_the_interval_and_admits_the_head
+unix && test	crates/mv-cli/src/commands/heavy.rs	unix::tests::a_load_read_is_not_started_after_the_wait_deadline
+unix && test	crates/mv-cli/src/commands/heavy.rs	unix::tests::an_unreachable_pipe_holder_is_abandoned_at_the_deadline
+unix && test	crates/mv-cli/src/commands/heavy.rs	unix::tests::caller_identity_refuses_every_unbound_or_changed_observation
+unix && test	crates/mv-cli/src/commands/heavy.rs	unix::tests::caller_proc_reader_failures_refuse_before_supervisor_service_config_or_state
+unix && test	crates/mv-cli/src/commands/heavy.rs	unix::tests::caller_proc_status_requires_each_unambiguous_well_formed_field
+unix && test	crates/mv-cli/src/commands/heavy.rs	unix::tests::getent_failure_prevents_service_files_and_manager_calls
+unix && test	crates/mv-cli/src/commands/heavy.rs	unix::tests::install_and_uninstall_refuse_operator_files_and_symlinks_without_changes
+unix && test	crates/mv-cli/src/commands/heavy.rs	unix::tests::launchd_install_previews_then_writes_bootstraps_and_uninstall_removes_only_its_file
+unix && test	crates/mv-cli/src/commands/heavy.rs	unix::tests::live_remote_slots_rereads_the_config_file
+unix && test	crates/mv-cli/src/commands/heavy.rs	unix::tests::load_probe_timeout_is_the_remaining_wait_capped_at_five_seconds
+unix && test	crates/mv-cli/src/commands/heavy.rs	unix::tests::lsof_answers_need_a_clean_exit_and_never_admit_an_unobserved_caller
+unix && test	crates/mv-cli/src/commands/heavy.rs	unix::tests::nudge_names_only_old_unclaimed_well_formed_requests
+unix && test	crates/mv-cli/src/commands/heavy.rs	unix::tests::operator_home_reads_dscl_account_records_and_fails_closed
+unix && test	crates/mv-cli/src/commands/heavy.rs	unix::tests::operator_home_reads_getent_passwd_and_fails_closed
+unix && test	crates/mv-cli/src/commands/heavy.rs	unix::tests::output_strips_format_and_bidi_controls
+unix && test	crates/mv-cli/src/commands/heavy.rs	unix::tests::process_helpers_refuse_surprising_records
+unix && test	crates/mv-cli/src/commands/heavy.rs	unix::tests::restoration_error_allows_term_cleanup_before_kill
+unix && test	crates/mv-cli/src/commands/heavy.rs	unix::tests::restoration_error_kills_process_group_and_reaps_child
+unix && test	crates/mv-cli/src/commands/heavy.rs	unix::tests::restoration_error_skips_grace_when_process_group_is_absent
+unix && test	crates/mv-cli/src/commands/heavy.rs	unix::tests::service_definition_ignores_pid_leftovers_and_cleans_failed_staging
+unix && test	crates/mv-cli/src/commands/heavy.rs	unix::tests::service_definitions_block_hostile_manager_loader_environment_before_exec
+unix && test	crates/mv-cli/src/commands/heavy.rs	unix::tests::service_job_pin_refuses_other_programs_argv_definitions_and_job_kinds
+unix && test	crates/mv-cli/src/commands/heavy.rs	unix::tests::service_manager_boundary_rejects_invalid_targets_without_calling_manager
+unix && test	crates/mv-cli/src/commands/heavy.rs	unix::tests::service_ownership_requires_exact_header_checksum_and_fixed_job_structure
+unix && test	crates/mv-cli/src/commands/heavy.rs	unix::tests::service_query_fails_closed_on_exit_garbage_missing_output_and_timeout
+unix && test	crates/mv-cli/src/commands/heavy.rs	unix::tests::service_query_rejects_oversized_output_and_kills_its_process_group
+unix && test	crates/mv-cli/src/commands/heavy.rs	unix::tests::suite_claim_refuses_fifo_directory_and_symlink_request_entries
+unix && test	crates/mv-cli/src/commands/heavy.rs	unix::tests::suite_claim_retains_staging_inode_and_rejects_publication_tampering
+unix && test	crates/mv-cli/src/commands/heavy.rs	unix::tests::suite_cursor_recovers_corrupt_json_and_persists_next_selection
+unix && test	crates/mv-cli/src/commands/heavy.rs	unix::tests::suite_cursor_rotates_projects_and_lanes_with_continuously_pending_requests
+unix && test	crates/mv-cli/src/commands/heavy.rs	unix::tests::suite_output_has_one_budget_for_newlines_and_unterminated_tail
+unix && test	crates/mv-cli/src/commands/heavy.rs	unix::tests::suite_probe_redacts_every_dns_address_from_the_same_lookup
+unix && test	crates/mv-cli/src/commands/heavy.rs	unix::tests::suite_redaction_never_truncates_a_word_into_a_secret_prefix
+unix && test	crates/mv-cli/src/commands/heavy.rs	unix::tests::suite_result_and_stream_share_bounded_redaction
+unix && test	crates/mv-cli/src/commands/heavy.rs	unix::tests::supervisor_ancestry_fails_closed_on_workers_incomplete_or_changed_walks
+unix && test	crates/mv-cli/src/commands/heavy.rs	unix::tests::supervisor_identity_requires_the_service_managers_main_pid
+unix && test	crates/mv-cli/src/commands/heavy.rs	unix::tests::systemd_install_writes_service_and_timer_then_uninstall_disables_and_removes_both
+unix && test	crates/mv-cli/src/commands/heavy.rs	unix::tests::systemd_query_requests_the_fixed_unit_and_all_identity_properties
+unix && test	crates/mv-cli/src/commands/heavy.rs	unix::tests::wait_timeout_names_free_space_floor_and_path
+unix && test	crates/mv-cli/src/commands/heavy.rs	unix::tests::wait_timeout_names_the_build_host_load_and_its_limit
+unix && test	crates/mv-cli/src/commands/heavy.rs	unix::tests::wait_timeout_names_the_host_lock_when_the_slot_was_admitted
+unix && test	crates/mv-cli/src/commands/heavy.rs	unix::tests::waiting_broker_rejects_success_when_staging_publication_fails
+unix && test	crates/mv-cli/src/commands/heavy.rs	unix::tests::waiting_broker_times_out_while_supervisor_keeps_claim_locked
+unix && test	crates/mv-cli/src/commands/heavy.rs	unix::tests::waiting_broker_waits_for_request_lock_before_reading_exit
 unix && test	crates/mv-core/src/atomic/unix.rs	tests::create_owner_read_write_only_refuses_an_existing_path
 unix && test	crates/mv-core/src/atomic/unix.rs	tests::creates_the_file_with_the_given_contents
 unix && test	crates/mv-core/src/atomic/unix.rs	tests::fsync_dir_succeeds_on_an_existing_directory
@@ -972,6 +2007,8 @@ unix && test && unix	crates/mv-core/src/atomic/unix.rs	tests::write_atomic_failu
 unix && test && unix	crates/mv-core/src/atomic/unix.rs	tests::write_atomic_onto_a_directory_fails_the_rename_and_leaves_it_and_no_temp
 unix && test && unix	crates/mv-core/src/atomic/unix.rs	tests::write_atomic_with_mode_sets_mode_before_persist
 unix && test && unix	crates/mv-core/src/atomic/unix.rs	tests::writes_the_file_at_mode_0600
+unix && unix	crates/mv-cli/tests/cli_workflows.rs	doctor_reports_plugin_config_dir_failure_separately_from_version
+unix && unix	crates/mv-cli/tests/finished_pane_drafts.rs	successful_wait_and_council_turns_keep_background_work_for_a_later_reclaim
 windows	crates/mv-core/tests/windows_atomic.rs	a_file_link_is_replaced_and_never_followed
 windows	crates/mv-core/tests/windows_atomic.rs	a_folder_a_junction_and_a_folder_link_are_refused
 windows	crates/mv-core/tests/windows_atomic.rs	a_link_among_the_folders_above_is_refused

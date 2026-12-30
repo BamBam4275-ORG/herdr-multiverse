@@ -9,6 +9,9 @@
 //! config/state/HOME, and an environment cleared of pane, socket and auth
 //! variables — never the real fleet.
 
+// Unix only: its fake programs are shell scripts.
+#![cfg(unix)]
+
 #[allow(dead_code)]
 mod support;
 

@@ -1174,7 +1174,7 @@ mod tests {
              config_dir_var = \"CLAUDE_CONFIG_DIR\"\nconfig_dir = \"/tmp/ca\"\n",
             root.to_str().unwrap()
         );
-        mv_config::load::load_config_str(&toml, Path::new("config.toml")).unwrap()
+        crate::commands::load_config_str(&toml, Path::new("config.toml")).unwrap()
     }
 
     fn create_grant_with(
@@ -1346,7 +1346,7 @@ mod tests {
 
     #[test]
     fn create_validation_resolves_project_seat_and_role_before_any_lock() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let config = config_with_project(dir.path());
         let m = parse(&["demo", "--seat", "ca", "--role", "builder", "--for", "1h"]).unwrap();
         let request = validate_request(&config, &m).unwrap();
@@ -1366,7 +1366,7 @@ mod tests {
 
     #[test]
     fn card_validation_requires_existing_open_card_and_brief_must_be_single_line() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let root = dir.path();
         let config = config_with_project(root);
         let open =
@@ -1454,7 +1454,7 @@ mod tests {
 
     #[test]
     fn list_marks_overdue_entries_and_warns_about_overage() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         create_grant(dir.path(), "g-one", "demo");
         create_grant_with(
             dir.path(),
@@ -1487,7 +1487,7 @@ mod tests {
 
     #[test]
     fn revoke_releases_once_and_refuses_unknown_ids() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         create_grant(dir.path(), "g-one", "demo");
         revoke(dir.path(), "g-one").unwrap();
         let state = grant_store::load(dir.path()).unwrap();
@@ -1511,9 +1511,9 @@ mod tests {
 
     #[test]
     fn grant_card_readers_refuse_unreadable_history_and_withhold_notices() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let log = root.join(".multiverse/routing.log");
+        let dir = mv_core::test_support::private_tempdir();
+        let root = crate::commands::canonical(dir.path()).unwrap();
+        let log = root.join(".multiverse").join("routing.log");
         std::fs::create_dir_all(&log).unwrap();
         let error = resolve_open_card(&root, "20261221-b-aaaaaa").unwrap_err();
         assert_eq!(error.code(), 1);
@@ -1521,7 +1521,7 @@ mod tests {
             error.to_string().contains(&log.display().to_string()),
             "{error}"
         );
-        let state = tempfile::tempdir().unwrap();
+        let state = mv_core::test_support::private_tempdir();
         for card in [None, Some("20261221-b-aaaaaa")] {
             let id = if card.is_some() { "g-card" } else { "g-ready" };
             let grant = create_grant_with(state.path(), id, "demo", DEFAULT_REASON, card, None);
@@ -1548,7 +1548,7 @@ mod tests {
 
     #[test]
     fn top_ready_card_skips_linked_asked_and_done_and_orders_by_priority() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let root = dir.path();
         assert!(top_ready_card(root).unwrap().is_none());
         let add = |title: &str, priority: &str| {
@@ -1580,8 +1580,8 @@ mod tests {
 
     #[test]
     fn notice_text_forms_match_each_grant_mode() {
-        let dir = tempfile::tempdir().unwrap();
-        let state_dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
+        let state_dir = mv_core::test_support::private_tempdir();
         let root = dir.path();
 
         // Populate two open cards: top_ready (P1) and specific (P3).
@@ -1690,7 +1690,7 @@ mod tests {
 
         // With an empty backlog: --brief and custom --reason still produce a notice,
         // while default withholds with NoReadyCard.
-        let empty = tempfile::tempdir().unwrap();
+        let empty = mv_core::test_support::private_tempdir();
         assert_eq!(
             resolve_notice_text(&with_brief, empty.path()).unwrap(),
             "You have a granted lane: dispatch brief docs/custom-brief.md now"
@@ -1726,7 +1726,7 @@ mod tests {
 
     #[test]
     fn no_ready_card_or_a_halt_withholds_without_claiming() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         create_grant(dir.path(), "g-one", "demo");
         let never_mail = |_: &str, _: &str| -> MailOutcome { panic!("must not mail") };
         let never_nudge = |_: &str| -> NudgeOutcome { panic!("must not nudge") };
@@ -1770,8 +1770,8 @@ mod tests {
     /// project's log must hold exactly one grant message.
     #[test]
     fn a_retry_never_duplicates_delivered_notices() {
-        let state_dir = tempfile::tempdir().unwrap();
-        let project = tempfile::tempdir().unwrap();
+        let state_dir = mv_core::test_support::private_tempdir();
+        let project = mv_core::test_support::private_tempdir();
         create_grant(state_dir.path(), "g-one", "demo");
         let c = card("20261206-b-aaaaaa", "Fix it");
         let mails = Cell::new(0);
@@ -1806,7 +1806,7 @@ mod tests {
 
     #[test]
     fn a_known_failure_gets_exactly_one_retry_and_unconfirmed_gets_none() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         create_grant(dir.path(), "g-one", "demo");
         let c = card("20261206-b-aaaaaa", "t");
         let mails = Cell::new(0);
@@ -1952,7 +1952,7 @@ mod tests {
     /// one retry intact.
     #[test]
     fn a_held_nudge_uses_up_no_attempt() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         create_grant(dir.path(), "g-one", "demo");
         let c = card("20261206-b-aaaaaa", "t");
         let pass = |outcome: NudgeOutcome| {

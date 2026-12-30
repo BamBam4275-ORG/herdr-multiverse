@@ -88,6 +88,8 @@ fn legacy_only_config_keeps_the_standalone_default() {
     assert_eq!(sandbox.snapshot(), before);
 }
 
+// Unix only: starts an agent, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn codex_native_and_command_dispatches_supply_resolved_plugin_directories() {
     for account_command in ["", "codex-wrap"] {

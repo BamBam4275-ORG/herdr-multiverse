@@ -8,6 +8,9 @@
 //! isolated sandbox: temporary HOME, config, state, and project checkouts.
 //! Never the real fleet.
 
+// Unix only: its fake programs are shell scripts.
+#![cfg(unix)]
+
 #[allow(dead_code)]
 mod support;
 

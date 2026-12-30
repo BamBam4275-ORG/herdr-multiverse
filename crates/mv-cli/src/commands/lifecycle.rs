@@ -337,11 +337,7 @@ fn lock_private_file(path: &Path) -> io::Result<mv_core::lock::LockGuard> {
         refuse_symlink(parent)?;
         fs::create_dir_all(parent)?;
         refuse_symlink(parent)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
-        }
+        mv_core::private::restrict_dir(parent)?;
     }
     refuse_symlink(path)?;
     let lock_path = private_file_lock_path(path);
@@ -1253,7 +1249,7 @@ fn rescue_lanes_for_upgrade_close(project_root: &Path) -> Result<ProjectRescueOu
     let outcomes = mv_state::worktrees::rescue_project_lanes(project_root, false)
         .map_err(|err| err.to_string())?;
     let canonical_root =
-        fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+        super::canonical(project_root).unwrap_or_else(|_| project_root.to_path_buf());
     let mut reports = Vec::with_capacity(outcomes.len());
     let mut conflicts = Vec::new();
     for lane in outcomes {
@@ -2269,6 +2265,8 @@ fn clear_down_project_halts(
 /// clear the fleet halt if it is still the one `down` wrote
 /// ([`clears_our_halt`]). Reports `ERROR` if any pending project timed out.
 pub(crate) fn run_up(args: &ArgMatches) -> Result<(), Failure> {
+    // It would clear a halt and wait for a Nexus that `start` cannot open.
+    super::refuse_on_windows("up")?;
     let (config_path, config) = load_config_or_report(args)?;
     let state_dir = absolute_path(&state_dir_from_config(&config_path));
     let requested: Vec<String> = args
@@ -2509,8 +2507,8 @@ mod tests {
 
     #[test]
     fn unreadable_sidecar_refuses_pending_and_all_confirmations() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
+        let root = crate::commands::canonical(dir.path()).unwrap();
         let sidecar = sidecar_path(&root);
         fs::create_dir_all(&sidecar).unwrap();
         let error = sidecar_value(&root).unwrap_err();
@@ -2532,8 +2530,8 @@ mod tests {
 
     #[test]
     fn unreadable_passdown_snapshot_survives_manifest_and_refuses_resume() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
+        let root = crate::commands::canonical(dir.path()).unwrap();
         let repository = root.join("project");
         let state_dir = root.join("state");
         let config_path = root.join("config.toml");
@@ -2642,8 +2640,8 @@ mod tests {
 
     #[test]
     fn unknown_manifest_states_refuse_prep_and_resume_without_rewriting() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
+        let root = crate::commands::canonical(dir.path()).unwrap();
         let (config, config_path, state_dir, manifest) = unknown_state_fixture(&root);
         let path = manifest_store::manifest_path(&state_dir);
         let mut value = serde_json::to_value(&manifest).unwrap();
@@ -2669,8 +2667,8 @@ mod tests {
 
     #[test]
     fn unknown_passdown_states_keep_open_and_closed_projects_on_prep_and_resume() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
+        let root = crate::commands::canonical(dir.path()).unwrap();
         let (config, config_path, state_dir, manifest) = unknown_state_fixture(&root);
         let path = manifest_store::manifest_path(&state_dir);
         for was_open in [false, true] {
@@ -2703,8 +2701,8 @@ mod tests {
 
     #[test]
     fn unknown_passdown_sidecar_keeps_project_before_recovery_and_close() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
+        let root = crate::commands::canonical(dir.path()).unwrap();
         let (_, _, _, mut manifest) = unknown_state_fixture(&root);
         let repository = root.join("project");
         write_sidecar(&repository, "future-wrap").unwrap();
@@ -2727,11 +2725,12 @@ mod tests {
         assert_eq!(fs::read(sidecar_path(&repository)).unwrap(), b"future-wrap");
     }
 
+    // Unix only: a link to a file.
     #[cfg(unix)]
     #[test]
     fn symlinked_passdown_is_a_sidecar_error_without_reading_or_changing_target() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
+        let root = crate::commands::canonical(dir.path()).unwrap();
         let (_, _, _, mut manifest) = unknown_state_fixture(&root);
         let repository = root.join("project");
         let sidecar = sidecar_path(&repository);
@@ -2783,7 +2782,7 @@ mod tests {
 
     #[test]
     fn sidecar_round_trips_and_ensure_pending_never_rewinds_wrapped() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         assert_eq!(sidecar_value(dir.path()).unwrap(), None);
         ensure_pending_sidecar(dir.path()).unwrap();
         assert_eq!(
@@ -2805,8 +2804,8 @@ mod tests {
 
     #[test]
     fn down_reports_unknown_and_empty_passdown_values_replaced_with_pending() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
+        let root = crate::commands::canonical(dir.path()).unwrap();
         for value in ["quota-wrappe", "", "Wrapped"] {
             write_sidecar(&root, value).unwrap();
             let error = sidecar_value(&root).unwrap_err();
@@ -2833,13 +2832,14 @@ mod tests {
         }
     }
 
+    // Unix only: a link to a file.
+    #[cfg(unix)]
     #[test]
     fn write_sidecar_refuses_a_symlinked_sidecar_file_and_leaves_the_target_untouched() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let outside = dir.path().join("outside.txt");
         fs::write(&outside, "do not touch").unwrap();
         fs::create_dir_all(dir.path().join(".multiverse")).unwrap();
-        #[cfg(unix)]
         std::os::unix::fs::symlink(&outside, sidecar_path(dir.path())).unwrap();
 
         let error = write_sidecar(dir.path(), "pending").unwrap_err();
@@ -2849,12 +2849,11 @@ mod tests {
 
     #[test]
     fn write_sidecar_refuses_a_symlinked_multiverse_directory_and_leaves_the_target_untouched() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let outside = dir.path().join("outside");
         fs::create_dir_all(&outside).unwrap();
         fs::write(outside.join("sentinel.txt"), "do not touch").unwrap();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&outside, dir.path().join(".multiverse")).unwrap();
+        mv_core::test_support::link_dir(&outside, &dir.path().join(".multiverse"));
 
         let error = write_sidecar(dir.path(), "pending").unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
@@ -2870,7 +2869,7 @@ mod tests {
 
     #[test]
     fn wrap_confirmed_requires_both_wrapped_and_a_non_empty_passdown() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         write_sidecar(dir.path(), "wrapped").unwrap();
         assert!(!wrap_confirmed(dir.path()), "no PASSDOWN.md at all yet");
         fs::create_dir_all(dir.path().join(".multiverse")).unwrap();
@@ -2886,7 +2885,7 @@ mod tests {
 
     #[test]
     fn quota_wrap_confirmed_requires_quota_wrapped_and_a_non_empty_passdown() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         write_sidecar(dir.path(), "quota-wrapped").unwrap();
         assert!(!quota_wrap_confirmed(dir.path()), "no PASSDOWN.md yet");
         write_passdown(dir.path(), "## STATE\n").unwrap();
@@ -2910,7 +2909,7 @@ mod tests {
 
         const EMPTY_POLLS_BEFORE_WRITE: usize = 2;
         let budget = Duration::from_secs(15);
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let path = dir.path().to_path_buf();
         assert!(!wrap_confirmed(&path));
         let empty_polls = Arc::new(AtomicUsize::new(0));
@@ -2958,7 +2957,7 @@ mod tests {
 
     #[test]
     fn wait_until_times_out_when_nothing_ever_changes() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let confirmed = wait_until(
             dir.path(),
             wrap_confirmed,
@@ -2970,7 +2969,7 @@ mod tests {
 
     #[test]
     fn bring_up_confirmed_is_true_once_the_sidecar_is_not_pending_or_wrapped() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         fs::create_dir_all(dir.path().join(".multiverse")).unwrap();
         fs::write(dir.path().join(PASSDOWN_FILE), "## STATE\n").unwrap();
         write_sidecar(dir.path(), "pending").unwrap();
@@ -3082,8 +3081,8 @@ mod tests {
 
     #[test]
     fn wait_wave_wrapped_completes_one_project_while_another_times_out() {
-        let dir_a = tempfile::tempdir().unwrap();
-        let dir_b = tempfile::tempdir().unwrap();
+        let dir_a = mv_core::test_support::private_tempdir();
+        let dir_b = mv_core::test_support::private_tempdir();
         let waiting = vec![
             (0usize, "stuck".to_string(), dir_a.path().to_path_buf()),
             (1usize, "finishes".to_string(), dir_b.path().to_path_buf()),
@@ -3147,7 +3146,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, Barrier};
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let repo = dir.path().to_path_buf();
 
         let park_a = "pool=claude\nseat=c1\nresets_at=2026-12-06T20:00:00Z\n";
@@ -3254,11 +3253,13 @@ mod tests {
         }
     }
 
+    // Unix only: the wait counts open descriptors.
+    #[cfg(unix)]
     #[test]
     fn compare_and_write_sidecar_rechecks_after_waiting_for_lock() {
         use std::sync::mpsc;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let repo = dir.path().to_path_buf();
         write_sidecar(&repo, "up").unwrap();
         let expected = sidecar_value(&repo).unwrap();
@@ -3288,7 +3289,7 @@ mod tests {
 
     #[test]
     fn compare_and_write_sidecar_preserves_unreadable_or_unknown_state() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         write_sidecar(dir.path(), "quota-pending").unwrap();
         for text in [b"future-wrap".as_slice(), b"", b"\xff"] {
             fs::write(sidecar_path(dir.path()), text).unwrap();
@@ -3304,11 +3305,13 @@ mod tests {
         assert!(sidecar_path(dir.path()).is_dir());
     }
 
+    // Unix only: the wait counts open descriptors.
+    #[cfg(unix)]
     #[test]
     fn ensure_pending_sidecar_serializes_behind_lock_and_never_rewinds_wrapped() {
         use std::sync::mpsc;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let repo = dir.path().to_path_buf();
         write_sidecar(&repo, "pending").unwrap();
 
@@ -3345,12 +3348,13 @@ mod tests {
         );
     }
 
+    // Unix only: a link to a file, and modes.
     #[cfg(unix)]
     #[test]
     fn ensure_pending_sidecar_refuses_symlink_even_when_target_is_wrapped_and_preserves_modes() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let outside = dir.path().join("outside-wrapped.txt");
         fs::write(&outside, "wrapped").unwrap();
         fs::create_dir_all(dir.path().join(".multiverse")).unwrap();
@@ -3361,7 +3365,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&outside).unwrap(), "wrapped");
 
         // Fresh directory: rewriting over a wider-mode file tightens to 0600.
-        let clean = tempfile::tempdir().unwrap();
+        let clean = mv_core::test_support::private_tempdir();
         let quota_path = clean.path().join(QUOTA_PARK_FILE);
         fs::create_dir_all(quota_path.parent().unwrap()).unwrap();
         fs::write(&quota_path, "pool=claude\n").unwrap();
@@ -3387,6 +3391,6 @@ mod tests {
     }
 
     fn test_config() -> Config {
-        mv_config::load::load_config_str("", Path::new("config.toml")).unwrap()
+        crate::commands::load_config_str("", Path::new("config.toml")).unwrap()
     }
 }

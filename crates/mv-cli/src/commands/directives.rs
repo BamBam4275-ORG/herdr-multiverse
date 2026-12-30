@@ -38,14 +38,22 @@ fn select_projects<'a>(projects: &'a [&'a Project], requested: &[String]) -> Vec
             })
             .collect();
     }
-    let Ok(cwd) = std::env::current_dir() else {
+    let Ok(cwd) = super::current_dir() else {
         return Vec::new();
     };
     let selected: Vec<_> = projects
         .iter()
         .copied()
         .filter(|project| {
-            project_path(project).is_some_and(|path| cwd == path || cwd.starts_with(path))
+            project_path(project).is_some_and(|path| {
+                // Unix takes the configured path as it is written.
+                let path = if cfg!(windows) {
+                    super::canonical(path).unwrap_or_else(|_| path.to_path_buf())
+                } else {
+                    path.to_path_buf()
+                };
+                cwd.starts_with(path)
+            })
         })
         .collect();
     if selected.is_empty() {

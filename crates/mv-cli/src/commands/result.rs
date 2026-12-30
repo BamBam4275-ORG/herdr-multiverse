@@ -58,13 +58,11 @@ impl SecureFiles for CheckedFiles {
 pub fn run(args: &ArgMatches) -> Result<(), Failure> {
     let task_id = args.get_one::<String>("task_id").expect("required");
     let config = load_config(args)?;
-    let cwd = std::env::current_dir().map_err(|error| Failure::Operation(error.to_string()))?;
+    let cwd = super::current_dir().map_err(|error| Failure::Operation(error.to_string()))?;
     let root = config
         .projects
         .values()
-        .filter_map(|project| {
-            project_path(project).and_then(|path| std::fs::canonicalize(path).ok())
-        })
+        .filter_map(|project| project_path(project).and_then(|path| super::canonical(path).ok()))
         .filter(|root| cwd.starts_with(root))
         .max_by_key(|root| root.components().count())
         .ok_or_else(|| {
@@ -108,10 +106,11 @@ mod tests {
     struct TempDir(PathBuf);
     impl TempDir {
         fn new(tag: &str) -> Self {
-            let dir = std::env::temp_dir()
+            let dir = crate::commands::canonical(std::env::temp_dir())
+                .unwrap()
                 .join(format!("mv-cli-result-test-{tag}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).unwrap();
+            mv_core::test_support::private_dir_all(&dir).unwrap();
             Self(dir)
         }
     }
@@ -158,6 +157,8 @@ mod tests {
         assert_eq!(result.status, gateway::TaskStatus::Done);
     }
 
+    // Unix only: Windows lets not every user create a link to a file.
+    #[cfg(unix)]
     #[test]
     fn a_symlinked_result_file_is_refused_not_followed() {
         let root = temp_dir("symlink");
@@ -183,8 +184,7 @@ mod tests {
         fs::write(outside_task.join("result.md"), "secret elsewhere").unwrap();
 
         fs::create_dir_all(root.join(".multiverse/tasks")).unwrap();
-        std::os::unix::fs::symlink(&outside_task, root.join(".multiverse/tasks").join(TASK))
-            .unwrap();
+        mv_core::test_support::link_dir(&outside_task, &root.join(".multiverse/tasks").join(TASK));
 
         let files = CheckedFiles {
             root: root.to_path_buf(),

@@ -1,4 +1,8 @@
 //! Project lane environment delivery and refusal, using only fake Herdr.
+
+// Unix only: the lane environment file is Unix only, and so are its modes.
+#![cfg(unix)]
+
 #[allow(dead_code)]
 mod support;
 

@@ -84,6 +84,9 @@
 //! units, and `status` reports both, the status job before the final
 //! verdict line.
 //!
+//! Windows has no scheduler here yet: `status` says so, and every other
+//! subcommand refuses before it reads or writes anything.
+//!
 //! Opt-in only: nothing installs this automatically, `--dry-run` prints the
 //! files and commands and writes nothing, and `uninstall` removes exactly
 //! the files `install` wrote (each carries [`MARKER`]; a same-named file
@@ -941,6 +944,10 @@ pub(crate) fn backup_verdict(
 
 /// Entry point for `multiverse timer`.
 pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
+    let action = args.subcommand_name().unwrap_or_default();
+    if action != "status" {
+        super::refuse_on_windows(&format!("timer {action}"))?;
+    }
     let (config, _source) =
         resolve_config_path(args.get_one::<String>("config").map(String::as_str))?;
     if !config.is_file() {
@@ -949,6 +956,13 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
              first (see docs/install.md)",
             config.display()
         )));
+    }
+    if cfg!(windows) {
+        // Without a timer the backup tick is always needed. That line stays
+        // last: the home Nexus seed keys on it.
+        println!("timer: not supported on Windows yet");
+        println!("backup tick: needed (no timer on Windows yet)");
+        return Ok(());
     }
     let host = Host::from_process(&config)?;
     let mut out = String::new();
@@ -1959,7 +1973,10 @@ fn status_job_systemd(host: &Host, runner: &mut impl Runner, out: &mut String) {
     ));
 }
 
-#[cfg(test)]
+// Unix only: the files of launchd, systemd and cron, and the Unix paths in
+// them. Windows refuses every action but `status` before it gets here;
+// `windows_tests` in the parent module has that.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::collections::VecDeque;
@@ -2060,7 +2077,7 @@ mod tests {
     }
 
     fn fixture(platform: Platform) -> Fixture {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let home = dir.path().join("home dir");
         let state = dir.path().join("state");
         fs::create_dir_all(&home).unwrap();
@@ -2895,7 +2912,7 @@ mod tests {
     /// it points at, in every format.
     #[test]
     fn a_symlinked_invocation_is_written_as_is_for_launchd_and_systemd() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let target = dir
             .path()
             .join("installs/multiverse-7/checkout/bin/multiverse");
@@ -3028,7 +3045,7 @@ mod tests {
 
     #[test]
     fn find_on_path_returns_the_first_unresolved_match() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let (first, second) = (dir.path().join("a"), dir.path().join("b"));
         fs::create_dir_all(&first).unwrap();
         fs::create_dir_all(&second).unwrap();

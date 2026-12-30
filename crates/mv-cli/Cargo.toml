@@ -30,10 +30,12 @@ anyhow = { workspace = true }
 toml_edit = { workspace = true }
 time = { workspace = true }
 sha2 = { workspace = true }
-rustix = { workspace = true }
 signal-hook = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true }
 
 [dev-dependencies]
 mv-core = { workspace = true, features = ["test-support"] }

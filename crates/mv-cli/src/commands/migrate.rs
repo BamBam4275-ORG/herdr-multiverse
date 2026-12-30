@@ -29,7 +29,6 @@
 //! files can leave a partial run requiring manual recovery from backups.
 //! A symlinked config or roster stays a symlink; its target receives the migrated bytes.
 
-use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -249,7 +248,7 @@ fn load_roster_migrations(
 /// be canonicalized (it does not exist): the read that follows reports that
 /// as the config error it already is, rather than a lock failure.
 fn lock_config(path: &Path) -> Result<Option<mv_core::lock::LockGuard>, Failure> {
-    let Ok(canonical) = fs::canonicalize(path) else {
+    let Ok(canonical) = super::canonical(path) else {
         return Ok(None);
     };
     let mut lock_path = canonical.into_os_string();
@@ -416,6 +415,7 @@ pub fn run_default(args: &ArgMatches) -> Result<(), Failure> {
 mod tests {
     use super::*;
     use mv_config::roster::load_roster_str;
+    use std::fs;
 
     struct TempDir(tempfile::TempDir);
 
@@ -912,7 +912,7 @@ config_dir = \"<<PLACEHOLDER: Claude config>>\"\n\n\
         .unwrap();
 
         let config = format!(
-            "{STALE_ROLE_AND_SEAT}\n[projects.example]\npath = \"{path}\"\n",
+            "{STALE_ROLE_AND_SEAT}\n[projects.example]\npath = '{path}'\n",
             path = project_root.display()
         );
         let path = write_config(dir.path(), &config);
@@ -936,7 +936,7 @@ config_dir = \"<<PLACEHOLDER: Claude config>>\"\n\n\
         let migrated_roster = fs::read_to_string(&roster_path).unwrap();
         assert!(migrated_roster.contains("builder = [\"claude-work\"]"));
         assert!(migrated_roster.contains("# roster"));
-        mv_config::load::load_config_str(&migrated_config, &path).unwrap();
+        crate::commands::load_config_str(&migrated_config, &path).unwrap();
         load_roster_str(&migrated_roster, &roster_path).unwrap();
 
         let roster_backups: Vec<_> = fs::read_dir(roster_path.parent().unwrap())
@@ -964,7 +964,7 @@ config_dir = \"<<PLACEHOLDER: Claude config>>\"\n\n\
         fs::write(&roster_path, "[chains]\nfixer = [\"claude-work\"]\n").unwrap();
 
         let config = format!(
-            "[roles.builder]\nwrite_scope = \"declared\"\n\n[projects.example]\npath = \"{path}\"\n",
+            "[roles.builder]\nwrite_scope = \"declared\"\n\n[projects.example]\npath = '{path}'\n",
             path = project_root.display()
         );
         let path = write_config(dir.path(), &config);
@@ -1040,7 +1040,7 @@ config_dir = \"<<PLACEHOLDER: Claude config>>\"\n\n\
         }
         let config_bytes = format!(
             "# fleet\n{STALE_ROLE_AND_SEAT}\n\
-             [projects.alpha]\npath = \"{}\"\n\n[projects.beta]\npath = \"{}\"\n",
+             [projects.alpha]\npath = '{}'\n\n[projects.beta]\npath = '{}'\n",
             rosters[0].0.display(),
             rosters[1].0.display(),
         );
@@ -1274,6 +1274,8 @@ roles_allowed = [ \"librarian\",   \"builder\" ] # odd spacing\n\n\
     /// must not run until it is released, and then must rewrite the file
     /// *with* the appended block rather than over it. Revert check: drop
     /// the `lock_config` call and migrate returns while the lock is held.
+    // Unix only: the wait counts open descriptors.
+    #[cfg(unix)]
     #[test]
     fn a_writing_migrate_waits_for_the_config_lock_and_keeps_a_concurrent_add() {
         use std::sync::mpsc;

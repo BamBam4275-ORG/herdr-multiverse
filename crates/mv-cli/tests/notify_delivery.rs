@@ -7,6 +7,9 @@
 //! names a loopback port nothing listens on, and config, state and HOME are
 //! the sandbox's own, so nothing here can reach a real ntfy server.
 
+// Unix only: its fake programs are shell scripts.
+#![cfg(unix)]
+
 #[allow(dead_code)]
 mod support;
 

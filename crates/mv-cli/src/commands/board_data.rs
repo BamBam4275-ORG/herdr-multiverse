@@ -87,7 +87,6 @@
 //!   lanes, and the board still renders. Live workers never imply a grant.
 
 use std::collections::{HashMap, HashSet};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -491,7 +490,7 @@ pub(super) fn herdr_binary() -> String {
 /// A fake Herdr running `body` for every call, at `herdr` in a fresh
 /// directory under this workspace's own `target/fake-herdr/` (ignored by
 /// git, never a shared `/tmp`). The directory goes when the guard drops.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) fn fake_herdr_in_target(body: &str) -> (tempfile::TempDir, PathBuf) {
     use std::os::unix::fs::PermissionsExt;
     let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/fake-herdr");
@@ -687,11 +686,11 @@ fn cwd_project(config: &Config) -> Option<Project> {
 }
 
 fn cwd_project_at(config: &Config, cwd: &Path) -> Option<Project> {
-    let canonical_cwd = std::fs::canonicalize(cwd).ok()?;
+    let canonical_cwd = crate::commands::canonical(cwd).ok()?;
     projects_in_declaration_order(config)
         .into_iter()
         .filter_map(|project| {
-            let path = std::fs::canonicalize(project.path.value()?).ok()?;
+            let path = crate::commands::canonical(project.path.value()?).ok()?;
             canonical_cwd.starts_with(&path).then_some((path, project))
         })
         .max_by_key(|(path, _)| path.components().count())
@@ -842,12 +841,12 @@ thread_local! {
     static LOG_LOADS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn reset_log_load_count() {
     LOG_LOADS.with(|count| count.set(0));
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn log_load_count() -> u32 {
     LOG_LOADS.with(std::cell::Cell::get)
 }
@@ -857,14 +856,26 @@ fn note_log_load() {
     LOG_LOADS.with(|count| count.set(count.get() + 1));
 }
 
-fn file_key_from_metadata(meta: &std::fs::Metadata) -> FileKey {
-    FileKey {
+/// The key of the file at `path` now, or `None` when it cannot be asked.
+#[cfg(unix)]
+fn file_key(path: &Path) -> Option<FileKey> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    Some(FileKey {
         dev: meta.dev(),
         ino: meta.ino(),
         len: meta.len(),
         mtime_ns: i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()),
         ctime_ns: i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
-    }
+    })
+}
+
+#[cfg(windows)]
+fn file_key(path: &Path) -> Option<FileKey> {
+    // Only an open file tells its identity and its change time there.
+    let file = std::fs::File::open(path).ok()?;
+    let stamp = mv_core::secure_open::file_stamp(&file).ok()?;
+    Some(FileKey::from(stamp))
 }
 
 impl FrameCache {
@@ -902,10 +913,7 @@ impl FrameCache {
         let Ok(path) = mv_state::log::routing_log_path_for_root(root) else {
             return false;
         };
-        match std::fs::metadata(&path) {
-            Ok(meta) => file_key_from_metadata(&meta) == key,
-            Err(_) => false,
-        }
+        file_key(&path) == Some(key)
     }
 
     fn ensure(&mut self, project: &Project, root: &Path, tick: Option<Duration>) {
@@ -1002,6 +1010,7 @@ impl LiveSource {
             args.get_one::<String>("config").map(Path::new),
         )
         .map_err(|error| Failure::Config(format!("could not resolve the config path: {error}")))?;
+        super::doctor::check_state_dir(&path)?;
         let config = mv_config::load::load_config(&path)
             .map_err(|error| Failure::Config(error.to_string()))?;
         let state_dir = state_dir_from_config(&path);
@@ -1040,12 +1049,12 @@ impl LiveSource {
         self.resolve_scope_with(scope, &herdr_binary())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn set_frame_clock(&self, now: Instant) {
         self.frame_cache.borrow().clock.set(Some(now));
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn advance_frame_clock(&self, tick: Duration) {
         let cache = self.frame_cache.borrow();
         let now = cache.now();
@@ -2270,14 +2279,18 @@ fn collect_jsonl(dir: &Path, depth: usize, paths: &mut Vec<PathBuf>) {
     }
 }
 
-/// `path`'s own `(size, mtime)` identity — the cache key
+/// A file's own `(size, mtime)` identity — the cache key
 /// [`claude_tokens_24h`]'s on-disk per-file cache and [`load_token_cache`]/
-/// [`save_token_cache`] key on. `mtime_nsec` (not just whole seconds)
+/// [`save_token_cache`] key on. With the nanoseconds (not just whole seconds)
 /// because a fast-moving transcript can be rewritten more than once a
 /// second; keying on seconds alone would let a same-second edit look
 /// unchanged and read a stale cached sum.
-fn file_identity(metadata: &std::fs::Metadata) -> (u64, i64, i64) {
-    (metadata.len(), metadata.mtime(), metadata.mtime_nsec())
+fn file_identity(size: u64, modified: OffsetDateTime) -> (u64, i64, i64) {
+    (
+        size,
+        modified.unix_timestamp(),
+        i64::from(modified.nanosecond()),
+    )
 }
 
 /// One transcript's extracted `(timestamp_ms, tokens)` pairs, kept
@@ -2463,10 +2476,11 @@ fn claude_tokens_24h(
         let Ok(modified) = metadata.modified() else {
             continue;
         };
-        if OffsetDateTime::from(modified) < cutoff {
+        let modified = OffsetDateTime::from(modified);
+        if modified < cutoff {
             continue;
         }
-        let (size, mtime_sec, mtime_nsec) = file_identity(&metadata);
+        let (size, mtime_sec, mtime_nsec) = file_identity(metadata.len(), modified);
 
         let cached = previous.get(path).and_then(|entry| {
             let &(cached_size, cached_sec, cached_nsec, ref messages) = entry;
@@ -3329,7 +3343,7 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) fn set_lane_git_timeout(timeout: Duration) {
     TEST_LANE_GIT_TIMEOUT.with(|slot| slot.set(Some(timeout)));
 }
@@ -4049,6 +4063,7 @@ fn resolve_backlog_from(items: &[BacklogItem], now: OffsetDateTime) -> Vec<Backl
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::commands::fleet_facts::read_orchestrator_pass;
     use crate::commands::worktrees::herdr_env::HerdrEnvGuard;
 
@@ -4061,6 +4076,7 @@ mod tests {
     /// the target directory explicitly (like `HerdrEnvGuard::set`) so
     /// `.load()` resolves `state_dir` to the same path a test would
     /// otherwise have to overwrite by hand afterward.
+    #[cfg(unix)]
     struct StateDirEnvGuard {
         _herdr: HerdrEnvGuard,
         previous_state_dir: Option<std::ffi::OsString>,
@@ -4068,6 +4084,7 @@ mod tests {
         previous_config: Option<std::ffi::OsString>,
     }
 
+    #[cfg(unix)]
     impl StateDirEnvGuard {
         fn set(path: &Path) -> Self {
             let herdr = HerdrEnvGuard::unreachable();
@@ -4086,6 +4103,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl Drop for StateDirEnvGuard {
         fn drop(&mut self) {
             match self.previous_state_dir.take() {
@@ -4182,6 +4200,8 @@ mod tests {
         assert_eq!(compact_elapsed(7_200), "2h");
     }
 
+    // Unix only: the time zones come from zone files.
+    #[cfg(unix)]
     #[test]
     fn card_corner_uses_system_local_timezone() {
         const CHILD: &str = "MV_BOARD_CORNER_TEST_CHILD";
@@ -4340,6 +4360,8 @@ mod tests {
     /// most a constant, small number of calls regardless of card count.
     /// Reverting `card_corner_local_time` to spawn `date` per call fails
     /// this (it would record ~1000 calls, one or two per card).
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn card_corner_rendering_does_not_spawn_a_process_per_card() {
         const CHILD: &str = "MV_BOARD_CORNER_SPAWN_TEST_CHILD";
@@ -4498,6 +4520,8 @@ mod tests {
         );
     }
 
+    // Unix only: it runs a Unix command.
+    #[cfg(unix)]
     #[test]
     fn claude_tokens_24h_skips_jsonl_older_than_24h() {
         let dir = tempfile::tempdir().unwrap();
@@ -4608,7 +4632,7 @@ mod tests {
     #[test]
     fn seats_snapshot_counts_only_recognized_workers() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = crate::commands::canonical(dir.path()).unwrap();
         let config = mv_config::load::load_config_str(
             &format!(
                 "[accounts.seat]\nkind = \"codex\"\nshort = \"cx\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = {0:?}\npool = \"codex:test\"\n[projects.sandbox]\npath = {0:?}\n[projects.sandbox.chains]\nscout = [\"seat\"]\n",
@@ -5666,6 +5690,7 @@ mod tests {
         assert!(cwd_project_at(&config, &neighbor).is_none());
     }
 
+    #[cfg(unix)]
     fn fake_board_herdr(dir: &Path, body: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let path = dir.join("herdr-fake");
@@ -5674,6 +5699,8 @@ mod tests {
         path
     }
 
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn row33_active_filters_named_and_all_scopes_by_workspace_labels() {
         let dir = tempfile::tempdir().unwrap();
@@ -5708,6 +5735,8 @@ mod tests {
         assert_eq!(header.as_deref(), Some("fleet: all 1 project"));
     }
 
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn row7_default_board_records_settled_tasks_closes_idle_and_expires_awaiting() {
         let root = temp_project("board-reconcile");
@@ -5760,6 +5789,8 @@ esac"#,
     /// `close_settled_panes`' identity check reads
     /// `current.name != recorded_agent.unwrap_or("")`, and an empty string
     /// never matches a real agent name, so the pane is never closed.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn row7_legacy_dispatch_without_agent_leaves_pane_open() {
         let root = temp_project("board-reconcile-legacy");
@@ -5799,6 +5830,8 @@ esac"#,
         assert!(!root.join("closed").exists());
     }
 
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn row7_read_modes_and_unreachable_herdr_skip_reconcile() {
         let root = temp_project("board-no-reconcile");
@@ -5851,6 +5884,8 @@ esac"#,
         assert_eq!(std::fs::read_to_string(&log).unwrap(), history);
     }
 
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn row37_one_shot_board_stamps_both_orchestrator_pass_legs() {
         let root = temp_project("board-pass");
@@ -5876,6 +5911,7 @@ esac"#,
     /// A project holding one settled-unrecorded task and one stale
     /// AWAITING dispatch: any reconcile pass appends `event=result` for
     /// both. Returns the routing log's path and its untouched contents.
+    #[cfg(unix)]
     fn reconcilable_project(root: &Path) -> (PathBuf, String) {
         let done = "20000101-scout-aaaaaa";
         let awaiting = "20000101-scout-bbbbbb";
@@ -5892,6 +5928,7 @@ esac"#,
         (log, history)
     }
 
+    #[cfg(unix)]
     fn reconciling_source(root: &Path) -> LiveSource {
         let config = mv_config::load::load_config_str(
             &format!("[projects.demo]\npath = {:?}\n", root.to_str().unwrap()),
@@ -5910,6 +5947,8 @@ esac"#,
     /// `parse_herdr_listing` default a missing `agents` to `[]`, or keep a
     /// record without a string `pane_id`, and the routing log gains
     /// `event=result` lines here.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn a_malformed_agent_list_marks_herdr_unavailable_and_skips_reconcile() {
         for (shape, reply, reason) in [
@@ -5976,6 +6015,8 @@ esac"#,
     /// Herdr roster would otherwise have reconciled the history behind it.
     /// Revert check: drop the `probe_history_for_root` skip and the
     /// symlink target gains `event=result` lines.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn unreadable_routing_history_labels_the_board_and_skips_reconcile() {
         for shape in ["directory", "symlink"] {
@@ -6017,6 +6058,8 @@ esac"#,
     /// Card `20261221-b-75433e`: good records around a damaged line, a
     /// newer-schema record and a CRLF line all render; the header counts
     /// the damaged and newer-schema lines apart.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn damaged_and_newer_schema_lines_are_labelled_and_good_records_render() {
         let root = target_project("damaged-future-crlf");
@@ -6067,6 +6110,8 @@ esac"#,
 
     /// The other side of the test above: only an explicit empty array is
     /// an empty roster, and that one is trusted for reconciliation.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn an_explicit_empty_agent_list_is_an_empty_roster_and_reconciles() {
         let root = temp_project("board-empty-agents-array");
@@ -6091,6 +6136,8 @@ esac"#,
         assert!(root.join(".multiverse/orchestrator-pass").exists());
     }
 
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn row8_idle_done_unknown_dialogs_are_blocked_without_limit_writes() {
         let root = temp_project("board-dialogs");
@@ -6158,6 +6205,8 @@ esac"#,
         );
     }
 
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn last_cycle_parked_reaches_end_to_end_from_a_blocked_orchestrator_pane() {
         // Scout 0b79b7 finding 1: `cycling_and_parked` only marks a
@@ -6201,6 +6250,8 @@ esac"#,
 
     /// A Nexus without dispatch history must still show its open picker
     /// as parked. Without the board-only probe, idle/done stays unparked.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn last_cycle_parked_detects_an_idle_or_done_nexus_picker_without_dispatch_history() {
         let root = temp_project("board-nexus-picker");
@@ -6309,6 +6360,8 @@ esac"#,
     /// so the first attempt always sees the busy binary.
     /// Linux-only: macOS `exec` ignores an open write fd, so this would
     /// pass vacuously there.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     #[cfg(target_os = "linux")]
     fn agent_list_survives_a_transient_executable_file_busy_on_the_herdr_binary() {
@@ -6349,6 +6402,8 @@ esac"#,
         assert!(snapshot.fleet_health.last_cycle[0].parked);
     }
 
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn codex_directory_trust_prompt_is_classified_as_a_blocking_prompt() {
         // Scout 0b79b7 finding 2: `probe_task_prompt`'s codex "trust and
@@ -6407,6 +6462,8 @@ esac"#,
     /// Card `20261226-b-d974d7`: an open picker must reach BLOCKED even
     /// when Herdr reports idle/done. Removing the menu arm from
     /// `probe_task_prompt` leaves these snapshots Stalled instead.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn an_open_ask_user_question_picker_is_blocked_when_herdr_reports_idle_or_done() {
         let root = temp_project("board-open-picker");
@@ -6501,6 +6558,8 @@ esac"#,
     /// Card `20261229-b-2849eb`: a prompt Herdr calls idle also keeps an
     /// acknowledged outcome in BLOCKED. Revert: return early from
     /// `probe_task_prompt` for every recorded outcome.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn an_acknowledged_outcome_at_a_prompt_herdr_calls_idle_is_blocked() {
         let root = temp_project("board-acknowledged-prompt");
@@ -6559,6 +6618,8 @@ esac"#,
     /// Card `20261230-b-e5d490`: text a person left in an idle lane's input
     /// line is no prompt. Set `PromptBlocked` for a typed input line in
     /// `probe_task_prompt` and the lane moves to BLOCKED.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn an_idle_lane_with_a_half_typed_line_is_in_progress() {
         let root = temp_project("board-half-typed-line");
@@ -6614,6 +6675,8 @@ esac"#,
 
     /// Approval wording takes precedence over the generic menu reason.
     /// Accepting only `Some("menu")` leaves this Claude lane Stalled.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn an_approval_worded_claude_picker_is_blocked_when_herdr_reports_idle_or_done() {
         let root = temp_project("board-approval-picker");
@@ -6696,6 +6759,8 @@ esac"#,
     /// still is. Revert check: search the whole pane again in
     /// `probe_task_prompt` and the quoted pane reads as
     /// `codex_directory_trust_prompt`.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn codex_trust_prose_above_an_idle_composer_is_not_a_blocking_prompt() {
         let root = temp_project("board-trust-prose");
@@ -6752,6 +6817,8 @@ esac"#,
     /// already makes, not as stalled. Revert check: drop the
     /// `waiting_on_shell` arm of `probe_task_prompt` and the card keeps the
     /// plain "stalled, agent is live but not working" note.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn a_claude_pane_with_a_running_shell_footer_reads_as_waiting_on_shell() {
         let root = temp_project("board-waiting-on-shell");
@@ -6814,6 +6881,8 @@ esac"#,
     /// check: drop the `waiting_on_agy_task` arm of `probe_task_prompt`
     /// and the card keeps the plain "stalled, agent is live but not
     /// working" note.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn an_agy_pane_with_a_running_background_task_reads_as_waiting_on_task() {
         let root = temp_project("board-waiting-on-agy-task");
@@ -6880,6 +6949,8 @@ esac"#,
     /// directly at the top of `probe_task_prompt` instead of
     /// `events.effective_pane()`, and this fails (no `blocked_on_prompt`
     /// text — the probe returns early on a missing pane).
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn probe_task_prompt_falls_back_to_the_pane_event_when_started_never_landed() {
         let root = temp_project("board-trust-prompt-pane-event");
@@ -6926,6 +6997,8 @@ esac"#,
         );
     }
 
+    // Unix only: it sets or reads Unix modes.
+    #[cfg(unix)]
     #[test]
     fn row38_stuck_needs_two_sweeps_and_board_renders_never_write() {
         let root = temp_project("board-stuck");
@@ -7138,6 +7211,8 @@ cat "$(dirname "$0")/pane-text""#,
     /// `20261229-b-bb7267`). A lane whose directory is gone shows nothing.
     /// Revert: answer `None`, or `Uncommitted`, from `dirty_lane_detail` when
     /// the probe answers `None`.
+    // Unix only: the stand-in for git is a shell script.
+    #[cfg(unix)]
     #[test]
     fn a_done_lane_git_cannot_read_says_so_on_the_board() {
         use mv_state::worktrees::test_support;
@@ -8377,11 +8452,13 @@ scout = ["seat"]
         assert!(index("lane-setup-failed"));
     }
 
+    #[cfg(unix)]
     struct ScopedEnvVar {
         key: &'static str,
         previous: Option<std::ffi::OsString>,
     }
 
+    #[cfg(unix)]
     impl ScopedEnvVar {
         fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
             let previous = std::env::var_os(key);
@@ -8396,6 +8473,7 @@ scout = ["seat"]
         }
     }
 
+    #[cfg(unix)]
     impl Drop for ScopedEnvVar {
         fn drop(&mut self) {
             match self.previous.take() {
@@ -8408,7 +8486,9 @@ scout = ["seat"]
     /// Recursive snapshot of every directory and file under `root` (including
     /// `root` itself): relative path, raw bytes (for files), and
     /// `(mtime, mtime_nsec)` so any create, rewrite, or touch is detected.
+    #[cfg(unix)]
     fn snapshot_tree(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>, i64, i64)> {
+        use std::os::unix::fs::MetadataExt;
         fn walk(base: &Path, current: &Path, out: &mut Vec<(PathBuf, Option<Vec<u8>>, i64, i64)>) {
             let meta = std::fs::symlink_metadata(current).unwrap();
             let rel = current.strip_prefix(base).unwrap().to_path_buf();
@@ -8445,6 +8525,7 @@ scout = ["seat"]
             .unwrap();
     }
 
+    #[cfg(unix)]
     fn write_sentinel_grok_script(dir: &Path, sentinel: &Path, payload: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let script = dir.join("fake-grok");
@@ -8466,6 +8547,8 @@ scout = ["seat"]
     /// Card `20261204-b-9f89d4` (R1): in read-only mode, `claude_tokens_24h`
     /// reads an existing cache if present and never creates or updates
     /// `claude-token-scan-cache.tsv`.
+    // Unix only: it sets or reads Unix modes.
+    #[cfg(unix)]
     #[test]
     fn claude_tokens_24h_read_only_reads_existing_cache_without_writing() {
         let dir = tempfile::tempdir().unwrap();
@@ -8542,6 +8625,8 @@ scout = ["seat"]
     /// leaves the entire temp `state_dir` tree (files, bytes, mtimes) unchanged
     /// across both empty and pre-seeded state dirs, even with live Claude and
     /// Codex transcripts present.
+    // Unix only: it sets or reads Unix modes.
+    #[cfg(unix)]
     #[test]
     fn board_read_only_leaves_state_dir_tree_unchanged() {
         let root = temp_project("board-ro-tree");
@@ -8744,6 +8829,8 @@ scout = ["seat"]
     /// Card `20261204-b-a2324e` (R2): `board` (both default and `--read-only`)
     /// must never spawn `MULTIVERSE_GROK_BIN` (`grok usage --json`); it reads
     /// passively from `gauge-state.json` and Home's seat-usage file.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn board_never_spawns_grok_bin_and_uses_stored_or_file_gauge() {
         let root = temp_project("board-no-grok-spawn");
@@ -9252,6 +9339,8 @@ path = "{}"
     /// `(kind, config_dir)` per watch tick (0 reads on intermediate polls),
     /// `gauge::load` stays once per poll, and live Herdr agent state is never
     /// cached across polls.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn watch_mode_caches_tokens_24h_per_tick_without_caching_herdr_state() {
         let root = temp_project("board-watch-tokens");
@@ -9423,6 +9512,7 @@ path = "{}"
         assert_eq!(token_24h_read_count(), 0);
     }
 
+    #[cfg(unix)]
     struct FrameCacheFixture {
         _root: TempDir,
         _herdr: HerdrEnvGuard,
@@ -9434,6 +9524,7 @@ path = "{}"
         alpha_task: String,
     }
 
+    #[cfg(unix)]
     fn frame_cache_fixture(tag: &str) -> FrameCacheFixture {
         let root = temp_project(tag);
         let state_dir = root.join("state");
@@ -9481,6 +9572,7 @@ path = "{}"
         }
     }
 
+    #[cfg(unix)]
     fn poll_board(fixture: &FrameCacheFixture) -> BoardView {
         fixture
             .source
@@ -9489,6 +9581,7 @@ path = "{}"
             .1
     }
 
+    #[cfg(unix)]
     fn fleet_projects(view: &BoardView) -> &[ProjectSnapshot] {
         match view {
             BoardView::Fleet(snapshot) => snapshot.projects.as_slice(),
@@ -9497,6 +9590,7 @@ path = "{}"
         }
     }
 
+    #[cfg(unix)]
     fn fleet_health_of(view: &BoardView) -> &FleetHealth {
         match view {
             BoardView::Fleet(snapshot) => &snapshot.fleet_health,
@@ -9506,6 +9600,8 @@ path = "{}"
     }
 
     /// (i) First poll: 1 load per project.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn frame_cache_first_poll_loads_each_project_log_once() {
         let fixture = frame_cache_fixture("frame-cache-i");
@@ -9516,6 +9612,8 @@ path = "{}"
     }
 
     /// (ii) An unchanged second poll: 0 loads.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn frame_cache_unchanged_poll_loads_nothing() {
         let fixture = frame_cache_fixture("frame-cache-ii");
@@ -9527,6 +9625,8 @@ path = "{}"
 
     /// (iii) After a `ProjectLog::append` adds a dispatch to one project:
     /// that project loads 1, the others 0, and the new task shows.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn frame_cache_append_reloads_only_the_changed_project_and_shows_the_task() {
         let fixture = frame_cache_fixture("frame-cache-iii");
@@ -9552,6 +9652,8 @@ path = "{}"
 
     /// (iv) Writing a status file with no log change: the task card changes
     /// on the next poll.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn frame_cache_status_file_change_without_log_write_updates_the_card() {
         let fixture = frame_cache_fixture("frame-cache-iv");
@@ -9592,6 +9694,8 @@ path = "{}"
     }
 
     /// (v) Advancing the injected clock past the tick: every entry reloads.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn frame_cache_advancing_the_clock_past_the_tick_reloads_every_entry() {
         let fixture = frame_cache_fixture("frame-cache-v");
@@ -9603,6 +9707,8 @@ path = "{}"
     }
 
     /// (vi) An open ask with a damaged close record still shows as owed.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn frame_cache_damaged_close_leaves_the_ask_owed() {
         let fixture = frame_cache_fixture("frame-cache-vi");
@@ -9640,6 +9746,7 @@ path = "{}"
         );
     }
 
+    #[cfg(unix)]
     fn board_header(fixture: &FrameCacheFixture) -> String {
         fixture
             .source
@@ -9652,6 +9759,8 @@ path = "{}"
     /// Card `20261218-b-79595e`: damaged routing lines and a pending sweep
     /// retry marker each get one header line per project; a healthy fleet
     /// gets none.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn header_labels_damaged_lines_and_a_pending_retry_only_when_present() {
         let fixture = frame_cache_fixture("degraded-header");
@@ -9760,6 +9869,8 @@ path = "{}"
     /// against its own pane, the rendered output stays bounded by the column
     /// card limit, and the whole frame finishes inside a generous hang guard
     /// (per-task scans of the agent listing made this O(tasks × agents)).
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn large_fleet_snapshot_resolves_every_task_and_renders_bounded_output() {
         let root = temp_project("board-large-fleet");
@@ -9844,10 +9955,12 @@ esac"#,
     /// Card `20261221-b-35c372`: one project with one seat, whose state dir
     /// holds `gauge` as `gauge-state.json` when `Some`. Returns one frame's
     /// header, how many gauge reads that poll made, and the store path.
+    #[cfg(unix)]
     fn gauge_frame_header(tag: &str, gauge: Option<&[u8]>) -> (String, u32, PathBuf) {
         store_frame_header(tag, "gauge-state.json", gauge, false)
     }
 
+    #[cfg(unix)]
     fn store_frame_header(
         tag: &str,
         filename: &str,
@@ -9900,6 +10013,8 @@ esac"#,
         (header.unwrap_or_default(), gauge_load_count(), store)
     }
 
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn board_frame_names_damaged_and_directory_admission_stores_in_header() {
         for filename in ["breaker-state.json", "seat-state.json"] {
@@ -9929,6 +10044,8 @@ esac"#,
     /// sanitized `degraded:` header line naming the file, from the poll's
     /// single gauge read; a missing store adds none. Revert check: read
     /// through `gauge::load` in `load_gauges` again and the line is gone.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn damaged_gauge_store_is_one_header_line_from_one_read_per_poll() {
         let (healthy, reads, _) = gauge_frame_header("gauge-missing", None);
@@ -9965,6 +10082,8 @@ esac"#,
     /// reads the child's real stderr. Revert check: put
     /// `breaker::pool_status` back in `account_snapshot_with` and the
     /// child's stderr carries the gauge warning.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn board_frame_over_a_damaged_gauge_store_writes_nothing_to_stderr() {
         const CHILD: &str = "MV_CLI_BOARD_STDERR_CHILD";
@@ -9996,6 +10115,8 @@ esac"#,
         assert!(stderr.is_empty(), "board wrote to stderr:\n{stderr}");
     }
 
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn board_frame_over_damaged_admission_stores_writes_nothing_to_stderr() {
         const CHILD: &str = "MV_CLI_BOARD_ADMISSION_STDERR_CHILD";
@@ -10040,13 +10161,15 @@ esac"#,
     /// Capacity reads cover the whole fleet even in a one-project view.
     /// Neither the worker reader nor the account-cap reader may print a
     /// history error over the watch screen or turn it into a zero count.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn board_frame_over_unavailable_capacity_history_writes_nothing_to_stderr() {
         const CHILD: &str = "MV_CLI_BOARD_CAPACITY_STDERR_CHILD";
         if std::env::var_os(CHILD).is_some() {
             for shape in ["missing", "directory"] {
                 let dir = tempfile::tempdir().unwrap();
-                let root = dir.path().canonicalize().unwrap();
+                let root = crate::commands::canonical(dir.path()).unwrap();
                 let demo = root.join("demo");
                 // Exercise header sanitization as well as path reporting.
                 let gone = root.join("gone\npath");

@@ -1,5 +1,8 @@
 //! Unreadable per-seat counts must not block dispatch or imply a full seat.
 
+// Unix only: its fake programs are shell scripts.
+#![cfg(unix)]
+
 #[allow(dead_code)]
 mod support;
 

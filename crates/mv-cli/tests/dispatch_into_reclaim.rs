@@ -1,5 +1,8 @@
 //! `dispatch --into` reclaims only the lane's own settled, idle pane.
 
+// Unix only: its tests start agents, which is not supported on Windows yet.
+#![cfg(unix)]
+
 #[allow(dead_code)]
 mod support;
 

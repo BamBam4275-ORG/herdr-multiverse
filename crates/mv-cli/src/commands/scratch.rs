@@ -176,10 +176,11 @@ mod tests {
     struct TempDir(std::path::PathBuf);
     impl TempDir {
         fn new(tag: &str) -> Self {
-            let dir = std::env::temp_dir()
+            let dir = crate::commands::canonical(std::env::temp_dir())
+                .unwrap()
                 .join(format!("mv-cli-scratch-test-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
+            mv_core::test_support::private_dir_all(&dir).unwrap();
             Self(dir)
         }
     }
@@ -240,14 +241,18 @@ mod tests {
                     .windows(2)
                     .any(|args| args == ["--env", "MULTIVERSE_NEXUS_TOKEN="]));
                 if let Some(root) = &self.probe_root {
-                    use std::os::unix::fs::PermissionsExt;
                     let store = ScratchStore::new(root).unwrap();
                     let path = store.record_path(TASK).unwrap();
                     assert!(path.is_file(), "record must exist before pane split");
-                    assert_eq!(
-                        std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
-                        0o600
-                    );
+                    assert!(mv_core::test_support::is_private(&path));
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        assert_eq!(
+                            std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                            0o600
+                        );
+                    }
                     assert_eq!(store.load(TASK).unwrap().unwrap().pane, "");
                     let log_root = root.clone();
                     let scratch_lock = scratch_lock_path(root);

@@ -9,6 +9,9 @@
 //!
 //! Run with `cargo test -p mv-cli --test timer_dry_run --locked`.
 
+// Unix only: the timer files belong to launchd and systemd.
+#![cfg(unix)]
+
 #[allow(dead_code)]
 mod support;
 

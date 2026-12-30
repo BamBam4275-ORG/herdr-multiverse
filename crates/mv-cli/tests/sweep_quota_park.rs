@@ -49,6 +49,7 @@ fn enable_claude_nexus_and_hub(sandbox: &Sandbox) -> PathBuf {
 }
 
 /// `enable_claude_nexus_and_hub` plus both Nexus panes started.
+#[cfg(unix)]
 fn started_fleet(sandbox: &Sandbox) -> PathBuf {
     let hub_home = enable_claude_nexus_and_hub(sandbox);
     assert_code(&sandbox.cli(&["start", "sandbox"]), 0);
@@ -73,6 +74,7 @@ fn cli_logged(sandbox: &Sandbox, args: &[&str]) -> Output {
 }
 
 /// The text of every `agent prompt` the last [`cli_logged`] call sent.
+#[cfg(unix)]
 fn prompts(sandbox: &Sandbox) -> Vec<String> {
     let Ok(log) = fs::read_to_string(calls_path(sandbox)) else {
         return Vec::new();
@@ -112,6 +114,7 @@ fn outbox(sandbox: &Sandbox) -> Vec<Value> {
         .collect()
 }
 
+#[cfg(unix)]
 fn gauge_store(sandbox: &Sandbox) -> PathBuf {
     sandbox.root.join("runtime/gauge-state.json")
 }
@@ -164,6 +167,7 @@ fn workspace_open(sandbox: &Sandbox, label: &str) -> bool {
 
 /// Backdate `path`'s mtime by `age` (the pending clock is the sidecar's own
 /// mtime).
+#[cfg(unix)]
 fn backdate(path: &Path, age: std::time::Duration) {
     let file = fs::File::options().write(true).open(path).unwrap();
     file.set_modified(std::time::SystemTime::now() - age)
@@ -177,6 +181,8 @@ fn backdate(path: &Path, age: std::time::Duration) {
 // gauge store.
 // ---------------------------------------------------------------------
 
+// Unix only: starts an agent, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn a_91_percent_weekly_sidecar_parks_every_project_on_the_pool() {
     let sandbox = Sandbox::new();
@@ -253,6 +259,8 @@ fn a_91_percent_weekly_sidecar_parks_every_project_on_the_pool() {
     sandbox.cli(&["stop", "--all"]);
 }
 
+// Unix only: starts an agent, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn a_50_percent_weekly_sidecar_parks_nothing() {
     let sandbox = Sandbox::new();
@@ -276,6 +284,8 @@ fn a_50_percent_weekly_sidecar_parks_nothing() {
     sandbox.cli(&["stop", "--all"]);
 }
 
+// Unix only: starts an agent, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn a_stale_weekly_gauge_parks_nothing() {
     let sandbox = Sandbox::new();
@@ -299,6 +309,8 @@ fn a_stale_weekly_gauge_parks_nothing() {
     sandbox.cli(&["stop", "--all"]);
 }
 
+// Unix only: starts an agent, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn a_session_only_95_percent_notifies_but_parks_nothing() {
     let sandbox = Sandbox::new();
@@ -322,6 +334,8 @@ fn a_session_only_95_percent_notifies_but_parks_nothing() {
     sandbox.cli(&["stop", "--all"]);
 }
 
+// Unix only: starts an agent, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn dry_run_prints_the_park_plan_and_writes_nothing() {
     let sandbox = Sandbox::new();
@@ -351,6 +365,8 @@ fn dry_run_prints_the_park_plan_and_writes_nothing() {
     sandbox.cli(&["stop", "--all"]);
 }
 
+// Unix only: starts an agent, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn a_quota_wrapped_project_with_idle_agents_closes_on_the_next_tick() {
     let sandbox = Sandbox::new();
@@ -377,6 +393,8 @@ fn a_quota_wrapped_project_with_idle_agents_closes_on_the_next_tick() {
     );
 }
 
+// Unix only: starts an agent, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn a_project_pending_past_the_timeout_gets_a_stub_passdown_and_quota_wrapped() {
     let sandbox = Sandbox::new();
@@ -421,6 +439,8 @@ fn a_project_pending_past_the_timeout_gets_a_stub_passdown_and_quota_wrapped() {
     assert!(!workspace_open(&sandbox, "sandbox"), "{text}");
 }
 
+// Unix only: starts an agent, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn a_pending_project_inside_the_timeout_is_left_pending_without_a_stub() {
     let sandbox = Sandbox::new();
@@ -452,6 +472,8 @@ fn a_pending_project_inside_the_timeout_is_left_pending_without_a_stub() {
     sandbox.cli(&["stop", "--all"]);
 }
 
+// Unix only: starts an agent, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn a_halted_fleet_parks_nothing() {
     let sandbox = Sandbox::new();
@@ -477,6 +499,8 @@ fn a_halted_fleet_parks_nothing() {
     sandbox.cli(&["stop", "--all"]);
 }
 
+// Unix only: starts an agent, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn read_only_parks_nothing() {
     let sandbox = Sandbox::new();
@@ -625,6 +649,8 @@ fn launch_scripts(sandbox: &Sandbox) -> Vec<String> {
         .collect()
 }
 
+// Unix only: starts an agent, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn a_healthy_backup_seat_resumes_the_park_immediately_and_is_judged_by_its_own_pool() {
     let sandbox = Sandbox::new();
@@ -769,6 +795,8 @@ fn a_backup_at_the_threshold_with_a_future_reset_waits_and_notifies_once() {
     );
 }
 
+// Unix only: starts an agent, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn a_passed_reset_with_no_backup_resumes_on_the_same_seat() {
     let sandbox = Sandbox::new();
@@ -803,6 +831,7 @@ fn a_passed_reset_with_no_backup_resumes_on_the_same_seat() {
 
 /// A project resumed on its own seat whose Nexus wrote `up`, with the park
 /// record's `resets_at`/`resumed_at` as given.
+#[cfg(unix)]
 fn resumed_on_own_seat(
     sandbox: &Sandbox,
     resets_at: Option<OffsetDateTime>,
@@ -822,6 +851,8 @@ fn resumed_on_own_seat(
     fs::write(sidecar(&sandbox.project), "up").unwrap();
 }
 
+// Unix only: starts an agent, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn a_resumed_project_with_a_still_high_pre_reset_reading_is_not_parked_again() {
     let sandbox = Sandbox::new();
@@ -876,6 +907,8 @@ fn a_resumed_project_with_a_still_high_pre_reset_reading_is_not_parked_again() {
     sandbox.cli(&["stop", "--all"]);
 }
 
+// Unix only: starts an agent, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn a_resume_with_no_reset_clock_holds_off_a_re_park_for_sixty_minutes() {
     let sandbox = Sandbox::new();
@@ -947,6 +980,8 @@ fn dry_run_prints_the_resume_plan_and_writes_nothing() {
     assert!(outbox(&sandbox).is_empty());
 }
 
+// Unix only: starts an agent, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn plain_start_still_launches_on_the_interactive_seat_with_a_backup_configured() {
     let sandbox = Sandbox::new();

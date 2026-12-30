@@ -10,6 +10,7 @@
 #[allow(dead_code)]
 mod support;
 
+#[cfg(unix)]
 use std::fs;
 
 use mv_engine::nexus_seed;
@@ -49,6 +50,8 @@ fn check_names_an_owed_repoint_with_and_without_verbose() {
 
 /// Fails when `run` stops counting a closed project or a failed one, or
 /// prints the line of a run without `--reseed`.
+// Unix only: starts an agent, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn the_closing_line_of_a_reseed_counts_closed_and_failed_projects() {
     let sandbox = Sandbox::new();

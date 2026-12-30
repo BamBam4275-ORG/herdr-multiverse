@@ -417,6 +417,8 @@ fn cancel_of_a_healthy_ticket_succeeds_while_a_corrupt_sibling_exists() {
 /// (exit 1, naming the file, never dropping the ticket), while `status`
 /// renders the same queue as unreadable and still exits 0. Revert: skip a
 /// bad ticket, follow a symlinked one, or let `status` fail on it.
+// Unix only: one damaged ticket is a symlink to a file.
+#[cfg(unix)]
 #[test]
 fn a_damaged_ticket_fails_queue_closed_while_status_degrades() {
     let sandbox = Sandbox::new();

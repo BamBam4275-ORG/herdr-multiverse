@@ -146,6 +146,10 @@ fn ignored_line(paths: &[String]) -> Option<String> {
 /// The plan's last line: nothing went, and the command that does what the
 /// plan lists, with the same options.
 fn confirm_line(args: &ArgMatches) -> String {
+    if cfg!(windows) {
+        return "nothing was removed; worktrees --prune --yes is not supported on Windows yet"
+            .to_string();
+    }
     let quote = super::timer::shell_quote;
     let path = args.get_one::<String>("path").expect("required");
     let mut command = format!("multiverse worktrees {} --prune", quote(path));
@@ -427,7 +431,31 @@ fn leftover_args(pid: u32) -> Option<String> {
     #[cfg(test)]
     return LEFTOVER_ARGS.with(|args| args.borrow().get(&pid).cloned());
     #[cfg(not(test))]
-    mv_engine::dockerreport::process_parent(pid).map(|parent| parent.args)
+    host_parent(pid).map(|parent| parent.args)
+}
+
+/// [`mv_engine::dockerreport::process_parent`], where a parent that cannot be
+/// determined is none: no holder is ever taken for benign without one.
+#[cfg(unix)]
+fn host_parent(pid: u32) -> Option<mv_engine::dockerreport::ProcessParent> {
+    mv_engine::dockerreport::process_parent(pid)
+}
+
+#[cfg(windows)]
+fn host_parent(pid: u32) -> Option<mv_engine::dockerreport::ProcessParent> {
+    mv_engine::dockerreport::process_parent(pid).ok().flatten()
+}
+
+/// This process's own ancestors ([`mv_engine::dockerreport::own_ancestor_pids`]),
+/// or why they cannot be told. Without them nothing is called a leftover.
+#[cfg(unix)]
+pub(crate) fn own_ancestors() -> std::io::Result<Vec<u32>> {
+    Ok(mv_engine::dockerreport::own_ancestor_pids())
+}
+
+#[cfg(windows)]
+pub(crate) fn own_ancestors() -> std::io::Result<Vec<u32>> {
+    mv_engine::dockerreport::own_ancestor_pids()
 }
 
 /// The executable name of a snapshot `command`: its first word, path
@@ -498,7 +526,7 @@ pub(crate) trait MergeLeftovers {
     fn pane_gone(&mut self) -> bool;
     /// This process's own ancestors, never benign
     /// ([`mv_engine::dockerreport::own_ancestor_pids`]).
-    fn ancestors(&mut self) -> Vec<u32>;
+    fn ancestors(&mut self) -> std::io::Result<Vec<u32>>;
 }
 
 /// The real host: `lsof`/`ps` snapshots and the same pane check `--prune`
@@ -541,11 +569,11 @@ impl MergeLeftovers for HostMergeLeftovers<'_> {
     }
 
     fn parent(&mut self, pid: u32) -> Option<mv_engine::dockerreport::ProcessParent> {
-        mv_engine::dockerreport::process_parent(pid)
+        host_parent(pid)
     }
 
-    fn ancestors(&mut self) -> Vec<u32> {
-        mv_engine::dockerreport::own_ancestor_pids()
+    fn ancestors(&mut self) -> std::io::Result<Vec<u32>> {
+        own_ancestors()
     }
 
     fn pane_gone(&mut self) -> bool {
@@ -626,8 +654,9 @@ fn holders_refusal(_project: &Path, holders: &[String], suffix: &str) -> MergeEr
 /// refuses naming every holder's pid, command, cwd and class. Never
 /// signals anything: the operator ends leftovers by hand and retries.
 ///
-/// A failed snapshot, or one that no longer sees any holder, returns the
-/// original refusal (which already names what `mv_state` saw).
+/// A failed snapshot, one that no longer sees any holder, or a system that
+/// cannot tell this process's own ancestors returns the original refusal
+/// (which already names what `mv_state` saw).
 fn merge_through_leftovers<T>(
     project: &Path,
     leftovers: &mut impl MergeLeftovers,
@@ -649,7 +678,9 @@ fn merge_through_leftovers<T>(
     if holders.is_empty() {
         return (Vec::new(), first);
     }
-    let ancestors = leftovers.ancestors();
+    let Ok(ancestors) = leftovers.ancestors() else {
+        return (Vec::new(), first);
+    };
     let mut classified = Vec::new();
     for holder in holders {
         let parent = leftovers.parent(holder.pid);
@@ -696,6 +727,18 @@ pub fn run(args: &ArgMatches) -> Result<(), Failure> {
     inspect(&worktrees, path)
 }
 
+/// Whether a process still uses a lane cannot be told on Windows, and a lane is
+/// removed only when that is known. So `mode` stops there before it changes
+/// anything.
+fn refuse_removal_on_windows(mode: &str) -> Result<(), Failure> {
+    if cfg!(windows) {
+        return Err(Failure::Operation(format!(
+            "worktrees {mode} is not supported on Windows yet"
+        )));
+    }
+    Ok(())
+}
+
 fn prune(worktrees: &Worktrees, args: &ArgMatches) -> Result<(), Failure> {
     let regenerable = mv_config::roster::lane_setup_regenerable(worktrees.project())
         .map_err(|error| Failure::Config(error.to_string()))?;
@@ -703,6 +746,9 @@ fn prune(worktrees: &Worktrees, args: &ArgMatches) -> Result<(), Failure> {
     // Card `20261230-b-048b2d`: nothing goes before `--yes`, whatever else is
     // given, and `--dry-run` wins over it.
     let dry_run = args.get_flag("dry-run") || !args.get_flag("yes");
+    if !dry_run {
+        refuse_removal_on_windows("--prune --yes")?;
+    }
     let only: Option<Vec<String>> = args
         .get_many::<String>("lane")
         .map(|names| names.cloned().collect());
@@ -765,7 +811,7 @@ fn prune(worktrees: &Worktrees, args: &ArgMatches) -> Result<(), Failure> {
     // only once some lane actually needs it.
     let mut reap_notes: HashMap<String, Vec<String>> = HashMap::new();
     if !force {
-        let ancestors = mv_engine::dockerreport::own_ancestor_pids();
+        let ancestors = own_ancestors();
         let mut snapshot: Option<Option<Vec<mv_engine::dockerreport::ProcessCwd>>> = None;
         for outcome in &outcomes {
             let PruneOutcome::Kept {
@@ -784,14 +830,20 @@ fn prune(worktrees: &Worktrees, args: &ArgMatches) -> Result<(), Failure> {
             let Some(lane_path) = lane_paths.get(task) else {
                 continue;
             };
-            let processes = snapshot.get_or_insert_with(lane_process_table).as_deref();
+            // Without its own ancestors this run cannot tell what is protected,
+            // so the processes count as unknown.
+            let processes = match &ancestors {
+                Ok(_) => snapshot.get_or_insert_with(lane_process_table).as_deref(),
+                Err(_) => None,
+            };
             if processes.is_none() && !live_cwd {
                 // Only a lane already refused for a live cwd warns that the
                 // probe failed; a dead lane kept for another reason stays
                 // as quiet as it always was.
                 continue;
             }
-            let notes = reap_lane_notes(lane_path, processes, *lane_dead, &ancestors);
+            let ancestors = ancestors.as_deref().unwrap_or_default();
+            let notes = reap_lane_notes(lane_path, processes, *lane_dead, ancestors);
             if notes.is_empty() {
                 continue;
             }
@@ -1237,6 +1289,7 @@ fn print_quarantine_outcomes(
 /// 3) — and prints the branch that actually landed, which for an adopted
 /// (`dispatch --into`) task id is the adopted lane's own.
 fn merge(worktrees: &Worktrees, args: &ArgMatches, task: &str) -> Result<(), Failure> {
+    refuse_removal_on_windows("--merge")?;
     let (config_path, _source) =
         resolve_config_path(args.get_one::<String>("config").map(String::as_str))?;
     let config = mv_config::load::load_config(&config_path)
@@ -1281,7 +1334,7 @@ fn merge(worktrees: &Worktrees, args: &ArgMatches, task: &str) -> Result<(), Fai
 /// tests that only declare `[secrets_scan]`, a hub path that has not been
 /// registered).
 fn merge_mode_for(config: &Config, project: &Path) -> ProjectMerge {
-    let canonical = std::fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
+    let canonical = crate::commands::canonical(project).unwrap_or_else(|_| project.to_path_buf());
     match super::project_for_path(config, &canonical) {
         Some((name, _)) => config.placement(name).merge,
         None => ProjectMerge::NoFf,
@@ -1451,7 +1504,7 @@ pub(crate) mod herdr_env {
 /// Spawned with `process_group(0)` so Drop uses
 /// [`mv_core::proc::kill_own_group`] — including a shell that has a
 /// `sleep` grandchild in the same group.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) mod lane_child {
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::path::Path;
@@ -1530,11 +1583,16 @@ pub(crate) mod lane_child {
 #[cfg(test)]
 mod tests {
     use super::herdr_env::HerdrEnvGuard;
+    #[cfg(unix)]
     use super::lane_child::LaneChild;
     use super::*;
+    #[cfg(unix)]
     use mv_state::worktrees::{CwdProbeOverride, Lane, LaneObserver};
+    #[cfg(unix)]
     use std::cell::RefCell;
+    #[cfg(unix)]
     use std::process::Command;
+    #[cfg(unix)]
     use std::rc::Rc;
 
     /// Nanoseconds alone are not enough: this crate's test binary runs
@@ -1547,6 +1605,7 @@ mod tests {
     /// timestamp — the same pairing `mv_state::worktrees`'s private
     /// `nonce()` already uses — makes every call unique regardless of
     /// clock resolution.
+    #[cfg(unix)]
     fn unique_suffix() -> String {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let nanos = std::time::SystemTime::now()
@@ -1563,6 +1622,7 @@ mod tests {
     /// agent occupying `pane` at `agent_status`. The literal values are
     /// test-controlled, never interpolated from untrusted input, so
     /// building the JSON by hand (rather than via `serde_json`) is safe.
+    #[cfg(unix)]
     fn fake_herdr_agent_list(pane: &str, agent_status: &str) -> TempFile {
         let mut path = std::env::temp_dir();
         path.push(format!(
@@ -1589,18 +1649,22 @@ mod tests {
     /// trailing `remove_file` call). `Deref`s to `Path` so every existing
     /// call site keeps reading `&script`/`script.to_string_lossy()`
     /// unchanged.
+    #[cfg(unix)]
     struct TempFile(std::path::PathBuf);
+    #[cfg(unix)]
     impl std::ops::Deref for TempFile {
         type Target = std::path::Path;
         fn deref(&self) -> &std::path::Path {
             &self.0
         }
     }
+    #[cfg(unix)]
     impl AsRef<std::path::Path> for TempFile {
         fn as_ref(&self) -> &std::path::Path {
             &self.0
         }
     }
+    #[cfg(unix)]
     impl Drop for TempFile {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
@@ -1613,18 +1677,22 @@ mod tests {
     /// their own trailing `remove_dir_all` call). `Deref`s to `Path` so
     /// every existing call site keeps reading `&project`/
     /// `project.join(...)` unchanged.
+    #[cfg(unix)]
     struct TempDir(std::path::PathBuf);
+    #[cfg(unix)]
     impl std::ops::Deref for TempDir {
         type Target = std::path::Path;
         fn deref(&self) -> &std::path::Path {
             &self.0
         }
     }
+    #[cfg(unix)]
     impl AsRef<std::path::Path> for TempDir {
         fn as_ref(&self) -> &std::path::Path {
             &self.0
         }
     }
+    #[cfg(unix)]
     impl Drop for TempDir {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
@@ -1685,6 +1753,8 @@ mod tests {
 
     /// The command a plan ends with is the plan's own plus `--yes`. Fails when
     /// an option is dropped, or a path the shell would split is not quoted.
+    // Unix only: Windows refuses `--merge` and `--prune --yes`.
+    #[cfg(unix)]
     #[test]
     fn confirm_line_repeats_the_options_of_the_plan() {
         for (argv, expected) in [
@@ -1718,6 +1788,45 @@ mod tests {
                 format!("nothing was removed; to do it: {expected}")
             );
         }
+    }
+
+    /// Fails if Windows, where no process can be seen to use a lane, removes
+    /// one, or if a plan there names a command that is refused.
+    #[cfg(windows)]
+    #[test]
+    fn windows_refuses_to_remove_a_lane() {
+        let project = mv_core::test_support::private_tempdir();
+        let status = mv_state::worktrees::test_support::git()
+            .current_dir(project.path())
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let path = project.path().to_str().unwrap();
+        let matches = |words: &[&str]| {
+            crate::args::command()
+                .try_get_matches_from(["multiverse", "worktrees", path].iter().chain(words))
+                .unwrap()
+                .subcommand_matches("worktrees")
+                .unwrap()
+                .clone()
+        };
+        for (words, mode) in [
+            (&["--merge", "20261230-builder-aaaaaa"][..], "--merge"),
+            (&["--prune", "--yes"][..], "--prune --yes"),
+        ] {
+            let error = run(&matches(words)).unwrap_err();
+            assert_eq!(error.code(), 1);
+            assert_eq!(
+                error.to_string(),
+                format!("worktrees {mode} is not supported on Windows yet")
+            );
+        }
+        assert_eq!(
+            confirm_line(&matches(&["--prune"])),
+            "nothing was removed; worktrees --prune --yes is not supported on Windows yet"
+        );
+        assert!(own_ancestors().is_err());
     }
 
     /// Card `20261122-b-a5e62d`: on 0.1.16 `--prune --yes` printed a line
@@ -1864,6 +1973,8 @@ mod tests {
     /// skips a task-dir venv rather than refusing the lane on its python
     /// symlink. The printed `skipped (regenerable)` line is pinned on
     /// [`rescue_item_lines`].
+    // Unix only: a link to a file needs a special right on Windows.
+    #[cfg(unix)]
     #[test]
     fn cli_rescue_skips_a_task_dir_venv_and_copies_artifacts() {
         let _cwd = CwdProbeOverride::none();
@@ -1947,6 +2058,7 @@ mod tests {
 
     /// A throwaway `#!/bin/sh` scanner script — these `--merge` CLI tests
     /// never touch the network or a real installed gitleaks/trufflehog.
+    #[cfg(unix)]
     fn fake_scanner(body: &str) -> TempFile {
         let path = std::env::temp_dir().join(format!(
             "mv-cli-fake-scanner-{}-{}",
@@ -1962,6 +2074,7 @@ mod tests {
 
     /// A `--merge`-ready lane: created, recorded `done` with a non-empty
     /// `result.md`, and one committed change for the scanner to look at.
+    #[cfg(unix)]
     fn done_lane(worktrees: &Worktrees, task: &str) -> Lane {
         let lane = worktrees.create(task, "HEAD").unwrap();
         let task_dir = lane.path.join(".multiverse/tasks").join(task);
@@ -1983,6 +2096,8 @@ mod tests {
     /// Proof item: `--merge` refuses on a planted-secret finding (exit
     /// code 1), names the evidence file in its own error, and leaves
     /// `HEAD` exactly where it was.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn cli_merge_refuses_on_a_gitleaks_finding_and_leaves_main_unchanged() {
         let _cwd = CwdProbeOverride::none();
@@ -2045,6 +2160,8 @@ mod tests {
 
     /// Proof item: a clean, done lane merges and `--merge` prints the
     /// merge sha, matching what `HEAD` now points at.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn cli_merge_merges_a_clean_lane_and_prints_the_merge_sha() {
         let _cwd = CwdProbeOverride::none();
@@ -2104,6 +2221,7 @@ mod tests {
 
     /// Runs `worktrees <repo> --merge <task>` through the real CLI entry
     /// point against a config whose gitleaks is the fake `scanner`.
+    #[cfg(unix)]
     fn cli_merge(repo: &TempRepo, task: &str, scanner: &Path) -> Result<(), Failure> {
         let config_path = repo.0.join("config.toml");
         std::fs::write(
@@ -2126,6 +2244,7 @@ mod tests {
         run(sub)
     }
 
+    #[cfg(unix)]
     fn head_message(repo: &TempRepo) -> String {
         String::from_utf8(
             mv_state::worktrees::test_support::git()
@@ -2140,6 +2259,7 @@ mod tests {
         .to_string()
     }
 
+    #[cfg(unix)]
     fn git_stdout(repo: &TempRepo, args: &[&str]) -> String {
         String::from_utf8(
             mv_state::worktrees::test_support::git()
@@ -2154,6 +2274,7 @@ mod tests {
         .to_string()
     }
 
+    #[cfg(unix)]
     fn cli_merge_with_project(
         repo: &TempRepo,
         task: &str,
@@ -2187,6 +2308,8 @@ mod tests {
 
     /// `--merge` never sets `user.name`/`user.email`; a repo-local
     /// `user.email=ci@example.invalid` is what the merge commit records.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn cli_merge_uses_the_repos_own_identity() {
         let _cwd = CwdProbeOverride::none();
@@ -2215,6 +2338,8 @@ mod tests {
 
     /// `merge = "ff"` fast-forwards a descendant lane: HEAD == lane tip,
     /// no merge commit, and `refs/multiverse/merged/<task>` records the tip.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn cli_merge_ff_fast_forwards_a_descendant_lane() {
         let _cwd = CwdProbeOverride::none();
@@ -2243,6 +2368,8 @@ mod tests {
 
     /// `merge = "ff"` falls back to no-ff with the neutral subject when
     /// HEAD has moved on.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn cli_merge_ff_falls_back_to_no_ff_when_head_has_moved_on() {
         let _cwd = CwdProbeOverride::none();
@@ -2277,6 +2404,8 @@ mod tests {
     /// `dispatch --into` round whose own id has no worktree directory —
     /// resolves to the lane it adopted and lands that lane's branch, even
     /// though round 1's own status file still reads `blocked`.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn cli_merge_of_an_adopted_task_id_lands_the_adopted_lanes_branch() {
         let _cwd = CwdProbeOverride::none();
@@ -2311,6 +2440,8 @@ mod tests {
     /// corrected with `tasks --supersede <owner> --supersedes 2 --status
     /// done` merges through the CLI with no status file or `result.md`
     /// written by hand.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn cli_merge_honors_a_supersede_of_an_abandoned_lane() {
         let _cwd = CwdProbeOverride::none();
@@ -2356,6 +2487,8 @@ mod tests {
     /// Card 20261122-b-40cb46: `--merge` reads the project's own
     /// `.multiverse/roster.toml` `[lane_setup] regenerable` list, so a
     /// declared gitignored `lane_setup` output no longer refuses the merge.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn cli_merge_honors_the_projects_declared_regenerable_paths() {
         let _cwd = CwdProbeOverride::none();
@@ -2395,6 +2528,8 @@ mod tests {
     /// Card `20261122-b-4961e4`: `--merge` treats a gitignored
     /// `*.egg-info/` directory as regenerable (built-in list from
     /// `44d217a`) instead of refusing it as an unrescued ignored file.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn cli_merge_does_not_refuse_an_ignored_egg_info_directory() {
         let _cwd = CwdProbeOverride::none();
@@ -2424,6 +2559,8 @@ mod tests {
 
     /// Proof item: a missing required scanner exits 3 (needs config) with
     /// an install hint, and merges nothing.
+    // Unix only: Windows refuses `--merge` and `--prune --yes`.
+    #[cfg(unix)]
     #[test]
     fn cli_merge_exits_needs_config_when_gitleaks_is_missing_and_required() {
         let _cwd = CwdProbeOverride::none();
@@ -2461,6 +2598,8 @@ mod tests {
     /// default) and `trufflehog` is explicitly configured, a missing binary
     /// refuses the merge with exit 3 (`NEEDS_CONFIG`) and an install hint,
     /// leaving `HEAD` untouched.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn cli_merge_exits_needs_config_when_configured_trufflehog_is_missing_and_required() {
         let _cwd = CwdProbeOverride::none();
@@ -2526,6 +2665,8 @@ mod tests {
     /// independent of `--merge`'s own code), naming the stuck state and
     /// exiting 1 like any other refusal — and leaves that state, and
     /// `HEAD`, exactly as it found them.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn cli_merge_refuses_when_trunk_is_mid_merge_and_leaves_it_unchanged() {
         let repo = TempRepo::new();
@@ -2588,6 +2729,7 @@ mod tests {
     /// Makes `rows` the process table `--prune`'s reap pass and
     /// `--merge`'s leftover check see on this test's thread (card
     /// `20261123-b-57db68`) — the real host-wide probe never runs here.
+    #[cfg(unix)]
     fn inject_lane_processes(rows: Vec<mv_engine::dockerreport::ProcessCwd>) {
         super::LANE_PROCESS_TABLE.with(|table| *table.borrow_mut() = rows);
     }
@@ -2597,6 +2739,7 @@ mod tests {
     /// guard lives (card `20261124-b-a1b918`) — the host `lsof`/`ps` probe
     /// never runs here. Once something signals `child` it is no longer
     /// named, as the host probe stops listing a process that has exited.
+    #[cfg(unix)]
     fn hold_lane_cwd(child: &Rc<RefCell<LaneChild>>, cwd: &Path) -> CwdProbeOverride {
         let (child, cwd) = (Rc::clone(child), cwd.to_path_buf());
         CwdProbeOverride::holders(move || {
@@ -2609,6 +2752,8 @@ mod tests {
         })
     }
 
+    // Unix only: it starts a process in a lane and looks at it.
+    #[cfg(unix)]
     #[test]
     fn reap_lane_notes_names_the_pid_command_and_cwd_and_signals_nothing() {
         let dir = tempfile::tempdir().unwrap();
@@ -2631,6 +2776,8 @@ mod tests {
 
     /// Card `20261124-b-445c35`: plain SSH and unreadable SSH arguments
     /// stay named as sessions in both dead and live lanes.
+    // Unix only: it starts a process in a lane and looks at it.
+    #[cfg(unix)]
     #[test]
     fn reap_lane_notes_never_reaps_an_ssh_session_and_names_its_command() {
         let dir = tempfile::tempdir().unwrap();
@@ -2661,6 +2808,8 @@ mod tests {
 
     /// Proof item 4: a sibling directory's process is never matched, even
     /// when it shares the lane path as a string prefix.
+    // Unix only: it starts a process in a lane and looks at it.
+    #[cfg(unix)]
     #[test]
     fn reap_lane_notes_never_matches_a_sibling_prefix_directory() {
         let dir = tempfile::tempdir().unwrap();
@@ -2693,6 +2842,8 @@ mod tests {
     /// Decision 6: a candidate pid in the caller's own ancestor list is
     /// never presented as something to end, even though its cwd and comm
     /// would otherwise qualify.
+    // Unix only: it starts a process in a lane and looks at it.
+    #[cfg(unix)]
     #[test]
     fn reap_lane_notes_never_reaps_a_pid_in_the_ancestor_list() {
         let dir = tempfile::tempdir().unwrap();
@@ -2712,6 +2863,8 @@ mod tests {
     /// the shell resident instead of exec-ing straight into `sleep`. The
     /// listing never signals; Drop kills the own group so the grandchild
     /// sleep cannot leak.
+    // Unix only: it starts a process in a lane and looks at it.
+    #[cfg(unix)]
     #[test]
     fn reap_lane_notes_lists_a_leftover_shell_only_in_a_dead_lane() {
         let dir = tempfile::tempdir().unwrap();
@@ -2853,6 +3006,7 @@ mod tests {
     /// A real prune of `task` alone. `--lane` leaves out the project-wide
     /// shared-build sweep, which a `CARGO_BUILD_BUILD_DIR` inherited by this
     /// process would point at the host's own cache.
+    #[cfg(unix)]
     fn prune_lane_args<'a>(path: &'a str, task: &'a str) -> [&'a str; 7] {
         [
             "multiverse",
@@ -2869,6 +3023,8 @@ mod tests {
     /// branch is *not* merged is kept for that, not for its live cwd. Its
     /// pane is gone (no live Herdr), so `--prune` names the leftover and
     /// never signals it, still keeping the unmerged lane for `--merge`.
+    // Unix only: it starts a process in a lane and looks at it.
+    #[cfg(unix)]
     #[test]
     fn cli_prune_lists_a_dead_unmerged_lane_leftover_and_keeps_the_lane() {
         let repo = TempRepo::new();
@@ -2898,6 +3054,8 @@ mod tests {
 
     /// Card `20261124-b-445c35`: the prune leftover listing names the mux
     /// master, proxy, and interactive SSH, and signals none of them.
+    // Unix only: it starts a process in a lane and looks at it.
+    #[cfg(unix)]
     #[test]
     fn cli_prune_lists_ssh_holders_and_signals_none() {
         let repo = TempRepo::new();
@@ -2940,6 +3098,8 @@ mod tests {
     /// Card `20261122-b-78bcf9`, through the real CLI: `--merge`'s
     /// live-cwd refusal names the holder's pid and asks the operator to
     /// end leftovers by hand.
+    // Unix only: it starts a process in a lane and looks at it.
+    #[cfg(unix)]
     #[test]
     fn cli_merge_refusal_names_the_live_cwd_holder_pid() {
         let repo = TempRepo::new();
@@ -2984,6 +3144,8 @@ mod tests {
     /// A done, pane-clear lane whose branch is already on HEAD is still
     /// kept for its live process cwd, and `--prune` never signals that
     /// process. The operator ends leftovers by hand.
+    // Unix only: it starts a process in a lane and looks at it.
+    #[cfg(unix)]
     #[test]
     fn cli_prune_keeps_a_merged_lane_with_a_live_process_and_signals_nothing() {
         let repo = TempRepo::new();
@@ -3024,6 +3186,8 @@ mod tests {
         );
     }
 
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn herdr_lane_observer_keeps_an_unsettled_lane_with_a_live_pane_even_with_force() {
         let lane = Lane {
@@ -3059,6 +3223,8 @@ mod tests {
         }
     }
 
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn herdr_lane_observer_keeps_a_settled_lane_whose_pane_is_still_live() {
         let lane = Lane {
@@ -3097,6 +3263,8 @@ mod tests {
         );
     }
 
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn herdr_lane_observer_allows_a_settled_lane_once_its_pane_is_gone() {
         let lane = Lane {
@@ -3198,8 +3366,8 @@ mod tests {
         fn parent(&mut self, pid: u32) -> Option<mv_engine::dockerreport::ProcessParent> {
             self.parents.get(&pid).cloned()
         }
-        fn ancestors(&mut self) -> Vec<u32> {
-            self.ancestors.clone()
+        fn ancestors(&mut self) -> std::io::Result<Vec<u32>> {
+            Ok(self.ancestors.clone())
         }
         fn pane_gone(&mut self) -> bool {
             self.pane_asked += 1;

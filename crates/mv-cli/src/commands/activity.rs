@@ -553,7 +553,7 @@ fn open_project_log(
 ) -> ProjectLog {
     let log = ProjectLog::open_with_aliases(name.to_owned(), config.project_aliases(name), root);
     let sender = std::env::current_dir()
-        .and_then(std::fs::canonicalize)
+        .and_then(crate::commands::canonical)
         .ok()
         .and_then(|cwd| super::project_for_path(config, &cwd));
     if let Some((sender, sender_root)) = sender {
@@ -1929,7 +1929,7 @@ mod tests {
         let project_b = dir.join("project-b");
         std::fs::create_dir_all(&project_b).unwrap();
         let toml = format!(
-            "[projects.a]\npath = \"{}\"\n[projects.b]\npath = \"{}\"\n",
+            "[projects.a]\npath = {:?}\n[projects.b]\npath = {:?}\n",
             project_a.display(),
             project_b.display(),
         );
@@ -2026,7 +2026,7 @@ mod tests {
     fn hub_ask_alert_is_fixed_and_deduplicated_per_sending_project() {
         use crate::commands::notify::PushOutcome;
         let temp = tempfile::tempdir().unwrap();
-        let state = temp.path().canonicalize().unwrap();
+        let state = crate::commands::canonical(temp.path()).unwrap();
         let mut pushed = Vec::new();
         let mut push = |record: &mv_state::notify::QueuedNotification| {
             pushed.push(record.clone());
@@ -2054,7 +2054,7 @@ mod tests {
         use mv_state::notify::{self, NotifyState, Outcome, Priority};
         for fleet_cap in [false, true] {
             let temp = tempfile::tempdir().unwrap();
-            let state_dir = temp.path().canonicalize().unwrap();
+            let state_dir = crate::commands::canonical(temp.path()).unwrap();
             let mut state = NotifyState::default();
             let now = time::OffsetDateTime::now_utc();
             let count = if fleet_cap {
@@ -2098,7 +2098,7 @@ mod tests {
             PushOutcome::Failed,
         ] {
             let temp = tempfile::tempdir().unwrap();
-            let state_dir = temp.path().canonicalize().unwrap();
+            let state_dir = crate::commands::canonical(temp.path()).unwrap();
             let messages = send_ask_alert(&state_dir, "sender", &mut |_| failure);
             assert_eq!(messages.len(), 2);
             assert_eq!(Some(messages[0]), ask_notify_warning(failure));
@@ -2122,7 +2122,7 @@ mod tests {
     fn hub_ask_alert_redacts_sender_before_push_and_queue() {
         use crate::commands::notify::PushOutcome;
         let temp = tempfile::tempdir().unwrap();
-        let state_dir = temp.path().canonicalize().unwrap();
+        let state_dir = crate::commands::canonical(temp.path()).unwrap();
         let sender = "ghp_exampleCredential1234567890";
         let messages = send_ask_alert(&state_dir, sender, &mut |record| {
             for field in [&record.project, &record.title, &record.message] {
@@ -3065,8 +3065,8 @@ mod tests {
             std::fs::create_dir_all(dir.join(name)).unwrap();
         }
         let toml = format!(
-            "[projects.a]\npath = \"{a}\"\n[projects.b]\npath = \"{b}\"\n\
-             [projects.c]\npath = \"{c}\"\n[activity.pairs]\na = [\"b\"]\nb = [\"a\"]\n",
+            "[projects.a]\npath = {a:?}\n[projects.b]\npath = {b:?}\n\
+             [projects.c]\npath = {c:?}\n[activity.pairs]\na = [\"b\"]\nb = [\"a\"]\n",
             a = dir.join("a").display(),
             b = dir.join("b").display(),
             c = dir.join("c").display(),

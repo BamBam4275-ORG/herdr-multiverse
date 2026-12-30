@@ -3,10 +3,13 @@
 #[allow(dead_code)]
 mod support;
 
+#[cfg(unix)]
 use std::fs;
 
 use support::{assert_code, stdout, Sandbox};
 
+// Unix only: starts an agent, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn read_only_dispatch_saves_input_pointers_without_copying() {
     let sandbox = Sandbox::new();
@@ -32,6 +35,8 @@ fn read_only_dispatch_saves_input_pointers_without_copying() {
     assert_eq!(fs::read_to_string(input).unwrap(), "external evidence");
 }
 
+// Unix only: starts an agent, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn writer_dispatch_keeps_copying_inputs_into_its_lane() {
     let sandbox = Sandbox::new();

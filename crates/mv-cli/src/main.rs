@@ -120,6 +120,12 @@ mod tests {
         )
     }
 
+    /// Whether the command got as far as `foo`, which is no real path. Windows
+    /// may refuse the whole command before that.
+    fn names_foo(text: &str) -> bool {
+        text.contains("foo") || (cfg!(windows) && text.contains("is not supported on Windows yet"))
+    }
+
     #[test]
     fn clap_schema_is_consistent() {
         args::command().debug_assert();
@@ -184,7 +190,7 @@ mod tests {
             let out = run(argv);
             assert_eq!(out.code, 1, "{}", out.text);
             assert!(!out.text.contains("not implemented"), "{}", out.text);
-            assert!(out.text.contains("foo"), "{}", out.text);
+            assert!(names_foo(&out.text), "{}", out.text);
         }
     }
 
@@ -203,7 +209,7 @@ mod tests {
         // replaced only cleaned up at the test's own trailing
         // `remove_dir_all`, so a failure partway through the loops below
         // left it behind in `TMPDIR`).
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = mv_core::test_support::private_tempdir();
         let scratch = scratch.path();
         let config_arg = scratch
             .join("alternate.toml")
@@ -217,7 +223,7 @@ mod tests {
             let out = run(&["dispatch", "foo", "task", "--yes", "--role", role]);
             assert_eq!(out.code, 1, "{}", out.text);
             assert!(!out.text.contains("not implemented"), "{}", out.text);
-            assert!(out.text.contains("foo"), "{}", out.text);
+            assert!(names_foo(&out.text), "{}", out.text);
 
             for prefix in [
                 &["backlog", "add", "title"][..],
@@ -322,7 +328,7 @@ mod tests {
             "{}",
             out.text
         );
-        assert!(out.text.contains("foo"), "{}", out.text);
+        assert!(names_foo(&out.text), "{}", out.text);
         let out = run(&[
             "dispatch",
             "foo",
@@ -336,7 +342,7 @@ mod tests {
             "{}",
             out.text
         );
-        assert!(out.text.contains("foo"), "{}", out.text);
+        assert!(names_foo(&out.text), "{}", out.text);
     }
 
     #[test]
@@ -391,7 +397,7 @@ mod tests {
             // text.
             assert!(!out.text.contains("--timeout"), "{}", out.text);
             assert!(!out.text.contains("not implemented"), "{}", out.text);
-            assert!(out.text.contains("foo"), "{}", out.text);
+            assert!(names_foo(&out.text), "{}", out.text);
         }
     }
 
@@ -406,7 +412,7 @@ mod tests {
         // replaced only cleaned up at the test's own trailing
         // `remove_dir_all`, so an earlier assertion failure left it behind
         // in `TMPDIR`).
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = mv_core::test_support::private_tempdir();
         let config_path = scratch.path().join("config.toml");
         std::fs::write(
             &config_path,

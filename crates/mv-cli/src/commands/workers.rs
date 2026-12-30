@@ -1611,7 +1611,7 @@ fn build_report_with_histories(
             let unique_tasks = histories
                 .iter()
                 .filter(|entry| {
-                    std::fs::canonicalize(entry.root)
+                    crate::commands::canonical(entry.root)
                         .ok()
                         .is_some_and(|root| seen_roots.insert(root))
                 })
@@ -2957,9 +2957,9 @@ nexus sessions 0 (excluded from workers; they do not count against max_concurren
         let toml = format!(
             "[accounts.seat-b]\nkind = \"codex\"\nshort = \"sb\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"/tmp\"\npool = \"codex:b\"\n\n\
              [accounts.nex]\nkind = \"codex\"\nshort = \"nx\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"/tmp\"\npool = \"codex:nex\"\ninteractive = true\n\n\
-             [projects.alpha]\npath = \"{alpha}\"\n\n\
+             [projects.alpha]\npath = {alpha:?}\n\n\
              [projects.alpha.chains]\nbuilder = [\"seat-b\"]\n\n\
-             [projects.bravo]\npath = \"{bravo}\"\n\n\
+             [projects.bravo]\npath = {bravo:?}\n\n\
              [projects.bravo.chains]\nbuilder = [\"seat-b\"]\n\n\
              [roles.builder]\nwrite_scope = \"declared\"\neffort = \"low\"\non_exhausted = \"degrade\"\nskills = []\n\n\
              [roles.builder.models]\ncodex = \"gpt-test\"\n",
@@ -3081,7 +3081,7 @@ nexus sessions 0 (excluded from workers; they do not count against max_concurren
         let toml = format!(
             "max_concurrent = 6\n\n\
              [accounts.claude-a]\nkind = \"claude\"\nshort = \"cl\"\nconfig_dir_var = \"CLAUDE_CONFIG_DIR\"\nconfig_dir = \"/tmp\"\npool = \"claude:a\"\n\n\
-             [projects.delta]\npath = \"{delta}\"\n\n\
+             [projects.delta]\npath = {delta:?}\n\n\
              [projects.delta.chains]\nbuilder = [\"claude-a\"]\n\n\
              [roles.builder]\nwrite_scope = \"declared\"\neffort = \"low\"\non_exhausted = \"degrade\"\nskills = []\n\n\
              [roles.builder.models]\nclaude = \"claude-test\"\n",
@@ -3206,7 +3206,7 @@ nexus sessions 0 (excluded from workers; they do not count against max_concurren
             "max_concurrent = 4\n\n\
              [accounts.seat-b]\nkind = \"codex\"\nshort = \"sb\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"/tmp\"\npool = \"codex:b\"\n\n\
              [accounts.nex]\nkind = \"codex\"\nshort = \"nx\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"/tmp\"\npool = \"codex:nex\"\ninteractive = true\n\n\
-             [projects.echo]\npath = \"{echo}\"\n\n\
+             [projects.echo]\npath = {echo:?}\n\n\
              [projects.echo.chains]\nbuilder = [\"seat-b\"]\n\n\
              [roles.builder]\nwrite_scope = \"declared\"\neffort = \"low\"\non_exhausted = \"degrade\"\nskills = []\n\n\
              [roles.builder.models]\ncodex = \"gpt-test\"\n",
@@ -3300,7 +3300,7 @@ nexus sessions 0 (excluded from workers; they do not count against max_concurren
 
         let toml = format!(
             "[accounts.seat-b]\nkind = \"codex\"\nshort = \"sb\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"/tmp\"\npool = \"codex:b\"\n\n\
-             [projects.charlie]\npath = \"{charlie}\"\n\n\
+             [projects.charlie]\npath = {charlie:?}\n\n\
              [projects.charlie.chains]\nbuilder = [\"seat-b\"]\n\n\
              [roles.builder]\nwrite_scope = \"declared\"\neffort = \"low\"\non_exhausted = \"degrade\"\nskills = []\n\n\
              [roles.builder.models]\ncodex = \"gpt-test\"\n",
@@ -3374,9 +3374,9 @@ nexus sessions 0 (excluded from workers; they do not count against max_concurren
              config_dir = \"/tmp\"\n\
              pool = \"codex:b\"\n\n\
              [projects.sandbox]\n\
-             path = \"{}/a\"\n\n\
+             path = '{}/a'\n\n\
              [projects.sandbox2]\n\
-             path = \"{}/b\"\n",
+             path = '{}/b'\n",
                 root.path().display(),
                 root.path().display(),
             ),
@@ -3418,9 +3418,9 @@ nexus sessions ? (excluded from workers; they do not count against max_concurren
              config_dir = \"/tmp\"\n\
              pool = \"codex:b\"\n\n\
              [projects.sandbox]\n\
-             path = \"{}/a\"\n\n\
+             path = '{}/a'\n\n\
              [projects.multiverse]\n\
-             path = \"{}/hub\"\n\
+             path = '{}/hub'\n\
              short = \"mv\"\n",
                 root.path().display(),
                 root.path().display(),
@@ -3980,6 +3980,8 @@ nexus sessions ? (excluded from workers; they do not count against max_concurren
     /// transient `ExecutableFileBusy` through the shared runner's retry
     /// rather than render every count as `?`. Linux-only: macOS `exec`
     /// ignores an open write fd, so this would pass vacuously there.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     #[cfg(target_os = "linux")]
     fn agent_list_survives_a_transient_executable_file_busy_on_the_herdr_binary() {
@@ -4004,6 +4006,8 @@ nexus sessions ? (excluded from workers; they do not count against max_concurren
     /// Revert check: let `parse_herdr_listing` default a missing `agents`
     /// to `[]`, skip the `pane_id` check, or pass `NeedsCwd::Never` here,
     /// and the matching shape below reads as `Some`.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn a_malformed_agent_list_is_unreadable_not_zero_workers() {
         for (shape, reply) in [
@@ -4038,6 +4042,8 @@ nexus sessions ? (excluded from workers; they do not count against max_concurren
     /// record keeps its `foreground_cwd` in preference to `cwd`, and a
     /// named record needs no `cwd` (`tests/single_seat_projects.rs` relies
     /// on that).
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn an_explicit_empty_agent_list_is_zero_workers() {
         let (_dir, empty) = super::super::board_data::fake_herdr_in_target(
@@ -4070,6 +4076,8 @@ nexus sessions ? (excluded from workers; they do not count against max_concurren
     /// Same card, for the stall watch's `pane read`: a busy binary must
     /// not read as "no signal this cycle", and the argv reaching Herdr is
     /// unchanged by routing it through the runner.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     #[cfg(target_os = "linux")]
     fn pane_read_survives_a_transient_executable_file_busy_on_the_herdr_binary() {
@@ -4114,7 +4122,7 @@ nexus sessions ? (excluded from workers; they do not count against max_concurren
              config_dir = \"/tmp\"\n\
              pool = \"codex:b\"\n\n\
              [projects.sandbox]\n\
-             path = \"{}\"\n\n\
+             path = {:?}\n\n\
              [projects.sandbox.chains]\n\
              builder = [\"seat-b\"]\n\n\
              [roles.builder]\n\
@@ -4485,7 +4493,7 @@ nexus sessions ? (excluded from workers; they do not count against max_concurren
              config_dir = \"/tmp\"\n\
              pool = \"codex:b\"\n\n\
              [projects.alpha]\n\
-             path = \"{alpha}\"\n\n\
+             path = {alpha:?}\n\n\
              [projects.alpha.chains]\n\
              builder = [\"seat-b\"]\n\n\
              [projects.bravo]\n\
@@ -4493,7 +4501,7 @@ nexus sessions ? (excluded from workers; they do not count against max_concurren
              [projects.bravo.chains]\n\
              builder = [\"seat-b\"]\n\n\
              [projects.charlie]\n\
-             path = \"{charlie}\"\n\n\
+             path = {charlie:?}\n\n\
              [projects.charlie.chains]\n\
              builder = [\"seat-b\"]\n\n\
              [roles.builder]\n\
