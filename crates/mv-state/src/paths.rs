@@ -30,6 +30,10 @@ pub fn is_valid_task_id(value: &str) -> bool {
 pub enum TaskPathError {
     #[error("invalid task id {0:?}: must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,63}}$")]
     InvalidTaskId(String),
+    /// A valid id, but Windows would give its folder another name or lead it to
+    /// a device. Only returned on Windows.
+    #[error("invalid task id {0:?}: Windows cannot have a folder with this name")]
+    NotOnWindows(String),
     #[error("task {0:?} resolves outside its task root or cannot be resolved")]
     OutsideTaskRoot(String),
 }
@@ -70,6 +74,9 @@ fn resolve_best_effort(path: &Path) -> io::Result<PathBuf> {
 pub fn task_dir(project_root: &Path, task_id: &str) -> Result<PathBuf, TaskPathError> {
     if !is_valid_task_id(task_id) {
         return Err(TaskPathError::InvalidTaskId(task_id.to_string()));
+    }
+    if cfg!(windows) && !crate::names::is_plain_on_windows(task_id) {
+        return Err(TaskPathError::NotOnWindows(task_id.to_string()));
     }
     let tasks_root = project_root.join(PROJECT_STATE_DIR).join("tasks");
     let root = tasks_root.join(task_id);
@@ -241,21 +248,36 @@ mod tests {
 
     #[test]
     fn rejects_a_task_symlink_outside_the_tasks_root() {
-        #[cfg(unix)]
-        {
-            let dir = temp_dir("symlink");
-            let tasks_root = dir.join(".multiverse").join("tasks");
-            std::fs::create_dir_all(&tasks_root).unwrap();
-            let outside = dir.join("outside");
-            std::fs::create_dir_all(&outside).unwrap();
-            std::os::unix::fs::symlink(&outside, tasks_root.join("20261101-explorer-abc123"))
-                .unwrap();
+        let dir = temp_dir("symlink");
+        let tasks_root = dir.join(".multiverse").join("tasks");
+        std::fs::create_dir_all(&tasks_root).unwrap();
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        crate::testing::link(&outside, &tasks_root.join("20261101-explorer-abc123"));
 
-            let err = task_dir(&dir, "20261101-explorer-abc123").unwrap_err();
-            assert!(matches!(err, TaskPathError::OutsideTaskRoot(_)));
+        let err = task_dir(&dir, "20261101-explorer-abc123").unwrap_err();
+        assert!(matches!(err, TaskPathError::OutsideTaskRoot(_)));
 
-            let err = TaskPaths::for_task(&dir, "20261101-explorer-abc123").unwrap_err();
-            assert!(matches!(err, TaskPathError::OutsideTaskRoot(_)));
+        let err = TaskPaths::for_task(&dir, "20261101-explorer-abc123").unwrap_err();
+        assert!(matches!(err, TaskPathError::OutsideTaskRoot(_)));
+    }
+
+    /// Fails if an id that Windows would turn into another folder, or into a
+    /// device, is used there, or if it is refused on Unix, where it is a name
+    /// like any other.
+    #[test]
+    fn ids_that_windows_cannot_keep_are_refused_only_there() {
+        let dir = temp_dir("reserved");
+        for task_id in ["nul", "Con.1", "t1."] {
+            let result = task_dir(&dir, task_id);
+            if cfg!(windows) {
+                assert_eq!(
+                    result,
+                    Err(TaskPathError::NotOnWindows(task_id.to_string()))
+                );
+            } else {
+                assert!(result.unwrap().ends_with(task_id));
+            }
         }
     }
 

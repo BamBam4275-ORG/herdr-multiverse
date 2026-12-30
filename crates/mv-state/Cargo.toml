@@ -20,12 +20,14 @@ serde_json = { workspace = true }
 toml = { workspace = true }
 thiserror = { workspace = true }
 tempfile = { workspace = true }
-rustix = { workspace = true }
 regex = { workspace = true }
 crc32fast = { workspace = true }
 time = { workspace = true }
 sha2 = { workspace = true }
 rustc-stable-hash = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true }
 
 [features]
 # Test-only (card 20261124-b-831813): honour MULTIVERSE_TEST_CWD_PROBE in

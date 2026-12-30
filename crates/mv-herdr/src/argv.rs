@@ -533,6 +533,21 @@ pub fn plugin_pane_open(
     workspace: Option<&str>,
     focus: bool,
 ) -> HerdrCommand {
+    let mut command = plugin_pane_open_default(plugin, entrypoint);
+    if let Some(workspace) = workspace {
+        push_valued_flag(&mut command.argv, "--workspace", workspace);
+    }
+    command.argv.push(if focus {
+        "--focus".into()
+    } else {
+        "--no-focus".into()
+    });
+    command
+}
+
+/// [`plugin_pane_open`] with the workspace and the focus left to Herdr, the
+/// same argv `scripts/open-dashboard.sh` and `scripts/open-pickers.sh` use.
+pub fn plugin_pane_open_default(plugin: &str, entrypoint: &str) -> HerdrCommand {
     let mut argv = vec![
         herdr_binary(),
         "plugin".into(),
@@ -541,14 +556,6 @@ pub fn plugin_pane_open(
     ];
     push_valued_flag(&mut argv, "--plugin", plugin);
     push_valued_flag(&mut argv, "--entrypoint", entrypoint);
-    if let Some(workspace) = workspace {
-        push_valued_flag(&mut argv, "--workspace", workspace);
-    }
-    argv.push(if focus {
-        "--focus".into()
-    } else {
-        "--no-focus".into()
-    });
     json_command(argv, format!("open the {plugin} plugin pane {entrypoint}"))
 }
 
@@ -1561,6 +1568,7 @@ mod tests {
             tab_list(Some(X)),
             tab_create(X, X, X, &[], false),
             plugin_pane_open(X, X, Some(X), false),
+            plugin_pane_open_default(X, X),
             agent_start(X, X, X, Some(1), &[]),
             agent_start("x", X, X, Some(1), &[]),
             agent_prompt(X, X, true, Some(1)),
@@ -1778,6 +1786,24 @@ mod tests {
             ]
         );
         assert!(!command.argv.iter().any(|part| part.contains("workspace")));
+    }
+
+    #[test]
+    fn plugin_pane_open_default_names_neither_workspace_nor_focus() {
+        let _guard = HerdrBinPathGuard::unset();
+        assert_eq!(
+            plugin_pane_open_default("multiverse", "pickers").argv,
+            [
+                "herdr",
+                "plugin",
+                "pane",
+                "open",
+                "--plugin",
+                "multiverse",
+                "--entrypoint",
+                "pickers"
+            ]
+        );
     }
 
     #[test]

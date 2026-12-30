@@ -20,6 +20,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use mv_core::secure_open::{path_identity, FileIdentity};
 use thiserror::Error;
 
 /// Wire-format helpers and compatibility adapters shared with mail/notify.
@@ -120,11 +121,16 @@ pub(crate) mod support {
 
     /// Preserve parent creation and the legacy mode argument while using
     /// the shared durable writer. Mail, notify and activity all use 0600.
+    /// Windows has no other mode to offer, so there any other is refused.
     pub(crate) fn atomic_write(path: &Path, contents: &[u8], mode: u32) -> io::Result<()> {
         let dir = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
+        #[cfg(windows)]
+        if mode != 0o600 {
+            return Err(no_such_mode(mode));
+        }
         fs::create_dir_all(dir)?;
         let path = dir.join(path.file_name().ok_or_else(|| {
             io::Error::new(
@@ -148,6 +154,23 @@ pub(crate) mod support {
         fs::set_permissions(path, fs::Permissions::from_mode(mode))
     }
 
+    /// The Windows form of mode `0700`: see `mv_core::private`.
+    #[cfg(windows)]
+    pub(crate) fn ensure_dir_mode(path: &Path, mode: u32) -> io::Result<()> {
+        if mode != 0o700 {
+            return Err(no_such_mode(mode));
+        }
+        mv_core::private::ensure_dir(path)
+    }
+
+    #[cfg(windows)]
+    fn no_such_mode(mode: u32) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("mode {mode:04o} is not supported on Windows"),
+        )
+    }
+
     pub(crate) fn open_lock_file(path: &Path) -> io::Result<File> {
         if let Some(dir) = path.parent() {
             // Corrected to 0700 on every acquisition, not just the first
@@ -156,10 +179,7 @@ pub(crate) mod support {
             // `append_line`'s own correction only ran when it saw the
             // directory get created, so it never ran at all once the lock
             // had already created it.
-            #[cfg(unix)]
             ensure_dir_mode(dir, 0o700)?;
-            #[cfg(not(unix))]
-            fs::create_dir_all(dir)?;
         }
         // The lock file itself goes through `mv_core::lock`'s opener: it
         // refuses a symlink at `path` (`O_NOFOLLOW`, `ELOOP`) and fchmods
@@ -776,22 +796,15 @@ pub struct ProjectLog {
     aliases: Vec<String>,
     root: PathBuf,
     is_hub: bool,
-    /// `(dev, ino)` of `root` when this handle was opened, if it existed —
-    /// see [`Self::with_lock`]'s moved-root check.
-    root_identity: Option<(u64, u64)>,
+    /// Identity (`(dev, ino)` on Unix) of `root` when this handle was opened,
+    /// if it existed — see [`Self::with_lock`]'s moved-root check.
+    root_identity: Option<FileIdentity>,
     log_path: PathBuf,
     nexus_sender: Option<(String, PathBuf, Option<String>)>,
 }
 
-#[cfg(unix)]
-fn dir_identity(path: &Path) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    fs::metadata(path).ok().map(|meta| (meta.dev(), meta.ino()))
-}
-
-#[cfg(not(unix))]
-fn dir_identity(_path: &Path) -> Option<(u64, u64)> {
-    None
+fn dir_identity(path: &Path) -> Option<FileIdentity> {
+    path_identity(path).ok()
 }
 
 fn moved_root_error(root: &Path) -> io::Error {
@@ -988,6 +1001,45 @@ fn open_lock_file_in_verified_root(
     Ok(File::from(lock_fd))
 }
 
+/// The Windows form: every folder is held and looked up in the one above it,
+/// so a moved or replaced `root` is refused without recreating or touching it.
+/// A folder or lock file that cannot be made private is an error here, where
+/// Unix goes on.
+#[cfg(windows)]
+fn open_lock_file_in_verified_root(
+    root: &Path,
+    expected: FileIdentity,
+    use_mail_subdir: bool,
+) -> io::Result<File> {
+    use mv_core::folder::{Folder, FolderUse};
+
+    let held = match Folder::open(root) {
+        Ok(held) => held,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Err(moved_root_error(root));
+        }
+        Err(error) => return Err(error),
+    };
+    if held.identity()? != expected {
+        return Err(moved_root_error(root));
+    }
+    let lock_dir = if use_mail_subdir {
+        held.child_or_create(".multiverse", FolderUse::Look)?
+            .child_or_create(crate::log::HUB_MAIL_SUBDIR, FolderUse::Manage)?
+    } else {
+        held.child_or_create(".multiverse", FolderUse::Manage)?
+    };
+    lock_dir.make_private()?;
+    let file = lock_dir.open_or_create_file(crate::log::ROUTING_LOG_LOCK_FILENAME)?;
+    mv_core::private::restrict_open_file(&file)?;
+    Ok(file)
+}
+
 impl ProjectLog {
     /// `project_root/.multiverse/routing.log` (or `.multiverse/mail/routing.log`
     /// for the hub project) (`accounts.py:2367`, `routing_log_path`, cited by
@@ -1151,7 +1203,6 @@ impl ProjectLog {
             crate::log::mail_dir(&self.root, false)?
         };
         let lock_path = mail_dir.join(crate::log::ROUTING_LOG_LOCK_FILENAME);
-        #[cfg(unix)]
         let use_mail_subdir = self.is_hub
             && mail_dir.file_name() == Some(std::ffi::OsStr::new(crate::log::HUB_MAIL_SUBDIR));
         // `projects rename --path` moves a project root while holding this
@@ -1159,9 +1210,8 @@ impl ProjectLog {
         // `routing.log.lock` via an identity-verified descriptor for `root`
         // (never calling `create_dir_all` on `root` itself) so a stale
         // handle cannot recreate a moved-away root and obstruct rollback.
-        // Recheck `(dev, ino)` *after* acquiring the flock too, in case the
+        // Recheck its identity *after* acquiring the flock too, in case the
         // root moved while this call waited on the lock.
-        #[cfg(unix)]
         let _lock = match self.root_identity {
             Some(expected) => {
                 mv_core::lock::acquire_with(&lock_path, "activity", LOCK_TIMEOUT, || {
@@ -1172,9 +1222,6 @@ impl ProjectLog {
             None => mv_core::lock::acquire(&lock_path, "activity", LOCK_TIMEOUT)
                 .map_err(map_lock_err)?,
         };
-        #[cfg(not(unix))]
-        let _lock =
-            mv_core::lock::acquire(&lock_path, "activity", LOCK_TIMEOUT).map_err(map_lock_err)?;
         if let Some(expected) = self.root_identity {
             if dir_identity(&self.root) != Some(expected) {
                 return Err(ActivityError::Io(moved_root_error(&self.root)));
@@ -1197,10 +1244,7 @@ impl ProjectLog {
         // append" (`accounts.py:3804-3807`) — this must not be skipped
         // just because `with_lock`'s own lock-file open already created
         // the directory first.
-        #[cfg(unix)]
         support::ensure_dir_mode(&dir, 0o700)?;
-        #[cfg(not(unix))]
-        fs::create_dir_all(&dir)?;
         let log_existed = log_path.exists();
         let mut file = crate::log::private_file(&log_path, true)?;
         crate::log::append_complete_lines(&mut file, &log_path, &[line]).map_err(|error| {
@@ -1210,9 +1254,7 @@ impl ProjectLog {
             }
         })?;
         if !dir_existed || !log_existed {
-            if let Ok(dir_file) = File::open(&dir) {
-                let _ = dir_file.sync_all();
-            }
+            let _ = mv_core::atomic::flush_entries(&dir);
         }
         Ok(())
     }
@@ -2585,6 +2627,7 @@ pub fn find_unlinked_replies_indexed(holder_name: &str, index: &MailIndex) -> Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::assert_mode;
     use std::fs::OpenOptions;
     use std::io::Write;
     use tempfile::tempdir;
@@ -3324,16 +3367,19 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
     fn an_activity_write_corrects_an_existing_loosely_permissioned_state_dir_to_0700() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempdir().unwrap();
         let state_dir = dir.path().join(".multiverse");
         // Simulate the directory already existing at the process umask's
         // mode (e.g. 0755) — the exact state the old unconditional-create
         // path left behind once anything had already created it.
+        // On Windows a new folder inherits its list, which is never private.
         fs::create_dir_all(&state_dir).unwrap();
-        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
 
         let log = log_in(dir.path(), "example");
         send_message(
@@ -3349,11 +3395,9 @@ mod tests {
         )
         .unwrap();
 
-        let mode = fs::metadata(&state_dir).unwrap().permissions().mode() & 0o777;
-        assert_eq!(
-            mode, 0o700,
-            "an activity write must correct .multiverse/ to 0700, not just set it on first creation"
-        );
+        // An activity write must correct .multiverse/ to 0700, not just set
+        // it on first creation.
+        assert_mode(&state_dir, 0o700);
     }
 
     #[test]
@@ -3397,7 +3441,6 @@ mod tests {
 
     #[test]
     fn append_line_recovers_a_torn_existing_tail_into_a_sidecar() {
-        use std::os::unix::fs::PermissionsExt;
         let _ = crate::log::take_torn_warnings();
         let dir = tempdir().unwrap();
         let log = log_in(dir.path(), "example");
@@ -3415,10 +3458,7 @@ mod tests {
             fs::read(&sidecars[0]).unwrap(),
             b"partial-record-without-newline"
         );
-        assert_eq!(
-            fs::metadata(&sidecars[0]).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        assert_mode(&sidecars[0], 0o600);
         let after = fs::read_to_string(log.log_path()).unwrap();
         assert_eq!(after, "first complete line\nsecond complete line\n");
         let warnings = crate::log::take_torn_warnings();
@@ -4486,8 +4526,13 @@ mod tests {
 
     #[test]
     fn snapshot_mail_readers_keep_aliases_and_close_rechecks_refuse_replacements() {
-        use std::io::{Read, Write};
-        for replacement in ["symlink", "fifo"] {
+        // Windows keeps its pipes under names of their own, not in folders.
+        let replacements: &[&str] = if cfg!(windows) {
+            &["symlink"]
+        } else {
+            &["symlink", "fifo"]
+        };
+        for &replacement in replacements {
             let dir = tempdir().unwrap();
             let log = log_in(dir.path(), "old");
             send_message(
@@ -4501,7 +4546,8 @@ mod tests {
             write_marker(&dir.path().join(".multiverse"), 1).unwrap();
             assert_eq!(mail_cursor_behind(dir.path()), Some(1));
             fs::remove_file(log.log_path()).unwrap();
-            let mut fifo = if replacement == "fifo" {
+            #[cfg(unix)]
+            let mut fifo = (replacement == "fifo").then(|| {
                 assert!(std::process::Command::new("mkfifo")
                     .arg(log.log_path())
                     .status()
@@ -4515,13 +4561,13 @@ mod tests {
                 .unwrap();
                 let mut file = File::from(fd);
                 file.write_all(b"unconsumed\n").unwrap();
-                Some(file)
-            } else {
+                file
+            });
+            if replacement == "symlink" {
                 let other = dir.path().join("other.log");
                 fs::write(&other, &snapshot.bytes).unwrap();
-                std::os::unix::fs::symlink(other, log.log_path()).unwrap();
-                None
-            };
+                crate::testing::link(&other, log.log_path());
+            }
             let index =
                 MailIndex::from_snapshots([("new", dir.path(), aliases.as_slice(), &snapshot)])
                     .unwrap();
@@ -4534,11 +4580,14 @@ mod tests {
             );
             let renamed = ProjectLog::open_with_aliases("new", &aliases, dir.path());
             assert!(close_ask(&renamed, 1, "declined", &no_redact).is_err());
+            #[cfg(unix)]
             if let Some(file) = fifo.as_mut() {
+                use std::io::Read;
                 let mut bytes = [0; 64];
                 let read = file.read(&mut bytes).unwrap();
                 assert_eq!(&bytes[..read], b"unconsumed\n");
-            } else {
+            }
+            if replacement == "symlink" {
                 assert_eq!(
                     fs::read(dir.path().join("other.log")).unwrap(),
                     snapshot.bytes
@@ -4844,6 +4893,9 @@ mod tests {
         assert!(new_root.join(".multiverse/routing.log").is_file());
     }
 
+    // Windows does not rename a folder while a program has a file in it open,
+    // so there a held lock keeps its root in place: see
+    // `a_root_cannot_move_while_its_lock_is_held`.
     #[cfg(unix)]
     #[test]
     fn a_handle_waiting_on_the_lock_when_its_root_moves_refuses_after_waking() {
@@ -4903,6 +4955,48 @@ mod tests {
             "old root must remain absent after waiting writer wakes"
         );
         assert!(!new_root.join(".multiverse/routing.log").exists());
+    }
+
+    /// An assumption about Windows that the lack of the test above rests on.
+    /// Fails if a project can move away under a writer that holds its lock.
+    #[cfg(windows)]
+    #[test]
+    fn a_root_cannot_move_while_its_lock_is_held() {
+        let dir = tempdir().unwrap();
+        let old_root = dir.path().join("alpha");
+        fs::create_dir_all(&old_root).unwrap();
+        let log = log_in(&old_root, "alpha");
+        log.with_lock(|| -> io::Result<()> {
+            fs::rename(&old_root, dir.path().join("beta")).unwrap_err();
+            Ok(())
+        })
+        .unwrap();
+        assert!(old_root.is_dir());
+    }
+
+    /// The Windows form of the symlink half of
+    /// `verified_lock_open_refuses_symlinks_and_propagates_genuine_enoent`.
+    /// Fails if a junction in the place of the lock file, of `.multiverse` or
+    /// of `mail` is followed, or if anything appears behind it.
+    #[cfg(windows)]
+    #[test]
+    fn verified_lock_open_refuses_junctions() {
+        let outside = tempdir().unwrap();
+        for (project, place) in [
+            ("alpha", ".multiverse/routing.log.lock"),
+            ("alpha", ".multiverse"),
+            (HUB_PROJECT_NAME, ".multiverse/mail"),
+        ] {
+            let dir = tempdir().unwrap();
+            let link = dir.path().join(place);
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            crate::testing::link(outside.path(), &link);
+            let log = log_in(dir.path(), project);
+            let err = log.with_lock(|| -> io::Result<()> { Ok(()) }).unwrap_err();
+            assert!(matches!(err, ActivityError::Io(_)), "{place}: {err:?}");
+            assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0, "{place}");
+            crate::testing::unlink(&link);
+        }
     }
 
     #[cfg(unix)]
@@ -5104,17 +5198,18 @@ mod tests {
     }
 
     // Revert note: chmodding `.multiverse` instead of `mail/` or writing to legacy breaks the mode/path assertions.
-    #[cfg(unix)]
     #[test]
     fn hub_activity_log_uses_mail_subdir_and_chmods_only_mail_dir() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempdir().unwrap();
         let state_dir = dir.path().join(".multiverse");
         let mail_dir = state_dir.join("mail");
         fs::create_dir_all(&mail_dir).unwrap();
-        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o755)).unwrap();
-        fs::set_permissions(&mail_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&mail_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
 
         let hub_log = ProjectLog::open(HUB_PROJECT_NAME, dir.path());
         assert_eq!(hub_log.log_path(), mail_dir.join("routing.log"));
@@ -5134,30 +5229,34 @@ mod tests {
         assert!(mail_dir.join("routing.log").is_file());
         assert!(mail_dir.join("routing.log.lock").is_file());
         assert!(!state_dir.join("routing.log").exists());
-        assert_eq!(
-            fs::metadata(&mail_dir).unwrap().permissions().mode() & 0o777,
-            0o700,
-            "mail/ must be tightened to 0700"
-        );
-        assert_eq!(
-            fs::metadata(&state_dir).unwrap().permissions().mode() & 0o777,
-            0o755,
-            "hub .multiverse must not be chmodded when lock lives in mail/"
-        );
+        // mail/ must be tightened to 0700, and the hub's .multiverse must not
+        // be changed when the lock lives in mail/.
+        assert_mode(&mail_dir, 0o700);
+        #[cfg(unix)]
+        assert_mode(&state_dir, 0o755);
+        #[cfg(windows)]
+        assert!(!mv_core::test_support::is_private(&state_dir));
     }
 
     // Revert note: treating a tombstone without `mail/` as an empty log breaks the InvalidData error assertion.
-    #[cfg(unix)]
     #[test]
     fn hub_activity_reader_errors_loudly_on_tombstone_without_mail_dir() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempdir().unwrap();
         let state_dir = dir.path().join(".multiverse");
         fs::create_dir_all(&state_dir).unwrap();
         let legacy = state_dir.join("routing.log");
         fs::write(&legacy, b"").unwrap();
-        fs::set_permissions(&legacy, fs::Permissions::from_mode(0o400)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&legacy, fs::Permissions::from_mode(0o400)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let mut permissions = fs::metadata(&legacy).unwrap().permissions();
+            permissions.set_readonly(true);
+            fs::set_permissions(&legacy, permissions).unwrap();
+        }
 
         let hub_log = ProjectLog::open(HUB_PROJECT_NAME, dir.path());
         let err = hub_log.inbox_messages().unwrap_err();

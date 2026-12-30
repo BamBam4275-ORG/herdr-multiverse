@@ -236,8 +236,7 @@ pub fn rewrite_project_paths(map: &mut BreakerMap, old_path: &Path, new_path: &P
             &mut entry.trial_artifact_root,
         ] {
             if let Some(raw) = field.as_deref() {
-                let p = Path::new(raw);
-                if let Ok(rel) = p.strip_prefix(old_path) {
+                if let Some(rel) = crate::names::below(Path::new(raw), old_path) {
                     let updated = if rel.as_os_str().is_empty() {
                         new_path.to_path_buf()
                     } else {
@@ -344,6 +343,8 @@ mod tests {
         );
     }
 
+    // Windows refuses here instead of reusing the lock:
+    // `reentrant_store_lock_refuses_a_replaced_link`.
     #[cfg(unix)]
     #[test]
     fn reentrant_store_lock_does_not_follow_a_replaced_symlink() {
@@ -367,10 +368,31 @@ mod tests {
         assert_eq!(fs::read_to_string(target).unwrap(), "keep these bytes");
     }
 
+    /// The Windows form of the test above. Fails if a link in the place of a
+    /// held lock file is followed, or if anything appears behind it.
+    #[cfg(windows)]
+    #[test]
+    fn reentrant_store_lock_refuses_a_replaced_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("store.lock");
+        let held = support::acquire(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        crate::testing::link(outside.path(), &dir.path().join("store.lock"));
+        assert!(support::acquire(&path).is_err());
+        drop(held);
+        assert!(support::acquire(&path).is_err());
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+        crate::testing::unlink(&path);
+    }
+
     #[test]
     fn cloned_store_errors_preserve_paths_and_sources() {
         use std::error::Error;
 
+        // EACCES, and ERROR_ACCESS_DENIED on Windows.
+        const DENIED: i32 = if cfg!(windows) { 5 } else { 13 };
         let path = PathBuf::from("state/breaker-state.json");
         for error in [
             StoreError::Unreadable {
@@ -382,7 +404,7 @@ mod tests {
                 timeout_secs: 5,
                 holder_pid: Some(123),
             }),
-            StoreError::from(std::io::Error::from_raw_os_error(13)),
+            StoreError::from(std::io::Error::from_raw_os_error(DENIED)),
         ] {
             let cloned = error.clone();
             assert_eq!(cloned.to_string(), error.to_string());
@@ -392,15 +414,13 @@ mod tests {
             );
             if let StoreError::Io(source) = cloned {
                 assert_eq!(source.kind(), std::io::ErrorKind::PermissionDenied);
-                assert_eq!(source.raw_os_error(), Some(13));
+                assert_eq!(source.raw_os_error(), Some(DENIED));
             }
         }
     }
 
     #[test]
     fn store_lock_reenters_the_shared_lock_and_creates_private_parent() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let state_dir = dir.path().join("new/state");
         let path = lock_path(&store_path(&state_dir));
@@ -410,18 +430,8 @@ mod tests {
         })
         .unwrap();
         assert!(load(&state_dir).unwrap().contains_key("pool"));
-        assert_eq!(
-            fs::metadata(&state_dir).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
-        assert_eq!(
-            fs::metadata(store_path(&state_dir))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
-        );
+        crate::testing::assert_mode(&state_dir, 0o700);
+        crate::testing::assert_mode(&store_path(&state_dir), 0o600);
     }
 
     #[test]
@@ -671,10 +681,8 @@ mod tests {
             .write(true)
             .open(&lock_file_path)
             .unwrap();
-        use rustix::fd::AsFd;
-        use rustix::fs::{flock, FlockOperation};
-        let busy = flock(file.as_fd(), FlockOperation::NonBlockingLockExclusive);
-        assert!(busy.is_err(), "lock should still be held");
+        let taken = mv_core::lock::try_lock_file(&file).unwrap();
+        assert!(!taken, "lock should still be held");
         drop(held);
     }
 }

@@ -65,20 +65,6 @@ fn every_unported_filesystem_entry_point_refuses_without_changes() {
     for path in [root.join("tree"), root.join("missing/parent")] {
         refused(root, &before, atomic::fsync_dir(&path));
     }
-    #[cfg(feature = "test-support")]
-    {
-        refused(root, &before, mv_core::test_support::private_tempdir());
-        refused(
-            root,
-            &before,
-            mv_core::test_support::private_tempdir_in(root),
-        );
-        refused(
-            root,
-            &before,
-            mv_core::test_support::private_dir_all(root.join("missing/parent")),
-        );
-    }
 }
 
 #[test]

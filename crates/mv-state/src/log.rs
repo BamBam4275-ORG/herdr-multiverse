@@ -1,5 +1,6 @@
 //! `routing.log`: tab-separated `key=value` records, `v=1` envelope,
-//! crc32 trailer, fsync + 0600 + project lock on append.
+//! crc32 trailer, fsync + 0600 + project lock on append. What 0600 and 0400
+//! stand for on Windows is in `mv_core::private` and `has_tombstone_mode`.
 //!
 //! This is the project's durable, append-only history of routing events
 //! (dispatches, messages, backlog items, etc.); other `mv-state` modules
@@ -13,20 +14,19 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use mv_core::atomic::fsync_dir;
+use mv_core::atomic::flush_entries;
 use mv_core::crc32::crc32_hex;
 use mv_core::lock::{self, LockAcquireTimeoutError, LockError, LockGuard};
+use mv_core::private;
+use mv_core::secure_open::{open_plain, Plain};
 use mv_core::time::parse_flexible;
-use rustix::fs::{fchmod, Mode, OFlags};
-use rustix::io::Errno;
 
 use crate::index::{self, Selector};
 
@@ -381,12 +381,22 @@ fn forked_hub_routing_logs_error(legacy_log: &Path, mail: &Path) -> io::Error {
 /// `.multiverse/mail/`.
 fn is_tombstone(path: &Path) -> bool {
     match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            meta.file_type().is_file()
-                && meta.len() == 0
-                && (meta.permissions().mode() & 0o777) == 0o400
-        }
+        Ok(meta) => meta.file_type().is_file() && meta.len() == 0 && has_tombstone_mode(&meta),
         Err(_) => false,
+    }
+}
+
+/// Mode `0400`. Windows has no mode bits: there it is the read-only attribute,
+/// which also makes an old binary's open for writing fail.
+fn has_tombstone_mode(meta: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o777) == 0o400
+    }
+    #[cfg(windows)]
+    {
+        meta.permissions().readonly()
     }
 }
 
@@ -403,8 +413,9 @@ fn tombstone_without_mail_dir_error(legacy_log: &Path, mail_dir: &Path) -> io::E
     io::Error::new(
         io::ErrorKind::InvalidData,
         format!(
-            "hub routing log tombstone found at {} (mode 0400, empty), but migrated mail directory {} is missing; restore the mail directory or inspect the hub before continuing",
+            "hub routing log tombstone found at {} ({}, empty), but migrated mail directory {} is missing; restore the mail directory or inspect the hub before continuing",
             legacy_log.display(),
+            if cfg!(windows) { "read-only" } else { "mode 0400" },
             mail_dir.display()
         ),
     )
@@ -503,7 +514,11 @@ pub fn routing_log_lock_path(project_root: &Path, is_hub: bool) -> io::Result<Pa
     Ok(mail_dir(project_root, is_hub)?.join(ROUTING_LOG_LOCK_FILENAME))
 }
 
+/// Whether the system refused a write to this process, as it does for a
+/// sandboxed worker or on a read-only volume.
+#[cfg(unix)]
 fn is_sandbox_or_readonly_error(error: &io::Error) -> bool {
+    use rustix::io::Errno;
     if error.kind() == io::ErrorKind::PermissionDenied {
         return true;
     }
@@ -515,8 +530,24 @@ fn is_sandbox_or_readonly_error(error: &io::Error) -> bool {
     false
 }
 
+/// Whether the system refused a write to this process. Only Windows's own
+/// codes count: our refusal of a link or of somebody else's file is
+/// `PermissionDenied` too, and must not pass for a sandbox.
+#[cfg(windows)]
+fn is_sandbox_or_readonly_error(error: &io::Error) -> bool {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_WRITE_PROTECT: i32 = 19;
+    matches!(
+        error.raw_os_error(),
+        Some(ERROR_ACCESS_DENIED | ERROR_WRITE_PROTECT)
+    )
+}
+
+#[cfg(unix)]
 fn open_migration_lock_file(path: &Path) -> io::Result<File> {
-    let file = OpenOptions::new()
+    use rustix::fs::{fchmod, Mode, OFlags};
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = fs::OpenOptions::new()
         .create(true)
         .read(true)
         .append(true)
@@ -527,35 +558,65 @@ fn open_migration_lock_file(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+#[cfg(windows)]
+fn open_migration_lock_file(path: &Path) -> io::Result<File> {
+    lock::open_lock_file(path)
+}
+
 fn restore_tombstone_mode(legacy_log: &Path) -> io::Result<()> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(OFlags::NOFOLLOW.bits() as i32)
-        .open(legacy_log)?;
-    file.set_permissions(fs::Permissions::from_mode(0o400))?;
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(legacy_log)?;
+        file.set_permissions(fs::Permissions::from_mode(0o400))?;
+        file
+    };
+    #[cfg(windows)]
+    let file = {
+        let file = private_file(legacy_log, false)?;
+        let mut permissions = file.metadata()?.permissions();
+        permissions.set_readonly(true);
+        file.set_permissions(permissions)?;
+        file
+    };
     file.sync_all()?;
     if let Some(parent) = legacy_log.parent() {
-        fsync_dir(parent)?;
+        flush_entries(parent)?;
     }
     Ok(())
 }
 
-fn write_tombstone(legacy_log: &Path) -> io::Result<()> {
-    match OpenOptions::new()
+/// Create the tombstone, or fail with `AlreadyExists`.
+#[cfg(unix)]
+fn create_tombstone(legacy_log: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o400)
-        .custom_flags(OFlags::NOFOLLOW.bits() as i32)
-        .open(legacy_log)
-    {
-        Ok(file) => {
-            file.set_permissions(fs::Permissions::from_mode(0o400))?;
-            file.sync_all()?;
-            if let Some(parent) = legacy_log.parent() {
-                fsync_dir(parent)?;
-            }
-            Ok(())
-        }
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .open(legacy_log)?;
+    file.set_permissions(fs::Permissions::from_mode(0o400))?;
+    file.sync_all()?;
+    if let Some(parent) = legacy_log.parent() {
+        flush_entries(parent)?;
+    }
+    Ok(())
+}
+
+/// Create the tombstone, or fail with `AlreadyExists`. A crash between the two
+/// steps leaves an empty file, which the next migration turns into one.
+#[cfg(windows)]
+fn create_tombstone(legacy_log: &Path) -> io::Result<()> {
+    mv_core::atomic::write_atomic_new(legacy_log, |_| Ok(()))?;
+    restore_tombstone_mode(legacy_log)
+}
+
+fn write_tombstone(legacy_log: &Path) -> io::Result<()> {
+    match create_tombstone(legacy_log) {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             if is_tombstone(legacy_log) {
                 Ok(())
@@ -565,7 +626,7 @@ fn write_tombstone(legacy_log: &Path) -> io::Result<()> {
                 Err(error)
             }
         }
-        Err(error) => Err(error),
+        result => result,
     }
 }
 
@@ -590,7 +651,7 @@ fn finish_post_rename_migration(
     };
     if !mail_lock.exists() {
         open_migration_lock_file(mail_lock)?;
-        fsync_dir(mail)?;
+        flush_entries(mail)?;
     }
     reject_forked_hub_log(legacy_log, mail)?;
     write_tombstone(legacy_log)?;
@@ -665,7 +726,7 @@ pub fn migrate_hub_mail(hub_root: &Path) -> io::Result<PathBuf> {
         reject_forked_hub_log(&legacy_log, &mail)?;
         if !mail_lock.exists() {
             open_migration_lock_file(&mail_lock)?;
-            fsync_dir(&mail)?;
+            flush_entries(&mail)?;
         }
         if !is_tombstone(&legacy_log) {
             write_tombstone(&legacy_log)?;
@@ -687,7 +748,7 @@ pub fn migrate_hub_mail(hub_root: &Path) -> io::Result<PathBuf> {
         Err(error) if is_sandbox_or_readonly_error(&error) => return Ok(state_dir),
         Err(error) => return Err(error),
     }
-    if let Err(error) = fs::set_permissions(&mail, fs::Permissions::from_mode(0o700)) {
+    if let Err(error) = private::restrict_dir(&mail) {
         if is_sandbox_or_readonly_error(&error) {
             return Ok(state_dir);
         }
@@ -700,7 +761,7 @@ pub fn migrate_hub_mail(hub_root: &Path) -> io::Result<PathBuf> {
         lock::LOCK_ACQUIRE_TIMEOUT,
         || {
             let file = open_migration_lock_file(&mail_lock)?;
-            fsync_dir(&mail)?;
+            flush_entries(&mail)?;
             Ok(file)
         },
     )
@@ -724,8 +785,8 @@ pub fn migrate_hub_mail(hub_root: &Path) -> io::Result<PathBuf> {
     }
 
     fs::rename(&legacy_log, &mail_log)?;
-    fsync_dir(&mail)?;
-    fsync_dir(&state_dir)?;
+    flush_entries(&mail)?;
+    flush_entries(&state_dir)?;
 
     write_tombstone(&legacy_log)?;
     Ok(mail)
@@ -741,7 +802,7 @@ pub fn prepare_hub_mail_dir(hub_root: &Path) -> io::Result<PathBuf> {
     let mail = hub_root.join(".multiverse").join(HUB_MAIL_SUBDIR);
     if dir == mail {
         ensure_state_dir(&mail)?;
-        fs::set_permissions(&mail, fs::Permissions::from_mode(0o700))?;
+        private::restrict_dir(&mail)?;
     }
     Ok(dir)
 }
@@ -876,30 +937,14 @@ fn open_history(path: &Path) -> Result<Option<File>, HistoryUnreadable> {
         path: path.to_path_buf(),
         reason,
     };
-    let fd = match rustix::fs::open(
-        path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) {
-        Ok(fd) => fd,
-        Err(Errno::NOENT) => return Ok(None),
-        Err(Errno::LOOP) => {
-            return Err(unreadable("is a symlink; refusing to follow it".into()));
-        }
-        Err(errno) => return Err(unreadable(io::Error::from(errno).to_string())),
-    };
-    let file = File::from(fd);
-    let file_type = file
-        .metadata()
-        .map_err(|error| unreadable(error.to_string()))?
-        .file_type();
-    if file_type.is_dir() {
-        return Err(unreadable("is a directory".into()));
+    match open_plain(path) {
+        Ok(Plain::File(file)) => Ok(Some(file)),
+        Ok(Plain::Link) => Err(unreadable("is a symlink; refusing to follow it".into())),
+        Ok(Plain::Directory) => Err(unreadable("is a directory".into())),
+        Ok(Plain::Other) => Err(unreadable("is not a regular file".into())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(unreadable(error.to_string())),
     }
-    if !file_type.is_file() {
-        return Err(unreadable("is not a regular file".into()));
-    }
-    Ok(Some(file))
 }
 
 /// Whether `path` can be read as routing history, without reading it:
@@ -1266,8 +1311,8 @@ impl ProjectLock {
     /// Append a batch of pre-encoded records under this held lock: validate
     /// every line first (rejecting the whole batch before touching disk),
     /// recover a torn existing tail once, write each complete line with its
-    /// own `write_all`, `sync_all` once (plus `fsync_dir` when creating the
-    /// file), and update the fingerprint once from the first written
+    /// own `write_all`, `sync_all` once (plus `flush_entries` when
+    /// creating the file), and update the fingerprint once from the first written
     /// offset. A failed write or sync truncates back to the pre-batch
     /// offset before the original error is returned.
     ///
@@ -1294,7 +1339,7 @@ impl ProjectLock {
         let mut file = private_file(&self.path, true)?;
         let offsets = append_complete_lines(&mut file, &self.path, lines)?;
         if !existed {
-            fsync_dir(self.path.parent().expect("log parent"))?;
+            flush_entries(self.path.parent().expect("log parent"))?;
         }
         // The ledger is committed. Cache failures must never turn a successful
         // write into a retry that could duplicate the authoritative record.
@@ -1368,6 +1413,8 @@ pub(crate) fn append_complete_lines_for(
     kind: AppendKind,
 ) -> Result<Vec<u64>, LogError> {
     let first_offset = recover_unterminated_tail(file, path, file.metadata()?.len(), kind)?;
+    // Only a Unix handle appends by itself: see `private::open_file`.
+    file.seek(SeekFrom::Start(first_offset))?;
     match write_batch_lines(file, lines, first_offset, kind) {
         Ok(offsets) => Ok(offsets),
         Err(error) => {
@@ -1460,7 +1507,6 @@ pub(crate) fn recover_unterminated_tail(
     file.seek(SeekFrom::Start(keep))?;
     file.read_exact(&mut fragment)?;
     if kind.tail_is_complete_record(&fragment) {
-        // Every caller opens the file for append, so this lands at EOF.
         // A later batch failure rolls back to `len + 1`, keeping the
         // completed record; the batch's own sync makes it durable.
         file.seek(SeekFrom::End(0))?;
@@ -1522,19 +1568,28 @@ fn write_torn_sidecar(log_path: &Path, fragment: &[u8]) -> io::Result<PathBuf> {
     let dir = log_path.parent().unwrap_or_else(|| Path::new("."));
     // The temp guard removes unpublished evidence on every error. A hard
     // link publishes the fully synced inode atomically without clobbering.
-    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-    temp.as_file()
-        .set_permissions(fs::Permissions::from_mode(0o600))?;
-    temp.write_all(fragment)?;
-    temp.as_file().sync_all()?;
+    #[cfg(unix)]
+    let temp = {
+        use std::os::unix::fs::PermissionsExt;
+        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+        temp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+        temp.write_all(fragment)?;
+        temp.as_file().sync_all()?;
+        temp
+    };
     let mut last_exists = None;
     for n in 0..32 {
         let path = torn_sidecar_path(log_path, stamp, n);
         sidecar_fault(SidecarStep::Publish)?;
-        match fs::hard_link(temp.path(), &path) {
+        #[cfg(unix)]
+        let published = fs::hard_link(temp.path(), &path);
+        #[cfg(windows)]
+        let published = mv_core::atomic::write_atomic_new(&path, |file| file.write_all(fragment));
+        match published {
             Ok(()) => {
                 sidecar_fault(SidecarStep::DirectorySync)?;
-                fsync_dir(dir)?;
+                flush_entries(dir)?;
                 return Ok(path);
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -1589,13 +1644,14 @@ fn validate_append_line(line: &str) -> Result<&str, DamagedRecord> {
 }
 
 fn ensure_single_dir(path: &Path) -> io::Result<()> {
-    match fs::DirBuilder::new().mode(0o700).create(path) {
+    match private::create_dir(path) {
         Ok(()) => {
             // Durably create the new state dir: fsync the directory
             // itself, then fsync its parent so the new directory entry
             // also survives a crash.
-            fsync_dir(path)?;
-            fsync_dir(path.parent().expect("state parent"))
+            flush_entries(path)?;
+            flush_entries(path.parent().expect("state parent"))?;
+            Ok(())
         }
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
         Err(error) => Err(error),
@@ -1621,17 +1677,7 @@ fn ensure_state_dir(path: &Path) -> io::Result<()> {
 /// symlinked `routing.log` is refused by readers too
 /// ([`read_history`]), so no writer may append through one either.
 pub(crate) fn private_file(path: &Path, append: bool) -> io::Result<File> {
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .append(append)
-        .mode(0o600)
-        .custom_flags(OFlags::NOFOLLOW.bits() as i32)
-        .open(path)?;
-    file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    Ok(file)
+    private::open_file(path, append)
 }
 
 // The ledger historically rejects year zero and leap seconds, which RFC 3339
@@ -1644,6 +1690,10 @@ fn valid_timestamp(value: &str) -> bool {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::testing::{assert_mode, link, unlink, Unreadable};
+    use std::fs::OpenOptions;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
     use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::thread;
@@ -1858,19 +1908,9 @@ pub(crate) mod tests {
             log.path().with_extension("log.lock"),
             index::fingerprint_path(log.path()),
         ] {
-            assert_eq!(
-                fs::metadata(path).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
+            assert_mode(&path, 0o600);
         }
-        assert_eq!(
-            fs::metadata(project.0.join(".multiverse"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o700
-        );
+        assert_mode(&project.0.join(".multiverse"), 0o700);
         let _ = take_torn_warnings();
         fs::write(log.path(), b"torn").unwrap();
         log.append("legacy\tevent=dispatch").unwrap();
@@ -2139,11 +2179,11 @@ pub(crate) mod tests {
         )
         .unwrap();
         let log = state_dir.join("routing.log");
-        std::os::unix::fs::symlink(&target, &log).unwrap();
+        link(&target, &log);
         let error = latest_dispatch_record(&project.0, "20261204-builder-aaaaaa").unwrap_err();
         assert_eq!(error.path, log);
         assert!(error.reason.contains("is a symlink"), "{error}");
-        fs::remove_file(&log).unwrap();
+        unlink(&log);
         fs::create_dir(&log).unwrap();
         let error = latest_dispatch_record(&project.0, "20261204-builder-aaaaaa").unwrap_err();
         assert!(error.reason.contains("is a directory"), "{error}");
@@ -2225,11 +2265,13 @@ pub(crate) mod tests {
         paths
     }
 
+    #[cfg(unix)]
     struct DirModeRestore<'a> {
         path: &'a Path,
         original: fs::Permissions,
     }
 
+    #[cfg(unix)]
     impl<'a> DirModeRestore<'a> {
         fn new(path: &'a Path, mode: u32) -> Self {
             let original = fs::metadata(path).unwrap().permissions();
@@ -2238,6 +2280,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl Drop for DirModeRestore<'_> {
         fn drop(&mut self) {
             let _ = fs::set_permissions(self.path, self.original.clone());
@@ -2267,10 +2310,7 @@ pub(crate) mod tests {
             fs::read(&sidecars[0]).unwrap(),
             b"partial-record-without-newline"
         );
-        assert_eq!(
-            fs::metadata(&sidecars[0]).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        assert_mode(&sidecars[0], 0o600);
 
         let after = fs::read(log.path()).unwrap();
         assert!(after.starts_with(&complete));
@@ -2295,6 +2335,10 @@ pub(crate) mod tests {
         );
     }
 
+    // Windows has no folder mode that forbids new files to its owner. There
+    // `publication_failures_preserve_the_source_and_clean_up_temp_files` covers
+    // the same refusal through an injected failure.
+    #[cfg(unix)]
     #[test]
     fn append_refuses_a_torn_tail_when_the_sidecar_cannot_be_written() {
         let _ = take_torn_warnings();
@@ -2551,20 +2595,10 @@ pub(crate) mod tests {
         let migrated = migrate_hub_mail(&hub.0).unwrap();
         let mail = state_dir.join("mail");
         assert_eq!(migrated, mail);
-        assert_eq!(
-            fs::metadata(&mail).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
+        assert_mode(&mail, 0o700);
         assert_eq!(fs::read(mail.join("routing.log")).unwrap(), original_bytes);
         assert!(mail.join("routing.log.lock").is_file());
-        assert_eq!(
-            fs::metadata(mail.join("routing.log.lock"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
-        );
+        assert_mode(&mail.join("routing.log.lock"), 0o600);
         assert!(mail.join("routing.log.index").is_file());
         assert!(mail.join("routing.log.index.fp").is_file());
         assert!(!old_index.exists());
@@ -2574,13 +2608,22 @@ pub(crate) mod tests {
         // Tombstone at legacy routing.log: empty, mode 0400, refuses appends.
         let tomb_meta = fs::symlink_metadata(&old_log).unwrap();
         assert_eq!(tomb_meta.len(), 0);
+        assert!(is_tombstone(&old_log));
+        #[cfg(unix)]
         assert_eq!(tomb_meta.permissions().mode() & 0o777, 0o400);
-        let probe = hub.0.join(".mode-probe");
-        fs::write(&probe, b"").unwrap();
-        fs::set_permissions(&probe, fs::Permissions::from_mode(0o400)).unwrap();
-        let probe_append_ok = OpenOptions::new().append(true).open(&probe).is_ok();
-        let _ = fs::set_permissions(&probe, fs::Permissions::from_mode(0o600));
-        let _ = fs::remove_file(&probe);
+        // Windows enforces the read-only attribute for administrators too.
+        #[cfg(windows)]
+        let probe_append_ok = false;
+        #[cfg(unix)]
+        let probe_append_ok = {
+            let probe = hub.0.join(".mode-probe");
+            fs::write(&probe, b"").unwrap();
+            fs::set_permissions(&probe, fs::Permissions::from_mode(0o400)).unwrap();
+            let probe_append_ok = OpenOptions::new().append(true).open(&probe).is_ok();
+            let _ = fs::set_permissions(&probe, fs::Permissions::from_mode(0o600));
+            let _ = fs::remove_file(&probe);
+            probe_append_ok
+        };
         if probe_append_ok {
             eprintln!(
                 "skipping tombstone append-denied check in hub_mail_migration_moves_files_leaves_tombstone_and_is_idempotent: \
@@ -2601,6 +2644,7 @@ pub(crate) mod tests {
     }
 
     // Revert note: propagating PermissionDenied from the legacy lock breaks the silent-skip assertion.
+    #[cfg(unix)]
     #[test]
     fn hub_mail_migration_skips_silently_when_legacy_lock_cannot_be_opened() {
         let hub = TempProject::new();
@@ -2630,6 +2674,38 @@ pub(crate) mod tests {
         assert!(!state_dir.join("mail").exists());
         assert!(old_log.is_file());
         assert!(!is_tombstone(&old_log));
+    }
+
+    /// The Windows form of the test above. Fails if the error of a write that
+    /// Windows refuses is returned instead of skipping, or if a lock that is a
+    /// link, which is our own refusal, is skipped like a sandbox.
+    #[cfg(windows)]
+    #[test]
+    fn hub_mail_migration_skips_only_what_windows_itself_refuses() {
+        let hub = TempProject::new();
+        let state_dir = hub.0.join(".multiverse");
+        fs::create_dir_all(&state_dir).unwrap();
+        let old_log = state_dir.join("routing.log");
+        let old_lock = state_dir.join("routing.log.lock");
+        let line = encode_versioned(WHEN, 1, "message", &[("body", "\"legacy\"")]).unwrap();
+        fs::write(&old_log, format!("{line}\n")).unwrap();
+        fs::write(&old_lock, b"").unwrap();
+        let original = fs::metadata(&old_lock).unwrap().permissions();
+        let mut readonly = original.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&old_lock, readonly).unwrap();
+        let skipped = migrate_hub_mail(&hub.0);
+        fs::set_permissions(&old_lock, original).unwrap();
+        assert_eq!(skipped.unwrap(), state_dir);
+        assert!(!state_dir.join("mail").exists());
+        assert!(!is_tombstone(&old_log));
+
+        fs::remove_file(&old_lock).unwrap();
+        let elsewhere = TempProject::new();
+        link(&elsewhere.0, &old_lock);
+        migrate_hub_mail(&hub.0).unwrap_err();
+        assert!(!state_dir.join("mail").exists());
+        unlink(&old_lock);
     }
 
     // Revert note: returning legacy path or empty success on a missing mail/ dir fails the error assertion.
@@ -2717,11 +2793,14 @@ pub(crate) mod tests {
         fs::write(state.join("routing.log.lock"), b"").unwrap();
         let legacy = state.join("routing.log");
         fs::write(&legacy, b"").unwrap();
-        fs::set_permissions(&legacy, fs::Permissions::from_mode(0o600)).unwrap();
-        assert_eq!(
-            fs::symlink_metadata(&legacy).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        #[cfg(unix)]
+        {
+            fs::set_permissions(&legacy, fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(
+                fs::symlink_metadata(&legacy).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
         assert!(!is_tombstone(&legacy));
 
         assert_eq!(mail_dir(&hub.0, true).unwrap(), mail);
@@ -2956,10 +3035,7 @@ pub(crate) mod tests {
                 );
                 for sidecar in &sidecars {
                     assert_eq!(fs::read(sidecar).unwrap(), b"unterminated fragment");
-                    assert_eq!(
-                        fs::metadata(sidecar).unwrap().permissions().mode() & 0o777,
-                        0o600
-                    );
+                    assert_mode(sidecar, 0o600);
                 }
                 assert_eq!(
                     fs::read_dir(&project.0).unwrap().count(),
@@ -3105,18 +3181,27 @@ pub(crate) mod tests {
             (0, "is a directory"),
             (1, "is a symlink"),
             (2, "is a symlink"),
-            (3, "ermission denied"),
+            // Windows words it in the language of the system.
+            (
+                3,
+                if cfg!(windows) {
+                    "(os error 32)"
+                } else {
+                    "ermission denied"
+                },
+            ),
         ] {
             let _ = fs::remove_file(log.path());
             let _ = fs::remove_dir(log.path());
+            let mut unreadable = None;
             match setup {
                 0 => fs::create_dir(log.path()).unwrap(),
-                1 => std::os::unix::fs::symlink(&target, log.path()).unwrap(),
-                2 => std::os::unix::fs::symlink(&other_dir, log.path()).unwrap(),
+                1 => link(&target, log.path()),
+                2 => link(&other_dir, log.path()),
                 _ => {
                     fs::write(log.path(), b"").unwrap();
-                    fs::set_permissions(log.path(), fs::Permissions::from_mode(0o000)).unwrap();
-                    if File::open(log.path()).is_ok() {
+                    unreadable = Unreadable::new(log.path());
+                    if unreadable.is_none() {
                         // A privileged user reads mode 000 anyway; nothing to
                         // assert about a denial that cannot happen here.
                         eprintln!("skipping mode-000 case: running with read override");
@@ -3136,8 +3221,8 @@ pub(crate) mod tests {
                 error,
                 "case {setup}"
             );
+            drop(unreadable);
         }
-        let _ = fs::set_permissions(log.path(), fs::Permissions::from_mode(0o600));
     }
 
     /// The probe and the read are one open: a symlink swapped in after
@@ -3160,7 +3245,11 @@ pub(crate) mod tests {
         AFTER_HISTORY_OPEN.with(|slot| {
             *slot.borrow_mut() = Some(Box::new(move |path: &Path| {
                 let staged = path.with_extension("swap");
-                std::os::unix::fs::symlink(&swap_target, &staged).unwrap();
+                link(&swap_target, &staged);
+                // Windows does not rename a folder, which a junction is, over
+                // a file.
+                #[cfg(windows)]
+                fs::remove_file(path).unwrap();
                 fs::rename(&staged, path).unwrap();
             }));
         });
@@ -3176,7 +3265,9 @@ pub(crate) mod tests {
     }
 
     /// A FIFO at `routing.log` is refused as non-regular without the open
-    /// blocking on a writer that never comes.
+    /// blocking on a writer that never comes. Windows has no FIFO in a folder:
+    /// its pipes have names of their own.
+    #[cfg(unix)]
     #[test]
     fn read_history_refuses_a_fifo_without_blocking() {
         let project = TempProject::in_target();
@@ -3199,7 +3290,7 @@ pub(crate) mod tests {
         fs::create_dir_all(&dir).unwrap();
         let target = dir.join("elsewhere.log");
         fs::write(&target, b"").unwrap();
-        std::os::unix::fs::symlink(&target, log.path()).unwrap();
+        link(&target, log.path());
         let error = log.append(&result_line("t1")).unwrap_err();
         assert!(matches!(error, LogError::Io(_)), "{error:?}");
         assert_eq!(

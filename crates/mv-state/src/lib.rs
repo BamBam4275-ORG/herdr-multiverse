@@ -10,6 +10,10 @@ pub mod gauge;
 pub mod github_freshness;
 pub mod grant_store;
 pub mod halt;
+#[cfg(unix)]
+mod heavy_dir;
+#[cfg(windows)]
+#[path = "heavy_dir_windows.rs"]
 mod heavy_dir;
 pub mod heavy_store;
 pub mod hostsleep_store;
@@ -17,6 +21,7 @@ pub mod index;
 pub mod lifecycle;
 pub mod log;
 pub mod mail;
+mod names;
 pub mod nexus_claim;
 pub mod notify;
 pub mod notify_episodes;
@@ -27,4 +32,6 @@ pub mod queue_store;
 pub mod scratch;
 pub mod seatstate_store;
 pub mod tasks;
+#[cfg(test)]
+mod testing;
 pub mod worktrees;

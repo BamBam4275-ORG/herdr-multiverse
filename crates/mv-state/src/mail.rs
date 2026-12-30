@@ -707,10 +707,7 @@ pub fn create_message(
 
     // Owner-only (0o700) while the message is still being assembled, so
     // another local user can never read a not-yet-committed envelope/body.
-    #[cfg(unix)]
     support::ensure_dir_mode(&tmp_dir, 0o700)?;
-    #[cfg(not(unix))]
-    fs::create_dir_all(&tmp_dir)?;
 
     let body_sha256 = sha256_hex(redacted_body.as_bytes());
     support::atomic_write(
@@ -725,9 +722,7 @@ pub fn create_message(
     // this message is itself durable, not just the file contents already
     // synced by `atomic_write`. A failure here is ignored rather than
     // surfaced, since the message is already correctly committed either way.
-    if let Ok(dir_file) = fs::File::open(mail_root) {
-        let _ = dir_file.sync_all();
-    }
+    let _ = mv_core::atomic::flush_entries(mail_root);
 
     Ok(SendResult { id, created: true })
 }
@@ -770,6 +765,7 @@ pub fn append_event(
     )
     .map_err(lock_err)?;
     let path = mail_dir.join("events");
+    #[cfg(unix)]
     let existed = path.exists();
     #[cfg(unix)]
     let mut file = {
@@ -781,12 +777,9 @@ pub fn append_event(
             .mode(0o600)
             .open(&path)?
     };
-    #[cfg(not(unix))]
-    let mut file = fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .append(true)
-        .open(&path)?;
+    // Private from its creation or made so, and never through a link.
+    #[cfg(windows)]
+    let mut file = mv_core::private::open_file(&path, true)?;
     crate::log::append_complete_lines_for(
         &mut file,
         &path,
@@ -1313,7 +1306,6 @@ mod tests {
     /// non-UTF-8 line as an unreadable file, or follow a symlink.
     #[test]
     fn read_events_checked_matrix_skips_and_names_damage() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = crate::gauge::target_tempdir();
         let path = dir.path().join("events");
         let good = "2026-12-18T00:00:00Z\tevent=delivered\tpane=w1";
@@ -1352,11 +1344,11 @@ mod tests {
         let elsewhere = dir.path().join("elsewhere");
         fs::write(&elsewhere, good).unwrap();
         fs::remove_file(&path).unwrap();
-        std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+        crate::testing::link(&elsewhere, &path);
         let error = read_events_checked(dir.path()).unwrap_err();
         assert!(error.to_string().contains("events"), "symlink: {error}");
         assert!(read_events(dir.path()).is_empty());
-        fs::remove_file(&path).unwrap();
+        crate::testing::unlink(&path);
         fs::create_dir(&path).unwrap();
         let error = read_events_checked(dir.path()).unwrap_err();
         assert!(
@@ -1365,16 +1357,17 @@ mod tests {
         );
         fs::remove_dir(&path).unwrap();
 
-        if crate::gauge::mode_000_is_readable(dir.path()) {
+        fs::write(&path, good).unwrap();
+        let Some(unreadable) = crate::testing::Unreadable::new(&path) else {
             eprintln!(
                 "note: skipping mail-events mode-000 case; this process reads mode-000 files"
             );
             return;
-        }
-        fs::write(&path, good).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        };
         let error = read_events_checked(dir.path()).unwrap_err();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        drop(unreadable);
+        assert_ne!(error.kind(), io::ErrorKind::NotFound);
+        #[cfg(unix)]
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert!(
             error.to_string().contains(&path.display().to_string()),
@@ -1410,7 +1403,6 @@ mod tests {
 
     #[test]
     fn append_event_recovers_torn_tails_once_into_private_sidecars() {
-        use std::os::unix::fs::PermissionsExt;
         for complete in [b"".as_slice(), b"2026-12-18T00:00:00Z\tevent=delivered\n"] {
             let _ = crate::log::take_torn_warnings();
             let dir = tempdir().unwrap();
@@ -1433,10 +1425,7 @@ mod tests {
                 .collect();
             assert_eq!(sidecars.len(), 1);
             assert_eq!(fs::read(&sidecars[0]).unwrap(), fragment);
-            assert_eq!(
-                fs::metadata(&sidecars[0]).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
+            crate::testing::assert_mode(&sidecars[0], 0o600);
             assert!(fs::read(&path).unwrap().starts_with(complete));
             let events = read_events(dir.path());
             assert_eq!(events.len(), if complete.is_empty() { 2 } else { 3 });

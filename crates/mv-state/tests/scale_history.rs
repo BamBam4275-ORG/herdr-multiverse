@@ -1,11 +1,15 @@
 //! Dedicated release CI runs the expensive budgets; ordinary tests use small data.
 #[path = "../benches/scale_support/mod.rs"]
+#[cfg_attr(windows, allow(dead_code))]
 mod scale_support;
 
 use scale_support::{
-    append_versioned_workload, append_workload, history_workloads,
+    append_versioned_workload, append_workload, history_workloads, prune_workload, History,
+};
+#[cfg(unix)]
+use scale_support::{
     prune_archive_candidate_workload, prune_orphans_workload, prune_real_removal_workload,
-    prune_recording_removal_workload, prune_workload, History,
+    prune_recording_removal_workload,
 };
 
 /// Card `20261124-b-831813`: every prune below reads the cwd override,
@@ -29,6 +33,13 @@ fn synthetic_history_preserves_state_read_contracts() {
     scale_support::damage_workload();
     scale_support::oversized_log_workload();
     scale_support::oversized_status_workload();
+    // Unix only from here on: Windows refuses to remove a lane, and so to prune.
+    #[cfg(unix)]
+    lane_removal_keeps_state_read_contracts();
+}
+
+#[cfg(unix)]
+fn lane_removal_keeps_state_read_contracts() {
     // A fresh history: `prune_workload` above already turned this one's
     // root into a git repo with its own (missing-status) lane directories,
     // and the archive-candidate workload needs its own branches/commits on
@@ -44,6 +55,9 @@ fn synthetic_history_preserves_state_read_contracts() {
     prune_recording_removal_workload(&History::new(1_000, 50), 2);
 }
 
+// Unix only: it removes lanes, which Windows refuses, and the release job that
+// asks for it runs on Linux.
+#[cfg(unix)]
 #[test]
 fn release_scale_budgets() {
     no_host_cwd_probe();

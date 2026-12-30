@@ -32,7 +32,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use mv_config::roles::Role;
-use mv_core::atomic::{fsync_dir, write_atomic};
+use mv_core::atomic::{flush_entries, write_atomic};
 use mv_core::id::is_valid_identifier;
 use mv_core::lock::{self, LockError, LockGuard, LOCK_ACQUIRE_TIMEOUT};
 use mv_core::secure_open::open_regular;
@@ -1354,7 +1354,7 @@ pub fn remove_with_timeout(
     match fs::remove_file(&path) {
         Ok(()) => {
             if let Some(parent) = path.parent() {
-                fsync_dir(parent)?;
+                flush_entries(parent)?;
             }
             Ok(true)
         }
@@ -1567,9 +1567,9 @@ fn set_dir_owner_only(dir: &Path) -> io::Result<()> {
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
 }
 
-#[cfg(not(unix))]
-fn set_dir_owner_only(_dir: &Path) -> io::Result<()> {
-    Ok(())
+#[cfg(windows)]
+fn set_dir_owner_only(dir: &Path) -> io::Result<()> {
+    mv_core::private::restrict_dir(dir)
 }
 
 // ---------------------------------------------------------------------------
@@ -1630,15 +1630,12 @@ mod tests {
         )
         .unwrap();
         assert!(confirmed_prod_stop(root, "current").unwrap().stopped);
-        #[cfg(unix)]
-        {
-            fs::remove_file(&request).unwrap();
-            std::os::unix::fs::symlink(&receipt, &request).unwrap();
-            assert!(prod_stop_requested(root).is_err());
-            fs::remove_file(&receipt).unwrap();
-            std::os::unix::fs::symlink(&request, &receipt).unwrap();
-            assert!(confirmed_prod_stop(root, "current").is_err());
-        }
+        fs::remove_file(&request).unwrap();
+        crate::testing::link(&receipt, &request);
+        assert!(prod_stop_requested(root).is_err());
+        fs::remove_file(&receipt).unwrap();
+        crate::testing::link(&request, &receipt);
+        assert!(confirmed_prod_stop(root, "current").is_err());
     }
 
     fn sample_manifest(
@@ -2081,7 +2078,6 @@ mod tests {
         assert!(acquired, "another thread could not acquire after a panic");
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_lifecycle_lock_path_occupied_by_a_directory_maps_to_io_and_is_untouched() {
         let dir = tempfile::tempdir().unwrap();
@@ -2090,11 +2086,14 @@ mod tests {
         fs::write(path.join("inside"), b"keep me\n").unwrap();
 
         match acquire_lock_with_timeout(dir.path(), Duration::from_secs(5)) {
+            #[cfg(unix)]
             Err(LifecycleManifestError::Io(err)) => assert_eq!(
                 err.raw_os_error(),
                 Some(rustix::io::Errno::ISDIR.raw_os_error()),
                 "{err}"
             ),
+            #[cfg(windows)]
+            Err(LifecycleManifestError::Io(_)) => {}
             Ok(_) => panic!("took a directory as the lifecycle lock"),
             Err(other) => panic!("expected LifecycleManifestError::Io, got {other:?}"),
         }
@@ -2114,6 +2113,8 @@ mod tests {
         );
     }
 
+    // On Windows the second acquire is refused: see
+    // `breaker_store::tests::reentrant_store_lock_refuses_a_replaced_link`.
     #[cfg(unix)]
     #[test]
     fn lock_pid_is_written_through_the_held_descriptor_not_the_path() {
@@ -2207,10 +2208,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
     fn manifest_is_written_at_mode_0600_inside_mode_0700_dir() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let proj_a = dir.path().join("alpha");
         let proj_hub = dir.path().join("hub");
@@ -2218,26 +2216,9 @@ mod tests {
 
         save(dir.path(), &manifest).unwrap();
 
-        let dir_mode = fs::metadata(lifecycle_dir(dir.path()))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(dir_mode, 0o700, "lifecycle dir must be owner-only (0700)");
-
-        let file_mode = fs::metadata(manifest_path(dir.path()))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(file_mode, 0o600, "manifest file must be owner-only (0600)");
-
-        let lock_mode = fs::metadata(lock_path(dir.path()))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(lock_mode, 0o600, "lock file must be owner-only (0600)");
+        crate::testing::assert_mode(&lifecycle_dir(dir.path()), 0o700);
+        crate::testing::assert_mode(&manifest_path(dir.path()), 0o600);
+        crate::testing::assert_mode(&lock_path(dir.path()), 0o600);
     }
 
     #[test]
@@ -2319,13 +2300,12 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
     fn symlink_alias_to_same_state_dir_matches_while_symlinked_manifest_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let real_state = dir.path().join("real-state");
         let link_state = dir.path().join("link-state");
         fs::create_dir_all(&real_state).unwrap();
-        std::os::unix::fs::symlink(&real_state, &link_state).unwrap();
+        crate::testing::link(&real_state, &link_state);
 
         let proj_a = dir.path().join("alpha");
         let proj_hub = dir.path().join("hub");
@@ -2339,7 +2319,7 @@ mod tests {
         let target = dir.path().join("outside.json");
         fs::copy(manifest_path(&real_state), &target).unwrap();
         fs::remove_file(manifest_path(&real_state)).unwrap();
-        std::os::unix::fs::symlink(&target, manifest_path(&real_state)).unwrap();
+        crate::testing::link(&target, &manifest_path(&real_state));
 
         let err = load(&real_state).unwrap_err();
         assert!(

@@ -53,6 +53,17 @@ pub fn private_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
     Ok(())
 }
 
+/// Whether nobody but the owner has any right to the entry.
+pub fn is_private(path: &Path) -> bool {
+    let metadata = fs::symlink_metadata(path).expect("read the mode");
+    metadata.permissions().mode() & 0o077 == 0
+}
+
+/// Make `link` lead to the folder `target`: a symbolic link.
+pub fn link_dir(target: &Path, link: &Path) {
+    std::os::unix::fs::symlink(target, link).expect("create the link");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -3050,7 +3050,9 @@ mod tests {
         assert_eq!(running.server.answers(at(ANSWERING - EARLY)), Ok(()));
         assert_eq!(running.server.answers(at(ANSWERING)), Err(TOO_OLD));
 
-        running.server.gate().session.as_mut().unwrap().began.wall -= ANSWERING;
+        // The minute covers a wall clock that is set back during the test.
+        running.server.gate().session.as_mut().unwrap().began.wall -=
+            ANSWERING + Duration::from_secs(60);
         let reply = running.click(&token, ticket, 1);
         assert_eq!(status(&reply), "403");
         assert_eq!(body(&reply), format!("{}\n", TOO_OLD.text));

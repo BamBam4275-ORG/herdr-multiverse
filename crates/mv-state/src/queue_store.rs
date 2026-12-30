@@ -44,9 +44,8 @@
 //! with [`StoreError::ReadOnly`], and telemetry appends are dropped.
 
 use std::collections::HashSet;
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use mv_config::roles::Role;
@@ -298,10 +297,14 @@ impl QueueStore {
         let brief = brief_path(&self.state_dir, &ticket.task_id);
         let request = request_path(&self.state_dir, &ticket.task_id);
         for dir in [tickets.as_path(), parent(&brief), parent(&request)] {
-            create_private_dir(dir)?;
+            mv_core::private::ensure_dir(dir)?;
         }
         let queued = list_ticket_names(&tickets)?;
-        if queued.iter().any(|name| name.task_id == ticket.task_id) {
+        // By file name: ids that differ only in case share a brief on Windows.
+        if queued
+            .iter()
+            .any(|name| crate::names::same_file(&name.task_id, &ticket.task_id))
+        {
             return Err(StoreError::AlreadyQueued(ticket.task_id.clone()));
         }
         let seq = queued.last().map_or(1, |name| name.seq + 1);
@@ -343,14 +346,14 @@ impl QueueStore {
         for name in &matching {
             remove_if_present(&name.path)?;
         }
-        mv_core::atomic::fsync_dir(&tickets)?;
+        mv_core::atomic::flush_entries(&tickets)?;
         for path in [
             brief_path(&self.state_dir, task_id),
             request_path(&self.state_dir, task_id),
         ] {
             remove_if_present(&path)?;
             if let Some(dir) = path.parent().filter(|dir| dir.is_dir()) {
-                mv_core::atomic::fsync_dir(dir)?;
+                mv_core::atomic::flush_entries(dir)?;
             }
         }
         Ok(CancelOutcome::Removed)
@@ -503,7 +506,7 @@ impl QueueStore {
                     Err(error) => return Err(error.into()),
                 };
                 if rotate {
-                    let mut file = OpenOptions::new().read(true).append(true).open(&path)?;
+                    let mut file = open_telemetry(&path, false)?;
                     crate::log::recover_unterminated_tail(
                         &mut file,
                         &path,
@@ -519,7 +522,7 @@ impl QueueStore {
                     file.sync_data()?;
                     drop(file);
                     fs::rename(&path, &previous)?;
-                    mv_core::atomic::fsync_dir(parent(&path))?;
+                    mv_core::atomic::flush_entries(parent(&path))?;
                     mv_core::atomic::write_atomic(&path, b"")?;
                 }
             }
@@ -527,12 +530,7 @@ impl QueueStore {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        let mut file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .append(true)
-            .mode(0o600)
-            .open(&path)?;
+        let mut file = open_telemetry(&path, true)?;
         crate::log::append_complete_lines_for(
             &mut file,
             &path,
@@ -616,7 +614,7 @@ impl QueueStore {
     }
 
     fn lock(&self) -> Result<mv_core::lock::LockGuard, StoreError> {
-        create_private_dir(&queue_dir(&self.state_dir))?;
+        mv_core::private::ensure_dir(&queue_dir(&self.state_dir))?;
         Ok(mv_core::lock::acquire_default(
             &lock_path(&self.state_dir),
             LOCK_NAME,
@@ -801,9 +799,27 @@ fn exists(path: &Path) -> io::Result<bool> {
     }
 }
 
-fn create_private_dir(dir: &Path) -> io::Result<()> {
-    DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+/// Open the telemetry file for reading and appending, created at `0600` when
+/// `create` is set. On Windows the handle writes at its position, a link is
+/// refused, and an existing file is made private.
+fn open_telemetry(path: &Path, create: bool) -> io::Result<fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .create(create)
+            .read(true)
+            .append(true)
+            .mode(0o600)
+            .open(path)
+    }
+    #[cfg(windows)]
+    {
+        if !create {
+            fs::symlink_metadata(path)?;
+        }
+        mv_core::private::open_file(path, true)
+    }
 }
 
 fn remove_if_present(path: &Path) -> io::Result<()> {
@@ -827,6 +843,7 @@ fn invalid(message: &str) -> StoreError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::assert_mode;
     use std::process::{Command, Stdio};
     use std::sync::mpsc;
     use std::thread;
@@ -1066,7 +1083,6 @@ mod tests {
     // surface as an unnamed I/O error (or an empty queue).
     #[test]
     fn ticket_file_states_fail_closed_naming_the_file() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = crate::gauge::target_tempdir();
         let store = store(dir.path());
         queue(&store, "task-a");
@@ -1094,9 +1110,9 @@ mod tests {
         let target = dir.path().join("elsewhere.json");
         fs::write(&target, &good).unwrap();
         fs::remove_file(&path).unwrap();
-        std::os::unix::fs::symlink(&target, &path).unwrap();
+        crate::testing::link(&target, &path);
         expect_named("symlink");
-        fs::remove_file(&path).unwrap();
+        crate::testing::unlink(&path);
 
         // Directory where a ticket belongs.
         fs::create_dir(&path).unwrap();
@@ -1106,19 +1122,34 @@ mod tests {
         // An unreadable tickets/ directory names that directory.
         let tickets = tickets_dir(dir.path());
         fs::write(&path, &good).unwrap();
-        if crate::gauge::mode_000_is_readable(dir.path()) {
+        let Some(unreadable) = crate::testing::Unreadable::new(&path) else {
             eprintln!(
                 "note: skipping dispatch-queue mode-000 cases; this process reads mode-000 files"
             );
             return;
-        }
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        };
         expect_named("mode 000");
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        drop(unreadable);
 
-        fs::set_permissions(&tickets, fs::Permissions::from_mode(0o000)).unwrap();
-        let error = store.snapshot().unwrap_err();
-        fs::set_permissions(&tickets, fs::Permissions::from_mode(0o700)).unwrap();
+        #[cfg(unix)]
+        let error = {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tickets, fs::Permissions::from_mode(0o000)).unwrap();
+            let error = store.snapshot().unwrap_err();
+            fs::set_permissions(&tickets, fs::Permissions::from_mode(0o700)).unwrap();
+            error
+        };
+        // Windows has no such mode; a file in its place cannot be listed either.
+        #[cfg(windows)]
+        let error = {
+            let aside = dir.path().join("aside");
+            fs::rename(&tickets, &aside).unwrap();
+            fs::write(&tickets, "not a folder").unwrap();
+            let error = store.snapshot().unwrap_err();
+            fs::remove_file(&tickets).unwrap();
+            fs::rename(&aside, &tickets).unwrap();
+            error
+        };
         assert!(
             matches!(&error, StoreError::Unreadable { path: named, .. } if named == &tickets),
             "{error:?}"
@@ -1285,10 +1316,7 @@ mod tests {
             format!("{}\n", serde_json::to_string(&next).unwrap())
         );
         for file in [&path, &previous] {
-            assert_eq!(
-                fs::metadata(file).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
+            assert_mode(file, 0o600);
         }
     }
 
@@ -1329,10 +1357,7 @@ mod tests {
             .collect();
         assert_eq!(sidecars.len(), 1);
         assert_eq!(fs::read(&sidecars[0]).unwrap(), fragment);
-        assert_eq!(
-            fs::metadata(&sidecars[0]).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        assert_mode(&sidecars[0], 0o600);
         let warnings = crate::log::take_torn_warnings();
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains(&sidecars[0].display().to_string()));
@@ -1351,6 +1376,37 @@ mod tests {
             .unwrap();
     }
 
+    /// The Windows form of the test below. Fails if a folder or a junction in
+    /// the place of the archive is replaced or followed.
+    #[cfg(windows)]
+    #[test]
+    fn telemetry_archive_that_is_a_folder_or_a_junction_stays() {
+        for junction in [false, true] {
+            let dir = mv_core::test_support::private_tempdir();
+            let store = store(dir.path());
+            let event = telemetry_event();
+            store.append_telemetry(&event).unwrap();
+            let previous = telemetry_previous_path(dir.path());
+            let kept = if junction {
+                let target = dir.path().join("archive-target");
+                fs::create_dir(&target).unwrap();
+                crate::testing::link(&target, &previous);
+                target
+            } else {
+                fs::create_dir(&previous).unwrap();
+                previous.clone()
+            };
+            fs::write(kept.join("canary"), b"untouched").unwrap();
+            store.append_telemetry_with_limit(&event, 0).unwrap();
+            assert_eq!(store.read_telemetry().unwrap(), [event.clone(), event]);
+            assert_eq!(fs::read(kept.join("canary")).unwrap(), b"untouched");
+            assert_eq!(fs::read_dir(&kept).unwrap().count(), 1);
+            let now = fs::symlink_metadata(&previous).unwrap().file_type();
+            assert_eq!(now.is_symlink(), junction);
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn telemetry_non_regular_archive_warns_and_keeps_appending() {
         use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -1556,7 +1612,7 @@ mod tests {
         let previous = telemetry_previous_path(dir.path());
         let target = dir.path().join("archive-target");
         fs::write(&target, b"do not read").unwrap();
-        std::os::unix::fs::symlink(&target, &previous).unwrap();
+        crate::testing::link(&target, &previous);
         let snapshot = store.snapshot().unwrap();
         let read = store
             .read_waiting_skips_checked(&snapshot, &[telemetry_event()])
@@ -1641,10 +1697,7 @@ mod tests {
                 .collect();
             assert_eq!(sidecars.len(), 1);
             assert_eq!(fs::read(&sidecars[0]).unwrap(), fragment);
-            assert_eq!(
-                fs::metadata(&sidecars[0]).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
+            assert_mode(&sidecars[0], 0o600);
             assert_eq!(fs::read(&fingerprint_path).unwrap(), fingerprint);
             assert!(fs::read(&path).unwrap().starts_with(&complete));
             assert_eq!(
@@ -1746,7 +1799,6 @@ mod tests {
     // directory/unreadable file into an empty success.
     #[test]
     fn telemetry_file_states_fail_open_visibly_and_never_rewrite() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = crate::gauge::target_tempdir();
         let store = store(dir.path());
         let path = telemetry_path(dir.path());
@@ -1794,22 +1846,20 @@ mod tests {
         let target = dir.path().join("elsewhere.jsonl");
         fs::write(&target, good).unwrap();
         fs::remove_file(&path).unwrap();
-        std::os::unix::fs::symlink(&target, &path).unwrap();
+        crate::testing::link(&target, &path);
         expect_unreadable("symlink");
-        fs::remove_file(&path).unwrap();
+        crate::testing::unlink(&path);
 
         fs::create_dir(&path).unwrap();
         expect_unreadable("directory");
         fs::remove_dir(&path).unwrap();
 
-        if crate::gauge::mode_000_is_readable(dir.path()) {
+        fs::write(&path, good).unwrap();
+        let Some(_unreadable) = crate::testing::Unreadable::new(&path) else {
             eprintln!("note: skipping telemetry mode-000 case; this process reads mode-000 files");
             return;
-        }
-        fs::write(&path, good).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        };
         expect_unreadable("mode 000");
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     }
 
     // Revert that fails it: drop the 0700/0600 modes from directory or
@@ -1829,7 +1879,6 @@ mod tests {
                 reason: None,
             })
             .unwrap();
-        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
         let queue = queue_dir(dir.path());
         for path in [
             queue.clone(),
@@ -1837,7 +1886,7 @@ mod tests {
             queue.join("briefs"),
             queue.join("requests"),
         ] {
-            assert_eq!(mode(&path), 0o700, "{}", path.display());
+            crate::testing::assert_mode(&path, 0o700);
         }
         for path in [
             lock_path(dir.path()),
@@ -1846,7 +1895,7 @@ mod tests {
             request_path(dir.path(), "task-a"),
             telemetry_path(dir.path()),
         ] {
-            assert_eq!(mode(&path), 0o600, "{}", path.display());
+            crate::testing::assert_mode(&path, 0o600);
         }
     }
 

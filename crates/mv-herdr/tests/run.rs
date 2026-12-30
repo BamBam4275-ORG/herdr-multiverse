@@ -623,6 +623,52 @@ fn run_passes_herdr_socket_path_while_stripping_identity_vars() {
     );
 }
 
+/// Fails if a plugin command's Herdr call loses a variable that names the
+/// session or the workspace the user is in.
+#[test]
+fn a_call_with_the_caller_environment_keeps_every_herdr_variable() {
+    let script = fake_response(json!({"mode":"env"}));
+    let binary = script.to_string_lossy().into_owned();
+    let _bin_guard = HerdrBinPathGuard::set(&binary);
+    let _env_guard = EnvVarGuard::set(&[
+        ("HERDR_SOCKET_PATH", Some("test-socket")),
+        ("HERDR_PANE_ID", Some("w1:p9")),
+        ("HERDR_TAB_ID", Some("t1")),
+        ("HERDR_WORKSPACE_ID", Some("w1")),
+        ("HERDR_ENV", Some("1")),
+        ("HERDR_PLUGIN_STATE_DIR", Some("state")),
+    ]);
+    let result = run_with_caller_environment(&pane_list(None), None).unwrap();
+    assert!(result.ok(), "{result:?}");
+    assert_eq!(
+        result.payload.unwrap()["result"],
+        json!({"socket":"test-socket","pane":"w1:p9","tab":"t1","workspace":"w1","env":"1","bin":binary,"plugin":"state"})
+    );
+}
+
+/// Fails if the call loses the time limit of every other captured call.
+#[test]
+fn a_call_with_the_caller_environment_still_times_out() {
+    let script = fake_response(json!({"sleep_ms":1000}));
+    let _guard = HerdrBinPathGuard::set(&script.to_string_lossy());
+    let error = run_with_caller_environment(&pane_list(None), Some(Duration::from_millis(10)));
+    assert!(matches!(error, Err(HerdrError::Timeout { .. })));
+}
+
+#[test]
+fn hand_over_returns_the_exit_code_of_herdr() {
+    for code in [0, 7] {
+        let script = fake_response(json!({"code":code}));
+        let command = HerdrCommand::new(vec![script.to_string_lossy().into_owned()]);
+        assert_eq!(hand_over(&command).unwrap().code(), Some(code));
+    }
+    let missing = fake_herdr_dir().join("no-such-herdr");
+    let error = hand_over(&HerdrCommand::new(vec![missing
+        .to_string_lossy()
+        .into_owned()]));
+    assert!(matches!(error, Err(HerdrError::MissingBinary { .. })));
+}
+
 /// Card `20261209-b-648fa2`: a single transient non-zero exit is retried
 /// once; the second attempt's roster is what the caller sees.
 #[test]
@@ -1037,15 +1083,18 @@ fn guarded_herdr_spellings_never_start_the_fake() {
             spellings
         };
         for spelling in spellings {
-            let error = run(
-                &HerdrCommand::new(vec![spelling.to_owned()]),
-                Some(Duration::from_secs(2)),
-            )
-            .unwrap_err();
-            assert!(
-                matches!(error, HerdrError::RealHerdrForbidden { .. }),
-                "{spelling}: {error:?}"
-            );
+            let command = HerdrCommand::new(vec![spelling.to_owned()]);
+            let limit = Some(Duration::from_secs(2));
+            for error in [
+                run(&command, limit).unwrap_err(),
+                run_with_caller_environment(&command, limit).unwrap_err(),
+                hand_over(&command).unwrap_err(),
+            ] {
+                assert!(
+                    matches!(error, HerdrError::RealHerdrForbidden { .. }),
+                    "{spelling}: {error:?}"
+                );
+            }
             assert!(!trace.exists(), "guard started {spelling}");
         }
     }

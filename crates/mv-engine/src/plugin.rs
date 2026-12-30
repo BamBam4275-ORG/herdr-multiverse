@@ -1,17 +1,22 @@
 //! The rules behind the hidden `multiverse plugin` commands, which do what
 //! `scripts/plugin-action.sh` (with `warn-version-drift.sh`),
-//! `inspect-task.sh` and `reclaim-preview.sh` do. Exit codes, texts and
-//! exported values are the scripts' own; `scripts/tests/test_plugin_parity.py`
-//! compares the two. Nothing in the plugin manifest calls these yet.
+//! `inspect-task.sh`, `reclaim-preview.sh`, `open-dashboard.sh`,
+//! `open-pickers.sh`, `dashboard-pane.sh` and `pickers-pane.sh` do. Exit
+//! codes, texts and exported values are the scripts' own;
+//! `scripts/tests/test_plugin_parity.py` compares the two. Nothing in the
+//! plugin manifest calls these yet.
 //!
 //! A managed action uses only the directories Herdr names. There is no
 //! fallback to another configuration, which could select another fleet.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, BufRead, Write};
 use std::path::{Component, Path, PathBuf, MAIN_SEPARATOR_STR};
 
+use mv_herdr::argv::{self, HerdrCommand};
+use mv_herdr::listing::readable_panes;
+use mv_herdr::run::refuses_real_herdr;
 use regex::Regex;
 
 pub const CONFIG_DIR_ENV: &str = "HERDR_PLUGIN_CONFIG_DIR";
@@ -23,6 +28,8 @@ pub const CONTEXT_ENV: &str = "HERDR_PLUGIN_CONTEXT_JSON";
 pub const VERSION_CHECKED_ENV: &str = "MULTIVERSE_PLUGIN_VERSION_CHECKED";
 
 const MANIFEST: &str = "herdr-plugin.toml";
+/// `id` in the manifest.
+const PLUGIN_ID: &str = "multiverse";
 
 /// A plugin command that stops before it runs anything: exit 3, with this
 /// text on stderr.
@@ -85,12 +92,7 @@ impl Launch {
                 Path::new(&config).display()
             )));
         }
-        let root = self.root().ok_or_else(|| {
-            Refusal(format!(
-                "plugin-action: this program is not bin/multiverse of a plugin checkout with \
-                 {MANIFEST}; start it from there, or set {PLUGIN_ROOT_ENV}"
-            ))
-        })?;
+        let root = self.checkout()?;
         let binary = binary_in(&root);
         let read_only = (!may_write(first_word)).then(|| OsString::from("1"));
         let vars = vec![
@@ -102,8 +104,16 @@ impl Launch {
         Ok(ManagedAction { root, binary, vars })
     }
 
-    /// The plugin checkout this program belongs to.
-    ///
+    /// The plugin checkout this program belongs to, or why there is none.
+    pub fn checkout(&self) -> Result<PathBuf, Refusal> {
+        self.root().ok_or_else(|| {
+            Refusal(format!(
+                "plugin-action: this program is not bin/multiverse of a plugin checkout with \
+                 {MANIFEST}; start it from there, or set {PLUGIN_ROOT_ENV}"
+            ))
+        })
+    }
+
     /// The first choice is the path the program was started by, as the
     /// scripts use `$0`: the invocation is part of the seed digest, and
     /// another spelling of the same directory marks every seed as out of
@@ -143,7 +153,7 @@ impl Launch {
 
     /// What `pwd` prints in a shell started here: `$PWD` while it names the
     /// current directory, else the directory without links.
-    fn shell_cwd(&self) -> Option<PathBuf> {
+    pub fn shell_cwd(&self) -> Option<PathBuf> {
         let cwd = self.cwd.as_deref()?;
         let named = self
             .pwd
@@ -299,6 +309,210 @@ fn context_field(context: &str, key: &str) -> Option<String> {
     let value = field.captures(context)?.get(1)?.as_str();
     let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"_:.-".contains(&byte);
     (!value.is_empty() && value.bytes().all(plain)).then(|| value.to_owned())
+}
+
+/// A `[[panes]]` entry of the manifest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pane {
+    Dashboard,
+    Pickers,
+}
+
+impl Pane {
+    pub const ALL: [Self; 2] = [Self::Dashboard, Self::Pickers];
+
+    /// Its `id`, which is also its word on the command line.
+    pub fn entrypoint(self) -> &'static str {
+        match self {
+            Self::Dashboard => "dashboard",
+            Self::Pickers => "pickers",
+        }
+    }
+
+    /// Its `title`. Herdr makes that the label of the pane it opens, so an
+    /// open one is found by it.
+    fn title(self) -> &'static str {
+        match self {
+            Self::Dashboard => "Multiverse Board",
+            Self::Pickers => "Multiverse Pickers",
+        }
+    }
+
+    /// The name `plugin open` reports under: that of its script.
+    pub fn opener(self) -> &'static str {
+        match self {
+            Self::Dashboard => "open-dashboard",
+            Self::Pickers => "open-pickers",
+        }
+    }
+}
+
+/// Refuses `plugin open` where it would start a real Herdr from a test,
+/// before anything runs.
+pub fn check_opener_herdr(pane: Pane) -> Result<(), Refusal> {
+    if !refuses_real_herdr(&argv::herdr_binary()) {
+        return Ok(());
+    }
+    Err(Refusal(format!(
+        "{}: refusing the bare `herdr` token: HERDR_BIN_PATH is unset/blank and \
+         MV_TEST_FORBID_REAL_HERDR forbids falling back to a real herdr on PATH",
+        pane.opener()
+    )))
+}
+
+/// The last step of `plugin open`: a line for stdout, then the Herdr command
+/// that focuses or opens the pane.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Opening {
+    pub note: String,
+    pub command: HerdrCommand,
+}
+
+/// Focuses `pane` where `listing`, the reply to `herdr pane list`, shows it,
+/// and opens it otherwise. A second pane is a smaller harm than an action
+/// that does nothing, so a reply that cannot be read counts as "not open".
+/// `workspace` is `HERDR_WORKSPACE_ID`.
+pub fn opening(pane: Pane, listing: &str, workspace: Option<&OsStr>) -> Opening {
+    let opener = pane.opener();
+    match open_pane(pane, listing, workspace) {
+        Some(pane_id) => Opening {
+            note: format!("{opener}: focusing {pane_id}"),
+            command: argv::plugin_pane_focus(&pane_id),
+        },
+        None => {
+            let entrypoint = pane.entrypoint();
+            Opening {
+                note: format!("{opener}: opening {PLUGIN_ID} {entrypoint}"),
+                command: argv::plugin_pane_open_default(PLUGIN_ID, entrypoint),
+            }
+        }
+    }
+}
+
+/// The first open `pane` in `workspace`, else the first anywhere. A record
+/// without a pane id or a workspace counts as unreadable, as in the scripts.
+fn open_pane(pane: Pane, listing: &str, workspace: Option<&OsStr>) -> Option<String> {
+    let mut first = None;
+    for record in readable_panes(listing) {
+        let home = record.workspace_id.unwrap_or_default();
+        if record.label.as_deref() != Some(pane.title())
+            || record.pane_id.is_empty()
+            || home.is_empty()
+        {
+            continue;
+        }
+        if workspace.is_some_and(|workspace| workspace == home.as_str()) {
+            return Some(record.pane_id);
+        }
+        first.get_or_insert(record.pane_id);
+    }
+    first
+}
+
+/// One run of this program in a pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaneStep<'a> {
+    Board,
+    Pickers,
+    Decisions,
+    /// Focuses the pane with this id; types nothing into it.
+    Focus(&'a str),
+}
+
+impl<'a> PaneStep<'a> {
+    pub fn words(self) -> Vec<&'a str> {
+        match self {
+            Self::Board => vec!["board", "--all", "--read-only"],
+            Self::Pickers => vec!["pickers"],
+            Self::Decisions => vec!["pickers", "--decisions"],
+            Self::Focus(pane_id) => vec!["pickers", "--focus", pane_id],
+        }
+    }
+
+    /// Whether [`show_pane`] prints its stdout. The others write to the
+    /// caller's own, the board to a terminal it can measure.
+    pub fn is_captured(self) -> bool {
+        matches!(self, Self::Pickers | Self::Decisions)
+    }
+}
+
+/// What a pane shows before its shell. `typed` is stdin when that is a
+/// terminal; without it nothing is asked. `run` returns the stdout of a
+/// captured step and reports its own failures. No failure ends this, a closed
+/// output included: the shell afterwards is worth more than the report.
+pub fn show_pane(
+    pane: Pane,
+    typed: Option<&mut dyn BufRead>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    mut run: impl FnMut(PaneStep<'_>) -> Vec<u8>,
+) {
+    if pane == Pane::Dashboard {
+        run(PaneStep::Board);
+        return;
+    }
+    let report = run(PaneStep::Pickers);
+    print_report(out, &report);
+    let Some(typed) = typed else { return };
+    print_report(out, &run(PaneStep::Decisions));
+    let _ = write!(err, "Select 1-9 to focus a picker, or q to quit: ");
+    let _ = err.flush();
+    if let Some(pane_id) = chosen_pane(&report, &read_choice(typed)) {
+        run(PaneStep::Focus(&pane_id));
+    }
+}
+
+/// Prints `report` with one line break at its end, or nothing at all, and
+/// before the next step writes to the same stdout.
+fn print_report(out: &mut dyn Write, report: &[u8]) {
+    let end = report.iter().rposition(|byte| *byte != b'\n');
+    if let Some(end) = end {
+        let _ = out.write_all(&report[..=end]);
+        let _ = out.write_all(b"\n");
+    }
+    let _ = out.flush();
+}
+
+/// The line typed at the prompt; an unfinished one counts as empty.
+fn read_choice(typed: &mut dyn BufRead) -> String {
+    let mut line = Vec::new();
+    // A failed read leaves no line break, so it needs no case of its own.
+    let _ = typed.read_until(b'\n', &mut line);
+    line.strip_suffix(b"\n")
+        .map(|line| String::from_utf8_lossy(line).into_owned())
+        .unwrap_or_default()
+}
+
+/// The pane id, column 3, of the first row of `report` whose number is
+/// `choice`. The printed rows decide, never a new scan: a picker that opens or
+/// closes while the prompt waits would move the numbers.
+fn chosen_pane(report: &[u8], choice: &str) -> Option<String> {
+    if matches!(choice, "" | "q" | "Q") {
+        return None;
+    }
+    let report = String::from_utf8_lossy(report);
+    let mut row = report.lines().find_map(|line| {
+        let mut columns = line.split([' ', '\t']).filter(|column| !column.is_empty());
+        same_number(columns.next()?, choice).then_some(columns)
+    })?;
+    row.nth(1).map(str::to_owned)
+}
+
+/// awk's `==` for a column and a typed word: as numbers where both are, so
+/// that ` 2` and `02` choose row 2.
+fn same_number(column: &str, choice: &str) -> bool {
+    let number = |text: &str| text.trim_matches([' ', '\t']).parse::<f64>().ok();
+    column == choice || number(column).is_some_and(|value| number(choice) == Some(value))
+}
+
+/// The shell a pane leaves behind: `$SHELL` if it is a file that `executable`
+/// accepts, else `/bin/sh`.
+pub fn pane_shell(shell: Option<&OsStr>, executable: impl Fn(&Path) -> bool) -> PathBuf {
+    shell
+        .map(Path::new)
+        .filter(|shell| shell.is_file() && executable(shell))
+        .unwrap_or(Path::new("/bin/sh"))
+        .to_path_buf()
 }
 
 /// One run of this program during `plugin reclaim-preview`. Both are readers.
@@ -684,6 +898,190 @@ mod tests {
                 "inspect-task: context has no focused pane ID or agent name",
                 "{context}"
             );
+        }
+    }
+
+    /// Fails if an entry of the manifest is renamed and this module is not:
+    /// the pane would then never be found, or never open.
+    #[test]
+    fn the_panes_are_those_of_the_manifest() {
+        let path = crate::runner::manifest_dir::resolve(env!("CARGO_MANIFEST_DIR"))
+            .join("../../herdr-plugin.toml");
+        let manifest: toml_edit::DocumentMut = fs::read_to_string(path).unwrap().parse().unwrap();
+        assert_eq!(manifest["id"].as_str(), Some(PLUGIN_ID));
+        let panes: Vec<_> = manifest["panes"]
+            .as_array_of_tables()
+            .unwrap()
+            .iter()
+            .map(|entry| {
+                (
+                    entry["id"].as_str().unwrap(),
+                    entry["title"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            panes,
+            Pane::ALL.map(|pane| (pane.entrypoint(), pane.title()))
+        );
+    }
+
+    #[test]
+    fn an_open_pane_is_focused_here_first_and_then_anywhere() {
+        let listing = r#"{"result":{"panes":[
+            {"pane_id":"w1:p1","workspace_id":"w1"},
+            {"pane_id":"w1:p2","workspace_id":"w1","label":"Multiverse Pickers"},
+            {"pane_id":"w2:p1","workspace_id":"w2","label":"Multiverse Board"},
+            {"pane_id":"w3:p1","workspace_id":"w3","label":"Multiverse Board"},
+            {"pane_id":"w3:p2","workspace_id":"w3","label":"Multiverse Board"}]}}"#;
+        for (pane, workspace, expected) in [
+            (Pane::Dashboard, Some("w3"), "w3:p1"),
+            (Pane::Dashboard, Some("w1"), "w2:p1"),
+            (Pane::Dashboard, Some(""), "w2:p1"),
+            (Pane::Dashboard, None, "w2:p1"),
+            (Pane::Pickers, Some("w3"), "w1:p2"),
+        ] {
+            let opening = opening(pane, listing, workspace.map(OsStr::new));
+            assert_eq!(
+                opening.note,
+                format!("{}: focusing {expected}", pane.opener())
+            );
+            assert_eq!(
+                opening.command.argv[1..],
+                ["plugin", "pane", "focus", expected],
+                "{pane:?} in {workspace:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pane_is_opened_when_none_can_be_read() {
+        for listing in [
+            r#"{"result":{"panes":[]}}"#,
+            r#"{"result":{"panes":[{"pane_id":"w1:p1","workspace_id":"w1","label":"Multiverse board"}]}}"#,
+            // Bad records: no pane id, an empty one, no workspace.
+            r#"{"result":{"panes":[{"workspace_id":"w1","label":"Multiverse Board"},
+                {"pane_id":"","workspace_id":"w1","label":"Multiverse Board"},
+                {"pane_id":"w1:p1","label":"Multiverse Board"}]}}"#,
+            r#"{"result":{"panes":[{"pane_id":"w1:p1""#,
+            "not json",
+            "",
+        ] {
+            let opening = opening(Pane::Dashboard, listing, Some(OsStr::new("w1")));
+            assert_eq!(opening.note, "open-dashboard: opening multiverse dashboard");
+            assert_eq!(
+                opening.command.argv[1..],
+                [
+                    "plugin",
+                    "pane",
+                    "open",
+                    "--plugin",
+                    "multiverse",
+                    "--entrypoint",
+                    "dashboard"
+                ],
+                "{listing}"
+            );
+        }
+    }
+
+    /// Shows `pane` with `typed` at its prompt, over a report of two pickers;
+    /// returns both outputs and the words of every run.
+    fn shown(pane: Pane, typed: Option<&str>) -> (String, String, Vec<String>) {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut calls = Vec::new();
+        let mut typed = typed.map(str::as_bytes);
+        let typed = typed.as_mut().map(|typed| typed as &mut dyn BufRead);
+        show_pane(pane, typed, &mut out, &mut err, |step| {
+            calls.push(step.words().join(" "));
+            match step {
+                PaneStep::Pickers => b"1  a  w1:p1  x\n2  b  w1:p2  y\n\n".to_vec(),
+                PaneStep::Decisions => b"d1  a  card".to_vec(),
+                PaneStep::Board | PaneStep::Focus(_) => {
+                    assert!(!step.is_captured());
+                    Vec::new()
+                }
+            }
+        });
+        (
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+            calls,
+        )
+    }
+
+    #[test]
+    fn a_pane_asks_only_at_a_terminal_and_only_for_pickers() {
+        for typed in [None, Some("1\n")] {
+            assert_eq!(
+                shown(Pane::Dashboard, typed),
+                (
+                    String::new(),
+                    String::new(),
+                    vec!["board --all --read-only".to_owned()]
+                )
+            );
+        }
+        let report = "1  a  w1:p1  x\n2  b  w1:p2  y\n";
+        assert_eq!(
+            shown(Pane::Pickers, None),
+            (report.to_owned(), String::new(), vec!["pickers".to_owned()])
+        );
+        assert_eq!(
+            shown(Pane::Pickers, Some("2\nls\n")),
+            (
+                format!("{report}d1  a  card\n"),
+                "Select 1-9 to focus a picker, or q to quit: ".to_owned(),
+                vec![
+                    "pickers".to_owned(),
+                    "pickers --decisions".to_owned(),
+                    "pickers --focus w1:p2".to_owned(),
+                ]
+            )
+        );
+    }
+
+    #[test]
+    fn the_choice_names_a_printed_row_or_nothing() {
+        for (typed, pane_id) in [
+            ("1\n", Some("w1:p1")),
+            (" 2\n", Some("w1:p2")),
+            ("02\n", Some("w1:p2")),
+            ("3\n", None),
+            ("q\n", None),
+            ("Q\n", None),
+            ("\n", None),
+            ("d1\n", None),
+            ("w1:p1\n", None),
+            // The end of the input, not of a line.
+            ("1", None),
+            ("", None),
+        ] {
+            let (_, _, calls) = shown(Pane::Pickers, Some(typed));
+            let focus = pane_id.map(|pane_id| format!("pickers --focus {pane_id}"));
+            assert_eq!(calls.get(2), focus.as_ref(), "{typed:?}");
+        }
+        // A row without a third column.
+        assert_eq!(chosen_pane(b"\nno pickers\n", "no"), None);
+        assert_eq!(chosen_pane(b"", "1"), None);
+    }
+
+    #[test]
+    fn a_shell_that_cannot_run_is_replaced() {
+        let temp = tempfile::tempdir().unwrap();
+        let shell = temp.path().join("shell");
+        fs::write(&shell, "").unwrap();
+        assert_eq!(pane_shell(Some(shell.as_os_str()), |_| true), shell);
+        let fallback = Path::new("/bin/sh");
+        assert_eq!(pane_shell(Some(shell.as_os_str()), |_| false), fallback);
+        let missing = temp.path().join("missing");
+        for bad in [
+            None,
+            Some(OsStr::new("")),
+            Some(temp.path().as_os_str()),
+            Some(missing.as_os_str()),
+        ] {
+            assert_eq!(pane_shell(bad, |_| true), fallback, "{bad:?}");
         }
     }
 
