@@ -1,6 +1,6 @@
 //! `routing.log`: tab-separated `key=value` records, `v=1` envelope,
 //! crc32 trailer, fsync + 0600 + project lock on append. What 0600 and 0400
-//! stand for on Windows is in `mv_core::private` and [`has_tombstone_mode`].
+//! stand for on Windows is in `mv_core::private` and `has_tombstone_mode`.
 //!
 //! This is the project's durable, append-only history of routing events
 //! (dispatches, messages, backlog items, etc.); other `mv-state` modules
@@ -611,7 +611,7 @@ fn create_tombstone(legacy_log: &Path) -> io::Result<()> {
 /// steps leaves an empty file, which the next migration turns into one.
 #[cfg(windows)]
 fn create_tombstone(legacy_log: &Path) -> io::Result<()> {
-    mv_core::atomic::write_atomic_new(legacy_log, b"")?;
+    mv_core::atomic::write_atomic_new(legacy_log, |_| Ok(()))?;
     restore_tombstone_mode(legacy_log)
 }
 
@@ -1585,7 +1585,7 @@ fn write_torn_sidecar(log_path: &Path, fragment: &[u8]) -> io::Result<PathBuf> {
         #[cfg(unix)]
         let published = fs::hard_link(temp.path(), &path);
         #[cfg(windows)]
-        let published = mv_core::atomic::write_atomic_new(&path, fragment);
+        let published = mv_core::atomic::write_atomic_new(&path, |file| file.write_all(fragment));
         match published {
             Ok(()) => {
                 sidecar_fault(SidecarStep::DirectorySync)?;
@@ -1650,7 +1650,8 @@ fn ensure_single_dir(path: &Path) -> io::Result<()> {
             // itself, then fsync its parent so the new directory entry
             // also survives a crash.
             flush_entries(path)?;
-            flush_entries(path.parent().expect("state parent"))
+            flush_entries(path.parent().expect("state parent"))?;
+            Ok(())
         }
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
         Err(error) => Err(error),

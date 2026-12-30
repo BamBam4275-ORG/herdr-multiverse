@@ -614,7 +614,7 @@ impl QueueStore {
     }
 
     fn lock(&self) -> Result<mv_core::lock::LockGuard, StoreError> {
-        create_private_dir(&queue_dir(&self.state_dir))?;
+        mv_core::private::ensure_dir(&queue_dir(&self.state_dir))?;
         Ok(mv_core::lock::acquire_default(
             &lock_path(&self.state_dir),
             LOCK_NAME,
