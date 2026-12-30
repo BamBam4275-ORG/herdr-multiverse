@@ -171,22 +171,29 @@ pub fn input_line(styled: &str, kind: &str) -> InputLine {
     if composer.closed {
         return classify(&composer.lines, kind);
     }
-    // No closing rule. The box is the paragraph that starts at the marker.
+    // No closing rule. The paragraph that starts at the marker is the box's.
     let end = composer
         .lines
         .iter()
         .position(|line| is_blank(line))
         .unwrap_or(composer.lines.len());
-    let (first, rest) = composer.lines.split_at(end);
-    let rest_is_footer = rest
-        .iter()
-        .filter(|line| !is_blank(line))
-        .all(|line| is_footer(line));
-    match classify(first, kind) {
-        InputLine::Empty if rest_is_footer => InputLine::Empty,
-        // Only Codex draws no rule under its box. Anywhere else this is a
-        // marker in old output, or a screen that is not known here.
-        InputLine::Typed if kind == "codex" => InputLine::Typed,
+    let first = &composer.lines[..end];
+    // Only Codex draws no rule under its box. Anywhere else this is a marker
+    // in old output, or a screen that is not known here.
+    let typed = if kind == "codex" {
+        InputLine::Typed
+    } else {
+        InputLine::Unknown
+    };
+    if classify(first, kind) != InputLine::Empty {
+        return typed;
+    }
+    let suggestion = !first.iter().all(|line| is_blank(line));
+    match above_footer(&composer, suggestion).map(|rows| classify(rows, kind)) {
+        Some(InputLine::Empty) => InputLine::Empty,
+        // A draft that starts with a blank line. Without a background, text
+        // down there can as well be output below an old marker.
+        Some(InputLine::Typed) if composer.ground.is_some() && !suggestion => typed,
         _ => InputLine::Unknown,
     }
 }
@@ -197,26 +204,18 @@ pub fn input_line(styled: &str, kind: &str) -> InputLine {
 /// empty just before `prompt` was sent.
 pub(crate) fn holds_only(styled: &str, prompt: &str, kind: &str, paste_is_ours: bool) -> bool {
     let screen = cells(styled);
-    let Some(mut composer) = composer(&screen, kind) else {
+    let Some(composer) = composer(&screen, kind) else {
         return false;
     };
-    if !composer.closed {
-        // The last paragraph under an unruled box is the vendor's footer.
-        while composer.lines.last().is_some_and(|line| is_blank(line)) {
-            composer.lines.pop();
-        }
-        if let Some(gap) = composer.lines.iter().rposition(|line| is_blank(line)) {
-            if composer.lines[gap..]
-                .iter()
-                .filter(|line| !is_blank(line))
-                .all(|line| is_footer(line))
-            {
-                composer.lines.truncate(gap);
-            }
-        }
-    }
-    let held: String = composer
-        .lines
+    let rows = if composer.closed {
+        &composer.lines[..]
+    } else if let Some(rows) = above_footer(&composer, false) {
+        rows
+    } else {
+        // The last lines may be a draft's: no Enter.
+        return false;
+    };
+    let held: String = rows
         .iter()
         .map(|line| strip_composer_noise(&text(line)))
         .collect();
@@ -253,6 +252,8 @@ enum Ink {
 struct Cell {
     ch: char,
     ink: Ink,
+    /// The background it is drawn on, see [`ground`].
+    ground: Option<u32>,
 }
 
 type Line = Vec<Cell>;
@@ -262,6 +263,9 @@ struct Composer {
     lines: Vec<Line>,
     /// A rule closes the box, so `lines` is the whole box and nothing else.
     closed: bool,
+    /// The background the marker is drawn on. Codex draws its whole box on
+    /// one, and its footer on none.
+    ground: Option<u32>,
 }
 
 /// Find the input box: the last line that opens with the vendor's marker, down
@@ -288,7 +292,49 @@ fn composer(screen: &[Line], kind: &str) -> Option<Composer> {
             _ => line.clone(),
         }
     }));
-    Some(Composer { lines, closed })
+    Some(Composer {
+        lines,
+        closed,
+        ground: screen[at][start - 1].ground,
+    })
+}
+
+/// The rows of an unruled box, without the vendor's footer below them. `None`
+/// when what is below may be something else, a draft's last paragraph above
+/// all.
+///
+/// The footer is the last paragraph, when its first line is indented by two
+/// and [`is_footer`]. Its further lines need no known word: one of them can be
+/// the wrapped end of a task title. A draft's paragraph can look the same, so
+/// one of these must tell them apart: a `suggestion` in the box, which is never
+/// shown together with a draft; the box's background, which a footer is not
+/// drawn on; or, without a background, a footer that is faint throughout.
+fn above_footer(composer: &Composer, suggestion: bool) -> Option<&[Line]> {
+    let lines = &composer.lines[..];
+    let on_ground = |line: &Line| line.iter().any(|cell| cell.ground == composer.ground);
+    let Some(last) = lines.iter().rposition(|line| !is_blank(line)) else {
+        return Some(lines);
+    };
+    let start = lines[..last]
+        .iter()
+        .rposition(|line| is_blank(line))
+        .map(|gap| gap + 1)
+        .filter(|&start| indent(&lines[start]) == 2 && is_footer(&lines[start]));
+    if composer.ground.is_some() && !suggestion {
+        let end = 1 + lines[1..].iter().take_while(|line| on_ground(line)).count();
+        if last < end {
+            return Some(&lines[..end]);
+        }
+        let start = start.filter(|&start| start >= end)?;
+        let only_footer = lines[end..start].iter().all(|line| is_blank(line))
+            && !lines[start..=last].iter().any(on_ground);
+        return only_footer.then_some(&lines[..end]);
+    }
+    let Some(start) = start else {
+        return Some(lines);
+    };
+    let sure = suggestion || lines[start..=last].iter().all(|line| is_faint(line));
+    sure.then_some(&lines[..start])
 }
 
 /// Where the text after the marker starts, and whether the line has a side
@@ -404,9 +450,7 @@ fn is_agy_hint(shown: &str) -> bool {
 /// A status line a vendor draws under its box: all faint, or worded like one.
 fn is_footer(line: &[Cell]) -> bool {
     let shown = text(line).to_lowercase();
-    line.iter()
-        .filter(|cell| !cell.ch.is_whitespace())
-        .all(|cell| cell.ink == Ink::Faint)
+    is_faint(line)
         || [
             " · ",
             "shortcuts",
@@ -418,6 +462,12 @@ fn is_footer(line: &[Cell]) -> bool {
         ]
         .iter()
         .any(|needle| shown.contains(needle))
+}
+
+fn is_faint(line: &[Cell]) -> bool {
+    line.iter()
+        .filter(|cell| !cell.ch.is_whitespace())
+        .all(|cell| cell.ink == Ink::Faint)
 }
 
 fn indent(line: &[Cell]) -> usize {
@@ -446,6 +496,7 @@ struct Pen {
     dim: bool,
     grey: bool,
     inverse: bool,
+    ground: Option<u32>,
 }
 
 impl Pen {
@@ -476,6 +527,15 @@ impl Pen {
                 };
                 continue;
             }
+            if let Some(colour) = code.strip_prefix("48:") {
+                let parts: Vec<&str> = colour.split(':').collect();
+                self.ground = match parts[..] {
+                    ["5", index] => ground(&[index]),
+                    ["2", .., red, green, blue] => ground(&[red, green, blue]),
+                    _ => None,
+                };
+                continue;
+            }
             match code {
                 "" | "0" | "00" => *self = Self::default(),
                 "2" | "02" => self.dim = true,
@@ -485,23 +545,40 @@ impl Pen {
                 "90" => self.grey = true,
                 "30" | "31" | "32" | "33" | "34" | "35" | "36" | "37" | "39" | "91" | "92"
                 | "93" | "94" | "95" | "96" | "97" => self.grey = false,
+                "40" | "41" | "42" | "43" | "44" | "45" | "46" | "47" | "100" | "101" | "102"
+                | "103" | "104" | "105" | "106" | "107" => self.ground = ground(&[code]),
+                "49" => self.ground = None,
                 "38" | "48" | "58" => {
-                    let grey = match codes.next() {
-                        Some("5") => codes.next().is_some_and(is_grey_index),
+                    let (grey, ground) = match codes.next() {
+                        Some("5") => {
+                            let index = codes.next().unwrap_or_default();
+                            (is_grey_index(index), ground(&[index]))
+                        }
                         Some("2") => {
                             let rgb: Vec<&str> = codes.by_ref().take(3).collect();
-                            rgb.len() == 3 && is_grey_rgb(&rgb)
+                            (rgb.len() == 3 && is_grey_rgb(&rgb), ground(&rgb))
                         }
-                        _ => false,
+                        _ => (false, None),
                     };
-                    if code == "38" {
-                        self.grey = grey;
+                    match code {
+                        "38" => self.grey = grey,
+                        "48" => self.ground = ground,
+                        _ => {}
                     }
                 }
                 _ => {}
             }
         }
     }
+}
+
+/// A background colour, `[index]` or `[red, green, blue]`, as one number that
+/// is only ever compared with another.
+fn ground(parts: &[&str]) -> Option<u32> {
+    parts.iter().try_fold(1_u32, |sum, part| {
+        let level: u8 = part.parse().ok()?;
+        Some((sum << 8) | u32::from(level))
+    })
 }
 
 /// A mid grey: neither the near-white nor the near-black a theme draws its
@@ -552,6 +629,7 @@ fn cells(styled: &str) -> Vec<Line> {
                                 line.extend((0..count).map(|_| Cell {
                                     ch: ' ',
                                     ink: Ink::Normal,
+                                    ground: None,
                                 }));
                             }
                         }
@@ -578,7 +656,11 @@ fn cells(styled: &str) -> Vec<Line> {
             },
             _ => {
                 if let Some(line) = lines.last_mut() {
-                    line.push(Cell { ch, ink: pen.ink() });
+                    line.push(Cell {
+                        ch,
+                        ink: pen.ink(),
+                        ground: pen.ground,
+                    });
                 }
             }
         }
@@ -625,6 +707,44 @@ mod tests {
 
     fn agy(box_text: &str) -> String {
         format!("  The sample is ready.\n{RULE}\n> {box_text}\n{RULE}\n  ? for shortcuts\n")
+    }
+
+    const GROUND: &str = "\u{1b}[48;2;57;57;57m";
+    const WHITE: &str = "\u{1b}[38;2;255;255;255m";
+    const PROMPT: &str =
+        "Read the sample brief and then write the sample result to the sample path.";
+
+    /// The three lines Codex draws under its box: model and folder, the
+    /// wrapped end of the task title, key hints.
+    fn codex_footer() -> [String; 3] {
+        let dot = format!("{OFF}\u{1b}[38;2;165;165;165m · {OFF}");
+        let blue = "\u{1b}[38;2;137;180;250m";
+        [
+            format!("  {OFF}{blue}sample-model high{dot}{blue}~/some/folder/that/is/long{dot}"),
+            format!("  {OFF}\u{1b}[38;2;242;205;205mExample title of the task{OFF}"),
+            "  ← for agents · ? for shortcuts           ⚠ 2 warnings · f2 to view".to_owned(),
+        ]
+    }
+
+    /// Codex's screen as it draws it: `rows` in a box on a background with a
+    /// blank row above and below, then `footer`.
+    fn codex_drawn(above: &str, rows: &[&str], footer: &[String]) -> String {
+        let blank = format!("{OFF}{GROUND}{}{OFF}\n", " ".repeat(60));
+        let mut out = format!("{above}\n\n{blank}");
+        for (index, row) in rows.iter().enumerate() {
+            let lead = if index == 0 {
+                format!("{OFF}\u{1b}[1m{WHITE}{GROUND}›{OFF}{GROUND} ")
+            } else {
+                format!("{OFF}{GROUND}  ")
+            };
+            out.push_str(&format!("{lead}{row}{OFF}{GROUND}    {OFF}\n"));
+        }
+        out + &blank + &footer.join("\n") + "\n"
+    }
+
+    /// The suggestion in Codex's empty box.
+    fn codex_suggestion() -> String {
+        format!("{OFF}{DIM}{WHITE}{GROUND}Ask Codex to do anything")
     }
 
     /// Every vendor's screen with `box_text` in its box.
@@ -732,6 +852,90 @@ mod tests {
         }
     }
 
+    #[test]
+    fn codex_with_a_task_title_in_its_footer_is_empty() {
+        let [status, title, hints] = codex_footer();
+        let suggestion = codex_suggestion();
+        for above in [
+            "• The sample is ready.",
+            "• Working (12s • esc to interrupt)",
+        ] {
+            for footer in [
+                &[status.clone(), title.clone(), hints.clone()][..],
+                &[status.clone(), hints.clone()],
+            ] {
+                for row in ["", suggestion.as_str()] {
+                    let screen = codex_drawn(above, &[row], footer);
+                    assert_eq!(input_line(&screen, "codex"), InputLine::Empty, "{screen:?}");
+                }
+            }
+        }
+        // A terminal Codex draws no background in.
+        let screen = codex_drawn("", &[&suggestion], &codex_footer()).replace(GROUND, "");
+        assert_eq!(input_line(&screen, "codex"), InputLine::Empty);
+    }
+
+    #[test]
+    fn a_draft_above_codexs_footer_is_typed() {
+        let long = [
+            "a first line that is long enough to wrap in the box",
+            "and goes on here · with a dot",
+            "",
+            "sample · second paragraph",
+            "and its end",
+        ];
+        for above in [
+            "• The sample is ready.",
+            "• Working (12s • esc to interrupt)",
+        ] {
+            for rows in [
+                &["a"][..],
+                &["a · b"],
+                &long,
+                &["", "", "a · b", "and more"],
+            ] {
+                for footer in [&codex_footer()[..], &[]] {
+                    let screen = codex_drawn(above, rows, footer);
+                    assert_eq!(input_line(&screen, "codex"), InputLine::Typed, "{screen:?}");
+                    let bare = screen.replace(GROUND, "");
+                    assert_ne!(input_line(&bare, "codex"), InputLine::Empty, "{bare:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_text_below_an_old_codex_marker_stays_unknown() {
+        for below in [
+            "  something else entirely\n  and · more",
+            "• ran · the sample\n  and more",
+            "  sample · output\n\n  and more",
+        ] {
+            for row in ["", &codex_suggestion()] {
+                let screen = codex_drawn("", &[row], &[below.to_owned()]);
+                for screen in [screen.replace(GROUND, ""), screen] {
+                    let held = input_line(&screen, "codex");
+                    assert_eq!(held, InputLine::Unknown, "{screen:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_background_is_read_in_every_way_it_is_written() {
+        for ground in [
+            "\u{1b}[48;5;237m",
+            "\u{1b}[48:5:237m",
+            "\u{1b}[48:2::57:57:57m",
+            "\u{1b}[48:2:57:57:57m",
+            "\u{1b}[100m",
+        ] {
+            let rows = ["", "", "a · b"];
+            let screen = codex_drawn("", &rows, &codex_footer()).replace(GROUND, ground);
+            assert_eq!(input_line(&screen, "codex"), InputLine::Typed, "{screen:?}");
+        }
+    }
+
     /// A pasted marker or rule inside a draft is part of the draft.
     #[test]
     fn a_marker_or_rule_pasted_into_a_draft_does_not_hide_it() {
@@ -815,6 +1019,43 @@ mod tests {
         }
         let two = claude_bordered(&["[Pasted text #1]", "[Pasted text #2]"]);
         assert!(!holds_only(&two, prompt, "claude", true));
+    }
+
+    #[test]
+    fn a_stuck_prompt_above_codexs_footer_earns_enter() {
+        let (start, end) = PROMPT.split_at(40);
+        let [status, title, hints] = codex_footer();
+        for footer in [
+            &[status.clone(), title, hints.clone()][..],
+            &[status, hints],
+        ] {
+            for rows in [&[PROMPT][..], &[start, end]] {
+                let screen = codex_drawn("", rows, footer);
+                assert!(holds_only(&screen, PROMPT, "codex", false), "{screen:?}");
+            }
+        }
+    }
+
+    /// A draft's last paragraph can be worded like a footer. Cutting it off
+    /// would press Enter on the draft.
+    #[test]
+    fn a_drafts_paragraph_that_looks_like_a_footer_earns_no_enter() {
+        for rows in [
+            &[PROMPT, "", "a · b"][..],
+            &[PROMPT, "", "a · b", "and more"],
+            &[PROMPT, "", "and more"],
+            &[PROMPT, "a · b"],
+        ] {
+            for footer in [&codex_footer()[..], &[]] {
+                let screen = codex_drawn("", rows, footer);
+                for screen in [screen.replace(GROUND, ""), screen] {
+                    assert!(!holds_only(&screen, PROMPT, "codex", true), "{screen:?}");
+                }
+            }
+        }
+        // Without a background nothing tells this footer from a draft.
+        let screen = codex_drawn("", &[PROMPT], &codex_footer()).replace(GROUND, "");
+        assert!(!holds_only(&screen, PROMPT, "codex", true));
     }
 
     /// Answers a styled read, a plain read and a prompt, and logs each call.
