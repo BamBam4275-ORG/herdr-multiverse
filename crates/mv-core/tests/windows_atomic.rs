@@ -297,7 +297,7 @@ fn only_one_of_two_writers_publishes_a_new_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("record");
         let results = thread::scope(|scope| {
-            *b"ab"
+            b"ab"
                 .map(|byte| {
                     let path = &path;
                     scope.spawn(move || {
