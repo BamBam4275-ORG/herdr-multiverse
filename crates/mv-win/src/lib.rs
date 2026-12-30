@@ -22,6 +22,8 @@ mod private;
 mod process;
 #[cfg(windows)]
 mod rename;
+#[cfg(windows)]
+mod time;
 
 #[cfg(windows)]
 pub use file::{
@@ -39,6 +41,8 @@ pub use private::{
 pub use process::JobChild;
 #[cfg(windows)]
 pub use rename::{create_unpublished_file, NameHandle};
+#[cfg(windows)]
+pub use time::{LocalTime, TimeZone};
 
 #[cfg(windows)]
 pub use lock::{
