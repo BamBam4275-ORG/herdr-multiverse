@@ -133,6 +133,7 @@ fn commands_for_herdrs_fleet_refuse_a_config_flag() {
         &["inspect-task"][..],
         &["reclaim-preview"],
         &["open", "dashboard"],
+        &["pane", "pickers"],
     ] {
         let words = [words, &["--config", "other.toml"]].concat();
         let command = plugin.command(&sandbox, &words);

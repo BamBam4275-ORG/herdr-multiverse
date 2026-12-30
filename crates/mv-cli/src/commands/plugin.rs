@@ -3,7 +3,7 @@
 //! [`mv_engine::plugin`]; this module parses, starts and prints.
 
 use std::ffi::{OsStr, OsString};
-use std::io::{self, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 
@@ -11,7 +11,9 @@ use clap::ArgMatches;
 use mv_engine::mv_herdr::argv::pane_list;
 use mv_engine::mv_herdr::envelope::EXIT_OK;
 use mv_engine::mv_herdr::run::{hand_over, run_with_caller_environment};
-use mv_engine::plugin::{self, Launch, Pane, PreviewStep, Refusal, StepResult};
+use mv_engine::plugin::{
+    self, Launch, ManagedAction, Pane, PaneStep, PreviewStep, Refusal, StepResult,
+};
 
 use crate::exit::{self, Failure};
 
@@ -30,6 +32,10 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
         "open" => {
             refuse_config(name, args)?;
             open(pane_named(args))
+        }
+        "pane" => {
+            refuse_config(name, args)?;
+            pane(pane_named(args))
         }
         _ => unreachable!("clap validates plugin verbs"),
     }
@@ -127,7 +133,20 @@ fn reclaim_preview() -> Result<(), Failure> {
     }
 }
 
-/// One step in a process of its own, so that a crash ends that step alone.
+/// This program again for `words`, so that a crash ends that step alone. The
+/// managed environment is on the child only.
+fn child(managed: &ManagedAction, words: &[&str]) -> io::Result<Command> {
+    let mut command = Command::new(std::env::current_exe()?);
+    command.args(words).stderr(Stdio::inherit());
+    for (name, value) in &managed.vars {
+        match value {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
+    Ok(command)
+}
+
 fn preview_step(step: PreviewStep<'_>) -> io::Result<StepResult> {
     let words = step.words();
     let managed = match Launch::from_process().action(words.first().map(OsStr::new)) {
@@ -139,14 +158,7 @@ fn preview_step(step: PreviewStep<'_>) -> io::Result<StepResult> {
             })
         }
     };
-    let mut command = Command::new(std::env::current_exe()?);
-    command.args(&words).stderr(Stdio::inherit());
-    for (name, value) in &managed.vars {
-        match value {
-            Some(value) => command.env(name, value),
-            None => command.env_remove(name),
-        };
-    }
+    let mut command = child(&managed, &words)?;
     match step {
         PreviewStep::ListProjects => {
             warn_about_version(&managed.root);
@@ -204,6 +216,92 @@ fn open(pane: Pane) -> Result<(), Failure> {
         exit::OK => Ok(()),
         code => Err(Failure::Reported(code)),
     }
+}
+
+/// Prints the pane's report, then leaves a shell in it, whatever became of
+/// the report.
+fn pane(pane: Pane) -> Result<(), Failure> {
+    let stdin = io::stdin();
+    let mut typed = stdin.is_terminal().then(|| stdin.lock());
+    plugin::show_pane(
+        pane,
+        typed.as_mut().map(|typed| typed as &mut dyn BufRead),
+        &mut io::stdout(),
+        &mut io::stderr(),
+        pane_step,
+    );
+    Err(leave_shell())
+}
+
+fn pane_step(step: PaneStep<'_>) -> Vec<u8> {
+    let words = step.words();
+    let managed = match Launch::from_process().action(words.first().map(OsStr::new)) {
+        Ok(managed) => managed,
+        Err(refusal) => {
+            eprintln!("{refusal}");
+            return Vec::new();
+        }
+    };
+    let stdout = if step.is_captured() {
+        Stdio::piped()
+    } else {
+        Stdio::inherit()
+    };
+    let output = child(&managed, &words).and_then(|mut command| {
+        // `plugin open` has already warned about a version mismatch.
+        command
+            .env(plugin::VERSION_CHECKED_ENV, "1")
+            .stdin(Stdio::inherit())
+            .stdout(stdout)
+            .output()
+    });
+    match output {
+        Ok(output) => output.stdout,
+        Err(error) => {
+            eprintln!("plugin pane: {error}");
+            Vec::new()
+        }
+    }
+}
+
+/// Becomes the pane's shell, with the environment this process was given;
+/// returns only if that fails, with the code a shell gives a failed `exec`.
+// Unix only: `exec` gives the shell this process's place, so that nothing
+// stands between it and the terminal, its signals and its exit code. It also
+// sets SIGPIPE back to its default, which the Rust runtime ignores.
+#[cfg(unix)]
+fn leave_shell() -> Failure {
+    use std::os::unix::process::CommandExt;
+
+    let shell = plugin::pane_shell(std::env::var_os("SHELL").as_deref(), |path| {
+        rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
+    });
+    let mut command = Command::new(&shell);
+    command.arg("-i");
+    // The scripts are shells, which export it.
+    if let Some(cwd) = Launch::from_process().shell_cwd() {
+        command.env("PWD", cwd);
+    }
+    let _ = io::stdout().flush();
+    let error = command.exec();
+    eprintln!("plugin pane: {}: {error}", shell.display());
+    Failure::Reported(if error.kind() == io::ErrorKind::NotFound {
+        127
+    } else {
+        126
+    })
+}
+
+/// Card 20261229-b-ca0f0b: Windows has no `exec`, so this program has to wait
+/// for the shell, and without a Ctrl+C handler in `mv-win` the first Ctrl+C
+/// there would end it. The choice of the shell belongs to that card too.
+#[cfg(not(unix))]
+fn leave_shell() -> Failure {
+    Failure::Operation(
+        "plugin pane: no shell is started on Windows yet: that needs a Ctrl+C handler \
+         (card 20261229-b-ca0f0b)"
+            .to_owned(),
+    )
 }
 
 /// The exit code as a shell's `$?` has it.

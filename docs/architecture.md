@@ -347,6 +347,14 @@ the output and the exit code are Herdr's own. Unlike the scripts it gives
 exit 1 and does not block it for ever. A list that is not JSON counts as "not
 open", and a bad record in it is skipped.
 
+`plugin pane dashboard|pickers` behaves as `scripts/dashboard-pane.sh` and
+`scripts/pickers-pane.sh` do. Each report runs in a child process, which alone
+gets the managed environment. Then the program replaces itself with `$SHELL`,
+or `/bin/sh` when that is unset or cannot be run, also after a failed report.
+At a terminal the pickers pane asks for a number and looks it up in the rows it
+printed, never in a new scan. On Windows it stops with an error instead of the
+shell: that needs a Ctrl+C handler first.
+
 ## Runtime model
 
 Herdr Multiverse is **synchronous**. It maps `subprocess`-style execution to

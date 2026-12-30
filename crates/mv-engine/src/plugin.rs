@@ -1,16 +1,17 @@
 //! The rules behind the hidden `multiverse plugin` commands, which do what
 //! `scripts/plugin-action.sh` (with `warn-version-drift.sh`),
-//! `inspect-task.sh`, `reclaim-preview.sh`, `open-dashboard.sh` and
-//! `open-pickers.sh` do. Exit codes, texts and exported values are the
-//! scripts' own; `scripts/tests/test_plugin_parity.py` compares the two.
-//! Nothing in the plugin manifest calls these yet.
+//! `inspect-task.sh`, `reclaim-preview.sh`, `open-dashboard.sh`,
+//! `open-pickers.sh`, `dashboard-pane.sh` and `pickers-pane.sh` do. Exit
+//! codes, texts and exported values are the scripts' own;
+//! `scripts/tests/test_plugin_parity.py` compares the two. Nothing in the
+//! plugin manifest calls these yet.
 //!
 //! A managed action uses only the directories Herdr names. There is no
 //! fallback to another configuration, which could select another fleet.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, BufRead, Write};
 use std::path::{Component, Path, PathBuf, MAIN_SEPARATOR_STR};
 
 use mv_herdr::argv::{self, HerdrCommand};
@@ -152,7 +153,7 @@ impl Launch {
 
     /// What `pwd` prints in a shell started here: `$PWD` while it names the
     /// current directory, else the directory without links.
-    fn shell_cwd(&self) -> Option<PathBuf> {
+    pub fn shell_cwd(&self) -> Option<PathBuf> {
         let cwd = self.cwd.as_deref()?;
         let named = self
             .pwd
@@ -406,6 +407,112 @@ fn open_pane(pane: Pane, listing: &str, workspace: Option<&OsStr>) -> Option<Str
         first.get_or_insert(record.pane_id);
     }
     first
+}
+
+/// One run of this program in a pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaneStep<'a> {
+    Board,
+    Pickers,
+    Decisions,
+    /// Focuses the pane with this id; types nothing into it.
+    Focus(&'a str),
+}
+
+impl<'a> PaneStep<'a> {
+    pub fn words(self) -> Vec<&'a str> {
+        match self {
+            Self::Board => vec!["board", "--all", "--read-only"],
+            Self::Pickers => vec!["pickers"],
+            Self::Decisions => vec!["pickers", "--decisions"],
+            Self::Focus(pane_id) => vec!["pickers", "--focus", pane_id],
+        }
+    }
+
+    /// Whether [`show_pane`] prints its stdout. The others write to the
+    /// caller's own, the board to a terminal it can measure.
+    pub fn is_captured(self) -> bool {
+        matches!(self, Self::Pickers | Self::Decisions)
+    }
+}
+
+/// What a pane shows before its shell. `typed` is stdin when that is a
+/// terminal; without it nothing is asked. `run` returns the stdout of a
+/// captured step and reports its own failures. No failure ends this, a closed
+/// output included: the shell afterwards is worth more than the report.
+pub fn show_pane(
+    pane: Pane,
+    typed: Option<&mut dyn BufRead>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    mut run: impl FnMut(PaneStep<'_>) -> Vec<u8>,
+) {
+    if pane == Pane::Dashboard {
+        run(PaneStep::Board);
+        return;
+    }
+    let report = run(PaneStep::Pickers);
+    print_report(out, &report);
+    let Some(typed) = typed else { return };
+    print_report(out, &run(PaneStep::Decisions));
+    let _ = write!(err, "Select 1-9 to focus a picker, or q to quit: ");
+    let _ = err.flush();
+    if let Some(pane_id) = chosen_pane(&report, &read_choice(typed)) {
+        run(PaneStep::Focus(&pane_id));
+    }
+}
+
+/// Prints `report` with one line break at its end, or nothing at all, and
+/// before the next step writes to the same stdout.
+fn print_report(out: &mut dyn Write, report: &[u8]) {
+    let end = report.iter().rposition(|byte| *byte != b'\n');
+    if let Some(end) = end {
+        let _ = out.write_all(&report[..=end]);
+        let _ = out.write_all(b"\n");
+    }
+    let _ = out.flush();
+}
+
+/// The line typed at the prompt; an unfinished one counts as empty.
+fn read_choice(typed: &mut dyn BufRead) -> String {
+    let mut line = Vec::new();
+    // A failed read leaves no line break, so it needs no case of its own.
+    let _ = typed.read_until(b'\n', &mut line);
+    line.strip_suffix(b"\n")
+        .map(|line| String::from_utf8_lossy(line).into_owned())
+        .unwrap_or_default()
+}
+
+/// The pane id, column 3, of the first row of `report` whose number is
+/// `choice`. The printed rows decide, never a new scan: a picker that opens or
+/// closes while the prompt waits would move the numbers.
+fn chosen_pane(report: &[u8], choice: &str) -> Option<String> {
+    if matches!(choice, "" | "q" | "Q") {
+        return None;
+    }
+    let report = String::from_utf8_lossy(report);
+    let mut row = report.lines().find_map(|line| {
+        let mut columns = line.split([' ', '\t']).filter(|column| !column.is_empty());
+        same_number(columns.next()?, choice).then_some(columns)
+    })?;
+    row.nth(1).map(str::to_owned)
+}
+
+/// awk's `==` for a column and a typed word: as numbers where both are, so
+/// that ` 2` and `02` choose row 2.
+fn same_number(column: &str, choice: &str) -> bool {
+    let number = |text: &str| text.trim_matches([' ', '\t']).parse::<f64>().ok();
+    column == choice || number(column).is_some_and(|value| number(choice) == Some(value))
+}
+
+/// The shell a pane leaves behind: `$SHELL` if it is a file that `executable`
+/// accepts, else `/bin/sh`.
+pub fn pane_shell(shell: Option<&OsStr>, executable: impl Fn(&Path) -> bool) -> PathBuf {
+    shell
+        .map(Path::new)
+        .filter(|shell| shell.is_file() && executable(shell))
+        .unwrap_or(Path::new("/bin/sh"))
+        .to_path_buf()
 }
 
 /// One run of this program during `plugin reclaim-preview`. Both are readers.
@@ -875,6 +982,106 @@ mod tests {
                 ],
                 "{listing}"
             );
+        }
+    }
+
+    /// Shows `pane` with `typed` at its prompt, over a report of two pickers;
+    /// returns both outputs and the words of every run.
+    fn shown(pane: Pane, typed: Option<&str>) -> (String, String, Vec<String>) {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut calls = Vec::new();
+        let mut typed = typed.map(str::as_bytes);
+        let typed = typed.as_mut().map(|typed| typed as &mut dyn BufRead);
+        show_pane(pane, typed, &mut out, &mut err, |step| {
+            calls.push(step.words().join(" "));
+            match step {
+                PaneStep::Pickers => b"1  a  w1:p1  x\n2  b  w1:p2  y\n\n".to_vec(),
+                PaneStep::Decisions => b"d1  a  card".to_vec(),
+                PaneStep::Board | PaneStep::Focus(_) => {
+                    assert!(!step.is_captured());
+                    Vec::new()
+                }
+            }
+        });
+        (
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+            calls,
+        )
+    }
+
+    #[test]
+    fn a_pane_asks_only_at_a_terminal_and_only_for_pickers() {
+        for typed in [None, Some("1\n")] {
+            assert_eq!(
+                shown(Pane::Dashboard, typed),
+                (
+                    String::new(),
+                    String::new(),
+                    vec!["board --all --read-only".to_owned()]
+                )
+            );
+        }
+        let report = "1  a  w1:p1  x\n2  b  w1:p2  y\n";
+        assert_eq!(
+            shown(Pane::Pickers, None),
+            (report.to_owned(), String::new(), vec!["pickers".to_owned()])
+        );
+        assert_eq!(
+            shown(Pane::Pickers, Some("2\nls\n")),
+            (
+                format!("{report}d1  a  card\n"),
+                "Select 1-9 to focus a picker, or q to quit: ".to_owned(),
+                vec![
+                    "pickers".to_owned(),
+                    "pickers --decisions".to_owned(),
+                    "pickers --focus w1:p2".to_owned(),
+                ]
+            )
+        );
+    }
+
+    #[test]
+    fn the_choice_names_a_printed_row_or_nothing() {
+        for (typed, pane_id) in [
+            ("1\n", Some("w1:p1")),
+            (" 2\n", Some("w1:p2")),
+            ("02\n", Some("w1:p2")),
+            ("3\n", None),
+            ("q\n", None),
+            ("Q\n", None),
+            ("\n", None),
+            ("d1\n", None),
+            ("w1:p1\n", None),
+            // The end of the input, not of a line.
+            ("1", None),
+            ("", None),
+        ] {
+            let (_, _, calls) = shown(Pane::Pickers, Some(typed));
+            let focus = pane_id.map(|pane_id| format!("pickers --focus {pane_id}"));
+            assert_eq!(calls.get(2), focus.as_ref(), "{typed:?}");
+        }
+        // A row without a third column.
+        assert_eq!(chosen_pane(b"\nno pickers\n", "no"), None);
+        assert_eq!(chosen_pane(b"", "1"), None);
+    }
+
+    #[test]
+    fn a_shell_that_cannot_run_is_replaced() {
+        let temp = tempfile::tempdir().unwrap();
+        let shell = temp.path().join("shell");
+        fs::write(&shell, "").unwrap();
+        assert_eq!(pane_shell(Some(shell.as_os_str()), |_| true), shell);
+        let fallback = Path::new("/bin/sh");
+        assert_eq!(pane_shell(Some(shell.as_os_str()), |_| false), fallback);
+        let missing = temp.path().join("missing");
+        for bad in [
+            None,
+            Some(OsStr::new("")),
+            Some(temp.path().as_os_str()),
+            Some(missing.as_os_str()),
+        ] {
+            assert_eq!(pane_shell(bad, |_| true), fallback, "{bad:?}");
         }
     }
 
