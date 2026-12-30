@@ -24,12 +24,18 @@ impl FinishedPane {
     fn with_kind(recorded: bool, kind: &str) -> Self {
         let sandbox = Sandbox::new();
         if kind != "codex" {
+            // Only a Claude seat needs a start command.
+            let command = if kind == "claude" {
+                "\ncommand = \"claude-wrap\""
+            } else {
+                ""
+            };
             let path = sandbox.root.join("config/config.toml");
             let config = fs::read_to_string(&path)
                 .unwrap()
                 .replace(
                     "kind = \"codex\"",
-                    &format!("kind = {kind:?}\nshort = \"bg\""),
+                    &format!("kind = {kind:?}\nshort = \"bg\"{command}"),
                 )
                 .replace(
                     "config_dir_var = \"CODEX_HOME\"",
