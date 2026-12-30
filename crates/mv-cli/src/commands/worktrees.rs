@@ -1,5 +1,5 @@
-//! `worktrees <path> [--prune|--rescue] [--force] [--yes] [--dry-run]
-//! [--deep] [--restore TASK_ID]`: inspect, prune, rescue, or restore lanes.
+//! `worktrees <path> [--prune [--lane TASK_ID]...|--rescue] [--force] [--yes]
+//! [--dry-run] [--deep] [--restore TASK_ID]`: inspect, prune, rescue, or restore lanes.
 //! `--deep` requires `--prune`. During prune, `--yes` or `--force` confirms
 //! disposal of ignored files; all other removal guards still apply.
 //! After pruning, `--deep` sweeps old finished-task leftovers and project
@@ -71,6 +71,23 @@
 //! at `<sha>`"). An archive ref at any other commit keeps the lane, naming
 //! both commits. A lane whose branch was already deleted is removed after
 //! the usual checks and rescue, and reported "branch already retired".
+//!
+//! Card `20261230-b-d8a8e7`: `--prune --lane TASK_ID` (repeatable) looks at
+//! only the named lanes, under every guard above. An id with no worktree here
+//! is an error before anything is removed. The project-wide steps do not run:
+//! the orphaned branch and shared-build sweeps, `--deep`'s task and scratch
+//! sweep, and its failed-to-start evidence. `--deep` then considers only the
+//! named lanes' quarantine copies. Of the folder-trust entries, only those of
+//! the lanes this run removed or archived go.
+//!
+//! Card `20261230-b-371618`: a lane is kept while a git repository inside its
+//! `.multiverse/` holds work: uncommitted or untracked files, a stash, or
+//! commits that are on no remote-tracking branch. A repository without a
+//! remote may only hold commits a ref of the project reaches. One that cannot
+//! be read keeps the lane too. Neither `--yes` nor `--force` changes that, and
+//! `--deep` never deletes such a repository from a task folder, scratch or a
+//! quarantine copy. An old quarantine copy also stays while it alone holds a
+//! file from a folder named `input` or `worktrees`, which rescue never copies.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -654,15 +671,25 @@ fn prune(worktrees: &Worktrees, args: &ArgMatches) -> Result<(), Failure> {
     // gated on that same confirmation; without it a real `--prune` reports
     // each one exactly as `--dry-run` would, deleting none.
     let preview_caches = dry_run || !confirm_ignored;
+    let only: Option<Vec<String>> = args
+        .get_many::<String>("lane")
+        .map(|names| names.cloned().collect());
+    let only = only.as_deref();
 
-    for ignored in worktrees.ignored_entries().map_err(fail)? {
-        println!("  {}: ignored: not a lane", ignored.display());
+    if only.is_none() {
+        for ignored in worktrees.ignored_entries().map_err(fail)? {
+            println!("  {}: ignored: not a lane", ignored.display());
+        }
     }
 
     // Snapshotted before `prune()` can remove anything: a removed or
     // archived lane's own directory is gone by the time its outcome comes
     // back, and this label is purely descriptive, not safety-critical.
-    let found = worktrees.lanes().map_err(fail)?;
+    let found = match only {
+        Some(names) => worktrees.named_lanes(names),
+        None => worktrees.lanes(),
+    }
+    .map_err(fail)?;
     let summaries: HashMap<String, String> = found
         .iter()
         .map(|lane| {
@@ -679,7 +706,8 @@ fn prune(worktrees: &Worktrees, args: &ArgMatches) -> Result<(), Failure> {
 
     let mut observer = HerdrLaneObserver::new(worktrees.project());
     let outcomes = worktrees
-        .prune_with_ignored(
+        .prune_only(
+            only,
             &mut observer,
             force,
             dry_run,
@@ -900,10 +928,13 @@ fn prune(worktrees: &Worktrees, args: &ArgMatches) -> Result<(), Failure> {
             PruneOutcome::WouldArchive { .. } | PruneOutcome::Archived { .. } => archived += 1,
         }
     }
-    for line in lane_trust_lines(worktrees, args, &outcomes, dry_run) {
+    for line in lane_trust_lines(worktrees, args, &outcomes, dry_run, only.is_some()) {
         println!("{line}");
     }
-    let orphans = worktrees.prune_orphans(dry_run).map_err(fail)?;
+    let orphans = match only {
+        Some(_) => Vec::new(),
+        None => worktrees.prune_orphans(dry_run).map_err(fail)?,
+    };
     let orphaned = orphans.len();
     for outcome in &orphans {
         match outcome {
@@ -938,9 +969,12 @@ fn prune(worktrees: &Worktrees, args: &ArgMatches) -> Result<(), Failure> {
             | PruneOutcome::Archived { build_dir, .. } => build_dir.clone(),
         })
         .collect();
-    let orphaned_build_dirs = worktrees
-        .prune_orphaned_build_dirs_skipping(preview_caches, &reported_build_dirs)
-        .map_err(fail)?;
+    let orphaned_build_dirs = match only {
+        Some(_) => Vec::new(),
+        None => worktrees
+            .prune_orphaned_build_dirs_skipping(preview_caches, &reported_build_dirs)
+            .map_err(fail)?,
+    };
     for line in orphaned_build_dir_lines(&orphaned_build_dirs, preview_caches) {
         println!("{line}");
     }
@@ -956,19 +990,27 @@ fn prune(worktrees: &Worktrees, args: &ArgMatches) -> Result<(), Failure> {
     // unconditional one here left a trailing blank line real-run output
     // never has. Found via `conformance/diff_fuzz.py` seed 50001.
     if dry_run {
+        let branches = match only {
+            Some(_) => "orphaned branches not checked".to_string(),
+            None => format!("{orphaned} orphaned branch(es)"),
+        };
         let breakdown = format!(
             "{removed} removed, {reclaimed} reclaimed, {archived} archived, {kept} kept \
-             ({lanes} lane(s), {orphaned} orphaned branch(es))"
+             ({lanes} lane(s), {branches})"
         );
         println!();
         println!("dry run: {breakdown} — nothing was changed");
     }
     if args.get_flag("deep") {
-        worktrees
-            .deep_prune(&found, dry_run, &mut std::io::stdout().lock())
-            .map_err(fail)?;
-        print_quarantine_outcomes(worktrees, preview_caches)?;
-        prune_failed_start_evidence(worktrees, args, preview_caches)?;
+        if only.is_none() {
+            worktrees
+                .deep_prune(&found, dry_run, &mut std::io::stdout().lock())
+                .map_err(fail)?;
+        }
+        print_quarantine_outcomes(worktrees, only, preview_caches)?;
+        if only.is_none() {
+            prune_failed_start_evidence(worktrees, args, preview_caches)?;
+        }
     }
     Ok(())
 }
@@ -976,11 +1018,15 @@ fn prune(worktrees: &Worktrees, args: &ArgMatches) -> Result<(), Failure> {
 /// Remove the trust entries Multiverse added for lanes that are gone, or
 /// under `dry_run` find those it would remove, and say so. Nothing here
 /// fails the prune: the lanes themselves are already dealt with.
+///
+/// Under `--lane` (`named`) only the lanes this run took are looked at, not
+/// every lane that is gone.
 fn lane_trust_lines(
     worktrees: &Worktrees,
     args: &ArgMatches,
     outcomes: &[PruneOutcome],
     dry_run: bool,
+    named: bool,
 ) -> Vec<String> {
     // A config that cannot be resolved is already reported for each lane
     // whose guard directory it kept from being removed.
@@ -988,22 +1034,16 @@ fn lane_trust_lines(
     else {
         return Vec::new();
     };
-    let would_remove: Option<Vec<String>> = dry_run.then(|| {
-        outcomes
-            .iter()
-            .filter(|outcome| {
-                matches!(
-                    outcome,
-                    PruneOutcome::WouldRemove { .. } | PruneOutcome::WouldArchive { .. }
-                )
-            })
-            .map(|outcome| outcome_task(outcome).to_string())
-            .collect()
-    });
+    let gone: Vec<String> = outcomes
+        .iter()
+        .filter(|outcome| !matches!(outcome, PruneOutcome::Kept { .. }))
+        .map(|outcome| outcome_task(outcome).to_string())
+        .collect();
     let cleanups = match mv_engine::runner::prune_lane_trust(
         &state_dir_from_config(&config),
         worktrees.project(),
-        would_remove.as_deref(),
+        dry_run.then_some(gone.as_slice()),
+        named.then_some(gone.as_slice()),
     ) {
         Ok(cleanups) => cleanups,
         Err(error) => return vec![format!("  warning: trust entry cleanup failed: {error}")],
@@ -1067,8 +1107,14 @@ fn quarantine_reason_text(reason: QuarantineReason) -> &'static str {
 /// part of a plain `--prune`, matching that convention, and so never
 /// exercised by `conformance/diff_fuzz.py`'s own `worktrees` fuzz action,
 /// which only ever drives plain `--prune`.
-fn print_quarantine_outcomes(worktrees: &Worktrees, dry_run: bool) -> Result<(), Failure> {
-    let outcomes = worktrees.prune_quarantine(dry_run).map_err(fail)?;
+fn print_quarantine_outcomes(
+    worktrees: &Worktrees,
+    only: Option<&[String]>,
+    dry_run: bool,
+) -> Result<(), Failure> {
+    let outcomes = worktrees
+        .prune_quarantine_only(only, dry_run)
+        .map_err(fail)?;
     let mut bytes = 0u64;
     let mut removed = 0u64;
     for outcome in &outcomes {
@@ -1097,10 +1143,10 @@ fn print_quarantine_outcomes(worktrees: &Worktrees, dry_run: bool) -> Result<(),
                 bytes += size;
                 removed += 1;
             }
-            QuarantineOutcome::Kept { name, bytes } => {
+            QuarantineOutcome::Kept { name, bytes, holds } => {
                 println!(
-                    "  deep kept .multiverse/worktree-state/{name} ({bytes} bytes) — \
-                     within quarantine retention"
+                    "  deep kept .multiverse/worktree-state/{name} ({bytes} bytes) — {}",
+                    holds.as_deref().unwrap_or("within quarantine retention")
                 );
             }
         }

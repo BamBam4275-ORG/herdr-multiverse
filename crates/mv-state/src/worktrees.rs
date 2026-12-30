@@ -1,7 +1,9 @@
 //! Git lane lifecycle. Callers supply fresh occupant observations and record
 //! outcomes through [`LaneObserver`]; this module never infers completion from
 //! an idle pane. Removal retains quarantined state, including open-file writes,
-//! except the regenerable caches in it, which are dropped at once.
+//! except the regenerable caches in it, which are dropped at once. A lane
+//! whose `.multiverse/` holds a git repository with work of its own is never
+//! removed.
 //! A removed lane's branch is reclaimed with `-d` only after its outcome is
 //! recorded and its tip is reachable from HEAD; forced unrecorded removal
 //! retains the branch.
@@ -833,13 +835,23 @@ pub(crate) fn git_output_with(
     input: Option<&str>,
     timeout: Duration,
 ) -> Result<Output> {
+    let mut command = proc::git_command_at(program);
+    command.current_dir(root).args(args);
+    finish_git(command, args, input, timeout)
+}
+
+/// Runs `command`, a `git` already given `args`, to its end or to `timeout`.
+fn finish_git(
+    mut command: Command,
+    args: &[&str],
+    input: Option<&str>,
+    timeout: Duration,
+) -> Result<Output> {
     #[cfg(test)]
     GIT_DEADLINES.with(|calls| {
         let subcommand = args.first().copied().unwrap_or_default().to_string();
         calls.borrow_mut().push((subcommand, timeout));
     });
-    let mut command = proc::git_command_at(program);
-    command.current_dir(root).args(args);
     proc::run_bounded(
         &mut command,
         input.map(|input| input.as_bytes().to_vec()),
@@ -1497,6 +1509,9 @@ pub enum QuarantineOutcome {
     Kept {
         name: String,
         bytes: u64,
+        /// What a copy past its retention still holds that is saved nowhere
+        /// else, `None` for a copy kept by the other rules.
+        holds: Option<String>,
     },
 }
 
@@ -1842,6 +1857,10 @@ fn race_window(window: RaceWindow, path: &Path) {
 /// proved it is a directory: an entry swapped for a file or symlink after its
 /// lstat is left alone. One cache that cannot be removed does not stop the
 /// rest; the first error is returned.
+///
+/// Nothing inside a git repository is touched: a `target` there can be tracked
+/// source, or a part of a ref's name. A cache with a repository somewhere in
+/// it stays whole.
 fn drop_quarantined_caches(copy: &Path) -> io::Result<()> {
     use rustix::fs::{open, Mode, OFlags};
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
@@ -1864,6 +1883,9 @@ fn drop_quarantined_caches_at(
         if name != b"." && name != b".." {
             names.push(std::ffi::OsStr::from_bytes(name).to_os_string());
         }
+    }
+    if repository_kind(&names).is_some() {
+        return Ok(());
     }
     let held = File::from(directory.try_clone()?);
     // `prune_quarantine` ages a copy by its newest mtime, directories and
@@ -1908,6 +1930,14 @@ fn drop_quarantined_caches_at(
         #[cfg(test)]
         race_window(RaceWindow::AfterOpen, &path.join(&name));
         let result = if regenerable {
+            match holds_repository_at(&opened) {
+                Ok(false) => {}
+                Ok(true) => continue,
+                Err(error) => {
+                    failed = failed.or(Some(error));
+                    continue;
+                }
+            }
             newest = newest
                 .zip(deep_prune_newest_mtime_at(&opened).ok())
                 .map(|(a, b)| a.max(b));
@@ -1926,7 +1956,350 @@ fn drop_quarantined_caches_at(
     failed.map_or(Ok(()), Err)
 }
 
+/// Whether the directory already open as `directory` is a git repository or
+/// has one anywhere below it, read through handles as in
+/// [`deep_prune_newest_mtime_at`].
+fn holds_repository_at(directory: &std::os::fd::OwnedFd) -> io::Result<bool> {
+    use rustix::fs::{openat, statat, AtFlags, Dir, FileType, Mode, OFlags};
+    use std::os::unix::ffi::OsStrExt;
+    let mut names = Vec::new();
+    for entry in Dir::read_from(directory)? {
+        let entry = entry?;
+        let name = entry.file_name().to_bytes();
+        if name != b"." && name != b".." {
+            names.push(std::ffi::OsStr::from_bytes(name).to_os_string());
+        }
+    }
+    if repository_kind(&names).is_some() {
+        return Ok(true);
+    }
+    for name in &names {
+        let info = statat(directory, name.as_os_str(), AtFlags::SYMLINK_NOFOLLOW)?;
+        if FileType::from_raw_mode(info.st_mode) != FileType::Directory {
+            continue;
+        }
+        let child = openat(
+            directory,
+            name.as_os_str(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        if holds_repository_at(&child)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The two shapes a git repository has on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum RepositoryKind {
+    /// A folder with a `.git` folder or a `.git` file in it.
+    Checkout,
+    /// A git directory of its own: a bare repository, or the one a submodule
+    /// has under its parent's `.git/modules/`.
+    GitDir,
+}
+
+/// What a folder holding exactly `names` is, going by the names alone. A
+/// folder that only looks like a repository is one git then cannot read, and
+/// that keeps it.
+fn repository_kind(names: &[std::ffi::OsString]) -> Option<RepositoryKind> {
+    let has = |wanted: &str| names.iter().any(|name| name == wanted);
+    if has(".git") {
+        Some(RepositoryKind::Checkout)
+    } else if has("HEAD") && has("objects") && has("refs") {
+        Some(RepositoryKind::GitDir)
+    } else {
+        None
+    }
+}
+
+/// Every git repository at or below the folder `root`, checkouts first. One
+/// pass over the folders, with no `git` process, and no symlink is followed.
+/// Of a git directory only `modules/` is entered. A folder that cannot be read
+/// is an error, since a repository may be in it.
+fn nested_repositories(root: &Path) -> Result<Vec<(RepositoryKind, PathBuf)>> {
+    let mut found = Vec::new();
+    let mut folders = vec![root.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        let entries = match fs::read_dir(&folder) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(io_at(&folder, e)),
+        };
+        let mut names = Vec::new();
+        let mut children = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| io_at(&folder, e))?;
+            let kind = entry.file_type().map_err(|e| io_at(&folder, e))?;
+            if kind.is_dir() {
+                children.push(entry.path());
+            }
+            names.push(entry.file_name());
+        }
+        let git_dir = match repository_kind(&names) {
+            None => {
+                folders.append(&mut children);
+                continue;
+            }
+            Some(RepositoryKind::GitDir) => {
+                found.push((RepositoryKind::GitDir, folder.clone()));
+                folder
+            }
+            Some(RepositoryKind::Checkout) => {
+                found.push((RepositoryKind::Checkout, folder.clone()));
+                let git_dir = folder.join(".git");
+                let is_dir = children.contains(&git_dir);
+                children.retain(|child| *child != git_dir);
+                folders.append(&mut children);
+                if !is_dir {
+                    continue;
+                }
+                git_dir
+            }
+        };
+        let modules = git_dir.join("modules");
+        if fs::symlink_metadata(&modules).is_ok_and(|meta| meta.is_dir()) {
+            folders.push(modules);
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// Read-only `git` calls in one repository found under a lane's
+/// `.multiverse/`. Somebody else may have written its config, so nothing that
+/// config names is run: hooks, the fsmonitor and every filter driver are
+/// overridden, a missing object is not fetched, and no index is refreshed on
+/// disk. The output is a pipe, so git starts no pager.
+struct NestedGit {
+    root: PathBuf,
+    kind: RepositoryKind,
+    config: Vec<(String, String)>,
+}
+
+impl NestedGit {
+    fn open(root: &Path, kind: RepositoryKind) -> Result<Self> {
+        let mut git = Self {
+            root: root.to_path_buf(),
+            kind,
+            config: [
+                ("core.fsmonitor", "false"),
+                ("core.hooksPath", "/dev/null"),
+                ("core.quotePath", "true"),
+            ]
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .to_vec(),
+        };
+        // Listing the config runs nothing. A driver has any name, so each one
+        // it lists is turned off by that name.
+        let listed = git.read(&["config", "--list", "--name-only", "-z"])?;
+        let drivers: BTreeSet<&str> = listed
+            .split('\0')
+            .filter_map(|key| key.strip_prefix("filter.")?.rsplit_once('.'))
+            .map(|(driver, _)| driver)
+            .collect();
+        for driver in drivers {
+            for (name, value) in [
+                ("clean", ""),
+                ("smudge", ""),
+                ("process", ""),
+                ("required", "false"),
+            ] {
+                git.config
+                    .push((format!("filter.{driver}.{name}"), value.to_string()));
+            }
+        }
+        Ok(git)
+    }
+
+    fn output(&self, args: &[&str], input: Option<&str>) -> Result<Output> {
+        let mut command = proc::git_command_at("git");
+        command
+            .current_dir(&self.root)
+            .args(args)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            // For a git too old to know the variable above.
+            .env("GIT_ALLOW_PROTOCOL", "")
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .env("GIT_CONFIG_COUNT", self.config.len().to_string());
+        for (index, (key, value)) in self.config.iter().enumerate() {
+            command
+                .env(format!("GIT_CONFIG_KEY_{index}"), key)
+                .env(format!("GIT_CONFIG_VALUE_{index}"), value);
+        }
+        // A damaged repository must not be answered for by the lane or the
+        // project around it.
+        if let Some(parent) = self.root.parent() {
+            command.env("GIT_CEILING_DIRECTORIES", parent);
+        }
+        // A submodule's git directory names a checkout that may be gone.
+        if self.kind == RepositoryKind::GitDir {
+            command.env("GIT_WORK_TREE", &self.root);
+        }
+        finish_git(command, args, input, lane_read_timeout())
+    }
+
+    fn read(&self, args: &[&str]) -> Result<String> {
+        successful_stdout(args, self.output(args, None)?)
+    }
+
+    /// The path `git rev-parse <option>` prints, resolved.
+    fn path(&self, option: &str) -> Result<PathBuf> {
+        let printed = self.read(&["rev-parse", option])?;
+        let path = Path::new(printed.strip_suffix('\n').unwrap_or(&printed));
+        fs::canonicalize(path).map_err(|e| io_at(path, e))
+    }
+}
+
+/// Refuses `path` when it is a symlink or does not belong to `uid`. Git has
+/// its own ownership check, which the operator's `safe.directory` can turn off.
+fn refuse_foreign(path: &Path, uid: u32) -> Result<()> {
+    let meta = fs::symlink_metadata(path).map_err(|e| io_at(path, e))?;
+    let problem = if meta.file_type().is_symlink() {
+        "is a symlink"
+    } else if meta.uid() != uid {
+        "belongs to another user"
+    } else {
+        return Ok(());
+    };
+    Err(WorktreeError::Refused(format!(
+        "{} {problem}",
+        path.display()
+    )))
+}
+
+/// What the repository at `path` holds that is nowhere else, one entry per
+/// kind of work; empty when it can go. Every `Err` means it could not be
+/// judged. `judged` collects the git directory of each repository read, so
+/// a submodule with a checkout is not read a second time under `modules/`.
+fn repository_work(
+    project: &Path,
+    kind: RepositoryKind,
+    path: &Path,
+    judged: &mut BTreeSet<PathBuf>,
+) -> Result<Vec<String>> {
+    let real = fs::canonicalize(path).map_err(|e| io_at(path, e))?;
+    if judged.contains(&real) {
+        return Ok(Vec::new());
+    }
+    let uid = rustix::process::geteuid().as_raw();
+    refuse_foreign(path, uid)?;
+    if kind == RepositoryKind::Checkout {
+        refuse_foreign(&path.join(".git"), uid)?;
+    }
+    let git = NestedGit::open(path, kind)?;
+    let git_dir = git.path("--absolute-git-dir")?;
+    refuse_foreign(&git_dir, uid)?;
+    let answered = match kind {
+        RepositoryKind::Checkout => git.path("--show-toplevel")?,
+        RepositoryKind::GitDir => git_dir.clone(),
+    };
+    if answered != real {
+        return Err(WorktreeError::Refused(format!(
+            "git reads {} instead",
+            answered.display()
+        )));
+    }
+    judged.insert(git_dir);
+
+    let mut work = Vec::new();
+    if kind == RepositoryKind::Checkout {
+        // `dirty` starts no git in a submodule, whose own config is not
+        // overridden here; its checkout is found and judged by itself.
+        let status = git.read(&[
+            "status",
+            "--porcelain",
+            "--untracked-files=normal",
+            "--ignore-submodules=dirty",
+        ])?;
+        if !status.is_empty() {
+            let paths = status.lines().count();
+            work.push(format!("{paths} uncommitted or untracked path(s)"));
+        }
+    }
+    let stash = git.read(&["for-each-ref", "--format=%(refname)", "refs/stash"])?;
+    if !stash.is_empty() {
+        work.push("a stash".into());
+    }
+    // `--all` is every ref and the `HEAD` of every worktree.
+    let mut unsaved = vec!["rev-list", "--count", "--exclude=refs/stash", "--all"];
+    let has_remote = !git.read(&["remote"])?.trim().is_empty();
+    if has_remote {
+        unsaved.extend(["--not", "--remotes"]);
+    }
+    let commits = git.read(&unsaved)?;
+    let commits = commits.trim();
+    if commits != "0" {
+        if has_remote {
+            work.push(format!("{commits} commit(s) on no remote-tracking branch"));
+        } else if !project_holds_commits(project, &git)? {
+            work.push(format!("{commits} commit(s) and no remote"));
+        }
+    }
+    Ok(work)
+}
+
+/// Whether a ref of the project reaches every commit `nested` has. A commit
+/// the project only has as a loose object does not count: git deletes those.
+fn project_holds_commits(project: &Path, nested: &NestedGit) -> Result<bool> {
+    let tips = nested.read(&["rev-list", "--no-walk", "--exclude=refs/stash", "--all"])?;
+    // Fails on a commit the project does not have at all.
+    let missing = NestedGit::open(project, RepositoryKind::Checkout)?.output(
+        &[
+            "rev-list",
+            "--max-count=1",
+            "--stdin",
+            "--not",
+            "--glob=refs/*",
+        ],
+        Some(&tips),
+    )?;
+    Ok(missing.status.success() && missing.stdout.is_empty())
+}
+
+/// Why deleting the folder `root` could lose work in a git repository inside
+/// it, or `None` when it cannot. Rescue is no substitute: it leaves out
+/// folders such as `target` and `input`, also inside a repository. A
+/// repository that cannot be read counts as holding work.
+fn nested_work(project: &Path, root: &Path) -> Option<String> {
+    match fs::symlink_metadata(root) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return None,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        Err(e) => return Some(format!("cannot read {}: {e}", root.display())),
+    }
+    let repositories = match nested_repositories(root) {
+        Ok(repositories) => repositories,
+        Err(error) => return Some(format!("cannot look for git repositories: {error}")),
+    };
+    let mut judged = BTreeSet::new();
+    let mut held = Vec::new();
+    for (kind, path) in repositories {
+        let path = path.as_path();
+        match repository_work(project, kind, path, &mut judged) {
+            Ok(work) if work.is_empty() => {}
+            Ok(work) => held.push(format!(
+                "git repository {} holds {}",
+                path.display(),
+                work.join(", ")
+            )),
+            // Git adds advice on further lines, such as how to turn its
+            // ownership check off.
+            Err(error) => held.push(format!(
+                "git repository {} could not be checked: {}",
+                path.display(),
+                error.to_string().lines().next().unwrap_or_default()
+            )),
+        }
+    }
+    (!held.is_empty()).then(|| format!("{}; push or move it first", held.join("; ")))
+}
+
 struct DeepPrune<'a, W> {
+    project: &'a Path,
     dry_run: bool,
     out: &'a mut W,
     bytes: u64,
@@ -1935,6 +2308,9 @@ struct DeepPrune<'a, W> {
 
 impl<W: Write> DeepPrune<'_, W> {
     fn remove(&mut self, entry: &Path, root: &Path, suffix: &str) -> io::Result<()> {
+        if let Some(reason) = nested_work(self.project, entry) {
+            return writeln!(self.out, "  deep kept {} — {reason}", entry.display());
+        }
         let size = deep_prune_size(entry);
         let action = if self.dry_run {
             "would remove"
@@ -3185,6 +3561,7 @@ impl Worktrees {
         );
         let mut seen = std::collections::BTreeSet::new();
         let mut cleanup = DeepPrune {
+            project: &self.project,
             dry_run,
             out,
             bytes: 0,
@@ -3323,6 +3700,26 @@ impl Worktrees {
             }
         }
         lanes.sort_by(|a, b| a.task.cmp(&b.task));
+        Ok(lanes)
+    }
+
+    /// The lanes in [`Self::lanes`] that `names` asks for, each once. One
+    /// error names every entry with no worktree here, so a caller that asks
+    /// before it changes anything never acts on part of a wrong list.
+    pub fn named_lanes(&self, names: &[String]) -> Result<Vec<Lane>> {
+        let mut lanes = self.lanes()?;
+        let unknown: Vec<String> = names
+            .iter()
+            .filter(|name| !lanes.iter().any(|lane| lane.task == **name))
+            .map(|name| format!("{name:?}"))
+            .collect();
+        if !unknown.is_empty() {
+            return Err(WorktreeError::Refused(format!(
+                "no worktree here for {}; nothing was removed",
+                unknown.join(", ")
+            )));
+        }
+        lanes.retain(|lane| names.contains(&lane.task));
         Ok(lanes)
     }
 
@@ -3629,6 +4026,15 @@ impl Worktrees {
         Ok(())
     }
 
+    /// Refuses a lane whose `.multiverse/` holds a git repository with work of
+    /// its own ([`nested_work`]). No confirmation bypasses it.
+    fn refuse_nested_work(&self, lane: &Lane) -> Result<()> {
+        match nested_work(&self.project, &lane.path.join(".multiverse")) {
+            Some(reason) => Err(WorktreeError::Refused(reason)),
+            None => Ok(()),
+        }
+    }
+
     /// Every task-lifecycle record in this project's routing log, decoded
     /// once. [`Self::terminal_statuses`] and [`Self::retirement_authorized`]
     /// (via [`has_terminal_outcome_in`]/[`recorded_task_outcomes_in`]) both
@@ -3919,7 +4325,8 @@ impl Worktrees {
     }
 
     /// Explicit confirmation permits discarding ignored data. It never bypasses
-    /// ancestry/archive authority, tracked changes, occupant or process guards.
+    /// ancestry/archive authority, tracked changes, occupant or process guards,
+    /// or a git repository with work in the lane's `.multiverse/`.
     /// The confirmation is carried through the final removal recheck too.
     /// A lane this keeps still loses its own lane-root `target/` when the
     /// lane qualifies — see `Self::kept_target_bytes`.
@@ -3938,6 +4345,32 @@ impl Worktrees {
         free_caches: bool,
         regenerable: &[String],
     ) -> Result<Vec<PruneOutcome>> {
+        self.prune_only(
+            None,
+            observer,
+            force,
+            dry_run,
+            allow_ignored,
+            free_caches,
+            regenerable,
+        )
+    }
+
+    /// [`Self::prune_with_ignored`] over the lanes `only` names, or over
+    /// every lane for `None`. A name is no authorization: a named lane passes
+    /// the same guards as in a full pass. A name with no worktree here is
+    /// [`Self::named_lanes`]' error, before anything is changed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prune_only(
+        &self,
+        only: Option<&[String]>,
+        observer: &mut impl LaneObserver,
+        force: bool,
+        dry_run: bool,
+        allow_ignored: bool,
+        free_caches: bool,
+        regenerable: &[String],
+    ) -> Result<Vec<PruneOutcome>> {
         // The one switch every cache free below reads: a real removal
         // never implies permission to delete a build cache on its own.
         let measure_only = dry_run || !free_caches;
@@ -3947,8 +4380,9 @@ impl Worktrees {
         } else {
             Some(lock(&self.project)?)
         };
+        let named = only.map(|names| self.named_lanes(names)).transpose()?;
         if !dry_run {
-            self.restore_unfinishable_pending_archives()?;
+            self.restore_unfinishable_pending_archives(only)?;
         }
         // Resolved once per call, not once per lane: every lane this pass
         // touches shares the same shared build root and the same main
@@ -3991,7 +4425,11 @@ impl Worktrees {
                 build_dir: build_dir.path,
             }
         };
-        for lane in self.lanes()? {
+        let lanes = match named {
+            Some(named) => named,
+            None => self.lanes()?,
+        };
+        for lane in lanes {
             // Card `20261219-b-5f2825`: an earlier lane's removal may have
             // recorded a result (`record_prune_in`) after
             // `recorded_outcomes` was read, and an assessment's recorded
@@ -4040,6 +4478,7 @@ impl Worktrees {
                 if self.registered(&lane).is_ok() && !self.owner_branch_exists(&lane.branch)? {
                     branchless = true;
                     self.clean_lane(&lane, true, allow_ignored, true, regenerable)?;
+                    self.refuse_nested_work(&lane)?;
                     check_copy(
                         &lane.path.join(".multiverse"),
                         &self.project.join(".multiverse"),
@@ -4063,6 +4502,7 @@ impl Worktrees {
                     ));
                 }
                 self.clean(&lane, archiving, allow_ignored, regenerable)?;
+                self.refuse_nested_work(&lane)?;
                 check_copy(
                     &lane.path.join(".multiverse"),
                     &self.project.join(".multiverse"),
@@ -4361,6 +4801,7 @@ impl Worktrees {
             branchless,
             regenerable,
         )?;
+        self.refuse_nested_work(lane)?;
         let last = if branchless {
             Some(self.branchless_last_commit(lane)?)
         } else {
@@ -4626,13 +5067,28 @@ impl Worktrees {
     /// same name — is kept rather than destroyed; task state with no
     /// rescued copy is never deleted. Neither guard fires early: a copy
     /// that is neither provably redundant nor past retention is always
-    /// kept. `dry_run` reports what each copy would become without
-    /// removing, rescuing, or writing anything, or taking the worktree
-    /// lock, matching `prune_orphans`'s own preview behavior; a real run
-    /// takes the lock once for the whole sweep. `remove_lane` has already
+    /// kept. Nor is a copy past retention while it holds a git repository
+    /// with work, or a file no rescue ever copies (one named `input` or
+    /// `worktrees`, or below such a folder) that the project's own
+    /// `.multiverse/` does not hold; [`QuarantineOutcome::Kept`] names it.
+    /// `dry_run` reports what each copy would become without removing,
+    /// rescuing, or writing anything, or taking the worktree lock, matching
+    /// `prune_orphans`'s own preview behavior; a real run takes the lock once
+    /// for the whole sweep. `remove_lane` has already
     /// dropped a copy's regenerable caches (`drop_quarantined_caches`), so
     /// both rules here are about everything else.
     pub fn prune_quarantine(&self, dry_run: bool) -> Result<Vec<QuarantineOutcome>> {
+        self.prune_quarantine_only(None, dry_run)
+    }
+
+    /// [`Self::prune_quarantine`] over the copies of the lanes `only` names,
+    /// or over every copy for `None`. A copy of any other lane is neither
+    /// read nor returned.
+    pub fn prune_quarantine_only(
+        &self,
+        only: Option<&[String]>,
+        dry_run: bool,
+    ) -> Result<Vec<QuarantineOutcome>> {
         let _lock = if dry_run {
             None
         } else {
@@ -4662,7 +5118,11 @@ impl Worktrees {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned();
+            if only.is_some_and(|tasks| !tasks.iter().any(|task| is_quarantine_of(&name, task))) {
+                continue;
+            }
             let bytes = deep_prune_size(&path);
+            let mut holds = None;
             let reason = if quarantine_is_redundant(&path, &project_state)? {
                 Some(QuarantineReason::Redundant)
             } else if deep_prune_newest_mtime(&path).is_some_and(|mtime| mtime < cutoff) {
@@ -4674,17 +5134,20 @@ impl Worktrees {
                 // genuine conflict there (`check_copy`/`copy_without_overwrite`
                 // both refuse one the same way `rescue()` does) keeps this
                 // copy instead of deleting task state no rescue ever saved.
-                let rescued = if dry_run {
-                    check_copy(&path, &project_state).is_ok()
-                } else {
-                    copy_without_overwrite(&path, &project_state).is_ok()
-                };
+                holds = nested_work(&self.project, &path)
+                    .or_else(|| unsaved_excluded_reason(&path, &project_state));
+                let rescued = holds.is_none()
+                    && if dry_run {
+                        check_copy(&path, &project_state).is_ok()
+                    } else {
+                        copy_without_overwrite(&path, &project_state).is_ok()
+                    };
                 rescued.then_some(QuarantineReason::RetentionExpired)
             } else {
                 None
             };
             outcomes.push(match reason {
-                None => QuarantineOutcome::Kept { name, bytes },
+                None => QuarantineOutcome::Kept { name, bytes, holds },
                 Some(reason) if dry_run => QuarantineOutcome::WouldRemove {
                     name,
                     reason,
@@ -4733,6 +5196,7 @@ impl Worktrees {
             .collect();
         let records = deep_prune_records(&self.project);
         let mut cleanup = DeepPrune {
+            project: &self.project,
             dry_run,
             out,
             bytes: 0,
@@ -5231,9 +5695,12 @@ impl Worktrees {
     /// crash left pending gets it back before that lane is judged, rather
     /// than reading as branchless. Archives that can be finished, and any
     /// failure here, are left to [`Self::prune_orphans`], which reports
-    /// them.
-    fn restore_unfinishable_pending_archives(&self) -> Result<()> {
+    /// them. `only` leaves every lane it does not name alone.
+    fn restore_unfinishable_pending_archives(&self, only: Option<&[String]>) -> Result<()> {
         for (task, tip) in self.pending_archives()? {
+            if only.is_some_and(|names| !names.contains(&task)) {
+                continue;
+            }
             if matches!(
                 self.pending_archive_step(&task, &tip),
                 Ok(PendingArchiveStep::RestoreBranch)
@@ -5619,6 +6086,8 @@ impl Worktrees {
     /// own `git status` or its ignored files cannot be read, the line says
     /// so and the lane holds work, `allow_ignored` or not, and a lane whose
     /// commits cannot be read (`branch_holds_nothing`) holds work too.
+    /// Artifacts alone are no such work: a lane is only ever removed after
+    /// they are copied to the project, so the line says that instead.
     pub fn lane_summary(&self, lane: &Lane, allow_ignored: bool, regenerable: &[String]) -> String {
         self.lane_summary_within(lane, allow_ignored, regenerable, proc::LONG_GIT_TIMEOUT)
     }
@@ -5653,14 +6122,17 @@ impl Worktrees {
         }
         let pending = lane_pending_artifacts(&self.project, lane);
         if pending > 0 {
-            state += &format!(", {pending} artifact(s) only here");
+            state += &format!(", {pending} artifact(s) are saved to .multiverse first");
         }
         let holds = if clean
             && ignored.is_ok_and(|ignored| allow_ignored || ignored.is_empty())
-            && pending == 0
             && self.branch_holds_nothing(lane)
         {
-            "nothing"
+            if pending == 0 {
+                "nothing"
+            } else {
+                "nothing else"
+            }
         } else {
             "work"
         };
@@ -7505,6 +7977,17 @@ fn nonce() -> String {
     )
 }
 
+/// Whether the quarantine copy `name` is one `remove_lane` made of `task`:
+/// `<task>-` and a [`nonce`], two numbers. A longer task id that starts with
+/// `<task>-` is another lane.
+fn is_quarantine_of(name: &str, task: &str) -> bool {
+    let number = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    name.strip_prefix(task)
+        .and_then(|rest| rest.strip_prefix('-'))
+        .and_then(|nonce| nonce.split_once('-'))
+        .is_some_and(|(nanos, next)| number(nanos) && number(next))
+}
+
 /// Every path a rescue would consider under a state directory: `None` for a
 /// directory, a [`FileDigest`] for a file. Holds no file contents, so a
 /// large scratch directory costs no memory.
@@ -7708,6 +8191,63 @@ const FAILED_START_EVIDENCE_RETENTION: Duration = Duration::from_secs(30 * 86400
 /// What `mv-engine`'s `capture_failed_to_start_evidence` puts after the task
 /// id in the name of a failed start's final capture.
 const FAILED_START_EVIDENCE_SUFFIX: &str = "-failed-to-start.txt";
+
+/// The first file under `source`, part of a quarantine copy, that rescue left
+/// out because it is named `input` or `worktrees` or is below a folder of that
+/// name (`excluded`), and that `mirror`, the same place in the project's
+/// `.multiverse/`, does not hold byte for byte. These do not count:
+///
+/// - `.gitignore`: every lane has one, and it says only what git may ignore;
+/// - a regenerable cache, which nothing saves anywhere;
+/// - a git repository, which [`nested_work`] has already judged.
+fn unsaved_excluded_file(
+    source: &Path,
+    mirror: &Path,
+    excluded: bool,
+) -> io::Result<Option<PathBuf>> {
+    let mut entries = fs::read_dir(source)?
+        .map(|entry| entry.map(|entry| (entry.file_name(), entry)))
+        .collect::<io::Result<Vec<_>>>()?;
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let names: Vec<_> = entries.iter().map(|(name, _)| name.clone()).collect();
+    if repository_kind(&names).is_some() {
+        return Ok(None);
+    }
+    for (name, entry) in entries {
+        let kind = entry.file_type()?;
+        if name == ".gitignore" || is_regenerable_cache(&name, kind.is_dir()) {
+            continue;
+        }
+        let excluded = excluded || is_rescue_excluded(&name);
+        let path = entry.path();
+        let mirror = mirror.join(&name);
+        if kind.is_dir() {
+            if let Some(unsaved) = unsaved_excluded_file(&path, &mirror, excluded)? {
+                return Ok(Some(unsaved));
+            }
+        } else if kind.is_file() && excluded {
+            let saved = fs::symlink_metadata(&mirror).is_ok_and(|meta| {
+                meta.is_file() && meta.len() == entry.metadata().map_or(0, |m| m.len())
+            }) && fs::read(&path)? == fs::read(&mirror)?;
+            if !saved {
+                return Ok(Some(path));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// [`unsaved_excluded_file`] of the whole `copy`, as a reason to keep it.
+fn unsaved_excluded_reason(copy: &Path, project_state: &Path) -> Option<String> {
+    match unsaved_excluded_file(copy, project_state, false) {
+        Ok(None) => None,
+        Ok(Some(path)) => Some(format!(
+            "{} is not saved in the project's .multiverse/; move it there first",
+            path.strip_prefix(copy).unwrap_or(&path).display()
+        )),
+        Err(error) => Some(format!("cannot check what rescue left out: {error}")),
+    }
+}
 
 /// Whether every file under `quarantine` is byte-identical to its mirror at
 /// the same relative path under `project_state` — meaning rescue already
@@ -9531,6 +10071,7 @@ pub(crate) mod tests {
         );
         let mut out = Vec::new();
         let mut cleanup = DeepPrune {
+            project: &repo.0,
             dry_run: false,
             out: &mut out,
             bytes: 0,
@@ -15247,6 +15788,603 @@ pub(crate) mod tests {
         );
     }
 
+    /// `git -C <dir> <args>` in a nested-repository fixture, with its own
+    /// identity and no host config ([`test_support::git`]).
+    fn nested_fixture_git(dir: &Path, args: &[&str]) {
+        let output = test_support::git()
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// One finished, merged lane `owner` with a clone at
+    /// `.multiverse/tasks/owner/clone` whose one commit is pushed. The remote
+    /// is outside the project.
+    struct NestedClone {
+        temp: tempfile::TempDir,
+        repo: TempRepo,
+        lane: Lane,
+        task: PathBuf,
+        clone: PathBuf,
+    }
+
+    impl NestedClone {
+        fn new() -> Self {
+            let temp = mv_core::test_support::private_tempdir();
+            let project = temp.path().join("project");
+            fs::create_dir(&project).unwrap();
+            let repo = TempRepo::init(project, "main");
+            let lane = repo.store().create("owner", "HEAD").unwrap();
+            let task = lane.path.join(".multiverse/tasks/owner");
+            let clone = task.join("clone");
+            fs::create_dir_all(clone.join("target")).unwrap();
+            fs::write(task.join("status"), "done\n").unwrap();
+            fs::write(task.join("result.md"), "finding\n").unwrap();
+            fs::write(clone.join("README.md"), "pushed\n").unwrap();
+            fs::write(clone.join("target/source.rs"), "tracked\n").unwrap();
+            fs::write(clone.join(".gitattributes"), "*.md filter=probe\n").unwrap();
+            nested_fixture_git(temp.path(), &["init", "--bare", "-b", "main", "remote.git"]);
+            nested_fixture_git(&clone, &["init", "-b", "main"]);
+            let remote = temp.path().join("remote.git");
+            for args in [
+                &["remote", "add", "origin", remote.to_str().unwrap()][..],
+                &["add", "."],
+                &["commit", "-m", "pushed"],
+                &["push", "-u", "origin", "main"],
+            ] {
+                nested_fixture_git(&clone, args);
+            }
+            Self {
+                temp,
+                repo,
+                lane,
+                task,
+                clone,
+            }
+        }
+
+        fn prune(&self, confirm: bool, dry_run: bool) -> PruneOutcome {
+            self.repo
+                .store()
+                .prune_with_ignored(
+                    &mut Observer::idle(),
+                    confirm,
+                    dry_run,
+                    confirm,
+                    confirm,
+                    &[],
+                )
+                .unwrap()
+                .remove(0)
+        }
+
+        /// The one reason every kind of prune keeps the lane for.
+        fn kept_reason(&self) -> String {
+            let mut reasons = BTreeSet::new();
+            for (confirm, dry_run) in [(false, true), (true, true), (false, false), (true, false)] {
+                let outcome = self.prune(confirm, dry_run);
+                let PruneOutcome::Kept { reason, .. } = outcome else {
+                    panic!("confirm: {confirm}, dry run: {dry_run}: {outcome:?}")
+                };
+                reasons.insert(reason);
+                assert!(self.clone.join(".git").exists());
+            }
+            assert_eq!(reasons.len(), 1, "{reasons:?}");
+            reasons.pop_first().unwrap()
+        }
+    }
+
+    /// Card `20261230-b-371618`. Fails when one kind of work is not looked
+    /// for, when `--force` or `--yes` overrides it, or when the dry run says
+    /// something else than the real run.
+    #[test]
+    fn prune_keeps_a_lane_whose_nested_repository_holds_work() {
+        type Setup = fn(&Path);
+        let cases: [(Setup, &str); 6] = [
+            (
+                |clone| fs::write(clone.join("README.md"), "edited\n").unwrap(),
+                "1 uncommitted or untracked path(s)",
+            ),
+            (
+                |clone| fs::write(clone.join("new.md"), "new\n").unwrap(),
+                "1 uncommitted or untracked path(s)",
+            ),
+            (
+                |clone| {
+                    fs::write(clone.join("README.md"), "stashed\n").unwrap();
+                    nested_fixture_git(clone, &["stash"]);
+                },
+                "a stash",
+            ),
+            (
+                |clone| nested_fixture_git(clone, &["commit", "--allow-empty", "-m", "local"]),
+                "1 commit(s) on no remote-tracking branch",
+            ),
+            (
+                |clone| {
+                    nested_fixture_git(clone, &["checkout", "--detach"]);
+                    nested_fixture_git(clone, &["commit", "--allow-empty", "-m", "detached"]);
+                },
+                "1 commit(s) on no remote-tracking branch",
+            ),
+            (
+                |clone| nested_fixture_git(clone, &["remote", "remove", "origin"]),
+                "1 commit(s) and no remote",
+            ),
+        ];
+        for (setup, holds) in cases {
+            let nested = NestedClone::new();
+            setup(&nested.clone);
+            assert_eq!(
+                nested.kept_reason(),
+                format!(
+                    "git repository {} holds {holds}; push or move it first",
+                    nested.clone.display()
+                )
+            );
+        }
+    }
+
+    /// Fails when a repository blocks although everything in it is pushed;
+    /// when its tracked `target` folder, a ref named `target/...` or a clone
+    /// inside a cache is dropped from the quarantine copy; or when an ordinary
+    /// cache beside them is no longer dropped.
+    #[test]
+    fn a_fully_pushed_nested_repository_goes_with_the_lane_and_stays_whole_in_quarantine() {
+        let nested = NestedClone::new();
+        for args in [
+            &["branch", "target/topic"][..],
+            &["push", "origin", "target/topic"],
+        ] {
+            nested_fixture_git(&nested.clone, args);
+        }
+        let remote = nested.temp.path().join("remote.git");
+        fs::create_dir(nested.task.join("target")).unwrap();
+        fs::create_dir_all(nested.task.join("node_modules/pkg")).unwrap();
+        nested_fixture_git(
+            &nested.task,
+            &["clone", remote.to_str().unwrap(), "target/inner"],
+        );
+
+        assert!(matches!(
+            nested.prune(false, true),
+            PruneOutcome::WouldRemove { .. }
+        ));
+        let outcome = nested.prune(false, false);
+        let PruneOutcome::Removed {
+            retained_state: Some(retained),
+            ..
+        } = &outcome
+        else {
+            panic!("{outcome:?}")
+        };
+        assert!(!nested.lane.path.exists());
+        let task = retained.join("tasks/owner");
+        assert_eq!(
+            fs::read_to_string(task.join("clone/target/source.rs")).unwrap(),
+            "tracked\n"
+        );
+        nested_fixture_git(
+            &task.join("clone"),
+            &["rev-parse", "--verify", "target/topic"],
+        );
+        nested_fixture_git(
+            &task.join("target/inner"),
+            &["rev-parse", "--verify", "HEAD"],
+        );
+        assert!(!task.join("node_modules").exists());
+    }
+
+    /// Fails when only a `.git` folder is looked for, when a pushed checkout
+    /// is blamed for the repository beside it, or when a folder rescue leaves
+    /// out (`input`) is not searched.
+    #[test]
+    fn prune_finds_a_bare_repository_and_a_checkout_with_a_git_file() {
+        let nested = NestedClone::new();
+        let remote = nested.temp.path().join("remote.git");
+        let bare = nested.task.join("input/bare.git");
+        fs::create_dir(nested.task.join("input")).unwrap();
+        nested_fixture_git(
+            &nested.task,
+            &[
+                "clone",
+                "--bare",
+                remote.to_str().unwrap(),
+                "input/bare.git",
+            ],
+        );
+        assert_eq!(
+            nested.kept_reason(),
+            format!(
+                "git repository {} holds 1 commit(s) on no remote-tracking branch; \
+                 push or move it first",
+                bare.display()
+            )
+        );
+
+        let nested = NestedClone::new();
+        nested_fixture_git(&nested.clone, &["worktree", "add", "--detach", "../side"]);
+        let side = nested.task.join("side");
+        assert!(side.join(".git").is_file());
+        assert!(matches!(
+            nested.prune(false, true),
+            PruneOutcome::WouldRemove { .. }
+        ));
+        fs::write(side.join("new.md"), "new\n").unwrap();
+        assert_eq!(
+            nested.kept_reason(),
+            format!(
+                "git repository {} holds 1 uncommitted or untracked path(s); \
+                 push or move it first",
+                side.display()
+            )
+        );
+    }
+
+    /// A submodule's commits are in its parent's `.git/modules/`. Fails when
+    /// that folder is not searched, when git refuses it because the checkout
+    /// it names is gone, or when one with a checkout is reported twice.
+    #[test]
+    fn prune_finds_the_commits_of_a_submodule_with_and_without_its_checkout() {
+        let nested = NestedClone::new();
+        let remote = nested.temp.path().join("remote.git");
+        for args in [
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                remote.to_str().unwrap(),
+                "sub",
+            ][..],
+            &["commit", "-m", "submodule"],
+            &["push", "origin", "main"],
+        ] {
+            nested_fixture_git(&nested.clone, args);
+        }
+        assert!(matches!(
+            nested.prune(false, true),
+            PruneOutcome::WouldRemove { .. }
+        ));
+        let sub = nested.clone.join("sub");
+        nested_fixture_git(&sub, &["checkout", "--detach"]);
+        nested_fixture_git(&sub, &["commit", "--allow-empty", "-m", "local"]);
+        nested_fixture_git(&sub, &["branch", "local"]);
+        nested_fixture_git(&sub, &["checkout", "main"]);
+        let reason = |path: &Path| {
+            format!(
+                "git repository {} holds 1 commit(s) on no remote-tracking branch; \
+                 push or move it first",
+                path.display()
+            )
+        };
+        assert_eq!(nested.kept_reason(), reason(&sub));
+
+        nested_fixture_git(&nested.clone, &["rm", "sub"]);
+        nested_fixture_git(&nested.clone, &["commit", "-m", "no submodule"]);
+        nested_fixture_git(&nested.clone, &["push", "origin", "main"]);
+        assert!(!sub.exists());
+        assert_eq!(
+            nested.kept_reason(),
+            reason(&nested.clone.join(".git/modules/sub"))
+        );
+    }
+
+    /// Fails when a repository without a remote blocks although the project
+    /// has its commits, or when a commit the project has only as an object no
+    /// ref reaches counts as saved. A worktree of the project is judged the
+    /// same way.
+    #[test]
+    fn commits_a_project_ref_reaches_need_no_remote() {
+        let nested = NestedClone::new();
+        let project = nested.repo.0.to_str().unwrap();
+        let copy = nested.task.join("copy");
+        nested_fixture_git(&nested.task, &["clone", project, "copy"]);
+        nested_fixture_git(&copy, &["remote", "remove", "origin"]);
+        let worktree = nested.task.join("worktree");
+        nested
+            .repo
+            .fixture_git(&["worktree", "add", "--detach", worktree.to_str().unwrap()]);
+        assert!(matches!(
+            nested.prune(false, true),
+            PruneOutcome::WouldRemove { .. }
+        ));
+
+        let reason = |path: &Path| {
+            format!(
+                "git repository {} holds 2 commit(s) and no remote; push or move it first",
+                path.display()
+            )
+        };
+        nested_fixture_git(&copy, &["commit", "--allow-empty", "-m", "local"]);
+        nested
+            .repo
+            .fixture_git(&["fetch", copy.to_str().unwrap(), "HEAD"]);
+        assert_eq!(nested.kept_reason(), reason(&copy));
+
+        nested.repo.fixture_git(&["branch", "saved", "FETCH_HEAD"]);
+        assert!(matches!(
+            nested.prune(false, true),
+            PruneOutcome::WouldRemove { .. }
+        ));
+        nested_fixture_git(&worktree, &["commit", "--allow-empty", "-m", "detached"]);
+        // Its refs are the project's, so the saved commit counts for it too.
+        assert_eq!(
+            nested.kept_reason(),
+            reason(&worktree).replace("2 commit(s)", "3 commit(s)")
+        );
+    }
+
+    /// Fails when a repository git cannot read is passed over, or is answered
+    /// for by the lane around it; when a `.git` symlink is followed; or when a
+    /// folder nobody can look into counts as empty.
+    #[test]
+    fn prune_keeps_a_lane_whose_nested_repository_cannot_be_read() {
+        let nested = NestedClone::new();
+        fs::write(nested.clone.join(".git/HEAD"), "damaged\n").unwrap();
+        let reason = nested.kept_reason();
+        let unread = format!(
+            "git repository {} could not be checked: ",
+            nested.clone.display()
+        );
+        assert!(reason.starts_with(&unread), "{reason}");
+        assert!(!reason.contains('\n'), "{reason}");
+
+        let nested = NestedClone::new();
+        let git_dir = nested.temp.path().join("elsewhere");
+        let link = nested.clone.join(".git");
+        fs::rename(&link, &git_dir).unwrap();
+        std::os::unix::fs::symlink(&git_dir, &link).unwrap();
+        let reason = nested.kept_reason();
+        assert!(
+            reason.contains(&format!("{} is a symlink", link.display())),
+            "{reason}"
+        );
+
+        let nested = NestedClone::new();
+        let closed = nested.task.join("input");
+        fs::create_dir(&closed).unwrap();
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads it all the same, and then nothing is unreadable.
+        if fs::read_dir(&closed).is_err() {
+            let reason = nested.kept_reason();
+            assert!(
+                reason.starts_with(&format!(
+                    "cannot look for git repositories: {}",
+                    closed.display()
+                )),
+                "{reason}"
+            );
+        }
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    /// Fails when the owner is not compared, so that an operator's
+    /// `safe.directory = *` would let git read a stranger's repository.
+    #[test]
+    fn a_repository_of_another_user_is_refused() {
+        let temp = mv_core::test_support::private_tempdir();
+        let uid = fs::metadata(temp.path()).unwrap().uid();
+        refuse_foreign(temp.path(), uid).unwrap();
+        let error = refuse_foreign(temp.path(), uid.wrapping_add(1)).unwrap_err();
+        assert!(
+            error.to_string().ends_with("belongs to another user"),
+            "{error}"
+        );
+    }
+
+    /// The nested config names a program for a filter, a hook and the
+    /// fsmonitor. Fails when prune runs one of them or writes the index. The
+    /// plain `git status` at the end runs them, so the fixture is a live one.
+    #[test]
+    fn judging_a_nested_repository_runs_nothing_it_configures() {
+        let nested = NestedClone::new();
+        let ran = nested.temp.path().join("ran");
+        let hooks = nested.temp.path().join("hooks");
+        fs::create_dir(&hooks).unwrap();
+        let program = hooks.join("post-index-change");
+        fs::write(
+            &program,
+            format!("#!/bin/sh\necho \"$0\" >> '{}'\ncat\n", ran.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        let program = program.to_str().unwrap();
+        for (key, value) in [
+            ("filter.probe.clean", program),
+            ("filter.probe.required", "true"),
+            ("filter.a=b.process", program),
+            ("core.fsmonitor", program),
+            ("core.hooksPath", hooks.to_str().unwrap()),
+        ] {
+            nested_fixture_git(&nested.clone, &["config", key, value]);
+        }
+        // Only its time differs from the index, so git has to read the file.
+        deep_old(&nested.clone.join("README.md"));
+        let index = nested.clone.join(".git/index");
+        let before = (
+            fs::read(&index).unwrap(),
+            fs::metadata(&index).unwrap().ino(),
+        );
+
+        let outcome = nested.prune(false, true);
+        assert!(
+            matches!(outcome, PruneOutcome::WouldRemove { .. }),
+            "{outcome:?}"
+        );
+        assert!(!ran.exists(), "{}", fs::read_to_string(&ran).unwrap());
+        let after = (
+            fs::read(&index).unwrap(),
+            fs::metadata(&index).unwrap().ino(),
+        );
+        assert!(before == after, "the index was rewritten");
+
+        nested_fixture_git(&nested.clone, &["status"]);
+        assert!(ran.exists());
+    }
+
+    /// Fails when the search follows a symlink, or enters a git directory for
+    /// more than its `modules/`.
+    #[test]
+    fn the_search_for_repositories_follows_no_symlink() {
+        let temp = mv_core::test_support::private_tempdir();
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(outside.join(".git")).unwrap();
+        let root = temp.path().join("root");
+        let bare = root.join("bare");
+        for folder in ["objects/x/.git", "refs", "modules/sub/.git"] {
+            fs::create_dir_all(bare.join(folder)).unwrap();
+        }
+        fs::write(bare.join("HEAD"), "").unwrap();
+        fs::create_dir_all(root.join("a/b")).unwrap();
+        fs::write(root.join("a/b/.git"), "").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+        assert_eq!(
+            nested_repositories(&root).unwrap(),
+            [
+                (RepositoryKind::Checkout, root.join("a/b")),
+                (RepositoryKind::Checkout, bare.join("modules/sub")),
+                (RepositoryKind::GitDir, bare),
+            ]
+        );
+    }
+
+    /// A lane kept for its nested repository still has its old task folder
+    /// swept by `--deep`. Fails when that sweep deletes the repository, or
+    /// still keeps it once the work is pushed.
+    #[test]
+    fn the_deep_task_sweep_keeps_a_nested_repository_that_holds_work() {
+        let nested = NestedClone::new();
+        nested_fixture_git(&nested.clone, &["commit", "--allow-empty", "-m", "local"]);
+        quarantine_old(&nested.task);
+        let store = nested.repo.store();
+        let sweep = |dry_run| {
+            let mut out = Vec::new();
+            store
+                .deep_prune(std::slice::from_ref(&nested.lane), dry_run, &mut out)
+                .unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let clone = nested.clone.display();
+        for dry_run in [true, false] {
+            let out = sweep(dry_run);
+            assert!(
+                out.contains(&format!(
+                    "  deep kept {clone} — git repository {clone} holds 1 commit(s) on no \
+                     remote-tracking branch"
+                )),
+                "{out}"
+            );
+            assert!(nested.clone.join(".git").exists());
+        }
+
+        nested_fixture_git(&nested.clone, &["push", "origin", "main"]);
+        quarantine_old(&nested.task);
+        let out = sweep(false);
+        assert!(!nested.clone.exists(), "{out}");
+    }
+
+    /// `prune_quarantine` over the one copy there is: dry run, then for real.
+    /// What it says the copy still holds, or `None` once the copy is removed.
+    fn sweep_old_copy(store: &Worktrees, copy: &Path) -> Option<String> {
+        quarantine_old(copy);
+        let preview = store.prune_quarantine(true).unwrap().remove(0);
+        let outcome = store.prune_quarantine(false).unwrap().remove(0);
+        match outcome {
+            QuarantineOutcome::Removed { .. } => {
+                assert!(matches!(preview, QuarantineOutcome::WouldRemove { .. }));
+                assert!(!copy.exists());
+                None
+            }
+            QuarantineOutcome::Kept { ref holds, .. } => {
+                assert_eq!(outcome, preview);
+                assert!(copy.exists());
+                Some(holds.clone().expect("a reason beyond the retention"))
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Fails when age alone lets `--deep` delete a copy with the only commit
+    /// of a repository, or when a repository without work holds it for ever.
+    #[test]
+    fn an_old_quarantine_copy_stays_while_a_repository_in_it_holds_work() {
+        let nested = NestedClone::new();
+        let store = nested.repo.store();
+        let outcome = nested.prune(false, false);
+        let PruneOutcome::Removed {
+            retained_state: Some(copy),
+            ..
+        } = &outcome
+        else {
+            panic!("{outcome:?}")
+        };
+        // Written after the check, as by a process that kept the folder open.
+        let clone = copy.join("tasks/owner/clone");
+        nested_fixture_git(&clone, &["commit", "--allow-empty", "-m", "late"]);
+        assert_eq!(
+            sweep_old_copy(&store, copy).unwrap(),
+            format!(
+                "git repository {} holds 1 commit(s) on no remote-tracking branch; \
+                 push or move it first",
+                clone.display()
+            )
+        );
+        // A pushed clone in its place holds nothing.
+        fs::remove_dir_all(&clone).unwrap();
+        nested_fixture_git(
+            clone.parent().unwrap(),
+            &[
+                "clone",
+                nested.temp.path().join("remote.git").to_str().unwrap(),
+                "fresh",
+            ],
+        );
+        assert_eq!(sweep_old_copy(&store, copy), None);
+    }
+
+    /// Fails when `--deep` deletes the only copy of a file rescue skips by
+    /// name, when a different file of that name counts as saved, or when a
+    /// `.gitignore` or a cache alone holds a copy for ever.
+    #[test]
+    fn an_old_quarantine_copy_stays_while_a_file_rescue_skips_is_saved_nowhere() {
+        let repo = TempRepo::new();
+        let store = repo.store();
+        for (task, file) in [
+            ("one", "tasks/one/input/spec.md"),
+            ("two", "worktrees/note.md"),
+            ("three", "input"),
+        ] {
+            let copy = quarantined_lane(&store, task);
+            let saved = repo.0.join(".multiverse").join(file);
+            fs::create_dir_all(copy.join(file).parent().unwrap()).unwrap();
+            fs::create_dir_all(saved.parent().unwrap()).unwrap();
+            fs::write(copy.join(file), "only copy\n").unwrap();
+            let reason =
+                format!("{file} is not saved in the project's .multiverse/; move it there first");
+            assert_eq!(sweep_old_copy(&store, &copy).unwrap(), reason);
+            fs::write(&saved, "different\n").unwrap();
+            assert_eq!(sweep_old_copy(&store, &copy).unwrap(), reason);
+            fs::write(&saved, "only copy\n").unwrap();
+            assert_eq!(sweep_old_copy(&store, &copy), None, "{file}");
+        }
+
+        let copy = quarantined_lane(&store, "four");
+        assert!(copy.join(".gitignore").is_file());
+        for file in ["tasks/four/work/.gitignore", "input/venv/pyvenv.cfg"] {
+            fs::create_dir_all(copy.join(file).parent().unwrap()).unwrap();
+            fs::write(copy.join(file), "*\n").unwrap();
+        }
+        assert_eq!(sweep_old_copy(&store, &copy), None);
+    }
+
     /// Recursively backdates every entry under `path`, including `path`
     /// itself, past `Worktrees::prune_quarantine`'s own retention window —
     /// `deep_old`'s own fixed 3-day offset is well inside that window, so
@@ -17652,7 +18790,7 @@ pub(crate) mod tests {
         fs::write(task.join("status"), "done").unwrap();
         assert_eq!(
             store.lane_summary(&lane, false, &[]),
-            "[clean, 3 artifact(s) only here]  holds work"
+            "[clean, 3 artifact(s) are saved to .multiverse first]  holds nothing else"
         );
         let rescued = repo.0.join(".multiverse/tasks/artifacts");
         fs::create_dir_all(&rescued).unwrap();

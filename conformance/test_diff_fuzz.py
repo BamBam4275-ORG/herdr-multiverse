@@ -1253,6 +1253,38 @@ class ReclaimStaleNormalizationTests(unittest.TestCase):
         self.assertFalse(diff_fuzz.is_reclaimable_argv([]))
 
 
+class SavedArtifactsNormalizationTests(unittest.TestCase):
+    """Card 20261230-b-371618: prune copies a removed lane's artifacts to the
+    project first, and Rust says so where Python says the lane holds work.
+    """
+
+    PY = "  <TASK:1>  [clean, 2 artifact(s) only here]  holds work\n    would remove\n"
+    RS = ("  <TASK:1>  [clean, 2 artifact(s) are saved to .multiverse first]"
+          "  holds nothing else\n    would remove\n")
+
+    def diffs(self, py_stdout, rs_stdout, argv=("worktrees", ".", "--prune")):
+        def run(text):
+            return SequenceRun(outcomes=[StepOutcome(list(argv), 0, text, "")])
+        return compare(run(py_stdout), run(rs_stdout))
+
+    def test_the_two_wordings_fold(self):
+        self.assertEqual(self.diffs(self.PY, self.RS), [])
+
+    def test_near_misses_still_diverge(self):
+        for rust in (
+            self.RS.replace("2 artifact", "3 artifact"),
+            self.RS.replace("[clean", "[1 uncommitted"),
+            self.RS.replace("would remove", "kept"),
+            self.RS.replace("holds nothing else", "holds nothing"),
+        ):
+            with self.subTest(rust=rust):
+                self.assertTrue(self.diffs(self.PY, rust))
+
+    def test_only_folds_for_prune_and_only_rusts_own_text(self):
+        self.assertTrue(self.diffs(self.PY, self.RS, argv=("worktrees", ".")))
+        self.assertTrue(self.diffs(self.RS, self.PY))
+
+
 class SweepDiskLineNormalizationTests(unittest.TestCase):
     """Card 20261106-b-59f1ab: Python and Rust sample real disk-free at
     different instants, so near the warn/critical threshold `sweep`'s host

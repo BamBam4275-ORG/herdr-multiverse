@@ -14494,10 +14494,10 @@ exit 23
             assert_eq!(trust_records(&sandbox), 1, "{kind}: only the lane's");
 
             let state = sandbox.0.join("runtime");
-            let kept = prune_lane_trust(&state, &sandbox.0, None).unwrap();
+            let kept = prune_lane_trust(&state, &sandbox.0, None, None).unwrap();
             assert!(kept.is_empty(), "{kept:?}");
             fs::remove_dir_all(&launch.cwd).unwrap();
-            let cleanups = prune_lane_trust(&state, &sandbox.0, None).unwrap();
+            let cleanups = prune_lane_trust(&state, &sandbox.0, None, None).unwrap();
 
             assert_eq!(cleanups.len(), 1, "{kind}");
             assert_eq!(cleanups[0].lane, "owner");

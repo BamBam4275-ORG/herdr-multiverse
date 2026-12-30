@@ -959,6 +959,31 @@ def normalize_reclaim_stale(text: str) -> str:
     return _STALE_SECTION_RE.sub(fold_section, text)
 
 
+# Card 20261230-b-371618: for a lane `worktrees --prune` removes, Rust says
+# that its artifacts are saved first and that it holds nothing else
+# (`Worktrees::lane_summary`). Python copies them just the same, but says they
+# are "only here" and that the lane "holds work". Fold that one pair of
+# phrases, on a lane's own summary line, so a different count or state still
+# diverges.
+_SAVED_ARTIFACTS_RE = re.compile(
+    r"^(  \S+  \[.*\d+ artifact\(s\)) are saved to \.multiverse first\]"
+    r"  holds (?:nothing else|work)$",
+    re.MULTILINE,
+)
+
+
+def is_prune_argv(argv: list[str]) -> bool:
+    """True for a `worktrees --prune` step's argv."""
+    return argv[:1] == ["worktrees"] and "--prune" in argv
+
+
+def normalize_saved_artifacts(text: str) -> str:
+    """Fold card 20261230-b-371618's one accepted wording divergence into
+    Python's own words. Text without Rust's phrase is returned unchanged.
+    """
+    return _SAVED_ARTIFACTS_RE.sub(r"\1 only here]  holds work", text)
+
+
 # Card 20261116-b-9dbf0d classes A/B, stdout half: `workers`' live-count
 # summary line now reads "nexus sessions" where Python's oracle (predating
 # the orchestrator->nexus rename for this compound noun) reads
@@ -1363,6 +1388,8 @@ def compare(py_run: SequenceRun, rs_run: SequenceRun) -> list[str]:
         if is_reclaimable_argv(p.argv):
             p_stdout = normalize_reclaim_stale(p_stdout)
             r_stdout = normalize_reclaim_stale(r_stdout)
+        if is_prune_argv(p.argv):
+            r_stdout = normalize_saved_artifacts(r_stdout)
         if p_stdout != r_stdout:
             diffs.append(
                 f"{label}: stdout mismatch\n"

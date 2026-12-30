@@ -1,0 +1,55 @@
+{
+  "id": "worktrees-prune-lane-unknown",
+  "description": "Rust-only (`worktrees --prune --lane` has no Python oracle flag). A name with no worktree is an error that removes nothing, and `--lane` without `--prune` is a usage error.",
+  "projects": {
+    "sandbox": {
+      "git": true,
+      "files": {
+        "README.md": "hi\n"
+      }
+    }
+  },
+  "home": {
+    "config_toml": "[projects.sandbox]\npath = \"{{PROJECT:sandbox}}\"\n"
+  },
+  "steps": [
+    {
+      "cwd": "sandbox",
+      "argv": [
+        "worktrees",
+        "{{PROJECT:sandbox}}",
+        "--prune",
+        "--yes",
+        "--lane",
+        "unknown-lane"
+      ],
+      "expect": {
+        "exit": 1,
+        "stdout": "",
+        "stderr": "no worktree here for \"unknown-lane\"; nothing was removed\n"
+      }
+    },
+    {
+      "cwd": "sandbox",
+      "argv": [
+        "worktrees",
+        "{{PROJECT:sandbox}}",
+        "--lane",
+        "unknown-lane"
+      ],
+      "expect": {
+        "exit": 2,
+        "stdout": "",
+        "stderr_contains": [
+          "--prune"
+        ]
+      }
+    }
+  ],
+  "expect_tree": [
+    {
+      "root": "sandbox",
+      "unchanged": true
+    }
+  ]
+}

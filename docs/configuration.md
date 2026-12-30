@@ -2446,11 +2446,47 @@ things before it lands a lane:
   unmerged work, live occupants and processes, and other ignored files
   still prevent removal.
 
+## Git repositories inside a lane's state
+
+`worktrees --prune` removes a lane only after it has copied the lane's
+`.multiverse/` to the project's. That copy leaves out folders such as `target`
+and `input`, also inside a clone an agent made there. So prune first looks for
+git repositories in the lane's `.multiverse/`: a folder with a `.git` folder or
+file, a bare repository, and a submodule's own git directory. The lane is kept
+while one of them holds:
+
+- an uncommitted or untracked file (an ignored file does not count);
+- a stash;
+- a commit that a ref or `HEAD` reaches and no remote-tracking branch does.
+  Without a remote, every commit counts, unless a ref of the project reaches
+  them all.
+
+The reason names the repository and what it holds, for example `kept — git
+repository <path> holds 2 commit(s) on no remote-tracking branch; push or move
+it first`. `--dry-run` says the same, and neither `--yes` nor `--force`
+overrides it. Push the work, or move the repository out of the lane.
+
+A repository git cannot read, one of another user, and a folder prune cannot
+look into keep the lane too. A mirror clone (`git clone --bare` or `--mirror`)
+has no remote-tracking branches, so it always counts as holding work. A
+worktree of the project itself shares the project's refs and stash, so a stash
+there counts, and so does any unpushed branch once the project has a remote;
+remove it with `git worktree remove`.
+
+Reading one is harmless (`nested_work` in `crates/mv-state/src/worktrees.rs`):
+it runs no hook, filter or fsmonitor that the repository configures, fetches
+nothing and takes no optional lock.
+
+`--deep` uses the same check before it deletes anything from an old task
+folder or from scratch, and prints `deep kept <path> — <reason>`.
+
 ## Quarantined lane state
 
 When `worktrees --prune` removes a lane, it moves the lane's whole
 `.multiverse/` to `.multiverse/worktree-state/<task-id>-<nonce>/` in the
-project, so a late write is not lost.
+project, so a late write is not lost. Everything else the lane has there is
+copied to the project's `.multiverse/` first; the line `N artifact(s) are saved
+to .multiverse first` counts the files the project does not have yet.
 
 - **Dropped at once:** the caches rescue skips. These are directories named
   `venv`, `.venv`, `__pycache__`, `node_modules`, `.pytest_cache`, `target`
@@ -2459,15 +2495,39 @@ project, so a late write is not lost.
   a link; its target is not touched. This needs neither `--deep` nor
   `--yes`. The list is built in: `[lane_setup] regenerable` does not extend
   it. Do not keep a report or other evidence in a directory with one of
-  these names, because rescue does not copy it either.
+  these names, because rescue does not copy it either. Nothing inside a git
+  repository is dropped, and a cache with a repository in it stays whole.
 - **Kept:** every other file, including a regular file with one of those
   names. `--prune --deep --yes` removes the copy once everything in it is
   saved in the project's `.multiverse/`, or 14 days after its newest write
   if rescuing it conflicts with nothing. A conflicting copy stays.
+- **Kept past the 14 days:** a copy with a git repository that holds work (see
+  [above](#git-repositories-inside-a-lanes-state)), and one with a file that
+  rescue never copies because it is named `input` or `worktrees` or is in a
+  folder of that name. The second goes once the project's `.multiverse/` has
+  the same file at the same path. `--deep` names what holds the copy. Files
+  staged with `dispatch --input` are in `inputs/`, which rescue copies, so they
+  hold nothing. Neither does a `.gitignore`, which every lane has, or a cache.
 
 If a cache cannot be removed, prune prints a warning naming the copy and
 the cache stays with it. Copies made by an earlier version keep their
 caches until `--deep` removes the whole copy.
+
+`--prune --lane <task-id>` (repeatable) looks at only the named lanes. Every
+guard still applies: a lane that is unmerged, dirty or occupied is kept with
+the same reason, and the exit code is still 0. If one id has no worktree
+here, prune names it, removes nothing and exits 1. Steps that cover the whole
+project do not run:
+
+- **`--deep`:** only the named lanes' copies are considered, by the rules
+  above. Old task files, scratch and failed-to-start evidence stay, also
+  those of the named lanes. A copy of a lane that is already gone needs a
+  `--prune --deep` without `--lane`, since its id has no worktree to name.
+- **Orphaned branches and orphaned build-dirs:** not looked at. A named
+  lane's own branch and build-dir are handled as in any prune.
+- **Folder-trust entries:** only those of the lanes this run removed or
+  archived go. The entry of any other lane that is gone stays for the next
+  `--prune` without `--lane`.
 
 ## Merge commit, fast-forward, and the merged-tip ref
 
@@ -3272,7 +3332,8 @@ Antigravity one warns and continues.
 `multiverse worktrees <path> --prune` then removes the recorded entries of
 every lane of that project whose worktree does not exist: one it has just
 removed or archived, and one whose dispatch was killed before the lane was
-admitted. It checks each lane under the project lock, where lanes are
+admitted. With `--lane` it removes only those of the lanes it has just removed
+or archived. It checks each lane under the project lock, where lanes are
 created, so a lane that is being prepared keeps its entry. So does a lane
 that is replaced or continued with `--into`, for as long as its worktree
 exists. A dispatch that is refused takes its own entry back at once,
