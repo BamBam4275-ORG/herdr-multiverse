@@ -55,7 +55,7 @@ The dotted arrow exists only on Windows: `mv-core` depends on `mv-win` under
 
 | Crate | Owns | Does not own |
 |---|---|---|
-| `mv-win` | Safe wrappers for Windows calls, and all `unsafe` code in the workspace | Policy: it reports facts, and callers decide what to refuse. Only creating something private refuses by itself, where the volume could not keep it private |
+| `mv-win` | Safe wrappers for Windows calls, and all `unsafe` code in the workspace | Policy: it reports facts, and callers decide what to refuse. It refuses by itself only where no use would be safe: creating something private on a volume that could not keep it private, and starting a batch file |
 | `mv-core` | Exit codes, typed-error leaves, task identifiers, file locking, atomic write-then-rename, timestamp formatting, redaction, CRC32 checksums | Herdr client code, TOML schema, CLI parsing |
 | `mv-config` | Loading and validating `config.toml`/`roster.toml`, placeholder handling, config append semantics, one-shot role-key migrations | Dispatch policy |
 | `mv-herdr` | Argv construction for every Herdr subcommand, JSON envelope parsing, subprocess execution, the `HERDR_BIN_PATH` override, a `fake-herdr` binary for tests | Fleet locking, task records |
@@ -73,7 +73,7 @@ remaining module-list-only stub.
 
 | Crate | Modules (`src/*.rs`) | Notes |
 |---|---|---|
-| `mv-win` | `file`, `private` | Windows only; the crate is empty elsewhere. `file` opens a file or folder for questions only, without following a final reparse point, and reports its identity, link count, reparse tag, and whether its volume enforces access lists. `private` creates private files and folders and reports the owner of an open one and whether it is private (see [Private files on Windows](#private-files-on-windows)) |
+| `mv-win` | `file`, `private`, `process` | Windows only; the crate is empty elsewhere. `file` opens a file or folder for questions only, without following a final reparse point, and reports its identity, link count, reparse tag, and whether its volume enforces access lists. `private` creates private files and folders and reports the owner of an open one and whether it is private (see [Private files on Windows](#private-files-on-windows)). `process` starts a program inside its own job object with an explicit list of inherited handles, waits for it with a deadline, and kills the whole job |
 | `mv-core` | `atomic`, `crc32`, `error`, `exit`, `id`, `lock`, `proc`, `redact`, `secure_open`, `time` | Implemented |
 | `mv-config` | `edit`, `error`, `load`, `migrate`, `placeholder`, `roles`, `roster` | Implemented (including single-seat placement keys on `[projects.<name>]` and `[seats.<seat>]`, `[heavy]`, `[accounts.<name>.usage]` validation for `kind = "file" \| "command" \| "http-json"`, `auth_env`/`auth_file`, and RFC 6901 `map` pointers) |
 | `mv-herdr` | `argv`, `envelope`, `error`, `run`, `shapes`, plus `bin/fake-herdr.rs` | Implemented |
@@ -737,7 +737,20 @@ Remaining gaps: the operator must run `heavy suite-service install --yes` outsid
 
 The workspace forbids `unsafe`, and `forbid` cannot be overridden inside a crate, so `mv-win` has its own `[lints]` table. It allows `unsafe_code`, keeps every other workspace lint, and denies `unsafe_op_in_unsafe_fn` and `clippy::undocumented_unsafe_blocks`. Every public function is safe, and every `unsafe` block has a `SAFETY` comment naming what guarantees it. `scripts/ci/test_platform_gated_tests.py` checks that no other crate opts out and that the tables stay in step. The Linux clippy job sees an empty crate, so the Windows compile job runs clippy on `mv-win` for its Windows target.
 
-`mv-core` selects Unix and Windows implementations behind its `atomic`, `secure_open`, `proc`, and `test_support` modules; lock queueing, reentry, and hold timing stay shared while filesystem and lock operations are selected by platform. The Windows implementations are a staged port. `atomic::create_owner_read_write_only` works; every other operation is a placeholder. Unported operations return an explicit “not supported on Windows yet” error before opening files, creating directories, publishing data, deleting entries, invoking callbacks, or starting or signalling processes. Operations that are infallible on Unix (`current_uid`, unreaped-group signals, and private temporary fixtures) are fallible on Windows, and `GroupChild::spawn_with` there requires an error type convertible from `io::Error`; pure command builders and value helpers remain available. Unix callers retain their interfaces and security behaviour. These checks do not establish Windows application support.
+`mv-core` selects Unix and Windows implementations behind its `atomic`, `secure_open`, `proc`, and `test_support` modules; lock queueing, reentry, and hold timing stay shared while filesystem and lock operations are selected by platform. The Windows implementations are a staged port. `atomic::create_owner_read_write_only` and `proc::run_bounded` work; every other operation is a placeholder. Unported operations return an explicit “not supported on Windows yet” error before opening files, creating directories, publishing data, deleting entries, invoking callbacks, or starting or signalling processes. Operations that are infallible on Unix (`current_uid`, unreaped-group signals, and private temporary fixtures) are fallible on Windows, and `GroupChild::spawn_with` there requires an error type convertible from `io::Error`; pure command builders and value helpers remain available. Unix callers retain their interfaces and security behaviour. These checks do not establish Windows application support.
+
+#### Child processes on Windows
+
+On Windows `proc::run_bounded` starts its child with `mv_win::JobChild`, which makes it a member of a new job object from its first instruction, so there is no moment in which it could start something outside. Killing the job, or closing its only handle, ends the child and everything it started. The child inherits its three standard handles and nothing else. All waiting is on handles, never on a process number. The promises differ from Unix in these ways:
+
+- **No `TERM`.** `Limits::term_grace` has no effect, and the job is killed at the deadline. A `git` stopped that way cannot clean up, so it may leave `*.lock` files behind in the repository.
+- **Nothing outlives the run.** A background process that the child started and that holds no pipe survives on Unix. On Windows it is killed when the run ends.
+- **Outside the job.** A process that a service starts on the child's behalf, for example through WMI, is not a member and is not stopped.
+- **Batch files are refused.** A `.bat` or `.cmd` program is an error, because `cmd.exe` would read the arguments again by other rules. A bare program name is searched as std does, but never in the current folder, not even through a relative `PATH` entry.
+- **Settings that cannot be read back.** `Command` does not reveal `env_clear`, `raw_arg` or `creation_flags`, so a caller must not use them with `run_bounded`.
+- **One leak remains.** A child that std's `Command` starts at the same moment inherits every inheritable handle, so it can hold a bounded child's pipes open. The run then ends at its deadline and keeps the child's own exit status.
+
+`GroupChild::spawn` and `spawn_with` still refuse on Windows, because a `Command` does not reveal its stdio and a std `Child` cannot be put into a job before it runs. The functions that take a std `Child` or a bare process number refuse too.
 
 #### Private files on Windows
 

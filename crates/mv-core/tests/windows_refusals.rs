@@ -174,15 +174,6 @@ fn process_entry_points_refuse_before_spawning_or_invoking_callbacks() {
         }),
     );
     assert!(!called.get());
-    refused(
-        root,
-        &before,
-        proc::run_bounded(
-            &mut command,
-            Some(b"input".to_vec()),
-            proc::Limits::within(Duration::ZERO),
-        ),
-    );
     for pid in [0, 1, std::process::id(), u32::MAX] {
         for result in [
             proc::kill_own_group_pid(pid),
