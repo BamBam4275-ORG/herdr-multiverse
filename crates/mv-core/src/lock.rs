@@ -35,6 +35,8 @@ use windows as platform;
 
 pub use platform::open_lock_file;
 use platform::{check_supported, create_private_dir, create_private_dir_all};
+#[cfg(windows)]
+pub(crate) use windows::{open_to_look, open_unshared};
 
 /// The one conservative, process-wide default timeout every named lock in
 /// the Python original uses unless a caller asks for a shorter one in

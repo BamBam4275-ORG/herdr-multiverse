@@ -30,6 +30,8 @@ use rustix::process::{getpgid, kill_process_group, waitid, WaitId, WaitIdOptions
 
 pub use rustix::process::{Pid, Signal};
 
+use super::{ChildStream, ChildStreams};
+
 /// The real user id of the calling process.
 pub fn current_uid() -> u32 {
     rustix::process::getuid().as_raw()
@@ -255,21 +257,17 @@ pub struct GroupChild {
 }
 
 impl GroupChild {
-    /// Spawn `command` as the leader of a new process group. The caller sets
-    /// up its stdio; [`Self::finish`] serves whichever pipes that created.
-    pub fn spawn(command: &mut Command) -> io::Result<Self> {
-        Self::spawn_with(command, |command| command.spawn())
-    }
-
-    /// [`Self::spawn`] through the caller's own `spawn` step, for one that
-    /// retries or has its own error type. It must spawn the `command` it is
-    /// given, which already carries the new process group.
-    pub fn spawn_with<E>(
-        command: &mut Command,
-        spawn: impl FnOnce(&mut Command) -> Result<Child, E>,
-    ) -> Result<Self, E> {
-        command.process_group(0);
-        spawn(command).map(|child| Self { child })
+    /// Spawn `command` as the leader of a new process group, with `streams` as
+    /// its stdio; [`Self::finish`] serves whichever of them are pipes. A
+    /// caller that retries may spawn the same `command` again.
+    pub fn spawn(command: &mut Command, streams: ChildStreams) -> io::Result<Self> {
+        command
+            .stdin(stdio(streams.stdin))
+            .stdout(stdio(streams.stdout))
+            .stderr(stdio(streams.stderr))
+            .process_group(0)
+            .spawn()
+            .map(|child| Self { child })
     }
 
     /// Feed `input` to a piped stdin, drain every piped output stream and
@@ -370,15 +368,19 @@ pub fn run_bounded(
     input: Option<Vec<u8>>,
     limits: Limits,
 ) -> io::Result<BoundedOutput> {
-    command
-        .stdin(if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    GroupChild::spawn(command)?.finish(input, limits)
+    let stdin = if input.is_some() {
+        ChildStream::Piped
+    } else {
+        ChildStream::Null
+    };
+    GroupChild::spawn(command, ChildStreams::capture(stdin))?.finish(input, limits)
+}
+
+fn stdio(stream: ChildStream) -> Stdio {
+    match stream {
+        ChildStream::Piped => Stdio::piped(),
+        ChildStream::Null => Stdio::null(),
+    }
 }
 
 /// The output pipes of one child, seen from the waiting thread.
