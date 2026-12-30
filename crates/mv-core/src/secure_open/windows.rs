@@ -198,10 +198,29 @@ pub(super) fn path_identity(path: &Path) -> io::Result<mv_win::FileIdentity> {
 }
 
 pub(super) fn open_plain(path: &Path) -> io::Result<super::Plain> {
-    let file = OpenOptions::new()
+    // Without BACKUP_SEMANTICS, although only that flag opens a folder: for an
+    // administrator it "overrides file security checks", and on a real one it
+    // also read a file that its holder shares with nobody.
+    let opened = OpenOptions::new()
         .read(true)
-        .custom_flags(OPEN_REPARSE_POINT | BACKUP_SEMANTICS)
-        .open(path)?;
+        .custom_flags(OPEN_REPARSE_POINT)
+        .open(path);
+    let file = match opened {
+        Ok(file) => file,
+        Err(error) => {
+            // A folder, or a link to one, is refused like a forbidden file.
+            if error.kind() == io::ErrorKind::PermissionDenied {
+                let entry = mv_win::open_for_query(path)?;
+                if reparse_tag(entry.as_handle())?.is_some() {
+                    return Ok(super::Plain::Link);
+                }
+                if disk_kind(entry.as_handle())? == DiskKind::Directory {
+                    return Ok(super::Plain::Directory);
+                }
+            }
+            return Err(error);
+        }
+    };
     if reparse_tag(file.as_handle())?.is_some() {
         return Ok(super::Plain::Link);
     }

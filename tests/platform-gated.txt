@@ -525,6 +525,7 @@ test && windows	crates/mv-config/src/migrate.rs	tests::windows_uncertain_publica
 test && windows	crates/mv-config/src/roster.rs	tests::windows_a_roster_in_use_is_an_error_not_none
 test && windows	crates/mv-config/src/roster.rs	tests::windows_an_unreadable_regenerable_list_is_an_error
 test && windows	crates/mv-core/src/private.rs	tests::a_junction_on_the_way_is_refused_and_nothing_behind_it_changes
+test && windows	crates/mv-core/src/secure_open.rs	tests::open_plain_respects_a_holder_that_shares_nothing
 test && windows	crates/mv-engine/src/plugin.rs	tests::windows_names_the_card_that_decides_the_invocation
 test && windows	crates/mv-herdr/src/run.rs	tests::windows_error_numbers_do_not_trigger_unix_resource_retries
 test && windows	crates/mv-state/src/activity.rs	tests::a_root_cannot_move_while_its_lock_is_held
