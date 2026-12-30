@@ -2205,16 +2205,91 @@ mod tests {
             "\"Already recorded\" : \"Recorded\"}: ${done.option}. ${hub}`",
             "\"The hub will repeat it to you.\"",
             // The facts below it say so too.
-            "${done.option}. ${hub}`, done.state);",
-            "setText(item.state, state);\n    showIf(item.facts, true);",
-            // It stands there long enough to be seen.
-            "const KEEP_MS = 30000;",
-            "item.seen > KEEP_MS",
-            "!item.root.matches(\":hover\")",
-            "!item.root.contains(document.activeElement)",
+            "${done.option}. ${hub}`, done.state, done.option);",
+            "setText(item.state, state);\n    setAnswer(item, answer);",
+            "note.setAttribute(\"role\", \"status\")",
         ] {
             assert_eq!(PAGE.matches(part).count(), 1, "{part}");
         }
+    }
+
+    #[test]
+    fn the_page_keeps_answered_and_refused_cards_at_their_first_height_until_reload() {
+        let keeping = PAGE.split_once("function keep(item) {").unwrap().1;
+        let keeping = keeping.split_once("\n}").unwrap().0;
+        let guard = keeping.find("if (item.kept) return;").unwrap();
+        let measure = keeping
+            .find("item.root.style.height = `${item.root.getBoundingClientRect().height}px`;")
+            .unwrap();
+        assert!(guard < measure);
+        assert!(keeping.contains("item.root.tabIndex = 0;"));
+        let card_style = PAGE.split_once(".card {").unwrap().1;
+        let card_style = card_style.split_once('}').unwrap().0;
+        assert!(card_style.contains("overflow: auto; scrollbar-gutter: stable;"));
+        for banned in [
+            "minHeight",
+            "showIf(item.facts, false)",
+            "showIf(item.options, false)",
+            "KEEP_MS",
+            "mayGo(",
+            "letGo(",
+        ] {
+            assert!(!PAGE.contains(banned), "{banned}");
+        }
+        let telling = PAGE.split_once("function tell(item, text) {").unwrap().1;
+        let telling = telling.split_once("\n}").unwrap().0;
+        assert!(telling.find("keep(item);").unwrap() < telling.find("write(item, text);").unwrap());
+        assert!(PAGE.contains("tell(item, (await reply.text()).trim());"));
+        assert!(
+            PAGE.contains("const reload = add(byId(\"refresh\"), \"button\", \"Refresh cards\");")
+        );
+        assert!(PAGE.contains("reload.addEventListener(\"click\", () => location.reload());"));
+    }
+
+    #[test]
+    fn the_page_keeps_focused_choices_when_an_answer_arrives_from_elsewhere() {
+        let showing = PAGE
+            .split_once("function show(report, started) {")
+            .unwrap()
+            .1;
+        let showing = showing.split_once("\n}").unwrap().0;
+        let answered = showing
+            .find("card.answered && sections[0].contains(item.root)")
+            .unwrap();
+        let finish = showing.find("finish(item, card.answer !== null").unwrap();
+        let remove = showing.find("item.root.remove()").unwrap();
+        assert!(answered < finish && finish < remove);
+        assert!(showing.contains("&& started > item.until)"));
+        assert!(showing.contains("if (item.kept) {"));
+        assert!(PAGE.contains("if (kept.has(root)) continue;"));
+
+        let finishing = PAGE
+            .split_once("function finish(item, text, state, answer) {")
+            .unwrap()
+            .1;
+        let finishing = finishing.split_once("\n}").unwrap().0;
+        for part in [
+            "keep(item);",
+            "setOff(item, true);",
+            "write(item, text);",
+            "setAnswer(item, answer);",
+        ] {
+            assert!(finishing.contains(part), "{part}");
+        }
+        assert!(!finishing.contains(".focus("));
+        assert!(!finishing.contains("showIf("));
+        assert!(PAGE.contains("String(off || !item.ticket)"));
+
+        let filling = PAGE
+            .split_once("function fill(item, card, started) {")
+            .unwrap()
+            .1;
+        let kept = filling.split_once("if (item.kept) {").unwrap().1;
+        let kept = kept.split_once("} else {").unwrap().0;
+        assert!(kept.contains("if (started <= item.until) return;"));
+        assert!(kept.contains("item.ticket = item.text === text ? card.ticket : null;"));
+        assert!(!kept.contains("replaceChildren"));
+        assert!(!kept.contains("setText"));
     }
 
     // Rules 8 and 9.
@@ -2740,6 +2815,25 @@ mod tests {
             assert_eq!(place.log(), changed, "{what}");
             assert_eq!(place.hub_mail().len(), 0, "{what}");
         }
+    }
+
+    #[test]
+    fn an_answer_from_elsewhere_refuses_the_old_ticket_and_lists_the_recorded_choice() {
+        let place = Place::new();
+        let card = place.ask();
+        let ticket = place.ticket();
+        // Another page recorded this choice after our list was shown.
+        backlog::answer(&place.root, &card, 2, None).unwrap();
+        let after = place.log();
+        assert_eq!(place.click(&ticket, 1), Err(ANSWERED));
+        assert_eq!(place.click(&ticket, 1), Err(STALE));
+        assert_eq!(place.log(), after);
+        assert!(place.hub_mail().is_empty());
+        let shown = &place.cards()[0];
+        assert_eq!(shown["answered"], true);
+        assert_eq!(shown["answer"], "the tests");
+        assert_eq!(shown["state"], state_words("waiting", false));
+        assert!(shown["ticket"].is_null());
     }
 
     #[test]
