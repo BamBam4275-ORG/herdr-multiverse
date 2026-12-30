@@ -737,7 +737,7 @@ Remaining gaps: the operator must run `heavy suite-service install --yes` outsid
 
 The workspace forbids `unsafe`, and `forbid` cannot be overridden inside a crate, so `mv-win` has its own `[lints]` table. It allows `unsafe_code`, keeps every other workspace lint, and denies `unsafe_op_in_unsafe_fn` and `clippy::undocumented_unsafe_blocks`. Every public function is safe, and every `unsafe` block has a `SAFETY` comment naming what guarantees it. `scripts/ci/test_platform_gated_tests.py` checks that no other crate opts out and that the tables stay in step. The Linux clippy job sees an empty crate, so the Windows compile job runs clippy on `mv-win` for its Windows target.
 
-`mv-core` selects Unix and Windows implementations behind its `atomic`, `secure_open`, `proc`, and `test_support` modules; lock queueing, reentry, and hold timing stay shared while filesystem and lock operations are selected by platform. The Windows implementations are a staged port. `atomic::create_owner_read_write_only`, `atomic::open_owned_regular`, `secure_open::open_regular` and `proc::run_bounded` work; other operations remain placeholders. Unported operations return an explicit “not supported on Windows yet” error before opening files, creating directories, publishing data, deleting entries, invoking callbacks, or starting or signalling processes. Operations that are infallible on Unix (`current_uid`, unreaped-group signals, and private temporary fixtures) are fallible on Windows, and `GroupChild::spawn_with` there requires an error type convertible from `io::Error`; pure command builders and value helpers remain available. Unix callers retain their interfaces and security behaviour. These checks do not establish Windows application support.
+`mv-core` selects Unix and Windows implementations behind its `atomic`, `secure_open`, `proc`, and `test_support` modules; lock queueing, reentry, and hold timing stay shared while filesystem and lock operations are selected by platform. The Windows implementations are a staged port. `atomic::create_owner_read_write_only`, `atomic::open_owned_regular`, `secure_open::open_regular`, `proc::run_bounded` and the lock operations described below work; the other staged operations remain placeholders. Unported operations return an explicit “not supported on Windows yet” error before opening files, creating directories, publishing data, deleting entries, invoking callbacks, or starting or signalling processes. Operations that are infallible on Unix (`current_uid`, unreaped-group signals, and private temporary fixtures) are fallible on Windows, and `GroupChild::spawn_with` there requires an error type convertible from `io::Error`; pure command builders and value helpers remain available. Unix callers retain their interfaces and security behaviour. These checks do not establish Windows application support.
 
 #### Child processes on Windows
 
@@ -772,3 +772,48 @@ The Windows promise is **no reparse points of any kind**, including symlinks, ju
 `mv_win::Directory` accepts a single checked component for each child open. Its one name validator refuses separators, streams (`:`), control characters, wildcards, reserved device names with or without extensions, trailing dots or spaces, empty names and dot components. Pure UTF-16 tests cover these rules on every system; the production crate remains empty off Windows.
 
 `atomic::open_owned_regular` uses the same walk and inspects the final handle's owner and ACL on a volume that enforces access lists. Owners may be the current user, Administrators or SYSTEM. Only those three may have writing rights, including deletion or changing ownership or the ACL. Other principals may read or execute, as public reading is also allowed by the Unix function. Inherited ACLs are allowed here. A missing or unreadable ACL, unknown ACE, or unknown right granted to another principal is refused. This reader does not claim that the file is private, and does not change it. Atomic replacement, handle-relative creation and deletion remain unimplemented and refuse.
+
+#### Windows file locks
+
+`mv_core::lock` keeps queue order, thread-local reentry, hold timing and bounded
+50 ms polling in shared code. `lock::windows::open_lock_file` creates files with
+`mv_win::create_private_file`, tightens existing loose DACLs through the open
+handle, and refuses an untrusted owner or a volume without access lists. It
+opens read/write with read, write and delete sharing. Unlike Unix append mode,
+Windows needs write-data access for truncating diagnostic text; callers that
+retain existing text must seek explicitly. `acquire_sidecar_preserving_parent`
+leaves existing parents alone; ordinary `acquire` creates missing parents
+privately and tightens the immediate existing parent. A tightened
+folder hands the same three grants down, so files already in it stay usable.
+
+`mv_win::try_lock_exclusive` and `try_lock_shared` use nonblocking `LockFileEx`
+on exactly one reserved byte at offset **2^62**. This offset is part of the
+on-disk agreement and must remain the same across versions. File contents
+stay accessible, because Windows mandatory byte locking applies to that far
+range. `unlock` uses synchronous `UnlockFile` on the identical range.
+Reentry uses file identity from live handles, including case aliases, hard
+links and verbatim paths. A missing path has no key until its private file is
+opened. The opened identity is compared with a fresh handle to the name
+before entering the wait and again after the OS lock is acquired; a removed
+or replaced name refuses acquisition.
+
+Queue tickets are private files. Dead-owner checks take a shared lock, then
+`lock::windows::remove_ticket` compares the probed handle with a delete handle
+and uses POSIX disposition. That delete handle closes before return, so the
+name can be reused while old readers still have the old file open. A system
+or filesystem without POSIX disposition gets an explicit `Unsupported`
+error from `mv_win::remove_file_posix`; it never falls back to delayed delete.
+Queue cleanup is best effort, so the ticket can remain on disk, and the
+shared queue can pass it once it is stopped. A busy probe is retried, not
+cached as proof that the owner lives. Windows can release a crashed holder's
+locks late; the acquisition deadline still bounds the wait.
+
+Windows lock inheritance does not preserve a hold for a child.
+`mv_win::refuse_lock_handover_to_child` names and refuses that operation.
+The heavy-slot callers still require a separate Windows lifecycle port:
+the selected contract is a suite that dies with its wrapper in a
+kill-on-close job, rather than a slot kept alive by an inherited Unix fd.
+See Microsoft's [LockFileEx](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-lockfileex),
+[UnlockFile](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-unlockfile),
+and [POSIX disposition](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_file_disposition_information_ex)
+documentation.

@@ -21,7 +21,23 @@ all (test, unix) && unix	crates/mv-core/src/lock.rs	tests::a_fresh_lock_file_is_
 all (test, unix) && unix	crates/mv-core/src/lock.rs	tests::a_lock_path_occupied_by_a_directory_is_an_io_error_and_left_untouched
 all (test, unix) && unix	crates/mv-core/src/lock.rs	tests::a_symlinked_lock_path_is_refused_and_its_target_is_untouched
 all (test, unix) && unix	crates/mv-core/src/lock.rs	tests::an_existing_lock_file_is_tightened_to_mode_0600
-all (test, windows)	crates/mv-core/src/lock.rs	windows_tests::timing_and_empty_guard_access_do_not_touch_the_filesystem
+all (test, windows)	crates/mv-core/src/lock/windows_tests.rs	a_lock_in_an_ordinary_folder_leaves_the_files_there_usable
+all (test, windows)	crates/mv-core/src/lock/windows_tests.rs	another_thread_times_out_then_acquires_after_release_without_a_stale_key
+all (test, windows)	crates/mv-core/src/lock/windows_tests.rs	busy_ticket_is_polled_again_and_a_dead_open_ticket_can_be_replaced_immediately
+all (test, windows)	crates/mv-core/src/lock/windows_tests.rs	case_verbatim_and_hard_link_aliases_reenter_without_calling_the_opener
+all (test, windows)	crates/mv-core/src/lock/windows_tests.rs	deadline_never_overtakes_a_live_ticket_and_timeout_cleans_its_own_ticket
+all (test, windows)	crates/mv-core/src/lock/windows_tests.rs	diagnostic_text_is_readable_and_rewritable_under_a_private_hold
+all (test, windows)	crates/mv-core/src/lock/windows_tests.rs	directory_and_junction_lock_paths_refuse_without_touching_the_target
+all (test, windows)	crates/mv-core/src/lock/windows_tests.rs	existing_loose_lock_is_tightened_without_replacing_or_truncating_it
+all (test, windows)	crates/mv-core/src/lock/windows_tests.rs	fair_waiters_acquire_in_order_and_remove_the_queue
+all (test, windows)	crates/mv-core/src/lock/windows_tests.rs	missing_path_uses_the_created_identity_and_a_refused_opener_creates_nothing
+all (test, windows)	crates/mv-core/src/lock/windows_tests.rs	only_the_outer_timed_guard_collects_phases
+all (test, windows)	crates/mv-core/src/lock/windows_tests.rs	panic_releases_the_lock_and_clears_thread_reentry
+all (test, windows)	crates/mv-core/src/lock/windows_tests.rs	replaced_or_removed_names_are_refused_after_waiting_on_the_old_file
+all (test, windows)	crates/mv-core/src/lock/windows_tests.rs	replacement_is_a_new_identity_even_while_the_old_guard_is_held
+all (test, windows)	crates/mv-core/src/lock/windows_tests.rs	sidecar_preserves_existing_parent_access_and_creates_private_missing_parents
+all (test, windows)	crates/mv-core/src/lock/windows_tests.rs	stopped_waiter_is_passed_but_keeps_its_ticket
+all (test, windows)	crates/mv-core/src/lock/windows_tests.rs	timing_and_empty_guard_access_do_not_touch_the_filesystem
 any (windows, test) && test	crates/mv-win/src/open.rs	tests::accepts_plain_components
 any (windows, test) && test	crates/mv-win/src/open.rs	tests::rejects_paths_devices_streams_and_ambiguous_names
 feature = "test-support" && unix && test	crates/mv-core/src/test_support/unix.rs	tests::private_dir_all_protects_new_components_under_umask
@@ -194,6 +210,10 @@ unix && test && unix	crates/mv-core/src/atomic/unix.rs	tests::write_atomic_failu
 unix && test && unix	crates/mv-core/src/atomic/unix.rs	tests::write_atomic_onto_a_directory_fails_the_rename_and_leaves_it_and_no_temp
 unix && test && unix	crates/mv-core/src/atomic/unix.rs	tests::write_atomic_with_mode_sets_mode_before_persist
 unix && test && unix	crates/mv-core/src/atomic/unix.rs	tests::writes_the_file_at_mode_0600
+windows	crates/mv-core/tests/windows_locks.rs	a_killed_holder_releases_to_a_new_process_within_the_deadline
+windows	crates/mv-core/tests/windows_locks.rs	lock_process_helper
+windows	crates/mv-core/tests/windows_locks.rs	shared_process_holder_allows_shared_but_excludes_exclusive
+windows	crates/mv-core/tests/windows_locks.rs	two_processes_increment_without_lost_updates
 windows	crates/mv-core/tests/windows_refusals.rs	every_unported_filesystem_entry_point_refuses_without_changes_or_callbacks
 windows	crates/mv-core/tests/windows_refusals.rs	process_entry_points_refuse_before_spawning_or_invoking_callbacks
 windows	crates/mv-core/tests/windows_secure_open.rs	owned_reader_checks_the_stored_acl_and_allows_public_reading
@@ -225,6 +245,13 @@ windows && test	crates/mv-win/src/file.rs	tests::link_count_follows_a_second_nam
 windows && test	crates/mv-win/src/file.rs	tests::one_file_through_two_names_has_one_identity
 windows && test	crates/mv-win/src/file.rs	tests::the_temporary_folder_is_on_a_volume_that_enforces_access_lists
 windows && test	crates/mv-win/src/file.rs	tests::two_files_have_two_identities
+windows && test	crates/mv-win/src/lock.rs	tests::asynchronous_handles_also_return_busy_without_a_pending_request
+windows && test	crates/mv-win/src/lock.rs	tests::child_handover_is_explicitly_unsupported
+windows && test	crates/mv-win/src/lock.rs	tests::held_lock_leaves_contents_readable_writable_and_truncatable
+windows && test	crates/mv-win/src/lock.rs	tests::non_content_handle_errors_are_not_busy
+windows && test	crates/mv-win/src/lock.rs	tests::posix_delete_removes_the_name_while_another_handle_reads_old_bytes
+windows && test	crates/mv-win/src/lock.rs	tests::posix_delete_without_delete_access_errors_and_keeps_the_name
+windows && test	crates/mv-win/src/lock.rs	tests::shared_and_exclusive_use_the_same_byte_and_unlock_releases_it
 windows && test	crates/mv-win/src/private.rs	tests::a_dangling_symlink_counts_as_existing
 windows && test	crates/mv-win/src/private.rs	tests::a_device_and_a_path_with_a_nul_are_refused
 windows && test	crates/mv-win/src/private.rs	tests::a_file_without_a_list_is_public

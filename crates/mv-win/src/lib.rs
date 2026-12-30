@@ -10,6 +10,8 @@
 
 #[cfg(windows)]
 mod file;
+#[cfg(windows)]
+mod lock;
 #[cfg(any(windows, test))]
 mod open;
 #[cfg(windows)]
@@ -31,3 +33,9 @@ pub use private::{
 };
 #[cfg(windows)]
 pub use process::JobChild;
+
+#[cfg(windows)]
+pub use lock::{
+    refuse_lock_handover_to_child, remove_file_posix, restrict_access_to_owner, try_lock_exclusive,
+    try_lock_shared, unlock, LOCK_BYTE_OFFSET,
+};
