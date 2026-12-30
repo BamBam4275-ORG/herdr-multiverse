@@ -37,9 +37,11 @@ behavioral parity before the Rust binary becomes the only implementation.
 
 What is on this tree today:
 
-- Seven crates (`mv-core`, `mv-config`, `mv-herdr`, `mv-state`,
-  `mv-engine`, `mv-board`, `mv-cli`) and a `multiverse` binary, all with
-  real implementations — none of the seven is a module-list stub.
+- Eight crates (`mv-win`, `mv-core`, `mv-config`, `mv-herdr`, `mv-state`,
+  `mv-engine`, `mv-board`, `mv-cli`) and a `multiverse` binary. `mv-win`
+  sits at the base below `mv-core`; its implementation compiles only on
+  Windows, and the crate is empty elsewhere. It is the only crate allowed
+  to contain `unsafe` code.
 - Clap parsing for 38 top-level subcommands, exit codes 0/1/2/3, and `--yes`
   authorization on `dispatch` / `council`.
 - Crate unit/integration tests and verification commands; see
