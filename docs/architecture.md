@@ -355,6 +355,15 @@ At a terminal the pickers pane asks for a number and looks it up in the rows it
 printed, never in a new scan. On Windows it stops with an error instead of the
 shell: that needs a Ctrl+C handler first.
 
+`plugin event` behaves as `scripts/reconcile-event.sh` does. It finds the task
+of the pane an event names. When the status file of that task holds an outcome
+that is not recorded yet, it runs `tasks --reconcile` for that project and then
+`status --write --trigger event`, each in a child process; otherwise it exits 0
+without a word. `mv_state::event_debounce` lets one event per task through in
+5 seconds (`MULTIVERSE_RECONCILE_DEBOUNCE_SECONDS`). It shares the script's
+stamps in `reconcile-event/` below the plugin state, and has a lock of its own
+there, `debounce.lock`.
+
 ## Runtime model
 
 Herdr Multiverse is **synchronous**. It maps `subprocess`-style execution to
