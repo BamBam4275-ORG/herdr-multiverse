@@ -30,7 +30,10 @@ p { margin: 0 0 .5rem; }
 #message:empty { display: none; }
 .quiet { color: var(--quiet); font-size: .9rem; }
 .cards { list-style: none; margin: 0; padding: 0; }
-.card { border: 1px solid var(--line); border-radius: .5rem; padding: 1rem; margin: 0 0 1rem; }
+.card {
+  border: 1px solid var(--line); border-radius: .5rem; padding: 1rem; margin: 0 0 1rem;
+  overflow: auto; scrollbar-gutter: stable;
+}
 .options { margin: 0 0 .5rem; padding-left: 2.5rem; }
 .options li { margin: 0 0 .5rem; }
 button {
@@ -55,6 +58,8 @@ button[aria-disabled="true"] { color: var(--quiet); border: 1px dashed var(--lin
 <p id="unreadable" hidden></p>
 <p id="left-out" hidden></p>
 <p id="updated" class="quiet"></p>
+<p id="refresh"></p>
+<p class="quiet">Answered cards stay in place until you refresh this page. Scroll inside a card to read all of it.</p>
 </header>
 <main id="main" hidden>
 <p id="empty" hidden></p>
@@ -74,9 +79,6 @@ const REFRESH_MS = 10000;
 const GIVE_UP_MS = 30000;
 // A click this soon after a card came or moved was meant for something else.
 const SETTLE_MS = 500;
-// How long what a click led to has to be on the screen before the card moves.
-const KEEP_MS = 30000;
-const LOOK_MS = 1000;
 const TOKEN = "session";
 const byId = (id) => document.getElementById(id);
 const items = new Map();
@@ -139,16 +141,16 @@ function newItem() {
     more, moreId, hint, facts, state, answer, age, id,
     // `off` until a list of a later round than `until` shows the card.
     ticket: null, text: "", moved: 0, off: false, until: 0, unsure: false,
-    // `kept` in its place after a click, `seen` for so long since its note
-    // was written; `done` once the answer is recorded.
-    kept: false, seen: 0, done: false,
+    // `kept` in its place until a reload; `done` once the answer is recorded.
+    kept: false, done: false,
   };
 }
 
 function setOff(item, off) {
   item.off = off;
   for (const line of item.options.children) {
-    if (item.ticket) line.firstElementChild.setAttribute("aria-disabled", String(off));
+    const choice = line.firstElementChild;
+    if (choice.tagName === "BUTTON") choice.setAttribute("aria-disabled", String(off || !item.ticket));
   }
 }
 
@@ -167,36 +169,42 @@ function newLine(item, index) {
 
 function fill(item, card, started) {
   const text = JSON.stringify([card.question, card.why, card.options, card.recommended]);
-  if (item.text !== text || !item.ticket !== !card.ticket) item.moved = performance.now();
-  if (!item.ticket !== !card.ticket) item.options.replaceChildren();
-  [item.text, item.ticket] = [text, card.ticket];
-  setText(item.project, card.project);
-  setText(item.question, card.question);
-  setText(item.why, card.why);
-  showIf(item.whyLine, card.why !== "");
-  while (item.options.children.length > card.options.length) item.options.lastElementChild.remove();
-  card.options.forEach((option, index) => {
-    const choice = item.options.children[index]?.firstElementChild ?? newLine(item, index);
-    setText(choice.children[0], option);
-    setText(choice.children[1], card.recommended === index + 1 ? " (recommended)" : "");
-  });
+  if (item.kept) {
+    // Keep the question and focused button that were clicked. A changed
+    // question must never give those old buttons a ticket for new choices.
+    if (started <= item.until) return;
+    item.ticket = item.text === text ? card.ticket : null;
+  } else {
+    if (item.text !== text || !item.ticket !== !card.ticket) item.moved = performance.now();
+    if (!item.ticket !== !card.ticket) item.options.replaceChildren();
+    [item.text, item.ticket] = [text, card.ticket];
+    setText(item.project, card.project);
+    setText(item.question, card.question);
+    setText(item.why, card.why);
+    showIf(item.whyLine, card.why !== "");
+    while (item.options.children.length > card.options.length) item.options.lastElementChild.remove();
+    card.options.forEach((option, index) => {
+      const choice = item.options.children[index]?.firstElementChild ?? newLine(item, index);
+      setText(choice.children[0], option);
+      setText(choice.children[1], card.recommended === index + 1 ? " (recommended)" : "");
+    });
+    setText(item.moreId, card.id);
+    setText(item.hint, card.recommended > card.options.length
+      ? ` Option ${card.recommended} is recommended.` : "");
+    showIf(item.more, card.shortened);
+  }
   const seen = started > item.until;
   if (seen && item.unsure) {
     item.unsure = false;
+    const retry = item.ticket ? "You can choose again." : "Refresh cards to see the current question.";
     write(item, card.answer !== null ? `This card has an answer now: ${card.answer}.`
-      : "The list shows no answer for this card. You can choose again.");
+      : `The list shows no answer for this card. ${retry}`);
   }
-  setOff(item, item.off && !seen);
+  setOff(item, (item.off && !seen) || !item.ticket);
   setText(item.refused, card.refused ?? "");
   showIf(item.refused, card.refused !== null);
-  setText(item.moreId, card.id);
-  setText(item.hint, card.recommended > card.options.length
-    ? ` Option ${card.recommended} is recommended.` : "");
-  showIf(item.more, card.shortened);
   setText(item.state, card.state);
-  setText(item.answer, card.answer ?? "");
-  showIf(item.answer.parentElement, card.answer !== null);
-  showIf(item.answer.parentElement.previousElementSibling, card.answer !== null);
+  setAnswer(item, card.answer);
   setText(item.id, card.id);
   // The age changes by itself, so it waits while it is part of a selection.
   const selection = getSelection();
@@ -208,39 +216,23 @@ function fill(item, card, started) {
 
 function write(item, text) {
   setText(item.note, text);
-  item.seen = 0;
 }
 
-// The note takes the room of the facts, and later of the buttons, and the card
-// gets no smaller, so the cards below it stay where they are.
+function setAnswer(item, answer) {
+  setText(item.answer, answer ?? "");
+  showIf(item.answer.parentElement, answer !== null);
+  showIf(item.answer.parentElement.previousElementSibling, answer !== null);
+}
+
+// Measure only once, before writing any status. Extra text scrolls inside
+// this exact border box; neither success nor an error can move cards below.
 function keep(item) {
+  if (item.kept) return;
+  item.root.style.height = `${item.root.getBoundingClientRect().height}px`;
   item.kept = true;
-  item.root.style.minHeight = `${item.root.getBoundingClientRect().height}px`;
-  showIf(item.facts, false);
+  // Makes the scrollable card reachable with Tab even after a refusal.
+  item.root.tabIndex = 0;
 }
-
-function letGo(item) {
-  item.kept = item.done = item.unsure = false;
-  item.root.style.minHeight = "";
-  showIf(item.facts, true);
-  showIf(item.options, true);
-  setText(item.note, "");
-}
-
-function mayGo(item) {
-  return item.until !== Infinity && item.seen > KEEP_MS
-    && !item.root.matches(":hover") && !item.root.contains(document.activeElement);
-}
-
-// Counted in looks, not by the clock: a tab in the background or a computer
-// that sleeps shows nothing.
-setInterval(() => {
-  if (document.hidden) return;
-  for (const item of items.values()) {
-    const { top, bottom } = item.note.getBoundingClientRect();
-    if (item.kept && bottom > 0 && top < innerHeight) item.seen += LOOK_MS;
-  }
-}, LOOK_MS);
 
 // Within a section cards never change places, so only new and gone ones are
 // moved and the rest keep their focus and selection. A kept card is passed by.
@@ -302,8 +294,17 @@ function show(report, started) {
   const cards = report.cards.map((card) => ({ ...card, key: `${card.project}\n${card.id}` }));
   const sections = [byId("open"), byId("answered")];
   const now = new Map(cards.map((card) => [card.key, sections[card.answered ? 1 : 0]]));
+  // An answer from another tab or the hub keeps the old card and its buttons
+  // too. Do this before the removal and section-order passes below.
+  for (const card of cards) {
+    const item = items.get(card.key);
+    if (item && !item.done && card.answered && sections[0].contains(item.root)
+        && started > item.until) {
+      finish(item, card.answer !== null ? `This card has an answer now: ${card.answer}.`
+        : "This card has an answer now. No choice was recorded in the list.", card.state, card.answer);
+    }
+  }
   for (const [key, item] of items) {
-    if (item.kept && mayGo(item)) letGo(item);
     if (item.kept) {
       if (!now.has(key)) fillGone(item, started);
       continue;
@@ -363,16 +364,17 @@ function tell(item, text) {
   });
 }
 
-// The answer is recorded: its note stands in place of the buttons, and the
-// facts say so in the words the list will use.
-function finish(item, text, state) {
-  item.done = true;
-  if (item.options.contains(document.activeElement)) item.heading.focus({ preventScroll: true });
+// Keep the focused button, turned off, and show the recorded choice in both
+// the announced note and the facts. Nothing is hidden to make room for it.
+function finish(item, text, state, answer) {
   keepPlace(() => {
-    showIf(item.options, false);
+    keep(item);
+    item.done = true;
+    item.unsure = false;
+    setOff(item, true);
     write(item, text);
     setText(item.state, state);
-    showIf(item.facts, true);
+    setAnswer(item, answer);
   });
 }
 
@@ -394,7 +396,7 @@ async function choose(item, option) {
       const done = await reply.json();
       const hub = done.hub_told ? "The hub will repeat it to you."
         : "The hub could not be told. The next start of “multiverse web” tries that again.";
-      finish(item, `${done.already ? "Already recorded" : "Recorded"}: ${done.option}. ${hub}`, done.state);
+      finish(item, `${done.already ? "Already recorded" : "Recorded"}: ${done.option}. ${hub}`, done.state, done.option);
     } else {
       tell(item, (await reply.text()).trim());
     }
@@ -459,6 +461,10 @@ async function start() {
   if (token) await refresh();
   else say(`There is no session in this tab. ${again}`);
 }
+
+const reload = add(byId("refresh"), "button", "Refresh cards");
+reload.type = "button";
+reload.addEventListener("click", () => location.reload());
 
 say("Loading…");
 start().catch(() => say(`The page could not start. ${again}`));
