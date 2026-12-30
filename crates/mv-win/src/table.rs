@@ -280,6 +280,8 @@ mod tests {
             "wait" => say(std::process::id()),
             "parent" => {
                 thread::sleep(CLOCK_STEP);
+                // It is to outlive this process; the job of the test ends it.
+                #[allow(clippy::zombie_processes)]
                 let grandchild = fixture("hold")
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())

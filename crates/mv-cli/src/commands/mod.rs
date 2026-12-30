@@ -27,6 +27,8 @@ mod health;
 mod heavy;
 mod import_python;
 mod inspect;
+#[cfg(windows)]
+mod lane_run;
 mod lifecycle;
 mod new;
 mod notify;
@@ -733,6 +735,8 @@ pub fn run(matches: &ArgMatches) -> Result<(), Failure> {
         "grant" => grant::run(args),
         "heavy" => heavy::run(args),
         "config" => migrate::run_default(args),
+        #[cfg(windows)]
+        mv_engine::runner::LANE_RUN => lane_run::run(),
         _ => unreachable!("clap only accepts commands in the routing table"),
     }
 }

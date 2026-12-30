@@ -483,6 +483,27 @@ pub fn command() -> Command {
                         )),
                 ),
         )
+        .subcommands(only_on_this_system())
+}
+
+#[cfg(windows)]
+fn only_on_this_system() -> [Command; 1] {
+    [lane_run()]
+}
+
+#[cfg(not(windows))]
+fn only_on_this_system() -> [Command; 0] {
+    []
+}
+
+/// What a pane runs on Windows. Hidden, because dispatch starts it and people do
+/// not.
+#[cfg(windows)]
+fn lane_run() -> Command {
+    Command::new(mv_engine::runner::LANE_RUN)
+        .hide(true)
+        .about("Start the program of a lane in this pane; for dispatch, not for direct use")
+        .after_help("Takes no argument. MV_LANE_FILE names the private launch file. Everything the program starts ends with this command, and the exit code is the program's own. It exits 1 with a message when nothing was started.")
 }
 
 /// `queue` defaults to list when no verb is given, matching `accounts`.
@@ -1874,8 +1895,9 @@ mod tests {
         assert_eq!(expected.len(), 40);
     }
 
-    /// The plugin group is for Herdr's manifest: `--help` and the inventory
-    /// above leave it out, so nothing else may be hidden there unnoticed.
+    /// The plugin group is for Herdr's manifest, and `lane-run` for a pane on
+    /// Windows: `--help` and the inventory above leave them out, so nothing else
+    /// may be hidden there unnoticed.
     #[test]
     fn plugin_is_the_only_hidden_command_and_help_does_not_list_it() {
         let hidden: Vec<_> = command()
@@ -1883,10 +1905,16 @@ mod tests {
             .filter(|cmd| cmd.is_hide_set())
             .map(|cmd| cmd.get_name().to_owned())
             .collect();
-        assert_eq!(hidden, ["plugin"]);
+        let expected: &[&str] = if cfg!(windows) {
+            &["plugin", "lane-run"]
+        } else {
+            &["plugin"]
+        };
+        assert_eq!(hidden, expected);
         let help = command().render_long_help().to_string();
         assert!(help.contains("\n  pickers"), "{help}");
         assert!(!help.contains("\n  plugin"), "{help}");
+        assert!(!help.contains("lane-run"), "{help}");
     }
 
     #[test]

@@ -31,6 +31,8 @@ mod session;
 #[cfg(windows)]
 mod table;
 #[cfg(windows)]
+mod this_process;
+#[cfg(windows)]
 mod time;
 
 #[cfg(windows)]
@@ -59,6 +61,8 @@ pub use rename::{create_unpublished_file, rename_folder, NameHandle};
 pub use session::{current_logon_session, logon_session_exists};
 #[cfg(windows)]
 pub use table::{end_process, CreationTime, EndOutcome, Parent, ProcessEntry, ProcessTable};
+#[cfg(windows)]
+pub use this_process::{own_creation_time, stay_on_ctrl_c};
 #[cfg(windows)]
 pub use time::{LocalTime, TimeZone};
 

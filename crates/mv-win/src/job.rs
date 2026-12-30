@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
     DuplicateHandle, DUPLICATE_SAME_ACCESS, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER,
-    ERROR_MORE_DATA, FALSE, FILETIME, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_MORE_DATA, FALSE, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::JobObjects::{
     CreateJobObjectW, IsProcessInJob, JobObjectBasicAccountingInformation,
@@ -25,12 +25,13 @@ use windows_sys::Win32::System::JobObjects::{
     JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetExitCodeProcess, GetProcessId, GetProcessTimes, OpenProcess,
-    TerminateProcess, WaitForSingleObject, INFINITE, PROCESS_ACCESS_RIGHTS,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    GetCurrentProcess, GetExitCodeProcess, GetProcessId, OpenProcess, TerminateProcess,
+    WaitForSingleObject, INFINITE, PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE,
 };
 
 use crate::table::CreationTime;
+use crate::this_process::creation_time;
 
 /// The exit code of a process that was killed here, the same one
 /// `std::process::Child::kill` gives.
@@ -120,28 +121,7 @@ impl Process {
     ///
     /// Microsoft: [GetProcessTimes](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesstimes).
     pub fn created(&self) -> io::Result<CreationTime> {
-        let mut created = FILETIME::default();
-        // None of these is read. For a running process the first means nothing.
-        let mut ended = FILETIME::default();
-        let mut in_kernel = FILETIME::default();
-        let mut in_program = FILETIME::default();
-        // SAFETY: `self.handle` is open for the call, and all four outputs are
-        // live, writable values of the type this function fills.
-        let ok = unsafe {
-            GetProcessTimes(
-                self.handle.as_raw_handle(),
-                &raw mut created,
-                &raw mut ended,
-                &raw mut in_kernel,
-                &raw mut in_program,
-            )
-        };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(CreationTime::from_ticks(
-            (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime),
-        ))
+        creation_time(self.handle.as_handle()).map(CreationTime::from_ticks)
     }
 
     /// Wait until the process has ended, for at most `timeout`, and return its
