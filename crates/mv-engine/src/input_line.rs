@@ -1176,6 +1176,27 @@ mod tests {
         assert!(!holds_only(&two, prompt, "claude", true));
     }
 
+    /// Fails if a prompt typed by an earlier version, which mixed the separators
+    /// in its paths, is no longer known as the brief of the same lane.
+    #[cfg(windows)]
+    #[test]
+    fn a_prompt_is_known_in_each_spelling_of_its_path() {
+        let read = |path: &str| format!("Read `{path}` and execute it.");
+        let prompt = read(r"C:\p\.multiverse\tasks\t1\brief.md");
+        for path in [
+            r"C:\p\.multiverse\tasks\t1\brief.md",
+            "C:/p/.multiverse/tasks/t1/brief.md",
+            r"C:\p\.multiverse/tasks\t1\brief.md",
+        ] {
+            for (kind, screen) in every_vendor(&read(path)) {
+                assert!(holds_only(&screen, &prompt, kind, false), "{kind}: {path}");
+            }
+        }
+        for (kind, screen) in every_vendor(&read(r"C:\p\.multiverse/tasks\t2\brief.md")) {
+            assert!(!holds_only(&screen, &prompt, kind, false), "{kind}");
+        }
+    }
+
     #[test]
     fn a_stuck_prompt_above_codexs_footer_earns_enter() {
         let (start, end) = PROMPT.split_at(40);

@@ -6,6 +6,8 @@
 
 use std::path::{Path, PathBuf};
 
+use mv_core::path::plain;
+
 /// Whether Windows takes `name` for one ordinary file in a folder, and gives
 /// it back unchanged. It drops a trailing dot or space, and leads a device
 /// name such as `NUL`, with any extension, to the device. Microsoft: "Naming
@@ -85,38 +87,17 @@ pub(crate) fn decode(name: &str) -> std::io::Result<String> {
     String::from_utf8(decoded).map_err(|error| invalid(error.into()))
 }
 
-/// The path of an existing entry with every link resolved, in the form that
-/// `git` prints and takes: [`std::fs::canonicalize`], on Windows without the
-/// `\\?\` in front. Two paths in this form are equal as [`Path`]s, whichever way
-/// the separators lean, when they name the same entry.
-pub(crate) fn canonical(path: impl AsRef<Path>) -> std::io::Result<PathBuf> {
-    std::fs::canonicalize(path).map(|path| plain(&path))
-}
-
-/// `\\?\C:\folder` as `C:\folder` on Windows. Any other path stays as it is.
-pub(crate) fn plain(path: &Path) -> PathBuf {
-    if cfg!(windows) {
-        if let Some(rest) = path.to_str().and_then(without_verbatim) {
-            return PathBuf::from(rest);
-        }
-    }
-    path.to_path_buf()
-}
-
-/// What follows `\\?\` in front of a path on a drive.
-fn without_verbatim(path: &str) -> Option<&str> {
-    let rest = path.strip_prefix(r"\\?\")?;
-    let bytes = rest.as_bytes();
-    let on_drive =
-        bytes.len() > 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\';
-    on_drive.then_some(rest)
-}
-
 /// The rest of `path` below `root`, by text alone and whether or not either of
-/// them has `\\?\` in front.
+/// them has `\\?\` in front. On Windows it comes back with `\` only, whichever
+/// separators `path` was written with.
 pub(crate) fn below(path: &Path, root: &Path) -> Option<PathBuf> {
     let (path, root) = (plain(path), plain(root));
-    path.strip_prefix(root).ok().map(Path::to_path_buf)
+    let rest = path.strip_prefix(root).ok()?;
+    Some(if cfg!(windows) {
+        rest.components().collect()
+    } else {
+        rest.to_path_buf()
+    })
 }
 
 /// `path` as a record or a message names it: below `root` with `/` on every
@@ -152,16 +133,6 @@ mod tests {
         );
     }
 
-    /// Fails if a drive path keeps the prefix that `git` does not take, or if a
-    /// network, device or other path loses it and becomes another path.
-    #[test]
-    fn only_a_drive_path_loses_the_verbatim_prefix() {
-        assert_eq!(without_verbatim(r"\\?\C:\a\b"), Some(r"C:\a\b"));
-        for other in [r"C:\a", r"\\?\UNC\host\a", r"\\?\C:", r"\\.\C:\a", "/a"] {
-            assert_eq!(without_verbatim(other), None, "{other}");
-        }
-    }
-
     /// Fails if a path outside the root is taken for one below it, or if on
     /// Windows one of the spellings of a root hides what is below it.
     #[test]
@@ -172,7 +143,10 @@ mod tests {
         if cfg!(windows) {
             for root in [r"C:\a", "C:/a", r"\\?\C:\a"] {
                 assert_eq!(below(Path::new(r"\\?\C:\a\b\c"), Path::new(root)), rest);
-                assert_eq!(below(Path::new("C:/a/b/c"), Path::new(root)), rest);
+                for path in [r"C:\a\b\c", "C:/a/b/c", r"C:\a\b/c"] {
+                    let found = below(Path::new(path), Path::new(root)).unwrap();
+                    assert_eq!(found.to_str(), Some(r"b\c"), "{path} below {root}");
+                }
             }
         }
     }

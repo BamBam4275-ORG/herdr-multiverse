@@ -120,7 +120,9 @@ fn task_read_path(path: &Path) -> PathBuf {
     let Some(file) = path.file_name() else {
         return path.to_path_buf();
     };
-    let nested = task_dir.join(".multiverse/tasks").join(task_id).join(file);
+    let nested = mv_core::path::join(task_dir, ".multiverse/tasks")
+        .join(task_id)
+        .join(file);
     if std::fs::symlink_metadata(&nested).is_ok_and(|meta| meta.file_type().is_file()) {
         nested
     } else {
@@ -275,11 +277,7 @@ pub fn safe_lane_root(project_root: &Path, lane_task_id: &str) -> Option<PathBuf
     if !mv_core::id::is_valid_identifier(lane_task_id) {
         return None;
     }
-    Some(
-        project_root
-            .join(".multiverse/worktrees")
-            .join(lane_task_id),
-    )
+    Some(mv_core::path::join(project_root, ".multiverse/worktrees").join(lane_task_id))
 }
 
 /// `None` when `task_id` is not a single identifier component — the same
@@ -291,8 +289,7 @@ fn status_path_under(parent: &Path, task_id: &str) -> Option<PathBuf> {
         return None;
     }
     Some(
-        parent
-            .join(".multiverse/tasks")
+        mv_core::path::join(parent, ".multiverse/tasks")
             .join(task_id)
             .join("status"),
     )
@@ -2016,7 +2013,7 @@ fn lane_porcelain_with(
     lane_task_id: &str,
     timeout: Duration,
 ) -> Option<String> {
-    let lane_root = root.join(".multiverse/worktrees").join(lane_task_id);
+    let lane_root = mv_core::path::join(root, ".multiverse/worktrees").join(lane_task_id);
     if !lane_root.is_dir() {
         return None;
     }
@@ -2116,8 +2113,7 @@ fn cached_lane_porcelain(
 /// Python's own `result_written` answers for `finish_nudge_eligible` — the
 /// same narrowed (main-checkout-only) reading, not a second copy of it.
 pub fn has_usable_result(root: &Path, task_id: &str) -> bool {
-    let path = root
-        .join(".multiverse/tasks")
+    let path = mv_core::path::join(root, ".multiverse/tasks")
         .join(task_id)
         .join("result.md");
     std::fs::read_to_string(task_read_path(&path))
@@ -3997,18 +3993,17 @@ fn is_garbled_status_candidate(task: &SweepTask) -> bool {
 /// necessarily `task_id`), then the main checkout's. Mirrors
 /// `tasks._result_path`.
 fn awaiting_result_path(root: &Path, task_id: &str, lane_task_id: &str) -> Option<PathBuf> {
-    let lane_result = root
-        .join(".multiverse/worktrees")
-        .join(lane_task_id)
-        .join(".multiverse/tasks")
-        .join(task_id)
-        .join("result.md");
+    let lane_result = mv_core::path::join(
+        &mv_core::path::join(root, ".multiverse/worktrees").join(lane_task_id),
+        ".multiverse/tasks",
+    )
+    .join(task_id)
+    .join("result.md");
     let lane_result = task_read_path(&lane_result);
     if lane_result.is_file() {
         return Some(lane_result);
     }
-    let main_result = root
-        .join(".multiverse/tasks")
+    let main_result = mv_core::path::join(root, ".multiverse/tasks")
         .join(task_id)
         .join("result.md");
     let main_result = task_read_path(&main_result);
@@ -5560,7 +5555,8 @@ pub fn reclaimable_panes(
             (true, true)
         } else {
             let label_ok = label_names_task(agents.pane_label(&pane).as_deref(), &task.task_id);
-            let lane_root = root.join(".multiverse/worktrees").join(lane_task_id(task));
+            let lane_root =
+                mv_core::path::join(root, ".multiverse/worktrees").join(lane_task_id(task));
             let cwd_ok = !lane_root.is_dir()
                 || agents
                     .confirm_live(&pane, task.agent.as_deref().unwrap_or(""))
@@ -5636,7 +5632,9 @@ pub fn failed_start_panes(
                 return Some("its agent is not idle or done");
             }
             let lane = lane_task_id(task);
-            let clean = !root.join(".multiverse/worktrees").join(lane).is_dir()
+            let clean = !mv_core::path::join(root, ".multiverse/worktrees")
+                .join(lane)
+                .is_dir()
                 || cached_lane_porcelain(root, lane, &mut cache)
                     .is_some_and(|text| without_lane_state(&text).is_empty());
             (!clean).then_some("its lane may hold uncommitted work")

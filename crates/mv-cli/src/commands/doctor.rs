@@ -138,7 +138,7 @@ fn panic_unless_resolved_under_test_sandbox(state_dir: &Path) {
     }
     let temp_dir = std::env::temp_dir();
     let resolved_state_dir =
-        super::canonical(state_dir).unwrap_or_else(|_| super::plain(state_dir.to_path_buf()));
+        super::canonical(state_dir).unwrap_or_else(|_| mv_core::path::plain(state_dir));
     // macOS temp paths can use either /var or its canonical /private/var spelling.
     if state_dir.starts_with(&temp_dir)
         || resolved_state_dir.starts_with(&temp_dir)
@@ -792,7 +792,7 @@ fn roster_vendor_warnings(config: &Config) -> Vec<String> {
     let mut lines = Vec::new();
     for found in mv_config::roster::vendors_outside_fleet_chain(config) {
         let roster = project_path(&config.projects[&found.project])
-            .map(|path| path.join(".multiverse/roster.toml"))
+            .map(|path| mv_core::path::join(path, ".multiverse/roster.toml"))
             .unwrap_or_default();
         let role = found.role.config_key();
         lines.push(format!(

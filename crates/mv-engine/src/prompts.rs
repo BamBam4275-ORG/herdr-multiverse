@@ -186,7 +186,7 @@ fn load_from(
 ) -> Result<Prompt, MissingPromptError> {
     match source {
         Source::Directory(dir) => {
-            let path = dir.join(relative);
+            let path = mv_core::path::join(dir, relative);
             match fs::read_to_string(&path) {
                 Ok(text) => Ok(Prompt { source: path, text }),
                 Err(_) => Err(MissingPromptError::new(kind, name, path)),

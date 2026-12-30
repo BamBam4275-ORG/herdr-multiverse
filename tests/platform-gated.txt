@@ -1218,6 +1218,7 @@ test && windows	crates/mv-config/src/migrate.rs	tests::windows_rewrites_and_back
 test && windows	crates/mv-config/src/migrate.rs	tests::windows_uncertain_publication_and_failed_restore_keep_private_backups
 test && windows	crates/mv-config/src/roster.rs	tests::windows_a_roster_in_use_is_an_error_not_none
 test && windows	crates/mv-config/src/roster.rs	tests::windows_an_unreadable_regenerable_list_is_an_error
+test && windows	crates/mv-core/src/path.rs	tests::a_joined_path_has_one_separator_on_windows
 test && windows	crates/mv-core/src/private.rs	tests::a_junction_on_the_way_is_refused_and_nothing_behind_it_changes
 test && windows	crates/mv-core/src/secure_open.rs	tests::open_plain_respects_a_holder_that_shares_nothing
 test && windows	crates/mv-engine/src/codex_execpolicy.rs	location_tests::windows_refuses_the_rule_and_never_calls_it_missing
@@ -1232,10 +1233,13 @@ test && windows	crates/mv-engine/src/fleet_start/project_rename.rs	tests::window
 test && windows	crates/mv-engine/src/gateway.rs	tests::inspect_takes_paths_with_this_drive_and_no_other
 test && windows	crates/mv-engine/src/grok_trust.rs	tests::windows_uses_an_entry_that_is_there_and_adds_none
 test && windows	crates/mv-engine/src/grok_usage.rs	tests::project_from_cwd_reads_a_windows_path
+test && windows	crates/mv-engine/src/health.rs	tests::a_lane_is_known_in_each_spelling_of_its_folder
 test && windows	crates/mv-engine/src/hostsleep.rs	tests::windows_says_that_sleep_times_are_not_supported
+test && windows	crates/mv-engine/src/input_line.rs	tests::a_prompt_is_known_in_each_spelling_of_its_path
 test && windows	crates/mv-engine/src/plugin.rs	tests::windows_names_the_card_that_decides_the_invocation
 test && windows	crates/mv-engine/src/plugin.rs	tests::windows_names_the_card_that_decides_the_shell_of_a_pane
 test && windows	crates/mv-engine/src/runner/agy_trust.rs	tests::windows_uses_what_the_settings_hold_and_adds_nothing
+test && windows	crates/mv-engine/src/runner/screens.rs	tests::prompt_still_in_composer_knows_each_spelling_of_a_path
 test && windows	crates/mv-engine/src/usage.rs	tests::windows::a_cmd_file_has_an_error_of_its_own
 test && windows	crates/mv-engine/src/usage.rs	tests::windows::a_provider_program_is_bounded_in_output_and_time
 test && windows	crates/mv-engine/src/usage.rs	tests::windows::a_vendor_program_is_found_as_an_exe_or_refused_as_a_cmd_file
@@ -1243,9 +1247,11 @@ test && windows	crates/mv-engine/src/usage.rs	tests::windows::an_auth_file_has_t
 test && windows	crates/mv-herdr/src/run.rs	tests::windows_error_numbers_do_not_trigger_unix_resource_retries
 test && windows	crates/mv-state/src/activity.rs	tests::a_root_cannot_move_while_its_lock_is_held
 test && windows	crates/mv-state/src/activity.rs	tests::verified_lock_open_refuses_junctions
+test && windows	crates/mv-state/src/breaker_store.rs	tests::a_moved_project_is_known_in_each_spelling_of_its_old_folder
 test && windows	crates/mv-state/src/breaker_store.rs	tests::reentrant_store_lock_refuses_a_replaced_link
 test && windows	crates/mv-state/src/log.rs	tests::hub_mail_migration_skips_only_what_windows_itself_refuses
 test && windows	crates/mv-state/src/names.rs	tests::windows_keeps_the_encoded_names
+test && windows	crates/mv-state/src/notify.rs	tests::rename_in_outbox_text_knows_each_spelling_of_the_old_folder
 test && windows	crates/mv-state/src/queue_store.rs	tests::telemetry_archive_that_is_a_folder_or_a_junction_stays
 test && windows	crates/mv-state/src/tasks.rs	tests::sweep_lock_refuses_a_junction_under_its_name
 unix	crates/mv-cli/tests/account_cap_counts.rs	lowered_cap_reports_known_overage_and_refuses_new_dispatch

@@ -1357,7 +1357,7 @@ const CLAUDE_SEAT_USAGE_MAJOR_VERSION: u64 = 1;
 pub(crate) fn claude_seat_usage_path(state_dir: &Path, configured: Option<&Path>) -> PathBuf {
     match configured {
         Some(path) => path.to_path_buf(),
-        None => state_dir.join(CLAUDE_SEAT_USAGE_RELATIVE),
+        None => mv_core::path::join(state_dir, CLAUDE_SEAT_USAGE_RELATIVE),
     }
 }
 

@@ -739,10 +739,20 @@ impl CitedResult {
     }
 }
 
+/// `<cwd>`-relative directory of a task's brief, result and status.
+fn task_dir_relative(task_id: &str) -> PathBuf {
+    mv_core::path::join(Path::new(""), ".multiverse/tasks").join(task_id)
+}
+
+/// `<cwd>`-relative directory a writer's `--input` copies land in.
+fn inputs_dir_relative(task_id: &str) -> PathBuf {
+    mv_core::path::join(Path::new(""), ".multiverse/inputs").join(task_id)
+}
+
 /// `<cwd>`-relative directory a task's cited copies land in: inside its own
 /// gitignored task directory, never committed.
 fn cited_dir_relative(task_id: &str) -> PathBuf {
-    Path::new(".multiverse/tasks").join(task_id).join("cited")
+    task_dir_relative(task_id).join("cited")
 }
 
 /// Where `id`'s `result.md` would be: the main checkout's
@@ -755,20 +765,19 @@ fn locate_cited_result(
     lanes: &[String],
     id: &str,
 ) -> Option<(String, PathBuf)> {
-    let main = project_root
-        .join(".multiverse/tasks")
+    let main = mv_core::path::join(project_root, ".multiverse/tasks")
         .join(id)
         .join("result.md");
     std::iter::once(("the main checkout".to_string(), main))
         .chain(lanes.iter().map(|lane| {
             (
                 format!("lane `{lane}`"),
-                project_root
-                    .join(".multiverse/worktrees")
-                    .join(lane)
-                    .join(".multiverse/tasks")
-                    .join(id)
-                    .join("result.md"),
+                mv_core::path::join(
+                    &mv_core::path::join(project_root, ".multiverse/worktrees").join(lane),
+                    ".multiverse/tasks",
+                )
+                .join(id)
+                .join("result.md"),
             )
         }))
         .find(|(_, path)| std::fs::symlink_metadata(path).is_ok())
@@ -813,15 +822,16 @@ fn resolve_cited_results(project_root: &Path, ids: &[String]) -> Vec<CitedResult
         return Vec::new();
     }
     let root = project_root.canonicalize().ok();
-    let mut lanes: Vec<String> = std::fs::read_dir(project_root.join(".multiverse/worktrees"))
-        .map(|entries| {
-            entries
-                .filter_map(Result::ok)
-                .filter_map(|entry| entry.file_name().into_string().ok())
-                .filter(|name| mv_core::id::is_valid_identifier(name))
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut lanes: Vec<String> =
+        std::fs::read_dir(mv_core::path::join(project_root, ".multiverse/worktrees"))
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .filter_map(|entry| entry.file_name().into_string().ok())
+                    .filter(|name| mv_core::id::is_valid_identifier(name))
+                    .collect()
+            })
+            .unwrap_or_default();
     lanes.sort();
     let mut copied = 0;
     ids.iter()
@@ -2862,8 +2872,7 @@ fn lane_porcelain_is_known_clean(
     match super::board_data::cached_lane_porcelain(root, mv_state::tasks::lane_task_id(task), cache)
     {
         Some(porcelain) => mv_state::tasks::without_lane_state(&porcelain).is_empty(),
-        None => !root
-            .join(".multiverse/worktrees")
+        None => !mv_core::path::join(root, ".multiverse/worktrees")
             .join(mv_state::tasks::lane_task_id(task))
             .is_dir(),
     }
@@ -3837,10 +3846,7 @@ fn render_card(
                 "invalid --into task id {into:?}"
             )));
         }
-        let lane = resolved
-            .project_root
-            .join(".multiverse/worktrees")
-            .join(into);
+        let lane = mv_core::path::join(&resolved.project_root, ".multiverse/worktrees").join(into);
         if !lane.join(".git").is_file() {
             return Err(EngineError::Refused(format!(
                 "--into {into:?}: no existing lane at {}",
@@ -3849,10 +3855,7 @@ fn render_card(
         }
         lane
     } else if store.isolated {
-        resolved
-            .project_root
-            .join(".multiverse/worktrees")
-            .join(&resolved.task_id)
+        mv_core::path::join(&resolved.project_root, ".multiverse/worktrees").join(&resolved.task_id)
     } else {
         resolved.project_root.clone()
     };
@@ -3871,9 +3874,7 @@ fn render_card(
                 "--input {raw:?}: not a file or duplicate basename"
             )));
         }
-        let relative = PathBuf::from(".multiverse/inputs")
-            .join(&resolved.task_id)
-            .join(basename);
+        let relative = inputs_dir_relative(&resolved.task_id).join(basename);
         context.push(format!("Input file: `{}` — copied in from {} before you started; read it at that path, not the original.", relative.display(), source.display()));
         inputs.push((source, cwd.join(relative)));
     }
@@ -3890,7 +3891,7 @@ fn render_card(
         project.short.as_deref().unwrap_or(""),
     )
     .map_err(refused)?;
-    let paths = cwd.join(".multiverse/tasks").join(&resolved.task_id);
+    let paths = mv_core::path::join(&cwd, ".multiverse/tasks").join(&resolved.task_id);
     // Card 20261219-b-888291: preview which cited results would be copied
     // — resolved and read like a real launch, never written.
     let cited = resolve_cited_results(
@@ -4119,8 +4120,7 @@ fn render_card(
         // 20261207-b-942d0e: the line comes from the runner's own quoting,
         // so it byte-equals what `launch.sh` would hold, and malformed
         // quoting surfaces the runner's own refusal instead of READY.
-        let script = cwd
-            .join(".multiverse/tasks")
+        let script = mv_core::path::join(&cwd, ".multiverse/tasks")
             .join(&resolved.task_id)
             .join("launch.sh");
         let line = format!("{cd} && . {}", shell_quote(&script.to_string_lossy()));
@@ -4679,8 +4679,11 @@ impl RealEngine {
                 }
             }
         };
-        let roster = mv_config::roster::load_roster(&project_root.join(".multiverse/roster.toml"))
-            .map_err(|e| EngineError::NeedsConfig(e.to_string()))?;
+        let roster = mv_config::roster::load_roster(&mv_core::path::join(
+            &project_root,
+            ".multiverse/roster.toml",
+        ))
+        .map_err(|e| EngineError::NeedsConfig(e.to_string()))?;
         let locally_overridden = pinned_seat.is_none()
             && mv_config::roster::is_locally_overridden(roster.as_ref(), role);
         // Validate explicit preferences before capacity checks, provider refresh,
@@ -5763,10 +5766,7 @@ impl Engine for RealEngine {
                 // settle — returned alongside the status file by
                 // `wait_for_result` (shared with `mv_engine::council`).
                 let wait_outcome = request.wait.then(|| {
-                    let task_dir = dispatched
-                        .launch
-                        .cwd
-                        .join(".multiverse/tasks")
+                    let task_dir = mv_core::path::join(&dispatched.launch.cwd, ".multiverse/tasks")
                         .join(&dispatched.launch.task_id);
                     let timeout = Duration::from_secs_f64(request.timeout_seconds.max(0.0));
                     let (status, settled_state) = match runner::wait_for_result(
@@ -5857,10 +5857,7 @@ impl Engine for RealEngine {
                     cwd: dispatched.launch.cwd.display().to_string(),
                     agent: dispatched.launch.agent_name.clone(),
                     pane: dispatched.pane.clone(),
-                    status_path: dispatched
-                        .launch
-                        .cwd
-                        .join(".multiverse/tasks")
+                    status_path: mv_core::path::join(&dispatched.launch.cwd, ".multiverse/tasks")
                         .join(&dispatched.launch.task_id)
                         .join("status")
                         .display()
@@ -6126,7 +6123,7 @@ impl Engine for RealEngine {
 /// the same `--input` context lines. Predicts paths only; creates nothing.
 fn queued_brief(store: &mut RealDispatchStore, role_display: &str) -> Result<String, EngineError> {
     store.isolated = store.write_scope != "none";
-    let lanes = store.project_root.join(".multiverse/worktrees");
+    let lanes = mv_core::path::join(&store.project_root, ".multiverse/worktrees");
     let cwd = match &store.into {
         Some(into) => {
             if !mv_state::paths::is_valid_task_id(into) {
@@ -6170,7 +6167,8 @@ fn queued_brief(store: &mut RealDispatchStore, role_display: &str) -> Result<Str
                     "--input {raw:?}: another --input already uses the basename {basename:?}"
                 )));
             }
-            context.push(format!(".multiverse/inputs/{}/{basename}", store.task_id));
+            let relative = inputs_dir_relative(&store.task_id).join(basename);
+            context.push(relative.display().to_string());
         }
     }
     let brief = store
@@ -8062,7 +8060,7 @@ impl RealDispatchStore {
             if !policy.run_tests {
                 parts.push("The Nexus has already run the mutations and the full suite for the work below — do NOT run tests or the suite yourself; read and reason only.".into());
             }
-            if self.project_root.join(".multiverse/codemap.md").is_file() {
+            if mv_core::path::join(&self.project_root, ".multiverse/codemap.md").is_file() {
                 parts.push("Project codemap: `.multiverse/codemap.md` — read it directly if you need orientation; not inlined here.".into());
             }
         }
@@ -8255,9 +8253,10 @@ impl RealDispatchStore {
         }
         brief.write_scope = self.write_scope.clone();
         brief.scope = self.scope.clone();
-        brief.result_path = format!(".multiverse/tasks/{}/result.md", self.task_id);
-        brief.status_path = format!(".multiverse/tasks/{}/status", self.task_id);
-        brief.revise_path = format!(".multiverse/tasks/{}/revise", self.task_id);
+        let task_dir = task_dir_relative(&self.task_id);
+        brief.result_path = task_dir.join("result.md").display().to_string();
+        brief.status_path = task_dir.join("status").display().to_string();
+        brief.revise_path = task_dir.join("revise").display().to_string();
         brief.role_prompt = role_prompt;
         brief.stage_prompt = stage_prompt;
         brief.skills_prompt = skills_prompt;
@@ -8472,9 +8471,7 @@ impl RealDispatchStore {
             }
         }
         if self.write_scope == "none"
-            && self
-                .project_root
-                .join(".multiverse/tasks")
+            && mv_core::path::join(&self.project_root, ".multiverse/tasks")
                 .join(candidate)
                 .exists()
         {
@@ -8573,7 +8570,7 @@ impl RealDispatchStore {
         let trust = self.tentative_trust.take();
         let mut panes = Ok(Vec::new());
         if let Some(id) = &self.claimed_task {
-            let lane = self.project_root.join(".multiverse/worktrees").join(id);
+            let lane = mv_core::path::join(&self.project_root, ".multiverse/worktrees").join(id);
             // A lane prepared to the end has never had a pane, so a Herdr
             // that cannot list them is no reason to keep it. One whose
             // preparation failed part way keeps to the ordinary rules.
@@ -8609,17 +8606,13 @@ impl RealDispatchStore {
             }
         }
         // `write_brief` creates this directory under the same lock.
-        let _ = std::fs::remove_dir(self.project_root.join(".multiverse/tasks"));
+        let _ = std::fs::remove_dir(mv_core::path::join(&self.project_root, ".multiverse/tasks"));
     }
 
     /// The launch id this attempt wrote for `task_id`, if it got that far.
     fn written_launch_id(&self, task_id: &str) -> Option<&[u8]> {
         self.unrecorded_scaffold
-            .get(
-                &Path::new(".multiverse/tasks")
-                    .join(task_id)
-                    .join(mv_state::tasks::LAUNCH_ID_FILE),
-            )
+            .get(&task_dir_relative(task_id).join(mv_state::tasks::LAUNCH_ID_FILE))
             .map(Vec::as_slice)
     }
 
@@ -8627,9 +8620,11 @@ impl RealDispatchStore {
     fn current_launch_id(&self, task_id: &str) -> Option<String> {
         let mut cwd = self.project_root.clone();
         if self.isolated {
-            cwd = cwd.join(".multiverse/worktrees").join(task_id);
+            cwd = mv_core::path::join(&cwd, ".multiverse/worktrees").join(task_id);
         }
-        mv_state::tasks::read_launch_id(&cwd.join(".multiverse/tasks").join(task_id))
+        mv_state::tasks::read_launch_id(
+            &mv_core::path::join(&cwd, ".multiverse/tasks").join(task_id),
+        )
     }
 
     /// Whether the tentative lane's task id is still nobody else's: no
@@ -8673,7 +8668,7 @@ impl RealDispatchStore {
         if self.claimed_task_files.as_ref() == Some(&launch.task_id) {
             return Ok(());
         }
-        let relative_task = PathBuf::from(".multiverse/tasks").join(&launch.task_id);
+        let relative_task = task_dir_relative(&launch.task_id);
         self.unrecorded_scaffold.insert(
             relative_task.join("brief.md"),
             launch.brief.as_bytes().to_vec(),
@@ -8724,7 +8719,7 @@ impl RealDispatchStore {
             PathBuf::from(LANE_STATE_MARKER),
             LANE_STATE_MARKER_BYTES.to_vec(),
         )]);
-        let inputs = Path::new(".multiverse/inputs").join(&self.task_id);
+        let inputs = inputs_dir_relative(&self.task_id);
         for raw in &self.inputs {
             let source = Path::new(raw);
             // A queued request names its inputs by absolute path. One that
@@ -8733,11 +8728,9 @@ impl RealDispatchStore {
                 scaffold.insert(inputs.join(name), bytes);
             }
         }
-        let task = Path::new(".multiverse/tasks").join(&self.task_id);
-        let lane = self
-            .project_root
-            .join(".multiverse/worktrees")
-            .join(&self.task_id);
+        let task = task_dir_relative(&self.task_id);
+        let lane =
+            mv_core::path::join(&self.project_root, ".multiverse/worktrees").join(&self.task_id);
         if let Some(id) = mv_state::tasks::read_launch_id(&lane.join(&task)) {
             scaffold.insert(task.join(mv_state::tasks::LAUNCH_ID_FILE), id.into_bytes());
         }
@@ -8758,27 +8751,24 @@ impl RealDispatchStore {
     /// that id never got its own worktree branch (the `--into` /
     /// `--from-revise` case: the new id lives inside the adopted lane).
     fn task_id_has_leftovers(&self, candidate: &str) -> bool {
-        if self
-            .project_root
-            .join(".multiverse/tasks")
+        if mv_core::path::join(&self.project_root, ".multiverse/tasks")
             .join(candidate)
             .exists()
         {
             return true;
         }
         if let Some(into) = &self.into {
-            if self
-                .project_root
-                .join(".multiverse/worktrees")
-                .join(into)
-                .join(".multiverse/tasks")
-                .join(candidate)
-                .exists()
+            if mv_core::path::join(
+                &mv_core::path::join(&self.project_root, ".multiverse/worktrees").join(into),
+                ".multiverse/tasks",
+            )
+            .join(candidate)
+            .exists()
             {
                 return true;
             }
         }
-        let evidence = self.project_root.join(".multiverse/evidence");
+        let evidence = mv_core::path::join(&self.project_root, ".multiverse/evidence");
         for name in [
             format!("{candidate}-failed-to-start.txt"),
             format!("{candidate}-failed-start-pane.txt"),
@@ -9625,7 +9615,7 @@ fn refuse_unrescued_lane(
     predecessor: &mv_state::tasks::SweepTask,
 ) -> Result<(), RunnerError> {
     let lane = mv_state::tasks::lane_task_id(predecessor);
-    let lane_root = root.join(".multiverse/worktrees").join(lane);
+    let lane_root = mv_core::path::join(root, ".multiverse/worktrees").join(lane);
     // Runs under `dispatch.lock`.
     let limit = mv_state::worktrees::quick_git_timeout();
     let timed_out = |error: &mv_state::worktrees::WorktreeError| {
@@ -9848,8 +9838,7 @@ fn close_idle_original(
         return Err(original_changed(task_id, predecessor));
     }
 
-    let lane_root = root
-        .join(".multiverse/worktrees")
+    let lane_root = mv_core::path::join(root, ".multiverse/worktrees")
         .join(mv_state::tasks::lane_task_id(predecessor));
     refuse_unrescued_lane(root, task_id, predecessor)?;
 
@@ -10773,12 +10762,11 @@ impl DispatchStore for RealDispatchStore {
                 let fresh = matches!(destination.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
                 std::fs::copy(&source, &destination)
                     .map_err(|e| RunnerError::Refused(format!("--input {raw:?}: {e}")))?;
-                let relative = format!(".multiverse/inputs/{}/{basename}", self.task_id);
+                let relative = inputs_dir_relative(&self.task_id).join(&basename);
+                context.push(relative.display().to_string());
                 if fresh {
-                    self.unrecorded_scaffold
-                        .insert(PathBuf::from(&relative), expected);
+                    self.unrecorded_scaffold.insert(relative, expected);
                 }
-                context.push(relative);
             }
             context
         };
@@ -11001,7 +10989,7 @@ impl DispatchStore for RealDispatchStore {
         // Card 20261219-b-888291: the cited copies the brief lists are in
         // the task directory before anything is logged or any agent exists.
         self.claim_task_files(launch)?;
-        let task_dir = launch.cwd.join(".multiverse/tasks").join(&launch.task_id);
+        let task_dir = mv_core::path::join(&launch.cwd, ".multiverse/tasks").join(&launch.task_id);
         let launch_id = mv_state::tasks::read_launch_id(&task_dir);
         let when = mv_core::time::now_stamp();
         let mut line = format!(
@@ -14426,11 +14414,9 @@ review_scope = "repo"
         .unwrap();
         let plan = RealEngine.plan(&request).unwrap();
         let report = &plan.dry_run_report;
-        let script = crate::commands::canonical(&request.project_path)
-            .unwrap()
-            .join(".multiverse/worktrees")
-            .join(&plan.task_id)
-            .join(".multiverse/tasks")
+        let project = crate::commands::canonical(&request.project_path).unwrap();
+        let lane = mv_core::path::join(&project, ".multiverse/worktrees").join(&plan.task_id);
+        let script = mv_core::path::join(&lane, ".multiverse/tasks")
             .join(&plan.task_id)
             .join("launch.sh");
         assert!(
@@ -14474,10 +14460,8 @@ review_scope = "repo"
         set_author_command(dir.path(), command);
         let plan = RealEngine.plan(&request).unwrap();
         let report = &plan.dry_run_report;
-        let cwd = crate::commands::canonical(&request.project_path)
-            .unwrap()
-            .join(".multiverse/worktrees")
-            .join(&plan.task_id);
+        let project = crate::commands::canonical(&request.project_path).unwrap();
+        let cwd = mv_core::path::join(&project, ".multiverse/worktrees").join(&plan.task_id);
         let native = argv::native_args("gpt-test", "codex", Some("high"), &cwd);
         let expected = runner::command_launch_line(&cwd, command, &native).unwrap();
         assert!(
@@ -23391,11 +23375,7 @@ review_scope = "repo"
             "expected existing lane reuse via --into:\n{report}"
         );
         assert!(
-            // Card 20261229-b-3660ff: the preview still mixes both separators.
-            report.replace('\\', "/").contains(&format!(
-                "cwd         {}",
-                lane.path.display().to_string().replace('\\', "/")
-            )),
+            report.contains(&format!("cwd         {}", lane.path.display())),
             "expected target lane cwd:\n{report}"
         );
         assert!(

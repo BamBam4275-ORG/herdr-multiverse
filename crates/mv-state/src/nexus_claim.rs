@@ -20,7 +20,7 @@ pub struct Claim {
 }
 
 pub fn path(root: &Path) -> PathBuf {
-    root.join(".multiverse/nexus.claim")
+    mv_core::path::join(root, ".multiverse/nexus.claim")
 }
 
 fn error(root: &Path, detail: impl std::fmt::Display) -> io::Error {

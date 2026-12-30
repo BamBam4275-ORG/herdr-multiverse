@@ -210,7 +210,7 @@ fn describe_timeout(timeout: Duration) -> String {
 // meaning). ---------------------------------------------------------------
 
 fn sidecar_path(repository: &Path) -> PathBuf {
-    repository.join(PASSDOWN_STATE_FILE)
+    mv_core::path::join(repository, PASSDOWN_STATE_FILE)
 }
 
 /// Only an absent sidecar is `None`; unknown/empty values, non-regular files
@@ -312,7 +312,7 @@ pub(crate) fn compare_and_write_sidecar(
 /// symlink refusal, atomic replacement, and 0600/0700 posture as
 /// [`write_sidecar`].
 pub(crate) fn write_passdown(repository: &Path, text: &str) -> io::Result<()> {
-    write_private_file(&repository.join(PASSDOWN_FILE), text)
+    write_private_file(&mv_core::path::join(repository, PASSDOWN_FILE), text)
 }
 
 /// The quota park record `sweep --tick` keeps next to the sidecar (card
@@ -323,7 +323,7 @@ pub(crate) const QUOTA_PARK_FILE: &str = ".multiverse/quota-park.state";
 /// Write [`QUOTA_PARK_FILE`] with the same symlink refusal, atomic
 /// replacement, and 0600/0700 posture as [`write_sidecar`].
 pub(crate) fn write_quota_park(repository: &Path, text: &str) -> io::Result<()> {
-    write_private_file(&repository.join(QUOTA_PARK_FILE), text)
+    write_private_file(&mv_core::path::join(repository, QUOTA_PARK_FILE), text)
 }
 
 fn private_file_lock_path(path: &Path) -> PathBuf {
@@ -392,7 +392,7 @@ fn ensure_pending_sidecar_with(repository: &Path, output: &mut impl Write) -> io
 }
 
 pub(crate) fn passdown_nonempty(repository: &Path) -> bool {
-    fs::metadata(repository.join(PASSDOWN_FILE))
+    fs::metadata(mv_core::path::join(repository, PASSDOWN_FILE))
         .map(|metadata| metadata.len() > 0)
         .unwrap_or(false)
 }
@@ -531,7 +531,7 @@ pub(crate) fn deliver_wrap_text<H: Herdr>(
     .map_err(|error| error.to_string())?;
     // A successful ordinary down/quota wrap starts a different recovery
     // cycle. Its next seed must not replay an earlier upgrade snapshot.
-    match fs::remove_file(path.join(UPGRADE_RECOVERY_FILE)) {
+    match fs::remove_file(mv_core::path::join(path, UPGRADE_RECOVERY_FILE)) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(format!("could not retire old upgrade recovery: {error}")),
@@ -1626,7 +1626,7 @@ fn run_upgrade_prep_with(args: &ArgMatches, timeout_arg_id: &str) -> Result<(), 
             let pending = if needs_stop {
                 // Retire any old receipt before waking this attempt. A stale
                 // success must never authorize a new stop or readiness.
-                let receipt = path.join(manifest_store::PROD_STOP_RECEIPT_FILE);
+                let receipt = mv_core::path::join(path, manifest_store::PROD_STOP_RECEIPT_FILE);
                 match fs::remove_file(receipt) {
                     Ok(()) => write_sidecar(path, "pending"),
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {

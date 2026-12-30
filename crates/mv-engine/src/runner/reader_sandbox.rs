@@ -276,10 +276,10 @@ fn seat_dirs(launch: &PreparedLaunch, home: Option<&Path>) -> Vec<PathBuf> {
         .map(|(_, value)| PathBuf::from(value))
         .filter(|path| path.is_absolute());
     config_dirs
-        .chain(
-            home.into_iter()
-                .flat_map(|home| below_home.iter().map(move |name| home.join(name))),
-        )
+        .chain(home.into_iter().flat_map(|home| {
+            let below = below_home.iter();
+            below.map(move |name| mv_core::path::join(home, name))
+        }))
         .collect()
 }
 

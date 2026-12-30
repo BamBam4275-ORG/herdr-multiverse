@@ -303,7 +303,7 @@ fn location_roots(
     ];
     if let Some(state) = state {
         roots.push(state.join("heavy"));
-        roots.push(state.join("home/.multiverse/mail"));
+        roots.push(mv_core::path::join(state, "home/.multiverse/mail"));
     }
     roots.extend(projects.iter().map(|root| root.join(".multiverse")));
     roots

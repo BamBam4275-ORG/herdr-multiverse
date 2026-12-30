@@ -468,6 +468,30 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), before);
     }
 
+    /// Fails if a path that an earlier version wrote with other separators is
+    /// left at the old folder, or moved in another spelling.
+    #[cfg(windows)]
+    #[test]
+    fn a_moved_project_is_known_in_each_spelling_of_its_old_folder() {
+        for evidence in [
+            r"C:\repo\old\.multiverse\evidence\a.txt",
+            "C:/repo/old/.multiverse/evidence/a.txt",
+            r"C:\repo\old\.multiverse/evidence\a.txt",
+        ] {
+            let entry = BreakerEntry {
+                evidence_path: Some(evidence.to_string()),
+                ..Default::default()
+            };
+            let mut map = BreakerMap::from([("chatgpt".to_string(), entry)]);
+            let (old, new) = (Path::new(r"\\?\C:\repo\old"), Path::new(r"C:\repo\new"));
+            assert_eq!(rewrite_project_paths(&mut map, old, new), 1, "{evidence}");
+            assert_eq!(
+                map["chatgpt"].evidence_path.as_deref(),
+                Some(r"C:\repo\new\.multiverse\evidence\a.txt")
+            );
+        }
+    }
+
     #[test]
     fn round_trips_a_tombstoned_entry() {
         let dir = tempfile::tempdir().unwrap();

@@ -705,7 +705,11 @@ fn cached_report(
     docker_context: &str,
 ) -> Option<HostReport> {
     let docker_context = normalized_context(Some(docker_context))?;
-    let text = std::fs::read_to_string(root.join(".multiverse/dockerreport-cache.json")).ok()?;
+    let text = std::fs::read_to_string(mv_core::path::join(
+        root,
+        ".multiverse/dockerreport-cache.json",
+    ))
+    .ok()?;
     let facts: Value = serde_json::from_str(&text).ok()?;
     let cached_context = normalized_context(facts.get("context").and_then(Value::as_str))?;
     if cached_context != docker_context {

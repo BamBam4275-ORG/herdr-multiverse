@@ -95,6 +95,10 @@ jobs:
         run: python3 -B scripts/ci/platform_gated_tests.py --check --platform linux --summary "$GITHUB_STEP_SUMMARY"
       - name: Test platform-gated test parser
         run: python3 -B scripts/ci/test_platform_gated_tests.py
+      - name: Check that joined paths have one separator
+        run: |
+          python3 -B scripts/ci/test_joined_paths.py
+          python3 -B scripts/ci/joined_paths.py
       - name: Test runnerless rerun decision
         run: python3 -B scripts/ci/test_rerun_runnerless.py
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-10-16

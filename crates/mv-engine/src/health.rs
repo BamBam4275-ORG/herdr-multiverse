@@ -851,6 +851,28 @@ mod tests {
         (root, config)
     }
 
+    /// Fails if a pane's folder names its lane in one spelling only.
+    #[cfg(windows)]
+    #[test]
+    fn a_lane_is_known_in_each_spelling_of_its_folder() {
+        for root in [r"C:\p", "C:/p"] {
+            let content = format!("[projects.sandbox]\npath = '{root}'\n");
+            let config =
+                mv_config::load::load_config_str(&content, Path::new("config.toml")).unwrap();
+            for cwd in [
+                r"C:\p\.multiverse\worktrees\t1",
+                "C:/p/.multiverse/worktrees/t1",
+                r"C:\p\.multiverse/worktrees\t1",
+            ] {
+                assert_eq!(
+                    project_and_task_from_cwd(&config, Some(Path::new(cwd))),
+                    ("sandbox".to_owned(), "t1".to_owned()),
+                    "{cwd} below {root}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn logged_tasks_skip_unreadable_history_without_panicking() {
         let (root, config) = config();

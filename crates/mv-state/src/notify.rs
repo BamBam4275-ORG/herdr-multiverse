@@ -1321,6 +1321,19 @@ pub fn rename_project_in_outbox_text(
     let old_picker_prefix = format!("picker_blocked|{old}|");
     let new_picker_prefix = format!("picker_blocked|{new}|");
     let old_path_text = old_path.map(|p| p.to_string_lossy().into_owned());
+    let names_old_path = |row: &str| {
+        old_path.is_some_and(|old_path| {
+            if cfg!(windows) {
+                // The row is raw JSON, where `\` is doubled.
+                let row = row.replace(r"\\", r"\");
+                let old_path = mv_core::path::plain(old_path);
+                mv_core::path::one_spelling(&row)
+                    .contains(&*mv_core::path::one_spelling(&old_path.to_string_lossy()))
+            } else {
+                row.contains(&*old_path.to_string_lossy())
+            }
+        })
+    };
     let mut out = String::with_capacity(text.len());
     let mut changed = 0usize;
     for (idx, segment) in text.split_inclusive('\n').enumerate() {
@@ -1338,10 +1351,7 @@ pub fn rename_project_in_outbox_text(
                 let needle = if content.contains(old) {
                     Some(old.to_string())
                 } else {
-                    old_path_text
-                        .as_ref()
-                        .filter(|p| content.contains(p.as_str()))
-                        .cloned()
+                    old_path_text.clone().filter(|_| names_old_path(content))
                 };
                 if let Some(needle) = needle {
                     return Err(OutboxRenameError::UnparseableRow {
@@ -4412,5 +4422,37 @@ mod tests {
         let text = "{\"project\": \"alpha\", \"title\": \"ok\"}\n{\"project\": \"alpha\", broken\n";
         let err = rename_project_in_outbox_text(text, "alpha", "beta", None, None).unwrap_err();
         assert!(err.to_string().contains("line 2"), "{err}");
+    }
+
+    /// Fails if a row that an earlier version wrote with other separators is
+    /// left at the old folder, moved in another spelling, or, when it cannot be
+    /// parsed, passed over in silence.
+    #[cfg(windows)]
+    #[test]
+    fn rename_in_outbox_text_knows_each_spelling_of_the_old_folder() {
+        let rename = |text: &str| {
+            rename_project_in_outbox_text(
+                text,
+                "alpha",
+                "beta",
+                Some(Path::new(r"\\?\C:\repo\old")),
+                Some(Path::new(r"C:\repo\new")),
+            )
+        };
+        for state in [
+            r"C:\repo\old\.multiverse\state.json",
+            "C:/repo/old/.multiverse/state.json",
+            r"C:\repo\old\.multiverse/state.json",
+        ] {
+            let row = serde_json::json!({ "episode_state": state }).to_string();
+            let (bytes, count) = rename(&row).unwrap().expect(state);
+            assert_eq!(count, 1);
+            let moved: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                moved["episode_state"],
+                r"C:\repo\new\.multiverse\state.json"
+            );
+            assert!(rename(&format!("{row} broken")).is_err(), "{state}");
+        }
     }
 }

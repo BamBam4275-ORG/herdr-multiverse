@@ -1969,12 +1969,10 @@ mod unix {
             };
             let home = safe(home)?;
             let definition = if launchd {
-                Path::new(&home)
-                    .join("Library/LaunchAgents")
+                mv_core::path::join(Path::new(&home), "Library/LaunchAgents")
                     .join(format!("{SUITE_SERVICE_LABEL}.plist"))
             } else {
-                Path::new(&home)
-                    .join(".config/systemd/user")
+                mv_core::path::join(Path::new(&home), ".config/systemd/user")
                     .join(SUITE_SERVICE_UNIT)
             };
             Some(Self {
@@ -2956,7 +2954,8 @@ WantedBy=timers.target\n"
             else {
                 continue;
             };
-            let Ok(entries) = std::fs::read_dir(root.join(".multiverse/worktrees")) else {
+            let Ok(entries) = std::fs::read_dir(mv_core::path::join(root, ".multiverse/worktrees"))
+            else {
                 continue;
             };
             let mut tasks: Vec<String> = entries
@@ -2967,7 +2966,7 @@ WantedBy=timers.target\n"
             tasks.sort();
             for task in tasks {
                 let dir = SUITE_EXCHANGE.iter().fold(
-                    root.join(".multiverse/worktrees").join(&task),
+                    mv_core::path::join(root, ".multiverse/worktrees").join(&task),
                     |path, part| path.join(part),
                 );
                 let Some(waited) = pending_suite_request_age(&dir, now) else {
@@ -3086,7 +3085,7 @@ WantedBy=timers.target\n"
                     return None;
                 }
                 for (project, root) in projects.iter().enumerate() {
-                    let worktrees = root.join(".multiverse/worktrees");
+                    let worktrees = mv_core::path::join(root, ".multiverse/worktrees");
                     let relative = lane.strip_prefix(&worktrees).ok();
                     let Some(relative) = relative else {
                         continue;
@@ -3696,7 +3695,9 @@ WantedBy=timers.target\n"
             else {
                 continue;
             };
-            let Ok(entries) = std::fs::read_dir(root.join(".multiverse/worktrees")) else {
+            let Ok(entries) =
+                std::fs::read_dir(mv_core::path::join(&root, ".multiverse/worktrees"))
+            else {
                 continue;
             };
             for task in entries
@@ -3721,7 +3722,7 @@ WantedBy=timers.target\n"
             // Persist progress before validation/execution/publication can fail.
             cursor.advance(&project, &task).map_err(operation)?;
             drop(cursor);
-            let lane = root.join(".multiverse/worktrees").join(&task);
+            let lane = mv_core::path::join(&root, ".multiverse/worktrees").join(&task);
             let mut redaction = SuiteRedaction::default();
             redaction.add(state.to_string_lossy(), "[state]");
             redaction.add(home.to_string_lossy(), "[home]");

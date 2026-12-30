@@ -2326,8 +2326,7 @@ fn reap_lane_notes(
     let Some(task) = tasks.iter().find(|task| task.task_id == task_id) else {
         return Vec::new();
     };
-    let lane_path = root
-        .join(".multiverse/worktrees")
+    let lane_path = mv_core::path::join(root, ".multiverse/worktrees")
         .join(mv_state::tasks::lane_task_id(task));
     if !lane_path.is_dir() {
         return Vec::new();

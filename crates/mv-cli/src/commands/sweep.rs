@@ -294,9 +294,7 @@ fn closed_lane_processes(
     let mut closed: HashMap<PathBuf, String> = HashMap::new();
     let mut active: HashSet<PathBuf> = HashSet::new();
     for task in tasks {
-        let root = project
-            .join(".multiverse/worktrees")
-            .join(lane_task_id(task));
+        let root = mv_core::path::join(project, ".multiverse/worktrees").join(lane_task_id(task));
         let Ok(root) = crate::commands::canonical(root) else {
             continue;
         };
@@ -1770,8 +1768,7 @@ fn trust_redeliver_candidate(root: &Path, task: &SweepTask, live: &[LiveAgentSta
 }
 
 pub(super) fn trust_dialog_evidence(root: &Path, task_id: &str) -> bool {
-    let path = root
-        .join(".multiverse/evidence")
+    let path = mv_core::path::join(root, ".multiverse/evidence")
         .join(format!("{task_id}-failed-to-start.txt"));
     std::fs::read_to_string(path).is_ok_and(|text| {
         text.lines()
@@ -1782,17 +1779,16 @@ pub(super) fn trust_dialog_evidence(root: &Path, task_id: &str) -> bool {
 
 fn task_brief_path(root: &Path, task: &SweepTask) -> Option<PathBuf> {
     let lane = lane_task_id(task);
-    let worktree = root
-        .join(".multiverse/worktrees")
-        .join(lane)
-        .join(".multiverse/tasks")
-        .join(&task.task_id)
-        .join("brief.md");
+    let worktree = mv_core::path::join(
+        &mv_core::path::join(root, ".multiverse/worktrees").join(lane),
+        ".multiverse/tasks",
+    )
+    .join(&task.task_id)
+    .join("brief.md");
     if worktree.is_file() {
         return Some(worktree);
     }
-    let main = root
-        .join(".multiverse/tasks")
+    let main = mv_core::path::join(root, ".multiverse/tasks")
         .join(&task.task_id)
         .join("brief.md");
     main.is_file().then_some(main)
@@ -2143,7 +2139,7 @@ struct QuotaPark {
 
 impl QuotaPark {
     fn read(path: &Path) -> std::io::Result<Option<Self>> {
-        let path = path.join(super::lifecycle::QUOTA_PARK_FILE);
+        let path = mv_core::path::join(path, super::lifecycle::QUOTA_PARK_FILE);
         let unreadable = |error: std::io::Error| {
             std::io::Error::new(
                 error.kind(),
@@ -2232,10 +2228,13 @@ impl QuotaPark {
     /// own Nexus seat, with the stored weekly clock and the sidecar's
     /// mtime standing in for the reset and park times.
     fn legacy(path: &Path, seat: &Account, gauges: &GaugeMap, now: OffsetDateTime) -> Self {
-        let parked_at = std::fs::metadata(path.join(mv_engine::nexus_seed::PASSDOWN_STATE_FILE))
-            .and_then(|metadata| metadata.modified())
-            .map(OffsetDateTime::from)
-            .unwrap_or(now);
+        let parked_at = std::fs::metadata(mv_core::path::join(
+            path,
+            mv_engine::nexus_seed::PASSDOWN_STATE_FILE,
+        ))
+        .and_then(|metadata| metadata.modified())
+        .map(OffsetDateTime::from)
+        .unwrap_or(now);
         Self {
             pool: seat.pool.clone(),
             seat: seat.name.clone(),
@@ -2959,7 +2958,7 @@ fn quota_pending(
     now: OffsetDateTime,
 ) -> String {
     let modified = |relative: &str| {
-        std::fs::metadata(path.join(relative))
+        std::fs::metadata(mv_core::path::join(path, relative))
             .and_then(|metadata| metadata.modified())
             .ok()
     };
@@ -3565,7 +3564,8 @@ fn run_with(
             if task.recorded {
                 recorded_tasks.insert(task.task_id.clone(), project.name.clone());
             } else {
-                let lane = path.join(".multiverse/worktrees").join(lane_task_id(task));
+                let lane =
+                    mv_core::path::join(path, ".multiverse/worktrees").join(lane_task_id(task));
                 if lane.is_dir() {
                     running_worktrees.push(lane);
                 }

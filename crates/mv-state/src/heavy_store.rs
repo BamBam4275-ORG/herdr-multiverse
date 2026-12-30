@@ -3173,7 +3173,7 @@ mod tests {
     #[test]
     fn damaged_ticket_and_holder_states_fail_closed_naming_the_file() {
         let dir = crate::gauge::target_tempdir();
-        let state = crate::names::canonical(dir.path()).unwrap();
+        let state = mv_core::path::canonical(dir.path()).unwrap();
         let state = state.as_path();
         let mut held = queue(state, "held");
         let guard = held.try_admit(1).unwrap().expect("first ticket admits");

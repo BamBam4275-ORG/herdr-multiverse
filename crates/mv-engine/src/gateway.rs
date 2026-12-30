@@ -112,14 +112,13 @@ pub fn read_result(
     if !mv_state::paths::is_valid_task_id(task_id) {
         return Err(Refusal("invalid task id".into()));
     }
-    let root = Path::new(".multiverse/tasks").join(task_id);
+    let root = mv_core::path::join(Path::new(""), ".multiverse/tasks").join(task_id);
     let (source, raw_status) = match read_text(files, &root.join("status")) {
         Ok(text) => (root, text),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let lane = Path::new(".multiverse/worktrees")
+            let lane = mv_core::path::join(Path::new(""), ".multiverse/worktrees")
                 .join(lane_task_id(files, task_id)?)
-                .join(".multiverse/tasks")
-                .join(task_id);
+                .join(&root);
             let status = read_text(files, &lane.join("status"))
                 .map_err(|e| Refusal(format!("cannot read task status: {e}")))?;
             (lane, status)

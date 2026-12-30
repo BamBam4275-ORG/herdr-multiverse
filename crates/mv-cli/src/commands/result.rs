@@ -21,15 +21,17 @@ use super::{doctor::project_path, load_config};
 /// Checked before handing off to `gateway::read_result`, which still owns
 /// the lane-fallback, nonterminal, and result-reading rules unchanged.
 fn classify_status(root: &Path, task_id: &str) -> StatusRead {
-    let root_status = root.join(".multiverse/tasks").join(task_id).join("status");
+    let root_status = mv_core::path::join(root, ".multiverse/tasks")
+        .join(task_id)
+        .join("status");
     match read_status_verbose(&root_status) {
         StatusRead::Absent => {
-            let lane_status = root
-                .join(".multiverse/worktrees")
-                .join(task_id)
-                .join(".multiverse/tasks")
-                .join(task_id)
-                .join("status");
+            let lane_status = mv_core::path::join(
+                &mv_core::path::join(root, ".multiverse/worktrees").join(task_id),
+                ".multiverse/tasks",
+            )
+            .join(task_id)
+            .join("status");
             read_status_verbose(&lane_status)
         }
         other => other,
