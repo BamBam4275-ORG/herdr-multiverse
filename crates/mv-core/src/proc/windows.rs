@@ -27,6 +27,7 @@ pub use mv_win::{environment_name_eq, environment_name_has_prefix};
 
 use super::{ChildStream, ChildStreams};
 
+pub mod lane;
 pub mod suite;
 pub mod table;
 

@@ -2012,6 +2012,11 @@ unix && test && unix	crates/mv-core/src/atomic/unix.rs	tests::write_atomic_with_
 unix && test && unix	crates/mv-core/src/atomic/unix.rs	tests::writes_the_file_at_mode_0600
 unix && unix	crates/mv-cli/tests/cli_workflows.rs	doctor_reports_plugin_config_dir_failure_separately_from_version
 unix && unix	crates/mv-cli/tests/finished_pane_drafts.rs	successful_wait_and_council_turns_keep_background_work_for_a_later_reclaim
+windows	crates/mv-cli/tests/lane_run.rs	a_normal_end_ends_a_left_over_grandchild_and_keeps_the_exit_code
+windows	crates/mv-cli/tests/lane_run.rs	ending_lane_run_hard_ends_a_grandchild
+windows	crates/mv-cli/tests/lane_run.rs	hostile_text_arrives_unchanged_from_every_shell
+windows	crates/mv-cli/tests/lane_run.rs	nothing_is_started_after_a_refusal
+windows	crates/mv-cli/tests/lane_run.rs	program
 windows	crates/mv-core/tests/windows_atomic.rs	a_file_link_is_replaced_and_never_followed
 windows	crates/mv-core/tests/windows_atomic.rs	a_folder_a_junction_and_a_folder_link_are_refused
 windows	crates/mv-core/tests/windows_atomic.rs	a_link_among_the_folders_above_is_refused
@@ -2118,6 +2123,16 @@ windows && test	crates/mv-core/src/proc/windows/suite.rs	tests::a_slot_is_found_
 windows && test	crates/mv-core/src/proc/windows/suite.rs	tests::an_older_slot_file_survives_an_abandoned_attempt
 windows && test	crates/mv-core/src/proc/windows/suite.rs	tests::only_a_whole_line_of_this_version_is_accepted
 windows && test	crates/mv-core/src/secure_open/windows.rs	tests::private_files_require_the_user_and_a_private_list
+windows && test	crates/mv-engine/src/runner/lane_launch.rs	tests::a_damaged_file_is_not_quoted
+windows && test	crates/mv-engine/src/runner/lane_launch.rs	tests::a_file_that_is_not_private_is_refused
+windows && test	crates/mv-engine/src/runner/lane_launch.rs	tests::a_launch_is_read_as_it_was_written
+windows && test	crates/mv-engine/src/runner/lane_launch.rs	tests::a_process_record_keeps_both_numbers
+windows && test	crates/mv-engine/src/runner/lane_launch.rs	tests::an_unknown_version_is_refused_by_its_number
+windows && test	crates/mv-engine/src/runner/lane_launch.rs	tests::folders_and_the_record_are_full_paths
+windows && test	crates/mv-engine/src/runner/lane_launch.rs	tests::only_the_full_path_of_an_exe_is_a_program
+windows && test	crates/mv-engine/src/runner/lane_launch.rs	tests::the_guard_comes_first_and_the_variables_of_the_pane_go
+windows && test	crates/mv-engine/src/runner/lane_launch.rs	tests::the_typed_lines_are_constant
+windows && test	crates/mv-engine/src/runner/lane_launch.rs	tests::variables_that_windows_cannot_hold_are_refused
 windows && test	crates/mv-state/src/heavy_dir_windows.rs	tests::a_replaced_folder_is_noticed_and_never_written_to
 windows && test	crates/mv-state/src/heavy_dir_windows.rs	tests::a_state_folder_behind_a_junction_is_not_created
 windows && test	crates/mv-state/src/heavy_dir_windows.rs	tests::a_ticket_is_published_locked_and_never_replaces_one
@@ -2192,6 +2207,10 @@ windows && test	crates/mv-win/src/table.rs	tests::a_wrong_creation_time_ends_not
 windows && test	crates/mv-win/src/table.rs	tests::child
 windows && test	crates/mv-win/src/table.rs	tests::the_right_creation_time_ends_the_process_once
 windows && test	crates/mv-win/src/table.rs	tests::the_table_has_the_creation_time_of_the_open_process
+windows && test	crates/mv-win/src/this_process.rs	tests::a_process_knows_when_it_was_created
+windows && test	crates/mv-win/src/this_process.rs	tests::child
+windows && test	crates/mv-win/src/this_process.rs	tests::closing_the_console_ends_a_grandchild_that_has_none
+windows && test	crates/mv-win/src/this_process.rs	tests::ctrl_c_ends_the_program_and_not_the_process_that_waits_for_it
 windows && test	crates/mv-win/src/time.rs	tests::a_half_hour_zone_and_zones_without_summer_time
 windows && test	crates/mv-win/src/time.rs	tests::southern_summer_time_runs_over_new_year
 windows && test	crates/mv-win/src/time.rs	tests::summer_time_starts_and_ends_at_its_own_second
