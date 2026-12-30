@@ -84,19 +84,15 @@ pub fn config_path(
 fn expand_user(path: &Path, home: &Path) -> PathBuf {
     match path.to_str() {
         Some("~") => home.to_path_buf(),
-        Some(s) => match s.strip_prefix("~/").or_else(|| {
+        Some(s) => {
+            let rest = s.strip_prefix("~/");
             #[cfg(windows)]
-            {
-                s.strip_prefix("~\\")
+            let rest = rest.or_else(|| s.strip_prefix("~\\"));
+            match rest {
+                Some(rest) => home.join(rest),
+                None => path.to_path_buf(),
             }
-            #[cfg(unix)]
-            {
-                None
-            }
-        }) {
-            Some(rest) => home.join(rest),
-            None => path.to_path_buf(),
-        },
+        }
         None => path.to_path_buf(),
     }
 }
