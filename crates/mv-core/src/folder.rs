@@ -224,21 +224,26 @@ impl Folder {
     pub fn remove_file(&self, name: &str) -> io::Result<()> {
         let entry_name = EntryName::new(OsStr::new(name))?;
         for _ in 0..ATTEMPTS {
-            let removed = patiently(&entry_name, || {
+            let looked = patiently(&entry_name, || {
                 fault(Step::Look)?;
                 let entry = self.held.open_entry_to_remove(&entry_name)?;
-                if !self.verify(name, &entry)? {
-                    return Ok(false);
-                }
-                fault(Step::Remove)?;
-                mv_win::remove_entry(entry.as_handle()).map(|()| true)
+                Ok(self.verify(name, &entry)?.then_some(entry))
             });
-            match removed {
-                Ok(true) => return Ok(()),
-                Ok(false) => {}
+            let entry = match looked {
+                Ok(Some(entry)) => entry,
+                Ok(None) => continue,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
                 Err(error) => return Err(error),
-            }
+            };
+            // Later attempts keep this handle, so they cannot meet another file.
+            return patiently(&entry_name, || {
+                fault(Step::Remove)?;
+                match mv_win::remove_entry(entry.as_handle()) {
+                    // Somebody else removed this very file meanwhile.
+                    Err(_) if matches!(mv_win::link_count(entry.as_handle()), Ok(0)) => Ok(()),
+                    result => result,
+                }
+            });
         }
         Err(changing(name))
     }
@@ -467,6 +472,29 @@ mod tests {
             let link = File::open(&kept).unwrap();
             assert_eq!(mv_win::link_count(link.as_handle()).unwrap(), 2);
         }
+    }
+
+    /// Fails if a removal that Windows refuses at first opens the name again: by
+    /// then an ordinary file has it, which nobody asked to remove.
+    #[test]
+    fn a_file_that_takes_the_name_between_two_removal_attempts_stays() {
+        const ACCESS_DENIED: i32 = 5;
+        let dir = tempfile::tempdir().unwrap();
+        let root = root(&dir);
+        fs::write(root.join("ticket"), "mine").unwrap();
+        let folder = held(&root);
+        let base = root.clone();
+        let swap = move || {
+            fs::rename(base.join("ticket"), base.join("moved"))?;
+            fs::write(base.join("ticket"), "another")?;
+            Err(io::Error::from_raw_os_error(ACCESS_DENIED))
+        };
+        with_fault(at_nth(Step::Remove, 1, swap), || {
+            folder.remove_file("ticket")
+        })
+        .unwrap();
+        assert!(!root.join("moved").exists());
+        assert_eq!(fs::read(root.join("ticket")).unwrap(), b"another");
     }
 
     /// Fails if a missing folder is created behind a junction, if what is created

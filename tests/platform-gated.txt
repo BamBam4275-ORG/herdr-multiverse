@@ -674,6 +674,7 @@ windows && test	crates/mv-core/src/atomic/windows.rs	tests::moving_a_folder_of_a
 windows && test	crates/mv-core/src/atomic/windows.rs	tests::only_modes_without_group_and_other_bits_are_private
 windows && test	crates/mv-core/src/atomic/windows.rs	tests::owned_target_policy_requires_a_trusted_owner_and_writers
 windows && test	crates/mv-core/src/atomic/windows.rs	tests::the_temporary_file_is_private_at_every_step_in_a_loose_folder
+windows && test	crates/mv-core/src/folder.rs	tests::a_file_that_takes_the_name_between_two_removal_attempts_stays
 windows && test	crates/mv-core/src/folder.rs	tests::a_folder_is_created_on_the_way_but_not_behind_a_junction
 windows && test	crates/mv-core/src/folder.rs	tests::a_hard_link_that_takes_the_name_during_a_removal_stays
 windows && test	crates/mv-core/src/folder.rs	tests::a_staged_file_is_published_once_and_keeps_its_lock
