@@ -30,7 +30,6 @@
 
 use std::fs;
 use std::io::{ErrorKind, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -903,9 +902,9 @@ pub fn write_evidence(
     text: &str,
 ) -> Option<PathBuf> {
     let write = || -> std::io::Result<PathBuf> {
-        let directory = project_root.join(".multiverse/evidence");
+        let directory = project_root.join(".multiverse").join("evidence");
         fs::create_dir_all(&directory)?;
-        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
+        mv_core::private::restrict_dir(&directory)?;
         let safe_pool = safe_pool_component(pool);
         let safe_task = safe_pool_component(task_id);
         let timestamp = format_seconds_utc(now)
@@ -970,7 +969,7 @@ pub struct EvidenceSummary {
 /// directory.
 fn pool_evidence(project_root: &Path, pool: &str) -> Vec<(PathBuf, OffsetDateTime)> {
     let safe_pool = safe_pool_component(pool);
-    let evidence_dir = project_root.join(".multiverse/evidence");
+    let evidence_dir = project_root.join(".multiverse").join("evidence");
     // `fs::read_dir` on a symlinked *directory* lists the target's own
     // entries — `symlink_metadata` (not `metadata`) is what tells a
     // real evidence directory apart from one a project root symlinks
@@ -1868,7 +1867,7 @@ mod tests {
     fn damaged_and_directory_breaker_state_refuse_status_trials_and_selection() {
         use selector::BreakerQuery;
         for directory in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = mv_core::test_support::private_tempdir();
             let root = dir.path().canonicalize().unwrap();
             let path = breaker_store::store_path(&root);
             if directory {
@@ -1916,7 +1915,7 @@ mod tests {
 
     #[test]
     fn missing_breaker_state_keeps_status_and_preview_defaults_without_creating_store() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let root = dir.path().canonicalize().unwrap();
         let query = StoreBreakerQuery {
             config_dir: &root,
@@ -1935,7 +1934,7 @@ mod tests {
 
     #[test]
     fn manual_budget_trip_and_reset_round_trip_from_a_missing_store() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         assert!(!pool_status(dir.path(), "codex:test").unwrap().open);
         manual_trip(dir.path(), "codex:test", "codex", Some("budget"), None).unwrap();
         let status = pool_status(dir.path(), "codex:test").unwrap();
@@ -1964,7 +1963,7 @@ mod tests {
     /// `None`). An empty-string sentinel must not leak into the store.
     #[test]
     fn manual_trip_omits_empty_rule_from_the_store() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         manual_trip(dir.path(), "codex:test", "codex", Some("weekly"), None).unwrap();
         let text = std::fs::read_to_string(breaker_store::store_path(dir.path())).unwrap();
         assert!(
@@ -2024,7 +2023,7 @@ mod tests {
 
     #[test]
     fn manual_trip_honors_until_and_rejects_invalid_input_before_writing() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         assert!(manual_trip(dir.path(), "pool", "codex", Some("typo"), None).is_err());
         assert!(manual_trip(dir.path(), "pool", "codex", None, Some("bad time")).is_err());
         assert!(breaker_store::load(dir.path()).unwrap().is_empty());
@@ -2063,7 +2062,7 @@ mod tests {
 
     #[test]
     fn pool_status_persisting_closes_and_persists_an_automatic_gauge_reopen() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let now = OffsetDateTime::now_utc();
         let mut map = BreakerMap::new();
         map.insert(
@@ -2123,7 +2122,7 @@ mod tests {
     // fence changes instead of only reporting gauge_would_reopen.
     #[test]
     fn pool_status_persisting_never_writes_over_a_manual_fence() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let now = OffsetDateTime::now_utc();
         let mut map = BreakerMap::new();
         map.insert(
@@ -2158,7 +2157,7 @@ mod tests {
 
     #[test]
     fn pool_status_persisting_opens_and_persists_a_fresh_exhausted_gauge() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let now = OffsetDateTime::now_utc();
         assert!(breaker_store::load(dir.path()).unwrap().is_empty());
         save_gauge(dir.path(), "chatgpt:codex", "codex", 0.0, now);
@@ -2282,7 +2281,7 @@ mod tests {
     #[test]
     fn expired_automatic_fence_persists_closed_without_retripping_a_stale_zero() {
         for old_observation in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = mv_core::test_support::private_tempdir();
             let now = OffsetDateTime::now_utc();
             let entry = BreakerEntry {
                 tripped_at: Some(format_seconds_utc(now - time::Duration::hours(8))),
@@ -2345,7 +2344,7 @@ mod tests {
     // recovery overwrites a newer manual fence inside the breaker lock.
     #[test]
     fn automatic_close_does_not_overwrite_a_newer_manual_fence() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let now = OffsetDateTime::now_utc();
         let automatic = BreakerEntry {
             tripped_at: Some(format_seconds_utc(now - time::Duration::hours(2))),
@@ -2381,7 +2380,7 @@ mod tests {
     fn dispatch_query_persists_recovery_but_snapshot_query_does_not() {
         use selector::BreakerQuery;
         for expired in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = mv_core::test_support::private_tempdir();
             let now = OffsetDateTime::now_utc();
             let entry = BreakerEntry {
                 tripped_at: Some(format_seconds_utc(now - time::Duration::hours(2))),
@@ -2464,7 +2463,7 @@ mod tests {
             return;
         }
         assert_eq!(std::env::var("MULTIVERSE_READ_ONLY").as_deref(), Ok("1"));
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let now = OffsetDateTime::now_utc();
         let entry = BreakerEntry {
             open: Some(true),
@@ -2500,7 +2499,7 @@ mod tests {
     #[test]
     fn query_race_fallback_uses_its_bridge_clock_for_stored_gauge_freshness() {
         use selector::BreakerQuery;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let now = datetime!(2020-01-01 12:00:00 UTC);
         let automatic = BreakerEntry {
             open: Some(true),
@@ -2564,7 +2563,7 @@ mod tests {
     #[test]
     fn query_freshness_uses_bridge_clock_and_the_gauges_short_window() {
         use selector::BreakerQuery;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let now = datetime!(2020-01-01 12:00:00 UTC);
         let entry = BreakerEntry {
             open: Some(true),
@@ -2797,7 +2796,7 @@ mod tests {
 
     #[test]
     fn vendor_local_can_never_be_tripped() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let now = datetime!(2026-11-02 12:00:00 UTC);
         let result = trip(
             dir.path(),
@@ -2836,8 +2835,8 @@ mod tests {
 
     #[test]
     fn trip_saves_redacted_evidence_and_round_trips_its_path() {
-        let config = tempfile::tempdir().unwrap();
-        let project = tempfile::tempdir().unwrap();
+        let config = mv_core::test_support::private_tempdir();
+        let project = mv_core::test_support::private_tempdir();
         let now = datetime!(2026-11-02 06:03:04 -06:00);
         let pane = "Limit reached — café\nBearer fake-bearer-value\napi_key='fake-key-value'";
         let status = trip(
@@ -2852,7 +2851,8 @@ mod tests {
         .unwrap();
         let path = project
             .path()
-            .join(".multiverse/evidence")
+            .join(".multiverse")
+            .join("evidence")
             .join("20261102T120304Z-chatgpt_codex+20261102-scout-aaaaaa+1.txt");
         assert_eq!(status.evidence_path.as_deref(), path.to_str());
         assert_eq!(
@@ -2865,12 +2865,12 @@ mod tests {
             read_status(entries.get("chatgpt:codex"), None, now).evidence_path,
             status.evidence_path
         );
-        assert!(!config.path().join(".multiverse/evidence").exists());
+        assert!(!config.path().join(".multiverse").join("evidence").exists());
     }
 
     #[test]
     fn evidence_sanitizes_pool_names_to_one_filename_component() {
-        let project = tempfile::tempdir().unwrap();
+        let project = mv_core::test_support::private_tempdir();
         let now = datetime!(2026-11-02 12:00:00 UTC);
         for (pool, safe) in [
             ("chatgpt:codex", "chatgpt_codex"),
@@ -2883,7 +2883,13 @@ mod tests {
             let path = write_evidence(project.path(), pool, "task", now, "pane").unwrap();
             assert_eq!(
                 path.parent(),
-                Some(project.path().join(".multiverse/evidence").as_path())
+                Some(
+                    project
+                        .path()
+                        .join(".multiverse")
+                        .join("evidence")
+                        .as_path()
+                )
             );
             assert_eq!(
                 path.file_name().unwrap().to_str().unwrap(),
@@ -2896,19 +2902,17 @@ mod tests {
     #[test]
     fn evidence_is_private() {
         let project = mv_core::test_support::private_tempdir();
-        let directory = project.path().join(".multiverse/evidence");
+        let directory = project.path().join(".multiverse").join("evidence");
         fs::create_dir_all(&directory).unwrap();
-        fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let now = datetime!(2026-11-02 12:00:00 UTC);
         let path = write_evidence(project.path(), "pool", "task", now, "pane").unwrap();
-        assert_eq!(
-            fs::metadata(&directory).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
-        assert_eq!(
-            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        assert!(mv_core::test_support::is_private(&directory));
+        assert!(mv_core::test_support::is_private(&path));
     }
 
     // Revert: publish with write_atomic under a fixed name and the second
@@ -2921,7 +2925,8 @@ mod tests {
         let named = |n: u32| {
             project
                 .path()
-                .join(".multiverse/evidence")
+                .join(".multiverse")
+                .join("evidence")
                 .join(format!("20261102T120000Z-pool+task+{n}.txt"))
         };
         assert_eq!(save("earlier pane"), named(1));
@@ -2932,7 +2937,11 @@ mod tests {
         let outside = mv_core::test_support::private_tempdir();
         let victim = outside.path().join("victim.txt");
         fs::write(&victim, "untouched").unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink(&victim, named(3)).unwrap();
+        // A link to a file needs a right on Windows that one to a folder does not.
+        #[cfg(windows)]
+        mv_core::test_support::link_dir(outside.path(), &named(3));
         assert_eq!(save("planted"), named(4));
         assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
         assert_eq!(fs::read_to_string(named(4)).unwrap(), "planted");
@@ -2940,11 +2949,11 @@ mod tests {
 
     #[test]
     fn evidence_write_failure_does_not_prevent_the_trip() {
-        let config = tempfile::tempdir().unwrap();
-        let project = tempfile::tempdir().unwrap();
+        let config = mv_core::test_support::private_tempdir();
+        let project = mv_core::test_support::private_tempdir();
         fs::create_dir(project.path().join(".multiverse")).unwrap();
         fs::write(
-            project.path().join(".multiverse/evidence"),
+            project.path().join(".multiverse").join("evidence"),
             "not a directory",
         )
         .unwrap();
@@ -2971,8 +2980,8 @@ mod tests {
 
     #[test]
     fn evidence_requires_both_nonempty_text_and_a_project() {
-        let config = tempfile::tempdir().unwrap();
-        let project = tempfile::tempdir().unwrap();
+        let config = mv_core::test_support::private_tempdir();
+        let project = mv_core::test_support::private_tempdir();
         let now = datetime!(2026-11-02 12:00:00 UTC);
         for (root, text) in [
             (None, None),
@@ -2996,7 +3005,7 @@ mod tests {
 
     #[test]
     fn trip_then_read_status_round_trips_through_the_store() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let now = datetime!(2026-11-02 12:00:00 UTC);
         trip(
             dir.path(),
@@ -3024,7 +3033,7 @@ mod tests {
 
     #[test]
     fn reset_writes_a_tombstone_not_a_deletion() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let now = datetime!(2026-11-02 12:00:00 UTC);
         trip(
             dir.path(),
@@ -3057,7 +3066,7 @@ mod tests {
 
     #[test]
     fn claim_trial_only_succeeds_when_half_open() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let now = datetime!(2026-11-02 12:00:00 UTC);
         trip(
             dir.path(),
@@ -3093,7 +3102,7 @@ mod tests {
 
     #[test]
     fn claim_trial_succeeds_once_half_open_and_refuses_a_second_claimant() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let trip_time = datetime!(2026-11-02 06:00:00 UTC);
         trip(
             dir.path(),
@@ -3174,7 +3183,7 @@ mod tests {
 
     #[test]
     fn release_trial_clears_fields_without_closing_the_pool() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         breaker_store::with_locked(dir.path(), |map| {
             map.insert(
                 "chatgpt".to_string(),
@@ -3264,7 +3273,7 @@ mod tests {
     #[test]
     fn store_breaker_query_reports_closed_for_an_absent_pool() {
         use super::selector::BreakerQuery;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let store = StoreBreakerQuery {
             config_dir: dir.path(),
             clock: ClockBridge::now(),
@@ -3280,7 +3289,7 @@ mod tests {
     #[test]
     fn store_breaker_query_maps_the_budget_sentinel_to_no_automatic_reset() {
         use super::selector::BreakerQuery;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         manual_trip(dir.path(), "codex:test", "codex", Some("budget"), None).unwrap();
         let store = StoreBreakerQuery {
             config_dir: dir.path(),
@@ -3299,7 +3308,7 @@ mod tests {
     #[test]
     fn store_breaker_query_reports_half_open_with_no_active_trial_as_claimable() {
         use super::selector::BreakerQuery;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let trip_time = datetime!(2026-11-02 06:00:00 UTC);
         trip(
             dir.path(),
@@ -3344,7 +3353,7 @@ mod tests {
     #[test]
     fn store_breaker_query_claim_trial_mints_a_token_and_refuses_a_second_claimant() {
         use super::selector::BreakerQuery;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let trip_time = datetime!(2026-11-02 06:00:00 UTC);
         trip(
             dir.path(),
@@ -3407,7 +3416,7 @@ mod tests {
     #[test]
     fn store_breaker_query_claim_trial_refuses_a_pool_that_is_not_half_open() {
         use super::selector::BreakerQuery;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let now = datetime!(2026-11-02 12:00:00 UTC);
         trip(
             dir.path(),
@@ -3444,14 +3453,14 @@ mod tests {
 
     #[test]
     fn recent_evidence_is_none_with_no_evidence_at_all() {
-        let project = tempfile::tempdir().unwrap();
+        let project = mv_core::test_support::private_tempdir();
         let now = datetime!(2026-11-18 12:00:00 UTC);
         assert!(recent_evidence(&[project.path()], "chatgpt:codex", now).is_none());
     }
 
     #[test]
     fn recent_evidence_counts_only_the_matching_pool_within_the_window() {
-        let project = tempfile::tempdir().unwrap();
+        let project = mv_core::test_support::private_tempdir();
         let now = datetime!(2026-11-18 12:00:00 UTC);
         write_evidence(
             project.path(),
@@ -3504,8 +3513,8 @@ mod tests {
 
     #[test]
     fn recent_evidence_spans_every_project_root_passed_in() {
-        let project_a = tempfile::tempdir().unwrap();
-        let project_b = tempfile::tempdir().unwrap();
+        let project_a = mv_core::test_support::private_tempdir();
+        let project_b = mv_core::test_support::private_tempdir();
         let now = datetime!(2026-11-18 12:00:00 UTC);
         write_evidence(
             project_a.path(),
@@ -3540,7 +3549,7 @@ mod tests {
     /// fails (count becomes 1, pulled from outside the project).
     #[test]
     fn recent_evidence_ignores_a_symlinked_evidence_directory() {
-        let outside = tempfile::tempdir().unwrap();
+        let outside = mv_core::test_support::private_tempdir();
         let now = datetime!(2026-11-18 12:00:00 UTC);
         write_evidence(
             outside.path(),
@@ -3551,13 +3560,12 @@ mod tests {
         )
         .unwrap();
 
-        let project = tempfile::tempdir().unwrap();
+        let project = mv_core::test_support::private_tempdir();
         fs::create_dir_all(project.path().join(".multiverse")).unwrap();
-        std::os::unix::fs::symlink(
-            outside.path().join(".multiverse/evidence"),
-            project.path().join(".multiverse/evidence"),
-        )
-        .unwrap();
+        mv_core::test_support::link_dir(
+            &outside.path().join(".multiverse").join("evidence"),
+            &project.path().join(".multiverse").join("evidence"),
+        );
 
         assert!(
             recent_evidence(&[project.path()], "chatgpt:codex", now).is_none(),
@@ -3574,7 +3582,7 @@ mod tests {
     /// becomes 1).
     #[test]
     fn recent_evidence_skips_a_symlinked_file_dirent() {
-        let outside = tempfile::tempdir().unwrap();
+        let outside = mv_core::test_support::private_tempdir();
         let now = datetime!(2026-11-18 12:00:00 UTC);
         let real = write_evidence(
             outside.path(),
@@ -3585,14 +3593,18 @@ mod tests {
         )
         .unwrap();
 
-        let project = tempfile::tempdir().unwrap();
-        let directory = project.path().join(".multiverse/evidence");
+        let project = mv_core::test_support::private_tempdir();
+        let directory = project.path().join(".multiverse").join("evidence");
         fs::create_dir_all(&directory).unwrap();
         let stamp = format_seconds_utc(now - time::Duration::hours(1))
             .replace("+00:00", "Z")
             .replace(['-', ':'], "");
-        std::os::unix::fs::symlink(&real, directory.join(format!("{stamp}-chatgpt_codex.txt")))
-            .unwrap();
+        let link = directory.join(format!("{stamp}-chatgpt_codex.txt"));
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, link).unwrap();
+        // A link to a file needs a right on Windows that one to a folder does not.
+        #[cfg(windows)]
+        mv_core::test_support::link_dir(real.parent().unwrap(), &link);
 
         assert!(
             recent_evidence(&[project.path()], "chatgpt:codex", now).is_none(),
@@ -3716,8 +3728,8 @@ mod tests {
     #[test]
     fn persisting_query_without_persistence_previews_a_free_half_open_trial_without_writing() {
         use super::selector::BreakerQuery;
-        let config_dir = tempfile::tempdir().unwrap();
-        let state_dir = tempfile::tempdir().unwrap();
+        let config_dir = mv_core::test_support::private_tempdir();
+        let state_dir = mv_core::test_support::private_tempdir();
         fs::write(state_dir.path().join("marker"), b"state").unwrap();
         let trip_time = datetime!(2026-11-02 06:00:00 UTC);
         open_manual_pool_past_reset(config_dir.path(), "chatgpt", trip_time);
@@ -3784,8 +3796,8 @@ mod tests {
     fn persisting_query_without_persistence_skips_a_trial_held_by_another_dispatch_without_writing()
     {
         use super::selector::BreakerQuery;
-        let config_dir = tempfile::tempdir().unwrap();
-        let state_dir = tempfile::tempdir().unwrap();
+        let config_dir = mv_core::test_support::private_tempdir();
+        let state_dir = mv_core::test_support::private_tempdir();
         fs::write(state_dir.path().join("marker"), b"state").unwrap();
         let trip_time = datetime!(2026-11-02 06:00:00 UTC);
         open_manual_pool_past_reset(config_dir.path(), "chatgpt", trip_time);
@@ -3845,7 +3857,7 @@ mod tests {
     #[test]
     fn persisting_query_without_persistence_reconfirms_an_owned_trial_without_writing() {
         use super::selector::BreakerQuery;
-        let config_dir = tempfile::tempdir().unwrap();
+        let config_dir = mv_core::test_support::private_tempdir();
         let trip_time = datetime!(2026-11-02 06:00:00 UTC);
         open_manual_pool_past_reset(config_dir.path(), "chatgpt", trip_time);
         let wall_now = trip_time + time::Duration::hours(1);
@@ -4661,7 +4673,9 @@ mod tests {
         let saved = trip(dir.path(), "pool", now, request()).unwrap();
         let old = project
             .path()
-            .join(".multiverse/evidence/20261102T120000Z-pool.txt");
+            .join(".multiverse")
+            .join("evidence")
+            .join("20261102T120000Z-pool.txt");
         fs::rename(saved.evidence_path.unwrap(), &old).unwrap();
         breaker_store::with_locked(dir.path(), |map| {
             map.get_mut("pool").unwrap().evidence_path = Some(old.display().to_string());

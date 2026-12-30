@@ -536,8 +536,18 @@ fn run_codex_recovery_probe(
         .args(CODEX_RECOVERY_PROBE_ARGS)
         .current_dir(cwd.path())
         .env(config_dir_var, config_dir);
-    if let Ok(child) = GroupChild::spawn(&mut command, ChildStreams::NULL) {
-        let _ = child.finish(None, Limits::within(timeout));
+    match GroupChild::spawn(&mut command, ChildStreams::NULL) {
+        Ok(child) => {
+            let _ = child.finish(None, Limits::within(timeout));
+        }
+        // Windows starts only an `.exe` by its bare name, and Codex may be
+        // installed as a script: say so instead of never probing.
+        Err(error) if cfg!(windows) => eprintln!(
+            "warning: could not start the Codex recovery probe {}: {error}; \
+             set MULTIVERSE_CODEX_BIN to the full path of codex.exe",
+            binary.display()
+        ),
+        Err(_) => {}
     }
 }
 
@@ -1489,7 +1499,7 @@ mod tests {
 
     #[test]
     fn gauge_update_warning_names_store_and_error_on_one_line() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let root = dir.path().canonicalize().unwrap();
         let error = std::io::Error::other("lock timeout\nsecond line\r");
         let warning = gauge_update_warning(&root, &error);
@@ -1526,9 +1536,14 @@ mod tests {
 
     #[test]
     fn codex_scan_records_last_valid_reading_and_does_not_freshen_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = tempfile::tempdir().unwrap();
-        let sessions = dir.path().join("sessions/2026/09/27");
+        let dir = mv_core::test_support::private_tempdir();
+        let state = mv_core::test_support::private_tempdir();
+        let sessions = dir
+            .path()
+            .join("sessions")
+            .join("2026")
+            .join("09")
+            .join("27");
         std::fs::create_dir_all(&sessions).unwrap();
         std::fs::write(sessions.join("rollout.jsonl"), concat!(
             "garbage\n",
@@ -1685,7 +1700,7 @@ mod tests {
 
     #[test]
     fn claude_pst_banner_records_its_reset_clock_in_utc() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let gauge = read_claude_gauge(
             "You've used 10% of your weekly limit · resets Oct 19, 2026, 5:30 PM (PST)",
         )
@@ -1784,7 +1799,7 @@ mod tests {
 
     #[test]
     fn record_gauge_persists_vendor_percent_and_label() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let now = time::macros::datetime!(2026-11-02 20:00:00 UTC);
         let gauge = Gauge {
             vendor: "claude".to_string(),
@@ -1803,7 +1818,7 @@ mod tests {
 
     #[test]
     fn record_gauge_carries_forward_the_previous_reset_clock_for_an_exhausted_reading_only() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let now = time::macros::datetime!(2026-11-02 20:00:00 UTC);
         let healthy = Gauge {
             vendor: "claude".to_string(),
@@ -1843,7 +1858,7 @@ mod tests {
 
     #[test]
     fn record_gauge_preserves_a_concurrently_recorded_probe_timestamp() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let now = time::macros::datetime!(2026-11-02 20:00:00 UTC);
         let _ = mv_state::gauge::with_locked(dir.path(), |map| {
             record_probe(map.entry("claude".to_string()).or_default(), "stamped");
@@ -1889,7 +1904,7 @@ mod tests {
 
     #[test]
     fn a_weekly_banner_keeps_the_secondary_observation_time_across_repeated_updates() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let old = time::macros::datetime!(2026-12-04 00:00:00 UTC);
         let reading = statusline_reading(
             Some(statusline_window(20.0, None)),
@@ -1925,7 +1940,7 @@ mod tests {
 
     #[test]
     fn a_session_banner_preserves_weekly_primary_and_its_wrap_clock() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let old = time::macros::datetime!(2026-12-04 00:00:00 UTC);
         let now = old + time::Duration::hours(7);
         let reading = statusline_reading(
@@ -1971,7 +1986,7 @@ mod tests {
 
     #[test]
     fn old_gauge_format_uses_the_shared_time_and_round_trips_byte_for_byte() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let legacy = r#"{
   "claude:seat": {
     "vendor": "claude",
@@ -2078,7 +2093,7 @@ mod tests {
 
     #[test]
     fn an_older_statusline_reading_never_replaces_a_newer_stored_banner_reading() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let banner = read_claude_gauge(
             "You've used 91% of your weekly limit · resets Oct 25, 2026, 5:30 PM (PST)",
         )
@@ -2101,7 +2116,7 @@ mod tests {
 
     #[test]
     fn a_newer_statusline_reading_without_a_clock_keeps_a_still_future_banner_clock() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let banner = read_claude_gauge(
             "You've used 91% of your weekly limit · resets Oct 25, 2026, 5:30 PM (PST)",
         )
@@ -2191,7 +2206,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     mod sweep_tick_gauge_tests {
         use super::*;
         use crate::runner::{Herdr, RunnerError};
@@ -2311,6 +2325,7 @@ mod tests {
         assert_eq!(resolve_codex_binary(None), "codex");
     }
 
+    // Unix only: the fake codex is a shell script.
     #[cfg(unix)]
     mod codex_probe_tests {
         use super::*;
@@ -2367,7 +2382,11 @@ mod tests {
             );
             mv_state::gauge::save(state_dir, &map).unwrap();
 
-            let sessions = config_dir.join("sessions/2026/09/27");
+            let sessions = config_dir
+                .join("sessions")
+                .join("2026")
+                .join("09")
+                .join("27");
             std::fs::create_dir_all(&sessions).unwrap();
             std::fs::write(
                 sessions.join("rollout.jsonl"),
@@ -2378,7 +2397,7 @@ mod tests {
 
         #[test]
         fn a_drained_pool_is_probed_and_its_gauge_refreshed() {
-            let root = tempfile::tempdir().unwrap();
+            let root = mv_core::test_support::private_tempdir();
             let config_dir = root.path().join("codex-home");
             let state_dir = root.path().join("state");
             std::fs::create_dir_all(&config_dir).unwrap();
@@ -2465,7 +2484,7 @@ mod tests {
 
         #[test]
         fn a_second_probe_inside_the_interval_is_a_no_op() {
-            let root = tempfile::tempdir().unwrap();
+            let root = mv_core::test_support::private_tempdir();
             let config_dir = root.path().join("codex-home");
             let state_dir = root.path().join("state");
             std::fs::create_dir_all(&config_dir).unwrap();
@@ -2495,7 +2514,7 @@ mod tests {
 
         #[test]
         fn a_seat_that_launches_by_command_is_never_probed() {
-            let root = tempfile::tempdir().unwrap();
+            let root = mv_core::test_support::private_tempdir();
             let config_dir = root.path().join("codex-home");
             let state_dir = root.path().join("state");
             std::fs::create_dir_all(&config_dir).unwrap();
@@ -2517,7 +2536,7 @@ mod tests {
 
         #[test]
         fn a_healthy_gauge_above_the_floor_is_never_probed() {
-            let root = tempfile::tempdir().unwrap();
+            let root = mv_core::test_support::private_tempdir();
             let config_dir = root.path().join("codex-home");
             let state_dir = root.path().join("state");
             std::fs::create_dir_all(&config_dir).unwrap();
@@ -2547,7 +2566,7 @@ mod tests {
 
         #[test]
         fn no_gauge_reading_at_all_is_never_probed() {
-            let root = tempfile::tempdir().unwrap();
+            let root = mv_core::test_support::private_tempdir();
             let config_dir = root.path().join("codex-home");
             let state_dir = root.path().join("state");
             std::fs::create_dir_all(&config_dir).unwrap();
@@ -2567,7 +2586,7 @@ mod tests {
 
         #[test]
         fn a_non_codex_or_non_chatgpt_seat_is_never_probed() {
-            let root = tempfile::tempdir().unwrap();
+            let root = mv_core::test_support::private_tempdir();
             let config_dir = root.path().join("claude-home");
             let state_dir = root.path().join("state");
             std::fs::create_dir_all(&config_dir).unwrap();
@@ -2595,7 +2614,7 @@ mod tests {
 
         #[test]
         fn a_zero_dispatch_min_quota_percent_disables_probing() {
-            let root = tempfile::tempdir().unwrap();
+            let root = mv_core::test_support::private_tempdir();
             let config_dir = root.path().join("codex-home");
             let state_dir = root.path().join("state");
             std::fs::create_dir_all(&config_dir).unwrap();

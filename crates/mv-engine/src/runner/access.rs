@@ -208,11 +208,14 @@ impl TentativeTrust {
 }
 
 /// Persist trust for an admitted launch's lane and project root in its
-/// seat's own store, whatever its kind.
+/// seat's own store, whatever its kind. On Windows a launch with a permission
+/// rule that may protect nothing there is refused first.
 pub(super) fn trust_launch_directories(
     store: &mut impl DispatchStore,
     launch: &PreparedLaunch,
 ) -> Result<(), RunnerError> {
+    crate::trust::check_path_rules(&launch.kind, &launch.native_args)
+        .map_err(RunnerError::Refused)?;
     ensure_codex_trust(launch)?;
     ensure_grok_trust(launch)?;
     ensure_agy_trust(store, launch);
@@ -348,7 +351,46 @@ pub(super) fn prepare_dispatch_hub_mail(
     None
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    /// Revert: launch anyway and the agent waits for an answer nobody gives,
+    /// or runs without the denies it was promised.
+    #[test]
+    fn a_launch_whose_trust_or_rules_cannot_be_written_is_refused() {
+        let root = mv_core::test_support::private_tempdir();
+        let home = root.path().join("seat");
+        let launch = |kind: &str, variable: &str| PreparedLaunch {
+            project_root: root.path().to_path_buf(),
+            project: "sandbox".into(),
+            cwd: root.path().to_path_buf(),
+            task_id: "20261230-builder-4ded0d".into(),
+            agent_name: "example-builder".into(),
+            role: "builder".into(),
+            kind: kind.into(),
+            model: "test-model".into(),
+            seat: "test-seat".into(),
+            brief: String::new(),
+            native_args: Vec::new(),
+            environment: vec![(variable.into(), home.to_string_lossy().into())],
+            clear_auth: Vec::new(),
+            command: None,
+        };
+        for result in [
+            ensure_codex_trust(&launch("codex", "CODEX_HOME")),
+            ensure_grok_trust(&launch("grok", "GROK_HOME")),
+        ] {
+            let error = result.unwrap_err();
+            assert!(matches!(error, RunnerError::Refused(_)), "{error}");
+            let error = error.to_string();
+            assert!(error.contains("not supported on Windows yet"), "{error}");
+        }
+    }
+}
+
+// Unix only: the fixtures start their fake Herdr through a shell script.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::runner::failed_start::failed_to_start_reason;

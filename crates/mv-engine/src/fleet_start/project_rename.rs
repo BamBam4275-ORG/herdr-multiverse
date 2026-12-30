@@ -43,10 +43,18 @@
 //! routing-log handle opened for the old root refuses to append once the
 //! root has moved (`ProjectLog`'s moved-root check), so the sender fails
 //! loudly instead of writing into an orphaned directory.
+//!
+//! # Windows
+//!
+//! `--path` is refused there. The rename holds the routing-log lock inside the
+//! directory it would move, and Windows moves no directory with an open file in
+//! it. Every file that is rewritten or restored becomes private, whatever its
+//! access list was.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -56,7 +64,7 @@ use std::time::{Duration, Instant};
 use mv_config::edit;
 use mv_config::load::{self, Config};
 use mv_config::roles::Role;
-use mv_core::atomic::{fsync_dir, write_atomic};
+use mv_core::atomic::{flush_entries, write_atomic};
 use mv_core::lock;
 use mv_herdr::argv;
 use mv_herdr::listing::{parse_herdr_listing, HerdrListing, NeedsCwd};
@@ -131,7 +139,7 @@ struct FileUpdate {
     label: String,
     path: PathBuf,
     new_bytes: Vec<u8>,
-    original_mode: Option<u32>,
+    original_mode: FileMode,
 }
 
 #[derive(Debug, Clone)]
@@ -189,7 +197,7 @@ struct RenamePlan {
 struct BackedUpFile {
     original_path: PathBuf,
     backup_path: PathBuf,
-    original_mode: Option<u32>,
+    original_mode: FileMode,
 }
 
 /// Run `projects rename` end-to-end with no injected failure.
@@ -503,6 +511,12 @@ fn validate_names_and_paths(config: &Config, request: &RenameRequest) -> Result<
 
     // Validate `--path <new-dir>` if requested.
     if let Some(raw_target) = &request.new_path {
+        if cfg!(windows) {
+            return Err(RenameError::Refused(format!(
+                "moving the directory of project {old:?} with --path is not supported on Windows yet; \
+                 rename the project without --path"
+            )));
+        }
         let project = &config.projects[old];
         let old_raw = project.path.value().ok_or_else(|| {
             RenameError::Config(format!("project {old:?} has an unfilled path placeholder"))
@@ -550,10 +564,13 @@ fn validate_names_and_paths(config: &Config, request: &RenameRequest) -> Result<
                 target_parent.display()
             )));
         }
-        let old_meta = fs::metadata(&old_path).map_err(|e| {
-            RenameError::Refused(format!("cannot stat {}: {e}", old_path.display()))
-        })?;
-        check_same_filesystem(old_meta.dev(), parent_meta.dev(), &old_path, &target)?;
+        #[cfg(unix)]
+        {
+            let old_meta = fs::metadata(&old_path).map_err(|e| {
+                RenameError::Refused(format!("cannot stat {}: {e}", old_path.display()))
+            })?;
+            check_same_filesystem(old_meta.dev(), parent_meta.dev(), &old_path, &target)?;
+        }
 
         for (other_name, other_project) in &config.projects {
             if other_name == old {
@@ -577,6 +594,7 @@ fn validate_names_and_paths(config: &Config, request: &RenameRequest) -> Result<
 
 /// Separate helper so cross-device refusal is directly unit-testable on a
 /// single-mount host.
+#[cfg(unix)]
 pub(crate) fn check_same_filesystem(
     old_dev: u64,
     target_parent_dev: u64,
@@ -1032,7 +1050,7 @@ fn build_plan(
         label: "config.toml".to_string(),
         path: canonical_config.to_path_buf(),
         new_bytes: new_config_text.into_bytes(),
-        original_mode: read_file_mode(canonical_config),
+        original_mode: FileMode::of(canonical_config),
     };
 
     // 2. Fleet state files.
@@ -1054,7 +1072,7 @@ fn build_plan(
             ));
             state_updates.push(FileUpdate {
                 label: "grant-state.json".to_string(),
-                original_mode: read_file_mode(&grant_path),
+                original_mode: FileMode::of(&grant_path),
                 path: grant_path,
                 new_bytes: bytes,
             });
@@ -1077,7 +1095,7 @@ fn build_plan(
             ));
             state_updates.push(FileUpdate {
                 label: "notify-state.json".to_string(),
-                original_mode: read_file_mode(&notify_state_path),
+                original_mode: FileMode::of(&notify_state_path),
                 path: notify_state_path,
                 new_bytes: bytes,
             });
@@ -1105,7 +1123,7 @@ fn build_plan(
             ));
             state_updates.push(FileUpdate {
                 label: "notify-outbox.jsonl".to_string(),
-                original_mode: read_file_mode(&outbox_path),
+                original_mode: FileMode::of(&outbox_path),
                 path: outbox_path,
                 new_bytes: bytes,
             });
@@ -1133,7 +1151,7 @@ fn build_plan(
                     ));
                     state_updates.push(FileUpdate {
                         label: "hub-notify-episodes.json".to_string(),
-                        original_mode: read_file_mode(&ep_path),
+                        original_mode: FileMode::of(&ep_path),
                         path: ep_path,
                         new_bytes: bytes,
                     });
@@ -1178,7 +1196,7 @@ fn build_plan(
                         ));
                         state_updates.push(FileUpdate {
                             label: "breaker-state.json".to_string(),
-                            original_mode: read_file_mode(&breaker_path),
+                            original_mode: FileMode::of(&breaker_path),
                             path: breaker_path,
                             new_bytes: bytes,
                         });
@@ -1210,7 +1228,7 @@ fn build_plan(
                 ));
                 state_updates.push(FileUpdate {
                     label: "upgrade-resume.json".to_string(),
-                    original_mode: read_file_mode(&manifest_path),
+                    original_mode: FileMode::of(&manifest_path),
                     path: manifest_path,
                     new_bytes: bytes,
                 });
@@ -1258,7 +1276,7 @@ fn build_plan(
                 .unwrap_or_else(|| "dispatch-queue-ticket.json".to_string());
             state_updates.push(FileUpdate {
                 label,
-                original_mode: read_file_mode(&path),
+                original_mode: FileMode::of(&path),
                 path,
                 new_bytes,
             });
@@ -1302,7 +1320,7 @@ fn build_plan(
                         ));
                         state_updates.push(FileUpdate {
                             label: "upgrade-recovery.json".to_string(),
-                            original_mode: read_file_mode(&sidecar),
+                            original_mode: FileMode::of(&sidecar),
                             path: sidecar,
                             new_bytes: bytes,
                         });
@@ -1475,6 +1493,22 @@ fn discover_worktrees(
     Ok(out)
 }
 
+fn create_backup_dir(what: &str, dir: &Path) -> Result<(), RenameError> {
+    let refused = |doing: &str, e: io::Error| {
+        RenameError::Refused(format!(
+            "could not {doing} backup {what} {}: {e}",
+            dir.display()
+        ))
+    };
+    fs::create_dir_all(dir).map_err(|e| refused("create", e))?;
+    let private = mv_core::private::restrict_dir(dir);
+    // On Unix a mode that cannot be set has never stopped a rename.
+    if cfg!(windows) {
+        private.map_err(|e| refused("restrict access to", e))?;
+    }
+    Ok(())
+}
+
 fn create_backup(
     state_dir: &Path,
     old_name: &str,
@@ -1482,13 +1516,7 @@ fn create_backup(
     plan: &RenamePlan,
 ) -> Result<(PathBuf, Vec<BackedUpFile>, Vec<BackedUpFile>), RenameError> {
     let backups_root = state_dir.join("backups");
-    fs::create_dir_all(&backups_root).map_err(|e| {
-        RenameError::Refused(format!(
-            "could not create backup root {}: {e}",
-            backups_root.display()
-        ))
-    })?;
-    let _ = fs::set_permissions(&backups_root, fs::Permissions::from_mode(0o700));
+    create_backup_dir("root", &backups_root)?;
 
     let now = mv_core::time::now_utc();
     let stamp = format!(
@@ -1507,20 +1535,14 @@ fn create_backup(
         backup_dir = backups_root.join(format!("{base_name}-{suffix}"));
         suffix += 1;
     }
-    fs::create_dir_all(&backup_dir).map_err(|e| {
-        RenameError::Refused(format!(
-            "could not create backup dir {}: {e}",
-            backup_dir.display()
-        ))
-    })?;
-    let _ = fs::set_permissions(&backup_dir, fs::Permissions::from_mode(0o700));
+    create_backup_dir("dir", &backup_dir)?;
 
     let mut backed_up = Vec::new();
     let mut manifest_entries = BTreeMap::new();
     let mut seq = 0usize;
 
     let mut backup_one =
-        |label: &str, src: &Path, mode: Option<u32>| -> Result<BackedUpFile, RenameError> {
+        |label: &str, src: &Path, mode: FileMode| -> Result<BackedUpFile, RenameError> {
             seq += 1;
             let bytes = fs::read(src).map_err(|e| {
                 RenameError::Refused(format!("could not read {} for backup: {e}", src.display()))
@@ -1554,7 +1576,7 @@ fn create_backup(
         )?);
     }
     if let Some(dir_move) = &plan.directive_move {
-        let mode = read_file_mode(&dir_move.from);
+        let mode = FileMode::of(&dir_move.from);
         backed_up.push(backup_one("directive.md", &dir_move.from, mode)?);
     }
 
@@ -1564,7 +1586,7 @@ fn create_backup(
         for (idx, wt) in repo_move.worktrees.iter().enumerate() {
             let admin_file = repo_move.from.join(&wt.admin_gitdir_rel);
             if admin_file.is_file() {
-                let mode = read_file_mode(&admin_file);
+                let mode = FileMode::of(&admin_file);
                 worktree_backups.push(backup_one(
                     &format!("wt-admin-{idx}.gitdir"),
                     &admin_file,
@@ -1572,7 +1594,7 @@ fn create_backup(
                 )?);
             }
             if wt.pre_move_wt_git_file.is_file() {
-                let mode = read_file_mode(&wt.pre_move_wt_git_file);
+                let mode = FileMode::of(&wt.pre_move_wt_git_file);
                 worktree_backups.push(backup_one(
                     &format!("wt-checkout-{idx}.git"),
                     &wt.pre_move_wt_git_file,
@@ -1593,7 +1615,7 @@ fn create_backup(
     manifest_bytes.push(b'\n');
     write_atomic(&backup_dir.join("manifest.json"), &manifest_bytes)
         .map_err(|e| RenameError::Refused(format!("could not write backup manifest: {e}")))?;
-    let _ = fsync_dir(&backup_dir);
+    let _ = flush_entries(&backup_dir);
 
     Ok((backup_dir, backed_up, worktree_backups))
 }
@@ -1641,7 +1663,7 @@ fn apply_plan(
         })?;
         applied.directive_moved = true;
         if let Some(parent) = dir_move.to.parent() {
-            let _ = fsync_dir(parent);
+            let _ = flush_entries(parent);
         }
         if fail_at == Some(FailPoint::AfterDirectiveMove) {
             return Err("injected failure after directive move".to_string());
@@ -1659,7 +1681,7 @@ fn apply_plan(
         })?;
         applied.repo_moved = true;
         if let Some(parent) = repo_move.to.parent() {
-            let _ = fsync_dir(parent);
+            let _ = flush_entries(parent);
         }
         after_repo_move();
         if fail_at == Some(FailPoint::AfterRepoMove) {
@@ -1776,18 +1798,14 @@ fn restore_backed_up_file(entry: &BackedUpFile) -> Result<(), String> {
         .map_err(|e| format!("could not read backup {}: {e}", entry.backup_path.display()))?;
     write_atomic(&entry.original_path, &bytes)
         .map_err(|e| format!("could not restore {}: {e}", entry.original_path.display()))?;
-    if let Some(mode) = entry.original_mode {
-        let _ = fs::set_permissions(&entry.original_path, fs::Permissions::from_mode(mode));
-    }
+    entry.original_mode.set_on(&entry.original_path);
     Ok(())
 }
 
 fn write_file_preserving_mode(update: &FileUpdate) -> Result<(), String> {
     write_atomic(&update.path, &update.new_bytes)
         .map_err(|e| format!("could not write {}: {e}", update.path.display()))?;
-    if let Some(mode) = update.original_mode {
-        let _ = fs::set_permissions(&update.path, fs::Permissions::from_mode(mode));
-    }
+    update.original_mode.set_on(&update.path);
     Ok(())
 }
 
@@ -1804,10 +1822,41 @@ fn read_optional_text(path: &Path) -> Result<Option<String>, RenameError> {
     }
 }
 
-fn read_file_mode(path: &Path) -> Option<u32> {
-    fs::metadata(path)
-        .ok()
-        .map(|m| m.permissions().mode() & 0o777)
+/// The permission bits a rewritten file keeps, if they could be read.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy)]
+struct FileMode(Option<u32>);
+
+#[cfg(unix)]
+impl FileMode {
+    fn of(path: &Path) -> Self {
+        Self(
+            fs::metadata(path)
+                .ok()
+                .map(|m| m.permissions().mode() & 0o777),
+        )
+    }
+
+    fn set_on(self, path: &Path) {
+        if let Self(Some(mode)) = self {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+        }
+    }
+}
+
+/// Windows has no such bits. [`write_atomic`] has already made the new file
+/// private there, which is what every file of this program is.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy)]
+struct FileMode;
+
+#[cfg(windows)]
+impl FileMode {
+    fn of(_: &Path) -> Self {
+        Self
+    }
+
+    fn set_on(self, _: &Path) {}
 }
 
 #[cfg(test)]
@@ -1983,6 +2032,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn init_git_repo(dir: &Path) {
         fs::create_dir_all(dir).unwrap();
         let run = |args: &[&str]| {
@@ -2007,6 +2057,8 @@ mod tests {
         run(&["commit", "-q", "-m", "init"]);
     }
 
+    // Unix only: Windows refuses `--path`, see the test below.
+    #[cfg(unix)]
     #[test]
     fn cross_device_check_refuses_different_devices() {
         let err = check_same_filesystem(1, 2, Path::new("/a"), Path::new("/b")).unwrap_err();
@@ -2015,6 +2067,7 @@ mod tests {
         assert!(check_same_filesystem(7, 7, Path::new("/a"), Path::new("/b")).is_ok());
     }
 
+    #[cfg(unix)]
     fn add_worktree(repo: &Path, branch: &str, dir: &Path) {
         fs::create_dir_all(dir.parent().unwrap()).unwrap();
         assert!(Command::new("git")
@@ -2027,6 +2080,7 @@ mod tests {
             .success());
     }
 
+    #[cfg(unix)]
     /// Bytes and permission bits of every worktree pointer file: each
     /// `.git/worktrees/*/gitdir` under `repo` plus each linked checkout's
     /// `.git` file, keyed by path.
@@ -2047,9 +2101,11 @@ mod tests {
         out
     }
 
+    // Unix only: Windows refuses `--path`, see the test below.
+    #[cfg(unix)]
     #[test]
     fn injected_failure_midway_restores_every_file_byte_identically() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = mv_core::test_support::private_tempdir();
         let config_dir = tmp.path().join("config");
         let state_dir = tmp.path().join("state");
         let repo = tmp.path().join("alpha");
@@ -2060,7 +2116,7 @@ mod tests {
         // One worktree inside the repo (moves with it) and one outside it
         // (stays put, but its pointers name the repo), so repo move + repair
         // rollback covers both kinds of pointer.
-        let wt = repo.join(".multiverse/worktrees/lane1");
+        let wt = repo.join(".multiverse").join("worktrees").join("lane1");
         add_worktree(&repo, "multiverse/lane1", &wt);
         let external = tmp.path().join("external-lane");
         add_worktree(&repo, "multiverse/external", &external);
@@ -2168,9 +2224,11 @@ mod tests {
         assert!(status.success());
     }
 
+    // Unix only: Windows refuses `--path`, see the test below.
+    #[cfg(unix)]
     #[test]
     fn unrecognised_worktree_registration_refuses_before_backup() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = mv_core::test_support::private_tempdir();
         let config_dir = tmp.path().join("config");
         let state_dir = tmp.path().join("state");
         let repo = tmp.path().join("alpha");
@@ -2204,6 +2262,8 @@ mod tests {
         assert!(!state_dir.join("backups").exists(), "refused before backup");
     }
 
+    // Unix only: these are mode bits.
+    #[cfg(unix)]
     #[test]
     fn rename_preserves_existing_config_directory_mode() {
         let dir = mv_core::test_support::private_tempdir();
@@ -2246,7 +2306,7 @@ mod tests {
     }
 
     fn lane_fixture() -> (tempfile::TempDir, RenameRequest) {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = mv_core::test_support::private_tempdir();
         let config_dir = tmp.path().join("config");
         let state_dir = tmp.path().join("state");
         let repo = tmp.path().join("alpha");
@@ -2273,6 +2333,8 @@ mod tests {
 
     /// Run the real subprocess adapter in isolated child processes so no
     /// process-wide Herdr/environment override can race another unit test.
+    // Unix only: the fake Herdr is a shell script.
+    #[cfg(unix)]
     #[test]
     fn strict_listing_callers_reject_malformed_records() {
         const CHILD: &str = "MV_STRICT_LISTING_CALLER";
@@ -2424,7 +2486,11 @@ esac
         for dry_run in [false, true] {
             let (tmp, mut request) = lane_fixture();
             request.dry_run = dry_run;
-            let log = tmp.path().join("alpha/.multiverse/routing.log");
+            let log = tmp
+                .path()
+                .join("alpha")
+                .join(".multiverse")
+                .join("routing.log");
             fs::create_dir_all(&log).unwrap();
             let before = fs::read(&request.config_path).unwrap();
             let mut herdr = FakeHerdr::empty();
@@ -2463,7 +2529,7 @@ esac
         use std::sync::mpsc;
         use std::sync::Mutex;
 
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = mv_core::test_support::private_tempdir();
         let config_dir = tmp.path().join("config");
         let state_dir = tmp.path().join("state");
         let repo = tmp.path().join("alpha");
@@ -2707,7 +2773,7 @@ esac
     /// `--dry-run` with a corrupt hub episode table must not quarantine it.
     #[test]
     fn dry_run_never_quarantines_a_malformed_hub_episode_table() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = mv_core::test_support::private_tempdir();
         let config_dir = tmp.path().join("config");
         let state_dir = tmp.path().join("state");
         let repo = tmp.path().join("alpha");
@@ -2727,6 +2793,7 @@ esac
         .unwrap();
         let ep_path = notify_episodes::state_path(&hub);
         fs::write(&ep_path, "{\"picker_blocked|alpha|q\": corrupt").unwrap();
+        #[cfg(unix)]
         fs::set_permissions(&ep_path, fs::Permissions::from_mode(0o640)).unwrap();
         let listing = || {
             let mut names: Vec<_> = fs::read_dir(hub.join(".multiverse"))
@@ -2761,10 +2828,7 @@ esac
         assert_eq!(listing(), names_before);
         assert_eq!(fs::read(&ep_path).unwrap(), bytes_before);
         let meta_after = fs::metadata(&ep_path).unwrap();
-        assert_eq!(
-            meta_after.permissions().mode(),
-            meta_before.permissions().mode()
-        );
+        assert_eq!(meta_after.permissions(), meta_before.permissions());
         assert_eq!(
             meta_after.modified().unwrap(),
             meta_before.modified().unwrap()
@@ -2773,7 +2837,7 @@ esac
 
     #[test]
     fn herdr_failure_after_file_changes_warns_without_rollback() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = mv_core::test_support::private_tempdir();
         let config_dir = tmp.path().join("config");
         let state_dir = tmp.path().join("state");
         let repo = tmp.path().join("alpha");
@@ -2945,9 +3009,11 @@ esac
     /// `DuringWorktreeRepair` failure. The stale writer must refuse without
     /// recreating the old root, and rollback must restore the repository and
     /// every backed-up file byte-identically.
+    // Unix only: Windows refuses `--path`, see the test below.
+    #[cfg(unix)]
     #[test]
     fn stale_mail_append_after_repo_move_does_not_recreate_old_root_or_block_rollback() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = mv_core::test_support::private_tempdir();
         let config_dir = tmp.path().join("config");
         let state_dir = tmp.path().join("state");
         let repo = tmp.path().join("alpha");
@@ -2955,7 +3021,7 @@ esac
         fs::create_dir_all(&state_dir).unwrap();
         init_git_repo(&repo);
 
-        let wt = repo.join(".multiverse/worktrees/lane1");
+        let wt = repo.join(".multiverse").join("worktrees").join("lane1");
         add_worktree(&repo, "multiverse/lane1", &wt);
         let external = tmp.path().join("external-lane");
         add_worktree(&repo, "multiverse/external", &external);
@@ -3011,7 +3077,7 @@ esac
         let config_before = fs::read(&config_path).unwrap();
         let grant_before = fs::read(grant_store::store_path(&state_dir)).unwrap();
         let dir_before = fs::read(&old_dir_file).unwrap();
-        let routing_before = fs::read(repo.join(".multiverse/routing.log")).unwrap();
+        let routing_before = fs::read(repo.join(".multiverse").join("routing.log")).unwrap();
         let pointers_before = pointer_files(&repo, &[&wt, &external]);
         let repo_meta_before = fs::metadata(&repo).unwrap();
         let repo_id_before = (repo_meta_before.dev(), repo_meta_before.ino());
@@ -3071,7 +3137,7 @@ esac
                 repo.display()
             );
             assert_eq!(
-                fs::read(target_repo.join(".multiverse/routing.log")).unwrap(),
+                fs::read(target_repo.join(".multiverse").join("routing.log")).unwrap(),
                 routing_before,
                 "stale writer must not append to moved routing.log either"
             );
@@ -3117,7 +3183,7 @@ esac
         assert_eq!(fs::read(&old_dir_file).unwrap(), dir_before);
         assert!(!dir_root.join("beta.md").exists());
         assert_eq!(
-            fs::read(repo.join(".multiverse/routing.log")).unwrap(),
+            fs::read(repo.join(".multiverse").join("routing.log")).unwrap(),
             routing_before
         );
         assert_eq!(
@@ -3209,6 +3275,7 @@ esac
         (config_path, state_dir, local, shared)
     }
 
+    #[cfg(unix)]
     fn queue_payload_bytes(state_dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
         let mut out = BTreeMap::new();
         let mut stack = vec![queue_store::queue_dir(state_dir)];
@@ -3236,7 +3303,7 @@ esac
     /// telemetry byte-identical. `--path` is refused when tickets exist.
     #[test]
     fn rename_rewrites_matching_dispatch_tickets_leaves_telemetry_and_shows_count() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = mv_core::test_support::private_tempdir();
         let (config_path, state_dir, local, shared) = dispatch_queue_rename_fixture(&tmp);
         enqueue_dispatch_ticket(
             &state_dir,
@@ -3352,7 +3419,7 @@ esac
 
     #[test]
     fn rename_with_no_dispatch_queue_dir_creates_nothing() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = mv_core::test_support::private_tempdir();
         let (config_path, state_dir, _, _) = dispatch_queue_rename_fixture(&tmp);
         assert!(!queue_store::queue_dir(&state_dir).exists());
         let req = RenameRequest {
@@ -3368,12 +3435,14 @@ esac
         assert!(!queue_store::queue_dir(&state_dir).exists());
     }
 
+    // Unix only: Windows refuses `--path`, see the test below.
+    #[cfg(unix)]
     #[test]
     fn rename_with_path_refuses_when_project_has_queued_tickets() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = mv_core::test_support::private_tempdir();
         let (config_path, state_dir, local, _) = dispatch_queue_rename_fixture(&tmp);
         init_git_repo(&local);
-        let routing = local.join(".multiverse/routing.log");
+        let routing = local.join(".multiverse").join("routing.log");
         fs::create_dir_all(routing.parent().unwrap()).unwrap();
         fs::write(&routing, b"UNIQUE-ROUTING-BYTES\n").unwrap();
         enqueue_dispatch_ticket(
@@ -3438,9 +3507,11 @@ esac
         assert!(!target.exists());
     }
 
+    // Unix only: Windows refuses `--path`, see the test below.
+    #[cfg(unix)]
     #[test]
     fn rename_with_path_succeeds_when_project_has_no_queued_tickets() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = mv_core::test_support::private_tempdir();
         let (config_path, state_dir, local, _) = dispatch_queue_rename_fixture(&tmp);
         init_git_repo(&local);
         enqueue_dispatch_ticket(
@@ -3510,7 +3581,7 @@ esac
     }
 
     fn hand_kept_dirs() -> HandKept {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = mv_core::test_support::private_tempdir();
         let config_dir = tmp.path().join("config");
         let state_dir = tmp.path().join("state");
         let alpha = tmp.path().join("alpha");
@@ -3631,6 +3702,8 @@ github = {{ remote = \"origin\", branch = \"main\" }} # inline table\n\
     /// A symlinked config stays a symlink: the rename lands in the link's
     /// target. Revert check: write the request's `config_path` instead of
     /// the canonical path and the link becomes a regular file.
+    // Unix only: a link to a file needs a right on Windows.
+    #[cfg(unix)]
     #[test]
     fn a_rename_through_a_symlinked_config_keeps_the_link() {
         let dirs = hand_kept_dirs();
@@ -3650,5 +3723,57 @@ github = {{ remote = \"origin\", branch = \"main\" }} # inline table\n\
             fs::read_to_string(&target).unwrap(),
             hand_kept_config(&dirs, true)
         );
+    }
+
+    /// What a rename without `--path` changes, on every system. Revert: skip
+    /// the rollback, or leave the backup open to others.
+    #[test]
+    fn a_failed_rename_restores_config_and_directive_from_a_private_backup() {
+        let (_tmp, req) = lane_fixture();
+        let directives = req.state_dir.join("directives");
+        fs::create_dir(&directives).unwrap();
+        let directive = directives.join("alpha.md");
+        fs::write(&directive, "stand fast\n").unwrap();
+        let config = fs::read(&req.config_path).unwrap();
+
+        for fail_point in [FailPoint::AfterConfigWrite, FailPoint::AfterDirectiveMove] {
+            let error = execute_rename_with_hook(&req, &mut FakeHerdr::empty(), Some(fail_point))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("all changes were rolled back"), "{error}");
+            assert_eq!(fs::read(&req.config_path).unwrap(), config);
+            assert_eq!(fs::read_to_string(&directive).unwrap(), "stand fast\n");
+            assert!(!directives.join("beta.md").exists());
+        }
+
+        let outcome = execute_rename(&req, &mut FakeHerdr::empty()).unwrap();
+        assert!(!directive.exists());
+        assert!(directives.join("beta.md").is_file());
+        let backup = outcome.backup_dir.unwrap();
+        for private in [backup.parent().unwrap(), backup.as_path()] {
+            assert!(mv_core::test_support::is_private(private), "{private:?}");
+        }
+        for file in fs::read_dir(&backup).unwrap() {
+            let file = file.unwrap().path();
+            assert!(mv_core::test_support::is_private(&file), "{file:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_refuses_to_move_the_project_directory() {
+        let (tmp, mut req) = lane_fixture();
+        req.new_path = Some(tmp.path().join("beta"));
+        let config = fs::read(&req.config_path).unwrap();
+        for dry_run in [true, false] {
+            req.dry_run = dry_run;
+            let error = execute_rename(&req, &mut FakeHerdr::empty()).unwrap_err();
+            assert!(matches!(error, RenameError::Refused(_)), "{error}");
+            let error = error.to_string();
+            assert!(error.contains("not supported on Windows yet"), "{error}");
+            assert_eq!(fs::read(&req.config_path).unwrap(), config);
+            assert!(tmp.path().join("alpha").is_dir());
+            assert!(!req.state_dir.join("backups").exists());
+        }
     }
 }

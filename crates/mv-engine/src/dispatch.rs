@@ -2282,8 +2282,8 @@ mod tests {
                 true
             }
         }
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join(".multiverse/routing.log");
+        let root = mv_core::test_support::private_tempdir();
+        let path = root.path().join(".multiverse").join("routing.log");
         std::fs::create_dir_all(&path).unwrap();
         let mut panes = Panes { closed: 0 };
         let error = reclaim_into_lane(
@@ -2330,9 +2330,10 @@ mod tests {
         }
 
         let root = mv_core::test_support::private_tempdir();
-        std::fs::create_dir_all(root.path().join(".multiverse/worktrees").join(LANE)).unwrap();
+        std::fs::create_dir_all(root.path().join(".multiverse").join("worktrees").join(LANE))
+            .unwrap();
         std::fs::write(
-            root.path().join(".multiverse/routing.log"),
+            root.path().join(".multiverse").join("routing.log"),
             format!(
                 "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask={LANE}\trole=builder\t\
                  agent=lane-agent\tbranch=multiverse/{LANE}\n\
@@ -2394,10 +2395,10 @@ mod tests {
 
         for (on_disk, reclaimed) in [(LAUNCH, true), (EARLIER_LAUNCH, false)] {
             let root = mv_core::test_support::private_tempdir();
-            let task_dir = root.path().join(".multiverse/tasks").join(LANE);
+            let task_dir = root.path().join(".multiverse").join("tasks").join(LANE);
             std::fs::create_dir_all(&task_dir).unwrap();
             std::fs::write(
-                root.path().join(".multiverse/routing.log"),
+                root.path().join(".multiverse").join("routing.log"),
                 format!(
                     "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask={LANE}\trole=builder\t\
                      agent=lane-agent\tbranch=multiverse/{LANE}\tlaunch_id={LAUNCH}\n\
@@ -2432,9 +2433,9 @@ mod tests {
 
     #[test]
     fn answered_items_refuse_unreadable_history() {
-        let root = tempfile::tempdir().unwrap();
+        let root = mv_core::test_support::private_tempdir();
         assert!(unclosed_answered_items(root.path()).unwrap().is_empty());
-        let path = root.path().join(".multiverse/routing.log");
+        let path = root.path().join(".multiverse").join("routing.log");
         std::fs::create_dir_all(&path).unwrap();
         let error = unclosed_answered_items(root.path()).unwrap_err();
         assert!(
@@ -2531,7 +2532,7 @@ mod tests {
 
     #[test]
     fn reviewer_budget_counts_recent_dispatches_with_old_and_new_role_names() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let now = mv_core::time::parse_flexible("2026-11-02T12:00:00+00:00").unwrap();
         assert_eq!(recent_reviewer_dispatch_count(dir.path(), now).unwrap(), 0);
         std::fs::create_dir(dir.path().join(".multiverse")).unwrap();
@@ -2550,12 +2551,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(recent_reviewer_dispatch_count(dir.path(), now).unwrap(), 2);
-        let saved = dir.path().join(".multiverse/saved.log");
+        let saved = dir.path().join(".multiverse").join("saved.log");
         std::fs::rename(log.path(), &saved).unwrap();
-        std::os::unix::fs::symlink(&saved, log.path()).unwrap();
-        let error = recent_reviewer_dispatch_count(dir.path(), now).unwrap_err();
-        assert!(error.to_string().contains("is a symlink"), "{error}");
-        std::fs::remove_file(log.path()).unwrap();
+        // Unix only: Windows gives a plain user no link to a file; mv-state tests
+        // what a history file that is a link does there.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&saved, log.path()).unwrap();
+            let error = recent_reviewer_dispatch_count(dir.path(), now).unwrap_err();
+            assert!(error.to_string().contains("is a symlink"), "{error}");
+            std::fs::remove_file(log.path()).unwrap();
+        }
         std::fs::create_dir(log.path()).unwrap();
         assert!(recent_reviewer_dispatch_count(dir.path(), now).is_err());
     }
@@ -2566,8 +2572,6 @@ mod tests {
     /// without `mail/` counts 0, the forked logs count 1.
     #[test]
     fn reviewer_budget_errors_when_the_mail_directory_cannot_be_resolved() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = mv_core::test_support::private_tempdir();
         let root = dir.path().canonicalize().unwrap();
         let now = mv_core::time::parse_flexible("2026-11-02T12:00:00+00:00").unwrap();
@@ -2575,7 +2579,13 @@ mod tests {
         std::fs::create_dir(&state_dir).unwrap();
         let legacy = state_dir.join("routing.log");
         std::fs::write(&legacy, b"").unwrap();
-        std::fs::set_permissions(&legacy, std::fs::Permissions::from_mode(0o400)).unwrap();
+        // Mode 0400, or the read-only attribute on Windows, marks a tombstone.
+        let mut permissions = std::fs::metadata(&legacy).unwrap().permissions();
+        #[cfg(unix)]
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o400);
+        #[cfg(windows)]
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&legacy, permissions).unwrap();
 
         let error = recent_reviewer_dispatch_count(&root, now).unwrap_err();
         assert!(error.to_string().contains("tombstone"), "{error}");
@@ -2588,8 +2598,12 @@ mod tests {
         assert_eq!(recent_reviewer_dispatch_count(&root, now).unwrap(), 1);
 
         // A non-empty legacy log beside `mail/` is a fork, refused too.
-        std::fs::remove_file(&legacy).unwrap();
-        std::fs::write(&legacy, record).unwrap();
+        let dir = mv_core::test_support::private_tempdir();
+        let root = dir.path().canonicalize().unwrap();
+        let state_dir = root.join(".multiverse");
+        std::fs::create_dir_all(state_dir.join("mail")).unwrap();
+        std::fs::write(state_dir.join("mail").join("routing.log"), record).unwrap();
+        std::fs::write(state_dir.join("routing.log"), record).unwrap();
         let error = recent_reviewer_dispatch_count(&root, now).unwrap_err();
         assert!(error.to_string().contains("forked"), "{error}");
     }
@@ -2605,7 +2619,7 @@ mod tests {
         let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/mv-engine-tests");
         std::fs::create_dir_all(&base).unwrap();
         let dir = tempfile::tempdir_in(&base).unwrap();
-        let log = dir.path().join(".multiverse/routing.log");
+        let log = dir.path().join(".multiverse").join("routing.log");
         std::fs::create_dir_all(&log).unwrap();
         let routing = ProjectLogRouting {
             project: "example",
@@ -3095,7 +3109,7 @@ mod tests {
 
     #[test]
     fn read_quota_park_preserves_missing_and_known_values() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let root = dir.path().canonicalize().unwrap();
         assert_eq!(read_quota_park(&root, "example").unwrap(), None);
 
@@ -3138,7 +3152,7 @@ mod tests {
 
     #[test]
     fn read_quota_park_refuses_a_directory() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let root = dir.path().canonicalize().unwrap();
         let path = root.join(crate::nexus_seed::PASSDOWN_STATE_FILE);
         std::fs::create_dir_all(&path).unwrap();
@@ -3146,9 +3160,11 @@ mod tests {
         assert!(path.is_dir());
     }
 
+    // Unix only: a link to a file; the next test makes a folder link everywhere.
+    #[cfg(unix)]
     #[test]
     fn read_quota_park_refuses_a_symlink_without_changing_its_target() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let root = dir.path().canonicalize().unwrap();
         std::fs::create_dir(root.join(".multiverse")).unwrap();
         let target = root.join("target.state");
@@ -3167,19 +3183,24 @@ mod tests {
 
     #[test]
     fn read_quota_park_refuses_a_dangling_symlink() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
+        let root = dir.path().to_path_buf();
         std::fs::create_dir(root.join(".multiverse")).unwrap();
         let target = root.join("missing.state");
-        std::os::unix::fs::symlink(&target, root.join(crate::nexus_seed::PASSDOWN_STATE_FILE))
-            .unwrap();
+        // The target is gone only after the link: a folder link needs one.
+        std::fs::create_dir(&target).unwrap();
+        mv_core::test_support::link_dir(
+            &target,
+            &root.join(crate::nexus_seed::PASSDOWN_STATE_FILE),
+        );
+        std::fs::remove_dir(&target).unwrap();
         assert_quota_park_unreadable(&root);
         assert!(!target.exists());
     }
 
     #[test]
     fn read_quota_park_refuses_an_unknown_value() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let root = dir.path().canonicalize().unwrap();
         write_sidecar(&root, "unknown\n");
         assert_quota_park_unreadable(&root);
@@ -3187,7 +3208,7 @@ mod tests {
 
     #[test]
     fn read_quota_park_refuses_a_torn_value() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let root = dir.path().canonicalize().unwrap();
         write_sidecar(&root, "quota-wrappe");
         assert_quota_park_unreadable(&root);
@@ -3195,7 +3216,7 @@ mod tests {
 
     #[test]
     fn read_quota_park_refuses_an_empty_value() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let root = dir.path().canonicalize().unwrap();
         write_sidecar(&root, " \n");
         assert_quota_park_unreadable(&root);
@@ -3203,7 +3224,7 @@ mod tests {
 
     #[test]
     fn read_quota_park_refuses_non_utf8() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let root = dir.path().canonicalize().unwrap();
         std::fs::create_dir(root.join(".multiverse")).unwrap();
         std::fs::write(
@@ -3216,7 +3237,7 @@ mod tests {
 
     #[test]
     fn read_quota_park_prefers_the_park_record_clock_then_passdown() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         write_sidecar(dir.path(), "quota-wrapped");
         std::fs::write(
             dir.path().join(crate::nexus_seed::PASSDOWN_FILE),
@@ -3237,7 +3258,7 @@ mod tests {
 
     #[test]
     fn read_quota_park_ignores_an_unknown_stub_clock() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         write_sidecar(dir.path(), "quota-pending");
         std::fs::write(
             dir.path().join(crate::nexus_seed::PASSDOWN_FILE),
@@ -4530,7 +4551,7 @@ mod tests {
     }
 
     fn init_temp_repo() -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         git_ok(dir.path(), &["init", "-q", "-b", "main"]);
         git_ok(dir.path(), &["config", "user.email", "t@example.invalid"]);
         git_ok(dir.path(), &["config", "user.name", "Test"]);
@@ -4580,7 +4601,7 @@ mod tests {
 
         std::fs::create_dir_all(repo.path().join(".multiverse")).unwrap();
         std::fs::write(
-            repo.path().join(".multiverse/routing.log"),
+            repo.path().join(".multiverse").join("routing.log"),
             format!(
                 "2026-12-04T00:00:00Z\tevent=dispatch\ttask={orig}\tproject=example\trole=builder\taccount=claude-personal\tbranch=multiverse/{orig}\n\
                  2026-12-04T01:00:00Z\tevent=dispatch\ttask={fix1}\tproject=example\trole=builder\taccount=claude-personal\tbranch=multiverse/{orig}\n\
@@ -4678,7 +4699,7 @@ mod tests {
 
         std::fs::create_dir_all(repo.path().join(".multiverse")).unwrap();
         std::fs::write(
-            repo.path().join(".multiverse/routing.log"),
+            repo.path().join(".multiverse").join("routing.log"),
             format!(
                 "2026-12-04T00:00:00Z\tevent=dispatch\ttask={orig}\tproject=example\trole=builder\taccount=claude-personal\tbranch=multiverse/{orig}\n\
                  2026-12-04T01:00:00Z\tevent=dispatch\ttask={fix1}\tproject=example\trole=builder\taccount=claude-personal\tbranch=multiverse/{orig}\n\

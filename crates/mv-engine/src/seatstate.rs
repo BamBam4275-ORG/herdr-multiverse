@@ -564,6 +564,7 @@ pub fn show_human(
 mod tests {
     use super::*;
     use mv_state::seatstate_store::SeatMap;
+    #[cfg(unix)]
     use std::sync::Mutex;
 
     /// Serializes this module's own `HERDR_BIN_PATH` mutations. No other
@@ -571,8 +572,10 @@ mod tests {
     /// rest only re-export it inside a child wrapper script), so a lock
     /// local to this module is enough — unlike `mv-cli`, which shares one
     /// crate-wide lock across every test module that touches it.
+    #[cfg(unix)]
     static HERDR_BIN_PATH_LOCK: Mutex<()> = Mutex::new(());
 
+    #[cfg(unix)]
     fn unique_suffix() -> u128 {
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -584,6 +587,8 @@ mod tests {
         (nanos << 32) | u128::from(count)
     }
 
+    // Unix only: the fake Herdr is a shell script.
+    #[cfg(unix)]
     fn fake_herdr_script(body: &str) -> std::path::PathBuf {
         let mut path = std::env::temp_dir();
         path.push(format!(
@@ -611,6 +616,8 @@ mod tests {
     /// either): the 10s bound kills the fake before it answers, so the
     /// count is unknown (`None`); a reverted fix waits it out and counts
     /// the agent (`Some(1)`).
+    // Unix only: the fake Herdr is a shell script.
+    #[cfg(unix)]
     #[test]
     fn live_open_count_times_out_well_before_the_30s_default() {
         let _lock = HERDR_BIN_PATH_LOCK
@@ -637,10 +644,12 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     struct EnvVarGuard {
         saved: Vec<(&'static str, Option<String>)>,
     }
 
+    #[cfg(unix)]
     impl EnvVarGuard {
         fn set(entries: &[(&'static str, Option<&str>)]) -> Self {
             let mut saved = Vec::with_capacity(entries.len());
@@ -655,6 +664,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl Drop for EnvVarGuard {
         fn drop(&mut self) {
             for (key, previous) in self.saved.iter().rev() {
@@ -670,12 +680,14 @@ mod tests {
     /// `live_open_count` must forward a caller's `HERDR_SOCKET_PATH`
     /// through `mv_herdr::run::run` so counts come from the caller's custom
     /// Herdr socket rather than silently falling back to the default socket.
+    // Unix only: the fake Herdr is a shell script.
+    #[cfg(unix)]
     #[test]
     fn live_seat_open_counts_passes_herdr_socket_path_to_fake_herdr() {
         let _lock = HERDR_BIN_PATH_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let observed_socket = dir.path().join("observed-socket.txt");
         let custom_socket = dir.path().join("custom-herdr.sock");
         let custom_socket_str = custom_socket.to_string_lossy().into_owned();
@@ -718,6 +730,8 @@ mod tests {
         assert_eq!(lines, vec![custom_socket_str.as_str(); 2]);
     }
 
+    // Unix only: the fake Herdr is a shell script.
+    #[cfg(unix)]
     fn counting_fake_herdr(
         dir: &std::path::Path,
         first_body: &str,
@@ -748,12 +762,14 @@ mod tests {
     /// `seat show` is Python-parity (`seat-show.json` scripts one
     /// `agent list`). A failed listing stays unknown after that single
     /// call; dispatch/`accounts` retry through `list_agents` instead.
+    // Unix only: the fake Herdr is a shell script.
+    #[cfg(unix)]
     #[test]
     fn live_seat_open_counts_one_failed_agent_list_stays_unknown() {
         let _lock = HERDR_BIN_PATH_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let script = counting_fake_herdr(
             dir.path(),
             "exit 1",
@@ -772,12 +788,14 @@ mod tests {
         assert_eq!(calls, 1);
     }
 
+    // Unix only: the fake Herdr is a shell script.
+    #[cfg(unix)]
     #[test]
     fn live_seat_open_counts_missing_agents_array_is_unknown_not_empty() {
         let _lock = HERDR_BIN_PATH_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let script = counting_fake_herdr(
             dir.path(),
             r#"printf '%s' '{"result":{}}'"#,
@@ -836,11 +854,11 @@ mod tests {
 
     #[test]
     fn checked_cap_snapshot_never_frees_an_unreadable_project() {
-        let root = tempfile::tempdir().unwrap();
+        let root = mv_core::test_support::private_tempdir();
         // The cap reader canonicalizes project roots; on macOS the tempdir
         // sits under the /var -> /private/var symlink.
         let root_path = root.path().canonicalize().unwrap();
-        let path = root_path.join(".multiverse/routing.log");
+        let path = root_path.join(".multiverse").join("routing.log");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let config = mv_config::load::load_config_str(
             &format!(
@@ -873,7 +891,7 @@ mod tests {
 
     #[test]
     fn latest_cap_tasks_refuses_an_unavailable_project_path() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let root = dir.path().canonicalize().unwrap();
         let missing = root.join("unmounted");
         let config = mv_config::load::load_config_str(
@@ -892,11 +910,11 @@ mod tests {
 
     #[test]
     fn nexus_names_skip_unreadable_projects_and_keep_healthy_history() {
-        let unreadable = tempfile::tempdir().unwrap();
-        let healthy = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(unreadable.path().join(".multiverse/routing.log")).unwrap();
+        let unreadable = mv_core::test_support::private_tempdir();
+        let healthy = mv_core::test_support::private_tempdir();
+        std::fs::create_dir_all(unreadable.path().join(".multiverse").join("routing.log")).unwrap();
         std::fs::create_dir_all(healthy.path().join(".multiverse")).unwrap();
-        std::fs::write(healthy.path().join(".multiverse/routing.log"),
+        std::fs::write(healthy.path().join(".multiverse").join("routing.log"),
             "2026-12-21T00:00:00Z\tevent=dispatch\ttask=20261221-nexus-aaaaaa\trole=nexus\tagent=demo-nexus-sa\n").unwrap();
         let mut notes = Vec::new();
         let names = nexus_agent_names_with_notes(
@@ -914,9 +932,9 @@ mod tests {
 
     #[test]
     fn cap_snapshot_uses_started_grace_then_expires_and_rejects_malformed_listings() {
-        let root = tempfile::tempdir().unwrap();
+        let root = mv_core::test_support::private_tempdir();
         std::fs::create_dir_all(root.path().join(".multiverse")).unwrap();
-        let log = root.path().join(".multiverse/routing.log");
+        let log = root.path().join(".multiverse").join("routing.log");
         std::fs::write(&log, "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask=20261218-builder-aaaaaa\trole=builder\taccount=seat\tagent=demo-builder-se\n2020-01-01T00:05:00+00:00\tevent=started\ttask=20261218-builder-aaaaaa\tpane=w1:p1\n").unwrap();
         let config = mv_config::load::load_config_str(&format!(
             "[accounts.seat]\nkind = 'codex'\nshort = 'se'\nconfig_dir_var = 'CODEX_HOME'\nconfig_dir = '<<PLACEHOLDER: fixture>>'\nstartup_grace_seconds = 60\n[projects.demo]\npath = '{}'\n", root.path().display()
@@ -955,7 +973,7 @@ mod tests {
 
     #[test]
     fn cap_snapshot_uses_only_the_newest_dispatch_for_a_reissued_name() {
-        let root = tempfile::tempdir().unwrap();
+        let root = mv_core::test_support::private_tempdir();
         std::fs::create_dir_all(root.path().join(".multiverse")).unwrap();
         let config = mv_config::load::load_config_str(&format!(
             "[accounts.seat]\nkind = 'codex'\nshort = 'se'\nconfig_dir_var = 'CODEX_HOME'\nconfig_dir = '<<PLACEHOLDER: fixture>>'\n[projects.demo]\npath = '{}'\n", root.path().display()
@@ -963,7 +981,7 @@ mod tests {
         let payload = serde_json::json!({"result": {"agents": [{"pane_id": "w1:p1", "name": "demo-builder-se", "agent_status": "working"}]}});
         for (older, newer, expected) in [("nexus", "builder", 1), ("builder", "nexus", 0)] {
             // Reverse task-id order: append order, not id sorting, decides.
-            std::fs::write(root.path().join(".multiverse/routing.log"), format!(
+            std::fs::write(root.path().join(".multiverse").join("routing.log"), format!(
                 "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask=20261218-builder-bbbbbb\trole={older}\taccount=seat\tagent=demo-builder-se\n2020-01-01T00:00:00+00:00\tevent=dispatch\ttask=20261218-builder-aaaaaa\trole={newer}\taccount=seat\tagent=demo-builder-se\n"
             )).unwrap();
             let counts = cap_counts_from_payload(
@@ -994,7 +1012,7 @@ mod tests {
 
     #[test]
     fn a_seat_missing_from_the_store_is_lent_uncapped_and_not_preferred() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         assert!(is_lent(dir.path(), "claude-1").unwrap());
         assert_eq!(get_cap(dir.path(), "claude-1").unwrap(), None);
         assert!(!is_preferred(dir.path(), "claude-1").unwrap());
@@ -1002,7 +1020,7 @@ mod tests {
 
     #[test]
     fn an_explicit_lend_false_is_not_lent() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let mut map = SeatMap::new();
         map.insert(
             "claude-1".to_string(),
@@ -1017,7 +1035,7 @@ mod tests {
 
     #[test]
     fn a_zero_cap_on_disk_reads_as_uncapped_not_zero_capacity() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         // Only reachable by hand-editing the file; `set_cap` rejects
         // cap<1 at the write side (Wave 2, not implemented here).
         std::fs::write(
@@ -1030,7 +1048,7 @@ mod tests {
 
     #[test]
     fn cap_lend_prefer_read_back_independently() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let mut map = SeatMap::new();
         map.insert(
             "codex-1".to_string(),
@@ -1050,7 +1068,7 @@ mod tests {
     #[test]
     fn damaged_and_directory_store_refuse_all_admission_reads() {
         for directory in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = mv_core::test_support::private_tempdir();
             let root = dir.path().canonicalize().unwrap();
             let path = seatstate_store::store_path(&root);
             if directory {
@@ -1071,7 +1089,7 @@ mod tests {
 
     #[test]
     fn set_cap_round_trips_and_clears() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         set_cap(dir.path(), "codex-1", Some(1)).unwrap();
         assert_eq!(get_cap(dir.path(), "codex-1").unwrap(), Some(1));
         set_cap(dir.path(), "codex-1", None).unwrap();
@@ -1083,7 +1101,7 @@ mod tests {
 
     #[test]
     fn set_cap_rejects_zero() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         assert!(matches!(
             set_cap(dir.path(), "codex-1", Some(0)),
             Err(SetCapError::InvalidCap(0))
@@ -1093,7 +1111,7 @@ mod tests {
 
     #[test]
     fn set_lend_round_trips_without_disturbing_cap() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         set_cap(dir.path(), "seat-a", Some(2)).unwrap();
         set_lend(dir.path(), "seat-a", false).unwrap();
         assert!(!is_lent(dir.path(), "seat-a").unwrap());
@@ -1107,10 +1125,10 @@ mod tests {
     /// `commands::dispatch`'s `is_nexus_role` reads.
     #[test]
     fn nexus_agent_names_identifies_a_nexus_role_dispatch() {
-        let project = tempfile::tempdir().unwrap();
+        let project = mv_core::test_support::private_tempdir();
         std::fs::create_dir_all(project.path().join(".multiverse")).unwrap();
         std::fs::write(
-            project.path().join(".multiverse/routing.log"),
+            project.path().join(".multiverse").join("routing.log"),
             "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask=20250101-nexus-aaaaaa\t\
              role=nexus\tagent=mv-nexus-1-se\tbranch=main\n",
         )
@@ -1121,10 +1139,10 @@ mod tests {
 
     #[test]
     fn nexus_agent_names_excludes_a_worker_role_dispatch() {
-        let project = tempfile::tempdir().unwrap();
+        let project = mv_core::test_support::private_tempdir();
         std::fs::create_dir_all(project.path().join(".multiverse")).unwrap();
         std::fs::write(
-            project.path().join(".multiverse/routing.log"),
+            project.path().join(".multiverse").join("routing.log"),
             "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask=20250101-builder-aaaaaa\t\
              role=builder\tagent=mv-builder-1-se\tbranch=main\n",
         )
@@ -1139,10 +1157,10 @@ mod tests {
     /// worker dispatch that reused the name.
     #[test]
     fn nexus_agent_names_keeps_only_the_newest_dispatch_for_a_reissued_name() {
-        let project = tempfile::tempdir().unwrap();
+        let project = mv_core::test_support::private_tempdir();
         std::fs::create_dir_all(project.path().join(".multiverse")).unwrap();
         std::fs::write(
-            project.path().join(".multiverse/routing.log"),
+            project.path().join(".multiverse").join("routing.log"),
             "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask=20250101-nexus-aaaaaa\t\
              role=nexus\tagent=mv-shared-1-se\tbranch=main\n\
              2020-01-02T00:00:00+00:00\tevent=dispatch\ttask=20250102-builder-bbbbbb\t\
@@ -1162,10 +1180,10 @@ mod tests {
     /// and this set is empty.
     #[test]
     fn nexus_agent_names_identifies_a_pane_only_nexus_role_dispatch() {
-        let project = tempfile::tempdir().unwrap();
+        let project = mv_core::test_support::private_tempdir();
         std::fs::create_dir_all(project.path().join(".multiverse")).unwrap();
         std::fs::write(
-            project.path().join(".multiverse/routing.log"),
+            project.path().join(".multiverse").join("routing.log"),
             "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask=20250101-nexus-aaaaaa\t\
              role=nexus\tbranch=main\n\
              2020-01-01T00:00:00+00:00\tevent=started\ttask=20250101-nexus-aaaaaa\t\
@@ -1226,7 +1244,7 @@ mod tests {
 
     #[test]
     fn set_prefer_round_trips_without_disturbing_cap() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         set_cap(dir.path(), "seat-a", Some(2)).unwrap();
         set_prefer(dir.path(), "seat-a", true).unwrap();
         assert!(is_preferred(dir.path(), "seat-a").unwrap());

@@ -38,7 +38,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use mv_core::lock::LockGuard;
 use toml_edit::{DocumentMut, Item, Table, TableLike};
 
-use crate::codex_trust::{lock_trust_store, remove_lane_entry, trusted_paths, TrustStore};
+use crate::codex_trust::{
+    entry_key, lock_trust_store, refuse_new_entry, remove_lane_entry, trusted_paths, TrustStore,
+};
 use crate::runner::lane_trust::{LaneEntry, LaneRecords, Vendor};
 
 /// Everything that can go wrong persisting Grok folder trust.
@@ -83,7 +85,8 @@ const STORE_FILENAME: &str = "trusted_folders.toml";
 /// sidecar, so aliases serialize and both possible Grok lock paths are held.
 ///
 /// `records` and the returned lane entry are as for
-/// [`crate::codex_trust::ensure_codex_trusted`].
+/// [`crate::codex_trust::ensure_codex_trusted`], and so is Windows, where only
+/// an entry that is already there is used.
 pub fn ensure_grok_trusted(
     grok_home: &Path,
     worktree: &Path,
@@ -120,7 +123,7 @@ pub fn ensure_grok_trusted(
         let mut changed = false;
         let mut lane_entry = None;
         for path in &paths {
-            let key = path.to_string_lossy().into_owned();
+            let key = entry_key(folders, path)?;
             let records = records.filter(|records| records.lane() == path);
             match folders.get_mut(&key) {
                 Some(item) => {
@@ -146,6 +149,7 @@ pub fn ensure_grok_trusted(
                     }
                 }
                 None => {
+                    refuse_new_entry("Grok", path)?;
                     if let Some(records) = records {
                         let entry = LaneEntry {
                             vendor: Vendor::Grok,
@@ -241,7 +245,9 @@ fn lock_store(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::codex_trust::validate_symlink_target;
+    #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
 
     fn folders(home: &Path) -> (String, DocumentMut) {
@@ -250,10 +256,12 @@ mod tests {
         (rendered, doc)
     }
 
+    // Unix only: on Windows no entry is added yet.
+    #[cfg(unix)]
     #[test]
     fn adds_entries_for_both_paths_without_disturbing_unrelated_content() {
-        let home = tempfile::tempdir().unwrap();
-        let existing = tempfile::tempdir().unwrap();
+        let home = mv_core::test_support::private_tempdir();
+        let existing = mv_core::test_support::private_tempdir();
         let existing_resolved = fs::canonicalize(existing.path()).unwrap();
         fs::write(
             home.path().join(STORE_FILENAME),
@@ -264,8 +272,8 @@ mod tests {
         )
         .unwrap();
 
-        let project = tempfile::tempdir().unwrap();
-        let lane = tempfile::tempdir().unwrap();
+        let project = mv_core::test_support::private_tempdir();
+        let lane = mv_core::test_support::private_tempdir();
 
         ensure_grok_trusted(home.path(), lane.path(), project.path(), None).unwrap();
 
@@ -287,10 +295,12 @@ mod tests {
         }
     }
 
+    // Unix only: on Windows no entry is added yet.
+    #[cfg(unix)]
     #[test]
     fn writes_the_shape_grok_itself_writes() {
-        let home = tempfile::tempdir().unwrap();
-        let project = tempfile::tempdir().unwrap();
+        let home = mv_core::test_support::private_tempdir();
+        let project = mv_core::test_support::private_tempdir();
 
         ensure_grok_trusted(home.path(), project.path(), project.path(), None).unwrap();
 
@@ -304,11 +314,13 @@ mod tests {
         assert!(!rendered.contains("[folders]\n"), "{rendered}");
     }
 
+    // Unix only: on Windows no entry is added yet.
+    #[cfg(unix)]
     #[test]
     fn a_second_call_is_a_byte_identical_no_op() {
-        let home = tempfile::tempdir().unwrap();
-        let project = tempfile::tempdir().unwrap();
-        let lane = tempfile::tempdir().unwrap();
+        let home = mv_core::test_support::private_tempdir();
+        let project = mv_core::test_support::private_tempdir();
+        let lane = mv_core::test_support::private_tempdir();
 
         ensure_grok_trusted(home.path(), lane.path(), project.path(), None).unwrap();
         let first = fs::read(home.path().join(STORE_FILENAME)).unwrap();
@@ -320,13 +332,15 @@ mod tests {
 
     /// Card `20261229-b-fce3b7`. Revert: ignore `decided_at` and a later
     /// decision goes with the lane.
+    // Unix only: on Windows no entry is added yet.
+    #[cfg(unix)]
     #[test]
     fn a_removed_lane_loses_only_the_entry_recorded_for_it() {
-        let home = tempfile::tempdir().unwrap();
-        let project = tempfile::tempdir().unwrap();
-        let lane = tempfile::tempdir().unwrap();
+        let home = mv_core::test_support::private_tempdir();
+        let project = mv_core::test_support::private_tempdir();
+        let lane = mv_core::test_support::private_tempdir();
         let lane = fs::canonicalize(lane.path()).unwrap();
-        let state = tempfile::tempdir().unwrap();
+        let state = mv_core::test_support::private_tempdir();
         let state = fs::canonicalize(state.path()).unwrap();
         let records = LaneRecords::for_test(&state, &lane);
         let trust = || {
@@ -355,10 +369,12 @@ mod tests {
         assert_eq!(folders(home.path()).0, edited);
     }
 
+    // Unix only: on Windows no entry is added yet.
+    #[cfg(unix)]
     #[test]
     fn a_reader_dispatch_with_one_path_adds_exactly_one_entry() {
-        let home = tempfile::tempdir().unwrap();
-        let project = tempfile::tempdir().unwrap();
+        let home = mv_core::test_support::private_tempdir();
+        let project = mv_core::test_support::private_tempdir();
 
         ensure_grok_trusted(home.path(), project.path(), project.path(), None).unwrap();
 
@@ -368,12 +384,12 @@ mod tests {
 
     #[test]
     fn refuses_an_explicit_untrusted_entry_rather_than_overriding_it() {
-        let home = tempfile::tempdir().unwrap();
-        let project = tempfile::tempdir().unwrap();
+        let home = mv_core::test_support::private_tempdir();
+        let project = mv_core::test_support::private_tempdir();
         fs::write(
             home.path().join(STORE_FILENAME),
             format!(
-                "[folders.\"{}\"]\ntrusted = false\ndecided_at = 1\n",
+                "[folders.'{}']\ntrusted = false\ndecided_at = 1\n",
                 fs::canonicalize(project.path()).unwrap().display()
             ),
         )
@@ -386,11 +402,13 @@ mod tests {
         assert!(rendered.contains("trusted = false"));
     }
 
+    // Unix only: on Windows no entry is added yet.
+    #[cfg(unix)]
     #[test]
     fn creates_grok_home_and_store_when_neither_exists() {
-        let home = tempfile::tempdir().unwrap();
+        let home = mv_core::test_support::private_tempdir();
         let grok_home = home.path().join("nested").join("grok-home");
-        let project = tempfile::tempdir().unwrap();
+        let project = mv_core::test_support::private_tempdir();
 
         ensure_grok_trusted(&grok_home, project.path(), project.path(), None).unwrap();
 
@@ -586,11 +604,9 @@ mod tests {
         let link = root_path.join("trusted_folders.toml");
         std::os::unix::fs::symlink(&target, &link).unwrap();
         let metadata = fs::symlink_metadata(&target).unwrap();
-        assert!(validate_symlink_target(&link, &target, &metadata, metadata.uid()).is_ok());
+        assert!(validate_symlink_target(&link, &target, &metadata, false).is_ok());
 
-        let error =
-            validate_symlink_target(&link, &target, &metadata, metadata.uid().wrapping_add(1))
-                .unwrap_err();
+        let error = validate_symlink_target(&link, &target, &metadata, true).unwrap_err();
 
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(
@@ -759,5 +775,25 @@ mod tests {
                 "linked={linked}: {rendered}"
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_uses_an_entry_that_is_there_and_adds_none() {
+        let home = mv_core::test_support::private_tempdir();
+        let project = mv_core::test_support::private_tempdir();
+        let lane = mv_core::test_support::private_tempdir();
+        let store = home.path().join(STORE_FILENAME);
+        let trusted = format!(
+            "[folders.'{}']\ntrusted = true\n",
+            project.path().display().to_string().to_lowercase()
+        );
+        fs::write(&store, &trusted).unwrap();
+        let ensure = |lane: &Path| ensure_grok_trusted(home.path(), lane, project.path(), None);
+
+        assert!(ensure(project.path()).unwrap().is_none());
+        let error = ensure(lane.path()).unwrap_err().to_string();
+        assert!(error.contains("not supported on Windows yet"), "{error}");
+        assert_eq!(fs::read_to_string(&store).unwrap(), trusted);
     }
 }

@@ -1,8 +1,11 @@
 //! Operator-owned Codex exec-policy rule for the fixed heavy-suite broker.
 //! Dispatch reads status only: it never creates a rules directory/file.
-use std::fs::{self, DirBuilder, File, OpenOptions};
+//!
+//! On Windows every use is refused. The rule lets Codex run one program without
+//! its sandbox, so no lane may be able to write that program, its configuration
+//! or a folder above them, and nothing checks that there yet.
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -46,7 +49,7 @@ impl SuiteRule {
         let words = [exe?, "--config", cfg?, "heavy", "suite"];
         let encoded = serde_json::to_string(&words)?;
         let text = format!("{HEADER}prefix_rule(pattern={encoded}, decision=\"allow\")\n");
-        let owner = fs::metadata(&config)?.uid();
+        let owner = access::owner(&config)?;
         Ok(Self {
             executable,
             config,
@@ -77,8 +80,7 @@ impl SuiteRule {
         let rules = self.target.parent().expect("rule parent");
         let home = rules.parent().expect("Codex home");
         for path in [home, rules] {
-            let meta = fs::symlink_metadata(path)?;
-            if !meta.is_dir() || meta.uid() != self.owner || meta.mode() & 0o022 != 0 {
+            if !access::is_safe_folder(path, self.owner)? {
                 return Err(io::Error::other("heavy: unsafe Codex rules directory"));
             }
         }
@@ -105,12 +107,7 @@ impl SuiteRule {
 
     fn generated_file(&self) -> io::Result<Option<String>> {
         self.safe_parent()?;
-        let metadata = fs::symlink_metadata(&self.target)?;
-        if !metadata.is_file()
-            || metadata.uid() != self.owner
-            || metadata.mode() & 0o777 != 0o600
-            || metadata.nlink() != 1
-        {
+        if !access::is_private_file(&self.target, self.owner)? {
             return Ok(None);
         }
         let home = self.target.parent().unwrap().parent().unwrap();
@@ -129,11 +126,10 @@ impl SuiteRule {
         let rules = self.target.parent().unwrap();
         let home = rules.parent().unwrap();
         // Do not create CODEX_HOME itself: an operator must select an existing seat.
-        let meta = fs::symlink_metadata(home)?;
-        if !meta.is_dir() || meta.uid() != self.owner || meta.mode() & 0o022 != 0 {
+        if !access::is_safe_folder(home, self.owner)? {
             return Err(io::Error::other("heavy: unsafe CODEX_HOME"));
         }
-        match DirBuilder::new().mode(0o700).create(rules) {
+        match mv_core::private::create_dir(rules) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
@@ -204,12 +200,7 @@ fn stage_rule_candidate(rules: &Path) -> io::Result<(PathBuf, File)> {
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&candidate)
-        {
+        match access::create_private_file(&candidate) {
             Ok(file) => return Ok((candidate, file)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
@@ -243,26 +234,10 @@ fn generated_format(text: &str) -> bool {
         && serde_json::to_string(&words).is_ok_and(|canonical| canonical == encoded)
 }
 
-fn safe_rule_path(path: &Path) -> io::Result<()> {
-    for (index, ancestor) in path.ancestors().enumerate() {
-        let meta = fs::symlink_metadata(ancestor)?;
-        let parent = index > 0;
-        let correct_type = if parent {
-            meta.is_dir()
-        } else {
-            meta.is_file()
-        };
-        if !safe_binding_component(correct_type, meta.mode()) {
-            return Err(io::Error::other("heavy: suite-rule executable/config and every parent must not be group/world-writable"));
-        }
-    }
-    Ok(())
-}
-
 /// Validate both pinned files before loading project configuration.
 pub fn validate_broker_paths(executable: &Path, config: &Path) -> io::Result<()> {
-    safe_rule_path(executable)?;
-    safe_rule_path(config)?;
+    access::check_rule_path(executable)?;
+    access::check_rule_path(config)?;
     // Broker entry calls this before scrubbing the environment, so the
     // caller's temp_dir() and Cargo grant roots are not lost in the scrub.
     let roots = location_roots(&std::env::temp_dir(), &cargo_shared_location(), None, &[]);
@@ -334,10 +309,6 @@ fn location_roots(
     roots
 }
 
-fn safe_binding_component(correct_type: bool, mode: u32) -> bool {
-    correct_type && mode & 0o022 == 0
-}
-
 fn outside_forbidden(paths: &[&Path], forbidden: &[PathBuf]) -> bool {
     paths
         .iter()
@@ -371,14 +342,111 @@ fn validate_outside_locations(
     Ok(())
 }
 
+/// Who may write the files and folders that a rule trusts.
+#[cfg(unix)]
+mod access {
+    use std::fs::{self, File, OpenOptions};
+    use std::io;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::path::Path;
+
+    pub(super) fn owner(path: &Path) -> io::Result<u32> {
+        Ok(fs::metadata(path)?.uid())
+    }
+
+    /// A folder of `owner` that nobody else can write.
+    pub(super) fn is_safe_folder(path: &Path, owner: u32) -> io::Result<bool> {
+        let meta = fs::symlink_metadata(path)?;
+        Ok(meta.is_dir() && meta.uid() == owner && meta.mode() & 0o022 == 0)
+    }
+
+    /// A file of `owner` with mode 0600 and no second name.
+    pub(super) fn is_private_file(path: &Path, owner: u32) -> io::Result<bool> {
+        let meta = fs::symlink_metadata(path)?;
+        Ok(meta.is_file()
+            && meta.uid() == owner
+            && meta.mode() & 0o777 == 0o600
+            && meta.nlink() == 1)
+    }
+
+    pub(super) fn create_private_file(path: &Path) -> io::Result<File> {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+    }
+
+    pub(super) fn check_rule_path(path: &Path) -> io::Result<()> {
+        for (index, ancestor) in path.ancestors().enumerate() {
+            let meta = fs::symlink_metadata(ancestor)?;
+            let parent = index > 0;
+            let correct_type = if parent {
+                meta.is_dir()
+            } else {
+                meta.is_file()
+            };
+            if !safe_binding_component(correct_type, meta.mode()) {
+                return Err(io::Error::other("heavy: suite-rule executable/config and every parent must not be group/world-writable"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn safe_binding_component(correct_type: bool, mode: u32) -> bool {
+        correct_type && mode & 0o022 == 0
+    }
+}
+
+/// The access lists of a file and of every folder above it cannot be judged
+/// yet, so each question here is an error, never a "no" or a "yes".
+#[cfg(windows)]
+mod access {
+    use std::fs::File;
+    use std::io;
+    use std::path::Path;
+
+    fn unsupported<T>() -> io::Result<T> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "heavy: the Codex suite rule is not supported on Windows yet: \
+             who can write the program, its configuration and the folders above \
+             them cannot be checked",
+        ))
+    }
+
+    pub(super) fn owner(_: &Path) -> io::Result<u32> {
+        unsupported()
+    }
+
+    pub(super) fn is_safe_folder(_: &Path, _: u32) -> io::Result<bool> {
+        unsupported()
+    }
+
+    pub(super) fn is_private_file(_: &Path, _: u32) -> io::Result<bool> {
+        unsupported()
+    }
+
+    pub(super) fn create_private_file(_: &Path) -> io::Result<File> {
+        unsupported()
+    }
+
+    pub(super) fn check_rule_path(_: &Path) -> io::Result<()> {
+        unsupported()
+    }
+}
+
 #[cfg(test)]
 mod location_tests {
     use super::*;
-    use mv_core::test_support::{private_dir_all, private_tempdir};
+    use mv_core::test_support::private_tempdir;
 
+    // Unix only: the fake Codex is a shell script, and Windows installs no rule.
+    #[cfg(unix)]
     #[test]
     fn suite_rule_candidates_ignore_pid_leftovers_and_clean_up_on_error() {
-        use std::os::unix::fs::PermissionsExt;
+        use mv_core::test_support::private_dir_all;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
         let dir = private_tempdir();
         let root = dir.path();
@@ -501,13 +569,41 @@ mod location_tests {
         ));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_refuses_the_rule_and_never_calls_it_missing() {
+        let dir = private_tempdir();
+        let program = dir.path().join("multiverse.exe");
+        let config = dir.path().join("config.toml");
+        fs::write(&program, "").unwrap();
+        fs::write(&config, "").unwrap();
+        let error = SuiteRule::new(&program, &config, dir.path()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert!(error.to_string().contains("not supported on Windows yet"));
+
+        let rules = dir.path().join("rules");
+        fs::create_dir(&rules).unwrap();
+        let rule = SuiteRule {
+            executable: program,
+            config,
+            target: rules.join(RULE_FILE),
+            text: String::new(),
+            owner: 0,
+        };
+        fs::write(&rule.target, "").unwrap();
+        assert_eq!(rule.status(), RuleStatus::Conflict);
+        assert!(rule.install(Path::new("codex.exe")).is_err());
+    }
+
+    // Unix only: these are mode bits.
+    #[cfg(unix)]
     #[test]
     fn writable_and_sticky_components_are_always_refused() {
         for mode in [0o777, 0o770, 0o702, 0o1777, 0o1770, 0o1702] {
-            assert!(!safe_binding_component(true, mode));
+            assert!(!access::safe_binding_component(true, mode));
         }
-        assert!(safe_binding_component(true, 0o700));
-        assert!(safe_binding_component(true, 0o755));
-        assert!(!safe_binding_component(false, 0o700));
+        assert!(access::safe_binding_component(true, 0o700));
+        assert!(access::safe_binding_component(true, 0o755));
+        assert!(!access::safe_binding_component(false, 0o700));
     }
 }

@@ -3,8 +3,8 @@
 //! Routing and review policy are resolved by their owning modules before calling
 //! this renderer. No selection, fleet access, or history mutation happens here.
 
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use mv_state::activity::HUB_PROJECT_NAME;
@@ -1047,19 +1047,8 @@ pub fn backup_if_edited(path: &Path) -> io::Result<Option<PathBuf>> {
             name.push(format!("-{suffix}"));
         }
         let backup = PathBuf::from(name);
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        match options.open(&backup) {
-            Ok(mut file) => {
-                file.write_all(text.as_bytes())?;
-                file.sync_all()?;
-                return Ok(Some(backup));
-            }
+        match mv_core::atomic::create_owner_read_write_only(&backup, text.as_bytes()) {
+            Ok(()) => return Ok(Some(backup)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
         }
@@ -1141,7 +1130,9 @@ pub fn clear_repoint(seed: &Path) -> io::Result<()> {
             Err(error) => return Err(error),
         }
         match mark.parent() {
-            Some(parent) => mv_core::atomic::fsync_dir(parent),
+            // If Windows brings the mark back after a loss of power, the Nexus
+            // is only prompted once more.
+            Some(parent) => mv_core::atomic::flush_entries(parent).map(|_| ()),
             None => Ok(()),
         }
     };
@@ -1153,17 +1144,13 @@ pub fn clear_repoint(seed: &Path) -> io::Result<()> {
     })
 }
 
-/// Create the folder that holds `target` at 0700, refusing a symlink.
+/// Create the folder that holds `target`, private, refusing a symlink.
 fn create_seed_dir(target: &Path) -> io::Result<()> {
     if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
         refuse_seed_symlink(parent)?;
         fs::create_dir_all(parent)?;
         refuse_seed_symlink(parent)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
-        }
+        mv_core::private::restrict_dir(parent)?;
     }
     Ok(())
 }
@@ -1566,7 +1553,7 @@ mod tests {
         use mv_state::lifecycle::{PassdownRef, PassdownState, ProdStopState, ProjectSnapshot};
         let dir = TempDir::new();
         let root = dir.0.canonicalize().unwrap();
-        let log = root.join(".multiverse/routing.log");
+        let log = root.join(".multiverse").join("routing.log");
         fs::create_dir_all(&log).unwrap();
         let mut snapshot = ProjectSnapshot {
             name: "demo".into(),
@@ -1849,6 +1836,9 @@ mod tests {
             assert_eq!(mode(&repoint_mark_path(&path)), 0o600);
             assert_eq!(mode(path.parent().unwrap()), 0o700);
         }
+        for path in [&*repoint_mark_path(&path), path.parent().unwrap()] {
+            assert!(mv_core::test_support::is_private(path));
+        }
 
         assert_eq!(fs::read_to_string(&path).unwrap(), render_seed(&context));
         assert_eq!(seed_is_stale(&path, &context).unwrap(), Some(false));
@@ -1979,7 +1969,7 @@ mod tests {
     fn resolve_handoff_reports_unreadable_history() {
         let dir = TempDir::new();
         let root = dir.0.canonicalize().unwrap();
-        let log = root.join(".multiverse/routing.log");
+        let log = root.join(".multiverse").join("routing.log");
         fs::create_dir_all(&log).unwrap();
         let mut notes = Vec::new();
         assert_eq!(
@@ -2331,12 +2321,15 @@ mod tests {
             let dir_mode = fs::metadata(&parent).unwrap().permissions().mode() & 0o777;
             assert_eq!(dir_mode, 0o700);
         }
+        assert!(mv_core::test_support::is_private(&path));
+        assert!(mv_core::test_support::is_private(&parent));
 
         let original = fs::read_to_string(&path).unwrap();
         assert_eq!(home_seed_is_stale(&path, &context).unwrap(), Some(false));
 
         fs::write(&path, format!("{original}Human edit.\n")).unwrap();
         let backup = write_home_seed(&path, &context).unwrap().unwrap();
+        assert!(mv_core::test_support::is_private(&backup));
         assert_eq!(
             fs::read_to_string(backup).unwrap(),
             format!("{original}Human edit.\n")
@@ -2399,10 +2392,12 @@ mod tests {
         assert!(resolve_passdown(&dir.0).is_some());
     }
 
+    // Unix only: a link to a file; the next test runs a folder link everywhere.
+    #[cfg(unix)]
     #[test]
     fn resolve_passdown_fails_closed_on_a_symlink_to_up() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
+        let root = dir.path().to_path_buf();
         write_passdown(&root);
         let target = root.join("target.state");
         fs::write(&target, "up\n").unwrap();
@@ -2414,8 +2409,21 @@ mod tests {
     }
 
     #[test]
+    fn resolve_passdown_fails_closed_on_a_folder_link() {
+        let dir = mv_core::test_support::private_tempdir();
+        write_passdown(dir.path());
+        let target = dir.path().join("target");
+        fs::create_dir(&target).unwrap();
+        mv_core::test_support::link_dir(&target, &dir.path().join(PASSDOWN_STATE_FILE));
+        let pending = Some(dir.path().join(PASSDOWN_FILE));
+        assert_eq!(resolve_passdown(dir.path()), pending);
+        fs::remove_dir(&target).unwrap();
+        assert_eq!(resolve_passdown(dir.path()), pending);
+    }
+
+    #[test]
     fn resolve_passdown_fails_closed_on_non_utf8() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let root = dir.path().canonicalize().unwrap();
         write_passdown(&root);
         fs::write(root.join(PASSDOWN_STATE_FILE), b"up\xff\n").unwrap();
@@ -2787,6 +2795,8 @@ mod tests {
                 0o700
             );
         }
+        assert!(mv_core::test_support::is_private(&path));
+        assert!(mv_core::test_support::is_private(path.parent().unwrap()));
     }
 
     #[test]
@@ -2816,6 +2826,8 @@ mod tests {
         // Card `20261212-b-dd1ba7`: a positive signal that the writer opened
         // the lock file inside `acquire` (one that skipped the lock never
         // does, and this wait fails), then a short window for it to poll.
+        // Windows has no such count; there only the window is left.
+        #[cfg(unix)]
         mv_state::worktrees::test_support::wait_for_open_descriptors(&lock_path, 2);
         thread::sleep(Duration::from_millis(100));
         assert!(
@@ -2837,6 +2849,7 @@ mod tests {
         assert_eq!(fs::read_to_string(backup).unwrap(), edited);
         assert_eq!(seed_is_stale(&path, &ctx).unwrap(), Some(false));
 
+        // Unix only: a link to a file; the next test runs a folder link everywhere.
         #[cfg(unix)]
         {
             let link_dir = TempDir::new();
@@ -2850,6 +2863,29 @@ mod tests {
             let err = write_seed(&link_seed, &context(&link_dir.0)).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
             assert_eq!(fs::read_to_string(&outside).unwrap(), "do not touch");
+        }
+    }
+    /// Fails if a seed is written through a link in its own place or in that of
+    /// its folder. A folder link needs no extra right on Windows.
+    #[test]
+    fn write_seed_refuses_a_folder_link_and_leaves_its_target_alone() {
+        let dir = TempDir::new();
+        let outside = dir.0.join("outside");
+        fs::create_dir(&outside).unwrap();
+        for linked_folder in [true, false] {
+            let project = dir.0.join(format!("project-{linked_folder}"));
+            fs::create_dir(&project).unwrap();
+            let seed = seed_path(&project);
+            let state = seed.parent().unwrap();
+            if linked_folder {
+                mv_core::test_support::link_dir(&outside, state);
+            } else {
+                fs::create_dir(state).unwrap();
+                mv_core::test_support::link_dir(&outside, &seed);
+            }
+            let error = write_seed(&seed, &context(&dir.0)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+            assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
         }
     }
 }
