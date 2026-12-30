@@ -18,7 +18,9 @@ use std::path::{Component, Path, Prefix};
 use std::ptr::null_mut;
 use std::slice;
 
-use windows_sys::Win32::Foundation::{LocalFree, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{
+    LocalFree, GENERIC_EXECUTE, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE,
+};
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
@@ -29,8 +31,8 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
 use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -67,6 +69,28 @@ pub struct AccessFacts {
     /// does not know. It says nothing about the owner, who can change the
     /// list: check both.
     pub private: bool,
+}
+
+/// Ownership and whether all grants that can modify the object name only
+/// the current user, SYSTEM or Administrators. Read/execute grants to others
+/// are permitted; an absent, malformed or unknown list is not trusted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WriteAccessFacts {
+    pub owner: Owner,
+    pub trusted_writers: bool,
+}
+
+/// Read the owner and inspect every ACE on this same handle. Unlike
+/// [`access_facts`], this does not require a protected list and permits public
+/// reading, so callers can apply a policy for reading existing owned files.
+/// Failure to read the descriptor is an error, never a trusted answer.
+pub fn write_access_facts(handle: BorrowedHandle<'_>) -> io::Result<WriteAccessFacts> {
+    let descriptor = read_descriptor(handle)?;
+    let user = current_user()?;
+    Ok(WriteAccessFacts {
+        owner: facts(&descriptor, &user).owner,
+        trusted_writers: grants_only_trusted_writes(&descriptor, &user) == Some(true),
+    })
 }
 
 /// Create a private folder, owned by the current user. Fails if anything
@@ -438,6 +462,50 @@ fn grants_only_trusted(descriptor: &[u8], user: &[u8]) -> Option<bool> {
     Some(true)
 }
 
+/// Fail closed on ACE forms we do not understand. Only read/execute rights
+/// may be granted to other SIDs. This also refuses DELETE, WRITE_DAC,
+/// WRITE_OWNER, generic write/all and any unknown mask bit. Denials cannot
+/// grant access; we conservatively do not try to subtract them from grants.
+fn grants_only_trusted_writes(descriptor: &[u8], user: &[u8]) -> Option<bool> {
+    let list = list_at(descriptor)?;
+    let size = usize::from(u16_at(descriptor, list + 2)?);
+    let acl = descriptor.get(list..list.checked_add(size)?)?;
+    let count = u16_at(acl, 4)?;
+    let mut entry = 8usize;
+    for _ in 0..count {
+        let size = usize::from(u16_at(acl, entry + 2)?);
+        if size < 8 {
+            return None;
+        }
+        let ace = acl.get(entry..entry.checked_add(size)?)?;
+        let sid = sid_at(ace, 8)?;
+        if sid.first() != Some(&1) || sid.len() < 8 {
+            return None;
+        }
+        match u32::from(*ace.first()?) {
+            ACCESS_DENIED_ACE_TYPE => {}
+            ACCESS_ALLOWED_ACE_TYPE => {
+                let mask = u32_at(ace, 4)?;
+                if sid != user
+                    && sid != SYSTEM
+                    && sid != ADMINISTRATORS
+                    && mask
+                        & !(FILE_GENERIC_READ
+                            | FILE_GENERIC_EXECUTE
+                            | GENERIC_READ
+                            | GENERIC_EXECUTE)
+                        != 0
+                {
+                    return Some(false);
+                }
+            }
+            _ => return Some(false),
+        }
+        entry += size;
+    }
+    Some(true)
+}
+
 // Hosted CI runs elevated with UAC off, where access checks prove little. No
 // test here tries to open something and expects to be refused by its list:
 // each reads the stored list and owner.
@@ -782,5 +850,61 @@ mod tests {
         let handle = open_for_query(dir.path()).unwrap();
         let error = access_facts(handle.as_handle()).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+    }
+
+    /// Fails if public reading is treated as writing, an unprotected list is
+    /// refused, or any modifying right can be granted to another principal.
+    /// Descriptor inspection works even on elevated CI, unlike access probes.
+    #[test]
+    fn owned_reads_allow_public_reading_but_only_trusted_writing() {
+        let user = sid_text(&current_user().unwrap());
+        for (text, accepted) in [
+            (format!("O:{user}D:(A;;FA;;;{user})(A;;FRFX;;;WD)"), true),
+            (format!("O:{user}D:(A;;FA;;;{user})(A;;GRGX;;;WD)"), true),
+            (format!("O:{user}D:P(A;;FA;;;SY)(A;;FA;;;BA)"), true),
+            (format!("O:{user}D:P"), true),
+            (format!("O:{user}D:NO_ACCESS_CONTROL"), false),
+            (format!("O:{user}"), false),
+        ] {
+            assert_eq!(
+                grants_only_trusted_writes(&sddl(&text), &current_user().unwrap()) == Some(true),
+                accepted,
+                "{text}"
+            );
+        }
+        for right in [
+            "FW", "FA", "GW", "GA", "SD", "WD", "WO", "0x2", "0x4", "0x10", "0x100",
+        ] {
+            let descriptor = sddl(&format!("O:{user}D:P(A;;FA;;;{user})(A;;{right};;;WD)"));
+            assert_eq!(
+                grants_only_trusted_writes(&descriptor, &current_user().unwrap()),
+                Some(false),
+                "{right}"
+            );
+        }
+    }
+
+    /// Fails if an unknown ACE is skipped, a zero length loops forever, or a
+    /// truncated SID can borrow bytes from outside its own ACE or ACL.
+    #[test]
+    fn owned_reads_refuse_unknown_and_malformed_lists() {
+        let user = current_user().unwrap();
+        let whole = sddl("D:P(A;;FA;;;SY)");
+        let entry = list_at(&whole).unwrap() + 8;
+        assert_eq!(grants_only_trusted_writes(&whole, &user), Some(true));
+        for kind in 2..=u8::MAX {
+            let mut unknown = whole.clone();
+            unknown[entry] = kind;
+            assert_ne!(grants_only_trusted_writes(&unknown, &user), Some(true));
+        }
+        for size in [0u16, 4, 8, 12] {
+            let mut short = whole.clone();
+            short[entry + 2..entry + 4].copy_from_slice(&size.to_le_bytes());
+            assert_ne!(grants_only_trusted_writes(&short, &user), Some(true));
+        }
+        assert_ne!(
+            grants_only_trusted_writes(&whole[..entry + 10], &user),
+            Some(true)
+        );
     }
 }

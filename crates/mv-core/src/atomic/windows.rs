@@ -1,5 +1,6 @@
 //! Creating a private file works on Windows. Everything that also needs an
-//! atomic rename or an open that follows no link refuses until that is ported.
+//! atomic rename still refuses until that is ported. Owned reads use the
+//! handle-relative reader and inspect ownership and writing rights.
 //!
 //! `NamedTempFile` must not hold private data here: it ignores access lists, so
 //! its files inherit whatever the folder grants.
@@ -30,9 +31,38 @@ pub fn write_atomic_new(
 pub fn write_atomic_with_mode(_path: &Path, _contents: &[u8], _mode: u32) -> io::Result<()> {
     Err(unsupported())
 }
-/// Refuse rather than skip ownership or no-follow checks.
-pub fn open_owned_regular(_path: &Path) -> io::Result<File> {
-    Err(unsupported())
+/// Open a regular single-link disk file through checked directory handles.
+/// The owner must be the current user, Administrators or SYSTEM, and its ACL
+/// may grant writing only to those principals. Public reading is allowed,
+/// just as it is by the Unix reader. Unreadable or missing ACLs are refused.
+pub fn open_owned_regular(path: &Path) -> io::Result<File> {
+    use std::os::windows::io::AsHandle;
+
+    let file = crate::secure_open::open_absolute_file(path, "migration target")?;
+    if !mv_win::volume_facts(file.as_handle())?.enforces_access_lists {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the volume does not enforce access lists",
+        ));
+    }
+    validate_owned_target(mv_win::write_access_facts(file.as_handle())?)?;
+    Ok(file)
+}
+
+fn validate_owned_target(facts: mv_win::WriteAccessFacts) -> io::Result<()> {
+    use mv_win::Owner;
+    match facts.owner {
+        Owner::CurrentUser | Owner::Administrators | Owner::System => {}
+        Owner::Other => {
+            return Err(io::Error::other(
+                "migration target must be owned by the current user, Administrators or SYSTEM",
+            ))
+        }
+    }
+    if !facts.trusted_writers {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "migration target must allow writing only by the current user, Administrators or SYSTEM"));
+    }
+    Ok(())
 }
 /// Refuse before creating directories or publishing any files.
 pub fn write_atomic_files_nofollow(_dir: &Path, _files: &[(&str, &[u8], u32)]) -> io::Result<()> {
@@ -125,5 +155,30 @@ mod tests {
         let error = create_owner_read_write_only(&missing.join("backup"), b"new").unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
         assert!(!missing.exists());
+    }
+
+    /// Fails if any untrusted owner or writer is accepted, or if the three
+    /// trusted owners are not all accepted. Synthetic facts keep this policy
+    /// check independent of the administrator rights on hosted Windows CI.
+    #[test]
+    fn owned_target_policy_requires_a_trusted_owner_and_writers() {
+        for owner in [
+            Owner::CurrentUser,
+            Owner::Administrators,
+            Owner::System,
+            Owner::Other,
+        ] {
+            for trusted_writers in [true, false] {
+                let result = validate_owned_target(mv_win::WriteAccessFacts {
+                    owner,
+                    trusted_writers,
+                });
+                assert_eq!(
+                    result.is_ok(),
+                    owner != Owner::Other && trusted_writers,
+                    "{owner:?}, writers={trusted_writers}"
+                );
+            }
+        }
     }
 }
