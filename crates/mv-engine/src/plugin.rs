@@ -1,8 +1,9 @@
 //! The rules behind the hidden `multiverse plugin` commands, which do what
 //! `scripts/plugin-action.sh` (with `warn-version-drift.sh`),
-//! `inspect-task.sh` and `reclaim-preview.sh` do. Exit codes, texts and
-//! exported values are the scripts' own; `scripts/tests/test_plugin_parity.py`
-//! compares the two. Nothing in the plugin manifest calls these yet.
+//! `inspect-task.sh`, `reclaim-preview.sh`, `open-dashboard.sh` and
+//! `open-pickers.sh` do. Exit codes, texts and exported values are the
+//! scripts' own; `scripts/tests/test_plugin_parity.py` compares the two.
+//! Nothing in the plugin manifest calls these yet.
 //!
 //! A managed action uses only the directories Herdr names. There is no
 //! fallback to another configuration, which could select another fleet.
@@ -12,6 +13,9 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf, MAIN_SEPARATOR_STR};
 
+use mv_herdr::argv::{self, HerdrCommand};
+use mv_herdr::listing::readable_panes;
+use mv_herdr::run::refuses_real_herdr;
 use regex::Regex;
 
 pub const CONFIG_DIR_ENV: &str = "HERDR_PLUGIN_CONFIG_DIR";
@@ -23,6 +27,8 @@ pub const CONTEXT_ENV: &str = "HERDR_PLUGIN_CONTEXT_JSON";
 pub const VERSION_CHECKED_ENV: &str = "MULTIVERSE_PLUGIN_VERSION_CHECKED";
 
 const MANIFEST: &str = "herdr-plugin.toml";
+/// `id` in the manifest.
+const PLUGIN_ID: &str = "multiverse";
 
 /// A plugin command that stops before it runs anything: exit 3, with this
 /// text on stderr.
@@ -85,12 +91,7 @@ impl Launch {
                 Path::new(&config).display()
             )));
         }
-        let root = self.root().ok_or_else(|| {
-            Refusal(format!(
-                "plugin-action: this program is not bin/multiverse of a plugin checkout with \
-                 {MANIFEST}; start it from there, or set {PLUGIN_ROOT_ENV}"
-            ))
-        })?;
+        let root = self.checkout()?;
         let binary = binary_in(&root);
         let read_only = (!may_write(first_word)).then(|| OsString::from("1"));
         let vars = vec![
@@ -102,8 +103,16 @@ impl Launch {
         Ok(ManagedAction { root, binary, vars })
     }
 
-    /// The plugin checkout this program belongs to.
-    ///
+    /// The plugin checkout this program belongs to, or why there is none.
+    pub fn checkout(&self) -> Result<PathBuf, Refusal> {
+        self.root().ok_or_else(|| {
+            Refusal(format!(
+                "plugin-action: this program is not bin/multiverse of a plugin checkout with \
+                 {MANIFEST}; start it from there, or set {PLUGIN_ROOT_ENV}"
+            ))
+        })
+    }
+
     /// The first choice is the path the program was started by, as the
     /// scripts use `$0`: the invocation is part of the seed digest, and
     /// another spelling of the same directory marks every seed as out of
@@ -299,6 +308,104 @@ fn context_field(context: &str, key: &str) -> Option<String> {
     let value = field.captures(context)?.get(1)?.as_str();
     let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"_:.-".contains(&byte);
     (!value.is_empty() && value.bytes().all(plain)).then(|| value.to_owned())
+}
+
+/// A `[[panes]]` entry of the manifest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pane {
+    Dashboard,
+    Pickers,
+}
+
+impl Pane {
+    pub const ALL: [Self; 2] = [Self::Dashboard, Self::Pickers];
+
+    /// Its `id`, which is also its word on the command line.
+    pub fn entrypoint(self) -> &'static str {
+        match self {
+            Self::Dashboard => "dashboard",
+            Self::Pickers => "pickers",
+        }
+    }
+
+    /// Its `title`. Herdr makes that the label of the pane it opens, so an
+    /// open one is found by it.
+    fn title(self) -> &'static str {
+        match self {
+            Self::Dashboard => "Multiverse Board",
+            Self::Pickers => "Multiverse Pickers",
+        }
+    }
+
+    /// The name `plugin open` reports under: that of its script.
+    pub fn opener(self) -> &'static str {
+        match self {
+            Self::Dashboard => "open-dashboard",
+            Self::Pickers => "open-pickers",
+        }
+    }
+}
+
+/// Refuses `plugin open` where it would start a real Herdr from a test,
+/// before anything runs.
+pub fn check_opener_herdr(pane: Pane) -> Result<(), Refusal> {
+    if !refuses_real_herdr(&argv::herdr_binary()) {
+        return Ok(());
+    }
+    Err(Refusal(format!(
+        "{}: refusing the bare `herdr` token: HERDR_BIN_PATH is unset/blank and \
+         MV_TEST_FORBID_REAL_HERDR forbids falling back to a real herdr on PATH",
+        pane.opener()
+    )))
+}
+
+/// The last step of `plugin open`: a line for stdout, then the Herdr command
+/// that focuses or opens the pane.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Opening {
+    pub note: String,
+    pub command: HerdrCommand,
+}
+
+/// Focuses `pane` where `listing`, the reply to `herdr pane list`, shows it,
+/// and opens it otherwise. A second pane is a smaller harm than an action
+/// that does nothing, so a reply that cannot be read counts as "not open".
+/// `workspace` is `HERDR_WORKSPACE_ID`.
+pub fn opening(pane: Pane, listing: &str, workspace: Option<&OsStr>) -> Opening {
+    let opener = pane.opener();
+    match open_pane(pane, listing, workspace) {
+        Some(pane_id) => Opening {
+            note: format!("{opener}: focusing {pane_id}"),
+            command: argv::plugin_pane_focus(&pane_id),
+        },
+        None => {
+            let entrypoint = pane.entrypoint();
+            Opening {
+                note: format!("{opener}: opening {PLUGIN_ID} {entrypoint}"),
+                command: argv::plugin_pane_open_default(PLUGIN_ID, entrypoint),
+            }
+        }
+    }
+}
+
+/// The first open `pane` in `workspace`, else the first anywhere. A record
+/// without a pane id or a workspace counts as unreadable, as in the scripts.
+fn open_pane(pane: Pane, listing: &str, workspace: Option<&OsStr>) -> Option<String> {
+    let mut first = None;
+    for record in readable_panes(listing) {
+        let home = record.workspace_id.unwrap_or_default();
+        if record.label.as_deref() != Some(pane.title())
+            || record.pane_id.is_empty()
+            || home.is_empty()
+        {
+            continue;
+        }
+        if workspace.is_some_and(|workspace| workspace == home.as_str()) {
+            return Some(record.pane_id);
+        }
+        first.get_or_insert(record.pane_id);
+    }
+    first
 }
 
 /// One run of this program during `plugin reclaim-preview`. Both are readers.
@@ -683,6 +790,90 @@ mod tests {
                 context_selector(context).unwrap_err().0,
                 "inspect-task: context has no focused pane ID or agent name",
                 "{context}"
+            );
+        }
+    }
+
+    /// Fails if an entry of the manifest is renamed and this module is not:
+    /// the pane would then never be found, or never open.
+    #[test]
+    fn the_panes_are_those_of_the_manifest() {
+        let path = crate::runner::manifest_dir::resolve(env!("CARGO_MANIFEST_DIR"))
+            .join("../../herdr-plugin.toml");
+        let manifest: toml_edit::DocumentMut = fs::read_to_string(path).unwrap().parse().unwrap();
+        assert_eq!(manifest["id"].as_str(), Some(PLUGIN_ID));
+        let panes: Vec<_> = manifest["panes"]
+            .as_array_of_tables()
+            .unwrap()
+            .iter()
+            .map(|entry| {
+                (
+                    entry["id"].as_str().unwrap(),
+                    entry["title"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            panes,
+            Pane::ALL.map(|pane| (pane.entrypoint(), pane.title()))
+        );
+    }
+
+    #[test]
+    fn an_open_pane_is_focused_here_first_and_then_anywhere() {
+        let listing = r#"{"result":{"panes":[
+            {"pane_id":"w1:p1","workspace_id":"w1"},
+            {"pane_id":"w1:p2","workspace_id":"w1","label":"Multiverse Pickers"},
+            {"pane_id":"w2:p1","workspace_id":"w2","label":"Multiverse Board"},
+            {"pane_id":"w3:p1","workspace_id":"w3","label":"Multiverse Board"},
+            {"pane_id":"w3:p2","workspace_id":"w3","label":"Multiverse Board"}]}}"#;
+        for (pane, workspace, expected) in [
+            (Pane::Dashboard, Some("w3"), "w3:p1"),
+            (Pane::Dashboard, Some("w1"), "w2:p1"),
+            (Pane::Dashboard, Some(""), "w2:p1"),
+            (Pane::Dashboard, None, "w2:p1"),
+            (Pane::Pickers, Some("w3"), "w1:p2"),
+        ] {
+            let opening = opening(pane, listing, workspace.map(OsStr::new));
+            assert_eq!(
+                opening.note,
+                format!("{}: focusing {expected}", pane.opener())
+            );
+            assert_eq!(
+                opening.command.argv[1..],
+                ["plugin", "pane", "focus", expected],
+                "{pane:?} in {workspace:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pane_is_opened_when_none_can_be_read() {
+        for listing in [
+            r#"{"result":{"panes":[]}}"#,
+            r#"{"result":{"panes":[{"pane_id":"w1:p1","workspace_id":"w1","label":"Multiverse board"}]}}"#,
+            // Bad records: no pane id, an empty one, no workspace.
+            r#"{"result":{"panes":[{"workspace_id":"w1","label":"Multiverse Board"},
+                {"pane_id":"","workspace_id":"w1","label":"Multiverse Board"},
+                {"pane_id":"w1:p1","label":"Multiverse Board"}]}}"#,
+            r#"{"result":{"panes":[{"pane_id":"w1:p1""#,
+            "not json",
+            "",
+        ] {
+            let opening = opening(Pane::Dashboard, listing, Some(OsStr::new("w1")));
+            assert_eq!(opening.note, "open-dashboard: opening multiverse dashboard");
+            assert_eq!(
+                opening.command.argv[1..],
+                [
+                    "plugin",
+                    "pane",
+                    "open",
+                    "--plugin",
+                    "multiverse",
+                    "--entrypoint",
+                    "dashboard"
+                ],
+                "{listing}"
             );
         }
     }

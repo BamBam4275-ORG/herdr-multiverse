@@ -127,10 +127,15 @@ fn an_inherited_read_only_marker_is_replaced() {
 
 /// Fails if a named configuration is ignored in favour of Herdr's.
 #[test]
-fn commands_without_arguments_refuse_a_config_flag() {
+fn commands_for_herdrs_fleet_refuse_a_config_flag() {
     let (sandbox, plugin) = (Sandbox::new(), Plugin::new());
-    for verb in ["inspect-task", "reclaim-preview"] {
-        let command = plugin.command(&sandbox, &[verb, "--config", "other.toml"]);
+    for words in [
+        &["inspect-task"][..],
+        &["reclaim-preview"],
+        &["open", "dashboard"],
+    ] {
+        let words = [words, &["--config", "other.toml"]].concat();
+        let command = plugin.command(&sandbox, &words);
         let output = unchanged(&sandbox, command);
         assert_code(&output, 3);
         assert!(

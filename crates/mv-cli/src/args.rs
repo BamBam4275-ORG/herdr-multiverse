@@ -507,7 +507,7 @@ fn queue() -> Command {
 fn plugin() -> Command {
     group("plugin", "Commands for the Herdr plugin manifest, not for direct use")
         .hide(true)
-        .after_help("Each command uses the configuration in HERDR_PLUGIN_CONFIG_DIR and the state in HERDR_PLUGIN_STATE_DIR, and exits 3 when one of them is missing or not absolute.")
+        .after_help("Each command except open uses the configuration in HERDR_PLUGIN_CONFIG_DIR and the state in HERDR_PLUGIN_STATE_DIR, and exits 3 when one of them is missing or not absolute.")
         .subcommand(
             Command::new("action")
                 .about("Run one multiverse command with the plugin's configuration and state; read-only unless it is start or import-python")
@@ -529,6 +529,18 @@ fn plugin() -> Command {
             Command::new("reclaim-preview")
                 .about("Preview reclaimable panes of every configured project; closes nothing"),
         )
+        .subcommand(
+            Command::new("open")
+                .about("Focus a pane of the plugin, or open it if it is not open")
+                .after_help("Needs no configuration. Takes the pane in the workspace HERDR_WORKSPACE_ID first, then one in any other. Gives `herdr pane list` 30 seconds, and exits 1 when that fails; otherwise the output and the exit code are Herdr's own.")
+                .arg(plugin_pane()),
+        )
+}
+
+fn plugin_pane() -> Arg {
+    positional("pane", true, "Which pane of the plugin")
+        .value_name("PANE")
+        .value_parser(mv_engine::plugin::Pane::ALL.map(mv_engine::plugin::Pane::entrypoint))
 }
 
 fn heavy() -> Command {
@@ -1884,6 +1896,19 @@ mod tests {
                 .collect();
             assert_eq!(got, words);
             assert!(action.get_one::<String>("config").is_none(), "{words:?}");
+        }
+    }
+
+    #[test]
+    fn plugin_open_takes_exactly_one_known_pane() {
+        for pane in ["dashboard", "pickers"] {
+            assert!(command()
+                .try_get_matches_from(["multiverse", "plugin", "open", pane])
+                .is_ok());
+        }
+        for words in [&[][..], &["board"], &["dashboard", "pickers"]] {
+            let argv = ["multiverse", "plugin", "open"].iter().chain(words);
+            assert!(command().try_get_matches_from(argv).is_err(), "{words:?}");
         }
     }
 

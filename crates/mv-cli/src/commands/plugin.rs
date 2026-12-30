@@ -3,11 +3,15 @@
 //! [`mv_engine::plugin`]; this module parses, starts and prints.
 
 use std::ffi::{OsStr, OsString};
-use std::io;
+use std::io::{self, Write};
+use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 
 use clap::ArgMatches;
-use mv_engine::plugin::{self, Launch, ManagedAction, PreviewStep, Refusal, StepResult};
+use mv_engine::mv_herdr::argv::pane_list;
+use mv_engine::mv_herdr::envelope::EXIT_OK;
+use mv_engine::mv_herdr::run::{hand_over, run_with_caller_environment};
+use mv_engine::plugin::{self, Launch, Pane, PreviewStep, Refusal, StepResult};
 
 use crate::exit::{self, Failure};
 
@@ -22,6 +26,10 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
         "reclaim-preview" => {
             refuse_config(name, args)?;
             reclaim_preview()
+        }
+        "open" => {
+            refuse_config(name, args)?;
+            open(pane_named(args))
         }
         _ => unreachable!("clap validates plugin verbs"),
     }
@@ -44,14 +52,22 @@ fn action_words(args: &ArgMatches) -> Vec<OsString> {
     words
 }
 
-/// These two take no arguments. Ignoring the global `--config` would answer
-/// for another fleet than the one it names.
+fn pane_named(args: &ArgMatches) -> Pane {
+    let name = args.get_one::<String>("pane").expect("required pane");
+    Pane::ALL
+        .into_iter()
+        .find(|pane| pane.entrypoint() == name)
+        .expect("clap validates the pane")
+}
+
+/// Every verb but `action` works on Herdr's own fleet. Ignoring the global
+/// `--config` would answer for another fleet than the one it names.
 fn refuse_config(name: &str, args: &ArgMatches) -> Result<(), Failure> {
     if args.get_one::<String>("config").is_none() {
         return Ok(());
     }
     Err(Failure::Config(format!(
-        "plugin {name} reads the configuration in {} and takes no --config",
+        "plugin {name} works on the configuration in {} and takes no --config",
         plugin::CONFIG_DIR_ENV
     )))
 }
@@ -61,12 +77,10 @@ fn refused(refusal: Refusal) -> Failure {
     Failure::Reported(exit::NEEDS_CONFIG)
 }
 
-fn warn_about_version(managed: &ManagedAction) {
+fn warn_about_version(root: &Path) {
     let checked = std::env::var_os(plugin::VERSION_CHECKED_ENV);
     let program_version = env!("CARGO_PKG_VERSION");
-    if let Some(warning) =
-        plugin::version_warning(&managed.root, program_version, checked.as_deref())
-    {
+    if let Some(warning) = plugin::version_warning(root, program_version, checked.as_deref()) {
         eprintln!("{warning}");
     }
 }
@@ -77,7 +91,7 @@ fn action(words: Vec<OsString>) -> Result<(), Failure> {
     let managed = Launch::from_process()
         .action(words.first().map(OsString::as_os_str))
         .map_err(refused)?;
-    warn_about_version(&managed);
+    warn_about_version(&managed.root);
     for (name, value) in &managed.vars {
         match value {
             Some(value) => std::env::set_var(name, value),
@@ -135,7 +149,7 @@ fn preview_step(step: PreviewStep<'_>) -> io::Result<StepResult> {
     }
     match step {
         PreviewStep::ListProjects => {
-            warn_about_version(&managed);
+            warn_about_version(&managed.root);
             command.stdin(Stdio::inherit()).stdout(Stdio::piped());
         }
         // The script's loop gives these its project list as stdin, never a
@@ -152,6 +166,44 @@ fn preview_step(step: PreviewStep<'_>) -> io::Result<StepResult> {
         code: shell_code(output.status),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
     })
+}
+
+/// Focuses the open pane, or opens one. Needs neither a configuration nor a
+/// project. Herdr answers for itself: its output and exit code are this
+/// command's.
+fn open(pane: Pane) -> Result<(), Failure> {
+    let failed = |error: String| Failure::Operation(format!("{}: {error}", pane.opener()));
+    let root = Launch::from_process().checkout().map_err(refused)?;
+    // The script's `cd`, for the same relative HERDR_BIN_PATH and the same
+    // directory in Herdr.
+    std::env::set_current_dir(&root).map_err(|error| failed(error.to_string()))?;
+    std::env::set_var("PWD", &root);
+    plugin::check_opener_herdr(pane).map_err(refused)?;
+    warn_about_version(&root);
+
+    let listing = match run_with_caller_environment(&pane_list(None), None) {
+        Ok(reply) => {
+            eprint!("{}", reply.stderr);
+            (reply.returncode == EXIT_OK).then_some(reply.stdout)
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            None
+        }
+    };
+    let listing = listing.ok_or_else(|| failed("herdr pane list failed".to_owned()))?;
+    let workspace = std::env::var_os("HERDR_WORKSPACE_ID");
+    let opening = plugin::opening(pane, &listing, workspace.as_deref());
+    let mut out = io::stdout();
+    // Before Herdr writes to the same stdout.
+    writeln!(out, "{}", opening.note)
+        .and_then(|()| out.flush())
+        .map_err(|error| failed(error.to_string()))?;
+    let status = hand_over(&opening.command).map_err(|error| failed(error.to_string()))?;
+    match shell_code(status) {
+        exit::OK => Ok(()),
+        code => Err(Failure::Reported(code)),
+    }
 }
 
 /// The exit code as a shell's `$?` has it.

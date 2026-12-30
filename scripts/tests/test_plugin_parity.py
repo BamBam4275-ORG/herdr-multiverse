@@ -34,6 +34,8 @@ SCRIPTS = (
     "warn-version-drift.sh",
     "inspect-task.sh",
     "reclaim-preview.sh",
+    "open-dashboard.sh",
+    "open-pickers.sh",
 )
 MANIFEST = tomllib.loads((REPO / "herdr-plugin.toml").read_text())
 TASK = "20261204-critic-aaaaaa"
@@ -49,6 +51,8 @@ TIMESTAMP = re.compile(
     rb"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)"
 )
 
+# With a replies file (World.reply) the n-th call with the same words gets the
+# n-th reply for them, and every later one the last. It answers nothing else.
 FAKE_HERDR = """#!{python}
 import json, os, sys
 env = {{key: value for key, value in os.environ.items()
@@ -56,6 +60,16 @@ env = {{key: value for key, value in os.environ.items()
 with open({log!r}, "a") as log:
     log.write(json.dumps({{"argv": sys.argv[1:], "cwd": os.getcwd(), "env": env}},
                          sort_keys=True) + "\\n")
+if os.path.exists({replies!r}):
+    with open({replies!r}) as file:
+        given = json.load(file).get(" ".join(sys.argv[1:]))
+    if given:
+        with open({log!r}) as log:
+            calls = sum(json.loads(line)["argv"] == sys.argv[1:] for line in log)
+        reply = given[min(calls, len(given)) - 1]
+        sys.stdout.write(reply.get("stdout", ""))
+        sys.stderr.write(reply.get("stderr", ""))
+        sys.exit(reply.get("code", 0))
 if sys.argv[1:] == ["agent", "list"]:
     result = {{"agents": [{{"agent": "codex", "agent_status": "idle",
               "name": "mv-critic-target", "pane_id": "w1:p7", "cwd": {project!r}}}]}}
@@ -94,6 +108,7 @@ class World:
         self.project = path / "project"
         self.home = path / "home"
         self.log = path / "herdr-calls.jsonl"
+        self.replies = path / "herdr-replies.json"
         self.binary = self.root / "bin/multiverse"
         for folder in (self.root / "scripts", self.root / "bin", self.config,
                        self.state, self.home, path / "claude-seat", path / "hub"):
@@ -113,7 +128,8 @@ class World:
         self._write_history()
         fake = path / "fake-herdr"
         fake.write_text(FAKE_HERDR.format(
-            python=sys.executable, log=str(self.log), project=str(self.project), task=TASK))
+            python=sys.executable, log=str(self.log), replies=str(self.replies),
+            project=str(self.project), task=TASK))
         fake.chmod(0o755)
         self.env = {
             "PATH": str(Path(sys.executable).parent) + os.pathsep + os.defpath,
@@ -162,6 +178,10 @@ class World:
             f"2026-12-04T00:02:00Z\tevent=result\ttask={TASK}\tstatus=done\tstate=done\tpane=w1:p7",
         ] + [f"{line}\tcrc32={zlib.crc32(line.encode()):08x}" for line in cards]
         (history / "routing.log").write_text("\n".join(lines) + "\n")
+
+    def reply(self, replies):
+        """What the fake Herdr answers: {words: [{stdout, stderr, code}]}."""
+        self.replies.write_text(json.dumps(replies))
 
     def set_manifest_version(self, version):
         path = self.root / "herdr-plugin.toml"
@@ -277,6 +297,9 @@ class PluginParityTests(unittest.TestCase):
 
     def reclaim(self, prepare=None):
         return self.compare(["scripts/reclaim-preview.sh"], ["reclaim-preview"], prepare)
+
+    def open_pane(self, pane, prepare=None):
+        return self.compare([f"scripts/open-{pane}.sh"], ["open", pane], prepare)
 
     def assert_nothing_written(self, outcome):
         self.assertEqual(changes(outcome.before, outcome.after), {})
@@ -704,6 +727,144 @@ class PluginParityTests(unittest.TestCase):
         self.assertEqual(outcome.code, 3, outcome.stderr)
         self.assertEqual(outcome.stdout, "")
         self.assertNotEqual(outcome.stderr, "")
+
+    def test_open_focuses_or_opens_the_pane(self):
+        """Fails if another pane is chosen, a bad record hides the good ones,
+        an unreadable list stops the action, or a flag is added."""
+        def pane(pane_id, workspace, label="Multiverse Board", **more):
+            return {"pane_id": pane_id, "workspace_id": workspace, "label": label, **more}
+
+        def listed(*panes, **layout):
+            return json.dumps({"id": "x", "result": {"panes": panes}}, **layout)
+
+        here, there = pane("w2:p2", "w2"), pane("w1:p9", "w1")
+        pickers = pane("w1:p5", "w1", "Multiverse Pickers")
+        capture = json.loads((REPO / "fixtures/herdr/pane-list-0.9.5.json").read_text())
+        capture["result"]["panes"] += [there, here]
+        for name, entrypoint, listing, focused in (
+            ("none", "dashboard", listed(pane("w1:p1", "w1", "other"), pickers), None),
+            ("none", "pickers", listed(there), None),
+            ("this workspace first", "dashboard", listed(there, here), "w2:p2"),
+            ("another workspace", "pickers", listed(there, pickers), "w1:p5"),
+            ("pretty", "dashboard", listed(there, indent=2), "w1:p9"),
+            ("real reply", "dashboard", json.dumps(capture), "w2:p2"),
+            ("bad records", "dashboard", listed(
+                7, pane(None, "w2"), pane("", "w2"), pane("w2:p7", None), there), "w1:p9"),
+            ("only bad records", "dashboard", listed(
+                {"pane_id": "w2:p7", "label": "Multiverse Board"}), None),
+            ("no JSON", "dashboard", "not json", None),
+            ("cut off", "pickers", '{"result":{"panes":[{"pane_id":"w2:p2",', None),
+            ("empty", "dashboard", "", None),
+        ):
+            last = f"plugin pane focus {focused}" if focused else (
+                f"plugin pane open --plugin multiverse --entrypoint {entrypoint}"
+            )
+
+            def prepare(world):
+                world.env["HERDR_WORKSPACE_ID"] = "w2"
+                world.reply({
+                    "pane list": [{"stdout": listing}],
+                    last: [{"stdout": "from Herdr\n"}],
+                })
+
+            with self.subTest(name, entrypoint=entrypoint):
+                outcome = self.open_pane(entrypoint, prepare)
+                self.assertEqual((outcome.code, outcome.stderr), (0, ""))
+                note = f"focusing {focused}" if focused else f"opening multiverse {entrypoint}"
+                self.assertEqual(
+                    outcome.stdout, f"open-{entrypoint}: {note}\nfrom Herdr\n"
+                )
+                self.assertEqual(
+                    [" ".join(call["argv"]) for call in outcome.calls], ["pane list", last]
+                )
+                self.assert_nothing_written(outcome)
+
+    def test_open_passes_on_herdrs_environment_answer_and_exit_code(self):
+        """Fails if a variable is lost or changed on the way to either call,
+        if Herdr's answer is changed, or if a configuration is needed."""
+        seen = []
+
+        def prepare(world):
+            shutil.rmtree(world.config)
+            world.env.pop("HERDR_PLUGIN_CONFIG_DIR")
+            world.set_manifest_version("99.0.0")
+            world.env.update({
+                "HERDR_ENV": "1",
+                "HERDR_PANE_ID": "w1:p1",
+                "HERDR_PLUGIN_ROOT": str(world.root),
+                "HERDR_SESSION": "parity",
+                "HERDR_SOCKET_PATH": str(world.path / "no-such.sock"),
+                "HERDR_TAB_ID": "w1:t1",
+                "HERDR_WORKSPACE_ID": "w1",
+            })
+            seen.append((str(world.root), {
+                key: value for key, value in world.env.items()
+                if key.startswith(("HERDR_", "MULTIVERSE_"))
+            }))
+            world.reply({
+                "pane list": [{"stdout": '{"result":{"panes":[]}}', "stderr": "list note\n"}],
+                "plugin pane open --plugin multiverse --entrypoint pickers": [
+                    {"stdout": "refused\n", "stderr": "open note\n", "code": 5}
+                ],
+            })
+
+        outcome = self.open_pane("pickers", prepare)
+        self.assertEqual(outcome.code, 5)
+        self.assertEqual(outcome.stdout, "open-pickers: opening multiverse pickers\nrefused\n")
+        warning, *notes = outcome.stderr.splitlines()
+        self.assertIn("herdr-plugin.toml is version 99.0.0;", warning)
+        self.assertEqual(notes, ["list note", "open note"])
+        self.assertEqual(
+            [(call["cwd"], call["env"]) for call in outcome.calls], seen[:1] * 2
+        )
+
+    def test_open_stops_when_the_list_fails(self):
+        """Fails if a pane is opened although Herdr did not answer."""
+        def prepare(world):
+            world.reply({"pane list": [
+                {"stdout": '{"result":{"panes":[]}}', "stderr": "socket down\n", "code": 7}
+            ]})
+
+        outcome = self.open_pane("dashboard", prepare)
+        self.assertEqual((outcome.code, outcome.stdout), (1, ""))
+        self.assertEqual(
+            outcome.stderr, "socket down\nopen-dashboard: herdr pane list failed\n"
+        )
+        self.assertEqual([call["argv"] for call in outcome.calls], [["pane", "list"]])
+
+    def test_open_uses_herdr_on_the_path_unless_a_test_forbids_it(self):
+        """Fails if the guard lets a bare `herdr` run, if anything is printed
+        before the refusal, or if an install without HERDR_BIN_PATH breaks."""
+        for guard, allowed in (("0", True), (None, True), (" yes ", False)):
+            def prepare(world):
+                folder = world.path / "path"
+                folder.mkdir()
+                shutil.copy2(world.env.pop("HERDR_BIN_PATH"), folder / "herdr")
+                # Only the fake and the system's own tools: no real Herdr may
+                # be on this PATH while the guard is off.
+                world.env["PATH"] = f"{folder}{os.pathsep}/usr/bin{os.pathsep}/bin"
+                world.env.pop("MV_TEST_FORBID_REAL_HERDR")
+                if guard is not None:
+                    world.env["MV_TEST_FORBID_REAL_HERDR"] = guard
+                if not allowed:
+                    world.set_manifest_version("99.0.0")
+                world.reply({
+                    "pane list": [{"stdout": '{"result":{"panes":[]}}'}],
+                    "plugin pane open --plugin multiverse --entrypoint dashboard": [{}],
+                })
+
+            with self.subTest(guard=guard):
+                outcome = self.open_pane("dashboard", prepare)
+                if allowed:
+                    self.assertEqual((outcome.code, outcome.stderr), (0, ""))
+                    self.assertEqual(len(outcome.calls), 2)
+                else:
+                    self.assertEqual((outcome.code, outcome.stdout), (3, ""))
+                    self.assertTrue(
+                        outcome.stderr.startswith("open-dashboard: refusing the bare `herdr`"),
+                        outcome.stderr,
+                    )
+                    self.assertEqual(outcome.calls, [])
 
 
 class RequiredBinaryTests(unittest.TestCase):

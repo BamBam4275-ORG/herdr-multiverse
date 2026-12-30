@@ -52,6 +52,26 @@ pub struct HerdrRecord {
     pub foreground_cwd: Option<String>,
     /// A pane's own label. Agent records carry none.
     pub label: Option<String>,
+    pub workspace_id: Option<String>,
+}
+
+/// The fields of one record, or `None` without a string `pane_id`.
+fn read_record(record: &serde_json::Value) -> Option<HerdrRecord> {
+    let text = |field: &str| {
+        record
+            .get(field)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
+    Some(HerdrRecord {
+        pane_id: text("pane_id")?,
+        name: text("name"),
+        agent_status: text("agent_status"),
+        cwd: text("cwd"),
+        foreground_cwd: text("foreground_cwd"),
+        label: text("label"),
+        workspace_id: text("workspace_id"),
+    })
 }
 
 /// The one reader for a Herdr agent or pane listing's stdout, shared by
@@ -85,36 +105,41 @@ pub fn parse_herdr_listing(
             if record.as_object().is_none() {
                 return Err(format!("herdr {label}'s {key}[{index}] is not an object"));
             }
-            let text = |field: &str| {
-                record
-                    .get(field)
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-            };
-            let pane_id = text("pane_id").ok_or_else(|| {
+            let read = read_record(record).ok_or_else(|| {
                 format!("herdr {label}'s {key}[{index}] has no string \"pane_id\"")
             })?;
-            let name = text("name");
-            let cwd = text("cwd");
             let needed = match needs_cwd {
                 NeedsCwd::Never => false,
                 NeedsCwd::Always => true,
-                NeedsCwd::WhenUnnamed => name.as_deref().is_none_or(str::is_empty),
+                NeedsCwd::WhenUnnamed => read.name.as_deref().is_none_or(str::is_empty),
             };
-            if needed && cwd.is_none() {
+            if needed && read.cwd.is_none() {
                 return Err(format!(
                     "herdr {label}'s {key}[{index}] has no string \"cwd\""
                 ));
             }
-            Ok(HerdrRecord {
-                pane_id,
-                name,
-                agent_status: text("agent_status"),
-                cwd,
-                foreground_cwd: text("foreground_cwd"),
-                label: text("label"),
-            })
+            Ok(read)
         })
+        .collect()
+}
+
+/// The panes of a `herdr pane list` reply that can be read: a bad record is
+/// left out, and a reply of another shape has none. Only for a caller to whom
+/// "no such pane" is a safe answer; everybody else needs
+/// [`parse_herdr_listing`], which tells the two apart.
+pub fn readable_panes(stdout: &str) -> Vec<HerdrRecord> {
+    serde_json::from_str::<serde_json::Value>(stdout.trim())
+        .ok()
+        .as_ref()
+        .and_then(|reply| {
+            reply
+                .get("result")?
+                .get(HerdrListing::Panes.key())?
+                .as_array()
+        })
+        .into_iter()
+        .flatten()
+        .filter_map(read_record)
         .collect()
 }
 
@@ -171,5 +196,28 @@ mod tests {
             parse_herdr_listing(r#"{"result":[]}"#, HerdrListing::Agents, NeedsCwd::Never),
             Err(r#"herdr agent list's reply had no "result" object"#.to_string())
         );
+    }
+
+    #[test]
+    fn readable_panes_leaves_out_only_the_bad_records() {
+        let panes = readable_panes(
+            r#"{"result":{"panes":[7,{"label":"a"},{"pane_id":null},
+                {"pane_id":"w1:p2","label":"b","workspace_id":"w1"},{"pane_id":"w1:p3"}]}}"#,
+        );
+        assert_eq!(panes.len(), 2, "{panes:?}");
+        assert_eq!(panes[0].pane_id, "w1:p2");
+        assert_eq!(panes[0].label.as_deref(), Some("b"));
+        assert_eq!(panes[0].workspace_id.as_deref(), Some("w1"));
+        assert_eq!(panes[1].workspace_id, None);
+        for reply in [
+            "",
+            "not json",
+            "[]",
+            r#"{"result":{"panes":["#,
+            r#"{"result":{"panes":{}}}"#,
+            r#"{"panes":[{"pane_id":"w1:p1"}]}"#,
+        ] {
+            assert_eq!(readable_panes(reply), Vec::new(), "{reply}");
+        }
     }
 }
