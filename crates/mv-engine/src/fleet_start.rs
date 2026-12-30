@@ -929,7 +929,7 @@ pub fn launch_script_and_seed(
         let sent = match input_line::send_prompt(herdr, target, pointer, sending, COMMAND_TIMEOUT) {
             Ok(sent) => sent,
             Err(error) if attempt > 0 => {
-                let reason = match error {
+                let reason = match input_line::before_resend(error) {
                     RunnerError::NeedsAttention { reason, .. } => reason,
                     other => other.to_string(),
                 };
