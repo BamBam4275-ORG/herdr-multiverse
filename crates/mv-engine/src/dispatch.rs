@@ -836,7 +836,7 @@ pub fn read_quota_park(
 /// Prefer the park record's `resets_at=`, then a PASSDOWN `resets_at:`
 /// line. An empty value or the stub's `unknown` is no clock.
 fn read_resets_at(repository: &Path) -> Option<String> {
-    if let Ok(text) = std::fs::read_to_string(repository.join(QUOTA_PARK_FILE)) {
+    if let Ok(text) = std::fs::read_to_string(mv_core::path::join(repository, QUOTA_PARK_FILE)) {
         for line in text.lines() {
             if let Some(value) = line.trim().strip_prefix("resets_at=") {
                 let value = value.trim();
@@ -846,7 +846,11 @@ fn read_resets_at(repository: &Path) -> Option<String> {
             }
         }
     }
-    let text = std::fs::read_to_string(repository.join(crate::nexus_seed::PASSDOWN_FILE)).ok()?;
+    let text = std::fs::read_to_string(mv_core::path::join(
+        repository,
+        crate::nexus_seed::PASSDOWN_FILE,
+    ))
+    .ok()?;
     for line in text.lines() {
         let line = line.trim();
         let Some(value) = line

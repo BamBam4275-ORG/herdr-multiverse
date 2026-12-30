@@ -1287,7 +1287,7 @@ fn build_plan(
     // copy of this project's manifest entry. Written at its pre-move
     // location; a `--path` move then carries it along with the repo.
     if let Some(root) = &old_canonical_root {
-        let sidecar = root.join(crate::nexus_seed::UPGRADE_RECOVERY_FILE);
+        let sidecar = mv_core::path::join(root, crate::nexus_seed::UPGRADE_RECOVERY_FILE);
         if fs::symlink_metadata(&sidecar).is_ok_and(|m| !m.file_type().is_file()) {
             return Err(RenameError::Refused(format!(
                 "refusing non-regular upgrade recovery file {}",

@@ -135,7 +135,7 @@ impl TempRepo {
             crate::worktrees::nonce()
         ));
         fs::create_dir(&path).unwrap();
-        Self::init(crate::names::canonical(path).unwrap(), branch)
+        Self::init(mv_core::path::canonical(path).unwrap(), branch)
     }
 
     /// A repository in `path`, an existing canonical directory.

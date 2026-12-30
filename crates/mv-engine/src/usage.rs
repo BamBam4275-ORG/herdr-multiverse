@@ -1332,7 +1332,7 @@ impl AntigravityUsage {
 pub fn antigravity_usage_path(state_dir: &Path) -> PathBuf {
     match std::env::var(ANTIGRAVITY_USAGE_PATH_ENV) {
         Ok(value) if !value.trim().is_empty() => PathBuf::from(value),
-        _ => state_dir.join(ANTIGRAVITY_USAGE_RELATIVE),
+        _ => mv_core::path::join(state_dir, ANTIGRAVITY_USAGE_RELATIVE),
     }
 }
 
@@ -1493,7 +1493,7 @@ pub fn grok_usage_path(state_dir: &Path, configured: Option<&Path>) -> PathBuf {
     }
     match std::env::var(GROK_USAGE_PATH_ENV) {
         Ok(value) if !value.trim().is_empty() => PathBuf::from(value),
-        _ => state_dir.join(GROK_USAGE_RELATIVE),
+        _ => mv_core::path::join(state_dir, GROK_USAGE_RELATIVE),
     }
 }
 

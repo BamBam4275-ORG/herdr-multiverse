@@ -328,7 +328,7 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
         root: &project_root,
     };
     let mut audit = FileAudit {
-        path: project_root.join(".multiverse/inspect.log"),
+        path: mv_core::path::join(&project_root, ".multiverse/inspect.log"),
         project: mv_core::redact::redact_text(&project.name)
             .chars()
             .map(|c| if c.is_control() { ' ' } else { c })

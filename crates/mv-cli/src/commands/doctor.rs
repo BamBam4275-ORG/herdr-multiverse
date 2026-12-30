@@ -792,7 +792,7 @@ fn roster_vendor_warnings(config: &Config) -> Vec<String> {
     let mut lines = Vec::new();
     for found in mv_config::roster::vendors_outside_fleet_chain(config) {
         let roster = project_path(&config.projects[&found.project])
-            .map(|path| path.join(".multiverse/roster.toml"))
+            .map(|path| mv_core::path::join(path, ".multiverse/roster.toml"))
             .unwrap_or_default();
         let role = found.role.config_key();
         lines.push(format!(

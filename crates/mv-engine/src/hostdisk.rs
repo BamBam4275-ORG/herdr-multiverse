@@ -270,7 +270,7 @@ pub fn report_with(
             "du",
             &[
                 "-sh",
-                &home.join("Library/Caches/go-build").to_string_lossy(),
+                &mv_core::path::join(home, "Library/Caches/go-build").to_string_lossy(),
             ],
         ) {
             if let Some(size) = text.split_whitespace().next() {

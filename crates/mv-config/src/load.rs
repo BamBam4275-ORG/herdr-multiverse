@@ -321,7 +321,7 @@ pub fn resolve_config_path_from_env(cli_override: Option<&Path>) -> io::Result<P
 /// The config directory Herdr gives this plugin by default, as printed by
 /// `herdr plugin config-dir multiverse`.
 fn default_plugin_config_dir(home: &Path) -> PathBuf {
-    home.join(".config/herdr/plugins/config/multiverse")
+    mv_core::path::join(home, ".config/herdr/plugins/config/multiverse")
 }
 
 /// The config file and the state directory alerts use, which belong together:
@@ -375,7 +375,7 @@ fn alert_paths(home: &Path) -> Option<AlertPaths> {
     }
     Some(AlertPaths {
         config: plugin,
-        state_dir: home.join(".local/state/herdr/plugins/multiverse"),
+        state_dir: mv_core::path::join(home, ".local/state/herdr/plugins/multiverse"),
     })
 }
 
@@ -4501,7 +4501,8 @@ scale = "percent"
     fn default_config_fallback_refuses_only_a_legacy_file_with_a_plugin_directory() {
         let home = tempdir().unwrap();
         let legacy = default_config_path(home.path());
-        let plugin_dir = home.path().join(".config/herdr/plugins/config/multiverse");
+        let plugin_dir =
+            mv_core::path::join(home.path(), ".config/herdr/plugins/config/multiverse");
         check_default_config_fallback(home.path()).unwrap();
 
         fs::create_dir_all(legacy.parent().unwrap()).unwrap();

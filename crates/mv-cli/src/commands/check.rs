@@ -343,16 +343,15 @@ fn sweep_timer_installed() -> bool {
         return false;
     };
     if cfg!(target_os = "macos") {
-        return home
-            .join("Library/LaunchAgents")
+        return mv_core::path::join(&home, "Library/LaunchAgents")
             .join(format!("{}.plist", super::timer::LAUNCHD_LABEL))
             .is_file();
     }
-    let units = std::env::var_os("XDG_CONFIG_HOME")
+    let config = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
-        .unwrap_or_else(|| home.join(".config"))
-        .join("systemd/user");
+        .unwrap_or_else(|| home.join(".config"));
+    let units = mv_core::path::join(&config, "systemd/user");
     ["service", "timer"].iter().all(|extension| {
         units
             .join(format!("{}.{extension}", super::timer::SYSTEMD_UNIT))

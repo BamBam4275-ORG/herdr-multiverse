@@ -1154,7 +1154,13 @@ mod tests {
     #[test]
     fn windows_spellings_of_one_folder_are_told_from_other_folders() {
         let lane = r"\\?\C:\Code\lane";
-        for same in [r"C:\Code\lane", r"\\?\c:\code\LANE\", "c:/Code/lane/", lane] {
+        for same in [
+            r"C:\Code\lane",
+            r"\\?\c:\code\LANE\",
+            "c:/Code/lane/",
+            r"C:\Code/lane",
+            lane,
+        ] {
             assert!(spells_on_windows(same, lane), "{same}");
         }
         for other in [

@@ -141,7 +141,7 @@ pub fn resolve_context(pane: Option<&str>, cwd: &Path) -> Result<ScratchContext>
                 "refusing scratch outside a dispatched lane: HERDR_PANE_ID is unset".into(),
             )
         })?;
-    let cwd = crate::names::canonical(cwd)?;
+    let cwd = mv_core::path::canonical(cwd)?;
     let lane = cwd
         .ancestors()
         .find(|candidate| {
@@ -288,7 +288,7 @@ impl ScratchStore {
     /// the tasks directory is guarded against symlink escapes before any
     /// record is read or written.
     pub fn new(project: impl AsRef<Path>) -> Result<Self> {
-        let project = crate::names::canonical(project)?;
+        let project = mv_core::path::canonical(project)?;
         guarded_path(&project, Path::new(".multiverse/tasks"), true)?;
         Ok(Self { project })
     }

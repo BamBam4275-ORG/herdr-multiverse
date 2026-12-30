@@ -14,6 +14,7 @@ pub mod id;
 #[cfg(windows)]
 pub mod in_use;
 pub mod lock;
+pub mod path;
 pub mod private;
 pub mod proc;
 pub mod redact;

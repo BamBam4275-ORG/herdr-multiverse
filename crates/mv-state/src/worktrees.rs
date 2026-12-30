@@ -380,8 +380,7 @@ pub fn rewrite_lane_status(
 /// for anything it cannot yet verify.
 pub fn dispatched_lane_is_clean(project_root: &Path, task: &str, branch: &str) -> bool {
     branch == "main"
-        && !project_root
-            .join(".multiverse/worktrees")
+        && !mv_core::path::join(project_root, ".multiverse/worktrees")
             .join(task)
             .is_dir()
 }
@@ -2158,7 +2157,8 @@ pub fn shared_build_root(project_root: &Path) -> Option<PathBuf> {
         let cwd = std::env::current_dir().ok()?;
         return resolve_build_dir_prefix(prefix, Some(&cwd));
     }
-    let config_text = fs::read_to_string(project_root.join(".cargo/config.toml")).ok()?;
+    let config_text =
+        fs::read_to_string(mv_core::path::join(project_root, ".cargo/config.toml")).ok()?;
     let template = build_dir_template(&config_text)?;
     let (prefix, _hash_suffix) = template.split_once("{workspace-path-hash}")?;
     resolve_build_dir_prefix(prefix, None)
@@ -2765,7 +2765,7 @@ pub fn find_build_dir(shared_root: &Path, workspace_root: &Path) -> Option<PathB
 /// `mv_engine::hostdisk`'s own orphaned-bytes notice, which needs the same
 /// project-vs-lane distinction `prune` itself relies on.
 pub fn find_main_checkout_build_dir(shared_root: &Path, project_root: &Path) -> Option<PathBuf> {
-    let worktrees = project_root.join(".multiverse/worktrees");
+    let worktrees = mv_core::path::join(project_root, ".multiverse/worktrees");
     find_build_dir_evidence(shared_root, project_root, Some(&worktrees)).found()
 }
 
@@ -3343,7 +3343,8 @@ impl Worktrees {
             if !lane.path.exists() || dirty_lanes.contains(&lane.task) {
                 continue;
             }
-            let tasks = deep_prune_directories(&lane.path.join(".multiverse/tasks"));
+            let tasks =
+                deep_prune_directories(&mv_core::path::join(&lane.path, ".multiverse/tasks"));
             if tasks.is_empty() || !tasks.iter().all(|task| deep_prune_finished(task, &records)) {
                 continue;
             }
@@ -3387,9 +3388,9 @@ impl Worktrees {
     /// is anchored at the top level, never at whatever directory a caller
     /// happened to pass in.
     pub fn new(project: impl AsRef<Path>) -> Result<Self> {
-        let project = crate::names::canonical(project)?;
+        let project = mv_core::path::canonical(project)?;
         let top = quick_git(&project, &["rev-parse", "--show-toplevel"])?;
-        if crate::names::canonical(top.trim())? != project {
+        if mv_core::path::canonical(top.trim())? != project {
             return Err(WorktreeError::Refused(
                 "expected the project repository root".into(),
             ));
@@ -5119,7 +5120,7 @@ impl Worktrees {
             .filter(|task| validate_id(task).is_ok())
             .collect();
         let main_dir = computed_hash_dir(shared_root, &self.project);
-        let worktrees = self.project.join(".multiverse/worktrees");
+        let worktrees = mv_core::path::join(&self.project, ".multiverse/worktrees");
         let mut candidates = Vec::new();
         for task in tasks {
             let lane_path = worktrees.join(&task);

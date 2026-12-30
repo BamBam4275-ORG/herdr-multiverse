@@ -205,7 +205,7 @@ fn resolve_handoff_with_note(repository: &Path, mut note: impl FnMut(String)) ->
             title: item.title.clone(),
         };
     }
-    let file = repository.join(HANDOFF_FILE);
+    let file = mv_core::path::join(repository, HANDOFF_FILE);
     if file.is_file() {
         return Handoff::File(file);
     }
@@ -246,7 +246,7 @@ pub const PASSDOWN_STATE_FILE: &str = ".multiverse/passdown.state";
 /// Only a missing sidecar returns `None`; symlinks, other non-regular files,
 /// invalid UTF-8, and unknown values return an error naming the recovery path.
 pub fn read_passdown_state(repository: &Path) -> io::Result<Option<String>> {
-    let path = repository.join(PASSDOWN_STATE_FILE);
+    let path = mv_core::path::join(repository, PASSDOWN_STATE_FILE);
     let read = || {
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
@@ -301,11 +301,7 @@ pub fn resolve_passdown(repository: &Path) -> Option<PathBuf> {
     if !pending {
         return None;
     }
-    // Part by part: a prompt shows this path, and on Windows it is not to mix
-    // both separators.
-    let passdown: PathBuf = PASSDOWN_FILE
-        .split('/')
-        .fold(repository.to_path_buf(), |path, part| path.join(part));
+    let passdown = mv_core::path::join(repository, PASSDOWN_FILE);
     passdown.is_file().then_some(passdown)
 }
 
@@ -435,7 +431,7 @@ pub fn capture_upgrade_recovery(
             }
         }
     }
-    if let Ok(passdown) = fs::read_to_string(repository.join(PASSDOWN_FILE)) {
+    if let Ok(passdown) = fs::read_to_string(mv_core::path::join(repository, PASSDOWN_FILE)) {
         let mut next_up = false;
         for line in passdown.lines() {
             if line.starts_with("## ") {
@@ -464,7 +460,7 @@ pub fn persist_upgrade_recovery(
         ));
     }
     fs::create_dir_all(history)?;
-    let path = repository.join(UPGRADE_RECOVERY_FILE);
+    let path = mv_core::path::join(repository, UPGRADE_RECOVERY_FILE);
     let bytes = serde_json::to_vec_pretty(snapshot).map_err(io::Error::other)?;
     mv_core::atomic::write_atomic(&path, &bytes)
 }
@@ -476,7 +472,7 @@ fn upgrade_recovery_block(repository: &Path) -> String {
     if resolve_passdown(repository).is_none() {
         return String::new();
     }
-    let bytes = match fs::read(repository.join(UPGRADE_RECOVERY_FILE)) {
+    let bytes = match fs::read(mv_core::path::join(repository, UPGRADE_RECOVERY_FILE)) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return String::new(),
         Err(error) => {

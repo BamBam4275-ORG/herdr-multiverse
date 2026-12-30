@@ -578,7 +578,7 @@ fn lane_last_activity(lane: &LaneRef) -> Option<time::OffsetDateTime> {
     let lane_root = mv_state::tasks::safe_lane_root(&lane.root, &lane.lane_id);
     let mut files = Vec::new();
     for parent in lane_root.iter().chain(std::iter::once(&lane.root)) {
-        let task_dir = parent.join(".multiverse/tasks").join(&lane.task_id);
+        let task_dir = mv_core::path::join(parent, ".multiverse/tasks").join(&lane.task_id);
         files.push(task_dir.join("status"));
         files.push(task_dir.join("result.md"));
     }
@@ -755,12 +755,15 @@ fn open_seat_counts<'a>(
     agents: &[LiveAgent],
 ) -> BTreeMap<&'a str, u32> {
     let statuses = occupancy_statuses(agents);
-    let mut project_root_status: HashMap<&str, &str> = HashMap::new();
+    let mut project_root_status = HashMap::new();
     for agent in agents {
         if !agent.name.is_empty() || agent.cwd.is_empty() {
             continue;
         }
-        project_root_status.insert(agent.cwd.as_str(), agent.status.as_str());
+        project_root_status.insert(
+            mv_core::path::one_spelling(&agent.cwd),
+            agent.status.as_str(),
+        );
     }
 
     let mut latest: HashMap<&str, usize> = HashMap::new();
@@ -778,7 +781,7 @@ fn open_seat_counts<'a>(
     }
 
     let now = mv_core::time::now_utc();
-    let mut nameless_root_claimed: HashSet<&str> = HashSet::new();
+    let mut nameless_root_claimed = HashSet::new();
     let mut counts = BTreeMap::<&str, u32>::new();
     for &index in latest.values() {
         let (project, task) = history[index];
@@ -796,7 +799,10 @@ fn open_seat_counts<'a>(
             .is_some_and(|settings| settings.write_scope == "none");
         if status.is_empty() && task.branch.is_empty() && write_scope_none {
             if let Some(root) = project_path(project).and_then(Path::to_str) {
-                if let Some(fallback) = project_root_status.get(root).copied() {
+                if let Some(fallback) = project_root_status
+                    .get(&mv_core::path::one_spelling(root))
+                    .copied()
+                {
                     status = fallback;
                     root_fallback = !fallback.is_empty();
                 }
@@ -822,7 +828,7 @@ fn open_seat_counts<'a>(
             let Some(root) = project_path(project).and_then(Path::to_str) else {
                 continue;
             };
-            if !nameless_root_claimed.insert(root) {
+            if !nameless_root_claimed.insert(mv_core::path::one_spelling(root)) {
                 continue;
             }
         }
@@ -2804,6 +2810,49 @@ nexus sessions 0 (excluded from workers; they do not count against max_concurren
         assert!(text.contains(task), "{text}");
         assert!(text.contains("seats: seat-b 0"), "{text}");
         assert!(text.contains("sandbox 1 open"), "{text}");
+    }
+
+    /// A session without a name is joined to its task by the project's folder.
+    /// Fails if that takes one spelling of the folder only; on Unix all three
+    /// texts are the same.
+    #[test]
+    fn a_nameless_session_occupies_its_seat_in_each_spelling_of_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir_all(root.join(".multiverse")).unwrap();
+        std::fs::write(
+            root.join(".multiverse/routing.log"),
+            "2020-01-01T00:00:00Z\tevent=dispatch\ttask=20200101-scout-abcdef\tproject=sandbox\trole=scout\taccount=seat-b\tagent=sandbox-scou-sb\n",
+        )
+        .unwrap();
+        let native = root.display().to_string();
+        let spellings = [
+            native.clone(),
+            if cfg!(windows) {
+                native.replace('\\', "/")
+            } else {
+                native
+            },
+            format!("{}/project", dir.path().display()),
+        ];
+        for configured in &spellings {
+            let mut config = config();
+            config.projects.get_mut("sandbox").unwrap().path =
+                mv_config::placeholder::MaybePlaceholder::parse(configured);
+            for cwd in &spellings {
+                let agents = [LiveAgent {
+                    pane: "w1:p1".into(),
+                    cwd: cwd.clone(),
+                    status: "working".into(),
+                    ..Default::default()
+                }];
+                let text = render(&config, Some(&agents));
+                assert!(
+                    text.contains("seats: seat-b 1"),
+                    "{cwd} for {configured}: {text}"
+                );
+            }
+        }
     }
 
     #[test]

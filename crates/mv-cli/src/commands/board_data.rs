@@ -2071,7 +2071,7 @@ impl LiveSource {
                                 reconcile_failed
                                     .insert(project.name.clone(), outcome.append_failed.len());
                             }
-                            let marker = root.join(".multiverse/orchestrator-pass");
+                            let marker = mv_core::path::join(root, ".multiverse/orchestrator-pass");
                             let stamp = mv_core::time::format_seconds_utc(now);
                             if let Some(parent) = marker.parent() {
                                 if let Err(error) = std::fs::create_dir_all(parent).and_then(|()| {
@@ -3400,7 +3400,7 @@ pub(super) fn bounded_git(
 /// way to answer for more than one worktree in a single invocation, so a
 /// repeat ask of the *same* worktree is the only spawn this file can avoid.
 fn lane_porcelain(root: &Path, lane_task_id: &str) -> Option<String> {
-    let lane_root = root.join(".multiverse/worktrees").join(lane_task_id);
+    let lane_root = mv_core::path::join(root, ".multiverse/worktrees").join(lane_task_id);
     if !lane_root.is_dir() {
         return None;
     }
@@ -3444,7 +3444,7 @@ pub(super) fn cached_lane_porcelain(
 /// for a lane that is still on disk, rather than a lane that is gone. One
 /// `stat`, never another `git`.
 fn lane_is_unreadable(root: &Path, lane_task_id: &str) -> bool {
-    root.join(".multiverse/worktrees")
+    mv_core::path::join(root, ".multiverse/worktrees")
         .join(lane_task_id)
         .is_dir()
 }
@@ -3991,7 +3991,7 @@ fn finish_nudge_claims(
     root: &Path,
     recorded: &std::collections::BTreeSet<&str>,
 ) -> std::collections::BTreeSet<String> {
-    let path = root.join(".multiverse/finish-nudge-memory.json");
+    let path = mv_core::path::join(root, ".multiverse/finish-nudge-memory.json");
     let Ok(text) = std::fs::read_to_string(&path) else {
         return std::collections::BTreeSet::new();
     };

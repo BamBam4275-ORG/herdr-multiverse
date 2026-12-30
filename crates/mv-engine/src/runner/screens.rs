@@ -1012,8 +1012,12 @@ pub(crate) fn prompt_still_in_composer(
 /// `prompt`/`distinctive_tail(prompt)` exactly the same way, so whatever
 /// whitespace either side loses, it loses identically. A no-op on codex's
 /// own unbounded, unbordered composer line, which already has neither.
+///
+/// The paths in a prompt get one spelling on Windows: an earlier version typed
+/// them with both separators, and such a prompt can still sit in a box.
 pub(crate) fn strip_composer_noise(text: &str) -> String {
-    text.chars()
+    mv_core::path::one_spelling(text)
+        .chars()
         .filter(|c| !c.is_whitespace() && !matches!(c, '│' | '╭' | '╮' | '╰' | '╯' | '─'))
         .collect()
 }
@@ -1566,6 +1570,26 @@ mod tests {
             prompt_still_in_composer(&in_composer, prompt, "codex", false),
             ComposerState::HoldsPrompt
         );
+    }
+
+    /// Fails if a prompt typed by an earlier version, which mixed the separators
+    /// in its paths, reads as submitted while it still sits in the composer.
+    #[cfg(windows)]
+    #[test]
+    fn prompt_still_in_composer_knows_each_spelling_of_a_path() {
+        let prompt = r"Read `C:\p\.multiverse\tasks\t1\brief.md` and execute it.";
+        for path in [
+            r"C:\p\.multiverse\tasks\t1\brief.md",
+            "C:/p/.multiverse/tasks/t1/brief.md",
+            r"C:\p\.multiverse/tasks\t1\brief.md",
+        ] {
+            let screen = format!("› Read `{path}` and execute it.");
+            assert_eq!(
+                prompt_still_in_composer(&screen, prompt, "codex", false),
+                ComposerState::HoldsPrompt,
+                "{path}"
+            );
+        }
     }
 
     #[test]

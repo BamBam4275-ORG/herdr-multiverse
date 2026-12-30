@@ -63,23 +63,7 @@ pub(crate) fn refuse_on_windows(what: &str) -> Result<(), Failure> {
     Ok(())
 }
 
-/// [`std::fs::canonicalize`], on Windows without the `\\?\` in front: `git`
-/// does not take that everywhere, and no path from the current folder or the
-/// config has it, so a comparison with one would always fail.
-pub(crate) fn canonical(path: impl AsRef<Path>) -> std::io::Result<PathBuf> {
-    std::fs::canonicalize(path).map(plain)
-}
-
-/// `\\?\C:\folder` as `C:\folder` on Windows. Any other path stays as it is.
-fn plain(path: PathBuf) -> PathBuf {
-    let on_drive = path
-        .to_str()
-        .filter(|_| cfg!(windows))
-        .and_then(|text| text.strip_prefix(r"\\?\"))
-        .filter(|rest| rest.as_bytes().get(1) == Some(&b':'))
-        .map(PathBuf::from);
-    on_drive.unwrap_or(path)
-}
+pub(crate) use mv_core::path::canonical;
 
 /// The current folder with links resolved, to compare with [`canonical`]. Unix
 /// always gives it that way; Windows gives it as it was entered.
@@ -417,7 +401,7 @@ pub(crate) fn project_for_path<'c>(
     config: &'c mv_config::load::Config,
     target: &Path,
 ) -> Option<(&'c str, PathBuf)> {
-    let target = plain(target.to_path_buf());
+    let target = mv_core::path::plain(target);
     let mut best: Option<(&str, PathBuf)> = None;
     for (name, project) in &config.projects {
         let Some(raw) = project.path.value() else {

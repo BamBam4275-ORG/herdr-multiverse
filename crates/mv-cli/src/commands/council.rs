@@ -730,8 +730,7 @@ fn councillor_outcome(
             // on-disk collision — this path uses the *requested* id,
             // which is only guaranteed to match what actually landed when
             // no such collision occurred (see this task's result.md).
-            let result_path = project_root
-                .join(".multiverse/tasks")
+            let result_path = mv_core::path::join(project_root, ".multiverse/tasks")
                 .join(&roster_seat.task_id)
                 .join("result.md");
             SeatOutcome::Answered {
