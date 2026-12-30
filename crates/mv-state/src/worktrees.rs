@@ -3802,7 +3802,7 @@ impl Worktrees {
     /// `lane.task` specifically (age, no commits, and either no directory
     /// or, Scout 67a619 finding 2, a directory with no `event=dispatch`
     /// record for it at all — a brief written just before the host died,
-    /// with the dispatch append that follows it in `runner.rs` never
+    /// with the dispatch append that follows it in `runner/orchestration.rs` never
     /// landing). `prune_with_ignored` is the only caller that ever passes
     /// `true` here, with the exact value `abandoned_before_dispatch`
     /// already computed for this lane; `adopt` always passes `false` — it
@@ -3905,7 +3905,7 @@ impl Worktrees {
     /// checkout still exists, matching [`Self::task_directory_exists`]) —
     /// **or** the brief *was* written but the host died before the
     /// routing-log `event=dispatch` append that follows it in
-    /// `runner.rs::start_dispatch` (Scout 67a619 finding 2): a task
+    /// `runner/orchestration.rs::start_dispatch` (Scout 67a619 finding 2): a task
     /// directory with no matching `event=dispatch` record anywhere in
     /// `ledger` reads the same as no directory at all, since that is
     /// the one window where the directory exists but the dispatch itself
@@ -16873,7 +16873,7 @@ mod tests {
         assert!(lane.path.exists());
     }
 
-    /// Scout 67a619 finding 2: `write_brief` (`runner.rs::start_dispatch`)
+    /// Scout 67a619 finding 2: `write_brief` (`runner/orchestration.rs::start_dispatch`)
     /// succeeds and returns before the project lock is dropped, but
     /// `event=dispatch` is not appended to the routing log until after —
     /// a hard kill in that exact span leaves a task directory and brief on

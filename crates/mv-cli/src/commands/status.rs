@@ -163,7 +163,7 @@ const FLEET_DOWN_PREFIXES: &[&str] = &["fleet down: ", "fleet upgrade-prep: "];
 const HALT_REASON_MAX_CHARS: usize = 120;
 const PASSDOWN_VALUES: &[&str] = &["up", "pending", "wrapped", "quota-pending", "quota-wrapped"];
 /// Reason string [`mv_engine::runner::attention_reason_for`] returns for a
-/// folder/workspace trust dialog (`runner.rs` `TRUST_DIALOG`).
+/// folder/workspace trust dialog (`runner/screens.rs` `TRUST_DIALOG`).
 const TRUST_DIALOG_REASON: &str = "trust dialog";
 /// Normalized rule identifier emitted in `blocked[].rule` when the shared
 /// trust-dialog detector matches.

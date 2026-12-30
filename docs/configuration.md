@@ -2751,7 +2751,7 @@ The full rules are in the `--prune` row of
 Every dispatched or council Codex seat launches with
 `-c default_permissions="fleet"` and defines that `fleet` permission
 profile on the same command line (`apply_codex_worktree_permissions` in
-`crates/mv-engine/src/runner.rs` always emits
+`crates/mv-engine/src/runner/access.rs` always emits
 `permissions.fleet.extends=":workspace"` even when the filesystem table
 cannot be built), so no `~/.codex/config.toml` setting is needed or
 consulted for it:
@@ -3504,7 +3504,7 @@ later pass tries again. A
 **Failed-to-start evidence.** When a dispatch fails after a pane exists,
 `finalize_dispatch_attempt` writes
 `.multiverse/evidence/<task>-failed-to-start.txt`
-(`capture_failed_to_start_evidence` in `crates/mv-engine/src/runner.rs`)
+(`capture_failed_to_start_evidence` in `crates/mv-engine/src/runner/failed_start.rs`)
 unless a tripped breaker already wrote pane evidence under that
 directory. A failure before the pane exists writes none. The file
 starts with `reason: <tag>`. The same tag is the routing-log `reason=`
@@ -3595,14 +3595,14 @@ the task directory, or in the evidence file above. If the dispatch opened a work
 with it, unless another pane has been opened there since. The dispatch then
 asks Herdr whether the pane is gone and prints
 `closed failed-to-start pane <pane>, confirmed gone` with the path of the
-saved screen (`close_failed_start_pane` in `crates/mv-engine/src/runner.rs`).
+saved screen (`close_failed_start_pane` in `crates/mv-engine/src/runner/failed_start.rs`).
 
 The pane is left open, with a warning that says why, when:
 
 - it shows a vendor dialog waiting for a human: a usage-limit prompt such as
   `Request increase?`, a login prompt, a trust or permission dialog, or any
   other dialog or menu dispatch recognises (`human_dialog` in
-  `crates/mv-engine/src/runner.rs`). The warning names it, as in
+  `crates/mv-engine/src/runner/screens.rs`). The warning names it, as in
   `needs a human: usage-limit prompt`. The screen is read again just before
   the close
 - its agent is blocked, reported as `needs a human: unrecognised dialog`
@@ -3616,7 +3616,7 @@ The pane is left open, with a warning that says why, when:
   the pane; submit or clear the text there, then dispatch again`. The input line
   is read right before every automatic close: here, on a breaker trip, with
   `keep_pane_on_failure = false`, and on an interrupt (`holds_typed_text` in
-  `crates/mv-engine/src/runner.rs`). Only text that is really there keeps the
+  `crates/mv-engine/src/runner/failed_start.rs`). Only text that is really there keeps the
   pane. An input line that is not recognised or cannot be read does not, or
   every launch that died would leave its pane behind. Nor does the brief itself,
   when it sits there unsubmitted with nothing else in the line
@@ -3763,7 +3763,7 @@ multiplier is the 1-minute load average divided by the CPU count
 (`/proc/loadavg`, or `sysctl -n vm.loadavg` on macOS), applied only
 above 1.0 and capped at 3.0, so each budget is at most 360 s. The poll
 interval does not change. If the load cannot be read, the budgets stay
-at 120 s (`Timing::for_host` in `crates/mv-engine/src/runner.rs`).
+at 120 s (`Timing::for_host` in `crates/mv-engine/src/runner/waits.rs`).
 
 ### Start screens
 

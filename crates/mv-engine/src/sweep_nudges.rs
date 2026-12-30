@@ -1490,7 +1490,7 @@ pub fn cap_long_running_lanes(
 
 /// The prompt a dispatch types to hand over `brief`: exactly the format
 /// string of `runner::deliver_prompt`, duplicated here rather than exposed
-/// from `runner.rs`: this task's own write scope (card `20261114-b-4d8baf`)
+/// from `runner/delivery.rs`: this task's own write scope (card `20261114-b-4d8baf`)
 /// permits a visibility-only change there, not a new function.
 pub fn dispatch_brief_prompt(brief: &Path) -> String {
     format!(
@@ -1529,14 +1529,14 @@ fn reconstructed_dispatch_prompts(project_root: &Path, task_id: &str) -> Vec<Str
 /// The composer's own inner line — `kind`'s own marker up to the next of
 /// `│`, `╰`, or a newline — trimmed, and read as empty when what remains
 /// is only a `─` rule. Deliberately narrower than
-/// [`crate::runner::prompt_still_in_composer`]'s own whitespace-and-
+/// `runner::screens::prompt_still_in_composer`'s own whitespace-and-
 /// border-stripped region: that region still reads as non-empty once a
 /// *known* composer's own footer chrome is in it (the grok empty-composer
 /// fixture, `tests/fixtures/rate-limit/grok-weekly-quota-remaining.txt`,
 /// keeps "Weekly limit left …" there), and this function exists
 /// specifically to tell that apart from genuinely unknown typed text.
 /// `None` when no marker is found at all — the same "not a recognisable
-/// composer" refusal [`crate::runner::prompt_still_in_composer`] gives.
+/// composer" refusal `runner::screens::prompt_still_in_composer` gives.
 fn composer_inner_text(text: &str, kind: &str) -> Option<String> {
     let marker = composer_marker(kind);
     let start = text.rfind(marker)?;
@@ -4915,9 +4915,9 @@ mod tests {
     }
 
     /// Fixed-width character wrap, oblivious to word boundaries — the same
-    /// bordered-composer shape `runner.rs`'s own `boxed_composer` test
+    /// bordered-composer shape `runner/test_support.rs`'s own `boxed_composer` test
     /// helper builds (card `20261109-b-620eeb`), duplicated here rather
-    /// than exposed from `runner.rs`'s own test module: this task's write
+    /// than exposed from `runner/test_support.rs`'s own test module: this task's write
     /// scope permits only a visibility change there.
     fn boxed_composer(prompt: &str, kind: &str, width: usize) -> String {
         let marked: Vec<char> = format!("{} {prompt}", crate::runner::composer_marker(kind))

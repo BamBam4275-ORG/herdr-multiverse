@@ -57,6 +57,8 @@ pub fn is_private(path: &Path) -> bool {
 /// Make `link` lead to the folder `target`: a junction, which needs no right
 /// that an ordinary user lacks.
 pub fn link_dir(target: &Path, link: &Path) {
+    // Joined again with `\`: `mklink` takes `/` for the start of an option.
+    let target: PathBuf = target.components().collect();
     let output = Command::new("cmd.exe")
         .current_dir(link.parent().expect("parent of the link"))
         .args(["/D", "/C", "mklink", "/J"])
@@ -83,7 +85,7 @@ mod tests {
         private_dir_all(&leaf).unwrap();
         assert!(is_private(leaf.parent().unwrap()));
         assert!(is_private(&leaf));
-        link_dir(&leaf, &dir.path().join("link"));
+        link_dir(&dir.path().join("one/two"), &dir.path().join("link"));
         let link = std::fs::symlink_metadata(dir.path().join("link")).unwrap();
         assert!(!link.file_type().is_dir());
     }
