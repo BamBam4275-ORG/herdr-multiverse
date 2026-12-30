@@ -9038,11 +9038,11 @@ pub mod test_support {
         command
     }
 
-    /// Set in the child [`rerun_with_hangable_git`] starts: the directory
+    /// Set in the child `rerun_with_hangable_git` starts: the directory
     /// holding its fake `git`.
     const HANGABLE_GIT_ENV: &str = "MV_TEST_HANGABLE_GIT";
 
-    /// The fake `git`'s directory in a [`rerun_with_hangable_git`] child,
+    /// The fake `git`'s directory in a `rerun_with_hangable_git` child,
     /// `None` in the test process that has to start one.
     pub fn hangable_git_dir() -> Option<PathBuf> {
         std::env::var_os(HANGABLE_GIT_ENV).map(PathBuf::from)

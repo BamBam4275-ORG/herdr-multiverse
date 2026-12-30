@@ -2,7 +2,7 @@
 //!
 //! A slot is held only while a live process holds an exclusive `flock` on
 //! the pool's slot file, and that descriptor is meant to be *inherited* by
-//! the wrapped child ([`SlotGuard::inheritable_fd`]), so the kernel frees the
+//! the wrapped child (`SlotGuard::inheritable_fd`), so the kernel frees the
 //! slot when the last process of the job exits. There is no store-side lease,
 //! TTL, pid probe, or sweep: a killed holder's slot is released by the kernel,
 //! and a descendant that outlives its wrapper keeps the slot held until it
@@ -186,7 +186,7 @@ pub struct HolderRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
     /// The wrapped command's process group: the wrapper's own group at
-    /// admission, replaced through [`SlotGuard::record_pgid`] when the
+    /// admission, replaced through `SlotGuard::record_pgid` when the
     /// wrapper starts the command in a new group. For display and read-only
     /// probing only; the store never signals it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
