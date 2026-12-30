@@ -241,6 +241,7 @@ fn seed_stale_legacy_nexus_seed(sandbox: &Sandbox) {
 /// `validate_interactive_seats`'s refusal of an interactive seat also used
 /// as a worker seat without `lend_interactive_to_workers` — this fixture
 /// changes nothing about the base sandbox's existing chains.
+#[cfg(unix)]
 fn enable_interactive_nexus_and_hub(sandbox: &Sandbox) -> std::path::PathBuf {
     let config_path = sandbox.root.join("config/config.toml");
     let mut config = fs::read_to_string(&config_path).unwrap();
@@ -266,6 +267,7 @@ fn enable_interactive_nexus_and_hub(sandbox: &Sandbox) -> std::path::PathBuf {
 /// sandbox). Returns that pane id, for a caller to impersonate via
 /// `HERDR_PANE_ID` when driving a command that resolves "am I a dispatched
 /// task" through live pane identity.
+#[cfg(unix)]
 fn dispatch_live_scout(sandbox: &Sandbox) -> &'static str {
     let output = sandbox.dispatch("Map the repository", &["--yes"]);
     assert_code(&output, 0);
@@ -407,6 +409,8 @@ fn check_verbose_never_leaks_a_retired_role_name() {
 // `batch_summary` can print are exercised together.
 // ---------------------------------------------------------------------
 
+// Unix only: starts an agent, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn start_project_and_hub_batch_never_leaks_a_retired_role_name() {
     let sandbox = Sandbox::new();
@@ -428,6 +432,8 @@ fn start_project_and_hub_batch_never_leaks_a_retired_role_name() {
 // backlog done / reopen refused as a dispatched caller
 // ---------------------------------------------------------------------
 
+// Unix only: starts an agent, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn backlog_done_refusal_as_a_dispatched_caller_never_leaks_a_retired_role_name() {
     let sandbox = Sandbox::new();
@@ -457,6 +463,8 @@ fn backlog_done_refusal_as_a_dispatched_caller_never_leaks_a_retired_role_name()
     assert!(diagnostic.contains("Nexus"), "{diagnostic}");
 }
 
+// Unix only: starts an agent, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn backlog_reopen_refusal_as_a_dispatched_caller_never_leaks_a_retired_role_name() {
     let sandbox = Sandbox::new();
@@ -615,6 +623,8 @@ fn tasks_reclaimable_never_leaks_a_retired_role_name() {
     );
 }
 
+// Unix only: starts an agent, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn workers_listing_never_leaks_a_retired_role_name() {
     let sandbox = Sandbox::new();

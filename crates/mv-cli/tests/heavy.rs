@@ -1,5 +1,9 @@
 //! Process-level heavy admission checks. Every command has isolated HOME,
 //! config, runtime state and a refusing fake Herdr; no live fleet is reachable.
+
+// Unix only: its fake programs are shell scripts.
+#![cfg(unix)]
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};

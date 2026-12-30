@@ -1,4 +1,8 @@
 //! Account cap displays and dispatch admission use one routed-worker count.
+
+// Unix only: its fake programs are shell scripts.
+#![cfg(unix)]
+
 #[allow(dead_code)]
 mod support;
 

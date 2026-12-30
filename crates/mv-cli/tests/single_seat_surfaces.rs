@@ -276,6 +276,8 @@ fn add_with_an_unknown_seat_exits_2_and_leaves_config_byte_identical() {
     assert_eq!(fs::read(config_path(&sandbox)).unwrap(), before);
 }
 
+// Unix only: starts an agent, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn new_with_an_unknown_seat_exits_2_before_creating_anything() {
     let sandbox = Sandbox::new();
@@ -304,6 +306,8 @@ fn new_with_an_unknown_seat_exits_2_before_creating_anything() {
     assert_eq!(fs::read(config_path(&sandbox)).unwrap(), before);
 }
 
+// Unix only: starts an agent, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn new_with_seat_registers_the_project_pinned() {
     let sandbox = Sandbox::new();

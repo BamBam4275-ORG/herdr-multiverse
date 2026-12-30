@@ -2,6 +2,9 @@
 //! `multiverse plugin action`. What the plugin commands print and run is
 //! compared with the scripts in `scripts/tests/test_plugin_parity.py`.
 
+// Unix only: its tests run the shell wrapper of the plugin.
+#![cfg(unix)]
+
 #[allow(dead_code)]
 mod support;
 

@@ -5,6 +5,9 @@
 //!
 //! Run with `cargo test -p mv-cli --test lifecycle_down_up --locked`.
 
+// Unix only: its tests start agents and plant symlinks.
+#![cfg(unix)]
+
 #[allow(dead_code)]
 mod support;
 

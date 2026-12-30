@@ -1,6 +1,9 @@
 //! Real watch process in a PTY, with a fake Herdr parked inside a refresh.
 //! Python supplies portable PTY/termios access without unsafe Rust.
 
+// Unix only: the watch runs in a pseudo-terminal and is ended by signals.
+#![cfg(unix)]
+
 #[test]
 fn watch_restores_terminal_and_quits_during_blocked_refresh() {
     let output = std::process::Command::new("python3")

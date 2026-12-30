@@ -41,6 +41,8 @@ fn dry_run_proceeds_with_single_warning_when_grant_state_is_corrupt() {
     assert_eq!(fs::read_to_string(&store).unwrap(), "{corrupt");
 }
 
+// Unix only: starts an agent, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn real_dispatch_proceeds_under_ordinary_caps_with_single_warning_when_grant_state_is_corrupt() {
     let sandbox = Sandbox::new();

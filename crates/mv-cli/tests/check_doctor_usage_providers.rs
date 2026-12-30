@@ -7,6 +7,9 @@
 //!   `argv[0]` resolvable, `path` readable, stored `last_error` kind) without
 //!   ever printing token values or file contents.
 
+// Unix only: its fake programs are shell scripts.
+#![cfg(unix)]
+
 #[allow(dead_code)]
 mod support;
 

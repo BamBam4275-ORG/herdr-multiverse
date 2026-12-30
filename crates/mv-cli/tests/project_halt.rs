@@ -22,8 +22,11 @@ fn subset_down_never_writes_the_fleet_halt() {
     assert!(stdout(&output).contains("halted project sandbox: fleet down: operator requested"));
 }
 
-use mv_state::halt::{read_project_halt_state, write_project_halt_state, HaltState};
+#[cfg(unix)]
+use mv_state::halt::read_project_halt_state;
+use mv_state::halt::{write_project_halt_state, HaltState};
 use std::fs;
+#[cfg(unix)]
 use support::stderr;
 
 fn project_marker(sandbox: &Sandbox, name: &str) -> std::path::PathBuf {
@@ -43,6 +46,7 @@ fn halt_project(sandbox: &Sandbox, name: &str, reason: &str) {
     .unwrap();
 }
 
+#[cfg(unix)]
 fn configure(sandbox: &Sandbox, interactive: bool) {
     let path = sandbox.root.join("config/config.toml");
     let mut config = fs::read_to_string(&path).unwrap();
@@ -55,6 +59,8 @@ fn configure(sandbox: &Sandbox, interactive: bool) {
     fs::write(path, config).unwrap();
 }
 
+// Unix only: starts an agent, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn halted_dispatch_into_wait_force_and_council_refuse_without_writes() {
     let sandbox = Sandbox::new();
@@ -109,6 +115,8 @@ fn halted_dispatch_into_wait_force_and_council_refuse_without_writes() {
     );
 }
 
+// Unix only: starts an agent, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn unreadable_project_record_fails_closed_only_for_that_project() {
     let sandbox = Sandbox::new();
@@ -150,6 +158,8 @@ fn subset_down_preserves_an_existing_fleet_halt_and_dry_run_writes_nothing() {
     assert_eq!(fs::read(sandbox.root.join("runtime/halt")).unwrap(), fleet);
 }
 
+// Unix only: starts an agent, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn named_up_clears_only_its_project_and_bare_up_clears_all_down_halts() {
     let sandbox = Sandbox::new();
@@ -174,6 +184,8 @@ fn named_up_clears_only_its_project_and_bare_up_clears_all_down_halts() {
     }
 }
 
+// Unix only: starts an agent, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn up_preserves_operator_reasons_and_dry_run_preserves_down_records() {
     let sandbox = Sandbox::new();
@@ -246,6 +258,8 @@ fn status_json_halt_and_board_show_project_halts_without_blocking_reads() {
     assert_eq!(sandbox.snapshot(), before);
 }
 
+// Unix only: starts an agent, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn sweep_ticks_only_the_project_without_a_halt() {
     let sandbox = Sandbox::new();
@@ -276,6 +290,8 @@ fn duplicate_project_names_still_form_a_strict_subset() {
     assert!(project_marker(&sandbox, "sandbox").is_file());
 }
 
+// Unix only: starts an agent, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn queued_halted_project_yields_a_free_seat_to_the_other_project() {
     let sandbox = Sandbox::new();
@@ -324,6 +340,8 @@ fn queued_halted_project_yields_a_free_seat_to_the_other_project() {
     );
 }
 
+// Unix only: starts an agent, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn sweep_does_not_resume_a_quota_wrapped_halted_project() {
     let sandbox = Sandbox::new();

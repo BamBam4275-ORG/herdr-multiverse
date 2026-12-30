@@ -14,6 +14,9 @@
 //!
 //! Run with `cargo test -p mv-cli --test command_exit_codes --locked`.
 
+// Unix only: its fake programs are shell scripts.
+#![cfg(unix)]
+
 // Only `Sandbox::new`/`command`/`herdr` and the output helpers are used; the
 // rest of `support` exists for other test binaries.
 #[allow(dead_code)]

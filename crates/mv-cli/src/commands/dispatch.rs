@@ -79,20 +79,13 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use clap::ArgMatches;
-use rustix::io::Errno;
-use rustix::process::{kill_process_group, test_kill_process_group, Signal};
 use sha2::{Digest, Sha256};
-use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM};
 
 use mv_config::load::{
     self, Account, Config, FallbackPolicy as ConfigFallbackPolicy, LaneRemote, Project,
@@ -132,28 +125,6 @@ const AUTH_VARS_TO_CLEAR: &[&str] = &[
 /// lock, beside the global config/state dir — Python's
 /// `FLEET_LOCK_FILENAME` (`runner.py:1223`).
 const FLEET_LOCK_FILENAME: &str = "dispatch.lock";
-
-/// Bound on how long `[projects.<name>].lane_setup` may run before
-/// `setup_lane` kills it and fails the dispatch — critic finding 8: this
-/// used to have no bound at all, so a hung `npm ci` blocked a dispatch
-/// forever with a live pane. Python has its own `LANE_SETUP_TIMEOUT_SECONDS`
-/// constant (not available to read against for this task; AGENTS.md
-/// restricts the frozen Python reference to tasks that explicitly permit
-/// it); this value is this port's own choice, not a ported byte-parity
-/// constant.
-const LANE_SETUP_TIMEOUT: Duration = Duration::from_secs(300);
-
-/// How long a timed-out or interrupted `lane_setup`'s process group has
-/// between the first signal and KILL to clean up after itself.
-const LANE_SETUP_KILL_GRACE: Duration = Duration::from_secs(2);
-
-/// How long to wait for `lane_setup`'s output pipes to close once its shell
-/// is gone. Whatever the shell itself wrote is already in the pipe by then,
-/// so only a process it left running can hold a pipe open past this.
-const LANE_SETUP_DRAIN_GRACE: Duration = Duration::from_secs(2);
-
-/// Poll step for the two graces above.
-const LANE_SETUP_GRACE_POLL: Duration = Duration::from_millis(10);
 
 /// Everything this command needs from the dispatch planner/runner, kept
 /// narrow and local rather than reaching into `mv-engine`'s stub modules.
@@ -809,7 +780,7 @@ fn locate_cited_result(
 /// following a final symlink or blocking on a FIFO, and checked as a
 /// regular file through that same descriptor.
 fn read_cited_result(root: &Path, path: &Path) -> Result<(Vec<u8>, u64), &'static str> {
-    use rustix::fs::{open, Mode, OFlags};
+    use mv_core::secure_open::{open_plain, Plain};
     let canonical = path
         .canonicalize()
         .map_err(|_| "its result.md is a link that does not resolve")?;
@@ -819,19 +790,14 @@ fn read_cited_result(root: &Path, path: &Path) -> Result<(Vec<u8>, u64), &'stati
     if canonical.file_name() != Some(std::ffi::OsStr::new("result.md")) {
         return Err("its result.md links to a file that is not a result.md");
     }
-    let fd = open(
-        &canonical,
-        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
-        Mode::empty(),
-    )
-    .map_err(|_| "its result.md could not be opened")?;
-    let file = std::fs::File::from(fd);
+    let file = match open_plain(&canonical) {
+        Ok(Plain::File(file)) => file,
+        Ok(Plain::Directory | Plain::Other) => return Err("its result.md is not a regular file"),
+        Ok(Plain::Link) | Err(_) => return Err("its result.md could not be opened"),
+    };
     let metadata = file
         .metadata()
         .map_err(|_| "its result.md could not be read")?;
-    if !metadata.is_file() {
-        return Err("its result.md is not a regular file");
-    }
     let mut bytes = Vec::new();
     file.take(CITED_RESULT_MAX_BYTES)
         .read_to_end(&mut bytes)
@@ -964,8 +930,9 @@ fn splice_cited_results(brief: &str, section: &str) -> String {
 /// add nothing, and dropping the owner's write bit is what marks the copy
 /// read-only. Runs once `runner::write_brief` has created `task_dir`, which
 /// it requires to be fresh.
+#[cfg(unix)]
 fn write_cited_copies(task_dir: &Path, cited: &[CitedResult]) -> std::io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
     if !cited
         .iter()
         .any(|c| matches!(c.outcome, CitedOutcome::Copied { .. }))
@@ -990,6 +957,21 @@ fn write_cited_copies(task_dir: &Path, cited: &[CitedResult]) -> std::io::Result
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400))?;
     }
     std::fs::File::open(&dir)?.sync_all()
+}
+
+/// Only a launch writes copies, and nothing is launched on Windows yet.
+#[cfg(windows)]
+fn write_cited_copies(_task_dir: &Path, cited: &[CitedResult]) -> std::io::Result<()> {
+    if cited
+        .iter()
+        .any(|c| matches!(c.outcome, CitedOutcome::Copied { .. }))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "copying a cited result is not supported on Windows yet",
+        ));
+    }
+    Ok(())
 }
 
 fn is_backlog_item_id_bytes(bytes: &[u8]) -> bool {
@@ -1654,151 +1636,192 @@ pub(super) fn validate_lane_env_file(
     )
 }
 
-/// Subdirectory of the fleet state dir holding per-launch `lane_env_file`
-/// snapshots — never the worktree or `.multiverse/`, whose task dirs are
-/// archived and rescued (card `20261218-b-ff0aed`).
-const LANE_ENV_SNAPSHOT_DIR: &str = "lane-env";
+/// The private copy of the lane environment file that a launch line sources,
+/// and its cleanup.
+#[cfg(unix)]
+mod lane_env {
+    use super::open_lane_env_file;
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, SystemTime};
 
-/// A snapshot this old was left by a dispatch process that died before
-/// [`LaneEnvSnapshot`]'s own removal ran; a live launch releases its
-/// snapshot when its prompt phase ends, far sooner than this.
-const LANE_ENV_SNAPSHOT_MAX_AGE: Duration = Duration::from_secs(60 * 60);
+    /// Subdirectory of the fleet state dir holding per-launch `lane_env_file`
+    /// snapshots — never the worktree or `.multiverse/`, whose task dirs are
+    /// archived and rescued (card `20261218-b-ff0aed`).
+    pub(super) const LANE_ENV_SNAPSHOT_DIR: &str = "lane-env";
 
-/// A private copy of exactly the bytes [`snapshot_lane_env_file`] validated,
-/// for one launch line to source instead of the live configured path. The
-/// file is removed when this value drops; the held directory descriptor
-/// keeps that removal inside the directory it was created in.
-pub(super) struct LaneEnvSnapshot {
-    dir: rustix::fd::OwnedFd,
-    name: String,
-    path: PathBuf,
-}
+    /// A snapshot this old was left by a dispatch process that died before
+    /// [`LaneEnvSnapshot`]'s own removal ran; a live launch releases its
+    /// snapshot when its prompt phase ends, far sooner than this.
+    pub(super) const LANE_ENV_SNAPSHOT_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 
-impl LaneEnvSnapshot {
-    /// The snapshot's path, the only lane environment path a launch sources.
-    pub(super) fn path(&self) -> &Path {
-        &self.path
+    /// A private copy of exactly the bytes [`snapshot_lane_env_file`] validated,
+    /// for one launch line to source instead of the live configured path. The
+    /// file is removed when this value drops; the held directory descriptor
+    /// keeps that removal inside the directory it was created in.
+    pub(super) struct LaneEnvSnapshot {
+        dir: rustix::fd::OwnedFd,
+        name: String,
+        path: PathBuf,
     }
-}
 
-impl Drop for LaneEnvSnapshot {
-    fn drop(&mut self) {
-        let _ = rustix::fs::unlinkat(&self.dir, self.name.as_str(), rustix::fs::AtFlags::empty());
-    }
-}
-
-/// Open `<state_dir>/lane-env` without following a symlink and require it
-/// to be a directory owned by `uid` with no group or world permissions.
-/// `create` makes it (mode 0700) first when it is missing.
-fn open_lane_env_snapshot_dir(
-    state_dir: &Path,
-    uid: rustix::process::Uid,
-    create: bool,
-) -> std::io::Result<rustix::fd::OwnedFd> {
-    use rustix::fs::{fstat, open, FileType, Mode, OFlags};
-    use std::os::unix::fs::DirBuilderExt;
-    let dir = state_dir.join(LANE_ENV_SNAPSHOT_DIR);
-    if create {
-        std::fs::create_dir_all(state_dir)?;
-        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
-            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => return Err(error),
-            _ => {}
+    impl LaneEnvSnapshot {
+        /// The snapshot's path, the only lane environment path a launch sources.
+        pub(super) fn path(&self) -> &Path {
+            &self.path
         }
     }
-    let fd = open(
-        &dir,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?;
-    let stat = fstat(&fd)?;
-    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory
-        || stat.st_uid != uid.as_raw()
-        || stat.st_mode & 0o077 != 0
-    {
-        return Err(std::io::Error::other(
-            "lane-env snapshot dir is not private",
-        ));
-    }
-    Ok(fd)
-}
 
-/// Remove snapshots older than [`LANE_ENV_SNAPSHOT_MAX_AGE`] — leftovers of
-/// a dispatch killed before its [`LaneEnvSnapshot`] dropped. Best effort, and
-/// only inside a directory [`open_lane_env_snapshot_dir`] verified private.
-fn sweep_stale_lane_env_snapshots(state_dir: &Path) {
-    let Ok(dir) = open_lane_env_snapshot_dir(state_dir, rustix::process::getuid(), false) else {
-        return;
-    };
-    let Ok(entries) = std::fs::read_dir(state_dir.join(LANE_ENV_SNAPSHOT_DIR)) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let stale = entry.metadata().is_ok_and(|meta| {
-            meta.is_file()
-                && meta
-                    .modified()
-                    .ok()
-                    .and_then(|at| at.elapsed().ok())
-                    .is_some_and(|age| age > LANE_ENV_SNAPSHOT_MAX_AGE)
-        });
-        if stale {
-            let _ = rustix::fs::unlinkat(&dir, entry.file_name(), rustix::fs::AtFlags::empty());
+    impl Drop for LaneEnvSnapshot {
+        fn drop(&mut self) {
+            let _ =
+                rustix::fs::unlinkat(&self.dir, self.name.as_str(), rustix::fs::AtFlags::empty());
         }
     }
-}
 
-/// Validate the project file and copy exactly the validated bytes — read
-/// once, from the checked descriptor — into a fresh snapshot: created with
-/// `O_CREAT | O_EXCL | O_NOFOLLOW`, mode 0600, inside the private (0700)
-/// `<state_dir>/lane-env`. A launch line sources this snapshot, so a live
-/// file replaced after validation is never what a pane reads (card
-/// `20261218-b-ff0aed`). Fails closed: a snapshot that cannot be made
-/// safely is a validation error, never a fallback to the live path.
-pub(super) fn snapshot_lane_env_file(
-    path: &Path,
-    state_dir: &Path,
-) -> Result<LaneEnvSnapshot, mv_config::error::ConfigError> {
-    use rustix::fs::{fchmod, openat, Mode, OFlags};
-    let uid = rustix::process::getuid();
-    let (_, bytes) = mv_config::lane_env::read_validated(
-        path,
-        open_lane_env_file(path)?,
-        #[cfg(unix)]
-        uid.as_raw(),
-    )?;
-    let fail = || mv_config::lane_env::error(path, 1, "cannot create a private launch snapshot");
-    let dir = open_lane_env_snapshot_dir(state_dir, uid, true).map_err(|_| fail())?;
-    let stamp = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_nanos());
-    for attempt in 0..16 {
-        let name = format!("{}-{stamp}-{attempt}.env", std::process::id());
-        let fd = match openat(
+    /// Open `<state_dir>/lane-env` without following a symlink and require it
+    /// to be a directory owned by `uid` with no group or world permissions.
+    /// `create` makes it (mode 0700) first when it is missing.
+    fn open_lane_env_snapshot_dir(
+        state_dir: &Path,
+        uid: rustix::process::Uid,
+        create: bool,
+    ) -> std::io::Result<rustix::fd::OwnedFd> {
+        use rustix::fs::{fstat, open, FileType, Mode, OFlags};
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = state_dir.join(LANE_ENV_SNAPSHOT_DIR);
+        if create {
+            std::fs::create_dir_all(state_dir)?;
+            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+                Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+                    return Err(error)
+                }
+                _ => {}
+            }
+        }
+        let fd = open(
             &dir,
-            name.as_str(),
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::RUSR | Mode::WUSR,
-        ) {
-            Ok(fd) => fd,
-            Err(rustix::io::Errno::EXIST) => continue,
-            Err(_) => return Err(fail()),
-        };
-        let path = state_dir.join(LANE_ENV_SNAPSHOT_DIR).join(&name);
-        let snapshot = LaneEnvSnapshot {
-            dir: dir.try_clone().map_err(|_| fail())?,
-            name,
-            path,
-        };
-        // Exactly 0600 regardless of umask; dropping `snapshot` on any
-        // failure below removes the partial file.
-        fchmod(&fd, Mode::RUSR | Mode::WUSR).map_err(|_| fail())?;
-        std::fs::File::from(fd)
-            .write_all(&bytes)
-            .map_err(|_| fail())?;
-        return Ok(snapshot);
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let stat = fstat(&fd)?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::Directory
+            || stat.st_uid != uid.as_raw()
+            || stat.st_mode & 0o077 != 0
+        {
+            return Err(std::io::Error::other(
+                "lane-env snapshot dir is not private",
+            ));
+        }
+        Ok(fd)
     }
-    Err(fail())
+
+    /// Remove snapshots older than [`LANE_ENV_SNAPSHOT_MAX_AGE`] — leftovers of
+    /// a dispatch killed before its [`LaneEnvSnapshot`] dropped. Best effort, and
+    /// only inside a directory [`open_lane_env_snapshot_dir`] verified private.
+    pub(super) fn sweep_stale_lane_env_snapshots(state_dir: &Path) {
+        let Ok(dir) = open_lane_env_snapshot_dir(state_dir, rustix::process::getuid(), false)
+        else {
+            return;
+        };
+        let Ok(entries) = std::fs::read_dir(state_dir.join(LANE_ENV_SNAPSHOT_DIR)) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let stale = entry.metadata().is_ok_and(|meta| {
+                meta.is_file()
+                    && meta
+                        .modified()
+                        .ok()
+                        .and_then(|at| at.elapsed().ok())
+                        .is_some_and(|age| age > LANE_ENV_SNAPSHOT_MAX_AGE)
+            });
+            if stale {
+                let _ = rustix::fs::unlinkat(&dir, entry.file_name(), rustix::fs::AtFlags::empty());
+            }
+        }
+    }
+
+    /// Validate the project file and copy exactly the validated bytes — read
+    /// once, from the checked descriptor — into a fresh snapshot: created with
+    /// `O_CREAT | O_EXCL | O_NOFOLLOW`, mode 0600, inside the private (0700)
+    /// `<state_dir>/lane-env`. A launch line sources this snapshot, so a live
+    /// file replaced after validation is never what a pane reads (card
+    /// `20261218-b-ff0aed`). Fails closed: a snapshot that cannot be made
+    /// safely is a validation error, never a fallback to the live path.
+    pub(super) fn snapshot_lane_env_file(
+        path: &Path,
+        state_dir: &Path,
+    ) -> Result<LaneEnvSnapshot, mv_config::error::ConfigError> {
+        use rustix::fs::{fchmod, openat, Mode, OFlags};
+        let uid = rustix::process::getuid();
+        let (_, bytes) =
+            mv_config::lane_env::read_validated(path, open_lane_env_file(path)?, uid.as_raw())?;
+        let fail =
+            || mv_config::lane_env::error(path, 1, "cannot create a private launch snapshot");
+        let dir = open_lane_env_snapshot_dir(state_dir, uid, true).map_err(|_| fail())?;
+        let stamp = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        for attempt in 0..16 {
+            let name = format!("{}-{stamp}-{attempt}.env", std::process::id());
+            let fd = match openat(
+                &dir,
+                name.as_str(),
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
+            ) {
+                Ok(fd) => fd,
+                Err(rustix::io::Errno::EXIST) => continue,
+                Err(_) => return Err(fail()),
+            };
+            let path = state_dir.join(LANE_ENV_SNAPSHOT_DIR).join(&name);
+            let snapshot = LaneEnvSnapshot {
+                dir: dir.try_clone().map_err(|_| fail())?,
+                name,
+                path,
+            };
+            // Exactly 0600 regardless of umask; dropping `snapshot` on any
+            // failure below removes the partial file.
+            fchmod(&fd, Mode::RUSR | Mode::WUSR).map_err(|_| fail())?;
+            std::fs::File::from(fd)
+                .write_all(&bytes)
+                .map_err(|_| fail())?;
+            return Ok(snapshot);
+        }
+        Err(fail())
+    }
 }
+
+/// Nothing is launched on Windows yet, so no copy is ever made there.
+#[cfg(windows)]
+mod lane_env {
+    use std::path::Path;
+
+    pub(super) enum LaneEnvSnapshot {}
+
+    impl LaneEnvSnapshot {
+        pub(super) fn path(&self) -> &Path {
+            match *self {}
+        }
+    }
+
+    /// There is nothing to remove: no copy is ever made.
+    pub(super) fn sweep_stale_lane_env_snapshots(_state_dir: &Path) {}
+
+    pub(super) fn snapshot_lane_env_file(
+        path: &Path,
+        _state_dir: &Path,
+    ) -> Result<LaneEnvSnapshot, mv_config::error::ConfigError> {
+        Err(mv_config::lane_env::error(
+            path,
+            1,
+            "a private launch snapshot is not supported on Windows yet",
+        ))
+    }
+}
+
+use lane_env::{snapshot_lane_env_file, sweep_stale_lane_env_snapshots, LaneEnvSnapshot};
 
 /// `target`, made absolute against `cwd` and canonicalized (following
 /// symlinks, unlike `mv_config::load::resolve_config_path` — this is a
@@ -6201,6 +6224,14 @@ fn drain_queue_checked_with_history_warnings(
     let store = mv_state::queue_store::QueueStore::new(&state_dir);
     match store.snapshot() {
         Ok(snapshot) if snapshot.waiting.is_empty() => return Vec::new(),
+        // No ticket is touched, not even a stale one: each stays as it is.
+        Ok(snapshot) if cfg!(windows) => {
+            return vec![format!(
+                "queue: none of {} queued dispatch(es) started: starting an agent is not \
+                 supported on Windows yet",
+                snapshot.waiting.len()
+            )];
+        }
         Ok(_) => {}
         Err(error) => {
             eprintln!("{}", super::queue::drain_snapshot_warning(&error));
@@ -7644,7 +7675,7 @@ pub(super) struct RealDispatchStore {
     lane_setup_failed: bool,
     /// Held from this dispatch's reservation until its outcome is recorded
     /// ([`hold_interrupts`](DispatchStore::hold_interrupts)).
-    signal_hold: Option<SignalHold>,
+    signal_hold: lane_setup::DispatchHold,
     /// The pool and token [`RealEngine::resolve_with`]'s selection actually
     /// claimed a half-open breaker trial under, if any — carried so
     /// [`release_trial`](DispatchStore::release_trial) can release the
@@ -7832,7 +7863,7 @@ impl RealDispatchStore {
             isolated: false,
             branch: String::new(),
             lane_setup_failed: false,
-            signal_hold: None,
+            signal_hold: lane_setup::DispatchHold::default(),
             no_reconcile: request.no_reconcile,
             trial: resolved
                 .selection
@@ -7881,8 +7912,8 @@ impl RealDispatchStore {
         self.lane_env_snapshot = None;
         sweep_stale_lane_env_snapshots(&self.config_dir);
         if let Some(path) = &self.lane_env_file {
-            match snapshot_lane_env_file(path, &self.config_dir) {
-                Ok(snapshot) => self.lane_env_snapshot = Some(snapshot),
+            match snapshot_lane_env_file(path, &self.config_dir).map(Some) {
+                Ok(snapshot) => self.lane_env_snapshot = snapshot,
                 Err(error) => {
                     let message = error.to_string();
                     self.lane_env_error = Some(message.clone());
@@ -7984,7 +8015,7 @@ impl RealDispatchStore {
             isolated: false,
             branch: String::new(),
             lane_setup_failed: false,
-            signal_hold: None,
+            signal_hold: lane_setup::DispatchHold::default(),
             trial: None,
             no_reconcile: false,
             reconcile_notes: Vec::new(),
@@ -8315,10 +8346,20 @@ impl RealDispatchStore {
                         Some(mv_engine::codex_execpolicy::RuleStatus::Conflict) => {
                             "conflicting or unsafe"
                         }
+                        _ if cfg!(windows) => "not supported on Windows yet",
                         _ => "missing",
                     };
-                    eprintln!("warning: registered heavy suite Codex rule is {reason}; the operator must run multiverse heavy suite-rule --install --yes");
-                    constraints.push(format!("List the registered remote heavy suite as owed in result.md. Its Codex rule is {reason}; ask the operator to run multiverse heavy suite-rule --install --yes outside a lane. Do not work around the sandbox."));
+                    // No advice to install what the command refuses there.
+                    let (who, ask) = if cfg!(windows) {
+                        ("", "")
+                    } else {
+                        (
+                            "; the operator must run multiverse heavy suite-rule --install --yes",
+                            "; ask the operator to run multiverse heavy suite-rule --install --yes outside a lane",
+                        )
+                    };
+                    eprintln!("warning: registered heavy suite Codex rule is {reason}{who}");
+                    constraints.push(format!("List the registered remote heavy suite as owed in result.md. Its Codex rule is {reason}{ask}. Do not work around the sandbox."));
                 }
             }
         }
@@ -8932,6 +8973,9 @@ pub(super) use mv_engine::input_line::HELD_TEXT_REASON;
 
 /// Read last and explain a finished pane kept for background work or its input
 /// line. Keeping a pane is normal and does not refuse a dispatch elsewhere.
+///
+/// Every automatic close asks here. On Windows the answer is no: whether a
+/// process still uses the lane cannot be told there.
 pub(super) fn pane_may_close(
     root: &Path,
     config: Option<&Config>,
@@ -8939,6 +8983,13 @@ pub(super) fn pane_may_close(
     pane: &str,
     agents: &mut impl mv_state::tasks::AgentPanes,
 ) -> bool {
+    if cfg!(windows) {
+        eprintln!(
+            "  kept {} (pane={pane}): closing a pane is not supported on Windows yet",
+            task.task_id
+        );
+        return false;
+    }
     let check = finished_pane_check(root, config, task, pane, true, agents);
     if let Some(reason) = check.kept_because() {
         eprintln!("  kept {} (pane={pane}): {reason}", task.task_id);
@@ -10694,7 +10745,7 @@ impl DispatchStore for RealDispatchStore {
             let inputs_dir = cwd.join(".multiverse").join("inputs").join(&self.task_id);
             std::fs::create_dir_all(&inputs_dir)
                 .map_err(|e| RunnerError::Refused(format!("--input: {e}")))?;
-            std::fs::set_permissions(&inputs_dir, std::fs::Permissions::from_mode(0o700))
+            mv_core::private::restrict_dir(&inputs_dir)
                 .map_err(|e| RunnerError::Refused(format!("--input: {e}")))?;
             let mut seen = HashSet::new();
             let mut context = Vec::with_capacity(self.inputs.len());
@@ -11177,13 +11228,15 @@ impl DispatchStore for RealDispatchStore {
     /// Runs `[projects.<name>].lane_setup` for a writer lane only — Python
     /// never runs lane setup in the shared checkout a reader uses, since
     /// it exists to prepare a *fresh* worktree. Synchronous, POSIX `sh`,
-    /// per `AGENTS.md`, and bounded by [`LANE_SETUP_TIMEOUT`] (critic
-    /// finding 8); see [`run_lane_setup`]. The combined, redacted output
+    /// per `AGENTS.md`, and bounded by [`lane_setup::LANE_SETUP_TIMEOUT`] (critic
+    /// finding 8); see [`lane_setup::run_lane_setup`]. The combined, redacted output
     /// always lands in `lane-setup.log` beside the brief — even on a
     /// timeout kill — for the same reason a failed dispatch's pane stays
     /// open: evidence of what went wrong, with credentials scrubbed before
     /// they ever touch disk.
+    #[cfg(unix)]
     fn setup_lane(&mut self, launch: &PreparedLaunch) -> Result<(), RunnerError> {
+        use lane_setup::{run_lane_setup, LANE_SETUP_TIMEOUT};
         if !self.isolated {
             return Ok(());
         }
@@ -11192,9 +11245,7 @@ impl DispatchStore for RealDispatchStore {
         };
         let run = match run_lane_setup(&command, &launch.cwd, LANE_SETUP_TIMEOUT) {
             Ok(run) => run,
-            Err(_) if self.signal_hold.as_ref().is_some_and(SignalHold::is_set) => {
-                return Err(RunnerError::Interrupted)
-            }
+            Err(_) if self.signal_hold.is_set() => return Err(RunnerError::Interrupted),
             Err(e) => {
                 self.lane_setup_failed = true;
                 return Err(RunnerError::Refused(format!("lane_setup: {e}")));
@@ -11224,6 +11275,20 @@ impl DispatchStore for RealDispatchStore {
         Ok(())
     }
 
+    /// `lane_setup` is a POSIX `sh` command, so a project that has one gets no
+    /// lane on Windows.
+    #[cfg(windows)]
+    fn setup_lane(&mut self, _launch: &PreparedLaunch) -> Result<(), RunnerError> {
+        let configured = self.lane_setup.as_ref();
+        if self.isolated && configured.is_some_and(|command| !command.trim().is_empty()) {
+            self.lane_setup_failed = true;
+            return Err(RunnerError::Refused(
+                "lane_setup is not supported on Windows yet".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Releases the exact half-open trial `RealEngine::resolve`'s
     /// selection claimed on this dispatch's behalf (card
     /// `20261102-b-02df4c`), if any — `self.trial` is only `Some` when
@@ -11242,12 +11307,8 @@ impl DispatchStore for RealDispatchStore {
     }
 
     fn hold_interrupts(&mut self) -> runner::Interrupt {
-        match SignalHold::acquire() {
-            Ok(hold) => {
-                let interrupt = hold.interrupt();
-                self.signal_hold = Some(hold);
-                interrupt
-            }
+        match self.signal_hold.acquire() {
+            Ok(interrupt) => interrupt,
             Err(error) => {
                 self.warn(&format!(
                     "an interrupted dispatch will not clean up: {error}"
@@ -11258,7 +11319,7 @@ impl DispatchStore for RealDispatchStore {
     }
 
     fn release_interrupts(&mut self) {
-        self.signal_hold = None;
+        self.signal_hold.release();
     }
 
     /// Not `eprintln!`, which panics when stderr is gone. After the SIGHUP
@@ -11276,271 +11337,379 @@ impl DispatchStore for RealDispatchStore {
     }
 }
 
-/// What one `lane_setup` command did: its exit status, or `None` when it
-/// outlived its timeout and was killed, plus the output read either way.
-struct LaneSetupRun {
-    status: Option<ExitStatus>,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-}
+/// Running `lane_setup`, and keeping the signals that would end this process
+/// back until a dispatch has cleaned up.
+#[cfg(unix)]
+mod lane_setup {
+    use mv_engine::runner;
+    use rustix::io::Errno;
+    use rustix::process::{kill_process_group, test_kill_process_group, Signal};
+    use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM};
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    use std::path::Path;
+    use std::process::{Child, ExitStatus, Stdio};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, PoisonError};
+    use std::thread;
+    use std::time::{Duration, Instant};
 
-/// Run `command` with POSIX `sh` in `cwd` for at most `timeout`: a poll loop
-/// over `Child::try_wait`, with stdout/stderr drained concurrently on their
-/// own threads so a chatty command cannot deadlock on a full pipe while this
-/// thread is only polling for exit.
-///
-/// The command leads its own process group, so a timeout ends everything it
-/// started and not just the shell. A process the command deliberately left
-/// running after exiting in time is not signalled; it only stops being
-/// waited for once [`LANE_SETUP_DRAIN_GRACE`] is spent.
-///
-/// That group is not the terminal's foreground group, so a Ctrl-C reaches
-/// only this process. A signal that arrives while the command runs is passed
-/// on to the group and ends it; the run is then an `Interrupted` error, and
-/// the signal ends this process once the dispatch has cleaned up and drops
-/// the last [`SignalHold`].
-fn run_lane_setup(command: &str, cwd: &Path, timeout: Duration) -> std::io::Result<LaneSetupRun> {
-    let signals = SignalHold::acquire()?;
-    let mut child = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(command)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn()?;
-    let stdout = LaneSetupPipe::drain(child.stdout.take().expect("piped stdout"));
-    let stderr = LaneSetupPipe::drain(child.stderr.take().expect("piped stderr"));
+    /// Bound on how long `[projects.<name>].lane_setup` may run before
+    /// `setup_lane` kills it and fails the dispatch — critic finding 8: this
+    /// used to have no bound at all, so a hung `npm ci` blocked a dispatch
+    /// forever with a live pane. Python has its own `LANE_SETUP_TIMEOUT_SECONDS`
+    /// constant (not available to read against for this task; AGENTS.md
+    /// restricts the frozen Python reference to tasks that explicitly permit
+    /// it); this value is this port's own choice, not a ported byte-parity
+    /// constant.
+    pub(super) const LANE_SETUP_TIMEOUT: Duration = Duration::from_secs(300);
 
-    let start = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) => {}
-            Err(e) => {
-                terminate_lane_setup(&mut child, Signal::TERM);
-                return Err(e);
-            }
-        }
-        if let Some(signal) = signals.pending() {
-            terminate_lane_setup(&mut child, signal);
-            return Err(std::io::ErrorKind::Interrupted.into());
-        }
-        if start.elapsed() >= timeout {
-            terminate_lane_setup(&mut child, Signal::TERM);
-            break None;
-        }
-        thread::sleep(Duration::from_millis(100));
-    };
-    drop(signals);
+    /// How long a timed-out or interrupted `lane_setup`'s process group has
+    /// between the first signal and KILL to clean up after itself.
+    const LANE_SETUP_KILL_GRACE: Duration = Duration::from_secs(2);
 
-    let deadline = Instant::now() + LANE_SETUP_DRAIN_GRACE;
-    Ok(LaneSetupRun {
-        status,
-        stdout: stdout.finish(deadline),
-        stderr: stderr.finish(deadline),
-    })
-}
+    /// How long to wait for `lane_setup`'s output pipes to close once its shell
+    /// is gone. Whatever the shell itself wrote is already in the pipe by then,
+    /// so only a process it left running can hold a pipe open past this.
+    const LANE_SETUP_DRAIN_GRACE: Duration = Duration::from_secs(2);
 
-/// Keeps SIGHUP, SIGINT and SIGTERM from ending this process while it is
-/// held, following the flag pattern of `heavy`'s `SignalFlags`. When the last
-/// hold is dropped, the signals get their default action back, and one that
-/// arrived meanwhile ends the process as it would have without a handler.
-///
-/// Holds are counted per process, because they overlap: `lane_setup` runs
-/// inside its dispatch's hold, a council reserves several seats before it
-/// prompts the first, and a queue drain starts several tickets at once. A
-/// signal stays pending for all of them, so each cleans up its own pane
-/// before the last one lets the process end.
-struct SignalHold {
-    pending: Arc<AtomicUsize>,
-}
+    /// Poll step for the two graces above.
+    const LANE_SETUP_GRACE_POLL: Duration = Duration::from_millis(10);
 
-/// The handlers behind every [`SignalHold`], registered on first use and for
-/// the life of the process: `signal-hook` leaves a signal ignored once its
-/// handlers are unregistered, so the default action has to be a handler too,
-/// switched off while anything holds.
-struct HeldSignals {
-    holds: usize,
-    default_action: Arc<AtomicBool>,
-    /// The number of the last signal that arrived during a hold, or 0.
-    pending: Arc<AtomicUsize>,
-}
-
-static HELD_SIGNALS: Mutex<Option<HeldSignals>> = Mutex::new(None);
-
-impl HeldSignals {
-    fn register() -> std::io::Result<Self> {
-        let default_action = Arc::new(AtomicBool::new(true));
-        let pending = Arc::new(AtomicUsize::new(0));
-        for signal in [SIGHUP, SIGINT, SIGTERM] {
-            if starts_ignored(signal) {
-                continue;
-            }
-            // In this order: a signal that takes its default action ends the
-            // process before it could be marked pending.
-            signal_hook::flag::register_conditional_default(signal, Arc::clone(&default_action))?;
-            signal_hook::flag::register_usize(signal, Arc::clone(&pending), signal as usize)?;
-        }
-        Ok(Self {
-            holds: 0,
-            default_action,
-            pending,
-        })
-    }
-}
-
-/// Whether this process was started with `signal` ignored, as `nohup` does
-/// with SIGHUP and a shell without job control does with SIGINT for a
-/// background command. Such a signal must stay ignored, and a handler would
-/// end that. Reading the disposition needs `unsafe`, which this workspace
-/// forbids, so ask a child: it inherits an ignored signal and survives
-/// sending itself one.
-fn starts_ignored(signal: i32) -> bool {
-    std::process::Command::new("/bin/sh")
-        .args(["-c", &format!("kill -{signal} $$")])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
-}
-
-impl SignalHold {
-    fn acquire() -> std::io::Result<Self> {
-        let mut held = HELD_SIGNALS.lock().unwrap_or_else(PoisonError::into_inner);
-        if held.is_none() {
-            *held = Some(HeldSignals::register()?);
-        }
-        let signals = held.as_mut().expect("registered above");
-        signals.holds += 1;
-        signals.default_action.store(false, Ordering::SeqCst);
-        Ok(Self {
-            pending: Arc::clone(&signals.pending),
-        })
+    /// What one `lane_setup` command did: its exit status, or `None` when it
+    /// outlived its timeout and was killed, plus the output read either way.
+    pub(super) struct LaneSetupRun {
+        pub(super) status: Option<ExitStatus>,
+        pub(super) stdout: Vec<u8>,
+        pub(super) stderr: Vec<u8>,
     }
 
-    fn interrupt(&self) -> runner::Interrupt {
-        runner::Interrupt::new(Arc::clone(&self.pending))
-    }
+    /// Run `command` with POSIX `sh` in `cwd` for at most `timeout`: a poll loop
+    /// over `Child::try_wait`, with stdout/stderr drained concurrently on their
+    /// own threads so a chatty command cannot deadlock on a full pipe while this
+    /// thread is only polling for exit.
+    ///
+    /// The command leads its own process group, so a timeout ends everything it
+    /// started and not just the shell. A process the command deliberately left
+    /// running after exiting in time is not signalled; it only stops being
+    /// waited for once [`LANE_SETUP_DRAIN_GRACE`] is spent.
+    ///
+    /// That group is not the terminal's foreground group, so a Ctrl-C reaches
+    /// only this process. A signal that arrives while the command runs is passed
+    /// on to the group and ends it; the run is then an `Interrupted` error, and
+    /// the signal ends this process once the dispatch has cleaned up and drops
+    /// the last [`SignalHold`].
+    pub(super) fn run_lane_setup(
+        command: &str,
+        cwd: &Path,
+        timeout: Duration,
+    ) -> std::io::Result<LaneSetupRun> {
+        let signals = SignalHold::acquire()?;
+        let mut child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(command)
+            .current_dir(cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .spawn()?;
+        let stdout = LaneSetupPipe::drain(child.stdout.take().expect("piped stdout"));
+        let stderr = LaneSetupPipe::drain(child.stderr.take().expect("piped stderr"));
 
-    fn is_set(&self) -> bool {
-        self.pending().is_some()
-    }
-
-    /// The signal that arrived, if any. It stays pending.
-    fn pending(&self) -> Option<Signal> {
-        pending_signal(&self.pending)
-    }
-}
-
-fn pending_signal(pending: &AtomicUsize) -> Option<Signal> {
-    match i32::try_from(pending.load(Ordering::SeqCst)) {
-        Ok(SIGHUP) => Some(Signal::HUP),
-        Ok(SIGINT) => Some(Signal::INT),
-        Ok(SIGTERM) => Some(Signal::TERM),
-        _ => None,
-    }
-}
-
-impl Drop for SignalHold {
-    /// The default action comes back before the last look at `pending`, so a
-    /// signal that arrives in between still ends this process.
-    fn drop(&mut self) {
-        let mut held = HELD_SIGNALS.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(signals) = held.as_mut() else {
-            return;
-        };
-        signals.holds -= 1;
-        if signals.holds > 0 {
-            return;
-        }
-        signals.default_action.store(true, Ordering::SeqCst);
-        if let Some(signal) = pending_signal(&signals.pending) {
-            die_by_signal(signal);
-        }
-    }
-}
-
-/// End this process by `signal`'s default action, so whoever waits on it sees
-/// the same wait status as for a process that never handled the signal.
-fn die_by_signal(signal: Signal) -> ! {
-    let _ = signal_hook::low_level::emulate_default_handler(signal.as_raw());
-    std::process::exit(128 + signal.as_raw())
-}
-
-/// Send `first`, then KILL, to the process group `child` leads, and reap
-/// `child`. The child is not reaped before the KILL: its pid is what keeps
-/// the group id from being reused while descendants are still cleaning up.
-fn terminate_lane_setup(child: &mut Child, first: Signal) {
-    if let Ok(group) = mv_core::proc::own_group_leader_pid(child.id()) {
-        let _ = kill_process_group(group, first);
-        let deadline = Instant::now() + LANE_SETUP_KILL_GRACE;
-        while Instant::now() < deadline && test_kill_process_group(group) != Err(Errno::SRCH) {
-            thread::sleep(LANE_SETUP_GRACE_POLL);
-        }
-        let _ = kill_process_group(group, Signal::KILL);
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-/// One output pipe of a `lane_setup` command, read on its own thread into a
-/// buffer the caller can take without waiting for the pipe to close.
-struct LaneSetupPipe {
-    /// `None` once [`finish`](LaneSetupPipe::finish) has taken the output.
-    /// The thread then keeps reading but discards, so a process still
-    /// holding the pipe neither blocks on it nor grows this buffer.
-    output: Arc<Mutex<Option<Vec<u8>>>>,
-    reader: thread::JoinHandle<()>,
-}
-
-impl LaneSetupPipe {
-    fn drain(mut pipe: impl Read + Send + 'static) -> Self {
-        let output = Arc::new(Mutex::new(Some(Vec::new())));
-        let sink = Arc::clone(&output);
-        let reader = thread::spawn(move || {
-            let mut chunk = [0u8; 8192];
-            loop {
-                let read = match pipe.read(&mut chunk) {
-                    Ok(0) => break,
-                    Ok(read) => read,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
-                };
-                let mut output = sink.lock().unwrap_or_else(PoisonError::into_inner);
-                if let Some(output) = output.as_mut() {
-                    output.extend_from_slice(&chunk[..read]);
+        let start = Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) => {}
+                Err(e) => {
+                    terminate_lane_setup(&mut child, Signal::TERM);
+                    return Err(e);
                 }
             }
-        });
-        Self { output, reader }
+            if let Some(signal) = signals.pending() {
+                terminate_lane_setup(&mut child, signal);
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            if start.elapsed() >= timeout {
+                terminate_lane_setup(&mut child, Signal::TERM);
+                break None;
+            }
+            thread::sleep(Duration::from_millis(100));
+        };
+        drop(signals);
+
+        let deadline = Instant::now() + LANE_SETUP_DRAIN_GRACE;
+        Ok(LaneSetupRun {
+            status,
+            stdout: stdout.finish(deadline),
+            stderr: stderr.finish(deadline),
+        })
     }
 
-    /// The output read by the time the pipe closes or `deadline` passes,
-    /// whichever is first.
-    fn finish(self, deadline: Instant) -> Vec<u8> {
-        while !self.reader.is_finished() && Instant::now() < deadline {
-            thread::sleep(LANE_SETUP_GRACE_POLL);
-        }
-        let mut output = self.output.lock().unwrap_or_else(PoisonError::into_inner);
-        output.take().unwrap_or_default()
+    /// Keeps SIGHUP, SIGINT and SIGTERM from ending this process while it is
+    /// held, following the flag pattern of `heavy`'s `SignalFlags`. When the last
+    /// hold is dropped, the signals get their default action back, and one that
+    /// arrived meanwhile ends the process as it would have without a handler.
+    ///
+    /// Holds are counted per process, because they overlap: `lane_setup` runs
+    /// inside its dispatch's hold, a council reserves several seats before it
+    /// prompts the first, and a queue drain starts several tickets at once. A
+    /// signal stays pending for all of them, so each cleans up its own pane
+    /// before the last one lets the process end.
+    struct SignalHold {
+        pending: Arc<AtomicUsize>,
     }
+
+    /// The handlers behind every [`SignalHold`], registered on first use and for
+    /// the life of the process: `signal-hook` leaves a signal ignored once its
+    /// handlers are unregistered, so the default action has to be a handler too,
+    /// switched off while anything holds.
+    struct HeldSignals {
+        holds: usize,
+        default_action: Arc<AtomicBool>,
+        /// The number of the last signal that arrived during a hold, or 0.
+        pending: Arc<AtomicUsize>,
+    }
+
+    static HELD_SIGNALS: Mutex<Option<HeldSignals>> = Mutex::new(None);
+
+    impl HeldSignals {
+        fn register() -> std::io::Result<Self> {
+            let default_action = Arc::new(AtomicBool::new(true));
+            let pending = Arc::new(AtomicUsize::new(0));
+            for signal in [SIGHUP, SIGINT, SIGTERM] {
+                if starts_ignored(signal) {
+                    continue;
+                }
+                // In this order: a signal that takes its default action ends the
+                // process before it could be marked pending.
+                signal_hook::flag::register_conditional_default(
+                    signal,
+                    Arc::clone(&default_action),
+                )?;
+                signal_hook::flag::register_usize(signal, Arc::clone(&pending), signal as usize)?;
+            }
+            Ok(Self {
+                holds: 0,
+                default_action,
+                pending,
+            })
+        }
+    }
+
+    /// Whether this process was started with `signal` ignored, as `nohup` does
+    /// with SIGHUP and a shell without job control does with SIGINT for a
+    /// background command. Such a signal must stay ignored, and a handler would
+    /// end that. Reading the disposition needs `unsafe`, which this workspace
+    /// forbids, so ask a child: it inherits an ignored signal and survives
+    /// sending itself one.
+    fn starts_ignored(signal: i32) -> bool {
+        std::process::Command::new("/bin/sh")
+            .args(["-c", &format!("kill -{signal} $$")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    impl SignalHold {
+        fn acquire() -> std::io::Result<Self> {
+            let mut held = HELD_SIGNALS.lock().unwrap_or_else(PoisonError::into_inner);
+            if held.is_none() {
+                *held = Some(HeldSignals::register()?);
+            }
+            let signals = held.as_mut().expect("registered above");
+            signals.holds += 1;
+            signals.default_action.store(false, Ordering::SeqCst);
+            Ok(Self {
+                pending: Arc::clone(&signals.pending),
+            })
+        }
+
+        fn interrupt(&self) -> runner::Interrupt {
+            runner::Interrupt::new(Arc::clone(&self.pending))
+        }
+
+        fn is_set(&self) -> bool {
+            self.pending().is_some()
+        }
+
+        /// The signal that arrived, if any. It stays pending.
+        fn pending(&self) -> Option<Signal> {
+            pending_signal(&self.pending)
+        }
+    }
+
+    fn pending_signal(pending: &AtomicUsize) -> Option<Signal> {
+        match i32::try_from(pending.load(Ordering::SeqCst)) {
+            Ok(SIGHUP) => Some(Signal::HUP),
+            Ok(SIGINT) => Some(Signal::INT),
+            Ok(SIGTERM) => Some(Signal::TERM),
+            _ => None,
+        }
+    }
+
+    impl Drop for SignalHold {
+        /// The default action comes back before the last look at `pending`, so a
+        /// signal that arrives in between still ends this process.
+        fn drop(&mut self) {
+            let mut held = HELD_SIGNALS.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(signals) = held.as_mut() else {
+                return;
+            };
+            signals.holds -= 1;
+            if signals.holds > 0 {
+                return;
+            }
+            signals.default_action.store(true, Ordering::SeqCst);
+            if let Some(signal) = pending_signal(&signals.pending) {
+                die_by_signal(signal);
+            }
+        }
+    }
+
+    /// End this process by `signal`'s default action, so whoever waits on it sees
+    /// the same wait status as for a process that never handled the signal.
+    fn die_by_signal(signal: Signal) -> ! {
+        let _ = signal_hook::low_level::emulate_default_handler(signal.as_raw());
+        std::process::exit(128 + signal.as_raw())
+    }
+
+    /// Send `first`, then KILL, to the process group `child` leads, and reap
+    /// `child`. The child is not reaped before the KILL: its pid is what keeps
+    /// the group id from being reused while descendants are still cleaning up.
+    fn terminate_lane_setup(child: &mut Child, first: Signal) {
+        if let Ok(group) = mv_core::proc::own_group_leader_pid(child.id()) {
+            let _ = kill_process_group(group, first);
+            let deadline = Instant::now() + LANE_SETUP_KILL_GRACE;
+            while Instant::now() < deadline && test_kill_process_group(group) != Err(Errno::SRCH) {
+                thread::sleep(LANE_SETUP_GRACE_POLL);
+            }
+            let _ = kill_process_group(group, Signal::KILL);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    /// One output pipe of a `lane_setup` command, read on its own thread into a
+    /// buffer the caller can take without waiting for the pipe to close.
+    struct LaneSetupPipe {
+        /// `None` once [`finish`](LaneSetupPipe::finish) has taken the output.
+        /// The thread then keeps reading but discards, so a process still
+        /// holding the pipe neither blocks on it nor grows this buffer.
+        output: Arc<Mutex<Option<Vec<u8>>>>,
+        reader: thread::JoinHandle<()>,
+    }
+
+    impl LaneSetupPipe {
+        fn drain(mut pipe: impl Read + Send + 'static) -> Self {
+            let output = Arc::new(Mutex::new(Some(Vec::new())));
+            let sink = Arc::clone(&output);
+            let reader = thread::spawn(move || {
+                let mut chunk = [0u8; 8192];
+                loop {
+                    let read = match pipe.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(read) => read,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    };
+                    let mut output = sink.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(output) = output.as_mut() {
+                        output.extend_from_slice(&chunk[..read]);
+                    }
+                }
+            });
+            Self { output, reader }
+        }
+
+        /// The output read by the time the pipe closes or `deadline` passes,
+        /// whichever is first.
+        fn finish(self, deadline: Instant) -> Vec<u8> {
+            while !self.reader.is_finished() && Instant::now() < deadline {
+                thread::sleep(LANE_SETUP_GRACE_POLL);
+            }
+            let mut output = self.output.lock().unwrap_or_else(PoisonError::into_inner);
+            output.take().unwrap_or_default()
+        }
+    }
+
+    /// The hold of one dispatch, once it has one.
+    #[derive(Default)]
+    pub(super) struct DispatchHold(Option<SignalHold>);
+
+    impl DispatchHold {
+        pub(super) fn acquire(&mut self) -> std::io::Result<runner::Interrupt> {
+            let hold = SignalHold::acquire()?;
+            let interrupt = hold.interrupt();
+            self.0 = Some(hold);
+            Ok(interrupt)
+        }
+
+        pub(super) fn release(&mut self) {
+            self.0 = None;
+        }
+
+        pub(super) fn is_set(&self) -> bool {
+            self.0.as_ref().is_some_and(SignalHold::is_set)
+        }
+    }
+}
+
+/// Nothing is launched on Windows yet, so there is nothing to clean up after a
+/// Ctrl-C either.
+#[cfg(windows)]
+mod lane_setup {
+    use mv_engine::runner;
+
+    #[derive(Default)]
+    pub(super) struct DispatchHold;
+
+    impl DispatchHold {
+        pub(super) fn acquire(&mut self) -> std::io::Result<runner::Interrupt> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "holding back Ctrl-C is not supported on Windows yet",
+            ))
+        }
+
+        pub(super) fn release(&mut self) {}
+    }
+}
+
+/// Card `20261229-b-ca0f0b`: starting an agent on Windows comes later. `command`
+/// says so before it reserves a seat, files a ticket or writes anything; a
+/// preview goes on.
+pub(super) fn refuse_start_on_windows(command: &str, preview: bool) -> Result<(), Failure> {
+    if cfg!(windows) && !preview {
+        return Err(Failure::Operation(format!(
+            "{command}: starting an agent is not supported on Windows yet"
+        )));
+    }
+    Ok(())
 }
 
 /// The `dispatch` subcommand's entry point from `commands::run`'s routing
 /// table: binds [`run`] to the real [`RealEngine`] and stdout.
 pub fn run_default(args: &ArgMatches) -> Result<(), Failure> {
+    refuse_start_on_windows("dispatch", args.get_flag("dry-run"))?;
     run(args, &RealEngine, &mut std::io::stdout())
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use super::lane_env::{LANE_ENV_SNAPSHOT_DIR, LANE_ENV_SNAPSHOT_MAX_AGE};
+    #[cfg(unix)]
+    use super::lane_setup::run_lane_setup;
     use super::*;
     use crate::commands::worktrees::herdr_env::HerdrEnvGuard;
     use engine_dispatch::HaltQuery;
     use mv_engine::queue::DrainHost as _;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     struct Fake {
         plan: Result<Plan, EngineError>,
@@ -11589,6 +11758,21 @@ mod tests {
         m.subcommand_matches("dispatch").unwrap().clone()
     }
 
+    /// Fails if Windows gets as far as the config, a seat or a ticket.
+    #[cfg(windows)]
+    #[test]
+    fn windows_refuses_to_start_an_agent() {
+        let error = run_default(&matches(&[
+            "dispatch", ".", "Do it", "--role", "scout", "--yes",
+        ]))
+        .unwrap_err();
+        assert_eq!(error.code(), 1);
+        assert_eq!(
+            error.to_string(),
+            "dispatch: starting an agent is not supported on Windows yet"
+        );
+    }
+
     /// Backlog `20261108-b-bdd00b`: every test that can reach
     /// `mv_config::load::config_state_dir_from_env` — directly, through
     /// `RealEngine::resolve`'s `real_breaker`/gauge/seat-state reads, or
@@ -11620,6 +11804,7 @@ mod tests {
             Self::from_herdr(HerdrEnvGuard::unreachable())
         }
 
+        #[cfg(unix)]
         fn with_herdr(path: &Path) -> Self {
             Self::from_herdr(HerdrEnvGuard::set(path))
         }
@@ -11709,6 +11894,8 @@ mod tests {
         assert!(error.reason.contains("cannot resolve project path"));
     }
 
+    // Unix only: it runs a Unix command.
+    #[cfg(unix)]
     #[test]
     fn lane_env_open_refuses_symlink_directory_fifo_and_missing_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -11738,6 +11925,8 @@ mod tests {
     /// the bytes that passed validation, so replacing the live file after
     /// validation — with content validation would refuse — changes nothing
     /// the pane shell reads.
+    // Unix only: the copy of the lane environment file is not ported.
+    #[cfg(unix)]
     #[test]
     fn lane_env_launch_sources_the_validated_snapshot_not_a_swapped_live_file() {
         use std::os::unix::fs::MetadataExt;
@@ -11829,6 +12018,8 @@ mod tests {
 
     /// Card `20261218-b-ff0aed`: no snapshot is made when it cannot be made
     /// privately, and the refusal is the ordinary validation error.
+    // Unix only: the copy of the lane environment file is not ported.
+    #[cfg(unix)]
     #[test]
     fn lane_env_snapshot_fails_closed_without_a_private_directory() {
         let dir = tempfile::tempdir().unwrap();
@@ -11876,6 +12067,8 @@ mod tests {
 
     /// Card `20261218-b-ff0aed`: a snapshot left by a killed dispatch is
     /// swept once older than [`LANE_ENV_SNAPSHOT_MAX_AGE`]; a live one stays.
+    // Unix only: the copy of the lane environment file is not ported.
+    #[cfg(unix)]
     #[test]
     fn lane_env_stale_snapshots_are_swept_and_fresh_ones_kept() {
         let dir = tempfile::tempdir().unwrap();
@@ -12040,6 +12233,8 @@ mod tests {
         .is_empty());
     }
 
+    // Unix only: Windows refuses to copy a cited result.
+    #[cfg(unix)]
     #[test]
     fn cited_results_stop_copying_at_the_file_cap_and_name_the_rest() {
         let dir = tempfile::tempdir().unwrap();
@@ -12074,6 +12269,8 @@ mod tests {
         );
     }
 
+    // Unix only: a link to a file needs a special right on Windows.
+    #[cfg(unix)]
     #[test]
     fn cited_results_refuse_a_link_to_a_file_not_named_result_md() {
         let dir = tempfile::tempdir().unwrap();
@@ -12170,6 +12367,8 @@ mod tests {
         assert!(warning.contains("these paths"));
     }
 
+    // Unix only: a link to a file needs a special right on Windows.
+    #[cfg(unix)]
     #[test]
     fn check_cited_inputs_refuses_a_citation_nothing_stages() {
         let dir = tempfile::tempdir().unwrap();
@@ -12576,6 +12775,8 @@ mod tests {
     /// Card `20261225-b-e294eb`: a git that never answers must neither hold
     /// `dispatch.lock` nor read as a clean tree, a free task id, or a lane
     /// with nothing left in it.
+    // Unix only: the stand-in for git is a shell script.
+    #[cfg(unix)]
     #[test]
     fn a_hung_git_never_reads_as_clean_unused_or_already_discarded() {
         use mv_state::worktrees::test_support;
@@ -12750,6 +12951,8 @@ mod tests {
 
     /// Card `20261229-b-090241`: a lane whose `git status` fails or times out
     /// used to print exactly as a clean one, discard command included.
+    // Unix only: the stand-in for git is a shell script.
+    #[cfg(unix)]
     #[test]
     fn wait_never_reports_an_unreadable_lane_as_a_clean_one() {
         use mv_state::worktrees::test_support;
@@ -12864,6 +13067,7 @@ mod tests {
         /// readiness confirmation both `reclaim_stale_panes` and
         /// `supersede_collision_predecessor` now require before closing
         /// (critic-grok3.md row 1; supersede-review.md findings 1-2).
+        #[cfg(unix)]
         fn idle(pane_id: &str, name: &str) -> mv_state::tasks::LiveAgentStatus {
             mv_state::tasks::LiveAgentStatus {
                 pane_id: pane_id.to_string(),
@@ -12915,8 +13119,10 @@ mod tests {
     /// same one with the box empty. The footer is faint, as in `input_line`'s
     /// own Codex screen: in a box without a background only that tells it from
     /// a draft's last paragraph, and an empty box above it from an unknown one.
+    #[cfg(unix)]
     const HALF_TYPED: &str =
         "Ready >\n› half a line\n\n  \u{1b}[2msample-model · 90% left\u{1b}[0m\n";
+    #[cfg(unix)]
     const EMPTY_BOX: &str = "Ready >\n› \n\n  \u{1b}[2msample-model · 90% left\u{1b}[0m\n";
 
     /// A scout on the Codex account `seat`, recorded failed-to-start in
@@ -12950,6 +13156,8 @@ mod tests {
 
     /// Drop the final input-line guard in `reclaim_stale_panes` and the
     /// next dispatch closes the pane with the person's text in it.
+    // Unix only: Windows closes no pane.
+    #[cfg(unix)]
     #[test]
     fn reclaim_stale_panes_keeps_a_held_pane_until_its_input_line_is_empty() {
         const TASK: &str = "20260101-scout-aaaaaa";
@@ -12979,6 +13187,8 @@ mod tests {
     /// alone again and the first pane closes; let an unknown box or a failed
     /// read keep an ordinary failed start and the last three stay open; drop
     /// its `briefs` and the unsubmitted brief passes for a person's text.
+    // Unix only: Windows closes no pane.
+    #[cfg(unix)]
     #[test]
     fn reclaim_stale_panes_keeps_an_ordinary_failed_start_only_for_typed_text() {
         const TASK: &str = "20260101-scout-aaaaaa";
@@ -13023,6 +13233,8 @@ mod tests {
         }
     }
 
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn reconcile_and_reclaim_fleet_reconciles_its_own_project_only_and_reclaims_every_others() {
         let dir = tempfile::tempdir().unwrap();
@@ -13106,6 +13318,8 @@ mod tests {
     /// reusable. Recording task `aaaaaa`'s old pane `w1:p1` does not prove
     /// task `aaaaaa`'s own agent is still in it — closing on the bare pane
     /// id alone would destroy whatever unrelated agent now occupies it.
+    // Unix only: Windows closes no pane.
+    #[cfg(unix)]
     #[test]
     fn reclaim_stale_panes_never_closes_a_reused_pane_under_an_unrelated_agent() {
         let dir = tempfile::tempdir().unwrap();
@@ -13136,6 +13350,8 @@ mod tests {
         );
     }
 
+    // Unix only: Windows closes no pane.
+    #[cfg(unix)]
     #[test]
     fn reclaim_stale_panes_keeps_panes_when_history_becomes_unreadable() {
         struct SwapAgents {
@@ -13178,6 +13394,8 @@ mod tests {
 
     /// The safe case the pass above exists for: the task's own dispatched
     /// agent is still live, idle, in its recorded pane.
+    // Unix only: Windows closes no pane.
+    #[cfg(unix)]
     #[test]
     fn reclaim_stale_panes_closes_a_pane_confirmed_idle_under_the_same_agent() {
         let dir = tempfile::tempdir().unwrap();
@@ -13206,6 +13424,8 @@ mod tests {
     /// another dispatch can close a candidate's pane, and a new agent take
     /// its id, after this pass listed it. Revert: drop the listing right
     /// before the close and the new agent's pane is closed.
+    // Unix only: Windows closes no pane.
+    #[cfg(unix)]
     #[test]
     fn reclaim_stale_panes_keeps_a_pane_reused_since_its_first_listing() {
         struct ReusedAgents {
@@ -13252,6 +13472,8 @@ mod tests {
     /// a Claude pane whose text cannot be read is kept (fail closed).
     /// Revert check: drop the [`reclaim_shell_check`] keep in
     /// [`reclaim_stale_panes`] and the first case closes `w1:p1`.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn reclaim_stale_panes_keeps_panes_still_waiting_on_background_work() {
         let shell_footer = include_str!(
@@ -13335,6 +13557,8 @@ mod tests {
     /// recorded `failed`/abandoned here, before the new dispatch is ever
     /// admitted — mirroring the `event=result ... lease expired after 60m`
     /// line the Python oracle writes in that seed.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn reconcile_and_reclaim_fleet_lease_expires_a_stranded_awaiting_task() {
         let dir = tempfile::tempdir().unwrap();
@@ -13373,6 +13597,8 @@ mod tests {
         );
     }
 
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn read_only_inputs_reach_preview_and_launch_as_absolute_pointers_without_copies() {
         let _state_dir = StateDirEnvGuard::new();
@@ -13452,6 +13678,8 @@ mod tests {
     /// finds the file. The preview, a queued brief and a live launch all name
     /// the lane's copy; the task text stays the operator's. Revert: give
     /// `Brief::new` the task text as it is and the cited path is in no lane.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn a_writers_brief_names_each_cited_input_where_its_copy_is() {
         let _state_dir = StateDirEnvGuard::new();
@@ -13495,6 +13723,8 @@ mod tests {
     /// A reader has no copies, so its citation of the shared checkout's own
     /// file stays as written, `--input` or not. Revert: locate it as a
     /// writer's and it names a path nothing creates.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn a_readers_brief_keeps_its_citation_of_the_shared_checkout() {
         let _state_dir = StateDirEnvGuard::new();
@@ -13610,17 +13840,17 @@ mod tests {
 [accounts.author]
 kind = "codex"
 config_dir_var = "CODEX_HOME"
-config_dir = "{}"
+config_dir = {:?}
 pool = "codex:test"
 short = "cx"
 [accounts.other]
 kind = "grok"
 config_dir_var = "GROK_HOME"
-config_dir = "{}"
+config_dir = {:?}
 pool = "grok:test"
 short = "gr"
 [projects.sandbox]
-path = "{}"
+path = {:?}
 short = "sb"
 [projects.sandbox.chains]
 scout = ["author", "other"]
@@ -13823,6 +14053,8 @@ review_scope = "repo"
     /// Revert: read only the lane's own project, return no guard without a
     /// build host, or drop the exception on the way to the wrappers. The
     /// `ssh` it asks is a recorder, never the real one.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn the_ssh_guard_covers_the_production_hosts_of_every_project() {
         let dir = mv_core::test_support::private_tempdir();
@@ -13962,6 +14194,8 @@ review_scope = "repo"
     /// `by="human"` annotation): a project with an answered-but-unclosed
     /// backlog item refuses every dispatch of it, dry-run included, since
     /// both `plan` and `dispatch` resolve through the same `resolve`.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn an_answered_unclosed_backlog_item_refuses_both_the_dry_run_and_the_real_dispatch() {
         let _state_dir = StateDirEnvGuard::new();
@@ -14319,6 +14553,7 @@ review_scope = "repo"
 
     /// Dry-run pane-rename line and `runner::pane_label` of the real
     /// [`PreparedLaunch`] for a scout seat whose `command` is `command`.
+    #[cfg(unix)]
     fn dry_run_and_real_pane_label(command: &str) -> (String, String) {
         let (dir, request) = parity_fixture("scout");
         set_author_command(dir.path(), command);
@@ -14340,6 +14575,8 @@ review_scope = "repo"
     /// on the dry-run pane rename line, matching `runner::pane_label` of the
     /// real `PreparedLaunch`.
     // Revert-mutation: set the preview command back to None -> fails.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn dry_run_pane_rename_label_matches_real_launch_for_a_command_seat() {
         let _state_dir = StateDirEnvGuard::new();
@@ -14392,6 +14629,8 @@ review_scope = "repo"
     /// including clearing inherited auth and keeping the resolved environment.
     // Revert-mutation: return Some(account.command.clone()) unconditionally
     // from launch_command -> command is Some and clear_auth is empty.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn prepare_uses_native_route_when_command_is_empty() {
         let _state_dir = StateDirEnvGuard::new();
@@ -14445,6 +14684,8 @@ review_scope = "repo"
 
     /// Card `20261208-b-5f847a`: empty or whitespace-only command still
     /// names the harness kind on the dry-run pane rename line.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn dry_run_pane_rename_falls_back_to_kind_when_command_is_empty() {
         let _state_dir = StateDirEnvGuard::new();
@@ -14542,6 +14783,8 @@ review_scope = "repo"
         );
     }
 
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn prepared_launch_carries_the_resolved_config_path_and_state_dir_alongside_the_auth_dir_var() {
         // The failure this guards: before this fix, a dispatched pane got
@@ -15230,6 +15473,8 @@ review_scope = "repo"
     /// config is even loaded, let alone a worktree or task dir created) if
     /// it carries a tab or newline, since `record_dispatch`'s routing-log
     /// line is tab-delimited.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn a_title_with_an_embedded_tab_or_newline_is_refused_before_resolving_config() {
         for bad in ["bad\ttitle", "bad\ntitle", "bad\rtitle"] {
@@ -15304,7 +15549,7 @@ review_scope = "repo"
         let inner = outer.path().join("nested");
         std::fs::create_dir_all(&inner).unwrap();
         let toml = format!(
-            "[projects.outer]\npath = \"{}\"\n[projects.inner]\npath = \"{}\"\n",
+            "[projects.outer]\npath = {:?}\n[projects.inner]\npath = {:?}\n",
             outer.path().display(),
             inner.display()
         );
@@ -15326,7 +15571,7 @@ review_scope = "repo"
         std::fs::create_dir_all(&project).unwrap();
         let outside = dir.path().join("outside");
         std::fs::create_dir_all(&outside).unwrap();
-        let toml = format!("[projects.p]\npath = \"{}\"\n", project.display());
+        let toml = format!("[projects.p]\npath = {:?}\n", project.display());
         let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
 
         assert!(resolve_project(&config, &std::fs::canonicalize(&outside).unwrap()).is_none());
@@ -15385,7 +15630,7 @@ review_scope = "repo"
             "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask=20250101-builder-aaaaaa\tproject=sandbox\trole=builder\taccount=seat\tpool=p\toutcome=chain-primary\treason=\tbranch=main\n",
         )
         .unwrap();
-        let toml = format!("[projects.sandbox]\npath = \"{}\"\n", root.display());
+        let toml = format!("[projects.sandbox]\npath = {:?}\n", root.display());
         let config = load::load_config_str(&toml, &root.join("config.toml")).unwrap();
         assert_eq!(live_project_open(root, &config, None).unwrap(), 1);
 
@@ -15417,7 +15662,7 @@ review_scope = "repo"
             "done",
         )
         .unwrap();
-        let toml = format!("[projects.sandbox]\npath = \"{}\"\n", root.display());
+        let toml = format!("[projects.sandbox]\npath = {:?}\n", root.display());
         let config = load::load_config_str(&toml, &root.join("config.toml")).unwrap();
         assert_eq!(live_project_open(root, &config, None).unwrap(), 0);
 
@@ -15808,7 +16053,7 @@ review_scope = "repo"
         )
         .unwrap();
         let toml = format!(
-            "[projects.here]\npath = \"{}\"\n[projects.there]\npath = \"{}\"\nmin_slots = 2\n",
+            "[projects.here]\npath = {:?}\n[projects.there]\npath = {:?}\nmin_slots = 2\n",
             here.display(),
             there.display(),
         );
@@ -15842,7 +16087,7 @@ review_scope = "repo"
         )
         .unwrap();
         let toml = format!(
-            "[projects.here]\npath = \"{}\"\n[projects.there]\npath = \"{}\"\nmin_slots = 2\n",
+            "[projects.here]\npath = {:?}\n[projects.there]\npath = {:?}\nmin_slots = 2\n",
             here.display(),
             there.display(),
         );
@@ -15875,7 +16120,7 @@ review_scope = "repo"
         )
         .unwrap();
         let toml = format!(
-            "[projects.here]\npath = \"{}\"\n[projects.there]\npath = \"{}\"\nmin_slots = 2\n",
+            "[projects.here]\npath = {:?}\n[projects.there]\npath = {:?}\nmin_slots = 2\n",
             here.display(),
             there.display(),
         );
@@ -15908,7 +16153,7 @@ review_scope = "repo"
              2020-01-01T00:00:01+00:00\tevent=dispatch\ttask=20250101-nexus-bbbbbb\tproject=here\trole=nexus\taccount=seat\tpool=p\toutcome=chain-primary\treason=\tbranch=main\n",
         )
         .unwrap();
-        let toml = format!("[projects.here]\npath = \"{}\"\n", root.display());
+        let toml = format!("[projects.here]\npath = {:?}\n", root.display());
         let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
 
         // One worker pane, one busy Nexus pane: allowed under a cap of 2.
@@ -15961,7 +16206,7 @@ review_scope = "repo"
             "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask=20250101-builder-dddddd\tproject=here\trole=builder\taccount=seat\tpool=p\toutcome=chain-primary\treason=\tbranch=main\tagent=here-buil-st\n",
         )
         .unwrap();
-        let toml = format!("[projects.here]\npath = \"{}\"\n", root.display());
+        let toml = format!("[projects.here]\npath = {:?}\n", root.display());
         let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
 
         // No live listing at all (Herdr unreachable): the task still
@@ -15974,6 +16219,7 @@ review_scope = "repo"
         );
     }
 
+    #[cfg(unix)]
     fn counting_fake_herdr(dir: &Path, first_body: &str, later_body: &str) -> PathBuf {
         let counter = dir.join("count");
         let script = dir.join("fake-herdr.sh");
@@ -16000,6 +16246,7 @@ review_scope = "repo"
         script
     }
 
+    #[cfg(unix)]
     fn listing_config(dir: &Path) -> Config {
         let root = dir.join("here");
         std::fs::create_dir_all(root.join(".multiverse")).unwrap();
@@ -16018,6 +16265,8 @@ review_scope = "repo"
     /// Card `20261209-b-648fa2`: one transient non-zero `agent list` is
     /// retried; per-seat counts come back and the unreachable warning is
     /// not the success path.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn live_open_counts_recovers_after_one_failed_agent_list() {
         let dir = tempfile::tempdir().unwrap();
@@ -16042,6 +16291,8 @@ review_scope = "repo"
         assert_eq!(calls, 2);
     }
 
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn live_open_counts_names_nonzero_exit_when_both_attempts_fail() {
         let dir = tempfile::tempdir().unwrap();
@@ -16065,6 +16316,8 @@ review_scope = "repo"
 
     /// A missing `agents` array on both attempts is a listing failure, not
     /// an empty roster: the fleet count stays conservative.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn missing_agents_array_on_both_attempts_fails_closed_for_the_fleet_count() {
         let dir = tempfile::tempdir().unwrap();
@@ -16095,6 +16348,8 @@ review_scope = "repo"
     /// the only slot). A retry that then saw an empty roster would free
     /// that slot and admit — the concurrent-drain race on card
     /// `20261209-b-648fa2`.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn recheck_admission_does_not_retry_agent_list_under_the_fleet_lock() {
         let herdr_dir = tempfile::tempdir().unwrap();
@@ -16161,6 +16416,8 @@ review_scope = "repo"
     /// `seat_caps` or `max_slots` place. Recording its outcome frees that
     /// place with Herdr still down. Revert: read the failed listing as
     /// "never asked" and every first recheck admits.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn recheck_admission_counts_a_terminal_lane_when_its_listing_fails() {
         for body in ["exit 1", r#"printf '%s' '{"result":{}}'"#] {
@@ -16293,8 +16550,10 @@ review_scope = "repo"
         );
     }
 
+    #[cfg(unix)]
     const EMPTY_AGENT_LIST: &str = r#"printf '%s' '{"result":{"agents":[]}}'"#;
 
+    #[cfg(unix)]
     fn agent_list_calls(herdr_dir: &Path) -> u32 {
         std::fs::read_to_string(herdr_dir.join("count"))
             .unwrap_or_else(|_| "0".into())
@@ -16371,6 +16630,7 @@ review_scope = "repo"
 
     /// Exercise the real drain against isolated history and a fake Herdr.
     /// `None` installs a directory where the routing log should be.
+    #[cfg(unix)]
     fn with_drain_history(
         history: Option<&[u8]>,
         check: impl FnOnce(&mut RealDrainHost, &mv_state::queue_store::QueueStore, &Path),
@@ -16451,6 +16711,8 @@ review_scope = "repo"
         check(&mut host, &store, &project);
     }
 
+    // Unix only: Windows starts nothing from the queue.
+    #[cfg(unix)]
     #[test]
     fn drain_keeps_unconfigured_ticket_across_two_drains_with_visible_reason() {
         with_drain_history(Some(b""), |host, store, project| {
@@ -16508,6 +16770,8 @@ review_scope = "repo"
     }
 
     /// Card e4415c: repeated ticks keep visibility without repeating telemetry.
+    // Unix only: Windows starts nothing from the queue.
+    #[cfg(unix)]
     #[test]
     fn drain_deduplicates_five_removed_project_skips_across_three_drains() {
         with_drain_history(Some(b""), |host, store, project| {
@@ -16605,6 +16869,8 @@ review_scope = "repo"
         });
     }
 
+    // Unix only: Windows starts nothing from the queue.
+    #[cfg(unix)]
     #[test]
     fn drain_starts_waiting_ticket_after_project_is_restored() {
         with_drain_history(Some(b""), |host, store, project| {
@@ -16636,6 +16902,8 @@ review_scope = "repo"
         });
     }
 
+    // Unix only: Windows starts nothing from the queue.
+    #[cfg(unix)]
     #[test]
     fn queue_cancel_removes_ticket_after_unconfigured_project_drain() {
         with_drain_history(Some(b""), |host, store, _| {
@@ -16674,6 +16942,8 @@ review_scope = "repo"
         });
     }
 
+    // Unix only: it sets or reads Unix modes.
+    #[cfg(unix)]
     #[test]
     fn drain_start_skips_unconfigured_project() {
         use mv_engine::queue::{DrainHost, StartOutcome};
@@ -16690,6 +16960,8 @@ review_scope = "repo"
         });
     }
 
+    // Unix only: it sets or reads Unix modes.
+    #[cfg(unix)]
     #[test]
     fn drain_still_drops_tickets_for_closed_cards() {
         use mv_engine::queue::{DrainHost, Probe, StartOutcome};
@@ -16718,6 +16990,8 @@ review_scope = "repo"
         });
     }
 
+    // Unix only: Windows starts nothing from the queue.
+    #[cfg(unix)]
     #[test]
     fn drain_drops_started_ticket_despite_non_utf8_history_line() {
         for event in ["dispatch", "started"] {
@@ -16745,6 +17019,8 @@ review_scope = "repo"
         }
     }
 
+    // Unix only: Windows starts nothing from the queue.
+    #[cfg(unix)]
     #[test]
     fn drain_starts_unrecorded_ticket_despite_non_utf8_history_line() {
         let log = b"damaged\xff\n";
@@ -16776,6 +17052,8 @@ review_scope = "repo"
         });
     }
 
+    // Unix only: Windows starts nothing from the queue.
+    #[cfg(unix)]
     #[test]
     fn drain_prints_each_history_warning_once_across_tickets_and_rounds() {
         with_drain_history(Some(b"damaged\xff\n"), |host, store, project| {
@@ -16831,6 +17109,8 @@ review_scope = "repo"
         });
     }
 
+    // Unix only: Windows starts nothing from the queue.
+    #[cfg(unix)]
     #[test]
     fn drain_keeps_ticket_with_visible_note_when_history_is_directory() {
         with_drain_history(None, |host, store, project| {
@@ -16893,6 +17173,8 @@ review_scope = "repo"
     /// fresh read. Revert: list per Ready ticket from `capacity_source`,
     /// ignore the memo, or count the stranded task against the project
     /// ceiling, and either the counter exceeds 2 or probe returns Skip.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn drain_round_lists_agents_once_plus_admission_recheck() {
         let herdr_dir = tempfile::tempdir().unwrap();
@@ -17009,6 +17291,8 @@ review_scope = "repo"
     /// starts nothing, and keeps the tickets. Revert: retry per ticket
     /// (or skip them as fleet-full) and something starts or the reason
     /// loses its kind.
+    // Unix only: Windows starts nothing from the queue.
+    #[cfg(unix)]
     #[test]
     fn drain_round_listing_failure_blocks_without_starting() {
         let herdr_dir = tempfile::tempdir().unwrap();
@@ -17090,6 +17374,8 @@ review_scope = "repo"
     /// Herdr for its round listing without `dispatch.lock`, so a dispatch
     /// can take it. Revert: list inside the drain's locks and the acquire
     /// finds it held.
+    // Unix only: Windows starts nothing from the queue.
+    #[cfg(unix)]
     #[test]
     fn a_slow_reconcile_drain_listing_does_not_hold_the_fleet_lock() {
         let herdr_dir = mv_core::test_support::private_tempdir();
@@ -17355,7 +17641,7 @@ review_scope = "repo"
         let toml = format!(
             "max_concurrent = 5\n\
              [accounts.claude-a]\nkind = \"claude\"\nshort = \"cl\"\nconfig_dir_var = \"CLAUDE_CONFIG_DIR\"\nconfig_dir = \"/tmp\"\npool = \"claude:a\"\n\
-             [projects.delta]\npath = \"{}\"\n",
+             [projects.delta]\npath = {:?}\n",
             root.display()
         );
         let config = load::load_config_str(&toml, &dir.join("config.toml")).unwrap();
@@ -17457,7 +17743,7 @@ review_scope = "repo"
         .unwrap();
         let toml = format!(
             "[accounts.seat]\nkind = \"codex\"\nshort = \"st\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"/tmp\"\npool = \"codex:test\"\n\
-             [projects.here]\npath = \"{}\"\n",
+             [projects.here]\npath = {:?}\n",
             root.display()
         );
         let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
@@ -17502,7 +17788,7 @@ review_scope = "repo"
             "max_concurrent = 2\n\
              [accounts.seat-a]\nkind = \"codex\"\nshort = \"sa\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"/tmp\"\npool = \"codex:a\"\n\
              [accounts.seat-b]\nkind = \"codex\"\nshort = \"sb\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"/tmp\"\npool = \"codex:b\"\n\
-             [projects.fleet]\npath = \"{}\"\n\
+             [projects.fleet]\npath = {:?}\n\
              [projects.fleet.chains]\nbuilder = [\"seat-b\"]\nscout = [\"seat-b\"]\n\
              [projects.own]\npath = \"{}\"\nqueue = \"own\"\nmax_lanes = 2\nseat = \"seat-a\"\n\
              [projects.own.chains]\nscout = [\"seat-a\"]\n\
@@ -17606,7 +17892,7 @@ review_scope = "repo"
         let toml = format!(
             "max_concurrent = 2\n\
              [accounts.seat-b]\nkind = \"codex\"\nshort = \"sb\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"/tmp\"\npool = \"codex:b\"\n\
-             [projects.fleet]\npath = \"{}\"\n\
+             [projects.fleet]\npath = {:?}\n\
              [projects.fleet.chains]\nbuilder = [\"seat-b\"]\nscout = [\"seat-b\"]\n\
              [roles.builder]\nwrite_scope = \"declared\"\neffort = \"low\"\non_exhausted = \"degrade\"\nskills = []\n\
              [roles.builder.models]\ncodex = \"gpt-test\"\n\
@@ -17753,7 +18039,7 @@ review_scope = "repo"
         std::fs::create_dir_all(fleet.join(".multiverse")).unwrap();
         let toml = format!(
             "[accounts.seat-b]\nkind = \"codex\"\nshort = \"sb\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"/tmp\"\npool = \"codex:b\"\n\
-             [projects.fleet]\npath = \"{}\"\n\
+             [projects.fleet]\npath = {:?}\n\
              [projects.fleet.chains]\nbuilder = [\"seat-b\"]\n\
              [roles.builder]\nwrite_scope = \"declared\"\neffort = \"low\"\non_exhausted = \"degrade\"\nskills = []\n\
              [roles.builder.models]\ncodex = \"gpt-test\"\n",
@@ -17790,7 +18076,7 @@ review_scope = "repo"
         .unwrap();
         let toml = format!(
             "[accounts.seat]\nkind = \"codex\"\nshort = \"st\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"/tmp\"\npool = \"codex:test\"\n\
-             [projects.here]\npath = \"{}\"\n",
+             [projects.here]\npath = {:?}\n",
             root.display(),
         );
         let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
@@ -17806,6 +18092,8 @@ review_scope = "repo"
         assert_eq!(fleet_working_count(&config, &HashMap::new()).unwrap(), 0);
     }
 
+    // Unix only: it runs a Unix command.
+    #[cfg(unix)]
     #[test]
     fn fleet_open_counts_ignores_done_lane_state_but_holds_untracked_work() {
         let _herdr = HerdrEnvGuard::set(Path::new("/usr/bin/false"));
@@ -17879,7 +18167,7 @@ review_scope = "repo"
         std::fs::create_dir_all(root.join(".multiverse/worktrees").join(task)).unwrap();
         let toml = format!(
             "[accounts.seat]\nkind = \"codex\"\nshort = \"st\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"/tmp\"\npool = \"codex:test\"\n\
-             [projects.here]\npath = \"{}\"\n",
+             [projects.here]\npath = {:?}\n",
             root.display(),
         );
         let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
@@ -17905,6 +18193,8 @@ review_scope = "repo"
     /// copy of this test binary: `PATH` is process-wide, and every parallel
     /// test that runs git would otherwise find the fake. Revert: go back to
     /// `Command::output()` and each call waits out the fake's sleep.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn a_hung_git_cannot_hold_the_admission_recount() {
         const CHILD: &str = "MV_CLI_HUNG_GIT_CHILD";
@@ -18072,7 +18362,7 @@ review_scope = "repo"
         )
         .unwrap();
         let toml = format!(
-            "[projects.p]\npath = \"{}\"\n[accounts.seat]\nkind = \"codex\"\nshort = \"se\"\ncommand = \"wrap\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"{}/codex\"\npool = \"codex:test\"\n",
+            "[projects.p]\npath = {:?}\n[accounts.seat]\nkind = \"codex\"\nshort = \"se\"\ncommand = \"wrap\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = '{}/codex'\npool = \"codex:test\"\n",
             project.display(),
             dir.path().display(),
         );
@@ -18142,7 +18432,7 @@ review_scope = "repo"
         )
         .unwrap();
         let toml = format!(
-            "[projects.p]\npath = \"{}\"\n[accounts.seat]\nkind = \"codex\"\nshort = \"se\"\ncommand = \"wrap\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"{}/codex\"\npool = \"codex:test\"\n",
+            "[projects.p]\npath = {:?}\n[accounts.seat]\nkind = \"codex\"\nshort = \"se\"\ncommand = \"wrap\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = '{}/codex'\npool = \"codex:test\"\n",
             project.display(),
             dir.path().display(),
         );
@@ -18186,7 +18476,7 @@ review_scope = "repo"
         )
         .unwrap();
         let toml = format!(
-            "[projects.p]\npath = \"{}\"\n[accounts.seat]\nkind = \"codex\"\nshort = \"se\"\ncommand = \"wrap\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"{}/codex\"\npool = \"codex:test\"\n",
+            "[projects.p]\npath = {:?}\n[accounts.seat]\nkind = \"codex\"\nshort = \"se\"\ncommand = \"wrap\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = '{}/codex'\npool = \"codex:test\"\n",
             project.display(),
             dir.path().display(),
         );
@@ -18230,7 +18520,7 @@ review_scope = "repo"
         )
         .unwrap();
         let toml = format!(
-            "[projects.p]\npath = \"{}\"\n[accounts.seat]\nkind = \"codex\"\nshort = \"se\"\ncommand = \"wrap\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"{}/codex\"\npool = \"codex:test\"\n",
+            "[projects.p]\npath = {:?}\n[accounts.seat]\nkind = \"codex\"\nshort = \"se\"\ncommand = \"wrap\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = '{}/codex'\npool = \"codex:test\"\n",
             project.display(),
             dir.path().display(),
         );
@@ -18263,7 +18553,7 @@ review_scope = "repo"
         )
         .unwrap();
         let toml = format!(
-            "[projects.p]\npath = \"{}\"\n[accounts.seat]\nkind = \"codex\"\nshort = \"se\"\ncommand = \"wrap\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"{}/codex\"\npool = \"codex:test\"\n",
+            "[projects.p]\npath = {:?}\n[accounts.seat]\nkind = \"codex\"\nshort = \"se\"\ncommand = \"wrap\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = '{}/codex'\npool = \"codex:test\"\n",
             project.display(),
             dir.path().display(),
         );
@@ -18330,7 +18620,7 @@ review_scope = "repo"
         )
         .unwrap();
         let toml = format!(
-            "[projects.p]\npath = \"{}\"\n[accounts.seat]\nkind = \"codex\"\nshort = \"se\"\ncommand = \"wrap\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"{}/codex\"\npool = \"codex:test\"\n",
+            "[projects.p]\npath = {:?}\n[accounts.seat]\nkind = \"codex\"\nshort = \"se\"\ncommand = \"wrap\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = '{}/codex'\npool = \"codex:test\"\n",
             project.display(),
             dir.path().display(),
         );
@@ -18348,7 +18638,7 @@ review_scope = "repo"
 
     fn pane_only_seat_config(project: &Path, dir: &Path) -> Config {
         let toml = format!(
-            "[projects.p]\npath = \"{}\"\n[accounts.seat]\nkind = \"codex\"\nshort = \"se\"\ncommand = \"wrap\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"{}/codex\"\npool = \"codex:test\"\n",
+            "[projects.p]\npath = {:?}\n[accounts.seat]\nkind = \"codex\"\nshort = \"se\"\ncommand = \"wrap\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = '{}/codex'\npool = \"codex:test\"\n",
             project.display(),
             dir.display(),
         );
@@ -18514,6 +18804,8 @@ review_scope = "repo"
     /// agents` text a named task produces. Revert check: restore
     /// `latest_tasks_by_agent` to insert only `task.agent` and the
     /// pane-only plan selects the seat instead of refusing.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn a_cap1_seat_refuses_the_next_dispatch_for_a_pane_only_working_task() {
         let pane_only_agents =
@@ -18555,6 +18847,8 @@ review_scope = "repo"
     /// listing, past grace, frees the cap-1 seat so the next dispatch is
     /// selected. Revert check: count every unrecorded pane-only row as
     /// open regardless of listing/grace and this plan refuses.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn a_cap1_seat_admits_when_a_pane_only_task_is_gone_past_grace() {
         let script = write_fake_herdr_agents("[]");
@@ -18589,6 +18883,7 @@ review_scope = "repo"
         );
     }
 
+    #[cfg(unix)]
     fn cap1_plan_refusal(agents_json: &str, routing_log: &str) -> String {
         let script = write_fake_herdr_agents(agents_json);
         let _guard = StateDirEnvGuard::with_herdr(&script);
@@ -18632,7 +18927,7 @@ review_scope = "repo"
         let config_path = dir.path().join("config.toml");
         std::fs::write(
             &config_path,
-            format!("[projects.p]\npath = \"{}\"\n", project.display()),
+            format!("[projects.p]\npath = {:?}\n", project.display()),
         )
         .unwrap();
         let request = Request {
@@ -18798,7 +19093,7 @@ review_scope = "repo"
     fn seat_account(config_dir: &Path) -> Account {
         let toml = format!(
             "[accounts.seat]\nkind = \"codex\"\nshort = \"se\"\n\
-             config_dir_var = \"CODEX_HOME\"\nconfig_dir = \"{}\"\npool = \"codex:test\"\n",
+             config_dir_var = \"CODEX_HOME\"\nconfig_dir = {:?}\npool = \"codex:test\"\n",
             config_dir.display()
         );
         let dir = tempfile::tempdir().unwrap();
@@ -18856,6 +19151,8 @@ review_scope = "repo"
 
     /// Card `20261219-b-888291`: an `--into` round resolves citations at
     /// its own launch, finding the adopted lane's earlier result there.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn into_round_copies_a_result_cited_from_the_adopted_lane() {
         let _cwd = mv_state::worktrees::CwdProbeOverride::none();
@@ -18913,6 +19210,8 @@ review_scope = "repo"
         );
     }
 
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn into_adopts_the_existing_lanes_worktree_instead_of_creating_a_fresh_one() {
         let _cwd = mv_state::worktrees::CwdProbeOverride::none();
@@ -18969,6 +19268,8 @@ review_scope = "repo"
     /// a leftover failed-to-start of the same derived id made `write_brief`
     /// die with `File exists (os error 17)`. Leftovers in the adopted lane,
     /// a routing-log failed-to-start, or an evidence capture all mint `-2`.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn into_rebinding_skips_a_failed_to_start_id_and_mints_a_suffix() {
         let _cwd = mv_state::worktrees::CwdProbeOverride::none();
@@ -19081,6 +19382,8 @@ review_scope = "repo"
 
     // --- card 20261105-b-50b425: a claude seat's trust args, from `prepare` -
 
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn prepare_gives_a_claude_seat_the_same_trust_args_whether_dispatch_or_council_built_it() {
         // `for_seat` is `RealDispatchStore`'s own council constructor, but
@@ -19147,11 +19450,13 @@ review_scope = "repo"
 
     /// Sets `HERDR_PANE_ID` for one test and restores it on drop. A live
     /// dispatch refuses without a current pane; CI runs outside Herdr.
+    #[cfg(unix)]
     struct PaneIdEnvGuard {
         previous: Option<std::ffi::OsString>,
         _lock: std::sync::MutexGuard<'static, ()>,
     }
 
+    #[cfg(unix)]
     impl PaneIdEnvGuard {
         fn set(pane: &str) -> Self {
             static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -19165,6 +19470,7 @@ review_scope = "repo"
         }
     }
 
+    #[cfg(unix)]
     impl Drop for PaneIdEnvGuard {
         fn drop(&mut self) {
             match self.previous.take() {
@@ -19177,11 +19483,13 @@ review_scope = "repo"
     /// Guards `HOME` the same way `worktrees::herdr_env::HerdrEnvGuard`
     /// guards `HERDR_BIN_PATH` (a lock plus restore-on-drop), kept local
     /// to this test since no other test in this file touches `HOME`.
+    #[cfg(unix)]
     struct HomeEnvGuard {
         previous: Option<std::ffi::OsString>,
         _lock: std::sync::MutexGuard<'static, ()>,
     }
 
+    #[cfg(unix)]
     impl HomeEnvGuard {
         fn lock() -> std::sync::MutexGuard<'static, ()> {
             static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -19209,6 +19517,7 @@ review_scope = "repo"
         }
     }
 
+    #[cfg(unix)]
     impl Drop for HomeEnvGuard {
         fn drop(&mut self) {
             match self.previous.take() {
@@ -19221,6 +19530,8 @@ review_scope = "repo"
     // --- card 20261106-reviewer-abf805: HOME-unset must anchor a claude
     // seat's deny-list rules at the passwd home, not `/` --------------
 
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn prepare_with_home_unset_anchors_claude_deny_rules_at_the_passwd_home_not_root() {
         let _home = HomeEnvGuard::unset();
@@ -19289,6 +19600,7 @@ review_scope = "repo"
 
     /// A grok account whose `GROK_HOME` lives under `config_dir`. `command`
     /// selects the `launch.sh` route; empty selects `agent start`.
+    #[cfg(unix)]
     fn grok_seat_account(config_dir: &Path, command: &str) -> Account {
         let toml = format!(
             "[accounts.seat]\nkind = \"grok\"\nshort = \"gk\"\n\
@@ -19303,6 +19615,7 @@ review_scope = "repo"
 
     /// The rule after every `--deny` in `args`, asserting none is
     /// dangling.
+    #[cfg(unix)]
     fn grok_denies(args: &[String]) -> Vec<String> {
         let first = args
             .iter()
@@ -19319,6 +19632,8 @@ review_scope = "repo"
 
     /// Falsifier: drop the `kind == "grok"` branch in `prepare` and no
     /// `--deny` is carried; drop the reader cut and `Bash(rm *)` vanishes.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn prepare_gives_a_grok_reader_the_never_list_and_reader_denies() {
         let home = tempfile::tempdir().unwrap();
@@ -19373,6 +19688,8 @@ review_scope = "repo"
     /// A grok writer gets the fleet list without the reader denies, and
     /// the `launch.sh` line quotes each rule as its own word, exactly as
     /// it does the claude `--disallowedTools` rules.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn prepare_gives_a_grok_writer_the_never_list_quoted_into_launch_sh() {
         let _cwd = mv_state::worktrees::CwdProbeOverride::none();
@@ -19434,6 +19751,8 @@ review_scope = "repo"
     /// the wrapper's policy and the direct `ssh` denies. Fails if the denies
     /// ignore the setting or the missing build host, if the fleet value beats
     /// the project's, or if any other launch argument changes with it.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn lane_remote_refuse_adds_the_direct_ssh_denies_and_nothing_else() {
         let _cwd = mv_state::worktrees::CwdProbeOverride::none();
@@ -19493,6 +19812,8 @@ review_scope = "repo"
     /// (the vendor args plus the deny args, and nothing after them).
     /// Falsifier: drop the `read_only_launch_args` call in `prepare`,
     /// or cut it on `write_scope`.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn prepare_adds_read_only_rules_for_critics_and_scouts_only() {
         use mv_core::test_support::private_tempdir;
@@ -19628,6 +19949,8 @@ review_scope = "repo"
 
     // --- lane_setup redaction and distinct failure state (critic finding 8) -
 
+    // Unix only: `lane_setup` is a POSIX `sh` command.
+    #[cfg(unix)]
     #[test]
     fn lane_setup_redacts_secrets_before_writing_the_log_and_marks_lane_setup_failed() {
         let dir = tempfile::tempdir().unwrap();
@@ -19683,6 +20006,8 @@ review_scope = "repo"
     /// pipes must not hold the dispatch, and that process is left running.
     /// It polls for `release` for at most 30 s, so it ends on its own even
     /// when an assertion here fails first.
+    // Unix only: `lane_setup` is a POSIX `sh` command.
+    #[cfg(unix)]
     #[test]
     fn lane_setup_returns_while_a_backgrounded_child_still_holds_its_pipes() {
         let dir = mv_core::test_support::private_tempdir();
@@ -19737,6 +20062,8 @@ review_scope = "repo"
 
     /// The grandchild ignores TERM and holds both pipes, so only a KILL of
     /// the whole group ends it. It stops on its own after about 30 s.
+    // Unix only: `lane_setup` is a POSIX `sh` command.
+    #[cfg(unix)]
     #[test]
     fn lane_setup_timeout_kills_a_grandchild_that_outlives_the_shell() {
         let dir = mv_core::test_support::private_tempdir();
@@ -19761,6 +20088,8 @@ review_scope = "repo"
         assert_eq!(std::fs::metadata(&ticks).unwrap().len(), after_kill);
     }
 
+    // Unix only: `lane_setup` is a POSIX `sh` command.
+    #[cfg(unix)]
     #[test]
     fn lane_setup_timeout_sends_term_before_kill() {
         let dir = mv_core::test_support::private_tempdir();
@@ -19925,6 +20254,8 @@ review_scope = "repo"
         assert_eq!(tasks[0].launch_id, None);
     }
 
+    // Unix only: `lane_setup` is a POSIX `sh` command.
+    #[cfg(unix)]
     #[test]
     fn lane_setup_is_skipped_entirely_for_a_reader() {
         let dir = tempfile::tempdir().unwrap();
@@ -19986,6 +20317,8 @@ review_scope = "repo"
         )
     }
 
+    // Unix only: it runs a Unix command.
+    #[cfg(unix)]
     #[test]
     fn unrecorded_attempt_cleanup_keeps_artifacts_for_symlink_and_fifo_history() {
         use std::io::{Read, Write};
@@ -20557,6 +20890,8 @@ review_scope = "repo"
         assert!(out.contains("+fn b() {}"));
     }
 
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn a_colliding_writer_task_id_rebinds_to_the_next_free_suffix() {
         let _herdr = HerdrEnvGuard::unreachable();
@@ -20600,6 +20935,8 @@ review_scope = "repo"
         assert_ne!(second_launch.cwd, first_launch.cwd);
     }
 
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn a_colliding_reader_task_id_rebinds_to_the_next_free_suffix() {
         let dir = tempfile::tempdir().unwrap();
@@ -20634,6 +20971,8 @@ review_scope = "repo"
         assert_eq!(second_launch.task_id, "20261102-scout-dddddd-2");
     }
 
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn into_is_refused_for_a_read_only_role_with_an_otherwise_valid_chain() {
         let _state_dir = StateDirEnvGuard::new();
@@ -20697,7 +21036,7 @@ review_scope = "repo"
     fn account_without_model(dir: &std::path::Path) -> (Account, std::path::PathBuf) {
         let toml = format!(
             "[accounts.seat]\nkind = \"codex\"\nshort = \"se\"\ncommand = \"wrap\"\n\
-             config_dir_var = \"CODEX_HOME\"\nconfig_dir = \"{}/codex\"\npool = \"codex:test\"\n",
+             config_dir_var = \"CODEX_HOME\"\nconfig_dir = '{}/codex'\npool = \"codex:test\"\n",
             dir.display()
         );
         let config = load::load_config_str(&toml, &dir.join("config.toml")).unwrap();
@@ -20710,7 +21049,7 @@ review_scope = "repo"
         let toml = format!(
             "[accounts.seat]\nkind = \"codex\"\nshort = \"se\"\ncommand = \"wrap\"\n\
              model = \"from-account\"\n\
-             config_dir_var = \"CODEX_HOME\"\nconfig_dir = \"{}/codex\"\npool = \"codex:test\"\n",
+             config_dir_var = \"CODEX_HOME\"\nconfig_dir = '{}/codex'\npool = \"codex:test\"\n",
             dir.path().display()
         );
         let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
@@ -20725,7 +21064,7 @@ review_scope = "repo"
         let dir = tempfile::tempdir().unwrap();
         let toml = format!(
             "[accounts.seat]\nkind = \"codex\"\nshort = \"se\"\ncommand = \"wrap\"\n\
-             config_dir_var = \"CODEX_HOME\"\nconfig_dir = \"{}/codex\"\npool = \"codex:test\"\n\n\
+             config_dir_var = \"CODEX_HOME\"\nconfig_dir = '{}/codex'\npool = \"codex:test\"\n\n\
              [roles.scout]\nwrite_scope = \"none\"\n[roles.scout.models]\ncodex = \"from-role\"\n",
             dir.path().display()
         );
@@ -20768,8 +21107,8 @@ review_scope = "repo"
             &config_path,
             format!(
                 "[accounts.seat]\nkind = \"codex\"\nshort = \"se\"\ncommand = \"wrap\"\n\
-                 config_dir_var = \"CODEX_HOME\"\nconfig_dir = \"{}\"\npool = \"codex:test\"\n\n\
-                 [projects.p]\npath = \"{}\"\n\n\
+                 config_dir_var = \"CODEX_HOME\"\nconfig_dir = {:?}\npool = \"codex:test\"\n\n\
+                 [projects.p]\npath = {:?}\n\n\
                  [projects.p.chains]\nscout = [\"seat\"]\n",
                 config_dir.display(),
                 project.display(),
@@ -20894,6 +21233,7 @@ review_scope = "repo"
             }
         }
 
+        #[cfg(unix)]
         fn then(mut self, agents: Vec<mv_state::tasks::LiveAgentStatus>) -> Self {
             self.then_agents = Some(agents);
             self
@@ -20904,6 +21244,7 @@ review_scope = "repo"
             self
         }
 
+        #[cfg(unix)]
         fn closing_fails(mut self) -> Self {
             self.close_result = false;
             self
@@ -20914,6 +21255,7 @@ review_scope = "repo"
             self
         }
 
+        #[cfg(unix)]
         fn with_cwd(mut self, cwd: impl Into<std::path::PathBuf>) -> Self {
             self.cwd = Some(cwd.into());
             self
@@ -20925,6 +21267,7 @@ review_scope = "repo"
             self
         }
 
+        #[cfg(unix)]
         fn closing_probes_lock(mut self, root: &Path) -> Self {
             self.close_lock_probe = Some(root.to_path_buf());
             self
@@ -21025,6 +21368,7 @@ review_scope = "repo"
         }
     }
 
+    #[cfg(unix)]
     fn idle_predecessor_log() -> &'static str {
         "2026-01-01T00:00:00+00:00\tevent=dispatch\ttask=20260101-builder-aaaaaa\t\
          branch=multiverse/20260101-builder-aaaaaa\trole=builder\tagent=a1\n\
@@ -21032,6 +21376,7 @@ review_scope = "repo"
          status=done\tstate=done\trevisions=0\tpane=w1:p1\n"
     }
 
+    #[cfg(unix)]
     fn idle_live_agent() -> mv_state::tasks::LiveAgentStatus {
         mv_state::tasks::LiveAgentStatus {
             pane_id: "w1:p1".into(),
@@ -21040,6 +21385,8 @@ review_scope = "repo"
         }
     }
 
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn supersede_collision_predecessor_refuses_history_swapped_after_check() {
         struct SwapAgents {
@@ -21080,6 +21427,7 @@ review_scope = "repo"
     }
 
     /// [`super::supersede_collision_predecessor`] without a config.
+    #[cfg(unix)]
     fn supersede_collision_predecessor(
         root: &Path,
         task_id: &str,
@@ -21092,6 +21440,8 @@ review_scope = "repo"
     /// (d): the clean case — a RECORDED, idle, live predecessor is
     /// superseded and its pane closed, mirroring Python's
     /// `runner.supersede_open_redispatch` in the ordinary case.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn supersede_collision_predecessor_closes_a_clean_idle_recorded_predecessor() {
         let dir = tempfile::tempdir().unwrap();
@@ -21120,6 +21470,8 @@ review_scope = "repo"
     /// predecessor's *recorded* pane being listed live is not evidence that
     /// the predecessor's own dispatched agent is still in it — a bare
     /// pane-id match would close an unrelated occupant instead.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn supersede_collision_predecessor_never_closes_a_predecessor_pane_under_an_unrelated_agent() {
         let dir = tempfile::tempdir().unwrap();
@@ -21154,6 +21506,8 @@ review_scope = "repo"
     /// re-run, fresh, immediately before the close — a predecessor that
     /// starts working again between that snapshot and the close must abort
     /// rather than race it.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn supersede_collision_predecessor_aborts_when_the_predecessor_stops_being_ready_before_close()
     {
@@ -21198,6 +21552,8 @@ review_scope = "repo"
     /// may still be live and the new dispatch must not be admitted
     /// alongside it. Lifecycle evidence is still written first — the close
     /// is the last step, not a precondition for it.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn supersede_collision_predecessor_refuses_when_the_pane_close_itself_fails() {
         let dir = tempfile::tempdir().unwrap();
@@ -21226,6 +21582,8 @@ review_scope = "repo"
     /// (a): a predecessor whose lane has uncommitted changes is refused,
     /// not closed — the pane stays open and nothing is recorded, so the
     /// old task remains resumable/rescuable exactly as the brief requires.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn supersede_collision_predecessor_never_closes_a_dirty_predecessor_lane() {
         let dir = tempfile::tempdir().unwrap();
@@ -21262,6 +21620,8 @@ review_scope = "repo"
     /// (a), when git never answers. Card `20261225-b-fcf91a`: this runs under
     /// `dispatch.lock`, so each git check must end at the quick limit, and
     /// then refuse naming the lane rather than close its pane.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn supersede_collision_predecessor_refuses_when_a_git_check_times_out() {
         use mv_state::worktrees::test_support;
@@ -21338,6 +21698,8 @@ review_scope = "repo"
     /// [`mv_state::tasks::lanes_holding_unrescued_output`] — the exact check
     /// `commands::stop` already refuses to close a pane over — rather than
     /// inventing a second one here.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn supersede_collision_predecessor_never_closes_a_lane_holding_unrescued_output() {
         let dir = tempfile::tempdir().unwrap();
@@ -21404,6 +21766,8 @@ review_scope = "repo"
     /// for input is left exactly alone — no close, no outcome recorded —
     /// and the new, collision-suffixed dispatch is refused rather than run
     /// beside it.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn supersede_collision_predecessor_never_closes_a_working_or_blocked_predecessor_pane() {
         for status in [
@@ -21456,6 +21820,8 @@ review_scope = "repo"
     /// that happens to be ready — the close must still be refused, because
     /// `confirm_live`'s own lookup is keyed by the predecessor's *name*, and
     /// that name is no longer who answers there.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn supersede_collision_predecessor_aborts_when_the_pane_is_reused_by_a_different_name_before_close(
     ) {
@@ -21507,6 +21873,8 @@ review_scope = "repo"
     /// the baseline confirmation and the close-time recheck rather than
     /// being visible at the baseline already — proves the *final* read,
     /// not just an earlier one, is what actually gates the close.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn supersede_collision_predecessor_aborts_when_readiness_is_lost_strictly_before_the_close() {
         let dir = tempfile::tempdir().unwrap();
@@ -21552,11 +21920,13 @@ review_scope = "repo"
     /// name (same role/seat, a later, unrelated dispatch) strictly between
     /// the baseline confirmation and the close-time recheck: pane id and
     /// name both still match, but the counter resets rather than advancing.
+    #[cfg(unix)]
     struct SeqRegressionAgents {
         confirm_calls: usize,
         closed: Vec<String>,
     }
 
+    #[cfg(unix)]
     impl mv_state::tasks::AgentPanes for SeqRegressionAgents {
         fn list(&mut self) -> Vec<mv_state::tasks::LiveAgent> {
             vec![mv_state::tasks::LiveAgent {
@@ -21597,6 +21967,8 @@ review_scope = "repo"
     /// and readiness both still read as a match — this must refuse the
     /// close exactly like any other occupant change, not treat the matching
     /// name/pane/readiness as sufficient on their own.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn supersede_collision_predecessor_aborts_when_state_change_seq_goes_backwards_before_close() {
         let dir = tempfile::tempdir().unwrap();
@@ -21653,6 +22025,8 @@ review_scope = "repo"
     /// would produce. Revert check: with the label gate removed, this
     /// predicted-fails case closes exactly like the clean happy path
     /// above, since every earlier gate already passes it.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn supersede_collision_predecessor_never_closes_when_the_close_time_label_names_a_different_task(
     ) {
@@ -21684,6 +22058,8 @@ review_scope = "repo"
     /// Missing label at close time (the read failed, or Herdr's reply had
     /// none at all) fails closed exactly like a failed `confirm_live` —
     /// never read as "can't tell, so assume yes".
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn supersede_collision_predecessor_never_closes_when_the_close_time_label_is_missing() {
         let dir = tempfile::tempdir().unwrap();
@@ -21719,6 +22095,8 @@ review_scope = "repo"
     /// somewhere else entirely. Revert check: with the cwd gate removed,
     /// this predicted-fails case closes, since the label alone already
     /// satisfies the first gate.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn supersede_collision_predecessor_never_closes_when_the_live_cwd_is_outside_the_predecessors_lane(
     ) {
@@ -21778,6 +22156,8 @@ review_scope = "repo"
     /// of card `20261105-b-28cb36` flagged) would fail the mid-test lock
     /// probe below even though this lock is itself thread-local-reentrant
     /// (`mv_core::lock`) and so would not actually hang.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn recheck_admission_settles_a_live_predecessor_and_frees_the_project_lock_before_prepare() {
         let state = mv_core::test_support::private_tempdir();
@@ -21923,6 +22303,7 @@ review_scope = "repo"
 
     /// [`ORIGINAL`], recorded failed-to-start in `w1:p1` as agent `a1`, with
     /// its launch id in its own task directory under `root`.
+    #[cfg(unix)]
     fn write_failed_original(root: &Path) {
         let launch = "0123456789abcdef0123456789abcdef";
         write_routing_log(
@@ -21944,6 +22325,7 @@ review_scope = "repo"
         std::fs::write(task_dir.join(mv_state::tasks::LAUNCH_ID_FILE), launch).unwrap();
     }
 
+    #[cfg(unix)]
     fn original_agent(status: AgentState) -> mv_state::tasks::LiveAgentStatus {
         mv_state::tasks::LiveAgentStatus {
             pane_id: "w1:p1".into(),
@@ -21958,6 +22340,8 @@ review_scope = "repo"
 
     /// Revert: drop the `adopt_failed_start` call and the original stays
     /// recorded failed while it runs.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn an_original_alive_on_its_brief_is_adopted_and_not_retried() {
         let dir = mv_core::test_support::private_tempdir();
@@ -21985,6 +22369,8 @@ review_scope = "repo"
 
     /// The same through the store a live dispatch and a queued `-N` ticket
     /// both use, against a scripted Herdr: nothing is dispatched or opened.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn admission_starts_no_retry_while_the_original_is_alive() {
         for queued in [false, true] {
@@ -22050,6 +22436,8 @@ review_scope = "repo"
     /// skip clearing it after a prompt-failed launch) and the
     /// later-round `-N` ticket sets `settled_redispatch`, bypasses
     /// `adopt_failed_start`, and starts beside the live original.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn a_later_round_queued_retry_adopts_a_live_failed_start_instead_of_starting() {
         use mv_engine::queue::StartOutcome;
@@ -22156,6 +22544,8 @@ review_scope = "repo"
 
     /// Revert: skip `close_dead_original` and the failed start's kept pane
     /// stays open beside the retry.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn a_dead_original_has_its_pane_closed_before_the_retry_and_the_reason_kept() {
         let dir = mv_core::test_support::private_tempdir();
@@ -22224,6 +22614,8 @@ review_scope = "repo"
     /// told to do. Drop the `OriginalPane::Held` arms from
     /// `probe_retry_originals` and the retry closes the pane with the text in
     /// it, or is refused while the agent works on what the person sent.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn a_retry_starts_beside_a_held_original_somebody_is_using() {
         let label = format!("scout {ORIGINAL}");
@@ -22268,6 +22660,8 @@ review_scope = "repo"
     /// start for another reason. Take `brief_held` for `failed_to_start` in
     /// `probe_retry_originals` and the retry is refused over the draft
     /// instead; skip its `ready` test and it starts beside a blocked agent.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn a_retry_starts_beside_an_ordinary_failed_start_only_for_typed_text() {
         let label = format!("scout {ORIGINAL}");
@@ -22324,6 +22718,8 @@ review_scope = "repo"
     /// Drop the late guard in either close helper and a finished original's
     /// draft is discarded. Treat a keep as an error and a separate retry is
     /// refused; read during discovery too and `styled_reads` becomes two.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn a_retry_keeps_a_finished_originals_draft_without_refusing_its_new_lane() {
         for occupied in [true, false] {
@@ -22415,6 +22811,8 @@ review_scope = "repo"
 
     /// An original that never got an outcome is recorded before its pane is
     /// closed, as an idle one is.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn a_dead_unrecorded_original_is_recorded_superseded_before_its_pane_closes() {
         let dir = mv_core::test_support::private_tempdir();
@@ -22441,6 +22839,8 @@ review_scope = "repo"
         assert!(log_text(root).contains("state=superseded-redispatched"));
     }
 
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn a_pane_that_is_gone_or_somebody_elses_is_not_closed_for_a_retry() {
         let retry_label = format!("builder {RETRY}");
@@ -22463,6 +22863,8 @@ review_scope = "repo"
     }
 
     /// No proof that the original is gone, no retry.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn a_retry_is_refused_until_the_original_is_known_to_be_gone() {
         let dir = mv_core::test_support::private_tempdir();
@@ -22550,6 +22952,8 @@ review_scope = "repo"
     /// `confirm_live`/`pane_label`) and close in an explicit
     /// `ProjectLog::new(root).lock()` guard, as before this fix, makes the
     /// in-close probe find the lock held.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn supersede_collision_predecessor_never_holds_the_project_lock_across_the_close_call() {
         let dir = tempfile::tempdir().unwrap();
@@ -22605,6 +23009,8 @@ review_scope = "repo"
     /// own `adopt` call, as before this fix, makes `prepare` log a fresh
     /// `agent list` call while the lock is held, failing the
     /// no-new-calls assertion below.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn into_adopt_never_calls_herdr_while_prepares_project_lock_is_held() {
         let _cwd = mv_state::worktrees::CwdProbeOverride::none();
@@ -22731,8 +23137,8 @@ review_scope = "repo"
             &config_path,
             format!(
                 "[accounts.author]\nkind = \"codex\"\nshort = \"cx\"\n\
-                 config_dir_var = \"CODEX_HOME\"\nconfig_dir = \"{}\"\npool = \"codex:test\"\n\n\
-                 [projects.sandbox]\npath = \"{}\"\nshort = \"sb\"\n\
+                 config_dir_var = \"CODEX_HOME\"\nconfig_dir = {:?}\npool = \"codex:test\"\n\n\
+                 [projects.sandbox]\npath = {:?}\nshort = \"sb\"\n\
                  [projects.sandbox.chains]\nscout = [\"author\"]\nbuilder = [\"author\"]\n\n\
                  [roles.scout]\nwrite_scope = \"none\"\nskills = []\n\
                  [roles.scout.models]\ncodex = \"gpt-test\"\n\n\
@@ -22755,6 +23161,7 @@ review_scope = "repo"
         }
     }
 
+    #[cfg(unix)]
     fn write_live_fake_herdr(state_dir: &Path) -> tempfile::TempPath {
         let argv_log = state_dir.join("herdr-argv.log");
         let splits_marker = state_dir.join("herdr-splits");
@@ -23080,6 +23487,8 @@ review_scope = "repo"
         );
     }
 
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn from_revise_live_dispatch_chooses_into_when_lane_exists_under_fake_herdr() {
         let _cwd = mv_state::worktrees::CwdProbeOverride::none();
@@ -23183,6 +23592,8 @@ review_scope = "repo"
     /// `write_live_fake_herdr` proves the second dispatch parsed the nested
     /// rect layout, stacked below `w1:p2` (`--direction down`), and equalized
     /// the column via `pane resize`.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn second_live_dispatch_uses_pane_layout_to_stack_and_equalize_right_column() {
         let _cwd = mv_state::worktrees::CwdProbeOverride::none();
@@ -23258,14 +23669,14 @@ review_scope = "repo"
             &config_path,
             format!(
                 "[accounts.claude]\nkind = \"claude\"\nshort = \"cl\"\ncommand = \"claude-wrap\"\n\
-                 config_dir_var = \"CLAUDE_CONFIG_DIR\"\nconfig_dir = \"{}\"\npool = \"claude:main\"\n\n\
+                 config_dir_var = \"CLAUDE_CONFIG_DIR\"\nconfig_dir = {:?}\npool = \"claude:main\"\n\n\
                  [accounts.codex]\nkind = \"codex\"\nshort = \"cx\"\n\
-                 config_dir_var = \"CODEX_HOME\"\nconfig_dir = \"{}\"\npool = \"codex:main\"\n\n\
+                 config_dir_var = \"CODEX_HOME\"\nconfig_dir = {:?}\npool = \"codex:main\"\n\n\
                  [accounts.agy]\nkind = \"antigravity\"\nshort = \"ag\"\n\
-                 config_dir_var = \"ANTIGRAVITY_HOME\"\nconfig_dir = \"{}\"\npool = \"agy:main\"\n\n\
+                 config_dir_var = \"ANTIGRAVITY_HOME\"\nconfig_dir = {:?}\npool = \"agy:main\"\n\n\
                  [roles.scout]\nwrite_scope = \"none\"\n\
                  [roles.scout.models]\nclaude = \"opus\"\ncodex = \"gpt\"\nantigravity = \"gemini\"\n\n\
-                 [projects.sandbox]\npath = \"{}\"\n\
+                 [projects.sandbox]\npath = {:?}\n\
                  [projects.sandbox.chains]\nscout = [\"claude\", \"codex\", \"agy\"]\n",
                 claude_home.display(),
                 codex_home.display(),
@@ -23583,6 +23994,7 @@ review_scope = "repo"
 
     // --- operator lane grants (card 20261206-b-3b92a8 slice 3) -----------
 
+    #[cfg(unix)]
     fn write_fake_herdr_agents(agents_json: &str) -> tempfile::TempPath {
         let script = tempfile::Builder::new()
             .prefix("mv-cli-grant-herdr-")
@@ -23612,6 +24024,7 @@ review_scope = "repo"
         script
     }
 
+    #[cfg(unix)]
     fn create_test_grant(
         state_dir: &Path,
         id: &str,
@@ -23655,7 +24068,7 @@ review_scope = "repo"
              kind = \"codex\"\n\
              short = \"sa\"\n\
              config_dir_var = \"CODEX_HOME\"\n\
-             config_dir = \"{}\"\n\
+             config_dir = {:?}\n\
              pool = \"codex:a\"\n\
              {extra_accounts_toml}\n\
              {projects_toml}\n\
@@ -23675,6 +24088,7 @@ review_scope = "repo"
         config_path
     }
 
+    #[cfg(unix)]
     fn grant_dispatch_request(
         project_path: &Path,
         config_path: &Path,
@@ -23710,6 +24124,8 @@ review_scope = "repo"
         }
     }
 
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn borrowed_critic_records_explicit_exception() {
         let script = write_fake_herdr_agents("[]");
@@ -23743,6 +24159,8 @@ review_scope = "repo"
         drop(guard);
     }
 
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn final_admission_refuses_foreign_history_for_off_pin_and_capped_seats() {
         let script = write_fake_herdr_agents("[]");
@@ -23853,6 +24271,8 @@ review_scope = "repo"
             .contains(&log.display().to_string()));
     }
 
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn enqueue_refuses_history_swapped_after_resolution_without_writing_a_ticket() {
         let script = write_fake_herdr_agents("[]");
@@ -23890,6 +24310,8 @@ review_scope = "repo"
         assert!(queue.snapshot().unwrap().waiting.is_empty());
     }
 
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn on_pin_own_queue_ignores_an_unavailable_foreign_project() {
         let script = write_fake_herdr_agents("[]");
@@ -23931,6 +24353,8 @@ review_scope = "repo"
         store.recheck_admission().unwrap();
     }
 
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn matching_grant_refuses_full_own_queue_at_plan_and_final_admission() {
         let script = write_fake_herdr_agents("[]");
@@ -23986,6 +24410,8 @@ review_scope = "repo"
         );
     }
 
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn concurrent_own_queue_dispatches_recheck_lane_and_project_seat_caps() {
         let script = write_fake_herdr_agents("[]");
@@ -24044,6 +24470,7 @@ review_scope = "repo"
     }
 
     /// A store admitting into `project` ("demo"), its reconcile pass on.
+    #[cfg(unix)]
     fn reconciling_scout_store(
         config_path: &Path,
         state_dir: &Path,
@@ -24069,6 +24496,8 @@ review_scope = "repo"
     /// Card `20261225-b-e067c8`: another dispatch can take `dispatch.lock`
     /// while this one's reconcile pass waits on a slow Herdr. Revert: run
     /// the pass under the lock and the probe finds it held.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn a_slow_reconcile_listing_does_not_hold_the_fleet_lock() {
         let herdr_dir = tempfile::tempdir().unwrap();
@@ -24153,6 +24582,8 @@ review_scope = "repo"
     /// Card `20261225-b-e067c8`: under the lock, admission makes one listing
     /// of its own however many projects are configured. Revert: run the
     /// pass there too and the count grows with them.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn admission_under_the_fleet_lock_makes_one_listing_whatever_the_project_count() {
         let herdr_dir = tempfile::tempdir().unwrap();
@@ -24195,6 +24626,8 @@ review_scope = "repo"
     /// finish their pass while the fleet's only slot is free; the count
     /// under the lock lets one through. Revert: trust what the pass saw
     /// instead of recounting and both start.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn two_dispatchers_past_their_reconcile_pass_cannot_both_take_the_last_seat() {
         let script = write_fake_herdr_agents("[]");
@@ -24251,6 +24684,7 @@ review_scope = "repo"
     /// A fake Herdr that opens panes, lists no agent, and answers `pane
     /// list` with `pane_list` (POSIX sh). Any `agent list` made while a file
     /// matching `watched` exists leaves `seen` behind.
+    #[cfg(unix)]
     fn reserving_fake_herdr(dir: &Path, watched: &str, pane_list: &str) -> PathBuf {
         let script = dir.join("reserving-herdr.sh");
         std::fs::write(
@@ -24276,6 +24710,7 @@ esac
     }
 
     /// A store for `role` admitting into `name`, with no reconcile pass.
+    #[cfg(unix)]
     fn reserving_store(
         config_path: &Path,
         state_dir: &Path,
@@ -24303,6 +24738,7 @@ esac
         store
     }
 
+    #[cfg(unix)]
     fn reserve_live(store: &mut RealDispatchStore) -> Result<(), String> {
         runner::reserve_dispatch_at(
             store,
@@ -24314,6 +24750,7 @@ esac
         .map_err(|error| error.to_string())
     }
 
+    #[cfg(unix)]
     fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(300);
         while !done() {
@@ -24322,6 +24759,7 @@ esac
         }
     }
 
+    #[cfg(unix)]
     fn lane_and_branch_exist(project: &Path, task_id: &str) -> (bool, bool) {
         let worktrees = mv_state::worktrees::Worktrees::new(project).unwrap();
         (
@@ -24335,6 +24773,8 @@ esac
     /// Revert: drop `discard_tentative_lane` from the runner and the
     /// worktree and branch stay; drop the trust withdrawal and its entry
     /// stays.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn a_refused_admission_leaves_no_worktree_branch_task_or_trust_entry() {
         let task = "20261226-builder-aaaaaa";
@@ -24414,6 +24854,8 @@ esac
     /// somebody else holds `dispatch.lock`, then compete for the fleet's one
     /// free slot. One is admitted, and the other's lane goes. Revert:
     /// prepare under the lock and neither brief appears while it is held.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn two_prepared_dispatches_for_the_last_seat_admit_exactly_one() {
         let repos = tempfile::tempdir().unwrap();
@@ -24494,6 +24936,8 @@ esac
     /// `prepare` and the lock keeps it, and the dispatch prepares again
     /// under the next one. Revert: skip `tentative_id_is_ours` and both go
     /// by the same id.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn a_task_id_queued_while_waiting_for_the_lock_is_given_up() {
         let task = "20261226-scout-aaaaaa";
@@ -24547,6 +24991,7 @@ esac
 
     /// A queued Builder ticket whose lane checkout stops in a git hook until
     /// [`Self::release`], and drains of its queue.
+    #[cfg(unix)]
     struct ParkedDrain {
         guard: StateDirEnvGuard,
         dir: tempfile::TempDir,
@@ -24554,6 +24999,7 @@ esac
         config_path: PathBuf,
     }
 
+    #[cfg(unix)]
     impl ParkedDrain {
         const TASK: &'static str = "20261229-builder-aaaaaa";
 
@@ -24656,6 +25102,8 @@ esac
     /// the lane in `start` and the lock is held; drop `prepare.lock` and the
     /// second drain is not turned away; drop `discard_prepared` and the lane
     /// stays.
+    // Unix only: Windows starts nothing from the queue.
+    #[cfg(unix)]
     #[test]
     fn a_drain_creates_the_lane_without_the_fleet_lock_and_a_cancelled_one_goes() {
         let parked = ParkedDrain::new(4);
@@ -24690,6 +25138,8 @@ esac
     /// lane. The recount under the lock refuses the ticket, which stays
     /// queued with nothing of its lane left. Revert: drop
     /// `discard_prepared` and the worktree, branch and trust entry stay.
+    // Unix only: Windows starts nothing from the queue.
+    #[cfg(unix)]
     #[test]
     fn a_ticket_refused_after_its_lane_was_prepared_leaves_nothing_and_stays_queued() {
         let parked = ParkedDrain::new(1);
@@ -24726,6 +25176,8 @@ esac
     /// `tentative_id_is_ours` and the lane reads as its own; withdraw the
     /// trust before `remove_tentative_lane` compares launch ids and the
     /// replacement's entry is gone.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn a_tentative_lane_replaced_under_its_id_is_neither_ours_nor_removed() {
         let parked = ParkedDrain::new(4);
@@ -24774,6 +25226,8 @@ esac
     /// Revert: call `lane_prepared` in the runner's `prepare_lane` after the
     /// lock is dropped, and the first attempt claims the replacement's id
     /// and removes all of it.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn a_lane_replaced_as_the_project_lock_is_released_keeps_everything() {
         let parked = ParkedDrain::new(4);
@@ -24844,6 +25298,8 @@ esac
     /// path, is refused, and takes the entry back with its record. Revert:
     /// have `TentativeTrust::write` own only an entry it added itself and
     /// this one stays.
+    // Unix only: Windows starts nothing from the queue.
+    #[cfg(unix)]
     #[test]
     fn a_refused_drain_withdraws_the_trust_entry_a_killed_one_left() {
         let parked = ParkedDrain::new(1);
@@ -24907,6 +25363,8 @@ esac
     /// only while the ticket holds that id. Revert: drop the check in
     /// `clear_crashed_lane` and the cancelled ticket's drain deletes a
     /// branch that may be a live dispatch's by then.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn leftovers_are_cleared_only_while_their_ticket_is_queued() {
         let parked = ParkedDrain::new(4);
@@ -24957,6 +25415,8 @@ esac
     /// `--wait-for-seat-seconds` budget, then the fleet fills again before
     /// `dispatch`, which must refuse at once. Revert: start `dispatch` from
     /// `0.0` and it waits the same budget a second time.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn dispatch_does_not_wait_again_for_seconds_plan_already_waited() {
         const BUDGET: f64 = 5.0;
@@ -25017,6 +25477,8 @@ printf '%s' '{"result":{"agents":[]}}'"#,
     /// to spare cannot take a seat past the project's `seat_caps` or the
     /// global `[seats.<seat>] max_lanes`, at plan or final admission, and
     /// a refused admission leaves the grant unconsumed.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn matching_grant_never_exceeds_project_seat_caps_or_the_global_seat_ceiling() {
         let script = write_fake_herdr_agents("[]");
@@ -25089,6 +25551,8 @@ printf '%s' '{"result":{"agents":[]}}'"#,
     /// Critic `20261207-critic-9972a2` gap 2: two fleet-queue projects race
     /// for a seat whose global `[seats.<seat>] max_lanes = 1`. Both plan
     /// against an empty seat; the fleet lock's recheck admits exactly one.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn concurrent_dispatches_from_two_projects_admit_one_under_a_global_seat_ceiling_of_one() {
         let script = write_fake_herdr_agents("[]");
@@ -25163,6 +25627,8 @@ printf '%s' '{"result":{"agents":[]}}'"#,
         drop(guard);
     }
 
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn grant_other_project_reservation_blocks_ordinary_dispatch_at_plan_and_admission() {
         let script = write_fake_herdr_agents("[]");
@@ -25226,6 +25692,8 @@ printf '%s' '{"result":{"agents":[]}}'"#,
         assert_eq!(after.active["grant-b-last"].remaining_lanes, 1);
     }
 
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn grant_allows_overage_and_consumes_atomically_on_launch_but_not_on_dry_run() {
         let script = write_fake_herdr_agents(
@@ -25292,6 +25760,8 @@ printf '%s' '{"result":{"agents":[]}}'"#,
         assert_eq!(after_launch.history[0].remaining_lanes, 0);
     }
 
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn grant_floor_gaps_and_project_ceiling_bypass_only_matching_role_and_seat() {
         let script = write_fake_herdr_agents(
@@ -25375,6 +25845,8 @@ printf '%s' '{"result":{"agents":[]}}'"#,
         );
     }
 
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn grant_roles_allowed_bypass_requires_explicit_role_not_wildcard_or_force() {
         let script = write_fake_herdr_agents("[]");
@@ -25440,6 +25912,8 @@ printf '%s' '{"result":{"agents":[]}}'"#,
         assert_eq!(plan.seat, "seat-a");
     }
 
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn grant_is_not_consumed_on_failed_safety_checks_or_failed_prepare() {
         let script = write_fake_herdr_agents(
@@ -25596,6 +26070,8 @@ printf '%s' '{"result":{"agents":[]}}'"#,
         );
     }
 
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn grant_not_consumed_when_herdr_is_unreachable_or_grant_state_is_corrupt() {
         let guard = StateDirEnvGuard::new();
@@ -25679,6 +26155,8 @@ printf '%s' '{"result":{"agents":[]}}'"#,
         assert_eq!(store.admitted_grant_id, None);
     }
 
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn ordinary_dispatch_proceeds_under_ordinary_caps_with_corrupt_grant_state() {
         let script = write_fake_herdr_agents("[]");
@@ -25779,6 +26257,8 @@ printf '%s' '{"result":{"agents":[]}}'"#,
         assert!(builder_store.grant_state_warned);
     }
 
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn grant_fake_herdr_agents_pane_layout_uses_nested_rect_shape() {
         let script = write_fake_herdr_agents("[]");
@@ -26516,6 +26996,8 @@ printf '%s' '{"result":{"agents":[]}}'"#,
     /// The route-by-path sentence follows a seat outside the chain that had
     /// room, and only that. Revert: set `room_outside_chain` to a constant
     /// and one of these cases fails.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn route_by_path_is_printed_only_when_a_seat_outside_the_chain_had_room() {
         let script = write_fake_herdr_agents("[]");
@@ -26594,6 +27076,7 @@ printf '%s' '{"result":{"agents":[]}}'"#,
 
     /// A fake Herdr answering `agent list` and `pane list` with these
     /// replies, pointed to by `HERDR_BIN_PATH` while the guard lives.
+    #[cfg(unix)]
     fn placement_herdr(agents: &str, panes: &str) -> (tempfile::TempDir, HerdrEnvGuard) {
         let (dir, fake) = super::super::board_data::fake_herdr_in_target(&format!(
             "case \"$1 $2\" in\n\
@@ -26613,6 +27096,8 @@ printf '%s' '{"result":{"agents":[]}}'"#,
     /// `NeedsCwd`/`pane_id` checks in `parse_herdr_listing`, or let a
     /// missing array default to `[]`, and the matching shape returns
     /// `NewWorkspace`.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn a_malformed_placement_listing_is_reported_not_a_new_workspace() {
         let project = tempfile::tempdir().unwrap();
@@ -26690,6 +27175,8 @@ printf '%s' '{"result":{"agents":[]}}'"#,
 
     /// Well-formed listings still place: beside the project's Nexus, and
     /// only explicit empty arrays open a new workspace.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn well_formed_placement_listings_still_place() {
         let project = tempfile::tempdir().unwrap();
@@ -26718,6 +27205,8 @@ printf '%s' '{"result":{"agents":[]}}'"#,
     /// Card `20261225-b-6f856c`: under `dispatch.lock`, placement reads the
     /// listing admission just made. Revert: list again and the second call,
     /// which fails, leaves placement unknown.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn placement_reuses_the_admission_listing() {
         let project = mv_core::test_support::private_tempdir();

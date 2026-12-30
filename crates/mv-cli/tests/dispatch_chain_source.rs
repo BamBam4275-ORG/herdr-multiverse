@@ -1,4 +1,8 @@
 //! Dispatch chain provenance and explicit preference boundaries, with fake Herdr.
+
+// Unix only: its tests start agents, which is not supported on Windows yet.
+#![cfg(unix)]
+
 #[allow(dead_code)]
 mod support;
 

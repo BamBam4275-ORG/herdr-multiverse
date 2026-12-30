@@ -1929,7 +1929,7 @@ mod tests {
         let project_b = dir.join("project-b");
         std::fs::create_dir_all(&project_b).unwrap();
         let toml = format!(
-            "[projects.a]\npath = \"{}\"\n[projects.b]\npath = \"{}\"\n",
+            "[projects.a]\npath = {:?}\n[projects.b]\npath = {:?}\n",
             project_a.display(),
             project_b.display(),
         );
@@ -3065,8 +3065,8 @@ mod tests {
             std::fs::create_dir_all(dir.join(name)).unwrap();
         }
         let toml = format!(
-            "[projects.a]\npath = \"{a}\"\n[projects.b]\npath = \"{b}\"\n\
-             [projects.c]\npath = \"{c}\"\n[activity.pairs]\na = [\"b\"]\nb = [\"a\"]\n",
+            "[projects.a]\npath = {a:?}\n[projects.b]\npath = {b:?}\n\
+             [projects.c]\npath = {c:?}\n[activity.pairs]\na = [\"b\"]\nb = [\"a\"]\n",
             a = dir.join("a").display(),
             b = dir.join("b").display(),
             c = dir.join("c").display(),

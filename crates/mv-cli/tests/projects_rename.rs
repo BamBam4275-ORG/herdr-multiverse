@@ -1,3 +1,6 @@
+// Unix only: its tests set file modes.
+#![cfg(unix)]
+
 #[allow(dead_code)]
 mod support;
 

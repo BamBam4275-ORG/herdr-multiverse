@@ -2,6 +2,9 @@
 //! whose derived id already has a failed-to-start leftover must mint a
 //! `-N` suffix instead of dying with `File exists (os error 17)`.
 
+// Unix only: its fake programs are shell scripts.
+#![cfg(unix)]
+
 #[allow(dead_code)]
 mod support;
 

@@ -3,6 +3,9 @@
 //! Ignored cases contain the intended acceptance assertions, not stub success
 //! checks; remove each ignore when its production CLI adapter is bound.
 
+// Unix only: its fake programs are shell scripts.
+#![cfg(unix)]
+
 mod support;
 
 use std::fs;

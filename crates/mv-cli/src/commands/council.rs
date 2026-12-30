@@ -1322,6 +1322,7 @@ impl Engine for RealEngine {
 /// `commands::run`'s `council` match arm: binds the real [`RealEngine`]
 /// and writes to stdout.
 pub fn run_default(args: &ArgMatches) -> Result<(), Failure> {
+    super::dispatch::refuse_start_on_windows("council", args.get_flag("dry-run"))?;
     run(args, &RealEngine, &mut std::io::stdout())
 }
 
@@ -1329,6 +1330,7 @@ pub fn run_default(args: &ArgMatches) -> Result<(), Failure> {
 mod tests {
     use super::*;
     use crate::commands::worktrees::herdr_env::HerdrEnvGuard;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
@@ -1488,9 +1490,9 @@ mod tests {
         std::fs::create_dir_all(&project).unwrap();
         std::fs::create_dir_all(&account_dir).unwrap();
         let toml = format!(
-            "[projects.p]\npath = \"{}\"\n[projects.p.chains]\ncouncil = [\"claude-a\"]\n\
+            "[projects.p]\npath = {:?}\n[projects.p.chains]\ncouncil = [\"claude-a\"]\n\
              [accounts.claude-a]\nkind = \"claude\"\nshort = \"ca\"\ncommand = \"wrap\"\n\
-             config_dir_var = \"CLAUDE_CONFIG_DIR\"\nconfig_dir = \"{}\"\npool = \"claude:a\"\n",
+             config_dir_var = \"CLAUDE_CONFIG_DIR\"\nconfig_dir = {:?}\npool = \"claude:a\"\n",
             project.display(),
             account_dir.display(),
         );
@@ -1526,13 +1528,13 @@ mod tests {
         right: &str,
     ) -> String {
         format!(
-            "[projects.p]\npath = \"{project}\"\n[projects.p.chains]\ncouncil = [\"{left}\", \"{right}\"]\n\
+            "[projects.p]\npath = {project:?}\n[projects.p.chains]\ncouncil = [\"{left}\", \"{right}\"]\n\
              [accounts.{left}]\nkind = \"claude\"\nshort = \"ca\"\ncommand = \"wrap\"\n\
              model = \"{left}-model\"\nconfig_dir_var = \"CLAUDE_CONFIG_DIR\"\n\
-             config_dir = \"{account_dir}/claude\"\npool = \"claude:a\"\n\
+             config_dir = '{account_dir}/claude'\npool = \"claude:a\"\n\
              [accounts.{right}]\nkind = \"codex\"\nshort = \"cb\"\ncommand = \"wrap\"\n\
              model = \"{right}-model\"\nconfig_dir_var = \"CODEX_HOME\"\n\
-             config_dir = \"{account_dir}/codex\"\npool = \"codex:b\"\n",
+             config_dir = '{account_dir}/codex'\npool = \"codex:b\"\n",
             project = project.display(),
             account_dir = account_dir.display(),
         )
@@ -1542,6 +1544,8 @@ mod tests {
     /// admission, even though planning deliberately uses status files alone.
     /// Reading the missing convene-time roster as `NotAsked` at either check
     /// admits the corresponding council past its limit instead of refusing.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn council_convene_keeps_terminal_lanes_when_listing_is_unusable() {
         let state_dir = StateDirEnvGuard::new();
@@ -1666,11 +1670,13 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     struct CouncilTestEnv {
         _state: StateDirEnvGuard,
         saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
     }
 
+    #[cfg(unix)]
     impl CouncilTestEnv {
         fn new(root: &Path, reply: &str) -> Self {
             let state = StateDirEnvGuard::new();
@@ -1701,6 +1707,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl Drop for CouncilTestEnv {
         fn drop(&mut self) {
             for (key, previous) in self.saved.drain(..) {
@@ -1712,6 +1719,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn admission_request(root: &Path, placement: &str) -> Request {
         let project = root.join("project");
         let accounts = root.join("accounts");
@@ -1740,6 +1748,8 @@ mod tests {
 
     /// A missing or unusable listing must not spend the same project lane
     /// twice, whatever its terminal status, until its outcome is recorded.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn council_convene_keeps_terminal_lanes_when_its_listing_fails() {
         for reply in ["exit 1", "printf '%s' '{\"result\":{}}'"] {
@@ -1806,6 +1816,8 @@ mod tests {
         }
     }
 
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn council_reconvene_refuses_a_live_original_before_any_seat_is_reserved() {
         let dir = mv_core::test_support::private_tempdir();
@@ -1840,6 +1852,8 @@ mod tests {
         );
     }
 
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn council_reconvene_closes_a_dead_original_first_and_records_why_it_retries() {
         let dir = mv_core::test_support::private_tempdir();
@@ -2012,6 +2026,18 @@ mod tests {
             .try_get_matches_from(std::iter::once("multiverse").chain(argv.iter().copied()))
             .unwrap();
         m.subcommand_matches("council").unwrap().clone()
+    }
+
+    /// Fails if Windows gets as far as the config, a seat or a ticket.
+    #[cfg(windows)]
+    #[test]
+    fn windows_refuses_to_start_an_agent() {
+        let error = run_default(&matches(&["council", ".", "Which one?", "--yes"])).unwrap_err();
+        assert_eq!(error.code(), 1);
+        assert_eq!(
+            error.to_string(),
+            "council: starting an agent is not supported on Windows yet"
+        );
     }
 
     #[test]
@@ -2563,11 +2589,11 @@ pool = "codex:b"
         )
         .unwrap();
         let toml = format!(
-            "[projects.p]\npath = \"{}\"\n\
+            "[projects.p]\npath = {:?}\n\
              [accounts.claude-a]\nkind = \"claude\"\nshort = \"ca\"\ncommand = \"wrap\"\n\
-             config_dir_var = \"CLAUDE_CONFIG_DIR\"\nconfig_dir = \"{}/ca\"\npool = \"claude:a\"\n\
+             config_dir_var = \"CLAUDE_CONFIG_DIR\"\nconfig_dir = '{}/ca'\npool = \"claude:a\"\n\
              [accounts.codex-b]\nkind = \"codex\"\nshort = \"cb\"\ncommand = \"wrap\"\n\
-             config_dir_var = \"CODEX_HOME\"\nconfig_dir = \"{}/cb\"\npool = \"codex:b\"\n",
+             config_dir_var = \"CODEX_HOME\"\nconfig_dir = '{}/cb'\npool = \"codex:b\"\n",
             project.display(),
             dir.path().display(),
             dir.path().display(),
@@ -2644,13 +2670,13 @@ pool = "codex:b"
         )
         .unwrap();
         let toml = format!(
-            "[projects.p]\npath = \"{}\"\n\
+            "[projects.p]\npath = {:?}\n\
              [accounts.new-seat]\nkind = \"claude\"\nshort = \"ca\"\ncommand = \"wrap\"\n\
-             config_dir_var = \"CLAUDE_CONFIG_DIR\"\nconfig_dir = \"{}/ca\"\npool = \"claude:a\"\n\
+             config_dir_var = \"CLAUDE_CONFIG_DIR\"\nconfig_dir = '{}/ca'\npool = \"claude:a\"\n\
              [accounts.codex-b]\nkind = \"codex\"\nshort = \"cb\"\ncommand = \"wrap\"\n\
-             config_dir_var = \"CODEX_HOME\"\nconfig_dir = \"{}/cb\"\npool = \"codex:b\"\n\
+             config_dir_var = \"CODEX_HOME\"\nconfig_dir = '{}/cb'\npool = \"codex:b\"\n\
              [accounts.grok-c]\nkind = \"grok\"\nshort = \"gc\"\ncommand = \"wrap\"\n\
-             config_dir_var = \"GROK_HOME\"\nconfig_dir = \"{}/gc\"\npool = \"grok:c\"\n",
+             config_dir_var = \"GROK_HOME\"\nconfig_dir = '{}/gc'\npool = \"grok:c\"\n",
             project.display(),
             dir.path().display(),
             dir.path().display(),
@@ -2871,13 +2897,13 @@ pool = "codex:b"
         )
         .unwrap();
         let toml = format!(
-            "[projects.p]\npath = \"{}\"\n\
+            "[projects.p]\npath = {:?}\n\
              [accounts.claude-a]\nkind = \"claude\"\nshort = \"ca\"\ncommand = \"wrap\"\n\
-             config_dir_var = \"CLAUDE_CONFIG_DIR\"\nconfig_dir = \"{}/ca\"\npool = \"claude:a\"\n\
+             config_dir_var = \"CLAUDE_CONFIG_DIR\"\nconfig_dir = '{}/ca'\npool = \"claude:a\"\n\
              [accounts.codex-b]\nkind = \"codex\"\nshort = \"cb\"\ncommand = \"wrap\"\n\
-             config_dir_var = \"CODEX_HOME\"\nconfig_dir = \"{}/cb\"\npool = \"codex:b\"\n\
+             config_dir_var = \"CODEX_HOME\"\nconfig_dir = '{}/cb'\npool = \"codex:b\"\n\
              [accounts.grok-c]\nkind = \"grok\"\nshort = \"gc\"\ncommand = \"wrap\"\n\
-             config_dir_var = \"GROK_HOME\"\nconfig_dir = \"{}/gc\"\npool = \"grok:c\"\n",
+             config_dir_var = \"GROK_HOME\"\nconfig_dir = '{}/gc'\npool = \"grok:c\"\n",
             project.display(),
             dir.path().display(),
             dir.path().display(),
@@ -2981,7 +3007,7 @@ pool = "codex:b"
         let toml = format!(
             "[accounts.seat]\nkind = \"codex\"\nshort = \"se\"\ncommand = \"wrap\"\n\
              model = \"from-account\"\n\
-             config_dir_var = \"CODEX_HOME\"\nconfig_dir = \"{}/codex\"\npool = \"codex:test\"\n",
+             config_dir_var = \"CODEX_HOME\"\nconfig_dir = '{}/codex'\npool = \"codex:test\"\n",
             dir.path().display()
         );
         let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
@@ -2996,7 +3022,7 @@ pool = "codex:b"
         let dir = tempfile::tempdir().unwrap();
         let toml = format!(
             "[accounts.seat]\nkind = \"codex\"\nshort = \"se\"\ncommand = \"wrap\"\n\
-             config_dir_var = \"CODEX_HOME\"\nconfig_dir = \"{}/codex\"\npool = \"codex:test\"\n",
+             config_dir_var = \"CODEX_HOME\"\nconfig_dir = '{}/codex'\npool = \"codex:test\"\n",
             dir.path().display()
         );
         let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
@@ -3023,7 +3049,7 @@ pool = "codex:b"
              config_dir = \"<<PLACEHOLDER: a>>\"\npool = \"claude:a\"\n\
              [accounts.codex-b]\nkind = \"codex\"\nshort = \"cb\"\ncommand = \"wrap\"\n\
              model = \"m\"\nconfig_dir_var = \"CODEX_HOME\"\n\
-             config_dir = \"{}/codex\"\npool = \"codex:b\"\n",
+             config_dir = '{}/codex'\npool = \"codex:b\"\n",
             dir.path().display()
         );
         let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
@@ -3061,10 +3087,10 @@ pool = "codex:b"
         let toml = format!(
             "[accounts.claude-a]\nkind = \"claude\"\nshort = \"ca\"\ncommand = \"wrap\"\n\
              model = \"m\"\nconfig_dir_var = \"CLAUDE_CONFIG_DIR\"\n\
-             config_dir = \"{dir}/claude\"\npool = \"claude:a\"\n\
+             config_dir = '{dir}/claude'\npool = \"claude:a\"\n\
              [accounts.codex-b]\nkind = \"codex\"\nshort = \"cb\"\ncommand = \"wrap\"\n\
              model = \"m\"\nconfig_dir_var = \"CODEX_HOME\"\n\
-             config_dir = \"{dir}/codex\"\npool = \"codex:b\"\n",
+             config_dir = '{dir}/codex'\npool = \"codex:b\"\n",
             dir = dir.path().display()
         );
         let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
@@ -3101,10 +3127,10 @@ pool = "codex:b"
         let toml = format!(
             "[accounts.claude-a]\nkind = \"claude\"\nshort = \"ca\"\ncommand = \"wrap\"\n\
              model = \"m\"\nconfig_dir_var = \"CLAUDE_CONFIG_DIR\"\n\
-             config_dir = \"{dir}/claude\"\npool = \"claude:a\"\n\
+             config_dir = '{dir}/claude'\npool = \"claude:a\"\n\
              [accounts.codex-b]\nkind = \"codex\"\nshort = \"cb\"\ncommand = \"wrap\"\n\
              model = \"m\"\nconfig_dir_var = \"CODEX_HOME\"\n\
-             config_dir = \"{dir}/codex\"\npool = \"codex:b\"\n",
+             config_dir = '{dir}/codex'\npool = \"codex:b\"\n",
             dir = dir.path().display()
         );
         let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
@@ -3182,13 +3208,13 @@ pool = "codex:b"
         let toml = format!(
             "[accounts.claude-a]\nkind = \"claude\"\nshort = \"ca\"\ncommand = \"wrap\"\n\
              model = \"m\"\nconfig_dir_var = \"CLAUDE_CONFIG_DIR\"\n\
-             config_dir = \"{dir}/claude\"\npool = \"claude:a\"\n\
+             config_dir = '{dir}/claude'\npool = \"claude:a\"\n\
              [accounts.codex-b]\nkind = \"codex\"\nshort = \"cb\"\ncommand = \"wrap\"\n\
              model = \"m\"\nconfig_dir_var = \"CODEX_HOME\"\n\
-             config_dir = \"{dir}/codex\"\npool = \"codex:b\"\n\
+             config_dir = '{dir}/codex'\npool = \"codex:b\"\n\
              [accounts.grok-c]\nkind = \"grok\"\nshort = \"gc\"\ncommand = \"wrap\"\n\
              model = \"m\"\nconfig_dir_var = \"GROK_HOME\"\n\
-             config_dir = \"{dir}/grok\"\npool = \"grok:c\"\n",
+             config_dir = '{dir}/grok'\npool = \"grok:c\"\n",
             dir = dir.path().display()
         );
         let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
@@ -3257,10 +3283,10 @@ pool = "codex:b"
         let toml = format!(
             "[accounts.claude-a]\nkind = \"claude\"\nshort = \"ca\"\ncommand = \"wrap\"\n\
              model = \"m\"\nconfig_dir_var = \"CLAUDE_CONFIG_DIR\"\n\
-             config_dir = \"{dir}/claude\"\npool = \"claude:a\"\n\
+             config_dir = '{dir}/claude'\npool = \"claude:a\"\n\
              [accounts.codex-b]\nkind = \"codex\"\nshort = \"cb\"\ncommand = \"wrap\"\n\
              model = \"m\"\nconfig_dir_var = \"CODEX_HOME\"\n\
-             config_dir = \"{dir}/codex\"\npool = \"codex:b\"\n",
+             config_dir = '{dir}/codex'\npool = \"codex:b\"\n",
             dir = dir.path().display()
         );
         let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
@@ -3337,9 +3363,9 @@ pool = "codex:b"
         )
         .unwrap();
         let toml = format!(
-            "max_concurrent = 1\n[projects.here]\npath = \"{}\"\n\
+            "max_concurrent = 1\n[projects.here]\npath = {:?}\n\
              [accounts.seat]\nkind = \"codex\"\nshort = \"se\"\n\
-             config_dir_var = \"CODEX_HOME\"\nconfig_dir = \"{}/codex\"\npool = \"codex:test\"\n",
+             config_dir_var = \"CODEX_HOME\"\nconfig_dir = '{}/codex'\npool = \"codex:test\"\n",
             root.display(),
             config_dir.display(),
         );
@@ -3376,6 +3402,8 @@ pool = "codex:b"
     /// check: pass `None` instead of the listing for `project_open`, or
     /// council's former private `fleet_open_counts` copy that never made
     /// this live retry, and `project_open` / `fleet_open` still read `1`.
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn fleet_capacity_inputs_frees_a_stranded_worker_once_a_live_listing_says_it_is_gone() {
         let dir = tempfile::tempdir().unwrap();
@@ -3475,7 +3503,7 @@ pool = "codex:b"
         )
         .unwrap();
         let toml = format!(
-            "[projects.p]\npath = \"{}\"\n[accounts.seat]\nkind = \"codex\"\nshort = \"se\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"{}/codex\"\npool = \"codex:test\"\n",
+            "[projects.p]\npath = {:?}\n[accounts.seat]\nkind = \"codex\"\nshort = \"se\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = '{}/codex'\npool = \"codex:test\"\n",
             project.display(),
             dir.path().display(),
         );
@@ -3509,7 +3537,7 @@ pool = "codex:b"
         )
         .unwrap();
         let toml = format!(
-            "[projects.p]\npath = \"{}\"\n[accounts.seat]\nkind = \"codex\"\nshort = \"se\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"{}/codex\"\npool = \"codex:test\"\n",
+            "[projects.p]\npath = {:?}\n[accounts.seat]\nkind = \"codex\"\nshort = \"se\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = '{}/codex'\npool = \"codex:test\"\n",
             project.display(),
             dir.path().display(),
         );
@@ -3551,9 +3579,9 @@ pool = "codex:b"
         )
         .unwrap();
         let toml = format!(
-            "[projects.p]\npath = \"{}\"\n\
+            "[projects.p]\npath = {:?}\n\
              [accounts.claude-a]\nkind = \"claude\"\nshort = \"ca\"\ncommand = \"wrap\"\n\
-             config_dir_var = \"CLAUDE_CONFIG_DIR\"\nconfig_dir = \"{}/ca\"\npool = \"claude:a\"\n",
+             config_dir_var = \"CLAUDE_CONFIG_DIR\"\nconfig_dir = '{}/ca'\npool = \"claude:a\"\n",
             project.display(),
             dir.path().display(),
         );

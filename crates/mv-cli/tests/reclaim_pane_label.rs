@@ -93,6 +93,7 @@ fn reclaimable_prints_would_close_for_a_live_pane_whose_label_still_names_its_ta
 
 /// [`seed_live_labelled_builder_task`], recorded failed-to-start instead, with
 /// `screen` on its pane and no agent Herdr detected in it.
+#[cfg(unix)]
 fn seed_agentless_failed_start(sandbox: &Sandbox, screen: &str) -> String {
     let task_id = seed_live_labelled_builder_task(sandbox);
     let log_path = sandbox.project.join(".multiverse/routing.log");
@@ -128,6 +129,8 @@ fn seed_agentless_failed_start(sandbox: &Sandbox, screen: &str) -> String {
 /// Task `20261225-builder-f9a816`: a pane on a usage-limit dialog is waiting
 /// for a human, so it is listed with the dialog's name and `--yes` keeps it.
 /// The dialog is read from the pane, since Herdr lists no agent in it.
+// Unix only: closes a pane, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn reclaimable_keeps_a_failed_start_pane_on_a_usage_limit_dialog() {
     let sandbox = Sandbox::new();
@@ -153,6 +156,8 @@ fn reclaimable_keeps_a_failed_start_pane_on_a_usage_limit_dialog() {
 
 /// A lane whose pane is still on a trust dialog was never recorded failed,
 /// and is listed all the same.
+// Unix only: closes a pane, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn reclaimable_lists_an_unrecorded_lane_parked_on_a_trust_dialog() {
     let sandbox = Sandbox::new();
@@ -200,6 +205,8 @@ fn reclaimable_lists_an_unrecorded_lane_parked_on_a_trust_dialog() {
 /// Task `20261225-builder-d41830`: a lane recorded failed-to-start whose
 /// pane is still open, with no agent in it, is listed by `--reclaimable` and
 /// closed by `--yes`, through the real `pane list` and `pane close`.
+// Unix only: closes a pane, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn reclaimable_lists_and_closes_an_agentless_failed_start_pane() {
     let sandbox = Sandbox::new();
@@ -227,6 +234,8 @@ fn reclaimable_lists_and_closes_an_agentless_failed_start_pane() {
 
 /// Card 20261204-b-c175d7: a recorded outcome is not permission to close
 /// a pane still running its own background work, even when Herdr says done.
+// Unix only: closes a pane, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn background_work_guards_reclaim_and_workers_under_fake_herdr() {
     let agy_running =

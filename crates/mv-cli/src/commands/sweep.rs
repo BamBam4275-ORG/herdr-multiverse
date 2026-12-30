@@ -4887,10 +4887,7 @@ mod tests {
         let config_path = dir.join("config.toml");
         std::fs::write(
             &config_path,
-            format!(
-                "[projects.sandbox]\npath = \"{}\"\n",
-                project_root.display()
-            ),
+            format!("[projects.sandbox]\npath = {:?}\n", project_root.display()),
         )
         .unwrap();
         config_path
@@ -4908,7 +4905,7 @@ mod tests {
         std::fs::write(
             &config_path,
             format!(
-                "[projects.sandbox]\npath = \"{}\"\n\n\
+                "[projects.sandbox]\npath = {:?}\n\n\
                  [accounts.alpha]\n\
                  kind = \"claude\"\n\
                  config_dir_var = \"CLAUDE_CONFIG_DIR\"\n\
@@ -4926,6 +4923,8 @@ mod tests {
         mv_config::load::load_config(config_path).unwrap()
     }
 
+    // Unix only: it runs a Unix command.
+    #[cfg(unix)]
     #[test]
     fn sweep_uses_checked_task_and_mail_snapshots_after_a_log_swap() {
         struct SwapAgents {
@@ -5060,6 +5059,8 @@ mod tests {
     /// every pane in the closure given to `sweep_project_from_tasks` and the
     /// sweep closes the pane with the person's text in it. Apply the rule for
     /// a held brief to every failed start and the splash screen stays open.
+    // Unix only: Windows closes no pane.
+    #[cfg(unix)]
     #[test]
     fn a_sweep_leaves_a_failed_start_with_text_in_its_input_line_open() {
         const TASK: &str = "20250101-scout-aaaaaa";
@@ -5459,12 +5460,14 @@ mod tests {
     /// `_lock` so its three vars are restored before the lock is released
     /// (struct fields drop in declaration order) — otherwise another
     /// thread could grab the lock and read `MULTIVERSE_STATE_DIR` mid-restore.
+    #[cfg(unix)]
     struct PmsetBinGuard {
         previous: Option<String>,
         _state: StateDirEnvOverride,
         _lock: std::sync::MutexGuard<'static, ()>,
     }
 
+    #[cfg(unix)]
     impl PmsetBinGuard {
         fn set(value: &std::path::Path) -> Self {
             let lock = crate::commands::worktrees::herdr_env::lock();
@@ -5479,6 +5482,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl Drop for PmsetBinGuard {
         fn drop(&mut self) {
             match &self.previous {
@@ -5492,6 +5496,7 @@ mod tests {
     /// `mv_engine::hostsleep::report`'s probe succeeds without shelling out
     /// to the real macOS-only binary (AGENTS.md: never exercise the real
     /// fleet, or anything it would reach, during tests).
+    #[cfg(unix)]
     fn write_fake_pmset(dir: &std::path::Path) -> std::path::PathBuf {
         std::fs::create_dir_all(dir).unwrap();
         let script = dir.join("fake-pmset.sh");
@@ -5502,6 +5507,8 @@ mod tests {
         script
     }
 
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn card_fd9159_hostsleep_report_runs_once_host_wide_against_the_hub_project() {
         let dir = tempfile::tempdir().unwrap();
@@ -5547,6 +5554,8 @@ mod tests {
         .is_none());
     }
 
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn card_fd9159_a_dry_run_never_persists_the_hostsleep_markers() {
         let dir = tempfile::tempdir().unwrap();
@@ -5605,7 +5614,7 @@ mod tests {
         std::fs::write(
             &config_path,
             format!(
-                "awaiting_lease_minutes = 1\n[projects.sandbox]\npath = \"{}\"\n",
+                "awaiting_lease_minutes = 1\n[projects.sandbox]\npath = {:?}\n",
                 project_root.display()
             ),
         )
@@ -6018,8 +6027,8 @@ mod tests {
         std::fs::write(
             &config_path,
             format!(
-                "[projects.sandbox]\npath = \"{}\"\n\n\
-                 [projects.multiverse]\npath = \"{}\"\n\n\
+                "[projects.sandbox]\npath = {:?}\n\n\
+                 [projects.multiverse]\npath = {:?}\n\n\
                  [accounts.alpha]\n\
                  kind = \"claude\"\n\
                  config_dir_var = \"CLAUDE_CONFIG_DIR\"\n\
@@ -6987,10 +6996,7 @@ mod tests {
         let config_path = project_root.join("config.toml");
         std::fs::write(
             &config_path,
-            format!(
-                "[projects.sandbox]\npath = \"{}\"\n",
-                project_root.display()
-            ),
+            format!("[projects.sandbox]\npath = {:?}\n", project_root.display()),
         )
         .unwrap();
         let config = load_sandbox(&config_path);
@@ -7012,8 +7018,8 @@ mod tests {
         std::fs::write(
             &config_path,
             format!(
-                "[projects.sandbox]\npath = \"{}\"\n\n\
-                 [projects.multiverse]\npath = \"{}\"\n\n\
+                "[projects.sandbox]\npath = {:?}\n\n\
+                 [projects.multiverse]\npath = {:?}\n\n\
                  [activity]\npairs = {{ sandbox = [\"multiverse\"] }}\n",
                 project_root.display(),
                 hub_root.display(),
@@ -7499,6 +7505,7 @@ mod tests {
         assert_quota_pass_holds_unreadable_file("quota-park.state");
     }
 
+    #[cfg(unix)]
     fn assert_bad_quota_park_keeps_hold_and_exits_one(shape: &str) {
         let _guard = StateDirEnvGuard::new();
         let bad_passdown = shape.starts_with("passdown-");
@@ -7675,31 +7682,43 @@ mod tests {
         }
     }
 
+    // Unix only: a link to a file needs a special right on Windows.
+    #[cfg(unix)]
     #[test]
     fn sweep_unreadable_passdown_keeps_hold_finishes_tick_and_exits_one() {
         assert_bad_quota_park_keeps_hold_and_exits_one("passdown-directory");
     }
 
+    // Unix only: a link to a file needs a special right on Windows.
+    #[cfg(unix)]
     #[test]
     fn sweep_unknown_passdown_keeps_bytes_finishes_tick_and_exits_one() {
         assert_bad_quota_park_keeps_hold_and_exits_one("passdown-unknown");
     }
 
+    // Unix only: a link to a file needs a special right on Windows.
+    #[cfg(unix)]
     #[test]
     fn sweep_empty_passdown_keeps_bytes_finishes_tick_and_exits_one() {
         assert_bad_quota_park_keeps_hold_and_exits_one("passdown-empty");
     }
 
+    // Unix only: a link to a file needs a special right on Windows.
+    #[cfg(unix)]
     #[test]
     fn sweep_damaged_quota_park_keeps_hold_finishes_tick_and_exits_one() {
         assert_bad_quota_park_keeps_hold_and_exits_one("damaged");
     }
 
+    // Unix only: a link to a file needs a special right on Windows.
+    #[cfg(unix)]
     #[test]
     fn sweep_empty_quota_park_keeps_hold_finishes_tick_and_exits_one() {
         assert_bad_quota_park_keeps_hold_and_exits_one("empty");
     }
 
+    // Unix only: a link to a file needs a special right on Windows.
+    #[cfg(unix)]
     #[test]
     fn sweep_pool_less_quota_park_keeps_hold_finishes_tick_and_exits_one() {
         assert_bad_quota_park_keeps_hold_and_exits_one("pool-less");
@@ -7711,11 +7730,15 @@ mod tests {
         assert_bad_quota_park_keeps_hold_and_exits_one("symlink");
     }
 
+    // Unix only: a link to a file needs a special right on Windows.
+    #[cfg(unix)]
     #[test]
     fn sweep_non_utf8_quota_park_keeps_hold_finishes_tick_and_exits_one() {
         assert_bad_quota_park_keeps_hold_and_exits_one("non-utf8");
     }
 
+    // Unix only: a link to a file needs a special right on Windows.
+    #[cfg(unix)]
     #[test]
     fn sweep_directory_quota_park_keeps_hold_finishes_tick_and_exits_one() {
         assert_bad_quota_park_keeps_hold_and_exits_one("directory");
@@ -8497,7 +8520,7 @@ vendor = "grok"
         std::fs::write(
             &config_path,
             format!(
-                "[projects.holder]\npath = \"{}\"\n\n[projects.asker]\npath = \"{}\"\n",
+                "[projects.holder]\npath = {:?}\n\n[projects.asker]\npath = {:?}\n",
                 holder_root.display(),
                 asker_root.display(),
             ),
@@ -8571,7 +8594,7 @@ vendor = "grok"
         std::fs::write(
             &config_path,
             format!(
-                "[projects.sandbox]\npath = \"{}\"\n\n\
+                "[projects.sandbox]\npath = {:?}\n\n\
                  [accounts.codex-cap]\n\
                  kind = \"codex\"\n\
                  config_dir_var = \"CODEX_HOME\"\n\
@@ -8688,6 +8711,7 @@ vendor = "grok"
 
     // --- critic 3c0098 finding 1: whole-lane host-sleep discount -----------
 
+    #[cfg(unix)]
     fn write_sandbox_config_with_capped_seat_and_hub(
         dir: &std::path::Path,
         project_root: &std::path::Path,
@@ -8718,6 +8742,7 @@ vendor = "grok"
     /// generated from a real `OffsetDateTime` rather than a fixed literal
     /// so the fake log always falls inside whatever window the test's own
     /// wall-clock `now` turns out to be.
+    #[cfg(unix)]
     fn pmset_timestamp(instant: time::OffsetDateTime) -> String {
         let instant = instant.to_offset(time::UtcOffset::UTC);
         format!(
@@ -8735,6 +8760,7 @@ vendor = "grok"
     /// [`write_fake_pmset`]'s always-empty script, this one lets a test
     /// exercise [`mv_engine::hostsleep::report`]'s real parsing path
     /// without shelling out to the real macOS-only binary.
+    #[cfg(unix)]
     fn write_fake_pmset_with_log(dir: &std::path::Path, log: &str) -> std::path::PathBuf {
         std::fs::create_dir_all(dir).unwrap();
         let script = dir.join("fake-pmset.sh");
@@ -8749,6 +8775,8 @@ vendor = "grok"
         script
     }
 
+    // Unix only: the stand-in program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn a_lane_asleep_through_most_of_its_window_is_never_capped_on_a_later_pass_critic_3c0098_finding_1(
     ) {
@@ -8939,12 +8967,14 @@ vendor = "grok"
     /// same crate-wide lock as [`PmsetBinGuard`] above, and the same
     /// [`StateDirEnvOverride`] folded in for the same reason (card
     /// `20261114-b-f1badb`).
+    #[cfg(unix)]
     struct CodexBinGuard {
         previous: Option<String>,
         _state: StateDirEnvOverride,
         _lock: std::sync::MutexGuard<'static, ()>,
     }
 
+    #[cfg(unix)]
     impl CodexBinGuard {
         fn set(value: &std::path::Path) -> Self {
             let lock = crate::commands::worktrees::herdr_env::lock();
@@ -8959,6 +8989,7 @@ vendor = "grok"
         }
     }
 
+    #[cfg(unix)]
     impl Drop for CodexBinGuard {
         fn drop(&mut self) {
             match &self.previous {
@@ -8973,6 +9004,7 @@ vendor = "grok"
     /// `mv_engine::limits::sweep_tick_codex_probe` execs (never through
     /// Herdr — AGENTS.md's "never exercise the real fleet during tests"
     /// covers Herdr/the real `codex` binary, both sidestepped here).
+    #[cfg(unix)]
     fn write_fake_codex(dir: &std::path::Path) -> std::path::PathBuf {
         std::fs::create_dir_all(dir).unwrap();
         let script = dir.join("fake-codex.sh");
@@ -8987,6 +9019,7 @@ vendor = "grok"
         script
     }
 
+    #[cfg(unix)]
     fn write_sandbox_config_with_chatgpt_seat(
         dir: &std::path::Path,
         project_root: &std::path::Path,

@@ -1,3 +1,6 @@
+// Unix only: its tests run the launch command in a shell.
+#![cfg(unix)]
+
 #[allow(dead_code)]
 mod support;
 

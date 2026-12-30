@@ -7,6 +7,9 @@
 //! Card `20261224-b-493def`: `lane_setup` leads its own process group, so the
 //! signal must be passed on to that group too.
 
+// Unix only: its fake programs are shell scripts.
+#![cfg(unix)]
+
 #[allow(dead_code)]
 mod support;
 

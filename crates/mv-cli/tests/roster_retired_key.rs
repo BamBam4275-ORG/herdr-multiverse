@@ -10,10 +10,13 @@ mod support;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Output;
 
 use mv_core::test_support::private_tempdir;
-use support::{assert_code, stderr, stdout, Sandbox};
+#[cfg(unix)]
+use support::stderr;
+use support::{assert_code, stdout, Sandbox};
 use tempfile::TempDir;
 
 const RETIRED: &str = "\"fixer\" is a retired role key";
@@ -87,6 +90,7 @@ impl Fixture {
         self.projects.path().join(name)
     }
 
+    #[cfg(unix)]
     fn dispatch(&self, name: &str, mode: &str) -> Output {
         self.sandbox.cli(&[
             "dispatch",
@@ -109,6 +113,7 @@ fn write_roster(project: &Path, role: &str) {
     .unwrap();
 }
 
+#[cfg(unix)]
 fn workspace_is_open(sandbox: &Sandbox, label: &str) -> bool {
     let workspaces = stdout(&sandbox.herdr(&["workspace", "list"]));
     let workspaces: serde_json::Value = serde_json::from_str(&workspaces).unwrap();
@@ -119,6 +124,7 @@ fn workspace_is_open(sandbox: &Sandbox, label: &str) -> bool {
         .any(|w| w["label"] == label)
 }
 
+#[cfg(unix)]
 fn assert_skipped_blocked(text: &str) {
     assert!(text.contains("skipped"), "{text}");
     assert!(text.contains("project \"alpha\" is blocked: "), "{text}");
@@ -150,6 +156,8 @@ fn check_reports_the_blocked_project_and_passes_once_it_is_migrated() {
     );
 }
 
+// Unix only: starts an agent, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn dispatch_refuses_the_blocked_project_and_starts_the_other() {
     let fixture = Fixture::new();
@@ -174,6 +182,8 @@ fn dispatch_refuses_the_blocked_project_and_starts_the_other() {
     );
 }
 
+// Unix only: starts an agent, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn council_refuses_the_blocked_project() {
     let fixture = Fixture::new();
@@ -233,6 +243,8 @@ fn doctor_reports_the_blocked_project_and_exits_nonzero() {
     );
 }
 
+// Unix only: starts an agent, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn start_warns_skips_blocked_and_starts_the_healthy_one() {
     let fixture = Fixture::new();
@@ -249,6 +261,8 @@ fn start_warns_skips_blocked_and_starts_the_healthy_one() {
     );
 }
 
+// Unix only: starts an agent, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn up_warns_skips_blocked_and_starts_the_healthy_one() {
     let fixture = Fixture::new();
@@ -267,6 +281,8 @@ fn up_warns_skips_blocked_and_starts_the_healthy_one() {
 
 /// Revert check: without `start_one_by_path`'s refusal, `new alpha` opens
 /// alpha's workspace and exits 0.
+// Unix only: starts an agent, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn new_refuses_the_blocked_project_before_any_herdr_call() {
     let fixture = Fixture::new();
@@ -305,6 +321,8 @@ fn new_refuses_the_blocked_project_before_any_herdr_call() {
 
 /// Revert check: without `start_on_seat`'s refusal, the first tick opens
 /// alpha's workspace and records `resumed_on` in its park.
+// Unix only: starts an agent, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn quota_resume_keeps_the_blocked_project_parked_until_it_is_migrated() {
     const PARK: &str = "pool=codex:nexus\nseat=nexus-seat\nresets_at=2026-01-02T00:00:00Z\nparked_at=2026-01-01T00:00:00Z\n";

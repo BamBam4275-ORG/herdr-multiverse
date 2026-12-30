@@ -3,6 +3,9 @@
 //! and retain borrowed fleet slots once running. All CLI calls use the
 //! existing isolated sandbox and repository fake Herdr.
 
+// Unix only: its fake programs are scripts that run by their first line.
+#![cfg(unix)]
+
 #[allow(dead_code)]
 mod support;
 

@@ -10,7 +10,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
-use support::{assert_code, stderr, stdout, Sandbox};
+#[cfg(unix)]
+use support::stderr;
+use support::{assert_code, stdout, Sandbox};
 
 fn snapshot_excluding_pane_watch(sandbox: &Sandbox) -> BTreeMap<PathBuf, Vec<u8>> {
     // `multiverse workers` writes stalled-pane hashes to
@@ -84,6 +86,8 @@ fn status_count(sandbox: &Sandbox) -> u64 {
     status["fleet"]["workers"].as_u64().unwrap()
 }
 
+// Unix only: starts an agent, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn workers_status_and_dispatch_agree_on_foreign_done_unrecorded_lanes() {
     for cap in [1, 2] {

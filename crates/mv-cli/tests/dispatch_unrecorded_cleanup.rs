@@ -12,6 +12,9 @@
 //! half-successful `Worktrees::create`), and a read-only routing log that
 //! fails `record_dispatch` itself, after the brief exists.
 
+// Unix only: its fake programs are shell scripts.
+#![cfg(unix)]
+
 #[allow(dead_code)]
 mod support;
 

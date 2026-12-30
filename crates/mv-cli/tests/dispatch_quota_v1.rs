@@ -5,6 +5,9 @@
 //!
 //! Run with `cargo test -p mv-cli --test dispatch_quota_v1 --locked`.
 
+// Unix only: its fake programs are shell scripts.
+#![cfg(unix)]
+
 #[allow(dead_code)]
 mod support;
 

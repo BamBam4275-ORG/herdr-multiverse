@@ -12,6 +12,9 @@
 //!
 //! Run with `cargo test -p mv-cli --test nexus_seat_pin --locked`.
 
+// Unix only: its tests start agents, which is not supported on Windows yet.
+#![cfg(unix)]
+
 #[allow(dead_code)]
 mod support;
 

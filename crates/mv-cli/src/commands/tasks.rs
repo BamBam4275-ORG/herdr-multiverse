@@ -918,6 +918,20 @@ fn run_with(args: &ArgMatches, agents: &mut impl AgentPanes) -> Result<(), Failu
     }
     let close_stranded = args.get_flag("close-stranded");
     let reclaimable = args.get_flag("reclaimable");
+    // Whether a process still uses a lane cannot be told on Windows, so nothing
+    // is closed there. Said before the listing records anything.
+    if cfg!(windows) && args.get_flag("yes") && !read_only_mode(args) {
+        for (mode, given) in [
+            ("--close-stranded", close_stranded),
+            ("--reclaimable", reclaimable),
+        ] {
+            if given {
+                return Err(Failure::Operation(format!(
+                    "tasks {mode} --yes is not supported on Windows yet"
+                )));
+            }
+        }
+    }
 
     let named: Vec<String> = args
         .get_many::<String>("projects")
@@ -1795,6 +1809,15 @@ fn list(
     Ok(())
 }
 
+/// What to do about a dry run's list: `hint`, except where `--yes` is refused.
+fn yes_hint(hint: &str) -> &str {
+    if cfg!(windows) {
+        "--yes is not supported on Windows yet."
+    } else {
+        hint
+    }
+}
+
 /// `--close-stranded`'s own write leg, run after the listing above —
 /// mirrors `cmd_tasks`'s own order: a task with a live agent is named as
 /// refused before anything closes (it is `RUNNING` or `STALLED`, not
@@ -1862,7 +1885,10 @@ fn close_stranded_and_report(
         );
     }
     if !apply && !closures.iter().all(unreadable) {
-        println!("  dry run: nothing was written. Add --yes to record these outcomes.");
+        println!(
+            "  dry run: nothing was written. {}",
+            yes_hint("Add --yes to record these outcomes.")
+        );
     }
 }
 
@@ -1955,10 +1981,11 @@ fn reclaimable_and_report(
         None
     };
     let ancestors = if !candidates.is_empty() || !stale.is_empty() || !failed_starts.is_empty() {
-        mv_engine::dockerreport::own_ancestor_pids()
+        super::worktrees::own_ancestors().ok()
     } else {
-        Vec::new()
+        None
     };
+    let ancestors = ancestors.as_deref();
     for candidate in &candidates {
         let shell_check =
             if reclaim_pane_is_safe(candidate, if apply { confirmed.as_deref() } else { live }) {
@@ -2005,13 +2032,16 @@ fn reclaimable_and_report(
             );
         }
         if verb == "closed" || !apply {
-            for note in reap_lane_notes(root, &lane_tasks, &candidate.task_id, &ancestors) {
+            for note in reap_lane_notes(root, &lane_tasks, &candidate.task_id, ancestors) {
                 println!("{note}", note = sanitize_field(&note));
             }
         }
     }
     if closable > 0 && !apply {
-        println!("  dry run: nothing was closed. Add --yes to close these panes.");
+        println!(
+            "  dry run: nothing was closed. {}",
+            yes_hint("Add --yes to close these panes.")
+        );
     }
 
     if !stale.is_empty() {
@@ -2034,7 +2064,7 @@ fn reclaimable_and_report(
             // Card `20261122-b-78bcf9`: a pane already gone is the same dead
             // lane a close just made — leftovers are listed so the operator
             // can end them by hand.
-            for note in reap_lane_notes(root, &lane_tasks, &candidate.task_id, &ancestors) {
+            for note in reap_lane_notes(root, &lane_tasks, &candidate.task_id, ancestors) {
                 println!("  {note}", note = sanitize_field(&note));
             }
         }
@@ -2047,7 +2077,7 @@ fn reclaimable_and_report(
         root,
         &failed_starts,
         &lane_tasks,
-        &ancestors,
+        ancestors,
         agents,
         config,
         apply,
@@ -2155,7 +2185,7 @@ fn failed_starts_and_report(
     root: &Path,
     failed_starts: &[mv_state::tasks::FailedStartPane],
     lane_tasks: &[SweepTask],
-    ancestors: &[u32],
+    ancestors: Option<&[u32]>,
     agents: &mut impl AgentPanes,
     config: Option<&mv_config::load::Config>,
     apply: bool,
@@ -2219,7 +2249,10 @@ fn failed_starts_and_report(
         }
     }
     if closable > 0 && !apply {
-        println!("  dry run: nothing was closed. Add --yes to close these panes.");
+        println!(
+            "  dry run: nothing was closed. {}",
+            yes_hint("Add --yes to close these panes.")
+        );
     }
 }
 
@@ -2288,7 +2321,7 @@ fn reap_lane_notes(
     root: &Path,
     tasks: &[mv_state::tasks::SweepTask],
     task_id: &str,
-    ancestors: &[u32],
+    ancestors: Option<&[u32]>,
 ) -> Vec<String> {
     let Some(task) = tasks.iter().find(|task| task.task_id == task_id) else {
         return Vec::new();
@@ -2299,7 +2332,8 @@ fn reap_lane_notes(
     if !lane_path.is_dir() {
         return Vec::new();
     }
-    let Some(snapshot) = lane_process_table() else {
+    // Without this process's own ancestors nothing tells what is protected.
+    let (Some(ancestors), Some(snapshot)) = (ancestors, lane_process_table()) else {
         return vec!["      warning: process-cwd probe unknown".to_string()];
     };
     super::worktrees::reap_lane_notes(&lane_path, Some(&snapshot), true, ancestors)
@@ -3013,6 +3047,7 @@ mod tests {
     use super::*;
     use crate::args::command;
     use crate::commands::worktrees::herdr_env::HerdrEnvGuard;
+    #[cfg(unix)]
     use crate::commands::worktrees::lane_child::LaneChild;
     use mv_state::tasks::LiveAgent;
 
@@ -3282,6 +3317,25 @@ mod tests {
         m.subcommand_matches("tasks").unwrap().clone()
     }
 
+    /// Fails if Windows, where no process can be seen to use a lane, closes
+    /// something or gets as far as the config.
+    #[cfg(windows)]
+    #[test]
+    fn windows_refuses_to_close_anything() {
+        for mode in ["--close-stranded", "--reclaimable"] {
+            let error = run_with(
+                &matches(&["tasks", mode, "--yes"]),
+                &mut FakeAgents::new(&[]),
+            )
+            .unwrap_err();
+            assert_eq!(error.code(), 1);
+            assert_eq!(
+                error.to_string(),
+                format!("tasks {mode} --yes is not supported on Windows yet")
+            );
+        }
+    }
+
     fn listing_rows(
         root: &Path,
         args: &ArgMatches,
@@ -3412,6 +3466,7 @@ mod tests {
             self
         }
 
+        #[cfg(unix)]
         fn with_cwd(mut self, pane_id: &str, cwd: impl Into<std::path::PathBuf>) -> Self {
             self.cwds.insert(pane_id.to_string(), cwd.into());
             self
@@ -4826,6 +4881,8 @@ mod tests {
 
     /// `--reclaimable` without `--yes` previews the pane close and lists
     /// leftovers; it never closes the pane and never signals the leftover.
+    // Unix only: it starts a process in a lane and looks at it.
+    #[cfg(unix)]
     #[test]
     fn reclaimable_without_yes_previews_and_signals_nothing() {
         let root = temp_dir("reclaimable-leftover-dry");
@@ -4875,6 +4932,8 @@ mod tests {
     /// After a successful close, leftovers stay running. `--reclaimable
     /// --yes` closes the pane and lists the leftover; the operator ends
     /// it by hand.
+    // Unix only: it starts a process in a lane and looks at it.
+    #[cfg(unix)]
     #[test]
     fn reclaimable_yes_closes_the_pane_and_leaves_the_lane_process() {
         let root = temp_dir("reclaimable-leftover-yes");
@@ -4918,11 +4977,13 @@ mod tests {
     /// Makes `child`, `sleep` with its cwd in `lane`, the one process
     /// `reap_lane_notes` sees on this test's thread (card
     /// `20261123-b-c2b3f1`) — the real host-wide probe never runs here.
+    #[cfg(unix)]
     fn inject_lane_process(lane: &Path, child: &LaneChild) {
         let row = child.row(lane, "sleep");
         super::LANE_PROCESS_TABLE.with(|table| *table.borrow_mut() = vec![row]);
     }
 
+    #[cfg(unix)]
     fn recorded_done_lane(root: &Path, task_id: &str) -> PathBuf {
         mv_state::log::ProjectLog::new(root)
             .append(&format!(
@@ -4946,6 +5007,8 @@ mod tests {
     /// `--reclaimable --yes` closes the pane and leaves the leftover
     /// running — the `tail -f` a Claude lane leaves behind used to outlive
     /// the close and block `--merge`; the operator ends it by hand.
+    // Unix only: it starts a process in a lane and looks at it.
+    #[cfg(unix)]
     #[test]
     fn reclaimable_yes_closes_the_pane_and_leaves_the_lane_leftover() {
         let root = temp_dir("reclaimable-yes-leftover");
@@ -4968,6 +5031,8 @@ mod tests {
     }
 
     /// Without `--yes` nothing closes and the leftover is only ever listed.
+    // Unix only: it starts a process in a lane and looks at it.
+    #[cfg(unix)]
     #[test]
     fn reclaimable_without_yes_never_signals_a_leftover() {
         let root = temp_dir("reclaimable-no-yes-leftover");
@@ -4987,6 +5052,8 @@ mod tests {
 
     /// A recorded lane whose pane is already gone lands in "stale
     /// bookkeeping"; leftovers there are listed and never signalled.
+    // Unix only: it starts a process in a lane and looks at it.
+    #[cfg(unix)]
     #[test]
     fn reclaimable_lists_a_stale_lane_leftover_and_signals_nothing() {
         let root = temp_dir("reclaimable-stale-leftover");
@@ -5010,6 +5077,8 @@ mod tests {
     /// (macOS's `comm=`); their full command lines say a `docker --context`
     /// ControlMaster, a `-W` proxy, and an interactive session. None is
     /// signalled, and nothing asks a master to `-O exit`.
+    // Unix only: it starts a process in a lane and looks at it.
+    #[cfg(unix)]
     #[test]
     fn reclaimable_lists_ssh_mux_and_w_proxy_and_never_signals() {
         use crate::commands::worktrees::LEFTOVER_ARGS;
@@ -5088,11 +5157,11 @@ mod tests {
             &config_path,
             &minimal_config(&format!(
                 "[projects.zeta]\n\
-                 path = \"{}\"\n\n\
+                 path = {:?}\n\n\
                  [projects.zeta.chains]\n\
                  scout = [\"seat\"]\n\n\
                  [projects.alpha]\n\
-                 path = \"{}\"\n\n\
+                 path = {:?}\n\n\
                  [projects.alpha.chains]\n\
                  scout = [\"seat\"]\n\n",
                 zeta.display(),
@@ -5132,11 +5201,11 @@ mod tests {
             &config_path,
             &minimal_config(&format!(
                 "[projects.alpha]\n\
-                 path = \"{}\"\n\n\
+                 path = {:?}\n\n\
                  [projects.alpha.chains]\n\
                  scout = [\"seat\"]\n\n\
                  [projects.beta]\n\
-                 path = \"{}\"\n\n\
+                 path = {:?}\n\n\
                  [projects.beta.chains]\n\
                  scout = [\"seat\"]\n\n",
                 alpha.display(),
@@ -5172,11 +5241,11 @@ mod tests {
             &config_path,
             &minimal_config(&format!(
                 "[projects.alpha]\n\
-                 path = \"{}\"\n\n\
+                 path = {:?}\n\n\
                  [projects.alpha.chains]\n\
                  scout = [\"seat\"]\n\n\
                  [projects.beta]\n\
-                 path = \"{}\"\n\n\
+                 path = {:?}\n\n\
                  [projects.beta.chains]\n\
                  scout = [\"seat\"]\n\n",
                 alpha.display(),
@@ -5599,7 +5668,7 @@ mod tests {
         let (mut rows, _) = build_rows(&root, &args, Some(&live), &events, &order, None);
         let toml = format!(
             "[accounts.seat]\nkind = \"antigravity\"\nshort = \"ag\"\nconfig_dir_var = \"ANTIGRAVITY_HOME\"\nconfig_dir = \"/tmp\"\npool = \"antigravity\"\n\
-             [projects.x]\npath = \"{}\"\n",
+             [projects.x]\npath = {:?}\n",
             root.display()
         );
         let config = mv_config::load::load_config_str(&toml, &root.join("config.toml")).unwrap();
@@ -6434,7 +6503,7 @@ mod tests {
         std::fs::create_dir_all(&project_a).unwrap();
         std::fs::create_dir_all(&project_b).unwrap();
         let toml = format!(
-            "[projects.a]\npath = \"{}\"\n[projects.b]\npath = \"{}\"\n",
+            "[projects.a]\npath = {:?}\n[projects.b]\npath = {:?}\n",
             project_a.display(),
             project_b.display(),
         );
@@ -6591,6 +6660,8 @@ mod tests {
     /// fails `tasks` and `tasks --reconcile` with exit 1 naming the file,
     /// before any Herdr probe or write — never the empty listing a project
     /// with no history would print.
+    // Unix only: a link to a file needs a special right on Windows.
+    #[cfg(unix)]
     #[test]
     fn unreadable_routing_history_fails_tasks_and_reconcile_naming_the_file() {
         use std::os::unix::fs::PermissionsExt;
@@ -6676,6 +6747,8 @@ mod tests {
         assert_eq!(agents.probes, 1);
     }
 
+    // Unix only: Windows closes no pane.
+    #[cfg(unix)]
     #[test]
     fn close_stranded_confirms_a_recorded_pane_idle_with_a_fresh_probe_before_closing() {
         // Card `20261106-b-6b25fd`: the doc comment on `ObservedAgents`
@@ -6821,7 +6894,7 @@ mod tests {
                 .unwrap();
             let toml = format!(
                 "[accounts.claude-a]\nkind = \"claude\"\nshort = \"cl\"\nconfig_dir_var = \"CLAUDE_CONFIG_DIR\"\nconfig_dir = \"/tmp\"\npool = \"claude:a\"\n\
-                 [projects.x]\npath = \"{}\"\n",
+                 [projects.x]\npath = {:?}\n",
                 root.display()
             );
             let config =

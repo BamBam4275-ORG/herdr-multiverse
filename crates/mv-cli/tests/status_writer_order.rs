@@ -4,6 +4,9 @@
 //! Every test runs inside `support::Sandbox` with an isolated fake Herdr
 //! (`HERDR_BIN_PATH`) and temporary HOME/config/state directories.
 
+// Unix only: its fake programs are shell scripts.
+#![cfg(unix)]
+
 #[allow(dead_code)]
 mod support;
 

@@ -4,6 +4,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+#[cfg(unix)]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
@@ -236,6 +237,25 @@ impl Drop for SlowWorkspaceCreateStart {
     }
 }
 
+#[cfg(unix)]
+fn fresh_root() -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let root = std::env::temp_dir().join(format!(
+        "mv-cli-integration-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir(&root).expect("create a fresh sandbox, never reuse one");
+    root.canonicalize().unwrap()
+}
+
+/// Private, and without the `\\?\` that `canonicalize` adds: `git` does not
+/// take it everywhere. [`Sandbox`] deletes it.
+#[cfg(windows)]
+fn fresh_root() -> PathBuf {
+    mv_core::test_support::private_tempdir().keep()
+}
+
 pub struct Sandbox {
     pub root: PathBuf,
     pub project: PathBuf,
@@ -244,14 +264,7 @@ pub struct Sandbox {
 
 impl Sandbox {
     pub fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let root = std::env::temp_dir().join(format!(
-            "mv-cli-integration-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&root).expect("create a fresh sandbox, never reuse one");
-        let root = root.canonicalize().unwrap();
+        let root = fresh_root();
         let sandbox = Self {
             project: root.join("project with spaces"),
             recipient: root.join("recipient"),
@@ -267,6 +280,9 @@ impl Sandbox {
             "recipient",
         ] {
             fs::create_dir(sandbox.root.join(directory)).unwrap();
+            // Each folder private by itself, like one that the program made.
+            #[cfg(windows)]
+            mv_core::private::restrict_dir(&sandbox.root.join(directory)).unwrap();
         }
         // Card 20261206-b-a039fb: disable Git auto-maintenance and auto-gc in
         // the sandbox global config so fixture commits (and later Git writes)
@@ -388,6 +404,20 @@ recipient = ["sandbox"]
             // probe, which timed out under full-suite load and kept lanes
             // `prune` was expected to remove. No test here holds a lane.
             .env(mv_state::worktrees::CWD_PROBE_OVERRIDE_ENV, "none");
+        // What a program needs to start at all, and the sandbox under the
+        // names that Windows has for a home and a temporary folder.
+        #[cfg(windows)]
+        {
+            for name in ["SYSTEMROOT", "COMSPEC", "PATHEXT"] {
+                if let Some(value) = std::env::var_os(name) {
+                    command.env(name, value);
+                }
+            }
+            command
+                .env("USERPROFILE", self.root.join("home"))
+                .env("TEMP", self.root.join("tmp"))
+                .env("TMP", self.root.join("tmp"));
+        }
         command
     }
 
@@ -629,6 +659,8 @@ pub fn stderr(output: &Output) -> String {
 /// returns, so the pid is gone the moment `drop` does: one check, no
 /// deadline. A drop that skipped the kill leaves `sleep 60` running, and one
 /// that skipped the reap leaves a zombie `ps` still lists — both fail here.
+// Unix only: `sleep` and `ps`.
+#[cfg(unix)]
 #[test]
 fn kill_on_drop_kills_a_still_running_child() {
     let child = Command::new("sleep")

@@ -5,6 +5,9 @@
 //!
 //! Run with `cargo test -p mv-cli --test dispatch_quota_park --locked`.
 
+// Unix only: its tests start agents, which is not supported on Windows yet.
+#![cfg(unix)]
+
 #[allow(dead_code)]
 mod support;
 

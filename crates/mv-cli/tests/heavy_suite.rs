@@ -7,6 +7,10 @@
 //! when the Cargo target tree fails the production broker checks, and
 //! `MV_REQUIRE_HEAVY_SUITE_INTEGRATION=1` fails instead of skipping. See
 //! `docs/configuration.md`, "Running the heavy_suite integration tests".
+
+// Unix only: its fake programs are shell scripts.
+#![cfg(unix)]
+
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};

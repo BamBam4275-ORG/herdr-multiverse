@@ -2638,6 +2638,8 @@ mod tests {
         (lanes, super::super::board_data::lane_git_probe_count())
     }
 
+    // Unix only: it runs a Unix command.
+    #[cfg(unix)]
     #[test]
     fn counts_only_ignores_done_lane_state_but_not_untracked_work() {
         let _herdr =
@@ -2675,6 +2677,8 @@ mod tests {
     /// hangs needs its Nexus, as on the board, for the one probe it always
     /// cost; once its directory is gone it counts running again. Revert:
     /// count a lane without a porcelain answer as clean in `task_lane`.
+    // Unix only: the stand-in for git is a shell script.
+    #[cfg(unix)]
     #[test]
     fn counts_only_flags_a_done_lane_git_cannot_read() {
         use mv_state::worktrees::test_support;
@@ -4023,7 +4027,7 @@ config_dir_var = "CODEX_HOME"
 config_dir = "<<PLACEHOLDER: x>>"
 
 [projects.alpha]
-path = "{project}"
+path = {project:?}
 "#,
             project = project.display(),
         );
@@ -4115,6 +4119,8 @@ path = "{project}"
         assert_eq!(github.behind, Some(3));
     }
 
+    // Unix only: it runs a Unix command.
+    #[cfg(unix)]
     #[test]
     fn status_uses_one_checked_snapshot_after_a_routing_log_swap() {
         for replacement in ["symlink", "fifo"] {
@@ -4225,13 +4231,13 @@ config_dir_var = "CODEX_HOME"
 config_dir = "<<PLACEHOLDER: x>>"
 
 [projects.broken]
-path = "{broken}"
+path = {broken:?}
 seat = "seat-one"
 queue = "own"
 max_lanes = 2
 
 [projects.healthy]
-path = "{healthy}"
+path = {healthy:?}
 seat = "seat-one"
 queue = "own"
 max_lanes = 2

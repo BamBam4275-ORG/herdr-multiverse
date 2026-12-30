@@ -7,6 +7,9 @@
 //! dispatches stamped "now", so they hold their seat through the startup
 //! grace whether or not Herdr lists them.
 
+// Unix only: its fake programs are shell scripts.
+#![cfg(unix)]
+
 #[allow(dead_code)]
 mod support;
 

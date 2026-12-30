@@ -27,11 +27,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
+#[cfg(unix)]
 use serde_json::Value;
 use support::{assert_code, stdout, Sandbox};
+#[cfg(unix)]
 use time::{Duration, OffsetDateTime};
 
 const NEXUS_POOL: &str = "claude:nexus";
+#[cfg(unix)]
 const BACKUP_POOL: &str = "claude:backup";
 
 fn config_path(sandbox: &Sandbox) -> PathBuf {
@@ -81,10 +84,12 @@ fn write_pending_passdown(project: &Path) {
     fs::write(project.join(".multiverse/passdown.state"), "wrapped\n").unwrap();
 }
 
+#[cfg(unix)]
 fn clock(instant: OffsetDateTime) -> String {
     mv_core::time::format_seconds_utc(instant)
 }
 
+#[cfg(unix)]
 fn write_closed_quota_park(project: &Path, resets_at: OffsetDateTime) {
     fs::create_dir_all(project.join(".multiverse")).unwrap();
     fs::write(
@@ -101,10 +106,12 @@ fn write_closed_quota_park(project: &Path, resets_at: OffsetDateTime) {
     fs::write(project.join(".multiverse/quota-park.state"), record).unwrap();
 }
 
+#[cfg(unix)]
 fn calls_path(sandbox: &Sandbox) -> PathBuf {
     sandbox.root.join("fake-herdr-calls.jsonl")
 }
 
+#[cfg(unix)]
 fn cli_logged(sandbox: &Sandbox, args: &[&str]) -> Output {
     let _ = fs::remove_file(calls_path(sandbox));
     sandbox
@@ -126,6 +133,7 @@ fn cli_wide(sandbox: &Sandbox, args: &[&str]) -> Output {
         .expect("run built multiverse binary")
 }
 
+#[cfg(unix)]
 fn logged_calls(sandbox: &Sandbox) -> Vec<Vec<String>> {
     let Ok(log) = fs::read_to_string(calls_path(sandbox)) else {
         return Vec::new();
@@ -135,6 +143,7 @@ fn logged_calls(sandbox: &Sandbox) -> Vec<Vec<String>> {
         .collect()
 }
 
+#[cfg(unix)]
 fn launch_scripts(sandbox: &Sandbox) -> Vec<String> {
     logged_calls(sandbox)
         .into_iter()
@@ -143,6 +152,7 @@ fn launch_scripts(sandbox: &Sandbox) -> Vec<String> {
         .collect()
 }
 
+#[cfg(unix)]
 fn workspace_open(sandbox: &Sandbox, label: &str) -> bool {
     let Ok(bytes) = fs::read(sandbox.root.join("fake-herdr.json")) else {
         return false;
@@ -155,6 +165,7 @@ fn workspace_open(sandbox: &Sandbox, label: &str) -> bool {
         .any(|workspace| workspace["label"].as_str() == Some(label))
 }
 
+#[cfg(unix)]
 fn init_git_project(sandbox: &Sandbox, name: &str) -> PathBuf {
     let dir = sandbox.root.join(name);
     fs::create_dir_all(&dir).unwrap();
@@ -251,6 +262,8 @@ fn bare_up_dry_run_skips_dormant_project_and_explicit_up_dry_run_includes_it() {
 // `autostart = false` project and does not wait on its pending PASSDOWN.
 // ---------------------------------------------------------------------
 
+// Unix only: starts an agent, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn bare_up_real_run_makes_no_herdr_start_call_for_dormant_project() {
     let sandbox = Sandbox::new();
@@ -324,6 +337,8 @@ fn bare_up_real_run_makes_no_herdr_start_call_for_dormant_project() {
 // and a live explicitly started dormant Nexus keeps normal handling.
 // ---------------------------------------------------------------------
 
+// Unix only: starts an agent, which is not supported on Windows yet.
+#[cfg(unix)]
 #[test]
 fn sweep_tick_never_launches_or_quota_resumes_dormant_projects_while_autostart_sibling_resumes() {
     let sandbox = Sandbox::new();

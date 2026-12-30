@@ -7,6 +7,9 @@
 //! isolated sandbox: temporary HOME, config, state, and project checkouts.
 //! Never the real fleet.
 
+// Unix only: its tests start agents and set file modes.
+#![cfg(unix)]
+
 #[allow(dead_code)]
 mod support;
 
