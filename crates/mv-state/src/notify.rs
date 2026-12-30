@@ -16,9 +16,9 @@
 //! queued record straight through the transport without re-running
 //! [`decide_and_record`] on it, since that credit was already spent when
 //! it first queued. Two bounds do apply to a replay (card
-//! `20261225-b-ec4911`): records older than [`DIGEST_AFTER`] collapse into
-//! one summary push, and every delivery counts against
-//! [`FLEET_HOURLY_CAP`].
+//! `20261225-b-ec4911`): records older than [`EXPIRE_AFTER`] are never
+//! pushed but recorded and mailed to the hub once (`expire_old`), and every
+//! delivery counts against [`FLEET_HOURLY_CAP`].
 //! This module does not own the `curl -K -` push itself or `sweep`'s
 //! five-plus-three alert conditions (`.multiverse/input/
 //! audit-mail-backlog-board-disk.md`'s P0 finding — those need `board`/
@@ -39,7 +39,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
-use crate::activity::support;
+use crate::activity::{self, support};
 use mv_core::redact::redact_text;
 
 /// `notify.py`'s `TITLE_MAX_CHARS` — ntfy's own title limit.
@@ -115,19 +115,27 @@ pub const OUTBOX_MAX_LINES: usize = 200;
 /// forever (`a4ca6fa`, `cca0c1e`).
 pub const STALE_CLAIM_AFTER: Duration = Duration::from_secs(10 * 60);
 
-/// A replayed record queued longer ago than this is not sent individually:
-/// [`flush`] collapses all of them into one summary push.
-pub const DIGEST_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+/// A queued record older than this is never pushed: [`flush_bounded`] takes
+/// it out of the queue and tells the hub instead.
+pub const EXPIRE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Where [`flush`] keeps the records a delivered summary stood for, beside
-/// the outbox and in the same line format. Append-only and never trimmed.
+/// Where [`flush_bounded`] keeps expired records in full, beside the outbox
+/// and in the same line format. Append-only and never trimmed.
 pub const DIGEST_LOG_FILENAME: &str = "notify-digested.jsonl";
 
-/// Where [`record_sent`] keeps the proof of each push the server accepted.
+/// Where [`record_sent`] keeps the proof of each push the server accepted, and
+/// [`flush_bounded`] one line per record that expired unsent.
 pub const SEND_LOG_FILENAME: &str = "notify-sent.jsonl";
 
-/// [`SEND_LOG_FILENAME`] keeps this many lines, dropping the oldest first.
+/// [`SEND_LOG_FILENAME`] keeps this many lines, dropping the oldest first. A
+/// larger batch of expired records is kept whole until the next line is added.
 pub const SEND_LOG_MAX_LINES: usize = 200;
+
+/// Most sending projects the hub's mail about expired records names.
+const EXPIRED_PROJECTS_NAMED: usize = 10;
+
+/// Longest project name in that mail, in characters.
+const EXPIRED_PROJECT_CHARS: usize = 64;
 
 const HOURLY_WINDOW: Duration = Duration::from_secs(60 * 60);
 
@@ -205,7 +213,9 @@ pub enum Priority {
 /// come from `send` itself (the rate-limiter decision, not the push); `Stale`
 /// is `flush`'s own — an episode-backed record whose episode has since
 /// closed, dropped rather than delivered as if current (`notify.py`'s own
-/// `"stale"` outcome, `notify.py:1089-1094`). `flush` also returns `Queued`
+/// `"stale"` outcome, `notify.py:1089-1094`). `Expired` is also `flush`'s own:
+/// older than [`EXPIRE_AFTER`], recorded and mailed to the hub instead of
+/// pushed. `flush` also returns `Queued`
 /// without calling `send` when an episode-backed record's table is
 /// unreadable (`notify.py:1108-1122`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,6 +224,7 @@ pub enum Outcome {
     Suppressed,
     Queued,
     Stale,
+    Expired,
 }
 
 /// `suppressed_count`/`suppressed_since` as a pair: Python's own
@@ -494,7 +505,7 @@ pub struct QueuedNotification {
     pub dedup_key: Option<String>,
     /// When this record was queued (`notify.py`'s own `queued_at`). A
     /// replay reads it to tell an old record from a fresh one
-    /// ([`DIGEST_AFTER`]); one it cannot parse counts as old.
+    /// ([`EXPIRE_AFTER`]); one it cannot parse counts as fresh.
     pub queued_at: String,
     /// The episode this notification belongs to, e.g. `"down"` /
     /// `"recovered"` — used only by [`collapse_down_recovered_pairs`].
@@ -1718,89 +1729,98 @@ pub fn record_sent(
         "time": time,
         "title": redact_text(&record.title),
     }));
-    let _guard = acquire_rate_lock(state_dir)?;
-    let path = state_dir.join(SEND_LOG_FILENAME);
-    let kept = match fs::read(&path) {
-        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e.into()),
+    append_send_log(state_dir, &[line])
+}
+
+/// The lines [`SEND_LOG_FILENAME`] holds now, oldest first.
+fn read_send_log(state_dir: &Path) -> io::Result<Vec<String>> {
+    let bytes = match fs::read(state_dir.join(SEND_LOG_FILENAME)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
     };
-    let mut lines: Vec<&str> = kept
+    Ok(String::from_utf8_lossy(&bytes)
         .lines()
         .filter(|line| !line.trim().is_empty())
-        .collect();
-    lines.push(&line);
-    let start = lines.len().saturating_sub(SEND_LOG_MAX_LINES);
-    let mut text = lines[start..].join("\n");
+        .map(str::to_string)
+        .collect())
+}
+
+/// Add `added` to [`SEND_LOG_FILENAME`] in one rewrite. All of `added` is
+/// kept, even past [`SEND_LOG_MAX_LINES`].
+fn append_send_log(state_dir: &Path, added: &[String]) -> Result<(), NotifyError> {
+    let _guard = acquire_rate_lock(state_dir)?;
+    let mut lines = read_send_log(state_dir)?;
+    lines.extend_from_slice(added);
+    let keep = SEND_LOG_MAX_LINES.max(added.len());
+    let mut text = lines[lines.len().saturating_sub(keep)..].join("\n");
     text.push('\n');
-    support::atomic_write(&path, text.as_bytes(), 0o600)?;
+    support::atomic_write(&state_dir.join(SEND_LOG_FILENAME), text.as_bytes(), 0o600)?;
     Ok(())
 }
 
-/// Whether a replayed record is too old to send individually. An unparseable
-/// `queued_at` counts as old.
-fn is_digest_old(record: &QueuedNotification, now: OffsetDateTime) -> bool {
-    support::parse_flexible(&record.queued_at).is_none_or(|queued| now - queued > DIGEST_AFTER)
+/// Whether a queued record is too old to push. A time in the future, or one
+/// that cannot be read, says nothing about age and counts as young.
+fn is_expired(record: &QueuedNotification, now: OffsetDateTime) -> bool {
+    support::parse_flexible(&record.queued_at).is_some_and(|queued| now - queued > EXPIRE_AFTER)
 }
 
-/// Rank and name of an ntfy priority string, for the highest one a digest saw.
-fn priority_rank(priority: &str) -> (u8, &'static str) {
-    match priority {
-        "urgent" | "max" => (3, "urgent"),
-        "high" => (2, "high"),
-        "low" | "min" => (0, "low"),
-        _ => (1, "default"),
-    }
+/// A queued record has no id of its own, so an expired one gets the hash of
+/// its (redacted) outbox line, the same on every retry.
+fn expired_id(record: &QueuedNotification) -> String {
+    let value = serde_json::to_value(record).expect("QueuedNotification always serializes");
+    crate::nudge_memory::fingerprint(&to_py_json_line(&value))[..16].to_string()
+}
+
+/// The hub's one mail about `old`: how many, from when to when, and which
+/// projects sent them. Never a title or a message.
+fn expired_mail(old: &[QueuedNotification]) -> String {
+    let times = || {
+        old.iter()
+            .filter_map(|record| support::parse_flexible(&record.queued_at))
+    };
+    let span = match (times().min(), times().max()) {
+        (Some(first), Some(last)) => format!(
+            "Oldest: {}. Newest: {}. ",
+            support::format_seconds_utc(first),
+            support::format_seconds_utc(last)
+        ),
+        _ => String::new(),
+    };
+    let projects: std::collections::BTreeSet<String> = old
+        .iter()
+        .map(|record| {
+            record
+                .project
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .take(EXPIRED_PROJECT_CHARS)
+                .collect()
+        })
+        .collect();
+    let named: Vec<&str> = projects
+        .iter()
+        .take(EXPIRED_PROJECTS_NAMED)
+        .map(String::as_str)
+        .collect();
+    let more = match projects.len() - named.len() {
+        0 => String::new(),
+        count => format!(" and {count} more"),
+    };
+    format!(
+        "Phone alerts: {} waited in the queue for more than {} hours and expired. Nothing was \
+         sent to the phone.\n\
+         {span}From: {}{more}.\n\
+         {SEND_LOG_FILENAME} in the fleet state directory names each one with status expired; \
+         {DIGEST_LOG_FILENAME} there keeps their text. This is mailed once.",
+        counted(old.len(), "alert"),
+        EXPIRE_AFTER.as_secs() / 3600,
+        named.join(", "),
+    )
 }
 
 fn counted(count: usize, noun: &str) -> String {
     format!("{count} {noun}{}", if count == 1 { "" } else { "s" })
-}
-
-/// The one default-priority push that stands for every record in `old`.
-fn digest_summary(old: &[QueuedNotification], now: OffsetDateTime) -> QueuedNotification {
-    let projects: std::collections::BTreeSet<&str> =
-        old.iter().map(|record| record.project.as_str()).collect();
-    let times: Vec<OffsetDateTime> = old
-        .iter()
-        .filter_map(|record| support::parse_flexible(&record.queued_at))
-        .collect();
-    let span = match (times.iter().min(), times.iter().max()) {
-        (Some(first), Some(last)) => format!(
-            " from {}..{}",
-            support::format_seconds_utc(*first),
-            support::format_seconds_utc(*last)
-        ),
-        _ => String::new(),
-    };
-    let undated = match old.len() - times.len() {
-        0 => String::new(),
-        count => format!(" ({count} with no readable time)"),
-    };
-    let (_, highest) = old
-        .iter()
-        .map(|record| priority_rank(&record.priority))
-        .max()
-        .unwrap_or((1, "default"));
-    let notices = counted(old.len(), "older notice");
-    QueuedNotification {
-        project: "fleet".to_string(),
-        title: format!("{notices} not sent individually"),
-        message: format!(
-            "{notices}{span}{undated} not sent individually: {}, highest priority {highest}. \
-             Full records are in {DIGEST_LOG_FILENAME} in the state directory.",
-            counted(projects.len(), "project"),
-        ),
-        priority: "default".to_string(),
-        dedup_key: None,
-        queued_at: support::format_seconds_utc(now),
-        kind: None,
-        subject: None,
-        tags: Vec::new(),
-        episode_key: None,
-        episode_state: None,
-        extra: Default::default(),
-    }
 }
 
 /// Append `records` to an open digest log that is `len` bytes long. A line a
@@ -1826,35 +1846,82 @@ fn append_digest_log(
     log.sync_all()
 }
 
-/// Send one summary for `old` and keep the records in [`DIGEST_LOG_FILENAME`].
-/// They are logged before the push, so a summary never goes out for records
-/// that are nowhere on disk. If it is not delivered (offline, or the fleet is
-/// at its cap) the log is cut back and the records return to the outbox, so
-/// the next flush digests them again. The rate lock is held throughout.
-fn flush_digest(
+/// Settle `old` without a push: mail the hub, then keep each record in full in
+/// [`DIGEST_LOG_FILENAME`] and as an `expired` line in [`SEND_LOG_FILENAME`].
+/// On an error neither log has them and the caller must keep them queued.
+///
+/// The mail goes first, because it alone can be repeated safely: its id is made
+/// from the records, so the same set is mailed once however often it is tried.
+/// A log that cannot be opened is found before it. The rate lock is not held
+/// while the mail waits for the hub's own lock, which would hold up senders.
+fn expire_old(
     state_dir: &Path,
     old: &[QueuedNotification],
     now: OffsetDateTime,
-    push: &mut impl FnMut(&QueuedNotification) -> bool,
-) -> Result<(QueuedNotification, SendResult), NotifyError> {
+    hub_root: &mut dyn FnMut() -> Result<PathBuf, String>,
+) -> Result<(), String> {
+    read_send_log(state_dir).map_err(|error| format!("{SEND_LOG_FILENAME}: {error}"))?;
+    let mut digest = crate::log::private_file(&state_dir.join(DIGEST_LOG_FILENAME), true)
+        .map_err(|error| format!("{DIGEST_LOG_FILENAME}: {error}"))?;
+
+    let mut ids: Vec<String> = old.iter().map(expired_id).collect();
+    let expired_at = support::format_seconds_utc(now);
+    let lines: Vec<String> = old
+        .iter()
+        .zip(&ids)
+        .map(|(record, id)| {
+            to_py_json_line(&serde_json::json!({
+                "id": id,
+                "project": record.project,
+                "queued_at": record.queued_at,
+                "status": "expired",
+                "time": expired_at,
+                "title": record.title,
+            }))
+        })
+        .collect();
+
+    let hub = hub_root().map_err(|error| format!("the hub's mail: {error}"))?;
+    if !hub.is_dir() {
+        return Err("the hub's mail: the hub's directory is missing".to_string());
+    }
+    // A requeue can change their order, which must not change the mail's id.
+    ids.sort_unstable();
+    let mail_id = crate::nudge_memory::fingerprint(&ids.join("\n"));
+    activity::send_message(
+        &activity::ProjectLog::open(activity::HUB_PROJECT_NAME, &hub),
+        &format!("notify-expired-{}", &mail_id[..16]),
+        activity::HUB_PROJECT_NAME,
+        activity::HUB_PROJECT_NAME,
+        &expired_mail(old),
+        false,
+        None,
+        true,
+        &redact_text,
+    )
+    .map_err(|error| format!("the hub's mail: {error}"))?;
+
+    record_expired(state_dir, &mut digest, old, &lines)
+        .map_err(|error| format!("the send log: {error}"))
+}
+
+/// Write `old` to the open `digest` log and `lines` to the send log, or
+/// neither.
+fn record_expired(
+    state_dir: &Path,
+    digest: &mut fs::File,
+    old: &[QueuedNotification],
+    lines: &[String],
+) -> Result<(), NotifyError> {
     let _guard = acquire_rate_lock(state_dir)?;
-    let old: Vec<QueuedNotification> = old.iter().map(redact_record).collect();
-    let summary = digest_summary(&old, now);
-    let mut log = crate::log::private_file(&state_dir.join(DIGEST_LOG_FILENAME), true)?;
-    let len = log.metadata()?.len();
-    let result = match append_digest_log(&mut log, len, &old) {
-        Ok(()) => push_within_cap(state_dir, &summary, push),
-        Err(error) => Err(error.into()),
-    };
-    let sent = matches!(&result, Ok(result) if result.outcome == Outcome::Sent);
-    if !sent {
-        log.set_len(len)?;
+    let len = digest.metadata()?.len();
+    let recorded = append_digest_log(digest, len, old)
+        .map_err(NotifyError::from)
+        .and_then(|()| append_send_log(state_dir, lines));
+    if recorded.is_err() {
+        digest.set_len(len)?;
     }
-    let result = result?;
-    if !sent {
-        requeue_held(&state_dir.join("notify-outbox.jsonl"), &old)?;
-    }
-    Ok((summary, result))
+    recorded
 }
 
 /// Push one replayed record if [`FLEET_HOURLY_CAP`] has room. `Queued` with
@@ -1922,18 +1989,23 @@ pub fn replay_pending(state_dir: &Path) -> bool {
 }
 
 /// [`flush_bounded`] with no limit on attempts and a transport that never
-/// asks it to stop.
+/// asks it to stop. It names no hub to mail, so expired records stay queued.
 pub fn flush(
     state_dir: &Path,
     push: &mut impl FnMut(&QueuedNotification) -> bool,
 ) -> Result<Vec<(QueuedNotification, SendResult)>, NotifyError> {
-    flush_bounded(state_dir, usize::MAX, &mut |record: &QueuedNotification| {
-        if push(record) {
-            Push::Delivered
-        } else {
-            Push::Failed
-        }
-    })
+    flush_bounded(
+        state_dir,
+        usize::MAX,
+        &mut || Err("this flush was given no hub".to_string()),
+        &mut |record: &QueuedNotification| {
+            if push(record) {
+                Push::Delivered
+            } else {
+                Push::Failed
+            }
+        },
+    )
 }
 
 /// Claim and replay pending records through the same transport. A record
@@ -1945,10 +2017,9 @@ pub fn flush(
 /// "flush delivers queued outbox records without re-running dedup/rate
 /// decide ... so a retried flush still delivers"). Two bounds keep a
 /// recovered backlog from paging all at once (card `20261225-b-ec4911`):
-/// records older than [`DIGEST_AFTER`] are replaced by one summary push
-/// (`flush_digest`), and each delivery, the summary included, needs room
-/// under [`FLEET_HOURLY_CAP`]; a record without room stays queued, in order,
-/// for a later flush. Failed pushes requeue
+/// records older than [`EXPIRE_AFTER`] are not pushed at all, and each
+/// delivery needs room under [`FLEET_HOURLY_CAP`]; a record without room
+/// stays queued, in order, for a later flush. Failed pushes requeue
 /// normally; a fresh claim is removed only after the whole replay. An error
 /// retains the claim for stale-claim recovery — but the claim is rewritten
 /// to drop each record's own copy the moment that record is settled
@@ -1962,13 +2033,22 @@ pub fn flush(
 /// read the still-readable old table (`notify.py:1103-1108`, card
 /// `20261103-b-906b57`).
 ///
-/// At most `max_attempts` pushes are tried, the summary included, and none
-/// after one that returned [`Push::Stopped`]. Every record not tried goes back
-/// to the outbox in order and is returned as `Queued` with `unreachable` false
-/// (card `20261229-b-d0ff99`).
+/// At most `max_attempts` pushes are tried, and none after one that returned
+/// [`Push::Stopped`]. Every record not tried goes back to the outbox in order
+/// and is returned as `Queued` with `unreachable` false (card
+/// `20261229-b-d0ff99`).
+///
+/// Expired records are settled first and together (`expire_old`), returned as
+/// [`Outcome::Expired`]. `hub_root` is asked for the hub's project directory
+/// only when there are some. If their record or the hub's mail cannot be
+/// written they all go back to the outbox with a warning on stderr, and the
+/// younger records are pushed all the same. The claim holds the expired ones
+/// until both are written, so a crash in between can repeat the mail or a log
+/// line but loses none.
 pub fn flush_bounded(
     state_dir: &Path,
     max_attempts: usize,
+    hub_root: &mut dyn FnMut() -> Result<PathBuf, String>,
     transport: &mut impl FnMut(&QueuedNotification) -> Push,
 ) -> Result<Vec<(QueuedNotification, SendResult)>, NotifyError> {
     let attempts = Cell::new(0_usize);
@@ -1990,13 +2070,37 @@ pub fn flush_bounded(
         records.extend(read.records);
     }
     let now = OffsetDateTime::now_utc();
-    let (old, fresh): (Vec<_>, Vec<_>) = collapse_down_recovered_pairs(records)
+    // Before the collapse, which drops records without a trace.
+    let (old, fresh): (Vec<_>, Vec<_>) = records
         .into_iter()
-        .partition(|record| is_digest_old(record, now));
+        .partition(|record| is_expired(record, now));
+    let fresh = collapse_down_recovered_pairs(fresh);
     let mut results = Vec::new();
     if !old.is_empty() {
         // The claim still holds every record here, so an error loses none.
-        results.push(flush_digest(state_dir, &old, now, push)?);
+        let old: Vec<QueuedNotification> = old.iter().map(redact_record).collect();
+        let outcome = match expire_old(state_dir, &old, now, hub_root) {
+            Ok(()) => Outcome::Expired,
+            Err(error) => {
+                eprintln!(
+                    "warning: {} older than {} hours stayed in the notify queue; could not \
+                     write {error}",
+                    counted(old.len(), "alert"),
+                    EXPIRE_AFTER.as_secs() / 3600,
+                );
+                requeue_held(&outbox, &old)?;
+                Outcome::Queued
+            }
+        };
+        results.extend(old.into_iter().map(|record| {
+            (
+                record,
+                SendResult {
+                    outcome,
+                    unreachable: false,
+                },
+            )
+        }));
     }
     for (idx, record) in fresh.iter().enumerate() {
         // Rewrite the claim to the still-unsettled suffix before this
@@ -2004,9 +2108,10 @@ pub fn flush_bounded(
         // lands, every record before `idx` has already left the claim, so
         // an error partway through this record (or a later one) leaves a
         // stale-claim reclaim nothing to re-deliver except what is still
-        // genuinely outstanding.
+        // genuinely outstanding. Not cut to [`OUTBOX_MAX_LINES`], which
+        // would leave a crash nothing to recover the rest from.
         if let Some(path) = &claim {
-            save_outbox(path, &fresh[idx..])?;
+            support::atomic_write(path, &serialize_records(&fresh[idx..]), 0o600)?;
         }
         if stopped.get() || attempts.get() >= max_attempts {
             let held: Vec<QueuedNotification> = fresh[idx..].iter().map(redact_record).collect();
@@ -3092,13 +3197,53 @@ mod tests {
         state.save(&path).unwrap();
     }
 
+    /// What a hub project's own inbox holds.
+    fn hub_mail(hub: &Path) -> Vec<String> {
+        activity::ProjectLog::open(activity::HUB_PROJECT_NAME, hub)
+            .inbox_messages()
+            .unwrap()
+            .into_iter()
+            .map(|message| message.body)
+            .collect()
+    }
+
+    /// Flush with a hub to mail and a transport that always delivers; returns
+    /// the titles it pushed and how many records expired.
+    fn flush_with_hub(dir: &Path, hub: &Path) -> (Vec<String>, usize) {
+        let mut pushed = Vec::new();
+        let results = flush_bounded(
+            dir,
+            usize::MAX,
+            &mut || Ok(hub.to_path_buf()),
+            &mut |record: &QueuedNotification| {
+                pushed.push(record.title.clone());
+                Push::Delivered
+            },
+        )
+        .unwrap();
+        let expired = results
+            .iter()
+            .filter(|(_, result)| result.outcome == Outcome::Expired)
+            .count();
+        (pushed, expired)
+    }
+
+    fn send_log(dir: &Path) -> Vec<serde_json::Value> {
+        read_send_log(dir)
+            .unwrap()
+            .iter()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
     /// Card `20261225-b-ec4911`: a killed flush left a claim of 130 records
     /// queued over three weeks, 23 of them urgent, and the next flush would
     /// have pushed every one. Revert that fails it: replay the claim without
-    /// the digest or the cap.
+    /// the expiry or the cap.
     #[test]
-    fn a_recovered_backlog_sends_one_summary_and_capped_fresh_records() {
+    fn a_recovered_backlog_expires_the_old_and_caps_the_fresh() {
         let dir = mv_core::test_support::private_tempdir();
+        let hub = mv_core::test_support::private_tempdir();
         let outbox = dir.path().join("notify-outbox.jsonl");
         let mut records = Vec::new();
         let mut old = Vec::new();
@@ -3111,11 +3256,8 @@ mod tests {
             } else {
                 aged(&format!("project-{}", i % 4), &format!("old-{i}"), 500 - i)
             };
-            match i {
-                1..=23 if !is_fresh => record.priority = "urgent".to_string(),
-                50 => record.queued_at = "not a time".to_string(),
-                51 => record.queued_at = String::new(),
-                _ => {}
+            if !is_fresh && i <= 23 {
+                record.priority = "urgent".to_string();
             }
             if is_fresh {
                 fresh.push(record.clone());
@@ -3129,33 +3271,20 @@ mod tests {
         let stale = std::time::SystemTime::now() - STALE_CLAIM_AFTER - Duration::from_secs(60);
         fs::File::open(&claim).unwrap().set_modified(stale).unwrap();
 
-        let pushed = flush_delivering(dir.path());
+        let (pushed, expired) = flush_with_hub(dir.path(), hub.path());
 
-        assert_eq!(pushed.len(), FLEET_HOURLY_CAP, "the summary counts too");
-        let (summary, sent) = pushed.split_first().unwrap();
-        assert_eq!(summary.priority, "default");
-        assert_eq!(
-            summary.title,
-            format!("{} older notices not sent individually", old.len())
-        );
-        let span = format!(
-            "{} older notices from {}..{} (2 with no readable time) not sent individually: \
-             4 projects, highest priority urgent.",
-            old.len(),
-            old.first().unwrap().queued_at,
-            old.last().unwrap().queued_at,
-        );
-        assert!(summary.message.starts_with(&span), "{}", summary.message);
-
-        let (now, later) = fresh.split_at(FLEET_HOURLY_CAP - 1);
+        assert_eq!(expired, old.len());
+        let (now, later) = fresh.split_at(FLEET_HOURLY_CAP);
         assert!(!later.is_empty());
-        assert_eq!(sent, now);
+        assert_eq!(pushed, titles(now));
         assert_eq!(load_outbox(&outbox).unwrap(), later);
         assert_eq!(
             load_outbox(&dir.path().join(DIGEST_LOG_FILENAME)).unwrap(),
             old,
-            "the digest log holds every collapsed record"
+            "the digest log holds every expired record in full"
         );
+        assert_eq!(send_log(dir.path()).len(), old.len());
+        assert_eq!(hub_mail(hub.path()).len(), 1);
         assert!(!claim.exists());
     }
 
@@ -3193,13 +3322,14 @@ mod tests {
     }
 
     /// Card `20261229-b-d0ff99`: a sweep tick empties the queue a few at a
-    /// time, the old records' one summary included, and keeps the rest in
-    /// order. Revert that fails it: drop the `max_attempts` check.
+    /// time and keeps the rest in order; expired records take none of those
+    /// tries. Revert that fails it: drop the `max_attempts` check.
     #[test]
     fn a_bounded_flush_tries_a_few_and_keeps_the_rest_in_order() {
         let dir = mv_core::test_support::private_tempdir();
+        let hub = mv_core::test_support::private_tempdir();
         let outbox = dir.path().join("notify-outbox.jsonl");
-        let mut records: Vec<QueuedNotification> = (0..4)
+        let mut records: Vec<QueuedNotification> = (0..5)
             .map(|i| aged("demo-app", &format!("n{i}"), 2))
             .collect();
         records.push(aged("demo-app", "old-1", 30));
@@ -3207,54 +3337,58 @@ mod tests {
         save_outbox(&outbox, &records).unwrap();
 
         let mut pushed = Vec::new();
-        let results = flush_bounded(dir.path(), 3, &mut |record: &QueuedNotification| {
-            pushed.push(record.title.clone());
-            Push::Delivered
-        })
+        let results = flush_bounded(
+            dir.path(),
+            3,
+            &mut || Ok(hub.path().to_path_buf()),
+            &mut |record: &QueuedNotification| {
+                pushed.push(record.title.clone());
+                Push::Delivered
+            },
+        )
         .unwrap();
 
-        assert_eq!(
-            pushed,
-            ["2 older notices not sent individually", "n0", "n1"]
-        );
-        assert_eq!(titles(&load_outbox(&outbox).unwrap()), ["n2", "n3"]);
+        assert_eq!(pushed, ["n0", "n1", "n2"]);
+        assert_eq!(titles(&load_outbox(&outbox).unwrap()), ["n3", "n4"]);
         let held: Vec<&str> = results
             .iter()
             .filter(|(_, result)| result.outcome == Outcome::Queued && !result.unreachable)
             .map(|(record, _)| record.title.as_str())
             .collect();
-        assert_eq!(held, ["n2", "n3"]);
+        assert_eq!(held, ["n3", "n4"]);
     }
 
     /// Card `20261229-b-d0ff99`: after a 429 or a network failure nothing
-    /// more is tried, whether a record or the summary met it. Revert that
-    /// fails it: ignore [`Push::Stopped`].
+    /// more is tried. Revert that fails it: ignore [`Push::Stopped`].
     #[test]
     fn a_stopped_flush_tries_nothing_more_and_loses_nothing() {
-        for hours in [2, 30] {
-            let dir = mv_core::test_support::private_tempdir();
-            let outbox = dir.path().join("notify-outbox.jsonl");
-            let records = [
-                aged("demo-app", "first", hours),
-                aged("demo-app", "second", 2),
-                aged("demo-app", "third", 2),
-            ];
-            save_outbox(&outbox, &records).unwrap();
+        let dir = mv_core::test_support::private_tempdir();
+        let outbox = dir.path().join("notify-outbox.jsonl");
+        let records = [
+            aged("demo-app", "first", 2),
+            aged("demo-app", "second", 2),
+            aged("demo-app", "third", 2),
+        ];
+        save_outbox(&outbox, &records).unwrap();
 
-            let mut attempts = 0;
-            let results = flush_bounded(dir.path(), usize::MAX, &mut |_: &QueuedNotification| {
+        let mut attempts = 0;
+        let results = flush_bounded(
+            dir.path(),
+            usize::MAX,
+            &mut || panic!("no record is old enough to ask for the hub"),
+            &mut |_: &QueuedNotification| {
                 attempts += 1;
                 Push::Stopped
-            })
-            .unwrap();
+            },
+        )
+        .unwrap();
 
-            assert_eq!(attempts, 1);
-            assert_eq!(results.len(), 3);
-            assert!(results[0].1.unreachable);
-            assert!(results[1..].iter().all(|(_, result)| !result.unreachable));
-            assert_eq!(load_outbox(&outbox).unwrap(), records);
-            assert!(!claim_path(&outbox, std::process::id()).exists());
-        }
+        assert_eq!(attempts, 1);
+        assert_eq!(results.len(), 3);
+        assert!(results[0].1.unreachable);
+        assert!(results[1..].iter().all(|(_, result)| !result.unreachable));
+        assert_eq!(load_outbox(&outbox).unwrap(), records);
+        assert!(!claim_path(&outbox, std::process::id()).exists());
     }
 
     /// Card `20261229-b-d0ff99`: the send log is bounded and holds no body.
@@ -3322,45 +3456,212 @@ mod tests {
         assert_eq!(&queued[1..], held);
     }
 
-    /// Card `20261225-b-ec4911`: a summary that was not delivered, offline or
-    /// at the cap, leaves its records queued and out of the digest log.
+    /// Old alerts only: none reaches the phone, each leaves a record, and the
+    /// hub gets one mail without a title or a text. Revert that fails it: push
+    /// them, or a summary of them, as before.
     #[test]
-    fn an_undelivered_summary_keeps_its_records_queued() {
+    fn old_alerts_expire_with_a_record_each_and_one_mail() {
         let dir = mv_core::test_support::private_tempdir();
+        let hub = mv_core::test_support::private_tempdir();
         let outbox = dir.path().join("notify-outbox.jsonl");
-        let log = dir.path().join(DIGEST_LOG_FILENAME);
-        let old = [aged("alpha", "one", 30), aged("beta", "two", 40)];
+        let old = [
+            aged("alpha", "disk low", 30),
+            aged("ghp_exampleCredential1234567890", "seat down", 90),
+            aged("alpha", "disk low again", 25),
+        ];
         save_outbox(&outbox, &old).unwrap();
 
-        let replay = flush(dir.path(), &mut |_| false).unwrap();
-        assert_eq!(replay.len(), 1, "one summary, not one line per record");
-        assert_eq!(replay[0].1.outcome, Outcome::Queued);
-        assert!(replay[0].1.unreachable);
-        assert_eq!(load_outbox(&outbox).unwrap(), old);
-        assert!(load_outbox(&log).unwrap().is_empty());
+        assert_eq!(flush_with_hub(dir.path(), hub.path()), (Vec::new(), 3));
 
-        // The failed attempt spent nothing; fill the hour, and it waits.
-        let state_path = dir.path().join("notify-state.json");
-        let mut state = NotifyState::load(&state_path).unwrap();
-        assert!(state.fleet_sends.is_empty());
-        state.fleet_sends = vec![support::now_stamp(); FLEET_HOURLY_CAP];
-        state.save(&state_path).unwrap();
-        flush(dir.path(), &mut |_| panic!("the cap is spent")).unwrap();
-        assert_eq!(load_outbox(&outbox).unwrap(), old);
-        assert!(load_outbox(&log).unwrap().is_empty());
-
-        expire_fleet_credits(dir.path());
-        assert_eq!(flush_delivering(dir.path()).len(), 1);
-        assert_eq!(load_outbox(&log).unwrap(), old);
         assert!(!outbox.exists());
+        assert!(!replay_pending(dir.path()));
+        let mail = hub_mail(hub.path());
+        assert_eq!(mail.len(), 1);
+        for told in [
+            "3 alerts waited".to_string(),
+            format!(
+                "Oldest: {}. Newest: {}.",
+                old[1].queued_at, old[2].queued_at
+            ),
+            "alpha".to_string(),
+        ] {
+            assert!(mail[0].contains(&told), "{told:?} not in {}", mail[0]);
+        }
+        for private in ["disk low", "seat down", "body", "ghp_example"] {
+            assert!(!mail[0].contains(private), "{private:?} in {}", mail[0]);
+        }
 
-        // A later digest appends, past a line a crash left torn.
-        let mut bytes = fs::read(&log).unwrap();
+        let log = send_log(dir.path());
+        assert_eq!(log.len(), 3);
+        for (line, record) in log.iter().zip(&old) {
+            assert_eq!(line["status"], "expired");
+            assert_eq!(line["queued_at"], record.queued_at);
+            assert_eq!(line["title"], record.title);
+            assert_eq!(line["id"].as_str().unwrap().len(), 16);
+            assert!(support::parse_flexible(line["time"].as_str().unwrap()).is_some());
+        }
+        assert_ne!(log[0]["id"], log[2]["id"]);
+        for file in [SEND_LOG_FILENAME, DIGEST_LOG_FILENAME] {
+            let text = fs::read_to_string(dir.path().join(file)).unwrap();
+            assert!(!text.contains("ghp_example"), "{file} is not redacted");
+        }
+
+        // The next tick has nothing to say.
+        assert_eq!(flush_with_hub(dir.path(), hub.path()), (Vec::new(), 0));
+        assert_eq!(hub_mail(hub.path()), mail);
+        assert_eq!(send_log(dir.path()), log);
+
+        // A later one appends to the digest log, past a line a crash left torn.
+        let digest = dir.path().join(DIGEST_LOG_FILENAME);
+        let mut bytes = fs::read(&digest).unwrap();
         bytes.extend_from_slice(b"{torn");
-        fs::write(&log, &bytes).unwrap();
-        enqueue(&outbox, aged("alpha", "three", 25)).unwrap();
-        assert_eq!(flush_delivering(dir.path()).len(), 1);
-        assert_eq!(titles(&load_outbox(&log).unwrap()), ["one", "two", "three"]);
+        fs::write(&digest, &bytes).unwrap();
+        enqueue(&outbox, aged("alpha", "later", 25)).unwrap();
+        assert_eq!(flush_with_hub(dir.path(), hub.path()), (Vec::new(), 1));
+        assert_eq!(
+            titles(&load_outbox(&digest).unwrap()),
+            ["disk low", "seat down", "disk low again", "later"]
+        );
+        assert_eq!(hub_mail(hub.path()).len(), 2);
+    }
+
+    /// Young alerts, among them those whose age cannot be known, are pushed
+    /// and the hub hears nothing. Revert that fails it: count an unreadable
+    /// time as old.
+    #[test]
+    fn a_young_future_or_unreadable_time_is_pushed_not_expired() {
+        let dir = mv_core::test_support::private_tempdir();
+        let outbox = dir.path().join("notify-outbox.jsonl");
+        let records = [
+            aged("demo-app", "young", 23),
+            aged("demo-app", "future", -48),
+            QueuedNotification {
+                queued_at: "not a time".to_string(),
+                ..sample("demo-app", "unreadable")
+            },
+            QueuedNotification {
+                queued_at: String::new(),
+                ..sample("demo-app", "empty")
+            },
+        ];
+        save_outbox(&outbox, &records).unwrap();
+
+        let mut pushed = Vec::new();
+        flush_bounded(
+            dir.path(),
+            usize::MAX,
+            &mut || panic!("nothing expired"),
+            &mut |record: &QueuedNotification| {
+                pushed.push(record.clone());
+                Push::Delivered
+            },
+        )
+        .unwrap();
+        assert_eq!(pushed, records);
+        assert!(!outbox.exists());
+        assert!(send_log(dir.path()).is_empty());
+    }
+
+    /// A send log or a hub that cannot be written keeps the old alerts queued
+    /// and out of both logs, and holds up no young one. Revert that fails it:
+    /// ignore the error of `expire_old`.
+    #[test]
+    fn expired_alerts_stay_queued_until_the_log_and_the_mail_are_written() {
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Broken {
+            LogBeforeTheMail,
+            LogAfterTheMail,
+            NoHub,
+            HubMissing,
+            HubUnwritable,
+        }
+        for broken in [
+            Broken::LogBeforeTheMail,
+            Broken::LogAfterTheMail,
+            Broken::NoHub,
+            Broken::HubMissing,
+            Broken::HubUnwritable,
+        ] {
+            let dir = mv_core::test_support::private_tempdir();
+            let hub = mv_core::test_support::private_tempdir();
+            let outbox = dir.path().join("notify-outbox.jsonl");
+            let digest = dir.path().join(DIGEST_LOG_FILENAME);
+            let log = dir.path().join(SEND_LOG_FILENAME);
+            let hub_state = hub.path().join(".multiverse");
+            let old = [aged("alpha", "one", 30), aged("beta", "two", 40)];
+            save_outbox(&outbox, &old).unwrap();
+            enqueue(&outbox, aged("alpha", "young", 2)).unwrap();
+            // A directory in a file's place cannot be written, even by root.
+            match broken {
+                Broken::LogBeforeTheMail => fs::create_dir(&log).unwrap(),
+                Broken::HubUnwritable => fs::write(&hub_state, "in the way").unwrap(),
+                _ => {}
+            }
+
+            let mut pushed = Vec::new();
+            let results = flush_bounded(
+                dir.path(),
+                usize::MAX,
+                &mut || match broken {
+                    Broken::NoHub => Err("no hub project".to_string()),
+                    Broken::HubMissing => Ok(hub.path().join("absent")),
+                    Broken::LogAfterTheMail => {
+                        fs::create_dir(&log).unwrap();
+                        Ok(hub.path().to_path_buf())
+                    }
+                    _ => Ok(hub.path().to_path_buf()),
+                },
+                &mut |record: &QueuedNotification| {
+                    pushed.push(record.title.clone());
+                    Push::Delivered
+                },
+            )
+            .unwrap();
+
+            assert_eq!(pushed, ["young"], "{broken:?}");
+            assert_eq!(load_outbox(&outbox).unwrap(), old, "{broken:?}");
+            assert_eq!(results.len(), 3, "{broken:?}");
+            assert!(results[..2]
+                .iter()
+                .all(|(_, result)| result.outcome == Outcome::Queued && !result.unreachable));
+            assert!(load_outbox(&digest).unwrap().is_empty(), "{broken:?}");
+            assert!(!hub.path().join("absent").exists());
+
+            // Once it can be written they expire, still with only one mail.
+            match broken {
+                Broken::LogBeforeTheMail | Broken::LogAfterTheMail => {
+                    fs::remove_dir(&log).unwrap();
+                }
+                Broken::HubUnwritable => fs::remove_file(&hub_state).unwrap(),
+                _ => assert!(send_log(dir.path()).is_empty(), "{broken:?}"),
+            }
+            assert_eq!(flush_with_hub(dir.path(), hub.path()), (Vec::new(), 2));
+            assert_eq!(hub_mail(hub.path()).len(), 1, "{broken:?}");
+            assert_eq!(send_log(dir.path()).len(), 2, "{broken:?}");
+            assert_eq!(load_outbox(&digest).unwrap(), old, "{broken:?}");
+            assert!(!outbox.exists());
+        }
+    }
+
+    /// The mail must fit the inbox and the send log must hold the whole batch,
+    /// or a large backlog could never expire, or would without a record.
+    /// Revert that fails it: name every project, or cut the batch to
+    /// [`SEND_LOG_MAX_LINES`].
+    #[test]
+    fn a_large_backlog_fits_one_mail_and_is_logged_whole() {
+        let dir = mv_core::test_support::private_tempdir();
+        let hub = mv_core::test_support::private_tempdir();
+        let count = SEND_LOG_MAX_LINES + 20;
+        let old: Vec<QueuedNotification> = (0..count)
+            .map(|i| aged(&format!("{i:03}-{}\n", "é".repeat(200)), "old", 30))
+            .collect();
+        requeue_held(&dir.path().join("notify-outbox.jsonl"), &old).unwrap();
+
+        assert_eq!(flush_with_hub(dir.path(), hub.path()), (Vec::new(), count));
+        assert_eq!(send_log(dir.path()).len(), count);
+        let mail = hub_mail(hub.path());
+        assert_eq!(mail.len(), 1);
+        assert!(mail[0].contains(&format!("and {} more", count - EXPIRED_PROJECTS_NAMED)));
     }
 
     /// A record whose own send is still inside the hour already has a credit
