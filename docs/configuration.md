@@ -621,9 +621,9 @@ file or a missing `pool=` line) keeps the project held. The tick prints
 the other projects and its tick snapshot, then exits 1. It leaves the
 damaged file and the project's `passdown.state` unchanged. Unknown
 `key=value` fields in valid records survive rewrites. Sources:
-[record reader/writer](../crates/mv-cli/src/commands/sweep.rs#L2110),
-[hold](../crates/mv-cli/src/commands/sweep.rs#L2504), and
-[final sweep result](../crates/mv-cli/src/commands/sweep.rs#L3814).
+[record reader/writer (`QuotaPark`)](../crates/mv-cli/src/commands/sweep.rs),
+[hold (`quota_pass`)](../crates/mv-cli/src/commands/sweep.rs), and
+[final sweep result (`run_with`)](../crates/mv-cli/src/commands/sweep.rs).
 
 Moving the record aside releases this read-error hold. If `passdown.state`
 still says `quota-wrapped`, the next tick treats it as a legacy park from

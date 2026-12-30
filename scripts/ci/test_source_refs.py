@@ -15,15 +15,9 @@ class SourceReferenceTests(unittest.TestCase):
             (root / "docs").mkdir()
             doc = root / "docs/test.md"
             doc.write_text("`load` in `crates/load.rs` and [reader](../src/log.rs)\n")
-            self.assertEqual(source_refs.check(root, []), [])
+            self.assertEqual(source_refs.check(root), [])
             doc.write_text("[reader](../src/log.rs#L852-L860) `load.rs:4-8` `:9-12`\n")
-            self.assertEqual(len(source_refs.check(root, [])), 3)
-            baseline = [f"{path}\t{ref}" for path, _, ref in source_refs.references(root)]
-            self.assertEqual(source_refs.check(root, baseline), [])
-            doc.write_text(doc.read_text() + "`new.rs:7`\n")
-            self.assertEqual(len(source_refs.check(root, baseline)), 1)
-            doc.write_text("")
-            self.assertEqual(source_refs.check(root, baseline), [])
+            self.assertEqual(len(source_refs.check(root)), 3)
 
 
 if __name__ == "__main__":
