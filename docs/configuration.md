@@ -3275,7 +3275,8 @@ its pane. It records the lane `failed-to-start` with
 that same signal. A running `lane_setup` is ended first, with 2 s to clean
 up. The lane's worktree is kept, as for any failed start. If the brief had
 already been held back for text in the pane's input line, the pane stays open
-and the reason is the one for [a held first brief](#held-first-brief).
+and the reason is the one for [a held first brief](#held-first-brief). It also
+stays open, under `reason=dispatch interrupted`, if someone is typing in it.
 
 - Once `event=started` is recorded, a signal ends only the `multiverse`
   process. The lane and its pane are left alone.
@@ -3285,7 +3286,8 @@ and the reason is the one for [a held first brief](#held-first-brief).
   `council` closes the panes of the seats it has not prompted yet.
 - A signal that was already ignored when `multiverse` started stays
   ignored, so `nohup multiverse dispatch ...` survives a closed terminal.
-- Cleanup needs one Herdr call, at most 30 s. A pane that is being opened
+- Cleanup needs two Herdr calls: a look at the pane's input line, at most 2 s,
+  and the close, at most 30 s. A pane that is being opened
   when the signal arrives is waited for first, for up to 30 s more, so that
   it can be closed. SIGKILL cannot be caught: give the caller's time limit
   a grace period between its TERM and its KILL, or the pane stays open.
@@ -3315,6 +3317,14 @@ The pane is left open, with a warning that says why, when:
   in the task directory that carries this run's launch id
 - another agent is in the pane, or the pane's label does not name the task
 - its brief was held back for text in its input line (see below)
+- someone's unsent text is in its input line, reported as `someone is typing in
+  the pane; submit or clear the text there, then dispatch again`. The input line
+  is read right before every automatic close: here, on a breaker trip, with
+  `keep_pane_on_failure = false`, and on an interrupt (`holds_typed_text` in
+  `crates/mv-engine/src/runner.rs`). Only text that is really there keeps the
+  pane. An input line that is not recognised or cannot be read does not, or
+  every launch that died would leave its pane behind. Nor does the brief itself,
+  when it sits there unsubmitted with nothing else in the line
 - no screen could be saved, the outcome could not be recorded, or Herdr could
   not list its panes or agents, or read the pane
 
@@ -3322,6 +3332,12 @@ A pane on a dialog is still recorded `failed-to-start`, except one still on a
 trust dialog, which is not recorded. A failed `lane_setup` is recorded
 `lane-setup-failed`. Both of those panes stay open too. A plain limit banner
 that asks nothing is not a dialog: its pane is closed when the breaker trips.
+
+The clean-ups that later close a failed start's pane look for such text in the
+same way: `sweep`, the reclaim pass before a dispatch, `tasks --reclaimable
+--yes`, `--into` and a `-N` retry (`holds_unsent_text` in
+`crates/mv-cli/src/commands/dispatch.rs`). `stop` does not: it closes what you
+tell it to.
 
 <a id="held-first-brief"></a>
 **A held first brief.** If someone is typing in the new pane when the first
@@ -3432,8 +3448,9 @@ suffix.
    These checks run under the fleet lock, so each `git` call that reads a
    lane's files gets 30 seconds. One that runs out also refuses the retry,
    with `a git check timed out` and the lane's name, and closes nothing.
-   A pane whose brief was [held back](#held-first-brief) is left open beside
-   the retry while its input line holds text or its agent is busy.
+   A failed start's pane is left open beside the retry while its input line
+   holds someone's text. One whose brief was [held back](#held-first-brief) is
+   also left open while its agent is busy.
 3. **The reason is recorded and printed.** The retry's `event=dispatch` line
    ends with `retry_of=<task>` and `retry_reason="..."`, and dispatch prints
    `dispatch: <task>-2 is a retry of <task>: <reason>` on stderr. For

@@ -1487,11 +1487,11 @@ pub fn cap_long_running_lanes(
     results
 }
 
-/// Exactly [`crate::runner::deliver_prompt`]'s own format string
-/// (`runner.rs:1336-1337`), duplicated here rather than exposed from
-/// `runner.rs`: this task's own write scope (card `20261114-b-4d8baf`)
+/// The prompt a dispatch types to hand over `brief`: exactly the format
+/// string of `runner::deliver_prompt`, duplicated here rather than exposed
+/// from `runner.rs`: this task's own write scope (card `20261114-b-4d8baf`)
 /// permits a visibility-only change there, not a new function.
-fn dispatch_brief_prompt(brief: &Path) -> String {
+pub fn dispatch_brief_prompt(brief: &Path) -> String {
     format!(
         "Read `{}` and execute it. Follow its write scope exactly. Write your findings to `{}` and then write `done`, `blocked`, or `failed` to `{}`.",
         brief.display(),

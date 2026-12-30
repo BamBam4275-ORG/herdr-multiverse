@@ -3247,9 +3247,8 @@ fn run_with(
             live.as_deref(),
             agents,
             |task, agents| {
-                let styled = agents.read_styled(task.pane.as_deref().unwrap_or(""));
-                let kind = account_kind(Some(&config), task.account.as_deref());
-                mv_engine::input_line::held_pane_is_free(styled.as_deref(), kind, true)
+                let pane = task.pane.as_deref().unwrap_or("");
+                !super::dispatch::holds_unsent_text(path, Some(&config), task, pane, true, agents)
             },
         );
         // Python: `if not args.dry_run and live is not None: _record_orchestrator_pass`
@@ -5063,11 +5062,12 @@ mod tests {
         assert!(log.lines().last().unwrap().contains("state=reconciled"));
     }
 
-    /// Card `20261230-b-e5d490`. Answer `true` for every held pane in the
-    /// closure given to `sweep_project_from_tasks` and the sweep closes the
-    /// pane with the person's text in it.
+    /// Cards `20261230-b-e5d490` and `20261230-b-bfa520`. Answer `true` for
+    /// every pane in the closure given to `sweep_project_from_tasks` and the
+    /// sweep closes the pane with the person's text in it. Apply the rule for
+    /// a held brief to every failed start and the splash screen stays open.
     #[test]
-    fn a_sweep_leaves_a_held_pane_open_until_its_input_line_is_empty() {
+    fn a_sweep_leaves_a_failed_start_with_text_in_its_input_line_open() {
         const TASK: &str = "20250101-scout-aaaaaa";
         struct HeldPane {
             screen: String,
@@ -5100,25 +5100,33 @@ mod tests {
         }
 
         let _state = StateDirEnvGuard::new();
-        let dir = tempfile::tempdir().unwrap();
-        let project_root = dir.path().join("sandbox");
-        std::fs::create_dir_all(project_root.join(".multiverse")).unwrap();
-        std::fs::write(
-            project_root.join(".multiverse/routing.log"),
-            format!(
-                "2025-01-01T00:00:00+00:00\tevent=dispatch\ttask={TASK}\trole=scout\t\
-                 agent=demo-scou-cl\n\
-                 2025-01-01T00:05:00+00:00\tevent=result\ttask={TASK}\tstatus=failed\t\
-                 state=failed-to-start\trevisions=0\tpane=w1:p1\treason={}: someone is typing\n",
-                mv_state::tasks::BRIEF_HELD
-            ),
-        )
-        .unwrap();
-        let config_path = write_sandbox_config(&dir.path().join("config"), &project_root);
         let rule = "────────────────────────────────────────";
-        for (typed, closed) in [("half a line", false), ("", true)] {
+        let shows = |typed: &str| format!("{rule}\n❯ {typed}\n{rule}\n  ? for shortcuts\n");
+        let held = mv_state::tasks::BRIEF_HELD;
+        for (reason, screen, closed) in [
+            (held, shows("half a line"), false),
+            (held, "a splash".to_string(), false),
+            (held, shows(""), true),
+            ("start-error", shows("half a line"), false),
+            ("start-error", "a splash".to_string(), true),
+            ("start-error", shows(""), true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let project_root = dir.path().join("sandbox");
+            std::fs::create_dir_all(project_root.join(".multiverse")).unwrap();
+            let config_path = write_sandbox_config(&dir.path().join("config"), &project_root);
+            std::fs::write(
+                project_root.join(".multiverse/routing.log"),
+                format!(
+                    "2025-01-01T00:00:00+00:00\tevent=dispatch\ttask={TASK}\trole=scout\t\
+                     agent=demo-scou-cl\n\
+                     2025-01-01T00:05:00+00:00\tevent=result\ttask={TASK}\tstatus=failed\t\
+                     state=failed-to-start\trevisions=0\tpane=w1:p1\treason={reason}\n"
+                ),
+            )
+            .unwrap();
             let mut agents = HeldPane {
-                screen: format!("{rule}\n❯ {typed}\n{rule}\n  ? for shortcuts\n"),
+                screen,
                 closed: false,
             };
             run_with(
@@ -5127,7 +5135,7 @@ mod tests {
                 &mut NullHerdr,
             )
             .unwrap();
-            assert_eq!(agents.closed, closed, "{typed:?}");
+            assert_eq!(agents.closed, closed, "{reason}: {:?}", agents.screen);
         }
     }
 

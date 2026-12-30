@@ -8691,7 +8691,7 @@ fn reclaim_stale_panes(
         if !still_its_own(candidate, &live_now) {
             continue;
         }
-        match reclaim_shell_check(config, &tasks, candidate, agents) {
+        match reclaim_shell_check(root, config, &tasks, candidate, agents) {
             ReclaimShellCheck::Clear => {}
             ReclaimShellCheck::WaitingOnShell | ReclaimShellCheck::WaitingOnTask => {
                 kept_waiting += 1;
@@ -8708,7 +8708,15 @@ fn reclaim_stale_panes(
         {
             continue;
         }
-        if agents.close(&candidate.pane) {
+        // Read last, right before the close: somebody may have started
+        // typing since the first look.
+        let typing = tasks
+            .iter()
+            .find(|task| task.task_id == candidate.task_id)
+            .is_some_and(|task| {
+                holds_unsent_text(root, Some(config), task, &candidate.pane, true, agents)
+            });
+        if !typing && agents.close(&candidate.pane) {
             reclaimed += 1;
         }
     }
@@ -8729,46 +8737,66 @@ pub(super) enum ReclaimShellCheck {
     /// A Claude or Antigravity pane whose text could not be read, so running
     /// background work cannot be ruled out: keep it open too.
     Unreadable,
-    /// The task's brief was held back for text in the pane's input line, and
-    /// that line is not known to be empty yet ([`holds_unsent_text`]): keep
-    /// it open.
+    /// The task failed to start, and there is or may be a person's text in
+    /// the pane's input line ([`holds_unsent_text`]): keep it open.
     HeldText,
 }
 
-/// Whether `pane` has to stay open because `task`'s brief was held back for
-/// text in its input line and that line is not known to be empty yet
-/// ([`mv_engine::input_line::held_pane_is_free`]). `false` for every other
-/// task, without a Herdr call. `occupied` is whether Herdr lists an agent in
-/// the pane.
+/// Whether the pane `task` left open when it failed to start has to stay open
+/// for text in its input line, asked right before an automatic close. A task
+/// whose brief was held back for such text keeps its pane until that line is
+/// known to be empty ([`mv_engine::input_line::held_pane_is_free`]); any other
+/// failed start only while there is a person's text in it
+/// ([`mv_engine::input_line::failed_start_pane_is_free`]). `false` for a task
+/// that did start, without a Herdr call. `occupied` is whether Herdr lists an
+/// agent in the pane.
 pub(super) fn holds_unsent_text(
+    root: &Path,
     config: Option<&Config>,
     task: &mv_state::tasks::SweepTask,
     pane: &str,
     occupied: bool,
     agents: &mut impl mv_state::tasks::AgentPanes,
 ) -> bool {
-    task.brief_held && {
-        let kind = super::sweep::account_kind(config, task.account.as_deref());
-        let styled = agents.read_styled(pane);
-        !mv_engine::input_line::held_pane_is_free(styled.as_deref(), kind, occupied)
+    if !task.failed_to_start() {
+        return false;
     }
+    let kind = super::sweep::account_kind(config, task.account.as_deref());
+    let styled = agents.read_styled(pane);
+    if task.brief_held {
+        return !mv_engine::input_line::held_pane_is_free(styled.as_deref(), kind, occupied);
+    }
+    // Where the run's own brief can be: in its lane, or in the main checkout.
+    let state = root.join(".multiverse");
+    let lane = state
+        .join("worktrees")
+        .join(mv_state::tasks::lane_task_id(task))
+        .join(".multiverse");
+    let briefs = [state, lane].map(|state| {
+        let brief = state.join("tasks").join(&task.task_id).join("brief.md");
+        mv_engine::sweep_nudges::dispatch_brief_prompt(&brief)
+    });
+    !mv_engine::input_line::failed_start_pane_is_free(styled.as_deref(), kind, &briefs)
 }
 
 /// Whether a recorded reclaim candidate's pane is still waiting on work it
 /// started. A recorded lane can have finished its result while its suite is
 /// still running, and Herdr reports that pane idle/done like a finished one.
 /// Claude and Antigravity panes are read; other kinds are clear without a
-/// Herdr call, except one whose brief was held back ([`holds_unsent_text`]).
-/// Shared by pre-dispatch reclaim and `tasks --reclaimable`.
+/// Herdr call, except one of a task that failed to start
+/// ([`holds_unsent_text`]). Shared by pre-dispatch reclaim and
+/// `tasks --reclaimable`.
 pub(super) fn reclaim_shell_check(
+    root: &Path,
     config: &Config,
     tasks: &[mv_state::tasks::SweepTask],
     candidate: &mv_state::tasks::ReclaimCandidate,
     agents: &mut impl mv_state::tasks::AgentPanes,
 ) -> ReclaimShellCheck {
     let task = tasks.iter().find(|task| task.task_id == candidate.task_id);
-    if task.is_some_and(|task| holds_unsent_text(Some(config), task, &candidate.pane, true, agents))
-    {
+    if task.is_some_and(|task| {
+        holds_unsent_text(root, Some(config), task, &candidate.pane, true, agents)
+    }) {
         return ReclaimShellCheck::HeldText;
     }
     let kind = task
@@ -9084,10 +9112,10 @@ fn queued_retry_base(task_id: &str) -> &str {
 /// not have, since a test passing against an imagined flag proves nothing
 /// about the real binary.
 ///
-/// A predecessor whose brief was held back for text in its input line, and
-/// whose pane still has that text or is working on it
-/// ([`OriginalPane::Held`]), is neither closed nor a reason to refuse: it
-/// never got its brief. `config` gives the kind of its account.
+/// A predecessor that failed to start and has a person's text in its pane's
+/// input line, or whose brief was held back for such text and whose agent is
+/// working on it ([`OriginalPane::Held`]), is neither closed nor a reason to
+/// refuse: it is not on the task. `config` gives the kind of its account.
 fn supersede_collision_predecessor(
     config: Option<&Config>,
     root: &Path,
@@ -9153,8 +9181,9 @@ enum OriginalPane {
     Idle(mv_state::tasks::LiveAgentStatus),
     /// Herdr lists no agent there. The pane itself may still be open.
     NoAgent,
-    /// The run's brief was held back for text in the pane's input line, and
-    /// that text is still there, or the pane's agent is busy with it.
+    /// The run failed to start and there is a person's text in the pane's
+    /// input line, or its brief was held back for such text and the pane's
+    /// agent is busy with it.
     Held,
 }
 
@@ -9267,13 +9296,13 @@ fn probe_retry_originals(
             continue;
         };
         let Some(occupant) = live.iter().find(|agent| agent.pane_id == pane) else {
-            let held = task.brief_held
+            let held = task.failed_to_start()
                 && matches!(
                     agents.probe_pane(&pane),
                     mv_state::tasks::PaneProbe::Open { label }
                         if label_ends_with_task(label.as_deref(), id)
                 )
-                && holds_unsent_text(config, task, &pane, false, agents);
+                && holds_unsent_text(root, config, task, &pane, false, agents);
             let occupancy = if held {
                 OriginalPane::Held
             } else {
@@ -9291,13 +9320,17 @@ fn probe_retry_originals(
             originals.push((task.clone(), OriginalPane::Reused));
             continue;
         }
-        if task.brief_held
-            && (!ready_for_input(occupant) || holds_unsent_text(config, task, &pane, true, agents))
+        // An agent that is busy after an ordinary failed start may be on the
+        // brief: that refuses the retry below, whatever its input line holds.
+        let ready = ready_for_input(occupant);
+        if (task.brief_held && !ready)
+            || ((task.brief_held || (same_name && ready))
+                && holds_unsent_text(root, config, task, &pane, true, agents))
         {
             originals.push((task.clone(), OriginalPane::Held));
             continue;
         }
-        if !same_name || !ready_for_input(occupant) {
+        if !same_name || !ready {
             let state = occupant
                 .status
                 .map_or_else(|| "unknown".to_string(), |status| status.to_string());
@@ -9523,7 +9556,7 @@ fn close_dead_original(
     let still_empty = agents
         .list_checked()
         .is_some_and(|live| !live.iter().any(|agent| agent.pane_id == pane));
-    if !still_empty || holds_unsent_text(config, original, pane, false, agents) {
+    if !still_empty || holds_unsent_text(root, config, original, pane, false, agents) {
         return Err(original_changed(task_id, original));
     }
     if !original.recorded {
@@ -9648,7 +9681,8 @@ fn close_idle_original(
         return Err(original_changed(task_id, predecessor));
     }
     // Somebody may have started typing there again.
-    if holds_unsent_text(config, predecessor, &live_agent.pane_id, true, agents) {
+    let pane = &live_agent.pane_id;
+    if holds_unsent_text(root, config, predecessor, pane, true, agents) {
         return Err(original_changed(task_id, predecessor));
     }
 
@@ -9713,7 +9747,7 @@ impl mv_state::worktrees::LaneObserver for ReclaimingLaneObserver<'_> {
             &lane.task,
             &mut agents,
             |candidate, agents| {
-                reclaim_shell_check(self.config, &tasks, candidate, agents)
+                reclaim_shell_check(self.project, self.config, &tasks, candidate, agents)
                     == ReclaimShellCheck::Clear
             },
         )
@@ -12602,6 +12636,12 @@ mod tests {
     /// A scout on the Codex account `seat`, recorded failed-to-start in
     /// `w1:p1` as agent `a1` because its brief was held back, and its config.
     fn held_original(root: &Path, task: &str) -> Config {
+        let reason = format!("{}: someone is typing", mv_state::tasks::BRIEF_HELD);
+        failed_original(root, task, &reason)
+    }
+
+    /// [`held_original`], recorded failed-to-start for `reason` instead.
+    fn failed_original(root: &Path, task: &str, reason: &str) -> Config {
         std::fs::create_dir_all(root.join(".multiverse")).unwrap();
         std::fs::write(
             root.join(".multiverse/routing.log"),
@@ -12609,8 +12649,7 @@ mod tests {
                 "2026-01-01T00:00:00+00:00\tevent=dispatch\ttask={task}\trole=scout\t\
                  account=seat\tagent=a1\n\
                  2026-01-01T00:05:00+00:00\tevent=result\ttask={task}\tstatus=failed\t\
-                 state=failed-to-start\trevisions=0\tpane=w1:p1\treason={}: someone is typing\n",
-                mv_state::tasks::BRIEF_HELD
+                 state=failed-to-start\trevisions=0\tpane=w1:p1\treason={reason}\n"
             ),
         )
         .unwrap();
@@ -12648,6 +12687,54 @@ mod tests {
                 "{screen:?}"
             );
             assert_eq!(agents.closed.len(), closed, "{screen:?}");
+        }
+    }
+
+    /// Card `20261230-b-bfa520`. Ask `holds_unsent_text` about held briefs
+    /// alone again and the first pane closes; let an unknown box or a failed
+    /// read keep an ordinary failed start and the last three stay open; drop
+    /// its `briefs` and the unsubmitted brief passes for a person's text.
+    #[test]
+    fn reclaim_stale_panes_keeps_an_ordinary_failed_start_only_for_typed_text() {
+        const TASK: &str = "20260101-scout-aaaaaa";
+        for (what, closed) in [
+            ("a draft", 0),
+            ("its own brief", 1),
+            ("an empty box", 1),
+            ("an unknown box", 1),
+            ("a failed read", 1),
+        ] {
+            let dir = mv_core::test_support::private_tempdir();
+            let config = failed_original(dir.path(), TASK, "start-error");
+            let brief = dir
+                .path()
+                .join(".multiverse/tasks")
+                .join(TASK)
+                .join("brief.md");
+            let brief = mv_engine::sweep_nudges::dispatch_brief_prompt(&brief);
+            let screen = match what {
+                "a draft" => Some(HALF_TYPED.to_string()),
+                "its own brief" => Some(format!("Ready >\n› {brief}\n")),
+                "an empty box" => Some(EMPTY_BOX.to_string()),
+                "an unknown box" => Some("working on it".to_string()),
+                _ => None,
+            };
+            let mut agents = FakeFleetAgents {
+                live: vec![FakeFleetAgents::idle("w1:p1", "a1")],
+                closed: Vec::new(),
+                labels: HashMap::new(),
+                visible: screen
+                    .map(|screen| ("w1:p1".to_string(), screen))
+                    .into_iter()
+                    .collect(),
+            }
+            .with_label("w1:p1", &format!("scout {TASK}"));
+            assert_eq!(
+                reclaim_stale_panes(&config, dir.path(), &mut agents),
+                (closed, 0),
+                "{what}"
+            );
+            assert_eq!(agents.closed.len(), closed, "{what}");
         }
     }
 
@@ -21482,6 +21569,63 @@ review_scope = "repo"
             };
             assert!(retry.reason.contains(fate), "{what}: {retry:?}");
         }
+    }
+
+    /// Card `20261230-b-bfa520`: the same for an original that failed to
+    /// start for another reason. Take `brief_held` for `failed_to_start` in
+    /// `probe_retry_originals` and the retry is refused over the draft
+    /// instead; skip its `ready` test and it starts beside a blocked agent.
+    #[test]
+    fn a_retry_starts_beside_an_ordinary_failed_start_only_for_typed_text() {
+        let label = format!("scout {ORIGINAL}");
+        let empty = || FakeLiveAgents::new(Vec::new()).with_empty_pane("w1:p1", Some(&label));
+        let with = |status| FakeLiveAgents::new(vec![original_agent(status)]).with_label(&label);
+        for (what, mut agents, screen, closed) in [
+            ("a draft", with(AgentState::Idle), Some(HALF_TYPED), 0),
+            ("a draft, no agent", empty(), Some(HALF_TYPED), 0),
+            ("no draft", with(AgentState::Idle), Some(EMPTY_BOX), 1),
+            ("no box", with(AgentState::Idle), Some("a splash"), 1),
+            ("a failed read", with(AgentState::Idle), None, 1),
+            ("a dead launch", empty(), Some("host % "), 1),
+            ("a failed read, no agent", empty(), None, 1),
+        ] {
+            let dir = mv_core::test_support::private_tempdir();
+            let root = dir.path();
+            let config = failed_original(root, ORIGINAL, "start-error");
+            agents.styled = screen.map(str::to_string);
+            let retry = super::supersede_collision_predecessor(
+                Some(&config),
+                root,
+                RETRY,
+                ORIGINAL,
+                &mut agents,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(agents.closed.len(), closed, "{what}");
+            let fate = if closed == 1 {
+                "its pane w1:p1 was closed first"
+            } else {
+                "its pane w1:p1 was left open"
+            };
+            assert!(retry.reason.contains("(start-error)"), "{what}: {retry:?}");
+            assert!(retry.reason.contains(fate), "{what}: {retry:?}");
+        }
+
+        let dir = mv_core::test_support::private_tempdir();
+        let config = failed_original(dir.path(), ORIGINAL, "start-error");
+        let mut agents = with(AgentState::Blocked);
+        agents.styled = Some(HALF_TYPED.to_string());
+        let error = super::supersede_collision_predecessor(
+            Some(&config),
+            dir.path(),
+            RETRY,
+            ORIGINAL,
+            &mut agents,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("is still in pane"), "{error}");
+        assert!(agents.closed.is_empty());
     }
 
     /// An original that never got an outcome is recorded before its pane is

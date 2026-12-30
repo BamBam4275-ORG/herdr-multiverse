@@ -1412,6 +1412,16 @@ pub struct SweepTask {
     pub brief_held: bool,
 }
 
+impl SweepTask {
+    /// Whether this run is recorded [`FAILED_TO_START`]. A person may have
+    /// typed in the pane it left open, so an automatic clean-up looks at the
+    /// input line right before it closes that pane. A later correction of a
+    /// [`Self::brief_held`] outcome does not change the answer.
+    pub fn failed_to_start(&self) -> bool {
+        self.brief_held || (self.recorded && self.outcome_state.as_deref() == Some(FAILED_TO_START))
+    }
+}
+
 /// The `state=` of the `event=result` a dispatch gets when its start never
 /// landed. Nothing the agent wrote is behind it, only a start check's
 /// verdict, so a later `event=started` for the same run overrides it.
@@ -3228,18 +3238,19 @@ pub fn sweep_project_with_live(
         sleep_minutes,
         live,
         agents,
-        |_, _| false,
+        |task, _| !task.brief_held,
     )
 }
 
 /// [`sweep_project_with_live`] using tasks folded from the caller's checked
 /// routing-history snapshot. Fresh write-time concurrency checks still run.
 ///
-/// `held_pane_is_free` is asked before the pane of a task whose brief was
-/// held back ([`SweepTask::brief_held`]) is reclaimed: may it be closed, or
-/// is there still text in its input line? The reader of input lines is in
-/// `mv-engine`, above this crate. [`sweep_project_with_live`] has none and
-/// leaves every such pane open.
+/// `input_line_is_free` is asked right before the pane of a task that failed
+/// to start ([`SweepTask::failed_to_start`]) is reclaimed: may it be closed,
+/// or is there text in its input line? The reader of input lines is in
+/// `mv-engine`, above this crate. [`sweep_project_with_live`] has none, and
+/// leaves every pane open whose brief was held back
+/// ([`SweepTask::brief_held`]).
 #[allow(clippy::too_many_arguments)]
 pub fn sweep_project_from_tasks<A: AgentPanes>(
     root: &Path,
@@ -3251,7 +3262,7 @@ pub fn sweep_project_from_tasks<A: AgentPanes>(
     sleep_minutes: i64,
     live: Option<&[LiveAgentStatus]>,
     agents: &mut A,
-    mut held_pane_is_free: impl FnMut(&SweepTask, &mut A) -> bool,
+    mut input_line_is_free: impl FnMut(&SweepTask, &mut A) -> bool,
 ) -> (SweepReport, Vec<SweepTask>) {
     let adopted = live.map_or_else(Vec::new, |live| {
         adopt_failed_starts(root, &mut tasks, live, None, !dry_run, agents)
@@ -3388,8 +3399,9 @@ pub fn sweep_project_from_tasks<A: AgentPanes>(
         .filter(|(task, _)| reclaim_lane_is_safe(task, &lane_checks))
         .collect();
 
-    let mut may_close =
-        |task: &SweepTask, agents: &mut A| !task.brief_held || held_pane_is_free(task, agents);
+    let mut may_close = |task: &SweepTask, agents: &mut A| {
+        !task.failed_to_start() || input_line_is_free(task, agents)
+    };
     let mut reclaimed = 0;
     if dry_run {
         for (task, _) in &candidates {
@@ -6930,11 +6942,17 @@ mod tests {
     }
 
     /// Drop the `may_close` check before `agents.close` in
-    /// `sweep_project_from_tasks` and the first pass closes the pane.
+    /// `sweep_project_from_tasks` and the first pass closes the pane. Make it
+    /// ask for `brief_held` alone and the ordinary failed start's closes.
     #[test]
-    fn sweep_asks_before_it_reclaims_the_pane_of_a_held_brief() {
+    fn sweep_asks_before_it_reclaims_the_pane_of_a_failed_start() {
         const TASK: &str = "20261220-scout-aaaaaa";
-        for free in [false, true] {
+        for (free, reason) in [
+            (false, BRIEF_HELD),
+            (true, BRIEF_HELD),
+            (false, "start-error"),
+            (true, "start-error"),
+        ] {
             let dir = mv_core::test_support::private_tempdir();
             let root = dir.path();
             write(
@@ -6944,7 +6962,7 @@ mod tests {
                      agent=demo-scou-gk\n\
                      2026-12-20T00:06:00+00:00\tevent=result\ttask={TASK}\tstatus=failed\t\
                      state=failed-to-start\trevisions=0\tpane=w1:p1\t\
-                     reason={BRIEF_HELD}: someone is typing\n"
+                     reason={reason}\n"
                 ),
             );
             for dry_run in [true, false] {
