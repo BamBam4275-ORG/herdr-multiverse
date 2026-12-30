@@ -21,6 +21,10 @@ use std::time::{Duration, Instant};
 
 use mv_win::{JobChild, Pipes};
 
+// Keep the platform name comparison available without a direct mv-win
+// dependency in callers of the process boundary.
+pub use mv_win::{environment_name_eq, environment_name_has_prefix};
+
 use super::{ChildStream, ChildStreams};
 
 pub mod suite;

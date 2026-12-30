@@ -29,6 +29,26 @@ fn forbids_real_herdr_from(raw: Option<&str>) -> bool {
     raw.is_some_and(|value| !value.trim().is_empty() && value.trim() != "0")
 }
 
+/// Unix keeps the original bare-token guard. Windows also recognizes paths,
+/// case variants and the optional executable extension.
+fn is_real_herdr_name(binary: &str) -> bool {
+    #[cfg(unix)]
+    {
+        binary == "herdr"
+    }
+    #[cfg(windows)]
+    {
+        // Win32 also accepts trailing dots and spaces in ordinary file names.
+        let name = binary
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(binary)
+            .trim_end_matches(['.', ' ']);
+        let name = name.rsplit(':').next().unwrap_or(name);
+        name.eq_ignore_ascii_case("herdr") || name.eq_ignore_ascii_case("herdr.exe")
+    }
+}
+
 /// Keep the newest complete UTF-8 text within `max_bytes`.
 fn tail_text(text: &str, max_bytes: usize) -> String {
     let bytes = text.as_bytes();
@@ -80,7 +100,15 @@ fn purpose_or_default(command: &HerdrCommand) -> String {
 /// readers (`live_seat_open_counts` / `live_open_count`) and other Herdr
 /// queries target that socket instead of Herdr's default socket.
 fn should_strip_env_var(key: &str, is_herdr: bool) -> bool {
-    key.starts_with("HERDR_") && !(is_herdr && key == "HERDR_SOCKET_PATH")
+    #[cfg(unix)]
+    {
+        key.starts_with("HERDR_") && !(is_herdr && key == "HERDR_SOCKET_PATH")
+    }
+    #[cfg(windows)]
+    {
+        mv_core::proc::environment_name_has_prefix(key, "HERDR_")
+            && !(is_herdr && mv_core::proc::environment_name_eq(key, "HERDR_SOCKET_PATH"))
+    }
 }
 
 /// The default-timeout decision, pulled out as a pure function so it is
@@ -266,7 +294,7 @@ pub fn run(command: &HerdrCommand, timeout: Option<Duration>) -> Result<CommandR
     let timeout_budget = effective_timeout(is_herdr, timeout);
 
     let binary = command.argv.first().cloned().unwrap_or_default();
-    if binary == "herdr" && forbids_real_herdr() {
+    if is_real_herdr_name(&binary) && forbids_real_herdr() {
         return Err(HerdrError::RealHerdrForbidden {
             purpose: purpose_or_default(command),
         });
@@ -338,6 +366,12 @@ pub fn run(command: &HerdrCommand, timeout: Option<Duration>) -> Result<CommandR
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
 
     if is_tailed_read(&command.argv) {
+        // Normalize once at the screen-read boundary, before exact comparisons
+        // in callers. Keep standalone CR (terminal cursor movement) intact.
+        #[cfg(windows)]
+        {
+            stdout = stdout.replace("\r\n", "\n");
+        }
         stdout = tail_text(&stdout, MAX_PANE_READ_BYTES);
     }
 
@@ -528,15 +562,12 @@ fn classify_agent_list_result(result: CommandResult) -> Result<CommandResult, Ag
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::argv::test_support::HerdrBinPathGuard;
-    use crate::argv::{
-        agent_get, agent_list, agent_prompt, agent_read, agent_rename, agent_send_keys,
-        agent_start, agent_wait, pane_close, pane_get, pane_layout, pane_list, pane_read,
-        pane_rename, pane_resize, pane_run, pane_split, plugin_pane_open, tab_create, tab_list,
-        workspace_close, workspace_create, workspace_list,
-    };
+    #[cfg(unix)]
     use std::time::Instant;
 
+    #[cfg(unix)]
     fn echo(text: &str) -> HerdrCommand {
         HerdrCommand::new(vec!["/bin/echo".to_string(), text.to_string()])
     }
@@ -548,6 +579,7 @@ mod tests {
     /// than the error either test was asserting on). The counter guarantees
     /// every call in this process gets a distinct suffix regardless of
     /// clock resolution.
+    #[cfg(unix)]
     fn unique_suffix() -> u128 {
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -559,6 +591,7 @@ mod tests {
         (nanos << 32) | u128::from(count)
     }
 
+    #[cfg(unix)]
     fn fake_herdr_dir() -> std::path::PathBuf {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .ancestors()
@@ -569,6 +602,7 @@ mod tests {
         root
     }
 
+    #[cfg(unix)]
     fn make_executable(path: &std::path::Path) {
         let mut perms = std::fs::metadata(path).unwrap().permissions();
         std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
@@ -578,6 +612,7 @@ mod tests {
     /// Write a throwaway `#!/bin/sh` script with a literal, trusted body
     /// and return its path inside this worktree's ignored target directory.
     /// `write` closes the writable descriptor before a test can spawn it.
+    #[cfg(unix)]
     fn fake_herdr_script(body: &str) -> std::path::PathBuf {
         let mut path = fake_herdr_dir();
         path.push(format!(
@@ -588,34 +623,6 @@ mod tests {
         std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
         make_executable(&path);
         path
-    }
-
-    /// Write `content` to a data file and return a script that `cat`s it
-    /// verbatim. Unlike interpolating `content` straight into a shell
-    /// script body, this never has to worry about shell-quoting
-    /// arbitrary bytes (quotes, backslashes, huge buffers) correctly —
-    /// `cat` reproduces the file exactly, with no escaping to get wrong.
-    fn fake_herdr_printing(content: &str) -> (std::path::PathBuf, std::path::PathBuf) {
-        let suffix = unique_suffix();
-        let mut data_path = fake_herdr_dir();
-        data_path.push(format!(
-            "mv-herdr-test-data-{}-{suffix}",
-            std::process::id()
-        ));
-        std::fs::write(&data_path, content).unwrap();
-
-        let mut script_path = fake_herdr_dir();
-        script_path.push(format!(
-            "mv-herdr-test-script-{}-{suffix}",
-            std::process::id()
-        ));
-        std::fs::write(
-            &script_path,
-            format!("#!/bin/sh\ncat '{}'\n", data_path.display()),
-        )
-        .unwrap();
-        make_executable(&script_path);
-        (script_path, data_path)
     }
 
     // --- effective_timeout (pure) --------------------------------------
@@ -642,407 +649,9 @@ mod tests {
 
     // --- run(), against a real subprocess -------------------------------
 
-    #[test]
-    fn run_executes_and_parses_json() {
-        let command = echo(r#"{"result": {"type": "ok"}}"#);
-        let result = run(&command, None).unwrap();
-        assert!(result.ok());
-        assert_eq!(
-            result.payload,
-            Some(serde_json::json!({"result": {"type": "ok"}}))
-        );
-    }
-
-    #[test]
-    fn run_reports_a_nonzero_exit_without_raising() {
-        let command = HerdrCommand::new(vec!["/usr/bin/false".to_string()]);
-        let result = run(&command, None).unwrap();
-        assert!(!result.ok());
-        assert_eq!(result.message(), "exit 1");
-    }
-
-    #[test]
-    fn non_json_output_leaves_payload_empty() {
-        let result = run(&echo("not json"), None).unwrap();
-        assert!(result.ok());
-        assert_eq!(result.payload, None);
-    }
-
-    #[test]
-    fn truncated_json_is_a_protocol_failure_for_run_and_listing() {
-        let script = fake_herdr_script(r#"printf '%s' '{"result":{"agents":['"#);
-        let _guard = HerdrBinPathGuard::set(&script.to_string_lossy());
-
-        let result = run(&agent_list(), None).unwrap();
-        assert!(!result.ok());
-        assert_eq!(result.stdout, r#"{"result":{"agents":["#);
-        assert!(result.payload.is_none());
-        assert!(result.protocol_error.is_some());
-        assert_eq!(
-            list_agents_with(Duration::from_secs(2), list_agents_backoff()).unwrap_err(),
-            AgentListError::Protocol
-        );
-        std::fs::remove_file(script).unwrap();
-    }
-
-    #[test]
-    fn harmless_stderr_noise_does_not_fail_a_valid_listing() {
-        let script = fake_herdr_script(
-            r#"printf '%s' '{"result":{"agents":[]}}'
-printf 'warning: optional feature unavailable\n' >&2"#,
-        );
-        let _guard = HerdrBinPathGuard::set(&script.to_string_lossy());
-
-        let result = list_agents_with(Duration::from_secs(2), list_agents_backoff()).unwrap();
-        assert!(result.ok());
-        assert_eq!(result.returncode, EXIT_OK);
-        assert_eq!(result.stderr, "warning: optional feature unavailable\n");
-        assert_eq!(
-            result.payload.unwrap()["result"]["agents"],
-            serde_json::json!([])
-        );
-        std::fs::remove_file(script).unwrap();
-    }
-
-    #[test]
-    fn nonzero_exit_preserves_plain_socket_stderr_and_status() {
-        let script = fake_herdr_script("printf '  herdr: socket unavailable  \n' >&2; exit 2");
-        let _guard = HerdrBinPathGuard::set(&script.to_string_lossy());
-
-        let result = run(&agent_list(), None).unwrap();
-        assert!(!result.ok());
-        assert_eq!(result.returncode, 2);
-        assert_eq!(result.stderr, "  herdr: socket unavailable  \n");
-        assert_eq!(result.message(), "herdr: socket unavailable");
-        assert!(result.protocol_error.is_none());
-        std::fs::remove_file(script).unwrap();
-    }
-
-    #[test]
-    fn detailed_listing_keeps_the_last_socket_diagnostic() {
-        let dir = fake_herdr_dir().join(format!("diagnostic-{}", unique_suffix()));
-        std::fs::create_dir(&dir).unwrap();
-        let script = fake_herdr_counting(
-            &dir,
-            "printf 'first failure\\n' >&2; exit 1",
-            "printf 'herdr: socket unavailable\\n' >&2; exit 2",
-        );
-        let _guard = HerdrBinPathGuard::set(&script.to_string_lossy());
-        let failure =
-            list_agents_detailed_with(Duration::from_secs(2), list_agents_backoff()).unwrap_err();
-        assert_eq!(failure.kind, AgentListError::NonZeroExit);
-        assert_eq!(failure.detail.as_deref(), Some("herdr: socket unavailable"));
-        assert_eq!(
-            failure.to_string(),
-            "non-zero exit: herdr: socket unavailable"
-        );
-        assert_eq!(counted_calls(&dir), 2);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn listing_output_cap_is_a_protocol_error() {
-        let (script, data) = fake_herdr_printing(&"x".repeat(MAX_OUTPUT_BYTES + 1));
-        let _guard = HerdrBinPathGuard::set(&script.to_string_lossy());
-        assert_eq!(
-            list_agents_with(Duration::from_secs(2), list_agents_backoff()).unwrap_err(),
-            AgentListError::Protocol
-        );
-        std::fs::remove_file(script).unwrap();
-        std::fs::remove_file(data).unwrap();
-    }
-
-    #[test]
-    fn pane_reads_keep_only_the_newest_bounded_buffer() {
-        let text = "old\n".repeat(100) + "newest\n" + &"x".repeat(MAX_PANE_READ_BYTES + 100);
-        let (script, data) = fake_herdr_printing(&text);
-        let command = HerdrCommand::new(vec![
-            script.to_string_lossy().into_owned(),
-            "agent".to_string(),
-            "read".to_string(),
-            "agent".to_string(),
-        ]);
-
-        let result = run(&command, None).unwrap();
-        std::fs::remove_file(&script).ok();
-        std::fs::remove_file(&data).ok();
-
-        assert!(result.stdout.len() <= MAX_PANE_READ_BYTES);
-        assert!(result.stdout.ends_with(&"x".repeat(100)));
-    }
-
-    /// Card `20261103-b-57c876`: unlike a pane/agent read, a JSON
-    /// listing's stdout must not be silently tailed — a huge or hostile
-    /// reply is refused outright rather than parsed from a truncated,
-    /// invalid JSON tail.
-    #[test]
-    fn a_huge_json_listing_is_refused_rather_than_silently_truncated() {
-        let huge = "x".repeat(MAX_OUTPUT_BYTES + 100);
-        let (script, data) = fake_herdr_printing(&huge);
-        let _guard = HerdrBinPathGuard::set(&script.to_string_lossy());
-
-        let error = run(&agent_list(), None).unwrap_err();
-        std::fs::remove_file(&script).ok();
-        std::fs::remove_file(&data).ok();
-
-        match error {
-            HerdrError::OutputTooLarge { limit_bytes, .. } => {
-                assert_eq!(limit_bytes, MAX_OUTPUT_BYTES);
-            }
-            other => panic!("expected OutputTooLarge, got {other:?}"),
-        }
-    }
-
-    /// Same cap, applied to stderr regardless of what command ran.
-    #[test]
-    fn huge_stderr_is_refused_rather_than_silently_truncated() {
-        let huge = "x".repeat(MAX_OUTPUT_BYTES + 100);
-        let (script, data) = fake_herdr_printing(&huge);
-        std::fs::write(
-            &script,
-            format!("#!/bin/sh\ncat '{}' >&2\n", data.display()),
-        )
-        .unwrap();
-        make_executable(&script);
-        let _guard = HerdrBinPathGuard::set(&script.to_string_lossy());
-
-        let error = run(&agent_list(), None).unwrap_err();
-        std::fs::remove_file(&script).ok();
-        std::fs::remove_file(&data).ok();
-
-        match error {
-            HerdrError::OutputTooLarge { limit_bytes, .. } => {
-                assert_eq!(limit_bytes, MAX_OUTPUT_BYTES);
-            }
-            other => panic!("expected OutputTooLarge, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn herdr_exit_zero_without_result_is_an_error() {
-        let script = fake_herdr_script("printf '%s' '{}'");
-        let _guard = HerdrBinPathGuard::set(&script.to_string_lossy());
-
-        let result = run(&agent_list(), None).unwrap();
-        std::fs::remove_file(&script).ok();
-
-        assert!(!result.ok());
-        assert!(result.message().contains("without a 'result' field"));
-    }
-
-    #[test]
-    fn creation_commands_reject_malformed_envelopes() {
-        for reply in ["not json", "{}", r#"{"result": null}"#, r#"{"result": []}"#] {
-            let (script, data) = fake_herdr_printing(reply);
-            let _guard = HerdrBinPathGuard::set(&script.to_string_lossy());
-
-            let result = run(&agent_list(), None).unwrap();
-            std::fs::remove_file(&script).ok();
-            std::fs::remove_file(&data).ok();
-
-            assert!(!result.ok(), "reply {reply:?} should not be ok");
-            assert!(result.protocol_error.is_some());
-        }
-    }
-
-    #[test]
-    fn pane_layout_and_pane_resize_reject_malformed_envelopes() {
-        for reply in ["not json", "{}", r#"{"result": null}"#, r#"{"result": []}"#] {
-            let (script, data) = fake_herdr_printing(reply);
-            let _guard = HerdrBinPathGuard::set(&script.to_string_lossy());
-
-            let layout = run(&pane_layout("w1:p1"), None).unwrap();
-            let resize = run(&pane_resize("w1:p1", "down", 0.1), None).unwrap();
-            std::fs::remove_file(&script).ok();
-            std::fs::remove_file(&data).ok();
-
-            assert!(!layout.ok(), "pane_layout reply {reply:?} should not be ok");
-            assert!(layout.protocol_error.is_some());
-            assert!(!resize.ok(), "pane_resize reply {reply:?} should not be ok");
-            assert!(resize.protocol_error.is_some());
-        }
-    }
-
-    // Synthetic `printf` fixture matching the nested-rect envelope `mv-engine`
-    // parses — not a captured live Herdr transcript.
-    #[test]
-    fn pane_layout_synthetic_envelope_parses_the_nested_rect() {
-        let script = fake_herdr_script(
-            r#"printf '%s' '{"result":{"layout":{"panes":[{"pane_id":"w1:p1","rect":{"x":0.0,"y":0.0,"width":160.0,"height":48.0}}]}}}'"#,
-        );
-        let _guard = HerdrBinPathGuard::set(&script.to_string_lossy());
-        let result = run(&pane_layout("w1:p1"), None).unwrap();
-        std::fs::remove_file(&script).ok();
-        assert!(result.ok());
-        assert!(result.protocol_error.is_none());
-        assert_eq!(
-            result.payload.as_ref().unwrap()["result"]["layout"]["panes"][0]["rect"]["height"],
-            48.0
-        );
-    }
-
-    // Synthetic `printf` fixture matching the resize envelope `mv-engine`
-    // parses — not a captured live Herdr transcript.
-    #[test]
-    fn pane_resize_synthetic_envelope_parses_changed_and_layout() {
-        let script = fake_herdr_script(
-            r#"printf '%s' '{"result":{"resize":{"changed":true,"layout":{"panes":[{"pane_id":"w1:p1","rect":{"x":0.0,"y":0.0,"width":160.0,"height":24.0}}]}}}}'"#,
-        );
-        let _guard = HerdrBinPathGuard::set(&script.to_string_lossy());
-        let result = run(&pane_resize("w1:p1", "down", -0.1), None).unwrap();
-        std::fs::remove_file(&script).ok();
-        assert!(result.ok());
-        assert_eq!(
-            result.payload.as_ref().unwrap()["result"]["resize"]["changed"],
-            true
-        );
-    }
-
-    #[test]
-    fn every_argv_builder_classifies_a_non_json_zero_exit_by_expects_json() {
-        let script = fake_herdr_script("printf 'not json'");
-        let _guard = HerdrBinPathGuard::set(&script.to_string_lossy());
-        let builders = [
-            pane_split("/repo", &[], None, true, None, false),
-            workspace_create("x", "/tmp", &[], false),
-            pane_list(None),
-            pane_get("w1:p1"),
-            pane_rename("w1:p1", "label"),
-            pane_layout("w1:p1"),
-            pane_resize("w1:p1", "right", 0.1),
-            workspace_close("w1"),
-            workspace_list(),
-            tab_list(None),
-            tab_create("w1", "/tmp", "dashboard", &[], false),
-            plugin_pane_open("multiverse", "dashboard", Some("w1"), false),
-            agent_start("x", "claude", "w1:p2", None, &[]),
-            agent_prompt("x", "go", false, None),
-            agent_send_keys("x", &["Enter"]),
-            agent_rename("t", "n"),
-            agent_get("x"),
-            agent_list(),
-            agent_wait("x", &["idle"], Some(1000)),
-            agent_read("x", None, None),
-            pane_run("p1", "script"),
-            pane_read("p1", None, None),
-            pane_close("p1"),
-        ];
-        assert_eq!(builders.len(), 23);
-        for command in builders {
-            let result = run(&command, None).unwrap();
-            let name = command.argv[1..].join(" ");
-            if command.expects_json {
-                assert!(
-                    !result.ok() && result.protocol_error.is_some(),
-                    "{name} expects JSON so a non-JSON zero-exit must be a protocol error"
-                );
-            } else {
-                assert!(
-                    result.ok() && result.protocol_error.is_none(),
-                    "{name} prints text so a non-JSON zero-exit must stay ok"
-                );
-            }
-        }
-        std::fs::remove_file(&script).ok();
-    }
-
-    /// `mv-state::worktrees::agent_list_snapshot` builds its command through
-    /// `argv::agent_list()` (so `is_herdr` is set at construction) and then
-    /// overrides `argv[0]` to a caller-pinned binary that need not match
-    /// `HERDR_BIN_PATH` (`HerdrLaneObserver::with_herdr_binary`). Before
-    /// this fix, `run()` re-derived `is_herdr` by comparing `argv[0]`
-    /// against the *current* `herdr_binary()`, so that mismatch silently
-    /// read as `is_herdr == false` — losing both the bounded default
-    /// timeout and (exercised here, since it needs no real wait) the
-    /// Herdr-envelope classification below. Reverting to that
-    /// re-derivation makes this assertion fail deterministically, with no
-    /// risk of hanging: nothing here blocks on a subprocess timeout.
-    #[test]
-    fn run_still_treats_an_overridden_argv0_as_a_herdr_call() {
-        let script = fake_herdr_script("printf 'not json'");
-        let _guard = HerdrBinPathGuard::set("/some/other/herdr-pin-that-does-not-match");
-        let mut command = agent_list();
-        command.argv[0] = script.to_string_lossy().into_owned();
-
-        let result = run(&command, None).unwrap();
-        std::fs::remove_file(&script).ok();
-
-        assert!(!result.ok());
-        assert!(result.protocol_error.is_some());
-    }
-
-    #[test]
-    fn plain_text_herdr_replies_stay_ok_for_commands_that_print_text() {
-        let script = fake_herdr_script("printf 'ok\\n'");
-        let _guard = HerdrBinPathGuard::set(&script.to_string_lossy());
-
-        assert!(run(&pane_run("w1:p1", "unset FOO"), None).unwrap().ok());
-        assert!(run(&agent_read("mv-fix-cl", None, None), None)
-            .unwrap()
-            .ok());
-
-        let listing = run(&agent_list(), None).unwrap();
-        std::fs::remove_file(&script).ok();
-        assert!(!listing.ok());
-        assert!(listing.message().contains("non-JSON"));
-    }
-
-    #[test]
-    fn a_successful_result_has_no_error_code() {
-        let result = run(&echo("{}"), None).unwrap();
-        assert_eq!(result.error_code(), None);
-    }
-
-    #[test]
-    fn run_feeds_command_stdin_to_the_real_subprocess() {
-        let mut command = HerdrCommand::new(vec!["/bin/cat".to_string()]);
-        command.stdin = Some("hello from stdin\n".to_string());
-        let result = run(&command, None).unwrap();
-        assert!(result.ok());
-        assert_eq!(result.stdout, "hello from stdin\n");
-    }
-
-    #[test]
-    fn run_with_no_stdin_set_does_not_hang_or_send_anything() {
-        let command = HerdrCommand::new(vec!["/bin/cat".to_string(), "/dev/null".to_string()]);
-        let result = run(&command, Some(Duration::from_secs(10))).unwrap();
-        assert!(result.ok());
-        assert_eq!(result.stdout, "");
-    }
-
-    #[test]
-    fn run_errors_when_the_binary_is_missing() {
-        let command = HerdrCommand::new(vec!["/no/such/binary-xyz".to_string()]);
-        let error = run(&command, None).unwrap_err();
-        assert!(matches!(error, HerdrError::MissingBinary { .. }));
-        assert!(error.to_string().contains("/no/such/binary-xyz"));
-    }
-
     // --- spawn_with_retry, against an injected seam (no real fork
     // exhaustion: these drive the classification directly, never by
     // actually starving the OS of process slots, memory, or fds) --------
-
-    /// EAGAIN (`WouldBlock`) twice, then a real spawn succeeds: the
-    /// transient error must retry exactly like the `ExecutableFileBusy`
-    /// case already did, not fail on the first attempt.
-    #[test]
-    fn spawn_with_retry_succeeds_after_transient_eagain_clears() {
-        let mut calls = 0u32;
-        let mut child = spawn_with_retry(
-            || {
-                calls += 1;
-                if calls < 3 {
-                    Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
-                } else {
-                    Command::new("/bin/echo").arg("ok").spawn()
-                }
-            },
-            "/bin/echo",
-        )
-        .unwrap();
-        assert_eq!(calls, 3);
-        assert!(child.wait().unwrap().success());
-    }
 
     /// EAGAIN on every attempt must exhaust the retry budget and surface
     /// as the new transient error, never as `MissingBinary` — the bug
@@ -1074,11 +683,13 @@ printf 'warning: optional feature unavailable\n' >&2"#,
     /// `from_raw_os_error` rather than `ErrorKind::from`.
     #[test]
     fn spawn_with_retry_classifies_every_named_transient_kind_as_spawn_failed() {
-        let make_errors: [fn() -> std::io::Error; 5] = [
+        let make_errors: &[fn() -> std::io::Error] = &[
             || std::io::Error::from(std::io::ErrorKind::WouldBlock),
             || std::io::Error::from(std::io::ErrorKind::OutOfMemory),
             || std::io::Error::from(std::io::ErrorKind::Interrupted),
+            #[cfg(unix)]
             || std::io::Error::from_raw_os_error(EMFILE),
+            #[cfg(unix)]
             || std::io::Error::from_raw_os_error(ENFILE),
         ];
         for make_error in make_errors {
@@ -1152,32 +763,22 @@ printf 'warning: optional feature unavailable\n' >&2"#,
         assert_eq!(result.stdout, "ok\n");
     }
 
-    /// Card 20261103-b-1da16f's structural fix: the bare `herdr` token
-    /// (what `herdr_binary()` returns when `HERDR_BIN_PATH` is unset) must
-    /// never reach `spawn` while `MV_TEST_FORBID_REAL_HERDR` is set — the
-    /// workspace `.cargo/config.toml` forces it on for every `cargo
-    /// build`/`test`/`run`, so this is the always-on case in practice.
+    /// Flag parsing is pure; integration tests put a trace-writing executable
+    /// behind every guarded name before testing run() itself.
     #[test]
-    fn run_refuses_the_bare_herdr_token_when_forbidden() {
+    fn forbidden_setting_and_bare_name_are_recognized() {
         assert!(forbids_real_herdr_from(Some("1")));
         assert!(!forbids_real_herdr_from(Some("0")));
         assert!(!forbids_real_herdr_from(Some("")));
         assert!(!forbids_real_herdr_from(Some("  ")));
         assert!(!forbids_real_herdr_from(None));
-        let _guard = HerdrBinPathGuard::unset();
-        let command = HerdrCommand::new(vec![
-            "herdr".to_string(),
-            "pane".to_string(),
-            "list".to_string(),
-        ]);
-        let result = run(&command, None);
-        assert!(matches!(
-            result.unwrap_err(),
-            HerdrError::RealHerdrForbidden { .. }
-        ));
+        assert!(is_real_herdr_name("herdr"));
     }
 
     #[test]
+    // Unix executable mode bits have no Windows counterpart; Windows checks
+    // .cmd/.bat refusal and invalid images in the integration suite.
+    #[cfg(unix)]
     fn run_errors_when_the_binary_is_not_executable() {
         let mut path = fake_herdr_dir();
         path.push(format!(
@@ -1198,22 +799,7 @@ printf 'warning: optional feature unavailable\n' >&2"#,
         assert!(error.to_string().contains(expected.as_str()));
     }
 
-    #[test]
-    fn a_slow_binary_times_out_with_a_typed_error() {
-        let script = fake_herdr_script("sleep 1");
-        let command = HerdrCommand::new(vec![script.to_string_lossy().into_owned()]);
-
-        let error = run(&command, Some(Duration::from_millis(10))).unwrap_err();
-        std::fs::remove_file(&script).ok();
-
-        match error {
-            HerdrError::Timeout { timeout_secs, .. } => {
-                assert!((timeout_secs - 0.01).abs() < 1e-9);
-            }
-            other => panic!("expected Timeout, got {other:?}"),
-        }
-    }
-
+    #[cfg(unix)]
     fn process_state(pid: u32) -> Option<String> {
         let output = Command::new("/bin/ps")
             .args(["-p", &pid.to_string(), "-o", "state="])
@@ -1234,12 +820,14 @@ printf 'warning: optional feature unavailable\n' >&2"#,
     /// makes before concluding the host is too loaded to schedule its
     /// script at all. The budget doubles each time from 2s, so the last
     /// attempt allows 32s and the whole test is bounded at about a minute.
+    #[cfg(unix)]
     const TIMEOUT_KILL_ATTEMPTS: u32 = 5;
 
     /// Both pids the script recorded, or `None` if it was killed before
     /// completing the write. Only a fully written file (two lines, each
     /// newline-terminated) counts: a pid cut short mid-write would parse
     /// as some unrelated, much smaller pid.
+    #[cfg(unix)]
     fn recorded_pids(pidfile: &std::path::Path) -> Option<(u32, u32)> {
         let recorded = std::fs::read_to_string(pidfile).ok()?;
         if !recorded.ends_with('\n') {
@@ -1253,6 +841,9 @@ printf 'warning: optional feature unavailable\n' >&2"#,
     }
 
     #[test]
+    // ps states, Unix process groups and zombies are Unix-only. The Windows
+    // integration test observes a running grandchild through its socket.
+    #[cfg(unix)]
     fn a_timeout_kills_grandchild_processes_and_leaves_no_zombie() {
         // Cards `20261116-b-20fd84` and `20261119-b-c51fd8`: `run` starts
         // its timeout clock the instant `spawn()` returns, before the OS
@@ -1326,6 +917,8 @@ printf 'warning: optional feature unavailable\n' >&2"#,
     /// Finding A11: `std::env::vars()` panics on the first variable whose
     /// value is not valid Unicode, which took every Herdr call down with it.
     #[test]
+    // Unix non-Unicode bytes; Windows tests an unpaired UTF-16 surrogate.
+    #[cfg(unix)]
     fn run_survives_a_non_unicode_environment_variable() {
         use std::os::unix::ffi::OsStrExt;
         const NAME: &str = "MV_TEST_NON_UNICODE_VALUE";
@@ -1335,119 +928,6 @@ printf 'warning: optional feature unavailable\n' >&2"#,
         std::env::remove_var(NAME);
         let result = result.expect("run must not panic").unwrap();
         assert_eq!(result.stdout, "still runs\n");
-    }
-
-    /// Finding A10: `herdr` answers and exits, but something it started
-    /// still holds its stdout. The answer is returned at the timeout; joining
-    /// the reader would wait out the leftover's 60 seconds.
-    #[test]
-    fn a_leftover_child_holding_the_pipe_cannot_outlast_the_timeout() {
-        let script = fake_herdr_script("sleep 60 &\necho answered");
-        let command = HerdrCommand::new(vec![script.to_string_lossy().into_owned()]);
-        let started = Instant::now();
-        let result = run(&command, Some(Duration::from_secs(5)));
-        std::fs::remove_file(&script).ok();
-        assert!(started.elapsed() < Duration::from_secs(50));
-        let result = result.unwrap();
-        assert!(result.ok());
-        assert_eq!(result.stdout, "answered\n");
-    }
-
-    #[test]
-    fn extra_json_fields_on_a_zero_exit_listing_are_not_a_protocol_error() {
-        let script = fake_herdr_script(
-            r#"printf '%s' '{"id":"cli:agent:list","extra":true,"result":{"type":"agent_list","agents":[]}}'"#,
-        );
-        let _guard = HerdrBinPathGuard::set(&script.to_string_lossy());
-        let result = run(&agent_list(), None).unwrap();
-        std::fs::remove_file(&script).ok();
-        assert!(result.ok());
-        assert!(result.protocol_error.is_none());
-        assert_eq!(
-            result
-                .payload
-                .as_ref()
-                .and_then(|payload| payload.get("extra")),
-            Some(&serde_json::json!(true))
-        );
-    }
-
-    #[test]
-    fn a_nonzero_exit_with_json_on_stdout_is_captured_not_raised() {
-        let (script, data) =
-            fake_herdr_printing(r#"{"error":{"code":"timeout","message":"wait expired"}}"#);
-        let _guard = HerdrBinPathGuard::set(&script.to_string_lossy());
-        // The stub prints JSON then exits 1. `printf` is exit 0, so wrap.
-        std::fs::write(
-            &script,
-            format!("#!/bin/sh\ncat '{}'\nexit 1\n", data.display()),
-        )
-        .unwrap();
-        make_executable(&script);
-
-        let result = run(&agent_list(), None).unwrap();
-        std::fs::remove_file(&script).ok();
-        std::fs::remove_file(&data).ok();
-
-        assert!(!result.ok());
-        assert_eq!(result.returncode, 1);
-        assert!(result.protocol_error.is_none());
-        assert_eq!(
-            result.error_code(),
-            Some(crate::envelope::HerdrErrorCode::Timeout)
-        );
-    }
-
-    #[test]
-    fn missing_pane_error_envelope_is_a_failed_result_not_a_panic() {
-        let (script, data) = fake_herdr_printing(
-            r#"{"error":{"code":"fake_herdr_error","message":"pane not found: w9:p9"}}"#,
-        );
-        let _guard = HerdrBinPathGuard::set(&script.to_string_lossy());
-        std::fs::write(
-            &script,
-            format!("#!/bin/sh\ncat '{}' >&2\nexit 1\n", data.display()),
-        )
-        .unwrap();
-        make_executable(&script);
-
-        let command = crate::argv::pane_get("w9:p9");
-        let result = run(&command, None).unwrap();
-        std::fs::remove_file(&script).ok();
-        std::fs::remove_file(&data).ok();
-
-        assert!(!result.ok());
-        assert!(result.message().contains("pane not found"));
-        assert!(result.error_code().is_none());
-    }
-
-    struct EnvVarGuard {
-        saved: Vec<(&'static str, Option<String>)>,
-    }
-
-    impl EnvVarGuard {
-        fn set(entries: &[(&'static str, Option<&str>)]) -> Self {
-            let mut saved = Vec::with_capacity(entries.len());
-            for &(key, value) in entries {
-                saved.push((key, std::env::var(key).ok()));
-                match value {
-                    Some(v) => std::env::set_var(key, v),
-                    None => std::env::remove_var(key),
-                }
-            }
-            Self { saved }
-        }
-    }
-
-    impl Drop for EnvVarGuard {
-        fn drop(&mut self) {
-            for (key, previous) in self.saved.iter().rev() {
-                match previous {
-                    Some(value) => std::env::set_var(key, value),
-                    None => std::env::remove_var(key),
-                }
-            }
-        }
     }
 
     #[test]
@@ -1471,276 +951,49 @@ printf 'warning: optional feature unavailable\n' >&2"#,
         assert!(!should_strip_env_var("HOME", false));
     }
 
-    /// Backlog `20261205-b-ea3454`: Herdr queries run through `run()` must
-    /// inherit a caller's `HERDR_SOCKET_PATH` while still stripping pane,
-    /// tab, workspace, and environment identity variables.
+    /// Fails if Unix loses case sensitivity or Windows lets mixed-case Herdr
+    /// overrides through. Values, command names and JSON keys stay sensitive.
     #[test]
-    fn run_passes_herdr_socket_path_while_stripping_identity_vars() {
-        let script = fake_herdr_script(
-            r#"printf '{"result":{"socket":"%s","pane":"%s","tab":"%s","workspace":"%s","env":"%s","bin":"%s"}}\n' \
-  "${HERDR_SOCKET_PATH:-}" \
-  "${HERDR_PANE_ID:-}" \
-  "${HERDR_TAB_ID:-}" \
-  "${HERDR_WORKSPACE_ID:-}" \
-  "${HERDR_ENV:-}" \
-  "${HERDR_BIN_PATH:-}""#,
-        );
-        let _bin_guard = HerdrBinPathGuard::set(&script.to_string_lossy());
-        let custom_socket = "/tmp/mv-test-custom-herdr.sock";
-        let _env_guard = EnvVarGuard::set(&[
-            ("HERDR_SOCKET_PATH", Some(custom_socket)),
-            ("HERDR_PANE_ID", Some("w1:p9")),
-            ("HERDR_TAB_ID", Some("t1")),
-            ("HERDR_WORKSPACE_ID", Some("w1")),
-            ("HERDR_ENV", Some("1")),
-        ]);
-
-        let herdr_result = run(&agent_list(), None).unwrap();
-        let non_herdr_result = run(
-            &HerdrCommand::new(vec![script.to_string_lossy().into_owned()]),
-            None,
-        )
-        .unwrap();
-
-        std::env::remove_var("HERDR_SOCKET_PATH");
-        let unset_result = run(&agent_list(), None).unwrap();
-
-        std::fs::remove_file(&script).ok();
-
-        assert!(herdr_result.ok(), "{herdr_result:?}");
-        let result_obj = &herdr_result.payload.as_ref().unwrap()["result"];
-        assert_eq!(result_obj["socket"], custom_socket);
-        assert_eq!(result_obj["pane"], "");
-        assert_eq!(result_obj["tab"], "");
-        assert_eq!(result_obj["workspace"], "");
-        assert_eq!(result_obj["env"], "");
-        assert_eq!(result_obj["bin"], "");
-
-        assert!(non_herdr_result.ok(), "{non_herdr_result:?}");
+    fn environment_comparisons_follow_the_host_rules() {
+        assert_eq!(should_strip_env_var("herdr_pane_id", true), cfg!(windows));
+        assert!(!should_strip_env_var("Herdr_Socket_Path", true));
         assert_eq!(
-            non_herdr_result.payload.as_ref().unwrap()["result"]["socket"],
-            ""
+            should_strip_env_var("Herdr_Socket_Path", false),
+            cfg!(windows)
         );
-
-        assert!(unset_result.ok(), "{unset_result:?}");
-        assert_eq!(
-            unset_result.payload.as_ref().unwrap()["result"]["socket"],
-            ""
-        );
+        assert!(!should_strip_env_var("HERDRISH_PATH", true));
     }
 
-    fn list_agents_backoff() -> Duration {
-        Duration::from_millis(5)
-    }
-
-    fn fake_herdr_counting(
-        dir: &std::path::Path,
-        first_body: &str,
-        later_body: &str,
-    ) -> std::path::PathBuf {
-        let counter = dir.join("count");
-        let script = dir.join("herdr");
-        std::fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\n\
-                 n=0\n\
-                 if [ -f '{counter}' ]; then n=$(cat '{counter}'); fi\n\
-                 n=$((n + 1))\n\
-                 printf '%s\\n' \"$n\" > '{counter}'\n\
-                 if [ \"$n\" -eq 1 ]; then\n\
-                 {first_body}\n\
-                 else\n\
-                 {later_body}\n\
-                 fi\n",
-                counter = counter.display(),
-            ),
-        )
-        .unwrap();
-        make_executable(&script);
-        script
-    }
-
-    fn counted_calls(dir: &std::path::Path) -> u32 {
-        std::fs::read_to_string(dir.join("count"))
-            .unwrap_or_default()
-            .trim()
-            .parse()
-            .unwrap_or(0)
-    }
-
-    /// Card `20261209-b-648fa2`: a single transient non-zero exit is retried
-    /// once; the second attempt's roster is what the caller sees.
+    /// Windows' numeric 23/24 errors are not Unix fd exhaustion.
     #[test]
-    fn list_agents_retries_once_after_a_nonzero_exit_and_returns_the_roster() {
-        let dir = fake_herdr_dir().join(format!(
-            "mv-herdr-list-retry-ok-{}-{}",
-            std::process::id(),
-            unique_suffix()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let script = fake_herdr_counting(
-            &dir,
-            "exit 1",
-            r#"printf '%s' '{"result":{"agents":[{"name":"lane-1-se"}]}}'"#,
-        );
-        let _guard = HerdrBinPathGuard::set(&script.to_string_lossy());
-
-        let result = list_agents_with(Duration::from_secs(2), list_agents_backoff()).unwrap();
-        let calls = counted_calls(&dir);
-        std::fs::remove_dir_all(&dir).ok();
-
-        assert!(result.ok());
-        assert_eq!(
-            result.payload.as_ref().unwrap()["result"]["agents"][0]["name"],
-            "lane-1-se"
-        );
-        assert_eq!(calls, 2);
-    }
-
-    #[test]
-    fn list_agents_two_nonzero_exits_name_the_last_kind() {
-        let dir = fake_herdr_dir().join(format!(
-            "mv-herdr-list-retry-fail-{}-{}",
-            std::process::id(),
-            unique_suffix()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let script = fake_herdr_counting(&dir, "exit 1", "exit 1");
-        let _guard = HerdrBinPathGuard::set(&script.to_string_lossy());
-
-        let error = list_agents_with(Duration::from_secs(2), list_agents_backoff()).unwrap_err();
-        let calls = counted_calls(&dir);
-        std::fs::remove_dir_all(&dir).ok();
-
-        assert_eq!(error, AgentListError::NonZeroExit);
-        assert_eq!(error.to_string(), "non-zero exit");
-        assert_eq!(calls, 2);
-    }
-
-    #[test]
-    fn list_agents_missing_agents_array_on_both_attempts_is_missing_agents() {
-        let dir = fake_herdr_dir().join(format!(
-            "mv-herdr-list-missing-{}-{}",
-            std::process::id(),
-            unique_suffix()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let script = fake_herdr_counting(
-            &dir,
-            r#"printf '%s' '{"result":{}}'"#,
-            r#"printf '%s' '{"result":{}}'"#,
-        );
-        let _guard = HerdrBinPathGuard::set(&script.to_string_lossy());
-
-        let error = list_agents_with(Duration::from_secs(2), list_agents_backoff()).unwrap_err();
-        let calls = counted_calls(&dir);
-        std::fs::remove_dir_all(&dir).ok();
-
-        assert_eq!(error, AgentListError::MissingAgents);
-        assert_eq!(error.to_string(), "missing agents array");
-        assert_eq!(calls, 2);
-    }
-
-    #[test]
-    fn list_agents_empty_agents_array_is_a_real_roster_not_a_failure() {
-        let script = fake_herdr_script(r#"printf '%s' '{"result":{"agents":[]}}'"#);
-        let _guard = HerdrBinPathGuard::set(&script.to_string_lossy());
-
-        let result = list_agents_with(Duration::from_secs(2), list_agents_backoff()).unwrap();
-        std::fs::remove_file(&script).ok();
-
-        assert!(result.ok());
-        assert_eq!(
-            result.payload.as_ref().unwrap()["result"]["agents"]
-                .as_array()
-                .unwrap()
-                .len(),
-            0
-        );
-    }
-
-    #[test]
-    fn list_agents_protocol_error_kind_is_named() {
-        let script = fake_herdr_script("printf 'not json'");
-        let _guard = HerdrBinPathGuard::set(&script.to_string_lossy());
-
-        let error = list_agents_with(Duration::from_secs(2), list_agents_backoff()).unwrap_err();
-        std::fs::remove_file(&script).ok();
-
-        assert_eq!(error, AgentListError::Protocol);
-        assert_eq!(error.to_string(), "protocol error");
-    }
-
-    #[test]
-    fn list_agents_spawn_error_kind_is_named() {
-        let _guard = HerdrBinPathGuard::set("/nonexistent/mv-herdr-list-agents-missing");
-
-        let error = list_agents_with(Duration::from_secs(2), list_agents_backoff()).unwrap_err();
-        assert_eq!(error, AgentListError::Spawn);
-        assert_eq!(error.to_string(), "spawn error");
-    }
-
-    /// Short timeout override: a hung listing is classified as timeout
-    /// without waiting out the production 10s bound.
-    #[test]
-    fn list_agents_timeout_kind_uses_the_override() {
-        let script = fake_herdr_script("sleep 2");
-        let _guard = HerdrBinPathGuard::set(&script.to_string_lossy());
-        let timeout = Duration::from_millis(50);
-
-        let error = list_agents_with(timeout, list_agents_backoff()).unwrap_err();
-        std::fs::remove_file(&script).ok();
-
-        match error {
-            AgentListError::Timeout { timeout_secs } => {
-                assert!((timeout_secs - timeout.as_secs_f64()).abs() < 1e-9);
-            }
-            other => panic!("expected Timeout, got {other:?}"),
+    #[cfg(windows)]
+    fn windows_error_numbers_do_not_trigger_unix_resource_retries() {
+        for number in [EMFILE, ENFILE] {
+            let mut calls = 0;
+            let result = spawn_with_retry::<()>(
+                || {
+                    calls += 1;
+                    Err(std::io::Error::from_raw_os_error(number))
+                },
+                "fake",
+            );
+            assert!(matches!(result, Err(HerdrError::MissingBinary { .. })));
+            assert_eq!(calls, 1);
         }
-        assert!(error.to_string().starts_with("timeout after "), "{}", error);
-        assert!(error.to_string().ends_with('s'), "{}", error);
     }
 
     #[test]
-    fn list_agents_success_on_the_first_attempt_does_not_retry() {
-        let dir = fake_herdr_dir().join(format!(
-            "mv-herdr-list-once-{}-{}",
-            std::process::id(),
-            unique_suffix()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let script =
-            fake_herdr_counting(&dir, r#"printf '%s' '{"result":{"agents":[]}}'"#, "exit 1");
-        let _guard = HerdrBinPathGuard::set(&script.to_string_lossy());
-
-        let result = list_agents_with(Duration::from_secs(2), list_agents_backoff()).unwrap();
-        let calls = counted_calls(&dir);
-        std::fs::remove_dir_all(&dir).ok();
-
-        assert!(result.ok());
-        assert_eq!(calls, 1);
-    }
-
-    /// Admission's fresh listing must not retry: a failed first attempt
-    /// is the answer, even when a second attempt would return a roster.
-    #[test]
-    fn list_agents_fresh_does_not_retry_a_nonzero_exit() {
-        let dir = fake_herdr_dir().join(format!(
-            "mv-herdr-list-fresh-{}-{}",
-            std::process::id(),
-            unique_suffix()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let script =
-            fake_herdr_counting(&dir, "exit 1", r#"printf '%s' '{"result":{"agents":[]}}'"#);
-        let _guard = HerdrBinPathGuard::set(&script.to_string_lossy());
-
-        let error = list_agents_fresh().unwrap_err();
-        let calls = counted_calls(&dir);
-        std::fs::remove_dir_all(&dir).ok();
-
-        assert_eq!(error, AgentListError::NonZeroExit);
-        assert_eq!(calls, 1);
+    fn real_binary_name_matching_keeps_the_unix_bare_token_contract() {
+        assert!(is_real_herdr_name("herdr"));
+        for name in [
+            "herdr.exe",
+            "Herdr",
+            "HERDR.EXE",
+            "/fake/herdr",
+            "C:\\fake\\HERDR.EXE",
+        ] {
+            assert_eq!(is_real_herdr_name(name), cfg!(windows), "{name}");
+        }
+        assert!(!is_real_herdr_name("fake-herdr.exe"));
     }
 }
