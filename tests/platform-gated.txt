@@ -194,7 +194,12 @@ unix && test && unix	crates/mv-core/src/atomic/unix.rs	tests::write_atomic_with_
 unix && test && unix	crates/mv-core/src/atomic/unix.rs	tests::writes_the_file_at_mode_0600
 windows	crates/mv-core/tests/windows_refusals.rs	every_filesystem_entry_point_refuses_without_changes_or_callbacks
 windows	crates/mv-core/tests/windows_refusals.rs	process_entry_points_refuse_before_spawning_or_invoking_callbacks
+windows && test	crates/mv-core/src/proc/windows.rs	tests::a_big_input_and_two_big_outputs_do_not_block
+windows && test	crates/mv-core/src/proc/windows.rs	tests::a_grandchild_dies_when_the_deadline_passes
+windows && test	crates/mv-core/src/proc/windows.rs	tests::a_leftover_grandchild_that_holds_the_pipes_dies_at_the_deadline
+windows && test	crates/mv-core/src/proc/windows.rs	tests::bounded_child
 windows && test	crates/mv-core/src/proc/windows.rs	tests::child_entry_points_refuse_without_signalling_or_reaping
+windows && test	crates/mv-core/src/proc/windows.rs	tests::first_and_last_captures_truncate_as_on_unix
 windows && test	crates/mv-core/src/proc/windows.rs	tests::refusal_child
 windows && test	crates/mv-win/src/file.rs	tests::a_handle_that_is_not_a_file_gives_the_windows_error
 windows && test	crates/mv-win/src/file.rs	tests::a_junction_is_reported_and_not_followed
@@ -206,3 +211,13 @@ windows && test	crates/mv-win/src/file.rs	tests::link_count_follows_a_second_nam
 windows && test	crates/mv-win/src/file.rs	tests::one_file_through_two_names_has_one_identity
 windows && test	crates/mv-win/src/file.rs	tests::the_temporary_folder_is_on_a_volume_that_enforces_access_lists
 windows && test	crates/mv-win/src/file.rs	tests::two_files_have_two_identities
+windows && test	crates/mv-win/src/process.rs	tests::a_bare_name_is_not_looked_for_in_the_current_folder
+windows && test	crates/mv-win/src/process.rs	tests::a_batch_file_is_refused
+windows && test	crates/mv-win/src/process.rs	tests::a_child_gets_what_an_ordinary_command_would_give_it
+windows && test	crates/mv-win/src/process.rs	tests::a_nul_is_refused_everywhere
+windows && test	crates/mv-win/src/process.rs	tests::a_program_is_found_with_and_without_its_extension
+windows && test	crates/mv-win/src/process.rs	tests::child
+windows && test	crates/mv-win/src/process.rs	tests::dropping_the_child_ends_a_grandchild
+windows && test	crates/mv-win/src/process.rs	tests::killing_the_job_ends_a_grandchild
+windows && test	crates/mv-win/src/process.rs	tests::the_exit_code_arrives
+windows && test	crates/mv-win/src/process.rs	tests::two_children_started_together_inherit_nothing_but_their_own_handles
