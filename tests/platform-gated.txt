@@ -458,6 +458,7 @@ test && unix	crates/mv-engine/src/limits.rs	tests::sweep_tick_gauge_tests::a_rea
 test && unix	crates/mv-engine/src/limits.rs	tests::sweep_tick_gauge_tests::a_readable_pane_with_no_gauge_line_yields_none
 test && unix	crates/mv-engine/src/plugin.rs	tests::unix::a_linked_directory_is_spelled_as_a_shell_there_would
 test && unix	crates/mv-engine/src/plugin.rs	tests::unix::a_path_that_is_not_utf_8_keeps_its_bytes
+test && unix	crates/mv-engine/src/plugin.rs	tests::unix::an_event_looks_the_task_up_read_only_and_then_writes
 test && unix	crates/mv-engine/src/plugin.rs	tests::unix::every_managed_value_is_set_or_removed
 test && unix	crates/mv-engine/src/plugin.rs	tests::unix::import_python_alone_runs_without_a_config
 test && unix	crates/mv-engine/src/plugin.rs	tests::unix::the_config_path_keeps_the_directory_as_herdr_wrote_it

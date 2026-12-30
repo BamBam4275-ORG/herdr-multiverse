@@ -24,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 import termios
+import time
 import tomllib
 import unittest
 from unittest import mock
@@ -40,6 +41,7 @@ SCRIPTS = (
     "open-pickers.sh",
     "dashboard-pane.sh",
     "pickers-pane.sh",
+    "reconcile-event.sh",
 )
 MANIFEST = tomllib.loads((REPO / "herdr-plugin.toml").read_text())
 TASK = "20261204-critic-aaaaaa"
@@ -156,6 +158,9 @@ class World:
             "HERDR_PLUGIN_STATE_DIR": str(self.state),
             "HERDR_PLUGIN_CONTEXT_JSON": json.dumps({"focused_pane_id": "w1:p7"}),
             "MULTIVERSE_ALLOW_TEMP_PROJECTS": "1",
+            # The world is inside this repository. Without it the status
+            # snapshot asks this repository's own remote about each project.
+            "GIT_CEILING_DIRECTORIES": str(path),
             # Stale values that a managed action has to replace.
             "MULTIVERSE_CONFIG": "/unrelated/config.toml",
             "MULTIVERSE_STATE_DIR": "/unrelated/state",
@@ -193,7 +198,31 @@ class World:
             f"2026-12-04T00:01:00Z\tevent=started\ttask={TASK}\tpane=w1:p7",
             f"2026-12-04T00:02:00Z\tevent=result\ttask={TASK}\tstatus=done\tstate=done\tpane=w1:p7",
         ] + [f"{line}\tcrc32={zlib.crc32(line.encode()):08x}" for line in cards]
-        (history / "routing.log").write_text("\n".join(lines) + "\n")
+        self.routing_log = history / "routing.log"
+        self.routing_log.write_text("\n".join(lines) + "\n")
+
+    def forget_outcome(self):
+        """Leaves the task with its status file, but nothing recorded."""
+        lines = self.routing_log.read_text().splitlines(keepends=True)
+        self.routing_log.write_text("".join(
+            line for line in lines if "\tevent=result\t" not in line
+        ))
+
+    def event(self, name, payload, **env):
+        """What Herdr sets for an event. The pane is in the payload only."""
+        self.env.pop("HERDR_PLUGIN_CONTEXT_JSON")
+        self.env.update({
+            "HERDR_PLUGIN_EVENT": name,
+            "HERDR_PLUGIN_EVENT_JSON": (
+                payload if isinstance(payload, str) else json.dumps(payload)
+            ),
+            **env,
+        })
+
+    def stamp(self, text):
+        self.stamps = self.state / "reconcile-event"
+        self.stamps.mkdir()
+        (self.stamps / f"task-{TASK}.stamp").write_text(text)
 
     def reply(self, replies):
         """What the fake Herdr answers: {words: [{stdout, stderr, code}]}."""
@@ -226,10 +255,26 @@ class World:
                 content = TIMESTAMP.sub(b"<time>", path.read_bytes())
                 if path.suffix == ".lock":
                     content = re.sub(rb"\d+", b"<pid>", content)
+                elif path.suffix == ".stamp":
+                    content = re.sub(rb"^\d{10}\n", b"<time>\n", content)
+                elif path.name == "routing.log.index.fp":
+                    # Of the log file: its inode, and a hash over its times.
+                    content = re.sub(rb'"(ino|hash)":("[^"]*"|\d+)', rb'"\1":0', content)
             else:
                 content = None
             found[str(path.relative_to(self.path))] = (mode, content)
         return found
+
+
+def event_files(files):
+    """`files` without the two things that `plugin event` does otherwise than
+    its script: a lock file of its own, and private stamps."""
+    folder = "plugin state/reconcile-event"
+    return {
+        path: (None, content) if path.startswith(folder) else (mode, content)
+        for path, (mode, content) in files.items()
+        if path != f"{folder}/debounce.lock"
+    }
 
 
 def changes(one, other):
@@ -335,15 +380,16 @@ class PluginParityTests(unittest.TestCase):
         world.path.rename(self.base / f"finished-{self.runs}")
         return outcome
 
-    def compare(self, script, words, prepare=None, start=None, **stdin):
-        """Run both sides, require equal results, return the shared one."""
+    def compare(self, script, words, prepare=None, start=None, files=dict, **stdin):
+        """Run both sides, require equal results, return the shared one.
+        `files` leaves out what may differ in the files of either side."""
         old = self.run_side(script, prepare, start, **stdin)
         new = self.run_side(["bin/multiverse", "plugin", *words], prepare, start, **stdin)
         self.assertEqual(
             (new.code, new.stdout, new.stderr), (old.code, old.stdout, old.stderr)
         )
         self.assertEqual(new.calls, old.calls)
-        self.assertEqual(changes(old.after, new.after), {})
+        self.assertEqual(changes(files(old.after), files(new.after)), {})
         self.assertNotIn("unexpected bootstrap", old.stderr)
         return old
 
@@ -357,6 +403,11 @@ class PluginParityTests(unittest.TestCase):
 
     def reclaim(self, prepare=None):
         return self.compare(["scripts/reclaim-preview.sh"], ["reclaim-preview"], prepare)
+
+    def event(self, prepare):
+        return self.compare(
+            ["scripts/reconcile-event.sh"], ["event"], prepare, files=event_files
+        )
 
     def open_pane(self, pane, prepare=None):
         return self.compare([f"scripts/open-{pane}.sh"], ["open", pane], prepare)
@@ -793,6 +844,139 @@ class PluginParityTests(unittest.TestCase):
         self.assertEqual(outcome.code, 3, outcome.stderr)
         self.assertEqual(outcome.stdout, "")
         self.assertNotEqual(outcome.stderr, "")
+
+    STAMP = f"plugin state/reconcile-event/task-{TASK}.stamp"
+    LOG = "project/.multiverse/routing.log"
+    SNAPSHOT = "plugin state/status/status.json"
+
+    def test_an_event_records_the_outcome_and_writes_the_snapshot(self):
+        """Fails if a finished task is not recorded, if a step sees an
+        inherited value, if only the lookup or not even that is read-only, or
+        if a stamp that says nothing stops the event."""
+        def changed(world):
+            world.event("pane.agent_status_changed",
+                        {"data": {"pane_id": "w1:p7", "agent_status": "idle"}})
+
+        def exited(world):
+            # The pane comes from the process, and only the last status counts.
+            world.event("pane.exited", {"agent_status": "working"},
+                        HERDR_PANE_ID="w1:p7", MULTIVERSE_RECONCILE_DEBOUNCE_SECONDS="junk")
+            world.stamp("junk\n")
+            old = world.stamps / "task-20261201-scout-ffffff.stamp"
+            old.write_text("1\n")
+            os.utime(old, (time.time() - 3 * 86400,) * 2)
+
+        def debounce_off(world):
+            world.event("", {"pane_id": "$(x)", "agent_name": "mv-critic-target"},
+                        MULTIVERSE_RECONCILE_DEBOUNCE_SECONDS="0")
+            world.stamp(f"{int(time.time())}\nkept\n")
+
+        for event, stamp in (
+            (changed, b"<time>\n"), (exited, b"<time>\n"), (debounce_off, b"<time>\nkept\n"),
+        ):
+            def prepare(world):
+                world.forget_outcome()
+                event(world)
+
+            with self.subTest(event=event.__name__):
+                outcome = self.event(prepare)
+                self.assertEqual((outcome.code, outcome.stderr), (0, ""))
+                self.assertIn("\nsandbox\n", outcome.stdout)
+                self.assertNotIn("\nmultiverse\n", outcome.stdout)
+                self.assertIn("recorded 1 outcome(s)", outcome.stdout)
+                log = outcome.after[self.LOG][1].decode()
+                self.assertEqual(log.count("\tevent=result\t"), 1)
+                self.assertIn(f"\tevent=result\ttask={TASK}\tstatus=done\tstate=done-", log)
+                snapshot = json.loads(outcome.after[self.SNAPSHOT][1])
+                self.assertEqual(snapshot["producer"]["trigger"], "event")
+                self.assertEqual(outcome.after[self.STAMP][1], stamp)
+                self.assertEqual(
+                    [path for path in outcome.after if path.endswith("ffffff.stamp")], []
+                )
+                markers = [call["env"].get("MULTIVERSE_READ_ONLY") for call in outcome.calls]
+                self.assertEqual(markers[0], "1")
+                writing = markers.index(None)
+                self.assertEqual(set(markers[:writing]), {"1"})
+                self.assertEqual(set(markers[writing:]), {None})
+                for call, marker in zip(outcome.calls, markers):
+                    self.assert_managed(call, read_only=marker)
+
+    def test_an_event_that_wakes_nothing_is_silent(self):
+        """Fails if anything but an unrecorded status file in a project of
+        this fleet starts a reconcile, or if one of these is an error."""
+        idle = {"data": {"pane_id": "w1:p7", "agent_status": "idle"}}
+
+        def named(name, payload, **env):
+            return lambda world: world.event(name, payload, **env)
+
+        def no_config(world):
+            named("pane.exited", idle)(world)
+            (world.config / "config.toml").unlink()
+
+        def no_status_file(world):
+            named("pane.exited", idle)(world)
+            (world.project / ".multiverse/tasks" / TASK / "status").unlink()
+
+        def debounced(world):
+            named("pane.exited", idle,
+                  MULTIVERSE_RECONCILE_DEBOUNCE_SECONDS="600")(world)
+            world.stamp(f"{int(time.time())}\nkept\n")
+
+        changed = "pane.agent_status_changed"
+        for name, event, recorded, looks in (
+            ("working", named(changed, {"pane_id": "w1:p7", "status": "working"}), False, False),
+            ("no pane", named("pane.exited", {}), False, False),
+            ("no JSON", named("pane.exited", "not json"), False, False),
+            ("unsafe pane", named("pane.exited", {"pane_id": "$(touch surprise)"}), False, False),
+            ("another event", named("pane.created", idle), False, False),
+            ("no project", named("pane.exited", {"pane_id": "w9:p9"}), False, False),
+            ("no config", no_config, False, False),
+            ("recorded", named(changed, idle), True, True),
+            ("no status file", no_status_file, False, True),
+            ("debounced", debounced, False, True),
+        ):
+            def prepare(world):
+                if not recorded:
+                    world.forget_outcome()
+                event(world)
+
+            with self.subTest(name):
+                outcome = self.event(prepare)
+                self.assertEqual((outcome.code, outcome.stdout, outcome.stderr), (0, "", ""))
+                self.assertEqual(bool(outcome.calls), looks)
+                for call in outcome.calls:
+                    self.assert_managed(call)
+                self.assert_nothing_written(outcome)
+
+    def test_an_event_reports_wrong_folders_and_a_failed_snapshot(self):
+        """Fails if a wrong start by Herdr is passed over, or if the exit code
+        of the last step is lost."""
+        def folder(key, value):
+            def prepare(world):
+                # Reported before the event itself is looked at.
+                world.event("pane.created", {}, **{key: value})
+            return prepare
+
+        for key, value in (
+            ("HERDR_PLUGIN_CONFIG_DIR", ""), ("HERDR_PLUGIN_STATE_DIR", "relative/path"),
+        ):
+            with self.subTest(key=key, value=value):
+                outcome = self.event(folder(key, value))
+                self.assertEqual((outcome.code, outcome.stdout), (3, ""))
+                self.assertEqual(
+                    outcome.stderr, f"reconcile-event: {key} must be an absolute directory\n"
+                )
+                self.assert_nothing_written(outcome)
+
+        def no_snapshot(world):
+            world.forget_outcome()
+            world.event("pane.exited", {"pane_id": "w1:p7"})
+            (world.state / "status").write_text("a file\n")
+
+        outcome = self.event(no_snapshot)
+        self.assertEqual(outcome.code, 1, outcome.stderr)
+        self.assertNotEqual(outcome.stderr, "")
+        self.assertIn("recorded 1 outcome(s)", outcome.stdout)
 
     def test_open_focuses_or_opens_the_pane(self):
         """Fails if another pane is chosen, a bad record hides the good ones,

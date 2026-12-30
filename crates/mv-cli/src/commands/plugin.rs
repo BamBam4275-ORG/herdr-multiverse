@@ -12,8 +12,9 @@ use mv_engine::mv_herdr::argv::pane_list;
 use mv_engine::mv_herdr::envelope::EXIT_OK;
 use mv_engine::mv_herdr::run::{hand_over, run_with_caller_environment};
 use mv_engine::plugin::{
-    self, Launch, ManagedAction, Pane, PaneStep, PreviewStep, Refusal, StepResult,
+    self, Event, EventStep, Launch, ManagedAction, Pane, PaneStep, PreviewStep, Refusal, StepResult,
 };
+use mv_state::event_debounce;
 
 use crate::exit::{self, Failure};
 
@@ -28,6 +29,10 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
         "reclaim-preview" => {
             refuse_config(name, args)?;
             reclaim_preview()
+        }
+        "event" => {
+            refuse_config(name, args)?;
+            event()
         }
         "open" => {
             refuse_config(name, args)?;
@@ -178,6 +183,64 @@ fn preview_step(step: PreviewStep<'_>) -> io::Result<StepResult> {
         code: shell_code(output.status),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
     })
+}
+
+/// Wakes reconcile early for the project of the event's pane. Runs at every
+/// status change of every pane, so it ends without a word as soon as there is
+/// nothing to record; a wake that is lost only waits for the next sweep.
+fn event() -> Result<(), Failure> {
+    let launch = Launch::from_process();
+    let Some(state_dir) = launch.event_state_dir().map_err(refused)? else {
+        return Ok(());
+    };
+    let Some(selector) = Event::from_process().selector() else {
+        return Ok(());
+    };
+    let step = EventStep::Inspect(&selector);
+    let managed = launch.event_step(step).map_err(refused)?;
+    // Most panes belong to no task, which this step reports as an error.
+    let report = child(&managed, &step.words()).and_then(|mut command| {
+        command
+            .stdin(Stdio::inherit())
+            .stderr(Stdio::null())
+            .output()
+    });
+    let Some(report) = report.ok().filter(|report| report.status.success()) else {
+        return Ok(());
+    };
+    let Some(found) = plugin::unrecorded_task(&String::from_utf8_lossy(&report.stdout)) else {
+        return Ok(());
+    };
+    let task = if found.task.is_empty() {
+        &selector
+    } else {
+        &found.task
+    };
+    let window = plugin::debounce_seconds(std::env::var_os(plugin::DEBOUNCE_ENV).as_deref());
+    let claimed = event_debounce::claim(&state_dir, task, window)
+        .map_err(|error| Failure::Operation(format!("reconcile-event: {error}")))?;
+    if !claimed {
+        return Ok(());
+    }
+    match plugin::refresh(&found.project, |step| event_step(&launch, step)) {
+        exit::OK => Ok(()),
+        code => Err(Failure::Reported(code)),
+    }
+}
+
+/// Runs a step that writes, with its output on the caller's own.
+fn event_step(launch: &Launch, step: EventStep<'_>) -> u8 {
+    let managed = match launch.event_step(step) {
+        Ok(managed) => managed,
+        Err(refusal) => return refused(refusal).code(),
+    };
+    match child(&managed, &step.words()).and_then(|mut command| command.status()) {
+        Ok(status) => shell_code(status),
+        Err(error) => {
+            eprintln!("reconcile-event: {error}");
+            exit::ERROR
+        }
+    }
 }
 
 /// Focuses the open pane, or opens one. Needs neither a configuration nor a

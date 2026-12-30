@@ -530,6 +530,11 @@ fn plugin() -> Command {
                 .about("Preview reclaimable panes of every configured project; closes nothing"),
         )
         .subcommand(
+            Command::new("event")
+                .about("Record the outcome of the task whose pane an event names, if its status file has one")
+                .after_help("For the events pane.agent_status_changed and pane.exited. Looks for the pane in HERDR_PLUGIN_EVENT_JSON, HERDR_PANE_ID and HERDR_PLUGIN_CONTEXT_JSON. When the status file of its task holds an outcome that is not recorded yet, it runs tasks --reconcile for that project and then status --write --trigger event; the first of the two that fails gives the exit code. In every other case it prints nothing and exits 0, also without a config.toml. A second event for the same task within 5 seconds does nothing; MULTIVERSE_RECONCILE_DEBOUNCE_SECONDS changes that time, and 0 turns it off."),
+        )
+        .subcommand(
             Command::new("open")
                 .about("Focus a pane of the plugin, or open it if it is not open")
                 .after_help("Needs no configuration. Takes the pane in the workspace HERDR_WORKSPACE_ID first, then one in any other. Gives `herdr pane list` 30 seconds, and exits 1 when that fails; otherwise the output and the exit code are Herdr's own.")

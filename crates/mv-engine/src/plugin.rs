@@ -1,10 +1,10 @@
 //! The rules behind the hidden `multiverse plugin` commands, which do what
 //! `scripts/plugin-action.sh` (with `warn-version-drift.sh`),
 //! `inspect-task.sh`, `reclaim-preview.sh`, `open-dashboard.sh`,
-//! `open-pickers.sh`, `dashboard-pane.sh` and `pickers-pane.sh` do. Exit
-//! codes, texts and exported values are the scripts' own;
-//! `scripts/tests/test_plugin_parity.py` compares the two. Nothing in the
-//! plugin manifest calls these yet.
+//! `open-pickers.sh`, `dashboard-pane.sh`, `pickers-pane.sh` and
+//! `reconcile-event.sh` do. Exit codes, texts and exported values are the
+//! scripts' own; `scripts/tests/test_plugin_parity.py` compares the two.
+//! Nothing in the plugin manifest calls these yet.
 //!
 //! A managed action uses only the directories Herdr names. There is no
 //! fallback to another configuration, which could select another fleet.
@@ -17,12 +17,19 @@ use std::path::{Component, Path, PathBuf, MAIN_SEPARATOR_STR};
 use mv_herdr::argv::{self, HerdrCommand};
 use mv_herdr::listing::readable_panes;
 use mv_herdr::run::refuses_real_herdr;
+use mv_state::event_debounce::whole_number;
 use regex::Regex;
 
 pub const CONFIG_DIR_ENV: &str = "HERDR_PLUGIN_CONFIG_DIR";
 pub const STATE_DIR_ENV: &str = "HERDR_PLUGIN_STATE_DIR";
 pub const PLUGIN_ROOT_ENV: &str = "HERDR_PLUGIN_ROOT";
 pub const CONTEXT_ENV: &str = "HERDR_PLUGIN_CONTEXT_JSON";
+pub const EVENT_ENV: &str = "HERDR_PLUGIN_EVENT";
+pub const EVENT_PAYLOAD_ENV: &str = "HERDR_PLUGIN_EVENT_JSON";
+pub const PANE_ID_ENV: &str = "HERDR_PANE_ID";
+/// Seconds in which a second event for the same task does nothing; 0 turns
+/// that off.
+pub const DEBOUNCE_ENV: &str = "MULTIVERSE_RECONCILE_DEBOUNCE_SECONDS";
 /// Set for the later runs of one action, so that only the first one warns
 /// about a version mismatch.
 pub const VERSION_CHECKED_ENV: &str = "MULTIVERSE_PLUGIN_VERSION_CHECKED";
@@ -30,6 +37,10 @@ pub const VERSION_CHECKED_ENV: &str = "MULTIVERSE_PLUGIN_VERSION_CHECKED";
 const MANIFEST: &str = "herdr-plugin.toml";
 /// `id` in the manifest.
 const PLUGIN_ID: &str = "multiverse";
+/// The two events in the manifest.
+const STATUS_CHANGED: &str = "pane.agent_status_changed";
+const PANE_EXITED: &str = "pane.exited";
+const DEFAULT_DEBOUNCE: u64 = 5;
 
 /// A plugin command that stops before it runs anything: exit 3, with this
 /// text on stderr.
@@ -76,13 +87,7 @@ impl Launch {
 
     /// The environment for the action whose first word is `first_word`.
     pub fn action(&self, first_word: Option<&OsStr>) -> Result<ManagedAction, Refusal> {
-        let config_dir = absolute_dir(CONFIG_DIR_ENV, self.config_dir.as_deref())?;
-        let state_dir = absolute_dir(STATE_DIR_ENV, self.state_dir.as_deref())?;
-        // Appended as text: `Path::join` would drop a doubled separator that
-        // the script keeps.
-        let mut config = config_dir.to_owned();
-        config.push(MAIN_SEPARATOR_STR);
-        config.push("config.toml");
+        let (config, state_dir) = self.fleet("plugin-action")?;
         // `import-python` puts config.toml there, so it alone runs without it.
         let needs_config = first_word.is_none_or(|word| word != "import-python");
         if needs_config && !readable_file(Path::new(&config)) {
@@ -92,14 +97,52 @@ impl Launch {
                 Path::new(&config).display()
             )));
         }
+        self.managed(config, state_dir, !may_write(first_word))
+    }
+
+    /// The state directory for `plugin event`, or `None` where it has nothing
+    /// to do: before the first configuration, and outside a checkout. Herdr
+    /// sends events all the time, so neither is worth a message.
+    pub fn event_state_dir(&self) -> Result<Option<PathBuf>, Refusal> {
+        let (config, state_dir) = self.fleet("reconcile-event")?;
+        let ready = readable_file(Path::new(&config)) && self.root().is_some();
+        Ok(ready.then(|| PathBuf::from(state_dir)))
+    }
+
+    /// The environment for one run of `plugin event`.
+    pub fn event_step(&self, step: EventStep<'_>) -> Result<ManagedAction, Refusal> {
+        let (config, state_dir) = self.fleet("reconcile-event")?;
+        self.managed(config, state_dir, step.is_read_only())
+    }
+
+    /// `config.toml` and the state directory, both as Herdr names them.
+    fn fleet(&self, command: &str) -> Result<(OsString, &OsStr), Refusal> {
+        let config_dir = absolute_dir(command, CONFIG_DIR_ENV, self.config_dir.as_deref())?;
+        let state_dir = absolute_dir(command, STATE_DIR_ENV, self.state_dir.as_deref())?;
+        // Appended as text: `Path::join` would drop a doubled separator that
+        // the script keeps.
+        let mut config = config_dir.to_owned();
+        config.push(MAIN_SEPARATOR_STR);
+        config.push("config.toml");
+        Ok((config, state_dir))
+    }
+
+    fn managed(
+        &self,
+        config: OsString,
+        state_dir: &OsStr,
+        read_only: bool,
+    ) -> Result<ManagedAction, Refusal> {
         let root = self.checkout()?;
         let binary = binary_in(&root);
-        let read_only = (!may_write(first_word)).then(|| OsString::from("1"));
         let vars = vec![
             ("MULTIVERSE_CONFIG", Some(config)),
             ("MULTIVERSE_STATE_DIR", Some(state_dir.to_owned())),
             ("MULTIVERSE_INVOCATION", Some(shell_invocation(&binary)?)),
-            ("MULTIVERSE_READ_ONLY", read_only),
+            (
+                "MULTIVERSE_READ_ONLY",
+                read_only.then(|| OsString::from("1")),
+            ),
         ];
         Ok(ManagedAction { root, binary, vars })
     }
@@ -164,14 +207,14 @@ impl Launch {
     }
 }
 
-fn absolute_dir<'a>(name: &str, value: Option<&'a OsStr>) -> Result<&'a OsStr, Refusal> {
+fn absolute_dir<'a>(
+    command: &str,
+    name: &str,
+    value: Option<&'a OsStr>,
+) -> Result<&'a OsStr, Refusal> {
     value
         .filter(|value| Path::new(value).is_absolute())
-        .ok_or_else(|| {
-            Refusal(format!(
-                "plugin-action: {name} must be an absolute directory"
-            ))
-        })
+        .ok_or_else(|| Refusal(format!("{command}: {name} must be an absolute directory")))
 }
 
 fn readable_file(path: &Path) -> bool {
@@ -295,20 +338,145 @@ fn manifest_version(manifest: &str) -> Option<&str> {
 pub fn context_selector(context: &str) -> Result<String, Refusal> {
     // awk joined the lines of the text before it searched.
     let context = context.replace('\n', "");
-    ["focused_pane_id", "pane_id", "agent_name"]
-        .iter()
-        .find_map(|key| context_field(&context, key))
-        .ok_or_else(|| {
-            Refusal("inspect-task: context has no focused pane ID or agent name".to_owned())
+    first_field(&context, &["focused_pane_id", "pane_id", "agent_name"]).ok_or_else(|| {
+        Refusal("inspect-task: context has no focused pane ID or agent name".to_owned())
+    })
+}
+
+fn first_field(text: &str, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| field(text, key))
+}
+
+fn field(text: &str, key: &str) -> Option<String> {
+    let pattern = format!(r#""{key}"[ \t\r\n]*:[ \t\r\n]*"([^"]*)""#);
+    let field = Regex::new(&pattern).expect("a fixed pattern around a fixed key");
+    let value = field.captures(text)?.get(1)?.as_str();
+    is_plain(value).then(|| value.to_owned())
+}
+
+/// Whether `value` can be a pane id, an agent name or a status label.
+fn is_plain(value: &str) -> bool {
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"_:.-".contains(&byte);
+    !value.is_empty() && value.bytes().all(plain)
+}
+
+/// What Herdr says about one event, as its variables hold it; a missing one
+/// is empty.
+#[derive(Clone, Debug, Default)]
+pub struct Event {
+    pub name: String,
+    pub payload: String,
+    pub context: String,
+    pub pane_id: String,
+}
+
+impl Event {
+    pub fn from_process() -> Self {
+        let text = |name: &str| {
+            std::env::var_os(name)
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        };
+        Self {
+            name: text(EVENT_ENV),
+            payload: text(EVENT_PAYLOAD_ENV),
+            context: text(CONTEXT_ENV),
+            pane_id: text(PANE_ID_ENV),
+        }
+    }
+
+    /// The pane or agent whose task may have finished, read as
+    /// [`context_selector`] reads its text. `None` for another event, without
+    /// a pane, and for a change to `working`: reconcile leaves a working pane
+    /// alone. No other label decides anything, since only the status file
+    /// says that a task is finished.
+    pub fn selector(&self) -> Option<String> {
+        if !matches!(self.name.as_str(), "" | STATUS_CHANGED | PANE_EXITED) {
+            return None;
+        }
+        let selector = first_field(&self.payload, &["pane_id", "agent_name"])
+            .or_else(|| is_plain(&self.pane_id).then(|| self.pane_id.clone()))
+            .or_else(|| {
+                first_field(&self.context, &["pane_id", "focused_pane_id", "agent_name"])
+            })?;
+        let status = first_field(&self.payload, &["agent_status", "status"]);
+        let working = self.name == STATUS_CHANGED && status.as_deref() == Some("working");
+        (!working).then_some(selector)
+    }
+}
+
+/// A task whose status file holds an outcome that `routing.log` does not.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnrecordedTask {
+    /// Empty if the report names none.
+    pub task: String,
+    pub project: String,
+}
+
+/// The task in `report`, the output of [`EventStep::Inspect`], if reconcile
+/// has something to record for it.
+pub fn unrecorded_task(report: &str) -> Option<UnrecordedTask> {
+    let first = |name: &str| {
+        report
+            .lines()
+            .find_map(|line| line.strip_prefix(name).filter(|value| !value.is_empty()))
+    };
+    let project = first("project: ")?;
+    first("status: ")?
+        .ends_with(" (unrecorded)")
+        .then(|| UnrecordedTask {
+            task: first("task: ").unwrap_or_default().to_owned(),
+            project: project.to_owned(),
         })
 }
 
-fn context_field(context: &str, key: &str) -> Option<String> {
-    let pattern = format!(r#""{key}"[ \t\r\n]*:[ \t\r\n]*"([^"]*)""#);
-    let field = Regex::new(&pattern).expect("a fixed pattern around a fixed key");
-    let value = field.captures(context)?.get(1)?.as_str();
-    let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"_:.-".contains(&byte);
-    (!value.is_empty() && value.bytes().all(plain)).then(|| value.to_owned())
+/// The value of [`DEBOUNCE_ENV`] in seconds; anything but a whole number
+/// counts as unset.
+pub fn debounce_seconds(value: Option<&OsStr>) -> u64 {
+    value
+        .and_then(OsStr::to_str)
+        .and_then(whole_number)
+        .unwrap_or(DEFAULT_DEBOUNCE)
+}
+
+/// One run of this program during `plugin event`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EventStep<'a> {
+    /// Finds the task of a pane or agent and its project. Fails unless there
+    /// is exactly one.
+    Inspect(&'a str),
+    /// Records what is finished in the project with this name.
+    Reconcile(&'a str),
+    /// Writes the status snapshot of the fleet.
+    Snapshot,
+}
+
+impl<'a> EventStep<'a> {
+    pub fn words(self) -> Vec<&'a str> {
+        match self {
+            Self::Inspect(selector) => vec!["tasks", "--read-only", "--for-pane", selector],
+            Self::Reconcile(project) => vec!["tasks", "--reconcile", "--", project],
+            Self::Snapshot => vec!["status", "--write", "--trigger", "event"],
+        }
+    }
+
+    fn is_read_only(self) -> bool {
+        matches!(self, Self::Inspect(_))
+    }
+}
+
+/// Reconciles `project`, then writes the snapshot, also when the first
+/// failed. `run` returns an exit code; the result is the first one that is
+/// not 0.
+pub fn refresh(project: &str, mut run: impl FnMut(EventStep<'_>) -> u8) -> u8 {
+    let reconciled = run(EventStep::Reconcile(project));
+    let written = run(EventStep::Snapshot);
+    if reconciled == 0 {
+        written
+    } else {
+        reconciled
+    }
 }
 
 /// A `[[panes]]` entry of the manifest.
@@ -754,6 +922,31 @@ mod tests {
         }
 
         #[test]
+        fn an_event_looks_the_task_up_read_only_and_then_writes() {
+            let checkout = Checkout::new();
+            for (step, marker) in [
+                (EventStep::Inspect("w1:p1"), Some("1")),
+                (EventStep::Reconcile("sandbox"), None),
+                (EventStep::Snapshot, None),
+            ] {
+                let action = checkout.launch().event_step(step).unwrap();
+                let like = checkout.launch().action(Some(OsStr::new("start"))).unwrap();
+                assert_eq!(
+                    var(&action, "MULTIVERSE_READ_ONLY"),
+                    marker.map(OsString::from),
+                    "{step:?}"
+                );
+                for name in [
+                    "MULTIVERSE_CONFIG",
+                    "MULTIVERSE_STATE_DIR",
+                    "MULTIVERSE_INVOCATION",
+                ] {
+                    assert_eq!(var(&action, name), var(&like, name), "{step:?}");
+                }
+            }
+        }
+
+        #[test]
         fn import_python_alone_runs_without_a_config() {
             let checkout = Checkout::new();
             fs::remove_file(checkout.base.join("config/config.toml")).unwrap();
@@ -897,6 +1090,199 @@ mod tests {
                 context_selector(context).unwrap_err().0,
                 "inspect-task: context has no focused pane ID or agent name",
                 "{context}"
+            );
+        }
+    }
+
+    fn event(name: &str, payload: &str) -> Event {
+        Event {
+            name: name.to_owned(),
+            payload: payload.to_owned(),
+            ..Event::default()
+        }
+    }
+
+    #[test]
+    fn an_event_names_its_pane_before_the_process_and_the_context_do() {
+        let context = r#"{"agent_name":"mv-c","focused_pane_id":"w3:p2","pane_id":"w3:p1"}"#;
+        for (payload, pane_id, context, selector) in [
+            (
+                r#"{"event":"pane.exited","data":{"agent_name":"mv-a","pane_id":"w1:p1"}}"#,
+                "w2:p1",
+                context,
+                Some("w1:p1"),
+            ),
+            (r#"{"agent_name":"mv-a"}"#, "w2:p1", context, Some("mv-a")),
+            ("{}", "w2:p1", context, Some("w2:p1")),
+            // Refused values make way for the next source.
+            (
+                r#"{"pane_id":"$(x)","agent_name":"w1\u003ap1"}"#,
+                "w2 p1",
+                context,
+                Some("w3:p1"),
+            ),
+            (
+                "",
+                "",
+                r#"{"agent_name":"mv-c","focused_pane_id":"w3:p2"}"#,
+                Some("w3:p2"),
+            ),
+            ("", "", r#"{"agent_name":"mv-c"}"#, Some("mv-c")),
+            // Unlike the text of `inspect-task`, a line break stays.
+            ("{\"pane_id\":\"w1:\np1\"}", "", "", None),
+            ("{\n\"pane_id\"\n:\n\"w1:p1\"}", "", "", Some("w1:p1")),
+            ("not json", "", "{}", None),
+            ("", "", "", None),
+        ] {
+            let event = Event {
+                pane_id: pane_id.to_owned(),
+                context: context.to_owned(),
+                ..event(PANE_EXITED, payload)
+            };
+            assert_eq!(event.selector().as_deref(), selector, "{event:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_status_change_to_working_and_unknown_events_are_left_out() {
+        let with_status = |key: &str, status: &str| {
+            format!(r#"{{"data":{{"pane_id":"w1:p1","{key}":"{status}"}}}}"#)
+        };
+        for (name, payload, wakes) in [
+            (STATUS_CHANGED, with_status("agent_status", "idle"), true),
+            (STATUS_CHANGED, with_status("agent_status", "done"), true),
+            (STATUS_CHANGED, with_status("agent_status", "odd"), true),
+            (STATUS_CHANGED, with_status("other", "working"), true),
+            (
+                STATUS_CHANGED,
+                with_status("agent_status", "working"),
+                false,
+            ),
+            (STATUS_CHANGED, with_status("status", "working"), false),
+            // The pane is gone, whatever it was doing.
+            (PANE_EXITED, with_status("agent_status", "working"), true),
+            ("", with_status("agent_status", "working"), true),
+            ("pane.created", with_status("agent_status", "idle"), false),
+        ] {
+            assert_eq!(
+                event(name, &payload).selector().is_some(),
+                wakes,
+                "{name}: {payload}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_task_with_an_unrecorded_outcome_wakes_reconcile() {
+        let report = |project: &str, status: &str| {
+            format!("task: 20261204-critic-aaaaaa\nproject: {project}\nrole: critic\nstatus: {status}\n")
+        };
+        assert_eq!(
+            unrecorded_task(&report("second project", "done (unrecorded)")),
+            Some(UnrecordedTask {
+                task: "20261204-critic-aaaaaa".to_owned(),
+                project: "second project".to_owned(),
+            })
+        );
+        for other in [
+            report("sandbox", "done (recorded)"),
+            report("sandbox", "stalled (stalled)"),
+            report("sandbox", "done (unrecorded) "),
+            report("", "done (unrecorded)"),
+            "task: a\nproject: sandbox\n".to_owned(),
+            "task: a\nstatus: done (unrecorded)\n".to_owned(),
+            String::new(),
+        ] {
+            assert_eq!(unrecorded_task(&other), None, "{other:?}");
+        }
+        // The first line of a name counts, as a later one may be free text.
+        let twice = report("sandbox", "done (recorded)") + "status: done (unrecorded)\n";
+        assert_eq!(unrecorded_task(&twice), None);
+        let unnamed = unrecorded_task("project: sandbox\nstatus: failed (unrecorded)\n");
+        assert_eq!(unnamed.unwrap().task, "");
+    }
+
+    #[test]
+    fn junk_in_the_debounce_variable_means_five_seconds() {
+        for (value, seconds) in [
+            ("0", 0),
+            ("00", 0),
+            ("60", 60),
+            ("08", 8),
+            ("", 5),
+            ("junk", 5),
+            ("-1", 5),
+            ("+7", 5),
+            ("1.5", 5),
+            (" 7", 5),
+            ("99999999999999999999999", 5),
+        ] {
+            assert_eq!(
+                debounce_seconds(Some(OsStr::new(value))),
+                seconds,
+                "{value:?}"
+            );
+        }
+        assert_eq!(debounce_seconds(None), 5);
+    }
+
+    #[test]
+    fn the_snapshot_follows_a_failed_reconcile_and_the_first_failure_counts() {
+        for (reconciled, written, code) in [(0, 0, 0), (3, 0, 3), (3, 1, 3), (0, 1, 1)] {
+            let mut calls = Vec::new();
+            let result = refresh("second project", |step| {
+                assert!(!step.is_read_only());
+                calls.push(step.words().join(" "));
+                match step {
+                    EventStep::Reconcile(_) => reconciled,
+                    _ => written,
+                }
+            });
+            assert_eq!(result, code);
+            assert_eq!(
+                calls,
+                [
+                    "tasks --reconcile -- second project",
+                    "status --write --trigger event",
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn an_event_is_quiet_until_there_is_a_configuration_and_a_checkout() {
+        let checkout = Checkout::new();
+        let state_dir = |launch: &Launch| launch.event_state_dir().unwrap();
+        assert_eq!(
+            state_dir(&checkout.launch()),
+            Some(checkout.base.join("state"))
+        );
+        let mut elsewhere = checkout.launch();
+        elsewhere.argv0 = None;
+        elsewhere.current_exe = Some(checkout.base.join("config").join("config.toml"));
+        assert_eq!(state_dir(&elsewhere), None);
+        let config = checkout.base.join("config").join("config.toml");
+        fs::remove_file(&config).unwrap();
+        assert_eq!(state_dir(&checkout.launch()), None);
+        fs::create_dir(&config).unwrap();
+        assert_eq!(state_dir(&checkout.launch()), None);
+        // A wrong start by Herdr is reported before anything else.
+        for (name, bad) in [
+            (CONFIG_DIR_ENV, None),
+            (CONFIG_DIR_ENV, Some("relative/path")),
+            (STATE_DIR_ENV, Some("")),
+            (STATE_DIR_ENV, Some("relative/path")),
+        ] {
+            let mut launch = checkout.launch();
+            let bad = bad.map(OsString::from);
+            if name == CONFIG_DIR_ENV {
+                launch.config_dir = bad;
+            } else {
+                launch.state_dir = bad;
+            }
+            assert_eq!(
+                launch.event_state_dir().unwrap_err().0,
+                format!("reconcile-event: {name} must be an absolute directory")
             );
         }
     }

@@ -14,10 +14,11 @@ fake-release fixture, so it is covered by the fast, required check too.
 
 `test_plugin_parity.py` (also loaded by `scripts/test_plugin.py`) runs
 `plugin-action.sh`, `inspect-task.sh`, `reclaim-preview.sh`,
-`open-dashboard.sh`, `open-pickers.sh`, `dashboard-pane.sh` and
-`pickers-pane.sh` and the matching `multiverse plugin` commands of the built
+`open-dashboard.sh`, `open-pickers.sh`, `dashboard-pane.sh`,
+`pickers-pane.sh` and `reconcile-event.sh` and the matching `multiverse plugin` commands of the built
 binary, each in a fresh copy of the same folder on a fake Herdr, and requires
-equal exit codes, output, Herdr calls and files. The pane cases type at a
+equal exit codes, output, Herdr calls and files. For an event the lock file of
+the command and the modes of the stamps may differ. The pane cases type at a
 pseudo-terminal and compare the environment of the shell that is left. It
 finds the binary as the other real-CLI tests do, and without one it fails in
 CI or under `MV_TEST_PLUGIN_REQUIRE_CLI=1` and skips elsewhere.

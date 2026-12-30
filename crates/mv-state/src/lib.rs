@@ -6,6 +6,7 @@
 pub mod activity;
 pub mod backlog;
 pub mod breaker_store;
+pub mod event_debounce;
 pub mod gauge;
 pub mod github_freshness;
 pub mod grant_store;
