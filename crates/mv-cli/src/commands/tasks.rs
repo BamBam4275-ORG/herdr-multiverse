@@ -1592,6 +1592,10 @@ impl<A: AgentPanes> AgentPanes for ObservedAgents<'_, A> {
         self.agents.read_pane(pane_id)
     }
 
+    fn read_styled(&mut self, pane_id: &str) -> Option<String> {
+        self.agents.read_styled(pane_id)
+    }
+
     fn open_panes(&mut self) -> Option<Vec<mv_state::tasks::OpenPane>> {
         self.agents.open_panes()
     }
@@ -1924,6 +1928,9 @@ fn reclaimable_and_report(
             Some(config) => {
                 super::dispatch::reclaim_shell_check(config, &lane_tasks, candidate, agents)
             }
+            None if holds_unsent_text(None, &lane_tasks, candidate, true, agents) => {
+                ReclaimShellCheck::HeldText
+            }
             None => ReclaimShellCheck::Clear,
         })
         .collect();
@@ -1957,6 +1964,7 @@ fn reclaimable_and_report(
         let verb = if !apply {
             "would close"
         } else if reclaim_pane_is_safe(candidate, confirmed.as_deref())
+            && !holds_unsent_text(config, &lane_tasks, candidate, true, agents)
             && agents.close(&candidate.pane)
         {
             "closed"
@@ -2096,6 +2104,22 @@ fn dialog_kept_because(agents: &mut impl AgentPanes, pane: &str, kind: &str) -> 
     }
 }
 
+/// [`super::dispatch::holds_unsent_text`] for `candidate`'s task in `tasks`.
+fn holds_unsent_text(
+    config: Option<&mv_config::load::Config>,
+    tasks: &[SweepTask],
+    candidate: &mv_state::tasks::ReclaimCandidate,
+    occupied: bool,
+    agents: &mut impl AgentPanes,
+) -> bool {
+    tasks
+        .iter()
+        .find(|task| task.task_id == candidate.task_id)
+        .is_some_and(|task| {
+            super::dispatch::holds_unsent_text(config, task, &candidate.pane, occupied, agents)
+        })
+}
+
 /// Why a pane [`super::dispatch::reclaim_shell_check`] did not clear is kept.
 fn shell_kept_because(check: ReclaimShellCheck) -> Option<&'static str> {
     match check {
@@ -2109,6 +2133,10 @@ fn shell_kept_because(check: ReclaimShellCheck) -> Option<&'static str> {
         ReclaimShellCheck::Unreadable => {
             Some("pane could not be read to rule out running background work")
         }
+        ReclaimShellCheck::HeldText => Some(
+            "its brief was held back for text in its input line, and that line is not known to \
+             be empty yet: submit or clear the text there, then run this again",
+        ),
     }
 }
 
@@ -2142,6 +2170,12 @@ fn failed_starts_and_report(
             .and_then(|task| task.account.as_deref());
         let kind = super::sweep::account_kind(config, account);
         let kept_because = dialog_kept_because(agents, &candidate.pane, kind)
+            .or_else(|| {
+                if !holds_unsent_text(config, lane_tasks, candidate, failed.occupied, agents) {
+                    return None;
+                }
+                shell_kept_because(ReclaimShellCheck::HeldText).map(str::to_string)
+            })
             .or_else(|| failed.keep.map(str::to_string))
             .or_else(|| {
                 let config = config.filter(|_| failed.occupied)?;
@@ -2155,7 +2189,7 @@ fn failed_starts_and_report(
         } else {
             closable += 1;
             if apply {
-                close_failed_start(root, candidate, kind, agents)
+                close_failed_start(root, candidate, lane_tasks, config, kind, agents)
             } else {
                 ("would close", String::new())
             }
@@ -2183,16 +2217,22 @@ fn failed_starts_and_report(
 fn close_failed_start(
     root: &Path,
     candidate: &mv_state::tasks::ReclaimCandidate,
+    lane_tasks: &[SweepTask],
+    config: Option<&mv_config::load::Config>,
     kind: &str,
     agents: &mut impl AgentPanes,
 ) -> (&'static str, String) {
-    let still_closable = mv_state::tasks::failed_start_panes(root, agents).is_some_and(|fresh| {
-        fresh.iter().any(|failed| {
+    let fresh = mv_state::tasks::failed_start_panes(root, agents).and_then(|fresh| {
+        fresh.into_iter().find(|failed| {
             failed.candidate.task_id == candidate.task_id
                 && failed.candidate.pane == candidate.pane
                 && failed.keep.is_none()
         })
-    }) && dialog_kept_because(agents, &candidate.pane, kind).is_none();
+    });
+    let still_closable = fresh.is_some_and(|failed| {
+        dialog_kept_because(agents, &candidate.pane, kind).is_none()
+            && !holds_unsent_text(config, lane_tasks, candidate, failed.occupied, agents)
+    });
     if !still_closable {
         return (
             "NOT closed",
@@ -3363,6 +3403,9 @@ mod tests {
             Some(self.panes.clone())
         }
         fn read_visible(&mut self, pane_id: &str) -> Option<String> {
+            self.visible.get(pane_id).cloned()
+        }
+        fn read_styled(&mut self, pane_id: &str) -> Option<String> {
             self.visible.get(pane_id).cloned()
         }
         fn pane_label(&mut self, pane_id: &str) -> Option<String> {
@@ -4637,6 +4680,68 @@ mod tests {
                 std::fs::read(log.path()).unwrap(),
                 before,
                 "{flags:?}: no stale-pane line for a pane that is open"
+            );
+        }
+    }
+
+    /// Card `20261230-b-e5d490`. Drop the `holds_unsent_text` check from
+    /// `failed_starts_and_report` and from `close_failed_start`, and the
+    /// panes with text in them close.
+    #[test]
+    fn reclaimable_keeps_a_held_pane_until_its_input_line_is_empty() {
+        const TASK: &str = "20261220-scout-aaaaaa";
+        const DRAFT: &str = "Ready >\n› half a line\n\n  sample-model · 90% left\n";
+        const EMPTY: &str = "Ready >\n› \n\n  sample-model · 90% left\n";
+        for (occupied, screen, closes) in [
+            (true, DRAFT, false),
+            (false, DRAFT, false),
+            (true, EMPTY, true),
+            (false, EMPTY, true),
+            // The agent has exited, and its box with it.
+            (false, "host % ", true),
+        ] {
+            let dir = mv_core::test_support::private_tempdir();
+            let root = dir.path();
+            let config = mv_config::load::load_config_str(
+                &format!(
+                    "[accounts.seat]\nkind = 'codex'\nconfig_dir_var = 'CODEX_HOME'\n\
+                     config_dir = {:?}\nshort = 'cx'\n[projects.demo]\npath = {:?}\n",
+                    root.join("vendor").to_str().unwrap(),
+                    root.to_str().unwrap()
+                ),
+                &root.join("config.toml"),
+            )
+            .unwrap();
+            let log = mv_state::log::ProjectLog::new(root);
+            for line in [
+                format!(
+                    "event=dispatch\ttask={TASK}\trole=scout\taccount=seat\tagent=demo-scou-cx"
+                ),
+                format!(
+                    "event=result\ttask={TASK}\tstatus=failed\tstate=failed-to-start\t\
+                     revisions=0\tpane=w1:p1\treason={}: someone is typing",
+                    mv_state::tasks::BRIEF_HELD
+                ),
+            ] {
+                log.append(&format!("2026-12-20T00:00:00+00:00\t{line}"))
+                    .unwrap();
+            }
+            let mut agents = FakeAgents::new(&[])
+                .with_label("w1:p1", &format!("scout {TASK}"))
+                .with_visible("w1:p1", screen);
+            if occupied {
+                agents.panes.push(LiveAgentStatus {
+                    pane_id: "w1:p1".to_string(),
+                    name: Some("demo-scou-cx".to_string()),
+                    status: Some(AgentState::Idle),
+                });
+            }
+            let argv = ["tasks", "--no-reconcile", "--reclaimable", "--yes"];
+            assert!(list(root, None, &matches(&argv), &mut agents, Some(&config)).is_ok());
+            assert_eq!(
+                agents.labels.is_empty(),
+                closes,
+                "occupied: {occupied}, screen: {screen:?}"
             );
         }
     }

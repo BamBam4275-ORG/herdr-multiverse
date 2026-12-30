@@ -138,6 +138,48 @@ pub fn nothing_was_sent(error: &RunnerError) -> bool {
     )
 }
 
+/// The routing log's `reason=` for a dispatch whose first brief was held back
+/// by [`send_prompt`] because of the input box, or `None` when `error` is
+/// anything else. The pane of such a dispatch may hold a person's text, so
+/// nothing closes it before [`held_pane_is_free`] says so. Unlike
+/// [`nothing_was_sent`] this includes a second try that was held back.
+///
+/// Each starts with [`mv_state::tasks::BRIEF_HELD`], by which later passes
+/// know the pane.
+pub(crate) fn held_start_reason(error: &RunnerError) -> Option<&'static str> {
+    let RunnerError::NeedsAttention { reason, .. } = error else {
+        return None;
+    };
+    match reason.as_str() {
+        TYPING | TYPING_BEFORE_RESEND => Some(
+            "needs-attention:input-line: someone is typing in the pane, so its brief was held \
+             back and the pane was left open; submit or clear the text there, then dispatch again",
+        ),
+        UNREADABLE | UNREADABLE_BEFORE_RESEND => Some(
+            "needs-attention:input-line: the pane's input line could not be read, so its brief \
+             was held back and the pane was left open; submit or clear any text there, then \
+             dispatch again",
+        ),
+        _ => None,
+    }
+}
+
+/// Whether a pane that was left open because its brief was held back
+/// ([`mv_state::tasks::SweepTask::brief_held`]) can be treated like any other
+/// failed start's again. `styled` is a fresh `--ansi` read of it, or `None`
+/// when that failed; `occupied` is whether Herdr lists an agent in it.
+///
+/// Text in the box keeps the pane, and so does a screen that cannot be read.
+/// A box that is not recognised keeps it while an agent is there; without
+/// one, the agent has exited and its box is gone.
+pub fn held_pane_is_free(styled: Option<&str>, kind: &str, occupied: bool) -> bool {
+    styled.is_some_and(|styled| match input_line(styled, kind) {
+        InputLine::Empty => true,
+        InputLine::Typed => false,
+        InputLine::Unknown => !occupied,
+    })
+}
+
 /// `error` from a [`send_prompt`] that was a second try, so its reason no
 /// longer claims that nothing was sent.
 pub(crate) fn before_resend(error: RunnerError) -> RunnerError {
@@ -1182,5 +1224,43 @@ mod tests {
             assert!(!nothing_was_sent(&again));
             assert!(again.to_string().contains("not sent again"), "{again}");
         }
+    }
+
+    /// Return `None` for the second try's reasons and a pane whose brief was
+    /// held back then is closed as an ordinary failed start.
+    #[test]
+    fn every_hold_for_the_input_line_is_recorded_as_one() {
+        for reason in [TYPING, UNREADABLE] {
+            let held = attention("demo-nexus", "w1:p1", reason);
+            let first = held_start_reason(&held).unwrap();
+            assert!(first.starts_with(mv_state::tasks::BRIEF_HELD), "{first}");
+            assert!(first.contains("left open"), "{first}");
+            assert_eq!(held_start_reason(&before_resend(held)), Some(first));
+        }
+        for other in [
+            attention("demo-nexus", "w1:p1", "trust dialog"),
+            RunnerError::Refused(TYPING.to_owned()),
+        ] {
+            assert_eq!(held_start_reason(&other), None, "{other}");
+        }
+    }
+
+    /// Answer `true` for `Typed` and a later clean-up closes the pane with
+    /// the text still in it; answer `false` for `Empty` and it never closes.
+    #[test]
+    fn a_held_pane_is_free_once_its_box_is_empty() {
+        for occupied in [true, false] {
+            for (kind, typed, empty) in [
+                ("claude", claude("half a line"), claude("")),
+                ("codex", codex("half a line"), codex("")),
+            ] {
+                assert!(!held_pane_is_free(Some(&typed), kind, occupied), "{kind}");
+                assert!(held_pane_is_free(Some(&empty), kind, occupied), "{kind}");
+            }
+            assert!(!held_pane_is_free(None, "claude", occupied));
+        }
+        // No box on the screen: hidden while an agent is there, gone with it.
+        assert!(!held_pane_is_free(Some("working on it"), "claude", true));
+        assert!(held_pane_is_free(Some("host % "), "claude", false));
     }
 }

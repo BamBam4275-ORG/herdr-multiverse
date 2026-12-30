@@ -3246,6 +3246,11 @@ fn run_with(
             sleep_minutes,
             live.as_deref(),
             agents,
+            |task, agents| {
+                let styled = agents.read_styled(task.pane.as_deref().unwrap_or(""));
+                let kind = account_kind(Some(&config), task.account.as_deref());
+                mv_engine::input_line::held_pane_is_free(styled.as_deref(), kind, true)
+            },
         );
         // Python: `if not args.dry_run and live is not None: _record_orchestrator_pass`
         // (`cli.py:12698-12699`). A dry-run preview must not stamp; a real
@@ -5056,6 +5061,74 @@ mod tests {
 
         let log = std::fs::read_to_string(project_root.join(".multiverse/routing.log")).unwrap();
         assert!(log.lines().last().unwrap().contains("state=reconciled"));
+    }
+
+    /// Card `20261230-b-e5d490`. Answer `true` for every held pane in the
+    /// closure given to `sweep_project_from_tasks` and the sweep closes the
+    /// pane with the person's text in it.
+    #[test]
+    fn a_sweep_leaves_a_held_pane_open_until_its_input_line_is_empty() {
+        const TASK: &str = "20250101-scout-aaaaaa";
+        struct HeldPane {
+            screen: String,
+            closed: bool,
+        }
+        impl AgentPanes for HeldPane {
+            fn list(&mut self) -> Vec<LiveAgent> {
+                vec![LiveAgent {
+                    pane_id: "w1:p1".into(),
+                }]
+            }
+            fn list_checked(&mut self) -> Option<Vec<mv_state::tasks::LiveAgentStatus>> {
+                Some(vec![mv_state::tasks::LiveAgentStatus {
+                    pane_id: "w1:p1".into(),
+                    name: Some("demo-scou-cl".into()),
+                    status: Some(mv_herdr::envelope::AgentState::Idle),
+                }])
+            }
+            fn pane_label(&mut self, _: &str) -> Option<String> {
+                Some(format!("scout {TASK}"))
+            }
+            fn read_styled(&mut self, pane_id: &str) -> Option<String> {
+                assert_eq!(pane_id, "w1:p1");
+                Some(self.screen.clone())
+            }
+            fn close(&mut self, _: &str) -> bool {
+                self.closed = true;
+                true
+            }
+        }
+
+        let _state = StateDirEnvGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let project_root = dir.path().join("sandbox");
+        std::fs::create_dir_all(project_root.join(".multiverse")).unwrap();
+        std::fs::write(
+            project_root.join(".multiverse/routing.log"),
+            format!(
+                "2025-01-01T00:00:00+00:00\tevent=dispatch\ttask={TASK}\trole=scout\t\
+                 agent=demo-scou-cl\n\
+                 2025-01-01T00:05:00+00:00\tevent=result\ttask={TASK}\tstatus=failed\t\
+                 state=failed-to-start\trevisions=0\tpane=w1:p1\treason={}: someone is typing\n",
+                mv_state::tasks::BRIEF_HELD
+            ),
+        )
+        .unwrap();
+        let config_path = write_sandbox_config(&dir.path().join("config"), &project_root);
+        let rule = "────────────────────────────────────────";
+        for (typed, closed) in [("half a line", false), ("", true)] {
+            let mut agents = HeldPane {
+                screen: format!("{rule}\n❯ {typed}\n{rule}\n  ? for shortcuts\n"),
+                closed: false,
+            };
+            run_with(
+                &matches(&["sweep", "--config", &config_path.to_string_lossy()]),
+                &mut agents,
+                &mut NullHerdr,
+            )
+            .unwrap();
+            assert_eq!(agents.closed, closed, "{typed:?}");
+        }
     }
 
     #[test]

@@ -428,7 +428,8 @@ pub trait DispatchStore {
     /// Distinct from `close_pane_when_done`, a success-only flag this crate
     /// does not own yet. A pane recorded `failed-to-start` whose screen has
     /// been saved is closed all the same (`close_failed_start_pane`), unless
-    /// it shows a dialog waiting for a human.
+    /// it shows a dialog waiting for a human. One whose brief was held back
+    /// for text in its input line stays open whatever this says.
     fn keep_pane_on_failure(&self) -> bool {
         true
     }
@@ -4969,6 +4970,7 @@ fn reserve_lane_at(
         StartProgress {
             in_lane_setup: false,
             launch_id: None,
+            held: None,
         },
         attempt,
     )
@@ -4999,6 +5001,7 @@ pub fn launch_reserved(
     let progress = StartProgress {
         in_lane_setup: false,
         launch_id: mv_state::tasks::read_launch_id(&task_dir(&started.launch)),
+        held: None,
     };
     let dispatched = Some(started.launch.clone());
     // No start-screen extension while the caller holds the fleet lock:
@@ -5646,6 +5649,7 @@ pub fn prompt_dispatch(
     let mut progress = StartProgress {
         in_lane_setup: true,
         launch_id: mv_state::tasks::read_launch_id(&task_dir(&launch)),
+        held: None,
     };
     let dispatched = Some(launch.clone());
     let attempt = (|| {
@@ -5696,6 +5700,11 @@ pub fn prompt_dispatch(
         }
         Ok(task)
     })();
+    // Kept apart from the error, which an interrupt replaces.
+    progress.held = attempt
+        .as_ref()
+        .err()
+        .and_then(input_line::held_start_reason);
     let attempt = or_interrupted(attempt, &interrupt);
     // Nothing relaunches this dispatch's agent from here on, so no launch
     // line sources the snapshot again (card `20261218-b-ff0aed`).
@@ -5907,6 +5916,11 @@ fn write_failed_start_pane(
 /// [`finalize_dispatch_attempt`] closes the pane, which then rewrites it.
 const PANE_STILL_OPEN: &str = "The pane is still open; read it to see what the agent is showing.";
 
+/// How the error of a dispatch whose brief was held back for text in the
+/// pane's input line ends.
+const HELD_PANE_NEXT_STEP: &str =
+    "The pane was left open: submit or clear the text there, then dispatch again.";
+
 /// What [`finalize_dispatch_attempt`] needs to know about the run to decide
 /// whether a failed start's pane can be closed.
 struct StartProgress {
@@ -5916,6 +5930,10 @@ struct StartProgress {
     /// The launch id in the run's task directory before its agent was
     /// prompted, so a status file found later is known to be this run's.
     launch_id: Option<String>,
+    /// The reason to record when the brief was held back because of the
+    /// pane's input line ([`input_line::held_start_reason`]). A person's text
+    /// may be in that pane, so nothing here closes it.
+    held: Option<&'static str>,
 }
 
 /// Herdr's own listing of every open pane. `Err` when it could not be read
@@ -6133,6 +6151,12 @@ fn or_interrupted<T>(
     }
 }
 
+/// What the operator is told about a pane left open for `held`
+/// ([`StartProgress::held`]).
+fn held_pane_warning(task: &str, pane: &str, held: &str) -> String {
+    format!("task {task:?}: left its failed-to-start pane {pane} open: {held}")
+}
+
 /// Undo a dispatch interrupted before it was recorded as started: close its
 /// pane, or the workspace it opened, whatever `keep_pane_on_failure` says,
 /// then record it `failed-to-start`, which releases its reservation.
@@ -6141,14 +6165,19 @@ fn or_interrupted<T>(
 /// Herdr call and no evidence reads. The pane goes first: a later sweep can
 /// settle an unrecorded dispatch whose pane is gone, but nothing closes an
 /// idle pane whose dispatch is already recorded failed.
+///
+/// `held` is [`StartProgress::held`]: with it the pane is left open and the
+/// outcome says so.
 fn clean_up_interrupted(
     store: &mut impl DispatchStore,
     herdr: &mut impl Herdr,
     owned_pane: Option<&str>,
     owned_workspace: Option<&str>,
     dispatched: Option<&PreparedLaunch>,
+    held: Option<&'static str>,
 ) {
     let close = match (owned_workspace, owned_pane) {
+        _ if held.is_some() => None,
         (Some(workspace), _) => Some((
             format!("workspace {workspace}"),
             argv::workspace_close(workspace),
@@ -6161,7 +6190,8 @@ fn clean_up_interrupted(
         (what, result)
     });
     let recorded = dispatched.map(|launch| {
-        store.record_failed_to_start_reason(launch, owned_pane.unwrap_or(""), INTERRUPTED_REASON)
+        let reason = held.unwrap_or(INTERRUPTED_REASON);
+        store.record_failed_to_start_reason(launch, owned_pane.unwrap_or(""), reason)
     });
     if let Err(cleanup) = store.release_trial() {
         store.warn(&format!("could not release trial: {cleanup}"));
@@ -6176,6 +6206,9 @@ fn clean_up_interrupted(
              {cleanup}"
         )),
         None => {}
+    }
+    if let (Some(held), Some(pane)) = (held, owned_pane) {
+        store.warn(&held_pane_warning(task, pane, held));
     }
     if let Some(Err(cleanup)) = recorded {
         store.warn(&format!(
@@ -6206,6 +6239,7 @@ fn finalize_dispatch_attempt<T>(
             owned_pane.as_deref(),
             owned_workspace.as_deref(),
             dispatched.as_ref(),
+            progress.held,
         );
         store.release_interrupts();
         return attempt;
@@ -6229,7 +6263,9 @@ fn finalize_dispatch_attempt<T>(
     };
     let mut pane_gone = false;
     if let Err(error) = &attempt {
-        let reason = failed_to_start_reason(error);
+        let reason = progress
+            .held
+            .unwrap_or_else(|| failed_to_start_reason(error));
         // Classify the newly-created pane for vendor exhaustion on every
         // failure shape — Python's `_maybe_trip_breaker` runs from the same
         // `except Exception` branch regardless of which check inside the
@@ -6294,8 +6330,8 @@ fn finalize_dispatch_attempt<T>(
                     // second, separate teardown). An *interactive* verdict
                     // (an unanswered Yes/No) is left exactly as the vendor
                     // left it instead, the same as a trust/approval dialog
-                    // already is.
-                    if !verdict.interactive {
+                    // already is. So is a pane with a person's text in it.
+                    if !verdict.interactive && progress.held.is_none() {
                         if let Err(cleanup) =
                             checked(herdr, argv::pane_close(pane), COMMAND_TIMEOUT)
                         {
@@ -6390,6 +6426,8 @@ fn finalize_dispatch_attempt<T>(
                     &closed,
                     capture.as_deref(),
                 );
+            } else if let Some(held) = progress.held {
+                store.warn(&held_pane_warning(&launch.task_id, pane, held));
             } else if let (true, Some(capture)) = (pane_kept, &capture) {
                 let workspace = owned_workspace.as_deref();
                 pane_gone = close_failed_start_pane(
@@ -6429,6 +6467,15 @@ fn finalize_dispatch_attempt<T>(
         Err(RunnerError::Refused(message)) if pane_gone => Err(RunnerError::Refused(
             message.replace(PANE_STILL_OPEN, "The pane has since been closed."),
         )),
+        Err(RunnerError::NeedsAttention {
+            agent,
+            pane,
+            reason,
+        }) if progress.held.is_some() => Err(RunnerError::NeedsAttention {
+            agent,
+            pane,
+            reason: format!("{reason}. {HELD_PANE_NEXT_STEP}"),
+        }),
         attempt => attempt,
     }
 }
@@ -9574,6 +9621,7 @@ mod tests {
         let progress = StartProgress {
             in_lane_setup: false,
             launch_id: None,
+            held: None,
         };
         let capture = Path::new("saved.txt");
         close_failed_start_pane(store, fake, launch, pane, None, &progress, capture);
@@ -9835,6 +9883,7 @@ mod tests {
         let progress = StartProgress {
             in_lane_setup: false,
             launch_id: None,
+            held: None,
         };
         let capture = Path::new("saved.txt");
         close_failed_start_pane(
@@ -9861,6 +9910,7 @@ mod tests {
         let run = |launch_id: Option<String>| StartProgress {
             in_lane_setup: false,
             launch_id,
+            held: None,
         };
         let own = mv_state::tasks::read_launch_id(&task_dir(&launch));
         assert!(own.is_some());
@@ -9961,6 +10011,7 @@ mod tests {
         let progress = StartProgress {
             in_lane_setup: false,
             launch_id: None,
+            held: None,
         };
         let capture = Path::new("saved.txt");
         let workspace = Some("w52");
@@ -10095,7 +10146,7 @@ mod tests {
             let result = self.fake.call(command, timeout);
             if self.interrupted_at.is_none()
                 && command.argv[1] == self.at.0
-                && command.argv[2] == self.at.1
+                && command.argv[2..].iter().any(|arg| arg == self.at.1)
             {
                 self.signal.store(15, Ordering::SeqCst);
                 self.interrupted_at = Some(self.fake.calls.len());
@@ -10197,6 +10248,21 @@ mod tests {
         assert_interrupted(&store, &error, "");
         assert!(herdr.calls_after().is_empty());
         assert_eq!(store.panes.len(), 1);
+    }
+
+    /// The signal arrives while the read that finds a half-typed line is
+    /// answered, so the brief was already held back. Pass `None` as `held` to
+    /// `clean_up_interrupted` and the pane closes with the text in it.
+    #[test]
+    fn an_interrupt_leaves_a_pane_with_a_half_typed_line_open() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.banner = Some(HALF_TYPED);
+        let mut herdr = InterruptAfter::new(&store, fake, ("pane", "--ansi"));
+        let error = dispatch(&mut store, &mut herdr, "w52:p1", &timing()).unwrap_err();
+        assert!(matches!(error, RunnerError::Interrupted), "{error:?}");
+        assert!(herdr.calls_after().is_empty(), "{:?}", herdr.calls_after());
+        assert_eq!(store.failed_to_start.len(), 1);
+        assert_held(&store, &store.failed_to_start[0].1);
     }
 
     /// Both for a workspace whose pane is not recorded yet and for one whose
@@ -14665,11 +14731,90 @@ mod tests {
     #[test]
     fn a_first_brief_is_not_typed_behind_a_half_typed_line() {
         let (_sandbox, mut store, mut fake) = fixture();
-        fake.banner = Some("Ready >\n› half a line\n\n  sample-model · 90% left\n");
+        fake.banner = Some(HALF_TYPED);
         let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
         assert!(error.to_string().contains(input_line::TYPING), "{error}");
         assert!(fake.called("agent", "prompt").is_empty());
         assert!(fake.called("agent", "send-keys").is_empty());
+    }
+
+    /// A Codex screen with a person's unsent text in the input box.
+    const HALF_TYPED: &str = "Ready >\n› half a line\n\n  sample-model · 90% left\n";
+
+    /// The failed start is on record as held back for the text in `pane`, and
+    /// the operator was told that the pane is still open.
+    fn assert_held(store: &Store, pane: &str) {
+        assert!(store.started.is_empty());
+        assert_eq!(store.failed_to_start.len(), 1);
+        let (_, recorded_pane, reason) = &store.failed_to_start[0];
+        assert_eq!(recorded_pane, pane);
+        assert!(
+            reason.starts_with(mv_state::tasks::BRIEF_HELD)
+                && reason.contains("someone is typing in the pane")
+                && reason.contains("dispatch again"),
+            "{reason}"
+        );
+        assert!(
+            store
+                .warnings
+                .iter()
+                .any(|w| w.contains(&format!("left its failed-to-start pane {pane} open"))),
+            "{:?}",
+            store.warnings
+        );
+        assert_eq!(store.released, 1, "its slot is given back");
+    }
+
+    /// Card `20261230-b-e5d490`. Drop the `progress.held` arm before
+    /// `close_failed_start_pane` in `finalize_dispatch_attempt` and the pane
+    /// closes with the person's text in it.
+    #[test]
+    fn a_pane_with_a_half_typed_line_stays_open_when_its_brief_is_held_back() {
+        for keep in [true, false] {
+            let (_sandbox, mut store, mut fake) = fixture();
+            store.keep_on_failure = keep;
+            fake.banner = Some(HALF_TYPED);
+            let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+            assert!(closed_panes(&fake).is_empty(), "keep: {keep}");
+            assert!(fake.called("workspace", "close").is_empty());
+            assert_held(&store, &store.panes[0].1);
+            assert!(matches!(error, RunnerError::NeedsAttention { .. }));
+            let error = error.to_string();
+            assert!(
+                error.contains(input_line::TYPING) && error.contains(HELD_PANE_NEXT_STEP),
+                "{error}"
+            );
+        }
+    }
+
+    /// Drop `progress.held.is_none()` from the breaker's `pane close` and the
+    /// pane closes with the person's text in it.
+    #[test]
+    fn a_breaker_trip_leaves_a_pane_with_a_half_typed_line_open() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        let banner = format!(
+            "{}\n› half a line\n\n  sample-model · 90% left\n",
+            CODEX_ROLLING.trim_end()
+        );
+        fake.banner = Some(Box::leak(banner.into_boxed_str()));
+        dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert_eq!(store.trips.len(), 1);
+        assert!(closed_panes(&fake).is_empty());
+        assert_held(&store, &store.panes[0].1);
+    }
+
+    /// The prompt itself fails here, over an empty box. Set `held` for every
+    /// error in `prompt_dispatch` and the dead pane stays open.
+    #[test]
+    fn an_ordinary_failed_start_over_an_empty_box_still_closes() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.stalled_prompts = 2;
+        dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert_eq!(store.failed_to_start.len(), 1);
+        assert!(!store.failed_to_start[0]
+            .2
+            .starts_with(mv_state::tasks::BRIEF_HELD));
+        assert_eq!(closed_panes(&fake), [store.panes[0].1.as_str()]);
     }
 
     #[test]

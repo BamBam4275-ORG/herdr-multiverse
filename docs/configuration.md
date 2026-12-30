@@ -715,7 +715,8 @@ nothing was sent`. The tick prints it as `skipped (…)`, sweep as `not nudged:
 as not reached. A held prompt is not counted as sent and uses up no once-only
 nudge and no grant notice attempt. The next sweep or tick tries again. Commands
 that run once (`activity nudge`, `grant --notify`, `start --reseed`, `down`,
-`upgrade-prep`) must be run again.
+`upgrade-prep`) must be run again. A dispatch whose first brief is held ends as
+a failed start and [leaves the pane open](#held-first-brief).
 
 A draft left in the box therefore holds back every prompt for that agent until
 someone submits or clears it. If a Nexus shows one of these reasons on tick after
@@ -3219,9 +3220,12 @@ starts with `reason: <tag>`. The same tag is the routing-log `reason=`
 field (`failed_to_start_reason`):
 
 - `needs-attention` — a parked dialog or menu other than a still-up
-  trust dialog, or text already in the input box, so the brief was held
-  back (see [Input line check](#input-line-check)); that is not a prompt
-  for a human to answer
+  trust dialog
+- `needs-attention:input-line: …` — text was already in the input box, so
+  the brief was held back (see [Input line check](#input-line-check)). The
+  rest of the field says that the pane was left open and how to go on (see
+  [A held first brief](#held-first-brief)). This is not a prompt for a human
+  to answer
 - `needs-attention:trust-dialog` — a trust dialog (evidence is written;
   the task is not recorded `failed-to-start` while the dialog is still
   up)
@@ -3245,7 +3249,9 @@ a queue drain opened for it, even though a failed dispatch otherwise keeps
 its pane. It records the lane `failed-to-start` with
 `reason=dispatch interrupted`, which releases the seat, and then ends by
 that same signal. A running `lane_setup` is ended first, with 2 s to clean
-up. The lane's worktree is kept, as for any failed start.
+up. The lane's worktree is kept, as for any failed start. If the brief had
+already been held back for text in the pane's input line, the pane stays open
+and the reason is the one for [a held first brief](#held-first-brief).
 
 - Once `event=started` is recorded, a signal ends only the `multiverse`
   process. The lane and its pane are left alone.
@@ -3284,6 +3290,7 @@ The pane is left open, with a warning that says why, when:
   task's own agent name in its own pane, either working or with a status file
   in the task directory that carries this run's launch id
 - another agent is in the pane, or the pane's label does not name the task
+- its brief was held back for text in its input line (see below)
 - no screen could be saved, the outcome could not be recorded, or Herdr could
   not list its panes or agents, or read the pane
 
@@ -3291,6 +3298,27 @@ A pane on a dialog is still recorded `failed-to-start`, except one still on a
 trust dialog, which is not recorded. A failed `lane_setup` is recorded
 `lane-setup-failed`. Both of those panes stay open too. A plain limit banner
 that asks nothing is not a dialog: its pane is closed when the breaker trips.
+
+<a id="held-first-brief"></a>
+**A held first brief.** If someone is typing in the new pane when the first
+brief is due, the brief is not sent and the dispatch exits 1. The lane is
+recorded `failed-to-start` with a reason that starts with
+`needs-attention:input-line`, so its seat and slot are free again. The pane is
+left open with the text in it, whatever `keep_pane_on_failure` says and even if
+a breaker trips. Submit or clear the text there, then dispatch again.
+
+No clean-up closes that pane while text is in its input line: not `sweep`, not the
+reclaim pass before a dispatch, not `tasks --reclaimable --yes`, not a `-N`
+retry and not `--into`. Each of them reads the input line again first. A screen
+that cannot be read counts as text, and so does one with no recognisable input
+box while an agent is in the pane. Once the input line is empty, the pane is
+treated like any other failed start's.
+
+The pane does not block a new dispatch and is not in the board's BLOCKED
+column. The one exception is `--into` that same lane, which is refused until
+the text is gone, because two agents would share one worktree. An agent that
+works on the text someone submitted is not taken for one that got the brief, so
+the lane is not adopted as running.
 
 `tasks --reclaimable` lists every failed-to-start lane whose pane is still
 open, under `failed to start, pane still open:`, including lanes from before
@@ -3365,7 +3393,8 @@ suffix.
    but its agent is alive and on its brief, it is first adopted, exactly as
    `tasks --reconcile` and `sweep` adopt it: `event=started` is appended and
    the lane counts against the cap again. The retry is also refused when
-   - the original's agent is working, blocked or in an unknown state,
+   - the original's agent is working, blocked or in an unknown state, unless
+     its brief was [held back](#held-first-brief),
    - the original was dispatched or started within the last 10 minutes and
      has no outcome and no status file yet, or
    - Herdr cannot say what is in the original's pane.
@@ -3379,6 +3408,8 @@ suffix.
    These checks run under the fleet lock, so each `git` call that reads a
    lane's files gets 30 seconds. One that runs out also refuses the retry,
    with `a git check timed out` and the lane's name, and closes nothing.
+   A pane whose brief was [held back](#held-first-brief) is left open beside
+   the retry while its input line holds text or its agent is busy.
 3. **The reason is recorded and printed.** The retry's `event=dispatch` line
    ends with `retry_of=<task>` and `retry_reason="..."`, and dispatch prints
    `dispatch: <task>-2 is a retry of <task>: <reason>` on stderr. For

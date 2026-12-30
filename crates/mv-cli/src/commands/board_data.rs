@@ -6456,6 +6456,62 @@ esac"#,
         }
     }
 
+    /// Card `20261230-b-e5d490`: text a person left in an idle lane's input
+    /// line is no prompt. Set `PromptBlocked` for a typed input line in
+    /// `probe_task_prompt` and the lane moves to BLOCKED.
+    #[test]
+    fn an_idle_lane_with_a_half_typed_line_is_in_progress() {
+        let root = temp_project("board-half-typed-line");
+        let task = "20000101-scout-aaaaaa";
+        task_dir(&root, task);
+        let stamp = mv_core::time::now_stamp();
+        std::fs::write(
+            root.join(".multiverse/routing.log"),
+            format!("{stamp}\tevent=dispatch\ttask={task}\trole=scout\taccount=seat\tagent=mv-scout-ts\n{stamp}\tevent=started\ttask={task}\tpane=w1:p1\n"),
+        )
+        .unwrap();
+        let fake = fake_board_herdr(
+            &root,
+            r#"cd "$(dirname "$0")" || exit 1
+case "$1 $2" in
+'agent list') printf '%s\n' '{"result":{"agents":[{"pane_id":"w1:p1","name":"mv-scout-ts","agent_status":"idle"}]}}' ;;
+'agent read') cat pane-text ;;
+*) exit 1 ;;
+esac"#,
+        );
+        let rule = "────────────────────────────────────────";
+        for (kind, config_dir_var, screen) in [
+            (
+                "claude",
+                "CLAUDE_CONFIG_DIR",
+                format!("⏺ Ready.\n\n{rule}\n❯ half a line\n{rule}\n  ? for shortcuts\n"),
+            ),
+            (
+                "codex",
+                "CODEX_HOME",
+                "• Ready.\n\n› half a line\n\n  sample-model · 90% left\n".to_string(),
+            ),
+        ] {
+            let config = mv_config::load::load_config_str(&format!("[accounts.seat]\nkind = {kind:?}\nconfig_dir_var = {config_dir_var:?}\nconfig_dir = {:?}\nshort = 'ts'\n[projects.demo]\npath = {:?}\n", root.join("vendor").to_str().unwrap(), root.to_str().unwrap()), Path::new("config.toml")).unwrap();
+            let source = live_source(config, &root.join("state"));
+            std::fs::write(root.join("pane-text"), &screen).unwrap();
+            assert_eq!(
+                mv_engine::input_line::input_line(&screen, kind),
+                mv_engine::input_line::InputLine::Typed,
+                "{kind}"
+            );
+            let (_, view) = source
+                .snapshot_with(&BoardScope::All, fake.to_str().unwrap())
+                .unwrap();
+            let BoardView::Project(snapshot) = view else {
+                panic!("one project")
+            };
+            let task = &snapshot.project.tasks[0];
+            assert_eq!(placement(task), Placement::InProgress, "{kind}");
+            assert_eq!(task.live_status, Some(LiveAgentStatus::Stalled), "{kind}");
+        }
+    }
+
     /// Approval wording takes precedence over the generic menu reason.
     /// Accepting only `Some("menu")` leaves this Claude lane Stalled.
     #[test]

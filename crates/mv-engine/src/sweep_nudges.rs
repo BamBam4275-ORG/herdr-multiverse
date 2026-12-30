@@ -2234,6 +2234,7 @@ mod tests {
             outcome_state: None,
             outcome_ordinal: None,
             revisions: 0,
+            brief_held: false,
         }
     }
 
