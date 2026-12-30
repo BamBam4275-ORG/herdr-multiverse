@@ -315,14 +315,6 @@ fn queue_timer_warning(config: &Config) -> Option<String> {
     if !config.queue.enabled || sweep_timer_installed() {
         return None;
     }
-    if cfg!(windows) {
-        return Some(
-            "warning: the dispatch queue is enabled, but the host sweep timer is not supported on \
-             Windows yet.\n  \
-             Queued dispatches start only while a Nexus or something else runs `multiverse sweep`."
-                .to_string(),
-        );
-    }
     Some(
         "warning: the dispatch queue is enabled but the host sweep timer is not installed.\n  \
          Queued dispatches start only while a Nexus or something else runs `multiverse sweep`.\n  \
@@ -334,14 +326,17 @@ fn queue_timer_warning(config: &Config) -> Option<String> {
 /// Whether every file `multiverse timer install` writes for the sweep tick
 /// is present — the same test `timer status` reports as `installed`. A
 /// crontab entry (Linux without `systemd --user`) cannot be seen here and
-/// reads as not installed. On Windows there is no timer yet.
+/// reads as not installed.
 fn sweep_timer_installed() -> bool {
-    if cfg!(windows) {
-        return false;
-    }
     let Some(home) = mv_config::load::resolve_home_dir() else {
         return false;
     };
+    if cfg!(windows) {
+        let folder = super::timer::task_dir(&home);
+        return ["sweep-tick.json", "sweep-tick.xml"]
+            .iter()
+            .all(|name| folder.join(name).is_file());
+    }
     if cfg!(target_os = "macos") {
         return mv_core::path::join(&home, "Library/LaunchAgents")
             .join(format!("{}.plist", super::timer::LAUNCHD_LABEL))

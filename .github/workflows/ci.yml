@@ -377,7 +377,10 @@ jobs:
           targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test -p mv-core -p mv-win -p mv-config -p mv-herdr -p mv-state -p mv-engine -p mv-board --locked --target x86_64-pc-windows-msvc --all-features --no-fail-fast
+      # One test makes, reads and deletes a task of a random name.
       - run: cargo test -p mv-cli --bins --test lane_run --locked --target x86_64-pc-windows-msvc --all-features --no-fail-fast
+        env:
+          MULTIVERSE_TEST_TASK_SCHEDULER: "1"
 
   # GitHub cancels a hosted job left about 15 minutes without a runner
   # (seen on macos-latest). This hook runs after every run (about 10 s);

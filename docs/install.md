@@ -917,6 +917,10 @@ multiverse timer uninstall --config "$CONFIG"
   `crontab -e` instead. Cron can only express a minute interval that divides
   an hour, or whole hours that divide a day; for `--status-interval-seconds`,
   that requires a multiple of 60 whose minute value cron can express.
+- **Windows:** registers one task of the current user for each job in Task
+  Scheduler, under `\Multiverse`. `--status-interval-seconds` must be at least
+  60, and a console window is open while a job runs. See
+  [Host timer on Windows](configuration.md#host-timer-on-windows).
 
 Without `--status-interval-seconds`, `install` writes and loads only the
 sweep-tick unit and leaves any existing status job untouched.
