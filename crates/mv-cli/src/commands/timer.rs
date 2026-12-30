@@ -84,20 +84,26 @@
 //! units, and `status` reports both, the status job before the final
 //! verdict line.
 //!
-//! Windows has no scheduler here yet: `status` says so, and every other
-//! subcommand refuses before it reads or writes anything.
+//! Windows: one scheduled task per job, `\Multiverse\sweep-tick-<SID>` and
+//! `\Multiverse\status-write-<SID>`, registered with `schtasks.exe` from an XML
+//! definition. A task has no variables and no log file of its own, so it runs
+//! the hidden `timer run-job`, which takes both from a private file. The
+//! guarantees, and what Task Scheduler does not give, are in
+//! `timer/task_scheduler.rs`.
 //!
 //! Opt-in only: nothing installs this automatically, `--dry-run` prints the
 //! files and commands and writes nothing, and `uninstall` removes exactly
 //! the files `install` wrote (each carries [`MARKER`]; a same-named file
 //! without it is refused, never deleted). Every `launchctl`/`systemctl`/`id`/`pgrep`
-//! call goes through [`Runner`], so tests never load a real agent.
+//! call goes through [`Runner`], so tests never load a real agent. So does every
+//! `schtasks.exe`/`whoami.exe` call; one Windows test uses the real ones, and
+//! only when `MULTIVERSE_TEST_TASK_SCHEDULER=1` asks for it.
 
 use std::{
     ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Command, Output},
     thread,
     time::{Duration, SystemTime},
 };
@@ -107,6 +113,8 @@ use clap::ArgMatches;
 use super::accounts::SelfInvocation;
 use super::doctor::{resolve_config_path, state_dir_from_config};
 use crate::exit::Failure;
+
+mod task_scheduler;
 
 /// The launchd label: the plugin id (`herdr-plugin.toml`'s `id`), then the
 /// job.
@@ -183,6 +191,7 @@ const BOOTSTRAP_RETRY_DELAY: Duration = if cfg!(test) {
 pub(crate) enum Platform {
     MacOs,
     Linux,
+    Windows,
 }
 
 /// Which job a unit runs: the sweep tick `install` always writes, or the
@@ -261,6 +270,20 @@ pub(crate) struct Host {
     pub herdr_bin: Option<String>,
     /// `MULTIVERSE_READ_ONLY=1`: `install`/`uninstall` refuse to write.
     pub read_only: bool,
+    /// Where the two files of each scheduled task are ([`task_dir`]). Only
+    /// Windows uses it.
+    pub task_dir: PathBuf,
+}
+
+/// The folder for the files of the scheduled tasks. It does not depend on the
+/// config or the state directory, so `uninstall` finds what an `install` with
+/// others made.
+pub(crate) fn task_dir(home: &Path) -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home.join("AppData").join("Local"))
+        .join("multiverse-timer")
 }
 
 impl Host {
@@ -269,6 +292,8 @@ impl Host {
             Platform::MacOs
         } else if cfg!(target_os = "linux") {
             Platform::Linux
+        } else if cfg!(windows) {
+            Platform::Windows
         } else {
             return Err(Failure::Operation(
                 "timer: only macOS (launchd) and Linux (systemd --user or cron) are supported"
@@ -278,7 +303,7 @@ impl Host {
         let home = mv_config::load::resolve_home_dir()
             .ok_or_else(|| Failure::Operation("timer: cannot resolve the home directory".into()))?;
         let program = job_program(SelfInvocation::from_process())?;
-        let config = fs::canonicalize(config)
+        let config = super::canonical(config)
             .map_err(|e| Failure::Config(format!("cannot resolve {}: {e}", config.display())))?;
         let state_dir = state_dir_from_config(&config);
         if !state_dir.is_absolute() {
@@ -289,13 +314,24 @@ impl Host {
         }
         let non_empty = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
         let herdr_bin = non_empty("HERDR_BIN_PATH").filter(|p| Path::new(p).is_absolute());
-        let herdr = herdr_bin
-            .as_ref()
-            .map(PathBuf::from)
-            .or_else(|| find_on_path("herdr", std::env::var_os("PATH")));
-        let path = minimal_path(platform, Path::new(&program[0]), herdr.as_deref());
+        let herdr = herdr_bin.as_ref().map(PathBuf::from).or_else(|| {
+            let name = if cfg!(windows) { "herdr.exe" } else { "herdr" };
+            find_on_path(name, std::env::var_os("PATH"))
+        });
+        let path = if platform == Platform::Windows {
+            let git = find_on_path("git.exe", std::env::var_os("PATH"));
+            let windows = std::env::var_os("SystemRoot").map(PathBuf::from);
+            task_scheduler::minimal_path(
+                Path::new(&program[0]),
+                [herdr.as_deref(), git.as_deref()],
+                windows.as_deref(),
+            )
+        } else {
+            minimal_path(platform, Path::new(&program[0]), herdr.as_deref())
+        };
         Ok(Self {
             platform,
+            task_dir: task_dir(&home),
             home,
             xdg_config_home: std::env::var_os("XDG_CONFIG_HOME")
                 .map(PathBuf::from)
@@ -472,9 +508,11 @@ fn find_on_path(name: &str, path: Option<OsString>) -> Option<PathBuf> {
 /// `:`-carrying directory is dropped: it would resolve against the job's
 /// cwd, or split into two entries.
 pub(crate) fn minimal_path(platform: Platform, program: &Path, herdr: Option<&Path>) -> String {
-    let system = match platform {
-        Platform::MacOs => MACOS_SYSTEM_PATH,
-        Platform::Linux => LINUX_SYSTEM_PATH,
+    let system: &[&str] = match platform {
+        Platform::MacOs => &MACOS_SYSTEM_PATH,
+        Platform::Linux => &LINUX_SYSTEM_PATH,
+        // Another separator and other folders: `task_scheduler::minimal_path`.
+        Platform::Windows => &[],
     };
     let mut dirs: Vec<String> = Vec::new();
     let found = [program.parent(), herdr.and_then(Path::parent)]
@@ -493,6 +531,8 @@ pub(crate) fn minimal_path(platform: Platform, program: &Path, herdr: Option<&Pa
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RunOutput {
     pub success: bool,
+    /// The exit code, if there was one.
+    pub code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
 }
@@ -507,16 +547,47 @@ struct ProcessRunner;
 
 impl Runner for ProcessRunner {
     fn run(&mut self, argv: &[String]) -> io::Result<RunOutput> {
-        let output = Command::new(&argv[0])
-            .args(&argv[1..])
-            .stdin(Stdio::null())
-            .output()?;
+        let output = run_to_end(argv)?;
         Ok(RunOutput {
             success: output.status.success(),
+            code: output.status.code(),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         })
     }
+}
+
+#[cfg(not(windows))]
+fn run_to_end(argv: &[String]) -> io::Result<Output> {
+    Command::new(&argv[0])
+        .args(&argv[1..])
+        .stdin(std::process::Stdio::null())
+        .output()
+}
+
+/// Run one of Windows' own programs, given by its name alone, with no input and
+/// at most a minute of time: `schtasks.exe` can ask a question.
+///
+/// `run_bounded` looks for a bare name in this program's own folder, then in the
+/// system folder that Windows names (`GetSystemDirectoryW`), and only then in
+/// `PATH`. A file beside this program is refused here, so the system folder comes
+/// first.
+#[cfg(windows)]
+fn run_to_end(argv: &[String]) -> io::Result<Output> {
+    let beside = std::env::current_exe()?.with_file_name(&argv[0]);
+    if fs::symlink_metadata(&beside).is_ok() {
+        return Err(io::Error::other(format!(
+            "{} would run instead of the program of Windows; remove it",
+            beside.display()
+        )));
+    }
+    mv_core::proc::run_bounded(
+        Command::new(&argv[0]).args(&argv[1..]),
+        None,
+        mv_core::proc::Limits::within(Duration::from_secs(60)),
+    )?
+    .finished()
+    .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "no answer within a minute"))
 }
 
 fn argv(words: &[&str]) -> Vec<String> {
@@ -944,9 +1015,10 @@ pub(crate) fn backup_verdict(
 
 /// Entry point for `multiverse timer`.
 pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
-    let action = args.subcommand_name().unwrap_or_default();
-    if action != "status" {
-        super::refuse_on_windows(&format!("timer {action}"))?;
+    // Before the config: the job's own file names everything it needs.
+    #[cfg(windows)]
+    if let Some((task_scheduler::RUN_JOB, job)) = args.subcommand() {
+        return task_scheduler::run_job(job);
     }
     let (config, _source) =
         resolve_config_path(args.get_one::<String>("config").map(String::as_str))?;
@@ -956,13 +1028,6 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
              first (see docs/install.md)",
             config.display()
         )));
-    }
-    if cfg!(windows) {
-        // Without a timer the backup tick is always needed. That line stays
-        // last: the home Nexus seed keys on it.
-        println!("timer: not supported on Windows yet");
-        println!("backup tick: needed (no timer on Windows yet)");
-        return Ok(());
     }
     let host = Host::from_process(&config)?;
     let mut out = String::new();
@@ -992,6 +1057,10 @@ pub(crate) fn run_with(
             match host.platform {
                 Platform::MacOs => install_launchd(host, runner, out, &jobs, dry_run),
                 Platform::Linux => install_systemd(host, runner, out, &jobs, dry_run),
+                Platform::Windows => {
+                    let now = SystemTime::now();
+                    task_scheduler::install(host, runner, out, &jobs, now, dry_run)
+                }
             }
         }
         "uninstall" => {
@@ -1001,16 +1070,19 @@ pub(crate) fn run_with(
             match host.platform {
                 Platform::MacOs => uninstall_launchd(host, runner, out, dry_run),
                 Platform::Linux => uninstall_systemd(host, runner, out, dry_run),
+                Platform::Windows => task_scheduler::uninstall(host, runner, out, dry_run),
             }
         }
         "refresh" => match host.platform {
             Platform::MacOs => refresh_launchd(host, runner, out, dry_run),
             Platform::Linux => refresh_systemd(host, runner, out, dry_run),
+            Platform::Windows => task_scheduler::refresh(host, runner, out, dry_run),
         },
         "status" => {
             let state = match host.platform {
                 Platform::MacOs => status_launchd(host, runner, out)?,
                 Platform::Linux => status_systemd(host, runner, out),
+                Platform::Windows => task_scheduler::status(host, runner, out, Job::SweepTick)?,
             };
             let last = last_run_time(host);
             out.push_str(&format!("last run: {}\n", last_run(host, last)));
@@ -1019,6 +1091,9 @@ pub(crate) fn run_with(
             match host.platform {
                 Platform::MacOs => status_job_launchd(host, runner, out)?,
                 Platform::Linux => status_job_systemd(host, runner, out),
+                Platform::Windows => {
+                    task_scheduler::status(host, runner, out, Job::StatusWrite)?;
+                }
             }
             out.push_str(&format!("status snapshot: {}\n", snapshot_written(host)));
             out.push_str(&format!(
@@ -1974,8 +2049,7 @@ fn status_job_systemd(host: &Host, runner: &mut impl Runner, out: &mut String) {
 }
 
 // Unix only: the files of launchd, systemd and cron, and the Unix paths in
-// them. Windows refuses every action but `status` before it gets here;
-// `windows_tests` in the parent module has that.
+// them. `task_scheduler` has the tests for Windows, and runs them everywhere.
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -2010,6 +2084,7 @@ mod tests {
         fn failing_n(mut self, prefix: &[&str], n: usize) -> Self {
             let fail = RunOutput {
                 success: false,
+                code: Some(1),
                 stdout: String::new(),
                 stderr: "boom".into(),
             };
@@ -2051,6 +2126,7 @@ mod tests {
             if argv[0] == "id" {
                 return Ok(RunOutput {
                     success: true,
+                    code: Some(0),
                     stdout: "501\n".into(),
                     stderr: String::new(),
                 });
@@ -2060,12 +2136,14 @@ mod tests {
                 // tick override this with `answer`.
                 return Ok(RunOutput {
                     success: false,
+                    code: Some(1),
                     stdout: String::new(),
                     stderr: String::new(),
                 });
             }
             Ok(RunOutput {
                 success: true,
+                code: Some(0),
                 ..RunOutput::default()
             })
         }
@@ -2099,6 +2177,7 @@ mod tests {
             path: "/usr/local/bin:/usr/bin:/bin".into(),
             herdr_bin: Some("/opt/herdr/bin/herdr".into()),
             read_only: false,
+            task_dir: dir.path().join("tasks"),
         };
         Fixture { _dir: dir, host }
     }
@@ -3574,6 +3653,7 @@ mod tests {
     fn launchctl_print_stdout(text: &str) -> io::Result<RunOutput> {
         Ok(RunOutput {
             success: true,
+            code: Some(0),
             stdout: text.into(),
             stderr: String::new(),
         })
@@ -3652,6 +3732,7 @@ mod tests {
     fn launchctl_print_loaded() -> io::Result<RunOutput> {
         Ok(RunOutput {
             success: true,
+            code: Some(0),
             stdout: "state = running\n".into(),
             stderr: String::new(),
         })
@@ -3660,6 +3741,7 @@ mod tests {
     fn launchctl_print_gone() -> io::Result<RunOutput> {
         Ok(RunOutput {
             success: false,
+            code: Some(1),
             stdout: String::new(),
             stderr: "Could not find service".into(),
         })
@@ -3787,6 +3869,7 @@ mod tests {
             &["pgrep", "-f", "multiverse sweep --tick"],
             Ok(RunOutput {
                 success: true,
+                code: Some(0),
                 stdout: "4242\n".into(),
                 stderr: String::new(),
             }),

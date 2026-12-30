@@ -357,7 +357,11 @@ pub fn command() -> Command {
                 .arg(flag("verbose", "Include detailed diagnostics")),
         )
         .subcommand(
-            group("timer", "Opt-in host timer (launchd or systemd --user) that runs `sweep --tick` outside any Nexus")
+            group("timer", if cfg!(windows) {
+                "Opt-in host timer (Task Scheduler) that runs `sweep --tick` outside any Nexus"
+            } else {
+                "Opt-in host timer (launchd or systemd --user) that runs `sweep --tick` outside any Nexus"
+            })
                 .subcommand(
                     Command::new("install").about("Write and load the host timer; --dry-run prints the files and commands and writes nothing")
                         .arg(
@@ -366,17 +370,26 @@ pub fn command() -> Command {
                                 .default_value("60"),
                         )
                         .arg(
-                            value("status-interval-seconds", "N", "Also install a second job running `status --write --trigger timer` every N seconds, 10-3600")
+                            value("status-interval-seconds", "N", if cfg!(windows) {
+                                "Also install a second job running `status --write --trigger timer` every N seconds, 60-3600"
+                            } else {
+                                "Also install a second job running `status --write --trigger timer` every N seconds, 10-3600"
+                            })
                                 .value_parser(clap::value_parser!(u32).range(10..=3600)),
                         )
                         .arg(dry_run()),
                 )
                 .subcommand(Command::new("uninstall").about("Unload the host timer and remove exactly the files install wrote").arg(dry_run()))
                 .subcommand(
-                    Command::new("refresh").about("Re-bootstrap installed host timers after an upgrade (macOS launchd LWCR) then kickstart; --dry-run prints the commands and runs nothing")
+                    Command::new("refresh").about(if cfg!(windows) {
+                        "Register the installed tasks again from their files, then start them; --dry-run prints the commands and runs nothing"
+                    } else {
+                        "Re-bootstrap installed host timers after an upgrade (macOS launchd LWCR) then kickstart; --dry-run prints the commands and runs nothing"
+                    })
                         .arg(dry_run()),
                 )
-                .subcommand(Command::new("status").about("Report whether the host timer is installed and loaded, and its last run")),
+                .subcommand(Command::new("status").about("Report whether the host timer is installed and loaded, and its last run"))
+                .subcommands(timer_run_job()),
         )
         .subcommand(
             Command::new("notify").about("Queue, flush or check operator notifications")
@@ -504,6 +517,25 @@ fn lane_run() -> Command {
         .hide(true)
         .about("Start the program of a lane in this pane; for dispatch, not for direct use")
         .after_help("Takes no argument. MV_LANE_FILE names the private launch file. Everything the program starts ends with this command, and the exit code is the program's own. It exits 1 with a message when nothing was started.")
+}
+
+/// What a task of Task Scheduler runs. Hidden, because `timer install` writes it
+/// into the task and people do not type it.
+#[cfg(windows)]
+fn timer_run_job() -> [Command; 1] {
+    [Command::new("run-job")
+        .hide(true)
+        .about("Run one job of the host timer; for Task Scheduler, not for direct use")
+        .after_help("Reads <job>.json in the current folder, which must be a private file, and starts the job it describes without a window. Output goes to the log that the file names. The exit code is that of the job.")
+        .arg(
+            positional("job", true, "Which job to run")
+                .value_parser(["sweep-tick", "status-write"]),
+        )]
+}
+
+#[cfg(not(windows))]
+fn timer_run_job() -> [Command; 0] {
+    []
 }
 
 /// `queue` defaults to list when no verb is given, matching `accounts`.
