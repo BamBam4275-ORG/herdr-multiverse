@@ -1,9 +1,10 @@
 //! What depends on the operating system and its shell: the task directory's private
 //! files, fleet-state paths, the host's load, and the quoted launch lines.
 
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs;
+#[cfg(unix)]
+use std::fs::File;
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::thread;
 
@@ -11,6 +12,19 @@ use mv_herdr::argv::{self, HerdrCommand};
 
 use super::guards::{install_lane_guard, lane_guard_setup_line};
 use super::{PreparedLaunch, RunnerError};
+
+/// Refuse to start an agent on Windows, before anything is created or
+/// recorded for it: its pane, lane guard and launch lines are POSIX shell.
+pub(super) fn refuse_unsupported_start() -> Result<(), RunnerError> {
+    if cfg!(windows) {
+        return Err(RunnerError::Refused(
+            "starting an agent is not supported on Windows yet (card 20261229-b-ca0f0b); nothing \
+             was started"
+                .into(),
+        ));
+    }
+    Ok(())
+}
 
 /// The 1-minute load average from `/proc/loadavg` (`0.52 0.58 0.59 1/389
 /// 12345`) or macOS `sysctl -n vm.loadavg` (`{ 1.88 2.01 2.10 }`): the
@@ -25,9 +39,13 @@ pub(super) fn parse_loadavg(text: &str) -> Option<f64> {
 }
 
 /// This host's 1-minute load average divided by its CPU count, or `None`
-/// when either cannot be read. Production only; tests pass a load to
+/// when either cannot be read, as always on Windows, which has no such
+/// average. Production only; tests pass a load to
 /// [`Timing::scaled_for_load`](super::Timing::scaled_for_load) instead and never read the real host.
 pub fn host_load_per_cpu() -> Option<f64> {
+    if cfg!(windows) {
+        return None;
+    }
     let text = fs::read_to_string("/proc/loadavg").ok().or_else(|| {
         let output = std::process::Command::new("/usr/sbin/sysctl")
             .args(["-n", "vm.loadavg"])
@@ -43,35 +61,42 @@ pub fn host_load_per_cpu() -> Option<f64> {
 }
 
 /// The task directory [`write_brief`] created exclusively for this run.
-/// Holding it open keeps its inode from being reused, so a directory that
-/// later matches it by device and inode is the same one.
+/// Holding it open keeps its identity (device and inode on Unix) from being
+/// reused, so a directory that later has the same one is this one.
 #[derive(Debug)]
-pub(super) struct OwnTaskDir(File);
+pub(super) struct OwnTaskDir(#[cfg(unix)] File, #[cfg(windows)] mv_core::folder::Folder);
 
 impl OwnTaskDir {
     pub(super) fn is_at(&self, path: &Path) -> bool {
-        use std::os::unix::fs::MetadataExt;
-
-        match (self.0.metadata(), fs::metadata(path)) {
-            (Ok(own), Ok(found)) => own.dev() == found.dev() && own.ino() == found.ino(),
+        #[cfg(unix)]
+        let own = mv_core::secure_open::file_identity(&self.0);
+        #[cfg(windows)]
+        let own = self.0.identity();
+        match (own, mv_core::secure_open::path_identity(path)) {
+            (Ok(own), Ok(found)) => own == found,
             _ => false,
         }
     }
 }
 
 pub(super) fn task_dir(launch: &PreparedLaunch) -> PathBuf {
-    launch.cwd.join(".multiverse/tasks").join(&launch.task_id)
+    launch
+        .cwd
+        .join(".multiverse")
+        .join("tasks")
+        .join(&launch.task_id)
 }
 
 /// Fresh task directories prevent accidental overwrite on redispatch. The
 /// store must rebind collisions while holding its project lock. Fsync the
-/// brief and its directory before any pane or prompt can observe it. The
-/// launch id goes in first, so a directory with a brief always has one.
+/// brief and its directory before any pane or prompt can observe it; Windows
+/// flushes the brief and cannot flush a directory. The launch id goes in
+/// first, so a directory with a brief always has one.
 pub(super) fn write_brief(launch: &PreparedLaunch) -> Result<(PathBuf, OwnTaskDir), RunnerError> {
     let state = launch.cwd.join(".multiverse");
     let tasks = state.join("tasks");
     for path in [&state, &tasks] {
-        match DirBuilder::new().mode(0o700).create(path) {
+        match mv_core::private::create_dir(path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 if !fs::symlink_metadata(path)?.is_dir() {
@@ -84,28 +109,44 @@ pub(super) fn write_brief(launch: &PreparedLaunch) -> Result<(PathBuf, OwnTaskDi
                 // pre-existing 0755 `.multiverse`/`tasks` (e.g. the shared
                 // checkout a reader uses) must not stay world-readable just
                 // because this dispatch did not create it.
-                fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+                mv_core::private::restrict_dir(path)?;
             }
             Err(e) => return Err(e.into()),
         }
     }
     let directory = task_dir(launch);
-    DirBuilder::new().mode(0o700).create(&directory)?;
+    mv_core::private::create_dir(&directory)?;
     mv_state::tasks::write_launch_id(&directory)?;
     let brief = directory.join("brief.md");
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&brief)?;
-    file.write_all(launch.brief.as_bytes())?;
-    file.sync_all()?;
-    let own_dir = File::open(&directory)?;
-    own_dir.sync_all()?;
-    File::open(&tasks)?.sync_all()?;
-    File::open(&state)?.sync_all()?;
-    File::open(&launch.cwd)?.sync_all()?;
-    Ok((brief, OwnTaskDir(own_dir)))
+    let own_dir = write_new_brief(&brief, &launch.brief, &directory)?;
+    for dir in [&tasks, &state, &launch.cwd] {
+        mv_core::atomic::flush_entries(dir)?;
+    }
+    Ok((brief, own_dir))
+}
+
+/// Create the brief in the new task `directory`, and hold that directory.
+fn write_new_brief(brief: &Path, text: &str, directory: &Path) -> std::io::Result<OwnTaskDir> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(brief)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        let own_dir = File::open(directory)?;
+        own_dir.sync_all()?;
+        Ok(OwnTaskDir(own_dir))
+    }
+    #[cfg(windows)]
+    {
+        mv_core::atomic::write_atomic_new(brief, |file| file.write_all(text.as_bytes()))?;
+        mv_core::folder::Folder::open(directory).map(OwnTaskDir)
+    }
 }
 
 /// Card `20261124-b-258fad`: the command route's full launch line —
@@ -156,12 +197,14 @@ pub(super) fn launch_state_dir(launch: &PreparedLaunch) -> Result<PathBuf, Runne
         })
 }
 
-/// Whether `name` is one plain path component.
+/// Whether `name` is one plain path component. A colon on Windows would name
+/// a stream of another file.
 pub(super) fn is_single_name(name: &str) -> bool {
     let mut parts = Path::new(name).components();
     matches!(parts.next(), Some(std::path::Component::Normal(_)))
         && parts.next().is_none()
         && !name.contains('/')
+        && !(cfg!(windows) && name.contains(':'))
 }
 
 /// Return the fleet-state directory for `kind`, such as `lane-guard` for
@@ -172,7 +215,6 @@ pub(super) fn project_state_dirs(
     state: &Path,
     project: &Path,
 ) -> std::io::Result<(PathBuf, PathBuf)> {
-    use std::os::unix::ffi::OsStrExt;
     if !state.is_absolute() || !project.is_absolute() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -187,12 +229,21 @@ pub(super) fn project_state_dirs(
     })?;
     let root = state.join(kind.replace(' ', "-"));
     let mut dir = root.clone();
-    let key: String = project
-        .as_os_str()
-        .as_bytes()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    #[cfg(unix)]
+    let project = std::os::unix::ffi::OsStrExt::as_bytes(project.as_os_str());
+    // The key must stay the same for a project, so only a path with one clear
+    // spelling in bytes gets one.
+    #[cfg(windows)]
+    let project = project
+        .to_str()
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("a {kind} path that is not valid Unicode is not supported on Windows"),
+            )
+        })?
+        .as_bytes();
+    let key: String = project.iter().map(|byte| format!("{byte:02x}")).collect();
     for chunk in key.as_bytes().chunks(120) {
         dir.push(std::str::from_utf8(chunk).expect("hex project key"));
     }
@@ -475,18 +526,32 @@ pub fn pane_label(launch: &PreparedLaunch) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::runner::orchestration::{dispatch, start_agent_in_pane};
-    use crate::runner::test_support::{fixture, guarded_launch_script, timing, Sandbox, Store};
+    use crate::runner::test_support::fixture;
+    #[cfg(unix)]
+    use crate::runner::test_support::{guarded_launch_script, timing, Sandbox, Store};
+    #[cfg(unix)]
     use crate::runner::Herdr;
     #[cfg(target_os = "macos")]
     use crate::runner::{test_support::transport_fixture, SANDBOX_EXEC_PATH};
+    #[cfg(unix)]
     use mv_herdr::envelope::CommandResult;
+    #[cfg(unix)]
     use serde_json::json;
+    #[cfg(unix)]
     use std::collections::HashSet;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    #[cfg(unix)]
     use std::process::Command;
+    #[cfg(unix)]
     use std::sync::atomic::Ordering;
+    #[cfg(unix)]
     use std::time::Duration;
 
+    // Unix only: it writes the lane guard, which Windows refuses.
+    #[cfg(unix)]
     #[test]
     fn lane_env_accepted_values_reach_the_agent_literally_in_an_empty_environment() {
         let (_sandbox, store, _fake) = fixture();
@@ -565,6 +630,8 @@ mod tests {
         assert_eq!(output.stdout, expected);
     }
 
+    // Unix only: it runs a POSIX shell.
+    #[cfg(unix)]
     #[test]
     fn lane_env_launch_requires_a_readable_successfully_sourced_snapshot() {
         let (_sandbox, store, _fake) = fixture();
@@ -671,6 +738,8 @@ mod tests {
     /// before this fix landed) must still end up `0o700`, not just a
     /// freshly created one — Python always `chmod`s both, whether or not
     /// it created them.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn a_pre_existing_state_dir_is_tightened_to_0700() {
         let (_sandbox, mut store, mut fake) = fixture();
@@ -691,6 +760,8 @@ mod tests {
         }
     }
 
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn a_dispatched_brief_is_written_owner_only() {
         use std::os::unix::fs::PermissionsExt;
@@ -708,6 +779,8 @@ mod tests {
     /// earlier script open still reads all of it, never an empty or
     /// half-written file. Revert check: put back the `truncate(true)` open
     /// and the held reader sees the rewritten line instead.
+    // Unix only: it writes the lane guard, which Windows refuses.
+    #[cfg(unix)]
     #[test]
     fn launch_script_rewrite_is_atomic_and_stays_executable() {
         use std::io::Read;
@@ -744,6 +817,8 @@ mod tests {
     /// `write_atomic` then `fs::set_permissions(&path, from_mode(0o700))`,
     /// and the concurrent reader observes `0o600` during the post-rename
     /// window.
+    // Unix only: it writes the lane guard, which Windows refuses.
+    #[cfg(unix)]
     #[test]
     fn launch_script_publishes_already_executable_without_post_rename_chmod() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -819,10 +894,12 @@ mod tests {
 
     /// A Herdr that records every call and lists one unnamed agent in
     /// `w1:p9`, which is all `start_agent_in_pane` needs on either route.
+    #[cfg(unix)]
     #[derive(Default)]
     struct LaunchRecorder {
         calls: Vec<HerdrCommand>,
     }
+    #[cfg(unix)]
     impl Herdr for LaunchRecorder {
         fn call(
             &mut self,
@@ -842,6 +919,7 @@ mod tests {
             })
         }
     }
+    #[cfg(unix)]
     impl LaunchRecorder {
         fn called(&self, group: &str, action: &str) -> Vec<&HerdrCommand> {
             self.calls
@@ -853,6 +931,7 @@ mod tests {
 
     /// `fixture()` for `kind` under the production route rule, with the
     /// lane directory `write_brief` needs.
+    #[cfg(unix)]
     fn vendor_fixture(kind: &str, command: Option<&str>) -> (Sandbox, Store) {
         let (sandbox, mut store, _) = fixture();
         store.always_agent_start = false;
@@ -870,6 +949,8 @@ mod tests {
     /// exactly the prepared args, and `brief.md` holds the brief's own
     /// bytes. Revert: make `native_args_can_be_typed` return true, and the
     /// three seats without a `command` are typed by `agent start` instead.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn every_vendor_launch_survives_shell_metacharacters_in_brief_and_args() {
         let hostile = format!(
@@ -953,6 +1034,8 @@ mod tests {
     /// far past what Herdr can type, so it goes to `launch.sh` with the auth
     /// variables the `agent start` route clears. Short args keep `agent
     /// start`, unchanged.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn only_native_args_herdr_can_type_use_agent_start() {
         let (sandbox, mut store) = vendor_fixture("grok", None);
@@ -1018,6 +1101,7 @@ mod tests {
 
     /// Point `store` at an otherwise empty project of its own, with the
     /// seat's state beside it, as a critic on `kind`.
+    #[cfg(unix)]
     fn make_reader(sandbox: &Sandbox, store: &mut Store, kind: &str) -> PathBuf {
         let project = sandbox.0.join("reader's project");
         fs::create_dir(&project).unwrap();
@@ -1034,6 +1118,8 @@ mod tests {
     /// recorded, and no task file is written. A host with no backend refuses
     /// the same way. Falsifier: return `Ok(None)` when the preflight fails,
     /// and the vendor is started unsandboxed.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn a_reader_is_refused_when_its_sandbox_cannot_start() {
         for (kind, command) in [("claude", Some("claude")), ("grok", None)] {
@@ -1084,6 +1170,8 @@ mod tests {
 
     /// The switch changes no other role: a builder never even runs the
     /// configured `sandbox-exec`, which does not exist here.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn a_writer_ignores_the_reader_sandbox() {
         let (sandbox, mut store) = vendor_fixture("antigravity", None);
@@ -1374,6 +1462,8 @@ mod tests {
         }
     }
 
+    // Unix only: it runs a POSIX shell.
+    #[cfg(unix)]
     #[test]
     fn quote_command_words_round_trips_values_through_an_isolated_shell() {
         let (sandbox, _store, fake) = fixture();
@@ -1416,6 +1506,8 @@ mod tests {
         }
     }
 
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn malformed_launch_command_is_rejected_before_brief_or_herdr_calls() {
         for command in ["wrapper 'two words", "A=\"two words", "wrapper two\\"] {
@@ -1435,6 +1527,8 @@ mod tests {
         }
     }
 
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn command_route_writes_shell_quoted_wrapper_arguments() {
         let (_sandbox, mut store, mut fake) = fixture();
@@ -1464,6 +1558,8 @@ mod tests {
     /// prints is byte-for-byte the line the runner writes to `launch.sh`
     /// for a quoted wrapper, and refuses malformed quoting with the same
     /// error the runner's dispatch does.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn command_launch_line_is_the_launch_script_line_byte_for_byte() {
         let (_sandbox, mut store, mut fake) = fixture();
@@ -1496,6 +1592,8 @@ mod tests {
         );
     }
 
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn lane_env_launch_script_byte_equals_the_shared_launch_builder() {
         let (_sandbox, mut store, mut fake) = fixture();
@@ -1545,6 +1643,8 @@ mod tests {
     /// `command_launch_line` share one launch-line builder rather than
     /// duplicating quoting logic that merely happens to agree.
     // Revert-mutation: inline quote_command_words + native_args in start_agent_in_pane (or duplicate it in command_launch_line) and launch.sh misses the distinctive sentinel returned by command_launch_line.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn start_agent_in_pane_routes_launch_sh_through_command_launch_line() {
         struct HookGuard(Option<CommandLaunchLineHook>);
@@ -1642,6 +1742,8 @@ mod tests {
         );
     }
 
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn re_dispatch_never_overwrites_a_brief_and_respects_reserved_names() {
         let (_sandbox, mut store, mut fake) = fixture();
@@ -1656,6 +1758,8 @@ mod tests {
         assert_eq!(fake.called("pane", "split").len(), before);
     }
 
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn dispatch_refuses_a_leftover_task_dir_and_leaves_its_status_alone() {
         // Revert mutation: let write_brief accept an existing task directory.
@@ -1671,6 +1775,8 @@ mod tests {
         assert!(!leftover.join("brief.md").exists());
     }
 
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn each_dispatch_writes_its_own_private_launch_id_before_it_is_recorded() {
         // Revert mutation: drop write_launch_id from write_brief, or call it
@@ -1689,5 +1795,76 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
             assert!(seen.insert(id), "two dispatches shared a launch id");
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use crate::runner::test_support::fixture;
+    use mv_core::test_support::{is_private, link_dir};
+
+    #[test]
+    fn windows_writes_a_private_brief_once_and_knows_its_own_folder() {
+        let (_sandbox, store, _fake) = fixture();
+        fs::create_dir_all(store.launch.cwd.join(".multiverse")).unwrap();
+        let (brief, own_dir) = write_brief(&store.launch).unwrap();
+        let task = task_dir(&store.launch);
+        assert_eq!(brief, task.join("brief.md"));
+        assert_eq!(fs::read_to_string(&brief).unwrap(), store.launch.brief);
+        assert!(mv_state::tasks::read_launch_id(&task).is_some());
+        for path in [
+            store.launch.cwd.join(".multiverse"),
+            store.launch.cwd.join(".multiverse").join("tasks"),
+            task.clone(),
+            brief,
+        ] {
+            assert!(is_private(&path), "{}", path.display());
+        }
+        assert!(own_dir.is_at(&task));
+        assert!(!own_dir.is_at(&store.launch.cwd));
+        assert!(!own_dir.is_at(&task.join("missing")));
+        assert!(write_brief(&store.launch).is_err());
+    }
+
+    #[test]
+    fn windows_writes_no_brief_through_a_linked_tasks_folder() {
+        let (sandbox, store, _fake) = fixture();
+        let state = store.launch.cwd.join(".multiverse");
+        let outside = sandbox.0.join("outside");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir(&outside).unwrap();
+        link_dir(&outside, &state.join("tasks"));
+        assert!(write_brief(&store.launch).is_err());
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+    }
+
+    /// Without a load the start waits keep their plain length.
+    #[test]
+    fn windows_has_no_load_average() {
+        assert_eq!(host_load_per_cpu(), None);
+    }
+
+    /// `name:stream` is a stream of the file `name`, not an entry of its own.
+    #[test]
+    fn windows_takes_no_stream_for_a_single_name() {
+        assert!(is_single_name("20261230-builder-abcdef"));
+        for name in ["task:stream", "a\\b", "a/b", "..", "C:", ""] {
+            assert!(!is_single_name(name), "{name:?}");
+        }
+    }
+
+    /// Two paths that differ only in what Unicode cannot say would get one key.
+    #[test]
+    fn windows_gives_a_path_that_is_not_unicode_no_state_folder() {
+        use std::os::windows::ffi::OsStringExt;
+
+        let (sandbox, _store, _fake) = fixture();
+        let state = sandbox.0.join("runtime");
+        let project = sandbox.0.join(std::ffi::OsString::from_wide(&[0xd800]));
+        let error = project_state_dirs("lane guard", &state, &project).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("not supported on Windows"));
+        assert!(project_state_dirs("lane guard", &state, &sandbox.0).is_ok());
     }
 }

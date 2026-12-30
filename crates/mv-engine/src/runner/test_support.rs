@@ -1,10 +1,14 @@
 //! Fixtures that the tests of more than one part of the runner use.
+//!
+//! On Windows most of those tests are missing, because it refuses to start an
+//! agent, and with them the users of some fixtures.
+#![cfg_attr(windows, allow(dead_code))]
 
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
@@ -16,7 +20,9 @@ use time::OffsetDateTime;
 
 use super::access::TentativeTrust;
 use super::guards::{lane_guard_dir, lane_guard_setup_line, SshGuard};
-use super::platform::{native_args_can_be_typed, quote, task_dir};
+#[cfg(unix)]
+use super::platform::quote;
+use super::platform::{native_args_can_be_typed, task_dir};
 use super::screens::{composer_marker, start_screen, StartScreen};
 use super::waits::Timing;
 use super::{
@@ -24,18 +30,10 @@ use super::{
 };
 use crate::limits;
 
-static NEXT: AtomicU64 = AtomicU64::new(0);
-
 pub(super) struct Sandbox(pub(super) PathBuf);
 impl Sandbox {
     pub(super) fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "mv-runner-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&path).unwrap();
-        Self(fs::canonicalize(path).unwrap())
+        Self(mv_core::test_support::private_tempdir().keep())
     }
 }
 impl Drop for Sandbox {
@@ -54,6 +52,7 @@ pub(super) fn transport_fixture() -> tempfile::TempDir {
     tempfile::tempdir_in(root).unwrap()
 }
 
+#[cfg(unix)]
 pub(super) fn transport_command(path: &Path, body: &str) -> HerdrCommand {
     crate::usage::test_scripts::write_script(path, format!("#!/bin/sh\n{body}\n"), 0o700);
     let mut command = argv::agent_list();
@@ -1567,10 +1566,7 @@ fn fake_in_process_call(state_path: &Path, command: &HerdrCommand) -> CommandRes
 }
 
 pub(super) fn fixture() -> (Sandbox, Store, Fake) {
-    fixture_in(Sandbox::new())
-}
-
-pub(super) fn fixture_in(sandbox: Sandbox) -> (Sandbox, Store, Fake) {
+    let sandbox = Sandbox::new();
     let locks = Arc::new(AtomicU8::new(0));
     let state = sandbox.0.join("herdr.json");
     let script = sandbox.0.join("isolated-herdr");
@@ -1580,6 +1576,8 @@ pub(super) fn fixture_in(sandbox: Sandbox) -> (Sandbox, Store, Fake) {
     fs::create_dir(&runtime).unwrap();
     // The wrapper exports isolated state/HOME for the real fake executable.
     // Process-global environment is never changed by parallel unit tests.
+    // Windows has no such wrapper: there every call stays in this process.
+    #[cfg(unix)]
     crate::usage::test_scripts::write_script(&script, format!("#!/bin/sh\nexport HERDR_BIN_PATH={}\nexport MV_FAKE_HERDR_STATE={}\nexport HOME={}\nexport HERDR_PLUGIN_CONFIG_DIR={}\nexport HERDR_PLUGIN_STATE_DIR={}\nexec {} \"$@\"\n",
         quote(&fake_binary().to_string_lossy()), quote(&state.to_string_lossy()), quote(&sandbox.0.to_string_lossy()),
         quote(&config.to_string_lossy()), quote(&runtime.to_string_lossy()), quote(&fake_binary().to_string_lossy())), 0o700);

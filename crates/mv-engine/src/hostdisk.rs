@@ -37,11 +37,13 @@ impl Level {
     }
 }
 
-/// One `df -Pk` reading for a single mount.
+/// One reading for a single mount: of `df -Pk`, or on Windows of the system.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiskUsage {
+    /// Empty on Windows.
     pub filesystem: String,
-    pub total_bytes: u64,
+    /// `None` on Windows, which mv-core cannot ask for it yet.
+    pub total_bytes: Option<u64>,
     pub available_bytes: u64,
 }
 
@@ -60,7 +62,10 @@ impl DiskUsage {
 
     fn line(&self, level: Level) -> String {
         let free_gb = self.available_bytes / (1 << 30);
-        let free_percent = (u128::from(self.available_bytes) * 100) / u128::from(self.total_bytes);
+        let Some(total_bytes) = self.total_bytes else {
+            return format!("disk: {free_gb} GB free {}", level.label());
+        };
+        let free_percent = (u128::from(self.available_bytes) * 100) / u128::from(total_bytes);
         format!(
             "disk: {free_gb} GB free ({free_percent}%) {}",
             level.label()
@@ -100,8 +105,32 @@ pub fn parse_df(text: &str) -> Option<DiskUsage> {
     }
     Some(DiskUsage {
         filesystem: sanitize_field(fields[0]),
-        total_bytes,
+        total_bytes: Some(total_bytes),
         available_bytes,
+    })
+}
+
+/// The free space where `root` is.
+#[cfg(unix)]
+fn disk_usage(
+    root: &str,
+    probe: &mut impl FnMut(&str, &[&str]) -> Option<String>,
+) -> std::io::Result<DiskUsage> {
+    probe("df", &["-Pk", root])
+        .and_then(|text| parse_df(&text))
+        .ok_or_else(|| std::io::Error::other("df gave no usable answer"))
+}
+
+/// Windows has no `df`; the system tells the free space of a folder.
+#[cfg(windows)]
+fn disk_usage(
+    root: &str,
+    _probe: &mut impl FnMut(&str, &[&str]) -> Option<String>,
+) -> std::io::Result<DiskUsage> {
+    Ok(DiskUsage {
+        filesystem: String::new(),
+        total_bytes: None,
+        available_bytes: mv_core::host::free_space(Path::new(root))?,
     })
 }
 
@@ -117,11 +146,25 @@ pub struct DiskReport {
 
 #[cfg(target_os = "macos")]
 const FIXED_TEMP_ROOT: &str = "/private/tmp";
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 const FIXED_TEMP_ROOT: &str = "/tmp";
 
+#[cfg(unix)]
 fn claude_temp_root(uid: u32) -> PathBuf {
     Path::new(FIXED_TEMP_ROOT).join(format!("claude-{uid}"))
+}
+
+/// Claude Code's temporary folder of this user; `None` on Windows, where no
+/// user id names it.
+fn own_claude_temp_root() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        Some(claude_temp_root(mv_core::proc::current_uid()))
+    }
+    #[cfg(windows)]
+    {
+        None
+    }
 }
 
 /// Once per host pass, including while halted: an exhausted disk is still
@@ -135,7 +178,7 @@ pub fn sweep_report(config: &Config, apply: bool, now: OffsetDateTime) -> Vec<St
         apply,
         now,
         &home,
-        &claude_temp_root(mv_core::proc::current_uid()),
+        &own_claude_temp_root().unwrap_or_default(),
         &mut dockerreport::host_probe,
     )
 }
@@ -174,18 +217,23 @@ pub fn report_with(
     probe: &mut impl FnMut(&str, &[&str]) -> Option<String>,
 ) -> DiskReport {
     let mut readings = Vec::new();
+    let mut report = DiskReport::default();
     let mut projects: Vec<_> = config.projects.values().collect();
     projects.sort_by(|a, b| a.name.cmp(&b.name));
-    for root in projects
-        .into_iter()
-        .filter_map(|project| project.path.value())
-        .filter(|root| !root.is_empty())
-    {
-        if let Some(usage) = probe("df", &["-Pk", root]).and_then(|text| parse_df(&text)) {
-            readings.push(usage);
+    for project in projects {
+        let Some(root) = project.path.value().filter(|root| !root.is_empty()) else {
+            continue;
+        };
+        match disk_usage(root, probe) {
+            Ok(usage) => readings.push(usage),
+            // Unix prints nothing for a mount that `df` cannot read.
+            Err(error) if cfg!(windows) => report.lines.push(format!(
+                "disk: free space for {} is unknown: {error}",
+                project.name
+            )),
+            Err(_) => {}
         }
     }
-    let mut report = DiskReport::default();
     // Python chooses one reading by free bytes, even across different mounts.
     if let Some(usage) = readings.iter().min_by_key(|usage| usage.available_bytes) {
         let level = usage.level(config.host_disk_warn_gb, config.host_disk_critical_gb);
@@ -211,7 +259,14 @@ pub fn report_with(
                 }
             }
         }
-        if let Some(text) = probe(
+        // Windows has neither `du` nor these folders.
+        if cfg!(windows) {
+            report.lines.push(
+                "disk: sizes of the Go build cache and of temporary folders are not supported on \
+                 Windows yet"
+                    .into(),
+            );
+        } else if let Some(text) = probe(
             "du",
             &[
                 "-sh",
@@ -224,7 +279,8 @@ pub fn report_with(
                     .push(format!("disk: ~/Library/Caches/go-build {size}"));
             }
         }
-        if let Ok(entries) = std::fs::read_dir(temp_root) {
+        // Never on Windows, where `du` is missing and `temp_root` is empty.
+        if let Some(entries) = std::fs::read_dir(temp_root).ok().filter(|_| cfg!(unix)) {
             let mut paths: Vec<_> = entries
                 .flatten()
                 .map(|entry| entry.path())
@@ -377,10 +433,20 @@ fn orphaned_build_dir_lines(config: &Config) -> Vec<String> {
         let Some(shared_root) = shared_build_root(root) else {
             continue;
         };
-        let Ok(orphans) =
-            Worktrees::new(root).and_then(|worktrees| worktrees.prune_orphaned_build_dirs(true))
-        else {
-            continue;
+        let orphans = match Worktrees::new(root)
+            .and_then(|worktrees| worktrees.prune_orphaned_build_dirs(true))
+        {
+            Ok(orphans) => orphans,
+            Err(error) => {
+                // Unix prints nothing here.
+                if cfg!(windows) {
+                    lines.push(format!(
+                        "disk: {} cargo shared-build orphans are unknown: {error}",
+                        project.name
+                    ));
+                }
+                continue;
+            }
         };
         let total: u64 = orphans
             .into_iter()
@@ -467,13 +533,36 @@ const KB_PER_GB: f64 = 1024.0 * 1024.0;
 const STALE_TEMP_CACHE_FILENAME: &str = "stale-temp-cache.json";
 /// One cold scan's wall-clock deadline (`cli.py`'s
 /// `STALE_TEMP_SCAN_BUDGET_SECONDS`).
+#[cfg(any(unix, test))]
 const STALE_TEMP_SCAN_BUDGET: Duration = Duration::from_secs(5);
 /// Python's `STALE_TEMP_LSOF_TIMEOUT_SECONDS` — also the cap when the
 /// remaining scan budget is smaller (`cli.py:11977-11981`).
+#[cfg(unix)]
 const STALE_TEMP_LSOF_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Windows has no `lsof`, so whether a program still uses a folder cannot be
+/// determined, and a folder in use must not be reported as stale. As on Unix,
+/// there is no line without the hub project.
+#[cfg(windows)]
+pub fn stale_temp_report(
+    config: &Config,
+    _recorded_tasks: &BTreeMap<String, String>,
+    _now: OffsetDateTime,
+    _running_worktrees: &[PathBuf],
+) -> Vec<String> {
+    hub_project_path(config)
+        .map(|_| STALE_TEMP_UNSUPPORTED.to_owned())
+        .into_iter()
+        .collect()
+}
+
+#[cfg(windows)]
+const STALE_TEMP_UNSUPPORTED: &str = "stale temp: not supported on Windows yet: whether a folder \
+                                      is in use cannot be determined";
 
 /// Production wrapper: real `$TMPDIR` and the fixed system temp root,
 /// `du -sk` via the host probe, `lsof +D` fail-open as "not open".
+#[cfg(unix)]
 pub fn stale_temp_report(
     config: &Config,
     recorded_tasks: &BTreeMap<String, String>,
@@ -501,11 +590,13 @@ pub fn stale_temp_report(
     )
 }
 
+#[cfg(unix)]
 fn du_size_kb(path: &Path) -> Option<u64> {
     let text = dockerreport::host_probe("du", &["-sk", &path.to_string_lossy()])?;
     text.split_whitespace().next()?.parse().ok()
 }
 
+#[cfg(unix)]
 fn stale_temp_is_open(path: &Path, timeout: Duration) -> bool {
     let command = mv_herdr::argv::HerdrCommand {
         argv: vec![
@@ -545,8 +636,8 @@ pub fn stale_temp_report_with(
     is_open: &mut impl FnMut(&Path) -> bool,
     scan_budget: Duration,
 ) -> Vec<String> {
-    stale_temp_report_for_uid_with(
-        mv_core::proc::current_uid(),
+    stale_temp_report_except_with(
+        own_claude_temp_root().as_deref(),
         config,
         recorded_tasks,
         now,
@@ -559,9 +650,10 @@ pub fn stale_temp_report_with(
     )
 }
 
+/// [`stale_temp_report_with`], leaving out folders named as `claude_root`.
 #[allow(clippy::too_many_arguments)]
-fn stale_temp_report_for_uid_with(
-    uid: u32,
+fn stale_temp_report_except_with(
+    claude_root: Option<&Path>,
     config: &Config,
     recorded_tasks: &BTreeMap<String, String>,
     now: OffsetDateTime,
@@ -572,7 +664,6 @@ fn stale_temp_report_for_uid_with(
     is_open: &mut impl FnMut(&Path) -> bool,
     scan_budget: Duration,
 ) -> Vec<String> {
-    let claude_root = claude_temp_root(uid);
     let Some(hub_path) = hub_project_path(config) else {
         return Vec::new();
     };
@@ -651,7 +742,7 @@ fn stale_temp_report_for_uid_with(
                 partial = true;
                 break;
             }
-            if candidate.file_name() == claude_root.file_name() {
+            if claude_root.is_some_and(|root| candidate.file_name() == root.file_name()) {
                 last_finished = Some(candidate.to_string_lossy().into_owned());
                 continue;
             }
@@ -1182,14 +1273,14 @@ fn stale_temp_readme(
 mod tests {
     use super::*;
 
-    fn config(root: &Path) -> Config {
+    pub(super) fn config(root: &Path) -> Config {
         mv_config::load::load_config_str(&format!(
             "[projects.multiverse]\npath = {:?}\n[projects.demo]\npath = {:?}\n[projects.placeholder]\npath = \"<<PLACEHOLDER: project>>\"\n",
             root.join("hub").to_string_lossy(), root.join("demo").to_string_lossy(),
         ), &root.join("config.toml")).unwrap()
     }
 
-    fn df(available_gb: u32) -> String {
+    pub(super) fn df(available_gb: u32) -> String {
         format!("Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/fake 104857600 1048576 {} 1% /test mount\n", u64::from(available_gb) * (1 << 20))
     }
 
@@ -1199,6 +1290,8 @@ mod tests {
         assert_eq!(FIXED_TEMP_ROOT, "/tmp");
     }
 
+    // Unix only: no user id names the folder on Windows.
+    #[cfg(unix)]
     #[test]
     fn claude_temp_root_uses_the_uid_and_platform_temp_directory() {
         let expected = if cfg!(target_os = "macos") {
@@ -1209,6 +1302,8 @@ mod tests {
         assert_eq!(claude_temp_root(4242), PathBuf::from(expected));
     }
 
+    // Unix only: `du` reads the folder.
+    #[cfg(unix)]
     #[test]
     fn sweep_report_uses_the_injected_claude_temp_root() {
         let dir = tempfile::tempdir().unwrap();
@@ -1244,7 +1339,7 @@ mod tests {
     fn posix_df_handles_mac_and_linux_columns_and_rejects_bad_readings() {
         let usage = parse_df(&df(15)).unwrap();
         assert_eq!(usage.available_bytes, 15 << 30);
-        assert_eq!(usage.total_bytes, 100 << 30);
+        assert_eq!(usage.total_bytes, Some(100 << 30));
         assert_eq!(usage.level(30, 15), Level::Warn);
         assert_eq!(parse_df(&df(30)).unwrap().level(30, 15), Level::Ok);
         assert_eq!(parse_df(&df(14)).unwrap().level(30, 15), Level::Critical);
@@ -1284,6 +1379,86 @@ mod tests {
         );
         assert!(!usage.line(Level::Warn).chars().any(|c| c.is_control()));
     }
+
+    #[test]
+    fn a_reading_without_a_total_has_no_percentage() {
+        let usage = DiskUsage {
+            filesystem: String::new(),
+            total_bytes: None,
+            available_bytes: 19 << 30,
+        };
+        assert_eq!(usage.line(Level::Warn), "disk: 19 GB free LOW");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::tests::config;
+    use super::*;
+
+    fn disk_report(config: &Config, dir: &Path) -> DiskReport {
+        report_with(
+            config,
+            false,
+            OffsetDateTime::UNIX_EPOCH,
+            dir,
+            dir,
+            &HostReport::default(),
+            &mut |program, args| panic!("unexpected probe {program} {args:?}"),
+        )
+    }
+
+    /// Fails if a path that cannot be read counts as full, as empty, or as
+    /// nothing at all.
+    #[test]
+    fn free_space_that_cannot_be_read_is_said_to_be_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let report = disk_report(&config(dir.path()), dir.path());
+        assert_eq!(report.level, None);
+        assert_eq!(report.lines.len(), 2, "{:?}", report.lines);
+        for (line, project) in report.lines.iter().zip(["demo", "multiverse"]) {
+            let start = format!("disk: free space for {project} is unknown: ");
+            assert!(line.starts_with(&start), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_low_disk_is_reported_without_a_percentage_or_du() {
+        let dir = tempfile::tempdir().unwrap();
+        for project in ["hub", "demo"] {
+            std::fs::create_dir(dir.path().join(project)).unwrap();
+        }
+        let mut config = config(dir.path());
+        config.host_disk_critical_gb = u32::MAX;
+        let report = disk_report(&config, dir.path());
+        assert_eq!(report.level, Some(Level::Critical));
+        assert!(
+            report.lines[0].ends_with(" GB free CRITICAL"),
+            "{:?}",
+            report.lines
+        );
+        assert!(report.lines[1].contains("not supported on Windows yet"));
+    }
+
+    #[test]
+    fn stale_temp_says_that_it_is_not_supported() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config(dir.path());
+        let report = |config: &Config| {
+            stale_temp_report(config, &BTreeMap::new(), OffsetDateTime::UNIX_EPOCH, &[])
+        };
+        assert_eq!(report(&config), [STALE_TEMP_UNSUPPORTED]);
+        config.projects.remove("multiverse");
+        assert!(report(&config).is_empty());
+    }
+}
+
+// Unix only: the readings come from `df` and `du`, and the worktree fixtures
+// of mv-state run there only. `windows_tests` has what the report does there.
+#[cfg(all(test, unix))]
+mod df_tests {
+    use super::tests::{config, df};
+    use super::*;
 
     #[test]
     fn critical_scan_uses_one_minimum_reading_and_python_reclaim_wording() {
@@ -1402,7 +1577,6 @@ mod tests {
         std::fs::write(lane_a_target.join("big.bin"), vec![0u8; 300 * 1024]).unwrap();
         std::fs::write(lane_b_target.join("small.bin"), vec![0u8; 100 * 1024]).unwrap();
         // A symlinked "lane" must never be walked into.
-        #[cfg(unix)]
         std::os::unix::fs::symlink(&lane_a_target, worktrees.join("lane-c")).unwrap();
 
         let report = report_with(
@@ -1828,7 +2002,7 @@ mod tests {
     fn disk_line_floors_units_and_uses_the_first_minimum_reading() {
         let usage = DiskUsage {
             filesystem: "ignored".into(),
-            total_bytes: 101 << 30,
+            total_bytes: Some(101 << 30),
             available_bytes: (19 << 30) + (1 << 29),
         };
         assert_eq!(usage.line(Level::Warn), "disk: 19 GB free (19%) LOW");
@@ -1881,7 +2055,6 @@ mod tests {
         assert!(!dir.path().join("hub/.multiverse").exists());
     }
 
-    #[cfg(unix)]
     #[test]
     fn df_subprocess_is_always_an_explicit_fake() {
         use crate::usage::test_scripts::write_script;
@@ -1898,6 +2071,11 @@ mod tests {
         let text = dockerreport::host_probe(binary.to_str().unwrap(), &["-Pk", "isolated"]);
         assert_eq!(parse_df(&text.unwrap()).unwrap().available_bytes, 5 << 30);
     }
+}
+
+#[cfg(test)]
+mod stale_temp_tests {
+    use super::*;
 
     const GO_CACHE_README: &str =
         "This directory holds cached build artifacts from the Go build system.\n";
@@ -1916,7 +2094,19 @@ mod tests {
 
     fn backdate(path: &Path, hours: u64) {
         let ts = SystemTime::now() - Duration::from_secs(hours * 3600);
-        std::fs::File::open(path).unwrap().set_modified(ts).unwrap();
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+            // Without it no folder can be opened.
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            options
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+        }
+        options.open(path).unwrap().set_modified(ts).unwrap();
     }
 
     #[test]
@@ -2032,8 +2222,8 @@ mod tests {
         ]);
         let mut sized = Vec::new();
         let mut opened = Vec::new();
-        let lines = stale_temp_report_for_uid_with(
-            4242,
+        let lines = stale_temp_report_except_with(
+            Some(Path::new("claude-4242")),
             &config,
             &recorded,
             mv_core::time::now_utc(),

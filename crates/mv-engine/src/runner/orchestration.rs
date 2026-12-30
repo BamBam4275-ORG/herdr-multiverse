@@ -24,8 +24,8 @@ use super::pane_layout::{
 };
 use super::platform::{
     command_launch_line_with_cd, command_words, environment_setup_line, native_launch_line,
-    native_program, pane_label, pane_run_checked, quote, task_dir, write_brief,
-    write_launch_script, OwnTaskDir,
+    native_program, pane_label, pane_run_checked, quote, refuse_unsupported_start, task_dir,
+    write_brief, write_launch_script, OwnTaskDir,
 };
 use super::screens::{attention, visible};
 use super::waits::{
@@ -327,10 +327,13 @@ impl TentativeLane {
 /// What [`reserve_dispatch_at`] does before it takes the fleet lock, for a
 /// caller that takes the lock itself (a queue drain). `None` when
 /// [`DispatchStore::begin_tentative_lane`] says no. A lane that could not be
-/// prepared is already removed.
+/// prepared is already removed. Windows refuses here, before the store is asked.
 pub fn prepare_tentative_lane(
     store: &mut impl DispatchStore,
 ) -> Option<Result<TentativeLane, RunnerError>> {
+    if let Err(refusal) = refuse_unsupported_start() {
+        return Some(Err(refusal));
+    }
     store
         .begin_tentative_lane()
         .then(|| prepare_unadmitted(store).map(|lane| TentativeLane { lane: Some(lane) }))
@@ -414,6 +417,7 @@ fn reserve_lane_at(
     // Whether this call prepared a tentative lane, which it then removes too.
     let mut tentative = false;
     let attempt = (|| {
+        refuse_unsupported_start()?;
         if let PanePlacement::Beside(current_pane) = placement {
             if current_pane.trim().is_empty() {
                 return Err(RunnerError::Refused(
@@ -1176,7 +1180,9 @@ pub fn prompt_dispatch(
     settled
 }
 
-#[cfg(test)]
+// Unix only: each test starts an agent or runs a shell. See `windows_tests` for the
+// refusal.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::runner::platform::{command_launch_line, quote_command_words};
@@ -2330,5 +2336,57 @@ mod tests {
         assert_eq!(start_native_args(&fake), task.launch.native_args);
         assert_eq!(fake.called("agent", "prompt").len(), 1);
         assert!(fake.called("agent", "send-keys").is_empty());
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use crate::runner::test_support::{fixture, timing, Fake, Sandbox, Store};
+
+    fn assert_untouched(sandbox: &Sandbox, store: &Store, fake: &Fake) {
+        assert!(fake.calls.is_empty(), "{:?}", fake.calls);
+        assert!(store.prepared_under_fleet.is_empty(), "no lane");
+        assert!(store.dispatched.is_empty(), "no record");
+        assert!(store.failed_to_start.is_empty(), "no record");
+        assert!(!store.launch.cwd.exists());
+        assert!(!sandbox.0.join("runtime").join("lane-guard").exists());
+        assert!(!sandbox.0.join(".multiverse").exists());
+    }
+
+    /// One clear error, before a lane, a guard, a record or a pane exists.
+    #[test]
+    fn windows_refuses_a_dispatch_before_it_writes_anything() {
+        let (sandbox, mut store, mut fake) = fixture();
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("starting an agent is not supported on Windows yet"),
+            "{error}"
+        );
+        assert!(error.contains("20261229-b-ca0f0b"), "{error}");
+        assert_untouched(&sandbox, &store, &fake);
+        // A snapshot of the lane environment made before the dispatch goes.
+        assert_eq!(store.lane_env_released, 1);
+    }
+
+    /// A queue drain prepares its lane ahead of the fleet lock, and may hold
+    /// that lock itself.
+    #[test]
+    fn windows_refuses_a_queue_drains_start_before_it_writes_anything() {
+        let (sandbox, mut store, mut fake) = fixture();
+        let error = prepare_tentative_lane(&mut store).unwrap().err().unwrap();
+        assert!(error.to_string().contains("not supported on Windows yet"));
+        for lock in [FleetLock::Acquire, FleetLock::AlreadyHeld] {
+            let placement = PanePlacement::NewWorkspace {
+                label: "queue".into(),
+            };
+            let error = reserve_dispatch_at(&mut store, &mut fake, &placement, lock)
+                .err()
+                .unwrap();
+            assert!(error.to_string().contains("not supported on Windows yet"));
+        }
+        assert_untouched(&sandbox, &store, &fake);
     }
 }

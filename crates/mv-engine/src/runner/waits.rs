@@ -750,21 +750,28 @@ fn usable_wait_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::runner::failed_start::FAILED_START_PANE_FILE;
+    #[cfg(unix)]
     use crate::runner::orchestration::dispatch;
     use crate::runner::platform::parse_loadavg;
+    #[cfg(unix)]
     use crate::runner::screens::StartScreen;
+    #[cfg(unix)]
     use crate::runner::test_support::{
-        agy_fixture, assert_interrupted, evidence, fixture, fixture_in, seed_agy_settings, timing,
-        trust_clear_timing, Fake, InterruptAfter, Sandbox, Store, AGY_TRUST, CODEX_APPROVAL,
-        GROK_APPROVAL, START_SCREENS,
+        agy_fixture, assert_interrupted, evidence, seed_agy_settings, trust_clear_timing,
+        InterruptAfter, AGY_TRUST, GROK_APPROVAL, START_SCREENS,
     };
+    use crate::runner::test_support::{fixture, timing, Fake, Sandbox, Store, CODEX_APPROVAL};
     use mv_herdr::argv::HerdrCommand;
     use serde_json::json;
+    #[cfg(unix)]
     use std::fs::File;
 
     /// A wait loop ignores failed calls, so it has to see the interrupt
     /// itself. The 10-minute budget only runs out if it does not.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn an_interrupt_ends_a_readiness_wait_at_once() {
         let (_sandbox, mut store, mut fake) = fixture();
@@ -785,6 +792,8 @@ mod tests {
     /// Card `20261225-b-d9cf34`: an agent that comes up just after the
     /// readiness deadline is found by the one re-probe, in the pane it
     /// already had, and the dispatch is recorded started.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn a_slow_start_that_comes_up_just_after_the_deadline_is_recorded_started() {
         // Revert mutation: drop the `reprobe_once` arm in
@@ -805,6 +814,8 @@ mod tests {
 
     /// Card `20261225-b-d9cf34`: the re-probe is a single one. An agent that
     /// needs a third look is still `not-ready-timeout`, never prompted.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn a_start_still_not_ready_at_the_re_probe_fails_as_before() {
         let (_sandbox, mut store, mut fake) = fixture();
@@ -888,6 +899,8 @@ mod tests {
     /// The re-probe waits out one poll and then looks once, whichever check
     /// it repeats. `timing()`'s zero poll cannot tell that from a check that
     /// looks at once, waits, and looks again.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn a_re_probe_waits_one_poll_and_then_looks_once() {
         // Revert mutation: `readiness: timing.poll` in `reprobe_once`, or no
@@ -980,6 +993,8 @@ mod tests {
     /// Card `20261225-b-d9cf34`: a command-routed pane Herdr detects just
     /// after the deadline keeps its agent instead of being closed for a
     /// fresh one.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn a_command_route_pane_detected_just_after_the_deadline_is_kept() {
         let (_sandbox, mut store, mut fake) = fixture();
@@ -997,6 +1012,8 @@ mod tests {
     /// Card `20261225-b-d9cf34`: an `agent start` that ran out of time gets
     /// one re-probe. An agent ready by then is prompted in the pane it has;
     /// one that needs a second look fails with the start's own error.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn an_agent_start_timeout_gets_a_single_re_probe() {
         // Revert mutation: drop the `reprobe_once` return in
@@ -1023,6 +1040,7 @@ mod tests {
 
     /// Long enough that only a screen that never clears reaches its end.
     const LONG_SCREEN_WAIT: Duration = Duration::from_secs(30);
+    #[cfg(unix)]
     const SHORT_SCREEN_WAIT: Duration = Duration::from_millis(30);
 
     /// [`fixture`] for a `kind` agent whose pane opens on `screen`.
@@ -1031,8 +1049,7 @@ mod tests {
         screen: &'static str,
         wait: Duration,
     ) -> (Sandbox, Store, Fake) {
-        let private = Sandbox(mv_core::test_support::private_tempdir().keep());
-        let (sandbox, mut store, mut fake) = fixture_in(private);
+        let (sandbox, mut store, mut fake) = fixture();
         store.launch.kind = kind.into();
         store.screen_wait = wait;
         fake.banner = Some(screen);
@@ -1044,6 +1061,7 @@ mod tests {
         (sandbox, store, fake)
     }
 
+    #[cfg(unix)]
     fn waiting_reports(store: &Store) -> Vec<&String> {
         store
             .warnings
@@ -1054,6 +1072,8 @@ mod tests {
 
     /// The start wait is zero here, so only the extension can see the
     /// screen clear.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn a_start_screen_cleared_in_the_extension_is_recorded_started() {
         // Revert mutation: return `error` at once from `wait_at_start_screen`.
@@ -1084,6 +1104,8 @@ mod tests {
     /// Still up after the one extension: a permission prompt is recorded
     /// failed and a trust screen is left awaiting, both as before, with the
     /// screen in the evidence and no key ever sent.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn a_start_screen_still_up_after_the_extension_fails_as_before() {
         for (kind, text, screen) in START_SCREENS {
@@ -1117,6 +1139,8 @@ mod tests {
     }
 
     /// `start_screen_wait_seconds = 0`: a permission prompt fails at once.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn no_extension_configured_fails_a_permission_prompt_at_once() {
         let (_sandbox, mut store, mut fake) =
@@ -1134,6 +1158,8 @@ mod tests {
 
     /// A permission prompt answered inside the ordinary start wait needs no
     /// extension, so none is reported.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn a_permission_prompt_is_still_starting_for_the_rest_of_the_start_wait() {
         let (_sandbox, mut store, mut fake) =
@@ -1150,6 +1176,8 @@ mod tests {
 
     /// The re-probe comes first, then the one extension: an `agent start`
     /// that failed at a screen is given it, and a dispatch gets only one.
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn an_agent_start_that_ends_at_a_start_screen_gets_the_one_extension() {
         for (code, clears) in [
@@ -1222,6 +1250,7 @@ mod tests {
         assert_eq!(parse_loadavg(""), None);
     }
 
+    #[cfg(unix)]
     fn set_status_mtime(task: &Dispatched, modified: SystemTime) {
         File::options()
             .write(true)
@@ -1233,12 +1262,15 @@ mod tests {
 
     /// Puts another directory where this run's task directory was, the way
     /// a removed and recreated one would look.
+    #[cfg(unix)]
     fn replace_task_dir(task: &Dispatched) {
         let dir = task_dir(&task.launch);
         fs::rename(&dir, dir.with_file_name("moved-away")).unwrap();
         fs::create_dir(&dir).unwrap();
     }
 
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn a_status_stamped_before_the_start_in_this_run_s_own_task_dir_is_accepted() {
         // Revert mutation: make status_floor always return started_at.
@@ -1262,6 +1294,8 @@ mod tests {
         }
     }
 
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn a_status_file_older_than_this_run_s_start_is_not_mistaken_for_this_run_s_result() {
         // Revert mutation: make status_floor always return UNIX_EPOCH.
@@ -1291,6 +1325,8 @@ mod tests {
         );
     }
 
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn no_status_reason_names_what_is_wrong_with_the_status_file() {
         let (_sandbox, mut store, mut fake) = fixture();
@@ -1324,6 +1360,8 @@ mod tests {
         assert_eq!(no_status_reason(&task), NoStatusReason::Missing);
     }
 
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn a_done_agent_without_status_or_nonempty_result_is_not_success() {
         let (_sandbox, mut store, mut fake) = fixture();
@@ -1346,6 +1384,8 @@ mod tests {
         assert!(fake.called("pane", "close").is_empty());
     }
 
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn a_done_status_and_result_both_left_nested_are_accepted() {
         // Revert mutation: read only the canonical result in usable_wait_status.
@@ -1397,6 +1437,8 @@ mod tests {
         assert!(!gate.observe(4, AgentState::Blocked, 9));
     }
 
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn agent_start_retries_a_not_yet_ready_shell_then_succeeds() {
         // Finding 9: `agent target pane ... is not an available shell` can
@@ -1413,6 +1455,8 @@ mod tests {
         assert_eq!(task.launch.agent_name, "example-builder");
     }
 
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn agent_start_retry_exhausted_still_fails_the_dispatch() {
         let (_sandbox, mut store, mut fake) = fixture();
@@ -1425,6 +1469,8 @@ mod tests {
         assert_eq!(store.failed_to_start.len(), 1);
     }
 
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn agy_startup_footer_does_not_bypass_a_trust_dialog() {
         let (_sandbox, mut store, mut fake) = agy_fixture();
@@ -1441,6 +1487,8 @@ mod tests {
         assert!(store.failed_to_start.is_empty());
     }
 
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn an_agy_trust_dialog_sends_no_keys_and_does_not_deliver() {
         let (sandbox, mut store, mut fake) = agy_fixture();
@@ -1465,6 +1513,8 @@ mod tests {
         );
     }
 
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn an_agy_dispatch_waits_for_the_idle_prompt_before_the_first_brief() {
         let (_sandbox, mut store, mut fake) = agy_fixture();

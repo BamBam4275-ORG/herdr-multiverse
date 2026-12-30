@@ -839,18 +839,19 @@ pub fn deliver_heartbeat(
     Ok(Heartbeat::Unconfirmed { last_status })
 }
 
-#[cfg(test)]
+// Unix only: each test starts an agent, which Windows refuses. The senders
+// themselves are tested in `portable_tests`.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::runner::failed_start::failed_to_start_reason;
     use crate::runner::orchestration::dispatch;
     use crate::runner::screens::is_brief_not_delivered;
     use crate::runner::test_support::{
-        agy_fixture, boxed_composer, fixture, grok_fixture, start_native_args, timing,
-        trust_clear_timing, Fake, GetOverride, Sandbox, Store, AGY_1_5_25_IDLE, AGY_GENERATING,
-        AGY_INLINE_AUTO_MODE, AGY_MENU_ESC_ONLY, AGY_STARTUP_FOOTER, GROK_TRUST, HALF_TYPED,
+        agy_fixture, fixture, grok_fixture, start_native_args, timing, trust_clear_timing, Fake,
+        GetOverride, Sandbox, Store, AGY_1_5_25_IDLE, AGY_INLINE_AUTO_MODE, AGY_STARTUP_FOOTER,
+        GROK_TRUST, HALF_TYPED,
     };
-    use mv_herdr::argv::HerdrCommand;
     use mv_herdr::envelope::CommandResult;
     use serde_json::json;
     use std::fs;
@@ -1964,6 +1965,20 @@ mod tests {
 
     const CODEX_MODEL_SWITCH_FOR_NUDGE: &str =
         include_str!("../../../../tests/fixtures/rate-limit/codex-model-switch-offer.txt");
+}
+
+/// The senders alone, against a Herdr inside the test: no agent is started.
+#[cfg(test)]
+mod portable_tests {
+    use super::*;
+    use crate::runner::failed_start::failed_to_start_reason;
+    use crate::runner::screens::is_brief_not_delivered;
+    use crate::runner::test_support::{
+        boxed_composer, timing, AGY_1_5_25_IDLE, AGY_GENERATING, AGY_MENU_ESC_ONLY,
+    };
+    use mv_herdr::argv::HerdrCommand;
+    use mv_herdr::envelope::CommandResult;
+    use serde_json::json;
 
     // --- deliver_heartbeat (card 20261102-b-4f86db, finding 1) ------------
 

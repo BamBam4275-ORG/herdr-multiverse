@@ -1,8 +1,7 @@
 //! What happens to a dispatch that failed or was interrupted: name the reason,
 //! save the pane's screen, record the outcome, and close or keep the pane.
 
-use std::fs::{self, DirBuilder};
-use std::os::unix::fs::DirBuilderExt;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -128,7 +127,7 @@ pub(super) fn capture_failed_to_start_evidence(
     let state = launch.project_root.join(".multiverse");
     let directory = state.join("evidence");
     for path in [&state, &directory] {
-        match DirBuilder::new().mode(0o700).create(path) {
+        match mv_core::private::create_dir(path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 match fs::symlink_metadata(path) {
@@ -177,7 +176,7 @@ fn write_failed_start_pane(
     let tasks = state.join("tasks");
     let directory = task_dir(launch);
     for path in [&state, &tasks, &directory] {
-        match DirBuilder::new().mode(0o700).create(path) {
+        match mv_core::private::create_dir(path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 match fs::symlink_metadata(path) {
@@ -824,7 +823,8 @@ pub(super) fn finalize_dispatch_attempt<T>(
     }
 }
 
-#[cfg(test)]
+// Unix only: each test starts an agent, which Windows refuses.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::runner::orchestration::{dispatch, start_dispatch_at, FleetLock, PanePlacement};
@@ -2280,5 +2280,47 @@ mod tests {
         // The trip call failed, but the pane close that follows a
         // non-interactive verdict does not depend on it succeeding.
         assert_eq!(fake.called("pane", "close").len(), 1);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use crate::runner::test_support::{evidence, fixture};
+    use mv_core::test_support::{is_private, link_dir};
+
+    /// A pane's screen can hold anything, so nobody else may read what is
+    /// saved of it, and a link must not carry it elsewhere.
+    #[test]
+    fn windows_saves_evidence_in_private_folders_and_through_no_link() {
+        for linked in [false, true] {
+            let (sandbox, mut store, mut fake) = fixture();
+            let launch = store.launch.clone();
+            let state = launch.project_root.join(".multiverse");
+            let outside = sandbox.0.join("outside");
+            fs::create_dir(&outside).unwrap();
+            if linked {
+                fs::create_dir(&state).unwrap();
+                link_dir(&outside, &state.join("evidence"));
+            }
+            capture_failed_to_start_evidence(
+                &mut store,
+                &mut fake,
+                &launch,
+                "w1:p1",
+                "start-error",
+                "failed-to-start",
+            );
+            if linked {
+                assert!(store.warnings[0].contains("is not a real directory"));
+            } else {
+                assert!(evidence(&store, "failed-to-start")
+                    .unwrap()
+                    .starts_with("reason: start-error"));
+                assert!(is_private(&state));
+                assert!(is_private(&state.join("evidence")));
+            }
+            assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        }
     }
 }

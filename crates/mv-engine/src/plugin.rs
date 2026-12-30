@@ -675,12 +675,28 @@ fn same_number(column: &str, choice: &str) -> bool {
 
 /// The shell a pane leaves behind: `$SHELL` if it is a file that `executable`
 /// accepts, else `/bin/sh`.
+#[cfg(unix)]
 pub fn pane_shell(shell: Option<&OsStr>, executable: impl Fn(&Path) -> bool) -> PathBuf {
     shell
         .map(Path::new)
         .filter(|shell| shell.is_file() && executable(shell))
         .unwrap_or(Path::new("/bin/sh"))
         .to_path_buf()
+}
+
+/// Windows has no `$SHELL` and no `/bin/sh`. Which shell a pane leaves behind
+/// there is part of card 20261229-b-ca0f0b, so this is an error and not a
+/// guess.
+#[cfg(windows)]
+pub fn pane_shell(
+    _shell: Option<&OsStr>,
+    _executable: impl Fn(&Path) -> bool,
+) -> Result<PathBuf, Refusal> {
+    Err(Refusal(
+        "plugin pane: the shell of a pane is not supported on Windows yet (card \
+         20261229-b-ca0f0b)"
+            .to_owned(),
+    ))
 }
 
 /// One run of this program during `plugin reclaim-preview`. Both are readers.
@@ -1452,6 +1468,16 @@ mod tests {
         assert_eq!(chosen_pane(b"", "1"), None);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_names_the_card_that_decides_the_shell_of_a_pane() {
+        let refused = pane_shell(Some(OsStr::new("shell")), |_| true).unwrap_err();
+        assert!(refused.0.contains("not supported on Windows yet"));
+        assert!(refused.0.contains("20261229-b-ca0f0b"));
+    }
+
+    // Unix only: `/bin/sh` is the fallback; Windows has the test above.
+    #[cfg(unix)]
     #[test]
     fn a_shell_that_cannot_run_is_replaced() {
         let temp = tempfile::tempdir().unwrap();
