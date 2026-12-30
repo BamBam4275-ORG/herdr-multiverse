@@ -125,8 +125,11 @@ tags.
   SHA-256 and the release's own checksums file, then
   `gitleaks git --redact --config .gitleaks.toml`) all run on
   `ubuntu-latest`. One darwin job on `macos-latest` runs `cargo test
-  --workspace --locked --all-features --no-fail-fast` for all seven crates,
-  including the private-file and lock tests in `mv-core`.
+  --workspace --locked --all-features --no-fail-fast` for the eight-crate
+  workspace, including the private-file and lock tests in `mv-core`.
+  `mv-win` sits at the base below `mv-core`; its implementation compiles only
+  on Windows, and it is empty elsewhere. It is the only crate allowed to
+  contain `unsafe` code.
   The `test` job runs `scripts/ci/source_refs.py` to reject numbered source
   references in docs. Use file paths and symbol names instead.
   The `test` and `darwin` jobs also check `tests/platform-gated.txt` with
