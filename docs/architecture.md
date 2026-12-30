@@ -78,7 +78,7 @@ remaining module-list-only stub.
 | `mv-config` | `edit`, `error`, `load`, `migrate`, `placeholder`, `roles`, `roster` | Implemented (including single-seat placement keys on `[projects.<name>]` and `[seats.<seat>]`, `[heavy]`, `[accounts.<name>.usage]` validation for `kind = "file" \| "command" \| "http-json"`, `auth_env`/`auth_file`, and RFC 6901 `map` pointers) |
 | `mv-herdr` | `argv`, `envelope`, `error`, `run`, `shapes`, plus `bin/fake-herdr.rs` | Implemented |
 | `mv-state` | `activity`, `backlog`, `breaker_store`, `gauge`, `grant_store`, `halt`, `heavy_store`, `hostsleep_store`, `index`, `lifecycle`, `log`, `mail`, `notify`, `notify_episodes`, `nudge_memory`, `pane_watch_store`, `paths`, `scratch`, `seatstate_store`, `tasks`, `worktrees` | Implemented (`grant_store` persists fleet reservations in `<state>/grant-state.json` under `dispatch.lock` for mutations and exposes lock-free `load_snapshot` for `workers`, `accounts`, `board`, and `status`; `heavy_store` is the FIFO heavy-job slot queue under `<state>/heavy/`, a slot being an inherited `flock` on `<pool>.slot.lock` that the kernel frees when the job's last process exits, with a lock-free `snapshot` for `heavy status` and `status --json`; `worktrees` truncates `.multiverse/worktrees.lock`'s diagnostic PID to 0 bytes on clean release while still holding `flock`, preserving the inode) |
-| `mv-engine` | `blocking_prompt`, `breaker`, `brief`, `codex_trust`, `codex_worktree_permissions`, `council`, `directives`, `dispatch`, `dockerreport`, `fleet_start`, `gateway`, `grok_trust`, `grok_usage`, `health`, `hostdisk`, `hostsleep`, `input_line`, `lane_diff`, `limits`, `nexus_seed`, `prompts`, `risk_paths`, `runner`, `seatstate`, `selector`, `skills`, `sweep_nudges`, `trust`, `usage` | Implemented as libraries. `runner`/`council`/`fleet_start` are all now called from `mv-cli` (`dispatch --yes`, `council --yes`/`--dry-run`, `start`/`stop`) — see [Commands](#commands) below. `input_line` is the one path an automatic prompt takes to `agent prompt`: `send_prompt` reads the styled screen, refuses when the input box holds text, and sends in the very next Herdr call (see [Input line check](configuration.md#input-line-check)). `usage` implements configured provider normalization (`normalize_usage_provider`) and explicit refresh (`refresh_usage_provider` for `file`, `command`, and bounded `curl` `http-json` with bearer auth on stdin only) via `refresh_configured_usage_providers`, called only from `status --write`, `sweep --tick` and non-dry-run `dispatch` |
+| `mv-engine` | `blocking_prompt`, `breaker`, `brief`, `codex_trust`, `codex_worktree_permissions`, `council`, `directives`, `dispatch`, `dockerreport`, `fleet_start`, `gateway`, `grok_trust`, `grok_usage`, `health`, `hostdisk`, `hostsleep`, `input_line`, `lane_diff`, `limits`, `nexus_seed`, `plugin`, `prompts`, `risk_paths`, `runner`, `seatstate`, `selector`, `skills`, `sweep_nudges`, `trust`, `usage` | Implemented as libraries. `runner`/`council`/`fleet_start` are all now called from `mv-cli` (`dispatch --yes`, `council --yes`/`--dry-run`, `start`/`stop`) — see [Commands](#commands) below. `input_line` is the one path an automatic prompt takes to `agent prompt`: `send_prompt` reads the styled screen, refuses when the input box holds text, and sends in the very next Herdr call (see [Input line check](configuration.md#input-line-check)). `usage` implements configured provider normalization (`normalize_usage_provider`) and explicit refresh (`refresh_usage_provider` for `file`, `command`, and bounded `curl` `http-json` with bearer auth on stdin only) via `refresh_configured_usage_providers`, called only from `status --write`, `sweep --tick` and non-dry-run `dispatch` |
 | `mv-board` | `accounts`, `card`, `columns`, `layout`, `render`, `status_cards`, `watch` | Implemented |
 | `mv-cli` | `args`, `commands`, `exit`, `main` | Parsing, authorization, and exit mapping implemented. Every command handler calls real library code, each with its own documented scope cuts short of full Python parity (see the table below and each handler's own module doc) |
 
@@ -325,6 +325,15 @@ interactive shell).
 `multiverse-start` runs the same `start` handler as the CLI.
 `dispatch` and `council` are deliberately absent from the action list.
 See [`docs/install.md`](install.md) for the install path.
+
+The hidden command group `multiverse plugin` is meant to replace the shell
+scripts behind these actions. `plugin action <words...>`,
+`plugin inspect-task` and `plugin reclaim-preview` behave as
+`scripts/plugin-action.sh`, `scripts/inspect-task.sh` and
+`scripts/reclaim-preview.sh` do; `mv_engine::plugin` holds their rules and
+`scripts/tests/test_plugin_parity.py` compares the two sides. The manifest
+still names the scripts, and nothing calls the group yet. On Windows it
+refuses, until the form of `MULTIVERSE_INVOCATION` there is decided.
 
 ## Runtime model
 

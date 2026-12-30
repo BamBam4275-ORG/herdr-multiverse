@@ -155,6 +155,12 @@ test && unix	crates/mv-engine/src/limits.rs	tests::sweep_tick_gauge_tests::a_fai
 test && unix	crates/mv-engine/src/limits.rs	tests::sweep_tick_gauge_tests::a_kind_with_no_gauge_reader_is_never_read
 test && unix	crates/mv-engine/src/limits.rs	tests::sweep_tick_gauge_tests::a_readable_pane_with_a_known_gauge_shape_is_read_and_parsed
 test && unix	crates/mv-engine/src/limits.rs	tests::sweep_tick_gauge_tests::a_readable_pane_with_no_gauge_line_yields_none
+test && unix	crates/mv-engine/src/plugin.rs	tests::unix::a_linked_directory_is_spelled_as_a_shell_there_would
+test && unix	crates/mv-engine/src/plugin.rs	tests::unix::a_path_that_is_not_utf_8_keeps_its_bytes
+test && unix	crates/mv-engine/src/plugin.rs	tests::unix::every_managed_value_is_set_or_removed
+test && unix	crates/mv-engine/src/plugin.rs	tests::unix::import_python_alone_runs_without_a_config
+test && unix	crates/mv-engine/src/plugin.rs	tests::unix::the_config_path_keeps_the_directory_as_herdr_wrote_it
+test && unix	crates/mv-engine/src/plugin.rs	tests::unix::the_invocation_is_one_quoted_shell_word
 test && unix	crates/mv-engine/src/usage.rs	tests::refresh_configured_usage_providers_dedupes_pools_skips_builtins_and_maps_last_error
 test && unix	crates/mv-engine/src/usage.rs	tests::run_grok_usage_command_succeeds_and_enforces_timeout
 test && unix	crates/mv-engine/src/usage.rs	tests::usage_provider_fetch_does_not_block_concurrent_gauge_writer
@@ -188,6 +194,7 @@ test && windows	crates/mv-config/src/migrate.rs	tests::windows_rewrites_and_back
 test && windows	crates/mv-config/src/migrate.rs	tests::windows_uncertain_publication_and_failed_restore_keep_private_backups
 test && windows	crates/mv-config/src/roster.rs	tests::windows_an_unreadable_regenerable_list_is_an_error
 test && windows	crates/mv-config/src/roster.rs	tests::windows_an_unreadable_roster_is_none
+test && windows	crates/mv-engine/src/plugin.rs	tests::windows_names_the_card_that_decides_the_invocation
 unix	crates/mv-cli/tests/cli_workflows.rs	doctor_reports_plugin_config_dir_failure_separately_from_version
 unix	crates/mv-cli/tests/new_path_spelling.rs	new_symlink_to_registered_project_takes_already_registered_path
 unix && test	crates/mv-core/src/atomic/unix.rs	tests::create_owner_read_write_only_refuses_an_existing_path
