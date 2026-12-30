@@ -1989,6 +1989,74 @@ fn backlog_retitle_updates_list_records_annotation_and_survives_log_replay() {
 }
 
 #[test]
+fn backlog_add_fills_a_missing_source_from_the_task_id_and_an_explicit_one_wins() {
+    let sandbox = Sandbox::new();
+    let lane = "20261229-builder-aaaaaa";
+    for (task_id, extra, expected) in [
+        (Some(lane), None, lane),
+        (Some(lane), Some("proj#6000"), "proj#6000"),
+        (None, None, ""),
+        // Never a reason to refuse the card.
+        (Some("not a task id"), None, ""),
+    ] {
+        let mut command = sandbox.command(env!("CARGO_BIN_EXE_multiverse"));
+        command.args(["backlog", "add", "a finding"]);
+        if let Some(source) = extra {
+            command.args(["--source", source]);
+        }
+        if let Some(task_id) = task_id {
+            command.env("MULTIVERSE_TASK_ID", task_id);
+        }
+        assert_code(&command.output().unwrap(), 0);
+        let items = mv_state::backlog::read_items(&sandbox.project, false);
+        assert_eq!(
+            items.last().unwrap().source,
+            expected,
+            "{task_id:?} {extra:?}"
+        );
+    }
+}
+
+#[test]
+fn backlog_add_names_similar_open_cards_and_still_adds() {
+    let sandbox = Sandbox::new();
+    let add = |title: &str| {
+        let output = sandbox.cli(&["backlog", "add", title]);
+        assert_code(&output, 0);
+        let id = stdout(&output)
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .to_owned();
+        // The result line is all of stdout, match or no match.
+        assert_eq!(stdout(&output), format!("added {id} to sandbox.\n"));
+        (id, stderr(&output))
+    };
+    let (first, hint) = add("Sweep drops the retry marker");
+    assert_eq!(hint, "1 open card in this project.\n");
+    let (_, hint) = add("Board colors are unreadable");
+    assert_eq!(hint, "2 open cards in this project.\n");
+
+    // The same title word for word: named, and added all the same.
+    let (second, hint) = add("Sweep drops the retry marker");
+    assert!(
+        hint.starts_with("3 open cards in this project.\n"),
+        "{hint}"
+    );
+    assert!(
+        hint.contains(&format!("multiverse backlog annotate {first} --note")),
+        "{hint}"
+    );
+    assert!(
+        !hint.contains(&format!("annotate {second}")),
+        "the new card is not its own duplicate: {hint}"
+    );
+    let items = mv_state::backlog::read_items(&sandbox.project, true);
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[2].item, second);
+}
+
+#[test]
 fn backlog_retitle_rejects_empty_titles_unknown_ids_and_done_cards() {
     let sandbox = Sandbox::new();
     let added = sandbox.cli(&["backlog", "add", "Initial title"]);

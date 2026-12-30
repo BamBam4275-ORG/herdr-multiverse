@@ -814,6 +814,10 @@ a safe Nexus nudge. The notice text reflects what the operator specified:
   does the notice auto-suggest the project's top READY card (an open card
   not linked to a task, ordered by priority then creation time).
 
+The suggested `--covers-card` closes the card when the lane merges. Drop it
+when the lane will do only part of the card. A card that gained a note after
+the lane was linked stays open either way, with an annotation naming the note.
+
 A fleet halt, no READY card in the default fallback, or a granted `--card`
 that is no longer open at `--notify` time withholds both notices without
 spending an attempt. The reservation remains recorded if notification

@@ -1187,6 +1187,7 @@ mod tests {
             recommendation: None,
             task_id: String::new(),
             covers_card: false,
+            notes_at_link: 0,
         }
     }
 

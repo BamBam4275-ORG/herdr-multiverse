@@ -21,7 +21,7 @@ use mv_herdr::listing::{parse_herdr_listing, HerdrListing, NeedsCwd};
 use mv_herdr::{argv, run};
 use time::OffsetDateTime;
 
-use crate::backlog::{self, json_encode_str, BacklogError};
+use crate::backlog::{self, json_encode_str};
 use crate::index::{records as index_records, IndexedRecord, Selector};
 use crate::log::{with_lock_retry, LogError, ProjectLog};
 use crate::worktrees::{checked_git, checked_git_output, WorktreeError};
@@ -4227,8 +4227,8 @@ fn landing_sha(
     Ok(LANDING_COMMIT_UNKNOWN.to_string())
 }
 
-/// Who writes the merge annotation when a linked lane did not cover the
-/// whole card. A valid routing-log identifier, not a role name.
+/// Who writes the merge annotation when a merge leaves a linked card open.
+/// A valid routing-log identifier, not a role name.
 const MERGED_BACKLOG_ANNOTATOR: &str = "multiverse";
 
 /// Close, or annotate, backlog items whose linked writer is genuinely
@@ -4239,6 +4239,10 @@ const MERGED_BACKLOG_ANNOTATOR: &str = "multiverse";
 /// Otherwise it annotates the card with the lane's landed tip, clears
 /// the finished `task=`, and leaves the card open so the next lane can
 /// pick it up.
+///
+/// A covered card that gained a note after the lane was linked is not
+/// closed either: it is annotated with the merge and that note, and left
+/// open ([`backlog::record_covered_merge`]).
 ///
 /// Returns `(item id, evidence sha, recorded)` for every item **closed**
 /// (or, under `apply=false`, that would be). Annotations are a side
@@ -4301,15 +4305,23 @@ pub fn close_merged_backlog_links_from_items(
             }
             continue;
         }
-        let mut recorded = false;
-        if apply {
-            match backlog::done(root, &item.item, &evidence, None) {
-                Ok(_) => recorded = true,
-                Err(BacklogError::TerminalItem { .. }) => continue,
-                Err(_) => continue,
-            }
+        let closes = if apply {
+            backlog::record_covered_merge(
+                root,
+                &item.item,
+                MERGED_BACKLOG_ANNOTATOR,
+                &item.task_id,
+                lane_task_id(task),
+                &evidence,
+                None,
+            )
+            .unwrap_or(false)
+        } else {
+            item.notes_since_link().is_empty()
+        };
+        if closes {
+            closed.push((item.item.clone(), evidence, apply));
         }
-        closed.push((item.item.clone(), evidence, recorded));
     }
     closed
 }
@@ -11838,6 +11850,75 @@ mod tests {
         let reread = items.iter().find(|i| i.item == item.item).unwrap();
         assert_eq!(reread.state, "done");
         assert_eq!(reread.evidence, closed[0].1);
+    }
+
+    /// The two merge cases of the `--covers-card` guard, side by side: a
+    /// note already on the card at link time does not hold it open, a note
+    /// added later does.
+    #[test]
+    fn close_merged_backlog_links_keeps_a_covered_card_open_only_for_a_note_added_after_the_link() {
+        for late in [false, true] {
+            let (root, task) = landed_writer_root("covers-card-late-note");
+            let add = |title: &str| {
+                crate::backlog::add(&root, title, "example", "", None, None, None, "P2", None)
+                    .unwrap()
+                    .item
+            };
+            let note = |item: &str, text: &str| {
+                // The project's own name, as a lane and its Nexus both sign.
+                assert!(crate::backlog::append_annotation_if_absent(
+                    &root, item, "example", text, None
+                )
+                .unwrap());
+            };
+            let card = add("ship the fix");
+            note(&card, "seen before dispatch");
+            crate::backlog::link_task(&root, &card, &task, true, None).unwrap();
+            if late {
+                note(&card, "the same bug is in the drain path");
+                note(&card, "and in the retry path");
+            }
+
+            let tasks = sweep_tasks(&root);
+            let preview = close_merged_backlog_links(&root, &tasks, false);
+            assert_eq!(preview.len(), usize::from(!late), "dry run must agree");
+            let closed = close_merged_backlog_links(&root, &tasks, true);
+            assert_eq!(closed.len(), usize::from(!late));
+
+            let read = || crate::backlog::read_items(&root, false).remove(0);
+            let after = read();
+            if !late {
+                assert_eq!(after.state, "done");
+                assert_eq!(after.evidence, closed[0].1);
+                assert_eq!(after.annotations.len(), 1);
+                continue;
+            }
+            assert_eq!(after.state, "open");
+            assert!(after.task_id.is_empty(), "ready for the next lane");
+            assert_eq!(after.annotations.len(), 4);
+            let merged = &after.annotations[3];
+            assert_eq!(merged.by, "multiverse");
+            let landed = merged_evidence(&root, &task).unwrap();
+            assert!(
+                merged
+                    .note
+                    .starts_with(&format!("merged {landed} ({task}); left open")),
+                "{}",
+                merged.note
+            );
+            assert!(
+                merged.note.contains(&after.annotations[1].when)
+                    && merged
+                        .note
+                        .ends_with("example: the same bug is in the drain path (and 1 more)"),
+                "must name the note: {}",
+                merged.note
+            );
+
+            // A later pass has nothing left to say.
+            assert!(close_merged_backlog_links(&root, &tasks, true).is_empty());
+            assert_eq!(read(), after);
+        }
     }
 
     #[test]

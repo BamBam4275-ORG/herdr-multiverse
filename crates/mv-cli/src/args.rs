@@ -129,7 +129,7 @@ pub fn command() -> Command {
                 .arg(flag("no-queue", "Refuse at a fleet, project, own-queue, or seat cap, or a quota ceiling, instead of queuing ([queue] enabled)"))
                 .arg(flag(
                     "covers-card",
-                    "This lane covers every backlog card whose id appears in the title or goal; a merge closes those cards. Without it, a merge annotates each linked card and leaves it open. The same token in the title or goal also counts.",
+                    "This lane covers every backlog card whose id appears in the title or goal; a merge closes those cards, except one that gained a note after the lane was linked, which is annotated and left open. Without the flag, a merge annotates each linked card and leaves it open. The same token in the title or goal also counts.",
                 ))
                 .arg(role())
                 .arg(value("column", "COLUMN", "Task board column").value_parser(["Explore", "Execute", "Review"]))

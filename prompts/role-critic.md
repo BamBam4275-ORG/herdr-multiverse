@@ -176,6 +176,16 @@ an excuse to review beyond your brief looking for things to card; note what
 you saw while doing the job you were given, not what a wider audit would
 turn up.
 
+Look before you file: run `multiverse backlog list` first. If an open card
+already has the same root cause, or the finding is a follow-up of the card
+your lane is on, add a note to that card instead of filing a new one:
+`multiverse backlog annotate <card-id> --note "<what, where, what it costs>"`.
+Otherwise file one card per root cause, not one per symptom. Write "not
+reproduced" in the note or card when you only read it and did not see it
+happen. A severe or urgent finding still gets its own card. A note added while
+a lane is on the card keeps that card open after the merge, so note only what
+is still unfixed there, never progress.
+
 ## You start cold
 
 You inherit nothing. The brief is your entire handover.

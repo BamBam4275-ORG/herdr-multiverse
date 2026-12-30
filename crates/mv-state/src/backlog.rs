@@ -240,12 +240,31 @@ pub struct BacklogItem {
     /// the card only when this is true; otherwise it annotates and leaves
     /// the card open. Last-wins with `task_id`. False when never set.
     pub covers_card: bool,
+    /// How many of `annotations` were already on the card when `task_id`
+    /// was last linked. Log order, so a note in the same second still
+    /// falls on the right side. Read through [`Self::notes_since_link`].
+    pub notes_at_link: usize,
 }
 
 impl BacklogItem {
     /// Strictly `state == "open"` — `asked` is not open.
     pub fn is_open(&self) -> bool {
         self.state == "open"
+    }
+
+    /// Every note the card gained after its current task was linked; empty
+    /// when no task is linked. The linked lane may never have seen these.
+    ///
+    /// The log cannot say what such a note is: `by` is the project name
+    /// for a lane and for its Nexus alike, and a progress note has the same
+    /// shape as a finding. So none is filtered out here.
+    pub fn notes_since_link(&self) -> &[Annotation] {
+        if self.task_id.is_empty() {
+            return &[];
+        }
+        self.annotations
+            .get(self.notes_at_link..)
+            .unwrap_or_default()
     }
 
     /// Whether `due` has passed, as of `today` (`YYYY-MM-DD`) — a badge,
@@ -325,7 +344,7 @@ fn validate_field(value: &str, field: &str) -> Result<(), BacklogError> {
 
 /// Sources retain the identifier length/start rules but also accept `#`
 /// for PROJECT#SEQ references. The tab-separated log treats `#` literally.
-fn is_valid_source(value: &str) -> bool {
+pub fn is_valid_source(value: &str) -> bool {
     (1..=64).contains(&value.len())
         && value.as_bytes()[0].is_ascii_alphanumeric()
         && value
@@ -630,6 +649,7 @@ struct FoldedEntry {
     evidence: Option<String>,
     task: Option<String>,
     covers_card: bool,
+    notes_at_link: usize,
     options: Option<Vec<String>>,
     recommendation: Option<u32>,
     created_at: String,
@@ -687,6 +707,7 @@ fn fold(records: &[LogRecord]) -> (Vec<String>, HashMap<String, FoldedEntry>) {
             }
             if decoded.task.is_some() {
                 entry.task = decoded.task;
+                entry.notes_at_link = entry.annotations.len();
             }
             if let Some(v) = decoded.covers_card {
                 entry.covers_card = v;
@@ -735,6 +756,7 @@ fn item_from_entry(item_id: String, entry: &FoldedEntry) -> BacklogItem {
         recommendation: entry.recommendation,
         task_id: entry.task.clone().unwrap_or_default(),
         covers_card: entry.covers_card,
+        notes_at_link: entry.notes_at_link,
     }
 }
 
@@ -874,6 +896,41 @@ pub fn read_items_from(records: &[LogRecord], open_only: bool) -> Vec<BacklogIte
     items
 }
 
+/// How many cards [`similar_open_items`] names at most.
+const MAX_SIMILAR_ITEMS: usize = 3;
+
+/// Up to three open cards whose title resembles `item`'s, closest first and
+/// oldest first among equals. Never `item` itself.
+///
+/// A hint for a person or agent to judge, nothing more: replayed on real
+/// cards, a loose title match was wrong more often than right, so nothing
+/// may be refused because of it. Two titles match when they share at least
+/// two content words and those are at least half of the shorter title, or
+/// when their content words are the same.
+pub fn similar_open_items<'a>(
+    items: &'a [BacklogItem],
+    item: &BacklogItem,
+) -> Vec<&'a BacklogItem> {
+    let words = crate::activity::content_words(&item.title);
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let mut matches: Vec<(usize, &BacklogItem)> = items
+        .iter()
+        .filter(|other| other.is_open() && other.item != item.item)
+        .filter_map(|other| {
+            let theirs = crate::activity::content_words(&other.title);
+            let shared = words.intersection(&theirs).count();
+            let close = shared >= 2 && shared * 2 >= words.len().min(theirs.len());
+            (close || words == theirs).then_some((shared, other))
+        })
+        .collect();
+    // Stable, so equal scores keep creation order.
+    matches.sort_by_key(|(shared, _)| std::cmp::Reverse(*shared));
+    matches.truncate(MAX_SIMILAR_ITEMS);
+    matches.into_iter().map(|(_, other)| other).collect()
+}
+
 // ---------------------------------------------------------------------------
 // Writes
 // ---------------------------------------------------------------------------
@@ -970,6 +1027,7 @@ pub fn add(
             recommendation: None,
             task_id: String::new(),
             covers_card: false,
+            notes_at_link: 0,
         })
     })
 }
@@ -1249,20 +1307,14 @@ fn is_uncovered_merge_note(note: &str, lane_task_id: &str) -> bool {
     note.ends_with(UNCOVERED_MERGE_NOTE_SUFFIX) && note.contains(&format!("({lane_task_id})"))
 }
 
-/// Record that `lane_task_id` landed without covering this card: append
-/// one merge annotation (idempotent on the lane, not on the moving tip)
-/// and clear `task=` only if it still matches `linked_task_id`, so a
-/// newer dispatch keeps its link. The linked task can be an `--into`
-/// round distinct from the lane owner. Both writes share the project lock.
-pub fn record_uncovered_merge(
-    project_root: &Path,
+/// The field checks both merge writers share.
+fn validate_merge(
     item_id: &str,
     by: &str,
     linked_task_id: &str,
     lane_task_id: &str,
     evidence: &str,
-    when: Option<OffsetDateTime>,
-) -> Result<bool, BacklogError> {
+) -> Result<(), BacklogError> {
     if !is_valid_identifier(item_id) {
         return Err(invalid_identifier("item id", item_id));
     }
@@ -1281,7 +1333,24 @@ pub fn record_uncovered_merge(
             reason: "merge evidence must not be blank".to_string(),
         });
     }
-    validate_field(evidence, "evidence")?;
+    validate_field(evidence, "evidence")
+}
+
+/// Record that `lane_task_id` landed without covering this card: append
+/// one merge annotation (idempotent on the lane, not on the moving tip)
+/// and clear `task=` only if it still matches `linked_task_id`, so a
+/// newer dispatch keeps its link. The linked task can be an `--into`
+/// round distinct from the lane owner. Both writes share the project lock.
+pub fn record_uncovered_merge(
+    project_root: &Path,
+    item_id: &str,
+    by: &str,
+    linked_task_id: &str,
+    lane_task_id: &str,
+    evidence: &str,
+    when: Option<OffsetDateTime>,
+) -> Result<bool, BacklogError> {
+    validate_merge(item_id, by, linked_task_id, lane_task_id, evidence)?;
     let note = uncovered_merge_note(evidence, lane_task_id);
     validate_field(&note, "note")?;
 
@@ -1314,6 +1383,103 @@ pub fn record_uncovered_merge(
             wrote = true;
         }
         Ok(wrote)
+    })
+}
+
+/// What follows `merged <sha> (<lane>)` when a covering lane landed but
+/// the card had gained a note since the link.
+const HELD_OPEN_MERGE_NOTE: &str = "; left open, a note was added after this lane was linked: ";
+
+/// How much of the late note the merge annotation quotes, in characters.
+const HELD_OPEN_EXCERPT_CHARS: usize = 120;
+
+fn held_open_merge_note(evidence: &str, lane_task_id: &str, late: &[&Annotation]) -> String {
+    let first = late[0];
+    let text = first.note.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut excerpt: String = text.chars().take(HELD_OPEN_EXCERPT_CHARS).collect();
+    if excerpt.len() < text.len() {
+        excerpt.push('…');
+    }
+    let more = match late.len() - 1 {
+        0 => String::new(),
+        n => format!(" (and {n} more)"),
+    };
+    format!(
+        "merged {evidence} ({lane_task_id}){HELD_OPEN_MERGE_NOTE}[{}] {}: {excerpt}{more}",
+        first.when, first.by
+    )
+}
+
+fn is_held_open_merge_note(note: &str, lane_task_id: &str) -> bool {
+    note.starts_with("merged ") && note.contains(&format!("({lane_task_id}){HELD_OPEN_MERGE_NOTE}"))
+}
+
+/// Record that `lane_task_id` landed and covered this card. Returns `true`
+/// when that closed the card, with `evidence`.
+///
+/// A card that gained a note after `linked_task_id` was linked
+/// ([`BacklogItem::notes_since_link`]) is not closed: the lane may never
+/// have seen that note, and a finding on a closed card is lost. It gets one
+/// annotation naming the note instead, and `task=` is cleared so the card is
+/// ready for another lane. A card a newer task was linked to since the
+/// caller's snapshot belongs to that task, and is left alone.
+///
+/// The check and the write share the project lock, so a note appended while
+/// a sweep is running is still seen.
+pub fn record_covered_merge(
+    project_root: &Path,
+    item_id: &str,
+    by: &str,
+    linked_task_id: &str,
+    lane_task_id: &str,
+    evidence: &str,
+    when: Option<OffsetDateTime>,
+) -> Result<bool, BacklogError> {
+    validate_merge(item_id, by, linked_task_id, lane_task_id, evidence)?;
+    let stamp = format_seconds_utc(when.unwrap_or_else(now_utc));
+
+    with_project_lock(project_root, |lock, records| {
+        let (_order, folded) = fold(records);
+        let (resolved_id, entry) = lookup_folded(&folded, item_id)?;
+        if entry.state == "done" {
+            return Err(BacklogError::TerminalItem {
+                item_id: resolved_id,
+            });
+        }
+        if entry.task.as_deref() != Some(linked_task_id) {
+            return Ok(false);
+        }
+        let item = item_from_entry(resolved_id, entry);
+        // An earlier pass can have written its annotation and then failed
+        // before clearing `task=`; that annotation is not a late note.
+        let (ours, late): (Vec<&Annotation>, Vec<&Annotation>) = item
+            .notes_since_link()
+            .iter()
+            .partition(|a| a.by == by && is_held_open_merge_note(&a.note, lane_task_id));
+        if late.is_empty() {
+            let evidence_json = json_encode_str(&redact_text(evidence));
+            lock.append_versioned(
+                &stamp,
+                "backlog",
+                &[
+                    ("item", &item.item),
+                    ("state", "done"),
+                    ("evidence", &evidence_json),
+                ],
+            )?;
+            return Ok(true);
+        }
+        if ours.is_empty() {
+            let note = redact_text(&held_open_merge_note(evidence, lane_task_id, &late));
+            let note_json = json_encode_str(&note);
+            lock.append_versioned(
+                &stamp,
+                "annotation",
+                &[("item", &item.item), ("note", &note_json), ("by", by)],
+            )?;
+        }
+        lock.append_versioned(&stamp, "backlog", &[("item", &item.item), ("task", "")])?;
+        Ok(false)
     })
 }
 
@@ -1427,6 +1593,7 @@ pub fn ask(
             recommendation: Some(recommendation),
             task_id: String::new(),
             covers_card: false,
+            notes_at_link: 0,
         })
     })
 }
@@ -2184,6 +2351,132 @@ mod tests {
     }
 
     #[test]
+    fn record_covered_merge_checks_the_log_not_the_callers_snapshot() {
+        let project = TempProject::new();
+        let item = add(
+            &project.0,
+            "ship the fix",
+            "example",
+            "",
+            None,
+            None,
+            None,
+            "P2",
+            None,
+        )
+        .unwrap();
+        let finished = "20261226-builder-aaaaaa";
+        let newer = "20261226-builder-bbbbbb";
+        let merge = |task: &str| {
+            record_covered_merge(
+                &project.0,
+                &item.item,
+                "multiverse",
+                task,
+                task,
+                "abc1234",
+                None,
+            )
+        };
+        let read = || read_items(&project.0, false).remove(0);
+
+        // A newer dispatch took the card over: not this merge's to close.
+        link_task(&project.0, &item.item, finished, true, None).unwrap();
+        link_task(&project.0, &item.item, newer, true, None).unwrap();
+        let before = read();
+        assert!(!merge(finished).unwrap());
+        assert_eq!(read(), before);
+
+        // A relink is a fresh statement of what the lane covers.
+        append_annotation_if_absent(&project.0, &item.item, "example", "early", None).unwrap();
+        assert_eq!(read().notes_since_link().len(), 1);
+        link_task(&project.0, &item.item, finished, true, None).unwrap();
+        assert!(read().notes_since_link().is_empty());
+        assert!(merge(finished).unwrap());
+        assert_eq!(read().state, "done");
+        assert_eq!(read().evidence, "abc1234");
+        assert!(matches!(
+            merge(finished),
+            Err(BacklogError::TerminalItem { .. })
+        ));
+    }
+
+    #[test]
+    fn record_covered_merge_finishes_a_pass_that_only_wrote_its_annotation() {
+        let project = TempProject::new();
+        let item = add(
+            &project.0,
+            "ship the fix",
+            "example",
+            "",
+            None,
+            None,
+            None,
+            "P2",
+            None,
+        )
+        .unwrap();
+        let task = "20261226-builder-aaaaaa";
+        link_task(&project.0, &item.item, task, true, None).unwrap();
+        append_annotation_if_absent(&project.0, &item.item, "example", "late", None).unwrap();
+        let late = read_items(&project.0, false).remove(0).annotations;
+        let written = held_open_merge_note("abc1234", task, &[&late[0]]);
+        append_annotation_if_absent(&project.0, &item.item, "multiverse", &written, None).unwrap();
+
+        assert!(!record_covered_merge(
+            &project.0,
+            &item.item,
+            "multiverse",
+            task,
+            task,
+            "abc1234",
+            None,
+        )
+        .unwrap());
+        let after = read_items(&project.0, false).remove(0);
+        assert_eq!(after.state, "open");
+        assert!(after.task_id.is_empty());
+        assert_eq!(after.annotations.len(), 2, "no second annotation");
+    }
+
+    #[test]
+    fn similar_open_items_names_the_closest_open_cards_only() {
+        let project = TempProject::new();
+        let new = |title: &str| {
+            add(
+                &project.0, title, "example", "", None, None, None, "P2", None,
+            )
+            .unwrap()
+        };
+        let closed = new("sweep drops the retry marker on timeout");
+        done(&project.0, &closed.item, "fixed", None).unwrap();
+        let unrelated = new("board colors are wrong on a light terminal");
+        let loose = new("sweep drops a marker");
+        let closest = new("retry marker lost when sweep drops a timeout");
+        let second = new("sweep drops the pane marker");
+        let fourth = new("sweep drops every marker");
+        let added = new("sweep drops the retry marker");
+
+        let items = read_items(&project.0, false);
+        let named: Vec<&str> = similar_open_items(&items, &added)
+            .iter()
+            .map(|item| item.item.as_str())
+            .collect();
+        assert_eq!(named, [&closest.item, &loose.item, &second.item]);
+        for absent in [&closed, &unrelated, &fourth, &added] {
+            assert!(!named.contains(&absent.item.as_str()), "{}", absent.title);
+        }
+
+        // One shared word is not enough unless it is the whole title.
+        let one = new("colors");
+        let twin = new("Colors!");
+        let items = read_items(&project.0, false);
+        let named = similar_open_items(&items, &twin);
+        assert_eq!(named.len(), 1);
+        assert_eq!(named[0].item, one.item);
+    }
+
+    #[test]
     fn done_without_evidence_records_the_no_reason_marker() {
         let project = TempProject::new();
         let item = add(
@@ -2421,6 +2714,7 @@ mod tests {
             recommendation: None,
             task_id: String::new(),
             covers_card: false,
+            notes_at_link: 0,
         };
         let open_past = base.clone();
         let mut open_today = base.clone();
