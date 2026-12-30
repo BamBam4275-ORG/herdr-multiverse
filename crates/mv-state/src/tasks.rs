@@ -4638,7 +4638,7 @@ pub fn close_stranded(
                     format!(
                         "result.md exists at {} with no status file; the pane is gone and nothing \
                      further is coming",
-                        path.strip_prefix(root).unwrap_or(&path).display()
+                        crate::names::recorded_path(&path, root)
                     ),
                 )
             } else if !is_writing_role(&task.role) {
@@ -5082,7 +5082,7 @@ pub fn expire_awaiting(
         let state = if let Some(path) = awaiting_result_path(root, &task.task_id, lane) {
             format!(
                 "abandoned: pane gone, partial result kept at {}",
-                path.strip_prefix(root).unwrap_or(&path).display()
+                crate::names::recorded_path(&path, root)
             )
         } else {
             let (tip, has_unmerged) = branch_evidence(root, lane);
@@ -9777,7 +9777,7 @@ mod tests {
     fn close_stranded_leaves_a_live_pane_alone_when_only_event_pane_was_recorded() {
         // Scout 67a619 finding 1's own kill point: the host dies after the
         // pane is created but before `record_started` ever appends
-        // `event=started` — `runner.rs::start_dispatch`'s `record_pane`
+        // `event=started` — `runner/orchestration.rs::start_dispatch`'s `record_pane`
         // call (right after the pane exists, before rename/start/prompt)
         // is the fix, appending `event=pane` durably enough that this
         // task's `.pane` is never `None` through that window. Revert

@@ -33,7 +33,8 @@ use std::time::Duration;
 use mv_config::roles::Role;
 use mv_core::proc::{run_bounded, Limits};
 
-use super::{native_program, quote, PreparedLaunch, RunnerError};
+use super::platform::{native_program, quote};
+use super::{PreparedLaunch, RunnerError};
 
 /// The only `sandbox-exec` a real dispatch uses.
 pub const SANDBOX_EXEC_PATH: &str = "/usr/bin/sandbox-exec";

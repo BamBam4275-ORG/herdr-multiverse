@@ -21,9 +21,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use super::{
-    agy_trust, is_single_name, launch_state_dir, project_state_dirs, PreparedLaunch, RunnerError,
-};
+use super::platform::{is_single_name, launch_state_dir, project_state_dirs};
+use super::{agy_trust, PreparedLaunch, RunnerError};
 use crate::{codex_trust, grok_trust};
 
 /// What [`project_state_dirs`] names the records after.

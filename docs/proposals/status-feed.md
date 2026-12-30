@@ -33,7 +33,7 @@ Paths are relative to the repo root.
 | Last cycle | `.multiverse/orchestrator-pass` and the mail marker (`fleet_facts.rs`, `board_data.rs`, `activity.rs`) | `board`, `status --json` | |
 | Passdown state | `.multiverse/passdown.state` (`crates/mv-engine/src/nexus_seed.rs`, `resolve_passdown`) | `status --json` (`status.rs`) | Values: `absent`, `pending`, `wrapped`, `quota-pending`, `quota-wrapped`, `up`, `unreadable`; unreadable fails closed |
 | P1 backlog | `crates/mv-state/src/backlog.rs` (`priority`, `is_open`) | `backlog`, `status --json` (`status.rs`) | |
-| Blocked-dialog kind | `classify_prompt` (`crates/mv-engine/src/blocking_prompt.rs`); trust dialogs separately (`crates/mv-engine/src/runner.rs`, `commands/sweep.rs`) | — | No identity/login detector exists |
+| Blocked-dialog kind | `classify_prompt` (`crates/mv-engine/src/blocking_prompt.rs`); trust dialogs separately (`crates/mv-engine/src/runner/screens.rs`, `commands/sweep.rs`) | — | No identity/login detector exists |
 | Lifecycle manifest | `<state>/lifecycle/upgrade-resume.json` (`LifecycleManifest` in `crates/mv-state/src/lifecycle.rs`) | — | Precedent for a schema-versioned JSON with `deny_unknown_fields` |
 | Event hook | `[[events]]` on `pane.agent_status_changed` and `pane.exited` → `scripts/reconcile-event.sh` (5 s debounce) | — | Fires on transitions only |
 | Status feed | `multiverse status --json` / `--write` (`crates/mv-cli/src/commands/status.rs`; parser `crates/mv-cli/src/args.rs`) | command, event reconciliation, sweep tick | `--json` reads only; `--write` atomically replaces `<state>/status/status.json` at mode `0600`. `--json --write` also prints those exact bytes. Trigger is `command`, `event`, or `tick`; `interval_s` is `null`. Plain `status` exits 1 |

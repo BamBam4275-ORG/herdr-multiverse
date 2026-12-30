@@ -1163,7 +1163,7 @@ def normalize_herdr_calls(calls: list[list[str]], argv: list[str], *, rust: bool
        that one call from comparison; all other fleet listings stay ordered.
     3. Rust always shell-quotes pane-run's initial cd path. Canonicalize just
        that word, preserving the entire remaining script byte-for-byte. A
-       launch-command tail fully composed of `runner.rs::quote`d words
+       launch-command tail fully composed of `runner/platform.rs::quote`d words
        (card 20261116-b-9dbf0d class E) compares by its shlex tokens instead
        of by its quoting; anything else after the cd word, including a bare
        (unquoted) tail, is untouched and stays byte-strict. Rust's sourced

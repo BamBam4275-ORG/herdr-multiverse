@@ -81,7 +81,7 @@ What is on this tree today:
   (`crates/mv-engine/src/codex_trust.rs`); Claude's own one-time "do you
   trust the files in this folder?" dialog is not automated — it is
   detected and left for a human to accept once per project, naming the
-  pane rather than typing into it (`crates/mv-engine/src/runner.rs`'s
+  pane rather than typing into it (`crates/mv-engine/src/runner/screens.rs`'s
   `attention_reason`); a live `dispatch --yes` that lands on one refuses
   with a non-zero exit naming the pane, rather than reporting a
   successful dispatch. The first `start` into any folder a Claude seat
@@ -162,7 +162,7 @@ What is real but short of full Python parity, specifically:
   refused rather than Entered into. A budget that ends still `Working`
   with the brief in the composer fails the dispatch loudly
   (`deliver_prompt` / `confirm_submitted` / `nudge_stuck_composer` /
-  `prompt_still_in_composer` in `crates/mv-engine/src/runner.rs`).
+  `prompt_still_in_composer` in `crates/mv-engine/src/runner/delivery.rs` and `runner/screens.rs`).
 
 See [`CHANGELOG.md`](CHANGELOG.md) for what has shipped release by
 release, and [`docs/architecture.md`](docs/architecture.md) for crate

@@ -491,7 +491,7 @@ account never parks on it (`crates/mv-engine/src/codex_trust.rs`). A
 Claude seat's one-time "do you trust the files in this folder?" dialog is
 not automated the same way: it is detected and left for a human to
 accept once per project, the same as any other blocked/dialog pane
-(`crates/mv-engine/src/runner.rs`'s `attention_reason`). For a freshly
+(`crates/mv-engine/src/runner/screens.rs`'s `attention_reason`). For a freshly
 migrated project you are starting here for the first time, expect to
 accept that dialog once per Claude seat before its pane goes live.
 

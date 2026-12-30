@@ -718,8 +718,7 @@ mod tests {
         let repo = TempRepo::new();
         let worktrees = crate::worktrees::Worktrees::new(&repo.0).unwrap();
         let lane = worktrees.create("20261221-builder-aaaaaa", "HEAD").unwrap();
-        let root = repo.0.canonicalize().unwrap();
-        let log = root.join(".multiverse/routing.log");
+        let log = repo.0.join(".multiverse").join("routing.log");
         fs::create_dir_all(&log).unwrap();
         let error = resolve_context(Some("w1:p1"), &lane.path).unwrap_err();
         assert!(matches!(&error, ScratchError::Refused(_)));

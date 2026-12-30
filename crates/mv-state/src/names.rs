@@ -119,9 +119,38 @@ pub(crate) fn below(path: &Path, root: &Path) -> Option<PathBuf> {
     path.strip_prefix(root).ok().map(Path::to_path_buf)
 }
 
+/// `path` as a record or a message names it: below `root` with `/` on every
+/// system, elsewhere in full.
+pub(crate) fn recorded_path(path: &Path, root: &Path) -> String {
+    let Some(relative) = below(path, root) else {
+        return path.display().to_string();
+    };
+    let parts: Vec<_> = relative
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy())
+        .collect();
+    parts.join("/")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Fails if a record written on Windows names a path as no other does.
+    #[test]
+    fn a_recorded_path_has_forward_slashes_below_its_root() {
+        let root = std::env::temp_dir();
+        let path = root.join(".multiverse/tasks").join("t1").join("result.md");
+        assert_eq!(
+            recorded_path(&path, &root),
+            ".multiverse/tasks/t1/result.md"
+        );
+        let elsewhere = root.join("other").join("result.md");
+        assert_eq!(
+            recorded_path(&elsewhere, &root.join("project")),
+            elsewhere.display().to_string()
+        );
+    }
 
     /// Fails if a drive path keeps the prefix that `git` does not take, or if a
     /// network, device or other path loses it and becomes another path.
