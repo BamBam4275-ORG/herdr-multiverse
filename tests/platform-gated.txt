@@ -772,6 +772,7 @@ test && windows	crates/mv-config/src/migrate.rs	tests::windows_uncertain_publica
 test && windows	crates/mv-config/src/roster.rs	tests::windows_a_roster_in_use_is_an_error_not_none
 test && windows	crates/mv-config/src/roster.rs	tests::windows_an_unreadable_regenerable_list_is_an_error
 test && windows	crates/mv-core/src/private.rs	tests::a_junction_on_the_way_is_refused_and_nothing_behind_it_changes
+test && windows	crates/mv-core/src/secure_open.rs	tests::open_plain_respects_a_holder_that_shares_nothing
 test && windows	crates/mv-engine/src/dockerreport.rs	leftover_report_tests::windows_process_facts_are_unknown_and_not_empty
 test && windows	crates/mv-engine/src/grok_usage.rs	tests::project_from_cwd_reads_a_windows_path
 test && windows	crates/mv-engine/src/hostsleep.rs	tests::windows_says_that_sleep_times_are_not_supported

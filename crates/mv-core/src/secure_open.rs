@@ -270,6 +270,29 @@ mod tests {
         );
     }
 
+    /// Fails if an administrator reads a file that its holder shares with
+    /// nobody. For other users the ordinary refusal is all there is to see.
+    #[cfg(windows)]
+    #[test]
+    fn open_plain_respects_a_holder_that_shares_nothing() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        fs::write(&path, "text").unwrap();
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        let Err(error) = open_plain(&path) else {
+            panic!("a file that is not shared was opened");
+        };
+        assert_eq!(error.raw_os_error(), Some(ERROR_SHARING_VIOLATION));
+        drop(held);
+        assert!(matches!(open_plain(&path).unwrap(), Plain::File(_)));
+    }
+
     /// Fails if a rewrite of the same length with the old write time looks like
     /// no change, or if the times are not counted from 1970.
     #[test]
