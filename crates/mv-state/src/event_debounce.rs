@@ -185,7 +185,10 @@ mod tests {
     /// a stamp that the script wrote a moment ago does not count.
     #[test]
     fn only_a_recent_time_in_the_first_line_blocks() {
+        // A test host may set its clock back a little while this runs.
+        const STEP: u64 = 60;
         let now = seconds();
+        let recent = now - STEP;
         for (text, claimed) in [
             (String::new(), true),
             ("junk\n".to_owned(), true),
@@ -194,17 +197,20 @@ mod tests {
             (format!("\n{now}\n"), true),
             ("99999999999999999999999\n".to_owned(), true),
             (format!("{}\n", now + 3600), true),
-            (format!("{}\n", now - 601), true),
-            (format!("{}\n", now - 5), false),
-            (format!("{now}"), false),
-            (format!("{now}\njunk\n"), false),
+            (format!("{}\n", now - 601 - STEP), true),
+            (format!("{recent}\n"), false),
+            (format!("{recent}"), false),
+            (format!("{recent}\njunk\n"), false),
         ] {
             let (state, stamp) = stamped(&text);
             assert_eq!(claim(state.path(), TASK, 600).unwrap(), claimed, "{text:?}");
             let after = fs::read_to_string(&stamp).unwrap();
             if claimed {
                 let time = whole_number(after.trim_end()).unwrap();
-                assert!((now..=seconds()).contains(&time), "{text:?}: {after:?}");
+                assert!(
+                    (recent..=seconds() + STEP).contains(&time),
+                    "{text:?}: {after:?}"
+                );
             } else {
                 assert_eq!(after, text);
             }
