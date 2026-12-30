@@ -13,7 +13,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::{self, PipeReader, PipeWriter};
 use std::marker::PhantomData;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -44,6 +44,16 @@ use windows_sys::Win32::System::Threading::{
 /// `std::process::Child::kill` gives.
 const KILLED: u32 = 1;
 
+/// Which standard streams of a [`JobChild`] are pipes to this process. The
+/// others are the null device: input reads as empty, and output is taken and
+/// forgotten.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pipes {
+    pub stdin: bool,
+    pub stdout: bool,
+    pub stderr: bool,
+}
+
 /// A running program, and the job that holds it and everything it starts.
 ///
 /// Dropping this value kills every process still in the job.
@@ -53,17 +63,16 @@ pub struct JobChild {
     id: u32,
     /// The program's standard input, if a pipe was asked for.
     pub stdin: Option<PipeWriter>,
-    /// The program's standard output.
+    /// The program's standard output, if a pipe was asked for.
     pub stdout: Option<PipeReader>,
-    /// The program's standard error.
+    /// The program's standard error, if a pipe was asked for.
     pub stderr: Option<PipeReader>,
     /// The only handle to the job. Windows kills every member when it closes.
     job: OwnedHandle,
 }
 
 impl JobChild {
-    /// Start `command` in a new job, with pipes for both outputs. Standard
-    /// input is a pipe if `pipe_stdin` is set and otherwise reads as empty.
+    /// Start `command` in a new job, with the streams `pipes` asks for.
     ///
     /// The program, arguments, folder and environment changes are read from
     /// `command` and passed on as `Command::spawn` would, with two
@@ -80,7 +89,7 @@ impl JobChild {
     /// The child inherits no other handle of this process. The reverse is not
     /// promised: a child that `Command` starts at the same moment inherits
     /// everything inheritable, so it may keep this child's pipes open.
-    pub fn spawn(command: &Command, pipe_stdin: bool) -> io::Result<Self> {
+    pub fn spawn(command: &Command, pipes: Pipes) -> io::Result<Self> {
         let program = resolve_program(command.get_program(), changed_path(command))?;
         if is_batch_file(&program)? {
             return Err(invalid("a .bat or .cmd file cannot be started directly"));
@@ -93,15 +102,15 @@ impl JobChild {
             .map(|folder| nul_terminated(plain_path(folder).as_os_str()))
             .transpose()?;
 
-        let (child_stdin, stdin) = if pipe_stdin {
+        let (child_stdin, stdin) = if pipes.stdin {
             let (read, write) = io::pipe()?;
             (OwnedHandle::from(read), Some(write))
         } else {
-            (OwnedHandle::from(File::open(r"\\.\NUL")?), None)
+            (null_device()?, None)
         };
-        let (stdout, child_stdout) = io::pipe()?;
-        let (stderr, child_stderr) = io::pipe()?;
-        let standard = [child_stdin, child_stdout.into(), child_stderr.into()];
+        let (child_stdout, stdout) = output(pipes.stdout)?;
+        let (child_stderr, stderr) = output(pipes.stderr)?;
+        let standard = [child_stdin, child_stdout, child_stderr];
 
         let job = kill_on_close_job()?;
         let (process, id) = create_process(
@@ -116,8 +125,8 @@ impl JobChild {
             process,
             id,
             stdin,
-            stdout: Some(stdout),
-            stderr: Some(stderr),
+            stdout,
+            stderr,
             job,
         })
     }
@@ -176,6 +185,23 @@ impl JobChild {
         }
         Ok(())
     }
+}
+
+/// One output stream: the child's end, and ours if it is a pipe.
+fn output(pipe: bool) -> io::Result<(OwnedHandle, Option<PipeReader>)> {
+    if !pipe {
+        return Ok((null_device()?, None));
+    }
+    let (read, write) = io::pipe()?;
+    Ok((write.into(), Some(read)))
+}
+
+/// The null device, opened anew each time and in both directions, as
+/// `Stdio::null` does. A closed handle would not do: writing to one is an
+/// error, and its number can be given to the next file the child opens.
+fn null_device() -> io::Result<OwnedHandle> {
+    let device = OpenOptions::new().read(true).write(true).open(r"\\.\NUL")?;
+    Ok(device.into())
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -630,8 +656,9 @@ fn environment_block(command: &Command) -> io::Result<Option<Vec<u16>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{BufRead, BufReader, Write};
-    use std::os::windows::io::RawHandle;
+    use std::fs::File;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::windows::io::{AsHandle, RawHandle};
     use std::sync::{mpsc, Barrier};
     use std::thread;
 
@@ -653,6 +680,13 @@ mod tests {
             .env(MODE, mode);
         command
     }
+
+    /// Both outputs piped, and an empty input.
+    const OUTPUTS: Pipes = Pipes {
+        stdin: false,
+        stdout: true,
+        stderr: true,
+    };
 
     fn hex(text: &OsStr) -> String {
         text.encode_wide()
@@ -685,6 +719,18 @@ mod tests {
                     let value = env::var_os(name).map(|value| hex(&value));
                     println!("@variable {name} {value:?}");
                 }
+            }
+            // Through a file of its own: `print!` calls a missing or closed
+            // stream a success, and so would hide exactly what is asked here.
+            "write-both" => {
+                for stream in [
+                    io::stdout().as_handle().try_clone_to_owned().unwrap(),
+                    io::stderr().as_handle().try_clone_to_owned().unwrap(),
+                ] {
+                    File::from(stream).write_all(b"@written\n").unwrap();
+                }
+                assert_eq!(io::stdin().read(&mut [0u8; 1]).unwrap(), 0);
+                std::process::exit(9);
             }
             "use-handle" => {
                 let number: usize = env::var(HANDLE_NUMBER).unwrap().parse().unwrap();
@@ -739,7 +785,7 @@ mod tests {
     /// past its deadline reports an exit.
     #[test]
     fn killing_the_job_ends_a_grandchild() {
-        let mut child = JobChild::spawn(&fixture("parent"), false).unwrap();
+        let mut child = JobChild::spawn(&fixture("parent"), OUTPUTS).unwrap();
         let output = lines(child.stdout.take().unwrap());
         wait_until_ready(&output);
         assert_eq!(child.wait(Some(Duration::from_millis(20))).unwrap(), None);
@@ -754,7 +800,7 @@ mod tests {
     /// both processes would hold the pipe for `HOLD`.
     #[test]
     fn dropping_the_child_ends_a_grandchild() {
-        let mut child = JobChild::spawn(&fixture("parent"), false).unwrap();
+        let mut child = JobChild::spawn(&fixture("parent"), OUTPUTS).unwrap();
         let output = lines(child.stdout.take().unwrap());
         wait_until_ready(&output);
         drop(child);
@@ -779,7 +825,7 @@ mod tests {
         let together = Barrier::new(2);
         let start = || {
             together.wait();
-            JobChild::spawn(&fixture("hold"), false).unwrap()
+            JobChild::spawn(&fixture("hold"), OUTPUTS).unwrap()
         };
         let (mut first, mut second) = thread::scope(|scope| {
             let first = scope.spawn(start);
@@ -841,7 +887,7 @@ mod tests {
             .env_remove("pathext")
             .env(VALUE, "a=b \u{fc} ");
 
-        let mut child = JobChild::spawn(&command, false).unwrap();
+        let mut child = JobChild::spawn(&command, OUTPUTS).unwrap();
         let output = rest_until_closed(&lines(child.stdout.take().unwrap()));
         assert_eq!(child.wait(Some(PATIENCE)).unwrap(), Some(0), "{output:?}");
         let reported = |lines: Vec<String>| -> Vec<String> {
@@ -880,8 +926,32 @@ mod tests {
     #[test]
     fn the_exit_code_arrives() {
         for code in [0, 7, 259, -1_073_741_819] {
-            let child = JobChild::spawn(&fixture(&code.to_string()), false).unwrap();
+            let child = JobChild::spawn(&fixture(&code.to_string()), OUTPUTS).unwrap();
             assert_eq!(child.wait(Some(PATIENCE)).unwrap(), Some(code as u32));
+        }
+    }
+
+    /// Fails if a stream that is not piped is a missing or closed handle, which
+    /// makes the child's write an error, if it is mixed up with another one, or
+    /// if a pipe is made that nobody asked for.
+    #[test]
+    fn each_output_is_a_pipe_or_the_null_device() {
+        for (stdout, stderr) in [(false, false), (true, false), (false, true)] {
+            let pipes = Pipes {
+                stdin: false,
+                stdout,
+                stderr,
+            };
+            let mut child = JobChild::spawn(&fixture("write-both"), pipes).unwrap();
+            let outputs = [child.stdout.take(), child.stderr.take()];
+            assert_eq!(child.wait(Some(PATIENCE)).unwrap(), Some(9), "{pipes:?}");
+            for (output, piped) in outputs.into_iter().zip([stdout, stderr]) {
+                assert_eq!(output.is_some(), piped, "{pipes:?}");
+                if let Some(output) = output {
+                    let written = rest_until_closed(&lines(output));
+                    assert!(written.iter().any(|line| line.ends_with("@written")));
+                }
+            }
         }
     }
 
@@ -905,13 +975,13 @@ mod tests {
         ] {
             let mut command = Command::new(dir.path().join(name));
             command.arg("argument").current_dir(dir.path());
-            let error = JobChild::spawn(&command, false).unwrap_err();
+            let error = JobChild::spawn(&command, OUTPUTS).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{name}: {error}");
         }
         // Found by name in a `PATH`, it is still refused.
         let mut command = Command::new("run.cmd");
         command.env("PATH", dir.path());
-        let error = JobChild::spawn(&command, false).unwrap_err();
+        let error = JobChild::spawn(&command, OUTPUTS).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
         assert!(!marker.exists());
 
@@ -955,7 +1025,7 @@ mod tests {
         let without = found.with_extension("");
         assert_eq!(resolve_program(without.as_os_str(), None).unwrap(), found);
         let missing = Command::new("mv-win-no-such-program");
-        let error = JobChild::spawn(&missing, false).unwrap_err();
+        let error = JobChild::spawn(&missing, OUTPUTS).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
     }
 
@@ -969,7 +1039,7 @@ mod tests {
         let mut folder = fixture("0");
         folder.current_dir("C:\\\0b");
         for command in [argument, value, folder, Command::new("cmd\0.exe")] {
-            let error = JobChild::spawn(&command, false).unwrap_err();
+            let error = JobChild::spawn(&command, OUTPUTS).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{command:?}");
         }
     }

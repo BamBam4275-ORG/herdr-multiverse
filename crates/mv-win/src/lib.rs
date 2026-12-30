@@ -38,7 +38,7 @@ pub use private::{
     WriteAccessFacts,
 };
 #[cfg(windows)]
-pub use process::JobChild;
+pub use process::{JobChild, Pipes};
 #[cfg(windows)]
 pub use rename::{create_unpublished_file, NameHandle};
 #[cfg(windows)]

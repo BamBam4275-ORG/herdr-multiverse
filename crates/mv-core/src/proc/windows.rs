@@ -1,12 +1,10 @@
 //! Running child processes on Windows.
 //!
-//! [`run_bounded`] is ported: its child is born inside a job object of its
-//! own, so the child and everything it starts can be stopped together.
+//! A [`GroupChild`] is born inside a job object of its own, so the child and
+//! everything it starts can be stopped together.
 //!
-//! What starts from a caller's own stdio or from a std [`Child`] still refuses:
-//! a [`Command`] does not let anyone read back the stdio it was given, and a
-//! `Child` that std started is in no job of ours, so nothing says which
-//! processes belong to it. What takes a bare process number, or answers with a
+//! What takes a std [`Child`] still refuses: std started it outside any job of
+//! ours, so nothing says which processes belong to it. What takes a bare process number, or answers with a
 //! Unix uid, refuses for good reason: Windows may give the number of an ended
 //! process to a stranger.
 //!
@@ -21,7 +19,9 @@ use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use mv_win::JobChild;
+use mv_win::{JobChild, Pipes};
+
+use super::{ChildStream, ChildStreams};
 
 /// A Windows process id. It does not certify ownership of a child or group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,19 +214,24 @@ pub struct GroupChild {
 }
 
 impl GroupChild {
-    /// Refuse before spawning the command. The caller chose its stdio, and a
-    /// [`Command`] does not tell which, so a child started here could get
-    /// other streams than it was promised.
-    pub fn spawn(_command: &mut Command) -> io::Result<Self> {
-        Err(unsupported())
-    }
-    /// Refuse without calling the caller's spawn callback: the [`Child`] it
-    /// returns would already have run outside a job.
-    pub fn spawn_with<E: From<io::Error>>(
-        _command: &mut Command,
-        _spawn: impl FnOnce(&mut Command) -> Result<Child, E>,
-    ) -> Result<Self, E> {
-        Err(unsupported().into())
+    /// Start `command` in a job of its own, with `streams` as its stdio;
+    /// [`Self::finish`] serves whichever of them are pipes. A caller that
+    /// retries may spawn the same `command` again.
+    ///
+    /// The program, arguments, folder and environment changes are taken from
+    /// `command`. A `.bat` or `.cmd` program is refused, and a bare program
+    /// name is never looked for in the current folder; see [`JobChild::spawn`].
+    ///
+    /// A [`Command`] does not let anyone read back `env_clear`, `raw_arg` or
+    /// `creation_flags`, so `command` must not use them: they would be lost
+    /// without an error. Stdio set on `command` is replaced, as on Unix.
+    pub fn spawn(command: &mut Command, streams: ChildStreams) -> io::Result<Self> {
+        let pipes = Pipes {
+            stdin: is_pipe(streams.stdin),
+            stdout: is_pipe(streams.stdout),
+            stderr: is_pipe(streams.stderr),
+        };
+        JobChild::spawn(command, pipes).map(|child| Self { child })
     }
 
     /// Feed `input` to a piped stdin, drain every piped output stream and
@@ -296,26 +301,26 @@ impl GroupChild {
 }
 
 /// Run `command` in a job of its own with `input` on stdin (none reads as
-/// empty) and both output streams captured. See [`GroupChild::finish`].
-///
-/// The program, arguments, folder and environment changes are taken from
-/// `command`. A `.bat` or `.cmd` program is refused, and a bare program name is
-/// never looked for in the current folder; see [`JobChild::spawn`].
-///
-/// A [`Command`] does not let anyone read back `env_clear`, `raw_arg` or
-/// `creation_flags`, so `command` must not use them: they would be lost without
-/// an error.
+/// empty) and both output streams captured. See [`GroupChild::spawn`] for what
+/// `command` may contain, and [`GroupChild::finish`].
 pub fn run_bounded(
     command: &mut Command,
     input: Option<Vec<u8>>,
     limits: Limits,
 ) -> io::Result<BoundedOutput> {
-    start(command, input.is_some())?.finish(input, limits)
+    let stdin = if input.is_some() {
+        ChildStream::Piped
+    } else {
+        ChildStream::Null
+    };
+    GroupChild::spawn(command, ChildStreams::capture(stdin))?.finish(input, limits)
 }
 
-/// Start `command` in a job of its own with both outputs piped.
-fn start(command: &Command, pipe_stdin: bool) -> io::Result<GroupChild> {
-    JobChild::spawn(command, pipe_stdin).map(|child| GroupChild { child })
+fn is_pipe(stream: ChildStream) -> bool {
+    match stream {
+        ChildStream::Piped => true,
+        ChildStream::Null => false,
+    }
 }
 
 /// Wait for at most `timeout` until every reader is done. Each owns a sender
@@ -529,6 +534,7 @@ mod tests {
     /// How long a `hold` child lives if nothing stops it: far longer than any
     /// deadline below, so one that was not killed fails its test.
     const HOLD: Duration = Duration::from_secs(120);
+    const OUTPUTS: ChildStreams = ChildStreams::capture(ChildStream::Null);
     /// A byte that the test runner itself never prints.
     const FILL: u8 = 1;
 
@@ -605,7 +611,7 @@ mod tests {
             term_grace: HOLD,
             ..Limits::within(Duration::from_secs(10))
         };
-        let child = start(&fixture("parent"), false).unwrap();
+        let child = GroupChild::spawn(&mut fixture("parent"), OUTPUTS).unwrap();
         let (output, drained) = child.run_to_end(None, limits).unwrap();
         assert!(says_ready(&output), "no grandchild in time: {output:?}");
         assert!(drained, "the grandchild still holds the pipes");
@@ -619,7 +625,7 @@ mod tests {
     #[test]
     fn a_leftover_grandchild_that_holds_the_pipes_dies_at_the_deadline() {
         let _alone = one_at_a_time();
-        let child = start(&fixture("orphan"), false).unwrap();
+        let child = GroupChild::spawn(&mut fixture("orphan"), OUTPUTS).unwrap();
         let limits = Limits::within(Duration::from_secs(10));
         let (output, drained) = child.run_to_end(None, limits).unwrap();
         assert!(says_ready(&output), "no grandchild in time: {output:?}");
@@ -674,6 +680,31 @@ mod tests {
                 assert!(output.stderr == kept, "{capture:?} of {len} bytes");
                 assert_eq!(output.truncated, truncated, "{capture:?} of {len} bytes");
             }
+        }
+    }
+
+    /// Fails if the streams asked for are not the ones the child gets: a stream
+    /// that is null must stay empty here and must still take what the child
+    /// writes, or the child ends with a panic instead of its own code. The
+    /// command's own stdio must not matter, and the same command must be
+    /// good for a second start, since callers retry.
+    #[test]
+    fn spawn_gives_the_streams_asked_for_and_can_be_repeated() {
+        let _alone = one_at_a_time();
+        let mut command = fixture("100");
+        command.stdout(Stdio::inherit()).stderr(Stdio::null());
+        for (stderr, len) in [(ChildStream::Piped, 100), (ChildStream::Null, 0)] {
+            let streams = ChildStreams {
+                stderr,
+                ..ChildStreams::NULL
+            };
+            let output = GroupChild::spawn(&mut command, streams)
+                .unwrap()
+                .finish(None, Limits::within(Duration::from_secs(60)))
+                .unwrap();
+            assert!(output.status.is_some_and(|status| status.success()));
+            assert_eq!(output.stderr, numbered(len));
+            assert!(output.stdout.is_empty(), "{output:?}");
         }
     }
 
