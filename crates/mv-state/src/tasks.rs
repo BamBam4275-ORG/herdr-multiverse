@@ -9777,7 +9777,7 @@ mod tests {
     fn close_stranded_leaves_a_live_pane_alone_when_only_event_pane_was_recorded() {
         // Scout 67a619 finding 1's own kill point: the host dies after the
         // pane is created but before `record_started` ever appends
-        // `event=started` — `runner.rs::start_dispatch`'s `record_pane`
+        // `event=started` — `runner/orchestration.rs::start_dispatch`'s `record_pane`
         // call (right after the pane exists, before rename/start/prompt)
         // is the fix, appending `event=pane` durably enough that this
         // task's `.pane` is never `None` through that window. Revert
