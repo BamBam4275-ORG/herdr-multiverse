@@ -1,6 +1,7 @@
 //! Historical spellings and damaged final records through the storage APIs.
 
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -90,17 +91,25 @@ fn status_tokens_round_trip_through_the_lane_writer_with_exact_bytes_and_mode() 
         assert_eq!(status.as_str(), token);
         assert_eq!(TaskStatus::parse(status.as_str()), Some(status));
         // Replacing a permissive existing file must restore the private mode.
+        let _ = fs::remove_file(&path);
         fs::write(&path, "stale\n").unwrap();
+        // On Windows this one takes over the access list of its folder.
+        #[cfg(unix)]
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        #[cfg(windows)]
+        assert!(!mv_core::test_support::is_private(&path));
         assert_eq!(
             worktrees::rewrite_lane_status(project.path(), task, status.as_str()).unwrap(),
             Some(path.clone())
         );
         assert_eq!(fs::read(&path).unwrap(), format!("{token}\n").as_bytes());
+        #[cfg(unix)]
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+        #[cfg(windows)]
+        assert!(mv_core::test_support::is_private(&path));
         assert_eq!(tasks::read_status(&path), Some(status));
     }
 }

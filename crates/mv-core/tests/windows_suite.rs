@@ -14,7 +14,8 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use mv_core::proc::suite::{keep, slot_state, Slot, SlotState, TakeSlot};
+use mv_core::folder::Folder;
+use mv_core::proc::suite::{self, keep, Slot, SlotState, TakeSlot};
 use mv_win::Process;
 
 const MODE: &str = "MV_CORE_SUITE_TEST_CHILD";
@@ -82,9 +83,25 @@ fn child() {
     }
 }
 
+/// The folder of the slot file `path`, held open, and the slot's name in it.
+fn held(path: &Path) -> (Folder, &str) {
+    let folder = Folder::open(path.parent().unwrap()).unwrap();
+    (folder, path.file_name().unwrap().to_str().unwrap())
+}
+
+fn try_take(path: &Path) -> TakeSlot {
+    let (folder, name) = held(path);
+    Slot::try_take(&folder, name).unwrap()
+}
+
+fn slot_state(path: &Path) -> SlotState {
+    let (folder, name) = held(path);
+    suite::slot_state(&folder, name).unwrap()
+}
+
 fn take_in_child() -> Slot {
     let path = PathBuf::from(std::env::var_os(SLOT).unwrap());
-    match Slot::try_take(&path).unwrap() {
+    match try_take(&path) {
         TakeSlot::Taken(slot) => slot,
         other => panic!("{other:?}"),
     }
@@ -212,7 +229,7 @@ impl Drop for Wrapper {
 fn take_soon(path: &Path) -> Slot {
     let deadline = Instant::now() + PATIENCE;
     loop {
-        match Slot::try_take(path).unwrap() {
+        match try_take(path) {
             TakeSlot::Taken(slot) => return slot,
             TakeSlot::CutOff => panic!("the slot is cut off"),
             TakeSlot::Held => {}
@@ -238,14 +255,14 @@ fn a_killed_wrapper_ends_the_suite_before_anyone_gets_the_slot() {
         let mut wrapper = Wrapper::start("wrapper", &path, "parent");
         let facts = wrapper.facts(&["suite", "grandchild", "keeper"]);
         let suite = ["suite", "grandchild"].map(|name| Process::open(facts[name]).unwrap());
-        assert_eq!(slot_state(&path).unwrap(), SlotState::Held);
+        assert_eq!(slot_state(&path), SlotState::Held);
 
         let (trying, tries) = mpsc::channel();
         let taker = thread::spawn(move || {
             let deadline = Instant::now() + PATIENCE;
             let mut attempts = 0;
             loop {
-                match Slot::try_take(&path).unwrap() {
+                match try_take(&path) {
                     TakeSlot::Taken(_slot) => return suite.each_ref().map(has_ended),
                     TakeSlot::Held => {}
                     TakeSlot::CutOff => panic!("the keeper did not finish its work"),
@@ -283,7 +300,7 @@ fn a_slot_whose_wrapper_and_keeper_are_both_killed_is_not_given_out() {
     assert!(killed.status.success(), "{killed:?}");
     assert!(keeper.wait(Some(PATIENCE)).unwrap().is_some());
     // The wrapper alone still holds the slot and the suite.
-    assert_eq!(slot_state(&path).unwrap(), SlotState::Held);
+    assert_eq!(slot_state(&path), SlotState::Held);
     assert!(!suite.iter().any(has_ended));
 
     wrapper.child.kill().unwrap();
@@ -292,18 +309,18 @@ fn a_slot_whose_wrapper_and_keeper_are_both_killed_is_not_given_out() {
     }
     let deadline = Instant::now() + PATIENCE;
     loop {
-        match Slot::try_take(&path).unwrap() {
+        match try_take(&path) {
             TakeSlot::Taken(_) => panic!("given out without proof"),
             TakeSlot::CutOff => break,
             TakeSlot::Held => assert!(Instant::now() < deadline, "still held"),
         }
         thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(slot_state(&path).unwrap(), SlotState::CutOff);
+    assert_eq!(slot_state(&path), SlotState::CutOff);
 
     // As it looks after a restart: the session in the mark does not exist.
     fs::write(&path, "ffffffffffffffff\n").unwrap();
-    assert_eq!(slot_state(&path).unwrap(), SlotState::Free);
+    assert_eq!(slot_state(&path), SlotState::Free);
     drop(take_soon(&path));
     assert_eq!(fs::read(&path).unwrap(), b"", "the old mark stayed");
 }
@@ -363,13 +380,13 @@ fn unrelated_children_started_meanwhile_do_not_keep_the_slot() {
 fn looking_at_a_slot_neither_takes_nor_blocks_it() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("slot");
-    assert_eq!(slot_state(&path).unwrap(), SlotState::Free);
+    assert_eq!(slot_state(&path), SlotState::Free);
     assert!(!path.exists());
 
     let slot = take_soon(&path);
     for _ in 0..10 {
-        assert_eq!(slot_state(&path).unwrap(), SlotState::Held);
-        assert!(matches!(Slot::try_take(&path).unwrap(), TakeSlot::Held));
+        assert_eq!(slot_state(&path), SlotState::Held);
+        assert!(matches!(try_take(&path), TakeSlot::Held));
     }
     drop(slot);
 
@@ -379,7 +396,7 @@ fn looking_at_a_slot_neither_takes_nor_blocks_it() {
             // The limit is for a taker that failed and never says it is done.
             let deadline = Instant::now() + PATIENCE;
             while !done.load(Ordering::Relaxed) && Instant::now() < deadline {
-                assert_ne!(slot_state(&path).unwrap(), SlotState::CutOff);
+                assert_ne!(slot_state(&path), SlotState::CutOff);
                 thread::sleep(Duration::from_millis(1));
             }
         });

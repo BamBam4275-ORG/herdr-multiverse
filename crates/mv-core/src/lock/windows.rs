@@ -1,6 +1,6 @@
 //! Windows leaves for the shared reentry, queue and deadline machinery.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsHandle, OwnedHandle};
@@ -17,7 +17,6 @@ const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
 const SHARE_ALL: u32 = 1 | 2 | 4;
 const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-const BACKUP_SEMANTICS: u32 = 0x0200_0000;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct LockKey(FileIdentity);
@@ -69,8 +68,17 @@ pub(super) fn try_lock_exclusive(file: &File) -> io::Result<bool> {
     mv_win::try_lock_exclusive(file)
 }
 
+/// The same: only a conflicting lock is `false`, and every refusal an error.
+pub(super) fn try_lock_exclusive_strict(file: &File) -> io::Result<bool> {
+    mv_win::try_lock_exclusive(file)
+}
+
+pub(super) fn try_lock_shared(file: &File) -> io::Result<bool> {
+    mv_win::try_lock_shared(file)
+}
+
 pub(super) fn probe_shared(file: &File) -> io::Result<()> {
-    if mv_win::try_lock_shared(file)? {
+    if try_lock_shared(file)? {
         Ok(())
     } else {
         Err(io::Error::new(io::ErrorKind::WouldBlock, "ticket is busy"))
@@ -82,41 +90,20 @@ pub(super) fn unlock(file: &File) -> io::Result<()> {
 }
 
 pub(super) fn prepare_parent(parent: &Path) -> io::Result<()> {
-    create_private_dir_all(parent)?;
-    set_owner_only(parent)
+    crate::private::ensure_dir(parent)
 }
 
-pub(super) fn create_private_dir_all(path: &Path) -> io::Result<()> {
-    // absolute also gives a relative one-component path a real parent.
-    let path = std::path::absolute(path)?;
-    match fs::metadata(&path) {
-        Ok(meta) if meta.is_dir() => Ok(()),
-        Ok(_) => Err(refused("lock parent is not a directory")),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            if let Some(parent) = path.parent() {
-                create_private_dir_all(parent)?;
-            }
-            match create_private_dir(&path) {
-                Ok(()) => Ok(()),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    if fs::metadata(&path)?.is_dir() {
-                        Ok(())
-                    } else {
-                        Err(refused("lock parent is not a directory"))
-                    }
-                }
-                Err(error) => Err(error),
-            }
-        }
-        Err(error) => Err(error),
-    }
+/// Create what is missing of `parent`, private, below held folders. A link on
+/// the way is refused, and an existing folder keeps its access list.
+pub(super) fn create_private_dir_all(parent: &Path) -> io::Result<()> {
+    crate::folder::Folder::open_or_create(parent).map(drop)
 }
 
 pub(super) fn create_private_dir(path: &Path) -> io::Result<()> {
     mv_win::create_private_dir(path)
 }
 
-fn tighten(file: &File, folder: bool) -> io::Result<()> {
+pub(crate) fn tighten(file: &File) -> io::Result<()> {
     if !volume_facts(file.as_handle())?.enforces_access_lists {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -133,24 +120,12 @@ fn tighten(file: &File, folder: bool) -> io::Result<()> {
         return Err(refused("lock object belongs to another user"));
     }
     if !facts.private {
-        mv_win::restrict_access_to_owner(file.as_handle(), folder)?;
+        mv_win::restrict_access_to_owner(file.as_handle(), false)?;
         if !access_facts(file.as_handle())?.private {
             return Err(refused("Windows did not keep the private lock access list"));
         }
     }
     Ok(())
-}
-
-fn set_owner_only(path: &Path) -> io::Result<()> {
-    let file = OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC)
-        .share_mode(SHARE_ALL)
-        .custom_flags(OPEN_REPARSE_POINT | BACKUP_SEMANTICS)
-        .open(path)?;
-    if reparse_tag(file.as_handle())?.is_some() || !file.metadata()?.is_dir() {
-        return Err(refused("lock parent is not a plain directory"));
-    }
-    tighten(&file, true)
 }
 
 /// Open or privately create a regular lock file, without following a reparse
@@ -173,60 +148,12 @@ pub fn open_lock_file(path: &Path) -> io::Result<File> {
             if reparse_tag(file.as_handle())?.is_some() || !file.metadata()?.is_file() {
                 return Err(refused("lock file is not a plain regular file"));
             }
-            tighten(&file, false)?;
+            tighten(&file)?;
             file
         }
         Err(error) => return Err(error),
     };
     verify_name(&file, path)?;
-    Ok(file)
-}
-
-/// Open or privately create a slot file for [`crate::proc::suite`] in a way
-/// that lets nobody else open it to read, write or delete until the last handle
-/// to this opening is closed, in whatever process that handle is. While somebody
-/// else has the file open, that is Windows' sharing violation. The file is
-/// checked and tightened as in [`open_lock_file`]; its folder must exist.
-pub(crate) fn open_unshared(path: &Path) -> io::Result<File> {
-    let open = || {
-        OpenOptions::new()
-            .access_mode(GENERIC_READ | GENERIC_WRITE | READ_CONTROL | WRITE_DAC)
-            .share_mode(0)
-            .custom_flags(OPEN_REPARSE_POINT)
-            .open(path)
-    };
-    let file = match open() {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            match mv_win::create_private_file(path) {
-                // Closed at once: this handle shares the file.
-                Ok(created) => drop(created),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error),
-            }
-            open()?
-        }
-        opened => opened?,
-    };
-    if reparse_tag(file.as_handle())?.is_some() || !file.metadata()?.is_file() {
-        return Err(refused("slot file is not a plain regular file"));
-    }
-    tighten(&file, false)?;
-    verify_name(&file, path)?;
-    Ok(file)
-}
-
-/// Open an existing slot file only to read it. It fails with a sharing violation
-/// while the file is open through [`open_unshared`], and keeps that from
-/// working for as long as the result is open.
-pub(crate) fn open_to_look(path: &Path) -> io::Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .share_mode(SHARE_ALL)
-        .custom_flags(OPEN_REPARSE_POINT)
-        .open(path)?;
-    if reparse_tag(file.as_handle())?.is_some() || !file.metadata()?.is_file() {
-        return Err(refused("slot file is not a plain regular file"));
-    }
     Ok(file)
 }
 

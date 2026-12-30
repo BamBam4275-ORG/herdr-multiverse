@@ -16,9 +16,10 @@ use std::ptr::null_mut;
 use windows_sys::Wdk::Storage::FileSystem::RtlSetThreadPlaceholderCompatibilityMode;
 use windows_sys::Win32::Foundation::MAX_PATH;
 use windows_sys::Win32::Storage::FileSystem::{
-    FileAttributeTagInfo, FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
-    GetFileType, GetVolumeInformationByHandleW, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DEVICE,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
+    FileAttributeTagInfo, FileBasicInfo, FileIdInfo, GetFileInformationByHandle,
+    GetFileInformationByHandleEx, GetFileType, GetVolumeInformationByHandleW,
+    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_READ_ATTRIBUTES,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, READ_CONTROL,
 };
@@ -34,6 +35,47 @@ use windows_sys::Win32::System::SystemServices::FILE_PERSISTENT_ACLS;
 pub struct FileIdentity {
     volume: u64,
     id: [u8; 16],
+}
+
+impl FileIdentity {
+    /// The volume's serial number and the file id, as numbers. They are a hint
+    /// that a file is still the same one, for a cache that also checks what is
+    /// in it, and never a proof: see the type.
+    pub fn numbers(self) -> (u64, u128) {
+        (self.volume, u128::from_le_bytes(self.id))
+    }
+}
+
+/// When an open file was last written and last changed in any way, in units of
+/// 100 nanoseconds since the start of the year 1601 (UTC). A program can set
+/// both, but one that only sets the time of the last write changes the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileTimes {
+    pub written: i64,
+    pub changed: i64,
+}
+
+/// Microsoft: [FILE_BASIC_INFO](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_basic_info).
+pub fn file_times(handle: BorrowedHandle<'_>) -> io::Result<FileTimes> {
+    let mut info = FILE_BASIC_INFO::default();
+    // SAFETY: `BorrowedHandle` keeps the handle open for the call. `info` is a
+    // live, writable FILE_BASIC_INFO, the type FileBasicInfo fills, and the
+    // size passed is its own, so Windows cannot write past it.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle.as_raw_handle(),
+            FileBasicInfo,
+            (&raw mut info).cast(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(FileTimes {
+        written: info.LastWriteTime,
+        changed: info.ChangeTime,
+    })
 }
 
 /// The kind of object referred to by a handle, without opening its name again.
@@ -246,6 +288,23 @@ mod tests {
 
     fn identity(handle: &OwnedHandle) -> FileIdentity {
         file_identity(handle.as_handle()).unwrap()
+    }
+
+    /// Fails if a changed time of the last write leaves no other trace, or if
+    /// the two times are mixed up.
+    #[test]
+    fn setting_the_write_time_changes_the_change_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("name.txt");
+        fs::write(&path, "x").unwrap();
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        let before = file_times(file.as_handle()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        file.set_modified(std::time::UNIX_EPOCH).unwrap();
+        let after = file_times(file.as_handle()).unwrap();
+        // 1970 in units of 100 nanoseconds since 1601.
+        assert_eq!(after.written, 116_444_736_000_000_000);
+        assert!(after.changed > before.changed);
     }
 
     /// Fails if the identity depends on the spelling of the path or on which

@@ -626,7 +626,6 @@ pub fn write_cache_for_test(
 mod tests {
     use super::*;
     use mv_config::load::load_config_str;
-    use std::os::unix::fs::PermissionsExt;
     use std::process::{Command, Output};
     use tempfile::TempDir;
     use time::macros::datetime;
@@ -692,7 +691,7 @@ config_dir_var = "CODEX_HOME"
 config_dir = "<<PLACEHOLDER: x>>"
 
 [projects.alpha]
-path = "{project}"
+path = '{project}'
 {extra}
 "#,
             project = project.display(),
@@ -867,11 +866,7 @@ path = "{project}"
         assert_eq!(record.ahead, Some(0));
         assert!(record.error.is_none());
         assert_eq!(probe_count(), 1);
-        let mode = std::fs::metadata(cache_path(&state, "alpha"))
-            .unwrap()
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o600);
+        crate::testing::assert_mode(&cache_path(&state, "alpha"), 0o600);
     }
 
     #[test]
@@ -1047,7 +1042,7 @@ path = "{project}"
         assert_eq!(first.behind, Some(0));
         let missing = _root.path().join("missing.git");
         let extra = format!(
-            "[projects.alpha.github]\nremote = \"{}\"\n",
+            "[projects.alpha.github]\nremote = '{}'\n",
             missing.display()
         );
         let config = project_config(&project, &extra);

@@ -215,10 +215,8 @@ const LAUNCH_ID_LEN: usize = 32;
 /// Write a fresh random [`LAUNCH_ID_FILE`] into `task_dir`, which the caller
 /// has just created exclusively.
 pub fn write_launch_id(task_dir: &Path) -> std::io::Result<()> {
-    use std::io::Read;
-
     let mut bytes = [0u8; LAUNCH_ID_LEN / 2];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    mv_core::host::random_bytes(&mut bytes)?;
     let id: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
     mv_core::atomic::write_atomic(&task_dir.join(LAUNCH_ID_FILE), id.as_bytes())
 }
@@ -3802,7 +3800,7 @@ pub struct SweepLockGuard {
 
 impl Drop for SweepLockGuard {
     fn drop(&mut self) {
-        let _ = rustix::fs::flock(&self.file, rustix::fs::FlockOperation::Unlock);
+        let _ = mv_core::lock::unlock_file(&self.file);
     }
 }
 
@@ -3826,8 +3824,9 @@ pub fn try_acquire_sweep_lock(state_dir: &Path) -> std::io::Result<SweepLock> {
     let mut file = crate::activity::support::open_lock_file(&path)?;
     // Non-blocking: a second sweep must find out immediately that another
     // one is running, never queue up and wait its turn.
-    match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => {
+    // A refusal to lock at all is an error: there may be no other sweep.
+    match mv_core::lock::try_lock_file_strict(&file) {
+        Ok(true) => {
             use std::io::{Seek, SeekFrom, Write};
             let payload = format!(
                 "{{\"pid\": {}, \"since\": \"{}\"}}\n",
@@ -3843,7 +3842,7 @@ pub fn try_acquire_sweep_lock(state_dir: &Path) -> std::io::Result<SweepLock> {
             let _ = file.flush();
             Ok(SweepLock::Acquired(SweepLockGuard { file }))
         }
-        Err(e) if e == rustix::io::Errno::WOULDBLOCK || e == rustix::io::Errno::AGAIN => {
+        Ok(false) => {
             // Already held elsewhere. Read back the other holder's marker
             // on a best-effort basis (see `SweepLock::Held`'s own doc) —
             // this is purely informational, so a bad read never fails here.
@@ -3859,7 +3858,7 @@ pub fn try_acquire_sweep_lock(state_dir: &Path) -> std::io::Result<SweepLock> {
                 .unwrap_or((0, "unknown".to_string()));
             Ok(SweepLock::Held { pid, since })
         }
-        Err(e) => Err(e.into()),
+        Err(e) => Err(e),
     }
 }
 
@@ -5869,7 +5868,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn nested_result_symlinks_are_ignored_in_lane_and_main_checkout() {
         // Revert mutation: replace the nested symlink_metadata regular-file check with is_file.
@@ -5882,7 +5880,7 @@ mod tests {
             let canonical = parent.join(".multiverse/tasks/task/result.md");
             let nested = parent.join(".multiverse/tasks/task/.multiverse/tasks/task/result.md");
             std::fs::create_dir_all(nested.parent().unwrap()).unwrap();
-            std::os::unix::fs::symlink(&target, &nested).unwrap();
+            crate::testing::link(&target, &nested);
             assert!(!canonical.exists());
             assert!(!has_usable_result(parent, "task"));
             assert_eq!(awaiting_result_path(&root, "task", "owner"), None);
@@ -6186,16 +6184,13 @@ mod tests {
 
     #[test]
     fn a_written_launch_id_is_private_random_and_read_back_strictly() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = mv_core::test_support::private_tempdir();
         let path = dir.path().join(LAUNCH_ID_FILE);
         assert_eq!(read_launch_id(dir.path()), None);
         write_launch_id(dir.path()).unwrap();
         let first = read_launch_id(dir.path()).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), first);
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        crate::testing::assert_mode(&path, 0o600);
         write_launch_id(dir.path()).unwrap();
         assert_ne!(read_launch_id(dir.path()).unwrap(), first);
 
@@ -6208,7 +6203,7 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         let target = dir.path().join("elsewhere");
         std::fs::write(&target, LAUNCH_A).unwrap();
-        std::os::unix::fs::symlink(&target, &path).unwrap();
+        crate::testing::link(&target, &path);
         assert_eq!(read_launch_id(dir.path()), None);
     }
 
@@ -7128,7 +7123,6 @@ mod tests {
         assert!(!canonical.join("result.md").exists());
     }
 
-    #[cfg(unix)]
     fn assert_sweep_ignores_nested_status_symlink(root: &Path, target: &Path) {
         let task = "20250101-builder-aaaaaa";
         let now = now_utc();
@@ -7147,7 +7141,7 @@ mod tests {
         let nested = canonical.join(".multiverse/tasks").join(task);
         write(&nested.join("result.md"), "# Result\nCompleted.\n");
         write(target, "done\n");
-        std::os::unix::fs::symlink(target, nested.join("status")).unwrap();
+        crate::testing::link(target, &nested.join("status"));
         let status_path = canonical.join("status");
         assert!(!status_path.exists());
         assert_eq!(read_status(&status_path), None);
@@ -7169,7 +7163,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(target).unwrap(), "done\n");
     }
 
-    #[cfg(unix)]
     #[test]
     fn sweep_ignores_nested_status_symlink_to_another_tasks_done_status() {
         // Revert mutation: replace the nested symlink_metadata regular-file check with is_file.
@@ -7178,7 +7171,6 @@ mod tests {
         assert_sweep_ignores_nested_status_symlink(&root, &target);
     }
 
-    #[cfg(unix)]
     #[test]
     fn sweep_ignores_nested_status_symlink_outside_the_task_directory() {
         // Revert mutation: replace the nested symlink_metadata regular-file check with is_file.
@@ -7669,6 +7661,8 @@ mod tests {
     /// Card `20261225-b-e067c8`: a `git status` that never answers is cut
     /// off, and its `done` lane is left unrecorded. Revert: answer `None`
     /// for it and reconcile records a `done` nobody checked.
+    // Unix only: the stand-in for git is a shell script.
+    #[cfg(unix)]
     #[test]
     fn a_git_status_that_never_finishes_leaves_a_done_lane_unrecorded() {
         use std::os::unix::fs::PermissionsExt;
@@ -7703,6 +7697,7 @@ mod tests {
     /// Runs `pass` twice over a fresh `project`: with `lane`'s own `git
     /// status` failing, then with it hanging. `check` gets the project, what
     /// `pass` answered, and the words that name the reason.
+    #[cfg(unix)]
     fn while_a_lane_is_unreadable<T>(
         fake: &Path,
         lane: &str,
@@ -7728,6 +7723,8 @@ mod tests {
     /// hangs is left unrecorded with that reason, the rest of the pass still
     /// records a clean lane and one whose directory is gone, and a later pass
     /// records it. Revert: answer `None` for a failed `git status`.
+    // Unix only: the stand-in for git is a shell script.
+    #[cfg(unix)]
     #[test]
     fn a_done_lane_git_cannot_read_stays_unrecorded_until_it_can() {
         use crate::worktrees::test_support;
@@ -9188,7 +9185,7 @@ mod tests {
             let root = project("close-stranded-broken-git");
             let dot_git = root.join(".git");
             if broken_link {
-                std::os::unix::fs::symlink("missing", &dot_git).unwrap();
+                crate::testing::link(Path::new("missing"), &dot_git);
             } else {
                 write(&dot_git, "gitdir: missing\n");
             }
@@ -9313,6 +9310,8 @@ mod tests {
     /// The lanes after it still are, one of them with its directory gone, and
     /// a later pass decides it. Revert: drop the `lane_status_unknown` check
     /// from `close_stranded`.
+    // Unix only: the stand-in for git is a shell script.
+    #[cfg(unix)]
     #[test]
     fn close_stranded_leaves_an_empty_lane_git_cannot_read_unrecorded() {
         use crate::worktrees::test_support;
@@ -9373,6 +9372,7 @@ mod tests {
     /// A project-repository read can fail independently of a clean lane's
     /// status. The bad lane stays AWAITING, another lane closes in this same
     /// pass, and a later pass records the bad lane once Git answers again.
+    #[cfg(unix)]
     fn check_stranded_branch_read(
         fake: &Path,
         query: &str,
@@ -9441,6 +9441,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn empty_stranded_branch() -> TempDir {
         let root = temp_dir("stranded-branch-read");
         init_main_repo(&root);
@@ -9450,6 +9451,8 @@ mod tests {
     }
 
     /// Revert: collapse the branch ref error to false and this records Gone.
+    // Unix only: the stand-in for git is a shell script.
+    #[cfg(unix)]
     #[test]
     fn close_stranded_keeps_failed_or_hung_branch_ref_reads_unrecorded() {
         use crate::worktrees::test_support;
@@ -9470,6 +9473,8 @@ mod tests {
     }
 
     /// Revert: fall back to HEAD on a base-ref error and this records Empty.
+    // Unix only: the stand-in for git is a shell script.
+    #[cfg(unix)]
     #[test]
     fn close_stranded_keeps_failed_or_hung_base_ref_reads_unrecorded() {
         use crate::worktrees::test_support;
@@ -9490,6 +9495,8 @@ mod tests {
     }
 
     /// Revert: read a failed rev-list as zero and this records Empty.
+    // Unix only: the stand-in for git is a shell script.
+    #[cfg(unix)]
     #[test]
     fn close_stranded_keeps_failed_or_hung_rev_list_reads_unrecorded() {
         use crate::worktrees::test_support;
@@ -9511,6 +9518,8 @@ mod tests {
 
     /// Every remaining read behind disposition propagates failure rather than
     /// letting a later read invent a verdict.
+    // Unix only: the stand-in for git is a shell script.
+    #[cfg(unix)]
     #[test]
     fn close_stranded_keeps_other_failed_or_hung_history_reads_unrecorded() {
         use crate::worktrees::test_support;
@@ -9593,6 +9602,8 @@ mod tests {
 
     /// The trailer path's ancestry check must propagate failures too,
     /// even when the exact Task trailer otherwise names a landed lane.
+    // Unix only: the stand-in for git is a shell script.
+    #[cfg(unix)]
     #[test]
     fn close_stranded_keeps_failed_or_hung_trailer_ancestry_unrecorded() {
         use crate::worktrees::test_support;
@@ -10289,6 +10300,8 @@ mod tests {
 
     /// Card `20261225-b-fcf91a`: the caller's limit ends a `git` that never
     /// answers, and the lane it was asked about is an error, not an answer.
+    // Unix only: the stand-in for git is a shell script.
+    #[cfg(unix)]
     #[test]
     fn a_hung_git_fails_the_unrescued_output_check_naming_its_lane() {
         use crate::worktrees::test_support;
@@ -10323,6 +10336,8 @@ mod tests {
         );
     }
 
+    // Unix only: git has to list the link itself, and Windows has no plain one.
+    #[cfg(unix)]
     #[test]
     fn stop_artifact_gate_refuses_unsafe_source_and_rescued_paths() {
         let root = temp_dir("stop-artifact-links");
@@ -10393,7 +10408,7 @@ mod tests {
 
         let venv_bin = lane_a.join(".multiverse/venv/bin");
         std::fs::create_dir_all(&venv_bin).unwrap();
-        std::os::unix::fs::symlink("python3", venv_bin.join("python")).unwrap();
+        crate::testing::link(Path::new("python3"), &venv_bin.join("python"));
 
         let with_venv = lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT).unwrap();
         assert_eq!(
@@ -10410,6 +10425,8 @@ mod tests {
         assert_eq!(held, ["20260101-builder-aaaaaa"]);
     }
 
+    // Unix only: git has to list the link itself, and Windows has no plain one.
+    #[cfg(unix)]
     #[test]
     fn stop_artifact_gate_holds_a_non_regular_task_entry_per_lane() {
         let root = temp_dir("stop-artifact-output-link");
@@ -10425,6 +10442,8 @@ mod tests {
         assert_eq!(held, ["20260101-builder-aaaaaa"]);
     }
 
+    // Unix only: git has to list the link itself, and Windows has no plain one.
+    #[cfg(unix)]
     #[test]
     fn stop_artifact_gate_holds_a_symlink_destination_per_lane() {
         let root = temp_dir("stop-artifact-dest-link");
@@ -10443,8 +10462,6 @@ mod tests {
 
     #[test]
     fn stop_artifact_gate_holds_an_unreadable_source_per_lane() {
-        use std::os::unix::fs::PermissionsExt;
-
         let root = temp_dir("stop-artifact-unreadable-source");
         let lane_a = artifact_lane_fixture(&root);
         let lane_b = add_artifact_lane(&root, "20260101-builder-cccccc");
@@ -10454,17 +10471,14 @@ mod tests {
         write(&root.join(relative), "output\n");
         write(&lane_b.join(".multiverse/.gitignore"), "*\n");
 
-        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o000)).unwrap();
-        if std::fs::File::open(&source).is_ok() {
-            let _ = std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600));
+        let Some(_unreadable) = crate::testing::Unreadable::new(&source) else {
             eprintln!("skipping: running as root, mode 000 does not stop the read");
             return;
-        }
+        };
 
         let held = lanes_holding_unrescued_output(&root, proc::LONG_GIT_TIMEOUT)
             .expect("an unreadable source artifact must not fail the project-wide scan");
         assert_eq!(held, ["20260101-builder-aaaaaa"]);
-        let _ = std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600));
     }
 
     #[test]
@@ -10487,6 +10501,8 @@ mod tests {
 
     /// Rescue copies a regular file with a cache's name and refuses a
     /// symlink with one, so the gate must hold the lane for both.
+    // Unix only: git has to list the link itself, and Windows has no plain one.
+    #[cfg(unix)]
     #[test]
     fn stop_artifact_gate_holds_a_file_or_symlink_with_a_cache_name() {
         let temp = mv_core::test_support::private_tempdir();
@@ -11843,7 +11859,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn sweep_lock_path_occupied_by_a_directory_is_an_io_error_and_left_untouched() {
         let state = temp_dir("sweep-lock-dir");
@@ -11852,11 +11867,14 @@ mod tests {
         std::fs::write(path.join("inside"), "keep me").unwrap();
 
         match try_acquire_sweep_lock(&state) {
+            #[cfg(unix)]
             Err(err) => assert_eq!(
                 err.raw_os_error(),
                 Some(rustix::io::Errno::ISDIR.raw_os_error()),
                 "{err}"
             ),
+            #[cfg(windows)]
+            Err(_) => {}
             Ok(SweepLock::Acquired(_)) => panic!("took a directory as the sweep lock"),
             Ok(SweepLock::Held { .. }) => panic!("reported a directory as a held sweep lock"),
         }
@@ -11907,22 +11925,44 @@ mod tests {
         assert_eq!(std::fs::read(&target).unwrap(), b"keep me\n");
     }
 
-    #[cfg(unix)]
+    /// Fails on Windows if a second sweep can get past the first one's lock on
+    /// a file, or if a junction under the lock's name is followed.
+    #[cfg(windows)]
+    #[test]
+    fn sweep_lock_refuses_a_junction_under_its_name() {
+        let state = temp_dir("sweep-lock-junction");
+        let target = state.join("victim");
+        std::fs::create_dir(&target).unwrap();
+        let path = state.join("sweep.lock");
+        crate::testing::link(&target, &path);
+        assert!(try_acquire_sweep_lock(&state).is_err());
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+        crate::testing::unlink(&path);
+
+        let first = sweep_acquired(try_acquire_sweep_lock(&state).unwrap());
+        assert_eq!(
+            sweep_held(try_acquire_sweep_lock(&state).unwrap()).0,
+            u64::from(std::process::id())
+        );
+        drop(first);
+        drop(sweep_acquired(try_acquire_sweep_lock(&state).unwrap()));
+    }
+
     #[test]
     fn sweep_lock_acquire_writes_its_marker_to_a_0600_file_and_releases_on_drop() {
-        use std::os::unix::fs::PermissionsExt;
-
         let state = temp_dir("sweep-lock-mode");
         let path = state.join("sweep.lock");
         // A stale, longer marker at a loose mode: acquiring must replace
         // it whole and tighten the file to 0600 through the descriptor.
         std::fs::write(&path, "x".repeat(256)).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o644))
+            .unwrap();
 
         let guard = sweep_acquired(try_acquire_sweep_lock(&state).unwrap());
         let meta = std::fs::symlink_metadata(&path).unwrap();
         assert!(meta.file_type().is_file());
-        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        crate::testing::assert_mode(&path, 0o600);
         let marker: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(marker["pid"].as_u64(), Some(u64::from(std::process::id())));
@@ -12130,6 +12170,8 @@ mod tests {
 
     /// A failed landing-SHA read must not silently fall back to a different
     /// ref or to HEAD. Backlog closure keeps the task linked and can retry.
+    // Unix only: the stand-in for git is a shell script.
+    #[cfg(unix)]
     #[test]
     fn merged_evidence_never_falls_back_after_a_failed_or_hung_read() {
         use crate::worktrees::test_support;

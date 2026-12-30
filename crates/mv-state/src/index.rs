@@ -8,13 +8,13 @@
 use std::borrow::Cow;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 #[cfg(test)]
 use std::cell::{Cell, RefCell};
 
 use mv_core::atomic::write_atomic;
+use mv_core::secure_open::{file_stamp, FileStamp};
 use serde::{Deserialize, Serialize};
 
 use crate::log::{DamagedRecord, LogRecord, VERSIONED_EVENTS};
@@ -146,6 +146,9 @@ impl IndexedRecord {
 /// Identity of an opened routing log, taken with `fstat` on the file
 /// descriptor before the bytes are read. A later poll can reuse a cached
 /// fold only when this key still matches.
+///
+/// On Windows the numbers are those of [`FileStamp`]: the volume's serial
+/// number, the file id, and the times that NTFS keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FileKey {
     /// Device id of the file, from `fstat` on the opened descriptor.
@@ -160,14 +163,14 @@ pub struct FileKey {
     pub ctime_ns: i128,
 }
 
-impl FileKey {
-    fn from_metadata(meta: &fs::Metadata) -> Self {
+impl From<FileStamp> for FileKey {
+    fn from(stamp: FileStamp) -> Self {
         Self {
-            dev: meta.dev(),
-            ino: meta.ino(),
-            len: meta.len(),
-            mtime_ns: i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()),
-            ctime_ns: i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
+            dev: stamp.dev,
+            ino: stamp.ino,
+            len: stamp.len,
+            mtime_ns: stamp.mtime_ns,
+            ctime_ns: stamp.ctime_ns,
         }
     }
 }
@@ -243,7 +246,7 @@ impl LogSnapshot {
     /// (and vetted): `fstat` it, then read it. `path` only names the file
     /// for a test hook; it is never opened again.
     pub fn read_open(file: &mut File, path: &Path) -> io::Result<Self> {
-        let key = FileKey::from_metadata(&file.metadata()?);
+        let key = FileKey::from(file_stamp(file)?);
         #[cfg(test)]
         if let Some(hook) = BETWEEN_STAT_AND_READ.with(|slot| slot.borrow_mut().take()) {
             hook(path);
@@ -313,15 +316,15 @@ impl Snapshot {
         #[cfg(test)]
         FULL_LOG_READS.with(|count| count.set(count.get() + 1));
         let mut file = File::open(path)?;
-        let meta = file.metadata()?;
+        let meta = file_stamp(&file)?;
         // One allocation of the size just `fstat`ed and one copy out of the
         // page cache. A log that grew since the stat still reads to EOF.
-        let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+        let mut bytes = Vec::with_capacity(usize::try_from(meta.len).unwrap_or(0));
         file.read_to_end(&mut bytes)?;
         Ok(Self {
             bytes,
-            dev: meta.dev(),
-            ino: meta.ino(),
+            dev: meta.dev,
+            ino: meta.ino,
         })
     }
 
@@ -358,9 +361,9 @@ struct BoundedView {
 
 impl BoundedView {
     /// Read the view for an old `boundary` from `file`, already opened and
-    /// `fstat`ed as `meta`. A file that has shrunk below `boundary` yields a
+    /// asked for its stamp `meta`. A file that has shrunk below `boundary` yields a
     /// short window rather than an error; `extends` rejects it.
-    fn read(file: &mut File, meta: &fs::Metadata, boundary: usize) -> io::Result<Self> {
+    fn read(file: &mut File, meta: &FileStamp, boundary: usize) -> io::Result<Self> {
         let start = boundary.saturating_sub(4096);
         let head = if start == 0 {
             Vec::new()
@@ -369,8 +372,8 @@ impl BoundedView {
         };
         let window = read_from(file, start as u64, None)?;
         Ok(Self {
-            dev: meta.dev(),
-            ino: meta.ino(),
+            dev: meta.dev,
+            ino: meta.ino,
             head,
             start,
             window,
@@ -568,8 +571,8 @@ pub fn high_water_seq(log_path: &Path) -> io::Result<Option<u64>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    let meta = file.metadata()?;
-    if meta.len() as usize != boundary {
+    let meta = file_stamp(&file)?;
+    if meta.len as usize != boundary {
         return Ok(None);
     }
     // Same head+tail sample `Snapshot::fingerprint` hashes, read directly
@@ -583,8 +586,8 @@ pub fn high_water_seq(log_path: &Path) -> io::Result<Option<u64>> {
     file.read_exact(&mut tail)?;
     sampled.extend_from_slice(&tail);
     let candidate = Fingerprint {
-        dev: meta.dev(),
-        ino: meta.ino(),
+        dev: meta.dev,
+        ino: meta.ino,
         hash: metadata_hash(&sampled),
         boundary: fingerprint.boundary,
         high_water_seq: fingerprint.high_water_seq,
@@ -649,7 +652,7 @@ pub(crate) fn invalidate_if_past_eof(log_path: &Path) -> io::Result<()> {
 /// `BoundedView`). Only the rebuild fallback reads every byte.
 pub fn append(log_path: &Path, append_offset: u64) -> io::Result<()> {
     let mut file = File::open(log_path)?;
-    let meta = file.metadata()?;
+    let meta = file_stamp(&file)?;
     #[cfg(test)]
     if let Some(hook) = BETWEEN_STAT_AND_READ.with(|slot| slot.borrow_mut().take()) {
         hook(log_path);

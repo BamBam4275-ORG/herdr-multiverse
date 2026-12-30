@@ -324,7 +324,7 @@ jobs:
         run: rm -f -- multiverse-*.tar.gz multiverse-*.tar.gz.sha256
 
   windows-core-check:
-    name: mv-core, mv-config and mv-herdr Windows GNU compile
+    name: mv-core, mv-config, mv-herdr and mv-state Windows GNU compile
     timeout-minutes: 10
     if: github.repository == 'BamBam4275-ORG/herdr-multiverse'
     runs-on: ubuntu-latest
@@ -338,13 +338,13 @@ jobs:
           targets: x86_64-pc-windows-gnu
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo check -p mv-core -p mv-win -p mv-config -p mv-herdr --locked --target x86_64-pc-windows-gnu --all-targets
+      - run: cargo check -p mv-core -p mv-win -p mv-config -p mv-herdr -p mv-state --locked --target x86_64-pc-windows-gnu --all-targets
       # mv-win is empty on Linux, so the clippy job never sees its unsafe code.
-      - run: cargo clippy -p mv-win -p mv-config -p mv-herdr --locked --target x86_64-pc-windows-gnu --all-targets -- -D warnings
+      - run: cargo clippy -p mv-win -p mv-config -p mv-herdr -p mv-state --locked --target x86_64-pc-windows-gnu --all-targets -- -D warnings
 
   windows-core:
-    name: mv-core, mv-config and mv-herdr Windows MSVC tests
-    timeout-minutes: 10
+    name: mv-core, mv-config, mv-herdr and mv-state Windows MSVC tests
+    timeout-minutes: 20
     if: github.repository == 'BamBam4275-ORG/herdr-multiverse'
     runs-on: windows-2025
     defaults:
@@ -366,7 +366,7 @@ jobs:
           toolchain: "1.99.1"
           targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo test -p mv-core -p mv-win -p mv-config -p mv-herdr --locked --target x86_64-pc-windows-msvc --all-features --no-fail-fast
+      - run: cargo test -p mv-core -p mv-win -p mv-config -p mv-herdr -p mv-state --locked --target x86_64-pc-windows-msvc --all-features --no-fail-fast
 
   # GitHub cancels a hosted job left about 15 minutes without a runner
   # (seen on macos-latest). This hook runs after every run (about 10 s);

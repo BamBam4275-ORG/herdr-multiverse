@@ -11,6 +11,8 @@
 #[cfg(windows)]
 mod file;
 #[cfg(windows)]
+mod host;
+#[cfg(windows)]
 mod job;
 #[cfg(any(windows, test))]
 mod list;
@@ -31,9 +33,11 @@ mod time;
 
 #[cfg(windows)]
 pub use file::{
-    disk_kind, file_identity, link_count, open_for_access_query, open_for_query, reparse_tag,
-    volume_facts, DiskKind, FileIdentity, VolumeFacts,
+    disk_kind, file_identity, file_times, link_count, open_for_access_query, open_for_query,
+    reparse_tag, volume_facts, DiskKind, FileIdentity, FileTimes, VolumeFacts,
 };
+#[cfg(windows)]
+pub use host::{fill_random, free_space};
 #[cfg(windows)]
 pub use job::{take_given, Job, Process};
 #[cfg(windows)]
