@@ -557,6 +557,12 @@ fn command_line(command: &Command) -> io::Result<Vec<u16>> {
         append_argument(&mut line, argument)?;
     }
     line.push(0);
+    // CreateProcessW counts UTF-16 code units, including the terminating NUL.
+    // Check the encoded line, including quotes and doubled backslashes, before
+    // creating any process. Microsoft: CreateProcessW, lpCommandLine.
+    if line.len() > 32_767 {
+        return Err(invalid("Windows command line exceeds the 32,767 UTF-16 code unit limit (including the terminating NUL)"));
+    }
     Ok(line)
 }
 
@@ -629,6 +635,19 @@ impl PartialEq for EnvName {
 
 impl Eq for EnvName {}
 
+/// Compare environment names with Windows' case-insensitive ordinal table.
+/// Values and command-line arguments must not use this comparison.
+pub fn environment_name_eq(left: &str, right: &str) -> bool {
+    EnvName(left.encode_utf16().collect()) == EnvName(right.encode_utf16().collect())
+}
+
+/// Compare a name's prefix with the same Windows table used for whole names.
+pub fn environment_name_has_prefix(name: &str, prefix: &str) -> bool {
+    let prefix = EnvName(prefix.encode_utf16().collect());
+    let name = EnvName(name.encode_utf16().take(prefix.0.len()).collect());
+    name == prefix
+}
+
 /// This process's environment with `command`'s changes, as `NAME=value`
 /// entries in the order Windows wants, each ended by a NUL and the whole by
 /// one more. `None` if there are no changes, which lets the child inherit.
@@ -665,12 +684,30 @@ fn environment_block(command: &Command) -> io::Result<Option<Vec<u16>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::job::take_given;
     use std::fs::File;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::os::windows::io::RawHandle;
     use std::sync::{mpsc, Barrier};
     use std::thread;
+
+    /// Counts the NUL too: one more plain unit must fail before CreateProcessW.
+    #[test]
+    fn the_command_line_limit_counts_quotes_and_the_terminating_nul() {
+        let mut command = Command::new("test.exe");
+        command.arg("a".repeat(32_767 - 12));
+        assert_eq!(command_line(&command).unwrap().len(), 32_767);
+        let mut command = Command::new("test.exe");
+        command.arg("a".repeat(32_767 - 11));
+        let error = command_line(&command).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("32,767"));
+        // This raw argument is under the limit; escaping its quotes is not.
+        let mut command = Command::new("test.exe");
+        command.arg("\"".repeat(17_000));
+        assert!(command_line(&command).is_err());
+    }
 
     /// What the test binary does when it is started as a child.
     const MODE: &str = "MV_WIN_TEST_CHILD";

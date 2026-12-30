@@ -82,6 +82,9 @@ remaining module-list-only stub.
 | `mv-board` | `accounts`, `card`, `columns`, `layout`, `render`, `status_cards`, `watch` | Implemented |
 | `mv-cli` | `args`, `commands`, `exit`, `main` | Parsing, authorization, and exit mapping implemented. Every command handler calls real library code, each with its own documented scope cuts short of full Python parity (see the table below and each handler's own module doc) |
 
+The Herdr client's Windows contracts and tests are documented in
+[Herdr client on Windows](windows-herdr.md).
+
 Mail `events` and dispatch-queue `telemetry.jsonl` use the routing log's
 shared append recovery. Mail holds `events.lock` and syncs all file metadata;
 telemetry holds `queue.lock` and uses `sync_data`. A failed write or sync

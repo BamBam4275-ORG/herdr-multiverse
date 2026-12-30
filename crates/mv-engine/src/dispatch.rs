@@ -47,7 +47,7 @@ pub fn pane_busy_with_background_work(kind: &str, text: &str) -> bool {
 /// Reclaim only recorded occupants of an adopted lane, through the same
 /// candidate discovery used by `tasks --reclaimable --yes`. A terminal
 /// status file is required even when the routing log already has an outcome.
-/// `before_close` applies the caller's background-shell guard. Call outside
+/// `before_close` applies the caller's background-work and input-line guards. Call outside
 /// the project lock: every live check and close can make a Herdr round trip.
 ///
 /// An occupant whose brief was held back for text in its input line
@@ -142,15 +142,6 @@ pub fn reclaim_into_lane<A: mv_state::tasks::AgentPanes>(
             })
         };
         let candidate = candidate.ok_or_else(|| refused(format!("{}'s pane could not be safely reclaimed (lane or pane identity check failed); left open", task.task_id)))?;
-        if !before_close(&candidate, agents) {
-            let why = if task.failed_to_start() {
-                "may still have text in its input line or running background work; submit or \
-                 clear the text there, or dispatch without --into. The pane was left open"
-            } else {
-                "may still have a running background shell; left open"
-            };
-            return Err(refused(format!("{}'s pane {why}", task.task_id)));
-        }
         // Reconfirm readiness and identity after the slower lane/shell
         // checks, immediately before closing this one candidate's pane.
         let fresh = agents.list_checked();
@@ -163,7 +154,23 @@ pub fn reclaim_into_lane<A: mv_state::tasks::AgentPanes>(
                         .status
                         .is_some_and(mv_herdr::envelope::AgentState::is_ready_for_input)
             });
-        if !finished() || !safe || !agents.close(&candidate.pane) {
+        if !finished() || !safe {
+            return Err(refused(format!(
+                "{}'s pane could not be confirmed idle and closed; dispatch refused",
+                task.task_id
+            )));
+        }
+        if !before_close(&candidate, agents) {
+            let why = if task.failed_to_start() {
+                "may still have text in its input line or running background work; submit or \
+                 clear the text there, or dispatch without --into. The pane was left open"
+            } else {
+                "may still have a running background shell or task, or text in its input line; \
+                 submit or clear the text there, or dispatch without --into. The pane was left open"
+            };
+            return Err(refused(format!("{}'s pane {why}", task.task_id)));
+        }
+        if !agents.close(&candidate.pane) {
             return Err(refused(format!(
                 "{}'s pane could not be confirmed idle and closed; dispatch refused",
                 task.task_id

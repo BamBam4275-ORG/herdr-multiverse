@@ -27,6 +27,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+#[path = "fake-herdr/runner.rs"]
+mod runner;
+
 type FakeResult<T> = Result<T, String>;
 
 /// A settled agent redraws its empty input box below the turn output.
@@ -1447,6 +1450,9 @@ fn run_logged(
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args().skip(1).collect();
+    if let Some(reply) = runner::reply(&args) {
+        return reply;
+    }
     let path = env::var_os("MV_FAKE_HERDR_STATE").map(PathBuf::from);
     let calls_path = env::var_os("MV_FAKE_HERDR_CALLS").map(PathBuf::from);
     match run_logged(&args, path.as_deref(), calls_path.as_deref()) {
