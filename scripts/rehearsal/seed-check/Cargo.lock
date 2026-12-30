@@ -222,6 +222,7 @@ name = "mv-core"
 version = "0.1.86"
 dependencies = [
  "crc32fast",
+ "mv-win",
  "regex",
  "rustix",
  "tempfile",
@@ -275,6 +276,13 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "toml",
+]
+
+[[package]]
+name = "mv-win"
+version = "0.1.86"
+dependencies = [
+ "windows-sys",
 ]
 
 [[package]]

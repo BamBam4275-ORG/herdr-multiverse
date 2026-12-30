@@ -50,12 +50,12 @@ Arrows are the one-way crate DAG. Crates also depend on lower layers
 directly: `mv-engine` on `mv-config` and `mv-herdr`; `mv-board` on
 `mv-state` and `mv-core`; `mv-cli` on `mv-board`, `mv-engine`, `mv-config`,
 and `mv-core`. There is no `tokio` dependency.
-The dotted arrow is planned: `mv-win` sits below `mv-core`, but no crate
-depends on it yet. When `mv-core` does, it will be under `cfg(windows)` only.
+The dotted arrow exists only on Windows: `mv-core` depends on `mv-win` under
+`cfg(windows)`. No other crate does.
 
 | Crate | Owns | Does not own |
 |---|---|---|
-| `mv-win` | Safe wrappers for Windows calls, and all `unsafe` code in the workspace | Policy: it reports facts, and callers decide what to refuse |
+| `mv-win` | Safe wrappers for Windows calls, and all `unsafe` code in the workspace | Policy: it reports facts, and callers decide what to refuse. Only creating something private refuses by itself, where the volume could not keep it private |
 | `mv-core` | Exit codes, typed-error leaves, task identifiers, file locking, atomic write-then-rename, timestamp formatting, redaction, CRC32 checksums | Herdr client code, TOML schema, CLI parsing |
 | `mv-config` | Loading and validating `config.toml`/`roster.toml`, placeholder handling, config append semantics, one-shot role-key migrations | Dispatch policy |
 | `mv-herdr` | Argv construction for every Herdr subcommand, JSON envelope parsing, subprocess execution, the `HERDR_BIN_PATH` override, a `fake-herdr` binary for tests | Fleet locking, task records |
@@ -73,7 +73,7 @@ remaining module-list-only stub.
 
 | Crate | Modules (`src/*.rs`) | Notes |
 |---|---|---|
-| `mv-win` | `file` | Windows only; the crate is empty elsewhere. Opens a file or folder for questions only, without following a final reparse point, and reports its identity, link count, reparse tag, and whether its volume enforces access lists |
+| `mv-win` | `file`, `private` | Windows only; the crate is empty elsewhere. `file` opens a file or folder for questions only, without following a final reparse point, and reports its identity, link count, reparse tag, and whether its volume enforces access lists. `private` creates private files and folders and reports the owner of an open one and whether it is private (see [Private files on Windows](#private-files-on-windows)) |
 | `mv-core` | `atomic`, `crc32`, `error`, `exit`, `id`, `lock`, `proc`, `redact`, `secure_open`, `time` | Implemented |
 | `mv-config` | `edit`, `error`, `load`, `migrate`, `placeholder`, `roles`, `roster` | Implemented (including single-seat placement keys on `[projects.<name>]` and `[seats.<seat>]`, `[heavy]`, `[accounts.<name>.usage]` validation for `kind = "file" \| "command" \| "http-json"`, `auth_env`/`auth_file`, and RFC 6901 `map` pointers) |
 | `mv-herdr` | `argv`, `envelope`, `error`, `run`, `shapes`, plus `bin/fake-herdr.rs` | Implemented |
@@ -737,4 +737,15 @@ Remaining gaps: the operator must run `heavy suite-service install --yes` outsid
 
 The workspace forbids `unsafe`, and `forbid` cannot be overridden inside a crate, so `mv-win` has its own `[lints]` table. It allows `unsafe_code`, keeps every other workspace lint, and denies `unsafe_op_in_unsafe_fn` and `clippy::undocumented_unsafe_blocks`. Every public function is safe, and every `unsafe` block has a `SAFETY` comment naming what guarantees it. `scripts/ci/test_platform_gated_tests.py` checks that no other crate opts out and that the tables stay in step. The Linux clippy job sees an empty crate, so the Windows compile job runs clippy on `mv-win` for its Windows target.
 
-`mv-core` selects Unix and Windows implementations behind its `atomic`, `secure_open`, `proc`, and `test_support` modules; lock queueing, reentry, and hold timing stay shared while filesystem and lock operations are selected by platform. The Windows implementations are placeholders for a staged port: unported operations return an explicit “not supported on Windows yet” error before opening files, creating directories, publishing data, deleting entries, invoking callbacks, or starting or signalling processes. Operations that are infallible on Unix (`current_uid`, unreaped-group signals, and private temporary fixtures) are fallible on Windows, and `GroupChild::spawn_with` there requires an error type convertible from `io::Error`; pure command builders and value helpers remain available. Unix callers retain their interfaces and security behaviour. These compile and refusal checks do not establish Windows application support.
+`mv-core` selects Unix and Windows implementations behind its `atomic`, `secure_open`, `proc`, and `test_support` modules; lock queueing, reentry, and hold timing stay shared while filesystem and lock operations are selected by platform. The Windows implementations are a staged port. `atomic::create_owner_read_write_only` works; every other operation is a placeholder. Unported operations return an explicit “not supported on Windows yet” error before opening files, creating directories, publishing data, deleting entries, invoking callbacks, or starting or signalling processes. Operations that are infallible on Unix (`current_uid`, unreaped-group signals, and private temporary fixtures) are fallible on Windows, and `GroupChild::spawn_with` there requires an error type convertible from `io::Error`; pure command builders and value helpers remain available. Unix callers retain their interfaces and security behaviour. These checks do not establish Windows application support.
+
+#### Private files on Windows
+
+On Unix, a private file has mode `0600` and is owned by you; a private folder has mode `0700`. Windows has no mode bits, so there the promise is a **protected access list that names only the current user, SYSTEM and Administrators**, on an object owned by the current user. Protected means that nothing is inherited from the folder above.
+
+- **Set at creation.** `mv_win::create_private_file` and `mv_win::create_private_dir` pass the list and the owner to the call that creates the object, and never change them afterwards. They then read both back, and return an error if Windows did not keep them. The owner is named so that elevated and normal runs of one user agree.
+- **What is weaker than on Unix.** SYSTEM and Administrators can read the file. So can a process with the backup privilege.
+- **Private folders hand down the same three grants.** Windows does not check the folders above when it opens a file, so a private folder does not shield a loose file in it. What another program creates inside with defaults therefore inherits the three grants. Such an inherited list is not protected, so it does not count as private.
+- **Reading back.** `mv_win::access_facts` reports the owner, and whether the object is private. A missing list means everyone, and an entry of an unknown type means not private. An object owned by Administrators or SYSTEM is not reported as yours, as a file owned by root is not on Unix.
+- **FAT and exFAT are refused.** They do not enforce access lists, so nothing on them can be private. The error names the filesystem.
+- **`NamedTempFile` must not hold private data on Windows.** It ignores access lists, so its files inherit what the folder grants.

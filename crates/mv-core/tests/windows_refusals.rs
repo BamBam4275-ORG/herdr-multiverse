@@ -1,4 +1,6 @@
 //! Windows placeholders must refuse before touching caller-owned data.
+//!
+//! `atomic::create_owner_read_write_only` works and is tested beside its code.
 #![cfg(windows)]
 
 use std::cell::Cell;
@@ -60,7 +62,7 @@ fn lock_result<T>(result: Result<T, lock::LockError>) -> io::Result<T> {
 }
 
 #[test]
-fn every_filesystem_entry_point_refuses_without_changes_or_callbacks() {
+fn every_unported_filesystem_entry_point_refuses_without_changes_or_callbacks() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     fs::write(root.join("existing"), b"keep these bytes").unwrap();
@@ -84,11 +86,6 @@ fn every_filesystem_entry_point_refuses_without_changes_or_callbacks() {
             }),
         );
         assert!(!called.get());
-        refused(
-            root,
-            &before,
-            atomic::create_owner_read_write_only(&path, b"replace"),
-        );
         refused(root, &before, atomic::open_owned_regular(&path));
         refused(root, &before, lock::open_lock_file(&path));
         refused(
