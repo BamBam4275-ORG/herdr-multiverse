@@ -38,6 +38,8 @@ all (test, windows)	crates/mv-core/src/lock/windows_tests.rs	replacement_is_a_ne
 all (test, windows)	crates/mv-core/src/lock/windows_tests.rs	sidecar_preserves_existing_parent_access_and_creates_private_missing_parents
 all (test, windows)	crates/mv-core/src/lock/windows_tests.rs	stopped_waiter_is_passed_but_keeps_its_ticket
 all (test, windows)	crates/mv-core/src/lock/windows_tests.rs	timing_and_empty_guard_access_do_not_touch_the_filesystem
+any (windows, test) && test	crates/mv-win/src/open.rs	tests::accepts_plain_components
+any (windows, test) && test	crates/mv-win/src/open.rs	tests::rejects_paths_devices_streams_and_ambiguous_names
 feature = "test-support" && unix && test	crates/mv-core/src/test_support/unix.rs	tests::private_dir_all_protects_new_components_under_umask
 feature = "test-support" && unix && test	crates/mv-core/src/test_support/unix.rs	tests::private_dir_all_repairs_existing_leaf_under_umask
 feature = "test-support" && unix && test	crates/mv-core/src/test_support/unix.rs	tests::private_tempdirs_are_private_and_canonical_under_umask
@@ -214,8 +216,18 @@ windows	crates/mv-core/tests/windows_locks.rs	shared_process_holder_allows_share
 windows	crates/mv-core/tests/windows_locks.rs	two_processes_increment_without_lost_updates
 windows	crates/mv-core/tests/windows_refusals.rs	every_unported_filesystem_entry_point_refuses_without_changes_or_callbacks
 windows	crates/mv-core/tests/windows_refusals.rs	process_entry_points_refuse_before_spawning_or_invoking_callbacks
+windows	crates/mv-core/tests/windows_secure_open.rs	owned_reader_checks_the_stored_acl_and_allows_public_reading
+windows	crates/mv-core/tests/windows_secure_open.rs	preserves_missing_and_wrong_kind_errors
+windows	crates/mv-core/tests/windows_secure_open.rs	reads_plain_files_with_drive_and_verbatim_roots
+windows	crates/mv-core/tests/windows_secure_open.rs	refuses_a_second_hard_link
+windows	crates/mv-core/tests/windows_secure_open.rs	refuses_ambiguous_names_in_the_root_and_relative_path
+windows	crates/mv-core/tests/windows_secure_open.rs	refuses_file_directory_and_dangling_symlinks
+windows	crates/mv-core/tests/windows_secure_open.rs	refuses_junctions_above_root_at_root_and_at_every_relative_depth
+windows	crates/mv-core/tests/windows_secure_open.rs	refuses_network_device_and_drive_relative_paths
+windows	crates/mv-core/tests/windows_secure_open.rs	replacement_while_open_keeps_the_old_reader
 windows && test	crates/mv-core/src/atomic/windows.rs	tests::create_owner_read_write_only_is_private_in_a_folder_open_to_everyone
 windows && test	crates/mv-core/src/atomic/windows.rs	tests::create_owner_read_write_only_refuses_an_existing_file_and_a_missing_folder
+windows && test	crates/mv-core/src/atomic/windows.rs	tests::owned_target_policy_requires_a_trusted_owner_and_writers
 windows && test	crates/mv-core/src/proc/windows.rs	tests::a_big_input_and_two_big_outputs_do_not_block
 windows && test	crates/mv-core/src/proc/windows.rs	tests::a_grandchild_dies_when_the_deadline_passes
 windows && test	crates/mv-core/src/proc/windows.rs	tests::a_leftover_grandchild_that_holds_the_pipes_dies_at_the_deadline
@@ -253,6 +265,8 @@ windows && test	crates/mv-win/src/private.rs	tests::a_volume_that_does_not_enfor
 windows && test	crates/mv-win/src/private.rs	tests::an_existing_name_is_refused_and_left_unchanged
 windows && test	crates/mv-win/src/private.rs	tests::an_unknown_or_cut_off_entry_is_not_private
 windows && test	crates/mv-win/src/private.rs	tests::other_owners_are_not_the_current_user
+windows && test	crates/mv-win/src/private.rs	tests::owned_reads_allow_public_reading_but_only_trusted_writing
+windows && test	crates/mv-win/src/private.rs	tests::owned_reads_refuse_unknown_and_malformed_lists
 windows && test	crates/mv-win/src/private.rs	tests::the_current_user_is_the_one_whoami_reports
 windows && test	crates/mv-win/src/private.rs	tests::the_list_decides_whether_an_object_is_private
 windows && test	crates/mv-win/src/private.rs	tests::the_owner_is_named_and_is_the_current_user

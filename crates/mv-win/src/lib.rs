@@ -12,6 +12,8 @@
 mod file;
 #[cfg(windows)]
 mod lock;
+#[cfg(any(windows, test))]
+mod open;
 #[cfg(windows)]
 mod private;
 #[cfg(windows)]
@@ -19,11 +21,16 @@ mod process;
 
 #[cfg(windows)]
 pub use file::{
-    file_identity, link_count, open_for_access_query, open_for_query, reparse_tag, volume_facts,
-    FileIdentity, VolumeFacts,
+    disk_kind, file_identity, link_count, open_for_access_query, open_for_query, reparse_tag,
+    volume_facts, DiskKind, FileIdentity, VolumeFacts,
 };
 #[cfg(windows)]
-pub use private::{access_facts, create_private_dir, create_private_file, AccessFacts, Owner};
+pub use open::Directory;
+#[cfg(windows)]
+pub use private::{
+    access_facts, create_private_dir, create_private_file, write_access_facts, AccessFacts, Owner,
+    WriteAccessFacts,
+};
 #[cfg(windows)]
 pub use process::JobChild;
 

@@ -9,7 +9,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use mv_core::{atomic, proc, secure_open};
+use mv_core::{atomic, proc};
 
 type Entry = (PathBuf, bool, bool, u64, SystemTime, Vec<u8>);
 
@@ -78,7 +78,6 @@ fn every_unported_filesystem_entry_point_refuses_without_changes_or_callbacks() 
             }),
         );
         assert!(!called.get());
-        refused(root, &before, atomic::open_owned_regular(&path));
     }
     for path in [root.join("tree"), root.join("missing/parent")] {
         refused(
@@ -89,16 +88,6 @@ fn every_unported_filesystem_entry_point_refuses_without_changes_or_callbacks() 
         refused(root, &before, atomic::remove_dir_tree_nofollow(&path, root));
         refused(root, &before, atomic::fsync_dir(&path));
     }
-    refused(
-        root,
-        &before,
-        secure_open::open_regular(root, Path::new("existing"), "test"),
-    );
-    refused(
-        root,
-        &before,
-        secure_open::open_regular(root, Path::new("missing/file"), "test"),
-    );
     #[cfg(feature = "test-support")]
     {
         refused(root, &before, mv_core::test_support::private_tempdir());

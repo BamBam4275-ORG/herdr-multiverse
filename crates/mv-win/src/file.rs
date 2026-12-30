@@ -15,10 +15,10 @@ use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::MAX_PATH;
 use windows_sys::Win32::Storage::FileSystem::{
     FileAttributeTagInfo, FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
-    GetVolumeInformationByHandleW, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    READ_CONTROL,
+    GetFileType, GetVolumeInformationByHandleW, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DEVICE,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, READ_CONTROL,
 };
 use windows_sys::Win32::System::SystemServices::FILE_PERSISTENT_ACLS;
 
@@ -32,6 +32,36 @@ use windows_sys::Win32::System::SystemServices::FILE_PERSISTENT_ACLS;
 pub struct FileIdentity {
     volume: u64,
     id: [u8; 16],
+}
+
+/// The kind of object referred to by a handle, without opening its name again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiskKind {
+    Directory,
+    File,
+    Other,
+}
+
+/// Whether this is a directory, a regular disk file, or something else.
+/// Reparse attributes are a separate question; callers must check both.
+pub fn disk_kind(handle: BorrowedHandle<'_>) -> io::Result<DiskKind> {
+    // SAFETY: BorrowedHandle keeps the handle open for this query.
+    if unsafe { GetFileType(handle.as_raw_handle()) } != FILE_TYPE_DISK {
+        return Ok(DiskKind::Other);
+    }
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle stays open and `info` is a live, writable output of
+    // exactly the type this API fills.
+    if unsafe { GetFileInformationByHandle(handle.as_raw_handle(), &raw mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(if info.dwFileAttributes & FILE_ATTRIBUTE_DEVICE != 0 {
+        DiskKind::Other
+    } else if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        DiskKind::Directory
+    } else {
+        DiskKind::File
+    })
 }
 
 /// What the volume that holds an open file can do.
