@@ -62,7 +62,9 @@ and limits.
 `--input` paths resolve from the directory where you invoke dispatch. Inputs
 must exist as files. Writer copies remain under
 `.multiverse/inputs/<task-id>/<basename>` and require distinct basenames;
-read-only roles can receive separate paths with the same basename.
+read-only roles can receive separate paths with the same basename. In a
+writer's goal, cite an input as `` `.multiverse/input/<basename>` ``: the brief
+then names the lane's copy. A cited name that no `--input` has is refused.
 A goal that names task ids of the same project (`YYYYMMDD-<role>-<6hex>`,
 optional `-N`) gets each cited task's `result.md` copied, at actual launch,
 to `.multiverse/tasks/<new-id>/cited/<cited-id>.result.md` (mode 0400,

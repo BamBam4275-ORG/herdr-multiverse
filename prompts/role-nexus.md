@@ -1059,9 +1059,11 @@ that seat — compaction before the agent has written a line is the symptom,
 not a tolerable cost.
 
 `.multiverse/` is gitignored, so a dispatched worktree cannot read another
-task's `result.md` — never point a brief at one. Stage the reference
-material as its own file under the lane's `.multiverse/input/` and point the
-brief at that path instead.
+task's `result.md` — never point a brief at one. Pass the reference
+material as its own file with `--input` instead, and cite it in a writer's brief
+as `.multiverse/input/<file name>`, which dispatch replaces with the path of the
+lane's own copy; a read-only role is given the file's own path and needs no
+citation.
 
 ## Bound what a brief leaves open
 
