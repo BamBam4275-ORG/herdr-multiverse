@@ -14783,7 +14783,7 @@ review_scope = "repo"
         );
         // The commands are quoted where the shell needs it, as for a backslash.
         let env = |name: &str, value: String| {
-            format!("--env {}", shell_quote(&format!("{name}={value}")))
+            argv::shell_join(&["--env".to_string(), format!("{name}={value}")])
         };
         assert!(
             report.contains(&format!(
