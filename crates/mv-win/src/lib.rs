@@ -3,18 +3,24 @@
 //! This is the only crate in the workspace that may contain `unsafe`. Every
 //! public function is safe to call, and every `unsafe` block names what
 //! guarantees it. Policy does not belong here: callers decide what to refuse,
-//! except where no use would be safe, such as starting a batch file.
+//! except where no use would be safe: creating something private is refused
+//! where it could not be private, and starting a batch file always.
 //!
 //! On every system other than Windows the crate is empty.
 
 #[cfg(windows)]
 mod file;
 #[cfg(windows)]
+mod private;
+#[cfg(windows)]
 mod process;
 
 #[cfg(windows)]
 pub use file::{
-    file_identity, link_count, open_for_query, reparse_tag, volume_facts, FileIdentity, VolumeFacts,
+    file_identity, link_count, open_for_access_query, open_for_query, reparse_tag, volume_facts,
+    FileIdentity, VolumeFacts,
 };
+#[cfg(windows)]
+pub use private::{access_facts, create_private_dir, create_private_file, AccessFacts, Owner};
 #[cfg(windows)]
 pub use process::JobChild;

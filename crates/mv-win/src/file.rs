@@ -18,6 +18,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     GetVolumeInformationByHandleW, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    READ_CONTROL,
 };
 use windows_sys::Win32::System::SystemServices::FILE_PERSISTENT_ACLS;
 
@@ -51,10 +52,20 @@ pub struct VolumeFacts {
 /// the reparse point itself. Reparse points in the folders above it **are**
 /// followed. A path that contains a NUL is refused as invalid input.
 pub fn open_for_query(path: &Path) -> io::Result<OwnedHandle> {
+    open_existing(path, FILE_READ_ATTRIBUTES)
+}
+
+/// Like [`open_for_query`], but the handle may also read the owner and the
+/// access list. Separate because a file can allow the one and refuse the other.
+pub fn open_for_access_query(path: &Path) -> io::Result<OwnedHandle> {
+    open_existing(path, FILE_READ_ATTRIBUTES | READ_CONTROL)
+}
+
+fn open_existing(path: &Path, access: u32) -> io::Result<OwnedHandle> {
     // std refuses a NUL, keeps the Windows error code and owns the handle, so
     // opening needs no `unsafe` here.
     OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES)
+        .access_mode(access)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         // Without BACKUP_SEMANTICS Windows refuses to open a folder.
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)

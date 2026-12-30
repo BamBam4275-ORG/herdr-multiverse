@@ -192,8 +192,10 @@ unix && test && unix	crates/mv-core/src/atomic/unix.rs	tests::write_atomic_failu
 unix && test && unix	crates/mv-core/src/atomic/unix.rs	tests::write_atomic_onto_a_directory_fails_the_rename_and_leaves_it_and_no_temp
 unix && test && unix	crates/mv-core/src/atomic/unix.rs	tests::write_atomic_with_mode_sets_mode_before_persist
 unix && test && unix	crates/mv-core/src/atomic/unix.rs	tests::writes_the_file_at_mode_0600
-windows	crates/mv-core/tests/windows_refusals.rs	every_filesystem_entry_point_refuses_without_changes_or_callbacks
+windows	crates/mv-core/tests/windows_refusals.rs	every_unported_filesystem_entry_point_refuses_without_changes_or_callbacks
 windows	crates/mv-core/tests/windows_refusals.rs	process_entry_points_refuse_before_spawning_or_invoking_callbacks
+windows && test	crates/mv-core/src/atomic/windows.rs	tests::create_owner_read_write_only_is_private_in_a_folder_open_to_everyone
+windows && test	crates/mv-core/src/atomic/windows.rs	tests::create_owner_read_write_only_refuses_an_existing_file_and_a_missing_folder
 windows && test	crates/mv-core/src/proc/windows.rs	tests::a_big_input_and_two_big_outputs_do_not_block
 windows && test	crates/mv-core/src/proc/windows.rs	tests::a_grandchild_dies_when_the_deadline_passes
 windows && test	crates/mv-core/src/proc/windows.rs	tests::a_leftover_grandchild_that_holds_the_pipes_dies_at_the_deadline
@@ -211,6 +213,22 @@ windows && test	crates/mv-win/src/file.rs	tests::link_count_follows_a_second_nam
 windows && test	crates/mv-win/src/file.rs	tests::one_file_through_two_names_has_one_identity
 windows && test	crates/mv-win/src/file.rs	tests::the_temporary_folder_is_on_a_volume_that_enforces_access_lists
 windows && test	crates/mv-win/src/file.rs	tests::two_files_have_two_identities
+windows && test	crates/mv-win/src/private.rs	tests::a_dangling_symlink_counts_as_existing
+windows && test	crates/mv-win/src/private.rs	tests::a_device_and_a_path_with_a_nul_are_refused
+windows && test	crates/mv-win/src/private.rs	tests::a_file_without_a_list_is_public
+windows && test	crates/mv-win/src/private.rs	tests::a_folder_that_grants_everyone_does_not_loosen_private_children
+windows && test	crates/mv-win/src/private.rs	tests::a_handle_without_the_right_to_read_the_list_gives_an_error
+windows && test	crates/mv-win/src/private.rs	tests::a_long_path_works
+windows && test	crates/mv-win/src/private.rs	tests::a_missing_folder_above_is_not_created
+windows && test	crates/mv-win/src/private.rs	tests::a_plain_file_in_a_private_folder_inherits_only_the_trusted_grants
+windows && test	crates/mv-win/src/private.rs	tests::a_protected_descriptor_without_a_list_is_public
+windows && test	crates/mv-win/src/private.rs	tests::a_volume_that_does_not_enforce_access_lists_is_refused
+windows && test	crates/mv-win/src/private.rs	tests::an_existing_name_is_refused_and_left_unchanged
+windows && test	crates/mv-win/src/private.rs	tests::an_unknown_or_cut_off_entry_is_not_private
+windows && test	crates/mv-win/src/private.rs	tests::other_owners_are_not_the_current_user
+windows && test	crates/mv-win/src/private.rs	tests::the_current_user_is_the_one_whoami_reports
+windows && test	crates/mv-win/src/private.rs	tests::the_list_decides_whether_an_object_is_private
+windows && test	crates/mv-win/src/private.rs	tests::the_owner_is_named_and_is_the_current_user
 windows && test	crates/mv-win/src/process.rs	tests::a_bare_name_is_not_looked_for_in_the_current_folder
 windows && test	crates/mv-win/src/process.rs	tests::a_batch_file_is_refused
 windows && test	crates/mv-win/src/process.rs	tests::a_child_gets_what_an_ordinary_command_would_give_it
