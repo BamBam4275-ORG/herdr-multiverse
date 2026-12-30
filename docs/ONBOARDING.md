@@ -614,6 +614,12 @@ without `--reseed` does not regenerate a stale seed on an already-open
 workspace (bare `start` focuses the open Nexus pane; `start <project>` skips
 it). A seed `check` cannot read is reported as a warning naming the file.
 
+The built-in home hub uses `home_seed_is_stale` to compare its stored
+home-seed digest with its current project list, directives, fleet limit,
+and home instructions. A fresh home seed produces no stale note. An older
+seed with a missing or different digest gets a note describing that digest
+mismatch; home seeds do not record per-part digests.
+
 `start <project> --reseed` writes the new file and then prompts the open
 Nexus to read it. When that prompt does not land (the pane is blocked,
 unreadable, on a dialog or menu, or holds a half-typed line, or the send

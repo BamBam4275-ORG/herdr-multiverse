@@ -1148,6 +1148,35 @@ fn stale_seed_note(
 ) -> Option<String> {
     let state_dir = state_dir_from_config(config_path);
     let directives_root = mv_engine::directives::directives_root(&state_dir);
+    if project.name == mv_state::activity::HUB_PROJECT_NAME {
+        // Match start's home context without changing its rewrite/reload rules.
+        let projects: Vec<(String, PathBuf)> = config
+            .projects
+            .iter()
+            .filter(|(name, _)| name.as_str() != mv_state::activity::HUB_PROJECT_NAME)
+            .filter_map(|(name, project)| {
+                project_path(project).map(|path| (name.clone(), path.to_path_buf()))
+            })
+            .collect();
+        let context = nexus_seed::HomeSeedContext {
+            home: root,
+            projects: &projects,
+            directives_root: &directives_root,
+            max_concurrent: config.max_concurrent as usize,
+        };
+        let seed_path =
+            nexus_seed::existing_seed_path(root).unwrap_or_else(|| nexus_seed::seed_path(root));
+        return seed_note_result(
+            &project.name,
+            &seed_path,
+            nexus_seed::home_seed_is_stale(&seed_path, &context).map(|stale| {
+                stale.filter(|stale| *stale).map(|_| {
+                    "its stored home-seed digest is missing or differs from the current home seed"
+                        .to_string()
+                })
+            }),
+        );
+    }
     with_seed_context(
         config,
         project,
@@ -1220,16 +1249,29 @@ fn join_parts(parts: &[SeedPart]) -> String {
 /// Judged on the parts a `stop` + `start` would rewrite, never on per-run
 /// state such as a PASSDOWN sidecar flipping from `pending` to `up`.
 fn seed_note(name: &str, seed_path: &Path, context: &SeedContext<'_>) -> Option<String> {
-    let why = match nexus_seed::seed_staleness(seed_path, context) {
-        Ok(Some(SeedStaleness::Changed(parts))) => {
-            format!("its {} changed since it was written", join_parts(&parts))
-        }
-        Ok(Some(SeedStaleness::Unrecorded)) => format!(
-            "it predates per-part seed digests, so which part changed ({}) \
-             cannot be named",
-            join_parts(&SeedPart::ALL)
-        ),
-        Ok(_) => return None,
+    let reason = nexus_seed::seed_staleness(seed_path, context).map(|staleness| {
+        staleness.map(|staleness| match staleness {
+            SeedStaleness::Changed(parts) => {
+                format!("its {} changed since it was written", join_parts(&parts))
+            }
+            SeedStaleness::Unrecorded => format!(
+                "it predates per-part seed digests, so which part changed ({}) \
+                 cannot be named",
+                join_parts(&SeedPart::ALL)
+            ),
+        })
+    });
+    seed_note_result(name, seed_path, reason)
+}
+
+fn seed_note_result(
+    name: &str,
+    seed_path: &Path,
+    reason: std::io::Result<Option<String>>,
+) -> Option<String> {
+    let why = match reason {
+        Ok(Some(reason)) => reason,
+        Ok(None) => return None,
         Err(error) => {
             return Some(format!(
                 "warning: {}: cannot read Nexus seed {}: {}",
@@ -2328,6 +2370,98 @@ mod tests {
         with_seed_context(config, project, sandbox, directives, |path, context| {
             seed_note("sandbox", path, context)
         })
+    }
+
+    fn with_fresh_hub_seed(action: impl FnOnce(&mut Config, &Path, &Path)) {
+        let _herdr = crate::commands::worktrees::herdr_env::HerdrEnvGuard::unreachable();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let sandbox = root.join("sandbox");
+        let config_dir = root.join("config");
+        let state_dir = root.join("state");
+        for path in [&home, &sandbox, &config_dir, &state_dir] {
+            fs::create_dir(path).unwrap();
+        }
+        let _home_env = ScopedEnvVar::set("HOME", &home);
+        let _config_env = ScopedEnvVar::set("HERDR_PLUGIN_CONFIG_DIR", &config_dir);
+        let _state_env = ScopedEnvVar::set("HERDR_PLUGIN_STATE_DIR", &state_dir);
+        let _legacy_state_env = ScopedEnvVar::set("MULTIVERSE_STATE_DIR", &state_dir);
+        let config_path = config_dir.join("config.toml");
+        let mut config = load_config_str(
+            &format!(
+                "[projects.multiverse]\npath = {:?}\n\n\
+                 [projects.sandbox]\npath = {:?}\n",
+                home.to_str().unwrap(),
+                sandbox.to_str().unwrap(),
+            ),
+            &config_path,
+        )
+        .unwrap();
+        let projects = [("sandbox".into(), sandbox)];
+        let directives_root = mv_engine::directives::directives_root(&state_dir);
+        let context = nexus_seed::HomeSeedContext {
+            home: &home,
+            projects: &projects,
+            directives_root: &directives_root,
+            max_concurrent: config.max_concurrent as usize,
+        };
+        nexus_seed::write_home_seed(&nexus_seed::seed_path(&home), &context).unwrap();
+        action(&mut config, &config_path, &home);
+    }
+
+    /// Card `20261230-b-b789bd`: before the fix, `stale_seed_note` sends
+    /// this fresh home seed to `seed_staleness`, which returns Unrecorded
+    /// because home seeds have no per-part marker. The None assertion fails.
+    #[test]
+    fn hub_seed_note_is_quiet_for_a_fresh_home_seed() {
+        with_fresh_hub_seed(|config, config_path, home| {
+            let project = &config.projects[mv_state::activity::HUB_PROJECT_NAME];
+            assert_eq!(stale_seed_note(config, config_path, project, home), None);
+        });
+    }
+
+    #[test]
+    fn hub_seed_note_reports_changed_home_rules_and_project_list() {
+        with_fresh_hub_seed(|config, config_path, home| {
+            config.max_concurrent += 1;
+            let project = &config.projects[mv_state::activity::HUB_PROJECT_NAME];
+            let note = stale_seed_note(config, config_path, project, home).unwrap();
+            assert!(note.contains("Nexus seed is stale"), "{note}");
+            assert!(note.contains("stored home-seed digest"), "{note}");
+            assert!(!note.contains("per-part"), "{note}");
+            config.max_concurrent -= 1;
+            assert_eq!(stale_seed_note(config, config_path, project, home), None);
+
+            config.projects.remove("sandbox");
+            let project = &config.projects[mv_state::activity::HUB_PROJECT_NAME];
+            assert!(stale_seed_note(config, config_path, project, home).is_some());
+        });
+    }
+
+    #[test]
+    fn hub_seed_note_describes_older_seeds_without_claiming_per_part_history() {
+        with_fresh_hub_seed(|config, config_path, home| {
+            let project = &config.projects[mv_state::activity::HUB_PROJECT_NAME];
+            for old_seed in [
+                "# Home Nexus\nolder instructions without a digest\n",
+                "# Home Nexus\n<!-- multiverse:seed-digest 0123456789abcdef -->\nold\n",
+            ] {
+                fs::write(nexus_seed::seed_path(home), old_seed).unwrap();
+                let note = stale_seed_note(config, config_path, project, home).unwrap();
+                assert!(
+                    note.contains("stored home-seed digest is missing or differs"),
+                    "{note}"
+                );
+                assert!(!note.contains("predates per-part"), "{note}");
+                assert!(note.contains("multiverse stop multiverse"), "{note}");
+                assert!(note.contains("multiverse start multiverse"), "{note}");
+                assert_eq!(
+                    fs::read_to_string(nexus_seed::seed_path(home)).unwrap(),
+                    old_seed
+                );
+            }
+        });
     }
 
     /// Card `20261122-b-be706e`: a seed written while `passdown.state`
