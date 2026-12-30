@@ -94,6 +94,7 @@ impl ReviewPolicySource for LiveConfig {
     ) -> Result<String, Failure> {
         let path = resolve_config_path_from_env(config_override)
             .map_err(|error| Failure::Config(format!("cannot resolve the config path: {error}")))?;
+        super::doctor::check_state_dir(&path)?;
         let config = load_config(&path).map_err(|error| Failure::Config(error.to_string()))?;
         if let Some(lane) = lane {
             return format_lane_risk(&config, lane);
@@ -111,9 +112,9 @@ fn format_lane_risk(config: &Config, lane: &str) -> Result<String, Failure> {
 }
 
 fn format_lane_risk_at(config: &Config, lane: &str, cwd: &Path) -> Result<String, Failure> {
-    let cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let cwd = super::canonical(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let project = config.projects.values().filter_map(|project| {
-        let root = std::fs::canonicalize(project.path.value()?).ok()?;
+        let root = super::canonical(project.path.value()?).ok()?;
         cwd.starts_with(&root).then_some((project, root.components().count()))
     }).max_by_key(|(_, depth)| *depth).map(|(project, _)| project)
         .or_else(|| (config.projects.len() == 1).then(|| config.projects.values().next()).flatten())
@@ -476,7 +477,7 @@ mod tests {
     impl StateDirEnvGuard {
         fn new() -> Self {
             let herdr = HerdrEnvGuard::unreachable();
-            let dir = tempfile::tempdir().unwrap();
+            let dir = mv_core::test_support::private_tempdir();
             let previous_state_dir = std::env::var_os("MULTIVERSE_STATE_DIR");
             let previous_plugin_state_dir = std::env::var_os("HERDR_PLUGIN_STATE_DIR");
             let previous_config = std::env::var_os("MULTIVERSE_CONFIG");
@@ -547,10 +548,10 @@ mod tests {
 
     #[test]
     fn report_uses_policy_overrides_and_configured_reviewer_chain() {
-        let root = tempfile::tempdir().unwrap();
+        let root = mv_core::test_support::private_tempdir();
         let content = format!("[projects.sandbox]\npath = {:?}\n[review_policy]\nrereview = \"full\"\nbatch_low_risk = false\nreview_budget_per_window = 7\n", root.path().to_str().unwrap());
         let mut config =
-            mv_config::load::load_config_str(&content, Path::new("config.toml")).unwrap();
+            crate::commands::load_config_str(&content, Path::new("config.toml")).unwrap();
         config
             .projects
             .get_mut("sandbox")
@@ -601,12 +602,12 @@ mod tests {
 
     #[test]
     fn format_report_uses_current_role_names_in_every_heading() {
-        let root = tempfile::tempdir().unwrap();
+        let root = mv_core::test_support::private_tempdir();
         let content = format!(
             "[projects.sandbox]\npath = {:?}\n",
             root.path().to_str().unwrap()
         );
-        let config = mv_config::load::load_config_str(&content, Path::new("config.toml")).unwrap();
+        let config = crate::commands::load_config_str(&content, Path::new("config.toml")).unwrap();
         let report = format_report(&config, root.path(), mv_core::time::now_utc()).unwrap();
         assert!(report.contains("critic seats:"));
         assert!(report.contains("(no project configures a critic chain)"));
@@ -629,12 +630,12 @@ mod tests {
 
     #[test]
     fn format_report_budget_zero_is_one_unlimited_line() {
-        let root = tempfile::tempdir().unwrap();
+        let root = mv_core::test_support::private_tempdir();
         let content = format!(
             "[projects.sandbox]\npath = {:?}\n[review_policy]\nreview_budget_per_window = 0\n",
             root.path().to_str().unwrap()
         );
-        let config = mv_config::load::load_config_str(&content, Path::new("config.toml")).unwrap();
+        let config = crate::commands::load_config_str(&content, Path::new("config.toml")).unwrap();
         let report = format_report(&config, root.path(), mv_core::time::now_utc()).unwrap();
         assert!(report.contains("unlimited (review_budget_per_window = 0)"));
         assert!(!report.contains("sandbox: 0/unlimited"));
@@ -725,7 +726,7 @@ mod tests {
     /// recovery test (branch reclaimed after merge) still has a base to
     /// diff the recovered tip against.
     fn repo_with_lane_branch(task: &str, path: &str) -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         git(dir.path(), &["init", "-q", "-b", "main"]);
         git(dir.path(), &["config", "user.email", "t@example.invalid"]);
         git(dir.path(), &["config", "user.name", "Test"]);
@@ -760,7 +761,7 @@ mod tests {
             "[projects.sandbox]\npath = {:?}\n[review_policy.review_risk_paths]\nauth = [\"src/auth/**\"]\n",
             repo.path().to_str().unwrap()
         );
-        let config = mv_config::load::load_config_str(&content, Path::new("config.toml")).unwrap();
+        let config = crate::commands::load_config_str(&content, Path::new("config.toml")).unwrap();
 
         assert_eq!(
             format_lane_risk(&config, "20261101-fixer-abcdef").unwrap(),
@@ -775,7 +776,7 @@ mod tests {
             "[projects.sandbox]\npath = {:?}\n[review_policy.review_risk_paths]\nauth = [\"src/auth/**\"]\n",
             repo.path().to_str().unwrap()
         );
-        let config = mv_config::load::load_config_str(&content, Path::new("config.toml")).unwrap();
+        let config = crate::commands::load_config_str(&content, Path::new("config.toml")).unwrap();
 
         assert_eq!(
             format_lane_risk(&config, "20261101-fixer-abcdef").unwrap(),
@@ -785,13 +786,13 @@ mod tests {
 
     #[test]
     fn lane_flag_reports_plainly_when_no_project_has_the_branch() {
-        let repo = tempfile::tempdir().unwrap();
+        let repo = mv_core::test_support::private_tempdir();
         git(repo.path(), &["init", "-q", "-b", "main"]);
         let content = format!(
             "[projects.sandbox]\npath = {:?}\n",
             repo.path().to_str().unwrap()
         );
-        let config = mv_config::load::load_config_str(&content, Path::new("config.toml")).unwrap();
+        let config = crate::commands::load_config_str(&content, Path::new("config.toml")).unwrap();
 
         assert_eq!(
             format_lane_risk(&config, "20261101-fixer-abcdef")
@@ -833,7 +834,7 @@ mod tests {
             "[projects.sandbox]\npath = {:?}\n[review_policy.review_risk_paths]\nauth = [\"**/auth/**\"]\n",
             repo.path().to_str().unwrap()
         );
-        let config = mv_config::load::load_config_str(&content, Path::new("config.toml")).unwrap();
+        let config = crate::commands::load_config_str(&content, Path::new("config.toml")).unwrap();
 
         assert_eq!(
             format_lane_risk(&config, "20261101-fixer-abcdef").unwrap(),
@@ -845,7 +846,7 @@ mod tests {
     /// writes `contents` to `path` rather than a fixed placeholder, so a
     /// test can control exactly what line a content pattern must match.
     fn repo_with_lane_branch_content(task: &str, path: &str, contents: &str) -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         git(dir.path(), &["init", "-q", "-b", "main"]);
         git(dir.path(), &["config", "user.email", "t@example.invalid"]);
         git(dir.path(), &["config", "user.name", "Test"]);
@@ -897,7 +898,7 @@ mod tests {
             "[projects.sandbox]\npath = {:?}\n[review_policy.review_risk_paths]\nauth = [\"src/auth/**\"]\n",
             repo.path().to_str().unwrap()
         );
-        let config = mv_config::load::load_config_str(&content, Path::new("config.toml")).unwrap();
+        let config = crate::commands::load_config_str(&content, Path::new("config.toml")).unwrap();
 
         assert_eq!(
             format_lane_risk(&config, "20261101-fixer-abcdef").unwrap(),
@@ -926,7 +927,7 @@ mod tests {
             "[projects.sandbox]\npath = {:?}\n[review_policy.review_risk_paths]\nauth = [\"src/auth/**\"]\n",
             repo.path().to_str().unwrap()
         );
-        let config = mv_config::load::load_config_str(&content, Path::new("config.toml")).unwrap();
+        let config = crate::commands::load_config_str(&content, Path::new("config.toml")).unwrap();
 
         assert_eq!(
             format_lane_risk(&config, "20261101-fixer-abcdef").unwrap(),
@@ -964,7 +965,7 @@ mod tests {
             "[projects.sandbox]\npath = {:?}\n[review_policy.review_risk_paths]\nauth = [\"src/auth/**\"]\n",
             repo.path().to_str().unwrap()
         );
-        let config = mv_config::load::load_config_str(&content, Path::new("config.toml")).unwrap();
+        let config = crate::commands::load_config_str(&content, Path::new("config.toml")).unwrap();
 
         assert_eq!(
             format_lane_risk(&config, "20261101-fixer-abcdef").unwrap(),
@@ -1004,7 +1005,7 @@ mod tests {
             "[projects.sandbox]\npath = {:?}\n[review_policy.review_risk_paths]\nauth = [\"src/auth/**\"]\n",
             repo.path().to_str().unwrap()
         );
-        let config = mv_config::load::load_config_str(&content, Path::new("config.toml")).unwrap();
+        let config = crate::commands::load_config_str(&content, Path::new("config.toml")).unwrap();
 
         assert_eq!(
             format_lane_risk(&config, "20261101-fixer-abcdef").unwrap(),
@@ -1016,7 +1017,7 @@ mod tests {
 
     #[test]
     fn reviewer_seat_display_shows_fenced_once_the_pool_breaker_is_open() {
-        let state_dir = tempfile::tempdir().unwrap();
+        let state_dir = mv_core::test_support::private_tempdir();
         let content = r#"
 [accounts.review-seat]
 kind = "claude"
@@ -1024,7 +1025,7 @@ config_dir_var = "CLAUDE_CONFIG_DIR"
 config_dir = "<<PLACEHOLDER: path>>"
 pool = "claude:default"
 "#;
-        let config = mv_config::load::load_config_str(content, Path::new("config.toml")).unwrap();
+        let config = crate::commands::load_config_str(content, Path::new("config.toml")).unwrap();
         let gauges = GaugeMap::new();
 
         assert_eq!(
@@ -1055,7 +1056,7 @@ pool = "claude:default"
     #[test]
     fn reviewer_seat_display_shows_open_count_over_cap_once_set() {
         let _guard = HerdrEnvGuard::unreachable();
-        let state_dir = tempfile::tempdir().unwrap();
+        let state_dir = mv_core::test_support::private_tempdir();
         let content = r#"
 [accounts.review-seat]
 kind = "claude"
@@ -1063,7 +1064,7 @@ config_dir_var = "CLAUDE_CONFIG_DIR"
 config_dir = "<<PLACEHOLDER: path>>"
 pool = "claude:default"
 "#;
-        let config = mv_config::load::load_config_str(content, Path::new("config.toml")).unwrap();
+        let config = crate::commands::load_config_str(content, Path::new("config.toml")).unwrap();
         mv_engine::seatstate::set_cap(state_dir.path(), "review-seat", Some(2)).unwrap();
 
         assert_eq!(
@@ -1080,7 +1081,7 @@ pool = "claude:default"
 
     #[test]
     fn reviewer_seat_display_reports_below_its_own_quota_floor_before_a_cap() {
-        let state_dir = tempfile::tempdir().unwrap();
+        let state_dir = mv_core::test_support::private_tempdir();
         let content = r#"
 [accounts.review-seat]
 kind = "claude"
@@ -1091,7 +1092,7 @@ pool = "claude:default"
 [review_policy]
 review_min_quota_percent = 20
 "#;
-        let config = mv_config::load::load_config_str(content, Path::new("config.toml")).unwrap();
+        let config = crate::commands::load_config_str(content, Path::new("config.toml")).unwrap();
         let mut gauges = GaugeMap::new();
         gauges.insert(
             "claude:default".to_owned(),
@@ -1115,7 +1116,7 @@ review_min_quota_percent = 20
 
     #[test]
     fn reviewer_seat_display_shows_lent_off_rather_than_a_bare_unavailable() {
-        let state_dir = tempfile::tempdir().unwrap();
+        let state_dir = mv_core::test_support::private_tempdir();
         let content = r#"
 [accounts.review-seat]
 kind = "claude"
@@ -1123,7 +1124,7 @@ config_dir_var = "CLAUDE_CONFIG_DIR"
 config_dir = "<<PLACEHOLDER: path>>"
 pool = "claude:default"
 "#;
-        let config = mv_config::load::load_config_str(content, Path::new("config.toml")).unwrap();
+        let config = crate::commands::load_config_str(content, Path::new("config.toml")).unwrap();
         mv_engine::seatstate::set_lend(state_dir.path(), "review-seat", false).unwrap();
 
         assert_eq!(
@@ -1138,6 +1139,7 @@ pool = "claude:default"
         );
     }
 
+    #[cfg(unix)]
     fn chmod_script(path: &Path) {
         let mut perms = std::fs::metadata(path).unwrap().permissions();
         std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
@@ -1148,9 +1150,11 @@ pool = "claude:default"
     /// busy Nexus pane and one busy Critic pane, must read `1/2`, never
     /// `2/2` — the same role exclusion `commands::dispatch`'s
     /// `is_nexus_role` already applies to a worker seat's cap.
+    // Unix only: the fake Herdr is a shell script.
+    #[cfg(unix)]
     #[test]
     fn reviewer_seat_display_excludes_a_busy_nexus_pane_from_its_cap() {
-        let project = tempfile::tempdir().unwrap();
+        let project = mv_core::test_support::private_tempdir();
         std::fs::create_dir_all(project.path().join(".multiverse")).unwrap();
         std::fs::write(
             project.path().join(".multiverse/routing.log"),
@@ -1179,7 +1183,7 @@ pool = "claude:default"
         chmod_script(&script);
         let _guard = HerdrEnvGuard::set(&script);
 
-        let state_dir = tempfile::tempdir().unwrap();
+        let state_dir = mv_core::test_support::private_tempdir();
         let content = format!(
             "[accounts.review-seat]\n\
              kind = \"claude\"\n\
@@ -1190,7 +1194,7 @@ pool = "claude:default"
              [projects.sandbox]\npath = {:?}\n",
             project.path().to_str().unwrap()
         );
-        let config = mv_config::load::load_config_str(&content, Path::new("config.toml")).unwrap();
+        let config = crate::commands::load_config_str(&content, Path::new("config.toml")).unwrap();
         mv_engine::seatstate::set_cap(state_dir.path(), "review-seat", Some(2)).unwrap();
         let nexus_agents = seatstate::nexus_agent_names(&project_roots(&config));
 
@@ -1208,7 +1212,7 @@ pool = "claude:default"
 
     #[test]
     fn format_report_budget_used_matches_the_engine_24h_count() {
-        let root = tempfile::tempdir().unwrap();
+        let root = mv_core::test_support::private_tempdir();
         let now = mv_core::time::now_utc();
         let stamp = |ago: time::Duration| mv_core::time::format_seconds_utc(now - ago);
         std::fs::create_dir_all(root.path().join(".multiverse")).unwrap();
@@ -1228,7 +1232,7 @@ pool = "claude:default"
             "[projects.sandbox]\npath = {:?}\n[review_policy]\nreview_budget_per_window = 7\n",
             root.path().to_str().unwrap()
         );
-        let config = mv_config::load::load_config_str(&content, Path::new("config.toml")).unwrap();
+        let config = crate::commands::load_config_str(&content, Path::new("config.toml")).unwrap();
         let report = format_report(&config, root.path(), now).unwrap();
         assert!(report.contains("sandbox: 2/7 in the last 24h"), "{report}");
     }

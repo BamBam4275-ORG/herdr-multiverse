@@ -494,6 +494,7 @@ fn hub_root(config_path: &Path, state_dir: &Path) -> Result<PathBuf, String> {
     // A hub without a `path` lives in the state folder. The config loader
     // works that folder out from the environment, which does not know about
     // the plugin folders [`resolve_paths`] may have chosen.
+    super::doctor::check_state_dir(config_path).map_err(|error| error.to_string())?;
     if root == default_home_path(&config_state_dir_from_env(config_path)) {
         return Ok(default_home_path(state_dir));
     }
@@ -817,6 +818,9 @@ fn given_config(args: &ArgMatches) -> Option<&str> {
 /// [`mv_config::load::alert_paths_from_env`] chooses, and this says so.
 pub(crate) fn resolve_paths(args: &ArgMatches) -> Result<(PathBuf, PathBuf), Failure> {
     let explicit = args.get_one::<String>("config").map(String::as_str);
+    if given_config(args).is_none() && std::env::var_os("MULTIVERSE_CONFIG").is_none() {
+        super::doctor::check_state_dir(&mv_config::load::default_config_path_from_env())?;
+    }
     if let Some(paths) = mv_config::load::alert_paths_from_env(given_config(args).map(Path::new)) {
         eprintln!(
             "notify: no config was named and the Herdr plugin's folder exists; using config {} \
@@ -978,7 +982,7 @@ mod tests {
     /// id as a failed push.
     #[test]
     fn an_accepted_send_without_an_id_is_not_queued() {
-        let state = tempfile::tempdir().unwrap();
+        let state = mv_core::test_support::private_tempdir();
         let matches = args::command()
             .try_get_matches_from([
                 "multiverse",
@@ -1051,7 +1055,7 @@ mod tests {
 
     #[test]
     fn notify_queues_and_flushes_in_isolated_state() {
-        let state = tempfile::tempdir().unwrap();
+        let state = mv_core::test_support::private_tempdir();
         for argv in [
             vec!["notify", "--project", "p", "--title", "t", "--message", "m"],
             vec!["notify", "--flush"],
@@ -1085,7 +1089,7 @@ mod tests {
         ));
         assert_eq!(error.code(), 2);
 
-        let state = tempfile::tempdir().unwrap();
+        let state = mv_core::test_support::private_tempdir();
         let error = super::run_with_state(sub, state.path(), &mut no_hub, &mut |_| OFFLINE)
             .expect_err("run_with_state must refuse the missing trio");
         assert!(matches!(
@@ -1140,7 +1144,7 @@ mod tests {
 
     #[test]
     fn tags_are_repeatable_and_episode_state_requires_the_key() {
-        let state = tempfile::tempdir().unwrap();
+        let state = mv_core::test_support::private_tempdir();
         let matches = args::command()
             .try_get_matches_from([
                 "multiverse",
@@ -1169,7 +1173,7 @@ mod tests {
         assert_eq!(queued[0].episode_key.as_deref(), Some("host-sleep"));
         assert_eq!(queued[0].episode_state.as_deref(), Some("episodes.json"));
 
-        let state = tempfile::tempdir().unwrap();
+        let state = mv_core::test_support::private_tempdir();
         let matches = args::command()
             .try_get_matches_from([
                 "multiverse",

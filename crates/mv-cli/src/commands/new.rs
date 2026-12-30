@@ -98,7 +98,7 @@ fn has_commits(path: &Path) -> bool {
 /// normalized path (`.`/`..` collapsed, no symlink resolution), so a
 /// target that does not exist yet still has a stable key.
 fn comparable_path(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| {
+    super::canonical(path).unwrap_or_else(|_| {
         let cwd = std::env::current_dir().unwrap_or_default();
         mv_config::load::resolve_config_path(path, &cwd)
     })
@@ -124,7 +124,7 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
         return Err(Failure::Reported(crate::exit::NEEDS_CONFIG));
     }
     let config_path =
-        std::fs::canonicalize(&config_path).map_err(|error| Failure::Config(error.to_string()))?;
+        super::canonical(&config_path).map_err(|error| Failure::Config(error.to_string()))?;
     // Same `<canonical config>.lock` sidecar, timeout, and timeout error
     // `add::run` uses. Held from this load through `register` so a racing
     // `add` or `config migrate --backup` cannot validate against a stale
@@ -240,18 +240,23 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::{canonical, drive, native_paths};
 
-    const SEAT_AND_ROLE: &str = "\
+    const SEAT_AND_ROLE: &str = concat!(
+        "\
 [accounts.seat-a]
 kind = \"codex\"
 config_dir_var = \"CODEX_HOME\"
-config_dir = \"/tmp\"
+config_dir = \"",
+        drive!(),
+        "/tmp\"
 pool = \"codex:a\"
 
 [roles.scout]
 [roles.scout.models]
 codex = \"m\"
-";
+"
+    );
 
     fn registration_args(command: &str, config: &Path, project: &Path) -> clap::ArgMatches {
         let mut argv = vec![
@@ -329,7 +334,7 @@ codex = \"m\"
                 ("crlf", REGISTRATION_FIXTURE.replace('\n', "\r\n")),
                 ("mixed", REGISTRATION_FIXTURE.replacen('\n', "\r\n", 1)),
             ] {
-                let dir = tempfile::tempdir().unwrap();
+                let dir = mv_core::test_support::private_tempdir();
                 let config = dir.path().join("config.toml");
                 let project = dir.path().join("new.repo");
                 std::fs::write(&config, &before).unwrap();
@@ -366,8 +371,8 @@ codex = \"m\"
                 if command == "new" {
                     assert!(has_commits(&project), "new must finish git initialization");
                 }
-                let canonical = std::fs::canonicalize(&project).unwrap();
-                let expected = registration_expected(REGISTRATION_FIXTURE, &canonical, true);
+                let project = canonical(&project).unwrap();
+                let expected = registration_expected(REGISTRATION_FIXTURE, &project, true);
                 let expected = if label == "crlf" {
                     expected.replace('\n', "\r\n")
                 } else {
@@ -390,7 +395,7 @@ codex = \"m\"
                 ("non-utf8", Some(b"# keep \xff\n".as_slice())),
                 ("missing", None),
             ] {
-                let dir = tempfile::tempdir().unwrap();
+                let dir = mv_core::test_support::private_tempdir();
                 let config = dir.path().join("config.toml");
                 let project = dir.path().join("new.repo");
                 if let Some(before) = before {
@@ -438,7 +443,7 @@ codex = \"m\"
         // `tempfile::tempdir()` removes this on drop, including on panic
         // (card `20261115-b-c8065f`: the plain `create_dir_all` this
         // replaced only cleaned up past the assertions below).
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let dir = dir.path();
         std::fs::create_dir_all(dir.join(".git")).unwrap();
         std::fs::write(dir.join(".gitignore"), "x\n").unwrap();
@@ -464,7 +469,7 @@ codex = \"m\"
         let _herdr = crate::commands::worktrees::herdr_env::HerdrEnvGuard::unreachable();
         for committed in [true, false] {
             let dir = mv_core::test_support::private_tempdir();
-            let root = dir.path().canonicalize().unwrap();
+            let root = canonical(dir.path()).unwrap();
             let config = root.join("config.toml");
             let project = root.join("demo");
             init_git_repo(&project);
@@ -510,6 +515,8 @@ codex = \"m\"
     /// lock held, neither `new --yes` nor a concurrent `add` may write;
     /// after release both projects land. Revert check: skip the sidecar
     /// acquire and `[projects.project-a]` appears while the lock is held.
+    // Unix only: the wait counts open descriptors.
+    #[cfg(unix)]
     #[test]
     fn new_waits_for_the_config_lock_and_keeps_a_concurrent_add() {
         use std::sync::mpsc;
@@ -519,7 +526,7 @@ codex = \"m\"
         // Herdr binary once `new` threads its explicit config into start.
         let _herdr = crate::commands::worktrees::herdr_env::HerdrEnvGuard::unreachable();
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let config = dir.path().join("config.toml");
         let project_a = dir.path().join("project-a");
         let project_b = dir.path().join("project-b");
@@ -616,7 +623,7 @@ codex = \"m\"
             "add should register after the lock drops"
         );
         let text = std::fs::read_to_string(&config).unwrap();
-        let loaded = mv_config::load::load_config_str(&text, &config).unwrap();
+        let loaded = crate::commands::load_config_str(&text, &config).unwrap();
         assert!(
             loaded.projects.contains_key("project-a"),
             "new's project was lost: {text}"
@@ -635,7 +642,7 @@ codex = \"m\"
     fn new_dry_run_does_not_take_the_config_lock() {
         use std::sync::mpsc;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let config = dir.path().join("config.toml");
         let project_a = dir.path().join("project-a");
         std::fs::write(&config, SEAT_AND_ROLE).unwrap();
@@ -675,14 +682,14 @@ codex = \"m\"
     /// that boundary without starting a fleet or mutating process env.
     #[test]
     fn new_registration_keeps_crlf_and_refuses_mixed_endings() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let project = dir.path().join("project");
         std::fs::create_dir(&project).unwrap();
         let path = dir.path().join("config.toml");
-        let lf = "# keep\n[accounts.seat]\nkind = \"codex\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"/home/op/codex\"\npool = \"codex:a\"\n[roles.scout.models]\ncodex = \"m\"\n";
+        let lf = native_paths("# keep\n[accounts.seat]\nkind = \"codex\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"/home/op/codex\"\npool = \"codex:a\"\n[roles.scout.models]\ncodex = \"m\"\n");
         for original in [lf.replace('\n', "\r\n"), lf.replacen('\n', "\r\n", 1)] {
             std::fs::write(&path, &original).unwrap();
-            let config = mv_config::load::load_config_str(&original, &path).unwrap();
+            let config = crate::commands::load_config_str(&original, &path).unwrap();
             let result = register(&path, &config, &project, "project", None, false);
             if original.ends_with("\r\n") {
                 result.unwrap();

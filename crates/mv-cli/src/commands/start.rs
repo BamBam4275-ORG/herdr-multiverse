@@ -28,6 +28,10 @@
 //! `--dashboard` tab (`cli.cmd_start` / `_ensure_dashboard_tab`) are
 //! ported. Deduping `wanted` still guards a single process naming the
 //! same project twice in one invocation (task `20261103-fixer-5a1736`).
+//!
+//! Windows refuses every start before Herdr is asked or a file is written: the
+//! line typed into a Nexus pane is POSIX shell, and `mv-engine` starts no agent
+//! there yet.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -157,7 +161,7 @@ fn workspace_focus_command(workspace_id: &str) -> argv::HerdrCommand {
 /// `<state dir>/home` when `[projects.multiverse]` omits `path`), this
 /// resolves to `"multiverse"`.
 fn resolve_cwd_project(config: &Config, cwd: &Path) -> Option<String> {
-    let canonical = std::fs::canonicalize(cwd).ok()?;
+    let canonical = super::canonical(cwd).ok()?;
     super::project_for_path(config, &canonical).map(|(name, _)| name.to_owned())
 }
 
@@ -1272,6 +1276,10 @@ fn resolve_python_home_from(home: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
 }
 
 fn resolve_python_home() -> Option<PathBuf> {
+    // Windows has HOME only where somebody set it.
+    if cfg!(windows) {
+        return mv_config::load::resolve_home_dir();
+    }
     resolve_python_home_from(std::env::var_os("HOME").as_deref())
 }
 
@@ -1344,26 +1352,27 @@ fn nexus_seat_script(
             owned.as_path()
         }
     };
+    let config_dir = Path::new(account.config_dir.as_raw());
+    // On Windows a deny rule for a network path would protect nothing, so such
+    // a launch is refused, as a lane's is.
+    let rules = [config_dir, home, directives_root]
+        .map(|folder| format!("Edit({}/**)", mv_engine::trust::claude_path(folder)));
+    mv_engine::trust::check_path_rules("claude", &rules)?;
     Ok(mv_engine::trust::claude_orchestrator_launch(
         command,
-        Path::new(account.config_dir.as_raw()),
+        config_dir,
         home,
         directives_root,
     ))
 }
 
 /// Decided change 1a (`20261108-b-81cb2b`): create `<state dir>/home` (or
-/// wherever `[projects.multiverse].path` was pointed) at mode `0700` when
+/// wherever `[projects.multiverse].path` was pointed), private, when
 /// it does not exist yet — the hub is never cloned, so there is no
 /// repository to refuse starting against.
 fn create_hub_home(path: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
-    }
-    Ok(())
+    mv_core::private::restrict_dir(path)
 }
 
 /// Reuse the shared named/claim/label lookup for reseeding and lifecycle
@@ -2146,6 +2155,7 @@ fn batch_summary(
 /// one line naming it; naming that project explicitly (`start <name>`) still
 /// starts it.
 pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
+    super::refuse_on_windows("start")?;
     let (config_path, _source) =
         resolve_config_path(args.get_one::<String>("config").map(String::as_str))?;
     if !config_path.is_file() {
@@ -2410,6 +2420,11 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
     }
 }
 
+/// [`run`]'s refusal, for the callers that start one project in-process.
+fn refuse_start_on_windows() -> Result<(), String> {
+    super::refuse_on_windows("starting a Nexus").map_err(|refusal| refusal.to_string())
+}
+
 /// Why [`start_one_by_path`] started nothing.
 pub(crate) enum StartOneError {
     /// [`blocked_launch_refusal`]'s text; Herdr was never called.
@@ -2437,6 +2452,7 @@ pub(crate) fn start_one_by_path(
     reseed: bool,
     config_path: Option<&Path>,
 ) -> Result<String, StartOneError> {
+    refuse_start_on_windows()?;
     let config_path = match config_path {
         Some(path) => path.to_path_buf(),
         None => {
@@ -2495,6 +2511,7 @@ pub(crate) fn start_on_seat<H: Herdr>(
     path: &Path,
     seat: &Account,
 ) -> Result<String, String> {
+    refuse_start_on_windows()?;
     if let Some(refusal) = blocked_launch_refusal(config, &project.name) {
         return Err(refusal);
     }
@@ -2527,7 +2544,7 @@ mod tests {
     use super::*;
     use std::collections::VecDeque;
 
-    use mv_config::load::load_config_str;
+    use crate::commands::{drive, load_config_str};
     use mv_engine::runner::RunnerError;
     use serde_json::json;
 
@@ -2551,7 +2568,7 @@ mod tests {
     impl StateDirEnvGuard {
         fn new() -> Self {
             let herdr = HerdrEnvGuard::unreachable();
-            let dir = tempfile::tempdir().unwrap();
+            let dir = mv_core::test_support::private_tempdir();
             let previous_state_dir = std::env::var_os("MULTIVERSE_STATE_DIR");
             let previous_plugin_state_dir = std::env::var_os("HERDR_PLUGIN_STATE_DIR");
             let previous_config = std::env::var_os("MULTIVERSE_CONFIG");
@@ -2590,7 +2607,7 @@ mod tests {
         // `tempfile::tempdir()` removes this on drop, including on panic
         // (card `20261115-b-c8065f`: the plain `create_dir_all` this
         // replaced only cleaned up past the assertion below).
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         assert!(projects_are_temporary(std::iter::once(dir.path())));
     }
 
@@ -2613,7 +2630,7 @@ mod tests {
 
     #[test]
     fn naming_parts_feed_python_agent_name() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let sandbox = dir.path().join("sandbox");
         std::fs::create_dir_all(&sandbox).unwrap();
         let config = load_config_str(
@@ -2621,10 +2638,10 @@ mod tests {
                 "[accounts.nexus-seat]\n\
                  kind = \"claude\"\n\
                  config_dir_var = \"CLAUDE_CONFIG_DIR\"\n\
-                 config_dir = \"{}\"\n\
+                 config_dir = '{}'\n\
                  interactive = true\n\
                  command = \"claude-interactive\"\n\
-                 [projects.sandbox]\npath = \"{}\"\n",
+                 [projects.sandbox]\npath = '{}'\n",
                 dir.path().display(),
                 sandbox.display()
             ),
@@ -2650,6 +2667,8 @@ mod tests {
     /// seat is always wrapped. Empty `HOME` resolves to `/`; unset `HOME`
     /// falls back to the passwd database. Neither path launches the bare
     /// command (the previous unit test explicitly accepted that hole).
+    // Unix only: an empty HOME means `/`.
+    #[cfg(unix)]
     #[test]
     fn nexus_launch_script_never_launches_claude_bare_when_home_is_missing_or_empty() {
         let (_dir, config) = chained_fixture(true);
@@ -2714,7 +2733,7 @@ mod tests {
     /// A config with one command-less seat of `kind`, plus a Nexus role
     /// model for it.
     fn commandless_seat(kind: &str, var: &str) -> (tempfile::TempDir, Config) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let home = dir.path().join("seat home");
         std::fs::create_dir_all(&home).unwrap();
         let toml = format!(
@@ -2724,7 +2743,7 @@ mod tests {
 \
              config_dir_var = \"{var}\"
 \
-             config_dir = \"{}\"
+             config_dir = '{}'
 \
              pool = \"{kind}\"
 \
@@ -2814,13 +2833,14 @@ mod tests {
         let (dir, config) = commandless_seat("claude", "CLAUDE_CONFIG_DIR");
         let seat = &config.accounts["seat"];
         let home = dir.path().join("seat home");
-        let directives = Path::new("/fleet/directives");
+        let directives = Path::new(concat!(drive!(), "/fleet/directives"));
+        let user_home = Path::new(concat!(drive!(), "/home/demo"));
         let script = nexus_launch_script(
             seat,
             "claude",
             "test-model",
             None,
-            Some(Path::new("/home/demo")),
+            Some(user_home),
             directives,
         )
         .unwrap();
@@ -2830,13 +2850,26 @@ mod tests {
                 "env 'CLAUDE_CONFIG_DIR={}' {}",
                 home.display(),
                 mv_engine::trust::claude_orchestrator_launch(
-                    "claude",
-                    &home,
-                    Path::new("/home/demo"),
-                    directives,
+                    "claude", &home, user_home, directives,
                 )
             )
         );
+    }
+
+    /// Claude names no form for a network folder in a rule, so the denies for
+    /// it could protect nothing.
+    #[test]
+    fn a_claude_seat_is_refused_on_windows_when_a_deny_could_not_match() {
+        let (_dir, config) = commandless_seat("claude", "CLAUDE_CONFIG_DIR");
+        let script = nexus_launch_script(
+            &config.accounts["seat"],
+            "claude",
+            "test-model",
+            None,
+            Some(Path::new(concat!(drive!(), "/home/demo"))),
+            Path::new(r"\\server\share\directives"),
+        );
+        assert_eq!(script.is_err(), cfg!(windows), "{script:?}");
     }
 
     #[test]
@@ -2887,7 +2920,7 @@ mod tests {
     }
 
     fn chained_fixture(worker_available: bool) -> (tempfile::TempDir, Config) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let sandbox = dir.path().join("sandbox");
         let claude_home = dir.path().join("claude-home");
         let worker_home = dir.path().join("worker-home");
@@ -2903,17 +2936,17 @@ mod tests {
             "[accounts.nexus-seat]\n\
              kind = \"claude\"\n\
              config_dir_var = \"CLAUDE_CONFIG_DIR\"\n\
-             config_dir = \"{}\"\n\
+             config_dir = '{}'\n\
              interactive = true\n\
              command = \"claude-interactive\"\n\
              [accounts.worker]\n\
              kind = \"codex\"\n\
              config_dir_var = \"CODEX_HOME\"\n\
-             config_dir = \"{}\"\n\
+             config_dir = '{}'\n\
              command = \"codex\"\n\
              {available}\
              [projects.sandbox]\n\
-             path = \"{}\"\n\
+             path = '{}'\n\
              [projects.sandbox.chains]\n\
              scout = [\"worker\"]\n\
              builder = [\"worker\"]\n\
@@ -2972,7 +3005,7 @@ mod tests {
 
     #[test]
     fn seed_render_includes_the_dispatch_table_and_review_policy_bullets() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let sandbox = dir.path().join("sandbox");
         std::fs::create_dir_all(sandbox.join(".multiverse")).unwrap();
         let (_hold, config) = chained_fixture(true);
@@ -3158,10 +3191,10 @@ mod tests {
     }
 
     fn sandbox_fixture(name: &str) -> (tempfile::TempDir, PathBuf, Config, PathBuf) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let sandbox = dir.path().join(name);
         std::fs::create_dir_all(sandbox.join(".multiverse")).unwrap();
-        let toml = format!("[projects.sandbox]\npath = \"{}\"\n", sandbox.display());
+        let toml = format!("[projects.sandbox]\npath = '{}'\n", sandbox.display());
         let config_path = sandbox.join("config.toml");
         let config = load_config_str(&toml, &config_path).unwrap();
         (dir, sandbox, config, config_path)
@@ -3201,11 +3234,11 @@ mod tests {
 
     #[test]
     fn dashboard_for_is_true_when_the_flag_is_set_or_the_project_is_listed() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let sandbox = dir.path().join("sandbox");
         std::fs::create_dir_all(&sandbox).unwrap();
         let config = load_config_str(
-            &format!("[projects.sandbox]\npath = \"{}\"\n", sandbox.display()),
+            &format!("[projects.sandbox]\npath = '{}'\n", sandbox.display()),
             Path::new("config.toml"),
         )
         .unwrap();
@@ -3221,7 +3254,7 @@ mod tests {
 
         let enabled = load_config_str(
             &format!(
-                "[board]\ndashboard_tab = true\n[projects.sandbox]\npath = \"{}\"\n",
+                "[board]\ndashboard_tab = true\n[projects.sandbox]\npath = '{}'\n",
                 sandbox.display()
             ),
             Path::new("config.toml"),
@@ -3589,11 +3622,11 @@ mod tests {
     }
 
     fn hub_fixture_with(extra_toml: &str) -> (tempfile::TempDir, PathBuf, Config, PathBuf) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let home = dir.path().join("home");
         std::fs::create_dir_all(home.join(".multiverse")).unwrap();
         let toml = format!(
-            "{extra_toml}[projects.{HUB_PROJECT_NAME}]\npath = \"{}\"\n",
+            "{extra_toml}[projects.{HUB_PROJECT_NAME}]\npath = '{}'\n",
             home.display()
         );
         let config_path = home.join("config.toml");
@@ -3872,7 +3905,7 @@ mod tests {
         // was acquired and before a concurrent `start` could have landed
         // the very agent this guard exists to catch.
         let _state = StateDirEnvGuard::new();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let sandbox = dir.path().join("sandbox");
         let claude_home = dir.path().join("claude-home");
         std::fs::create_dir_all(sandbox.join(".multiverse")).unwrap();
@@ -3883,10 +3916,10 @@ mod tests {
                 "[accounts.nexus-seat]\n\
                  kind = \"claude\"\n\
                  config_dir_var = \"CLAUDE_CONFIG_DIR\"\n\
-                 config_dir = \"{}\"\n\
+                 config_dir = '{}'\n\
                  interactive = true\n\
                  command = \"claude-interactive\"\n\
-                 [projects.sandbox]\npath = \"{}\"\n",
+                 [projects.sandbox]\npath = '{}'\n",
                 claude_home.display(),
                 sandbox.display()
             ),
@@ -4086,7 +4119,7 @@ mod tests {
         // seed or attempted a re-point, even though no live Nexus agent
         // could be found for this project.
         let _state = StateDirEnvGuard::new();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let sandbox = dir.path().join("sandbox");
         let claude_home = dir.path().join("claude-home");
         std::fs::create_dir_all(sandbox.join(".multiverse")).unwrap();
@@ -4097,10 +4130,10 @@ mod tests {
                 "[accounts.nexus-seat]\n\
                  kind = \"claude\"\n\
                  config_dir_var = \"CLAUDE_CONFIG_DIR\"\n\
-                 config_dir = \"{}\"\n\
+                 config_dir = '{}'\n\
                  interactive = true\n\
                  command = \"claude-interactive\"\n\
-                 [projects.sandbox]\npath = \"{}\"\n",
+                 [projects.sandbox]\npath = '{}'\n",
                 claude_home.display(),
                 sandbox.display()
             ),
@@ -4551,8 +4584,8 @@ mod tests {
 
     impl ReseedRig {
         fn new(name: &'static str) -> Self {
-            let dir = tempfile::tempdir().unwrap();
-            let base = dir.path().canonicalize().unwrap();
+            let dir = mv_core::test_support::private_tempdir();
+            let base = crate::commands::canonical(dir.path()).unwrap();
             let root = base.join("root");
             let seat_home = base.join("claude-home");
             std::fs::create_dir_all(&root).unwrap();
@@ -4563,10 +4596,10 @@ mod tests {
                     "[accounts.nexus-seat]\n\
                      kind = \"claude\"\n\
                      config_dir_var = \"CLAUDE_CONFIG_DIR\"\n\
-                     config_dir = \"{}\"\n\
+                     config_dir = '{}'\n\
                      interactive = true\n\
                      command = \"claude-interactive\"\n\
-                     [projects.{name}]\npath = \"{}\"\n",
+                     [projects.{name}]\npath = '{}'\n",
                     seat_home.display(),
                     root.display()
                 ),
@@ -4892,6 +4925,8 @@ mod tests {
     /// Fails without `repoint_done` after a seeded launch (first case),
     /// without `owe_repoint` before the launch (second), or without
     /// `clear_repoint` when no seat is configured (third).
+    // Unix only: it launches a Nexus.
+    #[cfg(unix)]
     #[test]
     fn a_fresh_start_owes_a_repoint_only_when_its_nexus_came_up_unseeded() {
         let _state = StateDirEnvGuard::new();
@@ -4914,8 +4949,8 @@ mod tests {
             ("unseeded", false, true, false),
             ("no seat", true, false, false),
         ] {
-            let dir = tempfile::tempdir().unwrap();
-            let base = dir.path().canonicalize().unwrap();
+            let dir = mv_core::test_support::private_tempdir();
+            let base = crate::commands::canonical(dir.path()).unwrap();
             let sandbox = base.join("sandbox");
             let seat_home = base.join("codex-home");
             std::fs::create_dir_all(&sandbox).unwrap();
@@ -4926,10 +4961,10 @@ mod tests {
                     "[accounts.nexus-seat]\n\
                      kind = \"codex\"\n\
                      config_dir_var = \"CODEX_HOME\"\n\
-                     config_dir = \"{}\"\n\
+                     config_dir = '{}'\n\
                      interactive = true\n\
                      command = \"codex\"\n\
-                     [projects.sandbox]\npath = \"{}\"\n",
+                     [projects.sandbox]\npath = '{}'\n",
                     seat_home.display(),
                     sandbox.display()
                 ),
@@ -5031,7 +5066,7 @@ mod tests {
 
     #[test]
     fn resolve_cwd_project_matches_registered_project_subdirectories_and_hub_home() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let sandbox = dir.path().join("sandbox");
         let sub = sandbox.join("src").join("nested");
         let hub = dir.path().join("hub-home");
@@ -5040,8 +5075,8 @@ mod tests {
         std::fs::create_dir_all(&hub).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
         let toml = format!(
-            "[projects.sandbox]\npath = \"{}\"\n\
-             [projects.{HUB_PROJECT_NAME}]\nshort = \"mv\"\npath = \"{}\"\n",
+            "[projects.sandbox]\npath = '{}'\n\
+             [projects.{HUB_PROJECT_NAME}]\nshort = \"mv\"\npath = '{}'\n",
             sandbox.display(),
             hub.display(),
         );

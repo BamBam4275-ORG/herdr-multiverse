@@ -52,6 +52,97 @@ mod web;
 /// boundary (task `20261105-fixer-e1b6cc`).
 pub(crate) mod worktrees;
 
+/// Refuse a command that Windows cannot run yet, before it does anything.
+/// Always `Ok` on Unix.
+pub(crate) fn refuse_on_windows(what: &str) -> Result<(), Failure> {
+    if cfg!(windows) {
+        return Err(Failure::Operation(format!(
+            "{what} is not supported on Windows yet"
+        )));
+    }
+    Ok(())
+}
+
+/// [`std::fs::canonicalize`], on Windows without the `\\?\` in front: `git`
+/// does not take that everywhere, and no path from the current folder or the
+/// config has it, so a comparison with one would always fail.
+pub(crate) fn canonical(path: impl AsRef<Path>) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(path).map(plain)
+}
+
+/// `\\?\C:\folder` as `C:\folder` on Windows. Any other path stays as it is.
+fn plain(path: PathBuf) -> PathBuf {
+    let on_drive = path
+        .to_str()
+        .filter(|_| cfg!(windows))
+        .and_then(|text| text.strip_prefix(r"\\?\"))
+        .filter(|rest| rest.as_bytes().get(1) == Some(&b':'))
+        .map(PathBuf::from);
+    on_drive.unwrap_or(path)
+}
+
+/// The current folder with links resolved, to compare with [`canonical`]. Unix
+/// always gives it that way; Windows gives it as it was entered.
+pub(crate) fn current_dir() -> std::io::Result<PathBuf> {
+    let cwd = std::env::current_dir()?;
+    if cfg!(windows) {
+        canonical(cwd)
+    } else {
+        Ok(cwd)
+    }
+}
+
+/// Goes before a made-up absolute path in a test constant: Windows wants a
+/// drive there. For a text built at run time there is [`native_paths`].
+#[cfg(all(test, unix))]
+macro_rules! drive {
+    () => {
+        ""
+    };
+}
+#[cfg(all(test, windows))]
+macro_rules! drive {
+    () => {
+        "C:"
+    };
+}
+#[cfg(test)]
+pub(crate) use drive;
+
+/// Test configs name made-up projects and accounts below `/`. The loader wants
+/// absolute paths, and on Windows those start with a drive. Links in JSON and
+/// the paths of temporary folders are left alone.
+#[cfg(test)]
+pub(crate) fn native_paths(text: &str) -> String {
+    let mut text = text.to_owned();
+    if cfg!(windows) {
+        for key in [
+            "path",
+            "config_dir",
+            "usage_file",
+            "auth_file",
+            "lane_env_file",
+            "host_lock",
+            "suite_state_dir",
+        ] {
+            for quote in ['\'', '"'] {
+                text = text.replace(&format!("{key} = {quote}/"), &format!("{key} = {quote}C:/"));
+            }
+        }
+    }
+    text
+}
+
+/// [`mv_config::load::load_config_str`] for a test config: see
+/// [`native_paths`].
+#[cfg(test)]
+pub(crate) fn load_config_str(
+    text: &str,
+    source: &Path,
+) -> Result<mv_config::load::Config, mv_config::error::ConfigError> {
+    mv_config::load::load_config_str(&native_paths(text), source)
+}
+
 fn config_override(args: &ArgMatches) -> Option<PathBuf> {
     args.get_one::<String>("config").map(PathBuf::from)
 }
@@ -63,6 +154,7 @@ pub(crate) fn load_config(args: &ArgMatches) -> Result<mv_config::load::Config, 
     let override_path = config_override(args);
     let path = mv_config::load::resolve_config_path_from_env(override_path.as_deref())
         .map_err(|e| Failure::Config(format!("cannot resolve config path: {e}")))?;
+    doctor::check_state_dir(&path)?;
     mv_config::load::load_config(&path).map_err(|e| Failure::Config(e.to_string()))
 }
 
@@ -176,7 +268,7 @@ mod project_for_path_tests {
 
     #[test]
     fn a_lane_worktree_resolves_to_the_containing_project() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = mv_core::test_support::private_tempdir();
         let config = config_with_nested_projects(tmp.path());
         let lane = tmp
             .path()
@@ -185,20 +277,20 @@ mod project_for_path_tests {
             .join(".multiverse")
             .join("worktrees")
             .join("lane");
-        let canonical = fs::canonicalize(&lane).unwrap();
-        let (name, root) = project_for_path(&config, &canonical).expect("worktree is inside child");
+        let lane = canonical(&lane).unwrap();
+        let (name, root) = project_for_path(&config, &lane).expect("worktree is inside child");
         assert_eq!(name, "child");
         assert_eq!(
             root,
-            fs::canonicalize(tmp.path().join("parent").join("child")).unwrap()
+            canonical(tmp.path().join("parent").join("child")).unwrap()
         );
     }
 
     #[test]
     fn a_nested_project_beats_its_parent() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = mv_core::test_support::private_tempdir();
         let config = config_with_nested_projects(tmp.path());
-        let child = fs::canonicalize(tmp.path().join("parent").join("child")).unwrap();
+        let child = canonical(tmp.path().join("parent").join("child")).unwrap();
         let (name, root) = project_for_path(&config, &child).expect("child root matches");
         assert_eq!(name, "child");
         assert_eq!(root, child);
@@ -206,12 +298,12 @@ mod project_for_path_tests {
 
     #[test]
     fn a_path_outside_every_project_is_none() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = mv_core::test_support::private_tempdir();
         let config = config_with_nested_projects(tmp.path());
         let outside = tmp.path().join("elsewhere");
         fs::create_dir_all(&outside).unwrap();
-        let canonical = fs::canonicalize(&outside).unwrap();
-        assert!(project_for_path(&config, &canonical).is_none());
+        let outside = canonical(&outside).unwrap();
+        assert!(project_for_path(&config, &outside).is_none());
     }
 }
 
@@ -310,17 +402,19 @@ pub(crate) fn project_root_by_name(
 /// Every `[projects.<name>]` whose canonical `path` is `target` or an
 /// ancestor of it is a candidate; the deepest one wins, so a nested
 /// project beats its parent and a lane worktree resolves to the project
-/// that contains it.
+/// that contains it. On Windows either form of an absolute `target` will do,
+/// and the root comes back in the form of [`canonical`].
 pub(crate) fn project_for_path<'c>(
     config: &'c mv_config::load::Config,
     target: &Path,
 ) -> Option<(&'c str, PathBuf)> {
+    let target = plain(target.to_path_buf());
     let mut best: Option<(&str, PathBuf)> = None;
     for (name, project) in &config.projects {
         let Some(raw) = project.path.value() else {
             continue;
         };
-        let Ok(root) = std::fs::canonicalize(raw) else {
+        let Ok(root) = canonical(raw) else {
             continue;
         };
         if target == root || target.starts_with(&root) {
@@ -348,7 +442,7 @@ pub(crate) fn project_for_path<'c>(
 pub(crate) fn current_project(args: &ArgMatches) -> Result<(String, PathBuf), Failure> {
     let cwd = std::env::current_dir()
         .map_err(|e| Failure::Operation(format!("cannot read current directory: {e}")))?;
-    let canonical_cwd = std::fs::canonicalize(&cwd)
+    let canonical_cwd = canonical(&cwd)
         .map_err(|e| Failure::Operation(format!("cannot resolve current directory: {e}")))?;
     let config = load_config(args)?;
     match project_for_path(&config, &canonical_cwd) {
@@ -545,7 +639,7 @@ fn guard_nexus_token(
     let token = token.to_string_lossy();
     let config = load_config(args)?;
     let mut projects = Vec::new();
-    if let Ok(cwd) = std::env::current_dir().and_then(std::fs::canonicalize) {
+    if let Ok(cwd) = std::env::current_dir().and_then(canonical) {
         if let Some((name, root)) = project_for_path(&config, &cwd) {
             projects.push((name.to_string(), root));
         }
@@ -563,7 +657,7 @@ fn guard_nexus_token(
                         if let Some(path) = project.path.value() {
                             projects.push((project.name.clone(), PathBuf::from(path)));
                         }
-                    } else if let Ok(path) = std::fs::canonicalize(value) {
+                    } else if let Ok(path) = canonical(value) {
                         let name = project_for_path(&config, &path)
                             .map(|(n, _)| n.to_string())
                             .unwrap_or_else(|| path.display().to_string());
@@ -647,6 +741,43 @@ pub fn run(matches: &ArgMatches) -> Result<(), Failure> {
         "heavy" => heavy::run(args),
         "config" => migrate::run_default(args),
         _ => unreachable!("clap only accepts commands in the routing table"),
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    /// Fails when one of these gets as far as the config, which does not exist.
+    #[test]
+    fn what_windows_cannot_do_yet_is_refused_first() {
+        for (argv, what) in [
+            (&["start", "--all"][..], "start"),
+            (&["up"], "up"),
+            (&["timer", "install"], "timer install"),
+            (&["timer", "uninstall"], "timer uninstall"),
+            (&["timer", "refresh"], "timer refresh"),
+            (
+                &["accounts", "statusline", "--install", "seat"],
+                "accounts statusline --install",
+            ),
+            (
+                &["onboard", "--non-interactive", "--start"],
+                "onboard --start",
+            ),
+            (
+                &["plugin", "pane", "dashboard"],
+                "plugin pane: leaving a shell in the pane",
+            ),
+        ] {
+            let matches = crate::args::command()
+                .try_get_matches_from(std::iter::once("multiverse").chain(argv.iter().copied()))
+                .unwrap();
+            let refusal = super::run(&matches).unwrap_err();
+            assert_eq!(
+                refusal.to_string(),
+                format!("{what} is not supported on Windows yet")
+            );
+            assert_eq!(refusal.code(), 1, "{what}");
+        }
     }
 }
 

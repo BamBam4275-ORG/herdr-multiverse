@@ -156,7 +156,7 @@ fn project_for_agent(config: &Config, name: &str, cwd: &str) -> String {
         return String::new();
     }
     let path = Path::new(cwd);
-    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let canonical = super::canonical(path).unwrap_or_else(|_| path.to_path_buf());
     project_for_path(config, &canonical)
         .map(|(name, _)| name.to_owned())
         .unwrap_or_default()

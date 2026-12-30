@@ -148,15 +148,19 @@ fn build_plan(from: &Path, config_dir: &Path, state_dir: &Path) -> io::Result<Ve
 
 /// `fs::create_dir_all`, then `chmod 0700` — idempotent, so calling this
 /// on a directory a Herdr install already created just re-asserts the
-/// mode the brief calls for rather than failing on `AlreadyExists`.
+/// mode the brief calls for rather than failing on `AlreadyExists`. On
+/// Windows the folder is made private to this user, SYSTEM and Administrators.
 fn ensure_dir_0700(path: &Path) -> io::Result<()> {
-    fs::create_dir_all(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        fs::create_dir_all(path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
     }
-    Ok(())
+    #[cfg(windows)]
+    {
+        mv_core::private::ensure_dir(path)
+    }
 }
 
 /// Every `Copy` destination already present at `from`'s plan — the set
@@ -252,7 +256,11 @@ pub(crate) fn run(args: &ArgMatches, out: &mut dyn Write) -> Result<(), Failure>
     let from = args
         .get_one::<String>("from")
         .map(PathBuf::from)
-        .unwrap_or_else(|| mv_config::load::home_dir_from_env().join(".config/multiverse"));
+        .unwrap_or_else(|| {
+            mv_config::load::home_dir_from_env()
+                .join(".config")
+                .join("multiverse")
+        });
 
     if !from.is_dir() {
         return Err(Failure::Operation(format!(
@@ -311,8 +319,8 @@ mod tests {
     }
 
     fn layout() -> Layout {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
+        let root = crate::commands::canonical(dir.path()).unwrap();
         let from = root.join("from");
         let config_dir = root.join("config");
         let state_dir = root.join("state");
@@ -595,6 +603,8 @@ mod tests {
         );
     }
 
+    // Unix only: Windows has no mode; the next test is for every system.
+    #[cfg(unix)]
     #[test]
     fn files_are_mode_0600_and_directories_are_mode_0700() {
         use std::os::unix::fs::PermissionsExt;
@@ -616,6 +626,24 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(dir_mode & 0o777, 0o700);
+    }
+
+    #[test]
+    fn imported_files_and_the_folders_made_for_them_are_private() {
+        use mv_core::test_support::is_private;
+
+        let _guard = serialized();
+        let fixture = layout();
+        write(&fixture.from.join("config.toml"), "[projects.a]\n");
+        write(&fixture.from.join("directives").join("one.md"), "note");
+
+        run_import(&fixture, &[]).unwrap();
+
+        let directives = fixture.state_dir.join("directives");
+        assert!(is_private(&fixture.config_dir.join("config.toml")));
+        assert!(is_private(&fixture.state_dir));
+        assert!(is_private(&directives));
+        assert!(is_private(&directives.join("one.md")));
     }
 
     #[test]

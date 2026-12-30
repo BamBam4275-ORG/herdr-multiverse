@@ -265,13 +265,14 @@ fn write_project_table(
     // its destination, and a rename onto a symlink replaces the link
     // itself. A config.toml symlinked into a dotfiles repo must keep
     // being a link, with the new bytes landing in its target.
-    let resolved = std::fs::canonicalize(config_path).map_err(|error| {
+    let resolved = super::canonical(config_path).map_err(|error| {
         Failure::Operation(format!(
             "could not resolve {}: {error}",
             config_path.display()
         ))
     })?;
     let config_path = resolved.as_path();
+    #[cfg(unix)]
     let original_mode = file_mode(config_path)?;
     let text = std::fs::read_to_string(config_path).map_err(|error| {
         Failure::Operation(format!("could not read {}: {error}", config_path.display()))
@@ -336,6 +337,7 @@ fn write_project_table(
             config_path.display()
         ))
     })?;
+    #[cfg(unix)]
     restore_file_mode(config_path, original_mode)?;
 
     Ok(block)
@@ -404,7 +406,9 @@ fn append_project_table(
 /// `config_path`'s current permission mode, read before [`write_atomic`]
 /// replaces the file — `write_atomic` always leaves its temp file at mode
 /// `0600`, so the caller restores the original afterward rather than
-/// silently narrowing a config that was, say, group-readable.
+/// silently narrowing a config that was, say, group-readable. Windows has no
+/// mode: there a written config is always private to this user, SYSTEM and
+/// Administrators, whatever access list it had.
 ///
 /// [`write_atomic`]: mv_core::atomic::write_atomic
 #[cfg(unix)]
@@ -415,11 +419,6 @@ fn file_mode(config_path: &Path) -> Result<u32, Failure> {
         .map_err(|error| {
             Failure::Operation(format!("could not stat {}: {error}", config_path.display()))
         })
-}
-
-#[cfg(not(unix))]
-fn file_mode(_config_path: &Path) -> Result<(), Failure> {
-    Ok(())
 }
 
 #[cfg(unix)]
@@ -433,14 +432,9 @@ fn restore_file_mode(config_path: &Path, mode: u32) -> Result<(), Failure> {
     })
 }
 
-#[cfg(not(unix))]
-fn restore_file_mode(_config_path: &Path, _mode: ()) -> Result<(), Failure> {
-    Ok(())
-}
-
 /// Resolve `raw_path` to an existing directory, or report why not.
 pub(crate) fn canonicalize_project_path(raw_path: &str) -> Result<PathBuf, Failure> {
-    match std::fs::canonicalize(raw_path) {
+    match super::canonical(raw_path) {
         Ok(path) if path.is_dir() => Ok(path),
         _ => {
             println!("config error: {raw_path:?} is not an existing directory.");
@@ -464,7 +458,7 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
         return Err(Failure::Reported(NEEDS_CONFIG));
     }
     let config_path =
-        std::fs::canonicalize(&config_path).map_err(|error| Failure::Config(error.to_string()))?;
+        super::canonical(&config_path).map_err(|error| Failure::Config(error.to_string()))?;
     // A stable sidecar protects the entire load/validate/append transaction,
     // including against an editor replacing the config inode.
     let _lock = if args.get_flag("dry-run") {
@@ -515,7 +509,8 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
 // Shared by the add/new byte-preservation tests. Keep the expected block
 // independent of the writer and its preview so a mutation cannot bless itself.
 #[cfg(test)]
-pub(super) const REGISTRATION_FIXTURE: &str = r#"# Operator's hand-formatted config
+pub(super) const REGISTRATION_FIXTURE: &str = concat!(
+    r#"# Operator's hand-formatted config
 max_concurrent  =  3 # keep spacing
 notes = { "z key" = 'last', first = [ 2, 1 ] } # inline table
 
@@ -529,32 +524,42 @@ message = "second" # keep order
 codex = "m"
 
 [projects."old.repo"] # quoted existing key
-path  =  '/home/op/old.repo' # literal string
+path  =  '"#,
+    super::drive!(),
+    r#"/home/op/old.repo' # literal string
 
 [accounts."seat"]
 pool = "codex:a" # unusual field order
-config_dir = "/home/op/codex"
+config_dir = ""#,
+    super::drive!(),
+    r#"/home/op/codex"
 kind = "codex"
 config_dir_var = "CODEX_HOME"
 # trailing operator comment
-"#;
+"#
+);
 
 #[cfg(test)]
 pub(super) fn registration_expected(before: &str, path: &Path, seat: bool) -> String {
     let marker = "\n[accounts.\"seat\"]";
     let (head, tail) = before.split_once(marker).unwrap();
     let pin = if seat { "seat = \"seat\"\n" } else { "" };
+    // A Windows path is written as a literal string, for its `\`.
+    let path = path.display().to_string();
+    let quote = if path.contains('\\') { '\'' } else { '"' };
     format!(
-        "{head}\n[projects.\"new.repo\"]\npath = \"{}\"\n{pin}\n[projects.\"new.repo\".chains]\n\
+        "{head}\n[projects.\"new.repo\"]\npath = {quote}{path}{quote}\n{pin}\n[projects.\"new.repo\".chains]\n\
 # Recommended set: critic off builder's vendor, artisan off the house vendor (builder's lead), read-only roles on the cheap seat first, local only last in scout and archivist.\n\
-scout = [\"seat\"]\n{marker}{tail}",
-        path.display()
+scout = [\"seat\"]\n{marker}{tail}"
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::{drive, native_paths};
+
+    const NEW_REPO: &str = concat!(drive!(), "/home/op/new.repo");
 
     #[cfg(unix)]
     #[test]
@@ -625,11 +630,11 @@ mod tests {
 
     #[test]
     fn register_preserves_combined_fixture_bytes() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let path = dir.path().join("config.toml");
         std::fs::write(&path, REGISTRATION_FIXTURE).unwrap();
         let config = mv_config::load::load_config(&path).unwrap();
-        let project = Path::new("/home/op/new.repo");
+        let project = Path::new(NEW_REPO);
         register(&path, &config, project, "new.repo", Some("seat"), false).unwrap();
         assert_eq!(
             std::fs::read(&path).unwrap(),
@@ -639,12 +644,12 @@ mod tests {
 
     #[test]
     fn register_preserves_crlf_without_other_changes() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let path = dir.path().join("config.toml");
         let before = REGISTRATION_FIXTURE.replace('\n', "\r\n");
         std::fs::write(&path, &before).unwrap();
         let config = mv_config::load::load_config(&path).unwrap();
-        let project = Path::new("/home/op/new.repo");
+        let project = Path::new(NEW_REPO);
         register(&path, &config, project, "new.repo", None, false).unwrap();
         let expected =
             registration_expected(REGISTRATION_FIXTURE, project, false).replace('\n', "\r\n");
@@ -653,20 +658,13 @@ mod tests {
 
     #[test]
     fn register_refuses_mixed_line_endings_without_other_changes() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let path = dir.path().join("config.toml");
         let before = REGISTRATION_FIXTURE.replacen('\n', "\r\n", 1);
         std::fs::write(&path, &before).unwrap();
         let config = mv_config::load::load_config(&path).unwrap();
-        let error = register(
-            &path,
-            &config,
-            Path::new("/home/op/new.repo"),
-            "new.repo",
-            None,
-            false,
-        )
-        .unwrap_err();
+        let error =
+            register(&path, &config, Path::new(NEW_REPO), "new.repo", None, false).unwrap_err();
         assert_eq!(error.code(), NEEDS_CONFIG);
         let message = error.to_string();
         assert!(
@@ -698,21 +696,14 @@ mod tests {
             ),
             ("missing", None, crate::exit::ERROR),
         ] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = mv_core::test_support::private_tempdir();
             let path = dir.path().join("config.toml");
-            let config = mv_config::load::load_config_str(REGISTRATION_FIXTURE, &path).unwrap();
+            let config = crate::commands::load_config_str(REGISTRATION_FIXTURE, &path).unwrap();
             if let Some(before) = before {
                 std::fs::write(&path, before).unwrap();
             }
-            let error = register(
-                &path,
-                &config,
-                Path::new("/home/op/new.repo"),
-                "new.repo",
-                None,
-                false,
-            )
-            .unwrap_err();
+            let error =
+                register(&path, &config, Path::new(NEW_REPO), "new.repo", None, false).unwrap_err();
             assert_eq!(error.code(), code, "{label}: {error}");
             if let Some(before) = before {
                 assert_eq!(std::fs::read(&path).unwrap(), before, "{label}");
@@ -727,10 +718,12 @@ mod tests {
         }
     }
 
+    // Unix only: the wait counts open descriptors.
+    #[cfg(unix)]
     #[test]
     fn add_waits_for_config_sidecar_then_loads_the_latest_config() {
         use std::sync::mpsc;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let config = dir.path().join("config.toml");
         let project = dir.path().join("project");
         std::fs::create_dir(&project).unwrap();
@@ -802,11 +795,12 @@ mod tests {
     /// that comment rather than after it.
     #[test]
     fn register_appends_the_block_byte_identically_to_a_config_with_comments() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let project_dir = dir.path().join("newrepo");
         std::fs::create_dir(&project_dir).unwrap();
         let config_path = dir.path().join("config.toml");
-        let toml = "\
+        let toml = native_paths(
+            "\
 # leading comment, must survive untouched
 [accounts.seat]
 kind = \"codex\" # inline comment
@@ -818,9 +812,10 @@ pool = \"codex:a\"
 [roles.scout.models]
 codex = \"m\"
 # trailing comment, must survive untouched
-";
-        std::fs::write(&config_path, toml).unwrap();
-        let config = mv_config::load::load_config_str(toml, &config_path).unwrap();
+",
+        );
+        std::fs::write(&config_path, &toml).unwrap();
+        let config = crate::commands::load_config_str(&toml, &config_path).unwrap();
 
         let block = register(&config_path, &config, &project_dir, "newrepo", None, false).unwrap();
 
@@ -855,14 +850,14 @@ codex = \"m\"
     fn register_replaces_the_live_config_by_atomic_rename_never_in_place() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let project_dir = dir.path().join("newrepo");
         std::fs::create_dir(&project_dir).unwrap();
         let config_path = dir.path().join("config.toml");
         let toml = "# comment\n[accounts.seat]\nkind = \"codex\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"/tmp\"\npool = \"codex:a\"\n\n[roles.scout]\n[roles.scout.models]\ncodex = \"m\"\n";
         std::fs::write(&config_path, toml).unwrap();
         std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o640)).unwrap();
-        let config = mv_config::load::load_config_str(toml, &config_path).unwrap();
+        let config = crate::commands::load_config_str(toml, &config_path).unwrap();
 
         let before = std::fs::metadata(&config_path).unwrap();
 
@@ -901,7 +896,7 @@ codex = \"m\"
     #[test]
     #[cfg(unix)]
     fn register_keeps_a_symlinked_config_a_symlink_and_writes_its_target() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let project_dir = dir.path().join("newrepo");
         std::fs::create_dir(&project_dir).unwrap();
         let dotfiles = dir.path().join("dotfiles");
@@ -911,7 +906,7 @@ codex = \"m\"
         std::fs::write(&target, toml).unwrap();
         let link = dir.path().join("config.toml");
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        let config = mv_config::load::load_config_str(toml, &link).unwrap();
+        let config = crate::commands::load_config_str(toml, &link).unwrap();
 
         register(
             &link,
@@ -942,9 +937,11 @@ codex = \"m\"
     /// contains a `"` must still produce a `config.toml` fragment the
     /// loader can read back, not one that breaks mid-string the way a
     /// raw `canonical_path.display()` interpolation does.
+    // Unix only: Windows takes no `"` in a file name.
+    #[cfg(unix)]
     #[test]
     fn register_escapes_a_quote_in_the_project_path_so_reload_succeeds() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let project_dir = dir.path().join("proj\"x");
         std::fs::create_dir(&project_dir).unwrap();
 
@@ -959,7 +956,7 @@ pool = "codex:a"
 [roles.scout.models]
 codex = "m"
 "#;
-        let config = mv_config::load::load_config_str(toml, Path::new("config.toml")).unwrap();
+        let config = crate::commands::load_config_str(toml, Path::new("config.toml")).unwrap();
         let block = register(
             Path::new("config.toml"),
             &config,
@@ -971,17 +968,17 @@ codex = "m"
         .unwrap();
 
         let reloaded =
-            mv_config::load::load_config_str(&format!("{toml}{block}"), Path::new("config.toml"))
+            crate::commands::load_config_str(&format!("{toml}{block}"), Path::new("config.toml"))
                 .expect("the appended block must itself be loadable TOML");
         let project = &reloaded.projects["projx"];
         assert_eq!(project_path(project), Some(project_dir.as_path()));
     }
 
     fn dry_run_block(toml: &str) -> Result<String, Failure> {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let project_dir = dir.path().join("newrepo");
         std::fs::create_dir(&project_dir).unwrap();
-        let config = mv_config::load::load_config_str(toml, Path::new("config.toml")).unwrap();
+        let config = crate::commands::load_config_str(toml, Path::new("config.toml")).unwrap();
         register(
             Path::new("config.toml"),
             &config,
@@ -1050,7 +1047,7 @@ interactive = true
                 "claude = \"m\"\ncodex = \"m\"\ngrok = \"m\"",
             )
         );
-        let config = mv_config::load::load_config_str(&toml, Path::new("config.toml")).unwrap();
+        let config = crate::commands::load_config_str(&toml, Path::new("config.toml")).unwrap();
         let block = dry_run_block(&toml).unwrap();
         let chains = block.split("[projects.newrepo.chains]\n").nth(1).unwrap();
 
@@ -1279,19 +1276,23 @@ claude = "m"
     }
     /// Card `20261206-b-699b5b` fixtures: one seat and one role, so the
     /// recommended chain table is non-empty and every config below loads.
-    const SEAT: &str = "[accounts.seat]\nkind = \"codex\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"/tmp\"\npool = \"codex:a\"\n";
+    const SEAT: &str = concat!(
+        "[accounts.seat]\nkind = \"codex\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"",
+        drive!(),
+        "/tmp\"\npool = \"codex:a\"\n"
+    );
     const ROLE: &str = "[roles.scout]\n[roles.scout.models]\ncodex = \"m\"\n";
 
     /// Writes `toml` to a temp `config.toml`, makes a `newrepo` project
     /// directory beside it, and runs a real (non-dry-run) [`register`]
     /// against the config `toml` loads as.
     fn register_into(toml: &str) -> (tempfile::TempDir, PathBuf, Result<String, Failure>) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let project_dir = dir.path().join("newrepo");
         std::fs::create_dir(&project_dir).unwrap();
         let config_path = dir.path().join("config.toml");
         std::fs::write(&config_path, toml).unwrap();
-        let config = mv_config::load::load_config_str(toml, &config_path).unwrap();
+        let config = crate::commands::load_config_str(toml, &config_path).unwrap();
         let result = register(&config_path, &config, &project_dir, "newrepo", None, false);
         (dir, config_path, result)
     }
@@ -1308,7 +1309,7 @@ claude = "m"
     /// `others` are registered, `newrepo` at its own directory.
     fn assert_reloads_with(config_path: &Path, others: &[&str]) -> String {
         let text = std::fs::read_to_string(config_path).unwrap();
-        let reloaded = mv_config::load::load_config_str(&text, config_path)
+        let reloaded = crate::commands::load_config_str(&text, config_path)
             .unwrap_or_else(|error| panic!("written config must load: {error}\n{text}"));
         let project_dir = config_path.parent().unwrap().join("newrepo");
         assert_eq!(
@@ -1334,9 +1335,9 @@ claude = "m"
     /// `projects` the loader could not parse. Now refused, file untouched.
     #[test]
     fn register_refuses_an_inline_projects_table_and_leaves_the_file_byte_identical() {
-        let toml = format!(
+        let toml = native_paths(&format!(
             "# inline projects, must survive\nprojects = {{ other = {{ path = \"/tmp\" }} }}\n\n{SEAT}\n{ROLE}"
-        );
+        ));
         let (_dir, config_path, result) = register_into(&toml);
         assert_eq!(result.unwrap_err().code(), NEEDS_CONFIG);
         assert_eq!(std::fs::read_to_string(&config_path).unwrap(), toml);
@@ -1346,15 +1347,17 @@ claude = "m"
     /// root; the new project joins it as a header table and both load.
     #[test]
     fn register_adds_beside_dotted_project_keys_and_keeps_comments() {
-        let toml = format!(
+        let toml = native_paths(&format!(
             "# dotted projects, must survive\nprojects.other.path = \"/tmp\" # inline note\n\n{SEAT}\n{ROLE}# end of file\n"
-        );
+        ));
         let (_dir, config_path, result) = register_into(&toml);
         result.unwrap();
         let text = assert_reloads_with(&config_path, &["other"]);
         assert_comments_kept(&toml, &text);
         assert!(
-            text.contains("projects.other.path = \"/tmp\" # inline note"),
+            text.contains(&native_paths(
+                "projects.other.path = \"/tmp\" # inline note"
+            )),
             "{text}"
         );
     }
@@ -1365,9 +1368,9 @@ claude = "m"
     /// keys from, the trailing section.
     #[test]
     fn register_keeps_a_trailing_section_intact_and_its_keys_its_own() {
-        let toml = format!(
+        let toml = native_paths(&format!(
             "{SEAT}\n# projects\n[projects.other]\npath = \"/tmp\"\n\n[projects.other.chains]\nscout = [\"seat\"]\n\n# roles last\n{ROLE}# trailing comment\n"
-        );
+        ));
         let (_dir, config_path, result) = register_into(&toml);
         result.unwrap();
         let text = assert_reloads_with(&config_path, &["other"]);
@@ -1389,9 +1392,9 @@ claude = "m"
     /// an existing project table, all survive the write.
     #[test]
     fn register_preserves_every_comment_in_the_config() {
-        let toml = format!(
+        let toml = native_paths(&format!(
             "# top\n{SEAT}# after seat\n\n[projects.other] # header note\n# inside other\npath = \"/tmp\" # path note\n\n{ROLE}# bottom\n"
-        );
+        ));
         let (_dir, config_path, result) = register_into(&toml);
         result.unwrap();
         let text = assert_reloads_with(&config_path, &["other"]);
@@ -1404,19 +1407,21 @@ claude = "m"
     /// with the file left byte-identical.
     #[test]
     fn register_refuses_a_duplicate_key_and_leaves_the_file_byte_identical() {
-        let toml = format!("# keep\n{SEAT}\n[projects.newrepo]\npath = \"/tmp\"\n\n{ROLE}");
+        let toml = native_paths(&format!(
+            "# keep\n{SEAT}\n[projects.newrepo]\npath = \"/tmp\"\n\n{ROLE}"
+        ));
         let (_dir, config_path, result) = register_into(&toml);
         assert_eq!(result.unwrap_err().code(), NEEDS_CONFIG);
         assert_eq!(std::fs::read_to_string(&config_path).unwrap(), toml);
 
         // Stale config: the caller's view has no `newrepo`, the file does.
         let stale = format!("{SEAT}\n{ROLE}");
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let project_dir = dir.path().join("newrepo");
         std::fs::create_dir(&project_dir).unwrap();
         let config_path = dir.path().join("config.toml");
         std::fs::write(&config_path, &toml).unwrap();
-        let config = mv_config::load::load_config_str(&stale, &config_path).unwrap();
+        let config = crate::commands::load_config_str(&stale, &config_path).unwrap();
         let err =
             register(&config_path, &config, &project_dir, "newrepo", None, false).unwrap_err();
         assert_eq!(err.code(), NEEDS_CONFIG);
@@ -1428,12 +1433,12 @@ claude = "m"
     #[test]
     fn register_quotes_a_name_that_is_not_a_bare_key() {
         let toml = format!("{SEAT}\n{ROLE}");
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let project_dir = dir.path().join("newrepo");
         std::fs::create_dir(&project_dir).unwrap();
         let config_path = dir.path().join("config.toml");
         std::fs::write(&config_path, &toml).unwrap();
-        let config = mv_config::load::load_config_str(&toml, &config_path).unwrap();
+        let config = crate::commands::load_config_str(&toml, &config_path).unwrap();
         register(
             &config_path,
             &config,
@@ -1444,7 +1449,7 @@ claude = "m"
         )
         .unwrap();
         let text = std::fs::read_to_string(&config_path).unwrap();
-        let reloaded = mv_config::load::load_config_str(&text, &config_path).unwrap();
+        let reloaded = crate::commands::load_config_str(&text, &config_path).unwrap();
         assert_eq!(
             reloaded
                 .projects
@@ -1456,17 +1461,17 @@ claude = "m"
     }
     #[test]
     fn register_preserves_crlf_and_refuses_mixed_endings_without_writing() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let project = dir.path().join("new-project");
         std::fs::create_dir(&project).unwrap();
         let config_path = dir.path().join("config.toml");
-        let lf = "# comment\n[accounts.seat]\nkind = \"codex\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"/home/op/codex\"\npool = \"codex:a\"\n[roles.scout.models]\ncodex = \"m\"\n";
+        let lf = native_paths("# comment\n[accounts.seat]\nkind = \"codex\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"/home/op/codex\"\npool = \"codex:a\"\n[roles.scout.models]\ncodex = \"m\"\n");
         for (original, valid) in [
             (lf.replace('\n', "\r\n"), true),
             (lf.replacen('\n', "\r\n", 1), false),
         ] {
             std::fs::write(&config_path, &original).unwrap();
-            let config = mv_config::load::load_config_str(&original, &config_path).unwrap();
+            let config = crate::commands::load_config_str(&original, &config_path).unwrap();
             let result = register(&config_path, &config, &project, "new-project", None, false);
             if valid {
                 result.unwrap();

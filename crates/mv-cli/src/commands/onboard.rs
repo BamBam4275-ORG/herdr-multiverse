@@ -355,6 +355,12 @@ fn io_fail(error: io::Error) -> Failure {
 }
 
 fn home_dir() -> Result<PathBuf, Failure> {
+    // Windows has HOME only where somebody set it.
+    if cfg!(windows) {
+        return load::resolve_home_dir().ok_or_else(|| {
+            Failure::Config("no home folder found; cannot derive default account paths".into())
+        });
+    }
     std::env::var_os("HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
@@ -379,6 +385,9 @@ fn run_with(
     stdin_is_terminal: bool,
 ) -> Result<(), Failure> {
     let options = Options::from_args(args);
+    if options.start {
+        super::refuse_on_windows("onboard --start")?;
+    }
     if !options.non_interactive && !stdin_is_terminal {
         return Err(Failure::Operation(
             "onboard is interactive; pass --non-interactive to apply defaults".into(),
@@ -744,6 +753,13 @@ fn run_with(
         let name = spec.name.as_str();
         let should_start = if options.non_interactive {
             options.start
+        } else if cfg!(windows) {
+            writeln!(
+                out,
+                "Not started: `multiverse start` is not supported on Windows yet."
+            )
+            .map_err(io_fail)?;
+            false
         } else {
             let mut prompt = StdinPrompt { input };
             prompt.confirm(out, &format!("Run `multiverse start {name}` now"), true)?
@@ -821,11 +837,11 @@ fn keep_line_endings(
 /// sidecar `add` and `new` lock on. When `config_path` exists (including
 /// through a symlink), canonicalize it directly so a symlinked config
 /// locks its target; when `config_path` does not exist yet (fresh
-/// onboard), ensure its parent directory exists (mode `0700` on unix),
+/// onboard), ensure its parent directory exists ([`create_config_dir`]),
 /// canonicalize the parent, and join the file name so the lock path
-/// matches what `std::fs::canonicalize` will return once the file exists.
+/// matches what `canonical` will return once the file exists.
 fn canonical_config_path_for_lock(config_path: &Path) -> Result<PathBuf, Failure> {
-    match std::fs::canonicalize(config_path) {
+    match super::canonical(config_path) {
         Ok(resolved) => Ok(resolved),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             let parent = match config_path.parent() {
@@ -833,17 +849,9 @@ fn canonical_config_path_for_lock(config_path: &Path) -> Result<PathBuf, Failure
                 _ => Path::new("."),
             };
             if !parent.exists() {
-                std::fs::create_dir_all(parent).map_err(|err| {
-                    Failure::Operation(format!("could not create {}: {err}", parent.display()))
-                })?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ =
-                        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-                }
+                create_config_dir(parent)?;
             }
-            let canonical_parent = std::fs::canonicalize(parent).map_err(|err| {
+            let canonical_parent = super::canonical(parent).map_err(|err| {
                 Failure::Operation(format!("could not resolve {}: {err}", parent.display()))
             })?;
             let file_name = config_path.file_name().ok_or_else(|| {
@@ -859,6 +867,24 @@ fn canonical_config_path_for_lock(config_path: &Path) -> Result<PathBuf, Failure
             config_path.display()
         ))),
     }
+}
+
+/// Create the missing folder of a new config: mode `0700` on Unix, private to
+/// this user, SYSTEM and Administrators on Windows.
+fn create_config_dir(parent: &Path) -> Result<(), Failure> {
+    #[cfg(unix)]
+    let created = std::fs::create_dir_all(parent);
+    #[cfg(windows)]
+    let created = mv_core::private::ensure_dir(parent);
+    created.map_err(|error| {
+        Failure::Operation(format!("could not create {}: {error}", parent.display()))
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
 }
 
 /// Reconcile onboard's already-confirmed `seats` and `interactive_seat`
@@ -1124,7 +1150,14 @@ fn backup_config(config_path: &Path) -> Result<PathBuf, Failure> {
         backup = config_path.with_file_name(format!("{file_name}.bak-{stamp}-{n}"));
         n += 1;
     }
-    std::fs::copy(config_path, &backup).map_err(|error| {
+    #[cfg(unix)]
+    let copied = std::fs::copy(config_path, &backup);
+    // A plain copy would be open to whoever may read the folder.
+    #[cfg(windows)]
+    let copied = std::fs::read(config_path).and_then(|bytes| {
+        mv_core::atomic::write_atomic_new(&backup, |file| file.write_all(&bytes))
+    });
+    copied.map_err(|error| {
         Failure::Operation(format!(
             "could not back up {} to {}: {error}; nothing written",
             config_path.display(),
@@ -1222,12 +1255,13 @@ fn ask_config_dir(
             default_dir,
         )?;
         let config_dir = expand_home(&answer, home);
-        if config_dir.starts_with('/') {
+        if Path::new(&config_dir).is_absolute() {
             return Ok(config_dir);
         }
+        let root = if cfg!(windows) { "a drive" } else { "/" };
         writeln!(
             out,
-            "{config_dir:?} is not an absolute path; start it with / or ~/."
+            "{config_dir:?} is not an absolute path; start it with {root} or ~/."
         )
         .map_err(io_fail)?;
         last = config_dir;
@@ -1243,7 +1277,10 @@ fn ask_config_dir(
 fn expand_home(answer: &str, home: &Path) -> String {
     if answer == "~" {
         home.display().to_string()
-    } else if let Some(rest) = answer.strip_prefix("~/") {
+    } else if let Some(rest) = answer
+        .strip_prefix("~/")
+        .or_else(|| answer.strip_prefix(r"~\").filter(|_| cfg!(windows)))
+    {
         home.join(rest).display().to_string()
     } else {
         answer.to_owned()
@@ -1585,20 +1622,15 @@ fn lock_config(config_path: &Path) -> Result<mv_core::lock::LockGuard, Failure> 
 
 fn write_config(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
     if let Some(parent) = path.parent().filter(|parent| !parent.exists()) {
-        std::fs::create_dir_all(parent).map_err(|error| {
-            Failure::Operation(format!("could not create {}: {error}", parent.display()))
-        })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-        }
+        create_config_dir(parent)?;
     }
+    // Windows has no mode to keep: a written config is always private there.
+    #[cfg(unix)]
     let original_mode = path.is_file().then(|| file_mode(path)).transpose()?;
     // Resolve a symlink target the same way `add::register` does, so a
     // config.toml that is a link keeps being a link.
     let resolved = if path.exists() {
-        std::fs::canonicalize(path).map_err(|error| {
+        super::canonical(path).map_err(|error| {
             Failure::Operation(format!("could not resolve {}: {error}", path.display()))
         })?
     } else {
@@ -1607,6 +1639,7 @@ fn write_config(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
     mv_core::atomic::write_atomic(&resolved, bytes).map_err(|error| {
         Failure::Operation(format!("could not write {}: {error}", resolved.display()))
     })?;
+    #[cfg(unix)]
     if let Some(mode) = original_mode {
         restore_file_mode(&resolved, mode)?;
     }
@@ -1621,11 +1654,6 @@ fn file_mode(path: &Path) -> Result<u32, Failure> {
         .map_err(|error| Failure::Operation(format!("could not stat {}: {error}", path.display())))
 }
 
-#[cfg(not(unix))]
-fn file_mode(_path: &Path) -> Result<(), Failure> {
-    Ok(())
-}
-
 #[cfg(unix)]
 fn restore_file_mode(path: &Path, mode: u32) -> Result<(), Failure> {
     use std::os::unix::fs::PermissionsExt;
@@ -1635,11 +1663,6 @@ fn restore_file_mode(path: &Path, mode: u32) -> Result<(), Failure> {
             path.display()
         ))
     })
-}
-
-#[cfg(not(unix))]
-fn restore_file_mode(_path: &Path, _mode: ()) -> Result<(), Failure> {
-    Ok(())
 }
 
 const NOT_LOGGED_IN: &str = "not logged in";
@@ -1677,6 +1700,11 @@ fn login_gap(account: &Account) -> Option<&'static str> {
 fn sign_in_hint(account: &Account) -> String {
     let dir = account.config_dir.as_raw();
     match account.kind.as_str() {
+        // Neither cmd.exe nor PowerShell takes a variable in front of a command.
+        "claude" if cfg!(windows) => {
+            format!("set CLAUDE_CONFIG_DIR to {dir}, run claude, then /login")
+        }
+        "codex" if cfg!(windows) => format!("set CODEX_HOME to {dir}, then run codex login"),
         "claude" => format!("CLAUDE_CONFIG_DIR={dir} claude, then /login"),
         "codex" => format!("CODEX_HOME={dir} codex login"),
         _ => format!(
@@ -1953,7 +1981,7 @@ fn resolve_first_project(
     let default = cwd.display().to_string();
     for _ in 0..ATTEMPTS {
         let raw = prompt.ask(out, "Project path", &default)?;
-        let path = match std::fs::canonicalize(&raw) {
+        let path = match super::canonical(&raw) {
             Ok(path) if path.is_dir() => path,
             _ => {
                 writeln!(
@@ -1991,7 +2019,7 @@ fn resolve_first_project(
 fn project_conflict(config: &Config, path: &Path, name: &str) -> Result<bool, String> {
     let same_path = |project: &mv_config::load::Project| {
         project_path(project)
-            .and_then(|configured| std::fs::canonicalize(configured).ok())
+            .and_then(|configured| super::canonical(configured).ok())
             .is_some_and(|configured| configured == path)
     };
     if let Some(project) = config.projects.get(name) {
@@ -2041,7 +2069,7 @@ fn add_first_project(
     } else {
         // Same sidecar add takes: canonicalize first so a symlink
         // config locks the target, not the link.
-        let resolved = std::fs::canonicalize(config_path).map_err(|error| {
+        let resolved = super::canonical(config_path).map_err(|error| {
             Failure::Operation(format!(
                 "could not resolve {}: {error}",
                 config_path.display()
@@ -2137,6 +2165,7 @@ fn start_project(args: &ArgMatches, name: &str, out: &mut dyn Write) -> Result<(
 mod tests {
     use super::*;
     use crate::commands::worktrees::herdr_env::HerdrEnvGuard;
+    use crate::commands::{canonical, drive, native_paths};
     use crate::exit::NEEDS_CONFIG;
     use mv_config::placeholder;
     use std::ffi::OsString;
@@ -2334,11 +2363,13 @@ mod tests {
         let config = env.config_path();
         fs::write(
             &config,
-            "[accounts.already]\n\
-             kind = \"codex\"\n\
-             config_dir_var = \"CODEX_HOME\"\n\
-             config_dir = \"/tmp\"\n\
-             pool = \"codex:a\"\n",
+            native_paths(
+                "[accounts.already]\n\
+                 kind = \"codex\"\n\
+                 config_dir_var = \"CODEX_HOME\"\n\
+                 config_dir = \"/tmp\"\n\
+                 pool = \"codex:a\"\n",
+            ),
         )
         .unwrap();
         let original = fs::read_to_string(&config).unwrap();
@@ -2408,9 +2439,10 @@ mod tests {
              codex = \"my-model\"\n\
              \n\
              [projects.keepme]\n\
-             path = \"{}\"\n",
-            fs::canonicalize(&project).unwrap().display()
+             path = '{}'\n",
+            canonical(&project).unwrap().display()
         );
+        let original = native_paths(&original);
         fs::write(&config, &original).unwrap();
         let out = run_onboard(&[
             "onboard",
@@ -2450,8 +2482,8 @@ mod tests {
         fs::write(
             &config,
             format!(
-                "[projects.keepme]\npath = \"{}\"\n",
-                fs::canonicalize(&project).unwrap().display()
+                "[projects.keepme]\npath = '{}'\n",
+                canonical(&project).unwrap().display()
             ),
         )
         .unwrap();
@@ -2490,12 +2522,13 @@ mod tests {
 
     fn existing_account_config(env: &Env) -> (PathBuf, String) {
         let config = env.config_path();
-        let original = "[accounts.already]\n\
-                        kind = \"codex\"\n\
-                        config_dir_var = \"CODEX_HOME\"\n\
-                        config_dir = \"/tmp\"\n\
-                        pool = \"codex:a\"\n"
-            .to_owned();
+        let original = native_paths(
+            "[accounts.already]\n\
+             kind = \"codex\"\n\
+             config_dir_var = \"CODEX_HOME\"\n\
+             config_dir = \"/tmp\"\n\
+             pool = \"codex:a\"\n",
+        );
         fs::write(&config, &original).unwrap();
         (config, original)
     }
@@ -2634,14 +2667,13 @@ mod tests {
     // every earlier answer.
     #[test]
     fn relative_config_dir_answer_is_asked_again() {
+        let claude = concat!(drive!(), "/abs/claude");
+        let codex = concat!(drive!(), "/abs/codex");
         let env = Env::new();
         let config = env.config_path();
         let (result, out) = run_full(
             &["onboard", "--config", config.to_str().unwrap()],
-            &format!(
-                "\n/abs/claude\n\n\nrelative\n/abs/codex\n{}n\n",
-                "\n".repeat(13)
-            ),
+            &format!("\n{claude}\n\n\nrelative\n{codex}\n{}n\n", "\n".repeat(13)),
             true,
         );
         result.unwrap_or_else(|error| panic!("{error}\n{out}"));
@@ -2650,8 +2682,8 @@ mod tests {
             "{out}"
         );
         assert_eq!(out.matches("CODEX_HOME for chatgpt-personal").count(), 2);
-        assert_eq!(config_dir_of(&config, "claude-personal"), "/abs/claude");
-        assert_eq!(config_dir_of(&config, "chatgpt-personal"), "/abs/codex");
+        assert_eq!(config_dir_of(&config, "claude-personal"), claude);
+        assert_eq!(config_dir_of(&config, "chatgpt-personal"), codex);
     }
 
     // Card 94c293: the re-ask is bounded; after ATTEMPTS relative answers
@@ -2729,6 +2761,8 @@ mod tests {
         assert!(!config.exists());
     }
 
+    // Unix only: Windows refuses `--start` before anything else.
+    #[cfg(unix)]
     #[test]
     fn a_failed_start_exits_non_zero_with_a_reason() {
         let env = Env::new();
@@ -2819,7 +2853,7 @@ mod tests {
                 scope = role_write_scope(role)
             ));
         }
-        load::load_config_str(&toml, Path::new("/tmp/config.toml")).unwrap()
+        crate::commands::load_config_str(&toml, Path::new("/tmp/config.toml")).unwrap()
     }
 
     fn chain_entries(body: &str) -> Vec<&str> {
@@ -3153,7 +3187,11 @@ mod tests {
         );
     }
 
-    const NO_CHAIN_SEAT: &str = "[accounts.seat]\nkind = \"codex\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"/tmp\"\npool = \"codex:a\"\n";
+    const NO_CHAIN_SEAT: &str = concat!(
+        "[accounts.seat]\nkind = \"codex\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"",
+        drive!(),
+        "/tmp\"\npool = \"codex:a\"\n"
+    );
 
     fn write_options(dry_run: bool) -> Options {
         Options {
@@ -3183,12 +3221,15 @@ mod tests {
     #[test]
     fn no_chain_project_write_previews_the_exact_written_bytes_when_name_or_path_contains_a_quote()
     {
-        let dir = tempfile::tempdir().unwrap();
-        let project_dir = dir.path().join("proj\"x");
+        let dir = mv_core::test_support::private_tempdir();
+        // Windows takes no quote in a file name; there the name has the only one.
+        let project_dir = dir
+            .path()
+            .join(if cfg!(windows) { "projx" } else { "proj\"x" });
         fs::create_dir(&project_dir).unwrap();
         let config_path = dir.path().join("config.toml");
         fs::write(&config_path, NO_CHAIN_SEAT).unwrap();
-        let config = load::load_config_str(NO_CHAIN_SEAT, &config_path).unwrap();
+        let config = crate::commands::load_config_str(NO_CHAIN_SEAT, &config_path).unwrap();
         let name = "my\"proj";
         let mut out = Vec::new();
         add_first_project(
@@ -3208,10 +3249,7 @@ mod tests {
             written.contains(block),
             "preview must be the exact written bytes\npreview={block:?}\nwritten={written}\noutput={output}"
         );
-        let naive = format!(
-            "\n[projects.{name}]\npath = \"{}\"\n",
-            project_dir.display()
-        );
+        let naive = format!("\n[projects.{name}]\npath = '{}'\n", project_dir.display());
         assert_ne!(
             block, naive,
             "a quote must be toml_edit-escaped, not interpolated raw"
@@ -3220,7 +3258,7 @@ mod tests {
             !written.contains(&naive),
             "written file must not contain the unquoted interpolation\n{written}"
         );
-        let reloaded = load::load_config_str(&written, &config_path).unwrap();
+        let reloaded = crate::commands::load_config_str(&written, &config_path).unwrap();
         assert_eq!(
             reloaded.projects.get(name).and_then(project_path),
             Some(project_dir.as_path()),
@@ -3236,13 +3274,15 @@ mod tests {
     #[test]
     fn no_chain_project_write_refuses_an_invalid_result_with_adds_exit_code_and_leaves_the_file_untouched(
     ) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let project_dir = dir.path().join("newrepo");
         fs::create_dir(&project_dir).unwrap();
         let config_path = dir.path().join("config.toml");
-        let file_toml = format!("{NO_CHAIN_SEAT}\n[projects.other]\npath = \"/tmp\"\n");
+        let file_toml = native_paths(&format!(
+            "{NO_CHAIN_SEAT}\n[projects.other]\npath = \"/tmp\"\n"
+        ));
         fs::write(&config_path, &file_toml).unwrap();
-        let config = load::load_config_str(NO_CHAIN_SEAT, &config_path).unwrap();
+        let config = crate::commands::load_config_str(NO_CHAIN_SEAT, &config_path).unwrap();
         let mut out = Vec::new();
         let err = add_first_project(
             &write_options(false),
@@ -3263,12 +3303,12 @@ mod tests {
     /// implicit parent first.
     #[test]
     fn no_chain_project_write_does_not_emit_an_empty_projects_header() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let project_dir = dir.path().join("newrepo");
         fs::create_dir(&project_dir).unwrap();
         let config_path = dir.path().join("config.toml");
         fs::write(&config_path, NO_CHAIN_SEAT).unwrap();
-        let config = load::load_config_str(NO_CHAIN_SEAT, &config_path).unwrap();
+        let config = crate::commands::load_config_str(NO_CHAIN_SEAT, &config_path).unwrap();
         let mut out = Vec::new();
         add_first_project(
             &write_options(false),
@@ -3286,7 +3326,7 @@ mod tests {
             "empty [projects] header:\n{written}"
         );
         assert!(written.contains("[projects.newrepo]"), "{written}");
-        let reloaded = load::load_config_str(&written, &config_path).unwrap();
+        let reloaded = crate::commands::load_config_str(&written, &config_path).unwrap();
         assert_eq!(
             reloaded.projects.get("newrepo").and_then(project_path),
             Some(project_dir.as_path()),
@@ -3297,19 +3337,20 @@ mod tests {
 
     /// Card `20261206-b-882c7d`: the no-chain write waits on add's
     /// config.toml sidecar, then sees the latest file.
+    // Unix only: the wait counts open descriptors.
+    #[cfg(unix)]
     #[test]
     fn no_chain_project_write_waits_for_the_config_sidecar() {
         use std::sync::mpsc;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let config_path = dir.path().join("config.toml");
         let project_dir = dir.path().join("newrepo");
         fs::create_dir(&project_dir).unwrap();
         fs::write(&config_path, NO_CHAIN_SEAT).unwrap();
-        let canonical = std::fs::canonicalize(&config_path).unwrap();
-        let mut lock_path = canonical.into_os_string();
+        let mut lock_path = canonical(&config_path).unwrap().into_os_string();
         lock_path.push(".lock");
         let lock = mv_core::lock::acquire_default(Path::new(&lock_path), "test").unwrap();
-        let config = load::load_config_str(NO_CHAIN_SEAT, &config_path).unwrap();
+        let config = crate::commands::load_config_str(NO_CHAIN_SEAT, &config_path).unwrap();
         let options = write_options(false);
         let (tx, rx) = mpsc::channel();
         let worker = {
@@ -3396,19 +3437,23 @@ mod tests {
         }
     }
 
-    const CONCURRENT_SEED_CONFIG: &str = "\
+    const CONCURRENT_SEED_CONFIG: &str = concat!(
+        "\
 # user comment that must survive
 [accounts.seat-a]
 kind = \"codex\"
 config_dir_var = \"CODEX_HOME\"
-config_dir = \"/tmp\"
+config_dir = \"",
+        drive!(),
+        "/tmp\"
 pool = \"codex:a\"
 
 [roles.scout]
 write_scope = \"none\"
 [roles.scout.models]
 codex = \"m\"
-";
+"
+    );
 
     /// The `[accounts.<name>]` header and its keys, through the next table
     /// header, with trailing blank lines stripped so a following section
@@ -3517,12 +3562,12 @@ codex = \"m\"
                 .projects
                 .get("concurrent-repo")
                 .and_then(project_path),
-            Some(fs::canonicalize(&concurrent_repo).unwrap().as_path()),
+            Some(canonical(&concurrent_repo).unwrap().as_path()),
             "project added by add between onboard's read and write was lost:\n{text}"
         );
         assert_eq!(
             loaded.projects.get("first-repo").and_then(project_path),
-            Some(fs::canonicalize(&first_repo).unwrap().as_path()),
+            Some(canonical(&first_repo).unwrap().as_path()),
             "onboard's own first project must also be registered:\n{text}"
         );
     }
@@ -3530,6 +3575,8 @@ codex = \"m\"
     /// Card `20261207-b-b4bb97`: onboard's whole-file write (without a
     /// first project) must wait on `add`/`new`'s `<canonical config>.lock`
     /// sidecar, then re-read and merge the latest file after release.
+    // Unix only: the wait counts open descriptors.
+    #[cfg(unix)]
     #[test]
     fn onboard_main_write_waits_for_the_config_sidecar_lock() {
         let env = Env::new();
@@ -3538,8 +3585,7 @@ codex = \"m\"
         let concurrent_repo = env.dir.path().join("while-locked");
         git_init(&concurrent_repo);
 
-        let canonical = fs::canonicalize(&config).unwrap();
-        let mut lock_path = canonical.into_os_string();
+        let mut lock_path = canonical(&config).unwrap().into_os_string();
         lock_path.push(".lock");
         let lock = mv_core::lock::acquire_default(Path::new(&lock_path), "test").unwrap();
 
@@ -3564,7 +3610,7 @@ codex = \"m\"
         mv_state::worktrees::test_support::wait_for_open_descriptors(Path::new(&lock_path), 2);
         let premature = rx.recv_timeout(std::time::Duration::from_millis(250));
         let while_held = fs::read_to_string(&config).unwrap();
-        let concurrent_canonical = fs::canonicalize(&concurrent_repo).unwrap();
+        let concurrent_canonical = canonical(&concurrent_repo).unwrap();
         fs::write(
             &config,
             format!(
@@ -3650,7 +3696,7 @@ codex = \"m\"
         let loaded = load::load_config(&config).unwrap();
         assert_eq!(
             loaded.projects.get("shared-name").and_then(project_path),
-            Some(fs::canonicalize(&repo_b).unwrap().as_path()),
+            Some(canonical(&repo_b).unwrap().as_path()),
             "the concurrent add registration must stay intact"
         );
         assert!(
@@ -3666,8 +3712,7 @@ codex = \"m\"
         let env = Env::new();
         let config = env.config_path();
         fs::write(&config, CONCURRENT_SEED_CONFIG).unwrap();
-        let canonical = fs::canonicalize(&config).unwrap();
-        let mut lock_path = canonical.into_os_string();
+        let mut lock_path = canonical(&config).unwrap().into_os_string();
         lock_path.push(".lock");
         let _lock = mv_core::lock::acquire_default(Path::new(&lock_path), "test").unwrap();
 
@@ -3833,7 +3878,7 @@ interactive = true\n",
         assert!(loaded.accounts.contains_key("seat-a"), "{text}");
         assert_eq!(
             loaded.projects.get("first-repo").and_then(project_path),
-            Some(fs::canonicalize(&first_repo).unwrap().as_path()),
+            Some(canonical(&first_repo).unwrap().as_path()),
             "onboard's own first project must still be registered:\n{text}"
         );
     }
@@ -4095,17 +4140,21 @@ claude = \"concurrent-model\"
     /// disturb: a header block, a blank-line run, a quoted account key with
     /// an inline comment, an array of tables (an unknown key the loader
     /// only warns about), an inline `models` table, and a trailing comment.
-    const HAND_KEPT: &str = "# my header\n\n\n\
+    const HAND_KEPT: &str = concat!(
+        "# my header\n\n\n\
 [accounts.\"already\"] # quoted, inline comment\n\
 kind = \"codex\"\n\
 config_dir_var = \"CODEX_HOME\"\n\
-config_dir = \"/home/op/.codex\"\n\
+config_dir = \"",
+        drive!(),
+        "/home/op/.codex\"\n\
 pool = \"codex:a\"\n\n\
 [[notes]] # array of tables\ntext = \"one\"\n\n[[notes]]\ntext = \"two\"\n\n\
 [roles.scout]\n\
 write_scope = \"none\"\n\
 models = { codex = \"my-model\" } # inline table\n\
-# trailing comment\n";
+# trailing comment\n"
+    );
 
     /// The one hand-kept line a merge rewrites: the inline `models` table
     /// gains the new kinds' placeholders, keeping its hand-set entry, its
@@ -4262,6 +4311,7 @@ grok = \"<<PLACEHOLDER: grok model id for the fast/cheap tier>>\" } # inline tab
     /// target receives the merged bytes. Revert check: hand
     /// `write_atomic` the link path instead of its canonical target and
     /// the link becomes a regular file.
+    // Unix only: a link to a file.
     #[test]
     #[cfg(unix)]
     fn a_symlinked_config_stays_a_symlink_through_a_merge() {
@@ -4293,10 +4343,7 @@ grok = \"<<PLACEHOLDER: grok model id for the fast/cheap tier>>\" } # inline tab
     /// creates the directory (mode `0700`) and writes the example-derived
     /// config, header comment first.
     #[test]
-    #[cfg(unix)]
     fn a_missing_config_is_created_from_the_example_in_a_new_private_directory() {
-        use std::os::unix::fs::PermissionsExt;
-
         let env = Env::new();
         let config = env
             .dir
@@ -4319,14 +4366,12 @@ grok = \"<<PLACEHOLDER: grok model id for the fast/cheap tier>>\" } # inline tab
             "{text}"
         );
         assert!(!text.contains('\r'));
-        let mode = fs::metadata(config.parent().unwrap())
-            .unwrap()
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o700);
+        assert!(mv_core::test_support::is_private(config.parent().unwrap()));
+        assert!(mv_core::test_support::is_private(&config));
         assert!(backups(config.parent().unwrap()).is_empty());
     }
 
+    // Unix only: modes.
     #[test]
     #[cfg(unix)]
     fn onboard_keeps_an_existing_config_parent_at_mode_0755() {
@@ -4361,6 +4406,7 @@ grok = \"<<PLACEHOLDER: grok model id for the fast/cheap tier>>\" } # inline tab
         }
     }
 
+    // Unix only: modes.
     #[test]
     #[cfg(unix)]
     fn write_config_creates_only_new_parents_at_mode_0700() {

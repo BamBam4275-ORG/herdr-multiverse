@@ -1169,7 +1169,7 @@ mod tests {
     impl StateDirEnvGuard {
         fn new() -> Self {
             let herdr = HerdrEnvGuard::unreachable();
-            let dir = tempfile::tempdir().unwrap();
+            let dir = mv_core::test_support::private_tempdir();
             let previous_state_dir = std::env::var_os("MULTIVERSE_STATE_DIR");
             let previous_plugin_state_dir = std::env::var_os("HERDR_PLUGIN_STATE_DIR");
             let previous_config = std::env::var_os("MULTIVERSE_CONFIG");
@@ -1768,7 +1768,7 @@ mod tests {
         // replaced only cleaned up at the test's own trailing
         // `remove_dir_all`, so a failure partway through the loop below
         // left it behind in `TMPDIR`).
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = mv_core::test_support::private_tempdir();
         let scratch = scratch.path();
         let config_arg = scratch
             .join("alternate.toml")
@@ -1825,6 +1825,14 @@ mod tests {
                 }
                 assert_eq!(leaf.get_one::<String>("config").unwrap(), &config_arg);
                 let result = crate::commands::run(&m);
+                // What Windows cannot do yet is refused before the config is read.
+                if let Err(err) = &result {
+                    if cfg!(windows) && err.to_string().ends_with("is not supported on Windows yet")
+                    {
+                        assert_eq!(err.code(), 1, "{argv:?}: {err}");
+                        continue;
+                    }
+                }
                 if let Some((_, code)) = WIRED.iter().find(|(name, _)| *name == words[0]) {
                     let err = result.unwrap_err();
                     assert_eq!(err.code(), *code, "{argv:?}: {err}");

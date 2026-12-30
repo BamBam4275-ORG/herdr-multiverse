@@ -321,6 +321,20 @@ fn redraw_due(last: Option<Fingerprint>, current: Fingerprint, interval_elapsed:
     interval_elapsed || should_redraw(last, current)
 }
 
+/// The signals that end a watch.
+#[cfg(unix)]
+fn stop_signals() -> &'static [i32] {
+    use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM};
+    &[SIGINT, SIGTERM, SIGHUP]
+}
+
+/// The signals that end a watch: signal-hook has no SIGHUP on Windows.
+#[cfg(windows)]
+fn stop_signals() -> &'static [i32] {
+    use signal_hook::consts::signal::{SIGINT, SIGTERM};
+    &[SIGINT, SIGTERM]
+}
+
 /// Install before touching terminal modes, and keep installed until restoration
 /// finishes. Signal handlers only set flags; all terminal IO runs normally here.
 struct WatchSignals {
@@ -330,12 +344,11 @@ struct WatchSignals {
 
 impl WatchSignals {
     fn install() -> io::Result<Self> {
-        use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM};
         let mut signals = Self {
             received: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             ids: Vec::new(),
         };
-        for signal in [SIGINT, SIGTERM, SIGHUP] {
+        for &signal in stop_signals() {
             signals.ids.push(signal_hook::flag::register_usize(
                 signal,
                 std::sync::Arc::clone(&signals.received),
@@ -489,6 +502,8 @@ mod tests {
     }
 
     // Invoked only by the PTY driver below, with an isolated environment.
+    // Unix only: like its driver, which needs a pseudo terminal and termios.
+    #[cfg(unix)]
     #[test]
     fn terminal_cleanup_child() {
         let Ok(mode) = std::env::var("MV_WATCH_CLEANUP_TEST") else {
@@ -519,6 +534,8 @@ mod tests {
         }
     }
 
+    // Unix only: needs a pseudo terminal and termios.
+    #[cfg(unix)]
     #[test]
     fn terminal_restores_after_setup_failure_error_and_render_panic() {
         let output = std::process::Command::new("python3")

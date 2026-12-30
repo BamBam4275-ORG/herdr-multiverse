@@ -284,6 +284,10 @@ fn open(pane: Pane) -> Result<(), Failure> {
 /// Prints the pane's report, then leaves a shell in it, whatever became of
 /// the report.
 fn pane(pane: Pane) -> Result<(), Failure> {
+    // The report alone would close with the pane before anyone could read it.
+    if cfg!(windows) {
+        return Err(leave_shell());
+    }
     let stdin = io::stdin();
     let mut typed = stdin.is_terminal().then(|| stdin.lock());
     plugin::show_pane(
@@ -358,12 +362,10 @@ fn leave_shell() -> Failure {
 /// Card 20261229-b-ca0f0b: Windows has no `exec`, so this program has to wait
 /// for the shell, and without a Ctrl+C handler in `mv-win` the first Ctrl+C
 /// there would end it. The choice of the shell belongs to that card too.
-#[cfg(not(unix))]
+#[cfg(windows)]
 fn leave_shell() -> Failure {
     Failure::Operation(
-        "plugin pane: no shell is started on Windows yet: that needs a Ctrl+C handler \
-         (card 20261229-b-ca0f0b)"
-            .to_owned(),
+        "plugin pane: leaving a shell in the pane is not supported on Windows yet".to_owned(),
     )
 }
 

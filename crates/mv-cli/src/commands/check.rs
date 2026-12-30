@@ -315,6 +315,14 @@ fn queue_timer_warning(config: &Config) -> Option<String> {
     if !config.queue.enabled || sweep_timer_installed() {
         return None;
     }
+    if cfg!(windows) {
+        return Some(
+            "warning: the dispatch queue is enabled, but the host sweep timer is not supported on \
+             Windows yet.\n  \
+             Queued dispatches start only while a Nexus or something else runs `multiverse sweep`."
+                .to_string(),
+        );
+    }
     Some(
         "warning: the dispatch queue is enabled but the host sweep timer is not installed.\n  \
          Queued dispatches start only while a Nexus or something else runs `multiverse sweep`.\n  \
@@ -326,8 +334,11 @@ fn queue_timer_warning(config: &Config) -> Option<String> {
 /// Whether every file `multiverse timer install` writes for the sweep tick
 /// is present — the same test `timer status` reports as `installed`. A
 /// crontab entry (Linux without `systemd --user`) cannot be seen here and
-/// reads as not installed.
+/// reads as not installed. On Windows there is no timer yet.
 fn sweep_timer_installed() -> bool {
+    if cfg!(windows) {
+        return false;
+    }
     let Some(home) = mv_config::load::resolve_home_dir() else {
         return false;
     };
@@ -1546,7 +1557,11 @@ fn tmp_scratch_warning_at(
     ))
 }
 
+/// Looks for what `mktemp -d` leaves behind, with `du`. Windows has neither.
 fn tmp_scratch_warning(config: &Config) -> Option<String> {
+    if cfg!(windows) {
+        return None;
+    }
     let tmpdir = std::env::var_os("TMPDIR").map(PathBuf::from);
     tmp_scratch_warning_at(
         config,
@@ -1564,6 +1579,11 @@ fn tmp_scratch_warning(config: &Config) -> Option<String> {
 /// and refuses on a real spawn failure; this exists only so `check` can
 /// warn before a Builder hits that refusal mid-merge.
 fn scanner_available(command: &str) -> bool {
+    if cfg!(windows) {
+        // There a program's name ends in `.exe`, which the config may leave out.
+        let paths = std::env::var_os("PATH");
+        return super::doctor::command_resolvable(command, paths.as_deref());
+    }
     if command.contains('/') {
         return std::fs::metadata(command).is_ok_and(|info| info.is_file());
     }
@@ -2057,7 +2077,7 @@ mod manifest_dir;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mv_config::load::load_config_str;
+    use crate::commands::load_config_str;
     use std::fs;
 
     struct ScopedEnvVar {
@@ -2088,8 +2108,8 @@ mod tests {
         let _herdr = crate::commands::worktrees::herdr_env::HerdrEnvGuard::unreachable();
         for filename in ["breaker-state.json", "seat-state.json"] {
             for directory in [false, true] {
-                let dir = tempfile::tempdir().unwrap();
-                let root = dir.path().canonicalize().unwrap();
+                let dir = mv_core::test_support::private_tempdir();
+                let root = crate::commands::canonical(dir.path()).unwrap();
                 let config_dir = root.join("config");
                 let state_dir = root.join("state");
                 let home = root.join("home");
@@ -2137,9 +2157,11 @@ mod tests {
         }
     }
 
+    // Unix only: Windows takes no control character in a file name.
+    #[cfg(unix)]
     #[test]
     fn check_plain_advisories_sanitize_project_names_and_paths() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let root = dir.path().join("project\x1b[31m\r\nVisiblePath");
         fs::create_dir_all(root.join(".multiverse")).unwrap();
         fs::write(root.join("Dockerfile"), "FROM scratch\n").unwrap();
@@ -2172,7 +2194,7 @@ mod tests {
 
     #[test]
     fn check_plain_report_sanitizes_project_account_and_config_path() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let mut config = chained_config(dir.path(), "scout = [\"seat\"]");
         let project_name = "p\x1b[31m\r\nProject";
         let account_name = "a\x1b[31m\r\nAccount";
@@ -2277,7 +2299,7 @@ mod tests {
     /// occupant is awaiting, but the run's own live agent is not.
     #[test]
     fn awaiting_count_matches_the_agent_name_as_well_as_the_pane() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         write_unrecorded(dir.path(), "sandbox-buil-st");
         let tasks = sweep_tasks(dir.path());
         assert_eq!(tasks.len(), 1);
@@ -2296,7 +2318,7 @@ mod tests {
     fn awaiting_count_excludes_a_later_run_in_a_reused_pane() {
         use std::io::Write;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         write_unrecorded(dir.path(), "sandbox-buil-st");
         let mut log = fs::OpenOptions::new()
             .append(true)
@@ -2323,7 +2345,7 @@ mod tests {
 
     #[test]
     fn awaiting_count_excludes_recorded_terminal_and_unstarted_runs() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         write_unrecorded(dir.path(), "sandbox-buil-st");
         let mut tasks = sweep_tasks(dir.path());
         tasks[0].recorded = true;
@@ -2344,8 +2366,8 @@ mod tests {
              config_dir_var = \"CODEX_HOME\"\n\
              config_dir = \"/tmp\"\n\
              pool = \"codex:t\"\n\n\
-             [projects.sandbox]\npath = \"{}\"\n\n\
-             [projects.other]\npath = \"{}\"\n",
+             [projects.sandbox]\npath = '{}'\n\n\
+             [projects.other]\npath = '{}'\n",
             sandbox.display(),
             other.display(),
         );
@@ -2360,7 +2382,7 @@ mod tests {
              config_dir_var = \"CODEX_HOME\"\n\
              config_dir = \"/tmp\"\n\
              pool = \"codex:t\"\n\n\
-             [projects.sandbox]\npath = \"{}\"\n\n\
+             [projects.sandbox]\npath = '{}'\n\n\
              [projects.sandbox.chains]\n{chains}\n",
             sandbox.display(),
         );
@@ -2376,8 +2398,8 @@ mod tests {
 
     fn with_fresh_hub_seed(action: impl FnOnce(&mut Config, &Path, &Path)) {
         let _herdr = crate::commands::worktrees::herdr_env::HerdrEnvGuard::unreachable();
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
+        let root = crate::commands::canonical(dir.path()).unwrap();
         let home = root.join("home");
         let sandbox = root.join("sandbox");
         let config_dir = root.join("config");
@@ -2471,7 +2493,7 @@ mod tests {
     /// changed dispatch table still is, and the note says so by name.
     #[test]
     fn seed_note_ignores_a_passdown_flip_but_names_a_changed_dispatch_table() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let sandbox = dir.path().join("sandbox");
         let directives = dir.path().join("directives");
         let state = sandbox.join(".multiverse");
@@ -2508,7 +2530,7 @@ mod tests {
 
     #[test]
     fn seed_note_names_an_unrecorded_seed_without_guessing_a_part() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let sandbox = dir.path().join("sandbox");
         fs::create_dir_all(sandbox.join(".multiverse")).unwrap();
         fs::write(
@@ -2610,7 +2632,7 @@ mod tests {
 
     #[test]
     fn unrecorded_note_on_an_unrecorded_lane_links_to_onboarding() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let sandbox = dir.path().join("sandbox");
         write_unrecorded(&sandbox, "sandbox-buil-st");
         let task_dir = sandbox.join(".multiverse/tasks/20250101-builder-aaaaaa");
@@ -2631,13 +2653,11 @@ mod tests {
 
     #[test]
     fn open_count_readers_report_unreadable_history() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let root = dir.path().join("sandbox");
         let other = dir.path().join("other");
         fs::create_dir_all(&root).unwrap();
         fs::create_dir_all(&other).unwrap();
-        let root = root.canonicalize().unwrap();
-        let other = other.canonicalize().unwrap();
         let log = root.join(".multiverse/routing.log");
         fs::create_dir_all(&log).unwrap();
         let config = two_project_config(&root, &other);
@@ -2647,7 +2667,7 @@ mod tests {
 
     #[test]
     fn needs_live_is_false_when_no_task_log_exists() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let sandbox = dir.path().join("sandbox");
         let other = dir.path().join("other");
         fs::create_dir_all(&sandbox).unwrap();
@@ -2658,7 +2678,7 @@ mod tests {
 
     #[test]
     fn needs_live_is_true_when_a_task_is_unrecorded() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let sandbox = dir.path().join("sandbox");
         let other = dir.path().join("other");
         fs::create_dir_all(&sandbox).unwrap();
@@ -2670,7 +2690,7 @@ mod tests {
 
     #[test]
     fn project_open_agents_attributes_a_named_live_agent_from_the_routing_log() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let sandbox = dir.path().join("sandbox");
         let other = dir.path().join("other");
         fs::create_dir_all(&sandbox).unwrap();
@@ -2689,7 +2709,7 @@ mod tests {
 
     #[test]
     fn project_open_agents_ignores_a_live_name_absent_from_every_log() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let sandbox = dir.path().join("sandbox");
         let other = dir.path().join("other");
         fs::create_dir_all(&sandbox).unwrap();
@@ -2707,7 +2727,7 @@ mod tests {
 
     #[test]
     fn project_open_agents_attributes_an_unnamed_agent_by_project_root_cwd() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let sandbox = dir.path().join("sandbox");
         let other = dir.path().join("other");
         fs::create_dir_all(&sandbox).unwrap();
@@ -2730,7 +2750,7 @@ mod tests {
     /// only `task.agent` and this count is 0.
     #[test]
     fn project_open_agents_attributes_a_named_live_pane_from_a_pane_only_history_row() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let sandbox = dir.path().join("sandbox");
         let other = dir.path().join("other");
         fs::create_dir_all(&sandbox).unwrap();
@@ -2768,7 +2788,7 @@ mod tests {
 
     #[test]
     fn check_chain_rows_marks_a_claude_seat_without_command_unresolved() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let sandbox = dir.path().join("sandbox");
         fs::create_dir_all(&sandbox).unwrap();
         let toml = format!(
@@ -2781,7 +2801,7 @@ mod tests {
              [roles.scout]\n\
              [roles.scout.models]\n\
              claude = \"m\"\n\n\
-             [projects.sandbox]\npath = \"{}\"\n\
+             [projects.sandbox]\npath = '{}'\n\
              [projects.sandbox.chains]\n\
              scout = [\"primary\"]\n",
             sandbox.display(),
@@ -2811,7 +2831,7 @@ mod tests {
 
     #[test]
     fn check_chain_rows_marks_an_at_cap_seat_unresolved() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let sandbox = dir.path().join("sandbox");
         fs::create_dir_all(&sandbox).unwrap();
         let toml = format!(
@@ -2824,7 +2844,7 @@ mod tests {
              [roles.scout]\n\
              [roles.scout.models]\n\
              codex = \"m\"\n\n\
-             [projects.sandbox]\npath = \"{}\"\n\
+             [projects.sandbox]\npath = '{}'\n\
              [projects.sandbox.chains]\n\
              scout = [\"primary\"]\n",
             sandbox.display(),
@@ -2859,7 +2879,7 @@ mod tests {
     /// there) and passes once Nexus resolves the way `start` resolves it.
     #[test]
     fn check_chain_rows_resolves_an_interactive_nexus_seat_despite_being_at_cap() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let sandbox = dir.path().join("sandbox");
         fs::create_dir_all(&sandbox).unwrap();
         let toml = format!(
@@ -2871,7 +2891,7 @@ mod tests {
              pool = \"claude:nexus-seat\"\n\
              command = \"claude-interactive\"\n\
              interactive = true\n\n\
-             [projects.sandbox]\npath = \"{}\"\n\
+             [projects.sandbox]\npath = '{}'\n\
              [projects.sandbox.chains]\n\
              nexus = [\"nexus-seat\"]\n",
             sandbox.display(),
@@ -2895,7 +2915,7 @@ mod tests {
 
     #[test]
     fn check_chain_rows_marks_nexus_unresolved_without_an_interactive_account() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let sandbox = dir.path().join("sandbox");
         fs::create_dir_all(&sandbox).unwrap();
         let toml = format!(
@@ -2905,7 +2925,7 @@ mod tests {
              config_dir_var = \"CODEX_HOME\"\n\
              config_dir = \"/tmp\"\n\
              pool = \"codex:primary\"\n\n\
-             [projects.sandbox]\npath = \"{}\"\n\
+             [projects.sandbox]\npath = '{}'\n\
              [projects.sandbox.chains]\n\
              nexus = [\"primary\"]\n",
             sandbox.display(),
@@ -2930,7 +2950,7 @@ mod tests {
 
     #[test]
     fn check_chain_rows_stays_quiet_when_a_capped_seat_is_under_cap() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let sandbox = dir.path().join("sandbox");
         fs::create_dir_all(&sandbox).unwrap();
         let toml = format!(
@@ -2943,7 +2963,7 @@ mod tests {
              [roles.scout]\n\
              [roles.scout.models]\n\
              codex = \"m\"\n\n\
-             [projects.sandbox]\npath = \"{}\"\n\
+             [projects.sandbox]\npath = '{}'\n\
              [projects.sandbox.chains]\n\
              scout = [\"primary\"]\n",
             sandbox.display(),
@@ -2970,7 +2990,7 @@ mod tests {
 
     #[test]
     fn check_chain_rows_marks_a_quota_drained_seat_unresolved() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let sandbox = dir.path().join("sandbox");
         fs::create_dir_all(&sandbox).unwrap();
         let toml = format!(
@@ -2984,7 +3004,7 @@ mod tests {
              [roles.scout]\n\
              [roles.scout.models]\n\
              codex = \"m\"\n\n\
-             [projects.sandbox]\npath = \"{}\"\n\
+             [projects.sandbox]\npath = '{}'\n\
              [projects.sandbox.chains]\n\
              scout = [\"primary\"]\n",
             sandbox.display(),
@@ -3027,7 +3047,7 @@ mod tests {
 
     #[test]
     fn check_chain_rows_marks_a_dead_local_seat_unresolved() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let sandbox = dir.path().join("sandbox");
         fs::create_dir_all(&sandbox).unwrap();
         let toml = format!(
@@ -3042,7 +3062,7 @@ mod tests {
              [roles.scout]\n\
              [roles.scout.models]\n\
              local = \"m\"\n\n\
-             [projects.sandbox]\npath = \"{}\"\n\
+             [projects.sandbox]\npath = '{}'\n\
              [projects.sandbox.chains]\n\
              scout = [\"primary\"]\n",
             sandbox.display(),
@@ -3071,7 +3091,7 @@ mod tests {
 
     #[test]
     fn check_chain_rows_falls_back_past_a_dead_local_seat_to_a_live_one() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let sandbox = dir.path().join("sandbox");
         fs::create_dir_all(&sandbox).unwrap();
         let toml = format!(
@@ -3093,7 +3113,7 @@ mod tests {
              [roles.scout.models]\n\
              local = \"m\"\n\
              codex = \"m\"\n\n\
-             [projects.sandbox]\npath = \"{}\"\n\
+             [projects.sandbox]\npath = '{}'\n\
              [projects.sandbox.chains]\n\
              scout = [\"primary\", \"fallback\"]\n",
             sandbox.display(),
@@ -3122,7 +3142,7 @@ mod tests {
 
     #[test]
     fn check_chain_rows_stays_quiet_when_the_local_seat_is_actually_alive() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let sandbox = dir.path().join("sandbox");
         fs::create_dir_all(&sandbox).unwrap();
         let toml = format!(
@@ -3137,7 +3157,7 @@ mod tests {
              [roles.scout]\n\
              [roles.scout.models]\n\
              local = \"m\"\n\n\
-             [projects.sandbox]\npath = \"{}\"\n\
+             [projects.sandbox]\npath = '{}'\n\
              [projects.sandbox.chains]\n\
              scout = [\"primary\"]\n",
             sandbox.display(),
@@ -3157,9 +3177,11 @@ mod tests {
         assert!(rows.is_empty(), "{rows:?}");
     }
 
+    // Unix only: `du` and `find` are Unix programs.
+    #[cfg(unix)]
     #[test]
     fn tmp_scratch_warning_names_a_project_copy_above_the_threshold() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let sandbox = dir.path().join("sandbox");
         let tmpdir = dir.path().join("tmp dir");
         let private_tmp = dir.path().join("private");
@@ -3191,7 +3213,7 @@ mod tests {
              config_dir_var = \"CODEX_HOME\"\n\
              config_dir = \"/tmp\"\n\
              pool = \"codex:t\"\n\n\
-             [projects.sandbox]\npath = \"{}\"\n",
+             [projects.sandbox]\npath = '{}'\n",
             sandbox.display(),
         );
         let config = load_config_str(&toml, Path::new("config.toml")).unwrap();
@@ -3214,8 +3236,8 @@ mod tests {
         // Read-only: never mutates the real `PATH`, so this is safe under
         // parallel test execution. `sh` is the one binary every POSIX host
         // this suite runs on is guaranteed to have (this crate's own fake
-        // scanners/herdr scripts all shebang `#!/bin/sh`).
-        assert!(scanner_available("sh"));
+        // scanners/herdr scripts all shebang `#!/bin/sh`). Windows has `cmd`.
+        assert!(scanner_available(if cfg!(windows) { "cmd" } else { "sh" }));
         assert!(!scanner_available(
             "mv-cli-test-definitely-not-a-real-binary-xyz"
         ));
@@ -3223,8 +3245,10 @@ mod tests {
 
     #[test]
     fn scanner_available_checks_an_explicit_path_directly() {
-        let dir = tempfile::tempdir().unwrap();
-        let present = dir.path().join("gitleaks");
+        let dir = mv_core::test_support::private_tempdir();
+        let present = dir
+            .path()
+            .join(format!("gitleaks{}", std::env::consts::EXE_SUFFIX));
         fs::write(&present, "#!/bin/sh\nexit 0\n").unwrap();
         assert!(scanner_available(present.to_str().unwrap()));
         let missing = dir.path().join("does-not-exist/gitleaks");
@@ -3270,10 +3294,12 @@ mod tests {
     /// is large enough that no plausible load on this machine closes it —
     /// so this does not reproduce the flake by waiting on real load, the
     /// way the original report did.
+    // Unix only: the slow program is a shell script.
+    #[cfg(unix)]
     #[test]
     fn idle_sleep_warning_reports_unknown_instead_of_dropping_on_timeout() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let script = dir.path().join("fake-pmset-slow");
         fs::write(&script, "#!/bin/sh\nsleep 2\n").unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
@@ -3311,13 +3337,13 @@ mod tests {
 
     #[test]
     fn check_notes_a_missing_required_gitleaks() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let sandbox = dir.path().join("sandbox");
         fs::create_dir_all(&sandbox).unwrap();
         let toml = format!(
             "[secrets_scan]\n\
-             gitleaks = \"{}\"\n\n\
-             [projects.sandbox]\npath = \"{}\"\n",
+             gitleaks = '{}'\n\n\
+             [projects.sandbox]\npath = '{}'\n",
             dir.path().join("no-such-gitleaks-binary").display(),
             sandbox.display(),
         );
@@ -3348,7 +3374,7 @@ mod tests {
 
     #[test]
     fn a_newer_release_tag_warns_and_points_at_the_upgrade_docs() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let warning = newer_release_warning_at(dir.path(), "0.1.18", NOW, || latest("v0.1.19"))
             .expect("v0.1.19 is newer than 0.1.18");
         assert!(warning.starts_with("warning: "), "{warning}");
@@ -3373,7 +3399,7 @@ mod tests {
             ("v0.2.0", "0.1.99"),
             ("v1.0.0", "0.9.9"),
         ] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = mv_core::test_support::private_tempdir();
             assert!(
                 newer_release_warning_at(dir.path(), running, NOW, || latest(tag)).is_some(),
                 "{tag} vs {running}"
@@ -3385,7 +3411,7 @@ mod tests {
     /// to `>=` and this fails.
     #[test]
     fn the_same_release_tag_prints_nothing() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         assert_eq!(
             newer_release_warning_at(dir.path(), "0.1.18", NOW, || latest("v0.1.18")),
             None
@@ -3396,12 +3422,12 @@ mod tests {
     /// comparison and warn on any tag) and this fails.
     #[test]
     fn an_older_release_tag_prints_nothing() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         assert_eq!(
             newer_release_warning_at(dir.path(), "0.1.18", NOW, || latest("v0.1.17")),
             None
         );
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         assert_eq!(
             newer_release_warning_at(dir.path(), "0.1.10", NOW, || latest("v0.1.9")),
             None
@@ -3410,12 +3436,12 @@ mod tests {
 
     #[test]
     fn no_release_tag_or_an_unparsable_running_version_prints_nothing() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         assert_eq!(
             newer_release_warning_at(dir.path(), "0.1.18", NOW, || ReleaseLookup::Latest(None)),
             None
         );
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         assert_eq!(
             newer_release_warning_at(dir.path(), "0.1.18-dev", NOW, || latest("v0.1.19")),
             None
@@ -3426,7 +3452,7 @@ mod tests {
     /// TTL so an offline host does not pay the timeout on every run.
     #[test]
     fn an_unavailable_lookup_prints_nothing_and_is_cached_for_an_hour() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         assert_eq!(
             newer_release_warning_at(dir.path(), "0.1.18", NOW, || ReleaseLookup::Unavailable),
             None
@@ -3451,7 +3477,7 @@ mod tests {
     /// expired, future-dated, or malformed one is looked up again.
     #[test]
     fn a_fresh_cached_tag_is_reused_without_a_lookup() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let cache = dir.path().join(RELEASE_CHECK_CACHE);
         fs::write(&cache, format!("{NOW}\tv0.1.19\n")).unwrap();
         let within = NOW + RELEASE_CHECK_TTL.as_secs() - 1;
@@ -3498,7 +3524,7 @@ mod tests {
     /// warning into a failure; the cache write is simply skipped.
     #[test]
     fn a_missing_state_dir_still_warns_without_a_cache() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let missing = dir.path().join("not-created");
         assert!(newer_release_warning_at(&missing, "0.1.18", NOW, || latest("v0.1.19")).is_some());
         assert!(!missing.exists());
@@ -3520,10 +3546,12 @@ mod tests {
     /// The real lookup path, against fakes only: a missing tool and a
     /// timeout both fail soft, and a working `git` stand-in's output is
     /// parsed. Never the network — `git` itself is not run.
+    // Unix only: the `git` stand-ins are shell scripts.
+    #[cfg(unix)]
     #[test]
     fn lookup_latest_release_fails_soft_and_parses_a_fake_git() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let missing = dir.path().join("no-such-git");
         assert_eq!(
             lookup_latest_release(missing.to_str().unwrap(), Duration::from_secs(2)),
@@ -3614,7 +3642,7 @@ mod tests {
     /// rather than letting `antigravity_gauge` overwrite or remove it.
     #[test]
     fn check_gauges_matches_read_seat_gauge_for_antigravity_provider_seat() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let state_dir = dir.path();
         let now = mv_core::time::now_utc();
         let reset = mv_core::time::format_seconds_utc(now + time::Duration::hours(2));
@@ -3693,7 +3721,7 @@ scale = "percent"
         let observed = mv_core::time::format_seconds_utc(now);
 
         for (provider_name, builtin_name) in [("ag_a", "ag_z"), ("ag_z", "ag_a")] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = mv_core::test_support::private_tempdir();
             let state_dir = dir.path();
             let sandbox = dir.path().join("sandbox");
             fs::create_dir_all(&sandbox).unwrap();

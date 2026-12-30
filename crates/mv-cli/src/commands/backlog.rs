@@ -500,12 +500,12 @@ fn today_str(now: OffsetDateTime) -> String {
 /// than a third caller of either.
 fn cwd_project(config: &Config) -> Option<Project> {
     let cwd = std::env::current_dir().ok()?;
-    let canonical_cwd = std::fs::canonicalize(&cwd).ok()?;
+    let canonical_cwd = super::canonical(&cwd).ok()?;
     config
         .projects
         .values()
         .filter_map(|project| {
-            let root = std::fs::canonicalize(project.path.value()?).ok()?;
+            let root = super::canonical(project.path.value()?).ok()?;
             (canonical_cwd == root || canonical_cwd.starts_with(&root))
                 .then_some((project, root.components().count()))
         })
@@ -903,10 +903,11 @@ mod tests {
     struct TempDir(std::path::PathBuf);
     impl TempDir {
         fn new(tag: &str) -> Self {
-            let dir = std::env::temp_dir()
+            let dir = crate::commands::canonical(std::env::temp_dir())
+                .unwrap()
                 .join(format!("mv-cli-backlog-test-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
+            mv_core::test_support::private_dir_all(&dir).unwrap();
             Self(dir)
         }
     }
@@ -1275,17 +1276,17 @@ mod tests {
         std::fs::create_dir_all(&project_a).unwrap();
         std::fs::create_dir_all(&project_b).unwrap();
         let toml = format!(
-            "[projects.a]\npath = \"{}\"\n[projects.b]\npath = \"{}\"\n",
+            "[projects.a]\npath = '{}'\n[projects.b]\npath = '{}'\n",
             project_a.display(),
             project_b.display(),
         );
-        let config = mv_config::load::load_config_str(&toml, &dir.join("config.toml")).unwrap();
+        let config = crate::commands::load_config_str(&toml, &dir.join("config.toml")).unwrap();
         (config, project_a, project_b)
     }
 
     #[test]
     fn resolve_named_project_matches_a_literal_configured_name() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let (config, _a, _b) = two_project_config(dir.path());
         let project = resolve_named_project(&config, None, "a").expect("literal key resolves");
         assert_eq!(project.name, "a");
@@ -1300,7 +1301,7 @@ mod tests {
     /// fix was restored.
     #[test]
     fn resolve_named_project_resolves_dot_to_the_cwd_project() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let (config, project_a, _b) = two_project_config(dir.path());
         let project = resolve_named_project(&config, Some(&project_a), ".")
             .expect("'.' resolves from inside the project");
@@ -1309,7 +1310,7 @@ mod tests {
 
     #[test]
     fn resolve_named_project_resolves_a_relative_path() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let (config, _a, _b) = two_project_config(dir.path());
         let project = resolve_named_project(&config, Some(dir.path()), "project-b")
             .expect("a relative path under cwd resolves");
@@ -1318,7 +1319,7 @@ mod tests {
 
     #[test]
     fn resolve_named_project_resolves_an_absolute_path() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let (config, project_a, _b) = two_project_config(dir.path());
         let absolute = project_a.display().to_string();
         // `cwd` is deliberately a different directory: an absolute token
@@ -1330,14 +1331,14 @@ mod tests {
 
     #[test]
     fn resolve_named_project_returns_none_for_an_unknown_token() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let (config, _a, _b) = two_project_config(dir.path());
         assert!(resolve_named_project(&config, Some(dir.path()), "no-such-project").is_none());
     }
 
     #[test]
     fn resolve_list_projects_accepts_an_absolute_path() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let (config, project_a, _b) = two_project_config(dir.path());
         let absolute = project_a.display().to_string();
         let args = backlog_subcommand_matches(&["backlog", "list", &absolute], "list");
@@ -1352,7 +1353,11 @@ mod tests {
     #[test]
     fn unreadable_routing_history_fails_backlog_list_and_resolve_naming_the_file() {
         let base = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/mv-cli-tests")
+            .ancestors()
+            .nth(2)
+            .unwrap()
+            .join("target")
+            .join("mv-cli-tests")
             .join(format!("backlog-unreadable-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
@@ -1361,19 +1366,26 @@ mod tests {
         let config_path = dir.join("config.toml");
         std::fs::write(
             &config_path,
-            format!("[projects.a]\npath = \"{}\"\n", project_a.display()),
+            format!("[projects.a]\npath = '{}'\n", project_a.display()),
         )
         .unwrap();
         let item = backlog::add(&project_a, "kept", "a", "", None, None, None, "P2", None).unwrap();
-        let log = project_a.join(".multiverse/routing.log");
-        let kept = project_a.join(".multiverse/kept.log");
+        let log = project_a.join(".multiverse").join("routing.log");
+        let kept = project_a.join(".multiverse").join("kept.log");
         std::fs::rename(&log, &kept).unwrap();
-        for shape in ["directory", "symlink"] {
+        // Windows lets not every user create a link to a file.
+        let shapes: &[&str] = if cfg!(windows) {
+            &["directory"]
+        } else {
+            &["directory", "symlink"]
+        };
+        for &shape in shapes {
             let _ = std::fs::remove_file(&log);
             let _ = std::fs::remove_dir(&log);
             if shape == "directory" {
                 std::fs::create_dir(&log).unwrap();
             } else {
+                #[cfg(unix)]
                 std::os::unix::fs::symlink(&kept, &log).unwrap();
             }
             let config_arg = config_path.display().to_string();
@@ -1403,7 +1415,7 @@ mod tests {
     /// still `EXIT_NEEDS_CONFIG`, not a newly invented error shape.
     #[test]
     fn resolve_list_projects_unknown_name_keeps_the_existing_message_and_exit_code() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let (config, _a, _b) = two_project_config(dir.path());
         let args = backlog_subcommand_matches(&["backlog", "list", "no-such-project"], "list");
         let error = resolve_list_projects(&config, &args).unwrap_err();
