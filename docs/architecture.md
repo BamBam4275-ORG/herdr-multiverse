@@ -773,6 +773,26 @@ The Windows promise is **no reparse points of any kind**, including symlinks, ju
 
 `atomic::open_owned_regular` uses the same walk and inspects the final handle's owner and ACL on a volume that enforces access lists. Owners may be the current user, Administrators or SYSTEM. Only those three may have writing rights, including deletion or changing ownership or the ACL. Other principals may read or execute, as public reading is also allowed by the Unix function. Inherited ACLs are allowed here. A missing or unreadable ACL, unknown ACE, or unknown right granted to another principal is refused. This reader does not claim that the file is private, and does not change it. Atomic replacement, handle-relative creation and deletion remain unimplemented and refuse.
 
+#### Pending Windows atomic replacement
+
+`atomic::write_atomic`, `atomic::write_atomic_with_mode` and
+`atomic::write_atomic_new` still return `Unsupported` on Windows. Holding a
+`mv_win::Directory` keeps an operation attached to the opened folder when its
+path changes. It does not reserve a child name. An inspection through
+`Directory::open_file` describes the opened object; deletion is shared, so
+another writer can change that name after inspection.
+
+Microsoft's [FILE_RENAME_INFORMATION](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_rename_information)
+documents replacement by source handle, destination folder handle and name.
+Its extended flags do not include an expected destination identity or a
+condition that the destination is not a reparse point. A separate target
+inspection therefore does not establish that condition at publication. Before
+enabling replacement with a promise to refuse reparse targets even during a
+concurrent name change, the port needs a protocol that preserves that
+inspection through rename, or an explicit trust boundary excluding concurrent
+changes to the final entry. This is a design gap identified from the interface;
+the interleaving has not been reproduced on Windows.
+
 #### Windows file locks
 
 `mv_core::lock` keeps queue order, thread-local reentry, hold timing and bounded
