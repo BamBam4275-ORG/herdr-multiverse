@@ -21,7 +21,11 @@
 //! claims each candidate's one-time slot in [`mv_state::nudge_memory`]
 //! before sending; a task whose slot is already claimed is skipped
 //! outright, never retried — "never sent twice" holds even across two
-//! sweeps started moments apart. For the finish nudge, a send that fails
+//! sweeps started moments apart. Every send goes through the shared input-box
+//! check ([`crate::input_line::send_prompt`], card `20261229-b-39a0c4`): a
+//! box that holds text or cannot be recognised gets nothing, the claim is
+//! given back, no failed send is counted, and the next pass tries again
+//! ([`NudgeOutcome::held_notes`]). For the finish nudge, a send that fails
 //! still keeps the claim: the one nudge this task gets is spent either
 //! way, the same trade Python's own `_claim_finish_nudge` docstring
 //! explains. [`resume_stuck_lanes`] and [`cap_long_running_lanes`] both
@@ -163,10 +167,11 @@
 //! Python has no analogue for `submit_unsubmitted_composers` (card
 //! `20261114-b-4d8baf`, design `20261115-seer-c2c967`): a lane idle with
 //! its own reconstructed dispatch brief still sitting, unsubmitted, in its
-//! composer gets exactly one `send-keys … Enter`. A Claude follow-up below
-//! a done banner also qualifies after two unchanged idle passes (card
-//! `20261122-b-c43f1f`), with its own pane/text claim so a spent dispatch
-//! claim cannot suppress it. Both run from [`run`] before
+//! composer gets exactly one `send-keys … Enter`. One of this module's own
+//! canned nudges, stuck in a Claude box below a done banner, also qualifies
+//! after two unchanged idle passes (card `20261122-b-c43f1f`, narrowed from
+//! any text by card `20261229-b-39a0c4`), with its own pane/text claim so a
+//! spent dispatch claim cannot suppress it. Both run from [`run`] before
 //! the three senders above so none of them types a competing canned prompt
 //! over it. Its own one-shot claim lives in a dedicated
 //! `composer-enter-memory.json`, kept local to this module rather than
@@ -223,7 +228,8 @@ use mv_state::tasks::{AgentPanes, LiveAgentStatus, SweepTask, TaskStatus};
 use regex::Regex;
 use time::OffsetDateTime;
 
-use crate::runner::{composer_marker, prompt_still_in_composer, visible, ComposerState, Herdr};
+use crate::input_line::{self, InputLine, Sending, Target};
+use crate::runner::{checked, composer_marker, visible, Herdr, RunnerError};
 
 /// Prefix for a finish nudge; `nudge_prompt` adds absolute output paths.
 pub const FINISH_NUDGE_PROMPT: &str = "finish:";
@@ -461,6 +467,9 @@ pub struct FinishNudge {
     pub task_id: String,
     pub pane: String,
     pub sent: bool,
+    /// Why a prompt that was due was held back at the last moment, with
+    /// nothing sent and the claim given back for the next pass.
+    pub held: Option<String>,
 }
 
 /// One task's outcome from [`resume_stuck_lanes`]. `failed` (card
@@ -474,6 +483,9 @@ pub struct StuckResume {
     pub pane: String,
     pub sent: bool,
     pub failed: bool,
+    /// Why a prompt that was due was held back at the last moment, with
+    /// nothing sent and the claim given back for the next pass.
+    pub held: Option<String>,
 }
 
 /// One task's outcome from [`cap_long_running_lanes`]. `failed` (Scout
@@ -488,6 +500,9 @@ pub struct RuntimeCap {
     pub pane: String,
     pub sent: bool,
     pub failed: bool,
+    /// Why a prompt that was due was held back at the last moment, with
+    /// nothing sent and the claim given back for the next pass.
+    pub held: Option<String>,
 }
 
 /// One task's outcome from [`wake_stalled_lanes`]: `sent` is `true` only
@@ -497,6 +512,9 @@ pub struct StallWake {
     pub task_id: String,
     pub pane: String,
     pub sent: bool,
+    /// Why a prompt that was due was held back at the last moment, with
+    /// nothing sent and the claim given back for the next pass.
+    pub held: Option<String>,
 }
 
 /// One task's outcome from `submit_unsubmitted_composers`: `sent` is
@@ -528,6 +546,23 @@ pub struct NudgeOutcome {
     pub unsubmitted_composer: Vec<String>,
     /// [`wake_stalled_lanes`]'s own wake-or-would-wake outcomes.
     pub stall_wake: Vec<StallWake>,
+}
+
+impl NudgeOutcome {
+    /// `"not nudged: <id> (<reason>)"`, one per prompt that was due and was
+    /// held back at the last moment (card `20261229-b-39a0c4`).
+    pub fn held_notes(&self) -> Vec<String> {
+        let finish = self.finish.iter().map(|n| (&n.task_id, &n.held));
+        let resume = self.resume.iter().map(|n| (&n.task_id, &n.held));
+        let cap = self.cap.iter().map(|n| (&n.task_id, &n.held));
+        let wake = self.stall_wake.iter().map(|n| (&n.task_id, &n.held));
+        finish
+            .chain(resume)
+            .chain(cap)
+            .chain(wake)
+            .filter_map(|(id, held)| Some(format!("not nudged: {id} ({})", held.as_deref()?)))
+            .collect()
+    }
 }
 
 /// The "RUNNING or STALLED" proxy every function below starts from: not
@@ -722,11 +757,62 @@ fn safe_pane_text(
     Some(text)
 }
 
-fn send(herdr: &mut impl Herdr, pane: &str, prompt: &str) -> bool {
-    herdr
-        .call(&argv::agent_prompt(pane, prompt, false, None), SEND_TIMEOUT)
-        .map(|result| result.ok())
-        .unwrap_or(false)
+/// How one canned prompt ended.
+enum Delivery {
+    Sent,
+    /// Herdr refused the send, or the pane no longer hosts the task's agent.
+    Failed,
+    /// Nothing was sent, for this reason.
+    Held(String),
+}
+
+impl Delivery {
+    fn sent(&self) -> bool {
+        matches!(self, Self::Sent)
+    }
+
+    fn held(self) -> Option<String> {
+        match self {
+            Self::Held(reason) => Some(reason),
+            Self::Sent | Self::Failed => None,
+        }
+    }
+}
+
+/// Send one canned prompt to `task`'s own pane through the shared input-box
+/// check ([`input_line::send_prompt`]), the last call before the prompt.
+fn send(
+    agents: &mut impl AgentPanes,
+    herdr: &mut impl Herdr,
+    task: &SweepTask,
+    pane: &str,
+    kind: &str,
+    prompt: &str,
+) -> Delivery {
+    if !pane_still_hosts_task_agent(agents, task, pane) {
+        return Delivery::Failed;
+    }
+    let target = Target {
+        name: pane,
+        pane,
+        kind,
+    };
+    match input_line::send_prompt(herdr, target, prompt, Sending::Advisory, SEND_TIMEOUT) {
+        Ok(sent) if sent.reply.as_ref().is_ok_and(|reply| reply.ok()) => Delivery::Sent,
+        Ok(_) => Delivery::Failed,
+        Err(RunnerError::NeedsAttention { reason, .. }) => Delivery::Held(reason),
+        Err(error) => Delivery::Held(error.to_string()),
+    }
+}
+
+/// [`safe_pane_text`] with the styling kept, for a reader of the input box.
+fn safe_pane_screen(herdr: &mut impl Herdr, pane: &str, kind: &str) -> Option<String> {
+    let read = checked(herdr, argv::pane_read_styled(pane), SEND_TIMEOUT).ok()?;
+    let text = input_line::plain(&read.stdout);
+    if text.trim().is_empty() || crate::runner::dialog_or_menu_reason(&text, kind).is_some() {
+        return None;
+    }
+    Some(read.stdout)
 }
 
 /// Whether `task` is a live local/codex/claude-kind lane, idle or done at
@@ -825,6 +911,7 @@ pub fn nudge_idle_lanes_to_finish(
                 task_id: task.task_id.clone(),
                 pane: pane.to_string(),
                 sent: false,
+                held: None,
             });
             continue;
         }
@@ -832,16 +919,21 @@ pub fn nudge_idle_lanes_to_finish(
         {
             continue;
         }
-        let sent = pane_still_hosts_task_agent(agents, task, pane)
-            && send(
-                herdr,
-                pane,
-                &nudge_prompt(project_root, task, FINISH_NUDGE_PROMPT),
+        let prompt = nudge_prompt(project_root, task, FINISH_NUDGE_PROMPT);
+        let delivery = send(agents, herdr, task, pane, &account.kind, &prompt);
+        if matches!(delivery, Delivery::Held(_)) {
+            // Nothing was sent, so the one-time slot is not spent.
+            mv_state::nudge_memory::release_finish_nudge_claim(
+                project_root,
+                &task.task_id,
+                &recorded,
             );
+        }
         results.push(FinishNudge {
             task_id: task.task_id.clone(),
             pane: pane.to_string(),
-            sent,
+            sent: delivery.sent(),
+            held: delivery.held(),
         });
     }
     results
@@ -1099,6 +1191,7 @@ pub fn resume_stuck_lanes(
                 pane: pane.to_string(),
                 sent: false,
                 failed,
+                held: None,
             });
             continue;
         }
@@ -1109,6 +1202,7 @@ pub fn resume_stuck_lanes(
                 pane: pane.to_string(),
                 sent: false,
                 failed: false,
+                held: None,
             });
             continue;
         }
@@ -1116,13 +1210,17 @@ pub fn resume_stuck_lanes(
         {
             continue;
         }
-        let sent = pane_still_hosts_task_agent(agents, task, pane)
-            && send(
-                herdr,
-                pane,
-                &nudge_prompt(project_root, task, STUCK_RESUME_PROMPT),
+        let prompt = nudge_prompt(project_root, task, STUCK_RESUME_PROMPT);
+        let delivery = send(agents, herdr, task, pane, &account.kind, &prompt);
+        if matches!(delivery, Delivery::Held(_)) {
+            // Nothing was sent: the claim goes back, and this does not count
+            // as one of the failed sends bounded below.
+            mv_state::nudge_memory::release_stuck_resume_claim(
+                project_root,
+                &task.task_id,
+                &recorded,
             );
-        if sent {
+        } else if delivery.sent() {
             // Finding 3 (critic `3c0098`): arm the escalation safety net on
             // every successful send, not only one into a still-`Working`
             // pane. An idle/done pane matching `stuck_pane_re` is the usual
@@ -1177,8 +1275,9 @@ pub fn resume_stuck_lanes(
         results.push(StuckResume {
             task_id: task.task_id.clone(),
             pane: pane.to_string(),
-            sent,
+            sent: delivery.sent(),
             failed: false,
+            held: delivery.held(),
         });
     }
     results
@@ -1305,6 +1404,7 @@ pub fn cap_long_running_lanes(
                 pane: pane.to_string(),
                 sent: false,
                 failed,
+                held: None,
             });
             continue;
         }
@@ -1335,19 +1435,24 @@ pub fn cap_long_running_lanes(
                 pane: pane.to_string(),
                 sent: false,
                 failed: false,
+                held: None,
             });
             continue;
         }
         if !mv_state::nudge_memory::claim_runtime_cap(project_root, &task.task_id, &recorded, now) {
             continue;
         }
-        let sent = pane_still_hosts_task_agent(agents, task, pane)
-            && send(
-                herdr,
-                pane,
-                &nudge_prompt(project_root, task, RUNTIME_CAP_PROMPT),
+        let prompt = nudge_prompt(project_root, task, RUNTIME_CAP_PROMPT);
+        let delivery = send(agents, herdr, task, pane, &account.kind, &prompt);
+        if matches!(delivery, Delivery::Held(_)) {
+            // Nothing was sent: the claim goes back, and this does not count
+            // as one of the failed sends bounded below.
+            mv_state::nudge_memory::release_runtime_cap_claim(
+                project_root,
+                &task.task_id,
+                &recorded,
             );
-        if !sent {
+        } else if !delivery.sent() {
             // Mirrors `resume_stuck_lanes`'s own `release_stuck_resume_claim`
             // (card `20261117-b-437eeb`): a claim reserved but never
             // actually sent must not be left permanently spent, or this
@@ -1374,8 +1479,9 @@ pub fn cap_long_running_lanes(
         results.push(RuntimeCap {
             task_id: task.task_id.clone(),
             pane: pane.to_string(),
-            sent,
+            sent: delivery.sent(),
             failed: false,
+            held: delivery.held(),
         });
     }
     results
@@ -1505,6 +1611,23 @@ fn claim_composer_enter(
     mv_core::atomic::write_atomic(&path, &bytes).is_ok()
 }
 
+/// Give back a [`claim_composer_enter`] whose Enter was never pressed because
+/// the box had changed. Best effort: on an error the claim stays spent.
+fn release_composer_enter(project_root: &Path, key: &str) {
+    let path = composer_enter_memory_path(project_root);
+    let Ok(_guard) = mv_core::lock::acquire_default(
+        &composer_enter_lock_path(&path),
+        COMPOSER_ENTER_MEMORY_FILENAME,
+    ) else {
+        return;
+    };
+    let mut map = load_composer_enter_map(&path);
+    if map.remove(key).is_some() {
+        let bytes = serde_json::to_vec(&map).expect("claim map always serializes");
+        let _ = mv_core::atomic::write_atomic(&path, &bytes);
+    }
+}
+
 /// The task a composer-memory key belongs to: a bare task id,
 /// `followup:<task>:…` ([`followup_composer_key`]) or `pending:<task>:…`
 /// ([`observe_followup_composer`]).
@@ -1515,11 +1638,18 @@ fn composer_key_task(key: &str) -> &str {
         .unwrap_or(key)
 }
 
-/// Short follow-ups cannot use dispatch's distinctive-prompt match. Only
-/// consider Claude's own non-empty composer below its last done banner;
-/// observation across two idle passes supplies the additional evidence.
-fn followup_composer_key(task: &SweepTask, text: &str, kind: &str) -> Option<String> {
-    if kind != "claude" || composer_inner_text(text, kind)?.is_empty() {
+/// The canned nudge a Claude lane's box still holds below its last done
+/// banner, exactly as this module would type it and with nothing else in the
+/// box. Any other text there may be a person's half-typed line, which must
+/// never be submitted for them (card `20261229-b-39a0c4`).
+fn unsubmitted_nudge(
+    project_root: &Path,
+    task: &SweepTask,
+    screen: &str,
+    text: &str,
+    kind: &str,
+) -> Option<String> {
+    if kind != "claude" {
         return None;
     }
     let composer = text.rfind(composer_marker(kind))?;
@@ -1529,6 +1659,20 @@ fn followup_composer_key(task: &SweepTask, text: &str, kind: &str) -> Option<Str
     {
         return None;
     }
+    [
+        FINISH_NUDGE_PROMPT,
+        STUCK_RESUME_PROMPT,
+        RUNTIME_CAP_PROMPT,
+        STALL_WAKE_PROMPT,
+    ]
+    .into_iter()
+    .map(|prefix| nudge_prompt(project_root, task, prefix))
+    .find(|prompt| input_line::holds_only(screen, prompt, kind, false))
+}
+
+/// The claim key of an [`unsubmitted_nudge`]; observation across two idle
+/// passes supplies the evidence that it is stuck.
+fn followup_composer_key(task: &SweepTask, text: &str) -> Option<String> {
     Some(format!(
         "followup:{}:{}:{}",
         task.task_id,
@@ -1612,15 +1756,18 @@ struct ComposerCheck {
 /// never acts on any of the same five dialog shapes those already screen.
 ///
 /// Three outcomes per eligible task:
-/// - the composer positively matches one of [`reconstructed_dispatch_prompts`]:
-///   one `send-keys … Enter`, [`claim_composer_enter`] spent either way, no
-///   second Enter once [`composer_enter_already_sent`] is already true.
-/// - the composer's own [`composer_inner_text`] is non-empty but matches
-///   neither reconstruction: a Claude follow-up below a done banner gets
-///   its own Enter after two unchanged idle passes. Other text gets no
-///   Enter. Until eligible, reported as `"unsubmitted composer: <id>"`;
-///   always held out of the three senders below.
-/// - the composer's own inner text is empty (today's shape): no hold at
+/// - the composer holds exactly one of [`reconstructed_dispatch_prompts`]
+///   and nothing else: one `send-keys … Enter`, no second Enter once
+///   [`composer_enter_already_sent`] is already true. The box is read again
+///   right before the key; if it changed, nothing is pressed and
+///   [`release_composer_enter`] gives the claim back.
+/// - the composer holds other text: a canned nudge of this module's own,
+///   alone in a Claude box below a done banner ([`unsubmitted_nudge`]), gets
+///   its own Enter after two unchanged idle passes. Any other text may be a
+///   person's half-typed line and gets no Enter, however long it sits there
+///   (card `20261229-b-39a0c4`). It is reported as `"unsubmitted composer:
+///   <id>"` and always held out of the three senders below.
+/// - the composer is empty, or shows only a grey suggestion: no hold at
 ///   all — the three senders below see this task exactly as before.
 #[allow(clippy::too_many_arguments)]
 fn submit_unsubmitted_composers(
@@ -1649,28 +1796,28 @@ fn submit_unsubmitted_composers(
         let Some(account) = account_for(task, config) else {
             continue;
         };
-        let Some(text) = safe_pane_text(herdr, task, pane, &account.kind) else {
+        let kind = account.kind.as_str();
+        let Some(screen) = safe_pane_screen(herdr, pane, kind) else {
             observe_followup_composer(project_root, &task.task_id, None, apply, now);
             continue;
         };
-        let mut unknown = false;
-        let matched = reconstructed_dispatch_prompts(project_root, &task.task_id)
-            .iter()
-            // Sweep has no before-send observation. A placeholder may belong
-            // to a human, so unknown never earns an Enter here.
-            .any(|prompt| {
-                let composer = prompt_still_in_composer(&text, prompt, &account.kind, true);
-                unknown |= composer == ComposerState::Unknown;
-                composer == ComposerState::HoldsPrompt
-            });
-        let followup = if unknown {
-            None
-        } else {
-            followup_composer_key(task, &text, &account.kind)
+        let text = input_line::plain(&screen);
+        // Sweep has no before-send observation. A placeholder may belong to a
+        // human, so a collapsed paste never earns an Enter here.
+        let brief = reconstructed_dispatch_prompts(project_root, &task.task_id)
+            .into_iter()
+            .find(|prompt| input_line::holds_only(&screen, prompt, kind, false));
+        let nudge = match brief {
+            Some(_) => None,
+            None => unsubmitted_nudge(project_root, task, &screen, &text, kind),
         };
+        let followup = nudge
+            .as_ref()
+            .and_then(|_| followup_composer_key(task, &text));
         let followup_ready =
             observe_followup_composer(project_root, &task.task_id, followup.as_deref(), apply, now);
-        if matched || followup_ready {
+        let matched = brief.is_some();
+        if let Some(prompt) = brief.or(nudge).filter(|_| matched || followup_ready) {
             // Held out of the three senders below regardless of claim
             // state: a brief still positively matched in the composer
             // must never receive a competing canned prompt on top of it,
@@ -1706,8 +1853,21 @@ fn submit_unsubmitted_composers(
                             && agent.name.as_deref() == Some(name)
                             && agent.status.is_some_and(AgentState::is_ready_for_input)
                     })
-                }) && safe_pane_text(herdr, task, pane, &account.kind).as_deref() == Some(&text)
+                })
             };
+            // Read last: nothing may sit between this look at the box and the
+            // Enter. A person who typed on behind the prompt meanwhile gets
+            // no Enter, and the slot is not spent.
+            if safe
+                && !safe_pane_screen(herdr, pane, kind)
+                    .is_some_and(|screen| input_line::holds_only(&screen, &prompt, kind, false))
+            {
+                release_composer_enter(project_root, claim_key);
+                check
+                    .unsubmitted
+                    .push(format!("unsubmitted composer: {}", task.task_id));
+                continue;
+            }
             let sent = safe && send_enter(herdr, name);
             check.holds.push(ComposerHold {
                 task_id: task.task_id.clone(),
@@ -1716,13 +1876,18 @@ fn submit_unsubmitted_composers(
             });
             continue;
         }
-        if let Some(inner) = composer_inner_text(&text, &account.kind) {
-            if !inner.is_empty() {
-                check.held.insert(task.task_id.clone());
-                check
-                    .unsubmitted
-                    .push(format!("unsubmitted composer: {}", task.task_id));
+        let holds_text = match input_line::input_line(&screen, kind) {
+            InputLine::Empty => false,
+            InputLine::Typed => true,
+            InputLine::Unknown => {
+                composer_inner_text(&text, kind).is_some_and(|inner| !inner.is_empty())
             }
+        };
+        if holds_text {
+            check.held.insert(task.task_id.clone());
+            check
+                .unsubmitted
+                .push(format!("unsubmitted composer: {}", task.task_id));
         }
     }
     check
@@ -1823,22 +1988,28 @@ pub fn wake_stalled_lanes(
                 task_id: task.task_id.clone(),
                 pane: pane.to_string(),
                 sent: false,
+                held: None,
             });
             continue;
         }
         if !mv_state::nudge_memory::claim_stall_wake(project_root, &task.task_id, &recorded, now) {
             continue;
         }
-        let sent = pane_still_hosts_task_agent(agents, task, pane)
-            && send(
-                herdr,
-                pane,
-                &nudge_prompt(project_root, task, STALL_WAKE_PROMPT),
+        let prompt = nudge_prompt(project_root, task, STALL_WAKE_PROMPT);
+        let delivery = send(agents, herdr, task, pane, &account.kind, &prompt);
+        if matches!(delivery, Delivery::Held(_)) {
+            // Nothing was sent, so the one-time slot is not spent.
+            mv_state::nudge_memory::release_stall_wake_claim(
+                project_root,
+                &task.task_id,
+                &recorded,
             );
+        }
         results.push(StallWake {
             task_id: task.task_id.clone(),
             pane: pane.to_string(),
-            sent,
+            sent: delivery.sent(),
+            held: delivery.held(),
         });
     }
     results
@@ -2063,6 +2234,7 @@ mod tests {
             outcome_state: None,
             outcome_ordinal: None,
             revisions: 0,
+            brief_held: false,
         }
     }
 
@@ -2135,6 +2307,16 @@ mod tests {
         prompts: Vec<String>,
     }
 
+    /// `pane_text` as a styled read returns it. A real agent draws its input
+    /// box; most screens here leave it out, so an empty one (Claude's, then
+    /// Codex's) is added under any screen without a marker of its own.
+    fn styled_screen(pane_text: &str) -> String {
+        if pane_text.contains(['❯', '›']) {
+            return pane_text.to_string();
+        }
+        format!("{pane_text}\n❯ \n────\n› \n")
+    }
+
     impl Herdr for FakeHerdr {
         fn call(
             &mut self,
@@ -2145,7 +2327,11 @@ mod tests {
                 ("pane", "read") => Ok(CommandResult {
                     argv: command.argv.clone(),
                     returncode: 0,
-                    stdout: self.pane_text.to_string(),
+                    stdout: if command.argv.iter().any(|arg| arg == "--ansi") {
+                        styled_screen(self.pane_text)
+                    } else {
+                        self.pane_text.to_string()
+                    },
                     stderr: String::new(),
                     payload: None,
                     protocol_error: None,
@@ -4331,8 +4517,18 @@ mod tests {
     // --- `submit_unsubmitted_composers` (card `20261114-b-4d8baf`, design
     // `20261115-seer-c2c967`). ---
 
+    /// A Claude lane below its done banner with a person's text in the box.
     const DONE_FOLLOWUP: &str =
         include_str!("../../../tests/fixtures/composer/claude-done-followup.txt");
+
+    /// [`DONE_FOLLOWUP`] with one of this module's own nudges for `t` in the
+    /// box instead, then `extra`.
+    fn stuck_nudge(root: &Path, t: &SweepTask, prefix: &str, extra: &str) -> &'static str {
+        let (above, _) = DONE_FOLLOWUP.split_once('╭').unwrap();
+        let held = nudge_prompt(root, t, prefix) + extra;
+        let composer = boxed_composer(&held, "claude", 60);
+        Box::leak(format!("{above}{composer}\n  ? for shortcuts\n").into_boxed_str())
+    }
 
     #[test]
     fn an_unknown_placeholder_never_gets_a_sweep_enter_after_repeated_idle_passes() {
@@ -4372,7 +4568,7 @@ mod tests {
     }
 
     #[test]
-    fn a_short_done_followup_gets_one_enter_after_two_idle_passes_even_after_dispatch_enter() {
+    fn a_stuck_canned_nudge_gets_one_enter_after_two_idle_passes_even_after_dispatch_enter() {
         let root = temp_project();
         let config = config_with_claude_account("startup_grace_seconds = 30");
         let t = task("t1", "claude-main", "w1:p1", 5);
@@ -4386,7 +4582,7 @@ mod tests {
             }],
         };
         let mut herdr = FakeHerdr {
-            pane_text: DONE_FOLLOWUP,
+            pane_text: stuck_nudge(&root, &t, FINISH_NUDGE_PROMPT, ""),
             prompts: Vec::new(),
         };
         for pass in 0..3 {
@@ -4447,7 +4643,7 @@ mod tests {
             }],
         };
         let mut herdr = FakeHerdr {
-            pane_text: DONE_FOLLOWUP,
+            pane_text: stuck_nudge(&root, &t, FINISH_NUDGE_PROMPT, ""),
             prompts: Vec::new(),
         };
         let tasks = [t, finished, still_running];
@@ -4491,7 +4687,11 @@ mod tests {
         };
         let mut herdr = FakeHerdr {
             pane_text: Box::leak(
-                format!("{DONE_FOLLOWUP}\nDo you trust this folder?\n").into_boxed_str(),
+                format!(
+                    "{}\nDo you trust this folder?\n",
+                    stuck_nudge(&root, &t, FINISH_NUDGE_PROMPT, "")
+                )
+                .into_boxed_str(),
             ),
             prompts: Vec::new(),
         };
@@ -4525,22 +4725,18 @@ mod tests {
             }];
             let mut agents = FakeAgents { live: live.clone() };
             let mut herdr = FakeHerdr {
-                pane_text: DONE_FOLLOWUP,
+                pane_text: stuck_nudge(&root, &t, FINISH_NUDGE_PROMPT, ""),
                 prompts: Vec::new(),
             };
             for pass in 0..4 {
                 agents.live = live.clone();
-                herdr.pane_text = DONE_FOLLOWUP;
+                herdr.pane_text = stuck_nudge(&root, &t, FINISH_NUDGE_PROMPT, "");
                 if pass == 1 {
                     match interruption {
                         "busy" => agents.live[0].status = Some(AgentState::Working),
                         "dialog" => herdr.pane_text = "Do you trust this folder?",
                         "text" => {
-                            herdr.pane_text = Box::leak(
-                                DONE_FOLLOWUP
-                                    .replace("sample EndToEnd", "sample NextComponent")
-                                    .into_boxed_str(),
-                            )
+                            herdr.pane_text = stuck_nudge(&root, &t, RUNTIME_CAP_PROMPT, "");
                         }
                         _ => unreachable!(),
                     }
@@ -4577,7 +4773,7 @@ mod tests {
             }],
         };
         let mut herdr = FakeHerdr {
-            pane_text: DONE_FOLLOWUP,
+            pane_text: stuck_nudge(&root, &t, FINISH_NUDGE_PROMPT, ""),
             prompts: Vec::new(),
         };
         for apply in [false, false, true] {
@@ -4630,7 +4826,7 @@ mod tests {
             }];
             let mut agents = FakeAgents { live: live.clone() };
             let mut herdr = FakeHerdr {
-                pane_text: DONE_FOLLOWUP,
+                pane_text: stuck_nudge(&root, &t, FINISH_NUDGE_PROMPT, ""),
                 prompts: Vec::new(),
             };
             run(
@@ -4804,6 +5000,257 @@ mod tests {
             herdr.prompts,
             vec![nudge_prompt(&root, &t, FINISH_NUDGE_PROMPT)]
         );
+    }
+
+    /// Card `20261229-b-39a0c4`: text below a done banner may be a person's
+    /// half-typed line. It is reported on every pass and never submitted.
+    #[test]
+    fn a_persons_text_below_a_done_banner_is_never_submitted() {
+        let root = temp_project();
+        let config = config_with_claude_account("startup_grace_seconds = 30");
+        let t = task("t1", "claude-main", "w1:p1", 5);
+        let (_, live) = idle_claude_lane();
+        for pane_text in [
+            DONE_FOLLOWUP,
+            stuck_nudge(&root, &t, FINISH_NUDGE_PROMPT, " and also"),
+        ] {
+            let mut herdr = FakeHerdr {
+                pane_text,
+                prompts: Vec::new(),
+            };
+            for _ in 0..4 {
+                let now = mv_core::time::now_utc();
+                let outcome = stall_pass(&root, &t, &live, &config, true, now, &mut herdr);
+                assert!(outcome.composer.is_empty());
+                assert!(outcome.finish.is_empty());
+                assert_eq!(outcome.unsubmitted_composer, ["unsubmitted composer: t1"]);
+            }
+            assert!(herdr.prompts.is_empty(), "{:?}", herdr.prompts);
+        }
+        assert!(!composer_enter_memory_path(&root).exists());
+    }
+
+    /// A Claude or Codex suggestion in an empty box used to read as an
+    /// unsubmitted composer and kept every nudge from the lane.
+    #[test]
+    fn a_grey_suggestion_does_not_keep_the_finish_nudge_from_a_lane() {
+        let root = temp_project();
+        let config = config_with_claude_account("startup_grace_seconds = 30");
+        let t = task("t1", "claude-main", "w1:p1", 5);
+        let (_, live) = idle_claude_lane();
+        let mut herdr = FakeHerdr {
+            pane_text: "────\n❯ \u{1b}[2mtry the sample task\u{1b}[0m\n────\n",
+            prompts: Vec::new(),
+        };
+        let now = mv_core::time::now_utc();
+        let outcome = stall_pass(&root, &t, &live, &config, true, now, &mut herdr);
+        assert!(outcome.unsubmitted_composer.is_empty());
+        assert!(outcome.finish[0].sent);
+        assert_eq!(herdr.prompts.len(), 1);
+    }
+
+    /// Shows each screen in `screens` once, then repeats the last; the reads
+    /// before a send see an idle lane, the last read before it a draft.
+    struct ScreensHerdr {
+        screens: Vec<String>,
+        reads: usize,
+        sent: Vec<String>,
+    }
+
+    impl Herdr for ScreensHerdr {
+        fn call(
+            &mut self,
+            command: &HerdrCommand,
+            _timeout: Duration,
+        ) -> Result<CommandResult, crate::runner::RunnerError> {
+            let mut stdout = String::new();
+            if command.argv[2] == "read" {
+                stdout = self.screens[self.reads.min(self.screens.len() - 1)].clone();
+                self.reads += 1;
+            } else {
+                self.sent.push(command.argv[2].clone());
+            }
+            Ok(CommandResult {
+                argv: command.argv.clone(),
+                returncode: 0,
+                stdout,
+                stderr: String::new(),
+                payload: None,
+                protocol_error: None,
+            })
+        }
+    }
+
+    /// Card `20261229-b-39a0c4`: a person starts typing between a sweep's
+    /// checks and its Enter. Nothing is pressed and the slot is not spent, so
+    /// the brief still gets its Enter once their text is gone again.
+    #[test]
+    fn a_brief_someone_typed_behind_meanwhile_gets_no_enter_and_keeps_its_slot() {
+        let root = temp_project();
+        let config = config_with_claude_account("startup_grace_seconds = 30");
+        let t = task("t1", "claude-main", "w1:p1", 5);
+        let (_, live) = idle_claude_lane();
+        let brief = root.join(".multiverse/worktrees/t1/.multiverse/tasks/t1/brief.md");
+        let prompt = dispatch_brief_prompt(&brief);
+        let alone = boxed_composer(&prompt, "claude", 60);
+        let mut herdr = ScreensHerdr {
+            screens: vec![
+                alone.clone(),
+                boxed_composer(&format!("{prompt} and also"), "claude", 60),
+            ],
+            reads: 0,
+            sent: Vec::new(),
+        };
+        let pass = |herdr: &mut ScreensHerdr| {
+            submit_unsubmitted_composers(
+                &root,
+                std::slice::from_ref(&t),
+                &live,
+                &config,
+                true,
+                mv_core::time::now_utc(),
+                &[],
+                &mut FakeAgents { live: live.clone() },
+                herdr,
+            )
+        };
+        let first = pass(&mut herdr);
+        assert!(first.holds.is_empty());
+        assert_eq!(first.unsubmitted, ["unsubmitted composer: t1"]);
+        assert!(herdr.sent.is_empty());
+        assert!(!composer_enter_already_sent(&root, "t1"));
+
+        herdr.screens = vec![alone];
+        let second = pass(&mut herdr);
+        assert!(second.holds[0].sent);
+        assert_eq!(herdr.sent, ["send-keys"]);
+    }
+
+    /// Card `20261229-b-39a0c4`, for all four canned prompts: the box holds
+    /// text (or is not recognised) at the moment of sending. Nothing is sent,
+    /// the reason is reported, and the next pass over a free box still sends.
+    #[test]
+    fn a_held_nudge_keeps_its_claim_and_goes_out_on_the_next_pass() {
+        const TAKEN: &str = "────\n❯ please also\n────\n";
+        const UNSEEN: &str = "❯ ./start\nstill going\n";
+        const FREE: &str = "still going\n────\n❯ \n────\n";
+        let now = mv_core::time::now_utc();
+        for (screen, reason) in [
+            (TAKEN, input_line::TYPING),
+            (UNSEEN, input_line::UNREADABLE),
+        ] {
+            for sender in ["finish", "resume", "cap", "wake"] {
+                let root = temp_project();
+                let config = config_with_claude_account("max_runtime_minutes = 30");
+                let t = task("t1", "claude-main", "w1:p1", 60);
+                let (_, live) = idle_claude_lane();
+                // What makes the lane due, with a box that is free.
+                let due = match sender {
+                    "resume" => format!("Connection lost, reconnecting...\n{FREE}"),
+                    "wake" => BACKGROUND_COMPLETED_IDLE.to_string(),
+                    _ => FREE.to_string(),
+                };
+                if sender == "wake" {
+                    assert!(mv_state::nudge_memory::claim_finish_nudge(
+                        &root,
+                        "t1",
+                        &BTreeSet::new(),
+                        now
+                    ));
+                }
+                let mut at = now;
+                // One pass: `reads` looks see the lane as due, the one right
+                // before the prompt sees `last`. Returns (sent, held).
+                let mut pass = |last: &str| {
+                    let reads = match sender {
+                        "resume" => 2,
+                        _ => 1,
+                    };
+                    let mut screens = vec![due.clone(); reads];
+                    screens.push(last.to_string());
+                    let mut herdr = ScreensHerdr {
+                        screens,
+                        reads: 0,
+                        sent: Vec::new(),
+                    };
+                    let tasks = std::slice::from_ref(&t);
+                    let mut agents = FakeAgents { live: live.clone() };
+                    at += time::Duration::minutes(STALL_WAKE_AFTER_MINUTES + 1);
+                    let mut outcome = NudgeOutcome::default();
+                    match sender {
+                        "finish" => {
+                            outcome.finish = nudge_idle_lanes_to_finish(
+                                &root,
+                                tasks,
+                                &live,
+                                &config,
+                                true,
+                                at,
+                                &[],
+                                &mut agents,
+                                &mut herdr,
+                            );
+                        }
+                        "resume" => {
+                            outcome.resume = resume_stuck_lanes(
+                                &root,
+                                tasks,
+                                &live,
+                                &config,
+                                true,
+                                at,
+                                &[],
+                                &mut agents,
+                                &mut herdr,
+                            );
+                        }
+                        "cap" => {
+                            outcome.cap = cap_long_running_lanes(
+                                &root,
+                                tasks,
+                                &live,
+                                &config,
+                                true,
+                                at,
+                                &[],
+                                &mut agents,
+                                &mut herdr,
+                            );
+                        }
+                        _ => {
+                            outcome.stall_wake = wake_stalled_lanes(
+                                &root,
+                                tasks,
+                                &live,
+                                &config,
+                                true,
+                                at,
+                                &[],
+                                &mut agents,
+                                &mut herdr,
+                            );
+                        }
+                    }
+                    (herdr.sent, outcome.held_notes())
+                };
+                // The stuck signal and the stall clock need a first look.
+                if matches!(sender, "resume" | "wake") {
+                    let (sent, held) = pass(FREE);
+                    assert!(sent.is_empty() && held.is_empty(), "{sender}");
+                }
+                // More often than either bounded sender may fail.
+                for _ in 0..4 {
+                    let (sent, held) = pass(screen);
+                    assert!(sent.is_empty(), "{sender}: {sent:?}");
+                    assert_eq!(held, [format!("not nudged: t1 ({reason})")], "{sender}");
+                }
+                let (sent, held) = pass(FREE);
+                assert_eq!(sent, ["prompt"], "{sender}");
+                assert!(held.is_empty(), "{sender}");
+                let (sent, _) = pass(FREE);
+                assert!(sent.is_empty(), "{sender}: now the one-time slot is spent");
+            }
+        }
     }
 
     #[test]
@@ -5035,6 +5482,7 @@ mod tests {
                 task_id: "t1".to_string(),
                 pane: "w1:p1".to_string(),
                 sent: true,
+                held: None,
             }]
         );
         assert!(second.finish.is_empty());
@@ -5232,6 +5680,7 @@ mod tests {
                 task_id: "t1".to_string(),
                 pane: "w1:p1".to_string(),
                 sent: false,
+                held: None,
             }]
         );
         assert!(herdr.prompts.is_empty());

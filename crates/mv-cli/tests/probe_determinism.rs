@@ -6,15 +6,21 @@
 //! The question behind all four: an extra `agent read <pane> --source
 //! visible` sometimes appears on one side of a fuzz seed and not the
 //! other after a bare (no-`--wait`) dispatch. The Seer's ruling is that
-//! this is the `tasks`/`board` stalled-pane probe (`classify`,
-//! `crates/mv-cli/src/commands/tasks.rs:231-311`, consumed by
-//! `probe_blocking_prompt` at `tasks.rs:1429-1466`; `resolve_one_task` +
-//! `probe_task_prompt`, `crates/mv-cli/src/commands/board_data.rs:2443-2482`),
-//! not a wall-clock race in the current fake — `fake-herdr.rs` never
-//! emits `working` and completes a prompt to `done` synchronously, so a
-//! fresh bare dispatch leaves its task `unrecorded` (status file
-//! accepted, no `event=result`), and both probes skip that task
-//! entirely.
+//! this is the `tasks`/`board` prompt probe (`classify` and
+//! `probe_blocking_prompt` in `crates/mv-cli/src/commands/tasks.rs`;
+//! `resolve_one_task` and `probe_task_prompt` in
+//! `crates/mv-cli/src/commands/board_data.rs`), not a wall-clock race in
+//! the current fake — `fake-herdr.rs` never emits `working` and completes
+//! a prompt to `done` synchronously, so a fresh bare dispatch leaves its
+//! task `unrecorded` (status file accepted, no `event=result`).
+//!
+//! When the extra read happens, for a pane that is not `working`:
+//! - No outcome and no accepted status file: `tasks` and `board` each read
+//!   the pane once.
+//! - A finished run: `tasks` never reads it. `board` reads it once if the
+//!   run's own agent is still in the pane, because a prompt can still be
+//!   open there (card `20261229-b-2849eb`), and not at all if that agent is
+//!   gone or the pane id is somebody else's now.
 //!
 //! A: the probe is a pure function of frozen inputs (two back-to-back
 //!    reads against one frozen fleet issue identical Herdr argv).
@@ -22,7 +28,11 @@
 //! C: the probe's own "is the pane `working`" gate, isolated against a
 //!    fixed "no accepted status file" baseline.
 //! D: the probe's own "is there an accepted status file" gate, isolated
-//!    against a fixed `agent_status=done` baseline.
+//!    against a fixed `agent_status=done` baseline: it stops `tasks`, not
+//!    `board`.
+//! E: `board`'s "is this still the run's own live pane" gate for a
+//!    finished run, isolated against a fixed accepted status file. Not one
+//!    of the Seer's four: it came with the read of a finished run.
 //!
 //! Run with `cargo test -p mv-cli --test probe_determinism --locked`.
 
@@ -70,6 +80,15 @@ fn visible_reads_of(calls: &[Vec<String>], pane_id: &str) -> usize {
                 && call[3] == "--source"
                 && call[4] == "visible"
         })
+        .count()
+}
+
+/// How many reads of any shape `calls` contains for one pane, which a read
+/// can name by its pane id or by an agent in it: all of `targets`.
+fn reads_of(calls: &[Vec<String>], targets: &[&str]) -> usize {
+    calls
+        .iter()
+        .filter(|call| call.len() > 2 && call[1] == "read" && targets.contains(&call[2].as_str()))
         .count()
 }
 
@@ -150,6 +169,51 @@ fn set_agent_status(sandbox: &Sandbox, pane_id: &str, status: &str) {
         .expect("dispatched agent must exist before its status can be changed");
     agent["agent_status"] = Value::String(status.to_owned());
     fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+}
+
+fn agent_name_of(sandbox: &Sandbox, pane_id: &str) -> String {
+    let state = read_state(sandbox);
+    state["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|agent| agent["pane_id"] == pane_id)
+        .expect("dispatched agent must still exist")["name"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// Gives the agent in `pane_id` another name, as when Herdr uses a closed
+/// pane's id again.
+fn rename_agent(sandbox: &Sandbox, pane_id: &str, name: &str) {
+    let mut state = read_state(sandbox);
+    let agent = state["agents"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|agent| agent["pane_id"] == pane_id)
+        .expect("dispatched agent must exist before it can be renamed");
+    agent["name"] = Value::String(name.to_owned());
+    fs::write(
+        fake_state_path(sandbox),
+        serde_json::to_vec(&state).unwrap(),
+    )
+    .unwrap();
+}
+
+/// Takes the agent in `pane_id` off Herdr's listing.
+fn remove_agent(sandbox: &Sandbox, pane_id: &str) {
+    let mut state = read_state(sandbox);
+    let agents = state["agents"].as_array_mut().unwrap();
+    let before = agents.len();
+    agents.retain(|agent| agent["pane_id"] != pane_id);
+    assert_eq!(agents.len() + 1, before);
+    fs::write(
+        fake_state_path(sandbox),
+        serde_json::to_vec(&state).unwrap(),
+    )
+    .unwrap();
 }
 
 fn status_file_path(sandbox: &Sandbox, task_id: &str) -> PathBuf {
@@ -356,8 +420,9 @@ fn experiment_c_working_gate_skips_the_extra_read() {
 /// Experiment D: "Isolate status-file gating." Fixed baseline:
 /// `agent_status=done` throughout (never touched). Flip only whether the
 /// status file is accepted: hidden ⇒ `stalled` (live, done, not
-/// working) ⇒ the extra read appears; restored ⇒ `unrecorded` ⇒ it
-/// disappears.
+/// working) ⇒ the extra read appears in both; restored ⇒ `unrecorded` ⇒ it
+/// disappears from `tasks`, while `board` still looks once for a prompt in
+/// the finished run's own live pane.
 #[test]
 fn experiment_d_status_file_gates_the_extra_read() {
     let sandbox = Sandbox::new();
@@ -395,8 +460,60 @@ fn experiment_d_status_file_gates_the_extra_read() {
     assert_code(&run_board(&sandbox, &board_restored), 0);
     assert_eq!(
         visible_reads_of(&logged_calls(&board_restored), &pane_id),
-        0,
-        "experiment D: restoring the status file returns the task to `unrecorded` and the \
-         extra read must disappear (board)"
+        1,
+        "experiment D: restoring the status file returns the task to `unrecorded`, and its own \
+         live pane must still get exactly one visible read for an open prompt (board)"
+    );
+}
+
+/// Experiment E: "Isolate the own-pane gate." Fixed baseline: a finished run
+/// (accepted status file, `agent_status=done`). Change only who is in its
+/// pane. Its own agent ⇒ `board` reads the pane once, however the read names
+/// it; somebody else's agent under the same pane id, or no agent ⇒ no read.
+/// `tasks` reads it in none of them. Revert: drop the `own_agent` check from
+/// `probe_task_prompt` and the second case reads somebody else's pane.
+#[test]
+fn experiment_e_board_reads_a_finished_run_only_in_its_own_live_pane() {
+    const OTHER: &str = "somebody-else";
+    let sandbox = Sandbox::new();
+    let (_, pane_id) = dispatch_bare(&sandbox);
+
+    let reads = |case: &str, targets: &[&str]| {
+        let tasks = sandbox.root.join(format!("e-tasks-{case}.jsonl"));
+        assert_code(&run_tasks(&sandbox, &tasks), 0);
+        let board = sandbox.root.join(format!("e-board-{case}.jsonl"));
+        assert_code(&run_board(&sandbox, &board), 0);
+        let (tasks, board) = (logged_calls(&tasks), logged_calls(&board));
+        for calls in [&tasks, &board] {
+            assert!(
+                calls
+                    .iter()
+                    .any(|call| call.len() > 1 && call[..2] == ["agent", "list"]),
+                "experiment E ({case}): no listing means that nothing was looked at: {calls:?}"
+            );
+        }
+        (reads_of(&tasks, targets), reads_of(&board, targets))
+    };
+
+    let own = agent_name_of(&sandbox, &pane_id);
+    let targets = [pane_id.as_str(), own.as_str(), OTHER];
+    assert_eq!(
+        reads("own", &targets),
+        (0, 1),
+        "experiment E: (tasks, board) reads of a finished run's own live pane"
+    );
+
+    rename_agent(&sandbox, &pane_id, OTHER);
+    assert_eq!(
+        reads("reused", &targets),
+        (0, 0),
+        "experiment E: (tasks, board) reads of a pane that is somebody else's now"
+    );
+
+    remove_agent(&sandbox, &pane_id);
+    assert_eq!(
+        reads("gone", &targets),
+        (0, 0),
+        "experiment E: (tasks, board) reads after the finished run's agent has gone"
     );
 }

@@ -1126,6 +1126,8 @@ def normalize_herdr_calls(calls: list[list[str]], argv: list[str], *, rust: bool
     6. `start`/`start --reseed`'s one extra `['pane','list','--workspace',X]`
        issued immediately after `agent list` (class F, `find_labelled_nexus_
        pane`'s reseed-target fallback) is dropped, Rust-only.
+    7. Rust reads the visible pane with `--ansi` right before it types a
+       prompt (card 20261229-b-39a0c4). That one flag is dropped, Rust-only.
 
     These are hardened beyond Python intentionally (runner's prompt landing
     checks and start's fresh duplicate-Nexus guard). No sorting, global read
@@ -1133,6 +1135,9 @@ def normalize_herdr_calls(calls: list[list[str]], argv: list[str], *, rust: bool
     """
     collapsed: list[list[str]] = []
     for call in calls:
+        if (rust and len(call) == 6 and call[:2] == ["pane", "read"]
+                and call[3:] == ["--source", "visible", "--ansi"]):
+            call = call[:5]
         polling = (call == ["agent", "list"]
                    or (len(call) == 3 and call[:2] == ["agent", "get"])
                    or (len(call) == 5 and call[:2] in (["pane", "read"], ["agent", "read"])

@@ -22,6 +22,8 @@ use std::path::{Path, PathBuf};
 use mv_core::redact::redact_text;
 use mv_state::tasks::status_values_markdown;
 
+use crate::prompts::DELETE_RULE;
+
 /// The account name of the local floor seat (`brief.py:34-44`): a
 /// single string match for the one seat with a known problem, not a
 /// capability table.
@@ -266,6 +268,9 @@ impl Brief {
                 lines.push(brief_item(constraint));
             }
         }
+
+        lines.push(String::new());
+        lines.push(DELETE_RULE.to_string());
 
         lines.push(String::new());
         lines.push("## Progress updates (optional)".to_string());
@@ -848,6 +853,36 @@ mod tests {
             "## On completion",
         ] {
             assert!(rendered.contains(heading), "missing {heading}");
+        }
+    }
+
+    #[test]
+    fn every_worker_role_brief_carries_the_delete_rule_before_its_role_prompt() {
+        for role in [
+            "scout",
+            "builder",
+            "archivist",
+            "critic",
+            "seer",
+            "council",
+            "artisan",
+            "watcher",
+        ] {
+            let mut brief = a_brief();
+            brief.role = role.to_string();
+            brief.role_prompt =
+                crate::prompts::role_prompt_from(role, &crate::prompts::Source::Embedded)
+                    .unwrap()
+                    .body();
+            let rendered = brief.render();
+            assert_eq!(rendered.matches(DELETE_RULE).count(), 1, "{role}");
+            assert!(
+                rendered.find(DELETE_RULE).unwrap() < rendered.find("# Your role").unwrap(),
+                "{role}"
+            );
+            // The local seat gets no role prompt, but still gets the rule.
+            brief.account = LOCAL_ACCOUNT.to_string();
+            assert_eq!(brief.render().matches(DELETE_RULE).count(), 1, "{role}");
         }
     }
 

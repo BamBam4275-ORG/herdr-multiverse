@@ -100,7 +100,8 @@ not retry under a detach.
 
 ### Clean up
 
-Remove temporary files only inside your own local lane before you report done.
+Remove temporary files only inside your own local lane, each by its full name,
+before you report done.
 On the shared build host, beyond what the exact command named in the brief does
 itself, never delete or overwrite anything, including your own leftovers. List
 leftover paths in result.md; the Nexus removes them.

@@ -75,7 +75,8 @@ The cleanup recipe below applies only to Docker work local to your lane.
 Whoever starts a local test/temp container removes it, also after a failure. `--rm`
 is required, but cleanup is still part of completion. Before writing `done`,
 remove only this task's containers using BOTH the owner and task labels. Owner
-alone now matches every lane of the project:
+alone now matches every lane of the project. List them first (`docker ps -a`
+with the same two filters), then remove them in a command of its own:
 
 ```sh
 TASK_ID="${MULTIVERSE_TASK_ID:?run this from a dispatched lane}"

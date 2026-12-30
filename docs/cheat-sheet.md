@@ -247,7 +247,9 @@ Activity nudges, grant notices, reseeding, and lifecycle prompts use the
 same lookup.
 
 A Nexus the tick finds parked on a prompt is mailed to the hub once per
-episode; see [Parked Nexus](configuration.md#parked-nexus).
+episode; see [Parked Nexus](configuration.md#parked-nexus). A Nexus whose input
+line already holds text gets no heartbeat until the text is gone; see
+[Input line check](configuration.md#input-line-check).
 
 ## `check` wording
 
@@ -344,7 +346,8 @@ classified in memory and immediately discarded, never emitted.
 | `seats[].available` | Config `available`, no future `unavailable_until`, and lent. The breaker and cap have their own fields |
 | `seats[].cap_unknown` | `true` only when `seat-state.json` is unreadable or damaged; omitted for healthy or missing state. In this case `cap: null` means unknown, `available` is `false`, and `degraded` names the refusal. Consumers must check `cap_unknown` before treating `cap: null` as uncapped |
 | `fleet.own_queues`, `seats[].max_lanes` / `effective_cap`, `projects[].seat` / `queue` / `max_lanes` / `seat_caps` / `single_vendor_review` / `borrowed_critics` / `seat_lanes` | [Single-seat project](configuration.md#where-to-see-it) placement and lane counts. Own-queue lanes are reported under `fleet.own_queues` and excluded from `fleet.workers` |
-| `projects[].error` | Omitted for readable or missing history. Unreadable history reports `routing history unreadable: <project-relative file>: <fixed reason>`, never an absolute path or OS error. That project's `lanes.running`, `lanes.blocked`, `lanes.awaiting`, `owed_replies`, `unread_mail`, `p1_open`, `seat_lanes`, `borrowed_critics`, `degraded.damaged_routing_lines`, and `fleet.own_queues[].used` are `null`; config placement, cycle sidecars and healthy projects remain available. A placeholder project path also keeps history counts and `seat_lanes` null; an unreadable or ahead-of-log cursor, or a `routing.log` that is not UTF-8, makes `unread_mail` null |
+| `projects[].error` | Omitted for readable or missing history. Unreadable history reports `routing history unreadable: <project-relative file>: <fixed reason>`, never an absolute path or OS error. That project's every `lanes.*` count, `owed_replies`, `unread_mail`, `p1_open`, `seat_lanes`, `borrowed_critics`, `degraded.damaged_routing_lines`, and `fleet.own_queues[].used` are `null`; config placement, cycle sidecars and healthy projects remain available. A placeholder project path also keeps history counts and `seat_lanes` null; an unreadable or ahead-of-log cursor, or a `routing.log` that is not UTF-8, makes `unread_mail` null |
+| `projects[].lanes` | Dispatched tasks as the board places them. `blocked`: at a prompt only you may answer (asked cards are not lanes). `needs_nexus`: its Nexus has to look. `awaiting`: no status file and no live agent. `running`: the rest of IN PROGRESS. `acknowledged`: the outcomes behind the board's `N acknowledged outcomes` line. The feed does not read pane text, so a prompt Herdr calls `idle` counts under `running` here |
 | `projects[].last_cycle_at` | The oldest of the Nexus mail look and the reconcile and backlog stamps, or `null` if any is missing |
 | `projects[].degraded` | Present only when the project's routing history is incomplete, absent otherwise: `unrecorded_outcomes` (outcomes a sweep could not append, still owed; `0` when none), `retry_since` (when that sweep retry began, or `null`), and `damaged_routing_lines` (lines every reader skips; `0` when none, `null` when history is unreadable). Unreadable history emits this object even without a retry marker (`unrecorded_outcomes: 0`, `retry_since: null`). See [Degraded state](#degraded-state) |
 | `blocked[]` | One entry per Herdr-`blocked` agent: `project`, `task` (`null` for a blocked Nexus), `role`, `seat`, `dialog_kind` (`money`, `permission`, `update`, `trust`, `other`), `rule`, `since`, and `age_s`; `null` when Herdr is unreachable |
@@ -459,9 +462,14 @@ Rendered by `crates/mv-board` (`accounts.rs`, `status_cards.rs`,
 
 | Column | What lands there |
 |---|---|
-| **BLOCKED** | Needs you: `blocked` status, a prompt, a gone pane, dirty `done`, unreadable status, or an unanswered backlog question |
-| **IN PROGRESS** | Still running, waiting, stalled, or finished but not yet recorded |
+| **BLOCKED** | Waits for your own answer: an unanswered backlog question, or an agent at a prompt that agents may not answer. Nothing else |
+| **IN PROGRESS** | First what its Nexus has to look at, with the reason: a new `blocked` outcome, a gone pane, a `done` lane that is dirty or that git could not read, an unreadable status. Then what is still running, waiting, stalled, or finished but not yet recorded |
 | **BACKLOG** | Open cards and answered questions. `OVERDUE` means the card's due date has passed |
+
+`N acknowledged outcomes` under a project's columns counts `blocked`
+outcomes its Nexus has already looked at and whose pane is gone. They have
+no card; `multiverse tasks <project> --acknowledged` lists them. A task that
+is blocked again gets its card back.
 
 ## `Would write` vs `Wrote` / `Writing`
 

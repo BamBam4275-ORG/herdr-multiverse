@@ -24,12 +24,15 @@ fn wait_cmp(a: Option<u64>, b: Option<u64>) -> Ordering {
     }
 }
 
-/// IN PROGRESS order: longest-waiting first, unknown wait last.
+/// IN PROGRESS order: what its Nexus has to look at first, then
+/// longest-waiting first, unknown wait last.
 fn in_progress_cmp(a: &Card, b: &Card) -> Ordering {
-    wait_cmp(a.wait_seconds, b.wait_seconds)
+    b.needs_nexus
+        .cmp(&a.needs_nexus)
+        .then_with(|| wait_cmp(a.wait_seconds, b.wait_seconds))
 }
 
-/// BLOCKED order: dispatched-blocked and asked-unanswered cards share one
+/// BLOCKED order: lanes at a prompt and asked-unanswered cards share one
 /// `(acknowledged, priority, wait)` shape so they interleave in one list —
 /// unacknowledged always sorts before acknowledged.
 fn blocked_cmp(a: &Card, b: &Card) -> Ordering {
@@ -49,8 +52,8 @@ fn backlog_cmp(a: &Card, b: &Card) -> Ordering {
         .cmp(&b.priority.unwrap_or(u8::MAX))
 }
 
-/// Sorts cards into IN PROGRESS order (longest wait first); see this
-/// module's private `in_progress_cmp` for the rationale.
+/// Sorts cards into IN PROGRESS order (its Nexus has to look, then longest
+/// wait); see this module's private `in_progress_cmp` for the rationale.
 pub fn sort_in_progress(cards: &mut [Card]) {
     cards.sort_by(in_progress_cmp);
 }

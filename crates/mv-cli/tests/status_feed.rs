@@ -566,7 +566,7 @@ const SHAPE: &str = r#"{
     "short": "string",
     "nexus": {"alive": "bool|null", "parked": "bool|null"},
     "passdown_state": "string|null",
-    "lanes": {"running": "number|null", "blocked": "number|null", "awaiting": "number|null"},
+    "lanes": {"running": "number|null", "blocked": "number|null", "awaiting": "number|null", "needs_nexus": "number|null", "acknowledged": "number|null"},
     "owed_replies": "number|null",
     "unread_mail": "number|null",
     "p1_open": "number|null",
@@ -821,7 +821,13 @@ fn unreachable_herdr_gives_null_not_zero_for_every_herdr_derived_field() {
         for field in ["alive", "parked"] {
             assert_eq!(project["nexus"][field], Value::Null, "{}", project["name"]);
         }
-        for field in ["running", "blocked", "awaiting"] {
+        for field in [
+            "running",
+            "blocked",
+            "awaiting",
+            "needs_nexus",
+            "acknowledged",
+        ] {
             assert_eq!(project["lanes"][field], Value::Null, "{}", project["name"]);
         }
     }

@@ -209,8 +209,9 @@ the nexus to finish.
 ## Clean up before you report done
 
 Local test and build tooling inside your lane leaves its own temp directories behind — `.gotest-tmp/`,
-coverage output, a pytest cache. **Gitignore or delete them before you
-finish.** The merge check reads `git status`; a single untracked file is
+coverage output, a pytest cache. **Gitignore them before you finish.** If one
+must go, delete only the ones this task made, each by its full name, in a
+command of its own. The merge check reads `git status`; a single untracked file is
 enough to mark the lane dirty, and a dirty lane is refused as `done` — it
 lands in `blocked` instead, not merged.
 

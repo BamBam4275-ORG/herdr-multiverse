@@ -870,7 +870,7 @@ Rust about: Queue, flush or check operator notifications
 | `--check` | — | flag | Rust-only and read-only: lists the messages ntfy holds for the topic (time, priority, title) and the number left today. Conflicts with `--flush` and with `--project`, `--title`, `--message`, `--tag` and the episode flags. |
 | `--episode-key` | KEY | KEY |  |
 | `--episode-state` | PATH | PATH | JSON episode file; only used together with `--episode-key`. |
-| `--flush` | flag | flag | Rust-only bounds: records over 24 hours old are sent as one summary and logged to `notify-digested.jsonl`, and replays count against the fleet hourly cap. It stops at the first 429, refusal, server error, timeout or network failure. `sweep --tick` runs it too, at most five pushes per tick. |
+| `--flush` | flag | flag | Rust-only bounds: records over 24 hours old are not sent but logged as expired in `notify-sent.jsonl`, kept in full in `notify-digested.jsonl` and mailed to the hub once, and replays count against the fleet hourly cap. It stops at the first 429, refusal, server error, timeout or network failure. `sweep --tick` runs it too, at most five pushes per tick. |
 | `--message` | MESSAGE | TEXT |  |
 | `--priority` | VAL {default, high, low, urgent} | PRIORITY |  |
 | `--project` | NAME | PROJECT |  |
@@ -880,7 +880,8 @@ Rust about: Queue, flush or check operator notifications
 Rust-only output: `sent` is followed by the server's message id, time and HTTP
 status; a 2xx without a readable id prints `accepted, no id` and is not queued;
 stderr names why a failed push was queued. With no topic configured both sides
-still print `ntfy unreachable, queued to outbox`.
+still print `ntfy unreachable, queued to outbox`; Rust adds a line naming the
+topic file when that file is empty or unreadable, or when no config was named.
 
 ### `onboard`
 
@@ -1103,13 +1104,14 @@ Rust about: Inspect or update project tasks
 | Flag | Python | Rust | Notes |
 |---|---|---|---|
 | `--acknowledge` | TASK | TASK_ID |  |
+| `--acknowledged` | — | flag | Rust-only. Lists only the acknowledged `blocked` outcomes the board counts in one line per project; read-only, conflicts with the write and `--reclaimable` flags. |
 | `--acknowledges` | ORDINAL | ORDINAL |  |
 | `--close-stranded` | flag | flag |  |
 | `--for-pane` | — | PANE_OR_AGENT | Rust-only. Read-only task details for an exact pane ID or agent name; conflicts with `projects` and the write/select flags. |
 | `--no-reconcile` | flag | flag |  |
 | `--read-only` | flag | flag |  |
 | `--reason` | TEXT | TEXT |  |
-| `--reclaimable` | flag | flag | Rust adds one skip (card `20261122-b-4ad223`): a recorded Claude lane whose pane footer still shows a running shell, or whose pane text cannot be read, prints `kept … waiting-on-shell` (or the unreadable reason) and is never closed. The pre-dispatch reclaim applies the same skip. Rust also lists every failed-to-start lane whose pane is still open, with or without an agent in it (task `20261225-builder-d41830`), and keeps one that shows a vendor dialog as `needs a human: <dialog>` (task `20261225-builder-f9a816`). |
+| `--reclaimable` | flag | flag | Rust adds one skip (card `20261122-b-4ad223`): a recorded Claude lane whose pane footer still shows a running shell, or whose pane text cannot be read, prints `kept … waiting-on-shell` (or the unreadable reason) and is never closed. The pre-dispatch reclaim applies the same skip. Rust also lists every failed-to-start lane whose pane is still open, with or without an agent in it (task `20261225-builder-d41830`), and keeps one that shows a vendor dialog as `needs a human: <dialog>` (task `20261225-builder-f9a816`). A lane whose first brief was held back for text in its input line is kept until that line is empty, here and in the pre-dispatch reclaim (card `20261230-b-e5d490`). |
 | `--reconcile` | flag | flag |  |
 | `--revisions` | VAL | N |  |
 | `--state` | STATE | STATE |  |

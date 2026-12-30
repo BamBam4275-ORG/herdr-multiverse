@@ -563,6 +563,28 @@ os.execv(os.environ["REAL_GIT"], [os.environ["REAL_GIT"], *args])
             "multiverse 1.2.3",
         )
 
+    def test_prune_refuses_a_checkout_that_resolves_to_a_shared_folder(self):
+        # `checkout` links to a sibling, so `checkout/bin/../..` is the folder
+        # that holds every install, the new one included.
+        shared = self.install_root / "multiverse-plugin" / "shared"
+        (shared / "bin").mkdir(parents=True)
+        self.plant_install("old-a", "0.1.0", 1_000_000_000)
+        old = self.install_root / "multiverse-plugin" / "old-a" / "checkout"
+        (old / "bin" / "multiverse").rename(shared / "bin" / "multiverse")
+        (old / "bin").rmdir()
+        old.rmdir()
+        old.symlink_to(shared)
+        self.plant_install("old-b", "0.1.1", 1_000_000_100)
+        result = self.run_script(["--link", str(self.link), "1.2.3"], check=False)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("not the install directory of", result.stderr)
+        self.assertTrue((shared / "bin" / "multiverse").exists())
+        self.assertIn("old-b", {path.name for path in self.install_dirs()})
+        self.assertEqual(
+            subprocess.check_output([str(self.link), "--version"], text=True).strip(),
+            "multiverse 1.2.3",
+        )
+
     def test_prune_after_rollback_keeps_last_good(self):
         self.run_script(["--link", str(self.link), "1.2.2"])
         good = os.readlink(self.link)

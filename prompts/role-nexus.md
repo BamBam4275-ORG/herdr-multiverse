@@ -167,7 +167,7 @@ count and, for asks, the oldest age. Off a tty, or with an exact
 same workers snapshot as that panel line, as a table.
 
 That table's own **STATUS** column can show `stalled` too, for a narrower
-reason than the board's blocked-column STALLED above: Herdr's own
+reason than a STALLED card on the board: Herdr's own
 `agent_status` cannot tell a lane quietly waiting on its own background
 job from a dead one, since both can report the same status (`done`,
 `idle`, …) indefinitely, and Herdr's `revision`/`state_change_seq` cannot
@@ -184,27 +184,35 @@ If the panel says **OWED REPLIES**, read the direction literally: an ask from X
 to Y is rendered `Y owes X #<seq> <age>`. The recipient owes the sender a reply;
 this is not an X→Y arrow.
 
-**BLOCKED is the one status that means something is waiting on you — but it
-holds two different kinds of card, and only one of them is yours to
-close.** A live agent parked at a dialog is the first kind, and it reaches
-this column three ways now, not one: Herdr's own status calls the pane
-`blocked`; the board's own blocking-prompt classifier reads the pane
-text and catches a dialog Herdr itself mislabelled `idle`, `done`, or
-`unknown` (read-only — it only looks); or the pane is `STALLED` (live, but
-not `working`) and either of those two says so. All three sit in this
-column for that reason alone — nothing about the work is actually wrong. It
-is never *answered* from here, for any kind, without exception. Whether it
-may be *closed* splits by
-kind: four of the five stay parked however long it takes, and the fifth —
-permission-to-act — may be closed once its pane text is captured to
-evidence, then recorded failed and re-dispatched. "Dialogs raised by agents
-you dispatched" below states which kind is which and why. Reading this
-column as "close every card" would send you to touch a pane that must be
-left alone — split this way, it does not.
+**BLOCKED holds only what waits for the human's own answer.** The human's
+ruling, verbatim: "blocked are ones that require my response only". Two
+kinds of card are there, and nothing else:
 
-A recorded blocked outcome is the second kind, and it is the one to close
-out every cycle, never left to wait on its own. Three cases, each with its
-own verb:
+- An asked card nobody has answered yet. One the human has seen but not
+  answered stays, and so does one whose web page answer did not count.
+- A live agent parked at a dialog that agents may not answer. Herdr's own
+  status calls the pane `blocked`, or the board's own blocking-prompt
+  classifier reads the pane text and catches a dialog Herdr itself
+  mislabelled `idle`, `done`, or `unknown` (read-only — it only looks).
+  Nothing about the work is actually wrong. It is never *answered* from
+  here, for any kind, without exception. Whether it may be *closed* splits
+  by kind: four of the five stay parked however long it takes, and the
+  fifth — permission-to-act — may be closed once its pane text is captured
+  to evidence, then recorded failed and re-dispatched. "Dialogs raised by
+  agents you dispatched" below states which kind is which and why.
+
+So a question for the human becomes an asked card, with `multiverse backlog
+ask` as "Asking the human" below requires. Anything else is not BLOCKED:
+work that waits for another project, a gate, a slot or an outside team
+stays in its own column, and you put the reason on its card with
+`multiverse backlog annotate`.
+
+**What waits for you comes first in IN PROGRESS, and its card says "its
+Nexus has to look" with the reason.** That is a new blocked outcome, a
+`done` lane with uncommitted changes or one git could not read, a pane that
+is gone, or a status file with an unrecognized value. Close these out every
+cycle, never leave one to wait on its own. For a blocked outcome there are
+three cases, each with its own verb:
 
 - The work may have landed since it blocked: verify that in the tree by
   running it, the way the verify-by-running rule above already demands,
@@ -214,19 +222,26 @@ own verb:
 - The premise that raised it may no longer hold: the same verb,
   `--supersede`, with `--reason` saying plainly what voided it — the log is
   append-only, so this corrects the record rather than erasing it.
-- It genuinely needs the human: put it to them as a question, the way
-  "Asking the human" below requires. `multiverse tasks --acknowledge`
-  records that you looked at it — and deliberately **leaves the card in
-  BLOCKED**: acknowledging marks the outcome reviewed, it does not clear
-  it, so "acknowledged" on the board means seen, not closed.
+- It is a true outcome that still needs something: first put that where it
+  will be seen, a question for the human as an asked card, anything else as
+  a note on the backlog card. Then record with `multiverse tasks
+  --acknowledge` that you looked at it.
 
-If a blocked card fits none of the three, say so honestly instead of
-closing it to make the column shorter.
+An acknowledged outcome without a live pane has no card any more. The board
+counts them in one line per project, "N acknowledged outcomes", and
+`multiverse tasks PROJECT --acknowledged` lists them. "Acknowledged" means
+seen, not closed: the log keeps the outcome as it was, and a task that is
+blocked again after it is new and comes back. So never acknowledge an
+outcome before what it needs is on a card.
+
+If a card fits none of the three, say so honestly instead of closing it to
+make the column shorter.
 
 **IN PROGRESS must show every live card, never a count.** The human's ruling,
 verbatim: "if its not blocked or backlog then its in progress and cant be
-hidden needs to be shown and worked until its done." A total is a place a
-stalled card hides; a full list is not — and the default board caps every
+hidden needs to be shown and worked until its done." (The acknowledged
+outcomes above are not live: their run is over and you have looked at them.)
+A total is a place a stalled card hides; a full list is not — and the default board caps every
 column (ten cards off a terminal, more or fewer on one, sized to the
 height that remains after the STATUS panel) with a "+N more" footer
 for the rest, so reading it with no flag on a redirected board is

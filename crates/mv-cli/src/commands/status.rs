@@ -120,7 +120,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use time::OffsetDateTime;
 
 #[cfg(test)]
-use mv_board::card::{DispatchedTaskSnapshot, LiveAgentStatus, TaskOutcome};
+use mv_board::card::{placement, DispatchedTaskSnapshot, LiveAgentStatus, Placement};
 use mv_board::layout::sanitize_field;
 use mv_config::load::{Account, Config, Project};
 use mv_config::roles::Role;
@@ -485,8 +485,13 @@ struct Nexus {
 #[derive(Debug, Default, PartialEq, Eq, Serialize)]
 struct Lanes {
     running: Option<u32>,
+    /// Lanes at a prompt that only the human may answer.
     blocked: Option<u32>,
     awaiting: Option<u32>,
+    /// Lanes their Nexus has to look at: the board's first IN PROGRESS cards.
+    needs_nexus: Option<u32>,
+    /// Acknowledged blocked outcomes without a live pane: no card.
+    acknowledged: Option<u32>,
 }
 
 /// A whole percent serializes as an integer (`62`, not `62.0`), the same
@@ -1401,9 +1406,35 @@ enum Lane {
     Running,
     Blocked,
     Awaiting,
+    NeedsNexus,
+    Acknowledged,
 }
 
-/// A project's running/blocked/awaiting lane counts, straight from its
+impl Lanes {
+    /// Every count known, and zero.
+    fn zero() -> Self {
+        Self {
+            running: Some(0),
+            blocked: Some(0),
+            awaiting: Some(0),
+            needs_nexus: Some(0),
+            acknowledged: Some(0),
+        }
+    }
+
+    fn add(&mut self, lane: Lane) {
+        let count = match lane {
+            Lane::Running => &mut self.running,
+            Lane::Blocked => &mut self.blocked,
+            Lane::Awaiting => &mut self.awaiting,
+            Lane::NeedsNexus => &mut self.needs_nexus,
+            Lane::Acknowledged => &mut self.acknowledged,
+        };
+        *count = count.map(|count| count + 1);
+    }
+}
+
+/// A project's lane counts, straight from its
 /// `routing.log` index and status files — the counts `lane_counts` would
 /// give over `board_data::resolve_tasks_with(root, Some(agents), now, None)`,
 /// without building a board snapshot per task: no `brief.md` title read, no
@@ -1412,9 +1443,9 @@ enum Lane {
 /// The one subprocess left is the dirty-lane `git --no-optional-locks status
 /// --porcelain`, and only where it can change the count: an unrecorded
 /// `done` writing-role lane whose pane is neither still working nor
-/// confirmed gone (a dirty lane, or one `git` could not read, counts
-/// blocked, a clean one running). A
-/// confirmed-gone pane is blocked either way, so it is checked first and
+/// confirmed gone (a dirty lane, or one `git` could not read, is one its
+/// Nexus has to look at, a clean one is running). With a
+/// confirmed-gone pane it is that either way, so it is checked first and
 /// never probed; the board probes before it checks, since its card also
 /// shows the dirty detail. [`LaneProbeCache`] keeps the probe to one per
 /// distinct lane, so `--into` tasks sharing a worktree ask git once.
@@ -1425,11 +1456,9 @@ fn project_lane_counts(root: &Path, agents: &[LiveAgent]) -> Lanes {
 }
 
 fn project_lane_counts_from(root: &Path, agents: &[LiveAgent], snapshot: &LogSnapshot) -> Lanes {
-    let records: Vec<LogRecord> = snapshot
-        .records(Selector::Tasks)
-        .iter()
-        .filter_map(|r| r.parse().ok())
-        .collect();
+    let indexed = snapshot.records(Selector::Tasks);
+    let records: Vec<LogRecord> = indexed.iter().filter_map(|r| r.parse().ok()).collect();
+    let acknowledged = mv_state::tasks::acknowledged_tasks(&indexed);
     let events = index_task_events(&records);
     let mut newest_name = HashMap::new();
     for record in &records {
@@ -1442,7 +1471,7 @@ fn project_lane_counts_from(root: &Path, agents: &[LiveAgent], snapshot: &LogSna
         }
     }
     let mut lane_probe_cache: LaneProbeCache = HashMap::new();
-    let (mut running, mut blocked, mut awaiting) = (0, 0, 0);
+    let mut lanes = Lanes::zero();
     for (task_id, event) in &events {
         let Some(dispatch) = event.dispatch else {
             continue;
@@ -1454,46 +1483,48 @@ fn project_lane_counts_from(root: &Path, agents: &[LiveAgent], snapshot: &LogSna
             .fields
             .get("agent")
             .is_some_and(|name| newest_name.get(name.as_str()) == Some(task_id));
-        match task_lane(
+        if let Some(lane) = task_lane(
             task_id,
             root,
-            dispatch,
             event,
             agents,
             legacy_owner,
+            acknowledged.contains(*task_id),
             &mut lane_probe_cache,
         ) {
-            Some(Lane::Running) => running += 1,
-            Some(Lane::Blocked) => blocked += 1,
-            Some(Lane::Awaiting) => awaiting += 1,
-            None => {}
+            lanes.add(lane);
         }
     }
-    Lanes {
-        running: Some(running),
-        blocked: Some(blocked),
-        awaiting: Some(awaiting),
-    }
+    lanes
 }
 
-/// `board_data::resolve_one_task` (with a reachable Herdr listing and no
-/// prompt probe) followed by `lane_counts`, reduced to the branch each
+/// The board's resolve (with a reachable Herdr listing and no prompt probe)
+/// followed by `mv_board::card::placement`, reduced to the branch each
 /// task's count depends on. `None` for a task the board drops: a recorded
 /// outcome other than `blocked`.
 fn task_lane(
     task_id: &str,
     root: &Path,
-    dispatch: &LogRecord,
     event: &TaskEvents<'_>,
     agents: &[LiveAgent],
     legacy_owner: bool,
+    acknowledged: bool,
     lane_probe_cache: &mut LaneProbeCache,
 ) -> Option<Lane> {
-    if let Some(recorded) = event.outcome.and_then(|r| r.fields.get("status")) {
-        return (recorded == "blocked").then_some(Lane::Blocked);
-    }
+    let dispatch = event.dispatch?;
     let pane = event.effective_pane().filter(|p| !p.is_empty());
     let matched = pane.and_then(|pane| agents.iter().find(|agent| &agent.pane_id == pane));
+    let own = event.own_agent(matched);
+    let at_prompt = own.is_some_and(|agent| agent.status == "blocked");
+    if let Some(recorded) = event.outcome.and_then(|r| r.fields.get("status")) {
+        return match recorded.as_str() {
+            "blocked" if at_prompt => Some(Lane::Blocked),
+            "blocked" if !acknowledged => Some(Lane::NeedsNexus),
+            "blocked" if own.is_some() => Some(Lane::Running),
+            "blocked" => Some(Lane::Acknowledged),
+            _ => None,
+        };
+    }
     let branch = dispatch.fields.get("branch").map(String::as_str);
     let lane_task_id = branch
         .and_then(|b| b.strip_prefix("multiverse/"))
@@ -1511,18 +1542,23 @@ fn task_lane(
         },
         started_at.or(dispatched_at),
     ) {
-        StatusRead::Unrecognized(_) => Some(Lane::Blocked),
+        StatusRead::Unrecognized(_) | StatusRead::Terminal(_) if at_prompt => Some(Lane::Blocked),
+        StatusRead::Unrecognized(_) => Some(Lane::NeedsNexus),
         StatusRead::Terminal(status) => {
             if matched.is_some_and(|agent| agent.status == "working") {
                 return Some(Lane::Running);
             }
             if pane.is_some() && matched.is_none() {
-                return Some(Lane::Blocked);
+                return Some(Lane::NeedsNexus);
             }
             let role = dispatch.fields.get("role").map_or("", String::as_str);
             let dirty = status == TaskStatus::Done
                 && dirty_lane_detail(root, role, branch, task_id, lane_probe_cache).is_some();
-            Some(if dirty { Lane::Blocked } else { Lane::Running })
+            Some(if dirty {
+                Lane::NeedsNexus
+            } else {
+                Lane::Running
+            })
         }
         StatusRead::Absent => {
             let recorded_agent = dispatch.fields.get("agent");
@@ -1546,53 +1582,25 @@ fn task_lane(
     }
 }
 
-/// `split_dispatched`'s BLOCKED/IN PROGRESS rule (`mv_board::card`), with
-/// IN PROGRESS split into awaiting and running. Recorded `done`/`failed`
-/// tasks count nowhere. The board-snapshot reference
+/// The board's own rule ([`placement`]) over its task snapshots, with IN
+/// PROGRESS split into awaiting and running. The reference
 /// [`project_lane_counts`] is tested against.
 #[cfg(test)]
 fn lane_counts(tasks: &[DispatchedTaskSnapshot]) -> Lanes {
-    let (mut running, mut blocked, mut awaiting) = (0, 0, 0);
+    let mut lanes = Lanes::zero();
     for task in tasks {
-        if task
-            .state_note
-            .as_deref()
-            .is_some_and(|note| note.starts_with("queued, position "))
-        {
-            running += 1;
-            continue;
-        }
-        let pane_confirmed_gone = task
-            .state_note
-            .as_deref()
-            .is_some_and(|note| note.starts_with("pane gone, status "));
-        if task.dirty_done_detail.is_some() || pane_confirmed_gone {
-            blocked += 1;
-            continue;
-        }
-        match task.outcome {
-            Some(TaskOutcome::Done | TaskOutcome::Failed) => continue,
-            Some(TaskOutcome::Blocked) => {
-                blocked += 1;
-                continue;
+        lanes.add(match placement(task) {
+            Placement::Settled => continue,
+            Placement::Blocked => Lane::Blocked,
+            Placement::NeedsNexus => Lane::NeedsNexus,
+            Placement::Acknowledged => Lane::Acknowledged,
+            Placement::InProgress if task.live_status == Some(LiveAgentStatus::Awaiting) => {
+                Lane::Awaiting
             }
-            None => {}
-        }
-        match task.live_status {
-            Some(
-                LiveAgentStatus::HerdrBlocked
-                | LiveAgentStatus::PromptBlocked
-                | LiveAgentStatus::Garbled,
-            ) => blocked += 1,
-            Some(LiveAgentStatus::Awaiting) => awaiting += 1,
-            _ => running += 1,
-        }
+            Placement::InProgress => Lane::Running,
+        });
     }
-    Lanes {
-        running: Some(running),
-        blocked: Some(blocked),
-        awaiting: Some(awaiting),
-    }
+    lanes
 }
 
 /// `.multiverse/passdown.state`, as one of the §4 enum values: `absent`
@@ -2319,7 +2327,7 @@ fn cmp_blocked_entries(a: &BlockedEntry, b: &BlockedEntry) -> std::cmp::Ordering
 mod tests {
     use std::time::Duration;
 
-    use mv_board::card::DirtyDone;
+    use mv_board::card::{DirtyDone, TaskOutcome};
 
     use super::*;
 
@@ -2416,11 +2424,16 @@ mod tests {
         queued.state_note = Some("queued, position 1".into());
         tasks.push(queued);
 
+        let mut seen = task(Some(TaskOutcome::Blocked), None);
+        seen.acknowledged = true;
+        tasks.push(seen);
+
         let (blocked, in_progress) = mv_board::card::split_dispatched(&tasks);
         let lanes = lane_counts(&tasks);
+        assert_eq!(lanes.acknowledged, Some(1));
         assert_eq!(lanes.blocked, Some(blocked.len() as u32));
         assert_eq!(
-            lanes.running.unwrap() + lanes.awaiting.unwrap(),
+            lanes.running.unwrap() + lanes.awaiting.unwrap() + lanes.needs_nexus.unwrap(),
             in_progress.len() as u32
         );
         // Only the unrecorded row Herdr leaves awaiting counts as awaiting.
@@ -2537,7 +2550,7 @@ mod tests {
         let (blocked, in_progress) = mv_board::card::split_dispatched(&tasks);
         assert_eq!(lanes.blocked, Some(blocked.len() as u32));
         assert_eq!(
-            lanes.running.unwrap() + lanes.awaiting.unwrap(),
+            lanes.running.unwrap() + lanes.awaiting.unwrap() + lanes.needs_nexus.unwrap(),
             in_progress.len() as u32
         );
         (lanes, super::super::board_data::lane_git_probe_count())
@@ -2550,7 +2563,7 @@ mod tests {
     }
 
     #[test]
-    fn counts_only_ignores_done_lane_state_but_blocks_untracked_work() {
+    fn counts_only_ignores_done_lane_state_but_not_untracked_work() {
         let _herdr =
             super::super::worktrees::herdr_env::HerdrEnvGuard::set(Path::new("/usr/bin/false"));
         let temp = tempfile::tempdir().unwrap();
@@ -2576,24 +2589,24 @@ mod tests {
             Some("?? .multiverse/\n"),
         );
         let agents = [live("p:done", "w-done", "done")];
-        assert_eq!(counts_only(root, &agents).0.blocked, Some(0));
+        assert_eq!(counts_only(root, &agents).0.needs_nexus, Some(0));
 
         std::fs::write(lane.join("untracked.rs"), "// unfinished\n").unwrap();
-        assert_eq!(counts_only(root, &agents).0.blocked, Some(1));
+        assert_eq!(counts_only(root, &agents).0.needs_nexus, Some(1));
     }
 
     /// Card `20261229-b-b74759`: a `done` lane whose `git status` fails or
-    /// hangs counts blocked, as on the board, for the one probe it always
+    /// hangs needs its Nexus, as on the board, for the one probe it always
     /// cost; once its directory is gone it counts running again. Revert:
     /// count a lane without a porcelain answer as clean in `task_lane`.
     #[test]
-    fn counts_only_blocks_a_done_lane_git_cannot_read() {
+    fn counts_only_flags_a_done_lane_git_cannot_read() {
         use mv_state::worktrees::test_support;
         let Some(fake) = test_support::hangable_git_dir() else {
             let dir = mv_core::test_support::private_tempdir();
             let path = module_path!();
             let name = format!(
-                "{}::counts_only_blocks_a_done_lane_git_cannot_read",
+                "{}::counts_only_flags_a_done_lane_git_cannot_read",
                 path.split_once("::").map_or(path, |(_, rest)| rest)
             );
             test_support::rerun_with_hangable_git(&name, dir.path());
@@ -2613,10 +2626,10 @@ mod tests {
             }],
         );
         let agents = [live("p:done", "w-done", "done")];
-        let lanes = |running, blocked| Lanes {
+        let lanes = |running, needs_nexus| Lanes {
             running: Some(running),
-            blocked: Some(blocked),
-            awaiting: Some(0),
+            needs_nexus: Some(needs_nexus),
+            ..Lanes::zero()
         };
         let both = || [counts_only(root, &agents), board_lane_counts(root, &agents)];
         for counted in both() {
@@ -2672,9 +2685,9 @@ mod tests {
             // Read, a finished task whose pane is gone needs a look;
             // dropped, it reads as still awaiting.
             let expected = Lanes {
-                running: Some(0),
-                blocked: Some(u32::from(logged)),
+                needs_nexus: Some(u32::from(logged)),
                 awaiting: Some(u32::from(!logged)),
+                ..Lanes::zero()
             };
             assert_eq!(counts_only(root, &[]).0, expected, "logged {logged}");
             assert_eq!(board_lane_counts(root, &[]).0, expected, "logged {logged}");
@@ -2723,10 +2736,24 @@ mod tests {
                 agent: Some("w-legacy"),
                 ..lane_task("20261102-scout-legacy", "scout")
             },
-            // Recorded blocked: blocked.
+            // Recorded blocked: needs its Nexus.
             LaneTask {
                 result: Some("blocked"),
                 ..lane_task("20261102-scout-recblk", "scout")
+            },
+            // Recorded blocked, but its own pane is at a prompt: blocked.
+            LaneTask {
+                agent: Some("w-recprm"),
+                pane: Some("p:recprm"),
+                result: Some("blocked"),
+                ..lane_task("20261102-scout-recprm", "scout")
+            },
+            // Unrecorded done, but its own pane is at a prompt: blocked.
+            LaneTask {
+                agent: Some("w-donprm"),
+                pane: Some("p:donprm"),
+                status: Some("done"),
+                ..lane_task("20261102-scout-donprm", "scout")
             },
             // Recorded done on a dirty lane: dropped, never probed.
             LaneTask {
@@ -2734,7 +2761,7 @@ mod tests {
                 lane: Some(("20261102-builder-recdon", true)),
                 ..lane_task("20261102-builder-recdon", "builder")
             },
-            // Garbled status file: blocked.
+            // Garbled status file: needs its Nexus.
             LaneTask {
                 status: Some("donedone"),
                 ..lane_task("20261102-scout-garbl1", "scout")
@@ -2747,7 +2774,8 @@ mod tests {
                 lane: Some(("20261102-builder-clean1", false)),
                 ..lane_task("20261102-builder-clean1", "builder")
             },
-            // Unrecorded done, dirty lane, pane listed idle: blocked, 1 probe.
+            // Unrecorded done, dirty lane, pane listed idle: needs its Nexus,
+            // 1 probe.
             LaneTask {
                 agent: Some("w-dirty"),
                 pane: Some("p:dirty"),
@@ -2755,7 +2783,8 @@ mod tests {
                 lane: Some(("20261102-builder-dirty1", true)),
                 ..lane_task("20261102-builder-dirty1", "builder")
             },
-            // Unrecorded done, dirty lane, pane confirmed gone: blocked, no probe.
+            // Unrecorded done, dirty lane, pane confirmed gone: needs its
+            // Nexus, no probe.
             LaneTask {
                 agent: Some("w-gone"),
                 pane: Some("p:gone"),
@@ -2763,7 +2792,7 @@ mod tests {
                 lane: Some(("20261102-builder-gone01", true)),
                 ..lane_task("20261102-builder-gone01", "builder")
             },
-            // Unrecorded failed, pane confirmed gone: blocked.
+            // Unrecorded failed, pane confirmed gone: needs its Nexus.
             LaneTask {
                 pane: Some("p:gone2"),
                 status: Some("failed"),
@@ -2778,7 +2807,7 @@ mod tests {
                 ..lane_task("20261102-builder-work01", "builder")
             },
             // `--into` pair sharing one dirty lane, panes listed idle:
-            // both blocked, one probe between them.
+            // both need their Nexus, one probe between them.
             LaneTask {
                 agent: Some("w-into1"),
                 pane: Some("p:into1"),
@@ -2799,6 +2828,8 @@ mod tests {
             live("p:run", "w-run", "working"),
             live("p:idle", "w-idle", "idle"),
             live("p:hblk", "w-hblk", "blocked"),
+            live("p:recprm", "w-recprm", "blocked"),
+            live("p:donprm", "w-donprm", "blocked"),
             live("p:legacy", "w-legacy", "working"),
             live("p:clean", "w-clean", "idle"),
             live("p:dirty", "w-dirty", "done"),
@@ -2814,8 +2845,10 @@ mod tests {
             counts,
             Lanes {
                 running: Some(5),
-                blocked: Some(8),
+                blocked: Some(3),
                 awaiting: Some(1),
+                needs_nexus: Some(7),
+                acknowledged: Some(0),
             }
         );
         assert_eq!(board_probes, 4, "the board also probes the gone lane");
@@ -2823,6 +2856,63 @@ mod tests {
             probes, 3,
             "one probe per irreducible lane, none for the gone one"
         );
+    }
+
+    /// Card `20261229-b-2849eb`: the JSON counts an acknowledged outcome as
+    /// the board does, until its task is blocked again or while its own pane
+    /// is live. Revert: ignore `acknowledged`, or `own`, in `task_lane`.
+    #[test]
+    fn counts_only_agrees_with_the_board_on_acknowledged_outcomes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        lane_fixture(
+            root,
+            &[LaneTask {
+                agent: Some("w-seen"),
+                pane: Some("p:seen"),
+                result: Some("blocked"),
+                ..lane_task("20261102-scout-seen01", "scout")
+            }],
+        );
+        let log = root.join(".multiverse/routing.log");
+        let first = std::fs::read_to_string(&log).unwrap();
+        let outcome = first.lines().last().unwrap();
+        let seen = format!(
+            "{first}2026-11-02T00:06:00Z\tevent=acknowledged\ttask=20261102-scout-seen01\t\
+             acknowledges=3\n"
+        );
+        let again = format!("{seen}{outcome}\n");
+        let needs_nexus = Lanes {
+            needs_nexus: Some(1),
+            ..Lanes::zero()
+        };
+        let acknowledged = Lanes {
+            acknowledged: Some(1),
+            ..Lanes::zero()
+        };
+        let running = Lanes {
+            running: Some(1),
+            ..Lanes::zero()
+        };
+        let blocked = Lanes {
+            blocked: Some(1),
+            ..Lanes::zero()
+        };
+        for (text, status, expected) in [
+            (&first, None, &needs_nexus),
+            (&seen, None, &acknowledged),
+            (&again, None, &needs_nexus),
+            (&seen, Some("idle"), &running),
+            (&seen, Some("blocked"), &blocked),
+        ] {
+            std::fs::write(&log, text).unwrap();
+            let agents: Vec<LiveAgent> = status
+                .map(|status| live("p:seen", "w-seen", status))
+                .into_iter()
+                .collect();
+            assert_eq!(&counts_only(root, &agents).0, expected, "{text} {status:?}");
+            assert_eq!(&board_lane_counts(root, &agents).0, expected, "{text}");
+        }
     }
 
     /// Lanes whose count no `git` answer can change — recorded, confirmed
@@ -2922,8 +3012,7 @@ mod tests {
             let agents = [live("p:idle", "w-idle", "idle")];
             let expected = Lanes {
                 running: Some(1),
-                blocked: Some(0),
-                awaiting: Some(0),
+                ..Lanes::zero()
             };
 
             let (counts, probes) = counts_only(root, &agents);
@@ -2957,6 +3046,7 @@ mod tests {
                 json["projects"][0]["lanes"],
                 serde_json::json!({
                     "running": 1, "blocked": 0, "awaiting": 0,
+                    "needs_nexus": 0, "acknowledged": 0,
                 }),
                 "role={role}"
             );
@@ -4103,7 +4193,13 @@ max_lanes = 2
         ] {
             assert!(broken_json[field].is_null(), "{field}: {broken_json}");
         }
-        for lane in ["running", "blocked", "awaiting"] {
+        for lane in [
+            "running",
+            "blocked",
+            "awaiting",
+            "needs_nexus",
+            "acknowledged",
+        ] {
             assert!(
                 broken_json["lanes"][lane].is_null(),
                 "{lane}: {broken_json}"

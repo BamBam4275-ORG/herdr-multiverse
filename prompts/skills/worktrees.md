@@ -117,8 +117,8 @@ current directory is what `sys.path` searches first:
 
     PYTHONDONTWRITEBYTECODE=1 ../../../.venv/bin/python -m pytest -n 4
 
-Only if that interpreter genuinely does not exist should you create one, and
-then delete it before you finish.
+Only if that interpreter genuinely does not exist should you create one, inside
+your lane. Leave it there when you finish: it is gitignored and goes with the lane.
 
 Three cases, because part of this is easy to over-generalize the wrong way:
 

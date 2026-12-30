@@ -320,8 +320,10 @@ fn classify(
 ) -> (&'static str, String, bool, Option<String>) {
     if let Some(events) = events {
         if let Some(status) = &events.result_status {
+            // A correction answers a wrong record, but one that says
+            // `blocked` still waits for its Nexus, as on the board.
             let flagged = status != "done"
-                && !events.corrected
+                && (!events.corrected || status == "blocked")
                 && !events
                     .result_line
                     .is_some_and(|line| events.acknowledged.contains(&line));
@@ -336,7 +338,7 @@ fn classify(
         let token = mv_board::layout::truncate(raw, 80);
         let note = format!(
             "status file holds an unrecognized value ('{token}'): neither empty (still running) \
-             nor one of done/blocked/failed — needs a human look, not an assumption either way. \
+             nor one of done/blocked/failed — needs a look, not an assumption either way. \
              `--close-stranded` can record a terminal outcome for it."
         );
         return ("garbled", DASH.to_string(), true, Some(note));
@@ -1590,6 +1592,10 @@ impl<A: AgentPanes> AgentPanes for ObservedAgents<'_, A> {
         self.agents.read_pane(pane_id)
     }
 
+    fn read_styled(&mut self, pane_id: &str) -> Option<String> {
+        self.agents.read_styled(pane_id)
+    }
+
     fn open_panes(&mut self) -> Option<Vec<mv_state::tasks::OpenPane>> {
         self.agents.open_panes()
     }
@@ -1620,7 +1626,8 @@ fn list(
     // line the folds below skip is named on stderr instead.
     report_history(root)?;
     let live = agents.list_checked();
-    let read_only = read_only_mode(args);
+    let acknowledged_only = args.get_flag("acknowledged");
+    let read_only = acknowledged_only || read_only_mode(args);
     let explicit_reconcile = args.get_flag("reconcile");
     let no_reconcile = args.get_flag("no-reconcile");
 
@@ -1661,7 +1668,7 @@ fn list(
             }
         }
     }
-    let (mut rows, needs_look) = build_rows(
+    let (mut rows, mut needs_look) = build_rows(
         root,
         args,
         live.as_deref(),
@@ -1669,6 +1676,11 @@ fn list(
         &order,
         sweep_tasks.as_deref(),
     );
+    if acknowledged_only {
+        let counted = super::board_data::acknowledged_outcomes(root, live.as_deref());
+        rows.retain(|row| counted.contains(&row.task_id));
+        needs_look = 0;
+    }
     if rows.iter().any(|row| row.state == "stalled") {
         apply_agy_busy_overrides(&mut rows, live.as_deref(), config, agents, &events);
     }
@@ -1683,8 +1695,12 @@ fn list(
     // no dispatched tasks *and* no open backlog — it never prints
     // "no tasks found". Open backlog is a section of this listing, not a
     // fake task row. Found via `conformance/diff_fuzz.py` seed 9000.
-    let mut open_items = mv_state::backlog::read_items_checked(root, true)
-        .map_err(|error| Failure::Operation(error.to_string()))?;
+    let mut open_items = if acknowledged_only {
+        Vec::new()
+    } else {
+        mv_state::backlog::read_items_checked(root, true)
+            .map_err(|error| Failure::Operation(error.to_string()))?
+    };
     sort_open_backlog(&mut open_items);
 
     if !rows.is_empty() || !open_items.is_empty() || !merged_backlog.is_empty() {
@@ -1912,6 +1928,9 @@ fn reclaimable_and_report(
             Some(config) => {
                 super::dispatch::reclaim_shell_check(config, &lane_tasks, candidate, agents)
             }
+            None if holds_unsent_text(None, &lane_tasks, candidate, true, agents) => {
+                ReclaimShellCheck::HeldText
+            }
             None => ReclaimShellCheck::Clear,
         })
         .collect();
@@ -1945,6 +1964,7 @@ fn reclaimable_and_report(
         let verb = if !apply {
             "would close"
         } else if reclaim_pane_is_safe(candidate, confirmed.as_deref())
+            && !holds_unsent_text(config, &lane_tasks, candidate, true, agents)
             && agents.close(&candidate.pane)
         {
             "closed"
@@ -2084,6 +2104,22 @@ fn dialog_kept_because(agents: &mut impl AgentPanes, pane: &str, kind: &str) -> 
     }
 }
 
+/// [`super::dispatch::holds_unsent_text`] for `candidate`'s task in `tasks`.
+fn holds_unsent_text(
+    config: Option<&mv_config::load::Config>,
+    tasks: &[SweepTask],
+    candidate: &mv_state::tasks::ReclaimCandidate,
+    occupied: bool,
+    agents: &mut impl AgentPanes,
+) -> bool {
+    tasks
+        .iter()
+        .find(|task| task.task_id == candidate.task_id)
+        .is_some_and(|task| {
+            super::dispatch::holds_unsent_text(config, task, &candidate.pane, occupied, agents)
+        })
+}
+
 /// Why a pane [`super::dispatch::reclaim_shell_check`] did not clear is kept.
 fn shell_kept_because(check: ReclaimShellCheck) -> Option<&'static str> {
     match check {
@@ -2097,6 +2133,10 @@ fn shell_kept_because(check: ReclaimShellCheck) -> Option<&'static str> {
         ReclaimShellCheck::Unreadable => {
             Some("pane could not be read to rule out running background work")
         }
+        ReclaimShellCheck::HeldText => Some(
+            "its brief was held back for text in its input line, and that line is not known to \
+             be empty yet: submit or clear the text there, then run this again",
+        ),
     }
 }
 
@@ -2130,6 +2170,12 @@ fn failed_starts_and_report(
             .and_then(|task| task.account.as_deref());
         let kind = super::sweep::account_kind(config, account);
         let kept_because = dialog_kept_because(agents, &candidate.pane, kind)
+            .or_else(|| {
+                if !holds_unsent_text(config, lane_tasks, candidate, failed.occupied, agents) {
+                    return None;
+                }
+                shell_kept_because(ReclaimShellCheck::HeldText).map(str::to_string)
+            })
             .or_else(|| failed.keep.map(str::to_string))
             .or_else(|| {
                 let config = config.filter(|_| failed.occupied)?;
@@ -2143,7 +2189,7 @@ fn failed_starts_and_report(
         } else {
             closable += 1;
             if apply {
-                close_failed_start(root, candidate, kind, agents)
+                close_failed_start(root, candidate, lane_tasks, config, kind, agents)
             } else {
                 ("would close", String::new())
             }
@@ -2171,16 +2217,22 @@ fn failed_starts_and_report(
 fn close_failed_start(
     root: &Path,
     candidate: &mv_state::tasks::ReclaimCandidate,
+    lane_tasks: &[SweepTask],
+    config: Option<&mv_config::load::Config>,
     kind: &str,
     agents: &mut impl AgentPanes,
 ) -> (&'static str, String) {
-    let still_closable = mv_state::tasks::failed_start_panes(root, agents).is_some_and(|fresh| {
-        fresh.iter().any(|failed| {
+    let fresh = mv_state::tasks::failed_start_panes(root, agents).and_then(|fresh| {
+        fresh.into_iter().find(|failed| {
             failed.candidate.task_id == candidate.task_id
                 && failed.candidate.pane == candidate.pane
                 && failed.keep.is_none()
         })
-    }) && dialog_kept_because(agents, &candidate.pane, kind).is_none();
+    });
+    let still_closable = fresh.is_some_and(|failed| {
+        dialog_kept_because(agents, &candidate.pane, kind).is_none()
+            && !holds_unsent_text(config, lane_tasks, candidate, failed.occupied, agents)
+    });
     if !still_closable {
         return (
             "NOT closed",
@@ -3351,6 +3403,9 @@ mod tests {
             Some(self.panes.clone())
         }
         fn read_visible(&mut self, pane_id: &str) -> Option<String> {
+            self.visible.get(pane_id).cloned()
+        }
+        fn read_styled(&mut self, pane_id: &str) -> Option<String> {
             self.visible.get(pane_id).cloned()
         }
         fn pane_label(&mut self, pane_id: &str) -> Option<String> {
@@ -4629,6 +4684,71 @@ mod tests {
         }
     }
 
+    /// Card `20261230-b-e5d490`. Drop the `holds_unsent_text` check from
+    /// `failed_starts_and_report` and from `close_failed_start`, and the
+    /// panes with text in them close.
+    #[test]
+    fn reclaimable_keeps_a_held_pane_until_its_input_line_is_empty() {
+        const TASK: &str = "20261220-scout-aaaaaa";
+        // The footer is faint, as in `input_line`'s own Codex screen: in a box
+        // without a background only that tells it from a draft.
+        const DRAFT: &str =
+            "Ready >\n› half a line\n\n  \u{1b}[2msample-model · 90% left\u{1b}[0m\n";
+        const EMPTY: &str = "Ready >\n› \n\n  \u{1b}[2msample-model · 90% left\u{1b}[0m\n";
+        for (occupied, screen, closes) in [
+            (true, DRAFT, false),
+            (false, DRAFT, false),
+            (true, EMPTY, true),
+            (false, EMPTY, true),
+            // The agent has exited, and its box with it.
+            (false, "host % ", true),
+        ] {
+            let dir = mv_core::test_support::private_tempdir();
+            let root = dir.path();
+            let config = mv_config::load::load_config_str(
+                &format!(
+                    "[accounts.seat]\nkind = 'codex'\nconfig_dir_var = 'CODEX_HOME'\n\
+                     config_dir = {:?}\nshort = 'cx'\n[projects.demo]\npath = {:?}\n",
+                    root.join("vendor").to_str().unwrap(),
+                    root.to_str().unwrap()
+                ),
+                &root.join("config.toml"),
+            )
+            .unwrap();
+            let log = mv_state::log::ProjectLog::new(root);
+            for line in [
+                format!(
+                    "event=dispatch\ttask={TASK}\trole=scout\taccount=seat\tagent=demo-scou-cx"
+                ),
+                format!(
+                    "event=result\ttask={TASK}\tstatus=failed\tstate=failed-to-start\t\
+                     revisions=0\tpane=w1:p1\treason={}: someone is typing",
+                    mv_state::tasks::BRIEF_HELD
+                ),
+            ] {
+                log.append(&format!("2026-12-20T00:00:00+00:00\t{line}"))
+                    .unwrap();
+            }
+            let mut agents = FakeAgents::new(&[])
+                .with_label("w1:p1", &format!("scout {TASK}"))
+                .with_visible("w1:p1", screen);
+            if occupied {
+                agents.panes.push(LiveAgentStatus {
+                    pane_id: "w1:p1".to_string(),
+                    name: Some("demo-scou-cx".to_string()),
+                    status: Some(AgentState::Idle),
+                });
+            }
+            let argv = ["tasks", "--no-reconcile", "--reclaimable", "--yes"];
+            assert!(list(root, None, &matches(&argv), &mut agents, Some(&config)).is_ok());
+            assert_eq!(
+                agents.labels.is_empty(),
+                closes,
+                "occupied: {occupied}, screen: {screen:?}"
+            );
+        }
+    }
+
     #[test]
     fn reclaimable_read_only_with_yes_still_closes_and_writes_nothing() {
         let root = temp_dir("reclaimable-read-only");
@@ -5461,6 +5581,33 @@ mod tests {
         assert_eq!(listing_rows(&root, &args, Some(&[])).1, 0);
         write(&log, &format!("{history}2020-01-01T00:00:00Z\tevent=supersede\ttask=task\tstatus=failed\tsupersedes=2\treason=reviewed\n"));
         assert_eq!(listing_rows(&root, &args, Some(&[])).1, 0);
+        // Corrected to `blocked`: still its Nexus's to look at, as on the
+        // board. Revert: drop `|| status == "blocked"` in `classify`.
+        write(&log, &format!("{history}2020-01-01T00:00:00Z\tevent=supersede\ttask=task\tstatus=blocked\tsupersedes=2\treason=reviewed\n"));
+        assert_eq!(listing_rows(&root, &args, Some(&[])).1, 1);
+    }
+
+    /// Card `20261229-b-2849eb`: `--acknowledged` lists the outcomes the
+    /// board counts, and writes nothing. Revert: drop the `rows.retain` in
+    /// `list` and every task is listed; drop `acknowledged_only` from
+    /// `read_only` and the finished task is recorded.
+    #[test]
+    fn acknowledged_lists_only_what_the_board_counts_and_writes_nothing() {
+        let root = temp_dir("acknowledged-only");
+        let log = root.join(".multiverse/routing.log");
+        let history = "2026-01-01T00:00:00Z\tevent=dispatch\ttask=seen\trole=scout\n\
+             2026-01-01T00:00:00Z\tevent=result\ttask=seen\tstatus=blocked\n\
+             2026-01-01T00:00:00Z\tevent=acknowledged\ttask=seen\tacknowledges=2\n\
+             2026-01-01T00:00:00Z\tevent=dispatch\ttask=new\trole=scout\n\
+             2026-01-01T00:00:00Z\tevent=result\ttask=new\tstatus=blocked\n\
+             2026-01-01T00:00:00Z\tevent=dispatch\ttask=finished\trole=scout\n";
+        write(&log, history);
+        write(&root.join(".multiverse/tasks/finished/status"), "done\n");
+        reset_listing_counters();
+        let args = matches(&["tasks", "--acknowledged"]);
+        list(&root, None, &args, &mut FakeAgents::new(&[]), None).unwrap();
+        assert_eq!(last_list_states(), [("seen".to_string(), "recorded")]);
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), history);
     }
 
     #[test]

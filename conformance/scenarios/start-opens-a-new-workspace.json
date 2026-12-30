@@ -64,12 +64,12 @@
           "reply": { "exit": 0, "stdout": "" }
         },
         {
-          "match_argv": ["agent", "read", "w1:p1", "--source", "visible"],
-          "reply": { "exit": 0, "stdout": "Ready >" }
-        },
-        {
           "match_argv": ["agent", "get", "sandbox-nexu-ne"],
           "reply": { "exit": 0, "stdout": "{\"result\": {\"agent\": {\"state_change_seq\": 5}}}\n" }
+        },
+        {
+          "match_argv": ["pane", "read", "w1:p1", "--source", "visible", "--ansi"],
+          "reply": { "exit": 0, "stdout": "Ready >" }
         },
         {
           "match_argv": ["agent", "prompt", "sandbox-nexu-ne", "Read `{{PROJECT:sandbox}}/.multiverse/nexus.md` now and follow it. You are the Nexus for sandbox. Read the project's handoff card and resume its history. Report, in two lines, which repository you own and which roles you may route."],

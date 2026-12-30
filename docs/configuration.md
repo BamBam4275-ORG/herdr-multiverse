@@ -63,13 +63,37 @@ to fall back to `~/.config/multiverse/config.toml` when that file and the
 default Herdr plugin config directory, `~/.config/herdr/plugins/config/multiverse`,
 both exist. It exits 3 with an error naming both paths and asks for an
 explicit `--config` or `MULTIVERSE_CONFIG`. The plugin directory need not
-contain a config file for this refusal. When the plugin directory exists and
-`~/.config/multiverse/config.toml` does not, `notify`, which never opens the
-config, uses the plugin's folders and says so on stderr: the topic and token
-from the plugin config directory, and its caps, queue and send log in
-`~/.local/state/herdr/plugins/multiverse` (or `MULTIVERSE_STATE_DIR`). A
-standalone legacy config still works when that plugin directory is
-absent; explicit overrides keep their existing precedence.
+contain a config file for this refusal. A standalone legacy config still
+works when that plugin directory is absent; explicit overrides keep their
+existing precedence.
+
+Phone alerts never refuse, because a refused alert is a lost one. Without
+`--config` or `MULTIVERSE_CONFIG`, `notify` (send, `--flush` and `--check`)
+picks one place and takes everything from it:
+
+| Old `config.toml` | Plugin config directory | Alerts use |
+|---|---|---|
+| any | absent | the old folder, `~/.config/multiverse` |
+| missing | exists | the plugin's folders |
+| exists | exists, with a `config.toml` | the plugin's folders |
+| exists | exists, without a `config.toml` | the old folder |
+
+The plugin's folders win because Herdr runs the fleet from them, so that
+fleet's `sweep --tick` is what empties the queue there. Without a
+`config.toml` there the plugin cannot run a fleet yet. "The plugin's folders"
+are the topic and token in the plugin config directory, and the caps, queue
+and send log in `~/.local/state/herdr/plugins/multiverse`; for the old folder
+all of them are in that one folder. `MULTIVERSE_STATE_DIR` still wins for the
+state files. When the plugin directory exists, stderr names the config and
+state folder in use. The topic is never looked up in the other place: if there
+is no usable `ntfy-topic` in the chosen one, stderr names the file and the
+reason, and the alert waits in that place's queue.
+
+A queued alert that is more than 24 hours old never reaches the phone. The
+next flush takes all such alerts out of the queue together, adds a line with
+`"status": "expired"` for each to `notify-sent.jsonl`, and sends the hub one
+mail with their number, the oldest and newest time and the sending projects.
+See [the queue](architecture.md#damaged-state-reader-policy) for the details.
 
 Each project's own task history — briefs, results, status files, the
 routing log, worktrees, backlog, and the Nexus seed
@@ -426,7 +450,8 @@ stalled: <id>` under `--dry-run` or a fleet halt), but only after that
 lane's one-shot `finish: write result.md and status` nudge is spent and
 only while it still has no result. The pane must show
 `⏺ Background command "…" completed (exit code N)` below its last turn-end
-line, with only an empty composer after it, and that pane text must have
+line, with only an empty composer after it (see
+[Input line check](#input-line-check)), and that pane text must have
 stayed unchanged for 15 minutes, not counting host sleep. The wait is a
 fixed constant, not a config key. The wake is claimed once per task in
 `.multiverse/stall-wake-memory.json`. The pane-unchanged clock lives in
@@ -539,7 +564,8 @@ notify (`quota-session:<pool>`) and parks nothing. A `quota-pending` or
 `quota-wrapped` project never gets the tick heartbeat. On later ticks a
 `quota-wrapped` project with a non-empty `PASSDOWN.md` is closed once
 every agent in it is idle or done (the same rule `down` uses), and an
-idle Nexus still `quota-pending` is re-sent the prompt. After 30 minutes
+idle Nexus still `quota-pending` is re-sent the prompt, unless someone is
+typing there ([Input line check](#input-line-check)). After 30 minutes
 pending (the sidecar's mtime), the tick writes a stub `PASSDOWN.md` (all
 six sections, `resets_at`, `BRING-UP: nothing to restart`) unless the
 Nexus already wrote a newer one, writes `quota-wrapped`, and tries the
@@ -667,10 +693,9 @@ with nothing under it but key hints, or a vendor's own screen, such as Claude's
 request for the browser's code or Grok's `y/n` trust question. Wording alone is
 not a prompt, and neither is a prompt quoted above more text or an input box: an
 answer that quotes `please run /login`, or asks `Did the lane stop at the usage
-limit?`, causes no mail and still gets the heartbeat. One older guard is
-stricter. Above an input box the tick does not recognise, a trust or approval
-question, or a quoted vendor dialog, can still hold the heartbeat back, without
-a mail.
+limit?`, causes no mail and still gets the heartbeat. An input box the tick does
+not recognise, or one that holds text, holds the heartbeat back without a mail
+(see [Input line check](#input-line-check)).
 
 An episode is one kind of prompt in one pane. It is mailed once, and ends when
 a tick sees the Nexus working, idle at a clear composer, or gone; after that
@@ -691,6 +716,48 @@ but reaches the hub only as this message. `--dry-run` and `MULTIVERSE_READ_ONLY=
 Nexus is not read, so not reported, by a `sweep` without `--tick`, during a
 fleet or project halt, while its project is held by a quota park, or on a
 `--stale-only` tick that skips it as fresh.
+
+<a id="input-line-check"></a>
+**Input line check.** An automatic prompt goes into the same input box a person
+types in. Before each one, Multiverse reads the visible screen of the pane and
+looks only at the agent's input box. If the box holds text, it types nothing and
+presses nothing. This covers the tick heartbeat, `activity nudge`, grant notices,
+sweep's finish, resume, runtime-cap and stall-wake prompts, `start --reseed`, the
+quota, `down` and upgrade wrap prompts, first briefs, Nexus seeds, and a brief
+sent again after a trust dialog. It applies to working and idle agents alike.
+
+| What the input box shows | Repeating or advisory prompt | First brief or seed |
+|---|---|---|
+| Nothing, or only a grey suggestion or placeholder | sent | sent |
+| Text, even one letter, or a collapsed paste | held | held |
+| No input box that is recognised | held | sent |
+
+The reason is printed where the command reports its outcome: `someone is typing
+in its input line; nothing was sent`, or `its input line could not be read;
+nothing was sent`. The tick prints it as `skipped (…)`, sweep as `not nudged:
+<id> (…)` or `not re-delivered: <id> (…)`, and `activity nudge` lists the project
+as not reached. A held prompt is not counted as sent and uses up no once-only
+nudge and no grant notice attempt. The next sweep or tick tries again. Commands
+that run once (`activity nudge`, `grant --notify`, `start --reseed`, `down`,
+`upgrade-prep`) must be run again. A dispatch whose first brief is held ends as
+a failed start and [leaves the pane open](#held-first-brief).
+
+A draft left in the box therefore holds back every prompt for that agent until
+someone submits or clears it. If a Nexus shows one of these reasons on tick after
+tick, look at its pane.
+
+Enter is still pressed for one of Multiverse's own prompts that was typed but not
+submitted, only when the box holds exactly that prompt. Sweep reports any other
+text as `unsubmitted composer: <id>` and never submits it.
+
+What this does not do: Multiverse cannot lock the input box. The screen read and
+the send are two consecutive Herdr calls with nothing between them, so a person
+who starts typing in that moment can still have their text submitted with the
+prompt.
+
+Suggestions are told apart from typed text by their colour, so the read uses
+Herdr's `pane read --ansi`. If Herdr refuses that option, repeating and advisory
+prompts are not sent and the error is reported.
 
 **Waiting on a shell.** A Claude lane back at its prompt while a
 background shell or monitor it started is still running shows a footer
@@ -886,8 +953,8 @@ moves its repository directory while keeping history and open cards intact:
 | `<state_dir>/grant-state.json` | `active[].project`, `history[].project` | **Rewrite** `<old>` -> `<new>` |
 | `<state_dir>/notify-state.json` | `projects.<old>` rate-limit key | **Rewrite** key `<old>` -> `<new>` |
 | `<state_dir>/notify-outbox.jsonl` | `project`, `subject`, `episode_key`, `episode_state` | **Rewrite** matching project name / moved path |
-| `<state_dir>/notify-digested.jsonl` | Append-only log of notices sent as a summary | **Leave** untouched |
-| `<state_dir>/notify-sent.jsonl` | Bounded log of accepted sends | **Leave** untouched |
+| `<state_dir>/notify-digested.jsonl` | Append-only log of expired alerts in full | **Leave** untouched |
+| `<state_dir>/notify-sent.jsonl` | Bounded log of accepted sends and expired alerts | **Leave** untouched |
 | `<hub>/.multiverse/notify-state.json` | `picker_blocked\|<old>\|*` episode keys | **Rewrite** prefix to `picker_blocked\|<new>\|*` |
 | `<state_dir>/breaker-state.json` | `evidence_path`, `trial_project_root`, `trial_artifact_root` | **Rewrite** prefix only when `--path` moves the repo |
 | `<state_dir>/lifecycle/upgrade-resume.json` | `projects[].{name,path,previous_names}`, `pending_asks[].holder`, `heavy_slot_queue`, `dispatch_queue` | **Rewrite** matching project name / moved path; append `<old>` to the snapshot's `previous_names` so upgrade recovery reads pre-rename mail and asks. `pending_asks[].asker` stays the raw log value |
@@ -1169,18 +1236,18 @@ card id, numbered options, recommendation first. The hub presents the ask
 and replies from its own Nexus session with the timed verbatim answer and
 marker. A picker in the project pane is optional and never the only route.
 
-After a new `activity send --ask` reaches `multiverse`, a configured
-notification topic enables a best-effort phone notice: who asked and that
-an ask waits in the hub's mail. The question body never enters the alert or
+After a new `activity send --ask` reaches `multiverse`, a best-effort phone
+notice goes to the configured notification topic: who asked and that an ask
+waits in the hub's mail. The question body never enters the alert or
 its outbox record. Other project recipients use the mail nudge without a
 phone alert. Hub notices use the shared notification sender with normal
 priority, redaction, a dedup key per sending project (30-minute window),
 and the per-project (6/hour) and fleet (20/hour) caps. A burst from one
 project gives one alert; every ask still lands. A failed push queues to the
-fleet outbox for the normal flush path. Missing curl and failed-push
-warnings remain advisory; held and queued alerts are reported. No configured
-topic means no alert attempt or notification state write. Notification
-failures do not change a successful ask's exit code.
+fleet outbox for the normal flush path. Missing curl, missing topic and
+failed-push warnings remain advisory; held and queued alerts are reported.
+Without a usable topic the ask says so and its alert is queued like any other
+failed one. Notification failures do not change a successful ask's exit code.
 
 ### Critic review on a pinned project
 
@@ -3161,7 +3228,9 @@ the dialog when the wait ends, the dispatch is recorded
 `failed-to-start` with that reason as usual. A later write pass of
 `tasks --reconcile` or `sweep` re-delivers the brief once that
 still-awaiting pane is idle at a composer with the dialog gone,
-appending `event=started` so the send happens at most once. A
+appending `event=started` so the send happens at most once. If its input
+line already holds text, the pass prints `not re-delivered: <id> (…)` and a
+later pass tries again. A
 `tasks --reconcile --read-only` or `sweep --dry-run` pass reports
 `would re-deliver` and sends nothing.
 
@@ -3176,6 +3245,11 @@ field (`failed_to_start_reason`):
 
 - `needs-attention` — a parked dialog or menu other than a still-up
   trust dialog
+- `needs-attention:input-line: …` — text was already in the input box, so
+  the brief was held back (see [Input line check](#input-line-check)). The
+  rest of the field says that the pane was left open and how to go on (see
+  [A held first brief](#held-first-brief)). This is not a prompt for a human
+  to answer
 - `needs-attention:trust-dialog` — a trust dialog (evidence is written;
   the task is not recorded `failed-to-start` while the dialog is still
   up)
@@ -3199,7 +3273,9 @@ a queue drain opened for it, even though a failed dispatch otherwise keeps
 its pane. It records the lane `failed-to-start` with
 `reason=dispatch interrupted`, which releases the seat, and then ends by
 that same signal. A running `lane_setup` is ended first, with 2 s to clean
-up. The lane's worktree is kept, as for any failed start.
+up. The lane's worktree is kept, as for any failed start. If the brief had
+already been held back for text in the pane's input line, the pane stays open
+and the reason is the one for [a held first brief](#held-first-brief).
 
 - Once `event=started` is recorded, a signal ends only the `multiverse`
   process. The lane and its pane are left alone.
@@ -3238,6 +3314,7 @@ The pane is left open, with a warning that says why, when:
   task's own agent name in its own pane, either working or with a status file
   in the task directory that carries this run's launch id
 - another agent is in the pane, or the pane's label does not name the task
+- its brief was held back for text in its input line (see below)
 - no screen could be saved, the outcome could not be recorded, or Herdr could
   not list its panes or agents, or read the pane
 
@@ -3245,6 +3322,27 @@ A pane on a dialog is still recorded `failed-to-start`, except one still on a
 trust dialog, which is not recorded. A failed `lane_setup` is recorded
 `lane-setup-failed`. Both of those panes stay open too. A plain limit banner
 that asks nothing is not a dialog: its pane is closed when the breaker trips.
+
+<a id="held-first-brief"></a>
+**A held first brief.** If someone is typing in the new pane when the first
+brief is due, the brief is not sent and the dispatch exits 1. The lane is
+recorded `failed-to-start` with a reason that starts with
+`needs-attention:input-line`, so its seat and slot are free again. The pane is
+left open with the text in it, whatever `keep_pane_on_failure` says and even if
+a breaker trips. Submit or clear the text there, then dispatch again.
+
+No clean-up closes that pane while text is in its input line: not `sweep`, not the
+reclaim pass before a dispatch, not `tasks --reclaimable --yes`, not a `-N`
+retry and not `--into`. Each of them reads the input line again first. A screen
+that cannot be read counts as text, and so does one with no recognisable input
+box while an agent is in the pane. Once the input line is empty, the pane is
+treated like any other failed start's.
+
+The pane does not block a new dispatch and is not in the board's BLOCKED
+column. The one exception is `--into` that same lane, which is refused until
+the text is gone, because two agents would share one worktree. An agent that
+works on the text someone submitted is not taken for one that got the brief, so
+the lane is not adopted as running.
 
 `tasks --reclaimable` lists every failed-to-start lane whose pane is still
 open, under `failed to start, pane still open:`, including lanes from before
@@ -3319,7 +3417,8 @@ suffix.
    but its agent is alive and on its brief, it is first adopted, exactly as
    `tasks --reconcile` and `sweep` adopt it: `event=started` is appended and
    the lane counts against the cap again. The retry is also refused when
-   - the original's agent is working, blocked or in an unknown state,
+   - the original's agent is working, blocked or in an unknown state, unless
+     its brief was [held back](#held-first-brief),
    - the original was dispatched or started within the last 10 minutes and
      has no outcome and no status file yet, or
    - Herdr cannot say what is in the original's pane.
@@ -3333,6 +3432,8 @@ suffix.
    These checks run under the fleet lock, so each `git` call that reads a
    lane's files gets 30 seconds. One that runs out also refuses the retry,
    with `a git check timed out` and the lane's name, and closes nothing.
+   A pane whose brief was [held back](#held-first-brief) is left open beside
+   the retry while its input line holds text or its agent is busy.
 3. **The reason is recorded and printed.** The retry's `event=dispatch` line
    ends with `retry_of=<task>` and `retry_reason="..."`, and dispatch prints
    `dispatch: <task>-2 is a retry of <task>: <reason>` on stderr. For
