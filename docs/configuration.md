@@ -617,7 +617,7 @@ the resume. A Nexus resumed on a backup is judged by that backup's pool,
 and still gets the tick heartbeat. `--dry-run` prints `would resume on
 <seat>` and writes nothing. The resume is driven only by `sweep --tick`;
 `multiverse timer` is the opt-in host clock that runs that tick when no
-Nexus is left to.
+Nexus is left to ([on Windows](#host-timer-on-windows)).
 
 Only a missing `quota-park.state` is treated as absent. A symlink, another
 non-regular file, non-UTF-8 bytes, or damaged content (including an empty
@@ -4251,6 +4251,53 @@ The resolver (`mv_state::log::mail_dir`) and automatic migration
    (for example after `chmod -R u+w` widened the tombstone's mode) is
    treated as the tombstone; a non-sandboxed caller restores mode `0400`
    under the legacy lock. Errors finishing the tombstone are propagated.
+
+## Host timer on Windows
+
+`multiverse timer install|status|refresh|uninstall` uses Task Scheduler on
+Windows, with one task for each job: `\Multiverse\sweep-tick-<SID>` and, with
+`--status-interval-seconds N`, `\Multiverse\status-write-<SID>`. All users of a
+computer share one tree of tasks, so the name ends with the identifier of the
+user. The commands, `--dry-run` and the last line of `status` are the same as on
+macOS and Linux ([install guide](install.md#host-timer-for-the-quota-park)).
+
+- **Rights.** The task belongs to the current user, runs with least privileges
+  and only while that user is signed in. It stores no password and needs no
+  administrator.
+- **Runs.** A second run never starts beside the first. The task runs on battery
+  too, has no time limit, and starts late if the computer was off or asleep. The
+  first run is one interval after `install`.
+- **Files.** `%LOCALAPPDATA%\multiverse-timer` holds two private files for each
+  job: `<job>.xml`, which is the definition of the task, and `<job>.json` with
+  the environment and the log file of the job. The definition has no value from
+  your configuration, because others may be able to read a task. The logs are in
+  the state directory, as on the other systems.
+- **How it runs.** The task starts `multiverse timer run-job <job>`, a hidden
+  command that reads the `.json` file, starts the job, and ends with its exit
+  code. No `cmd` or PowerShell takes part.
+- **Program.** The task runs the `multiverse.exe` that ran `install`, or the one
+  that `MULTIVERSE_INVOCATION` names. That must be the path of an `.exe` without
+  further words and without `%` or `$(`. Run `install` again after you move it.
+- **Refusals.** `install`, `refresh` and `uninstall` refuse a task or a file with
+  one of these names that `install` did not make, and one that they cannot read.
+  `refresh` also refuses while a tick holds `sweep.lock`.
+
+What differs from macOS and Linux:
+
+- **A console window is open while a job runs.** Windows gives a console program
+  a window when Task Scheduler starts it, and a task has no setting against that
+  (its `Hidden` setting only hides it in the list of tasks). The job itself has
+  no window. If you close the window, the job goes on, but Task Scheduler no
+  longer knows that it runs. `sweep.lock` still keeps two ticks apart.
+- **The status job runs once a minute at most.** `install` refuses a
+  `--status-interval-seconds` below 60, the shortest interval that a task can have.
+- **The empty folder `\Multiverse` stays in Task Scheduler** after `uninstall`,
+  because `schtasks.exe` cannot delete a folder.
+
+Source: [`timer/task_scheduler.rs`](../crates/mv-cli/src/commands/timer/task_scheduler.rs).
+Microsoft: [`schtasks /create`](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/schtasks-create),
+[settings of a task](https://learn.microsoft.com/en-us/windows/win32/taskschd/taskschedulerschema-settingstype-complextype),
+[creation of a console](https://learn.microsoft.com/en-us/windows/console/creation-of-a-console).
 
 ## See also
 
