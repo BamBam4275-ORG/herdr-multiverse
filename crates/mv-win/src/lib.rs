@@ -11,6 +11,8 @@
 #[cfg(windows)]
 mod file;
 #[cfg(windows)]
+mod lock;
+#[cfg(windows)]
 mod private;
 #[cfg(windows)]
 mod process;
@@ -24,3 +26,9 @@ pub use file::{
 pub use private::{access_facts, create_private_dir, create_private_file, AccessFacts, Owner};
 #[cfg(windows)]
 pub use process::JobChild;
+
+#[cfg(windows)]
+pub use lock::{
+    refuse_lock_handover_to_child, remove_file_posix, restrict_access_to_owner, try_lock_exclusive,
+    try_lock_shared, unlock, LOCK_BYTE_OFFSET,
+};

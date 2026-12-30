@@ -9,7 +9,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use mv_core::{atomic, lock, proc, secure_open};
+use mv_core::{atomic, proc, secure_open};
 
 type Entry = (PathBuf, bool, bool, u64, SystemTime, Vec<u8>);
 
@@ -53,14 +53,6 @@ fn refused<T>(root: &Path, before: &[Entry], result: io::Result<T>) {
     assert_eq!(snapshot(root), before);
 }
 
-fn lock_result<T>(result: Result<T, lock::LockError>) -> io::Result<T> {
-    match result {
-        Err(lock::LockError::Io(error)) => Err(error),
-        Err(error) => panic!("expected an unsupported error: {error}"),
-        Ok(value) => Ok(value),
-    }
-}
-
 #[test]
 fn every_unported_filesystem_entry_point_refuses_without_changes_or_callbacks() {
     let dir = tempfile::tempdir().unwrap();
@@ -87,36 +79,6 @@ fn every_unported_filesystem_entry_point_refuses_without_changes_or_callbacks() 
         );
         assert!(!called.get());
         refused(root, &before, atomic::open_owned_regular(&path));
-        refused(root, &before, lock::open_lock_file(&path));
-        refused(
-            root,
-            &before,
-            lock_result(lock::acquire(&path, "test", Duration::ZERO)),
-        );
-        refused(
-            root,
-            &before,
-            lock_result(lock::acquire_fair(&path, "test", Duration::ZERO)),
-        );
-        refused(
-            root,
-            &before,
-            lock_result(lock::acquire_default(&path, "test")),
-        );
-        refused(
-            root,
-            &before,
-            lock_result(lock::acquire_sidecar_preserving_parent(&path, "test")),
-        );
-        refused(
-            root,
-            &before,
-            lock_result(lock::acquire_with(&path, "test", Duration::ZERO, || {
-                called.set(true);
-                fs::File::create(&path)
-            })),
-        );
-        assert!(!called.get());
     }
     for path in [root.join("tree"), root.join("missing/parent")] {
         refused(

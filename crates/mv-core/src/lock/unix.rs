@@ -4,7 +4,7 @@ use rustix::fs::{flock, FlockOperation};
 use rustix::io::Errno;
 use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(super) fn check_supported() -> io::Result<()> {
     Ok(())
@@ -73,4 +73,48 @@ pub(super) fn create_private_dir(dir: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.mode(0o700);
     builder.create(dir)
+}
+
+// These leaves keep the Unix path-text key and filesystem behavior intact.
+pub(super) type LockKey = PathBuf;
+
+pub(super) struct KeyProbe {
+    pub key: LockKey,
+}
+
+pub(super) fn reentry_key(path: &Path) -> io::Result<Option<KeyProbe>> {
+    Ok(Some(KeyProbe {
+        key: path.to_path_buf(),
+    }))
+}
+
+pub(super) fn lock_key(path: &Path, _file: &File) -> io::Result<LockKey> {
+    Ok(path.to_path_buf())
+}
+
+pub(super) fn verify_name(_file: &File, _path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+pub(super) fn prepare_parent(parent: &Path) -> io::Result<()> {
+    fs::create_dir_all(parent)?;
+    set_owner_only(parent)
+}
+
+pub(super) fn create_ticket(path: &Path) -> io::Result<File> {
+    OpenOptions::new().write(true).create_new(true).open(path)
+}
+
+pub(super) fn open_ticket(path: &Path) -> io::Result<File> {
+    File::open(path)
+}
+
+pub(super) fn remove_ticket(path: &Path, _file: &File) -> io::Result<()> {
+    fs::remove_file(path)
+}
+
+// Preserve the existing best-effort Unix ticket hold.
+pub(super) fn hold_ticket(file: &File) -> io::Result<()> {
+    let _ = try_lock_exclusive(file);
+    Ok(())
 }

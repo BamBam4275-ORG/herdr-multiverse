@@ -1,5 +1,5 @@
-//! Reentrant, thread-local-aware `flock` (LOCK_EX|LOCK_NB, bounded poll
-//! and timeout) over `rustix::fs`.
+//! Reentrant, thread-local-aware locks with bounded polling and timeout.
+//! Unix uses flock; Windows uses a reserved far-byte LockFileEx range.
 //!
 //! Mirrors `accounts._locked_path` (`accounts.py:2801-2869`): `flock` locks
 //! an *open file description*, not a process, so a second exclusive
@@ -7,14 +7,15 @@
 //! against the first one forever rather than seeing "I already hold this."
 //! A thread-local set of currently-held lock paths makes re-entering a lock
 //! this thread already holds a no-op instead of a self-deadlock — only the
-//! outermost [`acquire`] call opens a descriptor and flocks it, and only
+//! outermost [`acquire`] call holds the OS lock, and only
 //! that call's [`LockGuard`] actually unlocks on drop. This is per-*thread*,
 //! not per-process or global: two independent threads (or two processes)
-//! still block on each other for real.
+//! still block on each other for real. Windows keys reentry by the identity
+//! of a live file handle, so case and verbatim path aliases reenter too.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
+use std::collections::HashMap;
+use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -33,7 +34,7 @@ use unix as platform;
 use windows as platform;
 
 pub use platform::open_lock_file;
-use platform::{check_supported, create_private_dir, create_private_dir_all, set_owner_only};
+use platform::{check_supported, create_private_dir, create_private_dir_all};
 
 /// The one conservative, process-wide default timeout every named lock in
 /// the Python original uses unless a caller asks for a shorter one in
@@ -82,7 +83,7 @@ pub enum LockError {
 }
 
 thread_local! {
-    static HELD_LOCKS: RefCell<HashSet<PathBuf>> = RefCell::new(HashSet::new());
+    static HELD_LOCKS: RefCell<Vec<platform::LockKey>> = RefCell::new(Vec::new());
     /// The phases of each hold [`time_hold`] is timing on this thread.
     static HOLD_TIMERS: RefCell<HashMap<PathBuf, HoldTimer>> = RefCell::new(HashMap::new());
 }
@@ -97,19 +98,19 @@ pub struct LockGuard {
 
 struct HeldLock {
     file: File,
-    path: PathBuf,
+    key: platform::LockKey,
 }
 
 impl LockGuard {
     /// The open, flocked lock file this guard holds, or `None` for a
     /// reentrant guard (one acquired while this thread already held the
-    /// lock), which opened no descriptor of its own.
+    /// lock), which owns no lock-file handle of its own.
     ///
     /// Write lock-file diagnostics (a holder PID, say) through this
     /// descriptor rather than by path: the descriptor is the file the lock
-    /// was actually taken on, while the path can have been swapped for a
-    /// symlink since. The file was opened for append, so truncate it
-    /// (`set_len(0)`) before writing to replace its contents.
+    /// was actually taken on, while the path can have been swapped since.
+    /// Truncate it (`set_len(0)`) before writing to replace its contents.
+    /// Unix opens for append; Windows opens read/write to allow truncation.
     pub fn file(&self) -> Option<&File> {
         self.held.as_ref().map(|held| &held.file)
     }
@@ -120,7 +121,7 @@ impl Drop for LockGuard {
         if let Some(held) = self.held.take() {
             let _ = platform::unlock(&held.file);
             HELD_LOCKS.with(|locks| {
-                locks.borrow_mut().remove(&held.path);
+                locks.borrow_mut().retain(|key| key != &held.key);
             });
         }
     }
@@ -129,16 +130,15 @@ impl Drop for LockGuard {
 /// Acquire an exclusive, reentrant lock on `path`, polling every 50ms up to
 /// `timeout`. `lock_name` names the lock in a timeout's error message only
 /// (`"project"`, `"worktree"`, …) — it is not part of the lock's identity,
-/// which is `path` alone.
+/// which is the exact path text on Unix and file identity on Windows.
 ///
-/// Creates `path`'s parent directory (mode `0700`) if it does not already
-/// exist, the same way `_locked_path` does before ever trying to open the
+/// Creates `path`'s parent directory (mode `0700` on Unix, a private DACL
+/// on Windows) if it does not already exist, the same way `_locked_path` does before ever trying to open the
 /// lock file itself.
 pub fn acquire(path: &Path, lock_name: &str, timeout: Duration) -> Result<LockGuard, LockError> {
     check_supported()?;
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-        set_owner_only(parent)?;
+        platform::prepare_parent(parent)?;
     }
 
     acquire_with(path, lock_name, timeout, || open_lock_file(path))
@@ -161,8 +161,7 @@ pub fn acquire_fair(
 ) -> Result<LockGuard, LockError> {
     check_supported()?;
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-        set_owner_only(parent)?;
+        platform::prepare_parent(parent)?;
     }
 
     acquire_inner(path, lock_name, timeout, true, || open_lock_file(path))
@@ -202,26 +201,36 @@ where
     F: FnOnce() -> io::Result<File>,
 {
     let path = path.to_path_buf();
-    let already_held = HELD_LOCKS.with(|locks| locks.borrow().contains(&path));
-    if already_held {
-        return Ok(LockGuard { held: None });
+    if let Some(probe) = platform::reentry_key(&path)? {
+        if HELD_LOCKS.with(|locks| locks.borrow().contains(&probe.key)) {
+            return Ok(LockGuard { held: None });
+        }
     }
 
     let file = open()?;
+    platform::verify_name(&file, &path)?;
+    let key = platform::lock_key(&path, &file)?;
+    // A missing Windows path had no key before the open. Only the opened
+    // file supplies one; no case-folded or canonicalized text is substituted.
+    // Unix retains its original pre-open-only reentry check.
+    #[cfg(windows)]
+    if HELD_LOCKS.with(|locks| locks.borrow().contains(&key)) {
+        return Ok(LockGuard { held: None });
+    }
 
     HELD_LOCKS.with(|locks| {
-        locks.borrow_mut().insert(path.clone());
+        locks.borrow_mut().push(key.clone());
     });
 
     // Dropped on return, whether the lock was acquired or not.
     let ticket = if fair { Ticket::take(&path) } else { None };
     match flock_file(file, &path, lock_name, timeout, ticket.as_ref()) {
         Ok(file) => Ok(LockGuard {
-            held: Some(HeldLock { file, path }),
+            held: Some(HeldLock { file, key }),
         }),
         Err(err) => {
             HELD_LOCKS.with(|locks| {
-                locks.borrow_mut().remove(&path);
+                locks.borrow_mut().retain(|held| held != &key);
             });
             Err(err)
         }
@@ -265,6 +274,9 @@ fn flock_file(
         let remaining = deadline.saturating_duration_since(Instant::now());
         // Past the deadline too: a free lock is an earlier waiter's to take.
         if ticket.is_none_or(Ticket::is_first) && platform::try_lock_exclusive(&file)? {
+            // Check after the wait too: the name may have been replaced or
+            // removed while this handle was waiting on the old object.
+            platform::verify_name(&file, path)?;
             return Ok(file);
         }
         if remaining.is_zero() {
@@ -303,15 +315,16 @@ impl Ticket {
             let last = tickets(&dir).map(|(number, _)| number).max().unwrap_or(0);
             let number = last.checked_add(1)?;
             let path = dir.join(format!("{number:020}"));
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
+            match platform::create_ticket(&path) {
                 Ok(file) => {
-                    let _ = platform::try_lock_exclusive(&file);
-                    return Some(Self {
+                    let ticket = Self {
                         file,
                         dir,
                         path,
                         number,
-                    });
+                    };
+                    platform::hold_ticket(&ticket.file).ok()?;
+                    return Some(ticket);
                 }
                 // Another waiter took the number, or the last one to leave
                 // removed the directory.
@@ -337,7 +350,7 @@ impl Ticket {
                 continue;
             }
             // One that is gone, or cannot be inspected, holds nobody up.
-            let Ok(ticket) = File::open(&path) else {
+            let Ok(ticket) = platform::open_ticket(&path) else {
                 continue;
             };
             let Ok(touched) = ticket.metadata().and_then(|meta| meta.modified()) else {
@@ -348,7 +361,7 @@ impl Ticket {
                 .duration_since(touched)
                 .unwrap_or_else(|early| early.duration());
             if idle > TICKET_DEAD_AFTER && platform::probe_shared(&ticket).is_ok() {
-                let _ = fs::remove_file(&path);
+                let _ = platform::remove_ticket(&path, &ticket);
             } else if idle <= TICKET_STOPPED_AFTER {
                 first = false;
             }
@@ -359,7 +372,7 @@ impl Ticket {
 
 impl Drop for Ticket {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        let _ = platform::remove_ticket(&self.path, &self.file);
         // Fails, as it should, while anybody else is queued.
         let _ = fs::remove_dir(&self.dir);
     }
@@ -464,6 +477,7 @@ mod tests {
     use super::*;
     use rustix::fs::{flock, FlockOperation};
     use rustix::io::Errno;
+    use std::fs::OpenOptions;
     use std::sync::mpsc;
 
     #[test]
@@ -1133,19 +1147,4 @@ mod tests {
 }
 
 #[cfg(all(test, windows))]
-mod windows_tests {
-    use super::*;
-
-    #[test]
-    fn timing_and_empty_guard_access_do_not_touch_the_filesystem() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("missing/lock");
-        // Acquiring a real Windows guard always refuses. An empty guard has no OS state.
-        let guard = LockGuard { held: None };
-        assert!(guard.file().is_none());
-        let timed = time_hold(guard, &path, "test");
-        enter_hold_phase(&path, "next");
-        drop(timed);
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
-    }
-}
+mod windows_tests;
