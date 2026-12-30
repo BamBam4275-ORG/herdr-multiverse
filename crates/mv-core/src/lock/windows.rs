@@ -69,8 +69,12 @@ pub(super) fn try_lock_exclusive(file: &File) -> io::Result<bool> {
     mv_win::try_lock_exclusive(file)
 }
 
+pub(super) fn try_lock_shared(file: &File) -> io::Result<bool> {
+    mv_win::try_lock_shared(file)
+}
+
 pub(super) fn probe_shared(file: &File) -> io::Result<()> {
-    if mv_win::try_lock_shared(file)? {
+    if try_lock_shared(file)? {
         Ok(())
     } else {
         Err(io::Error::new(io::ErrorKind::WouldBlock, "ticket is busy"))
@@ -86,7 +90,7 @@ pub(super) fn prepare_parent(parent: &Path) -> io::Result<()> {
     set_owner_only(parent)
 }
 
-pub(super) fn create_private_dir_all(path: &Path) -> io::Result<()> {
+pub(crate) fn create_private_dir_all(path: &Path) -> io::Result<()> {
     // absolute also gives a relative one-component path a real parent.
     let path = std::path::absolute(path)?;
     match fs::metadata(&path) {
@@ -141,7 +145,7 @@ fn tighten(file: &File, folder: bool) -> io::Result<()> {
     Ok(())
 }
 
-fn set_owner_only(path: &Path) -> io::Result<()> {
+pub(crate) fn set_owner_only(path: &Path) -> io::Result<()> {
     let file = OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC)
         .share_mode(SHARE_ALL)

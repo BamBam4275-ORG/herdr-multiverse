@@ -34,9 +34,11 @@ use unix as platform;
 use windows as platform;
 
 pub use platform::open_lock_file;
-use platform::{check_supported, create_private_dir, create_private_dir_all};
+use platform::{check_supported, create_private_dir};
+#[cfg(unix)]
+use unix::create_private_dir_all;
 #[cfg(windows)]
-pub(crate) use windows::{open_to_look, open_unshared};
+pub(crate) use windows::{create_private_dir_all, open_to_look, open_unshared, set_owner_only};
 
 /// The one conservative, process-wide default timeout every named lock in
 /// the Python original uses unless a caller asks for a shorter one in
@@ -387,6 +389,28 @@ fn tickets(dir: &Path) -> impl Iterator<Item = (u64, PathBuf)> {
         .flatten()
         .flatten()
         .filter_map(|entry| Some((entry.file_name().to_str()?.parse().ok()?, entry.path())))
+}
+
+/// Try once to take the exclusive lock on an open file, without the reentry
+/// table and without waiting. `false` means that another handle has the file
+/// locked. The lock ends when the last copy of this handle is closed, also if
+/// the process dies.
+///
+/// It is the same lock that [`acquire`] takes: flock on Unix, and on Windows the
+/// reserved far byte, so the contents stay readable for everyone meanwhile.
+pub fn try_lock_file(file: &File) -> io::Result<bool> {
+    platform::try_lock_exclusive(file)
+}
+
+/// Whether another handle has the exclusive lock on an open file now. The
+/// probe takes a shared lock for a moment and gives it back, so it can make one
+/// attempt of [`try_lock_file`] elsewhere fail.
+pub fn is_file_locked(file: &File) -> io::Result<bool> {
+    if platform::try_lock_shared(file)? {
+        let _ = platform::unlock(file);
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 /// How long a lock has been held, split into named phases.

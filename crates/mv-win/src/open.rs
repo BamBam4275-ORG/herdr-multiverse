@@ -144,6 +144,11 @@ mod handles {
             })
         }
 
+        /// The name as Windows spells it.
+        pub fn to_os_string(&self) -> OsString {
+            OsString::from_wide(&self.units)
+        }
+
         /// A name from a listing of the folder in which it will be looked up,
         /// as it is. Names that programs normally cannot use, such as one with
         /// a trailing dot, are accepted.
@@ -161,7 +166,7 @@ mod handles {
 
     impl fmt::Debug for EntryName {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            fmt::Debug::fmt(&OsString::from_wide(&self.units), f)
+            fmt::Debug::fmt(&self.to_os_string(), f)
         }
     }
 
@@ -175,6 +180,8 @@ mod handles {
         List,
         /// Also reading and replacing its access list.
         Restrict,
+        /// Also [`Directory::names`], and reading and replacing its access list.
+        Manage,
         /// Also [`Directory::names`] and [`crate::remove_entry`]. Windows
         /// refuses this while a program has the folder open without sharing
         /// deletion, as it does for a process's current folder.
@@ -252,6 +259,7 @@ mod handles {
                 DirectoryUse::Traverse => 0,
                 DirectoryUse::List => FILE_LIST_DIRECTORY,
                 DirectoryUse::Restrict => READ_CONTROL | WRITE_DAC,
+                DirectoryUse::Manage => FILE_LIST_DIRECTORY | READ_CONTROL | WRITE_DAC,
                 DirectoryUse::Remove => FILE_LIST_DIRECTORY | DELETE,
             };
             self.open_entry(
@@ -307,6 +315,22 @@ mod handles {
         /// caller that must inspect the owner and access list on this handle.
         pub fn open_file_for_access_query(&self, name: &OsStr) -> io::Result<File> {
             self.open_child(name, true).map(File::from)
+        }
+
+        /// Open one existing child for synchronous reading and writing, and to
+        /// read and replace its access list. Writes go to the handle's own
+        /// position, not to the end. The caller checks what was opened, as for
+        /// [`Self::open_file`], before it changes anything.
+        pub fn open_file_to_update(&self, name: &OsStr) -> io::Result<File> {
+            self.open_entry(
+                &EntryName::new(name)?,
+                FILE_GENERIC_READ | FILE_GENERIC_WRITE | WRITE_DAC,
+                OBJ_DONT_REPARSE,
+                FILE_OPEN,
+                FILE_OPEN_REPARSE_POINT | FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+                None,
+            )
+            .map(File::from)
         }
 
         /// Whether the entry under `name` is a folder, or `None` if there is no

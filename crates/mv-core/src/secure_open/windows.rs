@@ -2,9 +2,10 @@
 //! supplied root, is inspected as an opened object, with no path-based retry.
 
 use std::ffi::OsString;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsHandle, BorrowedHandle};
 use std::path::Path;
 
@@ -179,6 +180,51 @@ fn non_directory(label: &str) -> io::Error {
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+// Win32 flags and codes; mv-core does not depend on windows-sys.
+const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+const FILE_READ_ATTRIBUTES: u32 = 0x80;
+
+pub(super) fn path_identity(path: &Path) -> io::Result<mv_win::FileIdentity> {
+    // Follows links, unlike `mv_win::open_for_query`. A folder opens only with
+    // BACKUP_SEMANTICS. std shares reading, writing and deletion.
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(BACKUP_SEMANTICS)
+        .open(path)?;
+    mv_win::file_identity(file.as_handle())
+}
+
+pub(super) fn open_plain(path: &Path) -> io::Result<super::Plain> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(OPEN_REPARSE_POINT | BACKUP_SEMANTICS)
+        .open(path)?;
+    if reparse_tag(file.as_handle())?.is_some() {
+        return Ok(super::Plain::Link);
+    }
+    Ok(match disk_kind(file.as_handle())? {
+        DiskKind::File => super::Plain::File(file),
+        DiskKind::Directory => super::Plain::Directory,
+        DiskKind::Other => super::Plain::Other,
+    })
+}
+
+pub(super) fn file_stamp(file: &File, len: u64) -> io::Result<super::FileStamp> {
+    /// 1970 in units of 100 nanoseconds since 1601.
+    const UNIX_EPOCH: i128 = 116_444_736_000_000_000;
+    let nanos = |time: i64| (i128::from(time) - UNIX_EPOCH) * 100;
+    let (dev, id) = mv_win::file_identity(file.as_handle())?.numbers();
+    let times = mv_win::file_times(file.as_handle())?;
+    Ok(super::FileStamp {
+        dev,
+        ino: (id as u64) ^ ((id >> 64) as u64),
+        len,
+        mtime_ns: nanos(times.written),
+        ctime_ns: nanos(times.changed),
+    })
 }
 
 pub(super) fn require_current_user(owner: mv_win::Owner) -> io::Result<()> {

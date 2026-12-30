@@ -121,8 +121,10 @@ fn publish(
 
 /// The new file under its temporary name. Dropping it removes the file, unless
 /// it was published.
-struct Temp {
+#[derive(Debug)]
+pub(crate) struct Temp {
     handle: NameHandle,
+    name: String,
     keep: bool,
 }
 
@@ -130,7 +132,7 @@ impl Temp {
     /// `.tmp` is what readers of our folders skip and clean up on every system.
     /// Lane guards start with `.lane-guard` instead, also as on Unix. The rest
     /// is as in `heavy_dir` of mv-state.
-    fn create(folder: &Directory, start: &str) -> io::Result<(File, Self)> {
+    pub(crate) fn create(folder: &Directory, start: &str) -> io::Result<(File, Self)> {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         for _ in 0..8 {
             let nanos = SystemTime::now()
@@ -146,6 +148,7 @@ impl Temp {
                 Ok((file, handle)) => {
                     let temp = Self {
                         handle,
+                        name,
                         keep: false,
                     };
                     return Ok((file, temp));
@@ -160,7 +163,17 @@ impl Temp {
         ))
     }
 
-    fn publish(mut self, folder: &Directory, name: &OsStr, replace: bool) -> io::Result<()> {
+    /// The temporary name, which may be gone already.
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub(crate) fn publish(
+        mut self,
+        folder: &Directory,
+        name: &OsStr,
+        replace: bool,
+    ) -> io::Result<()> {
         let deadline = Instant::now() + PUBLISH_WAIT;
         loop {
             // Microsoft documents that a folder is not replaced, but not for
@@ -254,9 +267,16 @@ fn open_target_folder(path: &Path) -> io::Result<(Directory, OsString)> {
     let name = OsString::from_wide(&units[split + 1..]);
     mv_win::check_name(&name)?;
 
+    let folder = open_real_folder(Path::new(&OsString::from_wide(&units[..=split])))?;
+    Ok((folder, name))
+}
+
+/// Hold an existing folder open. It and every folder above it must be a real
+/// one on a local drive. The handle can only be used to reach what is below.
+pub(crate) fn open_real_folder(path: &Path) -> io::Result<Directory> {
     // Resolves a relative path and `..` by text alone, as Windows does.
-    let parent = std::path::absolute(OsString::from_wide(&units[..=split]))?;
-    let mut parts = parent.components();
+    let path = std::path::absolute(path)?;
+    let mut parts = path.components();
     let drive = local_drive(parts.next())?;
     let mut folder = Directory::open_volume_root(drive)?;
     refuse_link(&folder)?;
@@ -271,7 +291,7 @@ fn open_target_folder(path: &Path) -> io::Result<(Directory, OsString)> {
             }
         }
     }
-    Ok((folder, name))
+    Ok(folder)
 }
 
 fn local_drive(first: Option<Component<'_>>) -> io::Result<u8> {
@@ -285,7 +305,7 @@ fn local_drive(first: Option<Component<'_>>) -> io::Result<u8> {
 }
 
 /// A folder that was just opened, or the refusal of a link in its place.
-fn real_folder(opened: io::Result<Directory>) -> io::Result<Directory> {
+pub(crate) fn real_folder(opened: io::Result<Directory>) -> io::Result<Directory> {
     let folder = opened.map_err(|error| {
         if error.raw_os_error() == Some(REPARSE_POINT_ENCOUNTERED) {
             return link_refusal();
@@ -296,14 +316,14 @@ fn real_folder(opened: io::Result<Directory>) -> io::Result<Directory> {
     Ok(folder)
 }
 
-fn refuse_link(folder: &Directory) -> io::Result<()> {
+pub(crate) fn refuse_link(folder: &impl AsHandle) -> io::Result<()> {
     if mv_win::reparse_tag(folder.as_handle())?.is_some() {
         return Err(link_refusal());
     }
     Ok(())
 }
 
-fn link_refusal() -> io::Error {
+pub(crate) fn link_refusal() -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
         "refusing a reparse point (a link, a junction, a mounted folder or a cloud placeholder)",
@@ -585,7 +605,10 @@ fn remove_if_empty(above: &Directory, name: &EntryName, held: &Directory) -> io:
 
 /// Try to remove `name` until it works, for as long as another program is in
 /// the way. Every error names the entry.
-fn patiently<T>(name: &EntryName, mut attempt: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+pub(crate) fn patiently<T>(
+    name: &EntryName,
+    mut attempt: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
     let deadline = Instant::now() + PUBLISH_WAIT;
     loop {
         let error = match attempt() {
@@ -726,7 +749,7 @@ fn folder_changed() -> io::Error {
 
 /// The Windows form of mode `0700` for a folder that is held open. It has the
 /// rules of `tighten` in `lock/windows.rs`.
-fn make_private(folder: &Directory) -> io::Result<()> {
+pub(crate) fn make_private(folder: &Directory) -> io::Result<()> {
     let refused = |message: &str| Err(io::Error::new(io::ErrorKind::PermissionDenied, message));
     let handle = folder.as_handle();
     let volume = mv_win::volume_facts(handle)?;
@@ -756,10 +779,22 @@ fn make_private(folder: &Directory) -> io::Result<()> {
 }
 
 /// Refuse rather than silently weaken the durability contract: Windows documents
-/// no way to flush a folder. The functions above do not call it.
+/// no way to flush a folder. The functions above do not call it. A caller that
+/// can go on without that promise uses [`super::flush_entries`].
 pub fn fsync_dir(_dir: &Path) -> io::Result<()> {
     Err(unsupported())
 }
+
+pub(super) fn flush_entries(dir: &Path) -> io::Result<super::Entries> {
+    if !std::fs::metadata(dir)?.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotADirectory,
+            format!("{} is not a folder", dir.display()),
+        ));
+    }
+    Ok(super::Entries::MayBeLost)
+}
+
 /// Creates a brand-new file at `path` and writes `contents` to it, refusing
 /// (`ErrorKind::AlreadyExists`) if anything is already there, including a
 /// symlink.

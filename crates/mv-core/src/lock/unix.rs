@@ -20,6 +20,14 @@ pub(super) fn try_lock_exclusive(file: &File) -> io::Result<bool> {
     }
 }
 
+pub(super) fn try_lock_shared(file: &File) -> io::Result<bool> {
+    match flock(file, FlockOperation::NonBlockingLockShared) {
+        Ok(()) => Ok(true),
+        Err(Errno::AGAIN) | Err(Errno::ACCESS) => Ok(false),
+        Err(errno) => Err(io::Error::from(errno)),
+    }
+}
+
 pub(super) fn probe_shared(file: &File) -> io::Result<()> {
     flock(file, FlockOperation::NonBlockingLockShared).map_err(io::Error::from)
 }

@@ -335,6 +335,9 @@ windows && test	crates/mv-core/src/atomic/windows.rs	tests::moving_a_folder_of_a
 windows && test	crates/mv-core/src/atomic/windows.rs	tests::only_modes_without_group_and_other_bits_are_private
 windows && test	crates/mv-core/src/atomic/windows.rs	tests::owned_target_policy_requires_a_trusted_owner_and_writers
 windows && test	crates/mv-core/src/atomic/windows.rs	tests::the_temporary_file_is_private_at_every_step_in_a_loose_folder
+windows && test	crates/mv-core/src/folder.rs	tests::a_staged_file_is_published_once_and_keeps_its_lock
+windows && test	crates/mv-core/src/folder.rs	tests::creates_reads_lists_and_removes_below_the_held_folder
+windows && test	crates/mv-core/src/folder.rs	tests::links_folders_and_second_names_are_refused_and_stay
 windows && test	crates/mv-core/src/proc/windows.rs	tests::a_big_input_and_two_big_outputs_do_not_block
 windows && test	crates/mv-core/src/proc/windows.rs	tests::a_grandchild_dies_when_the_deadline_passes
 windows && test	crates/mv-core/src/proc/windows.rs	tests::a_leftover_grandchild_that_holds_the_pipes_dies_at_the_deadline
@@ -354,8 +357,11 @@ windows && test	crates/mv-win/src/file.rs	tests::a_plain_file_and_folder_are_not
 windows && test	crates/mv-win/src/file.rs	tests::a_query_handle_cannot_read_the_content
 windows && test	crates/mv-win/src/file.rs	tests::link_count_follows_a_second_name_coming_and_going
 windows && test	crates/mv-win/src/file.rs	tests::one_file_through_two_names_has_one_identity
+windows && test	crates/mv-win/src/file.rs	tests::setting_the_write_time_changes_the_change_time
 windows && test	crates/mv-win/src/file.rs	tests::the_temporary_folder_is_on_a_volume_that_enforces_access_lists
 windows && test	crates/mv-win/src/file.rs	tests::two_files_have_two_identities
+windows && test	crates/mv-win/src/host.rs	tests::free_space_needs_an_existing_folder
+windows && test	crates/mv-win/src/host.rs	tests::random_bytes_fill_the_whole_buffer_and_differ
 windows && test	crates/mv-win/src/lock.rs	tests::asynchronous_handles_also_return_busy_without_a_pending_request
 windows && test	crates/mv-win/src/lock.rs	tests::child_handover_is_explicitly_unsupported
 windows && test	crates/mv-win/src/lock.rs	tests::held_lock_leaves_contents_readable_writable_and_truncatable
