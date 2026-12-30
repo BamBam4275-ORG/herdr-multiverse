@@ -86,6 +86,10 @@ another on a shared host, wrap it in the binary's FIFO slot queue (see
 multiverse heavy run -- cargo test --workspace --all-features --locked --no-fail-fast
 ```
 
+The darwin job tests all seven workspace crates on macOS, including the
+private-file and lock tests in `mv-core`. The platform inventory scans every
+crate; it reports `target_os` exclusions rather than selecting packages.
+
 CI also runs `release-scale-budgets`, checks `tests/platform-gated.txt`
 with `python3 -B scripts/ci/platform_gated_tests.py --check`, and runs
 `python3 -B scripts/tests/test_release.py` in the **real macOS releases**

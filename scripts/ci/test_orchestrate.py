@@ -316,7 +316,7 @@ class _OrchFixtureBase(unittest.TestCase):
             env=self.orch_env(extra=extra, unset=unset),
             text=True,
             capture_output=True,
-            check=False,
+            check=False, stdin=subprocess.DEVNULL, timeout=30,
         )
 
     def ssh_invocations(self):
@@ -677,7 +677,7 @@ class CoordinatorTests(_OrchFixtureBase):
             ["git", "-C", str(REPO), "rev-parse", "HEAD"],
             text=True,
             capture_output=True,
-            check=True,
+            check=True, stdin=subprocess.DEVNULL, timeout=30,
         ).stdout.strip()
         short = head[:12]
         result = self.run_orch(extra={"MV_ORCH_COMMIT": short})
@@ -756,7 +756,7 @@ class RemoteRoleTests(unittest.TestCase):
             env=env,
             text=True,
             capture_output=True,
-            check=True,
+            check=True, stdin=subprocess.DEVNULL, timeout=30,
         )
 
     def _init_git_repo(self):
@@ -843,7 +843,7 @@ class RemoteRoleTests(unittest.TestCase):
             env=env,
             text=True,
             capture_output=True,
-            check=False,
+            check=False, stdin=subprocess.DEVNULL, timeout=30,
         )
 
     def plan_commands_for_role(self, role, msrv="1.99"):
@@ -855,7 +855,7 @@ class RemoteRoleTests(unittest.TestCase):
             env=env,
             text=True,
             capture_output=True,
-            check=True,
+            check=True, stdin=subprocess.DEVNULL, timeout=30,
         )
         plan = json.loads(plan_proc.stdout)
         by_role = {entry["role"]: entry for entry in plan["roles"]}

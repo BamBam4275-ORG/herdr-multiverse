@@ -48,7 +48,6 @@ pub(super) fn create_private_dir_all(parent: &Path) -> io::Result<()> {
 /// (`mv-state`'s non-blocking sweep lock, say) can reuse this opener and
 /// then truncate (`set_len(0)`) before writing a marker through the
 /// returned descriptor. Missing parent directories are not created.
-#[cfg(unix)]
 pub fn open_lock_file(path: &Path) -> io::Result<File> {
     use rustix::fs::{fchmod, Mode, OFlags};
     use std::os::unix::fs::OpenOptionsExt;
@@ -64,18 +63,14 @@ pub fn open_lock_file(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-#[cfg(unix)]
 pub(super) fn set_owner_only(dir: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
 }
 
 pub(super) fn create_private_dir(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
     let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
+    builder.mode(0o700);
     builder.create(dir)
 }
