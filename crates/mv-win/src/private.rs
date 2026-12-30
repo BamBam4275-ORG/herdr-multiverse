@@ -99,7 +99,16 @@ pub fn create_private_file(path: &Path) -> io::Result<File> {
     let path = std::path::absolute(path)?;
     let name = wide(&path)?;
     check_volume(&path)?;
-    let file = create_file(&name, &Descriptor::private(&current_user()?, "")?)?;
+    let file =
+        create_file(&name, &Descriptor::private(&current_user()?, "")?).map_err(|error| {
+            // Windows calls an existing folder "access denied" here, where an
+            // existing file is "already exists". Nothing was created either way.
+            let denied = error.kind() == io::ErrorKind::PermissionDenied;
+            if denied && std::fs::symlink_metadata(&path).is_ok_and(|found| found.is_dir()) {
+                return io::Error::new(io::ErrorKind::AlreadyExists, error);
+            }
+            error
+        })?;
     confirm(file.as_handle())?;
     Ok(file)
 }
@@ -469,6 +478,19 @@ mod tests {
         bytes(&Descriptor::from_sddl(text).unwrap())
     }
 
+    /// Who each entry of the access list is for, in order.
+    fn granted(descriptor: &[u8]) -> Vec<&[u8]> {
+        let list = list_at(descriptor).unwrap();
+        let mut entry = list + 8;
+        (0..u16_at(descriptor, list + 4).unwrap())
+            .map(|_| {
+                let sid = sid_at(descriptor, entry + 8).unwrap();
+                entry += usize::from(u16_at(descriptor, entry + 2).unwrap());
+                sid
+            })
+            .collect()
+    }
+
     fn is_private(descriptor: &[u8]) -> bool {
         facts(descriptor, &current_user().unwrap()).private
     }
@@ -505,9 +527,12 @@ mod tests {
         assert_eq!(facts_of(&loose.join("dir")), MINE);
     }
 
-    /// Fails if a private folder hands nothing down (the plain file would get
-    /// the process's default list) or hands down a grant to someone else. Fails
-    /// too if a list that is inherited, not protected, is called private.
+    /// Fails if a private folder hands nothing down or hands down a grant to
+    /// someone else. A process's default list does not name all three of the
+    /// user, SYSTEM and Administrators, so finding exactly those shows where the
+    /// list came from. The entries' own flags do not: Windows leaves these
+    /// without the mark for inherited ones. Fails too if a list that is not
+    /// protected is called private.
     #[test]
     fn a_plain_file_in_a_private_folder_inherits_only_the_trusted_grants() {
         let dir = tempfile::tempdir().unwrap();
@@ -520,9 +545,11 @@ mod tests {
         for plain in ["plain", "sub", "sub/plain"] {
             let descriptor = stored(&private.join(plain));
             assert_eq!(grants_only_trusted(&descriptor, &user), Some(true));
-            // The entry's flags, where INHERITED_ACE is 0x10.
-            let entry = list_at(&descriptor).unwrap() + 8;
-            assert_ne!(descriptor[entry + 1] & 0x10, 0, "{plain}: not inherited");
+            assert_eq!(
+                granted(&descriptor),
+                [user.as_slice(), SYSTEM, ADMINISTRATORS],
+                "{plain}: not handed down"
+            );
             assert!(!is_private(&descriptor));
         }
     }
