@@ -671,6 +671,7 @@ A task card's status line reads `<seat> <elapsed>`, then any of these:
 | `status file holds an unrecognized value` | The status file contains something other than done/blocked/failed | `multiverse tasks <project> --close-stranded` |
 | `limited ×N` | The seat hit its rate limit N times during this task | Nothing, unless N keeps growing; then check `multiverse accounts` |
 | `nudged: <task>` | A reminder to finish has already been sent once | Wait; it is not sent again |
+| `not nudged: <task> (<reason>)` | A prompt was due, but the lane's input line holds text or could not be read, so nothing was typed | Submit or clear the text in that pane; the next sweep tries again |
 | `acknowledged` | The Nexus already looked at this outcome, but the agent's pane is still open | Nothing |
 
 ### Unrecorded and stranded lanes
@@ -838,8 +839,10 @@ notices are never resent.
 
 **A grant never answers a prompt.** A blocked Nexus, an unreadable pane,
 or an idle pane classified as a dialog, menu or trust prompt receives no
-typing. A working Nexus receives one prompt without landing confirmation;
-that prompt is not retried.
+typing. Neither does a pane, idle or working, whose input line already holds
+text or cannot be read; that spends no attempt, so run `--notify` again. A
+working Nexus otherwise receives one prompt without landing confirmation; that
+prompt is not retried.
 
 `--list` shows remaining and used lanes, expiry, constraints, reason,
 any recorded `card`/`brief`, and notice state, plus a count of retained
@@ -922,7 +925,8 @@ is separate from the reservation objects emitted by `workers` and
 crates/mv-cli/src/commands/grant.rs (validate_request, create, list_lines,
 renotify, resolve_notice_text, top_ready_card, deliver_notices, nudge_nexus),
 crates/mv-state/src/grant_store.rs (Grant::is_active, GrantState::active_at,
-LockedGrants::consume/revoke/expire/claim_notice),
+LockedGrants::consume/revoke/expire/claim_notice/release_notice),
+crates/mv-engine/src/input_line.rs (send_prompt),
 crates/mv-engine/src/dispatch.rs (GrantCapacityView, grant_capacity_view,
 check_fleet_capacity_with_grants, evaluate_final_admission_with_grants),
 crates/mv-engine/src/selector.rs (GrantSelectorRules,

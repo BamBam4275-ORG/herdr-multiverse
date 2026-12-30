@@ -185,7 +185,7 @@ use mv_engine::fleet_start::{find_nexus_target, find_orchestrator_agent, FleetSt
 use mv_engine::mv_herdr::argv as herdr_argv;
 use mv_engine::mv_herdr::envelope::{AgentState, CommandResult};
 use mv_engine::runner::{
-    agent_snapshot, attention_reason, deliver_heartbeat, deliver_prompt_to, dialog_or_menu_reason,
+    agent_snapshot, attention_reason, deliver_brief_to, deliver_heartbeat, dialog_or_menu_reason,
     parked_prompt, Heartbeat, Herdr, ProcessHerdr, RunnerError, Timing, DIALOG_MENU_MARKERS,
     PICKER_PROMPT,
 };
@@ -1621,6 +1621,9 @@ pub(crate) struct TrustRedeliver {
     pub task_id: String,
     pub pane: String,
     pub sent: bool,
+    /// Why this pass sent nothing although the brief was due: its input line
+    /// holds text. The next pass tries again.
+    pub held: Option<String>,
 }
 
 const TRUST_DIALOG_EVIDENCE: &str = "reason: needs-attention:trust-dialog";
@@ -1678,6 +1681,7 @@ pub(crate) fn redeliver_cleared_trust_dialogs(
                 task_id: task.task_id.clone(),
                 pane: pane.to_string(),
                 sent: false,
+                held: None,
             });
             continue;
         }
@@ -1688,22 +1692,34 @@ pub(crate) fn redeliver_cleared_trust_dialogs(
             continue;
         };
         let prompt = dispatch_brief_prompt(&brief);
-        if let Ok(()) = deliver_prompt_to(herdr, agent, pane, &prompt, kind, baseline_seq, timing) {
-            let when = mv_core::time::now_stamp();
-            let line = format!("{when}\tevent=started\ttask={}\tpane={pane}", task.task_id);
-            if let Err(error) = mv_state::log::with_lock_retry(|| {
-                mv_state::log::ProjectLog::new(root).append(&line)
-            }) {
-                eprintln!(
-                    "warning: {error}; did not record event=started for {}",
-                    task.task_id
-                );
+        match deliver_brief_to(herdr, agent, pane, &prompt, kind, baseline_seq, timing) {
+            Ok(()) => {
+                let when = mv_core::time::now_stamp();
+                let line = format!("{when}\tevent=started\ttask={}\tpane={pane}", task.task_id);
+                if let Err(error) = mv_state::log::with_lock_retry(|| {
+                    mv_state::log::ProjectLog::new(root).append(&line)
+                }) {
+                    eprintln!(
+                        "warning: {error}; did not record event=started for {}",
+                        task.task_id
+                    );
+                }
+                actions.push(TrustRedeliver {
+                    task_id: task.task_id.clone(),
+                    pane: pane.to_string(),
+                    sent: true,
+                    held: None,
+                });
             }
-            actions.push(TrustRedeliver {
-                task_id: task.task_id.clone(),
-                pane: pane.to_string(),
-                sent: true,
-            });
+            Err(RunnerError::NeedsAttention { reason, .. }) => {
+                actions.push(TrustRedeliver {
+                    task_id: task.task_id.clone(),
+                    pane: pane.to_string(),
+                    sent: false,
+                    held: Some(reason),
+                });
+            }
+            Err(_) => {}
         }
     }
     actions
@@ -1711,23 +1727,29 @@ pub(crate) fn redeliver_cleared_trust_dialogs(
 
 /// Sweep / `tasks --reconcile` summary fragment. A write pass names only
 /// the tasks whose brief actually went out; a dry-run / `--read-only`
-/// pass names every candidate as "would re-deliver".
+/// pass names every candidate as "would re-deliver". A brief that was due
+/// but held back is named with the reason.
 pub(crate) fn trust_redeliver_notes(actions: &[TrustRedeliver], dry_run: bool) -> Vec<String> {
     let mut ids: Vec<&str> = actions
         .iter()
         .filter(|action| dry_run || action.sent)
         .map(|action| action.task_id.as_str())
         .collect();
-    if ids.is_empty() {
-        return Vec::new();
-    }
     ids.sort_unstable();
     let label = if dry_run {
         "would re-deliver"
     } else {
         "re-delivered"
     };
-    vec![format!("{label}: {}", ids.join(", "))]
+    let mut notes = Vec::new();
+    if !ids.is_empty() {
+        notes.push(format!("{label}: {}", ids.join(", ")));
+    }
+    notes.extend(actions.iter().filter_map(|action| {
+        let reason = action.held.as_deref()?;
+        Some(format!("not re-delivered: {} ({reason})", action.task_id))
+    }));
+    notes
 }
 
 fn trust_redeliver_candidate(root: &Path, task: &SweepTask, live: &[LiveAgentStatus]) -> bool {
@@ -3382,6 +3404,7 @@ fn run_with(
         }
         notes.extend(stall_wake_notes(&nudges, dry_run, halted));
         notes.extend(composer_hold_notes(&nudges, dry_run, halted));
+        notes.extend(nudges.held_notes());
         // Report only, so it runs under halt too. A task this pass just
         // settled is no longer a running lane.
         let expired = report.expired_tasks.iter().map(|t| &t.task_id);
@@ -4184,6 +4207,7 @@ mod tests {
     use super::*;
     use crate::args;
     use crate::commands::worktrees::herdr_env::HerdrEnvGuard;
+    use mv_engine::input_line::{input_line, InputLine, TYPING, UNREADABLE};
     use mv_herdr::argv::HerdrCommand;
     use mv_herdr::envelope::CommandResult;
     use mv_state::tasks::{close_merged_backlog_links, LiveAgent};
@@ -4545,7 +4569,7 @@ mod tests {
         let mut herdr = TickFake {
             project_root: active,
             agent_status: "idle",
-            pane_text: "Ready >",
+            pane_text: IDLE_COMPOSER,
             landed_status: "working",
             prompt_calls: 0,
         };
@@ -5718,7 +5742,7 @@ mod tests {
         let mut fake = TickFake {
             project_root: project_root.to_path_buf(),
             agent_status: "idle",
-            pane_text: "Ready >",
+            pane_text: IDLE_COMPOSER,
             landed_status: "working",
             prompt_calls: 0,
         };
@@ -5738,6 +5762,51 @@ mod tests {
     }
 
     #[test]
+    fn a_tick_held_back_by_a_half_typed_line_says_so_and_goes_out_on_the_next_pass() {
+        let project_root = sandbox_project_root();
+        let config_path =
+            write_sandbox_config_with_interactive_seat(&project_root.join("config"), &project_root);
+        let config = load_sandbox(&config_path);
+        let project = &config.projects["sandbox"];
+        let mut fake = TickFake {
+            project_root: project_root.to_path_buf(),
+            agent_status: "idle",
+            pane_text: "",
+            landed_status: "working",
+            prompt_calls: 0,
+        };
+        for (screen, expected, sent) in [
+            ("Ready >\n❯ please also\n────────\n", TYPING, 0),
+            ("Ready >\n❯ p\n────────\n", TYPING, 0),
+            ("Ready >\n", UNREADABLE, 0),
+            (
+                "Ready >\n❯ \u{1b}[2mTry a sample\u{1b}[0m\n────────\n",
+                "ticked",
+                1,
+            ),
+            (IDLE_COMPOSER, "ticked", 2),
+        ] {
+            fake.pane_text = screen;
+            let outcome = tick_outcome(
+                project,
+                &project_root,
+                &config,
+                &mut fake,
+                false,
+                &Timing::default(),
+                mv_core::time::now_utc(),
+            );
+            let expected = match expected {
+                "ticked" => expected.to_string(),
+                reason => format!("skipped ({reason})"),
+            };
+            assert_eq!(outcome, expected, "{screen:?}");
+            assert_eq!(fake.prompt_calls, sent, "{screen:?}");
+        }
+        let _ = std::fs::remove_dir_all(&project_root);
+    }
+
+    #[test]
     fn tick_outcome_dry_run_never_sends_but_still_reports_ticked() {
         let project_root = sandbox_project_root();
         let config_path =
@@ -5748,7 +5817,7 @@ mod tests {
         let mut fake = TickFake {
             project_root: project_root.to_path_buf(),
             agent_status: "idle",
-            pane_text: "Ready >",
+            pane_text: IDLE_COMPOSER,
             landed_status: "idle",
             prompt_calls: 0,
         };
@@ -5808,7 +5877,7 @@ mod tests {
             let mut fake = TickFake {
                 project_root: project_root.to_path_buf(),
                 agent_status: status,
-                pane_text: "Ready >",
+                pane_text: IDLE_COMPOSER,
                 landed_status: "idle",
                 prompt_calls: 0,
             };
@@ -5970,7 +6039,7 @@ mod tests {
         let project = &config.projects["sandbox"];
         let now = time::macros::datetime!(2026-10-28 12:00:00 UTC);
         for (text, expected, closes) in [
-            ("Ready >", "ticked", true),
+            ("Ready >\n› \n", "ticked", true),
             ("Enter to select · Esc to cancel", "skipped (menu)", true),
             (
                 "Do you trust the files in this folder?",
@@ -6373,7 +6442,7 @@ mod tests {
             (2, AgentState::Idle, "ticked"),
             (3, AgentState::Working, "skipped (working)"),
         ] {
-            assert_eq!(rig.tick(state, "Ready >", 5), outcome);
+            assert_eq!(rig.tick(state, IDLE_COMPOSER, 5), outcome);
             rig.tick(AgentState::Blocked, PERMISSION_SCREEN, 5);
             assert_eq!(rig.mail().len(), sent - 1, "a new episode waits again");
             rig.tick(AgentState::Blocked, PERMISSION_SCREEN, 5);
@@ -6449,7 +6518,7 @@ mod tests {
     #[test]
     fn an_idle_nexus_a_reported_picker_the_hub_and_a_preview_are_not_mailed() {
         for (project, state, screen, dry_run) in [
-            ("sandbox", AgentState::Idle, "Ready >", false),
+            ("sandbox", AgentState::Idle, IDLE_COMPOSER, false),
             ("sandbox", AgentState::Blocked, PICKER_PANE_TEXT, false),
             ("sandbox", AgentState::Done, PICKER_PANE_TEXT, false),
             ("sandbox", AgentState::Blocked, "Slow build...", false),
@@ -6548,8 +6617,24 @@ mod tests {
                         Some("menu") => "skipped (menu)",
                         Some(_) => "skipped (dialog)",
                     };
+                    // Card `20261229-b-39a0c4`: the tick is only typed into an
+                    // input box this vendor is known to draw.
+                    let own_box = match kind {
+                        "codex" => "\n› \n",
+                        "antigravity" => "\n>\n────────\n",
+                        _ => "\n❯ \n",
+                    };
+                    let free = input_line(screen, kind) == InputLine::Empty;
+                    assert_eq!(free, composer == own_box, "{kind}: {screen}");
                     let mut rig = ParkedRig::new();
                     rig.config.accounts.get_mut("alpha").unwrap().kind = kind.into();
+                    if outcome == "ticked" && !free {
+                        let held = rig.tick(AgentState::Idle, screen, 5);
+                        assert!(held.ends_with("nothing was sent)"), "{held}: {screen}");
+                        assert_eq!(rig.fake.tick.prompt_calls, 0, "{kind}: {screen}");
+                        assert!(rig.mail().is_empty(), "{kind}: {screen}");
+                        continue;
+                    }
                     for _ in 0..3 {
                         assert_eq!(
                             rig.tick(AgentState::Idle, screen, 5),
@@ -7460,7 +7545,7 @@ mod tests {
                 let mut herdr = TickFake {
                     project_root: active,
                     agent_status: "idle",
-                    pane_text: "Ready >",
+                    pane_text: IDLE_COMPOSER,
                     landed_status: "working",
                     prompt_calls: 0,
                 };
@@ -8099,6 +8184,7 @@ vendor = "grok"
             pane: "w1:p1".to_string(),
             sent: false,
             failed: true,
+            held: None,
         });
         assert!(
             tasks_snapshot_needs_reread(&report, &nudges),
@@ -8148,6 +8234,7 @@ vendor = "grok"
                 pane: "w1:p1".to_string(),
                 sent: false,
                 failed: true,
+                held: None,
             }],
             ..Default::default()
         };
@@ -8418,7 +8505,7 @@ vendor = "grok"
             panes: vec![("w1:p1".to_string(), "t1-agent".to_string())],
         };
         let mut herdr = NudgeFake {
-            pane_text: "still working on it",
+            pane_text: "still working on it\n› \n",
             prompts: Vec::new(),
         };
         run_with(
@@ -8472,7 +8559,7 @@ vendor = "grok"
             panes: vec!["w1:p1".to_string()],
         };
         let mut herdr = NudgeFake {
-            pane_text: "still working on it",
+            pane_text: "still working on it\n› \n",
             prompts: Vec::new(),
         };
         run_with(
@@ -8611,7 +8698,7 @@ vendor = "grok"
             panes: vec![("w1:p1".to_string(), "t1-agent".to_string())],
         };
         let mut herdr = NudgeFake {
-            pane_text: "still working on it",
+            pane_text: "still working on it\n› \n",
             prompts: Vec::new(),
         };
 
@@ -8719,6 +8806,7 @@ vendor = "grok"
                 task_id: task_id.to_string(),
                 pane: "w1:p1".to_string(),
                 sent,
+                held: None,
             });
         }
         assert_eq!(
@@ -9255,6 +9343,38 @@ vendor = "grok"
         assert!(herdr.prompts.is_empty(), "{:?}", herdr.prompts);
         let log = std::fs::read_to_string(root.join(".multiverse/routing.log")).unwrap();
         assert!(!log.contains("event=started"), "{log}");
+    }
+
+    #[test]
+    fn a_redelivery_waits_for_a_half_typed_line_and_goes_out_on_the_next_pass() {
+        let (_dir, root) = trust_redeliver_fixture();
+        let live = idle_trust_live();
+        let mut herdr = RedeliverFake::idle();
+        // No account is recorded, so the box is read as a Claude one. The
+        // last screen has no box at all: a first brief still goes out there.
+        for (screen, sent) in [("❯ yes, and also\n────────\n", false), ("Ready >\n", true)]
+        {
+            herdr.pane_text = screen.into();
+            let actions = redeliver_cleared_trust_dialogs(
+                &root,
+                &mv_state::tasks::sweep_tasks(&root),
+                Some(&live),
+                None,
+                true,
+                None,
+                &mut herdr,
+                &zero_timing(),
+            );
+            let note = if sent {
+                format!("re-delivered: {REDELIVER_TASK}")
+            } else {
+                format!("not re-delivered: {REDELIVER_TASK} ({TYPING})")
+            };
+            assert_eq!(trust_redeliver_notes(&actions, false), [note]);
+            assert_eq!(herdr.prompts.len(), usize::from(sent));
+            let log = std::fs::read_to_string(root.join(".multiverse/routing.log")).unwrap();
+            assert_eq!(log.contains("event=started"), sent, "{log}");
+        }
     }
 
     #[test]

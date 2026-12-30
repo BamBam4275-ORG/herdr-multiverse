@@ -256,9 +256,30 @@ pub fn claim_runtime_cap(
 /// Best effort, matching every other write here: a lock or write failure
 /// just leaves the claim spent, same as before this existed.
 pub fn release_runtime_cap_claim(project_root: &Path, task_id: &str, recorded: &BTreeSet<&str>) {
-    let path = memory_path(project_root, RUNTIME_CAP_MEMORY_FILENAME);
-    let Ok(_guard) = mv_core::lock::acquire_default(&lock_path(&path), RUNTIME_CAP_MEMORY_FILENAME)
-    else {
+    release_claim(project_root, RUNTIME_CAP_MEMORY_FILENAME, task_id, recorded);
+}
+
+/// Undo a [`claim_finish_nudge`] whose prompt was held back before anything
+/// was sent, because the lane's input box was taken (card
+/// `20261229-b-39a0c4`). A send that was tried and failed keeps its claim.
+pub fn release_finish_nudge_claim(project_root: &Path, task_id: &str, recorded: &BTreeSet<&str>) {
+    release_claim(
+        project_root,
+        FINISH_NUDGE_MEMORY_FILENAME,
+        task_id,
+        recorded,
+    );
+}
+
+/// [`release_finish_nudge_claim`] for a [`claim_stall_wake`].
+pub fn release_stall_wake_claim(project_root: &Path, task_id: &str, recorded: &BTreeSet<&str>) {
+    release_claim(project_root, STALL_WAKE_MEMORY_FILENAME, task_id, recorded);
+}
+
+/// Remove `task_id`'s claim from one flat claim map, best effort.
+fn release_claim(project_root: &Path, filename: &str, task_id: &str, recorded: &BTreeSet<&str>) {
+    let path = memory_path(project_root, filename);
+    let Ok(_guard) = mv_core::lock::acquire_default(&lock_path(&path), filename) else {
         return;
     };
     let mut map = load_claim_map(&path, recorded, mv_core::time::now_utc());
@@ -279,7 +300,8 @@ pub fn stall_wake_already_sent(
 
 /// Atomically reserve `task_id`'s one stall wake. Like
 /// [`claim_finish_nudge`], the claim is kept even when the send that
-/// follows fails: the one wake this task gets is spent either way.
+/// follows fails: the one wake this task gets is spent either way. Only a
+/// wake that was never sent gives it back ([`release_stall_wake_claim`]).
 pub fn claim_stall_wake(
     project_root: &Path,
     task_id: &str,
@@ -1119,6 +1141,23 @@ mod tests {
         assert!(claim_runtime_cap(&root, "t1", &none(), now()));
         assert!(finish_nudge_already_sent(&root, "t1", &none()));
         assert!(runtime_cap_already_sent(&root, "t1", &none()));
+    }
+
+    #[test]
+    fn releasing_a_finish_nudge_or_stall_wake_claim_makes_only_that_one_retryable() {
+        let root = temp_project();
+        for task in ["t1", "t2"] {
+            assert!(claim_finish_nudge(&root, task, &none(), now()));
+            assert!(claim_stall_wake(&root, task, &none(), now()));
+        }
+        release_finish_nudge_claim(&root, "t1", &none());
+        assert!(!finish_nudge_already_sent(&root, "t1", &none()));
+        assert!(stall_wake_already_sent(&root, "t1", &none()));
+        release_stall_wake_claim(&root, "t1", &none());
+        assert!(claim_stall_wake(&root, "t1", &none(), now()));
+        assert!(claim_finish_nudge(&root, "t1", &none(), now()));
+        assert!(finish_nudge_already_sent(&root, "t2", &none()));
+        assert!(stall_wake_already_sent(&root, "t2", &none()));
     }
 
     #[test]

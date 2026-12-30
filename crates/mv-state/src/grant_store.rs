@@ -336,6 +336,28 @@ impl LockedGrants {
         Ok(true)
     }
 
+    /// Take back the matching claimed attempt because nothing was sent, so it
+    /// does not count toward the limit in [`Self::claim_notice`]. A stale
+    /// release returns false and changes nothing.
+    pub fn release_notice(
+        &mut self,
+        id: &str,
+        channel: NoticeChannel,
+        attempt_number: u8,
+    ) -> Result<bool, StoreError> {
+        let attempt = self.notice_mut(id, channel)?;
+        if attempt.status != NoticeStatus::InFlight || attempt.attempts != attempt_number {
+            return Ok(false);
+        }
+        attempt.attempts -= 1;
+        attempt.status = if attempt.attempts == 0 {
+            NoticeStatus::Pending
+        } else {
+            NoticeStatus::Failed
+        };
+        Ok(true)
+    }
+
     fn find(&self, id: &str) -> Option<&Grant> {
         self.state
             .active
@@ -1125,6 +1147,42 @@ mod tests {
         assert_eq!(terminal.notice.mail.status, NoticeStatus::Delivered);
         assert_eq!(terminal.notice.mail.attempts, 2);
         assert_eq!(terminal.notice.nudge.status, NoticeStatus::Skipped);
+    }
+
+    #[test]
+    fn a_released_notice_attempt_does_not_count_toward_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        create(dir.path(), "g", 1);
+        let claim = || {
+            with_locked(dir.path(), |store| {
+                store.claim_notice("g", NoticeChannel::Nudge)
+            })
+            .unwrap()
+        };
+        let release = |number| {
+            with_locked(dir.path(), |store| {
+                store.release_notice("g", NoticeChannel::Nudge, number)
+            })
+            .unwrap()
+        };
+        for _ in 0..3 {
+            assert_eq!(claim(), Some(1));
+            assert!(!release(2), "a stale release changes nothing");
+            assert!(release(1));
+            assert!(!release(1), "nothing is in flight any more");
+        }
+        assert_eq!(claim(), Some(1));
+        with_locked(dir.path(), |store| {
+            store.complete_notice("g", NoticeChannel::Nudge, 1, NoticeStatus::Failed)
+        })
+        .unwrap();
+        assert_eq!(claim(), Some(2));
+        assert!(release(2));
+        // The store is written and read back at each step, so both released
+        // states also pass its own validation.
+        let nudge = load(dir.path()).unwrap().active["g"].notice.nudge.clone();
+        assert_eq!((nudge.status, nudge.attempts), (NoticeStatus::Failed, 1));
+        assert_eq!(claim(), Some(2));
     }
 
     #[test]
