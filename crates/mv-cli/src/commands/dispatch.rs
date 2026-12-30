@@ -8400,6 +8400,7 @@ impl RealDispatchStore {
         Ok(brief)
     }
 
+    #[cfg(unix)]
     fn task_dir(&self, cwd: &Path) -> PathBuf {
         cwd.join(".multiverse").join("tasks").join(&self.task_id)
     }
@@ -11667,7 +11668,7 @@ mod lane_setup {
     use mv_engine::runner;
 
     #[derive(Default)]
-    pub(super) struct DispatchHold;
+    pub(super) struct DispatchHold(());
 
     impl DispatchHold {
         pub(super) fn acquire(&mut self) -> std::io::Result<runner::Interrupt> {
@@ -11709,6 +11710,7 @@ mod tests {
     use super::*;
     use crate::commands::worktrees::herdr_env::HerdrEnvGuard;
     use engine_dispatch::HaltQuery;
+    #[cfg(unix)]
     use mv_engine::queue::DrainHost as _;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
@@ -21241,6 +21243,7 @@ review_scope = "repo"
             self
         }
 
+        #[cfg(unix)]
         fn at_call(mut self, call: usize, agents: Vec<mv_state::tasks::LiveAgentStatus>) -> Self {
             self.at_call.insert(call, agents);
             self
@@ -21252,6 +21255,7 @@ review_scope = "repo"
             self
         }
 
+        #[cfg(unix)]
         fn with_label(mut self, label: &str) -> Self {
             self.label = Some(label.to_string());
             self

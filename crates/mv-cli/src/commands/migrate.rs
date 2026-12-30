@@ -29,7 +29,6 @@
 //! files can leave a partial run requiring manual recovery from backups.
 //! A symlinked config or roster stays a symlink; its target receives the migrated bytes.
 
-use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -416,6 +415,7 @@ pub fn run_default(args: &ArgMatches) -> Result<(), Failure> {
 mod tests {
     use super::*;
     use mv_config::roster::load_roster_str;
+    use std::fs;
 
     struct TempDir(tempfile::TempDir);
 
