@@ -7424,7 +7424,33 @@ fn acquire_fleet_lock(
 #[allow(dead_code)]
 pub(super) enum StoreGuard {
     Fleet(mv_core::lock::TimedGuard),
-    Project(mv_state::log::ProjectLock),
+    Project {
+        lock: mv_state::log::ProjectLock,
+        /// Declared after `lock`, so it drops once the lock is free.
+        #[cfg(test)]
+        released: ProjectLockReleased,
+    },
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once, when this thread next releases a project lock it took
+    /// through [`RealDispatchStore`], so a test can act in that instant as
+    /// whoever was waiting for the lock.
+    static AFTER_PROJECT_LOCK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) struct ProjectLockReleased;
+
+#[cfg(test)]
+impl Drop for ProjectLockReleased {
+    fn drop(&mut self) {
+        let hook = AFTER_PROJECT_LOCK.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
 }
 
 /// The production [`DispatchStore`]: everything [`PreparedLaunch`] needs,
@@ -8452,7 +8478,9 @@ impl RealDispatchStore {
     }
 
     /// Claim the files the runner and this store write into a fresh task
-    /// directory, and write the cited copies among them. Once per launch.
+    /// directory, and write the cited copies among them. Once per launch,
+    /// under the project lock the launch id was written under: that is what
+    /// makes the id read back here this attempt's own.
     fn claim_task_files(&mut self, launch: &PreparedLaunch) -> Result<(), RunnerError> {
         if self.claimed_task_files.as_ref() == Some(&launch.task_id) {
             return Ok(());
@@ -9976,10 +10004,14 @@ impl DispatchStore for RealDispatchStore {
     }
 
     fn lock_project(&mut self) -> Result<StoreGuard, RunnerError> {
-        let guard = mv_state::log::ProjectLog::new(&self.project_root)
+        let lock = mv_state::log::ProjectLog::new(&self.project_root)
             .lock()
             .map_err(|e| RunnerError::Refused(format!("project lock: {e}")))?;
-        Ok(StoreGuard::Project(guard))
+        Ok(StoreGuard::Project {
+            lock,
+            #[cfg(test)]
+            released: ProjectLockReleased,
+        })
     }
 
     /// The fleet-wide reconcile/reclaim pass (Python `cli.py:3452-3543`),
@@ -24055,6 +24087,78 @@ esac
             assert_eq!(task_dir.join("brief.md").is_file(), replaced);
             assert_eq!(trusted(), replaced, "{task}");
         }
+    }
+
+    /// Card `20261229-b-ff08a8`: a drain that waited for the project lock
+    /// replaces a tentative lane the instant its preparation releases it. The
+    /// first attempt claimed its own launch id before that, so its cleanup
+    /// keeps the replacement's worktree, branch, files and trust entry.
+    /// Revert: call `lane_prepared` in the runner's `prepare_lane` after the
+    /// lock is dropped, and the first attempt claims the replacement's id
+    /// and removes all of it.
+    #[test]
+    fn a_lane_replaced_as_the_project_lock_is_released_keeps_everything() {
+        let parked = ParkedDrain::new(4);
+        parked.release();
+        let task = "20261229-builder-dddddd";
+        let state_dir = parked.guard._dir.path().to_path_buf();
+        let store_for = |task: &str| {
+            reserving_store(
+                &parked.config_path,
+                &state_dir,
+                "demo",
+                &parked.project,
+                Role::Builder,
+                task,
+            )
+        };
+        let mut store = store_for(task);
+        let mut drain = store_for(task);
+        drain.queued_task = Some(task.to_string());
+        let task_dir = parked
+            .project
+            .join(".multiverse/worktrees")
+            .join(task)
+            .join(".multiverse/tasks")
+            .join(task);
+        let ids = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+
+        let (seen, dir, project) = (ids.clone(), task_dir.clone(), parked.project.clone());
+        AFTER_PROJECT_LOCK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                let id = || mv_state::tasks::read_launch_id(&dir).unwrap();
+                seen.borrow_mut().push(id());
+                drain.frozen_brief = Some(std::fs::read_to_string(dir.join("brief.md")).unwrap());
+                // What `clear_crashed_lane` does for a ticket still queued.
+                discard_unrecorded_leftovers(
+                    &state_dir,
+                    &project,
+                    task,
+                    None,
+                    &drain.crashed_start_scaffold(),
+                    PaneListing::Listed(Ok(Vec::new())),
+                )
+                .unwrap();
+                drop(runner::prepare_tentative_lane(&mut drain).unwrap().unwrap());
+                seen.borrow_mut().push(id());
+            }));
+        });
+        let lane = runner::prepare_tentative_lane(&mut store).unwrap().unwrap();
+        let ids = ids.borrow();
+        assert_eq!(ids.len(), 2, "the replacement must have landed");
+        assert_ne!(ids[0], ids[1]);
+
+        assert_eq!(store.written_launch_id(task), Some(ids[0].as_bytes()));
+        assert!(!store.tentative_id_is_ours().unwrap());
+        lane.discard(&mut store);
+        assert_eq!(lane_and_branch_exist(&parked.project, task), (true, true));
+        assert!(task_dir.join("brief.md").is_file());
+        assert_eq!(
+            mv_state::tasks::read_launch_id(&task_dir).as_ref(),
+            Some(&ids[1])
+        );
+        let trust = parked.dir.path().join("account-a/config.toml");
+        assert!(std::fs::read_to_string(trust).unwrap().contains(task));
     }
 
     /// Card `20261229-b-fce3b7`: a drain killed after it trusted the lane left

@@ -122,7 +122,7 @@ pub struct PreparedLaunch {
 /// Guards must own their locks and unlock on drop. All callbacks from
 /// `recheck_admission` up through `record_pane` run with the fleet lock
 /// held, except that `prepare` and `lane_prepared` run before it is taken
-/// when `begin_tentative_lane` allows it. `prepare` always holds the project
+/// when `begin_tentative_lane` allows it. Both always hold the project
 /// lock. The agent itself starts after the fleet lock is released, so
 /// `record_dispatch` is what reserves the seat, the fleet slot, and the
 /// agent name for it until an outcome is recorded. `prepare` must preserve
@@ -178,7 +178,10 @@ pub trait DispatchStore {
     /// before returning.
     fn prepare(&mut self) -> Result<PreparedLaunch, RunnerError>;
     /// The task directory now holds the brief and this run's launch id, and
-    /// nothing is recorded yet.
+    /// nothing is recorded yet. The project lock [`prepare`](Self::prepare)
+    /// ran under is still held: once it is free, a queue drain may replace
+    /// the lane, and the launch id on disk is then the replacement's (card
+    /// `20261229-b-ff08a8`). Do nothing slow here, and take no other lock.
     fn lane_prepared(&mut self, launch: &PreparedLaunch) -> Result<(), RunnerError> {
         let _ = launch;
         Ok(())
@@ -4934,9 +4937,9 @@ fn prepare_lane(store: &mut impl DispatchStore) -> Result<PreparedLane, RunnerEr
         // file, record or pane exists.
         let sandboxed = reader_sandbox::prepare(store.reader_sandbox(), &launch, None)?.is_some();
         let (brief, own_dir) = write_brief(&launch)?;
+        store.lane_prepared(&launch)?;
         (launch, brief, own_dir, sandboxed)
     };
-    store.lane_prepared(&launch)?;
     launch
         .environment
         .retain(|(key, _)| key != "MULTIVERSE_TASK_ID" && key != "MULTIVERSE_PROJECT");
