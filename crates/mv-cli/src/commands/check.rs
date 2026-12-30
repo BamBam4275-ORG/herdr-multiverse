@@ -1250,15 +1250,17 @@ fn join_parts(parts: &[SeedPart]) -> String {
 /// state such as a PASSDOWN sidecar flipping from `pending` to `up`.
 fn seed_note(name: &str, seed_path: &Path, context: &SeedContext<'_>) -> Option<String> {
     let reason = nexus_seed::seed_staleness(seed_path, context).map(|staleness| {
-        staleness.map(|staleness| match staleness {
-            SeedStaleness::Changed(parts) => {
-                format!("its {} changed since it was written", join_parts(&parts))
-            }
-            SeedStaleness::Unrecorded => format!(
+        staleness.and_then(|staleness| match staleness {
+            SeedStaleness::Current => None,
+            SeedStaleness::Changed(parts) => Some(format!(
+                "its {} changed since it was written",
+                join_parts(&parts)
+            )),
+            SeedStaleness::Unrecorded => Some(format!(
                 "it predates per-part seed digests, so which part changed ({}) \
                  cannot be named",
                 join_parts(&SeedPart::ALL)
-            ),
+            )),
         })
     });
     seed_note_result(name, seed_path, reason)
