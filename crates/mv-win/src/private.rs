@@ -325,9 +325,8 @@ fn sid_text(sid: &[u8]) -> String {
         .iter()
         .fold(0u64, |value, byte| (value << 8) | u64::from(*byte));
     let mut text = format!("S-{}-{authority}", sid[0]);
-    for part in sid[8..].chunks_exact(4) {
-        let part = u32::from_le_bytes([part[0], part[1], part[2], part[3]]);
-        text.push_str(&format!("-{part}"));
+    for part in sid[8..].as_chunks::<4>().0 {
+        text.push_str(&format!("-{}", u32::from_le_bytes(*part)));
     }
     text
 }
