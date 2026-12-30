@@ -1611,7 +1611,7 @@ fn build_report_with_histories(
             let unique_tasks = histories
                 .iter()
                 .filter(|entry| {
-                    std::fs::canonicalize(entry.root)
+                    crate::commands::canonical(entry.root)
                         .ok()
                         .is_some_and(|root| seen_roots.insert(root))
                 })

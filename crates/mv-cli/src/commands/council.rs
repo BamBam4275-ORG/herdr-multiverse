@@ -209,10 +209,10 @@ fn refuse_empty_question(request: &Request) -> Result<(), Failure> {
 /// deciding "needs configuration" is `multiverse doctor`/the real
 /// `--yes` path's job, not this preview's.
 fn seat_council<'a>(config: &'a Config, request: &Request) -> Option<(PathBuf, Vec<&'a Account>)> {
-    let project_path = std::fs::canonicalize(&request.project_path).ok()?;
+    let project_path = crate::commands::canonical(&request.project_path).ok()?;
     let project = config.projects.values().find(|p| {
         super::doctor::project_path(p)
-            .and_then(|path| std::fs::canonicalize(path).ok())
+            .and_then(|path| crate::commands::canonical(path).ok())
             .as_deref()
             == Some(project_path.as_path())
     })?;
@@ -365,7 +365,7 @@ fn resolve_user_path(raw: &str, cwd: &Path) -> Result<PathBuf, String> {
     } else {
         cwd.join(raw)
     };
-    std::fs::canonicalize(&candidate)
+    crate::commands::canonical(&candidate)
         .map_err(|e| format!("{raw:?} does not resolve to a usable path: {e}"))
 }
 
@@ -378,7 +378,7 @@ fn resolve_project<'c>(config: &'c Config, target: &Path) -> Option<(&'c str, Pa
         let Some(raw) = project.path.value() else {
             continue;
         };
-        let Ok(root) = std::fs::canonicalize(raw) else {
+        let Ok(root) = crate::commands::canonical(raw) else {
             continue;
         };
         if target == root || target.starts_with(&root) {
@@ -420,6 +420,8 @@ fn load_config(cli_override: Option<&str>) -> Result<Config, EngineError> {
     let path = load::resolve_config_path_from_env(cli_override.map(Path::new)).map_err(|e| {
         EngineError::ProjectResolution(format!("could not resolve config path: {e}"))
     })?;
+    super::doctor::check_state_dir(&path)
+        .map_err(|e| EngineError::ProjectResolution(e.to_string()))?;
     let text = std::fs::read_to_string(&path).map_err(|e| {
         EngineError::ProjectResolution(format!(
             "{}: could not read config (see config.example.toml, or set MULTIVERSE_CONFIG): {e}",
@@ -2286,7 +2288,7 @@ mod tests {
         let _guard = HerdrEnvGuard::unreachable();
         for directory in [false, true] {
             let dir = tempfile::tempdir().unwrap();
-            let root = dir.path().canonicalize().unwrap();
+            let root = crate::commands::canonical(dir.path()).unwrap();
             let config = mv_config::load::load_config_str(
                 r#"[accounts.claude-a]
 kind = "claude"

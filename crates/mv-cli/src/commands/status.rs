@@ -520,6 +520,7 @@ pub(super) fn run(args: &ArgMatches) -> Result<(), Failure> {
         args.get_one::<String>("config").map(Path::new),
     )
     .map_err(|error| Failure::Config(format!("could not resolve the config path: {error}")))?;
+    super::doctor::check_state_dir(&path)?;
     let config =
         mv_config::load::load_config(&path).map_err(|error| Failure::Config(error.to_string()))?;
     if text {
@@ -964,7 +965,7 @@ fn build_from_histories(
         .into_iter()
         .filter_map(|(project, root)| {
             Some((
-                std::fs::canonicalize(root).ok()?,
+                crate::commands::canonical(root).ok()?,
                 project_tasks(project, histories)?,
             ))
         })
@@ -3240,7 +3241,7 @@ mod tests {
     #[test]
     fn passdown_state_refuses_a_symlink_to_a_known_value() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = crate::commands::canonical(dir.path()).unwrap();
         let sidecar = root.join(mv_engine::nexus_seed::PASSDOWN_STATE_FILE);
         let target = root.join("passdown-target");
         std::fs::create_dir_all(sidecar.parent().unwrap()).unwrap();

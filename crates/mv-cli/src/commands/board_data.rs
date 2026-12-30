@@ -686,11 +686,11 @@ fn cwd_project(config: &Config) -> Option<Project> {
 }
 
 fn cwd_project_at(config: &Config, cwd: &Path) -> Option<Project> {
-    let canonical_cwd = std::fs::canonicalize(cwd).ok()?;
+    let canonical_cwd = crate::commands::canonical(cwd).ok()?;
     projects_in_declaration_order(config)
         .into_iter()
         .filter_map(|project| {
-            let path = std::fs::canonicalize(project.path.value()?).ok()?;
+            let path = crate::commands::canonical(project.path.value()?).ok()?;
             canonical_cwd.starts_with(&path).then_some((path, project))
         })
         .max_by_key(|(path, _)| path.components().count())
@@ -1010,6 +1010,7 @@ impl LiveSource {
             args.get_one::<String>("config").map(Path::new),
         )
         .map_err(|error| Failure::Config(format!("could not resolve the config path: {error}")))?;
+        super::doctor::check_state_dir(&path)?;
         let config = mv_config::load::load_config(&path)
             .map_err(|error| Failure::Config(error.to_string()))?;
         let state_dir = state_dir_from_config(&path);
@@ -4631,7 +4632,7 @@ mod tests {
     #[test]
     fn seats_snapshot_counts_only_recognized_workers() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = crate::commands::canonical(dir.path()).unwrap();
         let config = mv_config::load::load_config_str(
             &format!(
                 "[accounts.seat]\nkind = \"codex\"\nshort = \"cx\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = {0:?}\npool = \"codex:test\"\n[projects.sandbox]\npath = {0:?}\n[projects.sandbox.chains]\nscout = [\"seat\"]\n",
@@ -10168,7 +10169,7 @@ esac"#,
         if std::env::var_os(CHILD).is_some() {
             for shape in ["missing", "directory"] {
                 let dir = tempfile::tempdir().unwrap();
-                let root = dir.path().canonicalize().unwrap();
+                let root = crate::commands::canonical(dir.path()).unwrap();
                 let demo = root.join("demo");
                 // Exercise header sanitization as well as path reporting.
                 let gone = root.join("gone\npath");

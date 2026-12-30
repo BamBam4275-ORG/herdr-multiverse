@@ -1578,6 +1578,8 @@ fn load_config(cli_override: Option<&str>) -> Result<Config, EngineError> {
     let path = load::resolve_config_path_from_env(cli_override.map(Path::new)).map_err(|e| {
         EngineError::ProjectResolution(format!("could not resolve config path: {e}"))
     })?;
+    super::doctor::check_state_dir(&path)
+        .map_err(|e| EngineError::ProjectResolution(e.to_string()))?;
     let text = std::fs::read_to_string(&path).map_err(|e| {
         EngineError::ProjectResolution(format!(
             "{}: could not read config (see config.example.toml, or set MULTIVERSE_CONFIG): {e}",
@@ -1835,7 +1837,7 @@ pub(super) fn resolve_user_path(raw: &str, cwd: &Path) -> Result<PathBuf, String
     } else {
         cwd.join(raw)
     };
-    std::fs::canonicalize(&candidate)
+    crate::commands::canonical(&candidate)
         .map_err(|e| format!("{raw:?} does not resolve to a usable path: {e}"))
 }
 
@@ -1852,7 +1854,7 @@ pub(super) fn resolve_project<'c>(config: &'c Config, target: &Path) -> Option<(
         let Some(raw) = project.path.value() else {
             continue;
         };
-        let Ok(root) = std::fs::canonicalize(raw) else {
+        let Ok(root) = crate::commands::canonical(raw) else {
             continue;
         };
         if target == root || target.starts_with(&root) {
@@ -2379,7 +2381,7 @@ pub(super) fn fleet_worker_occupancy(
 /// A project's `path`, canonicalized; `None` for a placeholder or a path
 /// that no longer resolves.
 fn canonical_project_root(project: &mv_config::load::Project) -> Option<PathBuf> {
-    std::fs::canonicalize(project.path.value()?).ok()
+    crate::commands::canonical(project.path.value()?).ok()
 }
 
 #[cfg(test)]
@@ -2415,7 +2417,7 @@ fn fleet_histories(config: &Config) -> Result<FleetHistories, mv_state::log::His
             continue;
         };
         let root =
-            std::fs::canonicalize(raw).map_err(|error| mv_state::log::HistoryUnreadable {
+            crate::commands::canonical(raw).map_err(|error| mv_state::log::HistoryUnreadable {
                 path: PathBuf::from(raw),
                 reason: format!(
                     "project {:?}: cannot resolve project path: {error}",
@@ -2648,7 +2650,7 @@ pub(super) fn fleet_worker_occupancy_from_tagged<'a>(
         .into_iter()
         .map(|(root, task, counts)| {
             let project = projects_by_root.entry(root).or_insert_with(|| {
-                std::fs::canonicalize(root)
+                crate::commands::canonical(root)
                     .ok()
                     .and_then(|canonical| own_projects.get(&canonical).copied())
             });
@@ -6463,7 +6465,7 @@ fn herdr_records(
 /// inside it.
 fn cwd_inside(record: &HerdrRecord, root: &Path) -> bool {
     record.cwd.as_deref().is_some_and(|cwd| {
-        std::fs::canonicalize(cwd)
+        crate::commands::canonical(cwd)
             .unwrap_or_else(|_| PathBuf::from(cwd))
             .starts_with(root)
     })
@@ -9153,7 +9155,7 @@ fn reconcile_and_reclaim_fleet(
         let Some(raw) = project.path.value() else {
             continue;
         };
-        let Ok(root) = std::fs::canonicalize(raw) else {
+        let Ok(root) = crate::commands::canonical(raw) else {
             continue;
         };
         let (reclaimed, kept_waiting) = reclaim_stale_panes(config, &root, agents);
@@ -11849,7 +11851,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         // The capacity reader canonicalizes project roots; on macOS the
         // tempdir sits under the /var -> /private/var symlink.
-        let root_path = root.path().canonicalize().unwrap();
+        let root_path = crate::commands::canonical(root.path()).unwrap();
         let config = load::load_config_str(
             &format!(
                 "[projects.demo]\npath = {:?}\n",
@@ -11878,7 +11880,7 @@ mod tests {
     #[test]
     fn fleet_histories_refuses_an_unavailable_project_path() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = crate::commands::canonical(dir.path()).unwrap();
         let missing = root.join("unmounted");
         let config = load::load_config_str(
             &format!(
@@ -12238,7 +12240,7 @@ mod tests {
     #[test]
     fn cited_results_stop_copying_at_the_file_cap_and_name_the_rest() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = crate::commands::canonical(dir.path()).unwrap();
         let ids: Vec<String> = (0..CITED_RESULT_MAX_FILES + 2)
             .map(|n| format!("20261219-scout-{n:06x}"))
             .collect();
@@ -12274,7 +12276,7 @@ mod tests {
     #[test]
     fn cited_results_refuse_a_link_to_a_file_not_named_result_md() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = crate::commands::canonical(dir.path()).unwrap();
         std::fs::write(root.join(".env"), "SECRET=1\n").unwrap();
         let task = root.join(".multiverse/tasks/20261219-scout-abcdef");
         std::fs::create_dir_all(&task).unwrap();
@@ -12488,7 +12490,7 @@ mod tests {
     #[test]
     fn record_dispatch_backlog_links_reports_unreadable_history_without_linking() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = crate::commands::canonical(dir.path()).unwrap();
         let log = root.join(".multiverse/routing.log");
         std::fs::create_dir_all(&log).unwrap();
         let (linked, failures) = record_dispatch_backlog_links(
@@ -12510,7 +12512,7 @@ mod tests {
     #[test]
     fn drained_dispatch_reports_backlog_link_failures() {
         let dir = mv_core::test_support::private_tempdir();
-        let root = dir.path().canonicalize().unwrap();
+        let root = crate::commands::canonical(dir.path()).unwrap();
         let log = root.join(".multiverse/routing.log");
         std::fs::create_dir_all(&log).unwrap();
         let mut warnings = Vec::new();
@@ -12540,7 +12542,7 @@ mod tests {
     #[test]
     fn drained_dispatch_links_a_known_backlog_item_without_warning() {
         let dir = mv_core::test_support::private_tempdir();
-        let root = dir.path().canonicalize().unwrap();
+        let root = crate::commands::canonical(dir.path()).unwrap();
         std::fs::create_dir_all(root.join(".multiverse")).unwrap();
         let item = mv_state::backlog::add(
             &root,
@@ -12569,7 +12571,7 @@ mod tests {
 
     fn critic_dispatch_preserves_covering_writer_link(drained: bool) {
         let dir = mv_core::test_support::private_tempdir();
-        let root = dir.path().canonicalize().unwrap();
+        let root = crate::commands::canonical(dir.path()).unwrap();
         let writer = "20261226-builder-aaaaaa";
         let critic = "20261226-critic-bbbbbb";
         let branch = format!("multiverse/{writer}");
@@ -12966,7 +12968,7 @@ mod tests {
             test_support::rerun_with_hangable_git(&name, dir.path());
             return;
         };
-        let root = std::fs::canonicalize(&fake).unwrap().join("project");
+        let root = crate::commands::canonical(&fake).unwrap().join("project");
         std::fs::create_dir(&root).unwrap();
         git(&root, &["init", "-q", "-b", "main"]);
         git(&root, &["commit", "-q", "--allow-empty", "-m", "init"]);
@@ -13378,7 +13380,7 @@ mod tests {
             }
         }
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = crate::commands::canonical(dir.path()).unwrap();
         write_routing_log(&root,
             "2026-01-01T00:00:00Z\tevent=dispatch\ttask=20260101-builder-aaaaaa\tagent=mv-builder-a\tbranch=main\trole=builder\n\
              2026-01-01T00:01:00Z\tevent=result\ttask=20260101-builder-aaaaaa\tstatus=done\tstate=done\trevisions=0\tpane=w1:p1\n");
@@ -13452,7 +13454,7 @@ mod tests {
             }
         }
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = crate::commands::canonical(dir.path()).unwrap();
         write_routing_log(
             &root,
             "2026-01-01T00:00:00Z\tevent=dispatch\ttask=20260101-builder-aaaaaa\tagent=mv-builder-a\tbranch=main\trole=builder\n\
@@ -13755,7 +13757,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let project = dir.path().join("project");
             init_git_project(&project);
-            let project = std::fs::canonicalize(&project).unwrap();
+            let project = crate::commands::canonical(&project).unwrap();
             let config_path = write_revise_fixture_config(dir.path(), &project);
             let root = if lane_exists {
                 mv_state::worktrees::Worktrees::new(&project)
@@ -14344,7 +14346,7 @@ review_scope = "repo"
         request.inputs.push(input.display().to_string());
         let plan = RealEngine.plan(&request).unwrap();
         let report = &plan.dry_run_report;
-        let cwd = std::fs::canonicalize(&request.project_path)
+        let cwd = crate::commands::canonical(&request.project_path)
             .unwrap()
             .join(".multiverse/worktrees")
             .join(&plan.task_id);
@@ -14417,7 +14419,7 @@ review_scope = "repo"
         .unwrap();
         let plan = RealEngine.plan(&request).unwrap();
         let report = &plan.dry_run_report;
-        let script = std::fs::canonicalize(&request.project_path)
+        let script = crate::commands::canonical(&request.project_path)
             .unwrap()
             .join(".multiverse/worktrees")
             .join(&plan.task_id)
@@ -14465,7 +14467,7 @@ review_scope = "repo"
         set_author_command(dir.path(), command);
         let plan = RealEngine.plan(&request).unwrap();
         let report = &plan.dry_run_report;
-        let cwd = std::fs::canonicalize(&request.project_path)
+        let cwd = crate::commands::canonical(&request.project_path)
             .unwrap()
             .join(".multiverse/worktrees")
             .join(&plan.task_id);
@@ -15558,10 +15560,10 @@ review_scope = "repo"
 
         let target = inner.join("dir");
         std::fs::create_dir_all(&target).unwrap();
-        let (name, root) = resolve_project(&config, &std::fs::canonicalize(&target).unwrap())
+        let (name, root) = resolve_project(&config, &crate::commands::canonical(&target).unwrap())
             .expect("inner should match");
         assert_eq!(name, "inner");
-        assert_eq!(root, std::fs::canonicalize(&inner).unwrap());
+        assert_eq!(root, crate::commands::canonical(&inner).unwrap());
     }
 
     #[test]
@@ -15574,7 +15576,7 @@ review_scope = "repo"
         let toml = format!("[projects.p]\npath = {:?}\n", project.display());
         let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
 
-        assert!(resolve_project(&config, &std::fs::canonicalize(&outside).unwrap()).is_none());
+        assert!(resolve_project(&config, &crate::commands::canonical(&outside).unwrap()).is_none());
     }
 
     #[test]
@@ -15849,7 +15851,7 @@ review_scope = "repo"
     #[test]
     fn worker_lanes_hold_a_terminal_lane_until_it_is_settled() {
         let dir = mv_core::test_support::private_tempdir();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let root = crate::commands::canonical(dir.path()).unwrap();
         let task = "20250101-builder-eeeeee";
         let task_dir = root.join(".multiverse/tasks").join(task);
         std::fs::create_dir_all(&task_dir).unwrap();
@@ -16362,7 +16364,7 @@ review_scope = "repo"
         let state_dir = guard._dir.path();
 
         let repo = tempfile::tempdir().unwrap();
-        let project = std::fs::canonicalize(repo.path()).unwrap();
+        let project = crate::commands::canonical(repo.path()).unwrap();
         init_git_project(&project);
         write_routing_log(
             &project,
@@ -16433,7 +16435,7 @@ review_scope = "repo"
                 let script = counting_fake_herdr(herdr_dir.path(), body, body);
                 let guard = StateDirEnvGuard::with_herdr(&script);
                 let repo = tempfile::tempdir().unwrap();
-                let project = std::fs::canonicalize(repo.path()).unwrap();
+                let project = crate::commands::canonical(repo.path()).unwrap();
                 init_git_project(&project);
                 let lane = "20250101-builder-dddddd";
                 write_routing_log(
@@ -16497,7 +16499,7 @@ review_scope = "repo"
     fn unfinished_agent_names_reserves_a_dispatch_whose_agent_is_still_starting() {
         let guard = StateDirEnvGuard::new();
         let dir = mv_core::test_support::private_tempdir();
-        let root = dir.path().canonicalize().unwrap();
+        let root = crate::commands::canonical(dir.path()).unwrap();
         let project = root.join("demo");
         init_git_project(&project);
         let dispatched = |task: &str, agent: &str| {
@@ -16636,10 +16638,10 @@ review_scope = "repo"
         check: impl FnOnce(&mut RealDrainHost, &mv_state::queue_store::QueueStore, &Path),
     ) {
         let repo = tempfile::tempdir().unwrap();
-        let project = repo.path().canonicalize().unwrap();
+        let project = crate::commands::canonical(repo.path()).unwrap();
         init_git_project(&project);
         let herdr_dir = tempfile::tempdir().unwrap();
-        let herdr_root = herdr_dir.path().canonicalize().unwrap();
+        let herdr_root = crate::commands::canonical(herdr_dir.path()).unwrap();
         let agents_dir = herdr_root.join("herdr-agents");
         std::fs::create_dir_all(&agents_dir).unwrap();
         std::fs::write(agents_dir.join("demo-nexu-sa.pane"), "w1:p1").unwrap();
@@ -16651,9 +16653,9 @@ review_scope = "repo"
         let script = write_live_fake_herdr(&herdr_root);
         let script_path = script.canonicalize().unwrap();
         let guard = StateDirEnvGuard::with_herdr(&script_path);
-        let state_dir = guard._dir.path().canonicalize().unwrap();
+        let state_dir = crate::commands::canonical(guard._dir.path()).unwrap();
         let cfg = tempfile::tempdir().unwrap();
-        let config_dir = cfg.path().canonicalize().unwrap();
+        let config_dir = crate::commands::canonical(cfg.path()).unwrap();
         std::fs::create_dir_all(config_dir.join("account-a")).unwrap();
         let config_path = write_grant_test_config(
             &config_dir,
@@ -17145,7 +17147,7 @@ review_scope = "repo"
     #[test]
     fn drain_start_reader_matches_exact_task_and_start_event() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = crate::commands::canonical(dir.path()).unwrap();
         let task = "20261222-scout-aaaaaa";
         assert!(!routing_log_records_start(&root, task, &mut BTreeSet::new()).unwrap());
         for (event, recorded_task, expected) in [
@@ -17183,7 +17185,7 @@ review_scope = "repo"
         let state_dir = guard._dir.path().to_path_buf();
 
         let repo = tempfile::tempdir().unwrap();
-        let project = std::fs::canonicalize(repo.path()).unwrap();
+        let project = crate::commands::canonical(repo.path()).unwrap();
         init_git_project(&project);
         write_routing_log(
             &project,
@@ -17301,7 +17303,7 @@ review_scope = "repo"
         let state_dir = guard._dir.path().to_path_buf();
 
         let repo = tempfile::tempdir().unwrap();
-        let project = std::fs::canonicalize(repo.path()).unwrap();
+        let project = crate::commands::canonical(repo.path()).unwrap();
         init_git_project(&project);
 
         let cfg = tempfile::tempdir().unwrap();
@@ -17400,7 +17402,7 @@ review_scope = "repo"
         );
         let guard = StateDirEnvGuard::with_herdr(&script);
         let repo = mv_core::test_support::private_tempdir();
-        let project = std::fs::canonicalize(repo.path()).unwrap();
+        let project = crate::commands::canonical(repo.path()).unwrap();
         init_git_project(&project);
         // One running lane fills the fleet, so the drain starts nothing.
         write_routing_log(
@@ -18854,7 +18856,7 @@ review_scope = "repo"
         let script = write_fake_herdr_agents("[]");
         let _guard = StateDirEnvGuard::with_herdr(&script);
         let repo = tempfile::tempdir().unwrap();
-        let project = std::fs::canonicalize(repo.path()).unwrap();
+        let project = crate::commands::canonical(repo.path()).unwrap();
         init_git_project(&project);
         let cfg = tempfile::tempdir().unwrap();
         let config_path = write_grant_test_config(
@@ -18888,7 +18890,7 @@ review_scope = "repo"
         let script = write_fake_herdr_agents(agents_json);
         let _guard = StateDirEnvGuard::with_herdr(&script);
         let repo = tempfile::tempdir().unwrap();
-        let project = std::fs::canonicalize(repo.path()).unwrap();
+        let project = crate::commands::canonical(repo.path()).unwrap();
         init_git_project(&project);
         let cfg = tempfile::tempdir().unwrap();
         let config_path = write_grant_test_config(
@@ -19107,7 +19109,7 @@ review_scope = "repo"
         for filename in ["breaker-state.json", "seat-state.json"] {
             for directory in [false, true] {
                 let dir = tempfile::tempdir().unwrap();
-                let root = dir.path().canonicalize().unwrap();
+                let root = crate::commands::canonical(dir.path()).unwrap();
                 let account = seat_account(&root);
                 let quota = selector::QuotaSnapshot::load(Default::default(), &root).unwrap();
                 let path = root.join(filename);
@@ -19141,7 +19143,7 @@ review_scope = "repo"
     fn dispatch_missing_admission_stores_keep_uncapped_lent_defaults() {
         let _guard = HerdrEnvGuard::unreachable();
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = crate::commands::canonical(dir.path()).unwrap();
         let quota = selector::QuotaSnapshot::load(Default::default(), &root).unwrap();
         let seat = seat_from_account(&seat_account(&root), &root, &None, &quota, None).unwrap();
         assert_eq!(seat.cap, None);
@@ -19158,7 +19160,7 @@ review_scope = "repo"
         let _cwd = mv_state::worktrees::CwdProbeOverride::none();
         let _herdr = HerdrEnvGuard::unreachable();
         let repo = tempfile::tempdir().unwrap();
-        let project = std::fs::canonicalize(repo.path()).unwrap();
+        let project = crate::commands::canonical(repo.path()).unwrap();
         git(&project, &["init", "-q", "-b", "main"]);
         git(
             &project,
@@ -19217,7 +19219,7 @@ review_scope = "repo"
         let _cwd = mv_state::worktrees::CwdProbeOverride::none();
         let _herdr = HerdrEnvGuard::unreachable();
         let repo = tempfile::tempdir().unwrap();
-        let project = std::fs::canonicalize(repo.path()).unwrap();
+        let project = crate::commands::canonical(repo.path()).unwrap();
         git(&project, &["init", "-q", "-b", "main"]);
         git(
             &project,
@@ -19275,7 +19277,7 @@ review_scope = "repo"
         let _cwd = mv_state::worktrees::CwdProbeOverride::none();
         let _herdr = HerdrEnvGuard::unreachable();
         let repo = tempfile::tempdir().unwrap();
-        let project = std::fs::canonicalize(repo.path()).unwrap();
+        let project = crate::commands::canonical(repo.path()).unwrap();
         git(&project, &["init", "-q", "-b", "main"]);
         git(
             &project,
@@ -19328,7 +19330,7 @@ review_scope = "repo"
     #[test]
     fn into_rebinding_skips_a_routing_log_or_evidence_failed_to_start() {
         let repo = tempfile::tempdir().unwrap();
-        let project = std::fs::canonicalize(repo.path()).unwrap();
+        let project = crate::commands::canonical(repo.path()).unwrap();
         git(&project, &["init", "-q", "-b", "main"]);
         git(
             &project,
@@ -19697,7 +19699,7 @@ review_scope = "repo"
         let home = tempfile::tempdir().unwrap();
         let _home = HomeEnvGuard::set(home.path());
         let repo = tempfile::tempdir().unwrap();
-        let project = std::fs::canonicalize(repo.path()).unwrap();
+        let project = crate::commands::canonical(repo.path()).unwrap();
         git(&project, &["init", "-q", "-b", "main"]);
         git(
             &project,
@@ -19760,7 +19762,7 @@ review_scope = "repo"
         let home = mv_core::test_support::private_tempdir();
         let _home = HomeEnvGuard::set(home.path());
         let repo = mv_core::test_support::private_tempdir();
-        let project = std::fs::canonicalize(repo.path()).unwrap();
+        let project = crate::commands::canonical(repo.path()).unwrap();
         git(&project, &["init", "-q", "-b", "main"]);
         let config_dir = mv_core::test_support::private_tempdir();
         let host = "build_host = 'build-alias'\n";
@@ -20372,7 +20374,7 @@ review_scope = "repo"
     #[test]
     fn review_scope_renders_lane_diff_metadata_and_risk_questions_matching_python() {
         let repo = tempfile::tempdir().unwrap();
-        let project = std::fs::canonicalize(repo.path()).unwrap();
+        let project = crate::commands::canonical(repo.path()).unwrap();
         git(&project, &["init", "-q", "-b", "main"]);
         git(
             &project,
@@ -20458,7 +20460,7 @@ review_scope = "repo"
     #[test]
     fn review_scope_notes_truncation_at_the_configured_max_diff_lines() {
         let repo = tempfile::tempdir().unwrap();
-        let project = std::fs::canonicalize(repo.path()).unwrap();
+        let project = crate::commands::canonical(repo.path()).unwrap();
         git(&project, &["init", "-q", "-b", "main"]);
         git(
             &project,
@@ -20528,7 +20530,7 @@ review_scope = "repo"
         // point — so a lane with two commits, told to diff only the
         // second, must show that commit's file and not the first's.
         let repo = tempfile::tempdir().unwrap();
-        let project = std::fs::canonicalize(repo.path()).unwrap();
+        let project = crate::commands::canonical(repo.path()).unwrap();
         git(&project, &["init", "-q", "-b", "main"]);
         git(
             &project,
@@ -20656,7 +20658,7 @@ review_scope = "repo"
         // one lane in `--reviewing` it is ignored for every lane, which
         // still falls back to each lane's own full `lane_diff`.
         let repo = tempfile::tempdir().unwrap();
-        let project = std::fs::canonicalize(repo.path()).unwrap();
+        let project = crate::commands::canonical(repo.path()).unwrap();
         git(&project, &["init", "-q", "-b", "main"]);
         git(
             &project,
@@ -20726,7 +20728,7 @@ review_scope = "repo"
         // `last_reviewed_commit` already has a mark for gets only its
         // fix-round commits since that mark, not the whole lane again.
         let repo = tempfile::tempdir().unwrap();
-        let project = std::fs::canonicalize(repo.path()).unwrap();
+        let project = crate::commands::canonical(repo.path()).unwrap();
         git(&project, &["init", "-q", "-b", "main"]);
         git(
             &project,
@@ -20812,7 +20814,7 @@ review_scope = "repo"
         // the whole lane_diff against the cut point, even once
         // `last_reviewed_commit` has a mark.
         let repo = tempfile::tempdir().unwrap();
-        let project = std::fs::canonicalize(repo.path()).unwrap();
+        let project = crate::commands::canonical(repo.path()).unwrap();
         git(&project, &["init", "-q", "-b", "main"]);
         git(
             &project,
@@ -20896,7 +20898,7 @@ review_scope = "repo"
     fn a_colliding_writer_task_id_rebinds_to_the_next_free_suffix() {
         let _herdr = HerdrEnvGuard::unreachable();
         let repo = tempfile::tempdir().unwrap();
-        let project = std::fs::canonicalize(repo.path()).unwrap();
+        let project = crate::commands::canonical(repo.path()).unwrap();
         git(&project, &["init", "-q", "-b", "main"]);
         git(
             &project,
@@ -21406,7 +21408,7 @@ review_scope = "repo"
             }
         }
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = crate::commands::canonical(dir.path()).unwrap();
         write_routing_log(&root, idle_predecessor_log());
         mv_state::log::check_history(&root).unwrap();
         let log = root.join(".multiverse/routing.log");
@@ -21587,7 +21589,7 @@ review_scope = "repo"
     #[test]
     fn supersede_collision_predecessor_never_closes_a_dirty_predecessor_lane() {
         let dir = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let root = crate::commands::canonical(dir.path()).unwrap();
         write_routing_log(&root, idle_predecessor_log());
         let lane_root = root
             .join(".multiverse/worktrees")
@@ -21635,7 +21637,7 @@ review_scope = "repo"
             test_support::rerun_with_hangable_git(&name, dir.path());
             return;
         };
-        let root = std::fs::canonicalize(&fake).unwrap().join("project");
+        let root = crate::commands::canonical(&fake).unwrap().join("project");
         std::fs::create_dir(&root).unwrap();
         git(&root, &["init", "-q", "-b", "main"]);
         git(&root, &["commit", "-q", "--allow-empty", "-m", "init"]);
@@ -21703,7 +21705,7 @@ review_scope = "repo"
     #[test]
     fn supersede_collision_predecessor_never_closes_a_lane_holding_unrescued_output() {
         let dir = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let root = crate::commands::canonical(dir.path()).unwrap();
         git(&root, &["init", "-q", "-b", "main"]);
         git(
             &root,
@@ -22101,7 +22103,7 @@ review_scope = "repo"
     fn supersede_collision_predecessor_never_closes_when_the_live_cwd_is_outside_the_predecessors_lane(
     ) {
         let dir = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let root = crate::commands::canonical(dir.path()).unwrap();
         git(&root, &["init", "-q", "-b", "main"]);
         git(
             &root,
@@ -22172,7 +22174,7 @@ review_scope = "repo"
             .unwrap()
             .into_temp_path();
         let repo = tempfile::tempdir().unwrap();
-        let project = std::fs::canonicalize(repo.path()).unwrap();
+        let project = crate::commands::canonical(repo.path()).unwrap();
         git(&project, &["init", "-q", "-b", "main"]);
         git(
             &project,
@@ -23022,7 +23024,7 @@ review_scope = "repo"
             .unwrap()
             .into_temp_path();
         let repo = tempfile::tempdir().unwrap();
-        let project = std::fs::canonicalize(repo.path()).unwrap();
+        let project = crate::commands::canonical(repo.path()).unwrap();
         git(&project, &["init", "-q", "-b", "main"]);
         git(
             &project,
@@ -23274,7 +23276,7 @@ review_scope = "repo"
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("project");
         init_git_project(&project);
-        let project = std::fs::canonicalize(&project).unwrap();
+        let project = crate::commands::canonical(&project).unwrap();
         let config_path = write_revise_fixture_config(dir.path(), &project);
 
         let source_task = "20261204-builder-3bb0f7";
@@ -23370,7 +23372,7 @@ review_scope = "repo"
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("project");
         init_git_project(&project);
-        let project = std::fs::canonicalize(&project).unwrap();
+        let project = crate::commands::canonical(&project).unwrap();
         let config_path = write_revise_fixture_config(dir.path(), &project);
 
         // 1. Missing task altogether.
@@ -23436,7 +23438,7 @@ review_scope = "repo"
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("project");
         init_git_project(&project);
-        let project = std::fs::canonicalize(&project).unwrap();
+        let project = crate::commands::canonical(&project).unwrap();
         let config_path = write_revise_fixture_config(dir.path(), &project);
 
         let source_task = "20261204-builder-836fa5";
@@ -23501,7 +23503,7 @@ review_scope = "repo"
 
         let project = dir.path().join("project");
         init_git_project(&project);
-        let project = std::fs::canonicalize(&project).unwrap();
+        let project = crate::commands::canonical(&project).unwrap();
         let config_path = write_revise_fixture_config(dir.path(), &project);
 
         let source_task = "20261204-builder-3bb0f7";
@@ -23604,7 +23606,7 @@ review_scope = "repo"
 
         let project = dir.path().join("project");
         init_git_project(&project);
-        let project = std::fs::canonicalize(&project).unwrap();
+        let project = crate::commands::canonical(&project).unwrap();
         let config_path = write_revise_fixture_config(dir.path(), &project);
 
         for task in ["First layout check", "Second layout check"] {
@@ -24131,7 +24133,7 @@ review_scope = "repo"
         let script = write_fake_herdr_agents("[]");
         let guard = StateDirEnvGuard::with_herdr(&script);
         let repo = tempfile::tempdir().unwrap();
-        let project = std::fs::canonicalize(repo.path()).unwrap();
+        let project = crate::commands::canonical(repo.path()).unwrap();
         init_git_project(&project);
         let cfg = tempfile::tempdir().unwrap();
         let config_path = write_grant_test_config(cfg.path(), 10, &format!(
@@ -24167,10 +24169,10 @@ review_scope = "repo"
         let guard = StateDirEnvGuard::with_herdr(&script);
         for (capped, unavailable) in [(false, false), (true, false), (false, true), (true, true)] {
             let repo = tempfile::tempdir().unwrap();
-            let project = std::fs::canonicalize(repo.path()).unwrap();
+            let project = crate::commands::canonical(repo.path()).unwrap();
             init_git_project(&project);
             let foreign = tempfile::tempdir().unwrap();
-            let foreign_root = foreign.path().canonicalize().unwrap();
+            let foreign_root = crate::commands::canonical(foreign.path()).unwrap();
             let foreign_root = if unavailable {
                 foreign_root.join("unmounted")
             } else {
@@ -24235,7 +24237,7 @@ review_scope = "repo"
     fn drop_reason_keeps_a_ticket_when_its_card_history_is_unreadable() {
         let _guard = StateDirEnvGuard::new();
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = crate::commands::canonical(dir.path()).unwrap();
         let log = root.join(".multiverse/routing.log");
         std::fs::create_dir_all(&log).unwrap();
         let config_path = root.join("config.toml");
@@ -24278,7 +24280,7 @@ review_scope = "repo"
         let script = write_fake_herdr_agents("[]");
         let guard = StateDirEnvGuard::with_herdr(&script);
         let repo = tempfile::tempdir().unwrap();
-        let project = repo.path().canonicalize().unwrap();
+        let project = crate::commands::canonical(repo.path()).unwrap();
         init_git_project(&project);
         write_routing_log(&project, "");
         let cfg = tempfile::tempdir().unwrap();
@@ -24317,10 +24319,12 @@ review_scope = "repo"
         let script = write_fake_herdr_agents("[]");
         let guard = StateDirEnvGuard::with_herdr(&script);
         let repo = tempfile::tempdir().unwrap();
-        let project = repo.path().canonicalize().unwrap();
+        let project = crate::commands::canonical(repo.path()).unwrap();
         init_git_project(&project);
         let cfg = tempfile::tempdir().unwrap();
-        let foreign = cfg.path().canonicalize().unwrap().join("unmounted");
+        let foreign = crate::commands::canonical(cfg.path())
+            .unwrap()
+            .join("unmounted");
         let config_path = write_grant_test_config(
             cfg.path(),
             10,
@@ -24360,7 +24364,7 @@ review_scope = "repo"
         let script = write_fake_herdr_agents("[]");
         let guard = StateDirEnvGuard::with_herdr(&script);
         let repo = tempfile::tempdir().unwrap();
-        let project = std::fs::canonicalize(repo.path()).unwrap();
+        let project = crate::commands::canonical(repo.path()).unwrap();
         init_git_project(&project);
         let cfg = tempfile::tempdir().unwrap();
         let config_path = write_grant_test_config(cfg.path(), 10, &format!(
@@ -24418,7 +24422,7 @@ review_scope = "repo"
         let guard = StateDirEnvGuard::with_herdr(&script);
         for placement in ["max_lanes = 1", "max_lanes = 2\nseat_caps = { seat-a = 1 }"] {
             let repo = tempfile::tempdir().unwrap();
-            let project = std::fs::canonicalize(repo.path()).unwrap();
+            let project = crate::commands::canonical(repo.path()).unwrap();
             init_git_project(&project);
             let cfg = tempfile::tempdir().unwrap();
             let config_path = write_grant_test_config(cfg.path(), 10, &format!(
@@ -24521,7 +24525,7 @@ review_scope = "repo"
         );
         let guard = StateDirEnvGuard::with_herdr(&script);
         let repo = tempfile::tempdir().unwrap();
-        let project = std::fs::canonicalize(repo.path()).unwrap();
+        let project = crate::commands::canonical(repo.path()).unwrap();
         init_git_project(&project);
         // One running lane fills the fleet, so admission refuses before it
         // could open a pane.
@@ -24591,7 +24595,7 @@ review_scope = "repo"
         let script = counting_fake_herdr(herdr_dir.path(), listing, listing);
         let guard = StateDirEnvGuard::with_herdr(&script);
         let repo = tempfile::tempdir().unwrap();
-        let project = std::fs::canonicalize(repo.path()).unwrap();
+        let project = crate::commands::canonical(repo.path()).unwrap();
         init_git_project(&project);
         let others = tempfile::tempdir().unwrap();
         let mut projects = format!("[projects.demo]\npath = '{}'\n", project.display());
@@ -24633,7 +24637,7 @@ review_scope = "repo"
         let script = write_fake_herdr_agents("[]");
         let guard = StateDirEnvGuard::with_herdr(&script);
         let repos = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(repos.path()).unwrap();
+        let root = crate::commands::canonical(repos.path()).unwrap();
         let mut projects = String::new();
         for name in ["one", "two"] {
             init_git_project(&root.join(name));
@@ -24783,7 +24787,7 @@ esac
             "echo 'pane list unavailable' >&2; exit 1",
         ] {
             let repo = tempfile::tempdir().unwrap();
-            let project = std::fs::canonicalize(repo.path()).unwrap();
+            let project = crate::commands::canonical(repo.path()).unwrap();
             init_git_project(&project);
             let herdr_dir = tempfile::tempdir().unwrap();
             let brief = project
@@ -24859,7 +24863,7 @@ esac
     #[test]
     fn two_prepared_dispatches_for_the_last_seat_admit_exactly_one() {
         let repos = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(repos.path()).unwrap();
+        let root = crate::commands::canonical(repos.path()).unwrap();
         let herdr_dir = tempfile::tempdir().unwrap();
         let script = reserving_fake_herdr(
             herdr_dir.path(),
@@ -24942,7 +24946,7 @@ esac
     fn a_task_id_queued_while_waiting_for_the_lock_is_given_up() {
         let task = "20261226-scout-aaaaaa";
         let repo = tempfile::tempdir().unwrap();
-        let project = std::fs::canonicalize(repo.path()).unwrap();
+        let project = crate::commands::canonical(repo.path()).unwrap();
         init_git_project(&project);
         let herdr_dir = tempfile::tempdir().unwrap();
         let script = reserving_fake_herdr(
@@ -25005,7 +25009,7 @@ esac
 
         fn new(max_concurrent: u32) -> Self {
             let dir = tempfile::tempdir().unwrap();
-            let root = std::fs::canonicalize(dir.path()).unwrap();
+            let root = crate::commands::canonical(dir.path()).unwrap();
             let project = root.join("project");
             init_git_project(&project);
             let hook = project.join(".git/hooks/post-checkout");
@@ -25350,7 +25354,7 @@ esac
             "{lines:?}"
         );
         parked.assert_nothing_left();
-        let state = std::fs::canonicalize(parked.guard._dir.path()).unwrap();
+        let state = crate::commands::canonical(parked.guard._dir.path()).unwrap();
         let guard = runner::lane_guard_task_dir(&state, &parked.project, task).unwrap();
         let records = state
             .join("lane-trust")
@@ -25431,7 +25435,7 @@ printf '%s' '{"result":{"agents":[]}}'"#,
         );
         let _guard = StateDirEnvGuard::with_herdr(&script);
         let repo = tempfile::tempdir().unwrap();
-        let project = std::fs::canonicalize(repo.path()).unwrap();
+        let project = crate::commands::canonical(repo.path()).unwrap();
         init_git_project(&project);
         let lane = |when: &str, id: &str| {
             format!(
@@ -25488,7 +25492,7 @@ printf '%s' '{"result":{"agents":[]}}'"#,
             ("", "[seats.seat-a]\nmax_lanes = 1\n"),
         ] {
             let repo = tempfile::tempdir().unwrap();
-            let project = std::fs::canonicalize(repo.path()).unwrap();
+            let project = crate::commands::canonical(repo.path()).unwrap();
             init_git_project(&project);
             let cfg = tempfile::tempdir().unwrap();
             let config_path = write_grant_test_config(cfg.path(), 10, &format!(
@@ -25561,7 +25565,7 @@ printf '%s' '{"result":{"agents":[]}}'"#,
         let projects: Vec<PathBuf> = repos
             .iter()
             .map(|repo| {
-                let project = std::fs::canonicalize(repo.path()).unwrap();
+                let project = crate::commands::canonical(repo.path()).unwrap();
                 init_git_project(&project);
                 project
             })
@@ -25637,8 +25641,8 @@ printf '%s' '{"result":{"agents":[]}}'"#,
 
         let repo_a = tempfile::tempdir().unwrap();
         let repo_b = tempfile::tempdir().unwrap();
-        let project_a = std::fs::canonicalize(repo_a.path()).unwrap();
-        let project_b = std::fs::canonicalize(repo_b.path()).unwrap();
+        let project_a = crate::commands::canonical(repo_a.path()).unwrap();
+        let project_b = crate::commands::canonical(repo_b.path()).unwrap();
         init_git_project(&project_a);
         init_git_project(&project_b);
 
@@ -25704,8 +25708,8 @@ printf '%s' '{"result":{"agents":[]}}'"#,
 
         let repo_a = tempfile::tempdir().unwrap();
         let repo_b = tempfile::tempdir().unwrap();
-        let project_a = std::fs::canonicalize(repo_a.path()).unwrap();
-        let project_b = std::fs::canonicalize(repo_b.path()).unwrap();
+        let project_a = crate::commands::canonical(repo_a.path()).unwrap();
+        let project_b = crate::commands::canonical(repo_b.path()).unwrap();
         init_git_project(&project_a);
         init_git_project(&project_b);
         // One live worker in project-b fills max_concurrent = 1.
@@ -25773,9 +25777,9 @@ printf '%s' '{"result":{"agents":[]}}'"#,
         let repo_a = tempfile::tempdir().unwrap();
         let repo_b = tempfile::tempdir().unwrap();
         let repo_c = tempfile::tempdir().unwrap();
-        let project_a = std::fs::canonicalize(repo_a.path()).unwrap();
-        let project_b = std::fs::canonicalize(repo_b.path()).unwrap();
-        let project_c = std::fs::canonicalize(repo_c.path()).unwrap();
+        let project_a = crate::commands::canonical(repo_a.path()).unwrap();
+        let project_b = crate::commands::canonical(repo_b.path()).unwrap();
+        let project_c = crate::commands::canonical(repo_c.path()).unwrap();
         init_git_project(&project_a);
         init_git_project(&project_b);
         init_git_project(&project_c);
@@ -25854,7 +25858,7 @@ printf '%s' '{"result":{"agents":[]}}'"#,
         let state_dir = guard._dir.path();
 
         let repo_a = tempfile::tempdir().unwrap();
-        let project_a = std::fs::canonicalize(repo_a.path()).unwrap();
+        let project_a = crate::commands::canonical(repo_a.path()).unwrap();
         init_git_project(&project_a);
 
         let cfg_dir = tempfile::tempdir().unwrap();
@@ -25923,7 +25927,7 @@ printf '%s' '{"result":{"agents":[]}}'"#,
         let state_dir = guard._dir.path();
 
         let repo_a = tempfile::tempdir().unwrap();
-        let project_a = std::fs::canonicalize(repo_a.path()).unwrap();
+        let project_a = crate::commands::canonical(repo_a.path()).unwrap();
         init_git_project(&project_a);
         write_routing_log(
             &project_a,
@@ -26078,7 +26082,7 @@ printf '%s' '{"result":{"agents":[]}}'"#,
         let state_dir = guard._dir.path();
 
         let repo_a = tempfile::tempdir().unwrap();
-        let project_a = std::fs::canonicalize(repo_a.path()).unwrap();
+        let project_a = crate::commands::canonical(repo_a.path()).unwrap();
         init_git_project(&project_a);
 
         let projects = format!(
@@ -26183,7 +26187,7 @@ printf '%s' '{"result":{"agents":[]}}'"#,
         );
 
         let repo_a = tempfile::tempdir().unwrap();
-        let project_a = std::fs::canonicalize(repo_a.path()).unwrap();
+        let project_a = crate::commands::canonical(repo_a.path()).unwrap();
         init_git_project(&project_a);
 
         let projects = format!(
@@ -27016,7 +27020,7 @@ printf '%s' '{"result":{"agents":[]}}'"#,
             ),
         ] {
             let repo = mv_core::test_support::private_tempdir();
-            let project = std::fs::canonicalize(repo.path()).unwrap();
+            let project = crate::commands::canonical(repo.path()).unwrap();
             init_git_project(&project);
             let cfg = mv_core::test_support::private_tempdir();
             let config_path = write_grant_test_config(
@@ -27101,7 +27105,7 @@ printf '%s' '{"result":{"agents":[]}}'"#,
     #[test]
     fn a_malformed_placement_listing_is_reported_not_a_new_workspace() {
         let project = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(project.path()).unwrap();
+        let root = crate::commands::canonical(project.path()).unwrap();
         let cwd = root.display().to_string();
         let empty_agents = r#"{"result":{"agents":[]}}"#;
         let empty_panes = r#"{"result":{"panes":[]}}"#;
@@ -27180,7 +27184,7 @@ printf '%s' '{"result":{"agents":[]}}'"#,
     #[test]
     fn well_formed_placement_listings_still_place() {
         let project = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(project.path()).unwrap();
+        let root = crate::commands::canonical(project.path()).unwrap();
         let cwd = root.display().to_string();
         {
             let (_dir, _guard) =
@@ -27210,7 +27214,7 @@ printf '%s' '{"result":{"agents":[]}}'"#,
     #[test]
     fn placement_reuses_the_admission_listing() {
         let project = mv_core::test_support::private_tempdir();
-        let root = std::fs::canonicalize(project.path()).unwrap();
+        let root = crate::commands::canonical(project.path()).unwrap();
         let herdr_dir = mv_core::test_support::private_tempdir();
         let script = counting_fake_herdr(
             herdr_dir.path(),

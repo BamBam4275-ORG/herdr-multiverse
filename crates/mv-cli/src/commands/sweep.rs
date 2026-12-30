@@ -297,7 +297,7 @@ fn closed_lane_processes(
         let root = project
             .join(".multiverse/worktrees")
             .join(lane_task_id(task));
-        let Ok(root) = root.canonicalize() else {
+        let Ok(root) = crate::commands::canonical(root) else {
             continue;
         };
         let pane_still_live = live.is_some_and(|live| task.own_agent(live).is_some());
@@ -309,7 +309,7 @@ fn closed_lane_processes(
     }
     let mut lingering = Vec::new();
     for process in processes {
-        let Ok(cwd) = process.cwd.canonicalize() else {
+        let Ok(cwd) = crate::commands::canonical(&process.cwd) else {
             continue;
         };
         let mut cursor = Some(cwd.as_path());
@@ -4452,7 +4452,7 @@ mod tests {
         let _guard = StateDirEnvGuard::new();
         for directory in [false, true] {
             let dir = tempfile::tempdir().unwrap();
-            let root = dir.path().canonicalize().unwrap();
+            let root = crate::commands::canonical(dir.path()).unwrap();
             let config_path =
                 write_sandbox_config_with_interactive_seat(&root.join("config"), &root);
             let config = load_sandbox(&config_path);
@@ -4529,7 +4529,7 @@ mod tests {
     fn sweep_admission_store_tick(shape: &str) {
         let _guard = StateDirEnvGuard::new();
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = crate::commands::canonical(dir.path()).unwrap();
         let active = root.join("active");
         let parked = root.join("parked");
         std::fs::create_dir_all(&active).unwrap();
@@ -6418,7 +6418,7 @@ mod tests {
     impl ParkedRig {
         fn new() -> Self {
             let dir = mv_core::test_support::private_tempdir();
-            let root = dir.path().canonicalize().unwrap();
+            let root = crate::commands::canonical(dir.path()).unwrap();
             let project_root = root.join("sandbox");
             std::fs::create_dir_all(&project_root).unwrap();
             let hub = root.join("hub");
@@ -7441,7 +7441,7 @@ mod tests {
         for state in ["up", "quota-pending", "quota-wrapped"] {
             for dry_run in [false, true] {
                 let dir = tempfile::tempdir().unwrap();
-                let root = dir.path().canonicalize().unwrap();
+                let root = crate::commands::canonical(dir.path()).unwrap();
                 let config_path =
                     write_sandbox_config_with_interactive_seat(&root.join("config"), &root);
                 let config = load_sandbox(&config_path);
@@ -7518,7 +7518,7 @@ mod tests {
             for dry_run in [false, true] {
                 let _state = StateDirEnvOverride::new();
                 let dir = tempfile::tempdir().unwrap();
-                let root = dir.path().canonicalize().unwrap();
+                let root = crate::commands::canonical(dir.path()).unwrap();
                 let active = root.join("active");
                 let parked = root.join("parked");
                 std::fs::create_dir_all(&active).unwrap();
@@ -7747,7 +7747,7 @@ mod tests {
     #[test]
     fn quota_park_rejects_unparsable_records_without_changing_bytes() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = crate::commands::canonical(dir.path()).unwrap();
         let path = root.join(super::super::lifecycle::QUOTA_PARK_FILE);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         for text in [
@@ -7769,7 +7769,7 @@ mod tests {
     #[test]
     fn quota_park_rewrite_preserves_unknown_keys_and_known_format() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = crate::commands::canonical(dir.path()).unwrap();
         let known = "pool=held\nseat=alpha\nresets_at=2026-12-10T00:00:00Z\nparked_at=2026-12-03T11:00:00Z\nresumed_on=beta\nresumed_at=2026-12-03T12:00:00Z\nfallback_low_notified=1\n";
         super::super::lifecycle::write_quota_park(&root, known).unwrap();
         let park = QuotaPark::read(&root).unwrap().unwrap();
@@ -7792,7 +7792,7 @@ mod tests {
     fn quota_pass_synthesizes_legacy_park_only_when_record_is_missing() {
         let _guard = StateDirEnvGuard::new();
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = crate::commands::canonical(dir.path()).unwrap();
         let config_path = write_sandbox_config_with_interactive_seat(&root.join("config"), &root);
         let config = load_sandbox(&config_path);
         let project = &config.projects["sandbox"];
@@ -7852,7 +7852,7 @@ mod tests {
     #[test]
     fn quota_park_read_distinguishes_missing_and_readable_records() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = crate::commands::canonical(dir.path()).unwrap();
         assert_eq!(QuotaPark::read(&root).unwrap(), None);
         let park = QuotaPark {
             pool: "pool".to_string(),

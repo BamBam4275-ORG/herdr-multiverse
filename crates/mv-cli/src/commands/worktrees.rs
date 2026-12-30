@@ -1334,7 +1334,7 @@ fn merge(worktrees: &Worktrees, args: &ArgMatches, task: &str) -> Result<(), Fai
 /// tests that only declare `[secrets_scan]`, a hub path that has not been
 /// registered).
 fn merge_mode_for(config: &Config, project: &Path) -> ProjectMerge {
-    let canonical = std::fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
+    let canonical = crate::commands::canonical(project).unwrap_or_else(|_| project.to_path_buf());
     match super::project_for_path(config, &canonical) {
         Some((name, _)) => config.placement(name).merge,
         None => ProjectMerge::NoFf,
