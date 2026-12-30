@@ -4633,7 +4633,7 @@ mod tests {
     fn seats_snapshot_counts_only_recognized_workers() {
         let dir = tempfile::tempdir().unwrap();
         let root = crate::commands::canonical(dir.path()).unwrap();
-        let config = mv_config::load::load_config_str(
+        let config = crate::commands::load_config_str(
             &format!(
                 "[accounts.seat]\nkind = \"codex\"\nshort = \"cx\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = {0:?}\npool = \"codex:test\"\n[projects.sandbox]\npath = {0:?}\n[projects.sandbox.chains]\nscout = [\"seat\"]\n",
                 root.to_str().unwrap(),
@@ -5682,7 +5682,7 @@ mod tests {
             root.path().to_str().unwrap(),
             nested.to_str().unwrap()
         );
-        let config = mv_config::load::load_config_str(&text, Path::new("config.toml")).unwrap();
+        let config = crate::commands::load_config_str(&text, Path::new("config.toml")).unwrap();
         assert_eq!(cwd_project_at(&config, &child).unwrap().name, "inner");
         assert_eq!(cwd_project_at(&config, root.path()).unwrap().name, "outer");
         let neighbor = TempDir(root.path().with_extension("neighbor"));
@@ -5704,7 +5704,7 @@ mod tests {
     #[test]
     fn row33_active_filters_named_and_all_scopes_by_workspace_labels() {
         let dir = tempfile::tempdir().unwrap();
-        let config = mv_config::load::load_config_str(
+        let config = crate::commands::load_config_str(
             "[projects.one]\npath = '/tmp/one'\n[projects.two]\npath = '/tmp/two'\n",
             Path::new("config.toml"),
         )
@@ -5746,7 +5746,7 @@ mod tests {
         std::fs::write(dir.join("status"), "done").unwrap();
         std::fs::write(dir.join("result.md"), "Useful result\n").unwrap();
         std::fs::write(root.join(".multiverse/routing.log"), format!("2000-01-01T00:00:00Z\tevent=dispatch\ttask={done}\trole=scout\taccount=seat\tagent=scout\n2000-01-01T00:01:00Z\tevent=started\ttask={done}\tpane=w1:p1\n2000-01-01T00:00:00Z\tevent=dispatch\ttask={awaiting}\trole=scout\taccount=seat\n")).unwrap();
-        let config = mv_config::load::load_config_str(
+        let config = crate::commands::load_config_str(
             &format!("[projects.demo]\npath = {:?}\n", root.to_str().unwrap()),
             Path::new("config.toml"),
         )
@@ -5800,7 +5800,7 @@ esac"#,
         std::fs::write(dir.join("status"), "done").unwrap();
         std::fs::write(dir.join("result.md"), "Useful result\n").unwrap();
         std::fs::write(root.join(".multiverse/routing.log"), format!("2000-01-01T00:00:00Z\tevent=dispatch\ttask={done}\trole=scout\taccount=seat\n2000-01-01T00:01:00Z\tevent=started\ttask={done}\tpane=w1:p1\n2000-01-01T00:00:00Z\tevent=dispatch\ttask={awaiting}\trole=scout\taccount=seat\n")).unwrap();
-        let config = mv_config::load::load_config_str(
+        let config = crate::commands::load_config_str(
             &format!("[projects.demo]\npath = {:?}\n", root.to_str().unwrap()),
             Path::new("config.toml"),
         )
@@ -5889,7 +5889,7 @@ esac"#,
     #[test]
     fn row37_one_shot_board_stamps_both_orchestrator_pass_legs() {
         let root = temp_project("board-pass");
-        let config = mv_config::load::load_config_str(
+        let config = crate::commands::load_config_str(
             &format!("[projects.demo]\npath = {:?}\n", root.to_str().unwrap()),
             Path::new("config.toml"),
         )
@@ -5930,7 +5930,7 @@ esac"#,
 
     #[cfg(unix)]
     fn reconciling_source(root: &Path) -> LiveSource {
-        let config = mv_config::load::load_config_str(
+        let config = crate::commands::load_config_str(
             &format!("[projects.demo]\npath = {:?}\n", root.to_str().unwrap()),
             Path::new("config.toml"),
         )
@@ -6147,7 +6147,7 @@ esac"#,
         let history = format!("{stamp}\tevent=dispatch\ttask={task}\trole=scout\taccount=seat\tagent=mv-scout-cx\n{stamp}\tevent=started\ttask={task}\tpane=w1:p1\n");
         let log = root.join(".multiverse/routing.log");
         std::fs::write(&log, &history).unwrap();
-        let config = mv_config::load::load_config_str(&format!("[accounts.seat]\nkind = 'codex'\nconfig_dir_var = 'CODEX_HOME'\nconfig_dir = {:?}\nshort = 'cx'\n[projects.demo]\npath = {:?}\n", root.join("vendor").to_str().unwrap(), root.to_str().unwrap()), Path::new("config.toml")).unwrap();
+        let config = crate::commands::load_config_str(&format!("[accounts.seat]\nkind = 'codex'\nconfig_dir_var = 'CODEX_HOME'\nconfig_dir = {:?}\nshort = 'cx'\n[projects.demo]\npath = {:?}\n", root.join("vendor").to_str().unwrap(), root.to_str().unwrap()), Path::new("config.toml")).unwrap();
         let source = live_source(config, &root.join("state"));
         std::fs::write(
             root.join("pane-text"),
@@ -6216,7 +6216,7 @@ esac"#,
         // through `snapshot_with` and checks the `LastCycleEntry` it
         // feeds to `mv_board::status_cards`.
         let root = temp_project("board-parked");
-        let config = mv_config::load::load_config_str(
+        let config = crate::commands::load_config_str(
             &format!(
                 "[accounts.seat]\nkind = 'codex'\nconfig_dir_var = 'CODEX_HOME'\nconfig_dir = {:?}\nshort = 'cx'\ninteractive = true\n[projects.demo]\npath = {:?}\n",
                 root.join("vendor").to_str().unwrap(),
@@ -6277,7 +6277,7 @@ esac"#,
         let picker = "How should I finish?\n❯ 1. Commit it\n  2. Leave it open\nEnter to select · Esc to cancel\n";
         let approval = "How would you like to proceed?\n❯ 1. Commit it\n  2. Leave it open\nEnter to select · Esc to cancel\n";
         for (kind, config_dir_var) in [("claude", "CLAUDE_CONFIG_DIR"), ("codex", "CODEX_HOME")] {
-            let config = mv_config::load::load_config_str(
+            let config = crate::commands::load_config_str(
                 &format!(
                     "[accounts.seat]\nkind = {kind:?}\ncommand = {kind:?}\nconfig_dir_var = {config_dir_var:?}\nconfig_dir = {:?}\nshort = 'ts'\ninteractive = true\n[projects.demo]\npath = {:?}\n",
                     root.join("vendor").to_str().unwrap(),
@@ -6366,7 +6366,7 @@ esac"#,
     #[cfg(target_os = "linux")]
     fn agent_list_survives_a_transient_executable_file_busy_on_the_herdr_binary() {
         let root = temp_project("board-etxtbsy");
-        let config = mv_config::load::load_config_str(
+        let config = crate::commands::load_config_str(
             &format!(
                 "[accounts.seat]\nkind = 'codex'\nconfig_dir_var = 'CODEX_HOME'\nconfig_dir = {:?}\nshort = 'cx'\ninteractive = true\n[projects.demo]\npath = {:?}\n",
                 root.join("vendor").to_str().unwrap(),
@@ -6421,7 +6421,7 @@ esac"#,
         let stamp = mv_core::time::now_stamp();
         let history = format!("{stamp}\tevent=dispatch\ttask={task}\trole=scout\taccount=seat\tagent=mv-scout-cx\n{stamp}\tevent=started\ttask={task}\tpane=w1:p1\n");
         std::fs::write(root.join(".multiverse/routing.log"), &history).unwrap();
-        let config = mv_config::load::load_config_str(&format!("[accounts.seat]\nkind = 'codex'\nconfig_dir_var = 'CODEX_HOME'\nconfig_dir = {:?}\nshort = 'cx'\n[projects.demo]\npath = {:?}\n", root.join("vendor").to_str().unwrap(), root.to_str().unwrap()), Path::new("config.toml")).unwrap();
+        let config = crate::commands::load_config_str(&format!("[accounts.seat]\nkind = 'codex'\nconfig_dir_var = 'CODEX_HOME'\nconfig_dir = {:?}\nshort = 'cx'\n[projects.demo]\npath = {:?}\n", root.join("vendor").to_str().unwrap(), root.to_str().unwrap()), Path::new("config.toml")).unwrap();
         let source = live_source(config, &root.join("state"));
         std::fs::write(
             root.join("pane-text"),
@@ -6497,7 +6497,7 @@ esac"#,
         // Same picker wording as sweep-tick-refuses-done-picker.json.
         let picker = "How should I finish?\n❯ 1. Commit it\n  2. Leave it open\nEnter to select · Esc to cancel\n";
         for (kind, config_dir_var) in [("claude", "CLAUDE_CONFIG_DIR"), ("codex", "CODEX_HOME")] {
-            let config = mv_config::load::load_config_str(
+            let config = crate::commands::load_config_str(
                 &format!(
                     "[accounts.seat]\nkind = {kind:?}\nconfig_dir_var = {config_dir_var:?}\nconfig_dir = {:?}\nshort = 'ts'\n[projects.demo]\npath = {:?}\n",
                     root.join("vendor").to_str().unwrap(),
@@ -6571,7 +6571,7 @@ esac"#,
             format!("{stamp}\tevent=dispatch\ttask={task}\trole=scout\taccount=seat\tagent=mv-scout-cx\n{stamp}\tevent=started\ttask={task}\tpane=w1:p1\n{stamp}\tevent=result\ttask={task}\tstatus=blocked\n{stamp}\tevent=acknowledged\ttask={task}\tacknowledges=3\n"),
         )
         .unwrap();
-        let config = mv_config::load::load_config_str(&format!("[accounts.seat]\nkind = 'codex'\nconfig_dir_var = 'CODEX_HOME'\nconfig_dir = {:?}\nshort = 'cx'\n[projects.demo]\npath = {:?}\n", root.join("vendor").to_str().unwrap(), root.to_str().unwrap()), Path::new("config.toml")).unwrap();
+        let config = crate::commands::load_config_str(&format!("[accounts.seat]\nkind = 'codex'\nconfig_dir_var = 'CODEX_HOME'\nconfig_dir = {:?}\nshort = 'cx'\n[projects.demo]\npath = {:?}\n", root.join("vendor").to_str().unwrap(), root.to_str().unwrap()), Path::new("config.toml")).unwrap();
         let source = live_source(config, &root.join("state"));
         let fake = fake_board_herdr(
             &root,
@@ -6653,7 +6653,7 @@ esac"#,
                 "• Ready.\n\n› half a line\n\n  sample-model · 90% left\n".to_string(),
             ),
         ] {
-            let config = mv_config::load::load_config_str(&format!("[accounts.seat]\nkind = {kind:?}\nconfig_dir_var = {config_dir_var:?}\nconfig_dir = {:?}\nshort = 'ts'\n[projects.demo]\npath = {:?}\n", root.join("vendor").to_str().unwrap(), root.to_str().unwrap()), Path::new("config.toml")).unwrap();
+            let config = crate::commands::load_config_str(&format!("[accounts.seat]\nkind = {kind:?}\nconfig_dir_var = {config_dir_var:?}\nconfig_dir = {:?}\nshort = 'ts'\n[projects.demo]\npath = {:?}\n", root.join("vendor").to_str().unwrap(), root.to_str().unwrap()), Path::new("config.toml")).unwrap();
             let source = live_source(config, &root.join("state"));
             std::fs::write(root.join("pane-text"), &screen).unwrap();
             assert_eq!(
@@ -6707,7 +6707,7 @@ esac"#,
         let _home = ScopedEnvVar::set("HOME", &home);
         let _config = ScopedEnvVar::set("HERDR_PLUGIN_CONFIG_DIR", &config_dir);
         let _state = ScopedEnvVar::set("HERDR_PLUGIN_STATE_DIR", &state_dir);
-        let config = mv_config::load::load_config_str(
+        let config = crate::commands::load_config_str(
             &format!(
                 "[accounts.seat]\nkind = 'claude'\nconfig_dir_var = 'CLAUDE_CONFIG_DIR'\nconfig_dir = {:?}\nshort = 'ts'\n[projects.demo]\npath = {:?}\n",
                 root.join("vendor").to_str().unwrap(),
@@ -6769,7 +6769,7 @@ esac"#,
         let stamp = mv_core::time::now_stamp();
         let history = format!("{stamp}\tevent=dispatch\ttask={task}\trole=scout\taccount=seat\tagent=mv-scout-cx\n{stamp}\tevent=started\ttask={task}\tpane=w1:p1\n");
         std::fs::write(root.join(".multiverse/routing.log"), &history).unwrap();
-        let config = mv_config::load::load_config_str(&format!("[accounts.seat]\nkind = 'codex'\nconfig_dir_var = 'CODEX_HOME'\nconfig_dir = {:?}\nshort = 'cx'\n[projects.demo]\npath = {:?}\n", root.join("vendor").to_str().unwrap(), root.to_str().unwrap()), Path::new("config.toml")).unwrap();
+        let config = crate::commands::load_config_str(&format!("[accounts.seat]\nkind = 'codex'\nconfig_dir_var = 'CODEX_HOME'\nconfig_dir = {:?}\nshort = 'cx'\n[projects.demo]\npath = {:?}\n", root.join("vendor").to_str().unwrap(), root.to_str().unwrap()), Path::new("config.toml")).unwrap();
         let source = live_source(config, &root.join("state"));
         let fake = fake_board_herdr(
             &root,
@@ -6827,7 +6827,7 @@ esac"#,
         let stamp = mv_core::time::now_stamp();
         let history = format!("{stamp}\tevent=dispatch\ttask={task}\trole=scout\taccount=seat\tagent=mv-scout-cl\n{stamp}\tevent=started\ttask={task}\tpane=w1:p1\n");
         std::fs::write(root.join(".multiverse/routing.log"), &history).unwrap();
-        let config = mv_config::load::load_config_str(&format!("[accounts.seat]\nkind = 'claude'\nconfig_dir_var = 'CLAUDE_CONFIG_DIR'\nconfig_dir = {:?}\nshort = 'cl'\n[projects.demo]\npath = {:?}\n", root.join("vendor").to_str().unwrap(), root.to_str().unwrap()), Path::new("config.toml")).unwrap();
+        let config = crate::commands::load_config_str(&format!("[accounts.seat]\nkind = 'claude'\nconfig_dir_var = 'CLAUDE_CONFIG_DIR'\nconfig_dir = {:?}\nshort = 'cl'\n[projects.demo]\npath = {:?}\n", root.join("vendor").to_str().unwrap(), root.to_str().unwrap()), Path::new("config.toml")).unwrap();
         let source = live_source(config, &root.join("state"));
         let fixture = include_str!(
             "../../../../tests/fixtures/stall-cause/claude-shell-still-running-idle.txt"
@@ -6891,7 +6891,7 @@ esac"#,
         let stamp = mv_core::time::now_stamp();
         let history = format!("{stamp}\tevent=dispatch\ttask={task}\trole=scout\taccount=seat\tagent=mv-scout-ag\n{stamp}\tevent=started\ttask={task}\tpane=w1:p1\n");
         std::fs::write(root.join(".multiverse/routing.log"), &history).unwrap();
-        let config = mv_config::load::load_config_str(&format!("[accounts.seat]\nkind = 'antigravity'\nconfig_dir_var = 'ANTIGRAVITY_HOME'\nconfig_dir = {:?}\nshort = 'ag'\n[projects.demo]\npath = {:?}\n", root.join("vendor").to_str().unwrap(), root.to_str().unwrap()), Path::new("config.toml")).unwrap();
+        let config = crate::commands::load_config_str(&format!("[accounts.seat]\nkind = 'antigravity'\nconfig_dir_var = 'ANTIGRAVITY_HOME'\nconfig_dir = {:?}\nshort = 'ag'\n[projects.demo]\npath = {:?}\n", root.join("vendor").to_str().unwrap(), root.to_str().unwrap()), Path::new("config.toml")).unwrap();
         let source = live_source(config, &root.join("state"));
         let running =
             include_str!("../../../../tests/fixtures/stall-cause/agy-background-task-running.txt");
@@ -6959,7 +6959,7 @@ esac"#,
         let stamp = mv_core::time::now_stamp();
         let history = format!("{stamp}\tevent=dispatch\ttask={task}\trole=scout\taccount=seat\tagent=mv-scout-cx\n{stamp}\tevent=pane\ttask={task}\tpane=w1:p1\n");
         std::fs::write(root.join(".multiverse/routing.log"), &history).unwrap();
-        let config = mv_config::load::load_config_str(&format!("[accounts.seat]\nkind = 'codex'\nconfig_dir_var = 'CODEX_HOME'\nconfig_dir = {:?}\nshort = 'cx'\n[projects.demo]\npath = {:?}\n", root.join("vendor").to_str().unwrap(), root.to_str().unwrap()), Path::new("config.toml")).unwrap();
+        let config = crate::commands::load_config_str(&format!("[accounts.seat]\nkind = 'codex'\nconfig_dir_var = 'CODEX_HOME'\nconfig_dir = {:?}\nshort = 'cx'\n[projects.demo]\npath = {:?}\n", root.join("vendor").to_str().unwrap(), root.to_str().unwrap()), Path::new("config.toml")).unwrap();
         let source = live_source(config, &root.join("state"));
         std::fs::write(
             root.join("pane-text"),
@@ -7007,7 +7007,7 @@ esac"#,
         let history = format!("2000-01-01T00:00:00Z\tevent=dispatch\ttask={task}\trole=scout\taccount=seat\tagent=mv-scout-cx\n2000-01-01T00:00:01Z\tevent=started\ttask={task}\tpane=w1:p1\n");
         let log = root.join(".multiverse/routing.log");
         std::fs::write(&log, &history).unwrap();
-        let config = mv_config::load::load_config_str(&format!("[accounts.seat]\nkind = 'codex'\nconfig_dir_var = 'CODEX_HOME'\nconfig_dir = {:?}\nshort = 'cx'\n[projects.demo]\npath = {:?}\n", root.join("vendor").to_str().unwrap(), root.to_str().unwrap()), Path::new("config.toml")).unwrap();
+        let config = crate::commands::load_config_str(&format!("[accounts.seat]\nkind = 'codex'\nconfig_dir_var = 'CODEX_HOME'\nconfig_dir = {:?}\nshort = 'cx'\n[projects.demo]\npath = {:?}\n", root.join("vendor").to_str().unwrap(), root.to_str().unwrap()), Path::new("config.toml")).unwrap();
         let source = live_source(config, &root.join("state"));
         let now = now_utc();
         assert!(mv_state::nudge_memory::claim_finish_nudge(
@@ -7461,7 +7461,7 @@ short = "cl"
 {toml_extra}
 "#
         );
-        mv_config::load::load_config_str(&content, Path::new("config.toml")).expect("valid fixture")
+        crate::commands::load_config_str(&content, Path::new("config.toml")).expect("valid fixture")
     }
 
     fn live_source(config: Config, state_dir: &Path) -> LiveSource {
@@ -7523,7 +7523,7 @@ short = "cl"
         std::fs::create_dir_all(root.join(".multiverse")).unwrap();
         let state_dir = root.join("state");
         std::fs::create_dir_all(&state_dir).unwrap();
-        let config = mv_config::load::load_config_str(
+        let config = crate::commands::load_config_str(
             &format!("[projects.local]\npath = {:?}\n", root.to_str().unwrap()),
             Path::new("config.toml"),
         )
@@ -7591,7 +7591,7 @@ short = "cl"
         let task_id = "20261209-builder-aaaaaa";
         let file = format!("000000000003-{task_id}.json");
         std::fs::write(tickets.join(&file), "{").unwrap();
-        let config = mv_config::load::load_config_str(
+        let config = crate::commands::load_config_str(
             &format!("[projects.local]\npath = {:?}\n", root.to_str().unwrap()),
             Path::new("config.toml"),
         )
@@ -7748,7 +7748,7 @@ short = "cl"
     fn account_snapshot_reads_cap_by_the_accounts_own_name_not_its_short() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = one_account_config("");
-        let projects = mv_config::load::load_config_str(
+        let projects = crate::commands::load_config_str(
             &format!("[projects.sandbox]\npath = '{}'\n", dir.path().display()),
             Path::new("config.toml"),
         )
@@ -7902,7 +7902,7 @@ config_dir = "<<PLACEHOLDER: path>>"
 pool = "antigravity"
 vendor = "antigravity"
 "#;
-        let config = mv_config::load::load_config_str(content, Path::new("config.toml"))
+        let config = crate::commands::load_config_str(content, Path::new("config.toml"))
             .expect("valid fixture");
         let missing = live_source(config.clone(), dir.path());
         let account = missing.config.accounts.get("agy").unwrap().clone();
@@ -7950,7 +7950,7 @@ config_dir = "<<PLACEHOLDER: path>>"
 pool = "grok"
 vendor = "grok"
 "#;
-        let config = mv_config::load::load_config_str(content, Path::new("config.toml"))
+        let config = crate::commands::load_config_str(content, Path::new("config.toml"))
             .expect("valid fixture");
         let missing = live_source(config.clone(), dir.path());
         let account = missing.config.accounts.get("grok-seat").unwrap().clone();
@@ -8006,7 +8006,7 @@ config_dir = "<<PLACEHOLDER: path>>"
 pool = "claude"
 vendor = "claude"
 "#;
-        let mut config = mv_config::load::load_config_str(content, Path::new("config.toml"))
+        let mut config = crate::commands::load_config_str(content, Path::new("config.toml"))
             .expect("valid fixture");
         config.accounts.get_mut("claude-seat").unwrap().usage_file = Some(
             crate::commands::accounts::claude_seat_usage_path(dir.path(), None)
@@ -8122,7 +8122,7 @@ config_dir = {:?}
             path,
             dir.path().join("independent-config"),
         );
-        let config = mv_config::load::load_config_str(&content, Path::new("config.toml")).unwrap();
+        let config = crate::commands::load_config_str(&content, Path::new("config.toml")).unwrap();
         let now = now_utc();
         let reset = now + time::Duration::hours(48);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -8357,7 +8357,7 @@ path = "/tmp/alpha"
 [projects.alpha.chains]
 scout = ["seat"]
 "#;
-        let config = mv_config::load::load_config_str(content, Path::new("config.toml"))
+        let config = crate::commands::load_config_str(content, Path::new("config.toml"))
             .expect("valid fixture");
         let dir = tempfile::tempdir().unwrap();
         let source = live_source(config, dir.path());
@@ -9283,7 +9283,7 @@ path = "{}"
         .unwrap();
 
         let claude_a_slash = format!("{}/", claude_a.display());
-        let config = mv_config::load::load_config_str(
+        let config = crate::commands::load_config_str(
             &format!(
                 "[projects.demo]\npath = {:?}\n\n\
                  [accounts.claude-a]\nkind = \"claude\"\nvendor = \"claude\"\nshort = \"ca\"\npool = \"claude:a\"\n\
@@ -9545,7 +9545,7 @@ path = "{}"
         )
         .unwrap();
         task_dir(&alpha, alpha_task);
-        let config = mv_config::load::load_config_str(
+        let config = crate::commands::load_config_str(
             &format!(
                 "[projects.alpha]\npath = {:?}\n[projects.beta]\npath = {:?}\n[projects.gamma]\npath = {:?}\n",
                 alpha.to_str().unwrap(),
@@ -9903,7 +9903,7 @@ path = "{}"
             format!(r#"{{"result":{{"agents":[{}]}}}}"#, agents.join(",")),
         )
         .unwrap();
-        let config = mv_config::load::load_config_str(&config, Path::new("config.toml")).unwrap();
+        let config = crate::commands::load_config_str(&config, Path::new("config.toml")).unwrap();
         let mut source = live_source(config, &root.join("state"));
         source.read_only = true;
         let fake = fake_board_herdr(
@@ -9982,7 +9982,7 @@ esac"#,
         if let Some(bytes) = bytes {
             std::fs::write(&store, bytes).unwrap();
         }
-        let config = mv_config::load::load_config_str(
+        let config = crate::commands::load_config_str(
             &format!(
                 "[projects.demo]\npath = {:?}\n\n\
                  [accounts.codex-a]\nkind = \"codex\"\nvendor = \"codex\"\nshort = \"cx\"\npool = \"codex:a\"\n\
@@ -10181,7 +10181,7 @@ esac"#,
                 let gone = gone.canonicalize().unwrap();
                 let codex_home = codex_home.canonicalize().unwrap();
                 let state_dir = root.join("state");
-                let config = mv_config::load::load_config_str(
+                let config = crate::commands::load_config_str(
                     &format!(
                         "[projects.demo]\npath = {:?}\n[projects.gone]\npath = {:?}\n\
                          [accounts.seat]\nkind = \"codex\"\nshort = \"cx\"\npool = \"codex:test\"\n\
@@ -10298,7 +10298,7 @@ esac"#,
         for dir in [&good, &bad] {
             assert!(!dir.join(".multiverse/activity.cursor").exists());
         }
-        let config = mv_config::load::load_config_str(
+        let config = crate::commands::load_config_str(
             &format!(
                 "[projects.bad]\npath = {:?}\n[projects.good]\npath = {:?}\n",
                 bad.to_str().unwrap(),

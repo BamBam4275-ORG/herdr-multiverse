@@ -1338,7 +1338,7 @@ mod tests {
     #[test]
     fn council_seat_caps_refuse_unreadable_project_history() {
         let root = tempfile::tempdir().unwrap();
-        let config = load::load_config_str(&format!(
+        let config = crate::commands::load_config_str(&format!(
             "[projects.demo]\npath = {:?}\n[projects.demo.seat_caps]\nseat = 1\n[accounts.seat]\nkind = 'codex'\nshort = 'se'\nconfig_dir_var = 'CODEX_HOME'\nconfig_dir = '<<PLACEHOLDER: fixture>>'\n", root.path().to_string_lossy()
         ), &root.path().join("config.toml")).unwrap();
         std::fs::create_dir_all(root.path().join(".multiverse/routing.log")).unwrap();
@@ -1367,7 +1367,7 @@ mod tests {
     fn council_foreign_history_refusal_names_dispatch_context() {
         let root = tempfile::tempdir().unwrap();
         let foreign = tempfile::tempdir().unwrap();
-        let config = load::load_config_str(
+        let config = crate::commands::load_config_str(
             &format!(
                 "[projects.local]\npath = {:?}\n[projects.shared]\npath = {:?}\n",
                 root.path().to_string_lossy(),
@@ -1376,11 +1376,10 @@ mod tests {
             &root.path().join("config.toml"),
         )
         .unwrap();
-        let log = foreign
-            .path()
-            .canonicalize()
+        let log = crate::commands::canonical(foreign.path())
             .unwrap()
-            .join(".multiverse/routing.log");
+            .join(".multiverse")
+            .join("routing.log");
         std::fs::create_dir_all(&log).unwrap();
         let error =
             super::super::dispatch::fleet_capacity_snapshot(&config, "local", None).unwrap_err();
@@ -2289,7 +2288,7 @@ mod tests {
         for directory in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let root = crate::commands::canonical(dir.path()).unwrap();
-            let config = mv_config::load::load_config_str(
+            let config = crate::commands::load_config_str(
                 r#"[accounts.claude-a]
 kind = "claude"
 short = "ca"
@@ -2349,7 +2348,8 @@ pool = "codex:b"
 [accounts.claude-a]\nkind = \"claude\"\nshort = \"ca\"\ncommand = \"wrap\"\nconfig_dir_var = \"CLAUDE_CONFIG_DIR\"\nconfig_dir = \"<<PLACEHOLDER: a>>\"\npool = \"claude:a\"\n\
 [accounts.claude-b]\nkind = \"claude\"\nshort = \"cb\"\ncommand = \"wrap\"\nconfig_dir_var = \"CLAUDE_CONFIG_DIR\"\nconfig_dir = \"<<PLACEHOLDER: b>>\"\npool = \"claude:b\"\n";
         let dir = tempfile::tempdir().unwrap();
-        let config = load::load_config_str(toml, &dir.path().join("config.toml")).unwrap();
+        let config =
+            crate::commands::load_config_str(toml, &dir.path().join("config.toml")).unwrap();
         let config_dir = tempfile::tempdir().unwrap();
         let resolved = Resolved {
             seats: vec![
@@ -2388,7 +2388,8 @@ pool = "codex:b"
 [accounts.claude-a]\nkind = \"claude\"\nshort = \"ca\"\ncommand = \"wrap\"\nconfig_dir_var = \"CLAUDE_CONFIG_DIR\"\nconfig_dir = \"<<PLACEHOLDER: a>>\"\npool = \"claude:a\"\n\
 [accounts.codex-b]\nkind = \"codex\"\nshort = \"cb\"\ncommand = \"wrap\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"<<PLACEHOLDER: b>>\"\npool = \"codex:b\"\n";
         let dir = tempfile::tempdir().unwrap();
-        let config = load::load_config_str(toml, &dir.path().join("config.toml")).unwrap();
+        let config =
+            crate::commands::load_config_str(toml, &dir.path().join("config.toml")).unwrap();
         let config_dir = tempfile::tempdir().unwrap();
 
         let mut gauges = mv_state::gauge::GaugeMap::new();
@@ -2465,7 +2466,8 @@ pool = "codex:b"
 [accounts.claude-a]\nkind = \"claude\"\nshort = \"ca\"\ncommand = \"wrap\"\nconfig_dir_var = \"CLAUDE_CONFIG_DIR\"\nconfig_dir = \"<<PLACEHOLDER: a>>\"\npool = \"claude:a\"\n\
 [accounts.codex-b]\nkind = \"codex\"\nshort = \"cb\"\ncommand = \"wrap\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"<<PLACEHOLDER: b>>\"\npool = \"codex:b\"\n";
         let dir = tempfile::tempdir().unwrap();
-        let config = load::load_config_str(toml, &dir.path().join("config.toml")).unwrap();
+        let config =
+            crate::commands::load_config_str(toml, &dir.path().join("config.toml")).unwrap();
         let config_dir = tempfile::tempdir().unwrap();
 
         let now = time::OffsetDateTime::now_utc();
@@ -2535,7 +2537,8 @@ pool = "codex:b"
         let dir = tempfile::tempdir().unwrap();
         let toml = "[accounts.claude-a]\nkind = \"claude\"\nshort = \"ca\"\ncommand = \"wrap\"\n\
             config_dir_var = \"CLAUDE_CONFIG_DIR\"\nconfig_dir = \"<<PLACEHOLDER: a>>\"\npool = \"claude:a\"\n";
-        let config = load::load_config_str(toml, &dir.path().join("config.toml")).unwrap();
+        let config =
+            crate::commands::load_config_str(toml, &dir.path().join("config.toml")).unwrap();
         let config_dir = tempfile::tempdir().unwrap();
         mv_state::seatstate_store::save(
             config_dir.path(),
@@ -2600,7 +2603,8 @@ pool = "codex:b"
             dir.path().display(),
             dir.path().display(),
         );
-        let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
+        let config =
+            crate::commands::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
 
         struct FakeList;
         impl runner::Herdr for FakeList {
@@ -2684,7 +2688,8 @@ pool = "codex:b"
             dir.path().display(),
             dir.path().display(),
         );
-        let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
+        let config =
+            crate::commands::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
 
         struct FakeList;
         impl runner::Herdr for FakeList {
@@ -2870,7 +2875,7 @@ pool = "codex:b"
     #[test]
     fn live_open_counts_is_none_when_herdr_cannot_be_asked() {
         let dir = tempfile::tempdir().unwrap();
-        let config = load::load_config_str("", &dir.path().join("config.toml")).unwrap();
+        let config = crate::commands::load_config_str("", &dir.path().join("config.toml")).unwrap();
         struct FakeFails;
         impl runner::Herdr for FakeFails {
             fn call(
@@ -2911,7 +2916,8 @@ pool = "codex:b"
             dir.path().display(),
             dir.path().display(),
         );
-        let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
+        let config =
+            crate::commands::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
         let config_dir = tempfile::tempdir().unwrap();
         mv_state::seatstate_store::save(
             config_dir.path(),
@@ -3012,7 +3018,8 @@ pool = "codex:b"
              config_dir_var = \"CODEX_HOME\"\nconfig_dir = '{}/codex'\npool = \"codex:test\"\n",
             dir.path().display()
         );
-        let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
+        let config =
+            crate::commands::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
         assert_eq!(
             model_for_account(&config.accounts["seat"], None).unwrap(),
             "from-account"
@@ -3027,7 +3034,8 @@ pool = "codex:b"
              config_dir_var = \"CODEX_HOME\"\nconfig_dir = '{}/codex'\npool = \"codex:test\"\n",
             dir.path().display()
         );
-        let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
+        let config =
+            crate::commands::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
         let error = model_for_account(&config.accounts["seat"], None).unwrap_err();
         match &error {
             EngineError::NeedsConfig(message) => {
@@ -3054,7 +3062,8 @@ pool = "codex:b"
              config_dir = '{}/codex'\npool = \"codex:b\"\n",
             dir.path().display()
         );
-        let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
+        let config =
+            crate::commands::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
         let config_dir = tempfile::tempdir().unwrap();
         let resolved = Resolved {
             seats: vec![
@@ -3095,7 +3104,8 @@ pool = "codex:b"
              config_dir = '{dir}/codex'\npool = \"codex:b\"\n",
             dir = dir.path().display()
         );
-        let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
+        let config =
+            crate::commands::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
         let config_dir = tempfile::tempdir().unwrap();
         let resolved = Resolved {
             seats: vec![
@@ -3135,7 +3145,8 @@ pool = "codex:b"
              config_dir = '{dir}/codex'\npool = \"codex:b\"\n",
             dir = dir.path().display()
         );
-        let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
+        let config =
+            crate::commands::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
         let config_dir = tempfile::tempdir().unwrap();
         let resolved = Resolved {
             seats: vec![
@@ -3219,7 +3230,8 @@ pool = "codex:b"
              config_dir = '{dir}/grok'\npool = \"grok:c\"\n",
             dir = dir.path().display()
         );
-        let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
+        let config =
+            crate::commands::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
         let config_dir = tempfile::tempdir().unwrap();
         let resolved = Resolved {
             seats: vec![
@@ -3291,7 +3303,8 @@ pool = "codex:b"
              config_dir = '{dir}/codex'\npool = \"codex:b\"\n",
             dir = dir.path().display()
         );
-        let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
+        let config =
+            crate::commands::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
         let config_dir = tempfile::tempdir().unwrap();
         let resolved = Resolved {
             seats: vec![
@@ -3371,7 +3384,7 @@ pool = "codex:b"
             root.display(),
             config_dir.display(),
         );
-        load::load_config_str(&toml, &config_dir.join("config.toml")).unwrap()
+        crate::commands::load_config_str(&toml, &config_dir.join("config.toml")).unwrap()
     }
 
     /// A one-seat council batch, matching the shape [`fleet_capacity_inputs`]
@@ -3509,7 +3522,8 @@ pool = "codex:b"
             project.display(),
             dir.path().display(),
         );
-        let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
+        let config =
+            crate::commands::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
         let latest = latest_tasks_by_agent(&config);
 
         let mut statuses = HashMap::new();
@@ -3543,7 +3557,8 @@ pool = "codex:b"
             project.display(),
             dir.path().display(),
         );
-        let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
+        let config =
+            crate::commands::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
         let latest = latest_tasks_by_agent(&config);
         assert!(
             latest.contains_key("w1:p9"),
@@ -3587,7 +3602,8 @@ pool = "codex:b"
             project.display(),
             dir.path().display(),
         );
-        let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
+        let config =
+            crate::commands::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
 
         struct FakeList;
         impl runner::Herdr for FakeList {

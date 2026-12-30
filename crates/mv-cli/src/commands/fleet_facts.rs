@@ -395,7 +395,7 @@ pub(super) fn owed_asks_from(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mv_config::load::load_config_str;
+    use crate::commands::load_config_str;
     use std::path::Path;
 
     /// Same fixture the workers and check surface tests use: `demo` with

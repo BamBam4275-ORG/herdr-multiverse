@@ -4819,7 +4819,7 @@ mod tests {
         ] {
             let dir = mv_core::test_support::private_tempdir();
             let root = dir.path();
-            let config = mv_config::load::load_config_str(
+            let config = crate::commands::load_config_str(
                 &format!(
                     "[accounts.seat]\nkind = 'codex'\nconfig_dir_var = 'CODEX_HOME'\n\
                      config_dir = {:?}\nshort = 'cx'\n[projects.demo]\npath = {:?}\n",
@@ -5123,7 +5123,7 @@ mod tests {
     }
 
     fn minimal_config(projects_toml: &str) -> String {
-        format!(
+        crate::commands::native_paths(&format!(
             "[accounts.seat]\n\
              kind = \"codex\"\n\
              config_dir_var = \"CODEX_HOME\"\n\
@@ -5137,7 +5137,7 @@ mod tests {
              skills = []\n\n\
              [roles.scout.models]\n\
              codex = \"gpt-test\"\n"
-        )
+        ))
     }
 
     /// Card `20261102-b-d10803`: `config.projects` is a `BTreeMap`, so
@@ -5671,7 +5671,7 @@ mod tests {
              [projects.x]\npath = {:?}\n",
             root.display()
         );
-        let config = mv_config::load::load_config_str(&toml, &root.join("config.toml")).unwrap();
+        let config = crate::commands::load_config_str(&toml, &root.join("config.toml")).unwrap();
         let mut agents = FakeAgents::new(&["w1:p1"])
             .with_status("w1:p1", AgentState::Done)
             .with_visible("w1:p1", pane_text);
@@ -6507,7 +6507,7 @@ mod tests {
             project_a.display(),
             project_b.display(),
         );
-        let config = mv_config::load::load_config_str(&toml, &dir.join("config.toml")).unwrap();
+        let config = crate::commands::load_config_str(&toml, &dir.join("config.toml")).unwrap();
         (config, project_a, project_b)
     }
 
@@ -6898,7 +6898,7 @@ mod tests {
                 root.display()
             );
             let config =
-                mv_config::load::load_config_str(&toml, &root.join("config.toml")).unwrap();
+                crate::commands::load_config_str(&toml, &root.join("config.toml")).unwrap();
             let mut agents = FakeAgents::new(&["w1:p1"])
                 .with_status("w1:p1", AgentState::Done)
                 .with_label("w1:p1", "builder · 20261122-builder-333333")
