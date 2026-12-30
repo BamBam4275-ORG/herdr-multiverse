@@ -1416,9 +1416,9 @@ mod tests {
     #[test]
     fn a_claude_rule_names_a_windows_path_as_claude_compares_it() {
         for (path, form) in [
-            (r"C:\Users\demo\.ssh\**", "/c/Users/demo/.ssh/**"),
+            (r"C:\Users\sample\.ssh\**", "/c/Users/sample/.ssh/**"),
             (r"\\?\D:\work", "/d/work"),
-            ("C:/Users/demo", "/c/Users/demo"),
+            ("C:/Users/sample", "/c/Users/sample"),
             (r"\\host\share\x", r"\\host\share\x"),
             (r"\\?\UNC\host\share", r"\\?\UNC\host\share"),
         ] {
@@ -1434,15 +1434,15 @@ mod tests {
             "--deny",
             "Bash(rm *)",
             "MCPTool(gmail__*)",
-            "Edit(//c/Users/demo/.ssh/**)",
+            "Edit(//c/Users/sample/.ssh/**)",
         ] {
             assert!(names_a_known_windows_path(known), "{known}");
         }
         for unknown in [
-            r"Edit(C:\Users\demo\.ssh\**)",
-            "Edit(C:/Users/demo/.gitconfig)",
+            r"Edit(C:\Users\sample\.ssh\**)",
+            "Edit(C:/Users/sample/.gitconfig)",
             r"Read(/\\host\share\**)",
-            r"Edit(//c/Users\demo)",
+            r"Edit(//c/Users\sample)",
             "Edit(//home/demo/.ssh/**)",
             "Edit(/home/demo/.ssh/**)",
         ] {
