@@ -138,6 +138,8 @@ Stack-specific examples of targeted checks:
 Apply the same resource caps to the full run. Use `multiverse heavy run`
 (see the `remote-builds` skill); never overlap cargo builds or suites. Run at most one
 full suite per project at a time and check host load before starting another.
+When a lane must check something on the shared build host, name the exact command
+to run there in its brief; otherwise the lane leaves that check owed.
 
 ## Every cycle
 
