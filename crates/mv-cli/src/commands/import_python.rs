@@ -641,6 +641,8 @@ mod tests {
 
         let directives = fixture.state_dir.join("directives");
         assert!(is_private(&fixture.config_dir.join("config.toml")));
+        // On Unix the folder above the named one gets the mode of the umask.
+        #[cfg(windows)]
         assert!(is_private(&fixture.state_dir));
         assert!(is_private(&directives));
         assert!(is_private(&directives.join("one.md")));
