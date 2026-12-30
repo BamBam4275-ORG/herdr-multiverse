@@ -381,21 +381,36 @@ unknown fields. Sources: [heavy format][heavy-format], [manifest format][manifes
 and [dispatch tickets][ticket-format].
 
 `notify --flush` replays the notify outbox, including claims a killed flush
-left behind, within two bounds. Records queued more than 24 hours ago, or with
-an unreadable `queued_at`, are not sent one by one: each flush sends one
-default-priority summary giving their count, time span, number of projects and
-highest priority, and appends the records to `<state_dir>/notify-digested.jsonl`
-(`0600`, same line format, never trimmed). Every replayed delivery, the summary
-included, counts against the fleet cap of 20 sends an hour, urgent or not. A
-record over the cap stays queued, in order, for a later flush and prints
-`queued`. A record whose original send attempt is still inside the hour is
-already counted and is not counted again. A summary that cannot be delivered
-leaves its records in the outbox and out of the digest file. A flush stops at
+left behind, within two bounds. Every replayed delivery counts against the
+fleet cap of 20 sends an hour, urgent or not. A record over the cap stays
+queued, in order, for a later flush and prints `queued`. A record whose
+original send attempt is still inside the hour is already counted and is not
+counted again.
+
+Records queued more than 24 hours ago expire instead of being sent. A
+`queued_at` in the future or unreadable does not count as old. A flush settles
+all expired records together, before it sends the younger ones:
+
+1. It mails the hub's own inbox once: the count, the oldest and newest time
+   and the sending projects (ten named, the rest counted), redacted, without
+   titles or text. The mail's id is made from the records, so trying the same
+   set again does not mail again.
+2. It appends the full records to `<state_dir>/notify-digested.jsonl` (`0600`,
+   outbox line format, never trimmed), and one line each to
+   `<state_dir>/notify-sent.jsonl`: `id` (a hash of the queued record),
+   `project`, `title`, `queued_at`, `time` (when it expired) and
+   `"status": "expired"`.
+3. It drops them from the queue. They print `expired, not sent`.
+
+If the mail or a log cannot be written, or no hub project is configured, they
+stay queued with a warning on stderr that names what failed, and the younger
+records are sent all the same. A crash between the steps can repeat the mail
+or a log line, but no record leaves the queue without its line. A flush stops at
 the first failure the next alert would meet too: 429, 401/403, a server error,
 a timeout, no network, or no `curl`. The records it did not try stay queued.
 
-`sweep --tick` runs the same flush by itself, at most five pushes per tick with
-the summary counted as one, and prints `notify queue:` lines. It runs during a
+`sweep --tick` runs the same flush by itself, at most five pushes per tick, and
+prints `notify queue:` lines. Expired records do not count as pushes. It runs during a
 halt, but not under `--dry-run` or `MULTIVERSE_READ_ONLY=1`, and does nothing
 when no topic is configured or the queue is empty.
 
@@ -404,7 +419,8 @@ answered 2xx with a message id. A 2xx without a readable id prints
 `accepted, no id` and is not queued, because it would arrive twice. "Sent" is
 proof that the ntfy server took the alert, not that a phone showed it. Each
 accepted send adds a line with `project`, `title`, `id`, `time` and `status` to
-`<state_dir>/notify-sent.jsonl` (`0600`, newest 200 lines), never the topic,
+`<state_dir>/notify-sent.jsonl` (`0600`, newest 200 lines; a larger batch of
+expired records is kept whole until the next line), never the topic,
 token or body. The direct push of `activity send --ask` is not in that log. A
 failed push is queued and stderr names the reason. `notify --check` sends and
 writes nothing: it lists the messages the server holds for the topic and the
@@ -444,9 +460,9 @@ number left today. All of these exit 0 when the server cannot be reached.
 [fleet-status]: ../crates/mv-cli/src/commands/status.rs#L687
 [telemetry-read]: ../crates/mv-state/src/queue_store.rs#L403
 [queue-display]: ../crates/mv-cli/src/commands/queue.rs#L31
-[outbox-read]: ../crates/mv-state/src/notify.rs#L574
-[outbox-claims]: ../crates/mv-state/src/notify.rs#L1502
-[notify-cli]: ../crates/mv-cli/src/commands/notify.rs#L803
+[outbox-read]: ../crates/mv-state/src/notify.rs#L585
+[outbox-claims]: ../crates/mv-state/src/notify.rs#L1513
+[notify-cli]: ../crates/mv-cli/src/commands/notify.rs#L875
 [heavy-read]: ../crates/mv-state/src/heavy_store.rs#L1063
 [heavy-format]: ../crates/mv-state/src/heavy_store.rs#L1529
 [heavy-display]: ../crates/mv-cli/src/commands/heavy.rs#L259

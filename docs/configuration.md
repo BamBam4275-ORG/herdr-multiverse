@@ -63,13 +63,37 @@ to fall back to `~/.config/multiverse/config.toml` when that file and the
 default Herdr plugin config directory, `~/.config/herdr/plugins/config/multiverse`,
 both exist. It exits 3 with an error naming both paths and asks for an
 explicit `--config` or `MULTIVERSE_CONFIG`. The plugin directory need not
-contain a config file for this refusal. When the plugin directory exists and
-`~/.config/multiverse/config.toml` does not, `notify`, which never opens the
-config, uses the plugin's folders and says so on stderr: the topic and token
-from the plugin config directory, and its caps, queue and send log in
-`~/.local/state/herdr/plugins/multiverse` (or `MULTIVERSE_STATE_DIR`). A
-standalone legacy config still works when that plugin directory is
-absent; explicit overrides keep their existing precedence.
+contain a config file for this refusal. A standalone legacy config still
+works when that plugin directory is absent; explicit overrides keep their
+existing precedence.
+
+Phone alerts never refuse, because a refused alert is a lost one. Without
+`--config` or `MULTIVERSE_CONFIG`, `notify` (send, `--flush` and `--check`)
+picks one place and takes everything from it:
+
+| Old `config.toml` | Plugin config directory | Alerts use |
+|---|---|---|
+| any | absent | the old folder, `~/.config/multiverse` |
+| missing | exists | the plugin's folders |
+| exists | exists, with a `config.toml` | the plugin's folders |
+| exists | exists, without a `config.toml` | the old folder |
+
+The plugin's folders win because Herdr runs the fleet from them, so that
+fleet's `sweep --tick` is what empties the queue there. Without a
+`config.toml` there the plugin cannot run a fleet yet. "The plugin's folders"
+are the topic and token in the plugin config directory, and the caps, queue
+and send log in `~/.local/state/herdr/plugins/multiverse`; for the old folder
+all of them are in that one folder. `MULTIVERSE_STATE_DIR` still wins for the
+state files. When the plugin directory exists, stderr names the config and
+state folder in use. The topic is never looked up in the other place: if there
+is no usable `ntfy-topic` in the chosen one, stderr names the file and the
+reason, and the alert waits in that place's queue.
+
+A queued alert that is more than 24 hours old never reaches the phone. The
+next flush takes all such alerts out of the queue together, adds a line with
+`"status": "expired"` for each to `notify-sent.jsonl`, and sends the hub one
+mail with their number, the oldest and newest time and the sending projects.
+See [the queue](architecture.md#damaged-state-reader-policy) for the details.
 
 Each project's own task history — briefs, results, status files, the
 routing log, worktrees, backlog, and the Nexus seed
@@ -886,8 +910,8 @@ moves its repository directory while keeping history and open cards intact:
 | `<state_dir>/grant-state.json` | `active[].project`, `history[].project` | **Rewrite** `<old>` -> `<new>` |
 | `<state_dir>/notify-state.json` | `projects.<old>` rate-limit key | **Rewrite** key `<old>` -> `<new>` |
 | `<state_dir>/notify-outbox.jsonl` | `project`, `subject`, `episode_key`, `episode_state` | **Rewrite** matching project name / moved path |
-| `<state_dir>/notify-digested.jsonl` | Append-only log of notices sent as a summary | **Leave** untouched |
-| `<state_dir>/notify-sent.jsonl` | Bounded log of accepted sends | **Leave** untouched |
+| `<state_dir>/notify-digested.jsonl` | Append-only log of expired alerts in full | **Leave** untouched |
+| `<state_dir>/notify-sent.jsonl` | Bounded log of accepted sends and expired alerts | **Leave** untouched |
 | `<hub>/.multiverse/notify-state.json` | `picker_blocked\|<old>\|*` episode keys | **Rewrite** prefix to `picker_blocked\|<new>\|*` |
 | `<state_dir>/breaker-state.json` | `evidence_path`, `trial_project_root`, `trial_artifact_root` | **Rewrite** prefix only when `--path` moves the repo |
 | `<state_dir>/lifecycle/upgrade-resume.json` | `projects[].{name,path,previous_names}`, `pending_asks[].holder`, `heavy_slot_queue`, `dispatch_queue` | **Rewrite** matching project name / moved path; append `<old>` to the snapshot's `previous_names` so upgrade recovery reads pre-rename mail and asks. `pending_asks[].asker` stays the raw log value |
@@ -1169,18 +1193,18 @@ card id, numbered options, recommendation first. The hub presents the ask
 and replies from its own Nexus session with the timed verbatim answer and
 marker. A picker in the project pane is optional and never the only route.
 
-After a new `activity send --ask` reaches `multiverse`, a configured
-notification topic enables a best-effort phone notice: who asked and that
-an ask waits in the hub's mail. The question body never enters the alert or
+After a new `activity send --ask` reaches `multiverse`, a best-effort phone
+notice goes to the configured notification topic: who asked and that an ask
+waits in the hub's mail. The question body never enters the alert or
 its outbox record. Other project recipients use the mail nudge without a
 phone alert. Hub notices use the shared notification sender with normal
 priority, redaction, a dedup key per sending project (30-minute window),
 and the per-project (6/hour) and fleet (20/hour) caps. A burst from one
 project gives one alert; every ask still lands. A failed push queues to the
-fleet outbox for the normal flush path. Missing curl and failed-push
-warnings remain advisory; held and queued alerts are reported. No configured
-topic means no alert attempt or notification state write. Notification
-failures do not change a successful ask's exit code.
+fleet outbox for the normal flush path. Missing curl, missing topic and
+failed-push warnings remain advisory; held and queued alerts are reported.
+Without a usable topic the ask says so and its alert is queued like any other
+failed one. Notification failures do not change a successful ask's exit code.
 
 ### Critic review on a pinned project
 

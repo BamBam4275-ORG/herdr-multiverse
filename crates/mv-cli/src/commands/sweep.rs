@@ -1004,7 +1004,7 @@ fn push_picker_ntfy(config: &Config, project_name: &str, key: &str, body: &str) 
                 "high",
                 &[],
             );
-            matches!(delivery, super::notify::Delivery::Accepted(_))
+            super::notify::accepted_or_named(&delivery)
         },
     )
     .is_ok_and(|result| !matches!(result.outcome, mv_state::notify::Outcome::Suppressed))
@@ -2394,7 +2394,7 @@ fn push_quota_notify(config: &Config, key: &str, title: &str, body: &str, urgent
                 priority,
                 &[],
             );
-            matches!(delivery, super::notify::Delivery::Accepted(_))
+            super::notify::accepted_or_named(&delivery)
         },
     );
 }

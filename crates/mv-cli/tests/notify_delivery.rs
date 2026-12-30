@@ -1,6 +1,7 @@
 //! Cards `20261229-b-d0ff99` and `20261229-b-c7d521`: `notify` proves what
-//! ntfy accepted, names each failure, empties its queue from `sweep --tick`,
-//! and follows the fleet to the Herdr plugin folders.
+//! ntfy accepted, names each failure, empties its queue from `sweep --tick`
+//! without ringing for an old alert, and uses one place when both the old
+//! default folder and the Herdr plugin's exist (card `20261229-b-65bafd`).
 //!
 //! `curl` is always a fake first on `PATH`, `MULTIVERSE_NTFY_URL` always
 //! names a loopback port nothing listens on, and config, state and HOME are
@@ -215,18 +216,43 @@ fn each_failure_is_named_and_the_alert_is_queued() {
     assert!(stderr(&output).contains("curl was not found on PATH"));
 }
 
-/// Revert that fails it: drop the replay from `sweep --tick`, its limit, or
-/// its stop after a 429.
+/// Make the sandbox's second project the hub, and return its folder.
+fn with_hub(ntfy: &FakeNtfy) -> PathBuf {
+    let path = ntfy.sandbox.root.join("config/config.toml");
+    let config = fs::read_to_string(&path)
+        .unwrap()
+        .replace("[projects.recipient]", "[projects.multiverse]")
+        .replace("sandbox = [\"recipient\"]", "sandbox = [\"multiverse\"]")
+        .replace("recipient = [\"sandbox\"]", "multiverse = [\"sandbox\"]");
+    fs::write(&path, config).unwrap();
+    ntfy.sandbox.recipient.clone()
+}
+
+/// The hub's mail about expired alerts. A sweep can mail it other things.
+fn expired_mail(hub: &Path) -> Vec<String> {
+    mv_state::activity::ProjectLog::open("multiverse", hub)
+        .inbox_messages()
+        .unwrap()
+        .into_iter()
+        .map(|message| message.body)
+        .filter(|body| body.starts_with("Phone alerts:"))
+        .collect()
+}
+
+/// Revert that fails it: drop the replay from `sweep --tick`, its limit, its
+/// stop after a 429, or the expiry of old alerts.
 #[test]
-fn a_sweep_tick_empties_the_queue_a_few_at_a_time() {
+fn a_sweep_tick_empties_the_queue_a_few_at_a_time_and_never_sends_an_old_alert() {
     let ntfy = FakeNtfy::new();
+    let hub = with_hub(&ntfy);
     let mut records = vec![queued("old-1", 30), queued("old-2", 40)];
-    records.extend((0..6).map(|i| queued(&format!("fresh-{i}"), 2)));
+    records.extend((0..7).map(|i| queued(&format!("fresh-{i}"), 2)));
     save_outbox(&ntfy.state().join("notify-outbox.jsonl"), &records).unwrap();
 
     for idle in [&["sweep"][..], &["sweep", "--tick", "--dry-run"]] {
         assert_code(&ntfy.cli(idle), 0);
         assert_eq!(ntfy.request_count(), 0, "{idle:?} must send nothing");
+        assert_eq!(ntfy.waiting().len(), 9, "{idle:?} must expire nothing");
     }
 
     let output = ntfy.cli(&["sweep", "--tick"]);
@@ -234,15 +260,24 @@ fn a_sweep_tick_empties_the_queue_a_few_at_a_time() {
     let text = stdout(&output);
     assert_eq!(ntfy.request_count(), 5, "{text}");
     for line in [
-        format!("notify queue: fleet: 2 older notices not sent individually: {SENT}\n"),
+        "notify queue: 2 older than 24 hours expired, not sent; the hub has one mail about them\n"
+            .to_string(),
         format!("notify queue: demo: fresh-0: {SENT}\n"),
         "notify queue: 2 waiting for a later tick\n".to_string(),
     ] {
         assert!(text.contains(&line), "{line:?} not in {text}");
     }
-    assert!(!ntfy.requests().contains("old-1"), "old alerts ring once");
-    assert_eq!(ntfy.waiting(), ["fresh-4", "fresh-5"]);
-    assert_eq!(send_log(&ntfy.state()).lines().count(), 5);
+    let requests = ntfy.requests();
+    assert!(!requests.contains("old") && !requests.contains("expired"));
+    assert_eq!(ntfy.waiting(), ["fresh-5", "fresh-6"]);
+    let log = send_log(&ntfy.state());
+    assert_eq!(log.lines().count(), 7);
+    assert_eq!(log.matches("\"status\": \"expired\"").count(), 2);
+    let mail = expired_mail(&hub);
+    assert_eq!(mail.len(), 1);
+    assert!(mail[0].contains("2 alerts") && mail[0].contains("From: demo."));
+    assert!(!mail[0].contains("old-1"), "{}", mail[0]);
+    assert_private(&mail[0]);
 
     ntfy.answer("{}", "429", 0);
     let output = ntfy.cli(&["sweep", "--tick"]);
@@ -250,11 +285,30 @@ fn a_sweep_tick_empties_the_queue_a_few_at_a_time() {
     let text = stdout(&output);
     assert_eq!(ntfy.request_count(), 6, "stop at the first 429: {text}");
     assert!(
-        text.contains("fresh-4: queued (ntfy rate limit reached (HTTP 429))"),
+        text.contains("fresh-5: queued (ntfy rate limit reached (HTTP 429))"),
         "{text}"
     );
-    assert_eq!(ntfy.waiting(), ["fresh-4", "fresh-5"]);
+    assert!(!text.contains("expired"), "once is enough: {text}");
+    assert_eq!(expired_mail(&hub), mail);
+    assert_eq!(ntfy.waiting(), ["fresh-5", "fresh-6"]);
     assert_private(&text);
+}
+
+/// Without a hub nobody would hear of an expired alert, so it stays queued and
+/// still does not ring. Revert that fails it: expire it anyway, or push it.
+#[test]
+fn an_old_alert_without_a_hub_to_tell_stays_queued() {
+    let ntfy = FakeNtfy::new();
+    let records = [queued("old", 30), queued("fresh", 2)];
+    save_outbox(&ntfy.state().join("notify-outbox.jsonl"), &records).unwrap();
+    let output = ntfy.cli(&["notify", "--flush"]);
+    assert_code(&output, 0);
+    assert_eq!(
+        stdout(&output),
+        format!("demo: old: queued\ndemo: fresh: {SENT}\n")
+    );
+    assert!(stderr(&output).contains("no hub project is configured"));
+    assert_eq!(ntfy.waiting(), ["old"]);
 }
 
 /// Revert that fails it: remove `--check`, or let it send or write.
@@ -284,51 +338,177 @@ fn check_reads_what_ntfy_holds_and_changes_nothing() {
     assert_code(&ntfy.cli(&["notify", "--check", "--flush"]), 2);
 }
 
-/// Card `20261229-b-c7d521`. Revert that fails it: resolve the old folder
-/// although its `config.toml` is gone.
-#[test]
-fn a_missing_default_config_moves_notify_to_the_plugin_folders() {
-    let ntfy = FakeNtfy::new();
-    let home = ntfy.sandbox.root.join("home");
-    let old = home.join(".config/multiverse");
-    let plugin = home.join(".config/herdr/plugins/config/multiverse");
-    let plugin_state = home.join(".local/state/herdr/plugins/multiverse");
-    fs::rename(
-        old.join("config.toml"),
-        old.join("config.toml.legacy-20261226"),
-    )
-    .unwrap();
-    fs::write(old.join("ntfy-topic"), "old-topic").unwrap();
-    fs::create_dir_all(&plugin).unwrap();
-    fs::write(plugin.join("ntfy-topic"), TOPIC).unwrap();
+/// The old default folders and the Herdr plugin's, under the sandbox's HOME.
+struct Places {
+    old: PathBuf,
+    plugin: PathBuf,
+    plugin_state: PathBuf,
+}
 
+impl Places {
+    fn new(ntfy: &FakeNtfy) -> Self {
+        let home = ntfy.sandbox.root.join("home");
+        Self {
+            old: home.join(".config/multiverse"),
+            plugin: home.join(".config/herdr/plugins/config/multiverse"),
+            plugin_state: home.join(".local/state/herdr/plugins/multiverse"),
+        }
+    }
+
+    /// Take the old folder's config file away, as the plugin's import does.
+    fn retire_old_config(&self) {
+        fs::rename(
+            self.old.join("config.toml"),
+            self.old.join("config.toml.legacy-20261226"),
+        )
+        .unwrap();
+    }
+}
+
+/// Run `notify` with nothing in the environment that names a folder.
+fn unnamed(ntfy: &FakeNtfy, args: &[&str]) -> Output {
     let output = ntfy
         .command()
         .env_remove("MULTIVERSE_CONFIG")
         .env_remove("MULTIVERSE_STATE_DIR")
         .env_remove("HERDR_PLUGIN_CONFIG_DIR")
         .env_remove("HERDR_PLUGIN_STATE_DIR")
-        .args([
-            "notify",
-            "--project",
-            "demo",
-            "--title",
-            "disk low",
-            "--message",
-            BODY,
-        ])
+        .args(args)
         .output()
         .unwrap();
     assert_code(&output, 0);
-    assert_eq!(stdout(&output), format!("notify: {SENT}\n"));
-    let error = stderr(&output);
-    for folder in [&plugin, &plugin_state] {
-        assert!(error.contains(&folder.display().to_string()), "{error}");
+    output
+}
+
+const SEND: [&str; 7] = [
+    "notify",
+    "--project",
+    "demo",
+    "--title",
+    "disk low",
+    "--message",
+    BODY,
+];
+
+/// Cards `20261229-b-c7d521` and `20261229-b-65bafd`: in every combination of
+/// the two folders an alert is sent, with one folder's topic and that same
+/// place's state. Revert that fails it: refuse to choose while both exist, or
+/// resolve the old folder although its `config.toml` is gone.
+#[test]
+fn an_alert_is_sent_from_one_place_in_every_combination_of_the_folders() {
+    // Old config.toml, plugin folder, plugin config.toml; the plugin wins.
+    for (old_config, plugin_folder, plugin_config, plugin_wins) in [
+        (false, false, false, false),
+        (true, false, false, false),
+        (false, true, false, true),
+        (false, true, true, true),
+        (true, true, false, false),
+        (true, true, true, true),
+    ] {
+        let case = format!("{old_config} {plugin_folder} {plugin_config}");
+        let ntfy = FakeNtfy::new();
+        let places = Places::new(&ntfy);
+        if !old_config {
+            places.retire_old_config();
+        }
+        fs::write(places.old.join("ntfy-topic"), "old-topic").unwrap();
+        if plugin_folder {
+            fs::create_dir_all(&places.plugin).unwrap();
+            fs::write(places.plugin.join("ntfy-topic"), "plugin-topic").unwrap();
+        }
+        if plugin_config {
+            fs::write(places.plugin.join("config.toml"), "").unwrap();
+        }
+        let (topic, config, state, other_state) = if plugin_wins {
+            let state = &places.plugin_state;
+            ("plugin-topic", &places.plugin, state, &places.old)
+        } else {
+            let state = &places.old;
+            ("old-topic", &places.old, state, &places.plugin_state)
+        };
+
+        let output = unnamed(&ntfy, &SEND);
+        assert_eq!(stdout(&output), format!("notify: {SENT}\n"), "{case}");
+        assert_eq!(ntfy.request_count(), 1, "{case}");
+        assert!(ntfy.requests().contains(topic), "{case}");
+        assert_eq!(send_log(state).lines().count(), 1, "{case}");
+        assert!(state.join("notify-state.json").is_file(), "{case}");
+        assert!(!other_state.join("notify-state.json").exists(), "{case}");
+        let error = stderr(&output);
+        if plugin_folder {
+            for folder in [config, state] {
+                assert!(error.contains(&folder.display().to_string()), "{error}");
+            }
+        }
+        assert!(!error.contains(topic), "{case}: the topic leaked");
     }
-    assert_private(&error);
-    let requests = ntfy.requests();
-    assert!(requests.contains(TOPIC) && !requests.contains("old-topic"));
-    assert_eq!(send_log(&plugin_state).lines().count(), 1);
-    assert!(plugin_state.join("notify-state.json").is_file());
-    assert!(!old.join("notify-state.json").exists());
+}
+
+/// Card `20261229-b-65bafd`: when the chosen folder has no usable topic the
+/// alert is queued there with the reason named, and the flush that comes once
+/// there is a topic finds it. Revert that fails it: drop `unusable_topic`, or
+/// give send and flush different folders.
+#[test]
+fn an_alert_without_a_usable_topic_is_named_and_waits_where_the_flush_looks() {
+    let ntfy = FakeNtfy::new();
+    let places = Places::new(&ntfy);
+    fs::create_dir_all(&places.plugin).unwrap();
+    fs::write(places.plugin.join("config.toml"), "").unwrap();
+    // The place that lost is never asked, although it has a topic.
+    fs::write(places.old.join("ntfy-topic"), "old-topic").unwrap();
+    let topic = places.plugin.join("ntfy-topic");
+
+    for (index, (content, reason)) in [
+        (None, "there is no such file"),
+        (Some(" \n"), "the file is empty"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if let Some(content) = content {
+            fs::write(&topic, content).unwrap();
+        }
+        let project = format!("demo-{index}");
+        let mut args = SEND;
+        args[2] = &project;
+        let output = unnamed(&ntfy, &args);
+        assert_eq!(stdout(&output), "notify: queued\n");
+        let named = format!("no usable ntfy topic in {}: {reason}", topic.display());
+        assert!(stderr(&output).contains(&named), "{}", stderr(&output));
+        assert_eq!(ntfy.request_count(), 0);
+        let queue = places.plugin_state.join("notify-outbox.jsonl");
+        assert_eq!(load_outbox(&queue).unwrap().len(), index + 1);
+    }
+
+    fs::write(&topic, TOPIC).unwrap();
+    let output = unnamed(&ntfy, &["notify", "--flush"]);
+    assert_eq!(stdout(&output).matches(SENT).count(), 2);
+    assert_eq!(ntfy.request_count(), 2);
+    assert_private(&stderr(&output));
+}
+
+/// A hub without a `path` lives in the state folder, so the mail about expired
+/// alerts must go to the one the alerts came from. Revert that fails it: use
+/// the path the config loader gives the hub.
+#[test]
+fn expired_alerts_in_the_plugin_folder_are_mailed_to_the_hub_there() {
+    let ntfy = FakeNtfy::new();
+    let places = Places::new(&ntfy);
+    let hub = places.plugin_state.join("home");
+    fs::create_dir_all(&places.plugin).unwrap();
+    fs::create_dir_all(&hub).unwrap();
+    fs::write(
+        places.plugin.join("config.toml"),
+        "[projects.multiverse]\nshort = \"mv\"\n",
+    )
+    .unwrap();
+    fs::write(places.plugin.join("ntfy-topic"), TOPIC).unwrap();
+    let queue = places.plugin_state.join("notify-outbox.jsonl");
+    save_outbox(&queue, &[queued("old", 30)]).unwrap();
+
+    let output = unnamed(&ntfy, &["notify", "--flush"]);
+    assert_eq!(stdout(&output), "demo: old: expired, not sent\n");
+    assert_eq!(ntfy.request_count(), 0);
+    assert_eq!(expired_mail(&hub).len(), 1);
+    assert!(!queue.exists());
 }

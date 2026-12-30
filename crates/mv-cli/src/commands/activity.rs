@@ -576,9 +576,10 @@ fn print_unacked_mail_hint(config: &mv_config::load::Config, name: &str, root: &
 }
 
 /// What to print, if anything, after a best-effort notify-hook attempt for
-/// a freshly sent ask (card `20261115-b-51cb75`). A missing or failing hook
-/// is advisory only — the ask already landed by the time this is called —
-/// so this never turns into a `Failure`; it only decides the wording.
+/// a freshly sent ask (card `20261115-b-51cb75`). A missing or failing hook,
+/// or a missing topic, is advisory only — the ask already landed by the time
+/// this is called — so this never turns into a `Failure`; it only decides the
+/// wording.
 fn ask_notify_warning(outcome: super::notify::PushOutcome) -> Option<&'static str> {
     use super::notify::PushOutcome;
     match outcome {
@@ -587,7 +588,11 @@ fn ask_notify_warning(outcome: super::notify::PushOutcome) -> Option<&'static st
              the ask was still sent.",
         ),
         PushOutcome::Failed => Some("could not notify about this ask; the ask was still sent."),
-        PushOutcome::NoTopic | PushOutcome::Sent => None,
+        PushOutcome::NoTopic => Some(
+            "could not notify about this ask: no usable ntfy topic is configured; the ask was \
+             still sent.",
+        ),
+        PushOutcome::Sent => None,
     }
 }
 
@@ -597,19 +602,18 @@ fn notify_ask_posted(args: &ArgMatches, to: &str, from: &str) {
     if to != activity::HUB_PROJECT_NAME {
         return;
     }
-    let Ok((config_path, _source)) =
-        resolve_config_path(args.get_one::<String>("config").map(String::as_str))
-    else {
-        return;
+    let (config_path, state_dir) = match super::notify::resolve_paths(args) {
+        Ok(paths) => paths,
+        Err(error) => {
+            println!("  could not notify about this ask: {error}; the ask was still sent.");
+            return;
+        }
     };
-    let Some(topic) = super::notify::resolve_topic(&config_path) else {
-        return;
-    };
+    let topic = super::notify::resolve_topic(&config_path);
     let token = super::notify::resolve_token(&config_path);
-    let state_dir = state_dir_from_config(&config_path);
     for message in send_ask_alert(&state_dir, from, &mut |record| {
         super::notify::push_with_token_detailed(
-            Some(&topic),
+            topic.as_deref(),
             token.as_deref(),
             record,
             &record.priority,
@@ -644,13 +648,14 @@ fn send_ask_alert(
         episode_state: None,
         extra: Default::default(),
     };
-    let mut push_outcome = PushOutcome::NoTopic;
+    let mut push_outcome = None;
     let result = notify::send(state_dir, &record, Priority::Normal, &mut |record| {
-        push_outcome = push(record);
-        push_outcome == PushOutcome::Sent
+        let pushed = push(record);
+        push_outcome = Some(pushed);
+        pushed == PushOutcome::Sent
     });
     let mut messages = Vec::new();
-    if let Some(warning) = ask_notify_warning(push_outcome) {
+    if let Some(warning) = push_outcome.and_then(ask_notify_warning) {
         messages.push(warning);
     }
     match result {
@@ -662,7 +667,7 @@ fn send_ask_alert(
             Outcome::Queued => {
                 messages.push("ask alert queued to outbox; the ask was still sent.");
             }
-            Outcome::Sent | Outcome::Stale => {}
+            Outcome::Sent | Outcome::Stale | Outcome::Expired => {}
         },
         Err(_) => messages
             .push("could not prepare or queue the alert about this ask; the ask was still sent."),
@@ -1991,7 +1996,8 @@ mod tests {
 
     /// Card `20261115-b-51cb75`: a missing or failing notify hook must
     /// never read as "nothing happened" — the warning names which one it
-    /// was — and a sent/unconfigured push must print nothing at all.
+    /// was — and a sent push must print nothing at all. Card
+    /// `20261229-b-65bafd`: a missing topic is named too.
     #[test]
     fn ask_notify_warning_names_the_hook_only_when_something_went_wrong() {
         use crate::commands::notify::PushOutcome;
@@ -1999,7 +2005,8 @@ mod tests {
         assert!(missing.contains("notify hook"), "{missing}");
         assert!(missing.contains("curl"), "{missing}");
         assert!(ask_notify_warning(PushOutcome::Failed).is_some());
-        assert_eq!(ask_notify_warning(PushOutcome::NoTopic), None);
+        let no_topic = ask_notify_warning(PushOutcome::NoTopic).unwrap();
+        assert!(no_topic.contains("no usable ntfy topic"), "{no_topic}");
         assert_eq!(ask_notify_warning(PushOutcome::Sent), None);
     }
 
@@ -2073,7 +2080,11 @@ mod tests {
     #[test]
     fn hub_ask_alert_queues_failed_pushes_and_keeps_specific_warnings() {
         use crate::commands::notify::PushOutcome;
-        for failure in [PushOutcome::HookMissing, PushOutcome::Failed] {
+        for failure in [
+            PushOutcome::NoTopic,
+            PushOutcome::HookMissing,
+            PushOutcome::Failed,
+        ] {
             let temp = tempfile::tempdir().unwrap();
             let state_dir = temp.path().canonicalize().unwrap();
             let messages = send_ask_alert(&state_dir, "sender", &mut |_| failure);

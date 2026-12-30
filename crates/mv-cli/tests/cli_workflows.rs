@@ -2252,11 +2252,12 @@ fn activity_send_ask_delivers_and_warns_when_the_notify_hook_binary_is_missing()
     assert!(log.contains("ask=1"), "{log}");
 }
 
-/// Companion to the missing-hook case above: with no ntfy topic configured
-/// at all (this sandbox's default), `send --ask` must stay exactly as quiet
-/// as a plain send — no notify attempt, no warning.
+/// Companion to the missing-hook case above, card `20261229-b-65bafd`: with no
+/// ntfy topic configured at all (this sandbox's default), the ask lands and
+/// its alert is named and queued like any other failed one. Revert that fails
+/// it: return before the alert when no topic is found.
 #[test]
-fn activity_send_ask_prints_no_notify_warning_without_a_configured_topic() {
+fn activity_send_ask_names_a_missing_topic_and_queues_the_alert() {
     let sandbox = Sandbox::new();
     activity_recipient_is_hub(&sandbox);
     let output = sandbox.cli(&[
@@ -2269,9 +2270,12 @@ fn activity_send_ask_prints_no_notify_warning_without_a_configured_topic() {
     assert_code(&output, 0);
     let body = stdout(&output);
     assert!(body.contains("sent to multiverse."), "{body}");
-    assert!(!body.to_lowercase().contains("notify"), "{body}");
-    assert!(!sandbox.root.join("runtime/notify-state.json").exists());
-    assert!(!sandbox.root.join("runtime/notify-outbox.jsonl").exists());
+    assert!(body.contains("no usable ntfy topic"), "{body}");
+    assert!(body.contains("queued to outbox"), "{body}");
+    let queued =
+        mv_state::notify::load_outbox(&sandbox.root.join("runtime/notify-outbox.jsonl")).unwrap();
+    assert_eq!(queued.len(), 1);
+    assert!(!queued[0].message.contains("can you take a look?"));
 }
 
 #[test]
