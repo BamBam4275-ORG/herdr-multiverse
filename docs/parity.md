@@ -678,6 +678,17 @@ basenames refused. Missing files and directories still fail. `--scope`
 still warns for a reader, and a citation of a nonexistent shared
 `.multiverse/input/<name>` still fails; a pointer does not create that path.
 
+Rust-only (card `20260914-b-811e56`'s check, extended by `20261230-b-2b030c`):
+when a writer's goal cites `` `.multiverse/input/<name>` `` in a code span and
+an `--input` lands under that name, the goal in the brief names the copy,
+`.multiverse/inputs/<task-id>/<name>`, instead. That holds for `--dry-run`,
+queued and `--into` briefs too; the task text a queue ticket keeps stays as
+written. A symlink lands, and is cited, under its target's name. A cited name
+no `--input` has is still refused, and a name with an angle bracket is a
+placeholder, not a citation. `--from-revise` keeps the stored path while it
+reuses the original's lane; in any other lane the file must be passed with
+`--input` again. Frozen Python leaves the cited path as written.
+
 Rust-only (card `20261219-b-888291`): when the goal names task ids of the
 same project, dispatch snapshots each cited task's `result.md` into
 `.multiverse/tasks/<new-id>/cited/<cited-id>.result.md` (mode 0400) and adds

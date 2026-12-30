@@ -478,24 +478,31 @@ fn critic_vendor_warning(
     )
 }
 
+/// How a brief cites an input: a code span that starts with this.
+const CITED_INPUT_PREFIX: &str = "`.multiverse/input/";
+
+/// The same code span once it names the lane's copy: a task id and the file
+/// name follow.
+const LOCATED_INPUT_PREFIX: &str = "`.multiverse/inputs/";
+
 /// Basenames cited as `` `.multiverse/input/<name>` `` in `text` — Python's
 /// `_cited_inputs`/`_CITED_INPUT_RE` (`cli.py:310-325`). Only a path inside a
 /// single Markdown code span counts, same as Python: a bare mention
 /// explaining the mechanism (this file's own doc comments, or a brief
 /// describing the trap) must not trip the refusal. `name` may not contain a
-/// further `/` or whitespace, mirroring the flat, basename-keyed
-/// `.multiverse/input/` layout `--input` actually copies into.
+/// further `/` or whitespace, mirroring the flat, basename-keyed layout
+/// `--input` copies into. Nor may it contain an angle bracket: `<name>` is a
+/// placeholder in a brief about the mechanism, not a file.
 fn cited_inputs(text: &str) -> Vec<String> {
-    const PREFIX: &str = "`.multiverse/input/";
     let mut out = Vec::new();
     let mut rest = text;
-    while let Some(start) = rest.find(PREFIX) {
-        let after_prefix = &rest[start + PREFIX.len()..];
+    while let Some(start) = rest.find(CITED_INPUT_PREFIX) {
+        let after_prefix = &rest[start + CITED_INPUT_PREFIX.len()..];
         let Some(end) = after_prefix.find('`') else {
             break;
         };
         let name = &after_prefix[..end];
-        if !name.is_empty() && !name.contains(['/', ' ', '\t', '\n', '\r']) {
+        if !name.is_empty() && !name.contains(['/', ' ', '\t', '\n', '\r', '<', '>']) {
             out.push(name.to_string());
         }
         rest = &after_prefix[end + 1..];
@@ -503,18 +510,73 @@ fn cited_inputs(text: &str) -> Vec<String> {
     out
 }
 
+/// The file name `--input raw` gets in a writer's lane: that of the file it
+/// resolves to, so a symlink lands under its target's name. `raw`'s own
+/// while it does not resolve, which is refused elsewhere.
+fn landed_input_name(raw: &str) -> Option<String> {
+    let resolved = std::env::current_dir()
+        .ok()
+        .and_then(|cwd| resolve_user_path(raw, &cwd).ok())
+        .unwrap_or_else(|| PathBuf::from(raw));
+    Some(resolved.file_name()?.to_str()?.to_string())
+}
+
+/// `text` with every cited input in `inputs` named where a writer's lane
+/// really has it, `.multiverse/inputs/<task_id>/<name>`. Whoever writes the
+/// brief cannot know the task id, so they cite `.multiverse/input/<name>`
+/// (card `20261230-b-2b030c`).
+fn locate_cited_inputs(text: &str, task_id: &str, inputs: &[String]) -> String {
+    inputs
+        .iter()
+        .filter_map(|raw| landed_input_name(raw))
+        .fold(text.to_owned(), |text, name| {
+            text.replace(
+                &format!("{CITED_INPUT_PREFIX}{name}`"),
+                &format!("{LOCATED_INPUT_PREFIX}{task_id}/{name}`"),
+            )
+        })
+}
+
+/// [`locate_cited_inputs`] undone, for a `--from-revise` goal that leaves
+/// the lane its paths are in: the citation is checked, and located, again.
+fn unlocate_cited_inputs(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(LOCATED_INPUT_PREFIX) {
+        let (before, path) = rest.split_at(start + LOCATED_INPUT_PREFIX.len());
+        let task_id = path
+            .split_once('`')
+            .and_then(|(path, _)| path.split_once('/'))
+            .filter(|(id, name)| {
+                mv_state::paths::is_valid_task_id(id) && !name.is_empty() && !name.contains('/')
+            })
+            .map(|(id, _)| id);
+        if let Some(id) = task_id {
+            out.push_str(&before[..start]);
+            out.push_str(CITED_INPUT_PREFIX);
+            rest = &path[id.len() + 1..];
+        } else {
+            out.push_str(before);
+            rest = path;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Refuses a brief that cites `` `.multiverse/input/<name>` `` with nothing
-/// that will actually land there — Python's `CitedInputMissingError`/
+/// behind it — Python's `CitedInputMissingError`/
 /// `_check_cited_inputs` (`cli.py:295-381`, backlog card `20260914-b-811e56`:
 /// three real dispatches cited such a path with nothing behind it). Called
 /// before anything is created, same as Python's placement ahead of
 /// `DispatchPlanner.plan`.
 ///
-/// A writing role gets its own worktree, and only the basenames actually
+/// A writing role gets its own worktree, and only the files actually
 /// passed to `--input` land inside it — `inputs` here are those raw
 /// `--input` values, not yet validated to exist (that happens separately,
 /// in [`render_card`]/[`RealDispatchStore::prepare`]); a cited name not
-/// among their basenames is "cited but not staged" regardless. A read-only
+/// among their [`landed_input_name`]s is "cited but not staged" regardless.
+/// The others reach the worker through [`locate_cited_inputs`]. A read-only
 /// role has no worktree and runs in the shared checkout at `project_root`
 /// directly; a cited name is only good there if a file with that basename
 /// already exists on disk under `project_root/.multiverse/input/`.
@@ -530,19 +592,19 @@ fn check_cited_inputs(
         return Ok(());
     }
     if write_scope != "none" {
-        let staged: BTreeSet<&str> = inputs
+        let staged: BTreeSet<String> = inputs
             .iter()
-            .filter_map(|raw| Path::new(raw).file_name().and_then(|n| n.to_str()))
+            .filter_map(|raw| landed_input_name(raw))
             .collect();
         for name in &cited {
-            if !staged.contains(name.as_str()) {
+            if !staged.contains(name) {
                 let staged_list = if staged.is_empty() {
                     "none".to_string()
                 } else {
-                    staged.iter().copied().collect::<Vec<_>>().join(", ")
+                    staged.into_iter().collect::<Vec<_>>().join(", ")
                 };
                 return Err(EngineError::Refused(format!(
-                    "the brief cites `.multiverse/input/{name}`, but no --input landed at that basename (staged: {staged_list}). --input copies under the source file's own basename — pass --input <a path ending in {name}>, or drop the citation."
+                    "the brief cites `.multiverse/input/{name}`, but no --input landed at that basename (staged: {staged_list}). Pass --input <a path ending in {name}>, or drop the citation. --input copies a file under its own name (a symlink under its target's) to .multiverse/inputs/<task-id>/ in the lane, and the worker's brief then names that path instead of the cited one."
                 )));
             }
         }
@@ -4698,9 +4760,17 @@ impl RealEngine {
                 .then(|| from_revise.as_ref().and_then(|r| r.existing_lane.clone()))
                 .flatten()
         });
-        let effective_task = from_revise
-            .map(|r| r.goal)
-            .unwrap_or_else(|| request.task.clone());
+        let effective_task = match from_revise {
+            // The original's own copies are only in its own lane.
+            Some(r)
+                if write_scope != "none"
+                    && (effective_into.is_none() || effective_into != r.existing_lane) =>
+            {
+                unlocate_cited_inputs(&r.goal)
+            }
+            Some(r) => r.goal,
+            None => request.task.clone(),
+        };
 
         let scope_warning = check_read_only_flags(request, &role_display, write_scope)?;
         check_cited_inputs(
@@ -7424,7 +7494,33 @@ fn acquire_fleet_lock(
 #[allow(dead_code)]
 pub(super) enum StoreGuard {
     Fleet(mv_core::lock::TimedGuard),
-    Project(mv_state::log::ProjectLock),
+    Project {
+        lock: mv_state::log::ProjectLock,
+        /// Declared after `lock`, so it drops once the lock is free.
+        #[cfg(test)]
+        released: ProjectLockReleased,
+    },
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once, when this thread next releases a project lock it took
+    /// through [`RealDispatchStore`], so a test can act in that instant as
+    /// whoever was waiting for the lock.
+    static AFTER_PROJECT_LOCK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) struct ProjectLockReleased;
+
+#[cfg(test)]
+impl Drop for ProjectLockReleased {
+    fn drop(&mut self) {
+        let hook = AFTER_PROJECT_LOCK.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
 }
 
 /// The production [`DispatchStore`]: everything [`PreparedLaunch`] needs,
@@ -8039,12 +8135,19 @@ impl RealDispatchStore {
         let skills_prompt = mv_engine::skills::render(&skill_names)
             .map_err(|e| RunnerError::Refused(format!("skills: {e}")))?;
 
+        // A reader has no copies: its citations name the shared checkout's
+        // own `.multiverse/input/`.
+        let goal = if self.write_scope == "none" {
+            self.task_text.clone()
+        } else {
+            locate_cited_inputs(&self.task_text, &self.task_id, &self.inputs)
+        };
         let mut brief = mv_engine::brief::Brief::new(
             self.task_id.clone(),
             role_display,
             self.account.name.clone(),
             cwd.to_path_buf(),
-            self.task_text.clone(),
+            goal,
         );
         brief.isolated = self.isolated;
         brief.context = context;
@@ -8452,7 +8555,9 @@ impl RealDispatchStore {
     }
 
     /// Claim the files the runner and this store write into a fresh task
-    /// directory, and write the cited copies among them. Once per launch.
+    /// directory, and write the cited copies among them. Once per launch,
+    /// under the project lock the launch id was written under: that is what
+    /// makes the id read back here this attempt's own.
     fn claim_task_files(&mut self, launch: &PreparedLaunch) -> Result<(), RunnerError> {
         if self.claimed_task_files.as_ref() == Some(&launch.task_id) {
             return Ok(());
@@ -9976,10 +10081,14 @@ impl DispatchStore for RealDispatchStore {
     }
 
     fn lock_project(&mut self) -> Result<StoreGuard, RunnerError> {
-        let guard = mv_state::log::ProjectLog::new(&self.project_root)
+        let lock = mv_state::log::ProjectLog::new(&self.project_root)
             .lock()
             .map_err(|e| RunnerError::Refused(format!("project lock: {e}")))?;
-        Ok(StoreGuard::Project(guard))
+        Ok(StoreGuard::Project {
+            lock,
+            #[cfg(test)]
+            released: ProjectLockReleased,
+        })
     }
 
     /// The fleet-wide reconcile/reclaim pass (Python `cli.py:3452-3543`),
@@ -11868,6 +11977,9 @@ mod tests {
         // A bare mention — no backticks — is prose describing the mechanism,
         // not a citation (this brief's own text does exactly this).
         assert!(cited_inputs("cites .multiverse/input/<name> with nothing behind it").is_empty());
+        // Nor is a placeholder, in a code span or not.
+        assert!(cited_inputs("cite it as `.multiverse/input/<name>`").is_empty());
+        assert!(cited_inputs("cite it as `.multiverse/input/<name>.md`").is_empty());
         // A directory mention, with no basename after it, is not a citation.
         assert!(cited_inputs("see `.multiverse/input/` for staged files").is_empty());
         assert_eq!(
@@ -11939,7 +12051,12 @@ mod tests {
             &["other.md".to_string()],
         )
         .unwrap_err();
-        assert!(matches!(&error, EngineError::Refused(m) if m.contains("no --input landed")));
+        assert!(matches!(
+            &error,
+            EngineError::Refused(m) if m.contains("no --input landed")
+                && m.contains("(staged: other.md)")
+                && m.contains("Pass --input <a path ending in spec.md>")
+        ));
         check_cited_inputs(
             "read `.multiverse/input/spec.md` first",
             "Builder",
@@ -11948,6 +12065,17 @@ mod tests {
             &["/tmp/anything/spec.md".to_string()],
         )
         .unwrap();
+
+        // A symlink is copied under its target's name, so only that one is
+        // in the lane.
+        std::fs::write(dir.path().join("target.md"), "spec").unwrap();
+        let link = dir.path().join("link.md");
+        std::os::unix::fs::symlink(dir.path().join("target.md"), &link).unwrap();
+        let link = [link.display().to_string()];
+        let check = |task: &str| check_cited_inputs(task, "Builder", dir.path(), "declared", &link);
+        let error = check("read `.multiverse/input/link.md` first").unwrap_err();
+        assert!(matches!(&error, EngineError::Refused(m) if m.contains("(staged: target.md)")));
+        check("read `.multiverse/input/target.md` first").unwrap();
 
         // Read-only role: a citation is only good if the shared checkout
         // already has that basename under `.multiverse/input/`.
@@ -13187,6 +13315,140 @@ mod tests {
         std::fs::write(&named, "spec").unwrap();
         request.inputs.push(named.display().to_string());
         RealEngine.resolve(&request).unwrap();
+    }
+
+    /// Card `20261230-b-2b030c`: a worker that follows a path its brief cites
+    /// finds the file. The preview, a queued brief and a live launch all name
+    /// the lane's copy; the task text stays the operator's. Revert: give
+    /// `Brief::new` the task text as it is and the cited path is in no lane.
+    #[test]
+    fn a_writers_brief_names_each_cited_input_where_its_copy_is() {
+        let _state_dir = StateDirEnvGuard::new();
+        for names in [vec!["spec.md"], vec!["spec.md", "plan.md"]] {
+            let (dir, mut request) = parity_fixture("builder");
+            init_git_project(Path::new(&request.project_path));
+            let goal = |folder: &str| {
+                let spans: Vec<String> = names
+                    .iter()
+                    .map(|name| format!("`{folder}/{name}`"))
+                    .collect();
+                format!("follow {} to the letter", spans.join(" and "))
+            };
+            request.task = goal(".multiverse/input");
+            for name in &names {
+                let input = dir.path().join(name);
+                std::fs::write(&input, format!("text of {name}")).unwrap();
+                request.inputs.push(input.display().to_string());
+            }
+
+            let report = RealEngine.plan(&request).unwrap().dry_run_report;
+            let mut store = RealDispatchStore::new(RealEngine.resolve(&request).unwrap(), &request);
+            let queued = queued_brief(&mut store, "Builder").unwrap();
+            let launch = store.prepare().unwrap();
+            let copies = format!(".multiverse/inputs/{}", launch.task_id);
+            for brief in [&report, &queued, &launch.brief] {
+                assert!(brief.contains(&goal(&copies)), "{brief}");
+            }
+            assert!(!launch.brief.contains(&goal(".multiverse/input")));
+            assert_eq!(store.task_text, request.task);
+            for name in &names {
+                let copy = launch.cwd.join(&copies).join(name);
+                assert_eq!(
+                    std::fs::read_to_string(copy).unwrap(),
+                    format!("text of {name}")
+                );
+            }
+        }
+    }
+
+    /// A reader has no copies, so its citation of the shared checkout's own
+    /// file stays as written, `--input` or not. Revert: locate it as a
+    /// writer's and it names a path nothing creates.
+    #[test]
+    fn a_readers_brief_keeps_its_citation_of_the_shared_checkout() {
+        let _state_dir = StateDirEnvGuard::new();
+        let (dir, mut request) = parity_fixture("scout");
+        let shared = Path::new(&request.project_path).join(".multiverse/input");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(shared.join("spec.md"), "shared").unwrap();
+        let input = dir.path().join("spec.md");
+        std::fs::write(&input, "elsewhere").unwrap();
+        request.inputs.push(input.display().to_string());
+        request.task = "read `.multiverse/input/spec.md` first".into();
+        let mut store = RealDispatchStore::new(RealEngine.resolve(&request).unwrap(), &request);
+        let launch = store.prepare().unwrap();
+        assert!(launch.brief.contains(&request.task), "{}", launch.brief);
+        assert!(!launch.brief.contains("`.multiverse/inputs/"));
+    }
+
+    /// The goal `--from-revise` takes from a stored brief names the copy in
+    /// the original's lane. That stands while the lane is reused; a fresh
+    /// lane needs the file again. Revert: keep the goal as stored and the
+    /// fresh lane's worker is sent to a path it does not have.
+    #[test]
+    fn from_revise_asks_again_for_a_cited_input_its_new_lane_lacks() {
+        let _state_dir = StateDirEnvGuard::new();
+        let source_task = "20261204-builder-3bb0f7";
+        let stored = format!("follow `.multiverse/inputs/{source_task}/spec.md`");
+        for lane_exists in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let project = dir.path().join("project");
+            init_git_project(&project);
+            let project = std::fs::canonicalize(&project).unwrap();
+            let config_path = write_revise_fixture_config(dir.path(), &project);
+            let root = if lane_exists {
+                mv_state::worktrees::Worktrees::new(&project)
+                    .unwrap()
+                    .create(source_task, "HEAD")
+                    .unwrap()
+                    .path
+            } else {
+                project.clone()
+            };
+            let source_dir = root.join(".multiverse/tasks").join(source_task);
+            std::fs::create_dir_all(&source_dir).unwrap();
+            let mut original = mv_engine::brief::Brief::new(
+                source_task,
+                "Builder",
+                "author",
+                &root,
+                stored.as_str(),
+            );
+            original.write_scope = "declared".into();
+            std::fs::write(source_dir.join("brief.md"), original.render()).unwrap();
+            std::fs::write(source_dir.join("revise"), "docs/a.md: say so\n").unwrap();
+            let mut request = request_from(&matches(&[
+                "dispatch",
+                project.to_str().unwrap(),
+                "--from-revise",
+                source_task,
+                "--dry-run",
+                "--config",
+                config_path.to_str().unwrap(),
+            ]));
+
+            if lane_exists {
+                let resolved = RealEngine.resolve(&request).unwrap();
+                assert!(resolved.task_text.contains(&stored));
+                continue;
+            }
+            let Err(error) = RealEngine.resolve(&request) else {
+                panic!("expected a refusal");
+            };
+            assert!(matches!(
+                error,
+                EngineError::Refused(m) if m.contains("Pass --input <a path ending in spec.md>")
+            ));
+            let input = dir.path().join("spec.md");
+            std::fs::write(&input, "spec").unwrap();
+            request.inputs.push(input.display().to_string());
+            let task_id = RealEngine.resolve(&request).unwrap().task_id;
+            let report = RealEngine.plan(&request).unwrap().dry_run_report;
+            assert!(
+                report.contains(&format!("follow `.multiverse/inputs/{task_id}/spec.md`")),
+                "{report}"
+            );
+        }
     }
 
     #[test]
@@ -24055,6 +24317,78 @@ esac
             assert_eq!(task_dir.join("brief.md").is_file(), replaced);
             assert_eq!(trusted(), replaced, "{task}");
         }
+    }
+
+    /// Card `20261229-b-ff08a8`: a drain that waited for the project lock
+    /// replaces a tentative lane the instant its preparation releases it. The
+    /// first attempt claimed its own launch id before that, so its cleanup
+    /// keeps the replacement's worktree, branch, files and trust entry.
+    /// Revert: call `lane_prepared` in the runner's `prepare_lane` after the
+    /// lock is dropped, and the first attempt claims the replacement's id
+    /// and removes all of it.
+    #[test]
+    fn a_lane_replaced_as_the_project_lock_is_released_keeps_everything() {
+        let parked = ParkedDrain::new(4);
+        parked.release();
+        let task = "20261229-builder-dddddd";
+        let state_dir = parked.guard._dir.path().to_path_buf();
+        let store_for = |task: &str| {
+            reserving_store(
+                &parked.config_path,
+                &state_dir,
+                "demo",
+                &parked.project,
+                Role::Builder,
+                task,
+            )
+        };
+        let mut store = store_for(task);
+        let mut drain = store_for(task);
+        drain.queued_task = Some(task.to_string());
+        let task_dir = parked
+            .project
+            .join(".multiverse/worktrees")
+            .join(task)
+            .join(".multiverse/tasks")
+            .join(task);
+        let ids = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+
+        let (seen, dir, project) = (ids.clone(), task_dir.clone(), parked.project.clone());
+        AFTER_PROJECT_LOCK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                let id = || mv_state::tasks::read_launch_id(&dir).unwrap();
+                seen.borrow_mut().push(id());
+                drain.frozen_brief = Some(std::fs::read_to_string(dir.join("brief.md")).unwrap());
+                // What `clear_crashed_lane` does for a ticket still queued.
+                discard_unrecorded_leftovers(
+                    &state_dir,
+                    &project,
+                    task,
+                    None,
+                    &drain.crashed_start_scaffold(),
+                    PaneListing::Listed(Ok(Vec::new())),
+                )
+                .unwrap();
+                drop(runner::prepare_tentative_lane(&mut drain).unwrap().unwrap());
+                seen.borrow_mut().push(id());
+            }));
+        });
+        let lane = runner::prepare_tentative_lane(&mut store).unwrap().unwrap();
+        let ids = ids.borrow();
+        assert_eq!(ids.len(), 2, "the replacement must have landed");
+        assert_ne!(ids[0], ids[1]);
+
+        assert_eq!(store.written_launch_id(task), Some(ids[0].as_bytes()));
+        assert!(!store.tentative_id_is_ours().unwrap());
+        lane.discard(&mut store);
+        assert_eq!(lane_and_branch_exist(&parked.project, task), (true, true));
+        assert!(task_dir.join("brief.md").is_file());
+        assert_eq!(
+            mv_state::tasks::read_launch_id(&task_dir).as_ref(),
+            Some(&ids[1])
+        );
+        let trust = parked.dir.path().join("account-a/config.toml");
+        assert!(std::fs::read_to_string(trust).unwrap().contains(task));
     }
 
     /// Card `20261229-b-fce3b7`: a drain killed after it trusted the lane left
