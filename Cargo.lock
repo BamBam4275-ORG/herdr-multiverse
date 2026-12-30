@@ -996,6 +996,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "mv-win"
+version = "0.1.86"
+dependencies = [
+ "tempfile",
+ "windows-sys",
+]
+
+[[package]]
 name = "nix"
 version = "0.29.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
