@@ -1948,24 +1948,8 @@ fn reclaimable_and_report(
     } else {
         Vec::new()
     };
-    let shell_checks: Vec<ReclaimShellCheck> = candidates
-        .iter()
-        .map(|candidate| match config {
-            Some(config) => {
-                super::dispatch::reclaim_shell_check(root, config, &lane_tasks, candidate, agents)
-            }
-            None if holds_unsent_text(root, None, &lane_tasks, candidate, true, agents) => {
-                ReclaimShellCheck::HeldText
-            }
-            None => ReclaimShellCheck::Clear,
-        })
-        .collect();
-    let closable = shell_checks
-        .iter()
-        .filter(|check| **check == ReclaimShellCheck::Clear)
-        .count();
-
-    let confirmed = if apply && closable > 0 {
+    let mut closable = candidates.len();
+    let confirmed = if apply && !candidates.is_empty() {
         agents.list_checked()
     } else {
         None
@@ -1975,8 +1959,15 @@ fn reclaimable_and_report(
     } else {
         Vec::new()
     };
-    for (candidate, shell_check) in candidates.iter().zip(&shell_checks) {
-        if let Some(reason) = shell_kept_because(*shell_check) {
+    for candidate in &candidates {
+        let shell_check =
+            if reclaim_pane_is_safe(candidate, if apply { confirmed.as_deref() } else { live }) {
+                super::dispatch::reclaim_shell_check(root, config, &lane_tasks, candidate, agents)
+            } else {
+                ReclaimShellCheck::Clear
+            };
+        if let Some(reason) = shell_kept_because(shell_check) {
+            closable -= 1;
             println!(
                 "  kept {} ({}, agent={}, pane={}) — {reason}",
                 sanitize_field(&candidate.task_id),
@@ -1990,7 +1981,6 @@ fn reclaimable_and_report(
         let verb = if !apply {
             "would close"
         } else if reclaim_pane_is_safe(candidate, confirmed.as_deref())
-            && !holds_unsent_text(root, config, &lane_tasks, candidate, true, agents)
             && agents.close(&candidate.pane)
         {
             "closed"
@@ -2150,23 +2140,7 @@ fn holds_unsent_text(
 
 /// Why a pane [`super::dispatch::reclaim_shell_check`] did not clear is kept.
 fn shell_kept_because(check: ReclaimShellCheck) -> Option<&'static str> {
-    match check {
-        ReclaimShellCheck::Clear => None,
-        ReclaimShellCheck::WaitingOnShell => {
-            Some("waiting-on-shell: a background shell is still running")
-        }
-        ReclaimShellCheck::WaitingOnTask => {
-            Some("waiting-on-task: a background task is still running")
-        }
-        ReclaimShellCheck::Unreadable => {
-            Some("pane could not be read to rule out running background work")
-        }
-        ReclaimShellCheck::HeldText => Some(
-            "someone is typing in the pane, or was when its brief was held back and its input \
-             line is not known to be empty yet: submit or clear the text there, then run this \
-             again",
-        ),
-    }
+    check.kept_because()
 }
 
 /// `--reclaimable`'s failed-to-start list: each lane recorded that way whose
@@ -2201,16 +2175,23 @@ fn failed_starts_and_report(
         let kept_because = dialog_kept_because(agents, &candidate.pane, kind)
             .or_else(|| {
                 let occupied = failed.occupied;
-                if !holds_unsent_text(root, config, lane_tasks, candidate, occupied, agents) {
+                if apply
+                    || !holds_unsent_text(root, config, lane_tasks, candidate, occupied, agents)
+                {
                     return None;
                 }
                 shell_kept_because(ReclaimShellCheck::HeldText).map(str::to_string)
             })
             .or_else(|| failed.keep.map(str::to_string))
             .or_else(|| {
-                let config = config.filter(|_| failed.occupied)?;
+                let config = config
+                    .filter(|_| failed.occupied && matches!(kind, "claude" | "antigravity"))?;
                 shell_kept_because(super::dispatch::reclaim_shell_check(
-                    root, config, lane_tasks, candidate, agents,
+                    root,
+                    Some(config),
+                    lane_tasks,
+                    candidate,
+                    agents,
                 ))
                 .map(str::to_string)
             });
@@ -2259,15 +2240,24 @@ fn close_failed_start(
                 && failed.keep.is_none()
         })
     });
-    let still_closable = fresh.is_some_and(|failed| {
-        dialog_kept_because(agents, &candidate.pane, kind).is_none()
-            && !holds_unsent_text(root, config, lane_tasks, candidate, failed.occupied, agents)
-    });
+    let occupied = fresh.as_ref().map(|failed| failed.occupied);
+    let still_closable =
+        occupied.is_some() && dialog_kept_because(agents, &candidate.pane, kind).is_none();
     if !still_closable {
         return (
             "NOT closed",
             " — a second look could not confirm it is safe to close".to_string(),
         );
+    }
+    if holds_unsent_text(
+        root,
+        config,
+        lane_tasks,
+        candidate,
+        occupied.unwrap_or(false),
+        agents,
+    ) {
+        return ("kept", format!(" — {}", super::dispatch::HELD_TEXT_REASON));
     }
     if !agents.close(&candidate.pane) {
         return ("NOT closed", " — Herdr refused the close".to_string());
@@ -2451,12 +2441,34 @@ fn reconcile_and_report(
         }
     };
     let current_panes = if let Some(tasks) = sweep.tasks {
-        let outcome =
-            mv_state::tasks::reconcile_project_with_tasks(root, req, &mut observed, tasks);
+        let outcome = mv_state::tasks::reconcile_project_with_tasks(
+            root,
+            req,
+            &mut observed,
+            tasks,
+            |task, agents| {
+                super::dispatch::pane_may_close(
+                    root,
+                    config,
+                    task,
+                    task.pane.as_deref().unwrap_or(""),
+                    agents,
+                )
+            },
+        );
         print_report(&outcome);
         mv_state::tasks::current_pane_agents_from(tasks)
     } else {
-        let outcome = mv_state::tasks::reconcile_project(root, req, &mut observed);
+        let outcome =
+            mv_state::tasks::reconcile_project(root, req, &mut observed, |task, agents| {
+                super::dispatch::pane_may_close(
+                    root,
+                    config,
+                    task,
+                    task.pane.as_deref().unwrap_or(""),
+                    agents,
+                )
+            });
         print_report(&outcome);
         match mv_state::tasks::current_pane_agents(root) {
             Ok(panes) => panes,
@@ -2645,6 +2657,15 @@ fn auto_reconcile_project(
             require_live: true,
         },
         &mut observed,
+        |task, agents| {
+            super::dispatch::pane_may_close(
+                root,
+                config,
+                task,
+                task.pane.as_deref().unwrap_or(""),
+                agents,
+            )
+        },
     );
     // Python re-reads outcomes recorded by reconciliation, then converges
     // stale tasks in memory without updating their outcome ordinals. Keep

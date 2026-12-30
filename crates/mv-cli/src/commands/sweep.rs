@@ -3242,7 +3242,7 @@ fn run_with(
             agents,
             |task, agents| {
                 let pane = task.pane.as_deref().unwrap_or("");
-                !super::dispatch::holds_unsent_text(path, Some(&config), task, pane, true, agents)
+                super::dispatch::pane_may_close(path, Some(&config), task, pane, agents)
             },
         );
         // Python: `if not args.dry_run and live is not None: _record_orchestrator_pass`

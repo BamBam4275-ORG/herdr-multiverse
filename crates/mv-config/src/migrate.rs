@@ -885,9 +885,15 @@ mod tests {
             "[accounts]\na = { kind = 'codex', config_dir_var = 'CODEX_HOME', config_dir = '/home/op/.config/codex', roles_allowed = ['fixer'] }\n",
         ];
         for input in fixtures {
+            // Without a drive a path is not absolute on Windows.
+            let input = if cfg!(windows) {
+                input.replace("'/home/", "'C:/home/")
+            } else {
+                input.to_string()
+            };
             let dir = tempdir().unwrap();
             let path = dir.path().join("config.toml");
-            fixture_write(&path, input).unwrap();
+            fixture_write(&path, &input).unwrap();
             let error = crate::load::load_config(&path).unwrap_err();
             assert!(error.message().contains("retired role key"), "{error}");
             let report = migrate_file(&path).unwrap();

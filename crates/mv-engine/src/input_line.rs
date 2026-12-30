@@ -185,9 +185,9 @@ pub fn held_pane_is_free(styled: Option<&str>, kind: &str, occupied: bool) -> bo
 pub(crate) const LEFT_FOR_TYPING: &str =
     "someone is typing in the pane; submit or clear the text there, then dispatch again";
 
-/// Whether the pane of a failed start whose brief was not held back may be
-/// closed. `styled` is an `--ansi` read of it made right before the close, or
-/// `None` when that failed.
+/// Whether a finished pane, or a failed start whose brief was not held
+/// back, may be closed. `styled` is an `--ansi` read of it made right before
+/// the close, or `None` when that failed.
 ///
 /// Unlike [`held_pane_is_free`], only text in the box keeps the pane. A box
 /// that is not recognised and a read that failed do not, or every launch that
@@ -201,6 +201,79 @@ pub fn failed_start_pane_is_free(styled: Option<&str>, kind: &str, briefs: &[Str
                 .iter()
                 .any(|brief| holds_only(styled, brief, kind, false))
     })
+}
+
+/// The shared verdict immediately before automatically closing a finished pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinishedPaneCheck {
+    /// Neither background work nor a person's input keeps the pane open.
+    Clear,
+    /// Claude's footer still reports a running shell or monitor.
+    WaitingOnShell,
+    /// Antigravity still reports a running background task.
+    WaitingOnTask,
+    /// Background work cannot be ruled out for Claude or Antigravity.
+    Unreadable,
+    /// The input line holds text, or is unknown after a held brief.
+    HeldText,
+}
+
+/// The explanation used by every finished-pane close path for a held input line.
+pub const HELD_TEXT_REASON: &str =
+    "someone is typing in the pane, or its input line is still unknown after a held brief: \
+     submit or clear the text there, then try again";
+
+impl FinishedPaneCheck {
+    /// Why the pane stays open, or `None` when it may close.
+    pub fn kept_because(self) -> Option<&'static str> {
+        match self {
+            Self::Clear => None,
+            Self::WaitingOnShell => Some("waiting-on-shell: a background shell is still running"),
+            Self::WaitingOnTask => Some("waiting-on-task: a background task is still running"),
+            Self::Unreadable => Some("pane could not be read to rule out running background work"),
+            Self::HeldText => Some(HELD_TEXT_REASON),
+        }
+    }
+}
+
+/// Ask both close questions using one fresh styled read, after identity and
+/// readiness checks. Strip styling for the footer classifier: escape codes
+/// around the composer or inside footer segments must not hide running work.
+/// Other vendors get only the existing input-line check and no extra read.
+/// `occupied` and `brief_held` have the same meaning as in [`held_pane_is_free`].
+pub fn finished_pane_check(
+    styled: Option<&str>,
+    kind: &str,
+    briefs: &[String],
+    brief_held: bool,
+    occupied: bool,
+) -> FinishedPaneCheck {
+    if matches!(kind, "claude" | "antigravity") {
+        let Some(styled) = styled.filter(|text| !text.trim().is_empty()) else {
+            return FinishedPaneCheck::Unreadable;
+        };
+        let text = plain(styled);
+        if text.trim().is_empty() {
+            return FinishedPaneCheck::Unreadable;
+        }
+        if crate::dispatch::pane_busy_with_background_work(kind, &text) {
+            return if kind == "claude" {
+                FinishedPaneCheck::WaitingOnShell
+            } else {
+                FinishedPaneCheck::WaitingOnTask
+            };
+        }
+    }
+    let free = if brief_held {
+        held_pane_is_free(styled, kind, occupied)
+    } else {
+        failed_start_pane_is_free(styled, kind, briefs)
+    };
+    if free {
+        FinishedPaneCheck::Clear
+    } else {
+        FinishedPaneCheck::HeldText
+    }
 }
 
 /// `error` from a [`send_prompt`] that was a second try, so its reason no
@@ -1308,6 +1381,118 @@ mod tests {
         // No box on the screen: hidden while an agent is there, gone with it.
         assert!(!held_pane_is_free(Some("working on it"), "claude", true));
         assert!(held_pane_is_free(Some("host % "), "claude", false));
+    }
+
+    /// Skip stripping ANSI and styled composer/footer captures lose their
+    /// background-work signal. Treat all vendors as unreadable and Codex's
+    /// existing failed-read close behavior changes.
+    #[test]
+    fn finished_close_uses_styled_text_for_input_and_plain_text_for_background_work() {
+        let claude =
+            include_str!("../../../tests/fixtures/stall-cause/claude-shell-still-running-idle.txt");
+        let agy =
+            include_str!("../../../tests/fixtures/stall-cause/agy-background-task-running.txt");
+        for (kind, running, clear, expected) in [
+            (
+                "claude",
+                claude,
+                claude.replace(" · 1 shell", ""),
+                FinishedPaneCheck::WaitingOnShell,
+            ),
+            (
+                "antigravity",
+                agy,
+                include_str!("../../../tests/fixtures/stall-cause/agy-idle-done-no-task.txt")
+                    .to_owned(),
+                FinishedPaneCheck::WaitingOnTask,
+            ),
+        ] {
+            let styled = running
+                .replace("❯", "\u{1b}[36m❯\u{1b}[0m")
+                .replace("1 shell", "\u{1b}[2m1 shell\u{1b}[0m")
+                .replace("●", "\u{1b}[32m●\u{1b}[0m")
+                .replace("1 task(s)", "1 \u{1b}[2mtask(s)\u{1b}[0m");
+            assert!(crate::dispatch::pane_busy_with_background_work(
+                kind, running
+            ));
+            assert!(
+                !crate::dispatch::pane_busy_with_background_work(kind, &styled),
+                "raw styled text is not reliable for {kind}"
+            );
+            assert_eq!(
+                finished_pane_check(Some(&styled), kind, &[], false, true),
+                expected
+            );
+            assert_eq!(
+                finished_pane_check(Some(&clear), kind, &[], false, true),
+                FinishedPaneCheck::Clear
+            );
+            for unreadable in [None, Some(""), Some("\u{1b}[0m")] {
+                assert_eq!(
+                    finished_pane_check(unreadable, kind, &[], false, true),
+                    FinishedPaneCheck::Unreadable
+                );
+            }
+        }
+        assert_eq!(
+            finished_pane_check(None, "codex", &[], false, true),
+            FinishedPaneCheck::Clear
+        );
+        assert_eq!(
+            finished_pane_check(Some(&codex("a draft")), "codex", &[], false, true),
+            FinishedPaneCheck::HeldText
+        );
+        assert_eq!(
+            finished_pane_check(
+                Some(&codex("\u{1b}[2mTry another task\u{1b}[0m")),
+                "codex",
+                &[],
+                false,
+                true
+            ),
+            FinishedPaneCheck::Clear
+        );
+    }
+
+    /// Finished screens already used by the input-line tests must keep only
+    /// a person's draft. Treat a suggestion, queued output or our own brief
+    /// as typed and this test leaves a worker's place occupied forever.
+    #[test]
+    fn finished_screens_release_suggestions_queued_output_and_the_runs_own_brief() {
+        let briefs = [PROMPT.to_owned()];
+        for (text, free) in [
+            ("a follow-up draft", false),
+            ("", true),
+            ("\u{1b}[2mTry another sample task\u{1b}[0m", true),
+            (PROMPT, true),
+        ] {
+            for (kind, screen) in every_vendor(text) {
+                let queued = format!("Queued message (already sent): {PROMPT}\n\n{screen}");
+                assert_eq!(
+                    failed_start_pane_is_free(Some(&queued), kind, &briefs),
+                    free,
+                    "{kind}, {text:?}: only the current input box can hold a draft"
+                );
+            }
+        }
+        let followup = include_str!("../../../tests/fixtures/composer/claude-done-followup.txt");
+        assert!(
+            !failed_start_pane_is_free(Some(followup), "claude", &briefs),
+            "the captured finished Claude pane holds a person's follow-up"
+        );
+        let hint = agy("Auto mode: edits & safe commands auto-approved (shift+tab to cycle)");
+        assert!(failed_start_pane_is_free(
+            Some(&hint),
+            "antigravity",
+            &briefs
+        ));
+        for text in ["", "\u{1b}[2mTry another sample task\u{1b}[0m"] {
+            let footer = codex_drawn("Completed", &[text], &codex_footer());
+            assert!(
+                failed_start_pane_is_free(Some(&footer), "codex", &briefs),
+                "a task title in the finished Codex footer must not hold its pane"
+            );
+        }
     }
 
     /// Card `20261230-b-bfa520`. Answer `true` for `Typed` and the pane closes
