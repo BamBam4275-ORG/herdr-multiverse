@@ -335,8 +335,25 @@ scripts behind these actions. `plugin action <words...>`,
 `scripts/plugin-action.sh`, `scripts/inspect-task.sh` and
 `scripts/reclaim-preview.sh` do; `mv_engine::plugin` holds their rules and
 `scripts/tests/test_plugin_parity.py` compares the two sides. The manifest
-still names the scripts, and nothing calls the group yet. On Windows it
-refuses, until the form of `MULTIVERSE_INVOCATION` there is decided.
+still names the scripts, and nothing calls the group yet. On Windows these
+refuse, until the form of `MULTIVERSE_INVOCATION` there is decided.
+
+`plugin open dashboard|pickers` behaves as `scripts/open-dashboard.sh` and
+`scripts/open-pickers.sh` do: it focuses the pane if it is open, first in the
+workspace `HERDR_WORKSPACE_ID` names and then in any other, and opens it
+otherwise. It needs no configuration, Herdr sees every `HERDR_*` variable, and
+the output and the exit code are Herdr's own. Unlike the scripts it gives
+`herdr pane list` 30 seconds, so that a Herdr that hangs ends the action with
+exit 1 and does not block it for ever. A list that is not JSON counts as "not
+open", and a bad record in it is skipped.
+
+`plugin pane dashboard|pickers` behaves as `scripts/dashboard-pane.sh` and
+`scripts/pickers-pane.sh` do. Each report runs in a child process, which alone
+gets the managed environment. Then the program replaces itself with `$SHELL`,
+or `/bin/sh` when that is unset or cannot be run, also after a failed report.
+At a terminal the pickers pane asks for a number and looks it up in the rows it
+printed, never in a new scan. On Windows it stops with an error instead of the
+shell: that needs a Ctrl+C handler first.
 
 ## Runtime model
 

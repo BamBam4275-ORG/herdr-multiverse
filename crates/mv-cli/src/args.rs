@@ -507,7 +507,7 @@ fn queue() -> Command {
 fn plugin() -> Command {
     group("plugin", "Commands for the Herdr plugin manifest, not for direct use")
         .hide(true)
-        .after_help("Each command uses the configuration in HERDR_PLUGIN_CONFIG_DIR and the state in HERDR_PLUGIN_STATE_DIR, and exits 3 when one of them is missing or not absolute.")
+        .after_help("Each command except open uses the configuration in HERDR_PLUGIN_CONFIG_DIR and the state in HERDR_PLUGIN_STATE_DIR. When one of them is missing or not absolute it exits 3; pane reports that and still leaves a shell.")
         .subcommand(
             Command::new("action")
                 .about("Run one multiverse command with the plugin's configuration and state; read-only unless it is start or import-python")
@@ -529,6 +529,24 @@ fn plugin() -> Command {
             Command::new("reclaim-preview")
                 .about("Preview reclaimable panes of every configured project; closes nothing"),
         )
+        .subcommand(
+            Command::new("open")
+                .about("Focus a pane of the plugin, or open it if it is not open")
+                .after_help("Needs no configuration. Takes the pane in the workspace HERDR_WORKSPACE_ID first, then one in any other. Gives `herdr pane list` 30 seconds, and exits 1 when that fails; otherwise the output and the exit code are Herdr's own.")
+                .arg(plugin_pane()),
+        )
+        .subcommand(
+            Command::new("pane")
+                .about("Print the report of a pane once, then leave an interactive shell in it")
+                .after_help("dashboard prints the board of all projects. pickers prints the open pickers; at a terminal it adds the open decisions and asks which picker to focus. The shell is SHELL, or /bin/sh when that cannot be run, and gets none of the variables set for the report. Not on Windows yet.")
+                .arg(plugin_pane()),
+        )
+}
+
+fn plugin_pane() -> Arg {
+    positional("pane", true, "Which pane of the plugin")
+        .value_name("PANE")
+        .value_parser(mv_engine::plugin::Pane::ALL.map(mv_engine::plugin::Pane::entrypoint))
 }
 
 fn heavy() -> Command {
@@ -1884,6 +1902,22 @@ mod tests {
                 .collect();
             assert_eq!(got, words);
             assert!(action.get_one::<String>("config").is_none(), "{words:?}");
+        }
+    }
+
+    #[test]
+    fn plugin_open_and_pane_take_exactly_one_known_pane() {
+        for verb in ["open", "pane"] {
+            for pane in ["dashboard", "pickers"] {
+                assert!(command()
+                    .try_get_matches_from(["multiverse", "plugin", verb, pane])
+                    .is_ok());
+            }
+            for words in [&[][..], &["board"], &["dashboard", "pickers"]] {
+                let argv = ["multiverse", "plugin", verb];
+                let argv = argv.iter().chain(words);
+                assert!(command().try_get_matches_from(argv).is_err(), "{words:?}");
+            }
         }
     }
 

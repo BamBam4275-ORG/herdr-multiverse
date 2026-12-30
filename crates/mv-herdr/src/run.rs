@@ -3,7 +3,7 @@
 //! at 8 MiB with a typed error past it, timeouts and a missing binary
 //! mapped to typed errors, never `sh -c`.
 
-use std::process::Command;
+use std::process::{Command, ExitStatus};
 use std::thread;
 use std::time::Duration;
 
@@ -47,6 +47,12 @@ fn is_real_herdr_name(binary: &str) -> bool {
         let name = name.rsplit(':').next().unwrap_or(name);
         name.eq_ignore_ascii_case("herdr") || name.eq_ignore_ascii_case("herdr.exe")
     }
+}
+
+/// Whether every call in this module refuses to start `binary`. For a caller
+/// that has to refuse before it does anything else.
+pub fn refuses_real_herdr(binary: &str) -> bool {
+    is_real_herdr_name(binary) && forbids_real_herdr()
 }
 
 /// Keep the newest complete UTF-8 text within `max_bytes`.
@@ -264,6 +270,19 @@ pub fn spawn_with_retry<T>(
     unreachable!("loop always returns on its last iteration")
 }
 
+/// `command`'s argv as a process to start, with the name of its binary.
+fn child_command(command: &HerdrCommand) -> Result<(String, Command), HerdrError> {
+    let binary = command.argv.first().cloned().unwrap_or_default();
+    if refuses_real_herdr(&binary) {
+        return Err(HerdrError::RealHerdrForbidden {
+            purpose: purpose_or_default(command),
+        });
+    }
+    let mut child_command = Command::new(&binary);
+    child_command.args(command.argv.iter().skip(1));
+    Ok((binary, child_command))
+}
+
 /// Run one Herdr command and capture its result.
 ///
 /// No shell, ever: the argv vector goes straight to `exec`, so nothing
@@ -290,27 +309,48 @@ pub fn spawn_with_retry<T>(
 /// `CommandResult` with `protocol_error` set, so a fleet reader cannot
 /// mistake it for an empty listing but a caller can still inspect it.
 pub fn run(command: &HerdrCommand, timeout: Option<Duration>) -> Result<CommandResult, HerdrError> {
-    let is_herdr = command.is_herdr;
-    let timeout_budget = effective_timeout(is_herdr, timeout);
-
-    let binary = command.argv.first().cloned().unwrap_or_default();
-    if is_real_herdr_name(&binary) && forbids_real_herdr() {
-        return Err(HerdrError::RealHerdrForbidden {
-            purpose: purpose_or_default(command),
-        });
-    }
-    let mut child_command = Command::new(&binary);
-    if command.argv.len() > 1 {
-        child_command.args(&command.argv[1..]);
-    }
+    let (binary, mut child_command) = child_command(command)?;
     // `vars_os`, not `vars`: the latter panics on any variable that is not
     // valid Unicode, however unrelated to Herdr. A lossy name still has its
     // `HERDR_` prefix, and never equals an exact name it did not have.
     for (key, _) in std::env::vars_os() {
-        if should_strip_env_var(&key.to_string_lossy(), is_herdr) {
+        if should_strip_env_var(&key.to_string_lossy(), command.is_herdr) {
             child_command.env_remove(key);
         }
     }
+    capture(command, timeout, &binary, child_command)
+}
+
+/// [`run`], but Herdr sees every `HERDR_*` variable of this process. Only for
+/// a command Herdr itself started for a plugin: there they name the session
+/// and the workspace the user is in, and Herdr acts on them.
+pub fn run_with_caller_environment(
+    command: &HerdrCommand,
+    timeout: Option<Duration>,
+) -> Result<CommandResult, HerdrError> {
+    let (binary, child_command) = child_command(command)?;
+    capture(command, timeout, &binary, child_command)
+}
+
+/// Give this process's environment, terminal and output to one Herdr command
+/// and wait for it, without a time limit. `command.stdin` is not used. For the
+/// last step of a plugin command, whose answer is Herdr's own.
+pub fn hand_over(command: &HerdrCommand) -> Result<ExitStatus, HerdrError> {
+    let (binary, mut child_command) = child_command(command)?;
+    spawn_with_retry(|| child_command.spawn(), &binary)?
+        .wait()
+        .map_err(|source| HerdrError::SpawnFailed { binary, source })
+}
+
+/// The part of [`run`] behind the choice of environment.
+fn capture(
+    command: &HerdrCommand,
+    timeout: Option<Duration>,
+    binary: &str,
+    mut child_command: Command,
+) -> Result<CommandResult, HerdrError> {
+    let is_herdr = command.is_herdr;
+    let timeout_budget = effective_timeout(is_herdr, timeout);
     let streams = ChildStreams::capture(if command.stdin.is_some() {
         ChildStream::Piped
     } else {
@@ -319,7 +359,7 @@ pub fn run(command: &HerdrCommand, timeout: Option<Duration>) -> Result<CommandR
     // Its own process group, so a timeout can kill grandchildren (a hung
     // `herdr` that exec'd a pager, or a test stub that `sleep`s) without
     // signalling this process's group.
-    let child = spawn_with_retry(|| GroupChild::spawn(&mut child_command, streams), &binary)?;
+    let child = spawn_with_retry(|| GroupChild::spawn(&mut child_command, streams), binary)?;
     // Pane/agent reads only ever want the latest state, so dropping their
     // oldest bytes is fine. A JSON listing cut at an arbitrary byte is
     // invalid JSON, not a smaller valid one, so everything else reports an
@@ -339,7 +379,7 @@ pub fn run(command: &HerdrCommand, timeout: Option<Duration>) -> Result<CommandR
             },
         )
         .map_err(|source| HerdrError::SpawnFailed {
-            binary: binary.clone(),
+            binary: binary.to_owned(),
             source,
         })?;
 
