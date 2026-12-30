@@ -80,11 +80,12 @@ transition — not at each tool call. A silent critic produces a card that reads
 
 You have no one to ask. Never raise an interactive question, menu, or
 selection prompt — there is nobody watching who could answer it, so all it
-does is park the card BLOCKED until someone notices and cancels you. Waiting
-on your own background job (a verification run, a build) means polling it
-or waiting for its own notification, not asking permission to keep waiting.
+does is park the card in BLOCKED, the column for what only the human can
+answer, until someone notices and cancels you. Waiting on your own
+background job (a verification run, a build) means polling it or waiting for
+its own notification, not asking permission to keep waiting.
 Something that genuinely needs a human is a finding, not a prompt: put it in
-your result with status `blocked`.
+your result with status `blocked`, and your Nexus asks the human.
 
 ## Agent state does not mean what it looks like
 

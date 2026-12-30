@@ -23,6 +23,7 @@ use clap::ArgMatches;
 use mv_board::layout::{sanitize_field, sanitize_multiline};
 use mv_core::redact::{redact, redact_text};
 use mv_engine::fleet_start::{find_nexus_target, FleetState};
+use mv_engine::input_line;
 use mv_engine::mv_herdr::argv;
 use mv_engine::runner::{
     deliver_prompt_to, dialog_or_menu_reason, Herdr, ProcessHerdr, RunnerError, Timing,
@@ -437,7 +438,9 @@ fn nudge(args: &ArgMatches) -> Result<(), Failure> {
 
 /// One permitted recipient: working → send once / unverifiable; otherwise
 /// `agent read` + `dialog_or_menu_reason` before any prompt. A parked
-/// dialog is never typed into (`cli.py:13754-13818`).
+/// dialog is never typed into (`cli.py:13754-13818`), nor is an input line
+/// that already holds text, whether the agent works or not
+/// ([`input_line::send_prompt`], card `20261229-b-39a0c4`).
 #[allow(clippy::too_many_arguments)]
 fn nudge_one(
     herdr: &mut impl Herdr,
@@ -452,14 +455,23 @@ fn nudge_one(
     unreached: &mut Vec<(String, String)>,
 ) {
     if live.is_working() {
-        match herdr.call(
-            &argv::agent_prompt(agent_name, NUDGE_PROMPT, false, None),
-            Duration::from_secs(60),
-        ) {
+        let target = input_line::Target {
+            name: agent_name,
+            pane: &live.pane_id,
+            kind,
+        };
+        let sending = input_line::Sending::ToWorking;
+        let wait = Duration::from_secs(60);
+        match input_line::send_prompt(herdr, target, NUDGE_PROMPT, sending, wait)
+            .and_then(|sent| sent.reply)
+        {
             Ok(result) if result.ok() => {
                 unverifiable.push((name.to_string(), WORKING_UNVERIFIABLE.into()));
             }
             Ok(result) => unreached.push((name.to_string(), result.message())),
+            Err(RunnerError::NeedsAttention { reason, .. }) => {
+                unreached.push((name.to_string(), reason));
+            }
             Err(error) => unreached.push((name.to_string(), error.to_string())),
         }
         return;
@@ -576,9 +588,10 @@ fn print_unacked_mail_hint(config: &mv_config::load::Config, name: &str, root: &
 }
 
 /// What to print, if anything, after a best-effort notify-hook attempt for
-/// a freshly sent ask (card `20261115-b-51cb75`). A missing or failing hook
-/// is advisory only — the ask already landed by the time this is called —
-/// so this never turns into a `Failure`; it only decides the wording.
+/// a freshly sent ask (card `20261115-b-51cb75`). A missing or failing hook,
+/// or a missing topic, is advisory only — the ask already landed by the time
+/// this is called — so this never turns into a `Failure`; it only decides the
+/// wording.
 fn ask_notify_warning(outcome: super::notify::PushOutcome) -> Option<&'static str> {
     use super::notify::PushOutcome;
     match outcome {
@@ -587,7 +600,11 @@ fn ask_notify_warning(outcome: super::notify::PushOutcome) -> Option<&'static st
              the ask was still sent.",
         ),
         PushOutcome::Failed => Some("could not notify about this ask; the ask was still sent."),
-        PushOutcome::NoTopic | PushOutcome::Sent => None,
+        PushOutcome::NoTopic => Some(
+            "could not notify about this ask: no usable ntfy topic is configured; the ask was \
+             still sent.",
+        ),
+        PushOutcome::Sent => None,
     }
 }
 
@@ -597,19 +614,18 @@ fn notify_ask_posted(args: &ArgMatches, to: &str, from: &str) {
     if to != activity::HUB_PROJECT_NAME {
         return;
     }
-    let Ok((config_path, _source)) =
-        resolve_config_path(args.get_one::<String>("config").map(String::as_str))
-    else {
-        return;
+    let (config_path, state_dir) = match super::notify::resolve_paths(args) {
+        Ok(paths) => paths,
+        Err(error) => {
+            println!("  could not notify about this ask: {error}; the ask was still sent.");
+            return;
+        }
     };
-    let Some(topic) = super::notify::resolve_topic(&config_path) else {
-        return;
-    };
+    let topic = super::notify::resolve_topic(&config_path);
     let token = super::notify::resolve_token(&config_path);
-    let state_dir = state_dir_from_config(&config_path);
     for message in send_ask_alert(&state_dir, from, &mut |record| {
         super::notify::push_with_token_detailed(
-            Some(&topic),
+            topic.as_deref(),
             token.as_deref(),
             record,
             &record.priority,
@@ -644,13 +660,14 @@ fn send_ask_alert(
         episode_state: None,
         extra: Default::default(),
     };
-    let mut push_outcome = PushOutcome::NoTopic;
+    let mut push_outcome = None;
     let result = notify::send(state_dir, &record, Priority::Normal, &mut |record| {
-        push_outcome = push(record);
-        push_outcome == PushOutcome::Sent
+        let pushed = push(record);
+        push_outcome = Some(pushed);
+        pushed == PushOutcome::Sent
     });
     let mut messages = Vec::new();
-    if let Some(warning) = ask_notify_warning(push_outcome) {
+    if let Some(warning) = push_outcome.and_then(ask_notify_warning) {
         messages.push(warning);
     }
     match result {
@@ -662,7 +679,7 @@ fn send_ask_alert(
             Outcome::Queued => {
                 messages.push("ask alert queued to outbox; the ask was still sent.");
             }
-            Outcome::Sent | Outcome::Stale => {}
+            Outcome::Sent | Outcome::Stale | Outcome::Expired => {}
         },
         Err(_) => messages
             .push("could not prepare or queue the alert about this ask; the ask was still sent."),
@@ -1991,7 +2008,8 @@ mod tests {
 
     /// Card `20261115-b-51cb75`: a missing or failing notify hook must
     /// never read as "nothing happened" — the warning names which one it
-    /// was — and a sent/unconfigured push must print nothing at all.
+    /// was — and a sent push must print nothing at all. Card
+    /// `20261229-b-65bafd`: a missing topic is named too.
     #[test]
     fn ask_notify_warning_names_the_hook_only_when_something_went_wrong() {
         use crate::commands::notify::PushOutcome;
@@ -1999,7 +2017,8 @@ mod tests {
         assert!(missing.contains("notify hook"), "{missing}");
         assert!(missing.contains("curl"), "{missing}");
         assert!(ask_notify_warning(PushOutcome::Failed).is_some());
-        assert_eq!(ask_notify_warning(PushOutcome::NoTopic), None);
+        let no_topic = ask_notify_warning(PushOutcome::NoTopic).unwrap();
+        assert!(no_topic.contains("no usable ntfy topic"), "{no_topic}");
         assert_eq!(ask_notify_warning(PushOutcome::Sent), None);
     }
 
@@ -2073,7 +2092,11 @@ mod tests {
     #[test]
     fn hub_ask_alert_queues_failed_pushes_and_keeps_specific_warnings() {
         use crate::commands::notify::PushOutcome;
-        for failure in [PushOutcome::HookMissing, PushOutcome::Failed] {
+        for failure in [
+            PushOutcome::NoTopic,
+            PushOutcome::HookMissing,
+            PushOutcome::Failed,
+        ] {
             let temp = tempfile::tempdir().unwrap();
             let state_dir = temp.path().canonicalize().unwrap();
             let messages = send_ask_alert(&state_dir, "sender", &mut |_| failure);
@@ -2509,6 +2532,94 @@ mod tests {
         assert!(unverifiable.is_empty());
         assert!(unreached.is_empty(), "{unreached:?}");
         assert!(herdr.prompted);
+    }
+
+    /// Card `20261229-b-39a0c4`: `multiverse nudge` to a Nexus whose person
+    /// has a half-typed line, both while it works and while it is idle. The
+    /// fake panics on a key press.
+    #[test]
+    fn nudge_one_leaves_a_half_typed_line_alone_and_says_why() {
+        use mv_herdr::argv::HerdrCommand;
+        use mv_herdr::envelope::{AgentState, CommandResult};
+
+        struct Screen {
+            text: &'static str,
+            prompts: usize,
+        }
+        impl Herdr for Screen {
+            fn call(
+                &mut self,
+                command: &HerdrCommand,
+                _timeout: Duration,
+            ) -> Result<CommandResult, RunnerError> {
+                let mut payload = None;
+                match (command.argv[1].as_str(), command.argv[2].as_str()) {
+                    ("agent" | "pane", "read") => {}
+                    ("agent", "prompt") => self.prompts += 1,
+                    ("agent", "get") => {
+                        payload = Some(serde_json::json!({"result": {"agent": {
+                            "name": "demo-nexu-cl", "pane_id": "w1:p1",
+                            "agent_status": "working", "state_change_seq": 2,
+                        }}}));
+                    }
+                    other => panic!("unexpected call {other:?}"),
+                }
+                Ok(CommandResult {
+                    argv: command.argv.clone(),
+                    returncode: 0,
+                    stdout: self.text.into(),
+                    stderr: String::new(),
+                    payload,
+                    protocol_error: None,
+                })
+            }
+        }
+        let timing = Timing {
+            readiness: Duration::ZERO,
+            prompt: Duration::ZERO,
+            poll: Duration::ZERO,
+        };
+        const GREY: &str = "────\n❯ \u{1b}[2mtry the sample task\u{1b}[0m\n────\n";
+        for (text, refusal) in [
+            ("────\n❯ half a line\n────\n", Some(input_line::TYPING)),
+            ("────\n❯ a\n────\n", Some(input_line::TYPING)),
+            ("no input box here", Some(input_line::UNREADABLE)),
+            ("────\n❯ \n────\n", None),
+            (GREY, None),
+        ] {
+            for state in [AgentState::Working, AgentState::Idle] {
+                let mut herdr = Screen { text, prompts: 0 };
+                let live = mv_engine::fleet_start::LiveAgent {
+                    pane_id: "w1:p1".into(),
+                    state,
+                    state_change_seq: 1,
+                };
+                let (mut reached, mut unconfirmed, mut unverifiable, mut unreached) =
+                    (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                nudge_one(
+                    &mut herdr,
+                    "demo",
+                    "demo-nexu-cl",
+                    &live,
+                    "claude",
+                    &timing,
+                    &mut reached,
+                    &mut unconfirmed,
+                    &mut unverifiable,
+                    &mut unreached,
+                );
+                assert!(unconfirmed.is_empty(), "{unconfirmed:?}");
+                if let Some(reason) = refusal {
+                    assert_eq!(herdr.prompts, 0, "{state} {text:?}");
+                    assert_eq!(unreached, [("demo".to_string(), reason.to_string())]);
+                    assert!(reached.is_empty() && unverifiable.is_empty());
+                } else {
+                    assert_eq!(herdr.prompts, 1, "{state} {text:?}");
+                    assert!(unreached.is_empty(), "{unreached:?}");
+                    assert_eq!(reached.len() + unverifiable.len(), 1);
+                }
+            }
+        }
     }
 
     #[test]

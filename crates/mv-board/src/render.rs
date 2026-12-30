@@ -11,13 +11,14 @@
 
 use crate::accounts::{account_section_header, render_account_cards, AccountSnapshot};
 use crate::card::{
-    split_backlog, split_dispatched, BacklogItemSnapshot, Card, DispatchedTaskSnapshot, PlacedCard,
+    placement, split_backlog, split_dispatched, BacklogItemSnapshot, Card, DispatchedTaskSnapshot,
+    PlacedCard, Placement,
 };
 use crate::columns::{
     render_columns_merged_with, sort_backlog, sort_backlog_placed, sort_blocked,
     sort_blocked_placed, sort_in_progress, sort_in_progress_placed, ColumnLayout,
 };
-use crate::layout::truncate;
+use crate::layout::{truncate, wrap_two};
 
 pub use crate::columns::{BoardColumn, CardsPerRow, StatusFilter};
 use crate::status_cards::{
@@ -179,14 +180,41 @@ pub fn render(snapshot: &BoardSnapshot, options: &RenderOptions) -> Vec<String> 
     let status = render_status(&snapshot.fleet_health, options.width);
     // Convert a whole-terminal row budget into what's left for the
     // columns: subtract the ACCOUNTS/blank/name lines already in `out`
-    // and the STATUS rows that will still follow, plus a small fixed
-    // margin (shared with `render_by_project`/`render_merged` below).
+    // and the acknowledged line and STATUS rows that will still follow,
+    // plus a small fixed margin (shared with `render_by_project`/
+    // `render_merged` below).
+    let acknowledged = acknowledged_lines(&snapshot.project, options);
     let height = options
         .height
-        .map(|rows| rows.saturating_sub(out.len() + status.len() + 2));
+        .map(|rows| rows.saturating_sub(out.len() + acknowledged.len() + status.len() + 2));
     out.extend(project_columns(&snapshot.project, options, height));
+    out.extend(acknowledged);
     out.extend(status);
     out
+}
+
+/// One line for the outcomes [`Placement::Acknowledged`] keeps out of the
+/// columns: how many, and the command that lists them. It wraps once when the
+/// terminal is too narrow for the command. Dispatched work belongs to IN
+/// PROGRESS, so a `--status` filter without that column drops this as well.
+fn acknowledged_lines(project: &ProjectSnapshot, options: &RenderOptions) -> Vec<String> {
+    let count = project
+        .tasks
+        .iter()
+        .filter(|task| placement(task) == Placement::Acknowledged)
+        .count();
+    if count == 0 || !options.statuses.in_progress {
+        return Vec::new();
+    }
+    let plural = if count == 1 { "" } else { "s" };
+    let (first, rest) = wrap_two(
+        &format!(
+            "{count} acknowledged outcome{plural}: multiverse tasks {} --acknowledged",
+            project.name
+        ),
+        options.width,
+    );
+    std::iter::once(first).chain(rest).collect()
 }
 
 /// Tag every card with `project`'s own color, leaving the bottom-right
@@ -241,19 +269,27 @@ pub fn render_by_project(fleet: &FleetSnapshot, options: &RenderOptions) -> Vec<
     let mut out = render_accounts(&fleet.fleet_health, options.width);
     let status = render_status(&fleet.fleet_health, options.width);
     let count = fleet.projects.len();
+    let acknowledged: Vec<Vec<String>> = fleet
+        .projects
+        .iter()
+        .map(|project| acknowledged_lines(project, options))
+        .collect();
+    let acknowledged_rows: usize = acknowledged.iter().map(Vec::len).sum();
     // `out` only holds the once-printed ACCOUNTS rows here; each loop
     // iteration below still pushes its own blank line + project name (2
     // more lines) before its columns, so `2 * count` reserves room for
     // those not-yet-emitted headers before splitting what's left evenly
     // across projects (plus the same small fixed margin as `render`/
     // `render_merged`).
-    let height = options
-        .height
-        .map(|rows| rows.saturating_sub(out.len() + status.len() + 2 * count + 2) / count.max(1));
-    for project in &fleet.projects {
+    let height = options.height.map(|rows| {
+        rows.saturating_sub(out.len() + acknowledged_rows + status.len() + 2 * count + 2)
+            / count.max(1)
+    });
+    for (project, acknowledged) in fleet.projects.iter().zip(acknowledged) {
         out.push(String::new());
         out.push(project_heading(project, options.width));
         out.extend(project_columns(project, options, height));
+        out.extend(acknowledged);
     }
     out.extend(status);
     out
@@ -313,12 +349,17 @@ pub fn render_merged(fleet: &FleetSnapshot, options: &RenderOptions) -> Vec<Stri
     sort_backlog_placed(&mut backlog);
 
     let status = render_status(&fleet.fleet_health, options.width);
+    let acknowledged: Vec<String> = fleet
+        .projects
+        .iter()
+        .flat_map(|project| acknowledged_lines(project, options))
+        .collect();
     // Same height-budget math as `render`'s own `+2` margin; there are no
     // per-project headers to reserve for here since the merged view skips
     // them.
     let height = options
         .height
-        .map(|rows| rows.saturating_sub(out.len() + status.len() + 2));
+        .map(|rows| rows.saturating_sub(out.len() + acknowledged.len() + status.len() + 2));
     out.extend(render_columns_merged_with(
         &blocked,
         &in_progress,
@@ -332,6 +373,7 @@ pub fn render_merged(fleet: &FleetSnapshot, options: &RenderOptions) -> Vec<Stri
             statuses: options.statuses,
         },
     ));
+    out.extend(acknowledged);
     out.extend(status);
     out
 }
@@ -774,7 +816,89 @@ mod tests {
         }
     }
 
-    /// A board with one card in each of BLOCKED (a stuck dispatch),
+    /// Card `20261229-b-2849eb`: every view counts the acknowledged outcomes
+    /// of each project in one line and gives them no card; a `--status`
+    /// filter without IN PROGRESS drops the line. Revert: return no line from
+    /// `acknowledged_lines`.
+    #[test]
+    fn acknowledged_outcomes_are_one_line_per_project() {
+        let acknowledged = |id: &str| {
+            let mut task = task(id, Some(TaskOutcome::Blocked), None);
+            task.acknowledged = true;
+            task
+        };
+        let fleet = FleetSnapshot {
+            projects: vec![
+                project(
+                    "alpha",
+                    vec![
+                        acknowledged("20261102-fixer-seen01"),
+                        acknowledged("20261102-fixer-seen02"),
+                        task("20261102-fixer-new001", Some(TaskOutcome::Blocked), None),
+                    ],
+                ),
+                project("bravo", vec![acknowledged("20261102-fixer-seen03")]),
+            ],
+            fleet_health: FleetHealth::default(),
+        };
+        let alpha = "2 acknowledged outcomes: multiverse tasks alpha --acknowledged";
+        let bravo = "1 acknowledged outcome: multiverse tasks bravo --acknowledged";
+        for height in [None, Some(60)] {
+            for (view, lines) in every_view(&fleet, &options(80, height)) {
+                let count = |wanted: &str| lines.iter().filter(|line| *line == wanted).count();
+                assert_eq!(count(alpha), 1, "{view}: {lines:?}");
+                assert_eq!(count(bravo), usize::from(view != "render"), "{view}");
+                let text = lines.join("\n");
+                assert!(!text.contains("seen0"), "{view}: {text}");
+                assert!(text.contains("new001"), "{view}: {text}");
+            }
+        }
+        let blocked_only = RenderOptions {
+            statuses: StatusFilter::from_keys([BoardColumn::Blocked]),
+            ..options(80, None)
+        };
+        for (view, lines) in every_view(&fleet, &blocked_only) {
+            let text = lines.join("\n");
+            assert!(!text.contains("acknowledged"), "{view}: {text}");
+            assert!(!text.contains("new001"), "{view}: {text}");
+        }
+        let narrow = acknowledged_lines(&fleet.projects[0], &options(40, None));
+        assert_eq!(
+            narrow,
+            [
+                "2 acknowledged outcomes: multiverse",
+                "tasks alpha --acknowledged"
+            ]
+        );
+    }
+
+    /// What waits for its Nexus comes before a lane that has waited longer.
+    /// Revert: drop `needs_nexus` from `in_progress_cmp`.
+    #[test]
+    fn what_a_nexus_has_to_look_at_is_first_in_progress() {
+        let mut running = task(
+            "20261102-fixer-running",
+            None,
+            Some(LiveAgentStatus::Running),
+        );
+        running.elapsed_seconds = Some(9_000);
+        let new = task("20261102-fixer-blocked", Some(TaskOutcome::Blocked), None);
+        let fleet = FleetSnapshot {
+            projects: vec![project("alpha", vec![running, new])],
+            fleet_health: FleetHealth::default(),
+        };
+        let one_up = RenderOptions {
+            cards_per_row: CardsPerRow::One,
+            ..options(80, None)
+        };
+        for (view, lines) in every_view(&fleet, &one_up) {
+            let row = |id: &str| lines.iter().position(|line| line.contains(id));
+            let (first, second) = (row("fixer-blocked"), row("fixer-running"));
+            assert!(first.is_some() && first < second, "{view}: {lines:?}");
+        }
+    }
+
+    /// A board with one card in each of BLOCKED (a lane at a prompt),
     /// BLOCKED (an unanswered ask), IN PROGRESS, and BACKLOG — enough of a
     /// mix to exercise n-up packing (two BLOCKED cards) and the plain
     /// single-card columns together.
@@ -782,7 +906,11 @@ mod tests {
         let mut project = project(
             "demo",
             vec![
-                task("20261102-fixer-aaaaaa", Some(TaskOutcome::Blocked), None),
+                task(
+                    "20261102-fixer-aaaaaa",
+                    None,
+                    Some(LiveAgentStatus::HerdrBlocked),
+                ),
                 task(
                     "20261102-fixer-bbbbbb",
                     None,

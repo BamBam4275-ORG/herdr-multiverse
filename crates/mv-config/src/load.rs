@@ -282,40 +282,57 @@ fn default_plugin_config_dir(home: &Path) -> PathBuf {
     home.join(".config/herdr/plugins/config/multiverse")
 }
 
-/// The Herdr plugin's own config file and state directory, which belong
-/// together: see [`plugin_paths_from_env`].
+/// The config file and the state directory alerts use, which belong together:
+/// see [`alert_paths_from_env`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PluginPaths {
-    /// `config.toml` in the plugin config directory. It may not exist.
+pub struct AlertPaths {
+    /// The topic and token are beside this `config.toml`. It may not exist.
     pub config: PathBuf,
-    /// The plugin state directory. It may not exist.
+    /// Where the queue and the send log are. It may not exist.
     pub state_dir: PathBuf,
 }
 
-/// The plugin's paths, for a caller that never opens the config and so would
-/// use the old default folder without noticing that its `config.toml` is gone
-/// (`notify`, card `20261229-b-c7d521`). `None` unless there is no
-/// `cli_override` and no `$MULTIVERSE_CONFIG`, the default config file is
-/// missing, and the default plugin config directory exists.
+/// Where a phone alert belongs once the default plugin config directory
+/// exists, for a caller that must not lose an alert over that question
+/// (`notify`, cards `20261229-b-c7d521` and `20261229-b-65bafd`).
+/// [`resolve_config_path_from_env`] refuses to choose between that directory
+/// and an old default config file; this does choose.
+///
+/// The plugin's folders win: Herdr runs the fleet from them, so its sweep tick
+/// is the one that empties the queue there. They lose only while they have no
+/// `config.toml` and the old folder does, since the plugin cannot run a fleet
+/// yet then.
+///
+/// `None`, leaving the choice to [`resolve_config_path_from_env`], when there
+/// is a `cli_override` or `$MULTIVERSE_CONFIG`, or no plugin config directory.
 /// `$MULTIVERSE_STATE_DIR` still wins for the state directory.
-pub fn plugin_paths_from_env(cli_override: Option<&Path>) -> Option<PluginPaths> {
+pub fn alert_paths_from_env(cli_override: Option<&Path>) -> Option<AlertPaths> {
     if cli_override.is_some() || std::env::var_os("MULTIVERSE_CONFIG").is_some() {
         return None;
     }
-    let mut paths = plugin_paths(&home_dir_from_env())?;
+    let mut paths = alert_paths(&home_dir_from_env())?;
     if std::env::var_os("MULTIVERSE_STATE_DIR").is_some() {
         paths.state_dir = config_state_dir_from_env(&paths.config);
     }
     Some(paths)
 }
 
-fn plugin_paths(home: &Path) -> Option<PluginPaths> {
-    let config_dir = default_plugin_config_dir(home);
-    if default_config_path(home).is_file() || !config_dir.is_dir() {
+fn alert_paths(home: &Path) -> Option<AlertPaths> {
+    let plugin_dir = default_plugin_config_dir(home);
+    if !plugin_dir.is_dir() {
         return None;
     }
-    Some(PluginPaths {
-        config: config_dir.join("config.toml"),
+    let plugin = plugin_dir.join("config.toml");
+    let old = default_config_path(home);
+    if old.is_file() && !plugin.is_file() {
+        let state_dir = config_state_dir(&old, &old, None);
+        return Some(AlertPaths {
+            config: old,
+            state_dir,
+        });
+    }
+    Some(AlertPaths {
+        config: plugin,
         state_dir: home.join(".local/state/herdr/plugins/multiverse"),
     })
 }
@@ -4376,28 +4393,56 @@ scale = "percent"
         check_default_config_fallback(home.path()).unwrap();
     }
 
-    /// Card `20261229-b-c7d521`: the old folder without its `config.toml`
-    /// gives way to the plugin's config and state together.
+    /// Cards `20261229-b-c7d521` and `20261229-b-65bafd`: every combination of
+    /// the two folders. Revert that fails it: return `None` whenever the old
+    /// config file exists.
     #[test]
-    fn plugin_paths_replace_only_a_missing_default_config() {
-        let home = tempdir().unwrap();
-        let legacy = default_config_path(home.path());
-        assert_eq!(plugin_paths(home.path()), None);
-
-        let plugin_dir = home.path().join(".config/herdr/plugins/config/multiverse");
-        fs::create_dir_all(&plugin_dir).unwrap();
-        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
-        fs::write(legacy.with_file_name("config.toml.legacy-1"), "old").unwrap();
-        assert_eq!(
-            plugin_paths(home.path()),
-            Some(PluginPaths {
-                config: plugin_dir.join("config.toml"),
-                state_dir: home.path().join(".local/state/herdr/plugins/multiverse"),
-            })
-        );
-
-        fs::write(&legacy, "legacy config").unwrap();
-        assert_eq!(plugin_paths(home.path()), None);
+    fn alert_paths_choose_one_place_for_every_combination() {
+        // Old config.toml, plugin folder, plugin config.toml; the plugin's
+        // place is expected (`None`: no choice to make).
+        for (old_config, plugin_folder, plugin_config, plugin_wins) in [
+            (false, false, false, None),
+            (true, false, false, None),
+            (false, true, false, Some(true)),
+            (false, true, true, Some(true)),
+            (true, true, false, Some(false)),
+            (true, true, true, Some(true)),
+        ] {
+            let home = tempdir().unwrap();
+            let old = default_config_path(home.path());
+            let old_dir = old.parent().unwrap().to_path_buf();
+            let plugin_dir = home.path().join(".config/herdr/plugins/config/multiverse");
+            fs::create_dir_all(&old_dir).unwrap();
+            fs::write(old_dir.join("config.toml.legacy-1"), "old").unwrap();
+            if old_config {
+                fs::write(&old, "old config").unwrap();
+            }
+            if plugin_folder {
+                fs::create_dir_all(&plugin_dir).unwrap();
+            }
+            if plugin_config {
+                fs::write(plugin_dir.join("config.toml"), "plugin config").unwrap();
+            }
+            let expected = plugin_wins.map(|plugin_wins| {
+                if plugin_wins {
+                    AlertPaths {
+                        config: plugin_dir.join("config.toml"),
+                        state_dir: home.path().join(".local/state/herdr/plugins/multiverse"),
+                    }
+                } else {
+                    AlertPaths {
+                        config: old,
+                        state_dir: old_dir,
+                    }
+                }
+            });
+            assert_eq!(
+                alert_paths(home.path()),
+                expected,
+                "old config {old_config}, plugin folder {plugin_folder}, \
+                 plugin config {plugin_config}"
+            );
+        }
     }
 
     #[test]

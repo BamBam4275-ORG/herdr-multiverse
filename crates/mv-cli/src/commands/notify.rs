@@ -9,7 +9,10 @@
 //! ([`notify::SEND_LOG_FILENAME`]). A 2xx without a readable id is not queued
 //! again, since it would arrive twice. Every failure is named
 //! ([`PushFailure`]). `sweep --tick` empties the queue a few alerts at a time
-//! ([`replay_on_tick`]), and `--check` asks the server what it holds.
+//! ([`replay_on_tick`]), and `--check` asks the server what it holds. A replay
+//! never pushes an alert older than [`notify::EXPIRE_AFTER`]: the hub gets one
+//! mail about those. Every sender takes its topic, token and state folder from
+//! [`resolve_paths`], or from the config a sweep already loaded.
 
 use std::fmt;
 use std::io::Write;
@@ -53,8 +56,7 @@ fn ntfy_url_from(raw: Option<&str>) -> String {
 /// is a shorter-lived limit.
 const NTFY_DAILY_QUOTA_CODE: u64 = 42908;
 
-/// Most queued alerts one `sweep --tick` pushes, the summary of old ones
-/// included.
+/// Most queued alerts one `sweep --tick` pushes.
 const TICK_REPLAY_MAX: usize = 5;
 
 /// Why a request to the ntfy server came to nothing.
@@ -93,9 +95,7 @@ impl PushFailure {
 impl fmt::Display for PushFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            // Python's one line for every failure, still pinned by the
-            // conformance scenarios for this case.
-            Self::NoTopic => write!(f, "ntfy unreachable"),
+            Self::NoTopic => write!(f, "no ntfy topic is configured"),
             Self::CurlMissing => write!(f, "curl was not found on PATH"),
             Self::DailyLimit => write!(f, "ntfy daily message limit reached (HTTP 429)"),
             Self::RateLimit => write!(f, "ntfy rate limit reached (HTTP 429)"),
@@ -310,23 +310,10 @@ fn read_reply(exit: Option<i32>, stdout: &[u8]) -> Result<Reply, PushFailure> {
     })
 }
 
-/// [`push_with_token`] without a token. No send log is kept, since the caller
-/// names no state folder: prefer [`deliver_recorded`].
-#[allow(dead_code)] // Signature kept for callers in other modules.
-pub(crate) fn push(
-    topic: Option<&str>,
-    record: &QueuedNotification,
-    priority: &str,
-    tags: &[String],
-) -> bool {
-    push_with_token(topic, None, record, priority, tags)
-}
-
 /// What a notify-hook attempt actually did, for a caller that needs to name
 /// the failure precisely (card `20261115-b-51cb75`: `activity send --ask`
 /// must tell the operator the notify hook itself was missing, not just that
-/// nothing happened). [`push_with_token`] keeps its existing bool-only
-/// contract by collapsing this down to `Sent`/not.
+/// nothing happened).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PushOutcome {
     /// No topic configured; nothing was attempted.
@@ -339,27 +326,11 @@ pub(crate) enum PushOutcome {
     Sent,
 }
 
-/// [`push`], plus an optional `Authorization: Bearer` header
-/// (`notify.py:361-421`'s `_read_token`) and ntfy's own title/body bounds
-/// (`notify.py:403-406`'s own `_bound_notification` call in `ntfy_push`) —
-/// applied again here even though [`notify::send`] already bounded the
-/// record, since a delivered send's body can grow past the limit again once
-/// the suppressed-streak suffix is appended.
-#[allow(dead_code)] // Signature kept for callers in other modules.
-pub(crate) fn push_with_token(
-    topic: Option<&str>,
-    token: Option<&str>,
-    record: &QueuedNotification,
-    priority: &str,
-    tags: &[String],
-) -> bool {
-    push_with_token_detailed(topic, token, record, priority, tags) == PushOutcome::Sent
-}
-
-/// [`push_with_token`], but naming *why* no push happened rather than
+/// Push `record` once, naming *why* no push happened rather than
 /// collapsing every non-success into the same `false` — a missing notify
 /// hook binary is a different failure than a reachable one that declined
-/// the push, and only the first has a precise name worth surfacing.
+/// the push, and only the first has a precise name worth surfacing. No send
+/// log is kept: prefer [`deliver_recorded`].
 pub(crate) fn push_with_token_detailed(
     topic: Option<&str>,
     token: Option<&str>,
@@ -375,9 +346,25 @@ pub(crate) fn push_with_token_detailed(
     }
 }
 
+/// Whether a sweep's own alert was accepted. A failure is named on stderr;
+/// the caller's [`notify::send`] then queues the alert.
+pub(crate) fn accepted_or_named(delivery: &Delivery) -> bool {
+    match delivery {
+        Delivery::Accepted(_) => true,
+        Delivery::Failed(failure) => {
+            eprintln!("notify: {failure}, queued to outbox");
+            false
+        }
+    }
+}
+
 /// The `curl -K -` config text itself, pulled out of [`deliver`] so
 /// it can be checked without spawning a real `curl` or reaching any
-/// network — this crate never sends a real ntfy push from a test.
+/// network — this crate never sends a real ntfy push from a test. ntfy's own
+/// title/body bounds (`notify.py:403-406`) are applied again here even though
+/// [`notify::send`] already bounded the record, since a delivered send's body
+/// can grow past the limit again once the suppressed-streak suffix is
+/// appended.
 fn curl_config(
     ntfy_url: &str,
     topic: &str,
@@ -416,12 +403,38 @@ fn curl_config(
 /// `commands::sweep`'s own picker alert — which has no `--topic` CLI flag
 /// of its own to read an override from — resolves the topic the same way.
 pub(crate) fn resolve_topic(config_path: &Path) -> Option<String> {
-    let topic_path = std::env::var_os("MULTIVERSE_NTFY_TOPIC_FILE")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| config_path.with_file_name("ntfy-topic"));
-    let topic = std::fs::read_to_string(topic_path).ok()?;
+    let topic = std::fs::read_to_string(topic_file(config_path)).ok()?;
     let trimmed = topic.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn topic_file(config_path: &Path) -> PathBuf {
+    std::env::var_os("MULTIVERSE_NTFY_TOPIC_FILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| config_path.with_file_name("ntfy-topic"))
+}
+
+/// Why [`resolve_topic`] found nothing, naming the file but never what it
+/// holds. `None` for a topic file that is simply absent beside a config the
+/// caller named: that case has Python's own line in [`outcome`], which the
+/// conformance scenarios compare byte for byte.
+fn unusable_topic(config_path: &Path, config_was_named: bool) -> Option<String> {
+    let path = topic_file(config_path);
+    let reason = match std::fs::read_to_string(&path) {
+        Ok(topic) if !topic.trim().is_empty() => return None,
+        Ok(_) => "the file is empty".to_string(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if config_was_named {
+                return None;
+            }
+            "there is no such file".to_string()
+        }
+        Err(error) => error.to_string(),
+    };
+    Some(format!(
+        "no usable ntfy topic in {}: {reason}",
+        path.display()
+    ))
 }
 
 /// `MULTIVERSE_NTFY_TOKEN_FILE`, else `<config dir>/ntfy-token`, trimmed and
@@ -444,8 +457,16 @@ pub(crate) fn resolve_token(config_path: &Path) -> Option<String> {
 /// queued.
 fn outcome(result: SendResult, delivery: Option<&Delivery>) -> String {
     if result.unreachable {
-        if let Some(Delivery::Failed(failure)) = delivery {
-            eprintln!("notify: {failure}, queued to outbox");
+        match delivery {
+            // Python's one line for every failure, still pinned by the
+            // conformance scenarios for this case.
+            Some(Delivery::Failed(PushFailure::NoTopic)) => {
+                eprintln!("notify: ntfy unreachable, queued to outbox");
+            }
+            Some(Delivery::Failed(failure)) => {
+                eprintln!("notify: {failure}, queued to outbox");
+            }
+            _ => {}
         }
     }
     match (result.outcome, delivery) {
@@ -454,6 +475,7 @@ fn outcome(result: SendResult, delivery: Option<&Delivery>) -> String {
         (Outcome::Suppressed, _) => "suppressed".to_string(),
         (Outcome::Queued, _) => "queued".to_string(),
         (Outcome::Stale, _) => "stale".to_string(),
+        (Outcome::Expired, _) => "expired, not sent".to_string(),
     }
 }
 
@@ -461,17 +483,36 @@ fn outcome(result: SendResult, delivery: Option<&Delivery>) -> String {
 /// when nothing was pushed for it).
 type Replayed = (QueuedNotification, SendResult, Option<Delivery>);
 
+/// The hub's project directory, whose inbox hears about expired alerts. An
+/// `Err` says why there is none, and keeps those alerts queued.
+fn hub_root(config_path: &Path, state_dir: &Path) -> Result<PathBuf, String> {
+    use mv_config::load::{config_state_dir_from_env, default_home_path};
+
+    let root = mv_state::log::resolve_configured_hub_root(Some(config_path))?
+        .ok_or("no hub project is configured")?;
+    // A hub without a `path` lives in the state folder. The config loader
+    // works that folder out from the environment, which does not know about
+    // the plugin folders [`resolve_paths`] may have chosen.
+    if root == default_home_path(&config_state_dir_from_env(config_path)) {
+        return Ok(default_home_path(state_dir));
+    }
+    Ok(root)
+}
+
 /// Replay the queue through `transport`, at most `max_attempts` pushes and
-/// none after a failure the next alert would meet too.
+/// none after a failure the next alert would meet too. `hub` is only asked
+/// when an alert expired.
 fn replay(
     state_dir: &Path,
     max_attempts: usize,
+    hub: &mut dyn FnMut() -> Result<PathBuf, String>,
     transport: &mut impl FnMut(&QueuedNotification) -> Delivery,
 ) -> Result<Vec<Replayed>, NotifyError> {
     let mut deliveries = Vec::new();
     let results = notify::flush_bounded(
         state_dir,
         max_attempts,
+        hub,
         &mut |record: &QueuedNotification| {
             let delivery = transport(record);
             let pushed = match &delivery {
@@ -505,32 +546,48 @@ pub(crate) fn replay_on_tick(config_path: &Path, state_dir: &Path) -> Vec<String
         return Vec::new();
     }
     let token = resolve_token(config_path);
-    replay_lines(state_dir, &mut |record: &QueuedNotification| {
-        deliver_recorded(
-            state_dir,
-            topic.as_deref(),
-            token.as_deref(),
-            record,
-            &record.priority,
-            &record.tags,
-        )
-    })
+    replay_lines(
+        state_dir,
+        &mut || hub_root(config_path, state_dir),
+        &mut |record: &QueuedNotification| {
+            deliver_recorded(
+                state_dir,
+                topic.as_deref(),
+                token.as_deref(),
+                record,
+                &record.priority,
+                &record.tags,
+            )
+        },
+    )
 }
 
 fn replay_lines(
     state_dir: &Path,
+    hub: &mut dyn FnMut() -> Result<PathBuf, String>,
     transport: &mut impl FnMut(&QueuedNotification) -> Delivery,
 ) -> Vec<String> {
-    let replayed = match replay(state_dir, TICK_REPLAY_MAX, transport) {
+    let replayed = match replay(state_dir, TICK_REPLAY_MAX, hub, transport) {
         Ok(replayed) => replayed,
         Err(error) => return vec![format!("notify queue: not replayed: {error}")],
     };
     let mut lines = Vec::new();
+    let expired = replayed
+        .iter()
+        .filter(|(_, result, _)| result.outcome == Outcome::Expired)
+        .count();
+    if expired > 0 {
+        lines.push(format!(
+            "notify queue: {expired} older than {} hours expired, not sent; the hub has one mail \
+             about them",
+            notify::EXPIRE_AFTER.as_secs() / 3600
+        ));
+    }
     for (record, result, delivery) in &replayed {
         let words = match (result.outcome, delivery) {
             (Outcome::Queued, Some(Delivery::Failed(failure))) => format!("queued ({failure})"),
-            // Not tried this time: counted below.
-            (Outcome::Queued, _) => continue,
+            // Not tried this time: counted below. Expired: counted above.
+            (Outcome::Queued | Outcome::Expired, _) => continue,
             (_, delivery) => outcome(*result, delivery.as_ref()),
         };
         lines.push(format!("notify queue: {}", flush_line(record, &words)));
@@ -571,10 +628,11 @@ fn usage_missing_fields() -> Failure {
 fn run_with_state(
     args: &ArgMatches,
     state_dir: &Path,
+    hub: &mut dyn FnMut() -> Result<PathBuf, String>,
     transport: &mut impl FnMut(&QueuedNotification) -> Delivery,
 ) -> Result<(), Failure> {
     if args.get_flag("flush") {
-        for (record, result, delivery) in replay(state_dir, usize::MAX, transport)
+        for (record, result, delivery) in replay(state_dir, usize::MAX, hub, transport)
             .map_err(|error| Failure::Operation(error.to_string()))?
         {
             let words = outcome(result, delivery.as_ref());
@@ -727,22 +785,29 @@ fn held_messages(body: &[u8]) -> Vec<String> {
         .collect()
 }
 
-/// The config path (for the topic and token beside it) and the state folder.
-/// Notify never opens the config, so nothing else would notice that the old
-/// default folder has lost its `config.toml` and the fleet now lives in the
-/// plugin folders (card `20261229-b-c7d521`). An alert must not be lost over
-/// that: use the plugin folders and say so.
-fn resolve_paths(args: &ArgMatches) -> Result<(PathBuf, PathBuf), Failure> {
+/// The non-blank `--config` value.
+fn given_config(args: &ArgMatches) -> Option<&str> {
+    args.get_one::<String>("config")
+        .map(String::as_str)
+        .filter(|value| !value.trim().is_empty())
+}
+
+/// The config path (for the topic and token beside it) and the state folder:
+/// the one answer for every alert that has no loaded config to take them from.
+/// Other commands refuse to choose between the old default folder and the
+/// Herdr plugin's, or find no config at all (cards `20261229-b-65bafd` and
+/// `20261229-b-c7d521`). An alert must not be lost over that:
+/// [`mv_config::load::alert_paths_from_env`] chooses, and this says so.
+pub(crate) fn resolve_paths(args: &ArgMatches) -> Result<(PathBuf, PathBuf), Failure> {
     let explicit = args.get_one::<String>("config").map(String::as_str);
-    let given = explicit.filter(|value| !value.trim().is_empty());
-    if let Some(plugin) = mv_config::load::plugin_paths_from_env(given.map(Path::new)) {
+    if let Some(paths) = mv_config::load::alert_paths_from_env(given_config(args).map(Path::new)) {
         eprintln!(
-            "notify: the default config file is missing; using the Herdr plugin's config {} \
+            "notify: no config was named and the Herdr plugin's folder exists; using config {} \
              and state folder {}",
-            plugin.config.display(),
-            plugin.state_dir.display()
+            paths.config.display(),
+            paths.state_dir.display()
         );
-        return Ok((plugin.config, plugin.state_dir));
+        return Ok((paths.config, paths.state_dir));
     }
     let (config_path, _) = resolve_config_path(explicit)?;
     let state_dir = state_dir_from_config(&config_path);
@@ -774,11 +839,17 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
             }
             return Ok(());
         }
+        let config_was_named =
+            given_config(args).is_some() || std::env::var_os("MULTIVERSE_CONFIG").is_some();
+        if let Some(reason) = unusable_topic(&config_path, config_was_named) {
+            eprintln!("notify: {reason}");
+        }
         let tags: Vec<String> = args
             .get_many::<String>("tag")
             .map(|values| values.cloned().collect())
             .unwrap_or_default();
-        run_with_state(args, &state_dir, &mut |record: &QueuedNotification| {
+        let hub = &mut || hub_root(&config_path, &state_dir);
+        run_with_state(args, &state_dir, hub, &mut |record: &QueuedNotification| {
             // A flushed record carries its own originally-chosen priority
             // (`record.priority`); a fresh (non-flush) send's record was
             // just built from this same `args`, so reading it back off the
@@ -816,6 +887,11 @@ mod tests {
     use crate::args;
 
     const OFFLINE: Delivery = Delivery::Failed(PushFailure::NoNetwork);
+
+    /// For a run in which no alert is old enough to ask for the hub.
+    fn no_hub() -> Result<std::path::PathBuf, String> {
+        panic!("nothing expired")
+    }
 
     fn reply(body: &str) -> Reply {
         Reply {
@@ -899,7 +975,7 @@ mod tests {
             ])
             .unwrap();
         let sub = matches.subcommand_matches("notify").unwrap();
-        super::run_with_state(sub, state.path(), &mut |_| {
+        super::run_with_state(sub, state.path(), &mut no_hub, &mut |_| {
             Delivery::Accepted(Receipt::from_reply(&reply("")))
         })
         .unwrap();
@@ -967,7 +1043,9 @@ mod tests {
                 .try_get_matches_from(std::iter::once("multiverse").chain(argv))
                 .unwrap();
             let sub = matches.subcommand_matches("notify").unwrap();
-            assert!(super::run_with_state(sub, state.path(), &mut |_| OFFLINE).is_ok());
+            assert!(
+                super::run_with_state(sub, state.path(), &mut no_hub, &mut |_| OFFLINE).is_ok()
+            );
         }
         let queued =
             mv_state::notify::load_outbox(&state.path().join("notify-outbox.jsonl")).unwrap();
@@ -991,7 +1069,7 @@ mod tests {
         assert_eq!(error.code(), 2);
 
         let state = tempfile::tempdir().unwrap();
-        let error = super::run_with_state(sub, state.path(), &mut |_| OFFLINE)
+        let error = super::run_with_state(sub, state.path(), &mut no_hub, &mut |_| OFFLINE)
             .expect_err("run_with_state must refuse the missing trio");
         assert!(matches!(
             error,
@@ -1015,7 +1093,6 @@ mod tests {
             episode_state: None,
             extra: Default::default(),
         };
-        assert!(!super::push(None, &record, "normal", &[]));
         assert_eq!(
             super::push_with_token_detailed(None, None, &record, "normal", &[]),
             super::PushOutcome::NoTopic
@@ -1068,7 +1145,7 @@ mod tests {
             ])
             .unwrap();
         let sub = matches.subcommand_matches("notify").unwrap();
-        super::run_with_state(sub, state.path(), &mut |_| OFFLINE).unwrap();
+        super::run_with_state(sub, state.path(), &mut no_hub, &mut |_| OFFLINE).unwrap();
         let queued =
             mv_state::notify::load_outbox(&state.path().join("notify-outbox.jsonl")).unwrap();
         assert_eq!(queued[0].tags, vec!["a", "b"]);
@@ -1091,7 +1168,7 @@ mod tests {
             ])
             .unwrap();
         let sub = matches.subcommand_matches("notify").unwrap();
-        super::run_with_state(sub, state.path(), &mut |_| OFFLINE).unwrap();
+        super::run_with_state(sub, state.path(), &mut no_hub, &mut |_| OFFLINE).unwrap();
         let queued =
             mv_state::notify::load_outbox(&state.path().join("notify-outbox.jsonl")).unwrap();
         assert!(queued[0].episode_key.is_none());

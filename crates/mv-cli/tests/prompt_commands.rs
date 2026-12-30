@@ -155,6 +155,11 @@ fn cases(project: &str) -> Vec<Case> {
             args: s(&["tasks", "--acknowledge", "20261101-fixer-bbbbbb"]),
         },
         Case {
+            source: "prompts/role-nexus.md",
+            expect: "multiverse tasks PROJECT --acknowledged",
+            args: s(&["tasks", "sandbox", "--acknowledged"]),
+        },
+        Case {
             // `--help` is clap's own flag, not one this crate defines;
             // the expected outcome is `DisplayHelp` (exit 0), asserted
             // specially below rather than via `USAGE_ERROR_MARKER`.

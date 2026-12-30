@@ -790,6 +790,17 @@ class HerdrAllowlistTests(unittest.TestCase):
                     [self.rename, *self.py_poll, self.prompt, *self.py_poll],
                     [self.rename, *self.rs_poll, self.prompt, *self.rs_poll], command), [])
 
+    def test_rusts_styled_read_before_a_prompt_is_a_visible_read(self):
+        styled = ["pane", "read", "w1:p1", "--source", "visible", "--ansi"]
+        py = [self.rename, *self.py_poll, self.prompt]
+        for command in ("dispatch", "council", "start"):
+            with self.subTest(command=command):
+                rs = [self.rename, *self.rs_poll, styled, self.prompt]
+                self.assertEqual(self.diffs(py, rs, command), [])
+        other = [*styled[:2], "w1:p2", *styled[3:]]
+        self.assertTrue(self.diffs(py, [self.rename, other, self.prompt]))
+        self.assertTrue(self.diffs([styled], [styled[:5]], "tasks"))
+
     def test_agent_start_also_establishes_the_exact_poll_target(self):
         start = ["agent", "start", "sandbox-scou-ex", "--kind", "codex", "--pane", "w1:p1"]
         self.assertEqual(self.diffs([start, *self.py_poll], [start, *self.rs_poll]), [])

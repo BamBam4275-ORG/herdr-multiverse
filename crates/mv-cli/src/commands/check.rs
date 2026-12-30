@@ -1445,11 +1445,14 @@ fn tmp_scratch_warning_at(
         .max_by_key(|(_, count)| *count)
         .map(|(path, _)| path)
         .unwrap_or_else(|| biggest_members[0].clone());
+    // Meant to be pasted into a shell. Both values are quoted, and
+    // `-mindepth 1` keeps `target_dir` itself out: it is often a `tmp.*`
+    // folder too, when `TMPDIR` came from `mktemp -d`.
     let find_cmd = format!(
-        "find {} -maxdepth 1 -name 'tmp.*' -mmin +60 -exec sh -c \
-         'test -f \"$1/{marker}\"' _ {{}} \\; -exec rm -rf {{}} +",
-        sanitize_field(&target_dir.display().to_string()),
-        marker = sanitize_field(marker)
+        "find {} -mindepth 1 -maxdepth 1 -type d -name 'tmp.*' -mmin +60 -exec sh -c \
+         'test -f \"$1/$2\"' _ {{}} {} \\; -exec rm -rf {{}} +",
+        argv::posix_quote(&sanitize_field(&target_dir.display().to_string())),
+        argv::posix_quote(&sanitize_field(marker))
     );
     Some(format!(
         "{where_text} together hold {total_gb:.1} GB — {} tmp.* \
@@ -2922,7 +2925,7 @@ mod tests {
     fn tmp_scratch_warning_names_a_project_copy_above_the_threshold() {
         let dir = tempfile::tempdir().unwrap();
         let sandbox = dir.path().join("sandbox");
-        let tmpdir = dir.path().join("tmpdir");
+        let tmpdir = dir.path().join("tmp dir");
         let private_tmp = dir.path().join("private");
         fs::create_dir_all(&sandbox).unwrap();
         fs::create_dir_all(&tmpdir).unwrap();
@@ -2959,7 +2962,15 @@ mod tests {
         let message = tmp_scratch_warning_at(&config, Some(&tmpdir), Some(&private_tmp), 0)
             .expect("threshold 0 fires");
         assert!(message.contains("sandbox copies (1 of them)"), "{message}");
-        assert!(message.contains("CHARTER.md"), "{message}");
+        assert!(message.contains("_ {} 'CHARTER.md' \\;"), "{message}");
+        // Unquoted, the space would hand `find` two other folders to clear.
+        assert!(
+            message.contains(&format!(
+                "find '{}' -mindepth 1 -maxdepth 1 -type d ",
+                tmpdir.display()
+            )),
+            "{message}"
+        );
     }
 
     #[test]

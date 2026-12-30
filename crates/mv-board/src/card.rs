@@ -11,7 +11,10 @@ pub enum Column {
     Backlog,
 }
 
-/// Why a dispatched lane has stopped moving, for the BLOCKED note text.
+/// What a dispatched lane's own pane and status file say about it.
+/// [`placement`] turns it into a column. Only [`Self::HerdrBlocked`] and
+/// [`Self::PromptBlocked`] mean that a prompt is open in a live pane, which
+/// agents may not answer; every other value waits on the lane or its Nexus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LiveAgentStatus {
     Running,
@@ -26,7 +29,8 @@ pub enum LiveAgentStatus {
     /// garbled (e.g. truncated) write, not silence. Always wins over
     /// `Running`/`Stalled`/`Awaiting`, no matter what the live pane
     /// reports — card `20261117-b-46b159`, matching `tasks`'s own
-    /// `garbled` row (card `20261117-b-437eeb`).
+    /// `garbled` row (card `20261117-b-437eeb`). Only a prompt open in the
+    /// lane's own pane goes before it, since that waits for the human.
     Garbled,
 }
 
@@ -67,6 +71,7 @@ pub struct DispatchedTaskSnapshot {
     pub elapsed_seconds: Option<u64>,
     pub limited_count: u32,
     pub outcome: Option<TaskOutcome>,
+    /// For a recorded outcome, `None` means that its own pane is not live.
     pub live_status: Option<LiveAgentStatus>,
     /// `"awaiting, no live agent"` / `"unrecorded, needs --reconcile"` / etc.
     pub state_note: Option<String>,
@@ -75,6 +80,8 @@ pub struct DispatchedTaskSnapshot {
     /// Set when the status file says `done` but the lane has uncommitted
     /// changes, or git could not read it.
     pub dirty_done_detail: Option<DirtyDone>,
+    /// Whether the outcome recorded last is itself acknowledged. A newer
+    /// outcome after an acknowledgement is not.
     pub acknowledged: bool,
     /// Pre-formatted top-right corner clock, from `finished_at` or
     /// `dispatched_at` (`board.py`'s `_task_card.corner_when`).
@@ -136,6 +143,7 @@ pub struct Card {
     /// Sort-only: not rendered.
     pub(crate) wait_seconds: Option<u64>,
     pub(crate) acknowledged: bool,
+    pub(crate) needs_nexus: bool,
 }
 
 /// A `Card` carrying its project's color tag. `render`'s single-project
@@ -151,6 +159,62 @@ pub struct PlacedCard {
     pub agent_color: Option<u8>,
 }
 
+/// Where a dispatched task belongs on the board.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placement {
+    /// BLOCKED: a prompt is open in its live pane, and only the human may
+    /// answer it.
+    Blocked,
+    /// IN PROGRESS, sorted first: its Nexus has to look at it.
+    NeedsNexus,
+    /// IN PROGRESS.
+    InProgress,
+    /// No column: a blocked outcome that was acknowledged and has no live
+    /// pane. Each project counts these in one line.
+    Acknowledged,
+    /// No column: it ended `done` or `failed`.
+    Settled,
+}
+
+/// The words on every card that waits for its Nexus and not for the human.
+pub const NEXUS_HAS_TO_LOOK: &str = "its Nexus has to look";
+
+/// The one rule for where a dispatched task goes. The human's own words:
+/// "blocked are ones that require my response only" (card
+/// `20261229-b-2849eb`). `status --json` counts lanes by the same rule.
+///
+/// A `state_note` starting `"queued, position "` is a ticket with no pane and
+/// no outcome (dispatch-queue.md §11). A dirty or unreadable `done` lane and
+/// a `"pane gone, status "` note stay visible whatever outcome is recorded:
+/// the status file alone never settles them.
+pub fn placement(task: &DispatchedTaskSnapshot) -> Placement {
+    let noted = |prefix: &str| {
+        task.state_note
+            .as_deref()
+            .is_some_and(|note| note.starts_with(prefix))
+    };
+    if noted("queued, position ") {
+        return Placement::InProgress;
+    }
+    let unsettled = task.dirty_done_detail.is_some() || noted("pane gone, status ");
+    if !unsettled && matches!(task.outcome, Some(TaskOutcome::Done | TaskOutcome::Failed)) {
+        return Placement::Settled;
+    }
+    match task.live_status {
+        Some(LiveAgentStatus::HerdrBlocked | LiveAgentStatus::PromptBlocked) => {
+            return Placement::Blocked
+        }
+        Some(LiveAgentStatus::Garbled) => return Placement::NeedsNexus,
+        _ => {}
+    }
+    match task.outcome {
+        _ if unsettled => Placement::NeedsNexus,
+        Some(TaskOutcome::Blocked) if !task.acknowledged => Placement::NeedsNexus,
+        Some(TaskOutcome::Blocked) if task.live_status.is_none() => Placement::Acknowledged,
+        _ => Placement::InProgress,
+    }
+}
+
 fn status_text(snapshot: &DispatchedTaskSnapshot) -> String {
     // `board.py`'s `_task_card`: account, compact elapsed, then
     // `limited ×N` with no brackets — role lives on the bottom rail.
@@ -164,7 +228,11 @@ fn status_text(snapshot: &DispatchedTaskSnapshot) -> String {
 
 /// Build the renderable card for one dispatched task.
 pub fn task_card(snapshot: &DispatchedTaskSnapshot) -> Card {
+    let needs_nexus = placement(snapshot) == Placement::NeedsNexus;
     let mut notes = Vec::new();
+    if needs_nexus && snapshot.outcome == Some(TaskOutcome::Blocked) {
+        notes.push("recorded blocked".to_string());
+    }
     if let Some(note) = &snapshot.state_note {
         notes.push(note.clone());
     }
@@ -173,7 +241,7 @@ pub fn task_card(snapshot: &DispatchedTaskSnapshot) -> Card {
     }
     // A dirty-done detail always wins over the acknowledged note: once a
     // lane is flagged for uncommitted changes, or as unreadable, showing just
-    // "acknowledged" would hide that it still needs a human decision.
+    // "acknowledged" would hide that it still needs a decision.
     match &snapshot.dirty_done_detail {
         Some(DirtyDone::Uncommitted(detail)) => notes.push(format!(
             "done but lane has uncommitted changes({detail}): commit, or record failed/superseded"
@@ -186,7 +254,10 @@ pub fn task_card(snapshot: &DispatchedTaskSnapshot) -> Card {
         None => {}
     }
     let mut status = status_text(snapshot);
-    if !notes.is_empty() {
+    if needs_nexus {
+        // Before the reason: a card shows two lines of this text at most.
+        status.push_str(&format!(", {NEXUS_HAS_TO_LOOK}: {}", notes.join(", ")));
+    } else if !notes.is_empty() {
         // Python joins notes with `", "`, not an em-dash.
         status.push_str(", ");
         status.push_str(&notes.join(", "));
@@ -204,6 +275,7 @@ pub fn task_card(snapshot: &DispatchedTaskSnapshot) -> Card {
         corner_age: snapshot.corner_age.clone(),
         wait_seconds: snapshot.elapsed_seconds,
         acknowledged: snapshot.acknowledged,
+        needs_nexus,
     }
 }
 
@@ -244,78 +316,26 @@ pub fn backlog_card(item: &BacklogItemSnapshot) -> Card {
         corner_age: item.corner_age.clone(),
         wait_seconds: item.elapsed_seconds,
         acknowledged: item.answered.is_some(),
+        needs_nexus: false,
     }
 }
 
-/// Split dispatched tasks into (BLOCKED, IN PROGRESS). A resolved
-/// `done`/`failed` outcome renders in neither column.
-///
-/// A `state_note` starting `"queued, position "` is IN PROGRESS
-/// (dispatch-queue.md §11) ahead of every other check: queued tickets
-/// have no pane and no recorded outcome.
-///
-/// `dirty_done_detail` and a `"pane gone, status "`-prefixed `state_note`
-/// each force a card to BLOCKED ahead of every other remaining check, matching
-/// `board.py`'s `_split_dispatched`: `if t.dirty_done or t.reason.
-/// startswith("pane gone, status "): blocked.append(t)` comes first in
-/// that function too, before it even asks `_effective_status`. Both cases
-/// carry no recorded `blocked` outcome — the status file says `done`, or
-/// the task is merely UNRECORDED — so without this bypass they fall
-/// through to IN PROGRESS and sit there needing a decision nobody is
-/// shown (critic finding 6).
+/// Split dispatched tasks into (BLOCKED, IN PROGRESS), by [`placement`].
 pub fn split_dispatched(tasks: &[DispatchedTaskSnapshot]) -> (Vec<Card>, Vec<Card>) {
     let mut blocked = Vec::new();
     let mut in_progress = Vec::new();
     for task in tasks {
-        // Queued tickets have no pane and no recorded outcome; the CLI
-        // fills `state_note = "queued, position N"` and they sit in IN
-        // PROGRESS until drain starts them (dispatch-queue.md §11).
-        if task
-            .state_note
-            .as_deref()
-            .is_some_and(|note| note.starts_with("queued, position "))
-        {
-            in_progress.push(task_card(task));
-            continue;
-        }
-        let pane_confirmed_gone = task
-            .state_note
-            .as_deref()
-            .is_some_and(|note| note.starts_with("pane gone, status "));
-        if task.dirty_done_detail.is_some() || pane_confirmed_gone {
-            blocked.push(task_card(task));
-            continue;
-        }
-        if let Some(outcome) = task.outcome {
-            if outcome == TaskOutcome::Done || outcome == TaskOutcome::Failed {
-                continue;
-            }
-            if outcome == TaskOutcome::Blocked {
-                blocked.push(task_card(task));
-                continue;
-            }
-        }
-        // `Garbled` carries no recorded `blocked` outcome either — a status
-        // file holding an unrecognized token is not Herdr's own report, but
-        // it is exactly as much "needs a look, not plain running" as the
-        // other two, so it joins them here rather than falling through to
-        // IN PROGRESS below.
-        let herdr_says_blocked = matches!(
-            task.live_status,
-            Some(LiveAgentStatus::HerdrBlocked)
-                | Some(LiveAgentStatus::PromptBlocked)
-                | Some(LiveAgentStatus::Garbled)
-        );
-        if herdr_says_blocked {
-            blocked.push(task_card(task));
-        } else {
-            in_progress.push(task_card(task));
+        match placement(task) {
+            Placement::Blocked => blocked.push(task_card(task)),
+            Placement::NeedsNexus | Placement::InProgress => in_progress.push(task_card(task)),
+            Placement::Acknowledged | Placement::Settled => {}
         }
     }
     (blocked, in_progress)
 }
 
-/// Split backlog items into (BLOCKED, BACKLOG). `done` renders in neither.
+/// Split backlog items into (BLOCKED, BACKLOG). BLOCKED holds the questions
+/// without an answer that counts. `done` renders in neither.
 pub fn split_backlog(items: &[BacklogItemSnapshot]) -> (Vec<Card>, Vec<Card>) {
     let mut blocked = Vec::new();
     let mut backlog = Vec::new();
@@ -363,12 +383,74 @@ mod tests {
         }
     }
 
+    /// Each task's column, and the text on its card.
+    fn placed(task: DispatchedTaskSnapshot) -> (&'static str, String) {
+        let (blocked, in_progress) = split_dispatched(&[task]);
+        let text = |cards: &[Card]| cards[0].status_text.clone().unwrap();
+        match (blocked.len(), in_progress.len()) {
+            (1, 0) => ("BLOCKED", text(&blocked)),
+            (0, 1) => ("IN PROGRESS", text(&in_progress)),
+            (0, 0) => ("", String::new()),
+            both => panic!("one task gave {both:?} cards"),
+        }
+    }
+
+    /// Card `20261229-b-2849eb`. Revert: give a blocked outcome
+    /// `Placement::Blocked` in `placement`.
     #[test]
-    fn a_blocked_task_lands_in_the_blocked_column_only() {
+    fn a_new_blocked_outcome_waits_for_its_nexus_in_progress() {
         let t = dispatched(Some(TaskOutcome::Blocked), None);
-        let (blocked, in_progress) = split_dispatched(&[t]);
-        assert_eq!(blocked.len(), 1);
-        assert!(in_progress.is_empty());
+        assert_eq!(placement(&t), Placement::NeedsNexus);
+        assert_eq!(
+            placed(t),
+            (
+                "IN PROGRESS",
+                "claude 5m, its Nexus has to look: recorded blocked".into()
+            )
+        );
+    }
+
+    /// Revert: drop the `Placement::Acknowledged` arm in `placement`.
+    #[test]
+    fn an_acknowledged_outcome_without_a_live_pane_leaves_the_columns() {
+        let mut t = dispatched(Some(TaskOutcome::Blocked), None);
+        t.acknowledged = true;
+        assert_eq!(placement(&t), Placement::Acknowledged);
+        assert_eq!(placed(t).0, "");
+    }
+
+    #[test]
+    fn an_acknowledged_outcome_with_a_live_pane_keeps_its_card() {
+        for (live, column) in [
+            (LiveAgentStatus::HerdrBlocked, "BLOCKED"),
+            (LiveAgentStatus::PromptBlocked, "BLOCKED"),
+            (LiveAgentStatus::Stalled, "IN PROGRESS"),
+            (LiveAgentStatus::Running, "IN PROGRESS"),
+        ] {
+            let mut t = dispatched(Some(TaskOutcome::Blocked), Some(live));
+            t.acknowledged = true;
+            let (found, text) = placed(t);
+            assert_eq!(found, column, "{live:?}");
+            assert_eq!(text, "claude 5m, acknowledged", "{live:?}");
+        }
+    }
+
+    /// A lane that only waits is never in BLOCKED, whatever it waits for.
+    #[test]
+    fn a_lane_without_a_prompt_is_not_in_blocked() {
+        for live in [
+            None,
+            Some(LiveAgentStatus::Running),
+            Some(LiveAgentStatus::Awaiting),
+            Some(LiveAgentStatus::Unrecorded),
+            Some(LiveAgentStatus::Stalled),
+        ] {
+            assert_eq!(
+                placed(dispatched(None, live)),
+                ("IN PROGRESS", "claude 5m".into()),
+                "{live:?}"
+            );
+        }
     }
 
     #[test]
@@ -380,12 +462,16 @@ mod tests {
     }
 
     #[test]
-    fn a_garbled_status_task_lands_in_blocked_not_in_progress() {
+    fn a_garbled_status_waits_for_its_nexus_in_progress() {
         let mut t = dispatched(None, Some(LiveAgentStatus::Garbled));
         t.state_note = Some("status file holds an unrecognized value".into());
-        let (blocked, in_progress) = split_dispatched(&[t]);
-        assert_eq!(blocked.len(), 1);
-        assert!(in_progress.is_empty());
+        assert_eq!(
+            placed(t),
+            (
+                "IN PROGRESS",
+                "claude 5m, its Nexus has to look: status file holds an unrecognized value".into()
+            )
+        );
     }
 
     #[test]
@@ -402,48 +488,52 @@ mod tests {
     }
 
     #[test]
-    fn a_dirty_done_task_lands_in_blocked_even_with_no_recorded_outcome() {
+    fn a_dirty_done_lane_waits_for_its_nexus_in_progress() {
         let mut t = dispatched(None, None);
         t.dirty_done_detail = Some(DirtyDone::Uncommitted(
             "1 modified + 0 untracked: foo.rs".into(),
         ));
-        let (blocked, in_progress) = split_dispatched(&[t]);
-        assert_eq!(blocked.len(), 1);
-        assert!(in_progress.is_empty());
-        assert!(blocked[0]
-            .status_text
-            .as_ref()
-            .unwrap()
-            .contains("done but lane has uncommitted changes"));
+        assert_eq!(
+            placed(t),
+            (
+                "IN PROGRESS",
+                "claude 5m, its Nexus has to look: done but lane has uncommitted changes(1 \
+                 modified + 0 untracked: foo.rs): commit, or record failed/superseded"
+                    .into()
+            )
+        );
     }
 
     /// Card `20261229-b-bb7267`: nobody saw changes in a lane git could not
     /// read, so its card claims none and does not say to commit. Revert: give
     /// `Unreadable` the `Uncommitted` wording in `task_card`.
     #[test]
-    fn a_done_lane_git_could_not_read_has_its_own_wording_in_blocked() {
+    fn a_done_lane_git_could_not_read_has_its_own_wording() {
         let mut t = dispatched(None, None);
         t.dirty_done_detail = Some(DirtyDone::Unreadable);
         t.acknowledged = true;
-        let (blocked, in_progress) = split_dispatched(&[t]);
-        assert_eq!(blocked.len(), 1);
-        assert!(in_progress.is_empty());
         assert_eq!(
-            blocked[0].status_text.as_deref(),
-            Some(
-                "claude 5m, done but git could not read the lane: check it for uncommitted \
-                 work before pruning"
+            placed(t),
+            (
+                "IN PROGRESS",
+                "claude 5m, its Nexus has to look: done but git could not read the lane: check \
+                 it for uncommitted work before pruning"
+                    .into()
             )
         );
     }
 
     #[test]
-    fn a_confirmed_gone_pane_lands_in_blocked_even_with_no_recorded_outcome() {
+    fn a_confirmed_gone_pane_waits_for_its_nexus_in_progress() {
         let mut t = dispatched(None, None);
         t.state_note = Some("pane gone, status done".into());
-        let (blocked, in_progress) = split_dispatched(&[t]);
-        assert_eq!(blocked.len(), 1);
-        assert!(in_progress.is_empty());
+        assert_eq!(
+            placed(t),
+            (
+                "IN PROGRESS",
+                "claude 5m, its Nexus has to look: pane gone, status done".into()
+            )
+        );
     }
 
     #[test]

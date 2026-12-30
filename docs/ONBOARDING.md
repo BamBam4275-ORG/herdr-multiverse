@@ -640,11 +640,15 @@ crates/mv-cli/src/commands/check.rs (stale_seed_note, prunable_count) -->
 
 | Column | What lands there |
 |---|---|
-| **BLOCKED** | Something needs you: a task whose status file says `blocked`, an agent stopped at a prompt, a lane whose pane is gone, a `done` lane with uncommitted changes or that git could not read, a status file Multiverse cannot read, or a backlog question nobody has answered |
-| **IN PROGRESS** | Dispatched tasks that are still running, waiting, stalled, or finished but not yet recorded |
+| **BLOCKED** | Only what waits for your own answer: a backlog question you have not answered, or an agent stopped at a prompt that agents may not answer |
+| **IN PROGRESS** | First the tasks marked `its Nexus has to look`, with the reason: a new `blocked` outcome, a lane whose pane is gone, a `done` lane with uncommitted changes or that git could not read, or a status file Multiverse cannot read. Then dispatched tasks that are still running, waiting, stalled, or finished but not yet recorded |
 | **BACKLOG** | Open backlog cards and answered questions, by priority. `OVERDUE` means the card's due date has passed |
 
-Tasks recorded `done` or `failed` leave the board.
+Tasks recorded `done` or `failed` leave the board. So does a `blocked`
+outcome that its Nexus has acknowledged, once its pane is gone: the board
+counts those in one line per project, `N acknowledged outcomes`, and
+`multiverse tasks <project> --acknowledged` lists them. If the task is
+blocked again, it gets a card again.
 
 ### Task cards
 
@@ -654,7 +658,8 @@ A task card's status line reads `<seat> <elapsed>`, then any of these:
 |---|---|---|
 | `unrecorded, needs --reconcile` | The agent wrote its status file, but no result has been recorded yet | `multiverse tasks <project> --reconcile` |
 | `unrecorded, but its pane is still working` | A status exists, but the agent is still working on it (a fix round) | Wait for it to finish |
-| `pane gone, status <s>` | The pane closed after writing status `<s>`; sits in BLOCKED | `multiverse tasks <project> --reconcile` |
+| `its Nexus has to look: <reason>` | Not for you: the project's Nexus closes these out, and the reason says what it has to look at | Nothing; the Nexus does it every cycle |
+| `pane gone, status <s>` | The pane closed after writing status `<s>` | `multiverse tasks <project> --reconcile` |
 | `done but lane has uncommitted changes(...)` | The agent said done but left its worktree dirty | Commit in the lane, then `multiverse tasks <project> --reconcile`; to record a different outcome instead, see `multiverse tasks --help` for `--supersede` |
 | `done but git could not read the lane` | The agent said done, but `git status` failed or timed out in its worktree, so nobody knows whether it holds uncommitted work | Check the lane before pruning it: run `git status` in `.multiverse/worktrees/<task>` and fix what it reports, then `multiverse tasks <project> --reconcile` |
 | `awaiting, no live agent` | No status file and no pane | `multiverse tasks <project> --close-stranded`, or let `sweep` record it `failed` after the lease (60 minutes by default) |
@@ -666,7 +671,8 @@ A task card's status line reads `<seat> <elapsed>`, then any of these:
 | `status file holds an unrecognized value` | The status file contains something other than done/blocked/failed | `multiverse tasks <project> --close-stranded` |
 | `limited ×N` | The seat hit its rate limit N times during this task | Nothing, unless N keeps growing; then check `multiverse accounts` |
 | `nudged: <task>` | A reminder to finish has already been sent once | Wait; it is not sent again |
-| `acknowledged` | Someone already looked at this card | Nothing |
+| `not nudged: <task> (<reason>)` | A prompt was due, but the lane's input line holds text or could not be read, so nothing was typed | Submit or clear the text in that pane; the next sweep tries again |
+| `acknowledged` | The Nexus already looked at this outcome, but the agent's pane is still open | Nothing |
 
 ### Unrecorded and stranded lanes
 
@@ -833,8 +839,10 @@ notices are never resent.
 
 **A grant never answers a prompt.** A blocked Nexus, an unreadable pane,
 or an idle pane classified as a dialog, menu or trust prompt receives no
-typing. A working Nexus receives one prompt without landing confirmation;
-that prompt is not retried.
+typing. Neither does a pane, idle or working, whose input line already holds
+text or cannot be read; that spends no attempt, so run `--notify` again. A
+working Nexus otherwise receives one prompt without landing confirmation; that
+prompt is not retried.
 
 `--list` shows remaining and used lanes, expiry, constraints, reason,
 any recorded `card`/`brief`, and notice state, plus a count of retained
@@ -917,7 +925,8 @@ is separate from the reservation objects emitted by `workers` and
 crates/mv-cli/src/commands/grant.rs (validate_request, create, list_lines,
 renotify, resolve_notice_text, top_ready_card, deliver_notices, nudge_nexus),
 crates/mv-state/src/grant_store.rs (Grant::is_active, GrantState::active_at,
-LockedGrants::consume/revoke/expire/claim_notice),
+LockedGrants::consume/revoke/expire/claim_notice/release_notice),
+crates/mv-engine/src/input_line.rs (send_prompt),
 crates/mv-engine/src/dispatch.rs (GrantCapacityView, grant_capacity_view,
 check_fleet_capacity_with_grants, evaluate_final_admission_with_grants),
 crates/mv-engine/src/selector.rs (GrantSelectorRules,

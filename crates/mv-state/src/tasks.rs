@@ -578,6 +578,46 @@ fn acknowledged_targets(
     Ok(out)
 }
 
+/// Every task whose newest outcome record is itself acknowledged.
+///
+/// An acknowledgement names one line, so an outcome recorded after it is new
+/// again, and one that names an older line says nothing about the newest. A
+/// `status=none` result is no outcome.
+pub fn acknowledged_tasks(records: &[IndexedRecord]) -> BTreeSet<String> {
+    let mut acknowledged: BTreeMap<&str, BTreeSet<u64>> = BTreeMap::new();
+    for record in records.iter().filter(|r| r.entry.event == "acknowledged") {
+        let target = record
+            .parse()
+            .ok()
+            .and_then(|parsed| parsed.fields.get("acknowledges")?.parse::<u64>().ok());
+        if let Some(target) = target {
+            let task = record.entry.task.as_str();
+            acknowledged.entry(task).or_default().insert(target);
+        }
+    }
+    let mut newest: BTreeMap<&str, u64> = BTreeMap::new();
+    for record in records {
+        let task = record.entry.task.as_str();
+        if !matches!(record.entry.event.as_str(), "result" | "supersede")
+            || !acknowledged.contains_key(task)
+        {
+            continue;
+        }
+        let outcome = record.parse().is_ok_and(|parsed| {
+            parsed.event() == "supersede"
+                || parsed.fields.get("status").map(String::as_str) != Some("none")
+        });
+        if outcome {
+            newest.insert(task, record.entry.ordinal + 1);
+        }
+    }
+    newest
+        .into_iter()
+        .filter(|(task, line)| acknowledged[task].contains(line))
+        .map(|(task, _)| task.to_string())
+        .collect()
+}
+
 /// `task`'s outcome record at line `ordinal`'s own `status`/`state` fields,
 /// read straight off the routing log — `"?"` for either field a damaged or
 /// unexpectedly short line is missing (`accounts._current_outcome_fields`).
@@ -1037,6 +1077,15 @@ pub trait AgentPanes {
         self.read_visible(pane_id)
     }
 
+    /// [`AgentPanes::read_pane`] with the terminal's styling kept, for a
+    /// reader of the agent's input box: only the styling tells a grey
+    /// suggestion from typed text. `None` when Herdr did not answer with the
+    /// screen, and by default.
+    fn read_styled(&mut self, pane_id: &str) -> Option<String> {
+        let _ = pane_id;
+        None
+    }
+
     /// Every pane Herdr has open, including one with no agent in it, which
     /// [`AgentPanes::list_checked`] never names. `None` means "can't tell"
     /// and must never be read as "no panes". The default is `None`, so a
@@ -1165,6 +1214,11 @@ impl AgentPanes for HerdrAgents {
 
     fn read_pane(&mut self, pane_id: &str) -> Option<String> {
         let result = run::run(&argv::pane_read(pane_id, Some("visible"), None), None).ok()?;
+        result.ok().then_some(result.stdout)
+    }
+
+    fn read_styled(&mut self, pane_id: &str) -> Option<String> {
+        let result = run::run(&argv::pane_read_styled(pane_id), None).ok()?;
         result.ok().then_some(result.stdout)
     }
 
@@ -1351,12 +1405,21 @@ pub struct SweepTask {
     /// unchanged on a correction (mirrors `Task.revisions`). `0` until
     /// an outcome exists.
     pub revisions: i64,
+    /// Whether this run failed to start because its brief was held back for
+    /// text in the pane's input line ([`BRIEF_HELD`]). The pane was left
+    /// open with that text in it: whoever would close it has to look at the
+    /// input line first. A later correction of the outcome keeps this.
+    pub brief_held: bool,
 }
 
 /// The `state=` of the `event=result` a dispatch gets when its start never
 /// landed. Nothing the agent wrote is behind it, only a start check's
 /// verdict, so a later `event=started` for the same run overrides it.
 pub const FAILED_TO_START: &str = "failed-to-start";
+
+/// How the `reason=` of a [`FAILED_TO_START`] outcome starts when the first
+/// brief was held back because somebody's text was in the pane's input line.
+pub const BRIEF_HELD: &str = "needs-attention:input-line";
 
 /// Whether `record` is a [`FAILED_TO_START`] outcome. An `event=started`
 /// after one reopens the task (card `20261225-b-d9cf34`): reconcile found
@@ -1387,6 +1450,7 @@ struct TaskEvents {
     result_state: Option<String>,
     result_ordinal: Option<u64>,
     revisions: i64,
+    brief_held: bool,
 }
 
 /// One pass over `routing.log`'s task-lifecycle events, mirroring Python's
@@ -1446,6 +1510,7 @@ fn task_events_from(records: &[IndexedRecord]) -> HashMap<String, TaskEvents> {
                         result_state: None,
                         result_ordinal: None,
                         revisions: 0,
+                        brief_held: false,
                     },
                 );
             }
@@ -1463,6 +1528,7 @@ fn task_events_from(records: &[IndexedRecord]) -> HashMap<String, TaskEvents> {
                     entry.result_state = None;
                     entry.result_ordinal = None;
                     entry.revisions = 0;
+                    entry.brief_held = false;
                 }
             }
             "result" => {
@@ -1473,6 +1539,11 @@ fn task_events_from(records: &[IndexedRecord]) -> HashMap<String, TaskEvents> {
                     entry.result_status = Some(status);
                     entry.result_state = parsed.fields.get("state").cloned();
                     entry.result_ordinal = Some(line_ordinal);
+                    entry.brief_held = is_failed_start(&parsed)
+                        && parsed
+                            .fields
+                            .get("reason")
+                            .is_some_and(|reason| reason.starts_with(BRIEF_HELD));
                     entry.revisions = parsed
                         .fields
                         .get("revisions")
@@ -1655,6 +1726,7 @@ pub fn sweep_tasks_from(root: &Path, records: &[IndexedRecord]) -> Vec<SweepTask
                 outcome_state: events.result_state,
                 outcome_ordinal: events.result_ordinal,
                 revisions: events.revisions,
+                brief_held: events.brief_held,
             }
         })
         .collect()
@@ -2125,7 +2197,9 @@ pub fn tasks_reconcile_skip(
 /// in its own pane and on its brief: Herdr lists that pane under the task's
 /// agent name, and the agent is `Working` or has left this run's status
 /// file. An idle agent with no status file proves nothing, since the start
-/// may have failed before the brief was sent.
+/// may have failed before the brief was sent. Nor does a working one whose
+/// brief was held back ([`SweepTask::brief_held`]): it is working on what
+/// the person in its pane submitted.
 ///
 /// The run is identified by its launch id, as a status file is
 /// ([`in_run_task_dir`]); a task logged without one is never adopted. A
@@ -2155,7 +2229,13 @@ fn failed_start_is_running(
     else {
         return false;
     };
-    own_status_path(root, task).is_some_and(|path| on_its_brief(occupant, Some(&path)))
+    own_status_path(root, task).is_some_and(|path| {
+        if task.brief_held {
+            read_status(&path).is_some()
+        } else {
+            on_its_brief(occupant, Some(&path))
+        }
+    })
 }
 
 /// Where `task`'s own run writes its status file: the task directory, in its
@@ -3148,13 +3228,20 @@ pub fn sweep_project_with_live(
         sleep_minutes,
         live,
         agents,
+        |_, _| false,
     )
 }
 
 /// [`sweep_project_with_live`] using tasks folded from the caller's checked
 /// routing-history snapshot. Fresh write-time concurrency checks still run.
+///
+/// `held_pane_is_free` is asked before the pane of a task whose brief was
+/// held back ([`SweepTask::brief_held`]) is reclaimed: may it be closed, or
+/// is there still text in its input line? The reader of input lines is in
+/// `mv-engine`, above this crate. [`sweep_project_with_live`] has none and
+/// leaves every such pane open.
 #[allow(clippy::too_many_arguments)]
-pub fn sweep_project_from_tasks(
+pub fn sweep_project_from_tasks<A: AgentPanes>(
     root: &Path,
     mut tasks: Vec<SweepTask>,
     dry_run: bool,
@@ -3163,7 +3250,8 @@ pub fn sweep_project_from_tasks(
     now: OffsetDateTime,
     sleep_minutes: i64,
     live: Option<&[LiveAgentStatus]>,
-    agents: &mut impl AgentPanes,
+    agents: &mut A,
+    mut held_pane_is_free: impl FnMut(&SweepTask, &mut A) -> bool,
 ) -> (SweepReport, Vec<SweepTask>) {
     let adopted = live.map_or_else(Vec::new, |live| {
         adopt_failed_starts(root, &mut tasks, live, None, !dry_run, agents)
@@ -3300,9 +3388,14 @@ pub fn sweep_project_from_tasks(
         .filter(|(task, _)| reclaim_lane_is_safe(task, &lane_checks))
         .collect();
 
-    let mut reclaimed = candidates.len();
-    if !dry_run {
-        reclaimed = 0;
+    let mut may_close =
+        |task: &SweepTask, agents: &mut A| !task.brief_held || held_pane_is_free(task, agents);
+    let mut reclaimed = 0;
+    if dry_run {
+        for (task, _) in &candidates {
+            reclaimed += usize::from(may_close(task, agents));
+        }
+    } else {
         // `_confirm_reclaim_candidates`: the first listing must already
         // show idle/done; no eligible candidate skips the second listing
         // entirely (no sleep, no re-probe, matching
@@ -3336,7 +3429,7 @@ pub fn sweep_project_from_tasks(
                     if Some(second) != first.status || !second.is_ready_for_input() {
                         continue;
                     }
-                    if agents.close(pane) {
+                    if may_close(task, agents) && agents.close(pane) {
                         reclaimed += 1;
                     }
                 }
@@ -6071,6 +6164,34 @@ mod tests {
             .unwrap();
     }
 
+    /// Card `20261229-b-2849eb`. Revert: compare tasks only, not lines, and
+    /// the outcome recorded after its acknowledgement reads as acknowledged.
+    #[test]
+    fn only_an_acknowledged_newest_outcome_counts_as_acknowledged() {
+        let dir = temp_dir("acknowledged-tasks");
+        let task = "20261101-fixer-aaaaaa";
+        let log = ProjectLog::new(&dir);
+        let read = || acknowledged_tasks(&index_records(log.path(), Selector::Tasks).unwrap());
+        let seen = BTreeSet::from([task.to_string()]);
+
+        write_result(&dir, task, "blocked", "blocked");
+        assert_eq!(read(), BTreeSet::new());
+        assert!(append_acknowledge_if_absent(&dir, task, 1, None).unwrap());
+        assert_eq!(read(), seen);
+        write_result(&dir, task, "none", "settled");
+        assert_eq!(read(), seen, "a status=none result is no outcome");
+        write_result(&dir, "20261101-fixer-bbbbbb", "blocked", "blocked");
+        assert_eq!(read(), seen, "another task's outcome changes nothing");
+
+        write_result(&dir, task, "blocked", "blocked");
+        assert_eq!(read(), BTreeSet::new(), "blocked again is new");
+        // Line 3 is the older `status=none` record.
+        assert!(append_acknowledge_if_absent(&dir, task, 3, None).unwrap());
+        assert_eq!(read(), BTreeSet::new(), "an older line is not the newest");
+        assert!(append_acknowledge_if_absent(&dir, task, 5, None).unwrap());
+        assert_eq!(read(), seen);
+    }
+
     #[test]
     fn outcome_and_acknowledgement_readers_refuse_unreadable_history() {
         let dir = temp_dir("unreadable-outcomes");
@@ -6782,6 +6903,75 @@ mod tests {
         assert_eq!(report.expired, 0);
         assert!(agents.closed.is_empty());
         assert!(!sweep_tasks(root)[0].recorded);
+    }
+
+    /// The agent works on what the person in its pane submitted, not on the
+    /// brief it never got. Drop the `brief_held` branch from
+    /// `failed_start_is_running` and the task is adopted as running.
+    #[test]
+    fn a_held_brief_is_not_adopted_because_its_agent_is_working() {
+        let dir = failed_start_fixture();
+        let root = dir.path();
+        let held = routing_log(root).replace(
+            "reason=not-ready-timeout",
+            &format!("reason={BRIEF_HELD}: someone is typing"),
+        );
+        write(&root.join(".multiverse/routing.log"), &held);
+        assert!(sweep_tasks(root)[0].brief_held);
+
+        let mut agents = failed_start_agents(AgentState::Working);
+        assert!(reconcile_all(root, &mut agents).adopted.is_empty());
+        assert_eq!(routing_log(root), held);
+
+        // A status file from its own run shows that it got the brief.
+        write(&failed_start_task_dir(root).join("status"), "blocked\n");
+        let outcome = reconcile_all(root, &mut agents);
+        assert_eq!(outcome.adopted, [FAILED_START_TASK]);
+    }
+
+    /// Drop the `may_close` check before `agents.close` in
+    /// `sweep_project_from_tasks` and the first pass closes the pane.
+    #[test]
+    fn sweep_asks_before_it_reclaims_the_pane_of_a_held_brief() {
+        const TASK: &str = "20261220-scout-aaaaaa";
+        for free in [false, true] {
+            let dir = mv_core::test_support::private_tempdir();
+            let root = dir.path();
+            write(
+                &root.join(".multiverse/routing.log"),
+                &format!(
+                    "2026-12-20T00:00:00+00:00\tevent=dispatch\ttask={TASK}\trole=scout\t\
+                     agent=demo-scou-gk\n\
+                     2026-12-20T00:06:00+00:00\tevent=result\ttask={TASK}\tstatus=failed\t\
+                     state=failed-to-start\trevisions=0\tpane=w1:p1\t\
+                     reason={BRIEF_HELD}: someone is typing\n"
+                ),
+            );
+            for dry_run in [true, false] {
+                let mut agents = FakeAgents::new_idle(&[("w1:p1", "demo-scou-gk")]);
+                let live = agents.list_checked();
+                let mut asked = 0;
+                let (report, _) = sweep_project_from_tasks(
+                    root,
+                    sweep_tasks(root),
+                    dry_run,
+                    60,
+                    &HashMap::new(),
+                    now_utc(),
+                    0,
+                    live.as_deref(),
+                    &mut agents,
+                    |task, _| {
+                        assert_eq!(task.task_id, TASK);
+                        asked += 1;
+                        free
+                    },
+                );
+                assert_eq!(asked, 1);
+                assert_eq!(report.reclaimed, usize::from(free), "dry run: {dry_run}");
+                assert_eq!(agents.closed.len(), usize::from(free && !dry_run));
+            }
+        }
     }
 
     #[test]
@@ -10148,6 +10338,7 @@ mod tests {
             outcome_state: None,
             outcome_ordinal: None,
             revisions: 0,
+            brief_held: false,
         }
     }
 

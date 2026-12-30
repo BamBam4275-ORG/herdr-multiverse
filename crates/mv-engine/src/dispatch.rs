@@ -49,6 +49,10 @@ pub fn pane_busy_with_background_work(kind: &str, text: &str) -> bool {
 /// status file is required even when the routing log already has an outcome.
 /// `before_close` applies the caller's background-shell guard. Call outside
 /// the project lock: every live check and close can make a Herdr round trip.
+///
+/// An occupant whose brief was held back for text in its input line
+/// ([`mv_state::tasks::SweepTask::brief_held`]) never ran, so it needs no
+/// status file. `before_close` also has to say that its input line is empty.
 pub fn reclaim_into_lane<A: mv_state::tasks::AgentPanes>(
     root: &Path,
     lane: &str,
@@ -73,19 +77,20 @@ pub fn reclaim_into_lane<A: mv_state::tasks::AgentPanes>(
         else {
             continue;
         };
-        let terminal_status = || {
-            tasks::read_writer_status(
-                root,
-                TaskRef {
-                    task_id: &task.task_id,
-                    lane_task_id: lane,
-                    launch_id: task.launch_id.as_deref(),
-                },
-                task.started_at.or(task.dispatched_at),
-            )
-            .is_some()
+        let finished = || {
+            task.brief_held
+                || tasks::read_writer_status(
+                    root,
+                    TaskRef {
+                        task_id: &task.task_id,
+                        lane_task_id: lane,
+                        launch_id: task.launch_id.as_deref(),
+                    },
+                    task.started_at.or(task.dispatched_at),
+                )
+                .is_some()
         };
-        if !terminal_status() {
+        if !finished() {
             return Err(refused(format!(
                 "{} has no terminal status; its pane was left open",
                 task.task_id
@@ -117,17 +122,35 @@ pub fn reclaim_into_lane<A: mv_state::tasks::AgentPanes>(
         // Record this task alone so a terminal but unrecorded predecessor
         // can enter the existing reclaim predicate, even with --no-reconcile.
         tasks::reconcile_settled(root, Some(&task.task_id), agents);
-        let (candidates, _) = tasks::reclaimable_panes(root, agents);
-        let candidate = candidates.iter().find(|candidate| {
-            candidate.task_id == task.task_id
-                && candidate.pane == current.pane_id
-                && candidate.agent == task.agent
-        }).ok_or_else(|| refused(format!("{}'s pane could not be safely reclaimed (lane or pane identity check failed); left open", task.task_id)))?;
-        if !before_close(candidate, agents) {
-            return Err(refused(format!(
-                "{}'s pane may still have a running background shell; left open",
-                task.task_id
-            )));
+        let candidate = if task.brief_held {
+            // `reclaimable_panes` lists no writer lane without a status file.
+            let label = agents.pane_label(&current.pane_id);
+            tasks::label_names_task(label.as_deref(), &task.task_id).then(|| {
+                tasks::ReclaimCandidate {
+                    task_id: task.task_id.clone(),
+                    role: task.role.clone(),
+                    pane: current.pane_id.clone(),
+                    agent: task.agent.clone(),
+                }
+            })
+        } else {
+            let (candidates, _) = tasks::reclaimable_panes(root, agents);
+            candidates.into_iter().find(|candidate| {
+                candidate.task_id == task.task_id
+                    && candidate.pane == current.pane_id
+                    && candidate.agent == task.agent
+            })
+        };
+        let candidate = candidate.ok_or_else(|| refused(format!("{}'s pane could not be safely reclaimed (lane or pane identity check failed); left open", task.task_id)))?;
+        if !before_close(&candidate, agents) {
+            let why = if task.brief_held {
+                "may still have text in its input line, for which its brief was held back, or \
+                 running background work; submit or clear the text there, or dispatch without \
+                 --into. The pane was left open"
+            } else {
+                "may still have a running background shell; left open"
+            };
+            return Err(refused(format!("{}'s pane {why}", task.task_id)));
         }
         // Reconfirm readiness and identity after the slower lane/shell
         // checks, immediately before closing this one candidate's pane.
@@ -141,7 +164,7 @@ pub fn reclaim_into_lane<A: mv_state::tasks::AgentPanes>(
                         .status
                         .is_some_and(mv_herdr::envelope::AgentState::is_ready_for_input)
             });
-        if !terminal_status() || !safe || !agents.close(&candidate.pane) {
+        if !finished() || !safe || !agents.close(&candidate.pane) {
             return Err(refused(format!(
                 "{}'s pane could not be confirmed idle and closed; dispatch refused",
                 task.task_id
@@ -2267,6 +2290,63 @@ mod tests {
         assert!(error.contains("routing history unreadable"), "{error}");
         assert!(error.contains(path.to_str().unwrap()), "{error}");
         assert_eq!(panes.closed, 0);
+    }
+
+    /// Ask for a status file again in `reclaim_into_lane` and a lane whose
+    /// brief was held back stays closed to `--into` after its text is gone;
+    /// ignore `before_close` and the pane closes with the text in it.
+    #[test]
+    fn reclaim_into_lane_takes_a_held_pane_only_once_its_input_line_is_empty() {
+        use mv_state::tasks::{LiveAgent, LiveAgentStatus, BRIEF_HELD};
+
+        const LANE: &str = "20200101-builder-aaaaaa";
+        struct Panes {
+            closed: Vec<String>,
+        }
+        impl mv_state::tasks::AgentPanes for Panes {
+            fn list(&mut self) -> Vec<LiveAgent> {
+                unreachable!("reclaim uses list_checked")
+            }
+            fn list_checked(&mut self) -> Option<Vec<LiveAgentStatus>> {
+                Some(vec![LiveAgentStatus {
+                    pane_id: "w1:p1".to_string(),
+                    name: Some("lane-agent".to_string()),
+                    status: Some(mv_herdr::envelope::AgentState::Idle),
+                }])
+            }
+            fn pane_label(&mut self, _: &str) -> Option<String> {
+                Some(format!("builder {LANE}"))
+            }
+            fn close(&mut self, pane: &str) -> bool {
+                self.closed.push(pane.to_string());
+                true
+            }
+        }
+
+        let root = mv_core::test_support::private_tempdir();
+        std::fs::create_dir_all(root.path().join(".multiverse/worktrees").join(LANE)).unwrap();
+        std::fs::write(
+            root.path().join(".multiverse/routing.log"),
+            format!(
+                "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask={LANE}\trole=builder\t\
+                 agent=lane-agent\tbranch=multiverse/{LANE}\n\
+                 2020-01-01T00:02:00+00:00\tevent=result\ttask={LANE}\tstatus=failed\t\
+                 state=failed-to-start\trevisions=0\tpane=w1:p1\t\
+                 reason={BRIEF_HELD}: someone is typing\n"
+            ),
+        )
+        .unwrap();
+
+        let mut panes = Panes { closed: Vec::new() };
+        let error = reclaim_into_lane(root.path(), LANE, &mut panes, |_, _| false).unwrap_err();
+        assert!(error.contains("text in its input line"), "{error}");
+        assert!(panes.closed.is_empty(), "{:?}", panes.closed);
+
+        assert_eq!(
+            reclaim_into_lane(root.path(), LANE, &mut panes, |_, _| true),
+            Ok(1)
+        );
+        assert_eq!(panes.closed, ["w1:p1"]);
     }
 
     #[test]

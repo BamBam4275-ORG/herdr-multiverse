@@ -119,7 +119,12 @@ jobs:
         if: always()
         run: |
           rm -f -- multiverse-*.tar.gz multiverse-*.tar.gz.sha256
-          if [ -n "${MV_HEAVY_SUITE_FIXTURE_ROOT:-}" ]; then rm -rf -- "$MV_HEAVY_SUITE_FIXTURE_ROOT"; fi
+          # Set by the mktemp step above, but a runner can carry its own value
+          # when that step did not run: remove only a heavy-suite.* in HOME.
+          fixture_name=${MV_HEAVY_SUITE_FIXTURE_ROOT##*/}
+          case "$fixture_name" in
+            heavy-suite.*) rm -rf -- "${HOME:?}/$fixture_name" ;;
+          esac
 
   release-scale-budgets:
     name: release scale budgets

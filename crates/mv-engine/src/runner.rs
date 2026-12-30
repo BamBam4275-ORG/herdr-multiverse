@@ -25,6 +25,7 @@ use crate::blocking_prompt;
 use crate::codex_trust;
 use crate::codex_worktree_permissions;
 use crate::grok_trust;
+use crate::input_line::{self, InputLine, Sending, Target};
 use crate::limits;
 
 mod agy_trust;
@@ -427,7 +428,8 @@ pub trait DispatchStore {
     /// Distinct from `close_pane_when_done`, a success-only flag this crate
     /// does not own yet. A pane recorded `failed-to-start` whose screen has
     /// been saved is closed all the same (`close_failed_start_pane`), unless
-    /// it shows a dialog waiting for a human.
+    /// it shows a dialog waiting for a human. One whose brief was held back
+    /// for text in its input line stays open whatever this says.
     fn keep_pane_on_failure(&self) -> bool {
         true
     }
@@ -687,9 +689,9 @@ impl OwnTaskDir {
     }
 }
 
-const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
-fn checked(
+pub(crate) fn checked(
     herdr: &mut impl Herdr,
     command: HerdrCommand,
     timeout: Duration,
@@ -3104,7 +3106,7 @@ fn update_screen(text: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
-fn attention(agent: &str, pane: &str, reason: impl Into<String>) -> RunnerError {
+pub(crate) fn attention(agent: &str, pane: &str, reason: impl Into<String>) -> RunnerError {
     RunnerError::NeedsAttention {
         agent: agent.into(),
         pane: pane.into(),
@@ -3608,7 +3610,7 @@ pub(crate) fn composer_marker(kind: &str) -> &'static str {
 /// for.
 const COMPOSER_TAIL_CHARS: usize = 48;
 
-fn distinctive_tail(prompt: &str) -> &str {
+pub(crate) fn distinctive_tail(prompt: &str) -> &str {
     match prompt.char_indices().rev().nth(COMPOSER_TAIL_CHARS - 1) {
         Some((at, _)) => &prompt[at..],
         None => prompt,
@@ -3761,7 +3763,7 @@ pub(crate) fn prompt_still_in_composer(
 /// `prompt`/`distinctive_tail(prompt)` exactly the same way, so whatever
 /// whitespace either side loses, it loses identically. A no-op on codex's
 /// own unbounded, unbordered composer line, which already has neither.
-fn strip_composer_noise(text: &str) -> String {
+pub(crate) fn strip_composer_noise(text: &str) -> String {
     text.chars()
         .filter(|c| !c.is_whitespace() && !matches!(c, '│' | '╭' | '╮' | '╰' | '╯' | '─'))
         .collect()
@@ -3779,7 +3781,7 @@ fn strip_composer_noise(text: &str) -> String {
 /// produce a lifecycle change from the keystrokes alone and never submit.
 /// No status file was ever written, and nothing here would have noticed.
 ///
-/// A thin formatter over [`deliver_prompt_to`], which carries every safety
+/// A thin formatter over [`deliver_brief_to`], which carries every safety
 /// rule this needs — the composer-specific landing check, the fresh-idle
 /// gate before a bare Enter, the vendor-dialog refusal — so a first
 /// dispatch and a later nudge/reprompt (card `20261106-b-f174b0`) share one
@@ -3792,7 +3794,7 @@ fn deliver_prompt(
 ) -> Result<(), RunnerError> {
     let prompt = format!("Read `{}` and execute it. Follow its write scope exactly. Write your findings to `{}` and then write `done`, `blocked`, or `failed` to `{}`.",
         brief.display(), brief.with_file_name("result.md").display(), brief.with_file_name("status").display());
-    deliver_prompt_to(
+    deliver_brief_to(
         herdr,
         &task.launch.agent_name,
         &task.pane,
@@ -3802,6 +3804,9 @@ fn deliver_prompt(
         timing,
     )
 }
+
+/// How long one `agent prompt` or `agent send-keys` may take.
+const PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// First-dispatch brief for Antigravity (card `20261204-b-5c4414`): send
 /// via `agent prompt`, confirm the pane left idle for working *or* the
@@ -3817,24 +3822,28 @@ fn deliver_prompt(
 /// sequence and `baseline_seq`, so a caller's stale or zero baseline can
 /// never turn an old sequence into evidence, and the pre-send state lets
 /// [`confirm_agy_delivered`] refuse a `Working` that was already there.
+#[allow(clippy::too_many_arguments)]
 fn deliver_agy_brief(
     herdr: &mut impl Herdr,
     name: &str,
     pane: &str,
     prompt: &str,
     kind: &str,
+    sending: Sending,
     baseline_seq: u64,
     timing: &Timing,
 ) -> Result<(), RunnerError> {
     let before = agent_snapshot(herdr, name, pane);
     let pre_state = before.map(|(state, _)| state);
     let baseline_seq = before.map_or(baseline_seq, |(_, seq)| seq.max(baseline_seq));
-    for _ in 0..2 {
-        visible(herdr, name, pane, kind)?;
-        match herdr.call(
-            &argv::agent_prompt(name, prompt, false, None),
-            Duration::from_secs(120),
-        ) {
+    for attempt in 0..2 {
+        let target = Target { name, pane, kind };
+        let sent = input_line::send_prompt(herdr, target, prompt, sending, PROMPT_TIMEOUT)
+            .map_err(|error| match attempt {
+                0 => error,
+                _ => input_line::before_resend(error),
+            })?;
+        match sent.reply {
             Ok(result)
                 if matches!(
                     result.error_code(),
@@ -4093,6 +4102,11 @@ fn confirm_submitted(
 /// that never landed would come back `Ok`. That path needs positive
 /// evidence — `Working`, a moved sequence, or the prompt on screen — and
 /// reports `BRIEF_NOT_DELIVERED` after two sends without it.
+///
+/// Every send goes through [`input_line::send_prompt`] (card
+/// `20261229-b-39a0c4`): an input box that already holds text, or that
+/// cannot be recognised, gets nothing, and the error says so
+/// ([`input_line::nothing_was_sent`]).
 pub fn deliver_prompt_to(
     herdr: &mut impl Herdr,
     name: &str,
@@ -4102,25 +4116,90 @@ pub fn deliver_prompt_to(
     baseline_seq: u64,
     timing: &Timing,
 ) -> Result<(), RunnerError> {
+    let sending = Sending::Advisory;
+    deliver_as(
+        herdr,
+        name,
+        pane,
+        prompt,
+        kind,
+        sending,
+        baseline_seq,
+        timing,
+    )
+}
+
+/// [`deliver_prompt_to`] for the dispatcher's own first brief. The one
+/// difference: an input box that cannot be recognised does not hold it back.
+/// One that holds text still does.
+pub fn deliver_brief_to(
+    herdr: &mut impl Herdr,
+    name: &str,
+    pane: &str,
+    prompt: &str,
+    kind: &str,
+    baseline_seq: u64,
+    timing: &Timing,
+) -> Result<(), RunnerError> {
+    let sending = Sending::FirstBrief;
+    deliver_as(
+        herdr,
+        name,
+        pane,
+        prompt,
+        kind,
+        sending,
+        baseline_seq,
+        timing,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deliver_as(
+    herdr: &mut impl Herdr,
+    name: &str,
+    pane: &str,
+    prompt: &str,
+    kind: &str,
+    sending: Sending,
+    baseline_seq: u64,
+    timing: &Timing,
+) -> Result<(), RunnerError> {
     if is_antigravity_kind(kind) {
-        return deliver_agy_brief(herdr, name, pane, prompt, kind, baseline_seq, timing);
+        return deliver_agy_brief(
+            herdr,
+            name,
+            pane,
+            prompt,
+            kind,
+            sending,
+            baseline_seq,
+            timing,
+        );
     }
     let mut last_error = "prompt did not land".to_string();
     let mut baseline_seq = baseline_seq;
     let mut trust_resend_left = true;
     let mut attempts = 0;
+    let mut sent_before = false;
     while attempts < 2 {
         attempts += 1;
-        let before_send = visible(herdr, name, pane, kind)?;
+        let target = Target { name, pane, kind };
+        let sent = input_line::send_prompt(herdr, target, prompt, sending, PROMPT_TIMEOUT)
+            .map_err(|error| {
+                if sent_before {
+                    input_line::before_resend(error)
+                } else {
+                    error
+                }
+            })?;
+        sent_before = true;
         // Without a marker, absence of a human's collapsed draft cannot be
         // established. Only a readable composer without one authorizes a
         // later placeholder as evidence for this send.
-        let placeholder_before_send = before_send.rfind(composer_marker(kind)).is_none()
-            || composer_has_paste_placeholder(&before_send, kind);
-        let accepted = match herdr.call(
-            &argv::agent_prompt(name, prompt, false, None),
-            Duration::from_secs(120),
-        ) {
+        let placeholder_before_send = sent.screen.rfind(composer_marker(kind)).is_none()
+            || composer_has_paste_placeholder(&sent.screen, kind);
+        let accepted = match sent.reply {
             Ok(result) => {
                 if matches!(
                     result.error_code(),
@@ -4207,8 +4286,10 @@ pub fn deliver_prompt_to(
 ///
 /// A composer still showing `prompt` is not, on its own, licence to press
 /// Enter (Second Critic HOLD `20261106-reviewer-f7aaf4`): a *fresh*
-/// `agent get`, taken right here, must show the agent genuinely idle/done
-/// first. `Working` on that fresh read is *not* landed (card
+/// `agent get`, taken just before the pane read, must show the agent
+/// genuinely idle/done first, and that read, the last call before the key,
+/// must show the prompt and nothing else in the box
+/// ([`input_line::holds_only`]). `Working` on that fresh read is *not* landed (card
 /// `20261122-b-4530a3`): this point is only reached once the composer has
 /// been seen still holding `prompt`, and [`confirm_submitted`] no longer
 /// trusts Working while it does (card `20261122-b-3acaeb`) — under load a
@@ -4245,16 +4326,24 @@ fn nudge_stuck_composer(
 ) -> Result<(), RunnerError> {
     let start = Instant::now();
     loop {
-        let text = match checked(
-            herdr,
-            argv::pane_read(pane, Some("visible"), None),
-            COMMAND_TIMEOUT,
-        )
-        .ok()
-        .map(|result| result.stdout)
-        .filter(|text| !text.trim().is_empty() || prompt.chars().count() >= GHOST_ECHO_RISK_CHARS)
-        {
-            Some(text) => text,
+        let fresh_state = checked(herdr, argv::agent_get(name), COMMAND_TIMEOUT)
+            .ok()
+            .and_then(|result| {
+                result
+                    .payload
+                    .as_ref()
+                    .and_then(|p| snapshot(&p["result"]["agent"], name, pane))
+            })
+            .map(|(state, _)| state);
+        // Read last, so that nothing sits between this screen and the Enter it
+        // may earn (card `20261229-b-39a0c4`).
+        let styled = match checked(herdr, argv::pane_read_styled(pane), COMMAND_TIMEOUT)
+            .ok()
+            .map(|result| result.stdout)
+            .filter(|text| {
+                !text.trim().is_empty() || prompt.chars().count() >= GHOST_ECHO_RISK_CHARS
+            }) {
+            Some(styled) => styled,
             None => {
                 return Err(RunnerError::Refused(format!(
                     "prompt not submitted — could not read agent {name:?} in pane {pane:?} \
@@ -4264,6 +4353,7 @@ fn nudge_stuck_composer(
                 )));
             }
         };
+        let text = input_line::plain(&styled);
         if let Some(reason) = dialog_or_menu_reason(&text, kind) {
             // Never press Enter into a trust/billing/model-switch dialog or an
             // open menu — only the agent's own unanswered composer, still
@@ -4279,7 +4369,12 @@ fn nudge_stuck_composer(
             // already moved on.
             return Ok(());
         }
-        let composer = prompt_still_in_composer(&text, prompt, kind, placeholder_before_send);
+        let composer = if input_line::input_line(&styled, kind) == InputLine::Empty {
+            // Only a grey suggestion, even one that repeats the prompt.
+            ComposerState::Clear
+        } else {
+            prompt_still_in_composer(&text, prompt, kind, placeholder_before_send)
+        };
         if composer == ComposerState::Clear {
             // The composer moved on between the poll above and this read — a
             // slow settle, or a Working agent that submitted it while this
@@ -4287,15 +4382,6 @@ fn nudge_stuck_composer(
             return Ok(());
         }
 
-        let fresh_state = checked(herdr, argv::agent_get(name), COMMAND_TIMEOUT)
-            .ok()
-            .and_then(|result| {
-                result
-                    .payload
-                    .as_ref()
-                    .and_then(|p| snapshot(&p["result"]["agent"], name, pane))
-            })
-            .map(|(state, _)| state);
         match fresh_state {
             Some(state) if state.is_ready_for_input() => {
                 if composer == ComposerState::Unknown {
@@ -4308,6 +4394,15 @@ fn nudge_stuck_composer(
                         "prompt not submitted — agent {name:?} in pane {pane:?} is idle but its \
                          input box could not be read{blank}; Enter was not pressed; \
                          nothing further was sent.\n\
+                         The pane is still open; read it to see what the agent is showing."
+                    )));
+                }
+                // The prompt plus anything else is a person's draft around it.
+                if !input_line::holds_only(&styled, prompt, kind, !placeholder_before_send) {
+                    return Err(RunnerError::Refused(format!(
+                        "prompt not submitted — the input box of agent {name:?} in pane {pane:?} \
+                         holds more than the prompt, so Enter was not pressed; nothing further \
+                         was sent.\n\
                          The pane is still open; read it to see what the agent is showing."
                     )));
                 }
@@ -4345,10 +4440,7 @@ fn nudge_stuck_composer(
         }
     }
 
-    let sent = herdr.call(
-        &argv::agent_send_keys(name, &["Enter"]),
-        Duration::from_secs(120),
-    )?;
+    let sent = herdr.call(&argv::agent_send_keys(name, &["Enter"]), PROMPT_TIMEOUT)?;
     // A server error envelope is a refusal even when the process exits zero.
     let error = serde_json::from_str::<Value>(&sent.stderr)
         .ok()
@@ -4416,8 +4508,8 @@ pub enum Heartbeat {
 /// (right for a one-shot dispatch/reseed prompt) would risk typing the tick
 /// text into a live pane twice.
 ///
-/// Shares [`deliver_prompt_to`]'s own dialog/menu guard (`visible`, via
-/// [`attention_reason`]) before sending, and its own landing condition
+/// Shares [`deliver_prompt_to`]'s own dialog, menu and input-box guard
+/// ([`input_line::send_prompt`]) before sending, and its own landing condition
 /// (`Working`, or `state_change_seq` past `baseline_seq` and terminal-for-
 /// turn) while watching — just without the retry loop around either.
 pub fn deliver_heartbeat(
@@ -4429,11 +4521,9 @@ pub fn deliver_heartbeat(
     baseline_seq: u64,
     timing: &Timing,
 ) -> Result<Heartbeat, RunnerError> {
-    visible(herdr, name, pane, kind)?;
-    let sent = herdr.call(
-        &argv::agent_prompt(name, prompt, false, None),
-        Duration::from_secs(120),
-    )?;
+    let target = Target { name, pane, kind };
+    let sent =
+        input_line::send_prompt(herdr, target, prompt, Sending::Advisory, PROMPT_TIMEOUT)?.reply?;
     if matches!(
         sent.error_code(),
         Some(HerdrErrorCode::AgentBlocked | HerdrErrorCode::AgentNotReady)
@@ -4880,6 +4970,7 @@ fn reserve_lane_at(
         StartProgress {
             in_lane_setup: false,
             launch_id: None,
+            held: None,
         },
         attempt,
     )
@@ -4910,6 +5001,7 @@ pub fn launch_reserved(
     let progress = StartProgress {
         in_lane_setup: false,
         launch_id: mv_state::tasks::read_launch_id(&task_dir(&started.launch)),
+        held: None,
     };
     let dispatched = Some(started.launch.clone());
     // No start-screen extension while the caller holds the fleet lock:
@@ -5557,6 +5649,7 @@ pub fn prompt_dispatch(
     let mut progress = StartProgress {
         in_lane_setup: true,
         launch_id: mv_state::tasks::read_launch_id(&task_dir(&launch)),
+        held: None,
     };
     let dispatched = Some(launch.clone());
     let attempt = (|| {
@@ -5607,6 +5700,11 @@ pub fn prompt_dispatch(
         }
         Ok(task)
     })();
+    // Kept apart from the error, which an interrupt replaces.
+    progress.held = attempt
+        .as_ref()
+        .err()
+        .and_then(input_line::held_start_reason);
     let attempt = or_interrupted(attempt, &interrupt);
     // Nothing relaunches this dispatch's agent from here on, so no launch
     // line sources the snapshot again (card `20261218-b-ff0aed`).
@@ -5818,6 +5916,11 @@ fn write_failed_start_pane(
 /// [`finalize_dispatch_attempt`] closes the pane, which then rewrites it.
 const PANE_STILL_OPEN: &str = "The pane is still open; read it to see what the agent is showing.";
 
+/// How the error of a dispatch whose brief was held back for text in the
+/// pane's input line ends.
+const HELD_PANE_NEXT_STEP: &str =
+    "The pane was left open: submit or clear the text there, then dispatch again.";
+
 /// What [`finalize_dispatch_attempt`] needs to know about the run to decide
 /// whether a failed start's pane can be closed.
 struct StartProgress {
@@ -5827,6 +5930,10 @@ struct StartProgress {
     /// The launch id in the run's task directory before its agent was
     /// prompted, so a status file found later is known to be this run's.
     launch_id: Option<String>,
+    /// The reason to record when the brief was held back because of the
+    /// pane's input line ([`input_line::held_start_reason`]). A person's text
+    /// may be in that pane, so nothing here closes it.
+    held: Option<&'static str>,
 }
 
 /// Herdr's own listing of every open pane. `Err` when it could not be read
@@ -6044,6 +6151,12 @@ fn or_interrupted<T>(
     }
 }
 
+/// What the operator is told about a pane left open for `held`
+/// ([`StartProgress::held`]).
+fn held_pane_warning(task: &str, pane: &str, held: &str) -> String {
+    format!("task {task:?}: left its failed-to-start pane {pane} open: {held}")
+}
+
 /// Undo a dispatch interrupted before it was recorded as started: close its
 /// pane, or the workspace it opened, whatever `keep_pane_on_failure` says,
 /// then record it `failed-to-start`, which releases its reservation.
@@ -6052,14 +6165,19 @@ fn or_interrupted<T>(
 /// Herdr call and no evidence reads. The pane goes first: a later sweep can
 /// settle an unrecorded dispatch whose pane is gone, but nothing closes an
 /// idle pane whose dispatch is already recorded failed.
+///
+/// `held` is [`StartProgress::held`]: with it the pane is left open and the
+/// outcome says so.
 fn clean_up_interrupted(
     store: &mut impl DispatchStore,
     herdr: &mut impl Herdr,
     owned_pane: Option<&str>,
     owned_workspace: Option<&str>,
     dispatched: Option<&PreparedLaunch>,
+    held: Option<&'static str>,
 ) {
     let close = match (owned_workspace, owned_pane) {
+        _ if held.is_some() => None,
         (Some(workspace), _) => Some((
             format!("workspace {workspace}"),
             argv::workspace_close(workspace),
@@ -6072,7 +6190,8 @@ fn clean_up_interrupted(
         (what, result)
     });
     let recorded = dispatched.map(|launch| {
-        store.record_failed_to_start_reason(launch, owned_pane.unwrap_or(""), INTERRUPTED_REASON)
+        let reason = held.unwrap_or(INTERRUPTED_REASON);
+        store.record_failed_to_start_reason(launch, owned_pane.unwrap_or(""), reason)
     });
     if let Err(cleanup) = store.release_trial() {
         store.warn(&format!("could not release trial: {cleanup}"));
@@ -6087,6 +6206,9 @@ fn clean_up_interrupted(
              {cleanup}"
         )),
         None => {}
+    }
+    if let (Some(held), Some(pane)) = (held, owned_pane) {
+        store.warn(&held_pane_warning(task, pane, held));
     }
     if let Some(Err(cleanup)) = recorded {
         store.warn(&format!(
@@ -6117,6 +6239,7 @@ fn finalize_dispatch_attempt<T>(
             owned_pane.as_deref(),
             owned_workspace.as_deref(),
             dispatched.as_ref(),
+            progress.held,
         );
         store.release_interrupts();
         return attempt;
@@ -6140,7 +6263,9 @@ fn finalize_dispatch_attempt<T>(
     };
     let mut pane_gone = false;
     if let Err(error) = &attempt {
-        let reason = failed_to_start_reason(error);
+        let reason = progress
+            .held
+            .unwrap_or_else(|| failed_to_start_reason(error));
         // Classify the newly-created pane for vendor exhaustion on every
         // failure shape — Python's `_maybe_trip_breaker` runs from the same
         // `except Exception` branch regardless of which check inside the
@@ -6205,8 +6330,8 @@ fn finalize_dispatch_attempt<T>(
                     // second, separate teardown). An *interactive* verdict
                     // (an unanswered Yes/No) is left exactly as the vendor
                     // left it instead, the same as a trust/approval dialog
-                    // already is.
-                    if !verdict.interactive {
+                    // already is. So is a pane with a person's text in it.
+                    if !verdict.interactive && progress.held.is_none() {
                         if let Err(cleanup) =
                             checked(herdr, argv::pane_close(pane), COMMAND_TIMEOUT)
                         {
@@ -6301,6 +6426,8 @@ fn finalize_dispatch_attempt<T>(
                     &closed,
                     capture.as_deref(),
                 );
+            } else if let Some(held) = progress.held {
+                store.warn(&held_pane_warning(&launch.task_id, pane, held));
             } else if let (true, Some(capture)) = (pane_kept, &capture) {
                 let workspace = owned_workspace.as_deref();
                 pane_gone = close_failed_start_pane(
@@ -6340,6 +6467,15 @@ fn finalize_dispatch_attempt<T>(
         Err(RunnerError::Refused(message)) if pane_gone => Err(RunnerError::Refused(
             message.replace(PANE_STILL_OPEN, "The pane has since been closed."),
         )),
+        Err(RunnerError::NeedsAttention {
+            agent,
+            pane,
+            reason,
+        }) if progress.held.is_some() => Err(RunnerError::NeedsAttention {
+            agent,
+            pane,
+            reason: format!("{reason}. {HELD_PANE_NEXT_STEP}"),
+        }),
         attempt => attempt,
     }
 }
@@ -9485,6 +9621,7 @@ mod tests {
         let progress = StartProgress {
             in_lane_setup: false,
             launch_id: None,
+            held: None,
         };
         let capture = Path::new("saved.txt");
         close_failed_start_pane(store, fake, launch, pane, None, &progress, capture);
@@ -9746,6 +9883,7 @@ mod tests {
         let progress = StartProgress {
             in_lane_setup: false,
             launch_id: None,
+            held: None,
         };
         let capture = Path::new("saved.txt");
         close_failed_start_pane(
@@ -9772,6 +9910,7 @@ mod tests {
         let run = |launch_id: Option<String>| StartProgress {
             in_lane_setup: false,
             launch_id,
+            held: None,
         };
         let own = mv_state::tasks::read_launch_id(&task_dir(&launch));
         assert!(own.is_some());
@@ -9872,6 +10011,7 @@ mod tests {
         let progress = StartProgress {
             in_lane_setup: false,
             launch_id: None,
+            held: None,
         };
         let capture = Path::new("saved.txt");
         let workspace = Some("w52");
@@ -10006,7 +10146,7 @@ mod tests {
             let result = self.fake.call(command, timeout);
             if self.interrupted_at.is_none()
                 && command.argv[1] == self.at.0
-                && command.argv[2] == self.at.1
+                && command.argv[2..].iter().any(|arg| arg == self.at.1)
             {
                 self.signal.store(15, Ordering::SeqCst);
                 self.interrupted_at = Some(self.fake.calls.len());
@@ -10108,6 +10248,21 @@ mod tests {
         assert_interrupted(&store, &error, "");
         assert!(herdr.calls_after().is_empty());
         assert_eq!(store.panes.len(), 1);
+    }
+
+    /// The signal arrives while the read that finds a half-typed line is
+    /// answered, so the brief was already held back. Pass `None` as `held` to
+    /// `clean_up_interrupted` and the pane closes with the text in it.
+    #[test]
+    fn an_interrupt_leaves_a_pane_with_a_half_typed_line_open() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.banner = Some(HALF_TYPED);
+        let mut herdr = InterruptAfter::new(&store, fake, ("pane", "--ansi"));
+        let error = dispatch(&mut store, &mut herdr, "w52:p1", &timing()).unwrap_err();
+        assert!(matches!(error, RunnerError::Interrupted), "{error:?}");
+        assert!(herdr.calls_after().is_empty(), "{:?}", herdr.calls_after());
+        assert_eq!(store.failed_to_start.len(), 1);
+        assert_held(&store, &store.failed_to_start[0].1);
     }
 
     /// Both for a workspace whose pane is not recorded yet and for one whose
@@ -14373,8 +14528,13 @@ mod tests {
     const LONG_NUDGE: &str = "please resume the dispatched task and write its result file";
 
     fn claude_nudge_fixture() -> (Sandbox, Store, Fake, Dispatched, u64) {
+        boxed_nudge_fixture("claude")
+    }
+
+    /// [`nudge_fixture`] for a vendor whose input box opens with `❯`.
+    fn boxed_nudge_fixture(kind: &str) -> (Sandbox, Store, Fake, Dispatched, u64) {
         let (sandbox, store, fake, mut task, baseline) = nudge_fixture();
-        task.launch.kind = "claude".into();
+        task.launch.kind = kind.into();
         fake.edit(|state| {
             let agent = state["agents"]
                 .as_array_mut()
@@ -14382,7 +14542,7 @@ mod tests {
                 .iter_mut()
                 .find(|agent| agent["name"] == task.launch.agent_name)
                 .unwrap();
-            agent["agent"] = json!("claude");
+            agent["agent"] = json!(kind);
             state["text"][&task.pane] = json!("❯ ");
         });
         (sandbox, store, fake, task, baseline)
@@ -14461,16 +14621,13 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_submission_preexisting_placeholder_refuses_without_enter() {
+    fn unreadable_submission_preexisting_placeholder_gets_no_prompt_and_no_enter() {
         for before in [
-            "❯ [Pasted text #1]",
-            "❯ [Pasted text #1 +12 lines]",
-            "The input box is off screen",
+            "❯ [Pasted text #1]\n────",
+            "❯ [Pasted text #1 +12 lines]\n────",
         ] {
             let (_sandbox, _store, mut fake, task, baseline) = claude_nudge_fixture();
             fake.edit(|state| state["text"][&task.pane] = json!(before));
-            fake.stuck_pastes = 1;
-            fake.stuck_composer_text = Some("❯ [Pasted text #1 +12 lines]");
             let error = deliver_prompt_to(
                 &mut fake,
                 &task.launch.agent_name,
@@ -14480,14 +14637,184 @@ mod tests {
                 baseline,
                 &timing(),
             )
-            .expect_err("a human's existing collapsed draft must never earn Enter");
+            .expect_err("a human's existing collapsed draft must be left alone");
+            assert!(error.to_string().contains(input_line::TYPING), "{error}");
+            assert!(input_line::nothing_was_sent(&error));
+            assert!(fake.called("agent", "prompt").is_empty());
+            assert!(fake.called("agent", "send-keys").is_empty());
+        }
+    }
+
+    /// A first brief goes out even when the box is off screen, but then a
+    /// collapsed paste in it may be a person's, so it never earns Enter.
+    #[test]
+    fn unreadable_submission_placeholder_after_an_unseen_box_refuses_without_enter() {
+        let (_sandbox, _store, mut fake, task, baseline) = claude_nudge_fixture();
+        fake.edit(|state| state["text"][&task.pane] = json!("The input box is off screen"));
+        fake.stuck_pastes = 1;
+        fake.stuck_composer_text = Some("❯ [Pasted text #1 +12 lines]");
+        let error = deliver_brief_to(
+            &mut fake,
+            &task.launch.agent_name,
+            &task.pane,
+            LONG_NUDGE,
+            "claude",
+            baseline,
+            &timing(),
+        )
+        .expect_err("nothing says whose paste this is");
+        assert!(
+            error.to_string().contains("prompt not submitted"),
+            "{error}"
+        );
+        assert_eq!(fake.called("agent", "prompt").len(), 1);
+        assert!(fake.called("agent", "send-keys").is_empty());
+    }
+
+    /// Card `20261229-b-39a0c4`: the prompt sits unsubmitted and a person
+    /// typed on behind it. Enter would submit both as one message.
+    #[test]
+    fn a_stuck_prompt_with_a_persons_text_behind_it_gets_no_enter() {
+        for held in [
+            "❯ please resume the dispatched task and write its result file and also\n────",
+            "❯ [Pasted text #1 +12 lines] and also\n────",
+        ] {
+            let (_sandbox, _store, mut fake, task, baseline) = claude_nudge_fixture();
+            fake.stuck_pastes = 1;
+            fake.stuck_composer_text = Some(held);
+            let error = deliver_prompt_to(
+                &mut fake,
+                &task.launch.agent_name,
+                &task.pane,
+                LONG_NUDGE,
+                "claude",
+                baseline,
+                &timing(),
+            )
+            .expect_err("Enter would submit the person's text too");
             assert!(
-                error.to_string().contains("prompt not submitted"),
+                error.to_string().contains("holds more than the prompt"),
                 "{error}"
             );
             assert_eq!(fake.called("agent", "prompt").len(), 1);
             assert!(fake.called("agent", "send-keys").is_empty());
         }
+    }
+
+    /// The gap a person can still type in is as small as it can be: the call
+    /// before every prompt and every Enter is the styled read of the box.
+    #[test]
+    fn nothing_sits_between_the_input_box_check_and_the_prompt_or_the_enter() {
+        let (_sandbox, _store, mut fake, task, baseline) = nudge_fixture();
+        fake.stuck_pastes = 1;
+        deliver_prompt_to(
+            &mut fake,
+            &task.launch.agent_name,
+            &task.pane,
+            LONG_NUDGE,
+            &task.launch.kind,
+            baseline,
+            &timing(),
+        )
+        .unwrap();
+        let mut checked_sends = 0;
+        for pair in fake.calls.windows(2) {
+            if matches!(pair[1].argv[2].as_str(), "prompt" | "send-keys") {
+                assert_eq!(pair[0].argv[1..3], ["pane", "read"], "{:?}", pair[0].argv);
+                assert!(pair[0].argv.iter().any(|arg| arg == "--ansi"));
+                checked_sends += 1;
+            }
+        }
+        assert_eq!(checked_sends, 2, "one prompt and one Enter");
+    }
+
+    #[test]
+    fn a_first_brief_is_not_typed_behind_a_half_typed_line() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.banner = Some(HALF_TYPED);
+        let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert!(error.to_string().contains(input_line::TYPING), "{error}");
+        assert!(fake.called("agent", "prompt").is_empty());
+        assert!(fake.called("agent", "send-keys").is_empty());
+    }
+
+    /// A Codex screen with a person's unsent text in the input box.
+    const HALF_TYPED: &str = "Ready >\n› half a line\n\n  sample-model · 90% left\n";
+
+    /// The failed start is on record as held back for the text in `pane`, and
+    /// the operator was told that the pane is still open.
+    fn assert_held(store: &Store, pane: &str) {
+        assert!(store.started.is_empty());
+        assert_eq!(store.failed_to_start.len(), 1);
+        let (_, recorded_pane, reason) = &store.failed_to_start[0];
+        assert_eq!(recorded_pane, pane);
+        assert!(
+            reason.starts_with(mv_state::tasks::BRIEF_HELD)
+                && reason.contains("someone is typing in the pane")
+                && reason.contains("dispatch again"),
+            "{reason}"
+        );
+        assert!(
+            store
+                .warnings
+                .iter()
+                .any(|w| w.contains(&format!("left its failed-to-start pane {pane} open"))),
+            "{:?}",
+            store.warnings
+        );
+        assert_eq!(store.released, 1, "its slot is given back");
+    }
+
+    /// Card `20261230-b-e5d490`. Drop the `progress.held` arm before
+    /// `close_failed_start_pane` in `finalize_dispatch_attempt` and the pane
+    /// closes with the person's text in it.
+    #[test]
+    fn a_pane_with_a_half_typed_line_stays_open_when_its_brief_is_held_back() {
+        for keep in [true, false] {
+            let (_sandbox, mut store, mut fake) = fixture();
+            store.keep_on_failure = keep;
+            fake.banner = Some(HALF_TYPED);
+            let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+            assert!(closed_panes(&fake).is_empty(), "keep: {keep}");
+            assert!(fake.called("workspace", "close").is_empty());
+            assert_held(&store, &store.panes[0].1);
+            assert!(matches!(error, RunnerError::NeedsAttention { .. }));
+            let error = error.to_string();
+            assert!(
+                error.contains(input_line::TYPING) && error.contains(HELD_PANE_NEXT_STEP),
+                "{error}"
+            );
+        }
+    }
+
+    /// Drop `progress.held.is_none()` from the breaker's `pane close` and the
+    /// pane closes with the person's text in it.
+    #[test]
+    fn a_breaker_trip_leaves_a_pane_with_a_half_typed_line_open() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        let banner = format!(
+            "{}\n› half a line\n\n  sample-model · 90% left\n",
+            CODEX_ROLLING.trim_end()
+        );
+        fake.banner = Some(Box::leak(banner.into_boxed_str()));
+        dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert_eq!(store.trips.len(), 1);
+        assert!(closed_panes(&fake).is_empty());
+        assert_held(&store, &store.panes[0].1);
+    }
+
+    /// The prompt itself fails here, over an empty box. Set `held` for every
+    /// error in `prompt_dispatch` and the dead pane stays open.
+    #[test]
+    fn an_ordinary_failed_start_over_an_empty_box_still_closes() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.stalled_prompts = 2;
+        dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        assert_eq!(store.failed_to_start.len(), 1);
+        assert!(!store.failed_to_start[0]
+            .2
+            .starts_with(mv_state::tasks::BRIEF_HELD));
+        assert_eq!(closed_panes(&fake), [store.panes[0].1.as_str()]);
     }
 
     #[test]
@@ -14758,7 +15085,7 @@ mod tests {
 
     #[test]
     fn deliver_prompt_to_re_sends_at_most_once_when_the_trust_dialog_returns() {
-        let (_sandbox, _store, mut fake, task, baseline) = nudge_fixture();
+        let (_sandbox, _store, mut fake, task, baseline) = boxed_nudge_fixture("grok");
         fake.dialog_after_paste = Some(GROK_TRUST);
         fake.dialog_after_paste_repeats = 1;
         // The second dialog would clear too: an unbounded re-send would
@@ -17168,10 +17495,101 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
         }
     }
 
+    /// Every sender in this module, against one screen that never changes.
+    fn send_every_way(text: &'static str, kind: &str) -> [(&'static str, bool, String, u32); 3] {
+        let send = |sender: &'static str| {
+            let mut fake = HeartbeatFake {
+                text,
+                prompt_error_code: None,
+                prompt_ok: true,
+                state: AgentState::Working,
+                seq: 5,
+                prompt_calls: 0,
+            };
+            let (name, pane, timing) = ("demo-nexus", "w1:p1", timing());
+            let result = match sender {
+                "heartbeat" => {
+                    deliver_heartbeat(&mut fake, name, pane, "tick", kind, 1, &timing).map(|_| ())
+                }
+                "prompt" => deliver_prompt_to(&mut fake, name, pane, "tick", kind, 1, &timing),
+                _ => deliver_brief_to(&mut fake, name, pane, "tick", kind, 1, &timing),
+            };
+            let held = result
+                .as_ref()
+                .err()
+                .is_some_and(input_line::nothing_was_sent);
+            let message = result.err().map(|error| error.to_string());
+            (sender, held, message.unwrap_or_default(), fake.prompt_calls)
+        };
+        [send("heartbeat"), send("prompt"), send("first brief")]
+    }
+
+    /// Card `20261229-b-39a0c4`. The fake panics on a key press, so "no
+    /// prompt" here also means "no Enter".
+    #[test]
+    fn no_sender_types_behind_a_half_typed_line() {
+        for (kind, text) in [
+            (
+                "claude",
+                "────\n❯ please also check the\n────\n  ? for shortcuts\n",
+            ),
+            ("claude", "────\n❯ a\n────\n"),
+            ("claude", "────\n❯ first line\n  second line\n────\n"),
+            ("claude", "────\n❯ [Pasted text #1 +12 lines]\n────\n"),
+            ("grok", "  ╭────╮\n  │ ❯ please also │\n  ╰────╯\n"),
+            (
+                "codex",
+                "› please also check the\n\n  sample-model · 90% left\n",
+            ),
+            ("antigravity", "────\n> please also check the\n────\n"),
+        ] {
+            for (sender, held, message, prompts) in send_every_way(text, kind) {
+                assert!(held, "{sender} to {kind}: {message:?}");
+                assert!(message.contains(input_line::TYPING), "{message}");
+                assert_eq!(prompts, 0, "{sender} to {kind}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_unknown_input_box_holds_back_everything_but_the_first_brief() {
+        for kind in ["claude", "codex", "grok", "antigravity"] {
+            let [heartbeat, prompt, brief] = send_every_way("Working on the sample", kind);
+            for (sender, held, message, prompts) in [heartbeat, prompt] {
+                assert!(held, "{sender} to {kind}: {message:?}");
+                assert!(message.contains(input_line::UNREADABLE), "{message}");
+                assert_eq!(prompts, 0, "{sender} to {kind}");
+            }
+            assert!(!brief.1, "{kind}: {}", brief.2);
+            assert!(brief.3 > 0, "{kind}: the first brief is sent");
+        }
+    }
+
+    #[test]
+    fn a_grey_suggestion_or_an_empty_box_holds_nothing_back() {
+        for (kind, text) in [
+            (
+                "claude",
+                "────\n❯ \u{1b}[2mtry the sample task\u{1b}[0m\n────\n",
+            ),
+            ("claude", "────\n❯ \n────\n"),
+            (
+                "codex",
+                "› \u{1b}[2mtry the sample task\u{1b}[0m\n\n  sample-model · 90% left\n",
+            ),
+            ("antigravity", "────\n>\n────\n"),
+        ] {
+            for (sender, held, message, prompts) in send_every_way(text, kind) {
+                assert!(!held, "{sender} to {kind}: {message}");
+                assert!(prompts > 0, "{sender} to {kind}");
+            }
+        }
+    }
+
     #[test]
     fn deliver_heartbeat_sends_once_and_confirms_landing() {
         let mut fake = HeartbeatFake {
-            text: "Ready >",
+            text: "Ready >\n› \n",
             prompt_error_code: None,
             prompt_ok: true,
             state: AgentState::Working,
@@ -17199,7 +17617,7 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
         // one observation): a landing that never confirms must still count
         // as sent, and must never trigger a second `agent prompt`.
         let mut fake = HeartbeatFake {
-            text: "Ready >",
+            text: "Ready >\n› \n",
             prompt_error_code: None,
             prompt_ok: true,
             state: AgentState::Idle,
@@ -17255,7 +17673,7 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
     #[test]
     fn deliver_heartbeat_reports_a_blocked_pane_without_resending() {
         let mut fake = HeartbeatFake {
-            text: "Ready >",
+            text: "Ready >\n› \n",
             prompt_error_code: Some("agent_blocked"),
             prompt_ok: true,
             state: AgentState::Idle,

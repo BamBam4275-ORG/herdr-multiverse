@@ -1,0 +1,59 @@
+{
+  "id": "board-blocked-only-for-the-human",
+  "description": "BLOCKED holds only what waits for the human's own answer (card 20261229-b-2849eb). A recorded `blocked` outcome nobody acknowledged is work for the project's Nexus: its card is in IN PROGRESS and says so with the reason. An acknowledged one without a live pane has no card; one line counts it, and `tasks --acknowledged` lists exactly that task. INTENTIONAL DIVERGENCE: the frozen Python oracle renders both outcomes as BLOCKED cards and has no such flag, so this scenario fails with --impl python by design (see conformance/README.md).",
+  "projects": {
+    "sandbox": {
+      "git": true,
+      "files": {
+        "README.md": "hi\n",
+        ".multiverse/routing.log": "2020-01-01T00:00:00+00:00\tevent=dispatch\ttask=20250101-fixer-100001\tproject=sandbox\trole=fixer\taccount=old-seat\tpool=old:test\toutcome=chain-primary\treason=\tbranch=main\n2020-01-01T00:00:00+00:00\tevent=result\ttask=20250101-fixer-100001\tstatus=blocked\n2020-01-01T00:00:00+00:00\tevent=dispatch\ttask=20250101-fixer-100002\tproject=sandbox\trole=fixer\taccount=old-seat\tpool=old:test\toutcome=chain-primary\treason=\tbranch=main\n2020-01-01T00:00:00+00:00\tevent=result\ttask=20250101-fixer-100002\tstatus=blocked\n2020-01-01T00:00:00+00:00\tevent=acknowledged\ttask=20250101-fixer-100002\tacknowledges=4\n",
+        ".multiverse/tasks/20250101-fixer-100001/brief.md": "# Task 20250101-fixer-100001\nRole: Fixer\n",
+        ".multiverse/tasks/20250101-fixer-100002/brief.md": "# Task 20250101-fixer-100002\nRole: Fixer\n"
+      }
+    }
+  },
+  "home": {
+    "config_toml": "[projects.sandbox]\npath = \"{{PROJECT:sandbox}}\"\n"
+  },
+  "steps": [
+    {
+      "cwd": "sandbox",
+      "argv": ["board", "--no-reconcile"],
+      "transcript": [
+        {
+          "match_argv": ["agent", "list"],
+          "reply": { "exit": 0, "stdout": "{\"result\": {\"agents\": []}}\n" }
+        }
+      ],
+      "expect": {
+        "exit": 0,
+        "stdout_contains": [
+          "┌─ BLOCKED",
+          "(none)",
+          "┌─ IN PROGRESS",
+          "its Nexus",
+          "look: recorded blocked",
+          "1 acknowledged outcome: multiverse tasks sandbox --acknowledged"
+        ]
+      }
+    },
+    {
+      "cwd": "sandbox",
+      "argv": ["tasks", "sandbox", "--acknowledged"],
+      "transcript": [
+        {
+          "match_argv": ["agent", "list"],
+          "reply": { "exit": 0, "stdout": "{\"result\": {\"agents\": []}}\n" }
+        }
+      ],
+      "expect": {
+        "exit": 0,
+        "stdout_contains": ["recorded", "blocked #4"],
+        "stdout_not_contains": ["blocked #2"]
+      }
+    }
+  ],
+  "expect_tree": [
+    { "root": "sandbox", "unchanged": true }
+  ]
+}

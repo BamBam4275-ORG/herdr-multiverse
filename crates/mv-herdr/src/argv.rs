@@ -800,6 +800,22 @@ pub fn pane_read(pane_id: &str, source: Option<&str>, lines: Option<u32>) -> Her
     command(argv, format!("read the scratch pane {pane_id}"))
 }
 
+/// [`pane_read`] of the visible screen with `--ansi`, so the reply keeps
+/// the terminal's own colour and style escapes. Plain text cannot tell a
+/// grey suggestion in an input box from text a person typed there; the
+/// styling can. For a reader that parses the escapes, never for display.
+pub fn pane_read_styled(pane_id: &str) -> HerdrCommand {
+    let mut read = pane_read(pane_id, Some("visible"), None);
+    // Before `--` in the guarded shape, so it stays an option.
+    let end = read
+        .argv
+        .iter()
+        .position(|part| part == "--")
+        .unwrap_or(read.argv.len());
+    read.argv.insert(end, "--ansi".into());
+    read
+}
+
 /// Shell to unset `variables`, safe when they are not set.
 pub fn clear_auth_script(variables: &[&str]) -> String {
     format!("unset {}", variables.join(" "))
@@ -1500,6 +1516,19 @@ mod tests {
         assert_eq!(&command.argv[command.argv.len() - 2..], &["--lines", "40"]);
     }
 
+    #[test]
+    fn a_styled_pane_read_asks_for_the_visible_screen_with_ansi() {
+        let _guard = HerdrBinPathGuard::unset();
+        assert_eq!(
+            pane_read_styled("w1:p2").argv,
+            ["herdr", "pane", "read", "w1:p2", "--source", "visible", "--ansi"]
+        );
+        assert_eq!(
+            pane_read_styled("-p2").argv,
+            ["herdr", "pane", "read", "--source", "visible", "--ansi", "--", "-p2"]
+        );
+    }
+
     /// Finding A25: every builder that takes a caller-supplied value keeps a
     /// dash-leading one from being read as an option — either joined to its
     /// own flag (`--flag=value`) or after `--`. `env` values cannot lead with
@@ -1534,6 +1563,7 @@ mod tests {
             pane_run(X, X),
             pane_read(X, Some(X), Some(1)),
             pane_read("x", Some(X), Some(1)),
+            pane_read_styled(X),
             pane_close(X),
         ];
         for command in commands {

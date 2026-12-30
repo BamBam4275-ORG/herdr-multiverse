@@ -22,7 +22,7 @@ Paths are relative to the repo root.
 | Antigravity gauge feed | `<state>/home/.multiverse/seat-usage/antigravity.json` (`antigravity_usage_path` and `read_antigravity_usage` in `crates/mv-engine/src/usage.rs`; override via `MULTIVERSE_ANTIGRAVITY_USAGE`) | `accounts.rs` | |
 | Breakers | `<state>/breaker-state.json` (`crates/mv-state/src/breaker_store.rs`) | `BreakerStatus{open, half_open, kind, rule, reset_at, manual, evidence_path…}` (`crates/mv-engine/src/breaker.rs`), `status --json` (`status.rs`) | `evidence_path` must never be emitted |
 | Seat cap / prefer / lend | `<state>/seat-state.json` (`crates/mv-state/src/seatstate_store.rs`) | `accounts`, `seat show --json`, `status --json` | |
-| Board data producer | `LiveSource` (`crates/mv-cli/src/commands/board_data.rs`); snapshot assembly (`snapshot_with`) | `board --read-only` (text only) | Reads existing `claude-token-scan-cache.tsv` without creating or updating it when `--read-only` (risk R1 resolved, `board_data.rs`, `claude_tokens_24h_read_only_reads_existing_cache_without_writing`); reads pane text per lane |
+| Board data producer | `LiveSource` (`crates/mv-cli/src/commands/board_data.rs`); snapshot assembly (`snapshot_with`) | `board --read-only` (text only) | Reads existing `claude-token-scan-cache.tsv` without creating or updating it when `--read-only` (risk R1 resolved, `board_data.rs`, `claude_tokens_24h_read_only_reads_existing_cache_without_writing`); `probe_task_prompt` reads a lane's visible pane text once per snapshot to find an open prompt, never while Herdr calls the agent `working`: for a run without an outcome or status file, and for a finished run (an unrecorded status file or a `blocked` outcome) only while its own agent is still in the pane and Herdr does not already call it `blocked`. The plain `tasks` listing never reads the pane of a finished run |
 | Live agents | `herdr agent list` via `fetch_live_agents` (`board_data.rs`) | `board`, `status --json` | One call per run; failure gives `None`, never zero |
 | Workers / lanes | routing log and task dirs; `workers --json` (`commands/workers.rs`), `status --json` (`status.rs`) | `workers --json --read-only`, `status --json` | `workers` auto-reconciles unless `--read-only` (`workers.rs`); `status --json` never reconciles |
 | Nexus up / parked | `cycling_and_parked` (`fleet_facts.rs`): one live `-nexu-`/`-orch-` pane on the interactive seat means up; its status `blocked` means parked | `board`, `status --json` | |
@@ -179,7 +179,7 @@ Slice 1 (`multiverse status --json`, `crates/mv-cli/src/commands/status.rs`) imp
       "short": "pa",
       "nexus": { "alive": true, "parked": false },
       "passdown_state": "up",
-      "lanes": { "running": 2, "blocked": 1, "awaiting": 0 },
+      "lanes": { "running": 2, "blocked": 1, "awaiting": 0, "needs_nexus": 0, "acknowledged": 0 },
       "owed_replies": 1,
       "unread_mail": 0,
       "p1_open": 2,
@@ -246,9 +246,8 @@ error text is exposed. Readable projects omit `error`; a missing log is
 readable empty history.
 
 For that unreadable project, every history-derived project field is `null`:
-`lanes.running`, `lanes.blocked`, `lanes.awaiting`, `owed_replies`,
-`unread_mail`, `p1_open`, `seat_lanes`, and `borrowed_critics`. Its
-`fleet.own_queues[].used` is also `null`. `degraded` is present even without
+every `lanes.*` count, `owed_replies`, `unread_mail`, `p1_open`,
+`seat_lanes`, and `borrowed_critics`. Its `fleet.own_queues[].used` is also `null`. `degraded` is present even without
 a routing retry marker, with `damaged_routing_lines: null`,
 `unrecorded_outcomes: 0`, and `retry_since: null` when no marker exists.
 Config placement, Nexus liveness, cycle sidecars, and healthy siblings

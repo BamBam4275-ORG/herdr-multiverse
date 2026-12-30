@@ -30,8 +30,8 @@
 
 set -eu
 
-SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd -P)
-REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd -P)
+SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
+REPO_ROOT=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd -P)
 
 CONFIG_DIR=${1:-"$HOME/.config/multiverse"}
 
@@ -48,7 +48,8 @@ RUST_BIN="$REPO_ROOT/target/release/multiverse"
 FAKE_HERDR="$REPO_ROOT/target/release/fake-herdr"
 WORK="$REPO_ROOT/target/cutover"
 
-rm -rf "$WORK"
+# Spelled out rather than "$WORK", so this can only ever be that one folder.
+rm -rf -- "${REPO_ROOT:?}/target/cutover"
 mkdir -p "$WORK/home/.config/multiverse" "$WORK/projects" "$WORK/out" "$WORK/map"
 
 echo "sandbox: $WORK" >&2

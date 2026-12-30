@@ -170,7 +170,7 @@ if [ "$debounce_secs" -gt 0 ]; then
         ln "$lock_tmp" "$lock_file" 2>/dev/null || exit 0
     fi
     trap 'rm -f "$lock_tmp" "$lock_file"' EXIT
-    rm -f "$lock_tmp" "$lock_file.takeover"*
+    rm -f "$lock_tmp" "${lock_file:?}.takeover"*
     now=$(date +%s)
     if [ -r "$stamp_file" ]; then
         last=$(sed -n '1p' "$stamp_file" 2>/dev/null || printf '')
