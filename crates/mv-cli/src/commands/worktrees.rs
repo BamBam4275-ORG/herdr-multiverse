@@ -37,6 +37,12 @@
 //! (card `20261119-b-c3f9f5`).
 //! A plan measures every one of those and reports it as "would free ...".
 //!
+//! On Windows no list of processes says whether a lane is in use; renaming its
+//! folder does, so only `--yes` and `--merge` find out. A run that was
+//! interrupted can leave a lane under another name; the next `--prune --yes` or
+//! `--merge` first puts it back or finishes its removal, and says so. A shared
+//! build folder is never freed there, since it is outside the lane.
+//!
 //! With `--rescue`, `--dry-run` names what each lane's rescue would copy
 //! without copying anything, and prints `skipped (regenerable)` for a venv/`*.egg-info`/
 //! similar cache inside `.multiverse/tasks/<task>/` rather than refusing
@@ -146,11 +152,11 @@ fn ignored_line(paths: &[String]) -> Option<String> {
 /// The plan's last line: nothing went, and the command that does what the
 /// plan lists, with the same options.
 fn confirm_line(args: &ArgMatches) -> String {
-    if cfg!(windows) {
-        return "nothing was removed; worktrees --prune --yes is not supported on Windows yet"
-            .to_string();
-    }
-    let quote = super::timer::shell_quote;
+    let quote = if cfg!(windows) {
+        windows_quote
+    } else {
+        super::timer::shell_quote
+    };
     let path = args.get_one::<String>("path").expect("required");
     let mut command = format!("multiverse worktrees {} --prune", quote(path));
     for lane in args.get_many::<String>("lane").into_iter().flatten() {
@@ -165,6 +171,26 @@ fn confirm_line(args: &ArgMatches) -> String {
         command.push_str(&format!(" --config {}", quote(config)));
     }
     format!("nothing was removed; to do it: {command} --yes")
+}
+
+/// `word` as both PowerShell and cmd take it for one argument. In double quotes
+/// PowerShell expands `$` and a backtick, so a word with one of these is in
+/// single quotes, which only PowerShell knows.
+fn windows_quote(word: &str) -> String {
+    let plain = !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || r"-_./\=:+".contains(c));
+    if plain {
+        word.to_owned()
+    } else if word.contains(['$', '`']) {
+        format!("'{}'", word.replace('\'', "''"))
+    } else if word.ends_with('\\') {
+        // One `\` before the closing quote would make it part of the word.
+        format!("\"{word}\\\"")
+    } else {
+        format!("\"{word}\"")
+    }
 }
 
 /// The lines `--prune` prints for the orphaned shared-build sweep: each
@@ -268,12 +294,45 @@ pub(crate) fn leftover_protected(
     process: &mv_engine::dockerreport::ProcessCwd,
     ancestors: &[u32],
 ) -> bool {
-    let first = process.command.split_whitespace().next().unwrap_or("");
-    let name = first.rsplit('/').next().unwrap_or(first);
     process.pid <= 1
         || process.pid == std::process::id()
         || ancestors.contains(&process.pid)
-        || matches!(name, "herdr" | "herdr-server")
+        || is_herdr(&process.command, cfg!(windows))
+}
+
+/// Whether `command` runs Herdr itself.
+fn is_herdr(command: &str, windows: bool) -> bool {
+    let is = |name: &str| matches!(name, "herdr" | "herdr-server");
+    if windows {
+        // A folder may have a space in its name, and nothing may follow it.
+        return is(&windows_file_name(command)) || is(&windows_command_name(command));
+    }
+    let first = command.split_whitespace().next().unwrap_or("");
+    is(first.rsplit('/').next().unwrap_or(first))
+}
+
+/// The last part of a Windows path, in the form in which names are compared
+/// there: lower case, without quotes and without a final `.exe`.
+fn windows_file_name(path: &str) -> String {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let name = name.trim().trim_matches('"').to_ascii_lowercase();
+    name.strip_suffix(".exe").unwrap_or(&name).to_owned()
+}
+
+/// [`windows_file_name`] of the program that a Windows command line starts: what
+/// is before the first `.exe` that ends a word, or else its first word.
+fn windows_command_name(command: &str) -> String {
+    let lower = command.to_ascii_lowercase();
+    let program = lower
+        .match_indices(".exe")
+        .find(|(at, exe)| {
+            let after = lower[at + exe.len()..].chars().next();
+            after.is_none_or(|c| c == '"' || c.is_whitespace())
+        })
+        .map(|(at, _)| &lower[..at])
+        .or_else(|| lower.split_whitespace().next())
+        .unwrap_or("");
+    windows_file_name(program)
 }
 
 /// The control socket of an ssh ControlMaster `command` describes, when
@@ -408,11 +467,13 @@ fn ssh_args(process: &mv_engine::dockerreport::ProcessCwd) -> Option<String> {
 /// command line ([`ssh_args`]) is neither a mux master nor a `-W` proxy,
 /// or could not be read. Anything that is not `ssh` is never decided here.
 pub(crate) fn ssh_never_reaped(process: &mv_engine::dockerreport::ProcessCwd) -> bool {
-    matches!(leftover_command_name(&process.command), "ssh" | "ssh:")
-        && ssh_args(process)
-            .as_deref()
-            .and_then(ssh_leftover_class)
-            .is_none()
+    matches!(
+        leftover_command_name(&process.command).as_str(),
+        "ssh" | "ssh:"
+    ) && ssh_args(process)
+        .as_deref()
+        .and_then(ssh_leftover_class)
+        .is_none()
 }
 
 // Card `20261124-b-8b4bba`: under test, the full argument lists
@@ -466,11 +527,15 @@ pub(crate) fn own_ancestors() -> std::io::Result<Vec<u32>> {
 }
 
 /// The executable name of a snapshot `command`: its first word, path
-/// stripped, and a login shell's leading `-` (`-zsh`) dropped.
-fn leftover_command_name(command: &str) -> &str {
+/// stripped, and a login shell's leading `-` (`-zsh`) dropped. On Windows see
+/// [`windows_command_name`].
+fn leftover_command_name(command: &str) -> String {
+    if cfg!(windows) {
+        return windows_command_name(command);
+    }
     let first = command.split_whitespace().next().unwrap_or("");
     let name = first.rsplit('/').next().unwrap_or(first);
-    name.strip_prefix('-').unwrap_or(name)
+    name.strip_prefix('-').unwrap_or(name).to_owned()
 }
 
 /// The refusal prefix `mv_state`'s own `clean` returns for a lane some
@@ -508,7 +573,7 @@ fn benign_leftover(
         return None;
     }
     let orphaned = parent.ppid == 1;
-    match leftover_command_name(&process.command) {
+    match leftover_command_name(&process.command).as_str() {
         "caffeinate" if orphaned || pane_gone() => Some("caffeinate"),
         "ssh" => ssh_leftover_class(&parent.args),
         "tail" | "ugrep" | "grep" if orphaned => Some("orphaned monitor"),
@@ -734,16 +799,26 @@ pub fn run(args: &ArgMatches) -> Result<(), Failure> {
     inspect(&worktrees, path)
 }
 
-/// Whether a process still uses a lane cannot be told on Windows, and a lane is
-/// removed only when that is known. So `mode` stops there before it changes
-/// anything.
-fn refuse_removal_on_windows(mode: &str) -> Result<(), Failure> {
-    if cfg!(windows) {
-        return Err(Failure::Operation(format!(
-            "worktrees {mode} is not supported on Windows yet"
-        )));
+/// Settles what an interrupted removal left under another name, before anything
+/// asks which lanes there are. Unix has no such state.
+#[cfg(windows)]
+fn recover_set_aside(worktrees: &Worktrees, only: Option<&[String]>) -> Result<(), Failure> {
+    for line in worktrees.recover_set_aside(only).map_err(fail)? {
+        println!("  {line}");
     }
     Ok(())
+}
+
+/// What `--prune` says about an entry that is no lane.
+fn ignored_entry_line(path: &Path) -> String {
+    #[cfg(windows)]
+    if let Some(task) = Worktrees::task_set_aside(path) {
+        return format!(
+            "  {}: the lane {task}, left by an interrupted run; --prune --yes settles it",
+            path.display()
+        );
+    }
+    format!("  {}: ignored: not a lane", path.display())
 }
 
 fn prune(worktrees: &Worktrees, args: &ArgMatches) -> Result<(), Failure> {
@@ -753,17 +828,18 @@ fn prune(worktrees: &Worktrees, args: &ArgMatches) -> Result<(), Failure> {
     // Card `20261230-b-048b2d`: nothing goes before `--yes`, whatever else is
     // given, and `--dry-run` wins over it.
     let dry_run = args.get_flag("dry-run") || !args.get_flag("yes");
-    if !dry_run {
-        refuse_removal_on_windows("--prune --yes")?;
-    }
     let only: Option<Vec<String>> = args
         .get_many::<String>("lane")
         .map(|names| names.cloned().collect());
     let only = only.as_deref();
+    #[cfg(windows)]
+    if !dry_run {
+        recover_set_aside(worktrees, only)?;
+    }
 
     if only.is_none() {
         for ignored in worktrees.ignored_entries().map_err(fail)? {
-            println!("  {}: ignored: not a lane", ignored.display());
+            println!("{}", ignored_entry_line(&ignored));
         }
     }
 
@@ -1121,6 +1197,9 @@ fn prune(worktrees: &Worktrees, args: &ArgMatches) -> Result<(), Failure> {
         }
     }
     if dry_run {
+        if cfg!(windows) && removed + archived > 0 {
+            println!("a lane that some process still uses is kept; only --yes finds that out");
+        }
         println!("{}", confirm_line(args));
     }
     Ok(())
@@ -1296,7 +1375,8 @@ fn print_quarantine_outcomes(
 /// 3) — and prints the branch that actually landed, which for an adopted
 /// (`dispatch --into`) task id is the adopted lane's own.
 fn merge(worktrees: &Worktrees, args: &ArgMatches, task: &str) -> Result<(), Failure> {
-    refuse_removal_on_windows("--merge")?;
+    #[cfg(windows)]
+    recover_set_aside(worktrees, None)?;
     let (config_path, _source) =
         resolve_config_path(args.get_one::<String>("config").map(String::as_str))?;
     let config = mv_config::load::load_config(&config_path)
@@ -1760,8 +1840,6 @@ mod tests {
 
     /// The command a plan ends with is the plan's own plus `--yes`. Fails when
     /// an option is dropped, or a path the shell would split is not quoted.
-    // Unix only: Windows refuses `--merge` and `--prune --yes`.
-    #[cfg(unix)]
     #[test]
     fn confirm_line_repeats_the_options_of_the_plan() {
         for (argv, expected) in [
@@ -1790,6 +1868,8 @@ mod tests {
                 .try_get_matches_from(["multiverse", "worktrees"].iter().chain(argv))
                 .unwrap();
             let (_, sub) = matches.subcommand().unwrap();
+            let quote = if cfg!(windows) { "\"" } else { "'" };
+            let expected = expected.replace('\'', quote);
             assert_eq!(
                 confirm_line(sub),
                 format!("nothing was removed; to do it: {expected}")
@@ -1797,42 +1877,93 @@ mod tests {
         }
     }
 
-    /// Fails if Windows, where no process can be seen to use a lane, removes
-    /// one, or if a plan there names a command that is refused.
+    /// Fails if a word is split, or loses a character, in the shells of Windows.
+    #[test]
+    fn a_word_is_quoted_for_the_shells_of_windows() {
+        for (word, quoted) in [
+            (r"C:\work\demo", r"C:\work\demo"),
+            ("", "\"\""),
+            (r"C:\my work", "\"C:\\my work\""),
+            (r"C:\my work\", "\"C:\\my work\\\\\""),
+            (r"C:\it's $5", r"'C:\it''s $5'"),
+        ] {
+            assert_eq!(windows_quote(word), quoted);
+        }
+    }
+
+    /// Fails if Herdr is not known by the way Windows writes its path, or if
+    /// something else is taken for it.
+    #[test]
+    fn herdr_is_known_by_its_windows_path() {
+        for command in [
+            "herdr",
+            "Herdr.EXE server",
+            r"C:\Tools\herdr.exe",
+            "C:/Tools/herdr-server.exe --port 1",
+            r"C:\Program Files\Herdr\Herdr.exe",
+            r"C:\Program Files\Herdr\herdr",
+            r#""C:\Program Files\Herdr\herdr.exe" server"#,
+        ] {
+            assert!(is_herdr(command, true), "{command}");
+        }
+        for command in [
+            "",
+            r"C:\herdr\node.exe",
+            "herdr.exeter",
+            "node.exe herdr.js",
+        ] {
+            assert!(!is_herdr(command, true), "{command}");
+        }
+        // Unix compares the name as it is.
+        assert!(is_herdr("/usr/bin/herdr server", false));
+        assert!(!is_herdr("herdr.exe", false));
+        assert_eq!(windows_command_name(r"C:\OpenSSH\SSH.exe -M host"), "ssh");
+    }
+
+    /// Fails if `--merge` or `--prune --yes` is still refused as a whole, or if
+    /// a removal that an earlier run did not finish stays unfinished.
     #[cfg(windows)]
     #[test]
-    fn windows_refuses_to_remove_a_lane() {
-        let project = mv_core::test_support::private_tempdir();
-        let status = mv_state::worktrees::test_support::git()
-            .current_dir(project.path())
-            .args(["init", "-q"])
-            .status()
-            .unwrap();
-        assert!(status.success());
-        let path = project.path().to_str().unwrap();
-        let matches = |words: &[&str]| {
+    fn windows_merges_and_prunes_and_finishes_an_interrupted_removal() {
+        let dir = mv_core::test_support::private_tempdir();
+        let dir = mv_core::path::canonical(dir.path()).unwrap();
+        let project = dir.join("project");
+        std::fs::create_dir(&project).unwrap();
+        let config = dir.join("config.toml");
+        std::fs::write(&config, "[secrets_scan]\nrequired = true\n").unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["commit", "-q", "--allow-empty", "-m", "initial"],
+        ] {
+            let status = mv_state::worktrees::test_support::git()
+                .current_dir(&project)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        let words = |words: &[&str]| {
+            let common = ["multiverse", "worktrees", project.to_str().unwrap()];
+            let config = ["--config", config.to_str().unwrap()];
             crate::args::command()
-                .try_get_matches_from(["multiverse", "worktrees", path].iter().chain(words))
+                .try_get_matches_from(common.iter().chain(words).chain(&config))
                 .unwrap()
                 .subcommand_matches("worktrees")
                 .unwrap()
                 .clone()
         };
-        for (words, mode) in [
-            (&["--merge", "20261230-builder-aaaaaa"][..], "--merge"),
-            (&["--prune", "--yes"][..], "--prune --yes"),
-        ] {
-            let error = run(&matches(words)).unwrap_err();
-            assert_eq!(error.code(), 1);
-            assert_eq!(
-                error.to_string(),
-                format!("worktrees {mode} is not supported on Windows yet")
-            );
-        }
-        assert_eq!(
-            confirm_line(&matches(&["--prune"])),
-            "nothing was removed; worktrees --prune --yes is not supported on Windows yet"
-        );
+        let error = run(&words(&["--merge", "20261230-builder-aaaaaa"])).unwrap_err();
+        assert_eq!(error.code(), 1);
+        assert!(error.to_string().contains("has no worktree"), "{error}");
+
+        let lanes = mv_core::path::join(&project, ".multiverse/worktrees");
+        let rest = lanes.join(".mv-removing-20261230-builder-aaaaaa-1-0");
+        std::fs::create_dir_all(rest.join("src")).unwrap();
+        assert!(ignored_entry_line(&rest).contains("the lane 20261230-builder-aaaaaa"));
+        run(&words(&["--prune"])).unwrap();
+        assert!(rest.is_dir(), "a plan changes nothing");
+        run(&words(&["--prune", "--yes"])).unwrap();
+        assert!(!rest.exists());
     }
 
     /// Card `20261122-b-a5e62d`: on 0.1.16 `--prune --yes` printed a line

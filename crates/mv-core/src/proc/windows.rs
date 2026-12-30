@@ -489,9 +489,13 @@ pub fn git_command() -> Command {
     git_command_at("git")
 }
 
-/// [`git_command`] for an explicit `git` program.
+/// [`git_command`] for an explicit `git` program. It also copes with paths of
+/// more than 260 characters, which Git for Windows leaves out unless
+/// [`core.longpaths`](https://github.com/git-for-windows/git/blob/main/Documentation/config/core.adoc)
+/// is set. Any `git` that this one starts is told, too.
 pub fn git_command_at(program: impl AsRef<OsStr>) -> Command {
     let mut command = Command::new(program);
+    command.args(["-c", "core.longpaths=true"]);
     clear_git_location(&mut command);
     command
 }

@@ -2319,6 +2319,7 @@ mod tests {
                         "would run: systemctl --user enable multiverse-sweep-tick.timer"
                     ));
                 }
+                Platform::Windows => unreachable!("its tests are in task_scheduler/tests.rs"),
             }
         }
     }
@@ -3244,6 +3245,7 @@ mod tests {
                 host.job_service_path(Job::StatusWrite),
                 host.job_timer_path(Job::StatusWrite),
             ],
+            Platform::Windows => unreachable!("its tests are in task_scheduler/tests.rs"),
         }
     }
 
@@ -3324,6 +3326,7 @@ mod tests {
                         }
                     }
                 }
+                Platform::Windows => unreachable!("its tests are in task_scheduler/tests.rs"),
             }
         }
     }
@@ -3442,6 +3445,7 @@ mod tests {
                         assert!(runner.ran(&["systemctl", "--user", "disable", "--now", unit]));
                     }
                 }
+                Platform::Windows => unreachable!("its tests are in task_scheduler/tests.rs"),
             }
             fs::remove_file(&neighbour).unwrap();
             assert_eq!(files_under(&f.host.home), before, "{platform:?}");

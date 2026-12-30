@@ -1,40 +1,26 @@
-//! What the lane store does on Windows today. The Unix tests are in the parent
-//! module.
+//! What the lane store does on Windows, but for merging and removing a lane: see
+//! `windows_removal_tests`. The Unix tests are in the parent module.
 
 use super::*;
 use crate::testing::{assert_mode, link, unlink, TempRepo};
 use std::sync::atomic::Ordering;
 
 /// Fails if a lane that git registered is not found again because git prints
-/// its path with other separators, if a project path with `\\?\` is another
-/// project, or if a refused removal moves or deletes anything.
+/// its path with other separators, or if a project path with `\\?\` is another
+/// project.
 #[test]
-fn a_new_lane_is_registered_and_its_removal_is_refused_untouched() {
+fn a_new_lane_is_registered() {
     let repo = TempRepo::new();
     let store = Worktrees::new(fs::canonicalize(&repo.0).unwrap()).unwrap();
     let lane = store.create("20260101-builder-aaaaaa", "HEAD").unwrap();
     assert!(lane.path.join("README.md").is_file());
     store.registered(&lane).unwrap();
-
-    let state = lane.path.join(".multiverse");
-    private_dir(&state).unwrap();
-    fs::write(state.join("note"), "kept").unwrap();
-    let error = store
-        .remove_lane(&lane, false, false, false, &[])
-        .unwrap_err();
-    assert!(
-        error.to_string().contains("not supported on Windows yet"),
-        "{error}"
-    );
-    assert_eq!(fs::read_to_string(state.join("note")).unwrap(), "kept");
-    assert!(!repo.0.join(".multiverse/worktree-state").exists());
-    store.registered(&lane).unwrap();
 }
 
-/// Fails if a lane is ever taken for free of processes, which nothing here can
-/// know.
+/// Fails if a lane is ever taken for free of processes by asking for them, which
+/// nothing here can know.
 #[test]
-fn no_lane_is_known_to_be_free_of_processes() {
+fn no_process_list_calls_a_lane_free() {
     let error = host_lane_cwd_pids(Path::new("C:/lane")).unwrap_err();
     assert!(error.to_string().contains("unsupported"), "{error}");
 }

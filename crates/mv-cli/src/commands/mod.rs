@@ -749,9 +749,6 @@ mod windows_tests {
         for (argv, what) in [
             (&["start", "--all"][..], "start"),
             (&["up"], "up"),
-            (&["timer", "install"], "timer install"),
-            (&["timer", "uninstall"], "timer uninstall"),
-            (&["timer", "refresh"], "timer refresh"),
             (
                 &["accounts", "statusline", "--install", "seat"],
                 "accounts statusline --install",
