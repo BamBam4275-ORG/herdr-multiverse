@@ -843,6 +843,7 @@ fn invalid(message: &str) -> StoreError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::assert_mode;
     use std::process::{Command, Stdio};
     use std::sync::mpsc;
     use std::thread;

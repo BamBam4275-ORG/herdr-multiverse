@@ -912,8 +912,20 @@ impl AsRef<Path> for Fake {
 impl Drop for Fake {
     fn drop(&mut self) {
         // This is the exact folder this fixture made, never a caller's root.
-        if self.folder.exists() {
-            std::fs::remove_dir_all(&self.folder).unwrap();
+        // Windows keeps the file of a killed program for a moment after its end.
+        // A child that is still alive keeps it past the limit and fails here.
+        let give_up = Instant::now() + Duration::from_secs(10);
+        while self.folder.exists() {
+            match std::fs::remove_dir_all(&self.folder) {
+                Err(error)
+                    if cfg!(windows)
+                        && error.kind() == std::io::ErrorKind::PermissionDenied
+                        && Instant::now() < give_up =>
+                {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                result => result.unwrap(),
+            }
         }
     }
 }
