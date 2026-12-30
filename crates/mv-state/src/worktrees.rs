@@ -49,9 +49,11 @@ use unix as platform;
 #[cfg(windows)]
 use windows as platform;
 
+#[cfg(unix)]
+use platform::drop_quarantined_caches;
 use platform::{
-    current_user, deep_prune_remove, drop_quarantined_caches, open_rescue_source, refuse_foreign,
-    write_atomic_keeping_mode, write_gitleaks_overlay,
+    current_user, deep_prune_remove, open_rescue_source, refuse_foreign, write_atomic_keeping_mode,
+    write_gitleaks_overlay,
 };
 
 /// This module's own error type: a deliberate refusal to act
