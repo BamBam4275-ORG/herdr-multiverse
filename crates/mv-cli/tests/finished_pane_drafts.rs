@@ -509,7 +509,7 @@ sys.exit(reply.returncode)
             .env("HERDR_BIN_PATH", &script)
             .env("MV_FAKE_HERDR_CALLS", &calls_path);
         if council {
-            command.env_remove("HERDR_PANE_ID").args([
+            command.args([
                 "council",
                 ".",
                 "Which case should we check?",
