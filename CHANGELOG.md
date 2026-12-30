@@ -9,6 +9,126 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.87] - 2026-12-30
+
+Upgrade notes: `worktrees --prune` now keeps a lane whose `.multiverse/` holds a
+git repository with uncommitted, stashed or unpushed work; push or move that
+work to clear the lane. The Nexus prompt changed, so `multiverse check` reports
+running coordinators as stale until each one is reseeded; do that while its pane
+is idle, without an open prompt or a half-typed line.
+
+### Added
+
+- CLI: `worktrees <path> --prune --lane <task-id>` (repeatable) limits prune to
+  the named lanes, so one lane that must stay no longer blocks the cleanup of
+  the others. Every guard still applies, and an id with no worktree there is an
+  error before anything is removed. Steps that cover the whole project, such as
+  the orphaned branch sweep, do not run; `--deep` then considers only the named
+  lanes' `worktree-state/` copies.
+- Lanes: with `[heavy] build_host` set, a dispatched lane's own `ssh`, `scp`,
+  `sftp` and `rsync` to that host now follow the project's `lane_remote`
+  setting. `allow`, still the default, lets the connection through with one
+  warning on stderr. `refuse` stops it before anything is sent, with exit 2,
+  and also denies Claude and Grok lanes the absolute `/usr/bin/ssh`, `scp` and
+  `sftp` paths. Other hosts, including Git over SSH, are untouched. This stops
+  accidents and is not a security boundary.
+- Windows port: `mv-win` creates files and folders that are private from the
+  first moment: owned by the current user, with a protected access list that
+  names only that user, SYSTEM and Administrators. It also reads the owner and
+  the list back from an open handle. FAT and exFAT volumes are refused with a
+  message that names the filesystem. In `mv-core`,
+  `create_owner_read_write_only` now works on Windows; the other file and lock
+  operations still refuse.
+- Windows port: `mv-core` can run a bounded child process on Windows. The child
+  and everything it starts live in one job object, which is killed at the
+  deadline or when its handle is dropped, and the child inherits only its own
+  standard handles. There is no `TERM` on Windows, so a stopped `git` may leave
+  `*.lock` files behind. `.bat` and `.cmd` programs are refused. Group children
+  with a caller's own stdio still refuse. Multiverse itself does not run on
+  Windows yet.
+- Windows port: new crate `mv-win`, the only one that may contain `unsafe`. It
+  opens a file or folder for questions only and reports its identity, link
+  count, reparse tag, and whether its volume enforces access lists. CI checks
+  and tests it for Windows, and `cargo deny` now covers Windows dependencies.
+
+### Changed
+
+- Docs: the architecture, configuration and parity pages name source files and
+  functions instead of line numbers, and CI rejects any numbered source
+  reference in docs, with no exceptions.
+- CI: run all workspace crates on macOS alongside the Windows core checks, bound verification subprocesses, and check documentation source references.
+
+### Fixed
+
+- CLI: `start --reseed` keeps trying until the Nexus was really pointed at its
+  new seed. A blocked or unreadable pane, a dialog, a half-typed line, a failed
+  send or a crash now leaves the re-point owed
+  (`.multiverse/nexus.md.repoint`), so the next `--reseed` prompts again instead
+  of answering `already current — not re-pointed`. `check` names a project whose
+  re-point is still owed. The hub follows the same rule.
+- CLI: `start --reseed` closes with what happened, for example
+  `reloaded 1 of 3; 1 already current, 1 refused, 0 failed, 0 not open`,
+  instead of `opened 0 of 3`. Exit codes and the line without `--reseed` are
+  unchanged.
+- Dispatch: an attempt whose lane a queue drain replaces the moment the project
+  lock is free no longer takes the replacement's launch id for its own, and so
+  no longer removes the replacement's lane and trust entry when it cleans up.
+- Dispatch: a writer's brief that cites `` `.multiverse/input/<name>` `` now
+  names the lane's real copy, `.multiverse/inputs/<task-id>/<name>`; the cited
+  path existed in no lane. The refusal for a name that was not passed with
+  `--input` says so, a symlinked input goes by its target's name, and a
+  placeholder such as `` `.multiverse/input/<name>` `` no longer counts as a
+  citation.
+- CLI: `check` counts an awaiting run when its old pane belongs to another
+  agent or a later run, matching `tasks`.
+- CLI: `check --verbose` compares the hub's seed with the hub's own context, so a
+  fresh hub seed gets no note, and an old or changed one is described correctly.
+- Prompts: the project Nexus must name the exact build-host command in a lane's
+  brief when that lane owes a check there.
+- Docs: correct the workspace count to eight crates and describe `mv-win` as
+  the Windows base crate that contains the workspace's unsafe code.
+- CLI: `worktrees <path> --prune` keeps a lane while a git repository inside its
+  `.multiverse/` holds uncommitted, untracked, stashed or unpushed work, or
+  cannot be read, and names the repository and what it holds. `--yes` and
+  `--force` do not override it. Before, such a lane was called clean, and parts
+  of the clone were lost with it.
+- CLI: `--prune` no longer deletes folders named `target`, `node_modules` and so
+  on inside a git repository in a removed lane's `worktree-state/` copy, and
+  `--deep` keeps old task folders, scratch and copies that hold such work. It
+  also keeps a copy with a file from an `input` or `worktrees` folder that is
+  not saved in the project.
+- CLI: prune says `N artifact(s) are saved to .multiverse first` for a lane it
+  removes. It used to say `only here` and `holds work`, which read as a loss.
+- CLI: `--prune --lane` removes the folder-trust entries of the lanes it removed,
+  and of no others. It used to leave them for the next full prune.
+- The local decisions page keeps answered cards at the same height until you
+  refresh the page. Their facts, recorded answer and buttons stay available,
+  with extra text inside the card reached by scrolling. Refused answers and
+  answers from another tab also leave the cards below them in place.
+- Dispatch: a failed start no longer closes its pane while someone's unsent text
+  is in the pane's input line, whatever made the start fail. The input line is
+  read right before the close, at the end of the dispatch, on a breaker trip and
+  on an interrupt, and later in `sweep`, the reclaim before a dispatch,
+  `tasks --reclaimable --yes` and a `-N` retry. Dead launches still close: an
+  input line that is not recognised or cannot be read does not keep a pane.
+- Board, `status --json`, `tasks` and `sweep`: an unfinished task no longer shows
+  the state of another agent that Herdr has since put in its old pane. It reads
+  as awaiting, or can be recorded when it left a status file, even while that
+  agent works. `sweep` and `tasks --reconcile` no longer close the idle pane of
+  a later task that got the same pane id and the same agent name.
+- Phone alerts: in a fleet without an ntfy topic, queued alerts older than 24
+  hours now expire on `sweep --tick` as they do with one: a line each in
+  `notify-sent.jsonl` and one mail to the hub, and nothing is pushed. An alert
+  dropped because the queue holds more than 200 is no longer dropped silently:
+  it gets a line with `"status": "dropped"` in `notify-sent.jsonl`, and stays
+  queued while that file cannot be written.
+- Tests: the prompt command test finds every `multiverse` command in
+  `prompts/**` itself and fails, naming file and command, when one no longer
+  parses. It checks parsing only and runs no command.
+- Docs: the configuration page says that dispatch sets `MULTIVERSE_TASK_ID` on
+  every worker and council pane, and names the panes that do not get it. It no
+  longer asks the lane to export it.
+
 ## [0.1.86] - 2026-12-29
 
 Upgrade notes: two changes reach every project. A lane may use the shared
