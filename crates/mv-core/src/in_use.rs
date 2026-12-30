@@ -1,4 +1,5 @@
-//! Whether some process uses a folder, found out by renaming it for a moment.
+//! Whether some process uses a folder, found out by renaming it: for a moment
+//! ([`check_in_use`]), or to keep it under the other name ([`set_aside`]).
 //! Windows only.
 //!
 //! Windows documents no way to ask which processes work in a folder. It does
@@ -55,6 +56,68 @@ pub struct NotRenamedBack {
     pub original: PathBuf,
     pub aside: PathBuf,
     pub source: io::Error,
+}
+
+/// Why [`set_aside`] left a folder under its name.
+#[derive(Debug, thiserror::Error)]
+pub enum NotSetAside {
+    /// As [`FolderUsage::InUse`].
+    #[error("some process uses the folder")]
+    InUse,
+    /// As [`FolderUsage::CannotTell`].
+    #[error("cannot tell whether some process uses the folder: {0}")]
+    CannotTell(io::Error),
+}
+
+/// Rename the folder `path` to `name`, beside where it is, if no process uses
+/// it, and return its new path. **This is the first step of a removal**: from
+/// then on nobody finds the folder under its old name.
+///
+/// The rename itself decides, so nothing can come between the answer and the
+/// new name. What it does not see is listed at [`check_in_use`]. The folder and
+/// every one above it must be real ones on a local drive. Nothing is ever
+/// replaced: if something has the name `name`, this is `CannotTell`. After any
+/// error the folder has its old name.
+///
+/// No handle stays open, because a program could not start in the folder while
+/// this process holds the right to rename it. So choose a `name` that nobody
+/// else would use.
+pub fn set_aside(path: &Path, name: &OsStr) -> Result<PathBuf, NotSetAside> {
+    let target = Target::open(path).map_err(|error| match error.raw_os_error() {
+        // See `check_with`.
+        Some(SHARING_VIOLATION) => NotSetAside::InUse,
+        _ => NotSetAside::CannotTell(error),
+    })?;
+    match target.rename(name, PATIENCE) {
+        Ok(()) => Ok(target.parent.join(name)),
+        Err(error) => Err(match target.why_refused(error) {
+            FolderUsage::CannotTell(error) => NotSetAside::CannotTell(error),
+            FolderUsage::Free | FolderUsage::InUse => NotSetAside::InUse,
+        }),
+    }
+}
+
+/// Give a folder that [`set_aside`] renamed its old path again. It is tried for
+/// ten seconds, because giving up leaves the folder under the other name.
+/// Whatever has the old name by now stays, and then this is an error.
+pub fn put_back(aside: &Path, original: &Path) -> Result<(), NotRenamedBack> {
+    let renamed = || {
+        if aside.parent() != original.parent() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a folder goes back only beside where it is",
+            ));
+        }
+        let name = original
+            .file_name()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        Target::open(aside)?.rename(name, WAY_BACK_PATIENCE)
+    };
+    renamed().map_err(|source| NotRenamedBack {
+        original: original.to_owned(),
+        aside: aside.to_owned(),
+        source,
+    })
 }
 
 /// Find out whether some process uses the folder `path`, by giving it a fresh
@@ -232,6 +295,46 @@ mod tests {
         assert_eq!(fs::read(error.aside.join("file")).unwrap(), b"content");
         assert_eq!(fs::read(lane.join("newcomer")).unwrap(), b"stays");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    /// Fails if a folder in use is renamed, if one that is free is not, if the
+    /// way back changes it, or if something that has either name is replaced.
+    #[test]
+    fn a_folder_is_set_aside_only_while_nobody_uses_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let lane = dir.path().join("Lane");
+        fs::create_dir(&lane).unwrap();
+        fs::write(lane.join("file"), "content").unwrap();
+        let name = OsStr::new(".aside");
+
+        let open = fs::File::open(lane.join("file")).unwrap();
+        let refused = set_aside(&lane, name);
+        assert!(matches!(refused, Err(NotSetAside::InUse)), "{refused:?}");
+        drop(open);
+
+        let aside = set_aside(&lane, name).unwrap();
+        assert_eq!(aside, dir.path().join(name));
+        assert!(!lane.exists());
+        fs::create_dir(&lane).unwrap();
+        fs::write(lane.join("newcomer"), "stays").unwrap();
+        let taken = set_aside(&lane, name);
+        assert!(
+            matches!(taken, Err(NotSetAside::CannotTell(_))),
+            "{taken:?}"
+        );
+        let error = put_back(&aside, &lane).unwrap_err();
+        assert_eq!(error.source.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(lane.join("newcomer")).unwrap(), b"stays");
+
+        fs::rename(&lane, dir.path().join("other")).unwrap();
+        put_back(&aside, &lane).unwrap();
+        assert!(!aside.exists());
+        assert_eq!(fs::read(lane.join("file")).unwrap(), b"content");
+        let missing = set_aside(&aside, OsStr::new("x"));
+        assert!(
+            matches!(missing, Err(NotSetAside::CannotTell(_))),
+            "{missing:?}"
+        );
     }
 
     /// Fails if somebody who opens a file while the folder is aside, as a virus

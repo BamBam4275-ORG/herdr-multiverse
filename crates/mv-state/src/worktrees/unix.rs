@@ -17,11 +17,6 @@ pub(super) fn no_hooks_path() -> io::Result<String> {
     Ok("/dev/null".into())
 }
 
-/// Whether this system has all that removing a lane needs.
-pub(super) fn can_remove_lanes() -> Result<()> {
-    Ok(())
-}
-
 /// Makes the name `link` lead to `target`.
 pub(super) fn redirect(target: &Path, link: &Path) -> io::Result<()> {
     std::os::unix::fs::symlink(target, link)

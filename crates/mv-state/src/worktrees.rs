@@ -3,7 +3,7 @@
 //! an idle pane. Removal retains quarantined state, including open-file writes,
 //! except the regenerable caches in it, which are dropped at once. A lane
 //! whose `.multiverse/` holds a git repository with work of its own is never
-//! removed.
+//! removed. The steps differ on Windows, and `worktrees/windows.rs` lists them.
 //! A removed lane's branch is reclaimed with `-d` only after its outcome is
 //! recorded and its tip is reachable from HEAD; forced unrecorded removal
 //! retains the branch.
@@ -2907,6 +2907,10 @@ fn scoped_lane_build_dir_within(
     })
 }
 
+/// Why no shared build folder is freed on Windows, not even in a plan.
+const BUILD_DIR_STAYS_ON_WINDOWS: &str =
+    "it is outside the lane, and freeing it is not supported on Windows yet";
+
 /// The bytes freed, or the reason a lane's build-dir stayed: at most one
 /// of the two is set, and neither when there was nothing to reclaim (no
 /// per-lane namespacing, a lane not yet eligible, or an empty dir).
@@ -2936,6 +2940,9 @@ impl BuildDirReclaim {
         let size = deep_prune_size(dir);
         if size == 0 {
             return Self::default();
+        }
+        if cfg!(windows) {
+            return Self::kept(BUILD_DIR_STAYS_ON_WINDOWS.into(), Some(dir.to_path_buf()));
         }
         if !dry_run {
             if let Err(error) = deep_prune_remove(dir, root) {
@@ -3230,7 +3237,9 @@ fn free_orphaned_build_dir(
     if bytes == 0 {
         return None;
     }
-    let kept = if dry_run {
+    let kept = if cfg!(windows) {
+        Some(BUILD_DIR_STAYS_ON_WINDOWS.into())
+    } else if dry_run {
         None
     } else {
         deep_prune_remove(&dir, shared_root)
@@ -3750,7 +3759,10 @@ impl Worktrees {
                 )));
             }
         }
-        if has_process_cwd(&lane.path)? {
+        // Windows has no such probe. There `windows::refuse_lane_in_use` asks
+        // before anything is recorded or merged, and the first step of the
+        // removal itself decides.
+        if !cfg!(windows) && has_process_cwd(&lane.path)? {
             return Err(WorktreeError::Refused(LIVE_CWD_REFUSAL.into()));
         }
         Ok(())
@@ -4292,6 +4304,9 @@ impl Worktrees {
                         skip_never_dispatched,
                         &ledger,
                     )?;
+                    // Nothing is recorded for a lane that some process uses.
+                    #[cfg(windows)]
+                    self.refuse_lane_in_use(&lane)?;
                     observer.record_prune_in(&lane, &ledger)?;
                     // Rescue *before* removing, never after — see
                     // `remove_lane`'s own doc comment. This is the one call
@@ -4516,15 +4531,17 @@ impl Worktrees {
         BuildDirReclaim::resolve_and_free(build_scope, &lane.path, dry_run)
     }
 
-    fn remove_lane(
+    /// The checks before a removal, each of which can still refuse it, and what
+    /// the later ones compare with: a branchless lane's last commit and what is
+    /// in the lane's `.multiverse/`, which exists afterwards.
+    fn before_removal(
         &self,
         lane: &Lane,
         allow_state_commits: bool,
         allow_ignored: bool,
         branchless: bool,
         regenerable: &[String],
-    ) -> Result<Option<PathBuf>> {
-        platform::can_remove_lanes()?;
+    ) -> Result<(Option<String>, StateSnapshot)> {
         self.clean_lane(
             lane,
             allow_state_commits,
@@ -4543,7 +4560,78 @@ impl Worktrees {
         if !state.try_exists()? {
             private_dir(&state)?;
         }
-        let snapshot = snapshot_state(&state)?;
+        Ok((last, snapshot_state(&state)?))
+    }
+
+    /// Refuses what was written into `checkout`, a lane's folder whose
+    /// `.multiverse/` is judged elsewhere, after [`Self::before_removal`].
+    fn refuse_late_writes(
+        &self,
+        checkout: &Path,
+        last: Option<&str>,
+        allow_ignored: bool,
+        regenerable: &[String],
+    ) -> Result<()> {
+        let late = match last {
+            Some(last) => branchless_changes(checkout, last, true)?,
+            None => {
+                let status = git(
+                    checkout,
+                    &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+                    None,
+                )?;
+                status.split('\0').filter(|v| !v.is_empty()).any(|record| {
+                    let path = record.get(3..).unwrap_or("");
+                    path != ".multiverse" && !path.starts_with(".multiverse/")
+                })
+            }
+        };
+        if late {
+            return Err(WorktreeError::Refused(
+                "late checkout write; removal refused".into(),
+            ));
+        }
+        let ignored = git(
+            checkout,
+            &[
+                "ls-files",
+                "--others",
+                "--ignored",
+                "--exclude-standard",
+                "-z",
+            ],
+            None,
+        )?;
+        if !allow_ignored
+            && ignored
+                .split('\0')
+                .any(|p| !p.is_empty() && !regenerable_ignored(p, regenerable))
+        {
+            return Err(WorktreeError::Refused(
+                "late ignored write; removal refused".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    // Windows has one of its own: `windows::remove_lane`.
+    #[cfg(unix)]
+    fn remove_lane(
+        &self,
+        lane: &Lane,
+        allow_state_commits: bool,
+        allow_ignored: bool,
+        branchless: bool,
+        regenerable: &[String],
+    ) -> Result<Option<PathBuf>> {
+        let (last, snapshot) = self.before_removal(
+            lane,
+            allow_state_commits,
+            allow_ignored,
+            branchless,
+            regenerable,
+        )?;
+        let state = lane.path.join(".multiverse");
         let retained = if state.exists() {
             let root = guarded_path(&self.project, Path::new(".multiverse/worktree-state"), true)?;
             private_dir(&root)?;
@@ -4567,45 +4655,7 @@ impl Worktrees {
             None
         };
         let removed = (|| {
-            let late = match &last {
-                Some(last) => branchless_changes(&lane.path, last, true)?,
-                None => {
-                    let status = git(
-                        &lane.path,
-                        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
-                        None,
-                    )?;
-                    status.split('\0').filter(|v| !v.is_empty()).any(|record| {
-                        let path = record.get(3..).unwrap_or("");
-                        path != ".multiverse" && !path.starts_with(".multiverse/")
-                    })
-                }
-            };
-            if late {
-                return Err(WorktreeError::Refused(
-                    "late checkout write; removal refused".into(),
-                ));
-            }
-            let ignored = git(
-                &lane.path,
-                &[
-                    "ls-files",
-                    "--others",
-                    "--ignored",
-                    "--exclude-standard",
-                    "-z",
-                ],
-                None,
-            )?;
-            if !allow_ignored
-                && ignored
-                    .split('\0')
-                    .any(|p| !p.is_empty() && !regenerable_ignored(p, regenerable))
-            {
-                return Err(WorktreeError::Refused(
-                    "late ignored write; removal refused".into(),
-                ));
-            }
+            self.refuse_late_writes(&lane.path, last.as_deref(), allow_ignored, regenerable)?;
             // The redirect itself is untracked even with a .multiverse/ ignore
             // rule, which matches directories only. All other changes refuse.
             git(
@@ -4647,6 +4697,7 @@ impl Worktrees {
         Ok(retained)
     }
 
+    #[cfg(unix)]
     fn restore_if_changed(
         &self,
         lane: &Lane,
@@ -6175,9 +6226,15 @@ impl Worktrees {
         trunk: &str,
         tip: &str,
     ) -> std::result::Result<Option<Vec<u8>>, ScanError> {
+        let mut project = self.project.display().to_string();
+        if cfg!(windows) {
+            // TruffleHog cannot parse a URL with `\` in it, and puts the `C:` of
+            // `file://C:/a` back in front of the path.
+            project = project.replace('\\', "/");
+        }
         let args = vec![
             "git".to_string(),
-            format!("file://{}", self.project.display()),
+            format!("file://{project}"),
             "--since-commit".to_string(),
             trunk.to_string(),
             "--branch".to_string(),
@@ -6395,6 +6452,8 @@ impl Worktrees {
         self.newest_outcome_done(lane)?;
         self.clean(lane, false, true, &[])
             .map_err(|error| name_cwd_holders(&self.project, &lane.path, error))?;
+        #[cfg(windows)]
+        self.refuse_lane_in_use(lane)?;
         self.refuse_unrescued_ignored(lane, regenerable)
     }
 
@@ -8679,8 +8738,9 @@ fn host_lane_cwd_pids(lane: &Path) -> Result<Vec<(u32, PathBuf)>> {
     Ok(found)
 }
 
-/// Windows documents no way to ask for the current folder of another process, so
-/// no lane is ever known to be free there.
+/// Windows documents no way to ask for the current folder of another process.
+/// Only renaming a lane tells whether some process uses it, which a removal and
+/// a merge do; whoever asks here gets no answer, never "none".
 #[cfg_attr(test, allow(dead_code))]
 #[cfg(windows)]
 fn host_lane_cwd_pids(_lane: &Path) -> Result<Vec<(u32, PathBuf)>> {
@@ -9188,11 +9248,13 @@ pub mod test_support {
 mod process_inspection;
 
 #[cfg(all(test, windows))]
+mod windows_removal_tests;
+#[cfg(all(test, windows))]
 mod windows_tests;
 
-// Unix only: most of these remove a lane, which Windows refuses (see
-// `windows::can_remove_lanes`), or use shell scripts, modes, FIFOs and plain
-// links. `windows_tests` has what the module does there.
+// Unix only: most of these stand in for the processes in a lane, or use shell
+// scripts, modes, FIFOs and plain links. `windows_removal_tests` and
+// `windows_tests` have what the module does on Windows.
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
