@@ -139,7 +139,7 @@ def _git_env() -> dict[str, str]:
 def _run_git(args: list[str], *, cwd: Path) -> None:
     """Run a git command in `cwd`, raising on a non-zero exit."""
     subprocess.run(
-        ["git", *args], cwd=cwd, check=True, capture_output=True, env=_git_env()
+        ["git", *args], cwd=cwd, check=True, capture_output=True, env=_git_env(), stdin=subprocess.DEVNULL, timeout=30
     )
 
 
@@ -147,7 +147,7 @@ def _run_git_capture(args: list[str], *, cwd: Path) -> str:
     """Like `_run_git`, but return the command's stdout."""
     result = subprocess.run(
         ["git", *args], cwd=cwd, check=True, capture_output=True, text=True,
-        env=_git_env(),
+        env=_git_env(), stdin=subprocess.DEVNULL, timeout=30,
     )
     return result.stdout
 

@@ -758,7 +758,7 @@ def run_sequence(
         cwd = sandbox.projects[action.cwd]
         try:
             proc = subprocess.run(
-                command, cwd=cwd, env=env, capture_output=True, text=True, timeout=30
+                command, cwd=cwd, env=env, capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             outcomes.append(StepOutcome(

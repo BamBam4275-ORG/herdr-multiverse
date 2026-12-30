@@ -122,11 +122,31 @@ class PluginTests(unittest.TestCase):
         bootstrap.write_text("#!/bin/sh\necho 'unexpected bootstrap' >&2\nexit 97\n")
         bootstrap.chmod(0o755)
 
+    @staticmethod
+    def stop_child(proc):
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=5)
+
     def run_entry(self, entry, env=None):
-        return subprocess.run(
-            entry["command"], cwd=self.root, env=self.env if env is None else env,
-            text=True, capture_output=True, check=False,
-        )
+        try:
+            return subprocess.run(
+                entry["command"], cwd=self.root, env=self.env if env is None else env,
+                stdin=subprocess.DEVNULL, timeout=30,
+                text=True, capture_output=True, check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            self.fail(f"manifest command {entry['command']!r} timed out after {exc.timeout}s")
+
+    def test_run_entry_closes_stdin_for_interactive_shell(self):
+        result = self.run_entry({"command": ["/bin/sh", "-i"]})
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_run_entry_reports_timeout(self):
+        entry = {"command": ["fixture-command"]}
+        with mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired(entry["command"], 30)):
+            with self.assertRaisesRegex(AssertionError, "fixture-command.*timed out after 30s"):
+                self.run_entry(entry)
 
     def test_all_manifest_commands_without_plugin_root(self):
         expected = {
@@ -311,6 +331,7 @@ class PluginTests(unittest.TestCase):
                 stderr=subprocess.PIPE,
                 text=True,
             )
+            self.addCleanup(self.stop_child, proc)
             os.close(slave)
             slave = -1
             os.write(master, b"1\n")
@@ -436,7 +457,7 @@ class PluginTests(unittest.TestCase):
         env = json.loads(result.stdout)["env"]
         invocation = subprocess.run(
             ["sh", "-c", env["MULTIVERSE_INVOCATION"] + " --version"],
-            cwd=self.temp.name, env=env, text=True, capture_output=True, check=False,
+            cwd=self.temp.name, env=env, text=True, capture_output=True, check=False, stdin=subprocess.DEVNULL, timeout=30,
         )
         self.assertEqual(invocation.returncode, 0, invocation.stderr)
         self.assertEqual(json.loads(invocation.stdout)["argv"], ["--version"])
@@ -1436,8 +1457,9 @@ class PluginTests(unittest.TestCase):
         self.assertFalse(stamp.exists())
 
         reset_stamp()
-        dead = subprocess.Popen(["/bin/sh", "-c", "exit 0"])
-        dead.wait()
+        dead = subprocess.Popen(["/bin/sh", "-c", "exit 0"], stdin=subprocess.DEVNULL)
+        self.addCleanup(self.stop_child, dead)
+        dead.wait(timeout=30)
         lock.write_text(f"{dead.pid}\n")
         result = fire("pane.agent_status_changed", status_idle, extra_env=slow)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -1552,10 +1574,12 @@ class PluginTests(unittest.TestCase):
                     env["HERDR_PLUGIN_EVENT"] = event_name
                     env["HERDR_PLUGIN_EVENT_JSON"] = json.dumps(payload)
                     env.update(slow)
-                    procs.append(subprocess.Popen(
+                    proc = subprocess.Popen(
                         self._event(event_name)["command"], cwd=self.root, env=env,
-                        text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    ))
+                        text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                    )
+                    procs.append(proc)
+                    self.addCleanup(self.stop_child, proc)
                 for proc in procs:
                     _, err = proc.communicate(timeout=60)
                     self.assertEqual(proc.returncode, 0, err)
@@ -1639,7 +1663,7 @@ class PluginTests(unittest.TestCase):
                 env.update(extra)
                 result = subprocess.run(
                     [str(script), *args], cwd=self.temp.name, env=env,
-                    text=True, capture_output=True, check=False,
+                    text=True, capture_output=True, check=False, stdin=subprocess.DEVNULL, timeout=30,
                 )
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                 self.assertIn("refusing to run", result.stderr)
@@ -1689,7 +1713,7 @@ class PluginTests(unittest.TestCase):
                 with self.subTest(script=name, fake=fake.name):
                     result = subprocess.run(
                         [str(rehearsal / name), *map(str, args)], cwd=self.temp.name,
-                        env=env, text=True, capture_output=True, check=False,
+                        env=env, text=True, capture_output=True, check=False, stdin=subprocess.DEVNULL, timeout=30,
                     )
                     self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                     self.assertIn("refusing fake-herdr binary", result.stderr)
@@ -1738,7 +1762,7 @@ class PluginTests(unittest.TestCase):
                 str(REPO / "scripts/rehearsal/cutover.sh"),
                 str(config_dir), str(fake_rust), str(fake_herdr),
             ],
-            cwd=base, env=env, text=True, capture_output=True, check=False,
+            cwd=base, env=env, text=True, capture_output=True, check=False, stdin=subprocess.DEVNULL, timeout=30,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotIn("WARNING", result.stderr)
@@ -1942,7 +1966,7 @@ class PluginTests(unittest.TestCase):
                 env=env,
                 text=True,
                 capture_output=True,
-                check=False,
+                check=False, stdin=subprocess.DEVNULL, timeout=30,
             )
 
         def read_calls():
@@ -2025,7 +2049,7 @@ class PluginTests(unittest.TestCase):
                 env=seed_env,
                 text=True,
                 capture_output=True,
-                check=False,
+                check=False, stdin=subprocess.DEVNULL, timeout=30,
             )
             self.assertEqual(added.returncode, 0, added.stderr)
 
@@ -2069,7 +2093,8 @@ class PluginTests(unittest.TestCase):
                     os.close(slave)
                     slave = -1
                     chunks = []
-                    while True:
+                    deadline = time.monotonic() + 30
+                    while time.monotonic() < deadline:
                         ready, _, _ = select.select([master], [], [], 5.0)
                         if not ready:
                             break
@@ -2080,8 +2105,14 @@ class PluginTests(unittest.TestCase):
                         if not data:
                             break
                         chunks.append(data)
-                    stderr = proc.stderr.read().decode("utf-8", "replace")
-                    rc = proc.wait(timeout=10)
+                    try:
+                        _, stderr = proc.communicate(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.communicate(timeout=5)
+                        self.fail("PTY board command timed out after 40s")
+                    stderr = stderr.decode("utf-8", "replace")
+                    rc = proc.returncode
                     self.assertEqual(rc, 0, stderr)
                     return b"".join(chunks).decode("utf-8", "replace")
             finally:
@@ -2124,7 +2155,7 @@ class PluginTests(unittest.TestCase):
             env=env,
             text=True,
             capture_output=True,
-            check=False,
+            check=False, stdin=subprocess.DEVNULL, timeout=30,
         )
         self.assertEqual(piped.returncode, 0, piped.stderr)
         self.assertFalse(piped.stdout.startswith(clear_seq))

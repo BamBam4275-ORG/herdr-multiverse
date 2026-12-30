@@ -234,7 +234,7 @@ def _run_step(
 
     try:
         proc = subprocess.run(
-            command, cwd=cwd, env=env, capture_output=True, text=True, timeout=30
+            command, cwd=cwd, env=env, capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         # A bad explicit override or command timeout is a scenario failure;
@@ -376,7 +376,7 @@ def run_scenario(
                         proc = subprocess.run(
                             [str(fake_herdr), *seed_call],
                             env={"MV_FAKE_HERDR_STATE": str(stateful_herdr_state)},
-                            capture_output=True, text=True,
+                            capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30,
                         )
                         if proc.returncode != 0:
                             failures.append(

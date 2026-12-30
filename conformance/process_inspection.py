@@ -49,7 +49,7 @@ def _probe() -> bool:
         proc = subprocess.run(
             ["ps", "-p", str(os.getpid())],
             capture_output=True,
-            timeout=5,
+            timeout=5, stdin=subprocess.DEVNULL,
         )
     except (OSError, subprocess.TimeoutExpired):
         return False

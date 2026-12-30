@@ -734,7 +734,7 @@ class ReleaseGateTests(unittest.TestCase):
 
     def git(self, *args):
         return subprocess.run(["git", *args], cwd=self.clone, env=self.env, input="",
-                              capture_output=True, text=True, check=True).stdout.strip()
+                              capture_output=True, text=True, check=True, timeout=30).stdout.strip()
 
     def run_entry(self, conclusion="success", status="completed", event="push", run_id=7, sha=None):
         return {"id": run_id, "head_sha": sha or self.sha, "event": event, "status": status,
@@ -745,7 +745,7 @@ class ReleaseGateTests(unittest.TestCase):
 
     def gate(self, commit=None):
         return subprocess.run(["sh", str(RELEASE_GATE), self.sha if commit is None else commit],
-                              cwd=self.clone, env=self.env, capture_output=True, text=True, check=False)
+                              cwd=self.clone, env=self.env, capture_output=True, text=True, check=False, stdin=subprocess.DEVNULL, timeout=30)
 
     def calls(self):
         log = self.fake / "calls.log"

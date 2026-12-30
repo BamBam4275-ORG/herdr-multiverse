@@ -201,28 +201,28 @@ class _GateFixtureBase(unittest.TestCase):
             env=git_env,
             check=True,
             capture_output=True,
-            text=True,
+            text=True, stdin=subprocess.DEVNULL, timeout=30,
         )
         subprocess.run(
             ["git", "-C", str(repo), "config", "commit.gpgsign", "false"],
             env=git_env,
             check=True,
             capture_output=True,
-            text=True,
+            text=True, stdin=subprocess.DEVNULL, timeout=30,
         )
         subprocess.run(
             ["git", "-C", str(repo), "add", "-A"],
             env=git_env,
             check=True,
             capture_output=True,
-            text=True,
+            text=True, stdin=subprocess.DEVNULL, timeout=30,
         )
         subprocess.run(
             ["git", "-C", str(repo), "commit", "-q", "-m", "fixture"],
             env=git_env,
             check=True,
             capture_output=True,
-            text=True,
+            text=True, stdin=subprocess.DEVNULL, timeout=30,
         )
         return repo
 
@@ -389,7 +389,7 @@ class _GateFixtureBase(unittest.TestCase):
             env=self.gate_env(extra=extra, unset=unset),
             text=True,
             capture_output=True,
-            check=False,
+            check=False, stdin=subprocess.DEVNULL, timeout=30,
         )
 
     def run_verify(self, commit, pubkey=None, extra=None, unset=()):
@@ -403,7 +403,7 @@ class _GateFixtureBase(unittest.TestCase):
             env=self.gate_env(extra=extra, unset=unset),
             text=True,
             capture_output=True,
-            check=False,
+            check=False, stdin=subprocess.DEVNULL, timeout=30,
         )
 
     def check_log(self):
@@ -419,7 +419,7 @@ class _GateFixtureBase(unittest.TestCase):
     def head_commit(self):
         return subprocess.check_output(
             ["git", "-C", str(self.repo), "rev-parse", "HEAD"],
-            text=True,
+            text=True, stdin=subprocess.DEVNULL, timeout=30,
         ).strip()
 
     def receipt_path(self, commit=None):
@@ -469,7 +469,7 @@ class _GateFixtureBase(unittest.TestCase):
             capture_output=True,
             text=True,
             check=False,
-            env=self.gate_env(),
+            env=self.gate_env(), stdin=subprocess.DEVNULL, timeout=30,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         sec.chmod(0o600)
@@ -487,7 +487,7 @@ class _GateFixtureBase(unittest.TestCase):
             text=True,
             check=False,
             env=self.gate_env(),
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL, timeout=30,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
@@ -504,7 +504,7 @@ class GateTests(_GateFixtureBase):
                     ["sh", "-n", str(path)],
                     text=True,
                     capture_output=True,
-                    check=False,
+                    check=False, stdin=subprocess.DEVNULL, timeout=30,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -552,7 +552,7 @@ class GateTests(_GateFixtureBase):
             env=self.gate_env(),
             check=True,
             capture_output=True,
-            text=True,
+            text=True, stdin=subprocess.DEVNULL, timeout=30,
         )
         staged = self.run_gate()
         self.assertEqual(staged.returncode, 2, staged.stdout + staged.stderr)
@@ -1287,7 +1287,7 @@ class PrePushGateTests(unittest.TestCase):
             env=self.git_env(extra),
             text=True,
             capture_output=True,
-            check=check,
+            check=check, stdin=subprocess.DEVNULL, timeout=30,
         )
 
     def make_repo(self, with_verify=True):
@@ -1313,7 +1313,7 @@ class PrePushGateTests(unittest.TestCase):
             env=env,
             check=True,
             capture_output=True,
-            text=True,
+            text=True, stdin=subprocess.DEVNULL, timeout=30,
         )
         self.git(repo, ["config", "user.name", "Hook Test"])
         self.git(repo, ["config", "user.email", "hook-test@example.invalid"])
@@ -1326,7 +1326,7 @@ class PrePushGateTests(unittest.TestCase):
             env=env,
             text=True,
             capture_output=True,
-            check=True,
+            check=True, stdin=subprocess.DEVNULL, timeout=30,
         )
         remote = self.work / "remote.git"
         if remote.exists():
@@ -1336,7 +1336,7 @@ class PrePushGateTests(unittest.TestCase):
             env=env,
             check=True,
             capture_output=True,
-            text=True,
+            text=True, stdin=subprocess.DEVNULL, timeout=30,
         )
         self.git(repo, ["remote", "add", "origin", str(remote)])
         return repo
@@ -1350,7 +1350,7 @@ class PrePushGateTests(unittest.TestCase):
             env=self.git_env(extra),
             text=True,
             capture_output=True,
-            check=False,
+            check=False, stdin=subprocess.DEVNULL, timeout=30,
         )
 
     def test_temporary_opt_in_allows_push_while_require_gate_unset(self):

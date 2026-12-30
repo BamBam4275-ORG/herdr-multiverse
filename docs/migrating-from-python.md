@@ -195,7 +195,7 @@ safe.
 `directives/*.md`, `breaker-state.json`, `gauge-state.json`,
 `seat-state.json`, and `notify-state.json` go to the state directory —
 every file an existing `mv-state`/`mv-engine` module actually reads
-today (`crates/mv-cli/src/commands/notify.rs:130-137` for why
+today (`resolve_topic` in `crates/mv-cli/src/commands/notify.rs` for why
 `ntfy-topic` goes with `config.toml` rather than the state files: Rust
 reads it next to the config file). It never prints `ntfy-topic`'s
 contents — it is a secret, same as any other credential.

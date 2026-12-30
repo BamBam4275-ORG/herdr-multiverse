@@ -221,6 +221,13 @@ mod nested { #[test] fn nested_test() {} }
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_darwin_runs_every_workspace_crate(self):
+        from test_workflows import collect_jobs
+
+        workflow = (gated.REPO / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        jobs = {name: body for name, _, body in collect_jobs(workflow)}
+        self.assertIn("cargo test --workspace --locked --all-features --no-fail-fast", jobs["darwin"])
+
     def test_platform_summaries_and_parser_check_are_wired(self):
         from test_workflows import collect_jobs
 
