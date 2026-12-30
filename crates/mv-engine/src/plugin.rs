@@ -1,0 +1,763 @@
+//! The rules behind the hidden `multiverse plugin` commands, which do what
+//! `scripts/plugin-action.sh` (with `warn-version-drift.sh`),
+//! `inspect-task.sh` and `reclaim-preview.sh` do. Exit codes, texts and
+//! exported values are the scripts' own; `scripts/tests/test_plugin_parity.py`
+//! compares the two. Nothing in the plugin manifest calls these yet.
+//!
+//! A managed action uses only the directories Herdr names. There is no
+//! fallback to another configuration, which could select another fleet.
+
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Component, Path, PathBuf, MAIN_SEPARATOR_STR};
+
+use regex::Regex;
+
+pub const CONFIG_DIR_ENV: &str = "HERDR_PLUGIN_CONFIG_DIR";
+pub const STATE_DIR_ENV: &str = "HERDR_PLUGIN_STATE_DIR";
+pub const PLUGIN_ROOT_ENV: &str = "HERDR_PLUGIN_ROOT";
+pub const CONTEXT_ENV: &str = "HERDR_PLUGIN_CONTEXT_JSON";
+/// Set for the later runs of one action, so that only the first one warns
+/// about a version mismatch.
+pub const VERSION_CHECKED_ENV: &str = "MULTIVERSE_PLUGIN_VERSION_CHECKED";
+
+const MANIFEST: &str = "herdr-plugin.toml";
+
+/// A plugin command that stops before it runs anything: exit 3, with this
+/// text on stderr.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct Refusal(String);
+
+/// What Herdr and the system told this process about how it was started.
+#[derive(Clone, Debug, Default)]
+pub struct Launch {
+    pub config_dir: Option<OsString>,
+    pub state_dir: Option<OsString>,
+    pub plugin_root: Option<OsString>,
+    pub argv0: Option<OsString>,
+    pub pwd: Option<OsString>,
+    pub cwd: Option<PathBuf>,
+    pub current_exe: Option<PathBuf>,
+}
+
+/// One managed action, ready to run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManagedAction {
+    /// The plugin checkout.
+    pub root: PathBuf,
+    /// `bin/multiverse` in that checkout, spelled as the seeds store it.
+    pub binary: PathBuf,
+    /// Variables to set, or with `None` to remove. They always replace an
+    /// inherited value.
+    pub vars: Vec<(&'static str, Option<OsString>)>,
+}
+
+impl Launch {
+    pub fn from_process() -> Self {
+        Self {
+            config_dir: std::env::var_os(CONFIG_DIR_ENV),
+            state_dir: std::env::var_os(STATE_DIR_ENV),
+            plugin_root: std::env::var_os(PLUGIN_ROOT_ENV),
+            argv0: std::env::args_os().next(),
+            pwd: std::env::var_os("PWD"),
+            cwd: std::env::current_dir().ok(),
+            current_exe: std::env::current_exe().ok(),
+        }
+    }
+
+    /// The environment for the action whose first word is `first_word`.
+    pub fn action(&self, first_word: Option<&OsStr>) -> Result<ManagedAction, Refusal> {
+        let config_dir = absolute_dir(CONFIG_DIR_ENV, self.config_dir.as_deref())?;
+        let state_dir = absolute_dir(STATE_DIR_ENV, self.state_dir.as_deref())?;
+        // Appended as text: `Path::join` would drop a doubled separator that
+        // the script keeps.
+        let mut config = config_dir.to_owned();
+        config.push(MAIN_SEPARATOR_STR);
+        config.push("config.toml");
+        // `import-python` puts config.toml there, so it alone runs without it.
+        let needs_config = first_word.is_none_or(|word| word != "import-python");
+        if needs_config && !readable_file(Path::new(&config)) {
+            return Err(Refusal(format!(
+                "plugin-action: configure {} first (herdr plugin config-dir multiverse); \
+                 see docs/install.md",
+                Path::new(&config).display()
+            )));
+        }
+        let root = self.root().ok_or_else(|| {
+            Refusal(format!(
+                "plugin-action: this program is not bin/multiverse of a plugin checkout with \
+                 {MANIFEST}; start it from there, or set {PLUGIN_ROOT_ENV}"
+            ))
+        })?;
+        let binary = binary_in(&root);
+        let read_only = (!may_write(first_word)).then(|| OsString::from("1"));
+        let vars = vec![
+            ("MULTIVERSE_CONFIG", Some(config)),
+            ("MULTIVERSE_STATE_DIR", Some(state_dir.to_owned())),
+            ("MULTIVERSE_INVOCATION", Some(shell_invocation(&binary)?)),
+            ("MULTIVERSE_READ_ONLY", read_only),
+        ];
+        Ok(ManagedAction { root, binary, vars })
+    }
+
+    /// The plugin checkout this program belongs to.
+    ///
+    /// The first choice is the path the program was started by, as the
+    /// scripts use `$0`: the invocation is part of the seed digest, and
+    /// another spelling of the same directory marks every seed as out of
+    /// date. `HERDR_PLUGIN_ROOT` and the running file are for a start through
+    /// `PATH` or a link. Whichever is used, its `bin/multiverse` has to be
+    /// the running file.
+    fn root(&self) -> Option<PathBuf> {
+        let running = self.current_exe.as_deref()?;
+        let is_ours = |root: &PathBuf| same_file(&binary_in(root), running);
+        let has_manifest = |root: &PathBuf| root.join(MANIFEST).is_file();
+        self.started_path()
+            .and_then(|path| checkout_of(&path))
+            .filter(|root| is_ours(root) && has_manifest(root))
+            .or_else(|| {
+                self.plugin_root
+                    .as_ref()
+                    .map(PathBuf::from)
+                    .filter(|root| root.is_absolute() && is_ours(root))
+            })
+            .or_else(|| {
+                checkout_of(running)
+                    .filter(|root| root.is_absolute() && is_ours(root) && has_manifest(root))
+            })
+    }
+
+    /// `argv[0]` as an absolute path; `None` for a bare name found on `PATH`.
+    fn started_path(&self) -> Option<PathBuf> {
+        let argv0 = Path::new(self.argv0.as_deref()?);
+        if argv0.is_absolute() {
+            return Some(argv0.to_path_buf());
+        }
+        if argv0.components().count() < 2 {
+            return None;
+        }
+        Some(self.shell_cwd()?.join(argv0))
+    }
+
+    /// What `pwd` prints in a shell started here: `$PWD` while it names the
+    /// current directory, else the directory without links.
+    fn shell_cwd(&self) -> Option<PathBuf> {
+        let cwd = self.cwd.as_deref()?;
+        let named = self
+            .pwd
+            .as_deref()
+            .map(Path::new)
+            .filter(|pwd| pwd.is_absolute() && same_file(pwd, cwd));
+        Some(named.unwrap_or(cwd).to_path_buf())
+    }
+}
+
+fn absolute_dir<'a>(name: &str, value: Option<&'a OsStr>) -> Result<&'a OsStr, Refusal> {
+    value
+        .filter(|value| Path::new(value).is_absolute())
+        .ok_or_else(|| {
+            Refusal(format!(
+                "plugin-action: {name} must be an absolute directory"
+            ))
+        })
+}
+
+fn readable_file(path: &Path) -> bool {
+    // The type first: opening a named pipe would wait for its writer.
+    path.is_file() && File::open(path).is_ok()
+}
+
+/// `start` writes session state and `import-python` puts config and state
+/// into place. Everything else, a word nobody knows included, is read-only.
+fn may_write(first_word: Option<&OsStr>) -> bool {
+    first_word.is_some_and(|word| word == "start" || word == "import-python")
+}
+
+fn binary_in(root: &Path) -> PathBuf {
+    root.join("bin")
+        .join(format!("multiverse{}", std::env::consts::EXE_SUFFIX))
+}
+
+/// The directory two levels above `program`, with `.` and `..` resolved in
+/// the text, as `cd` and `pwd` do.
+fn checkout_of(program: &Path) -> Option<PathBuf> {
+    let mut path = PathBuf::new();
+    for component in program.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                path.pop();
+            }
+            other => path.push(other),
+        }
+    }
+    Some(path.parent()?.parent()?.to_path_buf())
+}
+
+fn same_file(one: &Path, other: &Path) -> bool {
+    match (fs::canonicalize(one), fs::canonicalize(other)) {
+        (Ok(one), Ok(other)) => one == other,
+        _ => false,
+    }
+}
+
+/// `binary` as one single-quoted shell word, byte for byte what
+/// `plugin-action.sh` exports.
+// Unix only: a path is bytes there, which need not be UTF-8, and the readers
+// of the value expect POSIX quoting.
+#[cfg(unix)]
+fn shell_invocation(binary: &Path) -> Result<OsString, Refusal> {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    let mut word = vec![b'\''];
+    for &byte in binary.as_os_str().as_bytes() {
+        if byte == b'\'' {
+            word.extend_from_slice(b"'\\''");
+        } else {
+            word.push(byte);
+        }
+    }
+    word.push(b'\'');
+    Ok(OsString::from_vec(word))
+}
+
+/// Card 20261229-b-ca0f0b decides how `MULTIVERSE_INVOCATION` is written on
+/// Windows. Seeds, timers and status lines store the value, so a guess here
+/// would outlive the decision.
+#[cfg(not(unix))]
+fn shell_invocation(_binary: &Path) -> Result<OsString, Refusal> {
+    Err(Refusal(
+        "plugin-action: plugin actions do not run on Windows yet: the form of \
+         MULTIVERSE_INVOCATION is not decided (card 20261229-b-ca0f0b)"
+            .to_owned(),
+    ))
+}
+
+/// The warning for a checkout whose manifest names another version than this
+/// program. `herdr plugin link` runs no build, so a linked checkout keeps its
+/// old `bin/multiverse` after a pull. `checked` is [`VERSION_CHECKED_ENV`].
+/// Never a reason to fail the action.
+pub fn version_warning(
+    root: &Path,
+    program_version: &str,
+    checked: Option<&OsStr>,
+) -> Option<String> {
+    if checked.is_some_and(|value| !value.is_empty()) {
+        return None;
+    }
+    let manifest = fs::read(root.join(MANIFEST)).ok()?;
+    let manifest = String::from_utf8_lossy(&manifest);
+    let manifest_version = manifest_version(&manifest)?;
+    (manifest_version != program_version).then(|| {
+        format!(
+            "multiverse plugin: warning: bin/multiverse reports \"multiverse {program_version}\", \
+             but herdr-plugin.toml is version {manifest_version}; rebuild it and copy it to bin/ \
+             (docs/install.md, \"Local development\")"
+        )
+    })
+}
+
+/// The quoted value on the first `version = "..."` line; an empty one counts
+/// as none.
+fn manifest_version(manifest: &str) -> Option<&str> {
+    manifest
+        .lines()
+        .find_map(|line| {
+            let rest = line.strip_prefix("version")?;
+            if !rest.starts_with([' ', '=']) {
+                return None;
+            }
+            let (_, quoted) = rest.split_once('"')?;
+            Some(quoted.split_once('"')?.0)
+        })
+        .filter(|version| !version.is_empty())
+}
+
+/// The pane or agent `plugin inspect-task` asks about, from Herdr's context
+/// snapshot.
+///
+/// The keys are tried in this order, each at its first match in the text and
+/// at any depth. Pane ids and agent names are ASCII identifiers; any other
+/// value counts as absent, so no JSON escape is ever taken for a name. The
+/// text is not parsed as JSON: broken JSON gives whatever still matches.
+pub fn context_selector(context: &str) -> Result<String, Refusal> {
+    // awk joined the lines of the text before it searched.
+    let context = context.replace('\n', "");
+    ["focused_pane_id", "pane_id", "agent_name"]
+        .iter()
+        .find_map(|key| context_field(&context, key))
+        .ok_or_else(|| {
+            Refusal("inspect-task: context has no focused pane ID or agent name".to_owned())
+        })
+}
+
+fn context_field(context: &str, key: &str) -> Option<String> {
+    let pattern = format!(r#""{key}"[ \t\r\n]*:[ \t\r\n]*"([^"]*)""#);
+    let field = Regex::new(&pattern).expect("a fixed pattern around a fixed key");
+    let value = field.captures(context)?.get(1)?.as_str();
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"_:.-".contains(&byte);
+    (!value.is_empty() && value.bytes().all(plain)).then(|| value.to_owned())
+}
+
+/// One run of this program during `plugin reclaim-preview`. Both are readers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewStep<'a> {
+    /// Its stdout is the list of projects.
+    ListProjects,
+    /// Its output goes straight to the caller's.
+    Project(&'a str),
+}
+
+impl<'a> PreviewStep<'a> {
+    pub fn words(self) -> Vec<&'a str> {
+        match self {
+            Self::ListProjects => vec!["projects", "--names"],
+            Self::Project(name) => vec!["tasks", "--read-only", "--reclaimable", "--", name],
+        }
+    }
+}
+
+/// How one [`PreviewStep`] ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StepResult {
+    pub code: u8,
+    /// Only read for [`PreviewStep::ListProjects`].
+    pub stdout: String,
+}
+
+/// Previews every configured project by name, because `tasks --reclaimable`
+/// alone covers the current directory's project or refuses. One failing
+/// project does not hide the rest; the result is the first failure's code.
+pub fn reclaim_preview(
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    mut run: impl FnMut(PreviewStep<'_>) -> io::Result<StepResult>,
+) -> io::Result<u8> {
+    let listed = run(PreviewStep::ListProjects)?;
+    if listed.code != 0 {
+        return Ok(listed.code);
+    }
+    let projects = listed.stdout.trim_end_matches('\n');
+    if projects.is_empty() {
+        writeln!(out, "reclaim-preview: no projects configured")?;
+        return Ok(0);
+    }
+    let mut first_failure = 0;
+    for project in projects.split('\n') {
+        writeln!(out, "\nReclaim preview: {project}")?;
+        // The next run writes to the same stdout.
+        out.flush()?;
+        let code = run(PreviewStep::Project(project))?.code;
+        if code != 0 {
+            writeln!(err, "reclaim-preview: {project} failed (exit {code})")?;
+            if first_failure == 0 {
+                first_failure = code;
+            }
+        }
+    }
+    Ok(first_failure)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A checkout with a manifest and a `bin/multiverse`, and Herdr's two
+    /// directories beside it.
+    struct Checkout {
+        _temp: tempfile::TempDir,
+        base: PathBuf,
+    }
+
+    impl Checkout {
+        fn new() -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let base = fs::canonicalize(temp.path()).unwrap();
+            for dir in ["it's a checkout/bin", "config", "state"] {
+                fs::create_dir_all(base.join(dir)).unwrap();
+            }
+            let checkout = Self { _temp: temp, base };
+            fs::write(
+                checkout.root().join(MANIFEST),
+                "id = \"multiverse\"\nversion = \"1.2.3\"\n",
+            )
+            .unwrap();
+            fs::write(binary_in(&checkout.root()), "").unwrap();
+            fs::write(checkout.base.join("config/config.toml"), "").unwrap();
+            checkout
+        }
+
+        fn root(&self) -> PathBuf {
+            self.base.join("it's a checkout")
+        }
+
+        /// Started as Herdr starts a manifest command: in the checkout, by a
+        /// relative path.
+        fn launch(&self) -> Launch {
+            Launch {
+                config_dir: Some(self.base.join("config").into()),
+                state_dir: Some(self.base.join("state").into()),
+                plugin_root: None,
+                argv0: Some(Path::new("bin").join("multiverse").into()),
+                pwd: None,
+                cwd: Some(self.root()),
+                current_exe: Some(binary_in(&self.root())),
+            }
+        }
+    }
+
+    fn refusal(launch: &Launch, word: &str) -> String {
+        launch.action(Some(OsStr::new(word))).unwrap_err().0
+    }
+
+    #[test]
+    fn a_missing_or_relative_plugin_directory_is_refused_without_a_fallback() {
+        let checkout = Checkout::new();
+        for bad in [None, Some(""), Some("relative/path")] {
+            let bad = bad.map(OsString::from);
+            let mut launch = checkout.launch();
+            launch.config_dir = bad.clone();
+            assert_eq!(
+                refusal(&launch, "import-python"),
+                "plugin-action: HERDR_PLUGIN_CONFIG_DIR must be an absolute directory"
+            );
+            let mut launch = checkout.launch();
+            launch.state_dir = bad;
+            assert_eq!(
+                refusal(&launch, "import-python"),
+                "plugin-action: HERDR_PLUGIN_STATE_DIR must be an absolute directory"
+            );
+        }
+    }
+
+    #[test]
+    fn a_config_that_is_missing_or_no_file_is_refused() {
+        let checkout = Checkout::new();
+        let config = checkout.base.join("config").join("config.toml");
+        let expected = format!(
+            "plugin-action: configure {} first (herdr plugin config-dir multiverse); \
+             see docs/install.md",
+            config.display()
+        );
+        fs::remove_file(&config).unwrap();
+        assert_eq!(refusal(&checkout.launch(), "doctor"), expected);
+        assert_eq!(checkout.launch().action(None).unwrap_err().0, expected);
+        fs::create_dir(&config).unwrap();
+        assert_eq!(refusal(&checkout.launch(), "start"), expected);
+    }
+
+    #[test]
+    fn only_start_and_import_python_may_write() {
+        for word in ["start", "import-python"] {
+            assert!(may_write(Some(OsStr::new(word))), "{word}");
+        }
+        for word in [
+            "doctor",
+            "dispatch",
+            "Start",
+            "no-such-word",
+            "--config",
+            "",
+        ] {
+            assert!(!may_write(Some(OsStr::new(word))), "{word}");
+        }
+        assert!(!may_write(None));
+    }
+
+    #[test]
+    fn the_checkout_is_the_one_the_running_file_belongs_to() {
+        let checkout = Checkout::new();
+        let root = checkout.root();
+        // As started, whatever Herdr names.
+        let mut launch = checkout.launch();
+        launch.plugin_root = Some(checkout.base.clone().into());
+        assert_eq!(launch.root(), Some(root.clone()));
+        // `.` and `..` are resolved in the text.
+        launch.argv0 = Some(root.join("config/.././bin/multiverse").into());
+        assert_eq!(launch.root(), Some(root.clone()));
+        // A bare name says nothing; then Herdr's directory, then the file.
+        launch.argv0 = Some("multiverse".into());
+        launch.cwd = Some(checkout.base.clone());
+        launch.plugin_root = Some(root.clone().into());
+        assert_eq!(launch.root(), Some(root.clone()));
+        launch.plugin_root = None;
+        assert_eq!(launch.root(), Some(root.clone()));
+        // A directory whose bin/multiverse is another file is never used.
+        let other = checkout.base.join("other");
+        fs::create_dir_all(other.join("bin")).unwrap();
+        fs::write(other.join(MANIFEST), "").unwrap();
+        fs::write(binary_in(&other), "").unwrap();
+        launch.plugin_root = Some(other.into());
+        assert_eq!(launch.root(), Some(root.clone()));
+        // Without a manifest only Herdr's own word is enough.
+        fs::remove_file(root.join(MANIFEST)).unwrap();
+        assert_eq!(launch.root(), None);
+        assert!(refusal(&launch, "doctor").contains("herdr-plugin.toml"));
+        launch.plugin_root = Some(root.clone().into());
+        assert_eq!(launch.root(), Some(root));
+    }
+
+    // Unix only: the values need the POSIX invocation, and the links below
+    // need no privilege there.
+    #[cfg(unix)]
+    mod unix {
+        use super::*;
+
+        fn var(action: &ManagedAction, name: &str) -> Option<OsString> {
+            let found: Vec<_> = action.vars.iter().filter(|(key, _)| *key == name).collect();
+            assert_eq!(found.len(), 1, "{name}: {:?}", action.vars);
+            found[0].1.clone()
+        }
+
+        #[test]
+        fn every_managed_value_is_set_or_removed() {
+            let checkout = Checkout::new();
+            for (word, marker) in [
+                (Some("doctor"), Some("1")),
+                (Some("no-such-word"), Some("1")),
+                (None, Some("1")),
+                (Some("start"), None),
+                (Some("import-python"), None),
+            ] {
+                let action = checkout.launch().action(word.map(OsStr::new)).unwrap();
+                assert_eq!(action.binary, checkout.root().join("bin/multiverse"));
+                assert_eq!(
+                    var(&action, "MULTIVERSE_CONFIG"),
+                    Some(checkout.base.join("config/config.toml").into())
+                );
+                assert_eq!(
+                    var(&action, "MULTIVERSE_STATE_DIR"),
+                    Some(checkout.base.join("state").into())
+                );
+                assert_eq!(
+                    var(&action, "MULTIVERSE_READ_ONLY"),
+                    marker.map(OsString::from),
+                    "{word:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn import_python_alone_runs_without_a_config() {
+            let checkout = Checkout::new();
+            fs::remove_file(checkout.base.join("config/config.toml")).unwrap();
+            let import = checkout.launch().action(Some(OsStr::new("import-python")));
+            assert!(import.is_ok(), "{import:?}");
+        }
+
+        #[test]
+        fn the_config_path_keeps_the_directory_as_herdr_wrote_it() {
+            let checkout = Checkout::new();
+            let mut launch = checkout.launch();
+            let mut config_dir = checkout.base.join("config").into_os_string();
+            config_dir.push("/");
+            launch.config_dir = Some(config_dir.clone());
+            config_dir.push("/config.toml");
+            let action = launch.action(Some(OsStr::new("doctor"))).unwrap();
+            assert_eq!(var(&action, "MULTIVERSE_CONFIG"), Some(config_dir));
+        }
+
+        #[test]
+        fn the_invocation_is_one_quoted_shell_word() {
+            let checkout = Checkout::new();
+            let action = checkout.launch().action(Some(OsStr::new("start"))).unwrap();
+            let expected = format!(
+                "'{}/it'\\''s a checkout/bin/multiverse'",
+                checkout.base.display()
+            );
+            assert_eq!(var(&action, "MULTIVERSE_INVOCATION"), Some(expected.into()));
+        }
+
+        #[test]
+        fn a_path_that_is_not_utf_8_keeps_its_bytes() {
+            use std::os::unix::ffi::OsStrExt;
+            let path = Path::new(OsStr::from_bytes(b"/a\xff'b"));
+            let word = shell_invocation(path).unwrap();
+            assert_eq!(word.as_bytes(), b"'/a\xff'\\''b'");
+        }
+
+        #[test]
+        fn a_linked_directory_is_spelled_as_a_shell_there_would() {
+            let checkout = Checkout::new();
+            let link = checkout.base.join("link");
+            std::os::unix::fs::symlink(checkout.root(), &link).unwrap();
+            // A relative start: the directory without links, unless $PWD
+            // names this very directory.
+            let mut launch = checkout.launch();
+            launch.plugin_root = Some(link.clone().into());
+            assert_eq!(launch.root(), Some(checkout.root()));
+            launch.pwd = Some(link.clone().into());
+            assert_eq!(launch.root(), Some(link.clone()));
+            launch.pwd = Some(checkout.base.clone().into());
+            assert_eq!(launch.root(), Some(checkout.root()));
+            // An absolute start keeps its own spelling.
+            launch.argv0 = Some(link.join("bin/multiverse").into());
+            assert_eq!(launch.root(), Some(link));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_names_the_card_that_decides_the_invocation() {
+        let checkout = Checkout::new();
+        assert!(refusal(&checkout.launch(), "doctor").contains("20261229-b-ca0f0b"));
+    }
+
+    #[test]
+    fn the_version_line_is_read_as_the_script_reads_it() {
+        for (manifest, version) in [
+            ("version = \"1.2.3\"\n", Some("1.2.3")),
+            ("version=\"1.2.3\" # \"x\"\r\n", Some("1.2.3")),
+            (
+                "min_herdr_version = \"0.9.0\"\nversions = \"9\"\nversion = \"1\"\nversion = \"2\"\n",
+                Some("1"),
+            ),
+            ("version = 1\nversion = \"2\"\n", Some("2")),
+            ("version = \"\"\nversion = \"2\"\n", None),
+            (" version = \"1\"\n", None),
+            ("", None),
+        ] {
+            assert_eq!(manifest_version(manifest), version, "{manifest:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_different_version_warns_and_only_once_per_action() {
+        let checkout = Checkout::new();
+        let root = checkout.root();
+        assert_eq!(version_warning(&root, "1.2.3", None), None);
+        let warning =
+            "multiverse plugin: warning: bin/multiverse reports \"multiverse 0.0.1\", but \
+             herdr-plugin.toml is version 1.2.3; rebuild it and copy it to bin/ \
+             (docs/install.md, \"Local development\")";
+        for unset in [None, Some(OsStr::new(""))] {
+            assert_eq!(
+                version_warning(&root, "0.0.1", unset).as_deref(),
+                Some(warning)
+            );
+        }
+        assert_eq!(version_warning(&root, "0.0.1", Some(OsStr::new("1"))), None);
+        fs::remove_file(root.join(MANIFEST)).unwrap();
+        assert_eq!(version_warning(&root, "0.0.1", None), None);
+    }
+
+    #[test]
+    fn the_selector_takes_the_first_plain_value_in_key_order() {
+        for (context, selector) in [
+            (
+                r#"{"agent_name":"mv-a","pane_id":"w3:p9","focused_pane_id":"w2:p7"}"#,
+                "w2:p7",
+            ),
+            (r#"{"agent_name":"mv-a","pane_id":"w3:p9"}"#, "w3:p9"),
+            (r#"{"agent_name" : "mv.a_b-1"}"#, "mv.a_b-1"),
+            // The first match in the text, at any depth.
+            (r#"{"x":{"pane_id":"w1:p1"},"pane_id":"w2:p2"}"#, "w1:p1"),
+            // A value that is no string does not match, so a later one does.
+            (r#"{"pane_id":null,"x":{"pane_id":"w2:p2"}}"#, "w2:p2"),
+            // A refused value makes way for the next key, not for the same
+            // key further on.
+            (
+                r#"{"focused_pane_id":"$(x)","y":{"focused_pane_id":"w1:p1"},"pane_id":"w2:p2"}"#,
+                "w2:p2",
+            ),
+            // Line breaks go, wherever they are.
+            ("{\n  \"pane_id\":\n    \"w1:\np1\"\n}", "w1:p1"),
+            // Not JSON.
+            (r#"garbage "pane_id":"w1:p1" and more"#, "w1:p1"),
+        ] {
+            assert_eq!(context_selector(context).unwrap(), selector, "{context}");
+        }
+        for context in [
+            "",
+            "{}",
+            "not json",
+            r#"{"focused_pane_id":""}"#,
+            r#"{"focused_pane_id":"$(touch surprise)"}"#,
+            r#"{"focused_pane_id":"w1\u003ap1"}"#,
+            r#"{"focused_pane_id":"é"}"#,
+            r#"{"focused_pane_id":7}"#,
+        ] {
+            assert_eq!(
+                context_selector(context).unwrap_err().0,
+                "inspect-task: context has no focused pane ID or agent name",
+                "{context}"
+            );
+        }
+    }
+
+    /// Runs the preview over scripted results; returns the code, both
+    /// outputs, and the words of every run.
+    fn preview(results: &[(u8, &str)]) -> (u8, String, String, Vec<String>) {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut calls = Vec::new();
+        let mut results = results.iter();
+        let code = reclaim_preview(&mut out, &mut err, |step| {
+            calls.push(step.words().join(" "));
+            let (code, stdout) = results.next().expect("a scripted result for every run");
+            Ok(StepResult {
+                code: *code,
+                stdout: (*stdout).to_owned(),
+            })
+        })
+        .unwrap();
+        assert!(results.next().is_none(), "a scripted run did not happen");
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+            calls,
+        )
+    }
+
+    #[test]
+    fn the_preview_visits_every_project_and_keeps_the_first_failure() {
+        let (code, out, err, calls) = preview(&[
+            (0, "first\nsecond project\nthird\nlast\n"),
+            (0, ""),
+            (3, ""),
+            (1, ""),
+            (0, ""),
+        ]);
+        assert_eq!(code, 3);
+        assert_eq!(
+            out,
+            "\nReclaim preview: first\n\nReclaim preview: second project\n\
+             \nReclaim preview: third\n\nReclaim preview: last\n"
+        );
+        assert_eq!(
+            err,
+            "reclaim-preview: second project failed (exit 3)\n\
+             reclaim-preview: third failed (exit 1)\n"
+        );
+        assert_eq!(
+            calls,
+            [
+                "projects --names",
+                "tasks --read-only --reclaimable -- first",
+                "tasks --read-only --reclaimable -- second project",
+                "tasks --read-only --reclaimable -- third",
+                "tasks --read-only --reclaimable -- last",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_failing_or_empty_project_list_ends_the_preview() {
+        let calls = vec!["projects --names".to_owned()];
+        assert_eq!(
+            preview(&[(3, "ignored\n")]),
+            (3, String::new(), String::new(), calls.clone())
+        );
+        assert_eq!(
+            preview(&[(0, "\n")]),
+            (
+                0,
+                "reclaim-preview: no projects configured\n".to_owned(),
+                String::new(),
+                calls
+            )
+        );
+    }
+}

@@ -464,6 +464,7 @@ pub fn command() -> Command {
         .subcommand(queue())
         .subcommand(heavy())
         .subcommand(grant())
+        .subcommand(plugin())
         .subcommand(
             group("config", "Manage the configuration file")
                 .subcommand(
@@ -493,6 +494,35 @@ fn queue() -> Command {
             Command::new("cancel")
                 .about("Remove a waiting ticket; the task id must be exact")
                 .arg(positional("task", true, "Exact task id")),
+        )
+}
+
+/// What the Herdr plugin manifest will start instead of the shell scripts.
+/// Hidden, because Herdr calls it and people do not.
+fn plugin() -> Command {
+    group("plugin", "Commands for the Herdr plugin manifest, not for direct use")
+        .hide(true)
+        .after_help("Each command uses the configuration in HERDR_PLUGIN_CONFIG_DIR and the state in HERDR_PLUGIN_STATE_DIR, and exits 3 when one of them is missing or not absolute.")
+        .subcommand(
+            Command::new("action")
+                .about("Run one multiverse command with the plugin's configuration and state; read-only unless it is start or import-python")
+                .arg(
+                    Arg::new("words")
+                        .value_name("WORD")
+                        .num_args(0..)
+                        .trailing_var_arg(true)
+                        .allow_hyphen_values(true)
+                        .value_parser(clap::value_parser!(std::ffi::OsString))
+                        .help("The command and its arguments, passed on unchanged"),
+                ),
+        )
+        .subcommand(
+            Command::new("inspect-task")
+                .about("Show the task of the pane in HERDR_PLUGIN_CONTEXT_JSON; read-only"),
+        )
+        .subcommand(
+            Command::new("reclaim-preview")
+                .about("Preview reclaimable panes of every configured project; closes nothing"),
         )
 }
 
@@ -1789,6 +1819,7 @@ mod tests {
 
         let expected: std::collections::BTreeSet<_> = command()
             .get_subcommands()
+            .filter(|cmd| !cmd.is_hide_set())
             .map(Command::get_name)
             .filter(|name| *name != "help")
             .map(str::to_owned)
@@ -1801,6 +1832,50 @@ mod tests {
             expected
         );
         assert_eq!(expected.len(), 40);
+    }
+
+    /// The plugin group is for Herdr's manifest: `--help` and the inventory
+    /// above leave it out, so nothing else may be hidden there unnoticed.
+    #[test]
+    fn plugin_is_the_only_hidden_command_and_help_does_not_list_it() {
+        let hidden: Vec<_> = command()
+            .get_subcommands()
+            .filter(|cmd| cmd.is_hide_set())
+            .map(|cmd| cmd.get_name().to_owned())
+            .collect();
+        assert_eq!(hidden, ["plugin"]);
+        let help = command().render_long_help().to_string();
+        assert!(help.contains("\n  pickers"), "{help}");
+        assert!(!help.contains("\n  plugin"), "{help}");
+    }
+
+    #[test]
+    fn plugin_action_passes_every_word_on() {
+        for words in [
+            &[][..],
+            &["doctor"],
+            &["tasks", "--read-only", "--reclaimable", "--", "sandbox"],
+            &["tasks", "--config", "other.toml", "--help"],
+            &["--read-only", "tasks"],
+            &["no-such-word", "-x", "--yes"],
+        ] {
+            let mut argv = vec!["plugin", "action"];
+            argv.extend_from_slice(words);
+            let matches = parse(&argv);
+            let action = matches
+                .subcommand_matches("plugin")
+                .unwrap()
+                .subcommand_matches("action")
+                .unwrap();
+            let got: Vec<_> = action
+                .get_many::<std::ffi::OsString>("words")
+                .into_iter()
+                .flatten()
+                .map(|word| word.to_str().unwrap())
+                .collect();
+            assert_eq!(got, words);
+            assert!(action.get_one::<String>("config").is_none(), "{words:?}");
+        }
     }
 
     /// Card `20261110-b-d73da7`: council takes the same global `--config

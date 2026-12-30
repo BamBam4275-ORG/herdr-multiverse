@@ -31,6 +31,7 @@ pub mod input_line;
 pub mod lane_diff;
 pub mod limits;
 pub mod nexus_seed;
+pub mod plugin;
 pub mod prompts;
 pub mod queue;
 pub mod risk_paths;
