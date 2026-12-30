@@ -586,12 +586,19 @@ mod tests {
     /// as pathspec magic and fails.
     #[test]
     fn a_quoted_name_and_a_pathspec_like_name_reach_the_diff() {
+        // Windows allows neither character in a name; git quotes `é` too, and
+        // `[` is pathspec magic as well.
+        let (quoted, odd) = if cfg!(windows) {
+            ("a é name.rs", "[odd].rs")
+        } else {
+            ("a \"quoted\" name.rs", ":odd.rs")
+        };
         let repo = Repo::new();
-        repo.write_commit("a \"quoted\" name.rs", "fn quoted() {}\n", "seed");
+        repo.write_commit(quoted, "fn quoted() {}\n", "seed");
         let first = repo.head();
-        repo.write_commit(":odd.rs", "fn odd() {}\n", "work");
+        repo.write_commit(odd, "fn odd() {}\n", "work");
         let diff = commit_set_diff(repo.path(), &[first, repo.head()], 1500).unwrap();
-        assert_eq!(diff.touched_files, [":odd.rs", "a \"quoted\" name.rs"]);
+        assert_eq!(diff.touched_files, [odd, quoted]);
         assert!(diff.body_text.contains("+fn quoted() {}"));
         assert!(diff.body_text.contains("+fn odd() {}"));
     }

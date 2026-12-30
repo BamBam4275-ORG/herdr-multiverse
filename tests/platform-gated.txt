@@ -1129,6 +1129,7 @@ test && windows	crates/mv-engine/src/codex_trust.rs	tests::windows_refuses_to_ad
 test && windows	crates/mv-engine/src/codex_trust.rs	tests::windows_replaces_a_private_store_and_no_other
 test && windows	crates/mv-engine/src/dockerreport.rs	leftover_report_tests::windows_process_facts_are_unknown_and_not_empty
 test && windows	crates/mv-engine/src/fleet_start/project_rename.rs	tests::windows_refuses_to_move_the_project_directory
+test && windows	crates/mv-engine/src/gateway.rs	tests::inspect_takes_paths_with_this_drive_and_no_other
 test && windows	crates/mv-engine/src/grok_trust.rs	tests::windows_uses_an_entry_that_is_there_and_adds_none
 test && windows	crates/mv-engine/src/grok_usage.rs	tests::project_from_cwd_reads_a_windows_path
 test && windows	crates/mv-engine/src/hostsleep.rs	tests::windows_says_that_sleep_times_are_not_supported

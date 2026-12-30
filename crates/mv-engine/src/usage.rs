@@ -1960,16 +1960,25 @@ mod tests {
         })
     }
 
+    /// An absolute path, as the configuration demands one.
+    const LEGACY_USAGE_FILE: &str = if cfg!(windows) {
+        r"C:\legacy.json"
+    } else {
+        "/legacy.json"
+    };
+
     fn capacity_account() -> mv_config::load::Account {
         let config = mv_config::load::load_config_str(
-            r#"
+            &format!(
+                r#"
 [accounts.sample]
 kind = "local"
 config_dir_var = "LOCAL_HOME"
 config_dir = "<<PLACEHOLDER: config directory>>"
 vendor = "local"
-usage_file = "/legacy.json"
-"#,
+usage_file = '{LEGACY_USAGE_FILE}'
+"#
+            ),
             Path::new("config.toml"),
         )
         .unwrap();
@@ -2804,7 +2813,7 @@ scale = "percent"
             UsageRefresh::Builtin
         );
         assert!(!mv_state::gauge::store_path(dir.path()).exists());
-        assert_eq!(account.usage_file.as_deref(), Some("/legacy.json"));
+        assert_eq!(account.usage_file.as_deref(), Some(LEGACY_USAGE_FILE));
     }
 
     use serde_json::json;
