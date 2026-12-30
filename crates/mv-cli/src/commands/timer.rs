@@ -568,7 +568,7 @@ fn shown(argv: &[String]) -> String {
 }
 
 /// POSIX single-quoting, only when the word needs it.
-fn shell_quote(word: &str) -> String {
+pub(super) fn shell_quote(word: &str) -> String {
     let plain = !word.is_empty()
         && word
             .chars()

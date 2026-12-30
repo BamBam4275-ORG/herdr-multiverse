@@ -1,6 +1,6 @@
 {
   "id": "worktrees-deep-prune-keeps-audit-and-sweeps-finished-lane-scratch",
-  "description": "Deep prune preserves young task files and previews then removes only named caches from a clean finished lane retained by the ordinary result guard.",
+  "description": "Deep prune preserves young task files and previews then removes only named caches from a clean finished lane retained by the ordinary result guard. The removal needs --yes.",
   "projects": {
     "sandbox": {
       "git": true,
@@ -69,7 +69,8 @@
         "worktrees",
         "{{PROJECT:sandbox}}",
         "--prune",
-        "--deep"
+        "--deep",
+        "--yes"
       ],
       "expect": {
         "exit": 0,

@@ -3529,7 +3529,12 @@ impl Worktrees {
     /// named scratch caches are eligible immediately. Preview only reports.
     /// `lanes` must be the snapshot taken before ordinary lane pruning.
     pub fn deep_prune(&self, lanes: &[Lane], dry_run: bool, out: &mut impl Write) -> Result<()> {
-        let _lock = lock(&self.project)?;
+        // Read-only preview does not even create a lock file.
+        let _lock = if dry_run {
+            None
+        } else {
+            Some(lock(&self.project)?)
+        };
         let cutoff = SystemTime::now() - std::time::Duration::from_secs(2 * 86400);
         let records = deep_prune_records(&self.project);
         let dirty_lanes: std::collections::BTreeSet<_> = lanes
@@ -4305,8 +4310,8 @@ impl Worktrees {
         }
     }
 
-    /// `multiverse worktrees <path> --prune`'s own entry point: sweeps
-    /// every lane under this project, reclaiming or archiving each one
+    /// A prune without the ignored-file confirmation the command's `--yes`
+    /// gives: sweeps every lane under this project, reclaiming or archiving each one
     /// that is settled and clean, keeping the rest. Equivalent to
     /// [`Self::prune_with_ignored`] with `allow_ignored: false` — a
     /// non-disposable ignored file still blocks removal unless a caller
@@ -4331,9 +4336,9 @@ impl Worktrees {
     /// A lane this keeps still loses its own lane-root `target/` when the
     /// lane qualifies — see `Self::kept_target_bytes`.
     ///
-    /// `free_caches` false (card `20261119-b-73759c`: `worktrees --prune`
-    /// without `--yes`) still removes or archives each eligible lane, but
-    /// only measures — never deletes — that lane-root `target/` and every
+    /// `free_caches` false (card `20261119-b-73759c`; the command always
+    /// passes true) still removes or archives each eligible lane, but only
+    /// measures — never deletes — that lane-root `target/` and every
     /// lane's own shared-cache build-dir, reporting the same bytes a
     /// `dry_run` would. `dry_run` true never deletes either, regardless.
     pub fn prune_with_ignored(
@@ -6079,7 +6084,7 @@ impl Worktrees {
     /// (`cli.py:4388-4403`), built from `uncommitted_changes`,
     /// `ignored_changes`, `unrescued_artifacts`, and `prunable`
     /// (`worktrees.py:2073-3576`). `allow_ignored` is the same confirmation
-    /// `prune_with_ignored`'s own caller passes through (`--force`/`--yes`).
+    /// `prune_with_ignored`'s own caller passes through (`--yes`, or its plan).
     /// Purely descriptive — unlike `clean()`/`terminal_statuses()` this
     /// never gates prune, so a git failure never aborts the caller's
     /// listing. It never reads as "holds nothing" either: when the lane's
@@ -6137,6 +6142,31 @@ impl Worktrees {
             "work"
         };
         format!("[{state}]  holds {holds}")
+    }
+
+    /// The ignored files and folders that go for good when `lane` is removed,
+    /// for a plan to name. A folder ignored as a whole is one entry with a
+    /// trailing `/`. First come those neither the built-in list nor
+    /// `regenerable` covers, since they may exist nowhere else. The lane's
+    /// `.multiverse/` is left out: a removal keeps that.
+    pub fn ignored_paths(&self, lane: &Lane, regenerable: &[String]) -> Result<Vec<String>> {
+        let args = [
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+            "--no-empty-directory",
+            "-z",
+        ];
+        let output = git_output_with("git", &lane.path, &args, None, lane_read_timeout())?;
+        let mut paths: Vec<String> = successful_stdout(&args, output)?
+            .split('\0')
+            .filter(|path| !path.is_empty() && !path.starts_with(".multiverse/"))
+            .map(str::to_owned)
+            .collect();
+        paths.sort_by_key(|path| regenerable_ignored(path, regenerable));
+        Ok(paths)
     }
 
     /// Whether `lane`'s branch has landed with no committed `.multiverse/`
@@ -7436,7 +7466,7 @@ fn occupant_refusal(
             }
             Some(format!(
                 "{task} still has a live agent pane ({agent_status}); rerun with \
-                 --force to remove it anyway."
+                 --force --yes to remove it anyway."
             ))
         }
         (false, Some(_)) => Some(format!(
@@ -9791,6 +9821,7 @@ pub(crate) mod tests {
         ] {
             assert!(path.exists());
         }
+        assert!(!repo.0.join(".multiverse/worktrees.lock").exists());
         let out = String::from_utf8(out).unwrap();
         assert!(out.contains("deep would remove"));
         assert!(out.ends_with(&format!(
@@ -12907,7 +12938,7 @@ pub(crate) mod tests {
         assert!(!listed_existing_path(&[], &real));
     }
 
-    /// Card `20261119-b-4ec912`: plain `--prune` (no `--yes`) removes a
+    /// Card `20261119-b-4ec912`: a run with `free_caches` false removes a
     /// lane but only measures its build-dir, and that run's own sweep
     /// passes it over (card `20261119-b-c3f9f5`). Nested in the main
     /// checkout, the lane's relative sources then always read as possibly
@@ -14709,6 +14740,39 @@ pub(crate) mod tests {
             PruneOutcome::Removed { .. }
         ));
         assert!(!lane.path.exists());
+    }
+
+    /// Fails when a folder is listed file by file, when the lane's own state is
+    /// named, or when a path that may exist nowhere else comes after a cache.
+    #[test]
+    fn ignored_paths_name_folders_once_and_undeclared_paths_first() {
+        let repo = TempRepo::new();
+        fs::write(
+            repo.0.join(".gitignore"),
+            ".multiverse/\ntarget/\nsite/\nzone/\n*.env\n",
+        )
+        .unwrap();
+        git(&repo.0, &["add", ".gitignore"], None).unwrap();
+        git(&repo.0, &["commit", "-m", "ignores"], None).unwrap();
+        let store = repo.store();
+        let lane = store.create("owner", "HEAD").unwrap();
+        assert!(store.ignored_paths(&lane, &[]).unwrap().is_empty());
+        for file in [
+            ".multiverse/tasks/owner/status",
+            "local.env",
+            "site/a/index.html",
+            "site/b.html",
+            "target/debug/app",
+            "zone/data",
+        ] {
+            let file = lane.path.join(file);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "x\n").unwrap();
+        }
+        assert_eq!(
+            store.ignored_paths(&lane, &["site/".into()]).unwrap(),
+            ["local.env", "zone/", "site/", "target/"]
+        );
     }
 
     #[test]

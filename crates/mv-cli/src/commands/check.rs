@@ -400,7 +400,7 @@ fn prunable_count(root: &Path) -> Result<usize, String> {
         mv_config::roster::lane_setup_regenerable(root).map_err(|error| error.to_string())?;
     let mut observer = HerdrLaneObserver::new(root);
     let lanes = worktrees
-        .prune(&mut observer, false, true, &regenerable)
+        .prune_with_ignored(&mut observer, false, true, true, true, &regenerable)
         .map_err(|error| error.to_string())?;
     let branches = worktrees
         .prune_orphans(true)
@@ -1983,7 +1983,7 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
                 continue;
             };
             match prunable_count(root) {
-                Ok(count) if count > 0 => blocks.push(with_onboarding_link(format!("note: {} has {count} prunable lane(s)/branch(es). Preview with `multiverse worktrees {} --prune --dry-run`; `multiverse worktrees {} --prune` would reclaim, archive, or remove them — nothing does this automatically.", sanitize_field(&project.name), sanitize_field(&root.display().to_string()), sanitize_field(&root.display().to_string())), NoteKind::Prunable)),
+                Ok(count) if count > 0 => blocks.push(with_onboarding_link(format!("note: {} has {count} prunable lane(s)/branch(es). Preview with `multiverse worktrees {} --prune`; `multiverse worktrees {} --prune --yes` reclaims, archives, or removes them — nothing does this automatically.", sanitize_field(&project.name), sanitize_field(&root.display().to_string()), sanitize_field(&root.display().to_string())), NoteKind::Prunable)),
                 Err(error) => blocks.push(format!("advisory scan: {} worktree pile check unavailable: {}", sanitize_field(&project.name), sanitize_multiline(&error))),
                 _ => {},
             }

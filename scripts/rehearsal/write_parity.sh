@@ -37,7 +37,7 @@
 # can ever reach a real Herdr socket or a real pane/agent.
 #
 # What this does NOT prove: `--yes` dispatch, a real `sweep --tick`, or
-# `worktrees --prune` against a lane with real uncommitted/unmerged commits
+# `worktrees --prune --yes` against a lane with real uncommitted/unmerged commits
 # (every project copy here is a fresh, single-commit placeholder repo, so
 # `--prune`'s interesting branches never exist in this sandbox -- see this
 # task's result.md for what a deeper worktree fixture would need).

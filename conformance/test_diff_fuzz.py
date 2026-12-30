@@ -1285,6 +1285,58 @@ class SavedArtifactsNormalizationTests(unittest.TestCase):
         self.assertTrue(self.diffs(self.RS, self.PY))
 
 
+class PrunePlanNormalizationTests(unittest.TestCase):
+    """Card 20261230-b-048b2d: Rust's prune plan says "would", names the
+    ignored paths, and ends with the command that does it.
+    """
+
+    PY = ("  <TASK:1>  [clean, 1 ignored file(s)]  holds nothing\n    would remove\n"
+          "    reclaimed branch multiverse/<TASK:1>\n"
+          "  <TASK:2>  kept — <TASK:2> still has a live agent pane (idle); rerun with "
+          "--force to remove it anyway.\n"
+          "  reclaimed multiverse/<TASK:3>\n"
+          "  archived multiverse/<TASK:4> -> refs/multiverse/archive/<TASK:4>\n"
+          "\nremoved 1 of 2\n\n"
+          "dry run: 1 removed, 2 reclaimed, 1 archived, 1 kept (2 lane(s), "
+          "2 orphaned branch(es)) — nothing was changed\n")
+    RS = ("  <TASK:1>  [clean, 1 ignored file(s)]  holds nothing\n"
+          "    would delete 1 ignored path(s): private/\n    would remove\n"
+          "    would reclaim branch multiverse/<TASK:1>\n"
+          "  <TASK:2>  kept — <TASK:2> still has a live agent pane (idle); rerun with "
+          "--force --yes to remove it anyway.\n"
+          "  would reclaim multiverse/<TASK:3>\n"
+          "  would archive multiverse/<TASK:4> -> refs/multiverse/archive/<TASK:4>\n"
+          "\nwould remove 1 of 2\n\n"
+          "dry run: 1 to remove, 2 to reclaim, 1 to archive, 1 kept (2 lane(s), "
+          "2 orphaned branch(es)) — nothing was changed\n"
+          "nothing was removed; to do it: multiverse worktrees . --prune --yes\n")
+    ARGV = ("worktrees", ".", "--prune", "--dry-run", "--yes")
+
+    def diffs(self, py_stdout, rs_stdout, argv=ARGV):
+        def run(text):
+            return SequenceRun(outcomes=[StepOutcome(list(argv), 0, text, "")])
+        return compare(run(py_stdout), run(rs_stdout))
+
+    def test_the_two_wordings_fold(self):
+        self.assertEqual(self.diffs(self.PY, self.RS), [])
+
+    def test_near_misses_still_diverge(self):
+        for old, new in (
+            ("would remove 1 of 2", "would remove 2 of 2"),
+            ("1 to remove, 2 to reclaim", "1 to remove, 3 to reclaim"),
+            ("would reclaim multiverse/<TASK:3>", "kept multiverse/<TASK:3>"),
+            ("    would remove\n", "    would archive\n"),
+            ("(idle)", "(done)"),
+        ):
+            with self.subTest(new=new):
+                self.assertIn(old, self.RS)
+                self.assertTrue(self.diffs(self.PY, self.RS.replace(old, new)))
+
+    def test_only_folds_for_prune_and_only_rusts_own_text(self):
+        self.assertTrue(self.diffs(self.PY, self.RS, argv=("worktrees", ".")))
+        self.assertTrue(self.diffs(self.RS, self.PY))
+
+
 class SweepDiskLineNormalizationTests(unittest.TestCase):
     """Card 20261106-b-59f1ab: Python and Rust sample real disk-free at
     different instants, so near the warn/critical threshold `sweep`'s host

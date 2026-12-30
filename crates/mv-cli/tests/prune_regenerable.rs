@@ -76,10 +76,18 @@ fn prune_uses_roster_regenerable_paths_and_reclaimable_agrees() {
     assert_code(&preview, 0);
     let text = stdout(&preview);
     assert!(text.contains("[clean]  holds nothing"), "{text}");
-    assert!(text.contains("would remove"), "{text}");
+    assert!(
+        text.contains("    would delete 1 ignored path(s): site/\n    would remove\n"),
+        "{text}"
+    );
     assert!(lane.join("site/index.html").exists());
 
-    let output = sandbox.cli(&["worktrees", sandbox.project.to_str().unwrap(), "--prune"]);
+    let output = sandbox.cli(&[
+        "worktrees",
+        sandbox.project.to_str().unwrap(),
+        "--prune",
+        "--yes",
+    ]);
     assert_code(&output, 0);
     let text = stdout(&output);
     assert!(
@@ -91,23 +99,34 @@ fn prune_uses_roster_regenerable_paths_and_reclaimable_agrees() {
     assert!(!sandbox.project.join("site/index.html").exists());
 }
 
+/// Fails when an ignored file that nothing declares regenerable goes before
+/// `--yes`, when the plan does not name it, or when the run calls it
+/// regenerable.
 #[test]
-fn prune_keeps_undeclared_or_nonmatching_ignored_output() {
-    for (roster, ignored_path) in [
-        ("", "site/index.html"),
+fn prune_names_undeclared_or_nonmatching_ignored_output_and_takes_it_only_with_yes() {
+    for (roster, ignored_path, named) in [
+        ("", "site/index.html", "site/"),
         (
             "[lane_setup]\nregenerable = [\"site/\"]\n",
             "private/notes.txt",
+            "private/",
         ),
     ] {
         let sandbox = Sandbox::new();
         let lane = seed_merged_lane(&sandbox, roster, ignored_path);
-        let output = sandbox.cli(&["worktrees", sandbox.project.to_str().unwrap(), "--prune"]);
+        let path = sandbox.project.to_str().unwrap();
+        let output = sandbox.cli(&["worktrees", path, "--prune"]);
         assert_code(&output, 0);
         let text = stdout(&output);
-        assert!(text.contains("unrescued ignored file"), "{text}");
-        assert!(text.contains(ignored_path), "{text}");
-        assert!(!text.contains("skipped (regenerable)"), "{text}");
+        assert!(text.contains("[clean, 1 ignored file(s)]"), "{text}");
+        let line = format!("    would delete 1 ignored path(s): {named}\n");
+        assert!(text.contains(&line), "{text}");
         assert!(lane.join(ignored_path).exists());
+
+        let output = sandbox.cli(&["worktrees", path, "--prune", "--yes"]);
+        assert_code(&output, 0);
+        let text = stdout(&output);
+        assert!(!text.contains("skipped (regenerable)"), "{text}");
+        assert!(!lane.exists(), "{text}");
     }
 }

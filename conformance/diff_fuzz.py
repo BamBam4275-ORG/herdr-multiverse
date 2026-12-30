@@ -310,8 +310,10 @@ def gen_sequence(rng: random.Random, length: int) -> list[Action]:
                              + rng.choice([[], ["--yes"]])))
 
     def worktrees() -> None:
+        # Always confirmed: without `--yes` Rust only plans, where Python
+        # removes, and its plan lists the lanes `--yes` takes.
         writes.append(Action("sandbox", ["worktrees", ".", "--prune"]
-                             + rng.choice([[], ["--yes"], ["--dry-run"]])))
+                             + rng.choice([["--yes"], ["--dry-run", "--yes"]])))
 
     def council() -> None:
         writes.append(Action("sandbox", ["council", ".", rng.choice(TITLES), "--yes", "--timeout", "2"]))
@@ -984,6 +986,33 @@ def normalize_saved_artifacts(text: str) -> str:
     return _SAVED_ARTIFACTS_RE.sub(r"\1 only here]  holds work", text)
 
 
+# Card 20261230-b-048b2d: Rust's prune plan never uses the past tense, names
+# the ignored paths that go with a lane, and ends with the command that does
+# it; its hint for a live pane names `--yes` too. Each rule folds one of those
+# lines into Python's own words, so a different count, lane or verdict still
+# diverges.
+_PRUNE_PLAN_RULES = [(re.compile(pattern, re.MULTILINE), python) for pattern, python in (
+    (r"^    would delete \d+ ignored path\(s\): .*\n", ""),
+    (r"^    would reclaim branch (?=multiverse/)", "    reclaimed branch "),
+    (r"^  would reclaim (?=multiverse/)", "  reclaimed "),
+    (r"^  would archive (?=multiverse/\S+ -> )", "  archived "),
+    (r"^would remove (?=\d+ of \d+$)", "removed "),
+    (r"^dry run: (\d+) to remove, (\d+) to reclaim, (\d+) to archive, ",
+     r"dry run: \1 removed, \2 reclaimed, \3 archived, "),
+    (r"^nothing was removed; to do it: multiverse worktrees .*\n", ""),
+    (r"(?<=; rerun with --force) --yes(?= to remove it anyway\.$)", ""),
+)]
+
+
+def normalize_prune_plan(text: str) -> str:
+    """Fold card 20261230-b-048b2d's accepted wording divergences into
+    Python's own words. Text without Rust's phrases is returned unchanged.
+    """
+    for pattern, python in _PRUNE_PLAN_RULES:
+        text = pattern.sub(python, text)
+    return text
+
+
 # Card 20261116-b-9dbf0d classes A/B, stdout half: `workers`' live-count
 # summary line now reads "nexus sessions" where Python's oracle (predating
 # the orchestrator->nexus rename for this compound noun) reads
@@ -1389,7 +1418,7 @@ def compare(py_run: SequenceRun, rs_run: SequenceRun) -> list[str]:
             p_stdout = normalize_reclaim_stale(p_stdout)
             r_stdout = normalize_reclaim_stale(r_stdout)
         if is_prune_argv(p.argv):
-            r_stdout = normalize_saved_artifacts(r_stdout)
+            r_stdout = normalize_prune_plan(normalize_saved_artifacts(r_stdout))
         if p_stdout != r_stdout:
             diffs.append(
                 f"{label}: stdout mismatch\n"

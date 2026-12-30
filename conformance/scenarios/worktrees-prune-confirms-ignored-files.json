@@ -1,6 +1,6 @@
 {
   "id": "worktrees-prune-confirms-ignored-files",
-  "description": "Both --yes and --force confirm ignored-file disposal; previews preserve ignored data.",
+  "description": "Only --yes confirms ignored-file disposal; every plan, --force alone included, names the ignored paths and preserves them. Intentional divergence from the oracle (card `20261230-b-048b2d`): the oracle keeps such a lane in a preview without a confirmation, takes --force alone as one, and does not name the paths.",
   "requires": ["process-inspection"],
   "projects": {
     "yes": {
@@ -65,7 +65,10 @@
       "expect": {
         "exit": 0,
         "stdout_contains": [
-          "unrescued ignored file"
+          "would delete 1 ignored path(s): ignored/",
+          "    would remove\n",
+          "would reclaim branch multiverse/<ID>",
+          "nothing was removed; to do it: multiverse worktrees <PROJECT:yes> --prune --yes"
         ]
       }
     },
@@ -93,8 +96,10 @@
       "expect": {
         "exit": 0,
         "stdout_contains": [
-          "would remove",
-          "reclaimed branch"
+          "would delete 1 ignored path(s): ignored/",
+          "    would remove\n",
+          "would reclaim branch multiverse/<ID>",
+          "nothing was removed; to do it: multiverse worktrees <PROJECT:yes> --prune --yes"
         ]
       }
     },
@@ -131,8 +136,11 @@
       "expect": {
         "exit": 0,
         "stdout_contains": [
-          "removed",
-          "reclaimed branch"
+          "removed (held nothing)",
+          "reclaimed branch multiverse/<ID>"
+        ],
+        "stdout_not_contains": [
+          "nothing was removed"
         ]
       }
     },
@@ -142,7 +150,7 @@
         "worktrees",
         "{{PROJECT:force}}",
         "--prune",
-        "--dry-run"
+        "--force"
       ],
       "transcript": [
         {
@@ -159,7 +167,10 @@
       "expect": {
         "exit": 0,
         "stdout_contains": [
-          "unrescued ignored file"
+          "would delete 1 ignored path(s): ignored/",
+          "    would remove\n",
+          "would reclaim branch multiverse/<ID>",
+          "nothing was removed; to do it: multiverse worktrees <PROJECT:force> --prune --force --yes"
         ]
       }
     },
@@ -170,7 +181,8 @@
         "{{PROJECT:force}}",
         "--prune",
         "--dry-run",
-        "--force"
+        "--force",
+        "--yes"
       ],
       "transcript": [
         {
@@ -187,8 +199,10 @@
       "expect": {
         "exit": 0,
         "stdout_contains": [
-          "would remove",
-          "reclaimed branch"
+          "would delete 1 ignored path(s): ignored/",
+          "    would remove\n",
+          "would reclaim branch multiverse/<ID>",
+          "nothing was removed; to do it: multiverse worktrees <PROJECT:force> --prune --force --yes"
         ]
       }
     },
@@ -198,7 +212,8 @@
         "worktrees",
         "{{PROJECT:force}}",
         "--prune",
-        "--force"
+        "--force",
+        "--yes"
       ],
       "transcript": [
         {
@@ -225,8 +240,11 @@
       "expect": {
         "exit": 0,
         "stdout_contains": [
-          "removed",
-          "reclaimed branch"
+          "removed (held nothing)",
+          "reclaimed branch multiverse/<ID>"
+        ],
+        "stdout_not_contains": [
+          "nothing was removed"
         ]
       }
     }

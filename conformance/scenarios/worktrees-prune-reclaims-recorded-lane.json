@@ -1,6 +1,6 @@
 {
   "id": "worktrees-prune-reclaims-recorded-lane",
-  "description": "Prune removes a clean recorded lane and reclaims its merged branch; preview preserves both.",
+  "description": "Prune with --yes removes a clean recorded lane and reclaims its merged branch; without it, and with --dry-run, it is a plan that preserves both. Intentional divergence from the oracle (card `20261230-b-048b2d`): the oracle removes without --yes, and its preview says `reclaimed`.",
   "requires": ["process-inspection"],
   "projects": {
     "sandbox": {
@@ -29,12 +29,6 @@
         "--prune",
         "--dry-run"
       ],
-      "expect": {
-        "exit": 0,
-        "stdout_contains": [
-          "reclaimed branch multiverse/<ID>"
-        ]
-      },
       "transcript": [
         {
           "match_argv": [
@@ -46,7 +40,14 @@
             "stdout": "{\"result\":{\"agents\":[]}}\n"
           }
         }
-      ]
+      ],
+      "expect": {
+        "exit": 0,
+        "stdout_contains": [
+          "would reclaim branch multiverse/<ID>",
+          "nothing was removed; to do it: multiverse worktrees <PROJECT:sandbox> --prune --yes"
+        ]
+      }
     },
     {
       "cwd": "sandbox",
@@ -55,12 +56,34 @@
         "{{PROJECT:sandbox}}",
         "--prune"
       ],
+      "transcript": [
+        {
+          "match_argv": [
+            "agent",
+            "list"
+          ],
+          "reply": {
+            "exit": 0,
+            "stdout": "{\"result\":{\"agents\":[]}}\n"
+          }
+        }
+      ],
       "expect": {
         "exit": 0,
         "stdout_contains": [
-          "reclaimed branch multiverse/<ID>"
+          "would reclaim branch multiverse/<ID>",
+          "nothing was removed; to do it: multiverse worktrees <PROJECT:sandbox> --prune --yes"
         ]
-      },
+      }
+    },
+    {
+      "cwd": "sandbox",
+      "argv": [
+        "worktrees",
+        "{{PROJECT:sandbox}}",
+        "--prune",
+        "--yes"
+      ],
       "transcript": [
         {
           "match_argv": [
@@ -82,7 +105,14 @@
             "stdout": "{\"result\":{\"agents\":[]}}\n"
           }
         }
-      ]
+      ],
+      "expect": {
+        "exit": 0,
+        "stdout_contains": [
+          "removed (held nothing)",
+          "reclaimed branch multiverse/<ID>"
+        ]
+      }
     }
   ],
   "expect_tree": [

@@ -495,9 +495,13 @@ fn nexus_write(command: &str, args: &ArgMatches) -> bool {
                         .iter()
                         .any(|key| supplied(args, key)))
         }
-        "worktrees" => ["merge", "prune", "rescue", "restore"]
-            .iter()
-            .any(|key| supplied(args, key)),
+        // A prune without `--yes` is a plan.
+        "worktrees" => {
+            (flag(args, "yes") && supplied(args, "prune"))
+                || ["merge", "rescue", "restore"]
+                    .iter()
+                    .any(|key| supplied(args, key))
+        }
         "pickers" => supplied(args, "pass-on"),
         "activity" => args.subcommand_name().is_some_and(|name| {
             matches!(
@@ -669,7 +673,7 @@ mod nexus_guard_tests {
             vec!["backlog", "done", "card"],
             vec!["backlog", "ask", "question", "--recommend", "1"],
             vec!["worktrees", ".", "--merge", "task"],
-            vec!["worktrees", ".", "--prune"],
+            vec!["worktrees", ".", "--prune", "--yes"],
             vec!["worktrees", ".", "--rescue"],
             vec!["worktrees", ".", "--restore", "task"],
             vec!["activity", "send", "other", "body"],
@@ -705,7 +709,9 @@ mod nexus_guard_tests {
             vec!["backlog", "list"],
             vec!["backlog", "show", "card"],
             vec!["worktrees", "."],
-            vec!["worktrees", ".", "--prune", "--dry-run"],
+            vec!["worktrees", ".", "--prune"],
+            vec!["worktrees", ".", "--prune", "--force"],
+            vec!["worktrees", ".", "--prune", "--yes", "--dry-run"],
             vec!["activity", "inbox"],
             vec!["activity", "show", "1"],
             vec!["halt", "status"],

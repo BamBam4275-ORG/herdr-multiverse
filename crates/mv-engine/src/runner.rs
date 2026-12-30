@@ -2017,7 +2017,7 @@ impl TentativeTrust {
         let wait = Some(mv_core::lock::LOCK_ACQUIRE_TIMEOUT);
         if let Err(error) = lane_trust::remove(&self.records, &self.entry, wait) {
             store.warn(&format!(
-                "could not withdraw the trust entry of {}: {error}; the next `worktrees --prune` tries again",
+                "could not withdraw the trust entry of {}: {error}; the next `worktrees --prune --yes` tries again",
                 self.records.lane().display()
             ));
         }

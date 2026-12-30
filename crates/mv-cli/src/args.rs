@@ -304,14 +304,16 @@ pub fn command() -> Command {
         .subcommand(
             Command::new("worktrees").about("Inspect, prune, rescue, restore, or merge task worktrees")
                 .arg(positional("path", true, "Project path"))
-                .arg(flag("prune", "Prune eligible worktrees").conflicts_with("rescue"))
+                .arg(flag("prune", "Show which finished lanes, branches and ignored files would go; removes them only with --yes").conflicts_with("rescue"))
                 // Named one by one: clap drops an unmet `requires` when the
                 // required option conflicts with one that is present, so
                 // `--rescue --lane X` would otherwise rescue every lane.
                 .arg(repeat("lane", "TASK_ID", "With --prune, look at only this lane (repeatable); every guard still applies, and an id with no worktree here removes nothing").requires("prune").conflicts_with_all(["rescue", "restore", "merge"]))
                 .arg(flag("rescue", "Rescue worktrees").conflicts_with("prune"))
-                .arg(flag("force", "Override permitted prune guards"))
-                .arg(yes()).arg(dry_run()).arg(flag("deep", "Inspect deeper worktree history"))
+                .arg(flag("force", "Override permitted prune guards; needs --yes to remove anything"))
+                .arg(flag("yes", "With --prune, remove what the plan lists, ignored files included"))
+                .arg(flag("dry-run", "Show the plan without performing the operation; wins over --yes"))
+                .arg(flag("deep", "Inspect deeper worktree history"))
                 .arg(value("restore", "TASK_ID", "Restore an archived lane branch"))
                 .arg(value("merge", "TASK_ID", "Scan a lane for secrets, then merge it into this checkout; refuses on a finding or a missing required scanner").conflicts_with("prune").conflicts_with("rescue")),
         )

@@ -338,7 +338,7 @@ fn worktree_target_lines(config: &Config, deadline: Instant) -> Vec<String> {
             .collect::<Vec<_>>()
             .join(", ");
         lines.push(format!(
-            "disk: {} .multiverse/worktrees target {} — {top} — multiverse worktrees {root} --prune --yes",
+            "disk: {} .multiverse/worktrees target {} — {top} — multiverse worktrees {root} --prune lists what would go; --yes removes it",
             project.name,
             human_size(total),
         ));
@@ -1423,7 +1423,7 @@ mod tests {
         assert_eq!(
             line,
             &format!(
-                "disk: demo .multiverse/worktrees target 400.0K — lane-a (300.0K), lane-b (100.0K) — multiverse worktrees {} --prune --yes",
+                "disk: demo .multiverse/worktrees target 400.0K — lane-a (300.0K), lane-b (100.0K) — multiverse worktrees {} --prune lists what would go; --yes removes it",
                 dir.path().join("demo").display()
             )
         );
