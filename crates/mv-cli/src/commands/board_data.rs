@@ -6426,7 +6426,7 @@ esac"#,
             r#"cd "$(dirname "$0")" || exit 1
 case "$1 $2" in
 'agent list') printf '%s\n' '{"result":{"agents":[{"pane_id":"w1:p1","name":"mv-scout-cx","agent_status":"idle"}]}}' ;;
-'agent read') cat pane-text ;;
+'agent read') printf '%s\n' "$3" >> reads; cat pane-text ;;
 *) exit 1 ;;
 esac"#,
         );
@@ -6445,6 +6445,7 @@ esac"#,
             ),
         ] {
             std::fs::write(root.join("pane-text"), text).unwrap();
+            std::fs::write(root.join("reads"), "").unwrap();
             let (_, view) = source
                 .snapshot_with(&BoardScope::All, fake.to_str().unwrap())
                 .unwrap();
@@ -6454,6 +6455,11 @@ esac"#,
             let task = &snapshot.project.tasks[0];
             assert_eq!(placement(task), expected);
             assert_eq!(task.state_note.as_deref(), Some(note));
+            assert_eq!(
+                std::fs::read_to_string(root.join("reads")).unwrap(),
+                "w1:p1\n",
+                "one read of its pane per snapshot"
+            );
         }
     }
 

@@ -12592,9 +12592,12 @@ mod tests {
     }
 
     /// A Codex screen with a person's unsent text in the input box, and the
-    /// same one with the box empty.
-    const HALF_TYPED: &str = "Ready >\n› half a line\n\n  sample-model · 90% left\n";
-    const EMPTY_BOX: &str = "Ready >\n› \n\n  sample-model · 90% left\n";
+    /// same one with the box empty. The footer is faint, as in `input_line`'s
+    /// own Codex screen: in a box without a background only that tells it from
+    /// a draft's last paragraph, and an empty box above it from an unknown one.
+    const HALF_TYPED: &str =
+        "Ready >\n› half a line\n\n  \u{1b}[2msample-model · 90% left\u{1b}[0m\n";
+    const EMPTY_BOX: &str = "Ready >\n› \n\n  \u{1b}[2msample-model · 90% left\u{1b}[0m\n";
 
     /// A scout on the Codex account `seat`, recorded failed-to-start in
     /// `w1:p1` as agent `a1` because its brief was held back, and its config.

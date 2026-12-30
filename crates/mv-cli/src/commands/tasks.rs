@@ -4690,8 +4690,11 @@ mod tests {
     #[test]
     fn reclaimable_keeps_a_held_pane_until_its_input_line_is_empty() {
         const TASK: &str = "20261220-scout-aaaaaa";
-        const DRAFT: &str = "Ready >\n› half a line\n\n  sample-model · 90% left\n";
-        const EMPTY: &str = "Ready >\n› \n\n  sample-model · 90% left\n";
+        // The footer is faint, as in `input_line`'s own Codex screen: in a box
+        // without a background only that tells it from a draft.
+        const DRAFT: &str =
+            "Ready >\n› half a line\n\n  \u{1b}[2msample-model · 90% left\u{1b}[0m\n";
+        const EMPTY: &str = "Ready >\n› \n\n  \u{1b}[2msample-model · 90% left\u{1b}[0m\n";
         for (occupied, screen, closes) in [
             (true, DRAFT, false),
             (false, DRAFT, false),
