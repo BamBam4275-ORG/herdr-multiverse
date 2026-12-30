@@ -672,7 +672,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn workspace_list_survives_a_transient_executable_file_busy_on_the_herdr_binary() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let fake = busy_fake_herdr(
             dir.path(),
             r#"[ "$*" = "workspace list" ] || exit 7

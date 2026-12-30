@@ -109,6 +109,7 @@ impl LiveConfig {
     ) -> Result<SeatState, Failure> {
         let path = resolve_config_path_from_env(config_override)
             .map_err(|error| Failure::Config(format!("cannot resolve the config path: {error}")))?;
+        super::doctor::check_state_dir(&path)?;
         let config = load_config(&path)
             .map_err(|error| Failure::Operation(config_error_message(error.to_string())))?;
         let account = config
@@ -284,12 +285,13 @@ mod tests {
             Self::with_herdr_guard(HerdrEnvGuard::unreachable())
         }
 
+        #[cfg(unix)]
         fn with_herdr(path: &Path) -> Self {
             Self::with_herdr_guard(HerdrEnvGuard::set(path))
         }
 
         fn with_herdr_guard(herdr: HerdrEnvGuard) -> Self {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = mv_core::test_support::private_tempdir();
             let previous_state_dir = std::env::var_os("MULTIVERSE_STATE_DIR");
             let previous_plugin_state_dir = std::env::var_os("HERDR_PLUGIN_STATE_DIR");
             let previous_config = std::env::var_os("MULTIVERSE_CONFIG");
@@ -379,7 +381,7 @@ mod tests {
                     .unwrap()
                     .as_nanos()
             ));
-            std::fs::write(&path, content).unwrap();
+            std::fs::write(&path, crate::commands::native_paths(content)).unwrap();
             Self(path)
         }
     }
@@ -400,6 +402,7 @@ mod tests {
         ))
     }
 
+    #[cfg(unix)]
     fn chmod_script(path: &Path) {
         let mut perms = std::fs::metadata(path).unwrap().permissions();
         std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
@@ -494,9 +497,11 @@ mod tests {
     /// already applies, and that `check`/`accounts`/`review_policy` consume
     /// via `seatstate::live_seat_open_counts`. Revert-checked: `open` was
     /// `Some(2)` while `LiveConfig::show` still wired `live_open_count`.
+    // Unix only: the fake Herdr is a shell script.
+    #[cfg(unix)]
     #[test]
     fn show_excludes_a_busy_nexus_pane_from_its_open_count() {
-        let project = tempfile::tempdir().unwrap();
+        let project = mv_core::test_support::private_tempdir();
         std::fs::create_dir_all(project.path().join(".multiverse")).unwrap();
         std::fs::write(
             project.path().join(".multiverse/routing.log"),
@@ -701,9 +706,11 @@ mod tests {
     /// `show_excludes_a_busy_nexus_pane_from_its_open_count` uses, but with
     /// this seat's own `nexus_slots = 1` and a stored cap, renders the full
     /// `workers 1/<cap>, nexus 1/1` split end to end through `LiveConfig`.
+    // Unix only: the fake Herdr is a shell script.
+    #[cfg(unix)]
     #[test]
     fn show_renders_the_worker_nexus_split_for_a_seat_with_nexus_slots() {
-        let project = tempfile::tempdir().unwrap();
+        let project = mv_core::test_support::private_tempdir();
         std::fs::create_dir_all(project.path().join(".multiverse")).unwrap();
         std::fs::write(
             project.path().join(".multiverse/routing.log"),

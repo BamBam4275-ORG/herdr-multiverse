@@ -59,7 +59,40 @@ pub(crate) fn resolve_config_path(
     };
     let path = mv_config::load::resolve_config_path_from_env(cli_override.map(Path::new))
         .map_err(|error| Failure::Config(format!("could not resolve the config path: {error}")))?;
+    check_state_dir(&path)?;
     Ok((path, label))
+}
+
+/// Refuse a config whose state folder cannot be told. On Windows
+/// `mv_config::load::config_state_dir` panics if it cannot compare
+/// `config_path` with the default config, for example because that is a folder
+/// or locked. So every command that resolves a config path does the same
+/// openings first. A missing file is fine there and here.
+pub(crate) fn check_state_dir(config_path: &Path) -> Result<(), Failure> {
+    #[cfg(windows)]
+    {
+        let default = mv_config::load::default_config_path_from_env();
+        if std::env::var_os("MULTIVERSE_STATE_DIR").is_none() {
+            for path in [config_path, default.as_path()] {
+                let identity = std::fs::File::open(path)
+                    .and_then(|file| mv_core::secure_open::file_identity(&file));
+                match identity {
+                    Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(error) => {
+                        return Err(Failure::Config(format!(
+                            "cannot tell whether {} is the default config, which decides the \
+                             state directory: {error}; set MULTIVERSE_STATE_DIR",
+                            path.display()
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(unix)]
+    let _ = config_path;
+    Ok(())
 }
 
 /// The fleet state directory for an already-resolved `config_path`
@@ -104,15 +137,12 @@ fn panic_unless_resolved_under_test_sandbox(state_dir: &Path) {
         return;
     }
     let temp_dir = std::env::temp_dir();
-    let resolved_state_dir = state_dir
-        .canonicalize()
-        .unwrap_or_else(|_| state_dir.to_path_buf());
+    let resolved_state_dir =
+        super::canonical(state_dir).unwrap_or_else(|_| super::plain(state_dir.to_path_buf()));
     // macOS temp paths can use either /var or its canonical /private/var spelling.
     if state_dir.starts_with(&temp_dir)
         || resolved_state_dir.starts_with(&temp_dir)
-        || temp_dir
-            .canonicalize()
-            .is_ok_and(|root| resolved_state_dir.starts_with(root))
+        || super::canonical(&temp_dir).is_ok_and(|root| resolved_state_dir.starts_with(root))
     {
         return;
     }
@@ -350,20 +380,35 @@ fn is_valid_env_var_name(name: &str) -> bool {
 }
 
 fn is_safe_absolute_path(path: &str) -> bool {
-    path.starts_with('/') && !path.chars().any(char::is_control)
+    Path::new(path).is_absolute() && !path.chars().any(char::is_control)
 }
 
+#[cfg(unix)]
 fn is_executable_file(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path)
         .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
-fn command_resolvable(program: &str, path_env: Option<&OsStr>) -> bool {
+/// Whether Windows starts `path`, with or without its `.exe`. The engine
+/// refuses a `.cmd` or `.bat` file, so that is none.
+#[cfg(windows)]
+fn is_executable_file(path: &Path) -> bool {
+    let is_program = |path: &Path| {
+        path.extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
+            && path.is_file()
+    };
+    let mut with_exe = path.as_os_str().to_owned();
+    with_exe.push(".exe");
+    is_program(path) || is_program(Path::new(&with_exe))
+}
+
+pub(crate) fn command_resolvable(program: &str, path_env: Option<&OsStr>) -> bool {
     if program.is_empty() {
         return false;
     }
-    if program.contains('/') {
+    if program.contains(std::path::is_separator) {
         return is_executable_file(Path::new(program));
     }
     path_env.is_some_and(|paths| {
@@ -379,14 +424,81 @@ fn usage_kind_label(kind: UsageKind) -> &'static str {
     }
 }
 
+/// What is wrong with `auth_file`, and the fix for it. Only metadata is
+/// inspected: the file is never opened or read.
+#[cfg(unix)]
+fn auth_file_state(auth_path: &str) -> (String, Option<String>) {
+    use std::os::unix::fs::PermissionsExt;
+
+    match std::fs::metadata(auth_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (
+            "auth_file missing".to_string(),
+            Some(format!(
+                "Create {auth_path} with owner-only permissions (`chmod 600`)."
+            )),
+        ),
+        Err(_) => (
+            "auth_file unreadable".to_string(),
+            Some(format!(
+                "Ensure {auth_path} exists and is readable only by its owner (`chmod 600`)."
+            )),
+        ),
+        Ok(meta) if !meta.is_file() => (
+            "auth_file is not a regular file".to_string(),
+            Some(
+                "Point `auth_file` at a regular file with owner-only permissions (`chmod 600`)."
+                    .to_string(),
+            ),
+        ),
+        Ok(meta) if meta.permissions().mode() & 0o077 != 0 => {
+            let mode = meta.permissions().mode() & 0o777;
+            (
+                format!("auth_file not owner-only (mode {mode:04o})"),
+                Some(format!(
+                    "Restrict auth_file permissions: `chmod 600 {auth_path}`."
+                )),
+            )
+        }
+        Ok(meta) if meta.permissions().mode() & 0o400 == 0 => {
+            let mode = meta.permissions().mode() & 0o777;
+            (
+                format!("auth_file not owner-readable (mode {mode:04o})"),
+                Some(format!(
+                    "Make auth_file owner-readable: `chmod 600 {auth_path}`."
+                )),
+            )
+        }
+        Ok(_) => ("auth_file exists (owner-only)".to_string(), None),
+    }
+}
+
+/// What is wrong with `auth_file`, and the fix for it. The file is opened to
+/// look at its access list; no byte of it is read.
+#[cfg(windows)]
+fn auth_file_state(auth_path: &str) -> (String, Option<String>) {
+    match mv_core::secure_open::open_private_regular(Path::new(auth_path)) {
+        Ok(_) => ("auth_file exists (owner-only)".to_string(), None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (
+            "auth_file missing".to_string(),
+            Some(format!(
+                "Create {auth_path} so that only you, SYSTEM and Administrators may open it."
+            )),
+        ),
+        Err(error) => (
+            format!("auth_file refused: {error}"),
+            Some(format!(
+                "Make {auth_path} a regular file that only you, SYSTEM and Administrators may open."
+            )),
+        ),
+    }
+}
+
 fn diagnose_spec(
     spec: &UsageProviderSpec<'_>,
     stored_gauges: &mv_state::gauge::GaugeMap,
     path_env: Option<&OsStr>,
     lookup_env: &dyn Fn(&str) -> Option<OsString>,
 ) -> UsageProviderDiagnostic {
-    use std::os::unix::fs::PermissionsExt;
-
     let mut parts = Vec::new();
     let mut fixes = Vec::new();
     let mut has_issue = false;
@@ -433,48 +545,10 @@ fn diagnose_spec(
                     }
                 }
             } else if let Some(auth_path) = spec.auth_file {
-                // Inspect metadata only — never open or read `auth_file`.
-                match std::fs::metadata(auth_path) {
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                        parts.push("auth_file missing".to_string());
-                        fixes.push(format!(
-                            "Create {auth_path} with owner-only permissions (`chmod 600`)."
-                        ));
-                        has_issue = true;
-                    }
-                    Err(_) => {
-                        parts.push("auth_file unreadable".to_string());
-                        fixes.push(format!(
-                            "Ensure {auth_path} exists and is readable only by its owner (`chmod 600`)."
-                        ));
-                        has_issue = true;
-                    }
-                    Ok(meta) if !meta.is_file() => {
-                        parts.push("auth_file is not a regular file".to_string());
-                        fixes.push(
-                            "Point `auth_file` at a regular file with owner-only permissions (`chmod 600`)."
-                                .to_string(),
-                        );
-                        has_issue = true;
-                    }
-                    Ok(meta) if meta.permissions().mode() & 0o077 != 0 => {
-                        let mode = meta.permissions().mode() & 0o777;
-                        parts.push(format!("auth_file not owner-only (mode {mode:04o})"));
-                        fixes.push(format!(
-                            "Restrict auth_file permissions: `chmod 600 {auth_path}`."
-                        ));
-                        has_issue = true;
-                    }
-                    Ok(meta) if meta.permissions().mode() & 0o400 == 0 => {
-                        let mode = meta.permissions().mode() & 0o777;
-                        parts.push(format!("auth_file not owner-readable (mode {mode:04o})"));
-                        fixes.push(format!(
-                            "Make auth_file owner-readable: `chmod 600 {auth_path}`."
-                        ));
-                        has_issue = true;
-                    }
-                    Ok(_) => parts.push("auth_file exists (owner-only)".to_string()),
-                }
+                let (state, fix) = auth_file_state(auth_path);
+                parts.push(state);
+                has_issue |= fix.is_some();
+                fixes.extend(fix);
             } else {
                 parts.push("auth=none".to_string());
             }
@@ -959,6 +1033,10 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
         issues += 1;
     }
 
+    if cfg!(windows) {
+        lines.push("- sweep timer: not supported on Windows yet".to_string());
+    }
+
     let footer = if issues == 0 {
         "All checks passed.".to_string()
     } else {
@@ -1207,10 +1285,42 @@ mod tests {
         // `load_config` validates that a non-placeholder project path
         // exists on disk (`validate_project_paths_and_shorts`), so this
         // needs a real directory, not an arbitrary string.
-        let content = "[projects.example]\npath = \"/tmp\"\n";
-        let config = mv_config::load::load_config_str(content, Path::new("config.toml")).unwrap();
+        let dir = mv_core::test_support::private_tempdir();
+        let content = format!("[projects.example]\npath = {:?}\n", dir.path());
+        let config = mv_config::load::load_config_str(&content, Path::new("config.toml")).unwrap();
         let project = &config.projects["example"];
-        assert_eq!(project_path(project), Some(Path::new("/tmp")));
+        assert_eq!(project_path(project), Some(dir.path()));
+    }
+
+    /// Fails if a program is not found by its path or, without its `.exe`, in
+    /// `PATH`, or if a missing one is.
+    #[test]
+    fn a_program_is_found_by_its_path_and_by_its_name() {
+        let exe = std::env::current_exe().unwrap();
+        let path = exe.parent().map(Path::as_os_str);
+        let name = exe.file_stem().unwrap().to_str().unwrap();
+        assert!(command_resolvable(exe.to_str().unwrap(), None));
+        assert!(command_resolvable(name, path));
+        assert!(!command_resolvable(name, None));
+        assert!(!command_resolvable("no-such-program", path));
+    }
+
+    /// Fails if a private `auth_file` is an issue, or if a missing one or a
+    /// folder is none.
+    #[test]
+    fn an_auth_file_must_be_a_private_file() {
+        let dir = mv_core::test_support::private_tempdir();
+        let file = dir.path().join("token");
+        let state = |path: &Path| auth_file_state(path.to_str().unwrap());
+        let (text, fix) = state(&file);
+        assert_eq!(text, "auth_file missing");
+        assert!(fix.is_some());
+        drop(mv_core::private::open_file(&file, false).unwrap());
+        assert_eq!(
+            state(&file),
+            ("auth_file exists (owner-only)".to_string(), None)
+        );
+        assert!(state(dir.path()).1.is_some());
     }
 
     /// Card `20261119-b-5f7cf6`: doctor's Herdr probes run through the
@@ -1236,6 +1346,8 @@ mod tests {
         assert_eq!(probe, Some((0, "herdr 0.9.5\n".to_string())));
     }
 
+    // Unix only: the fake curl is a shell script.
+    #[cfg(unix)]
     #[test]
     fn usage_provider_diagnostics_report_http_json_curl_auth_env_and_never_leak_token() {
         use std::os::unix::fs::PermissionsExt;
@@ -1326,6 +1438,8 @@ scale = "percent"
         );
     }
 
+    // Unix only: the fake curl is a shell script, and the message names a Unix mode.
+    #[cfg(unix)]
     #[test]
     fn usage_provider_diagnostics_flag_group_readable_and_missing_auth_file_without_reading_contents(
     ) {
@@ -1408,6 +1522,8 @@ scale = "percent"
         );
     }
 
+    // Unix only: a Unix mode decides whether the program can run.
+    #[cfg(unix)]
     #[test]
     fn usage_provider_diagnostics_check_command_file_and_last_error_allowlist() {
         use std::os::unix::fs::PermissionsExt;
@@ -1498,6 +1614,8 @@ scale = "percent"
         assert!(file_broken.has_issue);
     }
 
+    // Unix only: the message names a Unix mode.
+    #[cfg(unix)]
     #[test]
     fn raw_usage_provider_fallback_flags_group_readable_auth_file_without_echoing_secrets() {
         use std::os::unix::fs::PermissionsExt;

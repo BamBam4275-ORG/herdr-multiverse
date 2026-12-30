@@ -102,6 +102,7 @@ impl LiveConfig {
         let path =
             load::resolve_config_path_from_env(args.get_one::<String>("config").map(Path::new))
                 .map_err(|error| Failure::Config(error.to_string()))?;
+        super::doctor::check_state_dir(&path)?;
         let config =
             load::load_config(&path).map_err(|error| Failure::Config(error.to_string()))?;
         if config.accounts.is_empty() {
@@ -1266,7 +1267,7 @@ impl AccountsSource for LiveConfig {
         }
         let path = config_dir.join(CLAUDE_SETTINGS_FILE);
         let target = if path.is_symlink() {
-            std::fs::canonicalize(&path).map_err(|error| {
+            super::canonical(&path).map_err(|error| {
                 Failure::Operation(format!("cannot resolve {}: {error}", path.display()))
             })?
         } else {
@@ -2665,6 +2666,10 @@ pub fn run(args: &ArgMatches) -> Result<(), Failure> {
             emit_statusline(pool, sub.get_one::<String>("state-dir").map(Path::new));
             return Ok(());
         }
+        // [`statusline_command`] is a line for a Unix shell.
+        if sub.contains_id("install") {
+            super::refuse_on_windows("accounts statusline --install")?;
+        }
     }
     run_with(args, &LiveConfig::load(args)?)
 }
@@ -2758,7 +2763,7 @@ mod tests {
     #[test]
     fn accounts_listing_sanitizes_names_paths_and_siblings() {
         let _herdr = HerdrEnvGuard::unreachable();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let mut live = two_seat_live_config(dir.path());
         let accounts = std::mem::take(&mut live.config.accounts);
         for (_, mut account) in accounts {
@@ -3014,7 +3019,7 @@ mod tests {
 
     #[test]
     fn pool_arguments_refuse_account_names_with_a_pool_hint() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let live = two_codex_pools_live_config(dir.path());
         for reset in [false, true] {
             let error = if reset {
@@ -3034,7 +3039,7 @@ mod tests {
     fn usage_header_and_unknown_match_the_python_oracle() {
         // `conformance/diff_fuzz.py` seed 9000: Python prints
         // `ACCOUNT            USAGE` then `<name>              unknown`.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let live = two_seat_live_config(dir.path());
         let lines = live.usage(None, false).unwrap();
         assert_eq!(lines[0], format!("{:<18} USAGE", "ACCOUNT"));
@@ -3051,7 +3056,7 @@ mod tests {
     #[test]
     fn usage_reads_persisted_vendor_gauges_without_probing() {
         let _held = crate::commands::worktrees::herdr_env::lock();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let mut live = two_seat_live_config(dir.path());
         live.config.accounts.get_mut("scout-2").unwrap().vendor = "grok".into();
         let pool = live.config.accounts["scout-2"].pool.clone();
@@ -3077,7 +3082,7 @@ mod tests {
     /// time (`cli.py` `_format_claude_usage_piece`).
     #[test]
     fn usage_formats_claude_as_percent_used() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let mut live = two_seat_live_config(dir.path());
         live.config.accounts.get_mut("scout-1").unwrap().vendor = "claude".into();
         let pool = live.config.accounts["scout-1"].pool.clone();
@@ -3110,7 +3115,7 @@ mod tests {
     /// count exceeds `usage_warn_sessions_per_day`.
     #[test]
     fn usage_appends_grok_session_estimate_and_warn() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let grok_home = dir.path().join("grok");
         let session = mv_engine::grok_usage::session_dir(&grok_home, "/home/dev/Code/demo", "s1");
         std::fs::create_dir_all(&session).unwrap();
@@ -3157,7 +3162,7 @@ mod tests {
     /// pool-prefixed listing text gives — not diverge from it.
     #[test]
     fn usage_grok_fenced_suffix_names_manual_fence() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let mut live = two_seat_live_config(dir.path());
         live.config.accounts.get_mut("scout-2").unwrap().vendor = "grok".into();
         let pool = live.config.accounts["scout-2"].pool.clone();
@@ -3180,7 +3185,7 @@ mod tests {
 
     #[test]
     fn usage_detail_unknown_account_is_needs_config() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let live = two_seat_live_config(dir.path());
         let err = live.usage(Some("no-such-account"), false).unwrap_err();
         assert_eq!(err.code(), 3);
@@ -3189,7 +3194,7 @@ mod tests {
 
     #[test]
     fn usage_detail_refuses_a_non_grok_account() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let live = two_seat_live_config(dir.path());
         let lines = live.usage(Some("scout-1"), false).unwrap();
         assert!(lines.iter().any(|l| l.contains("only grok")), "{lines:?}");
@@ -3205,7 +3210,7 @@ mod tests {
     /// where the text shows "unknown"/no suffix/no WARN line.
     #[test]
     fn usage_json_includes_every_key_and_matches_the_text_row() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let mut live = two_seat_live_config(dir.path());
         live.config.accounts.get_mut("scout-1").unwrap().vendor = "claude".into();
         let pool = live.config.accounts["scout-1"].pool.clone();
@@ -3267,7 +3272,7 @@ mod tests {
     /// appended to the text line.
     #[test]
     fn usage_json_reports_the_fenced_status_separately_from_usage() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let mut live = two_seat_live_config(dir.path());
         live.config.accounts.get_mut("scout-2").unwrap().vendor = "grok".into();
         let pool = live.config.accounts["scout-2"].pool.clone();
@@ -3299,11 +3304,13 @@ mod tests {
     /// `source`/`last_error` in `--json`) through [`read_seat_gauge`], with no
     /// marker once the error clears, no marker on a builtin seat, and no
     /// provider spawn or `gauge-state.json` write on either read.
+    // Unix only: the provider is a shell script.
+    #[cfg(unix)]
     #[test]
     fn usage_surfaces_a_stored_provider_error_without_spawning_or_writing() {
         use std::os::unix::fs::PermissionsExt;
 
-        let state = tempfile::tempdir().unwrap();
+        let state = mv_core::test_support::private_tempdir();
         let sentinel = state.path().join("provider-ran");
         let provider = state.path().join("fake-provider");
         std::fs::write(
@@ -3343,7 +3350,7 @@ config_dir = "<<PLACEHOLDER: path>>"
             provider.display()
         );
         let live = LiveConfig {
-            config: load::load_config_str(&content, Path::new("config.toml")).unwrap(),
+            config: crate::commands::load_config_str(&content, Path::new("config.toml")).unwrap(),
             state_dir: state.path().to_path_buf(),
         };
 
@@ -3437,7 +3444,7 @@ config_dir = "<<PLACEHOLDER: path>>"
     /// with a `reason` naming why — never a partial pair.
     #[test]
     fn usage_detail_json_reports_unsupported_vendor_for_a_non_grok_account() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let mut live = two_seat_live_config(dir.path());
         live.config.accounts.get_mut("scout-1").unwrap().vendor = "claude".into();
         let lines = live.usage(Some("scout-1"), true).unwrap();
@@ -3454,7 +3461,7 @@ config_dir = "<<PLACEHOLDER: path>>"
     /// with `reason` naming the other "no table" case.
     #[test]
     fn usage_detail_json_reports_no_sessions_for_a_grok_account_with_none() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let mut live = two_seat_live_config(dir.path());
         live.config.accounts.get_mut("scout-2").unwrap().vendor = "grok".into();
         let lines = live.usage(Some("scout-2"), true).unwrap();
@@ -3472,7 +3479,7 @@ config_dir = "<<PLACEHOLDER: path>>"
     /// straight from `mv_engine::grok_usage::{DailyUsage,ProjectUsage}`.
     #[test]
     fn usage_detail_json_reports_day_and_project_tables_for_a_grok_account() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let grok_home = dir.path().join("grok");
         let session = mv_engine::grok_usage::session_dir(&grok_home, "/home/dev/Code/demo", "s1");
         std::fs::create_dir_all(&session).unwrap();
@@ -3531,7 +3538,7 @@ config_dir = "<<PLACEHOLDER: path>>"
     /// failed (`code 1`) while `seat_name`'s mapping was still `Operation`.
     #[test]
     fn limit_with_an_unknown_seat_is_account_selection_not_operation() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let live = two_seat_live_config(dir.path());
         let err = live.limit("ghost-seat", None).unwrap_err();
         assert_eq!(err.code(), 3);
@@ -3541,7 +3548,7 @@ config_dir = "<<PLACEHOLDER: path>>"
     #[test]
     fn grant_reservations_are_seat_targeted_and_do_not_change_account_caps_or_usage() {
         let _guard = HerdrEnvGuard::unreachable();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let live = two_seat_live_config(dir.path());
         seatstate::set_cap(dir.path(), "scout-1", Some(2)).unwrap();
         let before_list = live.list().unwrap();
@@ -3634,7 +3641,7 @@ config_dir = "<<PLACEHOLDER: path>>"
 
     #[test]
     fn grant_reservations_corruption_is_not_silently_hidden_by_accounts() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let live = two_seat_live_config(dir.path());
         std::fs::write(mv_state::grant_store::store_path(dir.path()), "{broken").unwrap();
         for result in [live.list(), live.usage(None, true), live.usage(None, false)] {
@@ -3657,8 +3664,8 @@ config_dir_var = "CODEX_HOME"
 config_dir = "<<PLACEHOLDER: path>>"
 short = "s2"
 "#;
-        let config =
-            load::load_config_str(content, Path::new("config.toml")).expect("valid fixture");
+        let config = crate::commands::load_config_str(content, Path::new("config.toml"))
+            .expect("valid fixture");
         LiveConfig {
             config,
             state_dir: state_dir.to_path_buf(),
@@ -3713,7 +3720,7 @@ pool = "codex:seat"
             claude_home.display(),
         );
         LiveConfig {
-            config: load::load_config_str(&content, Path::new("config.toml"))
+            config: crate::commands::load_config_str(&content, Path::new("config.toml"))
                 .expect("valid fixture"),
             state_dir: state_dir.to_path_buf(),
         }
@@ -3726,8 +3733,8 @@ pool = "codex:seat"
     /// `gauge-state.json`.
     #[test]
     fn claude_seat_usage_reads_the_statusline_sidecar_without_writing_gauge_state() {
-        let state = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
+        let state = mv_core::test_support::private_tempdir();
+        let home = mv_core::test_support::private_tempdir();
         let observed = time::macros::datetime!(2026-12-03 09:00:00 UTC);
         let live = claude_statusline_live_config(state.path(), home.path(), Some(42.0), observed);
         let lines = live.usage(None, false).unwrap();
@@ -3765,8 +3772,8 @@ pool = "codex:seat"
 
     #[test]
     fn claude_seat_with_no_or_a_malformed_sidecar_shows_no_gauge_and_no_error() {
-        let state = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
+        let state = mv_core::test_support::private_tempdir();
+        let home = mv_core::test_support::private_tempdir();
         let live = claude_statusline_live_config(
             state.path(),
             home.path(),
@@ -3806,7 +3813,7 @@ pool = "antigravity"
 vendor = "antigravity"
 "#;
         LiveConfig {
-            config: load::load_config_str(content, Path::new("config.toml"))
+            config: crate::commands::load_config_str(content, Path::new("config.toml"))
                 .expect("valid fixture"),
             state_dir: state_dir.to_path_buf(),
         }
@@ -3824,7 +3831,7 @@ vendor = "antigravity"
     /// never an error.
     #[test]
     fn antigravity_usage_reads_the_seat_usage_file_as_model_quota() {
-        let state = tempfile::tempdir().unwrap();
+        let state = mv_core::test_support::private_tempdir();
         let reset = mv_core::time::now_utc() + time::Duration::hours(2);
         let reset_utc = format!(
             "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
@@ -3868,7 +3875,7 @@ vendor = "antigravity"
 
     #[test]
     fn antigravity_usage_with_a_missing_or_stale_file_is_unknown_not_an_error() {
-        let state = tempfile::tempdir().unwrap();
+        let state = mv_core::test_support::private_tempdir();
         let live = antigravity_live_config(state.path(), None);
         let lines = live.usage(None, false).unwrap();
         assert!(
@@ -3918,7 +3925,7 @@ vendor = "grok"
 {extra}"#
         );
         LiveConfig {
-            config: load::load_config_str(&content, Path::new("config.toml"))
+            config: crate::commands::load_config_str(&content, Path::new("config.toml"))
                 .expect("valid fixture"),
             state_dir: state_dir.to_path_buf(),
         }
@@ -3929,7 +3936,7 @@ vendor = "grok"
         // The probe test overrides MULTIVERSE_GROK_BIN and MULTIVERSE_READ_ONLY;
         // keep this file-backed reading isolated from its fake live response.
         let _held = crate::commands::worktrees::herdr_env::lock();
-        let state = tempfile::tempdir().unwrap();
+        let state = mv_core::test_support::private_tempdir();
         let now = mv_core::time::now_utc();
         let observed = now - time::Duration::minutes(5);
         let reset = now + time::Duration::hours(26);
@@ -4001,7 +4008,7 @@ vendor = "grok"
     #[test]
     fn grok_usage_honors_usage_file_knob_and_staleness() {
         let _held = crate::commands::worktrees::herdr_env::lock();
-        let state = tempfile::tempdir().unwrap();
+        let state = mv_core::test_support::private_tempdir();
         let custom = state.path().join("custom-grok.json");
         let now = mv_core::time::now_utc();
         let stale_obs = mv_core::time::format_seconds_utc(now - time::Duration::hours(7));
@@ -4040,11 +4047,13 @@ vendor = "grok"
         assert_eq!(row["gauge"]["stale"], true);
     }
 
+    #[cfg(unix)]
     struct ScopedEnvVar {
         key: &'static str,
         previous: Option<std::ffi::OsString>,
     }
 
+    #[cfg(unix)]
     impl ScopedEnvVar {
         fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
             let previous = std::env::var_os(key);
@@ -4059,6 +4068,7 @@ vendor = "grok"
         }
     }
 
+    #[cfg(unix)]
     impl Drop for ScopedEnvVar {
         fn drop(&mut self) {
             match self.previous.take() {
@@ -4073,11 +4083,13 @@ vendor = "grok"
     /// `MULTIVERSE_GROK_BIN` (`grok usage --json`) and instead read stored
     /// gauges / seat-usage files, while plain `accounts usage` (write path,
     /// without `MULTIVERSE_READ_ONLY=1`) still spawns it and records the gauge.
+    // Unix only: the stand-in for `grok` is a shell script.
+    #[cfg(unix)]
     #[test]
     fn grok_usage_read_paths_never_spawn_grok_bin_while_plain_usage_does() {
         use std::os::unix::fs::PermissionsExt;
 
-        let state = tempfile::tempdir().unwrap();
+        let state = mv_core::test_support::private_tempdir();
         let now = mv_core::time::now_utc();
         let reset = mv_core::time::format_seconds_utc(now + time::Duration::hours(24));
         let stored_obs = mv_core::time::format_seconds_utc(now - time::Duration::minutes(10));
@@ -4189,8 +4201,8 @@ config_dir = "<<PLACEHOLDER: path>>"
 pool = "claude:seat"
 vendor = "claude"
 "#;
-        let mut config =
-            load::load_config_str(content, Path::new("config.toml")).expect("valid fixture");
+        let mut config = crate::commands::load_config_str(content, Path::new("config.toml"))
+            .expect("valid fixture");
         config.accounts.get_mut("claude-seat").unwrap().usage_file = Some(
             claude_seat_usage_path(state_dir, None)
                 .to_str()
@@ -4234,7 +4246,7 @@ vendor = "claude"
     /// `gauge-state.json` for selector pacing, and never leaks `source`.
     #[test]
     fn claude_seat_usage_reads_fixture_for_accounts_usage_json_and_selector() {
-        let state = tempfile::tempdir().unwrap();
+        let state = mv_core::test_support::private_tempdir();
         let now = mv_core::time::now_utc();
         let checked = now - time::Duration::minutes(5);
         let checked_min = utc_minute_stamp(checked);
@@ -4326,7 +4338,7 @@ vendor = "claude"
 
     #[test]
     fn claude_seat_usage_shows_worst_ratio_separately_from_pool_capacity() {
-        let state = tempfile::tempdir().unwrap();
+        let state = mv_core::test_support::private_tempdir();
         let now = mv_core::time::now_utc();
         let checked = utc_minute_stamp(now - time::Duration::minutes(2));
         let reset = mv_core::time::format_seconds_utc(now + time::Duration::hours(24));
@@ -4347,7 +4359,7 @@ vendor = "claude"
 
         // Exhausted seat with `with_room: 0` uses `next_capacity_at` fallback
         // and reports DRAINING without writing `gauge-state.json`.
-        let exhausted_state = tempfile::tempdir().unwrap();
+        let exhausted_state = mv_core::test_support::private_tempdir();
         let next_cap = mv_core::time::format_seconds_utc(now + time::Duration::hours(12));
         let exhausted = format!(
             r#"{{"seat":"claude","source":"https://internal.example.invalid/exh","state":"exhausted","accounts":2,"with_room":0,"next_capacity_at":"{next_cap}","per_account":[{{"account":"account 1","five_hour_used":0.5,"weekly_used":0.62,"threshold":0.6,"weekly_resets":null}}],"checked_utc":"{checked}"}}"#
@@ -4380,7 +4392,7 @@ vendor = "claude"
 
         // Low pool availability (5/100 = 5% left <= 10% floor) drains the
         // seat independently of the worst single account's weekly ratio.
-        let draining_state = tempfile::tempdir().unwrap();
+        let draining_state = mv_core::test_support::private_tempdir();
         let draining = format!(
             r#"{{"seat":"claude","source":"https://internal.example.invalid/low","state":"available","accounts":100,"with_room":5,"next_capacity_at":null,"per_account":[{{"account":"account 1","five_hour_used":0.2,"weekly_used":0.57,"threshold":0.6,"weekly_resets":"{reset}"}}],"checked_utc":"{checked}"}}"#
         );
@@ -4419,7 +4431,7 @@ vendor = "claude"
     /// show mean weekly remaining separately.
     #[test]
     fn claude_gateway_pool_label_reads_as_pacing_not_remaining() {
-        let state = tempfile::tempdir().unwrap();
+        let state = mv_core::test_support::private_tempdir();
         let now = mv_core::time::now_utc();
         let checked = utc_minute_stamp(now - time::Duration::minutes(2));
         let reset = mv_core::time::format_seconds_utc(now + time::Duration::hours(48));
@@ -4526,7 +4538,7 @@ vendor = "claude"
             assert!(live.list().is_ok());
         };
 
-        let missing = tempfile::tempdir().unwrap();
+        let missing = mv_core::test_support::private_tempdir();
         assert_unknown(missing.path(), None);
 
         let now = mv_core::time::now_utc();
@@ -4546,14 +4558,14 @@ vendor = "claude"
                 r#"{{"seat":"claude","source":"https://internal.example.invalid/bad-count","state":"available","accounts":1,"with_room":2,"next_capacity_at":null,"per_account":[{{"account":"account 1","weekly_used":0.4,"threshold":0.6}}],"checked_utc":"{checked}"}}"#
             ),
         ] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = mv_core::test_support::private_tempdir();
             assert_unknown(dir.path(), Some(&bad));
         }
     }
 
     #[test]
     fn claude_seat_usage_stale_checked_utc_is_marked_stale_and_never_leaks_source() {
-        let state = tempfile::tempdir().unwrap();
+        let state = mv_core::test_support::private_tempdir();
         let now = mv_core::time::now_utc();
         let stale_checked = utc_minute_stamp(now - time::Duration::hours(7));
         let future_reset = mv_core::time::format_seconds_utc(now + time::Duration::hours(24));
@@ -4657,7 +4669,7 @@ vendor = "claude"
                 r#"{{"version":null,"seat":"claude","state":"available","accounts":1,"with_room":1,"per_account":[{{"account":"account 1","weekly_used":0.3,"threshold":0.6}}],"observed_at":"{observed}"}}"#
             ),
         ] {
-            let state = tempfile::tempdir().unwrap();
+            let state = mv_core::test_support::private_tempdir();
             let live = claude_seat_usage_live_config(state.path(), Some(&unknown_payload));
             let usage_lines = live.usage(None, false).unwrap();
             assert!(
@@ -4687,7 +4699,7 @@ vendor = "claude"
         let future_reset = mv_core::time::format_seconds_utc(now + time::Duration::hours(36));
 
         // 1. Stale `observed_at` with fresh `checked_utc` => STALE.
-        let stale_state = tempfile::tempdir().unwrap();
+        let stale_state = mv_core::test_support::private_tempdir();
         let stale_payload = format!(
             r#"{{"version":1,"seat":"claude","source":"https://provider.example.invalid/stale","state":"available","accounts":1,"with_room":1,"next_capacity_at":null,"per_account":[{{"account":"account 1","weekly_used":0.59,"threshold":0.6,"weekly_resets":"{future_reset}"}}],"observed_at":"{stale_obs}","checked_utc":"{fresh_checked}"}}"#
         );
@@ -4714,7 +4726,7 @@ vendor = "claude"
         );
 
         // 2. Fresh `observed_at` without `checked_utc` => FRESH.
-        let fresh_state = tempfile::tempdir().unwrap();
+        let fresh_state = mv_core::test_support::private_tempdir();
         let fresh_payload = format!(
             r#"{{"version":1,"seat":"claude","state":"available","accounts":1,"with_room":1,"per_account":[{{"account":"account 1","weekly_used":0.30,"threshold":0.6,"weekly_resets":"{future_reset}"}}],"observed_at":"{fresh_obs}"}}"#
         );
@@ -4726,7 +4738,7 @@ vendor = "claude"
         assert_eq!(parsed[0]["gauge"]["percent_left"], 100);
 
         // 3. `observed_at: null` falls back to `checked_utc`.
-        let fallback_state = tempfile::tempdir().unwrap();
+        let fallback_state = mv_core::test_support::private_tempdir();
         let fallback_payload = format!(
             r#"{{"version":1,"seat":"claude","state":"available","accounts":1,"with_room":1,"per_account":[{{"account":"account 1","weekly_used":0.30,"threshold":0.6,"weekly_resets":"{future_reset}"}}],"observed_at":null,"checked_utc":"{fresh_checked}"}}"#
         );
@@ -4747,7 +4759,7 @@ vendor = "claude"
     /// never leak `source`.
     #[test]
     fn claude_seat_usage_v1_fields_persist_for_selector_and_clear_on_refresh() {
-        let state = tempfile::tempdir().unwrap();
+        let state = mv_core::test_support::private_tempdir();
         let now = mv_core::time::now_utc();
         let observed = mv_core::time::format_seconds_utc(now - time::Duration::minutes(5));
         let reset = mv_core::time::format_seconds_utc(now + time::Duration::hours(48));
@@ -4921,8 +4933,8 @@ vendor = "claude"
     fn statusline_observed_at_drives_draining_through_the_staleness_rule() {
         let now = mv_core::time::now_utc();
         let state_of = |observed_at| {
-            let state = tempfile::tempdir().unwrap();
-            let home = tempfile::tempdir().unwrap();
+            let state = mv_core::test_support::private_tempdir();
+            let home = mv_core::test_support::private_tempdir();
             let live =
                 claude_statusline_live_config(state.path(), home.path(), Some(99.0), observed_at);
             let lines = live.list().unwrap();
@@ -4961,8 +4973,8 @@ vendor = "claude"
     /// absolute state dir; the uninstall restores the original bytes.
     #[test]
     fn statusline_install_adds_only_the_key_and_uninstall_restores_the_file() {
-        let state = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
+        let state = mv_core::test_support::private_tempdir();
+        let home = mv_core::test_support::private_tempdir();
         let settings = home.path().join("settings.json");
         std::fs::write(&settings, SEAT_SETTINGS).unwrap();
         let live = claude_statusline_live_config(
@@ -5020,8 +5032,8 @@ vendor = "claude"
 
     #[test]
     fn statusline_dry_run_prints_a_diff_and_writes_nothing() {
-        let state = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
+        let state = mv_core::test_support::private_tempdir();
+        let home = mv_core::test_support::private_tempdir();
         let live = claude_statusline_live_config(
             state.path(),
             home.path(),
@@ -5072,8 +5084,8 @@ vendor = "claude"
 
     #[test]
     fn statusline_refuses_a_foreign_status_line_unless_forced() {
-        let state = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
+        let state = mv_core::test_support::private_tempdir();
+        let home = mv_core::test_support::private_tempdir();
         let settings = home.path().join("settings.json");
         let foreign =
             "{\n  \"statusLine\": {\"type\": \"command\", \"command\": \"~/bin/my-line\"},\n  \"theme\": \"dark\"\n}\n";
@@ -5102,8 +5114,8 @@ vendor = "claude"
 
     #[test]
     fn statusline_install_refuses_a_non_claude_seat_and_an_unknown_one() {
-        let state = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
+        let state = mv_core::test_support::private_tempdir();
+        let home = mv_core::test_support::private_tempdir();
         let live = claude_statusline_live_config(
             state.path(),
             home.path(),
@@ -5126,8 +5138,8 @@ vendor = "claude"
     /// for install and uninstall alike, writing nothing.
     #[test]
     fn statusline_seat_refusals_carry_their_exact_exit_codes() {
-        let state = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
+        let state = mv_core::test_support::private_tempdir();
+        let home = mv_core::test_support::private_tempdir();
         let settings = home.path().join("settings.json");
         let mut live = claude_statusline_live_config(
             state.path(),
@@ -5217,7 +5229,7 @@ vendor = "claude"
     /// exercises the real write path through `seatstate::set_prefer`.
     #[test]
     fn live_config_prefer_sets_and_clears_every_configured_seat() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let live = two_seat_live_config(dir.path());
 
         live.prefer(&["scout-1".to_owned()], false).unwrap();
@@ -5240,7 +5252,7 @@ vendor = "claude"
 
     #[test]
     fn prefer_replaces_only_same_kind_siblings() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let mut live = two_codex_pools_live_config(dir.path());
         let mut claude = live.config.accounts["codex-a"].clone();
         claude.name = "claude".into();
@@ -5256,7 +5268,7 @@ vendor = "claude"
 
     #[test]
     fn live_config_prefer_without_a_seat_or_clear_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let live = two_seat_live_config(dir.path());
         assert!(live.prefer(&[], false).is_err());
     }
@@ -5279,8 +5291,8 @@ config_dir = "<<PLACEHOLDER: path>>"
 pool = "codex:other"
 short = "cb"
 "#;
-        let config =
-            load::load_config_str(content, Path::new("config.toml")).expect("valid fixture");
+        let config = crate::commands::load_config_str(content, Path::new("config.toml"))
+            .expect("valid fixture");
         LiveConfig {
             config,
             state_dir: state_dir.to_path_buf(),
@@ -5292,8 +5304,8 @@ short = "cb"
         let _guard = HerdrEnvGuard::unreachable();
         for filename in ["breaker-state.json", "seat-state.json"] {
             for directory in [false, true] {
-                let dir = tempfile::tempdir().unwrap();
-                let root = dir.path().canonicalize().unwrap();
+                let dir = mv_core::test_support::private_tempdir();
+                let root = crate::commands::canonical(dir.path()).unwrap();
                 let path = root.join(filename);
                 if directory {
                     std::fs::create_dir(&path).unwrap();
@@ -5327,8 +5339,8 @@ short = "cb"
 
     #[test]
     fn prefer_preserves_ordered_preference_when_seat_state_is_damaged() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
+        let root = crate::commands::canonical(dir.path()).unwrap();
         let live = two_codex_pools_live_config(&root);
         selector::save_fleet_prefer(&root, &["codex-a".into()]).unwrap();
         let ordered = std::fs::read(selector::fleet_prefer_path(&root)).unwrap();
@@ -5349,7 +5361,7 @@ short = "cb"
     #[test]
     fn accounts_missing_admission_stores_keep_available_defaults() {
         let _guard = HerdrEnvGuard::unreachable();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let lines = two_codex_pools_live_config(dir.path()).list().unwrap();
         assert!(
             !lines.iter().any(|line| line.contains("degraded:")),
@@ -5365,7 +5377,7 @@ short = "cb"
 
     #[test]
     fn same_vendor_siblings_on_a_different_pool_get_their_own_line() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let live = two_codex_pools_live_config(dir.path());
         let lines = live.list().unwrap();
         assert!(lines.iter().any(|l| l.starts_with("codex-a ")));
@@ -5388,7 +5400,7 @@ short = "cb"
     /// goes stale) to see.
     #[test]
     fn bare_accounts_listing_persists_a_gauge_reopened_automatic_fence() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let live = two_codex_pools_live_config(dir.path());
         let now = time::OffsetDateTime::now_utc();
         mv_state::breaker_store::with_locked(dir.path(), |map| {
@@ -5451,7 +5463,7 @@ short = "cb"
     /// still show the reopened state, but must leave the store untouched.
     #[test]
     fn read_only_accounts_listing_computes_but_does_not_persist_the_reopen() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let live = two_codex_pools_live_config(dir.path());
         let now = time::OffsetDateTime::now_utc();
         let original = mv_state::breaker_store::BreakerEntry {
@@ -5510,7 +5522,7 @@ short = "cb"
 
     #[test]
     fn a_recorded_gauge_reading_prints_its_own_quota_line() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let live = two_codex_pools_live_config(dir.path());
         mv_state::gauge::with_locked(dir.path(), |map| {
             map.insert(
@@ -5628,7 +5640,7 @@ short = "cb"
 
     #[test]
     fn banners_age_each_window_independently_for_draining() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let old = time::macros::datetime!(2026-12-04 00:00:00 UTC);
         let now = old + time::Duration::hours(7);
         let reading = mv_engine::usage::ClaudeStatusLineUsage {
@@ -5681,7 +5693,7 @@ short = "cb"
     /// reading too old to trust.
     #[test]
     fn draining_ignores_a_gauge_whose_own_window_has_already_reset() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         mv_state::gauge::with_locked(dir.path(), |map| {
             map.insert(
                 "codex:solo".to_owned(),
@@ -5720,7 +5732,7 @@ short = "cb"
     /// DRAINING again off the stale pre-reset reading.
     #[test]
     fn draining_ignores_a_gauge_observed_before_a_manual_reset() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         mv_state::breaker_store::with_locked(dir.path(), |map| {
             map.insert(
                 "codex:solo".to_owned(),
@@ -5758,7 +5770,7 @@ short = "cb"
     #[test]
     fn a_capped_seat_shows_herdr_unreachable_when_no_fake_binary_answers() {
         let _guard = HerdrEnvGuard::unreachable();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let live = two_codex_pools_live_config(dir.path());
         seatstate::set_cap(dir.path(), "codex-a", Some(2)).unwrap();
 
@@ -5778,7 +5790,7 @@ short = "cb"
     /// its own doc comment for why a second independent read was rejected.
     #[test]
     fn account_state_reads_at_cap_from_a_live_open_count_at_or_above_the_cap() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let live = two_codex_pools_live_config(dir.path());
         seatstate::set_cap(dir.path(), "codex-a", Some(1)).unwrap();
 
@@ -5799,7 +5811,7 @@ short = "cb"
     /// unknown rather than claiming the capped seat is full.
     #[test]
     fn account_state_reads_unknown_when_herdr_is_unreachable() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let live = two_codex_pools_live_config(dir.path());
         seatstate::set_cap(dir.path(), "codex-a", Some(2)).unwrap();
 
@@ -5836,8 +5848,8 @@ pool = "local:ollama-win"
 short = "ow"
 health_url = "http://192.0.2.1:1234/v1/models"
 "#;
-        let config =
-            load::load_config_str(content, Path::new("config.toml")).expect("valid fixture");
+        let config = crate::commands::load_config_str(content, Path::new("config.toml"))
+            .expect("valid fixture");
         LiveConfig {
             config,
             state_dir: state_dir.to_path_buf(),
@@ -5852,7 +5864,7 @@ health_url = "http://192.0.2.1:1234/v1/models"
     /// non-capacity `SkipCause.UNAVAILABLE`.
     #[test]
     fn account_state_reports_a_dead_local_seat_s_own_probe_reason() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let live = local_seat_live_config(dir.path());
         let gauges = mv_state::gauge::load(dir.path());
         let probe = FakeLocalProbe(Err(
@@ -5875,7 +5887,7 @@ health_url = "http://192.0.2.1:1234/v1/models"
 
     #[test]
     fn account_state_reads_available_for_a_live_local_seat() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let live = local_seat_live_config(dir.path());
         let gauges = mv_state::gauge::load(dir.path());
         let probe = FakeLocalProbe(Ok(()));
@@ -5890,12 +5902,13 @@ health_url = "http://192.0.2.1:1234/v1/models"
         assert_eq!(state, "available");
     }
 
+    #[cfg(unix)]
     fn with_routed_agents(
         mut live: LiveConfig,
         root: &Path,
         agents: &[(&str, &str)],
     ) -> LiveConfig {
-        let config = load::load_config_str(
+        let config = crate::commands::load_config_str(
             &format!("[projects.fixture]\npath = '{}'\n", root.display()),
             &root.join("config.toml"),
         )
@@ -5917,6 +5930,8 @@ health_url = "http://192.0.2.1:1234/v1/models"
     /// Python's own cached `AccountSelector._open_counts()` makes per
     /// listing; two would desync this surface's own Herdr traffic (and any
     /// conformance scenario scripting a fixed reply) from Python's.
+    // Unix only: the fake Herdr is a shell script.
+    #[cfg(unix)]
     #[test]
     fn listing_a_capped_seat_calls_herdr_agent_list_exactly_once() {
         let marker = tempfile::NamedTempFile::new().unwrap();
@@ -5940,7 +5955,7 @@ health_url = "http://192.0.2.1:1234/v1/models"
         chmod_script(&script);
         let _guard = HerdrEnvGuard::set(&script);
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         // Two different-vendor seats (`two_seat_live_config`), never each
         // other's "same vendor" sibling — the one capped seat's own live
         // count is resolved exactly once per listing.
@@ -5965,6 +5980,7 @@ health_url = "http://192.0.2.1:1234/v1/models"
         );
     }
 
+    #[cfg(unix)]
     fn four_codex_pools_live_config(state_dir: &Path) -> LiveConfig {
         let content = r#"
 [accounts.codex-1]
@@ -5995,8 +6011,8 @@ config_dir = "<<PLACEHOLDER: path>>"
 pool = "codex:p4"
 short = "c4"
 "#;
-        let config =
-            load::load_config_str(content, Path::new("config.toml")).expect("valid fixture");
+        let config = crate::commands::load_config_str(content, Path::new("config.toml"))
+            .expect("valid fixture");
         LiveConfig {
             config,
             state_dir: state_dir.to_path_buf(),
@@ -6008,6 +6024,8 @@ short = "c4"
     /// `herdr agent list` calls. One shared fetch per `accounts` run must
     /// produce the exact same main and sibling rows in a single `agent list`
     /// call.
+    // Unix only: the fake Herdr is a shell script.
+    #[cfg(unix)]
     #[test]
     fn listing_four_capped_same_vendor_seats_calls_herdr_agent_list_once() {
         let marker = tempfile::NamedTempFile::new().unwrap();
@@ -6035,7 +6053,7 @@ short = "c4"
         chmod_script(&script);
         let _guard = HerdrEnvGuard::set(&script);
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let live = with_routed_agents(
             four_codex_pools_live_config(dir.path()),
             dir.path(),
@@ -6139,6 +6157,8 @@ short = "c4"
     /// Backlog `20261206-b-210f69`: when Herdr is unreachable, `accounts`
     /// still makes only one `agent list` attempt across all capped same-vendor
     /// seats and reports every main and sibling count as unknown — never 0.
+    // Unix only: the fake Herdr is a shell script.
+    #[cfg(unix)]
     #[test]
     fn listing_four_capped_same_vendor_seats_with_unreachable_herdr_shows_unknown_once() {
         let fake_root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -6169,7 +6189,7 @@ short = "c4"
         chmod_script(&script);
         let _guard = HerdrEnvGuard::set(&script);
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let live = four_codex_pools_live_config(dir.path());
         seatstate::set_cap(dir.path(), "codex-1", Some(1)).unwrap();
         seatstate::set_cap(dir.path(), "codex-2", Some(2)).unwrap();
@@ -6221,6 +6241,7 @@ short = "c4"
         );
     }
 
+    #[cfg(unix)]
     fn counting_fake_herdr(dir: &Path, first_body: &str, later_body: &str) -> PathBuf {
         let counter = dir.join("agent-list-count");
         let script = dir.join("fake-herdr.sh");
@@ -6247,9 +6268,11 @@ short = "c4"
 
     /// Card `20261209-b-648fa2`: one transient non-zero `agent list` is
     /// retried; the listing then shows the live count, not unknown.
+    // Unix only: the fake Herdr is a shell script.
+    #[cfg(unix)]
     #[test]
     fn listing_recovers_counts_after_one_failed_agent_list() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let script = counting_fake_herdr(
             dir.path(),
             "exit 1",
@@ -6282,9 +6305,11 @@ short = "c4"
 
     /// Card `20261209-b-648fa2`: both attempts failing names the last
     /// kind on the unknown line.
+    // Unix only: the fake Herdr is a shell script.
+    #[cfg(unix)]
     #[test]
     fn listing_names_nonzero_exit_when_both_agent_list_attempts_fail() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let script = counting_fake_herdr(dir.path(), "exit 1", "exit 1");
         let _guard = HerdrEnvGuard::set(&script);
         let live = two_codex_pools_live_config(dir.path());
@@ -6313,6 +6338,8 @@ short = "c4"
     /// their own seat's state on both their main row and the other seat's
     /// sibling row, whichever seat sorts first. Reading the main account's
     /// gauge for a sibling row would print the wrong state here.
+    // Unix only: the fake Herdr is a shell script.
+    #[cfg(unix)]
     #[test]
     fn capped_same_vendor_main_and_sibling_rows_show_their_own_gauge_state() {
         let script = tempfile::Builder::new()
@@ -6356,9 +6383,9 @@ short = "c2"
         let draining = "DRAINING — 1% left (floor 10%)";
         // Each name order: the draining seat sorts first, then second.
         for (draining_pool, healthy_pool) in [("codex:p1", "codex:p2"), ("codex:p2", "codex:p1")] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = mv_core::test_support::private_tempdir();
             let live = LiveConfig {
-                config: load::load_config_str(content, Path::new("config.toml"))
+                config: crate::commands::load_config_str(content, Path::new("config.toml"))
                     .expect("valid fixture"),
                 state_dir: dir.path().to_path_buf(),
             };
@@ -6415,7 +6442,7 @@ short = "c2"
 
     #[test]
     fn a_seat_with_lend_off_reads_lent_off_not_unavailable() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let live = two_codex_pools_live_config(dir.path());
         seatstate::set_lend(dir.path(), "codex-a", false).unwrap();
 
@@ -6428,7 +6455,7 @@ short = "c2"
 
     #[test]
     fn listing_after_a_weekly_trip_uses_python_comma_resets_form() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let live = two_codex_pools_live_config(dir.path());
         live.trip("codex:solo", Some("weekly"), None).unwrap();
         let lines = live.list().unwrap();
@@ -6446,7 +6473,7 @@ short = "c2"
 
     #[test]
     fn trip_prints_weekly_reset_time_and_manual_fence_warning() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let live = two_codex_pools_live_config(dir.path());
         let lines = live.trip("codex:solo", Some("weekly"), None).unwrap();
         assert_eq!(lines.len(), 2, "{lines:?}");
@@ -6462,7 +6489,7 @@ short = "c2"
 
     #[test]
     fn trip_budget_prints_no_automatic_reset() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let live = two_codex_pools_live_config(dir.path());
         let lines = live.trip("codex:solo", Some("budget"), None).unwrap();
         assert_eq!(
@@ -6475,7 +6502,7 @@ short = "c2"
 
     #[test]
     fn trip_until_with_weekly_announces_the_override() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let live = two_codex_pools_live_config(dir.path());
         let lines = live
             .trip("codex:solo", Some("weekly"), Some("2030-01-01T00:00:00Z"))
@@ -6494,7 +6521,7 @@ short = "c2"
     #[test]
     fn reset_reports_nothing_to_close_on_an_untripped_pool() {
         let _guard = HerdrEnvGuard::unreachable();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let live = two_codex_pools_live_config(dir.path());
         let lines = live.reset("codex:solo").unwrap();
         assert_eq!(
@@ -6506,7 +6533,7 @@ short = "c2"
     #[test]
     fn reset_reports_closing_an_open_breaker() {
         let _guard = HerdrEnvGuard::unreachable();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let live = two_codex_pools_live_config(dir.path());
         live.trip("codex:solo", Some("weekly"), None).unwrap();
         let lines = live.reset("codex:solo").unwrap();
@@ -6518,6 +6545,8 @@ short = "c2"
         );
     }
 
+    // Unix only: the fake Herdr is a shell script.
+    #[cfg(unix)]
     #[test]
     fn reset_calls_herdr_agent_list_fail_open() {
         let marker = tempfile::NamedTempFile::new().unwrap();
@@ -6543,7 +6572,7 @@ short = "c2"
         std::fs::set_permissions(&script, perms).unwrap();
         let _guard = HerdrEnvGuard::set(&script);
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let live = two_codex_pools_live_config(dir.path());
         live.reset("codex:solo").unwrap();
 
@@ -6554,12 +6583,14 @@ short = "c2"
         );
     }
 
+    #[cfg(unix)]
     fn chmod_script(path: &Path) {
         let mut perms = std::fs::metadata(path).unwrap().permissions();
         std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
         std::fs::set_permissions(path, perms).unwrap();
     }
 
+    #[cfg(unix)]
     fn fake_herdr_list_and_read(agent_status: &str, banner: &str) -> tempfile::TempPath {
         // `.into_temp_path()` closes the `tempfile()` handle immediately:
         // an open write fd on the script (Linux only; not a race) makes
@@ -6615,20 +6646,22 @@ path = {:?}
 "#,
             project.to_str().unwrap()
         );
-        let config =
-            load::load_config_str(&content, Path::new("config.toml")).expect("valid fixture");
+        let config = crate::commands::load_config_str(&content, Path::new("config.toml"))
+            .expect("valid fixture");
         LiveConfig {
             config,
             state_dir: state_dir.to_path_buf(),
         }
     }
 
+    // Unix only: the fake Herdr is a shell script.
+    #[cfg(unix)]
     #[test]
     fn reset_snapshots_a_parked_pane_and_prints_the_exemption_line() {
         let script = fake_herdr_list_and_read("idle", "Your workspace is out of credits");
         let _guard = HerdrEnvGuard::set(&script);
-        let state_dir = tempfile::tempdir().unwrap();
-        let project = tempfile::tempdir().unwrap();
+        let state_dir = mv_core::test_support::private_tempdir();
+        let project = mv_core::test_support::private_tempdir();
         let live = project_with_parked_task(state_dir.path(), project.path());
         live.trip("codex:solo", Some("budget"), None).unwrap();
 
@@ -6667,12 +6700,12 @@ path = {:?}
     #[test]
     fn reset_refuses_unreadable_history_and_preserves_breaker_and_memory() {
         let _guard = HerdrEnvGuard::unreachable();
-        let state = tempfile::tempdir().unwrap();
-        let project = tempfile::tempdir().unwrap();
-        let root = project.path().canonicalize().unwrap();
+        let state = mv_core::test_support::private_tempdir();
+        let project = mv_core::test_support::private_tempdir();
+        let root = crate::commands::canonical(project.path()).unwrap();
         let live = project_with_parked_task(state.path(), &root);
         live.trip("codex:solo", Some("budget"), None).unwrap();
-        let log = root.join(".multiverse/routing.log");
+        let log = root.join(".multiverse").join("routing.log");
         std::fs::remove_file(&log).unwrap();
         std::fs::create_dir(&log).unwrap();
         let error = live.reset("codex:solo").unwrap_err();
@@ -6692,12 +6725,14 @@ path = {:?}
             .exists());
     }
 
+    // Unix only: the fake Herdr is a shell script.
+    #[cfg(unix)]
     #[test]
     fn reset_does_not_snapshot_a_working_pane() {
         let script = fake_herdr_list_and_read("working", "still computing");
         let _guard = HerdrEnvGuard::set(&script);
-        let state_dir = tempfile::tempdir().unwrap();
-        let project = tempfile::tempdir().unwrap();
+        let state_dir = mv_core::test_support::private_tempdir();
+        let project = mv_core::test_support::private_tempdir();
         let live = project_with_parked_task(state_dir.path(), project.path());
 
         let lines = live.reset("codex:solo").unwrap();
@@ -6729,8 +6764,8 @@ path = {:?}
 "#,
             project.to_str().unwrap()
         );
-        let config =
-            load::load_config_str(&content, Path::new("config.toml")).expect("valid fixture");
+        let config = crate::commands::load_config_str(&content, Path::new("config.toml"))
+            .expect("valid fixture");
         LiveConfig {
             config,
             state_dir: state_dir.to_path_buf(),
@@ -6741,8 +6776,8 @@ path = {:?}
     /// listing's output exactly as it already reads (conformance pins it).
     #[test]
     fn list_prints_no_evidence_line_with_zero_evidence_files() {
-        let state_dir = tempfile::tempdir().unwrap();
-        let project = tempfile::tempdir().unwrap();
+        let state_dir = mv_core::test_support::private_tempdir();
+        let project = mv_core::test_support::private_tempdir();
         let live = live_config_with_project(state_dir.path(), project.path(), "codex:solo");
 
         let lines = live.list().unwrap();
@@ -6751,8 +6786,8 @@ path = {:?}
 
     #[test]
     fn list_surfaces_recent_sweep_escalation_evidence_for_the_matching_pool_only() {
-        let state_dir = tempfile::tempdir().unwrap();
-        let project = tempfile::tempdir().unwrap();
+        let state_dir = mv_core::test_support::private_tempdir();
+        let project = mv_core::test_support::private_tempdir();
         let live = live_config_with_project(state_dir.path(), project.path(), "codex:solo");
         let now = mv_core::time::now_utc();
         let latest = breaker::write_evidence(
@@ -6803,8 +6838,8 @@ path = {:?}
     /// EVIDENCE_WINDOW`) — an 8-day-old file must not surface at all.
     #[test]
     fn list_does_not_count_evidence_older_than_the_evidence_window() {
-        let state_dir = tempfile::tempdir().unwrap();
-        let project = tempfile::tempdir().unwrap();
+        let state_dir = mv_core::test_support::private_tempdir();
+        let project = mv_core::test_support::private_tempdir();
         let live = live_config_with_project(state_dir.path(), project.path(), "codex:solo");
         let now = mv_core::time::now_utc();
         breaker::write_evidence(
@@ -6825,7 +6860,7 @@ path = {:?}
 
     #[test]
     fn live_config_multi_seat_prefer_persists_ordered_fleet_list_renders_and_clears() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let live = two_seat_live_config(dir.path());
 
         // Short code "s2" resolves to "scout-2"; order is preserved.
