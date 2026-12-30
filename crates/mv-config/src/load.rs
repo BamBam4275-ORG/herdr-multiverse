@@ -6547,7 +6547,10 @@ config_dir = "<<PLACEHOLDER: x>>"
         let blocked: Vec<&str> = config.blocked_projects.keys().map(String::as_str).collect();
         assert_eq!(blocked, ["alpha"]);
         assert_eq!(config.blocked_projects["alpha"].key, "fixer");
-        let refusal = config.blocked_project_refusal("alpha").unwrap();
+        let refusal = config
+            .blocked_project_refusal("alpha")
+            .unwrap()
+            .replace(std::path::MAIN_SEPARATOR, "/");
         for needle in [
             "project \"alpha\" is blocked",
             "alpha/.multiverse/roster.toml",

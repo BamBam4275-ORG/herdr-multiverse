@@ -186,8 +186,8 @@ test && windows	crates/mv-config/src/migrate.rs	tests::windows_failures_before_a
 test && windows	crates/mv-config/src/migrate.rs	tests::windows_later_edit_survives_and_rolls_back_the_prefix
 test && windows	crates/mv-config/src/migrate.rs	tests::windows_rewrites_and_backups_are_private_and_user_owned
 test && windows	crates/mv-config/src/migrate.rs	tests::windows_uncertain_publication_and_failed_restore_keep_private_backups
+test && windows	crates/mv-config/src/roster.rs	tests::windows_a_roster_in_use_is_an_error_not_none
 test && windows	crates/mv-config/src/roster.rs	tests::windows_an_unreadable_regenerable_list_is_an_error
-test && windows	crates/mv-config/src/roster.rs	tests::windows_an_unreadable_roster_is_none
 unix	crates/mv-cli/tests/cli_workflows.rs	doctor_reports_plugin_config_dir_failure_separately_from_version
 unix	crates/mv-cli/tests/new_path_spelling.rs	new_symlink_to_registered_project_takes_already_registered_path
 unix && test	crates/mv-core/src/atomic/unix.rs	tests::create_owner_read_write_only_refuses_an_existing_path

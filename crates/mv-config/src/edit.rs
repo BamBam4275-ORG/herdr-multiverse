@@ -456,7 +456,7 @@ config_dir_var = "CODEX_HOME"
 config_dir = "<<PLACEHOLDER: y>>"
 
 [projects.alpha]
-path = "{repo}"
+path = '{repo}'
 seat = "seat-one"
 queue = "own"
 max_lanes = 3
@@ -483,6 +483,12 @@ borrow_critic = true
     /// load too — `projects rename` refuses the rename when it does not.
     fn rename_and_reload(raw: &str) -> (String, crate::load::Config) {
         let path = std::path::Path::new("config.toml");
+        // Without a drive a path is not absolute on Windows.
+        let raw = &if cfg!(windows) {
+            raw.replace("\"/tmp/", "\"C:/tmp/")
+        } else {
+            raw.to_string()
+        };
         crate::load::load_config_str(raw, path).unwrap();
         let mut doc: DocumentMut = raw.parse().unwrap();
         rename_project(&mut doc, "alpha", "beta", None).unwrap();
