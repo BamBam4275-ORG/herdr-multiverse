@@ -8,7 +8,7 @@ use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::process::{Child, Stdio};
 use std::rc::Rc;
 
-use super::windows::{Moment, AT_MOMENT};
+use super::windows::{drop_quarantined_caches, Moment, AT_MOMENT};
 use super::*;
 use crate::testing::{link, TempRepo};
 
