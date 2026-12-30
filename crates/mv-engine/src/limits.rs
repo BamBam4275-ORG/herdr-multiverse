@@ -640,8 +640,27 @@ pub fn sweep_tick_codex_probe(
     state_dir: &Path,
     now: OffsetDateTime,
 ) -> bool {
+    let binary = codex_binary();
+    #[cfg(windows)]
+    let binary = {
+        // A seat that is not probed needs no `codex`.
+        if account.vendor != "chatgpt"
+            || account.kind != "codex"
+            || !account.command.trim().is_empty()
+            || dispatch_min_quota_percent == 0
+        {
+            return false;
+        }
+        match crate::usage::vendor_program(&binary, std::env::var_os("PATH").as_deref()) {
+            Ok(program) => program,
+            Err(error) => {
+                eprintln!("warning: codex limits were not probed: {error}");
+                return false;
+            }
+        }
+    };
     sweep_tick_codex_probe_with(
-        Path::new(&codex_binary()),
+        Path::new(&binary),
         account,
         dispatch_min_quota_percent,
         state_dir,
