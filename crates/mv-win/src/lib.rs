@@ -29,6 +29,8 @@ mod rename;
 #[cfg(windows)]
 mod session;
 #[cfg(windows)]
+mod this_process;
+#[cfg(windows)]
 mod time;
 
 #[cfg(windows)]
@@ -55,6 +57,8 @@ pub use process::{spawn_apart, spawn_with_own_streams, JobChild, Pipes};
 pub use rename::{create_unpublished_file, NameHandle};
 #[cfg(windows)]
 pub use session::{current_logon_session, logon_session_exists};
+#[cfg(windows)]
+pub use this_process::{own_creation_time, stay_on_ctrl_c};
 #[cfg(windows)]
 pub use time::{LocalTime, TimeZone};
 

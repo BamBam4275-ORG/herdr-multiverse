@@ -24,6 +24,8 @@ mod agy_trust;
 mod delivery;
 mod failed_start;
 mod guards;
+#[cfg(windows)]
+mod lane_launch;
 pub(crate) mod lane_trust;
 mod orchestration;
 mod pane_layout;
@@ -43,6 +45,11 @@ pub use guards::{
     LaneGuardHooks, ProductionHost, ProductionHostRule, SshGuard, BUILD_HOST_REFUSED_EXIT,
     LANE_GUARD_DIR, LANE_GUARD_REFUSED_EXIT, LAUNCHCTL_PATH, LAUNCHCTL_READ_ONLY, SYSTEMCTL_PATH,
     SYSTEMCTL_READ_ONLY,
+};
+#[cfg(windows)]
+pub use lane_launch::{
+    cmd_lane_line, powershell_lane_line, LaneFileError, LaneLaunch, LaneProcess, LANE_FILE_ENV,
+    LANE_PROGRAM_ENV, LANE_RUN,
 };
 pub use lane_trust::{prune_lane_trust, LaneTrustCleanup};
 pub use orchestration::{
