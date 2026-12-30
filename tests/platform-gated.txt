@@ -210,11 +210,28 @@ unix && test && unix	crates/mv-core/src/atomic/unix.rs	tests::write_atomic_failu
 unix && test && unix	crates/mv-core/src/atomic/unix.rs	tests::write_atomic_onto_a_directory_fails_the_rename_and_leaves_it_and_no_temp
 unix && test && unix	crates/mv-core/src/atomic/unix.rs	tests::write_atomic_with_mode_sets_mode_before_persist
 unix && test && unix	crates/mv-core/src/atomic/unix.rs	tests::writes_the_file_at_mode_0600
+windows	crates/mv-core/tests/windows_atomic.rs	a_file_link_is_replaced_and_never_followed
+windows	crates/mv-core/tests/windows_atomic.rs	a_folder_a_junction_and_a_folder_link_are_refused
+windows	crates/mv-core/tests/windows_atomic.rs	a_link_among_the_folders_above_is_refused
+windows	crates/mv-core/tests/windows_atomic.rs	a_lock_on_another_file_in_the_folder_does_not_matter
+windows	crates/mv-core/tests/windows_atomic.rs	a_long_path_works
+windows	crates/mv-core/tests/windows_atomic.rs	a_mode_that_lets_others_in_is_refused_before_anything_happens
+windows	crates/mv-core/tests/windows_atomic.rs	a_new_file_is_refused_where_anything_exists
+windows	crates/mv-core/tests/windows_atomic.rs	a_read_only_target_is_replaced
+windows	crates/mv-core/tests/windows_atomic.rs	a_reader_that_does_not_share_deletion_blocks_for_a_bounded_time
+windows	crates/mv-core/tests/windows_atomic.rs	a_reader_that_lets_go_in_time_does_not_cause_an_error
+windows	crates/mv-core/tests/windows_atomic.rs	a_reader_that_shares_deletion_keeps_the_old_file
+windows	crates/mv-core/tests/windows_atomic.rs	a_writer_that_is_killed_leaves_a_whole_file
+windows	crates/mv-core/tests/windows_atomic.rs	atomic_process_helper
+windows	crates/mv-core/tests/windows_atomic.rs	every_private_mode_creates_and_replaces_a_private_file
+windows	crates/mv-core/tests/windows_atomic.rs	only_one_of_two_writers_publishes_a_new_file
+windows	crates/mv-core/tests/windows_atomic.rs	paths_without_a_plain_name_or_a_local_folder_are_refused
+windows	crates/mv-core/tests/windows_atomic.rs	two_writers_and_a_reader_never_see_a_mixed_or_missing_file
 windows	crates/mv-core/tests/windows_locks.rs	a_killed_holder_releases_to_a_new_process_within_the_deadline
 windows	crates/mv-core/tests/windows_locks.rs	lock_process_helper
 windows	crates/mv-core/tests/windows_locks.rs	shared_process_holder_allows_shared_but_excludes_exclusive
 windows	crates/mv-core/tests/windows_locks.rs	two_processes_increment_without_lost_updates
-windows	crates/mv-core/tests/windows_refusals.rs	every_unported_filesystem_entry_point_refuses_without_changes_or_callbacks
+windows	crates/mv-core/tests/windows_refusals.rs	every_unported_filesystem_entry_point_refuses_without_changes
 windows	crates/mv-core/tests/windows_refusals.rs	process_entry_points_refuse_before_spawning_or_invoking_callbacks
 windows	crates/mv-core/tests/windows_secure_open.rs	owned_reader_checks_the_stored_acl_and_allows_public_reading
 windows	crates/mv-core/tests/windows_secure_open.rs	preserves_missing_and_wrong_kind_errors
@@ -225,9 +242,14 @@ windows	crates/mv-core/tests/windows_secure_open.rs	refuses_file_directory_and_d
 windows	crates/mv-core/tests/windows_secure_open.rs	refuses_junctions_above_root_at_root_and_at_every_relative_depth
 windows	crates/mv-core/tests/windows_secure_open.rs	refuses_network_device_and_drive_relative_paths
 windows	crates/mv-core/tests/windows_secure_open.rs	replacement_while_open_keeps_the_old_reader
+windows && test	crates/mv-core/src/atomic/windows.rs	tests::a_failure_at_any_step_keeps_the_old_file_and_leaves_no_temp
+windows && test	crates/mv-core/src/atomic/windows.rs	tests::a_failure_at_any_step_of_a_new_file_publishes_nothing
+windows && test	crates/mv-core/src/atomic/windows.rs	tests::an_error_after_the_rename_keeps_the_new_file_and_says_so
 windows && test	crates/mv-core/src/atomic/windows.rs	tests::create_owner_read_write_only_is_private_in_a_folder_open_to_everyone
 windows && test	crates/mv-core/src/atomic/windows.rs	tests::create_owner_read_write_only_refuses_an_existing_file_and_a_missing_folder
+windows && test	crates/mv-core/src/atomic/windows.rs	tests::only_modes_without_group_and_other_bits_are_private
 windows && test	crates/mv-core/src/atomic/windows.rs	tests::owned_target_policy_requires_a_trusted_owner_and_writers
+windows && test	crates/mv-core/src/atomic/windows.rs	tests::the_temporary_file_is_private_at_every_step_in_a_loose_folder
 windows && test	crates/mv-core/src/proc/windows.rs	tests::a_big_input_and_two_big_outputs_do_not_block
 windows && test	crates/mv-core/src/proc/windows.rs	tests::a_grandchild_dies_when_the_deadline_passes
 windows && test	crates/mv-core/src/proc/windows.rs	tests::a_leftover_grandchild_that_holds_the_pipes_dies_at_the_deadline
@@ -280,3 +302,12 @@ windows && test	crates/mv-win/src/process.rs	tests::dropping_the_child_ends_a_gr
 windows && test	crates/mv-win/src/process.rs	tests::killing_the_job_ends_a_grandchild
 windows && test	crates/mv-win/src/process.rs	tests::the_exit_code_arrives
 windows && test	crates/mv-win/src/process.rs	tests::two_children_started_together_inherit_nothing_but_their_own_handles
+windows && test	crates/mv-win/src/rename.rs	tests::a_folder_swapped_for_a_junction_redirects_nothing
+windows && test	crates/mv-win/src/rename.rs	tests::a_name_that_is_not_plain_is_refused
+windows && test	crates/mv-win/src/rename.rs	tests::an_unknown_request_is_unsupported_and_names_the_file_system
+windows && test	crates/mv-win/src/rename.rs	tests::creating_refuses_an_existing_name_and_leaves_it
+windows && test	crates/mv-win/src/rename.rs	tests::discarding_removes_the_file_with_and_without_posix_deletion
+windows && test	crates/mv-win/src/rename.rs	tests::replacing_keeps_an_old_reader_and_gives_new_ones_the_new_file
+windows && test	crates/mv-win/src/rename.rs	tests::the_file_is_private_before_and_after_the_rename_in_a_loose_folder
+windows && test	crates/mv-win/src/rename.rs	tests::what_the_rename_itself_does_with_a_folder
+windows && test	crates/mv-win/src/rename.rs	tests::without_replace_an_existing_file_stays

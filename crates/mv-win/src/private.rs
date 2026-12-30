@@ -146,7 +146,7 @@ pub fn access_facts(handle: BorrowedHandle<'_>) -> io::Result<AccessFacts> {
 
 /// Refuse to hand out an object that is not what was asked for. A server can
 /// accept an access list and store another one.
-fn confirm(handle: BorrowedHandle<'_>) -> io::Result<()> {
+pub(crate) fn confirm(handle: BorrowedHandle<'_>) -> io::Result<()> {
     let facts = access_facts(handle)?;
     if facts.private && facts.owner == Owner::CurrentUser {
         return Ok(());
@@ -172,7 +172,7 @@ fn check_volume(path: &Path) -> io::Result<()> {
     require_access_lists(&volume_facts(parent.as_handle())?)
 }
 
-fn require_access_lists(volume: &VolumeFacts) -> io::Result<()> {
+pub(crate) fn require_access_lists(volume: &VolumeFacts) -> io::Result<()> {
     if volume.enforces_access_lists {
         return Ok(());
     }
@@ -215,14 +215,14 @@ fn wide(path: &Path) -> io::Result<Vec<u16>> {
 }
 
 /// A security descriptor in memory that Windows allocated.
-struct Descriptor(PSECURITY_DESCRIPTOR);
+pub(crate) struct Descriptor(PSECURITY_DESCRIPTOR);
 
 impl Descriptor {
     /// A protected list with full access for `user`, SYSTEM and
     /// Administrators, owned by `user`. The owner is named because Windows
     /// would otherwise take the process's default one, which can differ
     /// between an elevated and a normal run.
-    fn private(user: &[u8], inheritance: &str) -> io::Result<Self> {
+    pub(crate) fn private(user: &[u8], inheritance: &str) -> io::Result<Self> {
         let user = sid_text(user);
         Self::from_sddl(&format!(
             "O:{user}D:P(A;{inheritance};FA;;;{user})(A;{inheritance};FA;;;SY)\
@@ -247,6 +247,11 @@ impl Descriptor {
             return Err(io::Error::last_os_error());
         }
         Ok(Self(raw))
+    }
+
+    /// Valid for as long as `self` is.
+    pub(crate) fn as_ptr(&self) -> PSECURITY_DESCRIPTOR {
+        self.0
     }
 
     /// For one create call. The value points into `self`, and the new handle
@@ -311,7 +316,7 @@ fn create_file(name: &[u16], descriptor: &Descriptor) -> io::Result<File> {
 
 /// The SID of the user this process runs as. It is the same for an elevated
 /// and a normal process of one user.
-fn current_user() -> io::Result<Vec<u8>> {
+pub(crate) fn current_user() -> io::Result<Vec<u8>> {
     let mut token: HANDLE = null_mut();
     // SAFETY: GetCurrentProcess returns a constant that is always valid and
     // needs no closing, and `token` is a live, writable handle.
