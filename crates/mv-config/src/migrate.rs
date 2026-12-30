@@ -355,14 +355,42 @@ pub fn render_migrated(
 // Keep the existing entry point for onboard and project rename.
 pub use crate::edit::restore_line_endings;
 
-/// The resolved target, Unix identity, and permissions captured with the
+/// The resolved target, file identity, and Unix permissions captured with the
 /// bytes at planning time. A replacement inode is refused even if its bytes
 /// match. Advisory sidecar locks only coordinate cooperating writers.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
+#[cfg_attr(unix, derive(PartialEq, Eq))]
 pub struct Source {
     target: PathBuf,
-    identity: (u64, u64),
+    identity: mv_core::secure_open::FileIdentity,
+    #[cfg(unix)]
     mode: u32,
+    // Keep the id reserved until the plan and all of its clones are dropped.
+    #[cfg(windows)]
+    _file: std::sync::Arc<fs::File>,
+}
+
+#[cfg(windows)]
+impl PartialEq for Source {
+    fn eq(&self, other: &Self) -> bool {
+        self.target == other.target && self.identity == other.identity
+    }
+}
+#[cfg(windows)]
+impl Eq for Source {}
+
+impl Source {
+    fn write_mode(&self) -> u32 {
+        #[cfg(unix)]
+        {
+            self.mode
+        }
+        // This is the writer's private-file request, not a mode read from NTFS.
+        #[cfg(windows)]
+        {
+            0o600
+        }
+    }
 }
 
 /// Read an operator-selected config or roster and capture its identity.
@@ -370,11 +398,15 @@ pub struct Source {
 /// files owned by the current user. No writes or locks are performed here.
 pub fn read_source(path: &Path) -> Result<(String, Source), ConfigError> {
     use std::io::Read;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     let read = || -> std::io::Result<_> {
         let target = fs::canonicalize(path)?;
         let mut file = mv_core::atomic::open_owned_regular(&target)?;
+        #[cfg(windows)]
+        mv_core::secure_open::require_current_user(&file)?;
+        #[cfg(unix)]
         let metadata = file.metadata()?;
         let mut bytes = String::new();
         file.read_to_string(&mut bytes)?;
@@ -382,8 +414,11 @@ pub fn read_source(path: &Path) -> Result<(String, Source), ConfigError> {
             bytes,
             Source {
                 target,
-                identity: (metadata.dev(), metadata.ino()),
+                identity: mv_core::secure_open::file_identity(&file)?,
+                #[cfg(unix)]
                 mode: metadata.permissions().mode() & 0o7777,
+                #[cfg(windows)]
+                _file: std::sync::Arc::new(file),
             },
         ))
     };
@@ -467,6 +502,15 @@ fn write_rewrites_validated_with(
     // that already hold a target's sidecar.
     let mut targets: Vec<_> = rewrites.iter().map(|r| r.source.target.clone()).collect();
     targets.sort();
+    #[cfg(windows)]
+    for (index, rewrite) in rewrites.iter().enumerate() {
+        if rewrites[..index]
+            .iter()
+            .any(|prior| prior.source.identity == rewrite.source.identity)
+        {
+            return Err(ConfigError::new("duplicate canonical migration target"));
+        }
+    }
     if targets.windows(2).any(|pair| pair[0] == pair[1]) {
         return Err(ConfigError::new("duplicate canonical migration target"));
     }
@@ -509,7 +553,7 @@ fn write_rewrites_validated_with(
         if let Err(e) = write(
             &rewrite.source.target,
             rewrite.migrated.as_bytes(),
-            rewrite.source.mode,
+            rewrite.source.write_mode(),
         ) {
             let mut applied = i;
             let mut uncertainty = Vec::new();
@@ -589,7 +633,7 @@ fn roll_back(
             write(
                 &rewrite.source.target,
                 rewrite.original.as_bytes(),
-                rewrite.source.mode,
+                rewrite.source.write_mode(),
             )
         }) {
             Ok(()) => {
@@ -665,7 +709,7 @@ pub fn discover_project_roster_paths(config_content: &str) -> Vec<PathBuf> {
         let Some(path) = table.get("path").and_then(toml::Value::as_str) else {
             continue;
         };
-        if crate::placeholder::is_placeholder(path) || !path.starts_with('/') {
+        if crate::placeholder::is_placeholder(path) || !Path::new(path).is_absolute() {
             continue;
         }
         let roster_path = Path::new(path).join(".multiverse").join("roster.toml");
@@ -714,6 +758,20 @@ pub fn migrate_file_and_project_rosters(
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    fn fixture_write(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
+        let path = path.as_ref();
+        #[cfg(windows)]
+        if !path.try_exists()? {
+            return mv_core::atomic::create_owner_read_write_only(path, contents.as_ref());
+        }
+        fs::write(path, contents)
+    }
+
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_file as symlink;
 
     #[test]
     fn inline_tables_and_dotted_keys_change_only_retired_role_bytes() {
@@ -827,9 +885,15 @@ mod tests {
             "[accounts]\na = { kind = 'codex', config_dir_var = 'CODEX_HOME', config_dir = '/home/op/.config/codex', roles_allowed = ['fixer'] }\n",
         ];
         for input in fixtures {
+            // Without a drive a path is not absolute on Windows.
+            let input = if cfg!(windows) {
+                input.replace("'/home/", "'C:/home/")
+            } else {
+                input.to_string()
+            };
             let dir = tempdir().unwrap();
             let path = dir.path().join("config.toml");
-            fs::write(&path, input).unwrap();
+            fixture_write(&path, &input).unwrap();
             let error = crate::load::load_config(&path).unwrap_err();
             assert!(error.message().contains("retired role key"), "{error}");
             let report = migrate_file(&path).unwrap();
@@ -994,7 +1058,7 @@ effort = "medium"
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let original = "# header comment\n[roles.fixer]\nwrite_scope = \"declared\"\n";
-        fs::write(&path, original).unwrap();
+        fixture_write(&path, original).unwrap();
 
         let report = migrate_file(&path).unwrap();
         assert_eq!(report.renames.len(), 1);
@@ -1011,10 +1075,10 @@ effort = "medium"
     fn migrate_file_refuses_to_overwrite_an_existing_backup() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        fs::write(&path, "[roles.fixer]\nwrite_scope = \"declared\"\n").unwrap();
+        fixture_write(&path, "[roles.fixer]\nwrite_scope = \"declared\"\n").unwrap();
 
         let backup = dir.path().join("config.toml.pre-rename");
-        fs::write(&backup, "the pre-cutover original, from an earlier run").unwrap();
+        fixture_write(&backup, "the pre-cutover original, from an earlier run").unwrap();
 
         let err = migrate_file(&path).unwrap_err();
         assert!(
@@ -1037,7 +1101,7 @@ effort = "medium"
     fn migrate_file_does_not_write_a_backup_when_nothing_changed() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        fs::write(&path, "[roles.builder]\nwrite_scope = \"declared\"\n").unwrap();
+        fixture_write(&path, "[roles.builder]\nwrite_scope = \"declared\"\n").unwrap();
 
         let report = migrate_file(&path).unwrap();
         assert!(report.is_empty());
@@ -1175,7 +1239,7 @@ reviewer = ["claude-work"]
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let original = "[roles.fixer]\nwrite_scope = \"declared\"\n";
-        fs::write(&path, original).unwrap();
+        fixture_write(&path, original).unwrap();
 
         migrate_file(&path).unwrap();
 
@@ -1203,7 +1267,7 @@ reviewer = ["claude-work"]
         let without_roster = dir.path().join("without-roster");
         fs::create_dir_all(with_roster.join(".multiverse")).unwrap();
         fs::create_dir_all(&without_roster).unwrap();
-        fs::write(
+        fixture_write(
             with_roster.join(".multiverse").join("roster.toml"),
             "[chains]\n",
         )
@@ -1212,10 +1276,10 @@ reviewer = ["claude-work"]
         let config = format!(
             r#"
 [projects.has-one]
-path = "{with_roster}"
+path = '{with_roster}'
 
 [projects.has-none]
-path = "{without_roster}"
+path = '{without_roster}'
 
 [projects.placeholder]
 path = "<<PLACEHOLDER: absolute path to the project root>>"
@@ -1233,17 +1297,17 @@ path = "<<PLACEHOLDER: absolute path to the project root>>"
         let dir = tempdir().unwrap();
         let project_root = dir.path().join("example-project");
         fs::create_dir_all(project_root.join(".multiverse")).unwrap();
-        fs::write(
+        fixture_write(
             project_root.join(".multiverse").join("roster.toml"),
             "[chains]\nfixer = [\"claude-work\"]\n",
         )
         .unwrap();
 
         let config_path = dir.path().join("config.toml");
-        fs::write(
+        fixture_write(
             &config_path,
             format!(
-                "[roles.fixer]\nwrite_scope = \"declared\"\n\n[projects.example]\npath = \"{path}\"\n",
+                "[roles.fixer]\nwrite_scope = \"declared\"\n\n[projects.example]\npath = '{path}'\n",
                 path = project_root.display()
             ),
         )
@@ -1347,7 +1411,7 @@ seer = ["claude work"]   # trailing comment on an entry
     fn migrate_file_changes_only_the_retired_role_bytes_of_a_combined_fixture() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        fs::write(&path, COMBINED_FIXTURE).unwrap();
+        fixture_write(&path, COMBINED_FIXTURE).unwrap();
 
         let report = migrate_file(&path).unwrap();
 
@@ -1378,7 +1442,7 @@ seer = ["claude work"]   # trailing comment on an entry
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let crlf = COMBINED_FIXTURE.replace('\n', "\r\n");
-        fs::write(&path, &crlf).unwrap();
+        fixture_write(&path, &crlf).unwrap();
 
         migrate_file(&path).unwrap();
 
@@ -1395,7 +1459,7 @@ seer = ["claude work"]   # trailing comment on an entry
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let mixed = "# header\r\n[roles.fixer]\nwrite_scope = \"declared\"\r\n";
-        fs::write(&path, mixed).unwrap();
+        fixture_write(&path, mixed).unwrap();
 
         let err = migrate_file(&path).unwrap_err();
 
@@ -1432,7 +1496,7 @@ seer = ["claude work"]   # trailing comment on an entry
         let path = dir.path().join("config.toml");
         let mut bytes = b"[roles.fixer]\nwrite_scope = \"declared\"\n# caf".to_vec();
         bytes.extend([0xE9, b'\n']);
-        fs::write(&path, &bytes).unwrap();
+        fixture_write(&path, &bytes).unwrap();
 
         let err = migrate_file(&path).unwrap_err();
 
@@ -1446,7 +1510,7 @@ seer = ["claude work"]   # trailing comment on an entry
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let bytes = "[roles.fixer]\nwrite_scope = \"declared\n";
-        fs::write(&path, bytes).unwrap();
+        fixture_write(&path, bytes).unwrap();
 
         let err = migrate_file(&path).unwrap_err();
 
@@ -1460,16 +1524,15 @@ seer = ["claude work"]   # trailing comment on an entry
     /// named. Revert check: write to `path` instead of its resolved
     /// target and the link is replaced by a regular file.
     #[test]
-    #[cfg(unix)]
     fn migrate_file_keeps_a_symlinked_config_a_symlink() {
         let dir = tempdir().unwrap();
         let real_dir = dir.path().join("dotfiles");
         fs::create_dir(&real_dir).unwrap();
         let target = real_dir.join("config.toml");
         let original = "[roles.fixer]\nwrite_scope = \"declared\"\n";
-        fs::write(&target, original).unwrap();
+        fixture_write(&target, original).unwrap();
         let link = dir.path().join("config.toml");
-        std::os::unix::fs::symlink(&target, &link).unwrap();
+        symlink(&target, &link).unwrap();
 
         migrate_file(&link).unwrap();
 
@@ -1494,15 +1557,15 @@ seer = ["claude work"]   # trailing comment on an entry
             let root = dir.join(name);
             fs::create_dir_all(root.join(".multiverse")).unwrap();
             let roster = root.join(".multiverse").join("roster.toml");
-            fs::write(&roster, "[chains]\nfixer = [\"claude-work\"]\n").unwrap();
+            fixture_write(&roster, "[chains]\nfixer = [\"claude-work\"]\n").unwrap();
             rosters.push(roster);
         }
         let config = dir.join("config.toml");
-        fs::write(
+        fixture_write(
             &config,
             format!(
                 "[roles.fixer]\nwrite_scope = \"declared\"\n\n\
-                 [projects.alpha]\npath = \"{}\"\n\n[projects.beta]\npath = \"{}\"\n",
+                 [projects.alpha]\npath = '{}'\n\n[projects.beta]\npath = '{}'\n",
                 dir.join("alpha").display(),
                 dir.join("beta").display(),
             ),
@@ -1513,24 +1576,16 @@ seer = ["claude work"]   # trailing comment on an entry
         (config, alpha, beta)
     }
 
-    /// Each file's bytes and, on Unix, its inode: an atomic replace
+    /// Each file's bytes and identity: an atomic replace
     /// changes the inode even when a rollback restores the bytes, so an
     /// equal snapshot proves the file was never written at all.
-    fn snapshot(paths: &[&Path]) -> Vec<(Vec<u8>, u64)> {
+    fn snapshot(paths: &[&Path]) -> Vec<(Vec<u8>, Source)> {
+        // Source retains the Windows handle, so ids cannot be reused while
+        // the before/after snapshots are compared.
         paths
             .iter()
-            .map(|p| (fs::read(p).unwrap(), inode(p)))
+            .map(|p| (fs::read(p).unwrap(), read_source(p).unwrap().1))
             .collect()
-    }
-
-    #[cfg(unix)]
-    fn inode(path: &Path) -> u64 {
-        std::os::unix::fs::MetadataExt::ino(&fs::metadata(path).unwrap())
-    }
-
-    #[cfg(not(unix))]
-    fn inode(_path: &Path) -> u64 {
-        0
     }
 
     /// Card `20261221-b-888ed4`: the second roster's `.pre-rename` is
@@ -1543,7 +1598,7 @@ seer = ["claude work"]   # trailing comment on an entry
         let dir = tempdir().unwrap();
         let (config, alpha, beta) = config_with_two_stale_rosters(dir.path());
         let taken = beta.with_file_name("roster.toml.pre-rename");
-        fs::write(&taken, "an earlier generation").unwrap();
+        fixture_write(&taken, "an earlier generation").unwrap();
         let before = snapshot(&[&config, &alpha, &beta]);
 
         let err = migrate_file_and_project_rosters(&config).unwrap_err();
@@ -1560,7 +1615,7 @@ seer = ["claude work"]   # trailing comment on an entry
     fn a_later_malformed_roster_writes_nothing() {
         let dir = tempdir().unwrap();
         let (config, alpha, beta) = config_with_two_stale_rosters(dir.path());
-        fs::write(&beta, "[chains\nfixer = [\"claude-work\"]\n").unwrap();
+        fixture_write(&beta, "[chains\nfixer = [\"claude-work\"]\n").unwrap();
         let before = snapshot(&[&config, &alpha, &beta]);
 
         let err = migrate_file_and_project_rosters(&config).unwrap_err();
@@ -1615,8 +1670,8 @@ seer = ["claude work"]   # trailing comment on an entry
         let dir = tempdir().unwrap();
         let a = dir.path().join("a.toml");
         let b = dir.path().join("b.toml");
-        fs::write(&a, "a").unwrap();
-        fs::write(&b, "b").unwrap();
+        fixture_write(&a, "a").unwrap();
+        fixture_write(&b, "b").unwrap();
         let shared = dir.path().join("shared.bak");
         let rewrite = |path: &Path, original: &str| Rewrite {
             path: path.to_path_buf(),
@@ -1640,9 +1695,9 @@ seer = ["claude work"]   # trailing comment on an entry
         let dir = tempdir().unwrap();
         let root = dir.path().join("shared");
         fs::create_dir_all(root.join(".multiverse")).unwrap();
-        fs::write(root.join(".multiverse/roster.toml"), "[chains]\n").unwrap();
+        fixture_write(root.join(".multiverse/roster.toml"), "[chains]\n").unwrap();
         let config = format!(
-            "[projects.one]\npath = \"{0}\"\n\n[projects.two]\npath = \"{0}\"\n",
+            "[projects.one]\npath = '{0}'\n\n[projects.two]\npath = '{0}'\n",
             root.display()
         );
 
@@ -1652,7 +1707,7 @@ seer = ["claude work"]   # trailing comment on an entry
     }
     fn rewrite_fixture(dir: &Path, name: &str) -> Rewrite {
         let path = dir.join(name);
-        fs::write(&path, "[chains]\nfixer = []\n").unwrap();
+        fixture_write(&path, "[chains]\nfixer = []\n").unwrap();
         let (original, source) = read_source(&path).unwrap();
         Rewrite {
             backup_path: backup_path_for(&path),
@@ -1664,12 +1719,14 @@ seer = ["claude work"]   # trailing comment on an entry
         }
     }
 
+    #[cfg(unix)]
     fn set_mode(rewrite: &mut Rewrite) {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&rewrite.path, fs::Permissions::from_mode(0o640)).unwrap();
         rewrite.source = read_source(&rewrite.path).unwrap().1;
     }
 
+    #[cfg(unix)]
     fn assert_mode(path: &Path, mode: u32) {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(
@@ -1678,6 +1735,8 @@ seer = ["claude work"]   # trailing comment on an entry
         );
     }
 
+    // Unix mode preservation; Windows private rewrite/rollback tests below.
+    #[cfg(unix)]
     #[test]
     fn success_keeps_original_modes_and_private_backups() {
         let dir = tempdir().unwrap();
@@ -1703,6 +1762,8 @@ seer = ["claude work"]   # trailing comment on an entry
     // Atomic's own FsyncDir test pins the underlying ordering. This writer
     // seam returns the same error after a whole publish, once on the first
     // file and once on a later file, without global environment hooks.
+    // Unix mode preservation; Windows private rewrite/rollback tests below.
+    #[cfg(unix)]
     #[test]
     fn directory_fsync_errors_on_first_and_later_writes_restore_current_file() {
         for fail_on in [0, 1] {
@@ -1749,6 +1810,8 @@ seer = ["claude work"]   # trailing comment on an entry
         }
     }
 
+    // Unix mode preservation; Windows private rewrite/rollback tests below.
+    #[cfg(unix)]
     #[test]
     fn failed_rollback_keeps_backup_and_reports_recovery_path() {
         let dir = tempdir().unwrap();
@@ -1782,6 +1845,8 @@ seer = ["claude work"]   # trailing comment on an entry
         assert_mode(&rewrite.backup_path, 0o600);
     }
 
+    // Unix mode preservation; Windows private rewrite/rollback tests below.
+    #[cfg(unix)]
     #[test]
     fn uncertain_publication_keeps_external_bytes_and_backup_even_on_first_write() {
         let dir = tempdir().unwrap();
@@ -1791,7 +1856,7 @@ seer = ["claude work"]   # trailing comment on an entry
             std::slice::from_ref(&rewrite),
             |_| {},
             |path, _, _| {
-                fs::write(path, "external edit")?;
+                fixture_write(path, "external edit")?;
                 Err(std::io::Error::other("injected write failure"))
             },
         )
@@ -1811,6 +1876,8 @@ seer = ["claude work"]   # trailing comment on an entry
         assert_mode(&rewrite.backup_path, 0o600);
     }
 
+    // Unix mode preservation; Windows private rewrite/rollback tests below.
+    #[cfg(unix)]
     #[test]
     fn later_roster_edit_between_planning_and_commit_survives_and_rolls_back_prefix() {
         let dir = tempdir().unwrap();
@@ -1825,7 +1892,7 @@ seer = ["claude work"]   # trailing comment on an entry
             &rewrites,
             |i| {
                 if i == 1 {
-                    fs::write(&rewrites[1].path, "# external edit\n[chains]\nfixer = []\n")
+                    fixture_write(&rewrites[1].path, "# external edit\n[chains]\nfixer = []\n")
                         .unwrap();
                 }
             },
@@ -1871,7 +1938,6 @@ seer = ["claude work"]   # trailing comment on an entry
 
     #[test]
     fn outside_config_and_roster_symlinks_are_allowed_but_duplicate_targets_refuse() {
-        use std::os::unix::fs::symlink;
         let dir = tempdir().unwrap();
         let dotfiles = dir.path().join("dotfiles");
         fs::create_dir(&dotfiles).unwrap();
@@ -1914,11 +1980,188 @@ seer = ["claude work"]   # trailing comment on an entry
     fn link_to_a_directory_is_refused_without_backup() {
         let dir = tempdir().unwrap();
         let link = dir.path().join("config.toml");
-        std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+        #[cfg(unix)]
+        symlink(dir.path(), &link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(dir.path(), &link).unwrap();
         let error = migrate_file(&link).unwrap_err();
         assert!(error.to_string().contains("regular file"), "{error}");
         assert!(!backup_path_for(&link).exists());
     }
+
+    #[cfg(windows)]
+    fn assert_private(path: &Path) {
+        let mut file = mv_core::secure_open::open_private_regular(path).unwrap();
+        // Reopen for write too: the Unix mode requested of the Windows writer
+        // must not turn a formerly read-only source into an unreadable backup.
+        let write = fs::OpenOptions::new().write(true).open(path).unwrap();
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).unwrap();
+        drop(write);
+    }
+
+    /// Fails if a public source's ACL is retained, the backup is public, the
+    /// source invents Unix permissions, or source identity changes when read.
+    /// Stored-list validation works on administrator CI as well as normal users.
+    #[cfg(windows)]
+    #[test]
+    fn windows_rewrites_and_backups_are_private_and_user_owned() {
+        let dir = tempdir().unwrap();
+        let mut rewrites = [
+            rewrite_fixture(dir.path(), "config.toml"),
+            rewrite_fixture(dir.path(), "roster.toml"),
+        ];
+        for rewrite in &mut rewrites {
+            crate::load::set_fixture_acl(
+                &rewrite.path,
+                "O:@USER@D:P(A;;FR;;;@USER@)(A;;FA;;;BA)(A;;FA;;;SY)(A;;FR;;;WD)",
+            );
+            assert!(mv_core::secure_open::open_private_regular(&rewrite.path).is_err());
+            rewrite.source = read_source(&rewrite.path).unwrap().1;
+            assert_eq!(read_source(&rewrite.path).unwrap().1, rewrite.source);
+        }
+        write_rewrites(&rewrites).unwrap();
+        for rewrite in &rewrites {
+            assert_eq!(fs::read_to_string(&rewrite.path).unwrap(), rewrite.migrated);
+            assert_eq!(
+                fs::read_to_string(&rewrite.backup_path).unwrap(),
+                rewrite.original
+            );
+            assert_private(&rewrite.path);
+            assert_private(&rewrite.backup_path);
+            assert_ne!(read_source(&rewrite.path).unwrap().1, rewrite.source);
+        }
+    }
+
+    /// Fails if either failure position leaves a migrated prefix, loses its
+    /// original bytes, leaks a backup, or restores a loose list. The after-write
+    /// case represents the Windows post-publication error, not directory fsync.
+    #[cfg(windows)]
+    #[test]
+    fn windows_failures_before_and_after_publication_restore_private_files() {
+        for fail_on in [0, 1] {
+            for after in [false, true] {
+                let dir = tempdir().unwrap();
+                let rewrites = [
+                    rewrite_fixture(dir.path(), "config.toml"),
+                    rewrite_fixture(dir.path(), "roster.toml"),
+                ];
+                let mut calls = 0;
+                let error = write_rewrites_with(
+                    &rewrites,
+                    |_| {},
+                    |path, bytes, mode| {
+                        let call = calls;
+                        calls += 1;
+                        if call == fail_on && !after {
+                            return Err(std::io::Error::other("injected before publication"));
+                        }
+                        mv_core::atomic::write_atomic_with_mode(path, bytes, mode)?;
+                        if call == fail_on {
+                            return Err(std::io::Error::other("injected after publication"));
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap_err();
+                assert!(error.to_string().contains("injected"), "{error}");
+                for rewrite in &rewrites {
+                    assert_eq!(fs::read_to_string(&rewrite.path).unwrap(), rewrite.original);
+                    assert!(!rewrite.backup_path.exists());
+                    assert_private(&rewrite.path);
+                }
+            }
+        }
+    }
+
+    /// Fails if failed restoration or an ambiguous external write loses the
+    /// original backup, overwrites outside bytes, or omits recovery information.
+    #[cfg(windows)]
+    #[test]
+    fn windows_uncertain_publication_and_failed_restore_keep_private_backups() {
+        for external in [false, true] {
+            let dir = tempdir().unwrap();
+            let rewrite = rewrite_fixture(dir.path(), "config.toml");
+            let error = write_rewrites_with(
+                std::slice::from_ref(&rewrite),
+                |_| {},
+                |path, bytes, mode| {
+                    if external {
+                        fs::write(path, "external edit")?;
+                    } else {
+                        if bytes == rewrite.original.as_bytes() {
+                            return Err(std::io::Error::other("injected rollback failure"));
+                        }
+                        mv_core::atomic::write_atomic_with_mode(path, bytes, mode)?;
+                    }
+                    Err(std::io::Error::other("injected write failure"))
+                },
+            )
+            .unwrap_err();
+            let message = error.to_string();
+            assert!(
+                message.contains(if external {
+                    "uncertain publication state"
+                } else {
+                    "rollback incomplete"
+                }),
+                "{message}"
+            );
+            assert!(message.contains(&rewrite.backup_path.display().to_string()));
+            assert_eq!(
+                fs::read_to_string(&rewrite.path).unwrap(),
+                if external {
+                    "external edit"
+                } else {
+                    &rewrite.migrated
+                }
+            );
+            assert_eq!(
+                fs::read_to_string(&rewrite.backup_path).unwrap(),
+                rewrite.original
+            );
+            assert_private(&rewrite.backup_path);
+        }
+    }
+
+    /// Fails if a later edit is overwritten or earlier files are not restored
+    /// privately when the live-byte check catches that edit under the locks.
+    #[cfg(windows)]
+    #[test]
+    fn windows_later_edit_survives_and_rolls_back_the_prefix() {
+        let dir = tempdir().unwrap();
+        let rewrites = [
+            rewrite_fixture(dir.path(), "config.toml"),
+            rewrite_fixture(dir.path(), "roster.toml"),
+        ];
+        let error = write_rewrites_with(
+            &rewrites,
+            |index| {
+                if index == 1 {
+                    fs::write(&rewrites[1].path, "external edit").unwrap();
+                }
+            },
+            mv_core::atomic::write_atomic_with_mode,
+        )
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("changed since migration planning"));
+        assert_eq!(
+            fs::read_to_string(&rewrites[0].path).unwrap(),
+            rewrites[0].original
+        );
+        assert_eq!(
+            fs::read_to_string(&rewrites[1].path).unwrap(),
+            "external edit"
+        );
+        for rewrite in &rewrites {
+            assert!(!rewrite.backup_path.exists());
+            assert_private(&rewrite.path);
+        }
+    }
+
     #[test]
     fn library_migration_waits_for_a_roster_sidecar_and_refuses_a_stale_plan() {
         use std::sync::mpsc;
@@ -1936,7 +2179,7 @@ seer = ["claude work"]   # trailing comment on an entry
         });
         entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         let early = result_rx.recv_timeout(Duration::from_millis(150));
-        fs::write(&rewrite.path, "# cooperating edit\n[chains]\nfixer = []\n").unwrap();
+        fixture_write(&rewrite.path, "# cooperating edit\n[chains]\nfixer = []\n").unwrap();
         drop(guard);
         let result = early.as_ref().ok().cloned().unwrap_or_else(|| {
             result_rx

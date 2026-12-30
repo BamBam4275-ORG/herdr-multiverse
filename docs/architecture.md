@@ -737,7 +737,7 @@ Remaining gaps: the operator must run `heavy suite-service install --yes` outsid
 
 The workspace forbids `unsafe`, and `forbid` cannot be overridden inside a crate, so `mv-win` has its own `[lints]` table. It allows `unsafe_code`, keeps every other workspace lint, and denies `unsafe_op_in_unsafe_fn` and `clippy::undocumented_unsafe_blocks`. Every public function is safe, and every `unsafe` block has a `SAFETY` comment naming what guarantees it. `scripts/ci/test_platform_gated_tests.py` checks that no other crate opts out and that the tables stay in step. The Linux clippy job sees an empty crate, so the Windows compile job runs clippy on `mv-win` for its Windows target.
 
-`mv-core` selects Unix and Windows implementations behind its `atomic`, `secure_open`, `proc`, and `test_support` modules; lock queueing, reentry, and hold timing stay shared while filesystem and lock operations are selected by platform. The Windows implementations are a staged port. `atomic::write_atomic`, `atomic::write_atomic_with_mode`, `atomic::write_atomic_new`, `atomic::write_atomic_files_nofollow`, `atomic::remove_dir_tree_nofollow`, `atomic::create_owner_read_write_only`, `atomic::open_owned_regular`, `secure_open::open_regular`, `proc::run_bounded` and the lock operations described below work; the other staged operations remain placeholders. Unported operations return an explicit “not supported on Windows yet” error before opening files, creating directories, publishing data, deleting entries, invoking callbacks, or starting or signalling processes. Operations that are infallible on Unix (`current_uid`, unreaped-group signals, and private temporary fixtures) are fallible on Windows, and `GroupChild::spawn_with` there requires an error type convertible from `io::Error`; pure command builders and value helpers remain available. Unix callers retain their interfaces and security behaviour. These checks do not establish Windows application support.
+`mv-core` selects Unix and Windows implementations behind its `atomic`, `secure_open`, `proc`, and `test_support` modules; lock queueing, reentry, and hold timing stay shared while filesystem and lock operations are selected by platform. The Windows implementations are a staged port. `atomic::write_atomic`, `atomic::write_atomic_with_mode`, `atomic::write_atomic_new`, `atomic::write_atomic_files_nofollow`, `atomic::remove_dir_tree_nofollow`, `atomic::create_owner_read_write_only`, `atomic::open_owned_regular`, `secure_open::open_regular`, `proc::run_bounded`, `proc::GroupChild` and the lock operations described below work; the other staged operations remain placeholders. Unported operations return an explicit “not supported on Windows yet” error before opening files, creating directories, publishing data, deleting entries, or signalling processes. Operations that are infallible on Unix (`current_uid`, unreaped-group signals, and private temporary fixtures) are fallible on Windows; pure command builders and value helpers remain available. Unix callers retain their interfaces and security behaviour. These checks do not establish Windows application support.
 
 #### Local time on Windows
 
@@ -750,16 +750,18 @@ The workspace forbids `unsafe`, and `forbid` cannot be overridden inside a crate
 
 #### Child processes on Windows
 
-On Windows `proc::run_bounded` starts its child with `mv_win::JobChild`, which makes it a member of a new job object from its first instruction, so there is no moment in which it could start something outside. Killing the job, or closing its only handle, ends the child and everything it started. The child inherits its three standard handles and nothing else. All waiting is on handles, never on a process number. The promises differ from Unix in these ways:
+On every system, `proc::GroupChild::spawn` takes the streams its child gets as a `ChildStreams` value, each one a pipe or the null device, and replaces the stdio of the `Command`. A `Command` does not let anyone read back its stdio, so Windows could not honour what a caller set there. `proc::run_bounded` is built on it.
+
+On Windows `GroupChild` starts its child with `mv_win::JobChild`, which makes it a member of a new job object from its first instruction, so there is no moment in which it could start something outside. Killing the job, or closing its only handle, ends the child and everything it started. The child inherits its three standard handles and nothing else. All waiting is on handles, never on a process number. The promises differ from Unix in these ways:
 
 - **No `TERM`.** `Limits::term_grace` has no effect, and the job is killed at the deadline. A `git` stopped that way cannot clean up, so it may leave `*.lock` files behind in the repository.
 - **Nothing outlives the run.** A background process that the child started and that holds no pipe survives on Unix. On Windows it is killed when the run ends.
 - **Outside the job.** A process that a service starts on the child's behalf, for example through WMI, is not a member and is not stopped.
 - **Batch files are refused.** A `.bat` or `.cmd` program is an error, because `cmd.exe` would read the arguments again by other rules. A bare program name is searched as std does, but never in the current folder, not even through a relative `PATH` entry.
-- **Settings that cannot be read back.** `Command` does not reveal `env_clear`, `raw_arg` or `creation_flags`, so a caller must not use them with `run_bounded`.
+- **Settings that cannot be read back.** `Command` does not reveal `env_clear`, `raw_arg` or `creation_flags`, so a caller must not use them with `GroupChild` or `run_bounded`.
 - **One leak remains.** A child that std's `Command` starts at the same moment inherits every inheritable handle, so it can hold a bounded child's pipes open. The run then ends at its deadline and keeps the child's own exit status.
 
-`GroupChild::spawn` and `spawn_with` still refuse on Windows, because a `Command` does not reveal its stdio and a std `Child` cannot be put into a job before it runs. The functions that take a std `Child` or a bare process number refuse too.
+The functions that take a std `Child` still refuse on Windows, because std starts it outside any job. So do those that take a bare process number.
 
 #### Private files on Windows
 
@@ -871,10 +873,31 @@ locks late; the acquisition deadline still bounds the wait.
 
 Windows lock inheritance does not preserve a hold for a child.
 `mv_win::refuse_lock_handover_to_child` names and refuses that operation.
-The heavy-slot callers still require a separate Windows lifecycle port:
-the selected contract is a suite that dies with its wrapper in a
-kill-on-close job, rather than a slot kept alive by an inherited Unix fd.
+A heavy slot therefore works in another way there: see
+[Heavy slots on Windows](#heavy-slots-on-windows).
 See Microsoft's [LockFileEx](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-lockfileex),
 [UnlockFile](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-unlockfile),
 and [POSIX disposition](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_file_disposition_information_ex)
 documentation.
+
+#### Heavy slots on Windows
+
+`mv_core::proc::suite` exists only on Windows. `heavy_store` and the `heavy` command do not use it yet; they still build only on Unix. The promise differs between the systems:
+
+| | Unix | Windows |
+|---|---|---|
+| The wrapper dies while the suite runs | The suite runs on and keeps the slot | The suite is killed, and then the slot is freed |
+| The first program ends, but something it started runs on | That keeps the slot | It is killed when the wrapper ends the run |
+| Who holds the slot | Every process that inherited the descriptor | The wrapper and its keeper, never a process of the suite |
+
+On both, nobody gets the slot while a process of the old suite lives.
+
+- **The slot file** is opened without sharing, so Windows refuses every other opening for reading, writing or deleting until the last handle is closed ([CreateFileW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew)). It holds nothing for others to read. Its handle is not inheritable, so a child started at the same moment cannot keep the slot.
+- **The job.** The suite is a member of a kill-on-close job from its first instruction, with the wrapper's own standard streams and no other handle. Everything it starts is a member too.
+- **The keeper** is a small process that the wrapper starts first, without a console. It gets its handles to the slot file, the job and the wrapper by [DuplicateHandle](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-duplicatehandle), not by inheritance. When the wrapper asks for it, or has ended, the keeper kills the job, waits until it is empty, and only then lets go of the slot. An order in which Windows closes the handles of a dying process is not assumed anywhere.
+- **The mark.** Before the suite starts, the keeper writes its logon session into the slot file. The mark is removed only after the job was seen empty.
+- **Wrapper and keeper killed together**, for example by `taskkill /T` or because an outer job ends. Windows then kills the suite, but nobody is left who sees it gone. The next taker finds the mark and gets `TakeSlot::CutOff`: **the slot is not given out, and waiting does not help**. It becomes free by itself once that logon session has ended, so after signing out or restarting. A person who has made sure that nothing of the suite is left can delete the slot file.
+- **Killed alone.** If only the keeper is killed, the suite runs on and the wrapper does the same work at the end.
+- **Not covered.** A process that a service starts for the suite, for example through WMI, a scheduled task or `runas`, is outside the job. It is neither killed nor waited for.
+- **Looking.** `slot_state` creates nothing and takes nothing. It has the file open for a moment, in which a taker sees the slot as held, so one poll can be lost. A virus scanner can do the same.
+- **Ctrl+C** is not handled here. Windows sends it to every process on the console, so to the wrapper and the suite. By default both end. The keeper has no console, ends what is left and frees the slot.

@@ -21,6 +21,11 @@ all (test, unix) && unix	crates/mv-core/src/lock.rs	tests::a_fresh_lock_file_is_
 all (test, unix) && unix	crates/mv-core/src/lock.rs	tests::a_lock_path_occupied_by_a_directory_is_an_io_error_and_left_untouched
 all (test, unix) && unix	crates/mv-core/src/lock.rs	tests::a_symlinked_lock_path_is_refused_and_its_target_is_untouched
 all (test, unix) && unix	crates/mv-core/src/lock.rs	tests::an_existing_lock_file_is_tightened_to_mode_0600
+all (test, windows)	crates/mv-config/src/load.rs	windows_tests::aliases_share_the_default_by_identity
+all (test, windows)	crates/mv-config/src/load.rs	windows_tests::an_identity_error_is_never_a_different_file
+all (test, windows)	crates/mv-config/src/load.rs	windows_tests::auth_file_requires_a_private_owned_handle_without_reading_contents
+all (test, windows)	crates/mv-config/src/load.rs	windows_tests::home_and_sentinel_child
+all (test, windows)	crates/mv-config/src/load.rs	windows_tests::native_absolute_paths_and_tilde_separators_are_distinct
 all (test, windows)	crates/mv-core/src/lock/windows_tests.rs	a_lock_in_an_ordinary_folder_leaves_the_files_there_usable
 all (test, windows)	crates/mv-core/src/lock/windows_tests.rs	another_thread_times_out_then_acquires_after_release_without_a_stale_key
 all (test, windows)	crates/mv-core/src/lock/windows_tests.rs	busy_ticket_is_polled_again_and_a_dead_open_ticket_can_be_replaced_immediately
@@ -102,8 +107,15 @@ test && unix	crates/mv-cli/src/commands/sweep.rs	tests::a_dry_run_never_spends_a
 test && unix	crates/mv-cli/src/commands/sweep.rs	tests::a_tick_pass_probes_a_drained_codex_pool_once_and_refreshes_its_gauge
 test && unix	crates/mv-cli/src/commands/sweep.rs	tests::sweep_symlink_quota_park_keeps_hold_finishes_tick_and_exits_one
 test && unix	crates/mv-cli/src/commands/sweep.rs	tests::the_public_wrapper_honors_the_codex_binary_env_override
+test && unix	crates/mv-config/src/lane_env.rs	tests::rejects_permissions_owner_and_limits
+test && unix	crates/mv-config/src/lane_env.rs	tests::unix_reservations_stay_case_sensitive
+test && unix	crates/mv-config/src/load.rs	tests::usage_http_validates_url_auth_and_private_file_permissions
 test && unix	crates/mv-config/src/migrate.rs	tests::a_failed_later_write_restores_every_earlier_file
-test && unix	crates/mv-config/src/migrate.rs	tests::migrate_file_keeps_a_symlinked_config_a_symlink
+test && unix	crates/mv-config/src/migrate.rs	tests::directory_fsync_errors_on_first_and_later_writes_restore_current_file
+test && unix	crates/mv-config/src/migrate.rs	tests::failed_rollback_keeps_backup_and_reports_recovery_path
+test && unix	crates/mv-config/src/migrate.rs	tests::later_roster_edit_between_planning_and_commit_survives_and_rolls_back_prefix
+test && unix	crates/mv-config/src/migrate.rs	tests::success_keeps_original_modes_and_private_backups
+test && unix	crates/mv-config/src/migrate.rs	tests::uncertain_publication_keeps_external_bytes_and_backup_even_on_first_write
 test && unix	crates/mv-config/src/roster.rs	tests::an_unreadable_roster_file_is_none_not_an_error
 test && unix	crates/mv-config/src/roster.rs	tests::an_unreadable_roster_is_an_error_for_the_regenerable_list
 test && unix	crates/mv-engine/src/codex_trust.rs	tests::dangling_store_symlink_is_refused_without_replacing_link
@@ -167,6 +179,15 @@ test && unix	crates/mv-state/src/tasks.rs	tests::sweep_lock_acquire_writes_its_m
 test && unix	crates/mv-state/src/tasks.rs	tests::sweep_lock_path_occupied_by_a_directory_is_an_io_error_and_left_untouched
 test && unix	crates/mv-state/src/tasks.rs	tests::sweep_lock_refuses_a_symlinked_lock_path_and_leaves_its_target_untouched
 test && unix	crates/mv-state/src/worktrees.rs	tests::utf8_path_refuses_a_non_utf8_lane_path
+test && windows	crates/mv-config/src/lane_env.rs	tests::windows_enforces_limits_and_refuses_crlf
+test && windows	crates/mv-config/src/lane_env.rs	tests::windows_reserves_mixed_case_environment_selectors
+test && windows	crates/mv-config/src/lane_env.rs	tests::windows_validation_refuses_a_public_handle_even_after_its_name_changes
+test && windows	crates/mv-config/src/migrate.rs	tests::windows_failures_before_and_after_publication_restore_private_files
+test && windows	crates/mv-config/src/migrate.rs	tests::windows_later_edit_survives_and_rolls_back_the_prefix
+test && windows	crates/mv-config/src/migrate.rs	tests::windows_rewrites_and_backups_are_private_and_user_owned
+test && windows	crates/mv-config/src/migrate.rs	tests::windows_uncertain_publication_and_failed_restore_keep_private_backups
+test && windows	crates/mv-config/src/roster.rs	tests::windows_a_roster_in_use_is_an_error_not_none
+test && windows	crates/mv-config/src/roster.rs	tests::windows_an_unreadable_regenerable_list_is_an_error
 unix	crates/mv-cli/tests/cli_workflows.rs	doctor_reports_plugin_config_dir_failure_separately_from_version
 unix	crates/mv-cli/tests/finished_pane_drafts.rs	successful_wait_and_council_turns_keep_background_work_for_a_later_reclaim
 unix	crates/mv-cli/tests/new_path_spelling.rs	new_symlink_to_registered_project_takes_already_registered_path
@@ -260,9 +281,11 @@ windows	crates/mv-core/tests/windows_locks.rs	lock_process_helper
 windows	crates/mv-core/tests/windows_locks.rs	shared_process_holder_allows_shared_but_excludes_exclusive
 windows	crates/mv-core/tests/windows_locks.rs	two_processes_increment_without_lost_updates
 windows	crates/mv-core/tests/windows_refusals.rs	every_unported_filesystem_entry_point_refuses_without_changes
-windows	crates/mv-core/tests/windows_refusals.rs	process_entry_points_refuse_before_spawning_or_invoking_callbacks
+windows	crates/mv-core/tests/windows_refusals.rs	process_entry_points_that_need_unix_identities_refuse
 windows	crates/mv-core/tests/windows_secure_open.rs	owned_reader_checks_the_stored_acl_and_allows_public_reading
 windows	crates/mv-core/tests/windows_secure_open.rs	preserves_missing_and_wrong_kind_errors
+windows	crates/mv-core/tests/windows_secure_open.rs	private_validation_refuses_an_open_reparse_point
+windows	crates/mv-core/tests/windows_secure_open.rs	private_validation_uses_the_open_handle_and_requires_query_rights
 windows	crates/mv-core/tests/windows_secure_open.rs	reads_plain_files_with_drive_and_verbatim_roots
 windows	crates/mv-core/tests/windows_secure_open.rs	refuses_a_second_hard_link
 windows	crates/mv-core/tests/windows_secure_open.rs	refuses_ambiguous_names_in_the_root_and_relative_path
@@ -270,6 +293,13 @@ windows	crates/mv-core/tests/windows_secure_open.rs	refuses_file_directory_and_d
 windows	crates/mv-core/tests/windows_secure_open.rs	refuses_junctions_above_root_at_root_and_at_every_relative_depth
 windows	crates/mv-core/tests/windows_secure_open.rs	refuses_network_device_and_drive_relative_paths
 windows	crates/mv-core/tests/windows_secure_open.rs	replacement_while_open_keeps_the_old_reader
+windows	crates/mv-core/tests/windows_suite.rs	a_killed_wrapper_ends_the_suite_before_anyone_gets_the_slot
+windows	crates/mv-core/tests/windows_suite.rs	a_normal_end_passes_everything_on_and_frees_the_slot
+windows	crates/mv-core/tests/windows_suite.rs	a_slot_whose_wrapper_and_keeper_are_both_killed_is_not_given_out
+windows	crates/mv-core/tests/windows_suite.rs	child
+windows	crates/mv-core/tests/windows_suite.rs	looking_at_a_slot_neither_takes_nor_blocks_it
+windows	crates/mv-core/tests/windows_suite.rs	nothing_starts_without_a_working_keeper
+windows	crates/mv-core/tests/windows_suite.rs	unrelated_children_started_meanwhile_do_not_keep_the_slot
 windows	crates/mv-core/tests/windows_time.rs	a_rule_in_tz_decides_and_no_file_is_read_for_it
 windows	crates/mv-core/tests/windows_time.rs	an_unusable_tz_gives_no_time
 windows	crates/mv-core/tests/windows_time.rs	time_process_helper
@@ -295,6 +325,10 @@ windows && test	crates/mv-core/src/proc/windows.rs	tests::bounded_child
 windows && test	crates/mv-core/src/proc/windows.rs	tests::child_entry_points_refuse_without_signalling_or_reaping
 windows && test	crates/mv-core/src/proc/windows.rs	tests::first_and_last_captures_truncate_as_on_unix
 windows && test	crates/mv-core/src/proc/windows.rs	tests::refusal_child
+windows && test	crates/mv-core/src/proc/windows.rs	tests::spawn_gives_the_streams_asked_for_and_can_be_repeated
+windows && test	crates/mv-core/src/proc/windows/suite.rs	tests::a_damaged_mark_counts_as_alive
+windows && test	crates/mv-core/src/proc/windows/suite.rs	tests::only_a_whole_line_of_this_version_is_accepted
+windows && test	crates/mv-core/src/secure_open/windows.rs	tests::private_files_require_the_user_and_a_private_list
 windows && test	crates/mv-win/src/file.rs	tests::a_handle_that_is_not_a_file_gives_the_windows_error
 windows && test	crates/mv-win/src/file.rs	tests::a_junction_is_reported_and_not_followed
 windows && test	crates/mv-win/src/file.rs	tests::a_missing_file_is_not_found
@@ -333,11 +367,15 @@ windows && test	crates/mv-win/src/private.rs	tests::the_owner_is_named_and_is_th
 windows && test	crates/mv-win/src/process.rs	tests::a_bare_name_is_not_looked_for_in_the_current_folder
 windows && test	crates/mv-win/src/process.rs	tests::a_batch_file_is_refused
 windows && test	crates/mv-win/src/process.rs	tests::a_child_gets_what_an_ordinary_command_would_give_it
+windows && test	crates/mv-win/src/process.rs	tests::a_given_handle_is_taken_as_a_second_one
 windows && test	crates/mv-win/src/process.rs	tests::a_nul_is_refused_everywhere
 windows && test	crates/mv-win/src/process.rs	tests::a_program_is_found_with_and_without_its_extension
 windows && test	crates/mv-win/src/process.rs	tests::child
 windows && test	crates/mv-win/src/process.rs	tests::dropping_the_child_ends_a_grandchild
+windows && test	crates/mv-win/src/process.rs	tests::each_output_is_a_pipe_or_the_null_device
+windows && test	crates/mv-win/src/process.rs	tests::ending_a_job_leaves_nothing_behind_even_if_it_keeps_growing
 windows && test	crates/mv-win/src/process.rs	tests::killing_the_job_ends_a_grandchild
+windows && test	crates/mv-win/src/process.rs	tests::only_a_handle_to_a_process_becomes_one
 windows && test	crates/mv-win/src/process.rs	tests::the_exit_code_arrives
 windows && test	crates/mv-win/src/process.rs	tests::two_children_started_together_inherit_nothing_but_their_own_handles
 windows && test	crates/mv-win/src/rename.rs	tests::a_folder_swapped_for_a_junction_redirects_nothing
@@ -349,6 +387,7 @@ windows && test	crates/mv-win/src/rename.rs	tests::replacing_keeps_an_old_reader
 windows && test	crates/mv-win/src/rename.rs	tests::the_file_is_private_before_and_after_the_rename_in_a_loose_folder
 windows && test	crates/mv-win/src/rename.rs	tests::what_the_rename_itself_does_with_a_folder
 windows && test	crates/mv-win/src/rename.rs	tests::without_replace_an_existing_file_stays
+windows && test	crates/mv-win/src/session.rs	tests::only_a_real_session_exists
 windows && test	crates/mv-win/src/time.rs	tests::a_half_hour_zone_and_zones_without_summer_time
 windows && test	crates/mv-win/src/time.rs	tests::southern_summer_time_runs_over_new_year
 windows && test	crates/mv-win/src/time.rs	tests::summer_time_starts_and_ends_at_its_own_second

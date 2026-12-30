@@ -1592,6 +1592,7 @@ fn load_config(cli_override: Option<&str>) -> Result<Config, EngineError> {
 
 /// Open the project file without following a final symlink or blocking on a
 /// FIFO. All checks use this descriptor.
+#[cfg(unix)]
 fn open_lane_env_file(path: &Path) -> Result<std::fs::File, mv_config::error::ConfigError> {
     use rustix::fs::{open, Mode, OFlags};
     let fd = open(
@@ -1609,6 +1610,17 @@ fn open_lane_env_file(path: &Path) -> Result<std::fs::File, mv_config::error::Co
     Ok(std::fs::File::from(fd))
 }
 
+#[cfg(windows)]
+fn open_lane_env_file(path: &Path) -> Result<std::fs::File, mv_config::error::ConfigError> {
+    mv_core::secure_open::open_private_regular(path).map_err(|_| {
+        mv_config::lane_env::error(
+            path,
+            1,
+            "cannot open private regular file without following links",
+        )
+    })
+}
+
 /// Validate the project file through [`open_lane_env_file`]'s descriptor;
 /// only validated key names escape.
 pub(super) fn validate_lane_env_file(
@@ -1617,6 +1629,7 @@ pub(super) fn validate_lane_env_file(
     mv_config::lane_env::validate(
         path,
         open_lane_env_file(path)?,
+        #[cfg(unix)]
         rustix::process::getuid().as_raw(),
     )
 }
@@ -1727,8 +1740,12 @@ pub(super) fn snapshot_lane_env_file(
 ) -> Result<LaneEnvSnapshot, mv_config::error::ConfigError> {
     use rustix::fs::{fchmod, openat, Mode, OFlags};
     let uid = rustix::process::getuid();
-    let (_, bytes) =
-        mv_config::lane_env::read_validated(path, open_lane_env_file(path)?, uid.as_raw())?;
+    let (_, bytes) = mv_config::lane_env::read_validated(
+        path,
+        open_lane_env_file(path)?,
+        #[cfg(unix)]
+        uid.as_raw(),
+    )?;
     let fail = || mv_config::lane_env::error(path, 1, "cannot create a private launch snapshot");
     let dir = open_lane_env_snapshot_dir(state_dir, uid, true).map_err(|_| fail())?;
     let stamp = SystemTime::now()

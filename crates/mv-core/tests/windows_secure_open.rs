@@ -321,3 +321,54 @@ fn owned_reader_checks_the_stored_acl_and_allows_public_reading() {
         );
     }
 }
+
+/// Fails if privacy is inferred from opening successfully, if the ACL query is
+/// skipped, or if a second hard link is accepted. Query-only handles lack
+/// READ_CONTROL even for the administrator running hosted CI.
+#[test]
+fn private_validation_uses_the_open_handle_and_requires_query_rights() {
+    use std::os::windows::io::AsHandle;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("private");
+    atomic::create_owner_read_write_only(&path, b"secret").unwrap();
+    let held = secure_open::open_private_regular(&path).unwrap();
+    secure_open::validate_private_file(&held).unwrap();
+    let query = fs::File::from(mv_win::open_for_query(&path).unwrap());
+    assert_eq!(
+        secure_open::validate_private_file(&query)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    let second = dir.path().join("second");
+    fs::hard_link(&path, &second).unwrap();
+    assert!(secure_open::validate_private_file(&held).is_err());
+    fs::remove_file(&second).unwrap();
+    assert_eq!(mv_win::link_count(held.as_handle()).unwrap(), 1);
+    fs::rename(&path, dir.path().join("moved")).unwrap();
+    atomic::write_atomic(&path, b"new private").unwrap();
+    assert_ne!(
+        secure_open::file_identity(&held).unwrap(),
+        secure_open::file_identity(&fs::File::open(&path).unwrap()).unwrap()
+    );
+    secure_open::validate_private_file(&held).unwrap();
+    let mut bytes = String::new();
+    (&held).read_to_string(&mut bytes).unwrap();
+    assert_eq!(bytes, "secret");
+}
+
+/// Fails if a caller's no-follow reparse handle passes regular/private checks.
+/// Creating the link requires privilege or Developer Mode and fails visibly
+/// without it. The check inspects the opened object rather than its target.
+#[test]
+fn private_validation_refuses_an_open_reparse_point() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("target");
+    let link = dir.path().join("link");
+    atomic::create_owner_read_write_only(&target, b"secret").unwrap();
+    std::os::windows::fs::symlink_file(&target, &link).unwrap();
+    let file = fs::File::from(mv_win::open_for_access_query(&link).unwrap());
+    assert!(secure_open::validate_private_file(&file).is_err());
+    assert!(secure_open::open_private_regular(&link).is_err());
+    assert_eq!(fs::read(&target).unwrap(), b"secret");
+}

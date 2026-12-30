@@ -418,7 +418,7 @@ claude = "<<PLACEHOLDER: x>>"
 grok = "<<PLACEHOLDER: x>>"
 
 [projects.example]
-path = "{path}"
+path = '{path}'
 [projects.example.chains]
 critic = ["claude-work"]
 "#,
@@ -474,6 +474,63 @@ critic = ["claude-work"]
             "{error}"
         );
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(lane_setup_regenerable(dir.path()).unwrap(), ["gen/"]);
+    }
+
+    /// Only a refused permission reads as absent. A roster another program
+    /// holds open exists and applies, so skipping it would drop its chains.
+    /// Fails if a sharing violation is read as a missing roster.
+    #[cfg(windows)]
+    #[test]
+    fn windows_a_roster_in_use_is_an_error_not_none() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("roster.toml");
+        fs::write(&path, "[chains]\ncritic = ['grok-work']\n").unwrap();
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        let error = load_roster(&path).unwrap_err();
+        assert!(
+            error.to_string().contains("could not read roster.toml"),
+            "{error}"
+        );
+        drop(held);
+        assert!(load_roster(&path).unwrap().is_some());
+    }
+
+    /// Windows has no mode 000 to deny the read with, so the refusal itself is
+    /// given. Fails if a refused permission is no longer read as absent.
+    #[test]
+    fn a_refused_permission_reads_as_an_absent_roster() {
+        let refused = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            parse_readable_roster(Err(refused), Path::new("roster.toml")).unwrap(),
+            None
+        );
+    }
+
+    /// Fails if an unreadable declaration allows regenerable-list defaults.
+    /// Sharing denial tests this without relying on UAC or bypassable modes.
+    #[cfg(windows)]
+    #[test]
+    fn windows_an_unreadable_regenerable_list_is_an_error() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempdir().unwrap();
+        fs::create_dir(dir.path().join(".multiverse")).unwrap();
+        let path = dir.path().join(".multiverse/roster.toml");
+        fs::write(&path, "[lane_setup]\nregenerable = ['gen/']\n").unwrap();
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        assert!(fs::read_to_string(&path).is_err());
+        let error = lane_setup_regenerable(dir.path()).unwrap_err();
+        assert!(error.to_string().contains("could not read roster.toml"));
+        drop(held);
         assert_eq!(lane_setup_regenerable(dir.path()).unwrap(), ["gen/"]);
     }
 
@@ -605,7 +662,7 @@ interactive = true
 claude = "<<PLACEHOLDER: x>>"
 
 [projects.example]
-path = "{path}"
+path = '{path}'
 "#,
             path = project_root.display()
         );

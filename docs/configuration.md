@@ -3960,6 +3960,24 @@ multiverse config migrate [--config PATH] [--dry-run] [--backup]
   "builder"; remove "fixer" and rerun`. The human keeps the wanted value
   under the current name and reruns.
 
+The `mv-config` library also supports Windows configuration and roster
+migration. This is crate support; it does not mean that the full Windows CLI
+or plugin lifecycle is available. On Windows, `HOME` overrides the OS profile
+only when it is an absolute Windows path. Git Bash values such as
+`/c/Profiles/example` fall back to `dirs::home_dir`. Both `~/` and `~\` prefixes
+expand against that home when selecting a config path. Configured paths must
+be absolute for the platform; `C:relative` and `/current-drive-rooted` are
+not absolute Windows paths. The cargo test sentinels are checked before path
+resolution, including their leading `/` on Windows.
+
+Windows config aliases are compared by volume and 128-bit file identity,
+with both handles open, so case aliases, symlinks and hard links share the
+default's state directory. A missing config or default still permits first
+setup. Other identity query errors are refused loudly rather than selecting
+a separate state directory. The existing infallible `config_state_dir` API
+panics on those Windows errors instead of returning a misleading path.
+Unix behavior is unchanged.
+
 Migration preflights every changed config and roster, including its backup
 path, before writing. Each file's canonical `<target>.lock` sidecar is held
 while checking its planned identity and bytes, publishing, and attempting
@@ -3972,12 +3990,28 @@ or edit a file after publication.
 A config or roster may be a symlink to a file outside its config directory
 or project, including a dotfiles repository. Migration preserves the link
 and replaces its resolved target. The target must be a regular file owned
-by the current user on Unix, and two distinct named files may not resolve
+by the current user, and two distinct named files may not resolve
 to the same target in one run. This trusts the operator-selected target
 and its containing directories; it does not restrict targets to the
 config directory or project. Backups sit next to the named config or
-roster link, contain the target's original bytes, and use mode `0600`.
-Forward writes and rollback preserve the target's original permission bits.
+roster link and contain the target's original bytes. On Unix, backups use
+mode `0600`; forward writes and rollback preserve the target's original
+permission bits.
+
+On Windows, `read_source` retains the source handle and file identity rather
+than inventing Unix permission bits. It refuses another owner, including a
+file owned by Administrators or SYSTEM rather than the current user. The
+source may permit public reading but may grant writing only to the current
+user, Administrators and SYSTEM. Forward writes, backups and rollback use
+`mv-core`'s private-file equivalent of `0600`: the current user owns the new
+file and a protected DACL grants full access only to that user, Administrators
+and SYSTEM. The old DACL is not copied. A source that grants the owner only
+reading therefore produces readable and writable replacements and backups,
+without adding access for other users. Volumes without persistent ACLs are
+refused. After resolving an operator-selected symlink, reparse points among
+the resolved target's directories are refused by the handle-based reader.
+See Microsoft's [DACLs and ACEs](https://learn.microsoft.com/en-us/windows/win32/secauthz/dacls-and-aces)
+and [file identity information](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getfileinformationbyhandleex).
 
 Reported write errors trigger rollback attempts, including when the new
 bytes were published before a directory-fsync error. If publication is
@@ -3995,6 +4029,21 @@ config/roster writers and restore each original from the same generation's
 backup to its resolved target, preserving the symlink and original mode.
 Keep the backups until all files load successfully; backups are private
 copies and do not themselves record the original mode.
+
+The Windows `lane_env` validator checks the open handle with
+`mv_core::secure_open::validate_private_file`: a regular single-link file,
+no reparse point, the current user as owner, and a protected DACL granting
+only that user, Administrators and SYSTEM. An unreadable DACL is an error.
+Windows environment names are compared without ASCII case, including the
+existing reserved keys and prefixes. Additional reserved names are
+`USERPROFILE`, `HOMEDRIVE`, `HOMEPATH`, `APPDATA`, `LOCALAPPDATA`, `PROGRAMDATA`,
+`COMSPEC`, `PATHEXT`, `SYSTEMROOT`, `WINDIR`, `TEMP`, `TMP`, `USERNAME` and
+`PSMODULEPATH`; for example `Path` is refused as `PATH`. The file grammar
+remains uppercase ASCII keys and LF endings on both systems; CRLF input is
+refused, not normalized before sourcing. Unix checks and case sensitivity
+stay unchanged. Windows credential `auth_file` validation uses the same
+private open, without reading credential bytes. Missing credentials may
+still be provisioned later.
 
 Config edits by `add`, `new`, `onboard`, `projects rename`, and `config
 migrate` preserve CRLF or LF endings. A changed file mixing CRLF and LF is

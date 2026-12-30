@@ -3,11 +3,11 @@
 //! at 8 MiB with a typed error past it, timeouts and a missing binary
 //! mapped to typed errors, never `sh -c`.
 
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
-use mv_core::proc::{Capture, GroupChild, Limits};
+use mv_core::proc::{Capture, ChildStream, ChildStreams, GroupChild, Limits};
 use serde_json::Value;
 
 use crate::argv::{
@@ -123,8 +123,8 @@ const SPAWN_RETRIES: u32 = 8;
 const SPAWN_RETRY_DELAY: Duration = Duration::from_millis(15);
 
 /// EMFILE (process-wide fd limit) and ENFILE (system-wide fd table full):
-/// identical on Linux and macOS, the only two targets this workspace
-/// builds for (`AGENTS.md`). `std::io::ErrorKind` has no stable variant
+/// identical on Linux and macOS. Only Unix may compare them: on Windows the
+/// same numbers are ERROR_BAD_LENGTH and ERROR_CRC, which no retry clears. `std::io::ErrorKind` has no stable variant
 /// for either (nightly-only `io_error_too_many_open_files`), so these are
 /// matched by raw OS error instead of pulling in a `libc` dependency for
 /// two constants.
@@ -143,7 +143,7 @@ fn is_transient_spawn_error(error: &std::io::Error) -> bool {
     matches!(
         error.kind(),
         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::OutOfMemory
-    ) || matches!(error.raw_os_error(), Some(EMFILE) | Some(ENFILE))
+    ) || (cfg!(unix) && matches!(error.raw_os_error(), Some(EMFILE) | Some(ENFILE)))
         || error.kind() == std::io::ErrorKind::Interrupted
 }
 
@@ -176,7 +176,7 @@ fn release_held_until_spawn_retry(binary: &str) {
         .retain(|(held, _)| held != binary);
 }
 
-/// Spawn via `spawn`, retrying a bounded number of times on
+/// Start a child, of whatever type, via `spawn`, retrying a bounded number of times on
 /// `ExecutableFileBusy` (Linux ETXTBSY, see below) or a transient
 /// resource shortage (`is_transient_spawn_error`), and classifying
 /// whatever error survives the retry budget. `binary` is still open for
@@ -204,10 +204,10 @@ fn release_held_until_spawn_retry(binary: &str) {
 /// (`NotFound`, `PermissionDenied`, ...) returns `MissingBinary`
 /// immediately, with no retry: those are real install/PATH problems, not
 /// ones that clear on their own.
-pub fn spawn_with_retry(
-    mut spawn: impl FnMut() -> std::io::Result<std::process::Child>,
+pub fn spawn_with_retry<T>(
+    mut spawn: impl FnMut() -> std::io::Result<T>,
     binary: &str,
-) -> Result<std::process::Child, HerdrError> {
+) -> Result<T, HerdrError> {
     for attempt in 1..=SPAWN_RETRIES {
         let source = match spawn() {
             Ok(child) => return Ok(child),
@@ -283,19 +283,15 @@ pub fn run(command: &HerdrCommand, timeout: Option<Duration>) -> Result<CommandR
             child_command.env_remove(key);
         }
     }
-    child_command.stdin(if command.stdin.is_some() {
-        Stdio::piped()
+    let streams = ChildStreams::capture(if command.stdin.is_some() {
+        ChildStream::Piped
     } else {
-        Stdio::null()
+        ChildStream::Null
     });
-    child_command.stdout(Stdio::piped());
-    child_command.stderr(Stdio::piped());
     // Its own process group, so a timeout can kill grandchildren (a hung
     // `herdr` that exec'd a pager, or a test stub that `sleep`s) without
     // signalling this process's group.
-    let child = GroupChild::spawn_with(&mut child_command, |child_command| {
-        spawn_with_retry(|| child_command.spawn(), &binary)
-    })?;
+    let child = spawn_with_retry(|| GroupChild::spawn(&mut child_command, streams), &binary)?;
     // Pane/agent reads only ever want the latest state, so dropping their
     // oldest bytes is fine. A JSON listing cut at an arbitrary byte is
     // invalid JSON, not a smaller valid one, so everything else reports an
@@ -1056,7 +1052,7 @@ printf 'warning: optional feature unavailable\n' >&2"#,
     #[test]
     fn spawn_with_retry_surfaces_spawn_failed_when_eagain_never_clears() {
         let mut calls = 0u32;
-        let error = spawn_with_retry(
+        let error = spawn_with_retry::<GroupChild>(
             || {
                 calls += 1;
                 Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
@@ -1086,7 +1082,8 @@ printf 'warning: optional feature unavailable\n' >&2"#,
             || std::io::Error::from_raw_os_error(ENFILE),
         ];
         for make_error in make_errors {
-            let error = spawn_with_retry(|| Err(make_error()), "/bin/herdr").unwrap_err();
+            let error =
+                spawn_with_retry::<GroupChild>(|| Err(make_error()), "/bin/herdr").unwrap_err();
             assert!(
                 matches!(error, HerdrError::SpawnFailed { .. }),
                 "{:?} should classify as SpawnFailed, got {error:?}",
@@ -1106,7 +1103,7 @@ printf 'warning: optional feature unavailable\n' >&2"#,
             std::io::ErrorKind::PermissionDenied,
         ] {
             let mut calls = 0u32;
-            let error = spawn_with_retry(
+            let error = spawn_with_retry::<GroupChild>(
                 || {
                     calls += 1;
                     Err(std::io::Error::from(kind))
