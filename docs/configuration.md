@@ -1884,7 +1884,7 @@ default_wait = "30m"            # queue wait when --wait is not given
 | `remote_slots` | `0`..=`8` | `1` | Capacity of the `remote` pool, which exists only when `build_host` is set. `0` refuses remote runs (exit 3). A queued remote run or registered suite re-reads it on each admission poll, so a raised value applies to jobs already waiting. |
 | `per_project_held` | `0`..=`8` | `1` | Maximum held slots per configured project in each pool, plus any active grant. `0` prevents admission without a grant. |
 | `per_project_waiting` | `0`..=`8` | `1` | Waiting threshold per configured project in each pool, plus any active grant; a new request is refused once both the held and waiting thresholds are reached. |
-| `lane_remote` | `"allow"` or `"refuse"` | `"allow"` | Accident guard for dispatched lanes using remote `heavy run`. `allow` prints one stderr warning naming the task, once the config, argument and reachability checks have passed, and preserves stdout and exit status. `refuse` exits 1 before queueing, taking a ticket, probing, or starting SSH; config and argument errors keep their own exit codes. `[projects.<name>] lane_remote` overrides this default for that project's lanes, wherever their cwd is. Local runs and `heavy suite` are unchanged. |
+| `lane_remote` | `"allow"` or `"refuse"` | `"allow"` | Accident guard for dispatched lanes using remote `heavy run`. `allow` prints one stderr warning naming the task, once the config, argument and reachability checks have passed, and preserves stdout and exit status. `refuse` exits 1 before queueing, taking a ticket, probing, or starting SSH; config and argument errors keep their own exit codes. `[projects.<name>] lane_remote` overrides this default for that project's lanes, wherever their cwd is. Local runs and `heavy suite` are unchanged. It also decides what a lane's own `ssh`, `scp`, `sftp` and `rsync` to `build_host` do; see [Lane build host guard](#lane-build-host-guard). |
 | `build_host` | SSH alias: letters, digits, `.`, `_`, `-`; not starting with `-` | unset | Enables the `remote` pool. A `user@host` or `host:port` form is a config error. |
 | `suite_state_dir` | absolute path without `..` | unset | Fixed fleet state directory required by `heavy suite`; must match ordinary fleet state when installing its rule. |
 | `host_lock` | absolute path | unset (off) | An extra lock file the `local` pool must also hold, so heavy runs from fleets with different state directories on the same host still take turns. |
@@ -1953,9 +1953,10 @@ paths in result.md for the Nexus to remove. Cleanup inside the local lane
 still applies. Authorized container commands use `--user` and a
 container-local `target/`, without a bind-mounted host `target/`.
 
-These prompt rules and the `heavy run` policy are an accident guard, not a
+These prompt rules, the `heavy run` policy and the
+[`ssh` wrapper](#lane-build-host-guard) are an accident guard, not a
 security boundary. A lane running as the operator can bypass its own lane
-identity or invoke SSH directly. Host permissions and account isolation
+identity or start the real SSH program directly. Host permissions and account isolation
 remain necessary for a security boundary.
 
 **Local free space.** When `local_min_free` is set, admission measures
@@ -2590,7 +2591,7 @@ which accounts a role's chain draws from, per project.
 | `MULTIVERSE_TEMPLATES_DIR` | Override embedded `templates/` | `mv-engine::prompts` |
 | `MULTIVERSE_DIRECTIVES` | Override the fleet directives directory | `mv-engine::directives` |
 | `MULTIVERSE_TASK_ID` | Full task id a dispatched lane's own session is expected to export; read by `scratch`/`backlog` to find that task's pane/record, and by `backlog add` as the card's source when `--source` is missing; `web` only shows the cards when it is set | skill playbooks (the docker skill body, `mv-engine::skills`); `mv-engine::runner` exports it to every dispatched lane's pane |
-| `MULTIVERSE_PROJECT` | Configured project name of a dispatched lane, exported beside `MULTIVERSE_TASK_ID` | set by `mv-engine::runner`; `heavy run` reads it to apply that project's `lane_remote` |
+| `MULTIVERSE_PROJECT` | Configured project name of a dispatched lane, exported beside `MULTIVERSE_TASK_ID` | set by `mv-engine::runner`; `heavy run` reads it to apply that project's `lane_remote`. The lane's `ssh` wrapper does not: dispatch writes the setting into it |
 | `HERDR_BIN_PATH` | Override the `herdr` binary Multiverse shells out to | `mv-herdr`; tests and conformance against `fake-herdr` |
 | `MULTIVERSE_ANTIGRAVITY_USAGE` | Absolute path to Home's Antigravity usage file. Unset or empty keeps `<fleet state dir>/home/.multiverse/seat-usage/antigravity.json` | `mv-engine::usage::antigravity_usage_path`; `accounts usage` / board / dispatch selector |
 | `MULTIVERSE_GROK_USAGE` | Absolute path to Home's Grok usage file when the account does not set `usage_file`. Unset or empty keeps `<fleet state dir>/home/.multiverse/seat-usage/grok.json` | `mv-engine::usage::grok_usage_path`; `accounts` / `accounts usage` / board / `sweep` |
@@ -2843,6 +2844,65 @@ Worktree cleanup removes the proxy with the other guard files. As with the
 service-manager guards below, an unsandboxed process running as the same OS
 user can deliberately change permissions or replace files. Tests must create
 their own fake executable inside the worktree and point `HERDR_BIN_PATH` at it.
+
+## Lane build host guard
+
+With `[heavy] build_host` set, dispatch writes three more POSIX `sh` wrappers
+into the lane's guard directory: `ssh`, `scp` and `sftp`, mode `0555`, through
+the same no-follow writer. They apply the `lane_remote` setting of the lane's
+own project, from the same lookup as `heavy run`. **They stop accidents. They
+are not a security boundary.** Without a `build_host` none is written.
+
+| `lane_remote` | A connection to the build host |
+|---|---|
+| `allow` (default) | goes through, after one warning on stderr naming the task |
+| `refuse` | is refused before anything is sent: exit 2 and one message that names the setting and says to list the check as owed in result.md |
+
+- **What counts as the build host.** Dispatch runs one local `ssh -G
+  <build_host>` when it starts the lane and records the host name and port.
+  The wrapper runs `ssh -G` with the caller's own arguments and compares both,
+  so another alias, `user@`, `-l`, `-p`, `-o HostName=`, `ssh://` and `-J` are
+  covered. The user is never compared, because `build_host` cannot name one.
+  Another port on the same machine is another host. A jump (`-J`,
+  `ProxyJump`) through the build host counts too, when it is written as
+  `build_host` or as the recorded host name.
+- **Everything else is untouched**: arguments, input, output, exit code and
+  signals. The cost is one local `ssh -G` per call. `ssh -G`, `-V` and `-Q`
+  pass, and so does a call whose `ssh -G` fails.
+- **`scp` and `sftp`** have `/usr/bin/ssh` built in, so their wrappers add
+  `-S <guard>/ssh`. A caller's own `-S` still wins. `rsync` and `git` find the
+  `ssh` wrapper through `PATH`. After a refusal these tools print a line of
+  their own and exit with their own code: `scp` and `sftp` with 255.
+- **Real programs.** Each wrapper holds the absolute path that dispatch found
+  on its own `PATH` outside every guard directory, or `/usr/bin/<name>`. It
+  never searches `PATH`. If the file is missing, it says so and exits 127.
+- **`heavy run`** decides for itself. What an allowed remote run starts carries
+  `MULTIVERSE_HEAVY_HOST`, and the wrapper then passes without a second
+  warning. A local run removes that variable, so its `ssh` calls are checked.
+- **Deny rules.** Only with `refuse`, Claude and Grok lanes also get
+  `Bash(<path>)` and `Bash(<path> *)` denies for `/usr/bin/ssh`,
+  `/usr/bin/scp` and `/usr/bin/sftp`. A rule cannot see the destination, so
+  these paths are denied for every host. Use the programs by name.
+- The setting is fixed when a lane starts. After a change, running lanes keep
+  the old wrapper, while `heavy run` reads the new value at once.
+- The Nexus's own shell, the timer and the hub never get the wrappers.
+
+What gets round it:
+
+- a direct `/usr/bin/ssh`, `/usr/bin/scp` or `/usr/bin/sftp`, except where a
+  deny rule applies; Codex and Antigravity lanes have none
+- `rsync -e /usr/bin/ssh`, `RSYNC_RSH`, `GIT_SSH`, `GIT_SSH_COMMAND` or the
+  caller's own `-S` naming another program, and an `rsync://` address
+- a shell that loses the guard's place on `PATH`, as described under
+  [Lane service-manager guard](#lane-service-manager-guard)
+- an address that `ssh -G` prints differently from the recorded one, such as
+  the IP address of a host that `HostName` gives by name; the wrapper does not
+  ask DNS
+- a jump through the build host under another alias
+- setting `MULTIVERSE_HEAVY_HOST` by hand
+- another SSH client or library, and anything that connects from outside the
+  lane, such as a daemon
+- editing the wrapper, which a process of the same user can do
 
 ## Lane service-manager guard
 

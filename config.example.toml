@@ -825,6 +825,10 @@ scout = ["claude-personal"]
 # Accident guard, not a security boundary. Default allow warns once on stderr
 # naming a lane that uses remote heavy run; refuse stops it before queueing or SSH.
 # Local runs, Nexus runs outside lanes, and heavy suite are unchanged.
+# It also covers a lane's own ssh, scp, sftp and rsync to build_host: allow warns
+# once per connection, refuse stops it with exit 2. Other hosts are untouched.
+# This stops accidents only. /usr/bin/ssh, rsync -e, another SSH client or a
+# changed PATH get round it; docs/configuration.md "Lane build host guard" has the list.
 # lane_remote = "allow"
 # Override with lane_remote = "allow" or "refuse" under [projects.<name>]; it
 # follows the lane's own project, not its cwd. Older binaries only warn about this key.
