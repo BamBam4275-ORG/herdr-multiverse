@@ -7,9 +7,9 @@ mod support;
 
 use std::fs;
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
-use support::{assert_code, stderr, stdout, Sandbox};
+use support::{assert_code, manifest_dir, stderr, stdout, KillOnDrop, Sandbox};
 
 /// The built binary as `bin/multiverse` of a plugin checkout. A link, not a
 /// copy: a file this process has just written can be busy when it is started.
@@ -132,6 +132,7 @@ fn commands_for_herdrs_fleet_refuse_a_config_flag() {
     for words in [
         &["inspect-task"][..],
         &["reclaim-preview"],
+        &["event"],
         &["open", "dashboard"],
         &["pane", "pickers"],
     ] {
@@ -145,4 +146,174 @@ fn commands_for_herdrs_fleet_refuse_a_config_flag() {
             stderr(&output)
         );
     }
+}
+
+/// The pane that [`Sandbox::seed_task`] gives its task.
+const TASK_PANE: &str = "w52:p100";
+
+/// [`Sandbox::seed_task`] without its last line, the recorded outcome: the
+/// status file says `done`, and reconcile has that to record.
+fn seed_unrecorded_task(sandbox: &Sandbox) {
+    sandbox.seed_task();
+    let log = sandbox.project.join(".multiverse/routing.log");
+    let text = fs::read_to_string(&log).unwrap();
+    let (open, _) = text.split_once("2025-01-01T00:02:00").unwrap();
+    fs::write(&log, open).unwrap();
+}
+
+fn recorded_outcomes(sandbox: &Sandbox) -> usize {
+    let log = fs::read_to_string(sandbox.project.join(".multiverse/routing.log")).unwrap();
+    log.matches("event=result").count()
+}
+
+/// `command` as Herdr starts it for an event, with a window that outlasts any
+/// test.
+fn with_event(mut command: Command, name: &str, payload: &str) -> Command {
+    command
+        .env_remove("HERDR_PANE_ID")
+        .env("HERDR_PLUGIN_EVENT", name)
+        .env("HERDR_PLUGIN_EVENT_JSON", payload)
+        .env("MULTIVERSE_RECONCILE_DEBOUNCE_SECONDS", "3600")
+        .stdin(Stdio::null());
+    command
+}
+
+fn task_pane_exited(command: Command) -> Command {
+    let payload = format!(r#"{{"data":{{"pane_id":"{TASK_PANE}"}}}}"#);
+    with_event(command, "pane.exited", &payload)
+}
+
+/// The old script in the checkout of `plugin`, which starts the same program.
+fn old_script(sandbox: &Sandbox, plugin: &Plugin) -> Command {
+    let scripts = plugin.binary.parent().unwrap().with_file_name("scripts");
+    let script = scripts.join("reconcile-event.sh");
+    if !script.exists() {
+        fs::create_dir(&scripts).unwrap();
+        let source = manifest_dir().join("../../scripts/reconcile-event.sh");
+        fs::copy(source, &script).unwrap();
+    }
+    let mut command = sandbox.command("/bin/sh");
+    command.arg(script);
+    command
+}
+
+/// Starts all of `commands` before it waits for the first; requires exit code
+/// 0 and returns how many reconciled, which only those print about.
+fn reconciled_at_once(commands: Vec<Command>) -> usize {
+    let running: Vec<_> = commands
+        .into_iter()
+        .map(|mut command| {
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
+            KillOnDrop::new(command.spawn().unwrap())
+        })
+        .collect();
+    let outputs: Vec<_> = running
+        .into_iter()
+        .map(|child| child.wait_with_output().unwrap())
+        .collect();
+    for output in &outputs {
+        assert_code(output, 0);
+    }
+    outputs
+        .iter()
+        .filter(|output| !output.stdout.is_empty())
+        .count()
+}
+
+/// Fails if an event that names no finished task is an error, prints, or
+/// leaves a file behind: Herdr sends them all day.
+#[test]
+fn an_event_without_a_finished_task_does_nothing() {
+    let (sandbox, plugin) = (Sandbox::new(), Plugin::new());
+    seed_unrecorded_task(&sandbox);
+    let changed = "pane.agent_status_changed";
+    let working = format!(r#"{{"data":{{"pane_id":"{TASK_PANE}","agent_status":"working"}}}}"#);
+    let created = format!(r#"{{"data":{{"pane_id":"{TASK_PANE}"}}}}"#);
+    for (name, payload) in [
+        ("pane.exited", "{}"),
+        ("pane.exited", "not json"),
+        ("pane.exited", r#"{"data":{"pane_id":"$(touch surprise)"}}"#),
+        // A pane of no project.
+        ("pane.exited", r#"{"data":{"pane_id":"w99:p99"}}"#),
+        (
+            changed,
+            r#"{"data":{"pane_id":"w99:p99","agent_status":"idle"}}"#,
+        ),
+        (changed, working.as_str()),
+        ("pane.created", created.as_str()),
+    ] {
+        let command = with_event(plugin.command(&sandbox, &["event"]), name, payload);
+        let output = unchanged(&sandbox, command);
+        assert_code(&output, 0);
+        assert_eq!(stdout(&output) + &stderr(&output), "", "{name} {payload}");
+    }
+}
+
+/// Fails if events of one pane reconcile more than once, or record more than
+/// one outcome, or if the project of another task is touched.
+#[test]
+fn six_events_at_once_give_one_reconcile() {
+    let (sandbox, plugin) = (Sandbox::new(), Plugin::new());
+    seed_unrecorded_task(&sandbox);
+    let events = (0..6)
+        .map(|_| task_pane_exited(plugin.command(&sandbox, &["event"])))
+        .collect();
+    assert_eq!(reconciled_at_once(events), 1);
+    assert_eq!(recorded_outcomes(&sandbox), 1);
+    assert!(sandbox.root.join("runtime/status/status.json").is_file());
+    assert!(!sandbox.recipient.join(".multiverse/routing.log").exists());
+}
+
+/// Fails if one side does not read the stamp of the other: a checkout can have
+/// both while its manifest changes over.
+#[test]
+fn the_script_and_the_command_respect_each_others_stamp() {
+    for script_first in [true, false] {
+        let plugin = Plugin::new();
+        let (first, second) = (Sandbox::new(), Sandbox::new());
+        for (sandbox, use_script, reconciles) in
+            [(&first, script_first, 1), (&second, !script_first, 0)]
+        {
+            seed_unrecorded_task(sandbox);
+            let mut command = task_pane_exited(if use_script {
+                old_script(sandbox, &plugin)
+            } else {
+                plugin.command(sandbox, &["event"])
+            });
+            // One state directory for both, so that the second event finds a
+            // stamp for a task that is not recorded yet.
+            command.env("HERDR_PLUGIN_STATE_DIR", first.root.join("runtime"));
+            assert_eq!(reconciled_at_once(vec![command]), reconciles);
+            assert_eq!(recorded_outcomes(sandbox), reconciles);
+        }
+    }
+}
+
+/// Fails if a script and a command in the same instant disturb each other.
+/// They have different locks, so each side may reconcile once; the outcome is
+/// recorded once all the same.
+#[test]
+fn the_script_and_the_command_at_once_record_one_outcome() {
+    let (sandbox, plugin) = (Sandbox::new(), Plugin::new());
+    seed_unrecorded_task(&sandbox);
+    let events = (0..6)
+        .map(|number| {
+            task_pane_exited(if number % 2 == 0 {
+                old_script(&sandbox, &plugin)
+            } else {
+                plugin.command(&sandbox, &["event"])
+            })
+        })
+        .collect();
+    let reconciled = reconciled_at_once(events);
+    assert!((1..=2).contains(&reconciled), "{reconciled}");
+    assert_eq!(recorded_outcomes(&sandbox), 1);
+    // The script takes a file `task-*.lock` for somebody's lock.
+    let mut left: Vec<_> = fs::read_dir(sandbox.root.join("runtime/reconcile-event"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name != "debounce.lock")
+        .collect();
+    left.sort();
+    assert_eq!(left, ["task-20250101-fixer-abcdef.stamp"]);
 }
