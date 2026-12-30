@@ -870,7 +870,7 @@ Rust about: Queue, flush or check operator notifications
 | `--check` | — | flag | Rust-only and read-only: lists the messages ntfy holds for the topic (time, priority, title) and the number left today. Conflicts with `--flush` and with `--project`, `--title`, `--message`, `--tag` and the episode flags. |
 | `--episode-key` | KEY | KEY |  |
 | `--episode-state` | PATH | PATH | JSON episode file; only used together with `--episode-key`. |
-| `--flush` | flag | flag | Rust-only bounds: records over 24 hours old are not sent but logged as expired in `notify-sent.jsonl`, kept in full in `notify-digested.jsonl` and mailed to the hub once, and replays count against the fleet hourly cap. It stops at the first 429, refusal, server error, timeout or network failure. `sweep --tick` runs it too, at most five pushes per tick. |
+| `--flush` | flag | flag | Rust-only bounds: records over 24 hours old are not sent but logged as expired in `notify-sent.jsonl`, kept in full in `notify-digested.jsonl` and mailed to the hub once, and replays count against the fleet hourly cap. It stops at the first 429, refusal, server error, timeout or network failure. `sweep --tick` runs it too, at most five pushes per tick, and without a topic only to let old records expire. |
 | `--message` | MESSAGE | TEXT |  |
 | `--priority` | VAL {default, high, low, urgent} | PRIORITY |  |
 | `--project` | NAME | PROJECT |  |
@@ -882,6 +882,9 @@ status; a 2xx without a readable id prints `accepted, no id` and is not queued;
 stderr names why a failed push was queued. With no topic configured both sides
 still print `ntfy unreachable, queued to outbox`; Rust adds a line naming the
 topic file when that file is empty or unreadable, or when no config was named.
+Both sides keep 200 queued records and drop the oldest; Rust also writes a line
+with `"status": "dropped"` for each to `notify-sent.jsonl`, and drops none while
+that file cannot be written.
 
 ### `onboard`
 

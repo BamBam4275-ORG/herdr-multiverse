@@ -93,6 +93,9 @@ A queued alert that is more than 24 hours old never reaches the phone. The
 next flush takes all such alerts out of the queue together, adds a line with
 `"status": "expired"` for each to `notify-sent.jsonl`, and sends the hub one
 mail with their number, the oldest and newest time and the sending projects.
+A fleet without a topic sends nothing, but its `sweep --tick` lets old alerts
+expire in the same way. The queue holds 200 alerts; one that is dropped to make
+room gets a line with `"status": "dropped"` in `notify-sent.jsonl`.
 See [the queue](architecture.md#damaged-state-reader-policy) for the details.
 
 Each project's own task history — briefs, results, status files, the
@@ -954,7 +957,7 @@ moves its repository directory while keeping history and open cards intact:
 | `<state_dir>/notify-state.json` | `projects.<old>` rate-limit key | **Rewrite** key `<old>` -> `<new>` |
 | `<state_dir>/notify-outbox.jsonl` | `project`, `subject`, `episode_key`, `episode_state` | **Rewrite** matching project name / moved path |
 | `<state_dir>/notify-digested.jsonl` | Append-only log of expired alerts in full | **Leave** untouched |
-| `<state_dir>/notify-sent.jsonl` | Bounded log of accepted sends and expired alerts | **Leave** untouched |
+| `<state_dir>/notify-sent.jsonl` | Bounded log of accepted sends and of expired and dropped alerts | **Leave** untouched |
 | `<hub>/.multiverse/notify-state.json` | `picker_blocked\|<old>\|*` episode keys | **Rewrite** prefix to `picker_blocked\|<new>\|*` |
 | `<state_dir>/breaker-state.json` | `evidence_path`, `trial_project_root`, `trial_artifact_root` | **Rewrite** prefix only when `--path` moves the repo |
 | `<state_dir>/lifecycle/upgrade-resume.json` | `projects[].{name,path,previous_names}`, `pending_asks[].holder`, `heavy_slot_queue`, `dispatch_queue` | **Rewrite** matching project name / moved path; append `<old>` to the snapshot's `previous_names` so upgrade recovery reads pre-rename mail and asks. `pending_asks[].asker` stays the raw log value |

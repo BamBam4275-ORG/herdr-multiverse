@@ -294,6 +294,56 @@ fn a_sweep_tick_empties_the_queue_a_few_at_a_time_and_never_sends_an_old_alert()
     assert_private(&text);
 }
 
+/// Card `20261230-b-af83a3`: a fleet without a topic pushes nothing, but its
+/// old alerts expire as with one. Revert that fails it: return from
+/// `replay_on_tick` when there is no topic, or replay the young ones too.
+#[test]
+fn a_tick_without_a_topic_lets_old_alerts_expire_and_pushes_nothing() {
+    let ntfy = FakeNtfy::new();
+    let hub = with_hub(&ntfy);
+    fs::remove_file(ntfy.sandbox.root.join("config/ntfy-topic")).unwrap();
+    let outbox = ntfy.state().join("notify-outbox.jsonl");
+
+    // Young alerts only: every tick leaves them alone and says nothing.
+    save_outbox(&outbox, &[queued("fresh", 2)]).unwrap();
+    let output = ntfy.cli(&["sweep", "--tick"]);
+    assert_code(&output, 0);
+    let text = stdout(&output);
+    assert!(!text.contains("notify queue:"), "{text}");
+    assert_eq!(ntfy.waiting(), ["fresh"]);
+
+    let records = [queued("old-1", 30), queued("old-2", 40), queued("fresh", 2)];
+    save_outbox(&outbox, &records).unwrap();
+    assert_code(&ntfy.cli(&["sweep", "--tick", "--dry-run"]), 0);
+    assert_eq!(ntfy.waiting().len(), 3, "a dry run must expire nothing");
+
+    let output = ntfy.cli(&["sweep", "--tick"]);
+    assert_code(&output, 0);
+    let text = stdout(&output);
+    for line in [
+        "notify queue: 2 older than 24 hours expired, not sent; the hub has one mail about them\n",
+        "notify queue: 1 waiting for an ntfy topic\n",
+    ] {
+        assert!(text.contains(line), "{line:?} not in {text}");
+    }
+    assert_private(&text);
+    assert_eq!(ntfy.waiting(), ["fresh"]);
+    let log = send_log(&ntfy.state());
+    assert_eq!(log.lines().count(), 2);
+    assert_eq!(log.matches("\"status\": \"expired\"").count(), 2);
+    let mail = expired_mail(&hub);
+    assert_eq!(mail.len(), 1);
+    assert!(mail[0].contains("2 alerts"), "{}", mail[0]);
+
+    // Once is enough.
+    let output = ntfy.cli(&["sweep", "--tick"]);
+    assert_code(&output, 0);
+    assert!(!stdout(&output).contains("notify queue:"));
+    assert_eq!(expired_mail(&hub), mail);
+    assert_eq!(send_log(&ntfy.state()), log);
+    assert_eq!(ntfy.request_count(), 0, "nothing may be pushed");
+}
+
 /// Without a hub nobody would hear of an expired alert, so it stays queued and
 /// still does not ring. Revert that fails it: expire it anyway, or push it.
 #[test]

@@ -107,7 +107,8 @@ pub const PER_PROJECT_HOURLY_CAP: usize = 6;
 /// `FLEET_HOURLY_CAP` — never bypassed, urgent or not.
 pub const FLEET_HOURLY_CAP: usize = 20;
 
-/// `OUTBOX_MAX_LINES` — oldest dropped first once the outbox is this long.
+/// `OUTBOX_MAX_LINES` — once the outbox is this long, [`enqueue`] drops the
+/// oldest first and records each one in [`SEND_LOG_FILENAME`].
 pub const OUTBOX_MAX_LINES: usize = 200;
 
 /// `STALE_CLAIM_AFTER` — a `flush` claim file older than this is assumed
@@ -123,8 +124,9 @@ pub const EXPIRE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 /// and in the same line format. Append-only and never trimmed.
 pub const DIGEST_LOG_FILENAME: &str = "notify-digested.jsonl";
 
-/// Where [`record_sent`] keeps the proof of each push the server accepted, and
-/// [`flush_bounded`] one line per record that expired unsent.
+/// Where [`record_sent`] keeps the proof of each push the server accepted,
+/// [`flush_bounded`] one line per record that expired unsent, and [`enqueue`]
+/// one per record it dropped for [`OUTBOX_MAX_LINES`].
 pub const SEND_LOG_FILENAME: &str = "notify-sent.jsonl";
 
 /// [`SEND_LOG_FILENAME`] keeps this many lines, dropping the oldest first. A
@@ -1391,12 +1393,6 @@ pub fn rename_project_in_outbox_text(
 
 /// Serialize outbox records to the exact sorted-keys JSONL bytes [`save_outbox`] writes.
 pub fn serialize_outbox(records: &[QueuedNotification]) -> Vec<u8> {
-    let start = records.len().saturating_sub(OUTBOX_MAX_LINES);
-    serialize_records(&records[start..])
-}
-
-/// [`serialize_outbox`]'s line format, without its [`OUTBOX_MAX_LINES`] cap.
-fn serialize_records(records: &[QueuedNotification]) -> Vec<u8> {
     let mut text = String::new();
     for record in records {
         let value = serde_json::to_value(record).expect("QueuedNotification always serializes");
@@ -1406,9 +1402,10 @@ fn serialize_records(records: &[QueuedNotification]) -> Vec<u8> {
     text.into_bytes()
 }
 
-/// Full rewrite, oldest-dropped-first past [`OUTBOX_MAX_LINES`],
-/// `json.dumps(record, sort_keys=True)` per line (same `Value` round-trip
-/// as [`NotifyState::save`], for the same sorted-keys reason).
+/// Full rewrite, `json.dumps(record, sort_keys=True)` per line (same `Value`
+/// round-trip as [`NotifyState::save`], for the same sorted-keys reason).
+/// Writes every record: only [`enqueue`] applies [`OUTBOX_MAX_LINES`],
+/// because it records what it drops.
 pub fn save_outbox(path: &Path, records: &[QueuedNotification]) -> io::Result<()> {
     let bytes = serialize_outbox(records);
     support::atomic_write(path, &bytes, 0o600)
@@ -1420,6 +1417,12 @@ pub fn save_outbox(path: &Path, records: &[QueuedNotification]) -> io::Result<()
 /// it, two concurrent appends — or a concurrent [`claim_outbox`] rename —
 /// can race this load-then-save and silently drop or duplicate a queued
 /// record.
+///
+/// Past [`OUTBOX_MAX_LINES`] the oldest records leave the queue, each with a
+/// `dropped` line in [`SEND_LOG_FILENAME`] (card `20261230-b-af83a3`). The log
+/// is written first, so a crash in between can repeat a line but never drops a
+/// record without one. If it cannot be written, nothing is dropped: the queue
+/// grows past the limit, with a warning on stderr, until the log works again.
 pub fn enqueue(path: &Path, record: QueuedNotification) -> Result<(), NotifyError> {
     let state_dir = path.parent().unwrap_or_else(|| Path::new("."));
     let _guard = acquire_rate_lock(state_dir)?;
@@ -1427,8 +1430,34 @@ pub fn enqueue(path: &Path, record: QueuedNotification) -> Result<(), NotifyErro
     preserve_damaged_outbox(&read)?;
     let mut records = read.records;
     records.push(record);
+    let excess = records.len().saturating_sub(OUTBOX_MAX_LINES);
+    if excess > 0 {
+        match record_dropped(state_dir, &records[..excess]) {
+            Ok(()) => {
+                records.drain(..excess);
+            }
+            Err(error) => eprintln!(
+                "warning: the notify queue holds {}, more than its limit of {OUTBOX_MAX_LINES}; \
+                 none was dropped, because {SEND_LOG_FILENAME} could not be written: {error}",
+                counted(records.len(), "alert"),
+            ),
+        }
+    }
     save_outbox(path, &records)?;
     Ok(())
+}
+
+/// Add a `dropped` line to [`SEND_LOG_FILENAME`] for each of `records`.
+fn record_dropped(state_dir: &Path, records: &[QueuedNotification]) -> Result<(), NotifyError> {
+    let dropped_at = support::now_stamp();
+    let lines: Vec<String> = records
+        .iter()
+        .map(|record| {
+            let record = redact_record(record);
+            unsent_line(&record, &unsent_id(&record), "dropped", &dropped_at)
+        })
+        .collect();
+    append_send_log(state_dir, &lines)
 }
 
 /// Put `records` a replay may not send yet back at the end of the outbox, in
@@ -1441,7 +1470,7 @@ fn requeue_held(path: &Path, records: &[QueuedNotification]) -> Result<(), Notif
     preserve_damaged_outbox(&read)?;
     let mut queued = read.records;
     queued.extend_from_slice(records);
-    support::atomic_write(path, &serialize_records(&queued), 0o600)?;
+    save_outbox(path, &queued)?;
     Ok(())
 }
 
@@ -1564,7 +1593,7 @@ pub fn reclaim_stale_claims(
         preserve_damaged_outbox(&current)?;
         let mut records = reclaimed.clone();
         records.extend(current.records);
-        support::atomic_write(outbox_path, &serialize_records(&records), 0o600)?;
+        save_outbox(outbox_path, &records)?;
     }
     for claimed_path in consumed {
         let _ = fs::remove_file(claimed_path);
@@ -1765,11 +1794,24 @@ fn is_expired(record: &QueuedNotification, now: OffsetDateTime) -> bool {
     support::parse_flexible(&record.queued_at).is_some_and(|queued| now - queued > EXPIRE_AFTER)
 }
 
-/// A queued record has no id of its own, so an expired one gets the hash of
-/// its (redacted) outbox line, the same on every retry.
-fn expired_id(record: &QueuedNotification) -> String {
+/// A queued record has no id of its own, so one that leaves the queue unsent
+/// gets the hash of its (redacted) outbox line, the same on every retry.
+fn unsent_id(record: &QueuedNotification) -> String {
     let value = serde_json::to_value(record).expect("QueuedNotification always serializes");
     crate::nudge_memory::fingerprint(&to_py_json_line(&value))[..16].to_string()
+}
+
+/// The [`SEND_LOG_FILENAME`] line for a (redacted) record that left the queue
+/// unsent at `time`: `status` says why. Never the message.
+fn unsent_line(record: &QueuedNotification, id: &str, status: &str, time: &str) -> String {
+    to_py_json_line(&serde_json::json!({
+        "id": id,
+        "project": record.project,
+        "queued_at": record.queued_at,
+        "status": status,
+        "time": time,
+        "title": record.title,
+    }))
 }
 
 /// The hub's one mail about `old`: how many, from when to when, and which
@@ -1841,7 +1883,7 @@ fn append_digest_log(
             bytes.push(b'\n');
         }
     }
-    bytes.extend(serialize_records(records));
+    bytes.extend(serialize_outbox(records));
     log.write_all(&bytes)?;
     log.sync_all()
 }
@@ -1864,21 +1906,12 @@ fn expire_old(
     let mut digest = crate::log::private_file(&state_dir.join(DIGEST_LOG_FILENAME), true)
         .map_err(|error| format!("{DIGEST_LOG_FILENAME}: {error}"))?;
 
-    let mut ids: Vec<String> = old.iter().map(expired_id).collect();
+    let mut ids: Vec<String> = old.iter().map(unsent_id).collect();
     let expired_at = support::format_seconds_utc(now);
     let lines: Vec<String> = old
         .iter()
         .zip(&ids)
-        .map(|(record, id)| {
-            to_py_json_line(&serde_json::json!({
-                "id": id,
-                "project": record.project,
-                "queued_at": record.queued_at,
-                "status": "expired",
-                "time": expired_at,
-                "title": record.title,
-            }))
-        })
+        .map(|(record, id)| unsent_line(record, id, "expired", &expired_at))
         .collect();
 
     let hub = hub_root().map_err(|error| format!("the hub's mail: {error}"))?;
@@ -1975,17 +2008,38 @@ pub enum Push {
 /// Whether a flush has anything to replay: a non-empty outbox, or a claim an
 /// earlier flush left. Reads only, so an idle sweep tick writes nothing.
 pub fn replay_pending(state_dir: &Path) -> bool {
-    const OUTBOX: &str = "notify-outbox.jsonl";
-    if fs::metadata(state_dir.join(OUTBOX)).is_ok_and(|outbox| outbox.len() > 0) {
-        return true;
-    }
-    let Ok(entries) = fs::read_dir(state_dir) else {
-        return false;
-    };
-    entries.flatten().any(|entry| {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        name.starts_with(OUTBOX) && name.ends_with(".claimed")
+    fs::metadata(state_dir.join(OUTBOX_FILENAME)).is_ok_and(|outbox| outbox.len() > 0)
+        || !left_claims(state_dir).is_empty()
+}
+
+/// Whether the queue, or a claim an earlier flush left, holds a record older
+/// than [`EXPIRE_AFTER`]. Reads only: a fleet without a topic asks this before
+/// it touches a queue it cannot send. A file that cannot be read counts as
+/// holding none.
+pub fn expiry_pending(state_dir: &Path) -> bool {
+    let now = OffsetDateTime::now_utc();
+    let mut files = left_claims(state_dir);
+    files.push(state_dir.join(OUTBOX_FILENAME));
+    files.iter().any(|file| {
+        load_outbox(file).is_ok_and(|queue| queue.iter().any(|record| is_expired(record, now)))
     })
+}
+
+const OUTBOX_FILENAME: &str = "notify-outbox.jsonl";
+
+/// Every claim file in `state_dir`, whatever its age.
+fn left_claims(state_dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(state_dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.starts_with(OUTBOX_FILENAME) && name.ends_with(".claimed")
+        })
+        .map(|entry| entry.path())
+        .collect()
 }
 
 /// [`flush_bounded`] with no limit on attempts and a transport that never
@@ -2036,7 +2090,9 @@ pub fn flush(
 /// At most `max_attempts` pushes are tried, and none after one that returned
 /// [`Push::Stopped`]. Every record not tried goes back to the outbox in order
 /// and is returned as `Queued` with `unreachable` false (card
-/// `20261229-b-d0ff99`).
+/// `20261229-b-d0ff99`). With `max_attempts` 0 `transport` is never called,
+/// which is how a fleet without a topic lets old alerts expire (card
+/// `20261230-b-af83a3`).
 ///
 /// Expired records are settled first and together (`expire_old`), returned as
 /// [`Outcome::Expired`]. `hub_root` is asked for the hub's project directory
@@ -2108,10 +2164,9 @@ pub fn flush_bounded(
         // lands, every record before `idx` has already left the claim, so
         // an error partway through this record (or a later one) leaves a
         // stale-claim reclaim nothing to re-deliver except what is still
-        // genuinely outstanding. Not cut to [`OUTBOX_MAX_LINES`], which
-        // would leave a crash nothing to recover the rest from.
+        // genuinely outstanding.
         if let Some(path) = &claim {
-            support::atomic_write(path, &serialize_records(&fresh[idx..]), 0o600)?;
+            save_outbox(path, &fresh[idx..])?;
         }
         if stopped.get() || attempts.get() >= max_attempts {
             let held: Vec<QueuedNotification> = fresh[idx..].iter().map(redact_record).collect();
@@ -2896,6 +2951,69 @@ mod tests {
         );
     }
 
+    /// Card `20261230-b-af83a3`: each record dropped for the limit leaves a
+    /// line, redacted and without its text. Revert that fails it: drop
+    /// `record_dropped` from [`enqueue`], or cut in [`save_outbox`] again.
+    #[test]
+    fn a_record_dropped_for_the_limit_is_recorded_in_the_send_log() {
+        let dir = mv_core::test_support::private_tempdir();
+        let outbox = dir.path().join("notify-outbox.jsonl");
+        let mut full: Vec<QueuedNotification> = (0..=OUTBOX_MAX_LINES)
+            .map(|i| sample("demo-app", &format!("n{i}")))
+            .collect();
+        full[1].project = "ghp_exampleCredential1234567890".to_string();
+        save_outbox(&outbox, &full).unwrap();
+        assert_eq!(load_outbox(&outbox).unwrap(), full, "only enqueue drops");
+        assert!(send_log(dir.path()).is_empty());
+
+        enqueue(&outbox, sample("demo-app", "newest")).unwrap();
+
+        let queued = load_outbox(&outbox).unwrap();
+        assert_eq!(queued.len(), OUTBOX_MAX_LINES);
+        assert_eq!(queued[0].title, "n2");
+        assert_eq!(queued[OUTBOX_MAX_LINES - 1].title, "newest");
+        let log = send_log(dir.path());
+        assert_eq!(log.len(), 2);
+        for (line, record) in log.iter().zip(&full) {
+            assert_eq!(line["status"], "dropped");
+            assert_eq!(line["title"], record.title);
+            assert_eq!(line["queued_at"], record.queued_at);
+            assert_eq!(line["id"].as_str().unwrap().len(), 16);
+            assert!(support::parse_flexible(line["time"].as_str().unwrap()).is_some());
+        }
+        assert_eq!(log[0]["project"], "demo-app");
+        let text = fs::read_to_string(dir.path().join(SEND_LOG_FILENAME)).unwrap();
+        for private in ["body", "ghp_example"] {
+            assert!(!text.contains(private), "{private:?} in {text}");
+        }
+    }
+
+    /// Revert that fails it: drop the record although its line could not be
+    /// written, or refuse the new one.
+    #[test]
+    fn nothing_is_dropped_while_the_send_log_cannot_be_written() {
+        let dir = mv_core::test_support::private_tempdir();
+        let outbox = dir.path().join("notify-outbox.jsonl");
+        let log = dir.path().join(SEND_LOG_FILENAME);
+        let full: Vec<QueuedNotification> = (0..OUTBOX_MAX_LINES)
+            .map(|i| sample("demo-app", &format!("n{i}")))
+            .collect();
+        save_outbox(&outbox, &full).unwrap();
+        // A directory in a file's place cannot be written, even by root.
+        fs::create_dir(&log).unwrap();
+        enqueue(&outbox, sample("demo-app", "first over")).unwrap();
+        let queued = load_outbox(&outbox).unwrap();
+        assert_eq!(queued.len(), OUTBOX_MAX_LINES + 1);
+        assert_eq!(queued[0].title, "n0");
+
+        fs::remove_dir(&log).unwrap();
+        enqueue(&outbox, sample("demo-app", "second over")).unwrap();
+        let queued = load_outbox(&outbox).unwrap();
+        assert_eq!(queued.len(), OUTBOX_MAX_LINES);
+        assert_eq!(queued[0].title, "n2");
+        assert_eq!(send_log(dir.path()).len(), 2);
+    }
+
     #[test]
     fn load_outbox_skips_unparsable_lines_instead_of_failing() {
         let dir = tempdir().unwrap();
@@ -3439,9 +3557,28 @@ mod tests {
         assert!(replay_pending(dir.path()));
     }
 
+    /// Card `20261230-b-af83a3`: only an old alert, in the queue or in a left
+    /// claim, makes a fleet without a topic touch its queue. Revert that fails
+    /// it: ask [`replay_pending`] instead, or look at the outbox alone.
+    #[test]
+    fn expiry_is_pending_for_an_old_record_only() {
+        let dir = mv_core::test_support::private_tempdir();
+        let outbox = dir.path().join("notify-outbox.jsonl");
+        assert!(!expiry_pending(&dir.path().join("absent")));
+        assert!(!expiry_pending(dir.path()));
+        save_outbox(&outbox, &[aged("demo-app", "young", 23)]).unwrap();
+        assert!(replay_pending(dir.path()));
+        assert!(!expiry_pending(dir.path()));
+        let records = [aged("demo-app", "young", 23), aged("demo-app", "old", 25)];
+        save_outbox(&outbox, &records).unwrap();
+        assert!(expiry_pending(dir.path()));
+        fs::rename(&outbox, claim_path(&outbox, 4242)).unwrap();
+        assert!(expiry_pending(dir.path()));
+    }
+
     /// Holding a record back must not be what drops it, so a requeue is not
     /// cut to the outbox's own line cap. Revert that fails it: requeue
-    /// through [`save_outbox`].
+    /// through [`enqueue`].
     #[test]
     fn requeueing_held_records_drops_none_past_the_outbox_cap() {
         let dir = mv_core::test_support::private_tempdir();
