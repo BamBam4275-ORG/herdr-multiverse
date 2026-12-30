@@ -9,6 +9,109 @@ changes.
 
 ## [Unreleased]
 
+## [0.1.88] - 2026-12-30
+
+Upgrade notes: a running lane keeps the lane guard it was started with, so
+dispatch a lane again to give it the fixed one. `worktrees <path> --prune` no
+longer removes anything by itself; scripts that prune need `--yes`. The Nexus
+prompt changed, so `multiverse check` reports running coordinators as stale until
+each one is reseeded; do that while its pane is idle, without an open prompt or a
+half-typed line.
+
+### Added
+
+- Windows: add nonblocking far-byte file locks, file-identity reentry, private
+  queue tickets and POSIX ticket removal, with Windows process and queue tests.
+  Lock hand-over to a child remains explicitly unsupported.
+- Windows: local times now use the system's time zone, with the daylight rules
+  of the year in question, instead of silently showing UTC. `TZ` may be a POSIX
+  rule such as `EST5EDT,M3.2.0,M11.1.0`; a name such as `Europe/Berlin` cannot
+  be used there and gives no local time.
+- Lanes: `production_hosts` in `[projects.<name>]` lists hosts that no
+  dispatched lane of any project may reach over SSH, on any port or through a
+  jump host, whatever `lane_remote` says and also without a build host. The
+  `ssh`, `scp` and `sftp` wrappers refuse before anything is sent, `rsync` and
+  `git` over SSH included, and a lane whose wrappers cannot be written does not
+  start. It stops accidents and is no security boundary.
+- CLI: `dispatch --allow-production-host <NAME>` lets one lane reach a host that
+  its own project lists. The brief, the preview and `routing.log` name it, and a
+  re-dispatch does not inherit it.
+- Add Windows support for `mv-config`, including file-identity config aliases,
+  native home paths, private environment and credential validation, private
+  migration rewrites and backups, and Windows CI coverage for the crate.
+- Added Windows coverage for the Herdr client and compiled fake, including
+  case-insensitive test guards and environment names, exact argument transport,
+  explicit command-line limit errors, screen CRLF handling and descendant cleanup.
+- Windows: secure regular-file reads now walk directory handles and refuse all
+  reparse points, hard links, ambiguous names and unsupported path namespaces.
+  Owned-file reads inspect the same handle and require a trusted owner and writers;
+  public reading is allowed, matching Unix. Atomic replacement and deletion still refuse.
+- Windows: `mv-core` writes guarded folders and removes whole trees through
+  held folder handles, so that a link or a junction, also one put there
+  meanwhile, never leads outside. New folders are private from their creation.
+  Removal stops at a link inside the tree and leaves it. Read-only files and
+  files with unusual names are removed. A file that another program holds is an
+  error after one second, and the error names it. `fsync_dir` still refuses.
+- Windows: a cloud placeholder is recognised even if Windows disguises it as an
+  ordinary file. This needs Windows 10, version 1709, or later.
+- CLI: the hidden command group `multiverse plugin` with `plugin action`,
+  `plugin inspect-task` and `plugin reclaim-preview`, which behave as the
+  plugin scripts `plugin-action.sh`, `inspect-task.sh` and
+  `reclaim-preview.sh`. The plugin manifest does not use them yet.
+- Windows: `mv-core` writes and replaces files atomically. A new file is
+  private from its creation, is flushed, and takes its name in one rename, so a
+  reader sees the whole old or the whole new file. A mode that lets the group
+  or others in, a folder under the target's name, and a link among the folders
+  above are refused. `fsync_dir`, guarded multi-file writes and recursive
+  deletion still refuse.
+- Windows: `mv-core` can start a bounded child with any mix of pipes and the
+  null device, not only one with both outputs captured. Such a child is a
+  member of its own job object from its first instruction.
+- Windows: `mv_core::proc::suite` holds a heavy slot for a suite that ends with
+  its wrapper. Nobody gets the slot while a process of the suite still lives,
+  also when the wrapper is killed. The `heavy` command does not use it yet.
+
+### Changed
+
+- **Breaking:** `worktrees <path> --prune` is now a plan and removes nothing.
+  Add `--yes` to remove what it lists; scripts that prune need it. `--force`
+  alone is a plan too, and `--dry-run` wins over `--yes`. With `--yes`, prune
+  does what `--prune --yes` did before, ignored files and caches included; the
+  mode that removed lanes and only reported caches is gone.
+- The prune plan lists the same lanes as the run, names the ignored files and
+  folders that go with each lane, no longer says "removed" or "reclaimed", and
+  ends with the exact command that does it. `check --verbose` counts the same
+  lanes, and the low-disk line and the live-pane hint name the `--yes` step.
+
+### Fixed
+
+- Automatic closes of finished lane panes now keep a person's unsent draft,
+  explain the keep once per pass, and let sweep reclaim, pre-dispatch reclaim,
+  or `tasks --reclaimable --yes` check again after the text is cleared.
+  Plain `tasks`, `tasks --reconcile`, and board reconciliation only attempt
+  to close panes whose outcomes they just recorded.
+  Vendor suggestions, sent messages, and the run's own brief still allow
+  closing; named operator closes keep their existing behavior.
+- CLI: every automatic close of a finished pane now checks background work
+  and input text together using one styled read. Running Claude shells and
+  Antigravity tasks, or unreadable panes of those vendors, stay open with a
+  reason and can be closed by a later reclaim after the work ends. Keeping
+  the pane does not change its recorded outcome or the command exit code.
+- Lanes: a shell started in a lane no longer moves the lane guard in front of a
+  test's fake `ssh`, `launchctl` or `systemctl`. The startup hooks put the guard
+  directly before the first `PATH` entry that holds real programs and leave
+  everything ahead of it, and a `PATH` without such an entry, as they are.
+  Before, a test that put its fake `ssh` first and started a bash or zsh script
+  could reach the real host.
+- Lanes: the startup hooks keep a `HERDR_BIN_PATH` that a test set to its own
+  fake. They bind the lane's proxy only when the variable is empty or names the
+  real Herdr.
+- Lanes: a zsh started with another `HOME` reads the startup files there when
+  the lane was started without a `ZDOTDIR`, not the ones of the lane's user.
+- The configuration tests that failed on real Windows now use paths that are
+  absolute there. A project roster that another program holds open is an error
+  on Windows, not a missing roster; the test now says so.
+
 ## [0.1.87] - 2026-12-30
 
 Upgrade notes: `worktrees --prune` now keeps a lane whose `.multiverse/` holds a
