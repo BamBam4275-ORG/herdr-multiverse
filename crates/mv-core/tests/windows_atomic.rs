@@ -297,7 +297,7 @@ fn only_one_of_two_writers_publishes_a_new_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("record");
         let results = thread::scope(|scope| {
-            [b'a', b'b']
+            *b"ab"
                 .map(|byte| {
                     let path = &path;
                     scope.spawn(move || {
@@ -334,7 +334,7 @@ fn two_writers_and_a_reader_never_see_a_mixed_or_missing_file() {
             }
             reads
         });
-        let writers = [b'a', b'b'].map(|byte| {
+        let writers = b"ab".map(|byte| {
             let path = &path;
             scope.spawn(move || {
                 for _ in 0..100 {
@@ -471,7 +471,7 @@ fn atomic_process_helper() {
     let root = PathBuf::from(root);
     let started = Instant::now();
     while started.elapsed() < BOUND {
-        for byte in [b'b', b'a'] {
+        for byte in *b"ba" {
             write_atomic(&root.join("store.json"), &text(byte)).unwrap();
         }
         // Only now, so that the kill never comes before the loop runs.
