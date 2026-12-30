@@ -1952,7 +1952,7 @@ fn reclaimable_and_report(
         .iter()
         .map(|candidate| match config {
             Some(config) => {
-                super::dispatch::reclaim_shell_check(root, config, &lane_tasks, candidate, agents)
+                super::dispatch::reclaim_shell_check(config, &lane_tasks, candidate, agents)
             }
             None => ReclaimShellCheck::Clear,
         })
@@ -2215,7 +2215,7 @@ fn failed_starts_and_report(
             .or_else(|| {
                 let config = config.filter(|_| failed.occupied)?;
                 shell_kept_because(super::dispatch::reclaim_shell_check(
-                    root, config, lane_tasks, candidate, agents,
+                    config, lane_tasks, candidate, agents,
                 ))
                 .map(str::to_string)
             });

@@ -2551,9 +2551,9 @@ pub struct ReconcileOutcome {
     pub append_failed: Vec<String>,
 }
 
-/// Shared reconcile: record UNRECORDED outcomes, optionally close settled
-/// panes, optionally `converge_stale`. Mirrors `tasklog.reconcile` plus
-/// `converge_stale` so board can call the same function next.
+/// Shared reconcile: record UNRECORDED outcomes, optionally close panes
+/// whose outcomes this pass recorded, optionally `converge_stale`. Mirrors
+/// `tasklog.reconcile` plus `converge_stale` so board can call the same function next.
 /// `input_line_is_free` is the caller's input-line guard, asked once, after
 /// identity and readiness checks, immediately before each pane close.
 pub fn reconcile_project<A: AgentPanes>(
@@ -2742,50 +2742,6 @@ fn reconcile_project_inner<A: AgentPanes>(
                 .find(|agent| agent.pane_id == pane)
                 .and_then(|agent| agent.status);
             recorded_panes.push((item.task_idx, first));
-        }
-    }
-
-    // A pane kept for a draft is already recorded on the next pass. Revisit
-    // finished, clean lanes too, without re-recording their outcomes. Failed
-    // starts have separate dialog/occupancy checks in the reclaim command.
-    if req.close_panes {
-        let is_live = |pane: &str| live_status.iter().any(|agent| agent.pane_id == pane);
-        let checks = reclaim_lane_checks(root, tasks, &is_live, &mut lane_probe_cache);
-        for (index, task) in tasks.iter().enumerate() {
-            if !task.recorded
-                || task.failed_to_start()
-                || task.pane_reused
-                || req.only_task.is_some_and(|only| only != task.task_id)
-                || recorded_ids.contains(&task.task_id)
-                || !reclaim_lane_is_safe(task, &checks)
-            {
-                continue;
-            }
-            let Some(current) = task.own_agent(&live_status) else {
-                continue;
-            };
-            if !current.status.is_some_and(AgentState::is_ready_for_input) {
-                continue;
-            }
-            if task.agent.is_some()
-                && !label_names_task(
-                    agents.pane_label(&current.pane_id).as_deref(),
-                    &task.task_id,
-                )
-            {
-                continue;
-            }
-            let lane_root = root.join(".multiverse/worktrees").join(lane_task_id(task));
-            if lane_root.is_dir()
-                && !agents
-                    .confirm_live(&current.pane_id, task.agent.as_deref().unwrap_or(""))
-                    .is_some_and(|confirmed| {
-                        cwd_confirms_lane(confirmed.cwd.as_deref(), &lane_root)
-                    })
-            {
-                continue;
-            }
-            recorded_panes.push((index, current.status));
         }
     }
 

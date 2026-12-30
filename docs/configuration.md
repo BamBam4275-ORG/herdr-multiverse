@@ -3472,8 +3472,10 @@ pre-dispatch reclaim, `tasks` reconciliation and `--reclaimable --yes`, board
 reconciliation, `dispatch --into`, re-dispatch cleanup, and the teardown of a
 successful `dispatch --wait` or council turn. A person's draft keeps the pane
 open and the pass says why. A dispatch into another lane can still proceed.
-Once the text is submitted or cleared, the next reconciliation or reclaim
-pass checks again and can close the pane.
+`tasks`, `tasks --reconcile`, and board reconciliation only attempt to close
+panes whose outcomes they have just recorded. Once the text is submitted or
+cleared, sweep reclaim, pre-dispatch reclaim, or `tasks --reclaimable --yes`
+can check a kept pane again and close it.
 
 Grey suggestions, vendor placeholders, messages already sent above the input
 box, and the run's own brief do not keep a pane. Finished panes use the same

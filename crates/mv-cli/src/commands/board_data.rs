@@ -8,7 +8,7 @@
 //! shortage — is retried rather than read as an unreachable Herdr; the
 //! reply is read with this file's hand-rolled JSON reader).
 //!
-//! A one-shot board reconciles settled tasks, closes confirmed idle panes,
+//! A one-shot board reconciles settled tasks, closes their confirmed idle panes,
 //! and expires stranded AWAITING tasks through `mv_state::tasks::reconcile_project`.
 //! `--no-reconcile`, `--read-only`, and watch skip these lifecycle writes.
 //! A completed pass stamps the project `.multiverse/orchestrator-pass` marker.
@@ -593,49 +593,6 @@ impl AgentPanes for BoardAgents<'_> {
         fetch_live_agents(self.binary)
             .ok()
             .map(|agents| agent_statuses(&agents))
-    }
-
-    fn pane_label(&mut self, pane_id: &str) -> Option<String> {
-        let result = run_herdr(mv_engine::mv_herdr::argv::pane_get(pane_id), self.binary).ok()?;
-        if !result.ok() {
-            return None;
-        }
-        let pane = result.payload.as_ref()?.get("result")?.get("pane")?;
-        if pane["pane_id"].as_str() != Some(pane_id) {
-            return None;
-        }
-        pane["label"].as_str().map(str::to_owned)
-    }
-
-    fn confirm_live(
-        &mut self,
-        pane_id: &str,
-        name: &str,
-    ) -> Option<mv_state::tasks::LiveConfirmation> {
-        let result = run_herdr(mv_engine::mv_herdr::argv::agent_get(name), self.binary).ok()?;
-        if !result.ok() {
-            return None;
-        }
-        let agent = result.payload.as_ref()?.get("result")?.get("agent")?;
-        if agent["pane_id"].as_str() != Some(pane_id) {
-            return None;
-        }
-        Some(mv_state::tasks::LiveConfirmation {
-            ready: agent["agent_status"]
-                .as_str()
-                .and_then(|status| {
-                    status
-                        .parse::<mv_engine::mv_herdr::envelope::AgentState>()
-                        .ok()
-                })
-                .is_some_and(mv_engine::mv_herdr::envelope::AgentState::is_ready_for_input),
-            state_change_seq: agent["state_change_seq"].as_u64(),
-            cwd: agent["foreground_cwd"]
-                .as_str()
-                .or_else(|| agent["cwd"].as_str())
-                .map(PathBuf::from),
-            terminal_id: agent["terminal_id"].as_str().map(str::to_owned),
-        })
     }
 
     fn read_styled(&mut self, pane: &str) -> Option<String> {

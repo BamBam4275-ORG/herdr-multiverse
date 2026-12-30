@@ -8797,7 +8797,7 @@ fn reclaim_stale_panes(
         if !still_its_own(candidate, &live_now) {
             continue;
         }
-        match reclaim_shell_check(root, config, &tasks, candidate, agents) {
+        match reclaim_shell_check(config, &tasks, candidate, agents) {
             ReclaimShellCheck::Clear => {}
             ReclaimShellCheck::WaitingOnShell | ReclaimShellCheck::WaitingOnTask => {
                 kept_waiting += 1;
@@ -8910,7 +8910,6 @@ fn report_kept_text(task: &mv_state::tasks::SweepTask, pane: &str) {
 /// check, so it reads each close candidate only once. Shared by pre-dispatch
 /// reclaim and `tasks --reclaimable`.
 pub(super) fn reclaim_shell_check(
-    _root: &Path,
     config: &Config,
     tasks: &[mv_state::tasks::SweepTask],
     candidate: &mv_state::tasks::ReclaimCandidate,
@@ -9246,7 +9245,7 @@ fn supersede_collision_predecessor(
     let Some(nearest) = predecessor_ids.first() else {
         return Ok(None);
     };
-    let originals = probe_retry_originals(config, root, task_id, &predecessor_ids, agents)?;
+    let originals = probe_retry_originals(root, task_id, &predecessor_ids, agents)?;
     let mut retry = None;
     for (original, occupancy) in &originals {
         let outcome = original_outcome(root, original);
@@ -9334,7 +9333,6 @@ fn label_ends_with_task(label: Option<&str>, task_id: &str) -> bool {
 /// adopted ([`mv_state::tasks::adopt_failed_start`], the check `tasks` and
 /// `sweep` make): it is recorded as started, and the retry is refused.
 fn probe_retry_originals(
-    _config: Option<&Config>,
     root: &Path,
     task_id: &str,
     predecessor_ids: &[String],
@@ -9864,7 +9862,7 @@ impl mv_state::worktrees::LaneObserver for ReclaimingLaneObserver<'_> {
             &lane.task,
             &mut agents,
             |candidate, agents| {
-                reclaim_shell_check(self.project, self.config, &tasks, candidate, agents)
+                reclaim_shell_check(self.config, &tasks, candidate, agents)
                     == ReclaimShellCheck::Clear
                     && tasks
                         .iter()
@@ -10027,7 +10025,6 @@ impl RealDispatchStore {
                     if !ids.is_empty() {
                         let mut agents = mv_state::tasks::HerdrAgents;
                         probe_retry_originals(
-                            Some(&self.config),
                             &self.project_root,
                             &self.task_id,
                             &ids,

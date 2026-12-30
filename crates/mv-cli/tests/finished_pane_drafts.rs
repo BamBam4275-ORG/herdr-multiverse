@@ -18,7 +18,26 @@ struct FinishedPane {
 
 impl FinishedPane {
     fn new(recorded: bool) -> Self {
+        Self::with_kind(recorded, "codex")
+    }
+
+    fn with_kind(recorded: bool, kind: &str) -> Self {
         let sandbox = Sandbox::new();
+        if kind == "claude" {
+            let path = sandbox.root.join("config/config.toml");
+            let config = fs::read_to_string(&path)
+                .unwrap()
+                .replace("kind = \"codex\"", "kind = \"claude\"\nshort = \"cl\"")
+                .replace(
+                    "config_dir_var = \"CODEX_HOME\"",
+                    "config_dir_var = \"CLAUDE_CONFIG_DIR\"",
+                )
+                .replace(
+                    "codex = \"gpt-test\"",
+                    "codex = \"gpt-test\"\nclaude = \"test-model\"",
+                );
+            fs::write(path, config).unwrap();
+        }
         let reply = sandbox.herdr(&[
             "workspace",
             "create",
@@ -34,7 +53,7 @@ impl FinishedPane {
             .unwrap()
             .to_owned();
         assert_code(
-            &sandbox.herdr(&["agent", "start", AGENT, "--pane", &pane, "--kind", "codex"]),
+            &sandbox.herdr(&["agent", "start", AGENT, "--pane", &pane, "--kind", kind]),
             0,
         );
         assert_code(
@@ -62,12 +81,16 @@ impl FinishedPane {
     }
 
     fn screen(&self, text: &str) {
+        self.screen_with_status(text, "done");
+    }
+
+    fn screen_with_status(&self, text: &str, status: &str) {
         let path = self.sandbox.root.join("fake-herdr.json");
         let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         state["text"][&self.pane] = json!(text);
         for agent in state["agents"].as_array_mut().unwrap() {
             if agent["pane_id"] == self.pane {
-                agent["agent_status"] = json!("done");
+                agent["agent_status"] = json!(status);
             }
         }
         fs::write(path, serde_json::to_vec(&state).unwrap()).unwrap();
@@ -96,6 +119,16 @@ impl FinishedPane {
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         (output, calls)
+    }
+
+    fn assert_no_close(&self, calls: &[Vec<String>]) {
+        assert!(
+            !calls.iter().any(|call| {
+                call.first().map(String::as_str) == Some("pane")
+                    && call.get(1).map(String::as_str) == Some("close")
+            }),
+            "a recorded pane must survive a listing: {calls:?}"
+        );
     }
 
     fn assert_last_read(&self, calls: &[Vec<String>], closed: bool) {
@@ -146,40 +179,50 @@ fn codex(text: &str) -> String {
     )
 }
 
-/// Dropping a guard closes the first draft. Checking only newly recorded
-/// outcomes leaves reconciliation's second pass open. An unconditional keep
-/// prevents empty and grey suggestion cases from closing.
+fn dispatch_args() -> Vec<&'static str> {
+    vec![
+        "dispatch",
+        "sandbox",
+        "Inspect the sample",
+        "--role",
+        "scout",
+        "--yes",
+        "--wait",
+        "--timeout",
+        "5",
+    ]
+}
+
+fn reclaim_args() -> Vec<&'static str> {
+    vec![
+        "tasks",
+        "sandbox",
+        "--no-reconcile",
+        "--reclaimable",
+        "--yes",
+    ]
+}
+
+/// Dropping a guard closes the first draft. Listings only try newly recorded
+/// outcomes; an existing reclaim path must return to a kept pane. An
+/// unconditional keep prevents empty and grey suggestion cases from closing.
 #[test]
-fn every_listing_close_keeps_a_finished_draft_and_rechecks_it_on_the_next_pass() {
-    for (args, recorded) in [
-        (vec!["sweep"], true),
+fn finished_drafts_survive_listings_and_close_on_a_later_reclaim() {
+    for (args, recorded, cleanup) in [
+        (vec!["sweep"], true, vec!["sweep"]),
+        (dispatch_args(), true, dispatch_args()),
+        (reclaim_args(), true, reclaim_args()),
+        (vec!["tasks", "sandbox"], false, vec!["sweep"]),
         (
-            vec![
-                "dispatch",
-                "sandbox",
-                "Inspect the sample",
-                "--role",
-                "scout",
-                "--yes",
-                "--wait",
-                "--timeout",
-                "5",
-            ],
-            true,
+            vec!["tasks", "sandbox", "--reconcile"],
+            false,
+            dispatch_args(),
         ),
         (
-            vec![
-                "tasks",
-                "sandbox",
-                "--no-reconcile",
-                "--reclaimable",
-                "--yes",
-            ],
-            true,
+            vec!["board", "sandbox", "--no-color"],
+            false,
+            reclaim_args(),
         ),
-        (vec!["tasks", "sandbox"], false),
-        (vec!["tasks", "sandbox", "--reconcile"], false),
-        (vec!["board", "sandbox", "--no-color"], false),
     ] {
         let fixture = FinishedPane::new(recorded);
         let draft = codex("please check the other case too");
@@ -199,8 +242,15 @@ fn every_listing_close_keeps_a_finished_draft_and_rechecks_it_on_the_next_pass()
         );
         fixture.assert_last_read(&calls, false);
 
-        fixture.screen(&codex(""));
-        let (output, calls) = fixture.run(&args, "cleared");
+        let cleared = codex("");
+        fixture.screen(&cleared);
+        if !recorded {
+            let (output, calls) = fixture.run(&args, "cleared-listing");
+            assert_code(&output, 0);
+            assert_eq!(fixture.read_screen().as_deref(), Some(cleared.as_str()));
+            fixture.assert_no_close(&calls);
+        }
+        let (output, calls) = fixture.run(&cleanup, "cleared-reclaim");
         assert_code(&output, 0);
         assert_eq!(
             fixture.read_screen(),
@@ -224,5 +274,32 @@ fn every_listing_close_keeps_a_finished_draft_and_rechecks_it_on_the_next_pass()
             );
             fixture.assert_last_read(&calls, true);
         }
+    }
+}
+
+/// Restoring reconciliation's recorded-lane revisit closes this empty input
+/// line even though the footer still reports the lane's running shell.
+#[test]
+fn listings_leave_a_recorded_idle_claude_pane_with_a_running_shell_open() {
+    let screen =
+        include_str!("../../../tests/fixtures/stall-cause/claude-shell-still-running-idle.txt");
+    assert!(mv_engine::dispatch::pane_busy_with_background_work(
+        "claude", screen
+    ));
+    assert_eq!(
+        mv_engine::input_line::input_line(screen, "claude"),
+        mv_engine::input_line::InputLine::Empty
+    );
+    for args in [
+        vec!["tasks", "sandbox"],
+        vec!["tasks", "sandbox", "--reconcile"],
+        vec!["board", "sandbox", "--no-color"],
+    ] {
+        let fixture = FinishedPane::with_kind(true, "claude");
+        fixture.screen_with_status(screen, "idle");
+        let (output, calls) = fixture.run(&args, "running-shell");
+        assert_code(&output, 0);
+        assert_eq!(fixture.read_screen().as_deref(), Some(screen));
+        fixture.assert_no_close(&calls);
     }
 }
