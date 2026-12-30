@@ -13316,7 +13316,7 @@ mod tests {
         let hooks = LaneGuardHooks::resolve(&own, PathBuf::from("herdr"), Some(&path));
         let system = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"].map(PathBuf::from);
         assert_eq!(hooks.program_dirs[..4], system);
-        assert_eq!(hooks.program_dirs[4..], [bin.clone()]);
+        assert_eq!(hooks.program_dirs[4..], *std::slice::from_ref(&bin));
         assert_eq!(hooks.herdr, [PathBuf::from("herdr"), bin.join("herdr")]);
     }
 
