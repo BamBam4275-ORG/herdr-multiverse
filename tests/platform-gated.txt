@@ -1208,6 +1208,7 @@ test && windows	crates/mv-cli/src/commands/council.rs	tests::windows_refuses_to_
 test && windows	crates/mv-cli/src/commands/dispatch.rs	tests::windows_refuses_to_start_an_agent
 test && windows	crates/mv-cli/src/commands/heavy.rs	tests::windows_refuses_every_command_that_needs_processes
 test && windows	crates/mv-cli/src/commands/tasks.rs	tests::windows_refuses_to_close_anything
+test && windows	crates/mv-cli/src/commands/timer/task_scheduler/tests.rs	the_real_task_scheduler_takes_shows_and_removes_a_task
 test && windows	crates/mv-cli/src/commands/worktrees.rs	tests::windows_refuses_to_remove_a_lane
 test && windows	crates/mv-config/src/lane_env.rs	tests::windows_enforces_limits_and_refuses_crlf
 test && windows	crates/mv-config/src/lane_env.rs	tests::windows_reserves_mixed_case_environment_selectors
