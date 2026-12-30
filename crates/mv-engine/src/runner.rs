@@ -13357,7 +13357,7 @@ mod tests {
     /// stdout and exits 23. `build-alias` and `second-alias` are
     /// 192.0.2.7:2222, `db-prod` and `db-alias` are 192.0.2.5. For
     /// `git.example` it runs the requested `git-upload-pack`, and for
-    /// `term.example` it dies of SIGTERM.
+    /// `term.example` it dies of SIGTERM. An rsync server ends at once.
     const FAKE_SSH: &str = r#"#!/bin/sh
 here=${0%/*}
 if [ "$1" = -G ]; then
@@ -13398,6 +13398,8 @@ if [ "$1" = -G ]; then
 fi
 for a in "$@"; do printf '[%s]' "$a" >> "$here/ssh.log"; done
 printf '\n' >> "$here/ssh.log"
+# Linux's rsync takes its own words back as an answer and then waits forever.
+case " $* " in *" rsync --server "*) exit 23 ;; esac
 for a in "$@"; do
   case $a in
     "git-upload-pack "*) eval "$a"; exit ;;
