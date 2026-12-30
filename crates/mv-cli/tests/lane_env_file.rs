@@ -237,7 +237,8 @@ fn valid_lane_env_preview_and_launch_contain_only_the_path() {
     assert!(setup_path.is_file(), "{}", setup_path.display());
     let setup = fs::read_to_string(&setup_path).unwrap();
     let path_line = format!(
-        "PATH='{}'\"${{PATH:+:$PATH}}\" && export PATH",
+        "case ${{PATH-}} in '{0}'|'{0}':*) ;; *) PATH='{0}'\"${{PATH:+:$PATH}}\" ;; esac; \
+         export PATH",
         guard_bin.display()
     );
     assert_eq!(setup.lines().last(), Some(path_line.as_str()), "{setup}");

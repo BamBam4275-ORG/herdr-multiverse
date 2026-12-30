@@ -1527,6 +1527,9 @@ pub struct Project {
     pub name: String,
     /// Override the fleet's accident guard for lane remote runs.
     pub lane_remote: Option<LaneRemote>,
+    /// Hosts that no lane of any project may reach by ssh: names, ssh
+    /// aliases or IP addresses, without a user or a port.
+    pub production_hosts: Vec<String>,
     pub path: MaybePlaceholder,
     pub chains: BTreeMap<Role, Vec<String>>,
     pub short: Option<String>,
@@ -1543,6 +1546,7 @@ pub struct Project {
 
 const PROJECT_KEYS: &[&str] = &[
     "lane_remote",
+    "production_hosts",
     "path",
     "chains",
     "short",
@@ -1701,6 +1705,7 @@ fn parse_project(
     Ok(Project {
         name: name.to_string(),
         lane_remote: parse_lane_remote(table, &scope)?,
+        production_hosts: parse_production_hosts(table, &scope)?,
         path,
         chains,
         short,
@@ -2687,6 +2692,29 @@ pub enum LaneRemote {
     #[default]
     Allow,
     Refuse,
+}
+
+/// `production_hosts` guards lanes, so an entry that could never match a
+/// connection is an error instead of a host that is silently left open.
+fn parse_production_hosts(table: &Table, scope: &str) -> Result<Vec<String>, ConfigError> {
+    let hosts = optional_str_list(table, scope, "production_hosts")?.unwrap_or_default();
+    for host in &hosts {
+        // An IPv6 address has two colons or more; a single one is a port.
+        if host.is_empty()
+            || host.starts_with('-')
+            || host.matches(':').count() == 1
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-:%".contains(&b))
+        {
+            return Err(ConfigError::new(format!(
+                "{scope}: production_hosts entry {host:?} must be a host name, an ssh alias or \
+                 an IP address using letters, digits, '.', '_', '-', ':' or '%', without a user \
+                 or a port; every port is covered"
+            )));
+        }
+    }
+    Ok(hosts)
 }
 
 fn parse_lane_remote(table: &Table, scope: &str) -> Result<Option<LaneRemote>, ConfigError> {
@@ -6956,6 +6984,55 @@ mod heavy_tests {
                 .unwrap_err();
                 assert!(error.to_string().contains("lane_remote"), "{error}");
             }
+        }
+    }
+
+    /// Fails if a valid spelling of a host is refused or warned about, or if
+    /// an entry that could never match a connection loads.
+    #[test]
+    fn production_hosts_accepts_hosts_and_refuses_everything_else() {
+        let load_config_str =
+            |text: &str, path: &Path| super::load_config_str(&native_fixture(text), path);
+        let load = |line: &str| {
+            load_config_str(
+                &format!("[projects.example]\npath = '/isolated/project'\n{line}\n"),
+                Path::new("config.toml"),
+            )
+        };
+        let accepted: [(&str, &[&str]); 3] = [
+            ("", &[]),
+            ("production_hosts = []", &[]),
+            (
+                "production_hosts = ['db-prod', 'Db_1.example.invalid', '192.0.2.5', '2001:db8::5', 'fe80::1%en0']",
+                &["db-prod", "Db_1.example.invalid", "192.0.2.5", "2001:db8::5", "fe80::1%en0"],
+            ),
+        ];
+        for (line, expected) in accepted {
+            let config = load(line).unwrap();
+            assert_eq!(config.projects["example"].production_hosts, expected);
+            assert!(config.warnings.is_empty(), "{:?}", config.warnings);
+        }
+        for value in [
+            "'db-prod'",
+            "true",
+            "[1]",
+            "['db-prod', false]",
+            "['']",
+            "['-oProxyCommand=x']",
+            "['db prod']",
+            "[' db-prod']",
+            "[\"db-prod\\n\"]",
+            "['root@db-prod']",
+            "['db-prod:22']",
+            "['ssh://db-prod']",
+            "['[2001:db8::5]']",
+            "['*.example.invalid']",
+        ] {
+            let error = load(&format!("production_hosts = {value}")).unwrap_err();
+            assert!(
+                error.to_string().contains("production_hosts"),
+                "{value}: {error}"
+            );
         }
     }
 

@@ -583,6 +583,14 @@ path = "<<PLACEHOLDER: absolute path to the project root>>"
 # See "Reader sandbox (macOS)" in docs/configuration.md.
 # reader_sandbox = false
 
+# Hosts that no dispatched lane may reach over SSH, whichever project the lane
+# belongs to: host names, SSH aliases or IP addresses, without a user or a
+# port. Every port and every jump through one is covered. The lane's `ssh`,
+# `scp` and `sftp` wrappers refuse; `dispatch --allow-production-host <NAME>`
+# opens one for one lane. This stops accidents; it is no security boundary.
+# See "Lane production host guard" in docs/configuration.md.
+# production_hosts = ["db.example.invalid", "192.0.2.5"]
+
 [projects.example.chains]
 # Ordered by preference; first available wins.
 #
