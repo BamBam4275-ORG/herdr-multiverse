@@ -453,9 +453,16 @@ pub(crate) fn own_ancestors() -> std::io::Result<Vec<u32>> {
     Ok(mv_engine::dockerreport::own_ancestor_pids())
 }
 
+/// An error too if there may be more of them than this user can be told.
 #[cfg(windows)]
 pub(crate) fn own_ancestors() -> std::io::Result<Vec<u32>> {
-    mv_engine::dockerreport::own_ancestor_pids()
+    let ancestors = mv_engine::dockerreport::own_ancestor_pids()?;
+    if !ancestors.complete {
+        return Err(std::io::Error::other(
+            "not every ancestor of this process can be determined",
+        ));
+    }
+    Ok(ancestors.ids)
 }
 
 /// The executable name of a snapshot `command`: its first word, path
@@ -1826,7 +1833,6 @@ mod tests {
             confirm_line(&matches(&["--prune"])),
             "nothing was removed; worktrees --prune --yes is not supported on Windows yet"
         );
-        assert!(own_ancestors().is_err());
     }
 
     /// Card `20261122-b-a5e62d`: on 0.1.16 `--prune --yes` printed a line

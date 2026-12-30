@@ -271,7 +271,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("cargo clippy -p mv-win -p mv-config -p mv-herdr -p mv-state -p mv-engine -p mv-board --locked --target x86_64-pc-windows-gnu --all-targets -- -D warnings", check)
         self.assertIn("cargo check -p mv-cli --locked --target x86_64-pc-windows-gnu --bins", check)
         self.assertIn("cargo clippy -p mv-cli --locked --target x86_64-pc-windows-gnu --bins -- -D warnings", check)
-        self.assertIn("cargo clippy -p mv-cli --locked --target x86_64-pc-windows-gnu --bins --profile test --all-features -- -D warnings", check)
+        self.assertIn("cargo clippy -p mv-cli --locked --target x86_64-pc-windows-gnu --bins --test lane_run --profile test --all-features -- -D warnings", check)
         native = jobs["windows-core"]
         self.assertIn("runs-on: windows-2025", native)
         self.assertIn("timeout-minutes: 45", native)
@@ -279,7 +279,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("GIT_CONFIG_KEY_0: core.autocrlf", native)
         self.assertIn('GIT_CONFIG_VALUE_0: "false"', native)
         self.assertIn("cargo test -p mv-core -p mv-win -p mv-config -p mv-herdr -p mv-state -p mv-engine -p mv-board --locked --target x86_64-pc-windows-msvc --all-features", native)
-        self.assertIn("cargo test -p mv-cli --bins --locked --target x86_64-pc-windows-msvc --all-features", native)
+        self.assertIn("cargo test -p mv-cli --bins --test lane_run --locked --target x86_64-pc-windows-msvc --all-features", native)
         for name in ("windows-core-check", "windows-core"):
             self.assertIn(name, jobs["runnerless-rerun"].split("timeout-minutes:")[0])
 

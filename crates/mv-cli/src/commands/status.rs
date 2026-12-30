@@ -3100,7 +3100,7 @@ mod tests {
             assert_eq!(probes, 0, "status must not probe a {role} lane");
             assert_eq!(counts, expected, "role={role}");
 
-            let config = mv_config::load::load_config_str(
+            let config = crate::commands::load_config_str(
                 &format!("max_concurrent = 4\n[projects.alpha]\npath = {root:?}\n"),
                 &root.join("config.toml"),
             )
@@ -4032,7 +4032,7 @@ path = {project:?}
 "#,
             project = project.display(),
         );
-        mv_config::load::load_config_str(&toml, &dir.join("config.toml")).unwrap()
+        crate::commands::load_config_str(&toml, &dir.join("config.toml")).unwrap()
     }
 
     #[test]
@@ -4246,7 +4246,7 @@ max_lanes = 2
             broken = broken.display(),
             healthy = healthy.display(),
         );
-        let config = mv_config::load::load_config_str(&toml, &dir.path().join("config.toml"))
+        let config = crate::commands::load_config_str(&toml, &dir.path().join("config.toml"))
             .expect("fixture config");
         let state = dir.path().join("state");
         let now = time::macros::datetime!(2026-12-21 00:00:00 UTC);
@@ -4264,7 +4264,10 @@ max_lanes = 2
         let broken_json = project("broken");
         assert_eq!(
             broken_json["error"],
-            "routing history unreadable: .multiverse/routing.log: is a directory",
+            format!(
+                "routing history unreadable: {}: is a directory",
+                Path::new(".multiverse").join("routing.log").display()
+            ),
             "{json}"
         );
         for field in [
@@ -4701,14 +4704,18 @@ max_lanes = 2
             "{lines:?}"
         );
 
-        // The named file is untrusted text: one sanitized line each.
-        let dirty = dir.path().join(format!("state{DIRTY}"));
-        std::fs::create_dir_all(&dirty).unwrap();
-        std::fs::write(mv_state::gauge::store_path(&dirty), "[").unwrap();
-        let lines = plain(&dirty);
-        assert_eq!(lines.len(), 1, "{lines:?}");
-        assert_clean(&lines[0]);
-        assert!(!lines[0].contains('\n'), "{lines:?}");
+        // The named file is untrusted text: one sanitized line each. Windows
+        // allows no control character in a name.
+        #[cfg(unix)]
+        {
+            let dirty = dir.path().join(format!("state{DIRTY}"));
+            std::fs::create_dir_all(&dirty).unwrap();
+            std::fs::write(mv_state::gauge::store_path(&dirty), "[").unwrap();
+            let lines = plain(&dirty);
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert_clean(&lines[0]);
+            assert!(!lines[0].contains('\n'), "{lines:?}");
+        }
     }
 
     /// Card `20261221-b-558966`: a regular `routing.log` holding one

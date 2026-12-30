@@ -1405,7 +1405,8 @@ mod tests {
             assert_eq!(failure.code(), crate::exit::ERROR, "{shape}: {failure}");
         }
         // The real file again: the item lists and resolves.
-        std::fs::remove_file(&log).unwrap();
+        let _ = std::fs::remove_file(&log);
+        let _ = std::fs::remove_dir(&log);
         std::fs::rename(&kept, &log).unwrap();
         assert_eq!(resolve(&project_a, &item.item).unwrap(), item.item);
     }

@@ -7915,7 +7915,7 @@ pool = "grok"
 vendor = "grok"
 "#;
         let config =
-            mv_config::load::load_config_str(content, &dir.path().join("config.toml")).unwrap();
+            crate::commands::load_config_str(content, &dir.path().join("config.toml")).unwrap();
         let mut gauges = GaugeMap::new();
         fold_grok_gauges(&config, dir.path(), &mut gauges, true, now);
 
@@ -8640,6 +8640,10 @@ vendor = "grok"
         )
         .unwrap();
 
+        let task_dir = project_root
+            .join(".multiverse")
+            .join("tasks")
+            .join("20250101-fixer-aaaaaa");
         assert_eq!(
             herdr.prompts,
             vec![(
@@ -8647,8 +8651,8 @@ vendor = "grok"
                 format!(
                     "{} Write findings to `{}` and then write `done`, `blocked`, or `failed` to `{}`.",
                     mv_engine::sweep_nudges::RUNTIME_CAP_PROMPT,
-                    project_root.join(".multiverse/tasks/20250101-fixer-aaaaaa/result.md").display(),
-                    project_root.join(".multiverse/tasks/20250101-fixer-aaaaaa/status").display(),
+                    task_dir.join("result.md").display(),
+                    task_dir.join("status").display(),
                 )
             )]
         );

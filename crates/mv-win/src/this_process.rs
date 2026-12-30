@@ -19,7 +19,7 @@ pub fn own_creation_time() -> io::Result<u64> {
 }
 
 /// Microsoft: [GetProcessTimes](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesstimes).
-fn creation_time(process: BorrowedHandle<'_>) -> io::Result<u64> {
+pub(crate) fn creation_time(process: BorrowedHandle<'_>) -> io::Result<u64> {
     let mut created = FILETIME::default();
     // Not optional, although nobody wants them here.
     let (mut ended, mut kernel, mut user) = (created, created, created);

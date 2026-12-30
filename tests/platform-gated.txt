@@ -1224,7 +1224,10 @@ test && windows	crates/mv-engine/src/codex_execpolicy.rs	location_tests::windows
 test && windows	crates/mv-engine/src/codex_trust.rs	tests::windows_goes_by_an_entry_in_another_spelling
 test && windows	crates/mv-engine/src/codex_trust.rs	tests::windows_refuses_to_add_an_entry_and_changes_nothing
 test && windows	crates/mv-engine/src/codex_trust.rs	tests::windows_replaces_a_private_store_and_no_other
-test && windows	crates/mv-engine/src/dockerreport.rs	leftover_report_tests::windows_process_facts_are_unknown_and_not_empty
+test && windows	crates/mv-engine/src/dockerreport.rs	leftover_report_tests::windows_ancestors_child
+test && windows	crates/mv-engine/src/dockerreport.rs	leftover_report_tests::windows_finds_the_parent_of_a_child_until_it_ends
+test && windows	crates/mv-engine/src/dockerreport.rs	leftover_report_tests::windows_protects_its_shells_and_terminals_by_name
+test && windows	crates/mv-engine/src/dockerreport.rs	leftover_report_tests::windows_working_folders_are_unknown_and_not_empty
 test && windows	crates/mv-engine/src/fleet_start/project_rename.rs	tests::windows_refuses_to_move_the_project_directory
 test && windows	crates/mv-engine/src/gateway.rs	tests::inspect_takes_paths_with_this_drive_and_no_other
 test && windows	crates/mv-engine/src/grok_trust.rs	tests::windows_uses_an_entry_that_is_there_and_adds_none
@@ -2049,6 +2052,12 @@ windows	crates/mv-core/tests/windows_locks.rs	a_killed_holder_releases_to_a_new_
 windows	crates/mv-core/tests/windows_locks.rs	lock_process_helper
 windows	crates/mv-core/tests/windows_locks.rs	shared_process_holder_allows_shared_but_excludes_exclusive
 windows	crates/mv-core/tests/windows_locks.rs	two_processes_increment_without_lost_updates
+windows	crates/mv-core/tests/windows_processes.rs	a_folder_is_in_use_while_a_file_below_is_open
+windows	crates/mv-core/tests/windows_processes.rs	a_folder_is_in_use_while_a_process_works_in_it_or_below
+windows	crates/mv-core/tests/windows_processes.rs	a_folder_that_nobody_uses_is_free_and_keeps_its_name
+windows	crates/mv-core/tests/windows_processes.rs	child
+windows	crates/mv-core/tests/windows_processes.rs	own_ancestors_start_with_the_parent_and_its_parent
+windows	crates/mv-core/tests/windows_processes.rs	what_is_no_real_folder_cannot_be_told
 windows	crates/mv-core/tests/windows_refusals.rs	every_unported_filesystem_entry_point_refuses_without_changes
 windows	crates/mv-core/tests/windows_refusals.rs	process_entry_points_that_need_unix_identities_refuse
 windows	crates/mv-core/tests/windows_secure_open.rs	owned_reader_checks_the_stored_acl_and_allows_public_reading
@@ -2099,6 +2108,8 @@ windows && test	crates/mv-core/src/folder.rs	tests::a_staged_file_is_published_o
 windows && test	crates/mv-core/src/folder.rs	tests::a_tree_goes_with_its_links_but_not_with_what_they_lead_to
 windows && test	crates/mv-core/src/folder.rs	tests::creates_reads_lists_and_removes_below_the_held_folder
 windows && test	crates/mv-core/src/folder.rs	tests::links_folders_and_second_names_are_refused_and_stay
+windows && test	crates/mv-core/src/in_use.rs	tests::a_folder_that_cannot_go_back_is_named_and_kept
+windows && test	crates/mv-core/src/in_use.rs	tests::a_short_visit_only_delays_the_way_back
 windows && test	crates/mv-core/src/proc/windows.rs	tests::a_big_input_and_two_big_outputs_do_not_block
 windows && test	crates/mv-core/src/proc/windows.rs	tests::a_grandchild_dies_when_the_deadline_passes
 windows && test	crates/mv-core/src/proc/windows.rs	tests::a_leftover_grandchild_that_holds_the_pipes_dies_at_the_deadline
@@ -2190,6 +2201,12 @@ windows && test	crates/mv-win/src/rename.rs	tests::the_file_is_private_before_an
 windows && test	crates/mv-win/src/rename.rs	tests::what_the_rename_itself_does_with_a_folder
 windows && test	crates/mv-win/src/rename.rs	tests::without_replace_an_existing_file_stays
 windows && test	crates/mv-win/src/session.rs	tests::only_a_real_session_exists
+windows && test	crates/mv-win/src/table.rs	tests::a_parent_is_found_until_it_ends
+windows && test	crates/mv-win/src/table.rs	tests::a_parent_must_be_older_than_its_child
+windows && test	crates/mv-win/src/table.rs	tests::a_wrong_creation_time_ends_nothing
+windows && test	crates/mv-win/src/table.rs	tests::child
+windows && test	crates/mv-win/src/table.rs	tests::the_right_creation_time_ends_the_process_once
+windows && test	crates/mv-win/src/table.rs	tests::the_table_has_the_creation_time_of_the_open_process
 windows && test	crates/mv-win/src/this_process.rs	tests::a_process_knows_when_it_was_created
 windows && test	crates/mv-win/src/this_process.rs	tests::child
 windows && test	crates/mv-win/src/this_process.rs	tests::closing_the_console_ends_a_grandchild_that_has_none

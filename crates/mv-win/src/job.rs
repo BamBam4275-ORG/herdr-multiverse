@@ -26,8 +26,12 @@ use windows_sys::Win32::System::JobObjects::{
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetExitCodeProcess, GetProcessId, OpenProcess, TerminateProcess,
-    WaitForSingleObject, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    WaitForSingleObject, INFINITE, PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE,
 };
+
+use crate::table::CreationTime;
+use crate::this_process::creation_time;
 
 /// The exit code of a process that was killed here, the same one
 /// `std::process::Child::kill` gives.
@@ -81,11 +85,19 @@ impl Process {
     /// caller must know that the number still belongs to the process it means:
     /// Windows gives the number of an ended process to another one.
     pub fn open(id: u32) -> io::Result<Self> {
+        Self::open_with(id, 0)
+    }
+
+    /// [`Self::open`] with `rights` added to those that every method but
+    /// [`Self::kill`] and [`Self::give`] needs.
+    ///
+    /// Microsoft: [OpenProcess](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-openprocess).
+    pub(crate) fn open_with(id: u32, rights: PROCESS_ACCESS_RIGHTS) -> io::Result<Self> {
         // SAFETY: no pointers are passed. A number that names no process is an
         // error.
         let handle = unsafe {
             OpenProcess(
-                PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | rights,
                 FALSE,
                 id,
             )
@@ -102,6 +114,14 @@ impl Process {
     /// The process number, for messages only.
     pub fn id(&self) -> u32 {
         self.id
+    }
+
+    /// When the process was created. Together with its number this names one
+    /// process, also after it has ended.
+    ///
+    /// Microsoft: [GetProcessTimes](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesstimes).
+    pub fn created(&self) -> io::Result<CreationTime> {
+        creation_time(self.handle.as_handle()).map(CreationTime::from_ticks)
     }
 
     /// Wait until the process has ended, for at most `timeout`, and return its
