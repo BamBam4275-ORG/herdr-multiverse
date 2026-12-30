@@ -200,6 +200,7 @@ mod tests {
     fn project(name: &str, path: &str) -> Project {
         Project {
             lane_remote: None,
+            production_hosts: Vec::new(),
             name: name.to_string(),
             path: MaybePlaceholder::parse(path),
             chains: BTreeMap::new(),

@@ -131,6 +131,11 @@ pub fn command() -> Command {
                     "covers-card",
                     "This lane covers every backlog card whose id appears in the title or goal; a merge closes those cards, except one that gained a note after the lane was linked, which is annotated and left open. Without the flag, a merge annotates each linked card and leaves it open. The same token in the title or goal also counts.",
                 ))
+                .arg(repeat(
+                    "allow-production-host",
+                    "NAME",
+                    "Let this lane reach a host that its own project lists in production_hosts; repeatable. The brief names the host. A re-dispatch needs the flag again.",
+                ))
                 .arg(role())
                 .arg(value("column", "COLUMN", "Task board column").value_parser(["Explore", "Execute", "Review"]))
                 .arg(flag("full", "Include full context in the brief"))
@@ -1191,6 +1196,10 @@ mod tests {
             "lane",
             "--no-reconcile",
             "--covers-card",
+            "--allow-production-host",
+            "db-prod",
+            "--allow-production-host",
+            "web-prod",
         ],
         &["halt", "on", "--reason", "maintenance"],
         &["halt", "off"],

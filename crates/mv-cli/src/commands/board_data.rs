@@ -4642,6 +4642,7 @@ mod tests {
         let dirty = "visible\x1b]52;c;secret\x07\x1b]8;;https://example.test\x1b\\link\x1b]8;;\x1b\\\x1b[2J\x1b[4A\x07\u{9b}2J\0\nnext";
         let project = Project {
             lane_remote: None,
+            production_hosts: Vec::new(),
             name: dirty.into(),
             path: mv_config::placeholder::MaybePlaceholder::parse("/tmp"),
             chains: Default::default(),
@@ -4665,6 +4666,7 @@ mod tests {
     fn scope_header_names_a_single_project_only() {
         let project = Project {
             lane_remote: None,
+            production_hosts: Vec::new(),
             name: "sandbox".into(),
             path: mv_config::placeholder::MaybePlaceholder::parse("/tmp/sandbox"),
             chains: Default::default(),
@@ -4685,6 +4687,7 @@ mod tests {
     fn scope_header_lists_several_projects() {
         let project = |name: &str| Project {
             lane_remote: None,
+            production_hosts: Vec::new(),
             name: name.into(),
             path: mv_config::placeholder::MaybePlaceholder::parse("/tmp"),
             chains: Default::default(),
@@ -4705,6 +4708,7 @@ mod tests {
     fn project_short_falls_back_to_the_project_name_when_unconfigured() {
         let project = Project {
             lane_remote: None,
+            production_hosts: Vec::new(),
             name: "Multi-Word".into(),
             path: mv_config::placeholder::MaybePlaceholder::parse("/tmp"),
             chains: Default::default(),
@@ -4722,6 +4726,7 @@ mod tests {
     fn project_short_prefers_the_configured_value() {
         let mut project = Project {
             lane_remote: None,
+            production_hosts: Vec::new(),
             name: "sandbox".into(),
             path: mv_config::placeholder::MaybePlaceholder::parse("/tmp"),
             chains: Default::default(),

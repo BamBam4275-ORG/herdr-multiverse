@@ -202,6 +202,10 @@ pub struct FrozenRequest {
     /// older frozen ticket still deserializes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub covers_card: bool,
+    /// `--allow-production-host`: planning checks each name again against the
+    /// project's `production_hosts` when the ticket starts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_production_host: Vec<String>,
 }
 
 /// What [`enqueue`] did.
@@ -1536,7 +1540,27 @@ mod tests {
             wait: false,
             no_reconcile: false,
             covers_card: false,
+            allow_production_host: Vec::new(),
         }
+    }
+
+    /// Revert: skip the field altogether and a queued lane loses its
+    /// exception; drop the default and a ticket without it stops loading.
+    #[test]
+    fn a_ticket_keeps_the_production_host_exception_and_loads_without_one() {
+        let plain = serde_json::to_string(&request()).unwrap();
+        assert!(!plain.contains("allow_production_host"), "{plain}");
+        assert_eq!(
+            serde_json::from_str::<FrozenRequest>(&plain).unwrap(),
+            request()
+        );
+        let mut allowed = request();
+        allowed.allow_production_host = vec!["db.invalid".to_string()];
+        let json = serde_json::to_string(&allowed).unwrap();
+        assert_eq!(
+            serde_json::from_str::<FrozenRequest>(&json).unwrap(),
+            allowed
+        );
     }
 
     /// Revert: drop `OwnQueueFull` from the match and an own queue at its

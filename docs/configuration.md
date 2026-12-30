@@ -372,6 +372,9 @@ intended fleet-wide schema:
   a lane — see [Merge commit, fast-forward, and the merged-tip ref](#merge-commit-fast-forward-and-the-merged-tip-ref) —
   the optional boolean `reader_sandbox` (default `false`; see
   [Reader sandbox](#reader-sandbox-macos)),
+  the optional list `production_hosts` (default empty; hosts that no
+  dispatched lane of any project may reach over SSH; see
+  [Lane production host guard](#lane-production-host-guard)),
   and the top level takes `[seats.<seat>]` tables; see
   [Single-seat projects](#single-seat-projects).
   `lane_env_file = "/absolute/private/lane.env"` supplies extra environment
@@ -2967,7 +2970,9 @@ With `[heavy] build_host` set, dispatch writes three more POSIX `sh` wrappers
 into the lane's guard directory: `ssh`, `scp` and `sftp`, mode `0555`, through
 the same no-follow writer. They apply the `lane_remote` setting of the lane's
 own project, from the same lookup as `heavy run`. **They stop accidents. They
-are not a security boundary.** Without a `build_host` none is written.
+are not a security boundary.** Without a `build_host` they are written only
+when some project lists [production hosts](#lane-production-host-guard), whose
+rule they apply first.
 
 | `lane_remote` | A connection to the build host |
 |---|---|
@@ -3019,6 +3024,77 @@ What gets round it:
 - another SSH client or library, and anything that connects from outside the
   lane, such as a daemon
 - editing the wrapper, which a process of the same user can do
+
+## Lane production host guard
+
+A project can name the hosts that no dispatched lane may reach over SSH:
+
+```toml
+[projects.example]
+production_hosts = ["db.example.invalid", "192.0.2.5"]   # default: none
+```
+
+**This stops accidents. It is no security boundary**; see what it does not stop
+below. It uses the `ssh`, `scp` and `sftp` wrappers of the
+[build host guard](#lane-build-host-guard), and what that section says about
+the real programs, about calls that pass and about the exit codes of the tools
+that start `ssh` holds here too.
+
+- **Entries** are host names, SSH aliases or IP addresses. A value that is not
+  a list of strings, an empty string, a leading `-`, whitespace, a `user@`
+  part, a port, a wildcard or any other character is a config error (exit 3).
+  An older binary only warns about the unknown key and guards nothing.
+- **Every project's list holds for every lane**, whatever `lane_remote` says
+  and also without a `build_host`. A build host that is listed here as well is
+  refused.
+- **What counts as a production host.** When dispatch starts the lane, it runs
+  one local `ssh -G <name>` for each entry and records the host name. The
+  wrapper runs `ssh -G` with the caller's own arguments and refuses, on every
+  port, when the destination is a listed name or a recorded host name, or when
+  a jump (`-J`, `ProxyJump`) names one. Letter case does not matter. If an
+  entry cannot be resolved, dispatch warns and the name itself still counts.
+- **`rsync` over SSH and `git` over SSH** find the wrapper through `PATH` and
+  are refused with it.
+- **A refusal** sends nothing. It exits 2 with one message on stderr that names
+  the task, the host, this setting and the flag below. `ssh -G`, which only
+  prints, still works.
+- **`MULTIVERSE_HEAVY_HOST` does not lift it**, so what `heavy run` starts in a
+  lane is refused too.
+- **The exception.** `dispatch --allow-production-host <NAME>` (repeatable)
+  opens one host for one lane. The lane's own project must list `NAME`,
+  otherwise dispatch refuses with exit 1. The host is then open by that name
+  and by the address it resolves to; another listed alias of it stays refused.
+  The brief, the `--dry-run` preview and the task's line in `routing.log`
+  (`allow_production_host=`) name it. A queued dispatch keeps it, and it is
+  checked again when the lane starts. A re-dispatch, `--from-revise` included,
+  does not inherit it: give the flag again.
+- **No wrapper, no lane.** If dispatch cannot write the wrappers, it does not
+  start the lane.
+- When some project lists a production host, every brief also says never to
+  connect to one.
+- The list is fixed when a lane starts. After a change, running lanes keep the
+  old one.
+- The Nexus's own shell, the timer and the hub are not covered.
+
+What it does not stop:
+
+- a direct `/usr/bin/ssh`, `/usr/bin/scp` or `/usr/bin/sftp`; this setting adds
+  no deny rule
+- another client: an SSH library, a database client, `curl`, a browser
+- an `rsync://` address, which does not use SSH
+- the API or command line tool of a cloud provider, which can change or delete
+  the same machines
+- `rsync -e`, `RSYNC_RSH`, `GIT_SSH`, `GIT_SSH_COMMAND` or the caller's own
+  `-S` naming another program
+- a shell that loses the guard's place on `PATH`, as described under
+  [Lane service-manager guard](#lane-service-manager-guard)
+- another spelling of the address: the wrapper does not ask DNS, so list both
+  the name and the IP address when a lane could use either
+- a jump through the host under an alias that is not listed
+- a connection that another host makes: a command run there, or a forward
+  (`-L`, `-W`) through it
+- anything outside the lane that acts for it, such as a daemon, and editing the
+  wrapper, which a process of the same user can do
 
 ## Lane service-manager guard
 
