@@ -7931,7 +7931,7 @@ mod windows_tests {
     fn native_absolute_paths_and_tilde_separators_are_distinct() {
         for path in [
             r"C:\Users\example",
-            "C:/Users/example",
+            "C:/Profiles/example",
             r"\\server\share\example",
         ] {
             assert!(usable_home(Path::new(path)), "{path}");
@@ -7939,7 +7939,7 @@ mod windows_tests {
         }
         for path in [
             "",
-            "/c/Users/example",
+            "/c/Profiles/example",
             r"\Users\example",
             "C:relative",
             "relative",
@@ -8033,7 +8033,7 @@ mod windows_tests {
                     command.env("HOME", home.path());
                 }
                 "git-bash" => {
-                    command.env("HOME", "/c/Users/example");
+                    command.env("HOME", "/c/Profiles/example");
                 }
                 "empty" => {
                     command.env("HOME", "");

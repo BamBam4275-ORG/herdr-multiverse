@@ -3936,7 +3936,7 @@ The `mv-config` library also supports Windows configuration and roster
 migration. This is crate support; it does not mean that the full Windows CLI
 or plugin lifecycle is available. On Windows, `HOME` overrides the OS profile
 only when it is an absolute Windows path. Git Bash values such as
-`/c/Users/example` fall back to `dirs::home_dir`. Both `~/` and `~\` prefixes
+`/c/Profiles/example` fall back to `dirs::home_dir`. Both `~/` and `~\` prefixes
 expand against that home when selecting a config path. Configured paths must
 be absolute for the platform; `C:relative` and `/current-drive-rooted` are
 not absolute Windows paths. The cargo test sentinels are checked before path
