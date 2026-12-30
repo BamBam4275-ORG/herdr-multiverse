@@ -3466,6 +3466,23 @@ stays open, under `reason=dispatch interrupted`, if someone is typing in it.
   it can be closed. SIGKILL cannot be caught: give the caller's time limit
   a grace period between its TERM and its KILL, or the pane stays open.
 
+**A finished pane keeps an unsent draft.** Before an automatic close, the
+input line is read with its terminal styling. This applies to sweep reclaim,
+pre-dispatch reclaim, `tasks` reconciliation and `--reclaimable --yes`, board
+reconciliation, `dispatch --into`, re-dispatch cleanup, and the teardown of a
+successful `dispatch --wait` or council turn. A person's draft keeps the pane
+open and the pass says why. A dispatch into another lane can still proceed.
+Once the text is submitted or cleared, the next reconciliation or reclaim
+pass checks again and can close the pane.
+
+Grey suggestions, vendor placeholders, messages already sent above the input
+box, and the run's own brief do not keep a pane. Finished panes use the same
+rule as ordinary failed starts: a read failure or unrecognised input box
+permits closing. A first brief held back for an unreadable input line keeps
+its stricter rule below. There is still a small gap between the final read
+and the close during which a person can start typing. Named operator closes
+such as `down`, `stop`, and forced closes keep their existing behavior.
+
 **A failed start's dead pane is closed.** Once a dispatch is recorded
 `failed-to-start` and its screen is saved, its pane is closed if nothing in it
 can go on: a launch line cut at `quote>` or `>`, a bare shell, an empty pane,

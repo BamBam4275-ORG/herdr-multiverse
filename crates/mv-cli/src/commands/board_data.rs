@@ -595,6 +595,59 @@ impl AgentPanes for BoardAgents<'_> {
             .map(|agents| agent_statuses(&agents))
     }
 
+    fn pane_label(&mut self, pane_id: &str) -> Option<String> {
+        let result = run_herdr(mv_engine::mv_herdr::argv::pane_get(pane_id), self.binary).ok()?;
+        if !result.ok() {
+            return None;
+        }
+        let pane = result.payload.as_ref()?.get("result")?.get("pane")?;
+        if pane["pane_id"].as_str() != Some(pane_id) {
+            return None;
+        }
+        pane["label"].as_str().map(str::to_owned)
+    }
+
+    fn confirm_live(
+        &mut self,
+        pane_id: &str,
+        name: &str,
+    ) -> Option<mv_state::tasks::LiveConfirmation> {
+        let result = run_herdr(mv_engine::mv_herdr::argv::agent_get(name), self.binary).ok()?;
+        if !result.ok() {
+            return None;
+        }
+        let agent = result.payload.as_ref()?.get("result")?.get("agent")?;
+        if agent["pane_id"].as_str() != Some(pane_id) {
+            return None;
+        }
+        Some(mv_state::tasks::LiveConfirmation {
+            ready: agent["agent_status"]
+                .as_str()
+                .and_then(|status| {
+                    status
+                        .parse::<mv_engine::mv_herdr::envelope::AgentState>()
+                        .ok()
+                })
+                .is_some_and(mv_engine::mv_herdr::envelope::AgentState::is_ready_for_input),
+            state_change_seq: agent["state_change_seq"].as_u64(),
+            cwd: agent["foreground_cwd"]
+                .as_str()
+                .or_else(|| agent["cwd"].as_str())
+                .map(PathBuf::from),
+            terminal_id: agent["terminal_id"].as_str().map(str::to_owned),
+        })
+    }
+
+    fn read_styled(&mut self, pane: &str) -> Option<String> {
+        run_herdr(
+            mv_engine::mv_herdr::argv::pane_read_styled(pane),
+            self.binary,
+        )
+        .ok()
+        .filter(|result| result.ok())
+        .map(|result| result.stdout)
+    }
+
     fn close(&mut self, pane: &str) -> bool {
         run_herdr(mv_engine::mv_herdr::argv::pane_close(pane), self.binary)
             .is_ok_and(|result| result.ok())
@@ -2038,6 +2091,15 @@ impl LiveSource {
                                     require_live: true,
                                 },
                                 &mut panes,
+                                |task, agents| {
+                                    super::dispatch::pane_may_close(
+                                        root,
+                                        Some(&self.config),
+                                        task,
+                                        task.pane.as_deref().unwrap_or(""),
+                                        agents,
+                                    )
+                                },
                             );
                             if !outcome.append_failed.is_empty() {
                                 reconcile_failed

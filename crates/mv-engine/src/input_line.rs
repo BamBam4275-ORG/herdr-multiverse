@@ -185,9 +185,9 @@ pub fn held_pane_is_free(styled: Option<&str>, kind: &str, occupied: bool) -> bo
 pub(crate) const LEFT_FOR_TYPING: &str =
     "someone is typing in the pane; submit or clear the text there, then dispatch again";
 
-/// Whether the pane of a failed start whose brief was not held back may be
-/// closed. `styled` is an `--ansi` read of it made right before the close, or
-/// `None` when that failed.
+/// Whether a finished pane, or a failed start whose brief was not held
+/// back, may be closed. `styled` is an `--ansi` read of it made right before
+/// the close, or `None` when that failed.
 ///
 /// Unlike [`held_pane_is_free`], only text in the box keeps the pane. A box
 /// that is not recognised and a read that failed do not, or every launch that
@@ -1308,6 +1308,47 @@ mod tests {
         // No box on the screen: hidden while an agent is there, gone with it.
         assert!(!held_pane_is_free(Some("working on it"), "claude", true));
         assert!(held_pane_is_free(Some("host % "), "claude", false));
+    }
+
+    /// Finished screens already used by the input-line tests must keep only
+    /// a person's draft. Treat a suggestion, queued output or our own brief
+    /// as typed and this test leaves a worker's place occupied forever.
+    #[test]
+    fn finished_screens_release_suggestions_queued_output_and_the_runs_own_brief() {
+        let briefs = [PROMPT.to_owned()];
+        for (text, free) in [
+            ("a follow-up draft", false),
+            ("", true),
+            ("\u{1b}[2mTry another sample task\u{1b}[0m", true),
+            (PROMPT, true),
+        ] {
+            for (kind, screen) in every_vendor(text) {
+                let queued = format!("Queued message (already sent): {PROMPT}\n\n{screen}");
+                assert_eq!(
+                    failed_start_pane_is_free(Some(&queued), kind, &briefs),
+                    free,
+                    "{kind}, {text:?}: only the current input box can hold a draft"
+                );
+            }
+        }
+        let followup = include_str!("../../../tests/fixtures/composer/claude-done-followup.txt");
+        assert!(
+            !failed_start_pane_is_free(Some(followup), "claude", &briefs),
+            "the captured finished Claude pane holds a person's follow-up"
+        );
+        let hint = agy("Auto mode: edits & safe commands auto-approved (shift+tab to cycle)");
+        assert!(failed_start_pane_is_free(
+            Some(&hint),
+            "antigravity",
+            &briefs
+        ));
+        for text in ["", "\u{1b}[2mTry another sample task\u{1b}[0m"] {
+            let footer = codex_drawn("Completed", &[text], &codex_footer());
+            assert!(
+                failed_start_pane_is_free(Some(&footer), "codex", &briefs),
+                "a task title in the finished Codex footer must not hold its pane"
+            );
+        }
     }
 
     /// Card `20261230-b-bfa520`. Answer `true` for `Typed` and the pane closes

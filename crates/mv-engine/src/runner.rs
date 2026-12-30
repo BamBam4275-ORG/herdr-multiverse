@@ -2544,7 +2544,23 @@ fn equalize_widths(
 /// `--pane`, and there is no `--tab`), so this equalizes from the
 /// orchestrator's own long-lived pane instead — the same anchor
 /// `_where_to_split` already trusts for the same reason.
-pub fn teardown(herdr: &mut impl Herdr, pane: &str, anchor: &str) {
+/// A fresh input-line read keeps the pane when a person is typing there.
+/// The ordinary failed-start rule also applies here: an unknown input box
+/// or failed read permits closing; the run's own brief is not a draft.
+pub fn teardown(herdr: &mut impl Herdr, dispatched: &Dispatched, anchor: &str) {
+    let pane = &dispatched.pane;
+    if holds_typed_text(herdr, &dispatched.launch, pane, COMMAND_TIMEOUT) {
+        eprintln!(
+            "  kept {} (pane={pane}): {}",
+            dispatched.launch.task_id,
+            input_line::LEFT_FOR_TYPING
+        );
+        return;
+    }
+    close_and_equalize(herdr, pane, anchor);
+}
+
+fn close_and_equalize(herdr: &mut impl Herdr, pane: &str, anchor: &str) {
     let _ = checked(herdr, argv::pane_close(pane), COMMAND_TIMEOUT);
     if anchor.is_empty() {
         return;
@@ -6153,8 +6169,8 @@ fn write_failed_start_pane(
 /// [`finalize_dispatch_attempt`] closes the pane, which then rewrites it.
 const PANE_STILL_OPEN: &str = "The pane is still open; read it to see what the agent is showing.";
 
-/// Whether the pane of a failed start has to stay open because a person's
-/// unsent text is in its input line
+/// Whether a pane has to stay open because a person's unsent text is in
+/// its input line
 /// ([`input_line::failed_start_pane_is_free`]). One Herdr call, to be made
 /// right before the close it decides on.
 fn holds_typed_text(
@@ -18055,6 +18071,98 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
 
     // --- teardown's equalize_row (card 20261106-b-724e9c) -----------------
 
+    /// Both --wait and council call this teardown. Dropping its guard
+    /// discards the draft; caching a keep verdict prevents the second close;
+    /// reading before another Herdr call breaks the adjacency assertion.
+    #[test]
+    fn finished_teardown_keeps_a_draft_and_reads_again_once_it_is_cleared() {
+        struct Pane {
+            screen: Option<String>,
+            calls: Vec<String>,
+        }
+        impl Herdr for Pane {
+            fn call(
+                &mut self,
+                command: &HerdrCommand,
+                _: Duration,
+            ) -> Result<CommandResult, RunnerError> {
+                assert_eq!(command.argv[1], "pane");
+                let action = command.argv[2].as_str();
+                self.calls.push(action.to_owned());
+                let stdout = match action {
+                    "read" => {
+                        assert!(command.argv.iter().any(|arg| arg == "--ansi"));
+                        self.screen
+                            .clone()
+                            .ok_or_else(|| RunnerError::Refused("read failed".into()))?
+                    }
+                    "close" => {
+                        self.screen = None;
+                        String::new()
+                    }
+                    _ => panic!("unexpected teardown call: {:?}", command.argv),
+                };
+                Ok(CommandResult {
+                    argv: command.argv.clone(),
+                    returncode: 0,
+                    stdout,
+                    stderr: String::new(),
+                    payload: None,
+                    protocol_error: None,
+                })
+            }
+        }
+        let (_sandbox, store, _fake) = fixture();
+        fs::create_dir_all(&store.launch.cwd).unwrap();
+        let (_, own_dir) = write_brief(&store.launch).unwrap();
+        let brief = dispatch_brief_prompt(&task_dir(&store.launch).join("brief.md"));
+        let dispatched = Dispatched {
+            launch: store.launch,
+            pane: "w1:p1".into(),
+            baseline_seq: 0,
+            warnings: Vec::new(),
+            started_at: SystemTime::now(),
+            own_dir,
+        };
+        let screen = |text: &str| {
+            format!("Completed.\n\n› {text}\n\n  \u{1b}[2msample-model · 90% left\u{1b}[0m\n")
+        };
+        let draft = screen("please check one more case");
+        let mut pane = Pane {
+            screen: Some(draft.clone()),
+            calls: Vec::new(),
+        };
+        teardown(&mut pane, &dispatched, "");
+        assert_eq!(
+            pane.screen.as_deref(),
+            Some(draft.as_str()),
+            "draft must survive byte for byte"
+        );
+        assert_eq!(pane.calls, ["read"]);
+        pane.screen = Some(screen(""));
+        pane.calls.clear();
+        teardown(&mut pane, &dispatched, "");
+        assert_eq!(pane.screen, None);
+        assert_eq!(pane.calls, ["read", "close"]);
+        for shown in [
+            Some(screen("")),
+            Some(screen("\u{1b}[2mTry another task\u{1b}[0m")),
+            Some(screen(&brief)),
+            None,
+        ] {
+            let mut pane = Pane {
+                screen: shown,
+                calls: Vec::new(),
+            };
+            teardown(&mut pane, &dispatched, "");
+            assert_eq!(
+                pane.screen, None,
+                "empty, vendor-only, own-brief and failed-read cases must close"
+            );
+            assert_eq!(pane.calls, ["read", "close"]);
+        }
+    }
+
     /// A minimal in-process [`Herdr`] for [`teardown`]'s row-equalize path
     /// alone: `row` is the surviving row `anchor` sits in — by the time
     /// `teardown` reads it, the just-closed pane is already gone from
@@ -18180,7 +18288,7 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
             closed: Vec::new(),
             resizes: Vec::new(),
         };
-        teardown(&mut fake, "closed-pane", "left");
+        close_and_equalize(&mut fake, "closed-pane", "left");
         assert_eq!(fake.closed, vec!["closed-pane".to_string()]);
         assert!(
             fake.resizes.is_empty(),
@@ -18205,7 +18313,7 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
             closed: Vec::new(),
             resizes: Vec::new(),
         };
-        teardown(&mut fake, "closed-pane", "left");
+        close_and_equalize(&mut fake, "closed-pane", "left");
         assert_eq!(fake.closed, vec!["closed-pane".to_string()]);
         assert!(
             !fake.resizes.is_empty(),

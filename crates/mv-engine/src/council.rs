@@ -902,7 +902,7 @@ where
                                 // tidied) the moment it settles DONE, not
                                 // left open until a later sweep.
                                 if status == TaskStatus::Done {
-                                    runner::teardown(herdr, &dispatched.pane, current_pane);
+                                    runner::teardown(herdr, &dispatched, current_pane);
                                 }
                                 SeatOutcome::Answered(status)
                             }
