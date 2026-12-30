@@ -389,7 +389,11 @@ fn every_finished_close_path_keeps_background_work_until_a_later_reclaim() {
                 1,
                 "outcome must remain recorded once: {history}"
             );
-            assert!(results[0].contains("status=done\tstate=done"), "{history}");
+            let state = if recorded { "done" } else { "reconciled" };
+            assert!(
+                results[0].contains(&format!("status=done\tstate={state}\t")),
+                "{history}"
+            );
             fixture.screen_with_status(&cleared, "idle");
             let (output, calls) = fixture.run(&reclaim_args(), "background-cleared");
             assert_code(&output, 0);
@@ -533,7 +537,11 @@ sys.exit(reply.returncode)
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         fixture.assert_no_close(&calls);
-        assert_eq!(fixture.read_screen().as_deref(), Some(running));
+        assert_eq!(
+            fixture.read_screen().as_deref(),
+            Some(running),
+            "{state:#}\n{report}\n{calls:?}"
+        );
         if council {
             // Council leaves outcome recording to reconciliation. Recording
             // the successful answer must also preserve the running footer.
