@@ -69,9 +69,9 @@ fn invalid_name() -> io::Error {
 }
 
 #[cfg(windows)]
-pub(crate) use handles::component_units;
-#[cfg(windows)]
 pub use handles::{check_name, Directory, DirectoryUse, EntryName};
+#[cfg(windows)]
+pub(crate) use handles::{component_units, SHARE_ALL};
 
 #[cfg(windows)]
 mod handles {
@@ -88,8 +88,7 @@ mod handles {
     use windows_sys::Wdk::Storage::FileSystem::{
         NtCreateFile, FILE_COMPLETE_IF_OPLOCKED, FILE_CREATE, FILE_DIRECTORY_FILE,
         FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_NO_RECALL, FILE_OPEN_REPARSE_POINT,
-        FILE_SYNCHRONOUS_IO_NONALERT, FILE_WRITE_THROUGH, NTCREATEFILE_CREATE_DISPOSITION,
-        NTCREATEFILE_CREATE_OPTIONS,
+        FILE_SYNCHRONOUS_IO_NONALERT, FILE_WRITE_THROUGH, NTCREATEFILE_CREATE_OPTIONS,
     };
     use windows_sys::Win32::Foundation::{
         RtlNtStatusToDosError, OBJECT_ATTRIBUTE_FLAGS, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE,
@@ -99,14 +98,22 @@ mod handles {
         GetDriveTypeW, GetVolumeNameForVolumeMountPointW, DELETE, FILE_ACCESS_RIGHTS,
         FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
         FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
-        FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
-        READ_CONTROL, SYNCHRONIZE, WRITE_DAC,
+        FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_TRAVERSE, READ_CONTROL, SYNCHRONIZE, WRITE_DAC,
     };
     use windows_sys::Win32::System::WindowsProgramming::DRIVE_REMOTE;
     use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
     use crate::file::{disk_kind, volume_facts, DiskKind};
+    use crate::lock::remove_entry;
     use crate::private::{confirm, current_user, require_access_lists, Descriptor};
+
+    /// Lets everyone else read, write, rename and delete meanwhile.
+    pub(crate) const SHARE_ALL: FILE_SHARE_MODE =
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    /// Every other opening to read, write or delete is a sharing violation, and
+    /// so is this one while there is another.
+    const SHARE_NOTHING: FILE_SHARE_MODE = 0;
 
     /// Refuse anything but one plain name, as every function that takes a name
     /// below a [`Directory`] does. For a caller that has to know before it
@@ -236,7 +243,7 @@ mod handles {
             let path = OsString::from_wide(&volume[..end]);
             OpenOptions::new()
                 .access_mode(FILE_READ_ATTRIBUTES | FILE_TRAVERSE | SYNCHRONIZE)
-                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .share_mode(SHARE_ALL)
                 .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
                 .open(path)
                 .map(|file| Self(file.into()))
@@ -266,7 +273,7 @@ mod handles {
                 name,
                 FILE_READ_ATTRIBUTES | FILE_TRAVERSE | SYNCHRONIZE | rights,
                 OBJ_DONT_REPARSE,
-                FILE_OPEN,
+                SHARE_ALL,
                 // Windows takes only a few options together with
                 // FILE_DIRECTORY_FILE, and answers ERROR_INVALID_PARAMETER to
                 // FILE_OPEN_NO_RECALL.
@@ -296,7 +303,7 @@ mod handles {
                 name,
                 FILE_READ_ATTRIBUTES | FILE_TRAVERSE | SYNCHRONIZE | READ_CONTROL,
                 OBJ_DONT_REPARSE,
-                FILE_CREATE,
+                SHARE_ALL,
                 FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_WRITE_THROUGH,
                 Some(&Descriptor::private(&current_user()?, "OICI")?),
             )?;
@@ -322,15 +329,47 @@ mod handles {
         /// position, not to the end. The caller checks what was opened, as for
         /// [`Self::open_file`], before it changes anything.
         pub fn open_file_to_update(&self, name: &OsStr) -> io::Result<File> {
+            self.open_to_update(name, SHARE_ALL)
+        }
+
+        /// Like [`Self::open_file_to_update`], and nobody else can open the file
+        /// to read, write or delete it until the last handle to this opening is
+        /// closed, in whatever process that is. While somebody else has it open,
+        /// this is Windows' sharing violation.
+        pub fn open_file_unshared(&self, name: &OsStr) -> io::Result<File> {
+            self.open_to_update(name, SHARE_NOTHING)
+        }
+
+        fn open_to_update(&self, name: &OsStr, share: FILE_SHARE_MODE) -> io::Result<File> {
             self.open_entry(
                 &EntryName::new(name)?,
                 FILE_GENERIC_READ | FILE_GENERIC_WRITE | WRITE_DAC,
                 OBJ_DONT_REPARSE,
-                FILE_OPEN,
+                share,
                 FILE_OPEN_REPARSE_POINT | FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
                 None,
             )
             .map(File::from)
+        }
+
+        /// Create a file below this one that nobody else can open, as by
+        /// [`Self::open_file_unshared`], from the moment it exists. It has the
+        /// owner and the access list of [`crate::create_private_file`], which
+        /// are read back. Any existing entry is `AlreadyExists` and stays as it
+        /// is. The handle may also be passed to [`crate::remove_entry`].
+        ///
+        /// Refuses a volume that does not enforce access lists. A failure leaves
+        /// no file behind.
+        pub fn create_file_unshared(&self, name: &OsStr) -> io::Result<File> {
+            require_access_lists(&volume_facts(self.as_handle())?)?;
+            let descriptor = Descriptor::private(&current_user()?, "")?;
+            let file = self.create_file(name, SHARE_NOTHING, &descriptor)?;
+            if let Err(error) = confirm(file.as_handle()) {
+                // The first error is the one to report.
+                let _ = remove_entry(file.as_handle());
+                return Err(error);
+            }
+            Ok(file)
         }
 
         /// Whether the entry under `name` is a folder, or `None` if there is no
@@ -377,7 +416,7 @@ mod handles {
                 // point itself, so there is nothing for OBJ_DONT_REPARSE to
                 // refuse but the very entry that is asked about.
                 0,
-                FILE_OPEN,
+                SHARE_ALL,
                 FILE_OPEN_REPARSE_POINT
                     | FILE_OPEN_NO_RECALL
                     | FILE_COMPLETE_IF_OPLOCKED
@@ -392,13 +431,14 @@ mod handles {
         pub(crate) fn create_file(
             &self,
             name: &OsStr,
+            share: FILE_SHARE_MODE,
             descriptor: &Descriptor,
         ) -> io::Result<File> {
             self.open_entry(
                 &EntryName::new(name)?,
                 FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE,
                 OBJ_DONT_REPARSE,
-                FILE_CREATE,
+                share,
                 FILE_OPEN_REPARSE_POINT | FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
                 Some(descriptor),
             )
@@ -413,7 +453,7 @@ mod handles {
                     | FILE_READ_DATA
                     | if access_list { READ_CONTROL } else { 0 },
                 OBJ_DONT_REPARSE,
-                FILE_OPEN,
+                SHARE_ALL,
                 FILE_OPEN_REPARSE_POINT
                     | FILE_SYNCHRONOUS_IO_NONALERT
                     | FILE_OPEN_NO_RECALL
@@ -422,13 +462,15 @@ mod handles {
             )
         }
 
-        /// The one native open. `options` must ask for synchronous IO.
+        /// The one native open. `options` must ask for synchronous IO. With a
+        /// `descriptor` it creates the entry, which must not exist yet, and
+        /// without one it opens an existing entry.
         fn open_entry(
             &self,
             name: &EntryName,
             access: FILE_ACCESS_RIGHTS,
             lookup: OBJECT_ATTRIBUTE_FLAGS,
-            disposition: NTCREATEFILE_CREATE_DISPOSITION,
+            share: FILE_SHARE_MODE,
             options: NTCREATEFILE_CREATE_OPTIONS,
             descriptor: Option<&Descriptor>,
         ) -> io::Result<OwnedHandle> {
@@ -437,6 +479,11 @@ mod handles {
             // upper and lower case apart. Without the flag Windows uses "the
             // default system settings", by the page on OBJECT_ATTRIBUTES.
             let case = if name.listed { 0 } else { OBJ_CASE_INSENSITIVE };
+            let disposition = if descriptor.is_some() {
+                FILE_CREATE
+            } else {
+                FILE_OPEN
+            };
             let mut units = name.units.clone();
             let length = size_of_val(units.as_slice()) as u16;
             let name = UNICODE_STRING {
@@ -469,7 +516,7 @@ mod handles {
                     null(),
                     // Counts only for a file that this call creates.
                     FILE_ATTRIBUTE_NORMAL,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    share,
                     disposition,
                     options,
                     null(),

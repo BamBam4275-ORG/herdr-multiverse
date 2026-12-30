@@ -18,7 +18,8 @@ use std::path::Path;
 use mv_win::{Directory, DirectoryUse, DiskKind, EntryName};
 
 use crate::atomic::{
-    link_refusal, make_private, open_real_folder, patiently, real_folder, refuse_link, Temp,
+    fault, hold_folder, link_refusal, make_private, open_real_folder, patiently, real_folder,
+    refuse_link, Step, Temp,
 };
 use crate::secure_open::FileIdentity;
 
@@ -54,6 +55,12 @@ impl Folder {
     /// [`Self::names`] and [`Self::make_private`] need one from [`Self::child`].
     pub fn open(path: &Path) -> io::Result<Self> {
         open_real_folder(path).map(|held| Self { held })
+    }
+
+    /// [`Self::open`], creating what is missing. New folders are private; an
+    /// existing one is not changed. Nothing is created behind a link.
+    pub fn open_or_create(path: &Path) -> io::Result<Self> {
+        hold_folder(path, DirectoryUse::Traverse, true).map(|held| Self { held })
     }
 
     /// Which folder this is. Compare it while both folders are held.
@@ -153,6 +160,35 @@ impl Folder {
         Err(changing(name))
     }
 
+    /// Open the regular file `name`, creating a missing one, so that nobody else
+    /// can open it to read, write or delete it until the last handle to this
+    /// opening is closed, in whatever process that is. While somebody else has it
+    /// open, this is Windows' sharing violation. An existing file is made private.
+    ///
+    /// `true` says that this call created the file. Then the handle may also be
+    /// passed to [`mv_win::remove_entry`]. After an error nothing new is there.
+    pub(crate) fn open_unshared(&self, name: &str) -> io::Result<(File, bool)> {
+        for _ in 0..ATTEMPTS {
+            let file = match self.held.open_file_unshared(OsStr::new(name)) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    match self.held.create_file_unshared(OsStr::new(name)) {
+                        Ok(file) => return Ok((file, true)),
+                        // Somebody else was faster, so it is an existing one.
+                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                        Err(error) => return Err(error),
+                    }
+                }
+                Err(error) => return Err(self.explain(name, error)),
+            };
+            if self.verify(name, &file)? {
+                crate::lock::tighten(&file)?;
+                return Ok((file, false));
+            }
+        }
+        Err(changing(name))
+    }
+
     /// Create a private file under a temporary name that starts with `.tmp`.
     /// It is removed with the returned [`Staged`], unless it was published.
     pub fn stage(&self) -> io::Result<(File, Staged)> {
@@ -181,25 +217,30 @@ impl Folder {
 
     /// Remove the regular file `name`. A missing one is no error; a folder, a
     /// link or a file with a second name is, and stays.
+    ///
+    /// The file is removed through the very handle that was looked at. If
+    /// something else takes the name after the look, that stays, and the file
+    /// that was looked at goes.
     pub fn remove_file(&self, name: &str) -> io::Result<()> {
         let entry_name = EntryName::new(OsStr::new(name))?;
-        if self.open_file(name, FileUse::Read)?.is_none() {
-            return Ok(());
-        }
-        let removed = patiently(&entry_name, || {
-            let entry = self.held.open_entry_to_remove(&entry_name)?;
-            if mv_win::reparse_tag(entry.as_handle())?.is_some() {
-                return Err(link_refusal());
+        for _ in 0..ATTEMPTS {
+            let removed = patiently(&entry_name, || {
+                fault(Step::Look)?;
+                let entry = self.held.open_entry_to_remove(&entry_name)?;
+                if !self.verify(name, &entry)? {
+                    return Ok(false);
+                }
+                fault(Step::Remove)?;
+                mv_win::remove_entry(entry.as_handle()).map(|()| true)
+            });
+            match removed {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(error),
             }
-            if mv_win::disk_kind(entry.as_handle())? != DiskKind::File {
-                return Err(not_plain(name));
-            }
-            mv_win::remove_entry(entry.as_handle())
-        });
-        match removed {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            result => result,
         }
+        Err(changing(name))
     }
 
     /// Remove whatever has the name, and for a real folder everything in it. A
@@ -214,7 +255,7 @@ impl Folder {
 
     /// Whether `file` is a regular file whose only name is `name` in here.
     /// `false` means that the name was removed or given to something else.
-    fn verify(&self, name: &str, file: &File) -> io::Result<bool> {
+    fn verify(&self, name: &str, file: &impl AsHandle) -> io::Result<bool> {
         refuse_link(file)?;
         let named = match self
             .held
@@ -302,6 +343,7 @@ fn changing(name: &str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::atomic::{at_nth, with_fault};
     use std::fs;
     use std::io::{Read, Write};
     use std::process::Command;
@@ -390,6 +432,68 @@ mod tests {
             fs::read_to_string(outside.path().join("kept")).unwrap(),
             "outside"
         );
+    }
+
+    /// Fails if a file with a second name that takes the place of the entry goes
+    /// in its stead: before the entry is opened it must be refused, and after the
+    /// look only the file that was looked at may go. A look through one handle and
+    /// a removal through another, which does not count the names, fails the first
+    /// round.
+    #[test]
+    fn a_hard_link_that_takes_the_name_during_a_removal_stays() {
+        for step in [Step::Look, Step::Remove] {
+            let dir = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            let root = root(&dir);
+            let kept = outside.path().join("kept");
+            fs::write(&kept, "outside").unwrap();
+            fs::write(root.join("ticket"), "mine").unwrap();
+            let folder = held(&root);
+            let (base, target) = (root.clone(), kept.clone());
+            let swap = move || {
+                fs::rename(base.join("ticket"), base.join("moved"))?;
+                fs::hard_link(&target, base.join("ticket"))
+            };
+            let removed = with_fault(at_nth(step, 1, swap), || folder.remove_file("ticket"));
+            if step == Step::Look {
+                let error = removed.unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+                assert_eq!(fs::read(root.join("moved")).unwrap(), b"mine");
+            } else {
+                removed.unwrap();
+                assert!(!root.join("moved").exists());
+            }
+            assert_eq!(fs::read(root.join("ticket")).unwrap(), b"outside");
+            let link = File::open(&kept).unwrap();
+            assert_eq!(mv_win::link_count(link.as_handle()).unwrap(), 2);
+        }
+    }
+
+    /// Fails if a missing folder is created behind a junction, if what is created
+    /// is loose, or if an existing folder is changed.
+    #[test]
+    fn a_folder_is_created_on_the_way_but_not_behind_a_junction() {
+        let private = |path: &Path| {
+            let entry = mv_win::open_for_access_query(path).unwrap();
+            mv_win::access_facts(entry.as_handle()).unwrap().private
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = root(&dir);
+        let leaf = root.join("one").join("two");
+        let folder = Folder::open_or_create(&leaf).unwrap();
+        folder.create_file("file").unwrap();
+        assert!(leaf.join("file").is_file());
+        assert!(private(&root.join("one")) && private(&leaf));
+
+        fs::create_dir(root.join("loose")).unwrap();
+        Folder::open_or_create(&root.join("loose")).unwrap();
+        assert!(!private(&root.join("loose")));
+
+        junction(&root, "link", outside.path());
+        Folder::open_or_create(&root.join("link")).unwrap_err();
+        Folder::open_or_create(&root.join("link").join("new")).unwrap_err();
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
     }
 
     /// Fails if removing a tree reaches through a junction, stops at a read-only

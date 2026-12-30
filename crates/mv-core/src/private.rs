@@ -57,7 +57,7 @@ pub fn restrict_open_file(file: &File) -> io::Result<()> {
     }
     #[cfg(windows)]
     {
-        crate::lock::tighten(file, false)
+        crate::lock::tighten(file)
     }
 }
 
@@ -77,6 +77,11 @@ pub fn create_dir(path: &Path) -> io::Result<()> {
 
 /// Make sure that `path` is a folder and private. Missing folders above it are
 /// created private too; existing ones above it stay as they are.
+///
+/// On Windows every folder on the way must be a real one on a local drive. Each
+/// is opened or created below the held one above it, and the last is made private
+/// through its handle, so nothing is created or changed behind a link, not even
+/// behind one that is put there meanwhile. Unix follows links above `path`.
 pub fn ensure_dir(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -85,19 +90,19 @@ pub fn ensure_dir(path: &Path) -> io::Result<()> {
             .recursive(true)
             .mode(0o700)
             .create(path)?;
+        restrict_dir(path)
     }
     #[cfg(windows)]
     {
-        crate::lock::create_private_dir_all(path)?;
+        crate::atomic::make_folder_private(path, true)
     }
-    restrict_dir(path)
 }
 
 /// Make an existing folder private.
 ///
-/// Windows then works out again what the entries in it inherit, refuses a link
-/// in the last component, and refuses a folder that belongs to another user
-/// (other than SYSTEM or Administrators).
+/// Windows then works out again what the entries in it inherit. It refuses a
+/// link anywhere on the way, as [`ensure_dir`] does, and a folder that belongs to
+/// another user (other than SYSTEM or Administrators).
 pub fn restrict_dir(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -106,7 +111,7 @@ pub fn restrict_dir(path: &Path) -> io::Result<()> {
     }
     #[cfg(windows)]
     {
-        crate::lock::set_owner_only(path)
+        crate::atomic::make_folder_private(path, false)
     }
 }
 
@@ -236,5 +241,55 @@ mod tests {
                 .kind(),
             io::ErrorKind::NotFound
         );
+    }
+
+    /// Fails if a junction on the way is followed: the folder behind it would get
+    /// a new folder in it, or a new access list. The lock functions create the
+    /// folders of their lock file, so they are asked too.
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_on_the_way_is_refused_and_nothing_behind_it_changes() {
+        use crate::lock::{acquire, acquire_sidecar_preserving_parent, LockError};
+        let dir = tempfile::tempdir().unwrap();
+        let (outside, state) = (dir.path().join("outside"), dir.path().join("state"));
+        let existing = outside.join("existing");
+        fs::create_dir_all(&existing).unwrap();
+        fs::create_dir(&state).unwrap();
+        // Relative names, so the temporary path never needs cmd quoting.
+        let output = std::process::Command::new("cmd.exe")
+            .args(["/D", "/C", "mklink", "/J", r"state\link", "outside"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "mklink failed: {output:?}");
+        assert!(!is_private(&outside) && !is_private(&existing));
+
+        let link = state.join("link");
+        assert!(link.join("existing").is_dir(), "the junction leads nowhere");
+        for path in [
+            link.clone(),
+            link.join("existing"),
+            link.join("child"),
+            link.join("child").join("deep"),
+        ] {
+            for refused in [ensure_dir(&path), restrict_dir(&path)] {
+                let error = refused.unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+            }
+            let lock = path.join("lock");
+            for refused in [
+                acquire(&lock, "test", std::time::Duration::ZERO),
+                acquire_sidecar_preserving_parent(&lock, "test"),
+            ] {
+                assert!(matches!(refused, Err(LockError::Io(_))), "{path:?}");
+            }
+        }
+        let behind: Vec<_> = fs::read_dir(&outside)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(behind, ["existing"]);
+        assert_eq!(fs::read_dir(&existing).unwrap().count(), 0);
+        assert!(!is_private(&outside) && !is_private(&existing));
     }
 }

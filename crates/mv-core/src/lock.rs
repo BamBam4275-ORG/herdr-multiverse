@@ -34,13 +34,9 @@ use unix as platform;
 use windows as platform;
 
 pub use platform::open_lock_file;
-use platform::{check_supported, create_private_dir};
-#[cfg(unix)]
-use unix::create_private_dir_all;
+use platform::{check_supported, create_private_dir, create_private_dir_all};
 #[cfg(windows)]
-pub(crate) use windows::{
-    create_private_dir_all, open_to_look, open_unshared, set_owner_only, tighten,
-};
+pub(crate) use windows::tighten;
 
 /// The one conservative, process-wide default timeout every named lock in
 /// the Python original uses unless a caller asks for a shorter one in
@@ -400,8 +396,19 @@ fn tickets(dir: &Path) -> impl Iterator<Item = (u64, PathBuf)> {
 ///
 /// It is the same lock that [`acquire`] takes: flock on Unix, and on Windows the
 /// reserved far byte, so the contents stay readable for everyone meanwhile.
+///
+/// On Unix a refusal with `EACCES` counts as locked too, as in [`acquire`]. For a
+/// caller that would then report a holder who may not exist, there is
+/// [`try_lock_file_strict`].
 pub fn try_lock_file(file: &File) -> io::Result<bool> {
     platform::try_lock_exclusive(file)
+}
+
+/// [`try_lock_file`], where `false` means only that another handle has the file
+/// locked. When the system does not let this process lock the file at all, which
+/// is `EACCES` on Unix, that is an error.
+pub fn try_lock_file_strict(file: &File) -> io::Result<bool> {
+    platform::try_lock_exclusive_strict(file)
 }
 
 /// Give back the lock that [`try_lock_file`] took through this handle, or a copy

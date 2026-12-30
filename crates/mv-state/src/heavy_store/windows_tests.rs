@@ -29,6 +29,98 @@ fn a_slot_whose_suite_was_cut_off_counts_as_held() {
     drop(guard.into_slot());
 }
 
+/// Run `act` at each moment around the opening of one slot.
+fn at_slot<T>(act: impl FnMut(windows::Moment) + 'static, body: impl FnOnce() -> T) -> T {
+    struct Uninstall;
+    impl Drop for Uninstall {
+        fn drop(&mut self) {
+            windows::AT_SLOT.with(|hook| *hook.borrow_mut() = None);
+        }
+    }
+    windows::AT_SLOT.with(|hook| *hook.borrow_mut() = Some(Box::new(act)));
+    let _uninstall = Uninstall;
+    body()
+}
+
+/// Move the queue's folder away and put another one in its place: an empty one,
+/// or a junction to `outside`. Windows allows it while nothing below the folder
+/// is open. Fails if it does not, because the test would then prove nothing.
+fn replace_heavy(state: &Path, outside: Option<&Path>) {
+    let heavy = heavy_dir(state);
+    fs::rename(&heavy, state.join("moved")).unwrap();
+    match outside {
+        Some(outside) => link(outside, &heavy),
+        None => fs::create_dir(&heavy).unwrap(),
+    }
+}
+
+/// Fails if a slot is looked at by path: the folder is replaced just before the
+/// look, and in the replacement the slot is missing, so it would be free. If the
+/// replacement stays, the answer must be an error. If the folder is back before
+/// the check that follows the look, it must be the slot's own state. The slot is
+/// a cut-off one, because Windows does not move a folder with an open file in it.
+#[test]
+fn a_look_at_a_slot_is_not_led_to_a_replaced_folder() {
+    for (junction, restored) in [(false, false), (false, true), (true, false), (true, true)] {
+        let dir = private_tempdir();
+        let outside = private_tempdir();
+        let state = dir.path().to_path_buf();
+        let root = QueueDir::open(&state, true).unwrap().unwrap();
+        fs::write(slot_path(&state, "local"), "damaged").unwrap();
+        let name = slot_name("local", 0);
+        assert!(slot_is_held(&state, &root, &name).unwrap());
+
+        let (base, target) = (state.clone(), outside.path().to_path_buf());
+        let swap = move |moment| match moment {
+            windows::Moment::Before => replace_heavy(&base, junction.then_some(target.as_path())),
+            windows::Moment::After if restored => {
+                fs::remove_dir(heavy_dir(&base)).unwrap();
+                fs::rename(base.join("moved"), heavy_dir(&base)).unwrap();
+            }
+            windows::Moment::After => {}
+        };
+        let held = at_slot(swap, || slot_is_held(&state, &root, &name));
+        if restored {
+            assert!(held.unwrap(), "junction: {junction}");
+        } else {
+            let error = held.unwrap_err();
+            assert!(error.to_string().contains("replaced"), "{error}");
+        }
+    }
+}
+
+/// Fails if a slot is taken by path: the folder is replaced just before the slot
+/// is opened, and the slot file would be created in the replacement or behind the
+/// junction. Fails too if the refused attempt leaves its file in the folder that
+/// was moved away, or if it takes away a slot file that was there before.
+#[test]
+fn a_refused_attempt_on_a_slot_leaves_no_file_anywhere() {
+    for (junction, existing) in [(false, false), (false, true), (true, false), (true, true)] {
+        let dir = private_tempdir();
+        let outside = private_tempdir();
+        let state = dir.path().to_path_buf();
+        let root = QueueDir::open(&state, true).unwrap().unwrap();
+        let name = slot_name("local", 0);
+        if existing {
+            fs::write(slot_path(&state, "local"), "").unwrap();
+        }
+
+        let (base, target) = (state.clone(), outside.path().to_path_buf());
+        let swap = move |moment| {
+            if moment == windows::Moment::Before {
+                replace_heavy(&base, junction.then_some(target.as_path()));
+            }
+        };
+        let error = at_slot(swap, || take_slot(&state, &root, &name)).unwrap_err();
+        assert!(error.to_string().contains("replaced"), "{error}");
+        for empty in [heavy_dir(&state), outside.path().to_path_buf()] {
+            assert_eq!(fs::read_dir(empty).unwrap().count(), 0, "{junction}");
+        }
+        let kept = state.join("moved").join(&name);
+        assert_eq!(kept.exists(), existing, "junction: {junction}");
+    }
+}
+
 /// Fails if two projects whose names differ only in case share a grant.
 #[test]
 fn grants_of_names_that_differ_only_in_case_stay_apart() {

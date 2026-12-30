@@ -19,12 +19,14 @@ pub(super) struct QueueDir {
 
 impl QueueDir {
     /// The state folder is trusted as on Unix, but here every folder on the way
-    /// to it must be a real one, too.
+    /// to it must be a real one, too. Nothing is created behind a link.
     pub(super) fn open(state: &Path, create: bool) -> io::Result<Option<Self>> {
-        if create {
-            std::fs::create_dir_all(state)?;
-        }
-        let folder = match Folder::open(state) {
+        let opened = if create {
+            Folder::open_or_create(state)
+        } else {
+            Folder::open(state)
+        };
+        let folder = match opened {
             Ok(folder) => folder,
             Err(error) if error.kind() == io::ErrorKind::NotFound && !create => return Ok(None),
             Err(error) => return Err(context(Path::new("."), error)),
@@ -147,10 +149,18 @@ impl QueueDir {
             .map_err(|error| context(&self.relative.join(name), error))
     }
 
-    /// Fails unless `path` leads to this folder now. For the slots, which
-    /// `mv_core::proc::suite` opens by path.
+    /// The held folder itself, for the slots of `mv_core::proc::suite`.
+    pub(super) fn folder(&self) -> &Folder {
+        &self.folder
+    }
+
+    /// Fails unless `path` leads to this folder now, so to the one that others
+    /// use. It says nothing about a later moment: what is done in the folder goes
+    /// through [`Self::folder`].
     pub(super) fn check_path(&self, path: &Path) -> io::Result<()> {
-        if mv_core::secure_open::path_identity(path)? != self.folder.identity()? {
+        let named = mv_core::secure_open::path_identity(path)
+            .map_err(|error| context(&self.relative, error))?;
+        if named != self.folder.identity()? {
             return Err(refused(&self.relative, "the folder was replaced"));
         }
         Ok(())
@@ -239,17 +249,30 @@ mod tests {
         let root = QueueDir::open(temp.path(), true).unwrap().unwrap();
         let heavy = temp.path().join("heavy");
         root.check_path(&heavy).unwrap();
-        // Windows may refuse to rename a folder that is held. Then nothing can
-        // take its place, which is as good.
-        if fs::rename(&heavy, temp.path().join("moved")).is_err() {
-            root.check_path(&heavy).unwrap();
-            return;
-        }
+        // Windows allows this while nothing below the folder is open, because the
+        // handle of `root` shares deletion. If it does not, this test must fail:
+        // it would prove nothing.
+        fs::rename(&heavy, temp.path().join("moved")).unwrap();
+        root.check_path(&heavy).unwrap_err();
         fs::create_dir(&heavy).unwrap();
         root.check_path(&heavy).unwrap_err();
         root.write("record", b"x").unwrap();
         assert!(temp.path().join("moved").join("record").is_file());
         assert_eq!(fs::read_dir(&heavy).unwrap().count(), 0);
+    }
+
+    /// Fails if the state folder, or one above it, is created behind a junction.
+    #[test]
+    fn a_state_folder_behind_a_junction_is_not_created() {
+        let temp = private_tempdir();
+        let outside = private_tempdir();
+        let link = temp.path().join("link");
+        crate::testing::link(outside.path(), &link);
+        for state in [link.clone(), link.join("state"), link.join("a").join("b")] {
+            QueueDir::open(&state, true).unwrap_err();
+        }
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+        crate::testing::unlink(&link);
     }
 
     /// Fails if a record is read past its limit.

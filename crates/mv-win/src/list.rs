@@ -206,6 +206,7 @@ mod windows_tests {
     use std::os::windows::io::AsHandle;
     use std::path::{Component, Path, PathBuf, Prefix};
     use std::process::Command;
+    use std::time::{Duration, Instant};
 
     fn name(text: &str) -> EntryName {
         EntryName::new(OsStr::new(text)).unwrap()
@@ -250,6 +251,60 @@ mod windows_tests {
 
     fn remove(folder: &Directory, name: &EntryName) -> io::Result<()> {
         remove_entry(folder.open_entry_to_remove(name)?.as_handle())
+    }
+
+    /// Fails if somebody else can open the file while an unshared opening of it
+    /// is held, from its creation on, or still cannot afterwards. Fails too if a
+    /// new one is not private or cannot be removed through its handle.
+    #[test]
+    fn an_unshared_file_is_open_to_nobody_else_until_it_is_closed() {
+        const SHARING_VIOLATION: Option<i32> = Some(32);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("slot");
+        let folder = hold(dir.path(), DirectoryUse::Traverse);
+        let slot = OsStr::new("slot");
+        let missing = folder.open_file_unshared(slot).unwrap_err();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+
+        // A virus scanner may have the new file open for a moment.
+        let open_soon = || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                match folder.open_file_unshared(slot) {
+                    Err(error)
+                        if error.raw_os_error() == SHARING_VIOLATION
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    opened => return opened.unwrap(),
+                }
+            }
+        };
+        for create in [true, false] {
+            let held = if create {
+                folder.create_file_unshared(slot).unwrap()
+            } else {
+                open_soon()
+            };
+            assert!(access_facts(held.as_handle()).unwrap().private);
+            for refused in [
+                File::open(&path).unwrap_err(),
+                folder.open_file(slot).unwrap_err(),
+                folder.open_file_unshared(slot).unwrap_err(),
+            ] {
+                assert_eq!(refused.raw_os_error(), SHARING_VIOLATION, "{refused}");
+            }
+            drop(held);
+            File::open(&path).unwrap();
+        }
+        let exists = folder.create_file_unshared(slot).unwrap_err();
+        assert_eq!(exists.kind(), io::ErrorKind::AlreadyExists);
+
+        let second = folder.create_file_unshared(OsStr::new("second")).unwrap();
+        remove_entry(second.as_handle()).unwrap();
+        drop(second);
+        assert!(!dir.path().join("second").exists());
     }
 
     /// Fails if only the first buffer is read, if a name is lost, repeated or

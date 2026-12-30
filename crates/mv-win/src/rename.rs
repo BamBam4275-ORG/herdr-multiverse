@@ -26,7 +26,7 @@ use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 use crate::file::{file_identity, volume_facts};
 use crate::lock::remove_file_posix;
-use crate::open::component_units;
+use crate::open::{component_units, SHARE_ALL};
 use crate::private::{confirm, current_user, require_access_lists, Descriptor};
 use crate::{Directory, EntryName};
 
@@ -39,7 +39,7 @@ use crate::{Directory, EntryName};
 /// lists is refused. A failure leaves no file behind.
 pub fn create_unpublished_file(folder: &Directory, name: &OsStr) -> io::Result<(File, NameHandle)> {
     require_access_lists(&volume_facts(folder.as_handle())?)?;
-    let file = folder.create_file(name, &Descriptor::private(&current_user()?, "")?)?;
+    let file = folder.create_file(name, SHARE_ALL, &Descriptor::private(&current_user()?, "")?)?;
     let reopened = confirm(file.as_handle()).and_then(|()| reopen_for_name(&file));
     match reopened {
         Ok(handle) => Ok((file, NameHandle(handle))),

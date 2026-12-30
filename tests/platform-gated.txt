@@ -330,6 +330,8 @@ all (test, windows)	crates/mv-core/src/lock/windows_tests.rs	replacement_is_a_ne
 all (test, windows)	crates/mv-core/src/lock/windows_tests.rs	sidecar_preserves_existing_parent_access_and_creates_private_missing_parents
 all (test, windows)	crates/mv-core/src/lock/windows_tests.rs	stopped_waiter_is_passed_but_keeps_its_ticket
 all (test, windows)	crates/mv-core/src/lock/windows_tests.rs	timing_and_empty_guard_access_do_not_touch_the_filesystem
+all (test, windows)	crates/mv-state/src/heavy_store/windows_tests.rs	a_look_at_a_slot_is_not_led_to_a_replaced_folder
+all (test, windows)	crates/mv-state/src/heavy_store/windows_tests.rs	a_refused_attempt_on_a_slot_leaves_no_file_anywhere
 all (test, windows)	crates/mv-state/src/heavy_store/windows_tests.rs	a_slot_whose_suite_was_cut_off_counts_as_held
 all (test, windows)	crates/mv-state/src/heavy_store/windows_tests.rs	device_names_and_junctions_are_refused
 all (test, windows)	crates/mv-state/src/heavy_store/windows_tests.rs	grants_of_names_that_differ_only_in_case_stay_apart
@@ -344,6 +346,7 @@ all (test, windows)	crates/mv-state/src/worktrees/windows_tests.rs	what_the_lane
 any (windows, test) && all (test, windows)	crates/mv-win/src/list.rs	windows_tests::a_junction_is_seen_as_itself_and_never_entered
 any (windows, test) && all (test, windows)	crates/mv-win/src/list.rs	windows_tests::a_name_is_gone_at_once_unless_a_reader_does_not_share_deletion
 any (windows, test) && all (test, windows)	crates/mv-win/src/list.rs	windows_tests::a_new_folder_is_private_in_a_loose_one
+any (windows, test) && all (test, windows)	crates/mv-win/src/list.rs	windows_tests::an_unshared_file_is_open_to_nobody_else_until_it_is_closed
 any (windows, test) && all (test, windows)	crates/mv-win/src/list.rs	windows_tests::lists_more_names_than_one_buffer_holds_and_unusual_ones
 any (windows, test) && all (test, windows)	crates/mv-win/src/list.rs	windows_tests::only_an_empty_folder_is_removed
 any (windows, test) && all (test, windows)	crates/mv-win/src/list.rs	windows_tests::removes_exactly_the_listed_entry_also_a_read_only_one
@@ -520,6 +523,7 @@ test && windows	crates/mv-config/src/migrate.rs	tests::windows_rewrites_and_back
 test && windows	crates/mv-config/src/migrate.rs	tests::windows_uncertain_publication_and_failed_restore_keep_private_backups
 test && windows	crates/mv-config/src/roster.rs	tests::windows_a_roster_in_use_is_an_error_not_none
 test && windows	crates/mv-config/src/roster.rs	tests::windows_an_unreadable_regenerable_list_is_an_error
+test && windows	crates/mv-core/src/private.rs	tests::a_junction_on_the_way_is_refused_and_nothing_behind_it_changes
 test && windows	crates/mv-engine/src/plugin.rs	tests::windows_names_the_card_that_decides_the_invocation
 test && windows	crates/mv-herdr/src/run.rs	tests::windows_error_numbers_do_not_trigger_unix_resource_retries
 test && windows	crates/mv-state/src/activity.rs	tests::a_root_cannot_move_while_its_lock_is_held
@@ -558,6 +562,7 @@ unix && test	crates/mv-core/src/atomic/unix.rs	tests::write_atomic_new_refuses_e
 unix && test	crates/mv-core/src/atomic/unix.rs	tests::write_atomic_new_reports_unsupported_publish_with_path
 unix && test	crates/mv-core/src/atomic/unix.rs	tests::write_atomic_new_retries_unlink_and_keeps_publication_on_cleanup_failure
 unix && test	crates/mv-core/src/atomic/unix.rs	tests::write_atomic_with_mode_rejects_a_path_with_no_parent
+unix && test	crates/mv-core/src/lock/unix.rs	tests::only_a_caller_that_asks_for_it_takes_eacces_for_a_holder
 unix && test	crates/mv-core/src/proc/unix.rs	tests::capture_first_flags_dropped_bytes
 unix && test	crates/mv-core/src/proc/unix.rs	tests::capture_last_keeps_exactly_the_newest_bytes_across_many_reads
 unix && test	crates/mv-core/src/proc/unix.rs	tests::crates_never_invoke_pkill_killall_or_raw_bin_kill_outside_this_module
@@ -669,6 +674,8 @@ windows && test	crates/mv-core/src/atomic/windows.rs	tests::moving_a_folder_of_a
 windows && test	crates/mv-core/src/atomic/windows.rs	tests::only_modes_without_group_and_other_bits_are_private
 windows && test	crates/mv-core/src/atomic/windows.rs	tests::owned_target_policy_requires_a_trusted_owner_and_writers
 windows && test	crates/mv-core/src/atomic/windows.rs	tests::the_temporary_file_is_private_at_every_step_in_a_loose_folder
+windows && test	crates/mv-core/src/folder.rs	tests::a_folder_is_created_on_the_way_but_not_behind_a_junction
+windows && test	crates/mv-core/src/folder.rs	tests::a_hard_link_that_takes_the_name_during_a_removal_stays
 windows && test	crates/mv-core/src/folder.rs	tests::a_staged_file_is_published_once_and_keeps_its_lock
 windows && test	crates/mv-core/src/folder.rs	tests::a_tree_goes_with_its_links_but_not_with_what_they_lead_to
 windows && test	crates/mv-core/src/folder.rs	tests::creates_reads_lists_and_removes_below_the_held_folder
@@ -682,9 +689,12 @@ windows && test	crates/mv-core/src/proc/windows.rs	tests::first_and_last_capture
 windows && test	crates/mv-core/src/proc/windows.rs	tests::refusal_child
 windows && test	crates/mv-core/src/proc/windows.rs	tests::spawn_gives_the_streams_asked_for_and_can_be_repeated
 windows && test	crates/mv-core/src/proc/windows/suite.rs	tests::a_damaged_mark_counts_as_alive
+windows && test	crates/mv-core/src/proc/windows/suite.rs	tests::a_slot_is_found_in_the_held_folder_whatever_has_its_path
+windows && test	crates/mv-core/src/proc/windows/suite.rs	tests::an_older_slot_file_survives_an_abandoned_attempt
 windows && test	crates/mv-core/src/proc/windows/suite.rs	tests::only_a_whole_line_of_this_version_is_accepted
 windows && test	crates/mv-core/src/secure_open/windows.rs	tests::private_files_require_the_user_and_a_private_list
 windows && test	crates/mv-state/src/heavy_dir_windows.rs	tests::a_replaced_folder_is_noticed_and_never_written_to
+windows && test	crates/mv-state/src/heavy_dir_windows.rs	tests::a_state_folder_behind_a_junction_is_not_created
 windows && test	crates/mv-state/src/heavy_dir_windows.rs	tests::a_ticket_is_published_locked_and_never_replaces_one
 windows && test	crates/mv-state/src/heavy_dir_windows.rs	tests::hostile_entries_are_refused_by_name_and_stay
 windows && test	crates/mv-state/src/heavy_dir_windows.rs	tests::records_are_bounded

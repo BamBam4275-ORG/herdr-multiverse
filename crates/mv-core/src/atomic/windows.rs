@@ -294,6 +294,28 @@ pub(crate) fn open_real_folder(path: &Path) -> io::Result<Directory> {
     Ok(folder)
 }
 
+/// Hold the folder `path` open for `last`. It and every folder above it must be
+/// a real one on a local drive. Each is opened below the held one above it, so a
+/// link is refused before anything behind it is reached, and a folder that is
+/// swapped for one meanwhile redirects nothing.
+///
+/// With `create`, what is missing is created, private from the start. That takes
+/// a `last` of [`DirectoryUse::Traverse`] or [`DirectoryUse::Restrict`]. An
+/// existing folder is not changed.
+pub(crate) fn hold_folder(path: &Path, last: DirectoryUse, create: bool) -> io::Result<Directory> {
+    // Resolves a relative path and `..` by text alone, as Windows does.
+    let (drive, names) = local_names(&std::path::absolute(path)?)?;
+    if names.is_empty() && last != DirectoryUse::Traverse {
+        return Err(invalid("expected a folder below the root of the drive"));
+    }
+    Ok(Folders::open(drive, &names, last, create)?.into_last())
+}
+
+/// Make the folder `path` private through the handle that [`hold_folder`] gives.
+pub(crate) fn make_folder_private(path: &Path, create: bool) -> io::Result<()> {
+    make_private(&hold_folder(path, DirectoryUse::Restrict, create)?)
+}
+
 fn local_drive(first: Option<Component<'_>>) -> io::Result<u8> {
     match first {
         Some(Component::Prefix(prefix)) => match prefix.kind() {
@@ -340,7 +362,7 @@ pub(crate) fn link_refusal() -> io::Error {
 /// again, `Look` before an entry is opened to be removed, `Enter` after it
 /// turned out to be a folder, and `Remove` before the removal itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Step {
+pub(crate) enum Step {
     Write,
     Sync,
     Rename,
@@ -354,14 +376,17 @@ enum Step {
 /// Test-only fault seam called before each [`Step`]; otherwise `Ok(())`.
 #[cfg(not(test))]
 #[inline]
-fn fault(_step: Step) -> io::Result<()> {
+pub(crate) fn fault(_step: Step) -> io::Result<()> {
     Ok(())
 }
 
 #[cfg(test)]
-fn fault(step: Step) -> io::Result<()> {
+pub(crate) fn fault(step: Step) -> io::Result<()> {
     tests::run_fault(step)
 }
+
+#[cfg(test)]
+pub(crate) use tests::{at_nth, with_fault};
 
 /// Open a regular single-link disk file through checked directory handles.
 /// The owner must be the current user, Administrators or SYSTEM, and its ACL
@@ -425,7 +450,7 @@ pub fn write_atomic_files_nofollow(dir: &Path, files: &[(&str, &[u8], u32)]) -> 
         require_private(*mode)?;
     }
 
-    let folders = Folders::open_or_create(drive, &names)?;
+    let folders = Folders::open(drive, &names, DirectoryUse::Restrict, true)?;
     folders.verify()?;
     make_private(folders.last())?;
     for (name, contents, _) in files {
@@ -678,19 +703,20 @@ impl Folders {
         })
     }
 
-    /// The last folder is opened so that [`make_private`] can work on it. What
-    /// is missing is created private.
-    fn open_or_create(drive: u8, names: &[EntryName]) -> io::Result<Self> {
+    /// The last folder is opened for `last`: with [`DirectoryUse::Restrict`]
+    /// [`make_private`] can work on it. With `create`, what is missing is created
+    /// private.
+    fn open(drive: u8, names: &[EntryName], last: DirectoryUse, create: bool) -> io::Result<Self> {
         let mut folders = Self::open_drive(drive)?;
         for (index, name) in names.iter().enumerate() {
             let usage = if index + 1 == names.len() {
-                DirectoryUse::Restrict
+                last
             } else {
                 DirectoryUse::Traverse
             };
             let parent = folders.last();
             let mut opened = real_folder(parent.open_directory_for(name, usage));
-            if matches!(&opened, Err(error) if error.kind() == io::ErrorKind::NotFound) {
+            if create && matches!(&opened, Err(error) if error.kind() == io::ErrorKind::NotFound) {
                 opened = match parent.create_private_directory(name) {
                     // Somebody else was faster, so it is an existing one.
                     Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -706,6 +732,10 @@ impl Folders {
 
     fn last(&self) -> &Directory {
         self.held.last().expect("the drive's root is held")
+    }
+
+    fn into_last(mut self) -> Directory {
+        self.held.pop().expect("the drive's root is held")
     }
 
     fn push(&mut self, name: EntryName, folder: Directory) {
@@ -839,7 +869,7 @@ mod tests {
 
     /// Run `body` with `hook` called before every [`Step`] on this thread,
     /// uninstalling it afterwards even if `body` panics.
-    fn with_fault<T>(
+    pub(crate) fn with_fault<T>(
         hook: impl FnMut(Step) -> io::Result<()> + 'static,
         body: impl FnOnce() -> T,
     ) -> T {
@@ -1003,7 +1033,7 @@ mod tests {
     }
 
     /// A hook that runs `act` before the `nth` (1-based) occurrence of `step`.
-    fn at_nth(
+    pub(crate) fn at_nth(
         step: Step,
         nth: usize,
         mut act: impl FnMut() -> io::Result<()>,

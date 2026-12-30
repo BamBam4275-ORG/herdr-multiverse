@@ -73,7 +73,7 @@ use std::time::{Duration, Instant};
 
 use mv_config::load::HEAVY_SLOT_CAPACITY_MAX;
 use mv_config::roles::Role;
-use mv_core::lock::{is_file_locked, try_lock_file};
+use mv_core::lock::{is_file_locked, try_lock_file, try_lock_file_strict};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -488,7 +488,7 @@ fn enqueue_with_caps(
     let name = ticket_name(seq, &record.request_id);
     let (staged, mut file) = dir.stage()?;
     let result = (|| -> Result<(), StoreError> {
-        if !try_lock_file(&file)? {
+        if !try_lock_file_strict(&file)? {
             return Err(io::Error::from(io::ErrorKind::WouldBlock).into());
         }
         file.write_all(&bytes)?;
@@ -1759,10 +1759,17 @@ mod tests {
     #[cfg(windows)]
     fn hold_slot(path: &Path) -> platform::HeldSlot {
         use mv_core::proc::suite::{Slot, TakeSlot};
-        match Slot::try_take(path).unwrap() {
+        let (folder, name) = slot_in_folder(path);
+        match Slot::try_take(&folder, name).unwrap() {
             TakeSlot::Taken(slot) => slot,
             other => panic!("the slot is not free: {other:?}"),
         }
+    }
+
+    #[cfg(windows)]
+    fn slot_in_folder(path: &Path) -> (mv_core::folder::Folder, &str) {
+        let folder = mv_core::folder::Folder::open(path.parent().unwrap()).unwrap();
+        (folder, path.file_name().unwrap().to_str().unwrap())
     }
 
     /// Drop the guard, but not what still holds its slot: on Unix the open file
@@ -1787,8 +1794,9 @@ mod tests {
         #[cfg(windows)]
         {
             use mv_core::proc::suite::{slot_state, SlotState};
+            let (folder, name) = slot_in_folder(path);
             path.exists()
-                .then(|| slot_state(path).unwrap() != SlotState::Free)
+                .then(|| slot_state(&folder, name).unwrap() != SlotState::Free)
         }
     }
 

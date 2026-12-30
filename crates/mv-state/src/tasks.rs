@@ -3824,7 +3824,8 @@ pub fn try_acquire_sweep_lock(state_dir: &Path) -> std::io::Result<SweepLock> {
     let mut file = crate::activity::support::open_lock_file(&path)?;
     // Non-blocking: a second sweep must find out immediately that another
     // one is running, never queue up and wait its turn.
-    match mv_core::lock::try_lock_file(&file) {
+    // A refusal to lock at all is an error: there may be no other sweep.
+    match mv_core::lock::try_lock_file_strict(&file) {
         Ok(true) => {
             use std::io::{Seek, SeekFrom, Write};
             let payload = format!(
