@@ -12,6 +12,10 @@ depending on anything outside this directory. It does not link to `docs/` —
 that's project documentation for humans, not an input to prompt assembly,
 and the two can drift at different speeds.
 
+One text is not here: the rule on deleting files safely. It is `DELETE_RULE` in
+`crates/mv-engine/src/prompts.rs`, added to every brief and to both Nexus seeds,
+so it has one wording. Do not repeat it in these files.
+
 ## Column prompts (stage contracts)
 
 Loaded by stage, not by role — several different roles can work the same

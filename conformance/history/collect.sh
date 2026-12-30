@@ -110,7 +110,14 @@ collect_project() {
         return 0
     fi
 
-    rm -rf "$cp_dest"
+    # `..` or `/` as the name would clear a folder outside the corpus.
+    case "$cp_name" in
+        ''|..|*/*)
+            echo "collect.sh: $cp_project_dir has no folder name to collect under — pass the project's full path" >&2
+            exit 2
+            ;;
+    esac
+    rm -rf -- "${OUT:?}/${cp_name:?}/multiverse-state"
     mkdir -p "$cp_dest/tasks" "$cp_dest/worktrees"
 
     copy_file "$cp_src/routing.log" "$cp_dest/routing.log"

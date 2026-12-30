@@ -26,6 +26,16 @@ pub const TEMPLATES_ENV: &str = "MULTIVERSE_TEMPLATES_DIR";
 /// §12's three stages, in pipeline order (`prompts.py:137`).
 pub const COLUMNS: [&str; 3] = ["Explore", "Execute", "Review"];
 
+/// How to delete safely, in every worker brief and both Nexus seeds. One
+/// wording, kept in code rather than in a prompt file so that a
+/// [`PROMPTS_ENV`] override cannot drop it.
+pub const DELETE_RULE: &str = r#"## Before you delete anything
+
+- Best: do not delete. Write each run into a fresh folder (`mktemp -d`, or a name with the time in it) and leave old files alone.
+- Never delete a path built from a variable that could be empty, and never put a wildcard behind a variable (`rm -f $L/*.log`).
+- If something must go: only files you made in this task, each one named, with `"${VAR:?}"` so that an empty variable stops the command.
+- Never `rm -rf` a home, project or shared folder. Look at what is there first. Do not put a delete in one command with other work: a refused delete then stops everything, and you wait for a person."#;
+
 /// Where a prompt or template is loaded from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
@@ -317,6 +327,36 @@ mod tests {
                 "Do not connect to the shared build host unless this brief names the exact command\nto run there. Beyond what that exact command does itself, never delete or\noverwrite anything there, including your own leftovers. List leftover paths in\nresult.md; the Nexus removes them.\n"
             ));
             assert!(body.contains("local cleanup by"));
+        }
+    }
+
+    #[test]
+    fn delete_rule_names_each_way_a_delete_goes_wrong() {
+        for required in [
+            "Best: do not delete.",
+            "`mktemp -d`",
+            "a variable that could be empty",
+            "never put a wildcard behind a variable",
+            "only files you made in this task, each one named",
+            r#"`"${VAR:?}"`"#,
+            "Never `rm -rf` a home, project or shared folder.",
+            "Do not put a delete in one command with other work",
+        ] {
+            assert!(DELETE_RULE.contains(required), "missing: {required}");
+        }
+    }
+
+    // The brief's rule prefers leaving files alone; a prompt that asks for a
+    // clean lane must not read as "delete whatever is there".
+    #[test]
+    fn cleanup_prompts_ask_for_named_deletes_only() {
+        for role in ["builder", "artisan"] {
+            let body = role_prompt_from(role, &Source::Embedded).unwrap().body();
+            assert!(!body.contains("Gitignore or delete them"), "{role}");
+            assert!(
+                body.contains("delete only the ones this task made, each by its full name"),
+                "{role}"
+            );
         }
     }
 

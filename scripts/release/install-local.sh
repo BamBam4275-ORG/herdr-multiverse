@@ -424,7 +424,12 @@ prune_old() {
             "$INSTALL_ROOT"/*) ;;
             *) die "refusing to remove $dir (outside install root)" ;;
         esac
-        rm -rf "$dir"
+        # A symlinked checkout can resolve to a folder that holds other
+        # installs. Remove only the folder this path itself names.
+        if [ "$dir" != "${bin%/checkout/bin/multiverse}" ]; then
+            die "refusing to remove $dir (not the install directory of $bin)"
+        fi
+        rm -rf -- "${dir:?}"
         printf 'removed %s\n' "$dir"
         parent=$(dirname -- "$dir")
         rmdir "$parent" 2>/dev/null || :
