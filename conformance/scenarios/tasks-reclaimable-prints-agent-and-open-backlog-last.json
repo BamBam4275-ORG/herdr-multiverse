@@ -1,6 +1,6 @@
 {
   "id": "tasks-reclaimable-prints-agent-and-open-backlog-last",
-  "description": "`tasks --reclaimable` prints `open backlog:` after the --reclaimable write-leg report (`would close`/`stale bookkeeping`), not before it, and each candidate/stale line names `agent={!r}` ahead of `pane={!r}` — single-quoted like Python's repr, never `{:?}`'s always-double-quoted Debug form, and never missing the `agent=` field entirely. Found via `conformance/diff_fuzz.py` seed 50015 among others.",
+  "description": "`tasks --reclaimable` prints `open backlog:` after the --reclaimable write-leg report (`would close`/`stale bookkeeping`), not before it, and each candidate/stale line names `agent={!r}` ahead of `pane={!r}` — single-quoted like Python's repr, never `{:?}`'s always-double-quoted Debug form, and never missing the `agent=` field entirely. Found via `conformance/diff_fuzz.py` seed 50015 among others. Intentional Rust divergence (task 20261230-builder-3c1719): the reclaim preview reads the candidate input line once to report a draft as kept.",
   "projects": {
     "sandbox": {
       "git": true,
@@ -34,6 +34,20 @@
           "reply": {
             "exit": 0,
             "stdout": "{\"result\": {\"agents\": [{\"agent\": \"codex\", \"agent_status\": \"idle\", \"cwd\": \"/tmp\", \"name\": \"\", \"pane_id\": \"w1:p1\"}]}}\n"
+          }
+        },
+        {
+          "match_argv": [
+            "pane",
+            "read",
+            "w1:p1",
+            "--source",
+            "visible",
+            "--ansi"
+          ],
+          "reply": {
+            "exit": 0,
+            "stdout": "\u203a \n\n  \u001b[2msample-model \u00b7 90% left\u001b[0m\n"
           }
         }
       ],
