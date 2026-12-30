@@ -143,10 +143,9 @@ pub fn reclaim_into_lane<A: mv_state::tasks::AgentPanes>(
         };
         let candidate = candidate.ok_or_else(|| refused(format!("{}'s pane could not be safely reclaimed (lane or pane identity check failed); left open", task.task_id)))?;
         if !before_close(&candidate, agents) {
-            let why = if task.brief_held {
-                "may still have text in its input line, for which its brief was held back, or \
-                 running background work; submit or clear the text there, or dispatch without \
-                 --into. The pane was left open"
+            let why = if task.failed_to_start() {
+                "may still have text in its input line or running background work; submit or \
+                 clear the text there, or dispatch without --into. The pane was left open"
             } else {
                 "may still have a running background shell; left open"
             };

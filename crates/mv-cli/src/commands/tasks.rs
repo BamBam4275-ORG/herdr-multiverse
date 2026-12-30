@@ -104,6 +104,9 @@ struct TaskEvents {
     /// The `rule=` of every `event=limit` recorded since this task's current
     /// pane started: banners a listing has already reported once.
     limit_rules: Vec<String>,
+    /// Whether a later task was started in [`TaskEvents::effective_pane`]:
+    /// the pane id is that task's now.
+    pane_reused: bool,
 }
 
 impl TaskEvents {
@@ -119,6 +122,17 @@ impl TaskEvents {
         self.started_pane
             .as_deref()
             .or(self.pane_event_pane.as_deref())
+    }
+
+    /// The agent `live` lists in this task's pane, unless it is somebody
+    /// else's by now. The same rule as [`mv_state::tasks::SweepTask::own_agent`].
+    fn own_agent<'a>(&self, live: &'a [LiveAgentStatus]) -> Option<&'a LiveAgentStatus> {
+        let pane = self.effective_pane().filter(|_| !self.pane_reused)?;
+        live.iter()
+            .find(|agent| agent.pane_id == pane)
+            .filter(|agent| {
+                mv_state::tasks::may_be_same_agent(&self.agent, agent.name.as_deref().unwrap_or(""))
+            })
     }
 }
 
@@ -150,6 +164,8 @@ fn gather_task_events(root: &Path) -> (HashMap<String, TaskEvents>, Vec<String>)
     GATHER_TASK_EVENTS_COUNT.with(|count| count.set(count.get() + 1));
     let mut by_task: HashMap<String, TaskEvents> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
+    // The task that was started last in each pane.
+    let mut pane_owner: HashMap<String, String> = HashMap::new();
     let Ok(log_path) = mv_state::log::routing_log_path_for_root(root) else {
         return (by_task, order);
     };
@@ -165,6 +181,11 @@ fn gather_task_events(root: &Path) -> (HashMap<String, TaskEvents>, Vec<String>)
         };
         if !by_task.contains_key(&task_id) {
             order.push(task_id.clone());
+        }
+        if matches!(parsed.event(), "pane" | "started") {
+            if let Some(pane) = parsed.fields.get("pane") {
+                pane_owner.insert(pane.clone(), task_id.clone());
+            }
         }
         match parsed.event() {
             "dispatch" => {
@@ -186,6 +207,7 @@ fn gather_task_events(root: &Path) -> (HashMap<String, TaskEvents>, Vec<String>)
                         corrected: false,
                         acknowledged: Vec::new(),
                         limit_rules: Vec::new(),
+                        pane_reused: false,
                     },
                 );
             }
@@ -234,6 +256,12 @@ fn gather_task_events(root: &Path) -> (HashMap<String, TaskEvents>, Vec<String>)
             }
             _ => {}
         }
+    }
+    for (task_id, events) in &mut by_task {
+        events.pane_reused = events
+            .effective_pane()
+            .and_then(|pane| pane_owner.get(pane))
+            .is_some_and(|owner| owner != task_id);
     }
     (by_task, order)
 }
@@ -349,18 +377,14 @@ fn classify(
     // here is what keeps that crash window classifying running/stalled
     // instead of a lying "awaiting" (card `20261118-b-c328a3` M2).
     let started_pane = events.and_then(TaskEvents::effective_pane);
-    let pane_is_live = live.is_some_and(|agents| {
-        started_pane.is_some_and(|pane| agents.iter().any(|agent| agent.pane_id == pane))
-    });
+    let own_agent = events
+        .zip(live)
+        .and_then(|(events, live)| events.own_agent(live));
+    let pane_is_live = own_agent.is_some();
 
     if let Some(status) = file_status {
         let status = status.as_str();
-        let working = live.is_some_and(|agents| {
-            agents.iter().any(|agent| {
-                Some(agent.pane_id.as_str()) == started_pane
-                    && agent.status == Some(AgentState::Working)
-            })
-        });
+        let working = own_agent.is_some_and(|agent| agent.status == Some(AgentState::Working));
         let note = if working || skip == Some(&TasksReconcileSkip::PaneWorking) {
             format!("status file says '{status}', but pane is still working: a live fix round, \
                      not a lingering finish — `--reconcile` leaves it alone until the pane settles.")
@@ -407,12 +431,7 @@ fn classify(
     }
 
     if pane_is_live {
-        let status = live.and_then(|agents| {
-            agents
-                .iter()
-                .find(|agent| Some(agent.pane_id.as_str()) == started_pane)
-                .and_then(|agent| agent.status)
-        });
+        let status = own_agent.and_then(|agent| agent.status);
         if let Some(status) = status.filter(|status| *status != AgentState::Working) {
             let pane = started_pane.expect("live pane has a recorded id");
             let note = format!(
@@ -424,7 +443,14 @@ fn classify(
         }
         return ("running", DASH.to_string(), true, None);
     }
-    let note = if started_pane.is_some() {
+    let pane_is_listed = live.is_some_and(|agents| {
+        started_pane.is_some_and(|pane| agents.iter().any(|agent| agent.pane_id == pane))
+    });
+    let note = if pane_is_listed {
+        "no status file and its pane id is another agent's now: uncertain, not dead. Its own \
+         pane is gone; that agent's pane does not hold the result."
+            .to_string()
+    } else if started_pane.is_some() {
         "no status file and recorded pane is not among live panes: uncertain, not dead. The \
          result, if any, is in its pane."
             .to_string()
@@ -1926,9 +1952,9 @@ fn reclaimable_and_report(
         .iter()
         .map(|candidate| match config {
             Some(config) => {
-                super::dispatch::reclaim_shell_check(config, &lane_tasks, candidate, agents)
+                super::dispatch::reclaim_shell_check(root, config, &lane_tasks, candidate, agents)
             }
-            None if holds_unsent_text(None, &lane_tasks, candidate, true, agents) => {
+            None if holds_unsent_text(root, None, &lane_tasks, candidate, true, agents) => {
                 ReclaimShellCheck::HeldText
             }
             None => ReclaimShellCheck::Clear,
@@ -1964,7 +1990,7 @@ fn reclaimable_and_report(
         let verb = if !apply {
             "would close"
         } else if reclaim_pane_is_safe(candidate, confirmed.as_deref())
-            && !holds_unsent_text(config, &lane_tasks, candidate, true, agents)
+            && !holds_unsent_text(root, config, &lane_tasks, candidate, true, agents)
             && agents.close(&candidate.pane)
         {
             "closed"
@@ -2106,6 +2132,7 @@ fn dialog_kept_because(agents: &mut impl AgentPanes, pane: &str, kind: &str) -> 
 
 /// [`super::dispatch::holds_unsent_text`] for `candidate`'s task in `tasks`.
 fn holds_unsent_text(
+    root: &Path,
     config: Option<&mv_config::load::Config>,
     tasks: &[SweepTask],
     candidate: &mv_state::tasks::ReclaimCandidate,
@@ -2116,7 +2143,8 @@ fn holds_unsent_text(
         .iter()
         .find(|task| task.task_id == candidate.task_id)
         .is_some_and(|task| {
-            super::dispatch::holds_unsent_text(config, task, &candidate.pane, occupied, agents)
+            let pane = &candidate.pane;
+            super::dispatch::holds_unsent_text(root, config, task, pane, occupied, agents)
         })
 }
 
@@ -2134,8 +2162,9 @@ fn shell_kept_because(check: ReclaimShellCheck) -> Option<&'static str> {
             Some("pane could not be read to rule out running background work")
         }
         ReclaimShellCheck::HeldText => Some(
-            "its brief was held back for text in its input line, and that line is not known to \
-             be empty yet: submit or clear the text there, then run this again",
+            "someone is typing in the pane, or was when its brief was held back and its input \
+             line is not known to be empty yet: submit or clear the text there, then run this \
+             again",
         ),
     }
 }
@@ -2171,7 +2200,8 @@ fn failed_starts_and_report(
         let kind = super::sweep::account_kind(config, account);
         let kept_because = dialog_kept_because(agents, &candidate.pane, kind)
             .or_else(|| {
-                if !holds_unsent_text(config, lane_tasks, candidate, failed.occupied, agents) {
+                let occupied = failed.occupied;
+                if !holds_unsent_text(root, config, lane_tasks, candidate, occupied, agents) {
                     return None;
                 }
                 shell_kept_because(ReclaimShellCheck::HeldText).map(str::to_string)
@@ -2180,7 +2210,7 @@ fn failed_starts_and_report(
             .or_else(|| {
                 let config = config.filter(|_| failed.occupied)?;
                 shell_kept_because(super::dispatch::reclaim_shell_check(
-                    config, lane_tasks, candidate, agents,
+                    root, config, lane_tasks, candidate, agents,
                 ))
                 .map(str::to_string)
             });
@@ -2231,7 +2261,7 @@ fn close_failed_start(
     });
     let still_closable = fresh.is_some_and(|failed| {
         dialog_kept_because(agents, &candidate.pane, kind).is_none()
-            && !holds_unsent_text(config, lane_tasks, candidate, failed.occupied, agents)
+            && !holds_unsent_text(root, config, lane_tasks, candidate, failed.occupied, agents)
     });
     if !still_closable {
         return (
@@ -4684,24 +4714,32 @@ mod tests {
         }
     }
 
-    /// Card `20261230-b-e5d490`. Drop the `holds_unsent_text` check from
-    /// `failed_starts_and_report` and from `close_failed_start`, and the
-    /// panes with text in them close.
+    /// Cards `20261230-b-e5d490` and `20261230-b-bfa520`. Drop the
+    /// `holds_unsent_text` check from `failed_starts_and_report` and from
+    /// `close_failed_start`, and the panes with text in them close. Let an
+    /// unknown box keep the pane of an ordinary failed start and it stays.
     #[test]
-    fn reclaimable_keeps_a_held_pane_until_its_input_line_is_empty() {
+    fn reclaimable_keeps_a_failed_start_with_text_in_its_input_line() {
         const TASK: &str = "20261220-scout-aaaaaa";
         // The footer is faint, as in `input_line`'s own Codex screen: in a box
         // without a background only that tells it from a draft.
         const DRAFT: &str =
             "Ready >\n› half a line\n\n  \u{1b}[2msample-model · 90% left\u{1b}[0m\n";
         const EMPTY: &str = "Ready >\n› \n\n  \u{1b}[2msample-model · 90% left\u{1b}[0m\n";
-        for (occupied, screen, closes) in [
-            (true, DRAFT, false),
-            (false, DRAFT, false),
-            (true, EMPTY, true),
-            (false, EMPTY, true),
+        let held = format!("{}: someone is typing", mv_state::tasks::BRIEF_HELD);
+        for (reason, occupied, screen, closes) in [
+            (held.as_str(), true, DRAFT, false),
+            (held.as_str(), false, DRAFT, false),
+            (held.as_str(), true, EMPTY, true),
+            (held.as_str(), false, EMPTY, true),
+            (held.as_str(), true, "a splash", false),
             // The agent has exited, and its box with it.
-            (false, "host % ", true),
+            (held.as_str(), false, "host % ", true),
+            ("start-error", true, DRAFT, false),
+            ("start-error", false, DRAFT, false),
+            ("start-error", true, EMPTY, true),
+            ("start-error", true, "a splash", true),
+            ("start-error", false, "host % ", true),
         ] {
             let dir = mv_core::test_support::private_tempdir();
             let root = dir.path();
@@ -4722,8 +4760,7 @@ mod tests {
                 ),
                 format!(
                     "event=result\ttask={TASK}\tstatus=failed\tstate=failed-to-start\t\
-                     revisions=0\tpane=w1:p1\treason={}: someone is typing",
-                    mv_state::tasks::BRIEF_HELD
+                     revisions=0\tpane=w1:p1\treason={reason}"
                 ),
             ] {
                 log.append(&format!("2026-12-20T00:00:00+00:00\t{line}"))
@@ -4744,7 +4781,7 @@ mod tests {
             assert_eq!(
                 agents.labels.is_empty(),
                 closes,
-                "occupied: {occupied}, screen: {screen:?}"
+                "{reason}, occupied: {occupied}, screen: {screen:?}"
             );
         }
     }
@@ -5205,6 +5242,51 @@ mod tests {
         }];
         let (state, ..) = classify(events.get(task), None, None, None, Some(&live));
         assert_eq!(state, "running");
+    }
+
+    /// Card `20261230-b-f84818`. Revert: match by pane id alone in
+    /// `TaskEvents::own_agent`, and an unfinished run is listed with the
+    /// state of whoever has its old pane id now.
+    #[test]
+    fn a_run_whose_pane_id_is_another_agents_now_is_not_listed_with_its_state() {
+        let dir = mv_core::test_support::private_tempdir();
+        let task = "20260101-scout-aaaaaa";
+        let log = format!(
+            "2026-01-01T00:00:00Z\tevent=dispatch\ttask={task}\trole=scout\tagent=agent-a\n\
+             2026-01-01T00:00:01Z\tevent=started\ttask={task}\tpane=w1:p1\n"
+        );
+        let later = "2026-01-02T00:00:00Z\tevent=started\ttask=20260102-scout-bbbbbb\tpane=w1:p1\n";
+        for (log, name, own) in [
+            (log.clone(), Some("agent-a"), true),
+            (log.clone(), None, true),
+            (log.clone(), Some("agent-b"), false),
+            (format!("{log}{later}"), Some("agent-a"), false),
+        ] {
+            write(&dir.path().join(".multiverse/routing.log"), &log);
+            let (events, _order) = gather_task_events(dir.path());
+            for status in [AgentState::Working, AgentState::Idle] {
+                let live = [LiveAgentStatus {
+                    pane_id: "w1:p1".into(),
+                    name: name.map(str::to_string),
+                    status: Some(status),
+                }];
+                let listed = |file| classify(events.get(task), file, None, None, Some(&live));
+                let (state, _, _, note) = listed(None);
+                let shown = match (own, status) {
+                    (false, _) => "awaiting",
+                    (true, AgentState::Working) => "running",
+                    (true, _) => "stalled",
+                };
+                assert_eq!(state, shown, "{name:?}");
+                if !own {
+                    let note = note.unwrap();
+                    assert!(note.contains("another agent's now"), "{note}");
+                }
+                let (_, _, _, note) = listed(Some(TaskStatus::Done));
+                let note = note.unwrap();
+                assert_eq!(note.contains("its pane is gone"), !own, "{note}");
+            }
+        }
     }
 
     /// Card `20261118-b-c328a3` M2: the same crash window

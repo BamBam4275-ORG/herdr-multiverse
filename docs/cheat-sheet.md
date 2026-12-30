@@ -471,6 +471,16 @@ outcomes its Nexus has already looked at and whose pane is gone. They have
 no card; `multiverse tasks <project> --acknowledged` lists them. A task that
 is blocked again gets its card back.
 
+Herdr uses pane ids again. A task's pane counts as its own only while no later
+task was started in it and the agent there has the name the task was dispatched
+under (`TaskEvents::run_agent` and `TaskEvents::own_agent` for the board and
+`status`, `SweepTask::own_agent` for `sweep` and `tasks --reconcile`).
+Otherwise its pane is gone, whatever the new agent in it does: an unfinished
+task shows `awaiting, no live agent`, and one with a status file can be
+recorded. Old history without an agent name, or a listing without one, is
+matched by the pane alone. `workers` goes the other way, from each live agent
+to the newest task dispatched under its name.
+
 ## `Would write` vs `Wrote` / `Writing`
 
 `onboard` prints `Would write` only for a dry-run or a preview that still

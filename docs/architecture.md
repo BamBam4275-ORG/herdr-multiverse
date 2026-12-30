@@ -412,7 +412,16 @@ a timeout, no network, or no `curl`. The records it did not try stay queued.
 `sweep --tick` runs the same flush by itself, at most five pushes per tick, and
 prints `notify queue:` lines. Expired records do not count as pushes. It runs during a
 halt, but not under `--dry-run` or `MULTIVERSE_READ_ONLY=1`, and does nothing
-when no topic is configured or the queue is empty.
+when the queue is empty. Without a topic it pushes nothing, but old records
+expire in the same way (`replay_on_tick`); while none is old enough
+(`expiry_pending`) it leaves the queue alone and prints nothing.
+
+The queue holds 200 records. When `enqueue` adds one past that, the oldest
+leave the queue, each with a line in `<state_dir>/notify-sent.jsonl` that has
+the fields of an expired one and `"status": "dropped"`. Their text is not kept
+and the hub is not mailed. The line is written first: if it cannot be, nothing
+is dropped, the queue grows past 200 and stderr says so. Records a flush or a
+crash recovery puts back are not cut.
 
 `notify` prints `sent id=<id> time=<time> status=<status>` only when the server
 answered 2xx with a message id. A 2xx without a readable id prints
@@ -420,7 +429,7 @@ answered 2xx with a message id. A 2xx without a readable id prints
 proof that the ntfy server took the alert, not that a phone showed it. Each
 accepted send adds a line with `project`, `title`, `id`, `time` and `status` to
 `<state_dir>/notify-sent.jsonl` (`0600`, newest 200 lines; a larger batch of
-expired records is kept whole until the next line), never the topic,
+expired or dropped records is kept whole until the next line), never the topic,
 token or body. The direct push of `activity send --ask` is not in that log. A
 failed push is queued and stderr names the reason. `notify --check` sends and
 writes nothing: it lists the messages the server holds for the topic and the

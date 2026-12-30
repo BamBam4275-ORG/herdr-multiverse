@@ -300,9 +300,7 @@ fn closed_lane_processes(
         let Ok(root) = root.canonicalize() else {
             continue;
         };
-        let pane_still_live = task.pane.as_deref().is_some_and(|pane| {
-            live.is_some_and(|live| live.iter().any(|agent| agent.pane_id == pane))
-        });
+        let pane_still_live = live.is_some_and(|live| task.own_agent(live).is_some());
         if task.recorded && !pane_still_live {
             closed.entry(root).or_insert_with(|| task.task_id.clone());
         } else {
@@ -1454,12 +1452,8 @@ fn reviewer_over_timeout_from_tasks(
     if candidates.is_empty() {
         return None;
     }
-    let live = agents.list();
-    candidates.retain(|task| {
-        task.pane
-            .as_deref()
-            .is_some_and(|pane| live.iter().any(|agent| agent.pane_id == pane))
-    });
+    let live = agents.list_checked().unwrap_or_default();
+    candidates.retain(|task| task.own_agent(&live).is_some());
     let mut overdue: Vec<String> = candidates
         .iter()
         .map(|task| {
@@ -3247,9 +3241,8 @@ fn run_with(
             live.as_deref(),
             agents,
             |task, agents| {
-                let styled = agents.read_styled(task.pane.as_deref().unwrap_or(""));
-                let kind = account_kind(Some(&config), task.account.as_deref());
-                mv_engine::input_line::held_pane_is_free(styled.as_deref(), kind, true)
+                let pane = task.pane.as_deref().unwrap_or("");
+                !super::dispatch::holds_unsent_text(path, Some(&config), task, pane, true, agents)
             },
         );
         // Python: `if not args.dry_run and live is not None: _record_orchestrator_pass`
@@ -5063,11 +5056,12 @@ mod tests {
         assert!(log.lines().last().unwrap().contains("state=reconciled"));
     }
 
-    /// Card `20261230-b-e5d490`. Answer `true` for every held pane in the
-    /// closure given to `sweep_project_from_tasks` and the sweep closes the
-    /// pane with the person's text in it.
+    /// Cards `20261230-b-e5d490` and `20261230-b-bfa520`. Answer `true` for
+    /// every pane in the closure given to `sweep_project_from_tasks` and the
+    /// sweep closes the pane with the person's text in it. Apply the rule for
+    /// a held brief to every failed start and the splash screen stays open.
     #[test]
-    fn a_sweep_leaves_a_held_pane_open_until_its_input_line_is_empty() {
+    fn a_sweep_leaves_a_failed_start_with_text_in_its_input_line_open() {
         const TASK: &str = "20250101-scout-aaaaaa";
         struct HeldPane {
             screen: String,
@@ -5100,25 +5094,33 @@ mod tests {
         }
 
         let _state = StateDirEnvGuard::new();
-        let dir = tempfile::tempdir().unwrap();
-        let project_root = dir.path().join("sandbox");
-        std::fs::create_dir_all(project_root.join(".multiverse")).unwrap();
-        std::fs::write(
-            project_root.join(".multiverse/routing.log"),
-            format!(
-                "2025-01-01T00:00:00+00:00\tevent=dispatch\ttask={TASK}\trole=scout\t\
-                 agent=demo-scou-cl\n\
-                 2025-01-01T00:05:00+00:00\tevent=result\ttask={TASK}\tstatus=failed\t\
-                 state=failed-to-start\trevisions=0\tpane=w1:p1\treason={}: someone is typing\n",
-                mv_state::tasks::BRIEF_HELD
-            ),
-        )
-        .unwrap();
-        let config_path = write_sandbox_config(&dir.path().join("config"), &project_root);
         let rule = "────────────────────────────────────────";
-        for (typed, closed) in [("half a line", false), ("", true)] {
+        let shows = |typed: &str| format!("{rule}\n❯ {typed}\n{rule}\n  ? for shortcuts\n");
+        let held = mv_state::tasks::BRIEF_HELD;
+        for (reason, screen, closed) in [
+            (held, shows("half a line"), false),
+            (held, "a splash".to_string(), false),
+            (held, shows(""), true),
+            ("start-error", shows("half a line"), false),
+            ("start-error", "a splash".to_string(), true),
+            ("start-error", shows(""), true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let project_root = dir.path().join("sandbox");
+            std::fs::create_dir_all(project_root.join(".multiverse")).unwrap();
+            let config_path = write_sandbox_config(&dir.path().join("config"), &project_root);
+            std::fs::write(
+                project_root.join(".multiverse/routing.log"),
+                format!(
+                    "2025-01-01T00:00:00+00:00\tevent=dispatch\ttask={TASK}\trole=scout\t\
+                     agent=demo-scou-cl\n\
+                     2025-01-01T00:05:00+00:00\tevent=result\ttask={TASK}\tstatus=failed\t\
+                     state=failed-to-start\trevisions=0\tpane=w1:p1\treason={reason}\n"
+                ),
+            )
+            .unwrap();
             let mut agents = HeldPane {
-                screen: format!("{rule}\n❯ {typed}\n{rule}\n  ? for shortcuts\n"),
+                screen,
                 closed: false,
             };
             run_with(
@@ -5127,7 +5129,7 @@ mod tests {
                 &mut NullHerdr,
             )
             .unwrap();
-            assert_eq!(agents.closed, closed, "{typed:?}");
+            assert_eq!(agents.closed, closed, "{reason}: {:?}", agents.screen);
         }
     }
 
@@ -8017,6 +8019,33 @@ vendor = "grok"
         );
 
         let _ = std::fs::remove_dir_all(&project_root);
+    }
+
+    /// Card `20261230-b-f84818`. Revert: look for the pane id alone, and a
+    /// Critic that is gone is reported for as long as another agent has its
+    /// old pane id.
+    #[test]
+    fn reviewer_over_timeout_line_is_none_when_the_pane_is_another_agents_now() {
+        let dir = mv_core::test_support::private_tempdir();
+        std::fs::create_dir_all(dir.path().join(".multiverse")).unwrap();
+        let now = mv_core::time::now_utc();
+        let old = mv_core::time::format_seconds_utc(now - time::Duration::hours(2));
+        std::fs::write(
+            dir.path().join(".multiverse/routing.log"),
+            format!(
+                "{old}\tevent=dispatch\ttask=20250101-reviewer-aaaaaa\tbranch=main\trole=reviewer\tagent=demo-crit-cx\n\
+                 {old}\tevent=started\ttask=20250101-reviewer-aaaaaa\tpane=w1:p1\n"
+            ),
+        )
+        .unwrap();
+        let tasks = mv_state::tasks::sweep_tasks(dir.path());
+        for (name, reported) in [("demo-crit-cx", true), ("demo-buil-cx", false)] {
+            let mut agents = NamedFakeAgents {
+                panes: vec![("w1:p1".to_string(), name.to_string())],
+            };
+            let line = reviewer_over_timeout_from_tasks(&tasks, 30, now, &mut agents);
+            assert_eq!(line.is_some(), reported, "{name}: {line:?}");
+        }
     }
 
     #[test]

@@ -1513,8 +1513,9 @@ fn task_lane(
 ) -> Option<Lane> {
     let dispatch = event.dispatch?;
     let pane = event.effective_pane().filter(|p| !p.is_empty());
-    let matched = pane.and_then(|pane| agents.iter().find(|agent| &agent.pane_id == pane));
-    let own = event.own_agent(matched);
+    let listed = pane.and_then(|pane| agents.iter().find(|agent| &agent.pane_id == pane));
+    let matched = event.run_agent(listed);
+    let own = event.own_agent(listed);
     let at_prompt = own.is_some_and(|agent| agent.status == "blocked");
     if let Some(recorded) = event.outcome.and_then(|r| r.fields.get("status")) {
         return match recorded.as_str() {
@@ -2127,7 +2128,8 @@ fn match_blocked_task<'a>(
         if let Some((project, task)) = history
             .iter()
             .filter(|(_, task)| {
-                task.pane.as_deref() == Some(agent.pane_id.as_str())
+                !task.pane_reused
+                    && task.pane.as_deref() == Some(agent.pane_id.as_str())
                     && task.agent.as_deref() == Some(agent.name.as_str())
             })
             .max_by_key(|(_, task)| rank(task))
@@ -2151,7 +2153,9 @@ fn match_blocked_task<'a>(
         if let Some((project, task)) = history
             .iter()
             .filter(|(_, task)| {
-                !task.recorded && task.pane.as_deref() == Some(agent.pane_id.as_str())
+                !task.recorded
+                    && !task.pane_reused
+                    && task.pane.as_deref() == Some(agent.pane_id.as_str())
             })
             .max_by_key(|(_, task)| rank(task))
         {
@@ -2533,6 +2537,78 @@ mod tests {
             name: name.into(),
             status: status.into(),
         }
+    }
+
+    /// Card `20261230-b-f84818`. Revert: use `listed` for `matched` in
+    /// `task_lane`, and the two older runs count as running and blocked.
+    #[test]
+    fn a_lane_whose_pane_id_is_another_agents_now_counts_as_awaiting() {
+        let temp = mv_core::test_support::private_tempdir();
+        let root = temp.path();
+        let lane = |id, agent, pane| LaneTask {
+            agent: Some(agent),
+            pane: Some(pane),
+            ..lane_task(id, "scout")
+        };
+        lane_fixture(
+            root,
+            &[
+                // Another name in the pane, then the same name started again.
+                lane("20261102-scout-aaaaaa", "w-old", "p:1"),
+                lane("20261102-scout-bbbbbb", "w-same", "p:2"),
+                lane("20261103-scout-cccccc", "w-new", "p:1"),
+                lane("20261103-scout-dddddd", "w-same", "p:2"),
+            ],
+        );
+        let agents = [
+            live("p:1", "w-new", "working"),
+            live("p:2", "w-same", "blocked"),
+        ];
+        let expected = Lanes {
+            running: Some(1),
+            blocked: Some(1),
+            awaiting: Some(2),
+            ..Lanes::zero()
+        };
+        assert_eq!(counts_only(root, &agents).0, expected);
+        assert_eq!(board_lane_counts(root, &agents).0, expected);
+    }
+
+    /// Card `20261230-b-f84818`: `blocked[]` names the run that has the pane
+    /// now, not an older one that never got an outcome. Revert: drop the
+    /// `pane_reused` checks from `match_blocked_task`.
+    #[test]
+    fn a_blocked_agent_is_not_attributed_to_an_older_run_of_its_pane() {
+        let temp = mv_core::test_support::private_tempdir();
+        let root = temp.path();
+        let newer = "20261103-scout-bbbbbb";
+        lane_fixture(
+            root,
+            &[
+                LaneTask {
+                    agent: Some("w-same"),
+                    pane: Some("p:1"),
+                    ..lane_task("20261102-scout-aaaaaa", "scout")
+                },
+                LaneTask {
+                    agent: Some("w-same"),
+                    pane: Some("p:1"),
+                    result: Some("blocked"),
+                    ..lane_task(newer, "scout")
+                },
+            ],
+        );
+        let config = one_project_config(root);
+        let project = config.projects.values().next().unwrap();
+        let history: Vec<(&Project, SweepTask)> = mv_state::tasks::sweep_tasks(root)
+            .into_iter()
+            .map(|task| (project, task))
+            .collect();
+        assert_eq!(history.len(), 2);
+        let named = match_blocked_task(&live("p:1", "w-same", "blocked"), &history);
+        assert_eq!(named.map(|(_, task)| task.task_id.as_str()), Some(newer));
+        let unnamed = match_blocked_task(&live("p:1", "", "blocked"), &history);
+        assert!(unnamed.is_none(), "only an unfinished run is named by pane");
     }
 
     /// The board path `project_lane_counts` replaced: every task resolved

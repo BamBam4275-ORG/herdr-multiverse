@@ -1410,6 +1410,42 @@ pub struct SweepTask {
     /// open with that text in it: whoever would close it has to look at the
     /// input line first. A later correction of the outcome keeps this.
     pub brief_held: bool,
+    /// Whether a later run was started in [`Self::pane`]: Herdr gave the
+    /// pane id out again, so what it lists there is not this run's.
+    pub pane_reused: bool,
+}
+
+/// Whether the agent Herdr lists as `listed` can be the one a run was
+/// dispatched under as `recorded`. An empty name, on old history or in a
+/// listing that carries none, proves nothing and does not rule it out.
+pub fn may_be_same_agent(recorded: &str, listed: &str) -> bool {
+    recorded.is_empty() || listed.is_empty() || recorded == listed
+}
+
+impl SweepTask {
+    /// The agent `live` lists in this run's pane, if it can still be this
+    /// run's own. Herdr uses pane ids again, so the id alone may name
+    /// somebody else's pane: a later run started there
+    /// ([`Self::pane_reused`]), or the agent has another name.
+    pub fn own_agent<'a>(&self, live: &'a [LiveAgentStatus]) -> Option<&'a LiveAgentStatus> {
+        let pane = self.pane.as_deref().filter(|_| !self.pane_reused)?;
+        live.iter()
+            .find(|agent| agent.pane_id == pane)
+            .filter(|agent| {
+                may_be_same_agent(
+                    self.agent.as_deref().unwrap_or(""),
+                    agent.name.as_deref().unwrap_or(""),
+                )
+            })
+    }
+
+    /// Whether this run is recorded [`FAILED_TO_START`]. A person may have
+    /// typed in the pane it left open, so an automatic clean-up looks at the
+    /// input line right before it closes that pane. A later correction of a
+    /// [`Self::brief_held`] outcome does not change the answer.
+    pub fn failed_to_start(&self) -> bool {
+        self.brief_held || (self.recorded && self.outcome_state.as_deref() == Some(FAILED_TO_START))
+    }
 }
 
 /// The `state=` of the `event=result` a dispatch gets when its start never
@@ -1451,6 +1487,17 @@ struct TaskEvents {
     result_ordinal: Option<u64>,
     revisions: i64,
     brief_held: bool,
+    pane_reused: bool,
+}
+
+impl TaskEvents {
+    /// What [`SweepTask::pane`] holds.
+    fn pane(&self) -> Option<&String> {
+        self.result_pane
+            .as_ref()
+            .or(self.started_pane.as_ref())
+            .or(self.pane_event_pane.as_ref())
+    }
 }
 
 /// One pass over `routing.log`'s task-lifecycle events, mirroring Python's
@@ -1478,6 +1525,8 @@ struct TaskEvents {
 /// `supersede` line either).
 fn task_events_from(records: &[IndexedRecord]) -> HashMap<String, TaskEvents> {
     let mut by_task: HashMap<String, TaskEvents> = HashMap::new();
+    // The task that was started last in each pane.
+    let mut pane_owner: HashMap<String, String> = HashMap::new();
     for record in records {
         let Ok(parsed) = record.parse() else {
             continue;
@@ -1485,6 +1534,11 @@ fn task_events_from(records: &[IndexedRecord]) -> HashMap<String, TaskEvents> {
         let Some(task_id) = parsed.fields.get("task").cloned() else {
             continue;
         };
+        if matches!(parsed.event(), "pane" | "started") {
+            if let Some(pane) = parsed.fields.get("pane") {
+                pane_owner.insert(pane.clone(), task_id.clone());
+            }
+        }
         // `outcome_targets`'s own numbering (`accounts._outcome_targets`):
         // a 1-based line ordinal, so [`append_supersede_if_absent`]'s
         // `supersedes` target always lines up with what that function
@@ -1511,6 +1565,7 @@ fn task_events_from(records: &[IndexedRecord]) -> HashMap<String, TaskEvents> {
                         result_ordinal: None,
                         revisions: 0,
                         brief_held: false,
+                        pane_reused: false,
                     },
                 );
             }
@@ -1565,6 +1620,12 @@ fn task_events_from(records: &[IndexedRecord]) -> HashMap<String, TaskEvents> {
             }
             _ => {}
         }
+    }
+    for (task_id, events) in &mut by_task {
+        events.pane_reused = events
+            .pane()
+            .and_then(|pane| pane_owner.get(pane))
+            .is_some_and(|owner| owner != task_id);
     }
     by_task
 }
@@ -1703,10 +1764,7 @@ pub fn sweep_tasks_from(root: &Path, records: &[IndexedRecord]) -> Vec<SweepTask
                     StatusRead::Absent => (None, None),
                 }
             };
-            let pane = events
-                .result_pane
-                .or(events.started_pane)
-                .or(events.pane_event_pane);
+            let pane = events.pane().cloned();
             let status = events.result_status.as_deref().and_then(TaskStatus::parse);
             SweepTask {
                 task_id,
@@ -1727,6 +1785,7 @@ pub fn sweep_tasks_from(root: &Path, records: &[IndexedRecord]) -> Vec<SweepTask
                 outcome_ordinal: events.result_ordinal,
                 revisions: events.revisions,
                 brief_held: events.brief_held,
+                pane_reused: events.pane_reused,
             }
         })
         .collect()
@@ -2073,15 +2132,15 @@ pub fn has_usable_result(root: &Path, task_id: &str) -> bool {
 }
 
 /// Whether sweep's own reconcile leg would record `task`'s outcome: not
-/// already recorded, a terminal status file on disk, its pane not
-/// currently WORKING, and — for a `done` writing role — a clean lane and a
+/// already recorded, a terminal status file on disk, its own agent
+/// ([`SweepTask::own_agent`]) not currently WORKING, and — for a `done` writing role — a clean lane and a
 /// usable `result.md`. Python's `tasks.reconcile` only ever skips a pane
 /// whose live state is exactly `herdr.AgentState.WORKING` — "a `running`
 /// task is left alone" — never a merely-live idle/done/blocked one, the
 /// same distinction [`is_tasks_reconcile_candidate`] already draws for
-/// `tasks --reconcile`; `is_working` must answer that question, not
-/// `SweepTask`'s broader pane-liveness one, or a settled pane Herdr has not
-/// yet dropped from its listing is left unrecorded a sweep pass too long.
+/// `tasks --reconcile`; a broader "is the pane live" would leave a settled
+/// pane Herdr has not yet dropped from its listing unrecorded a sweep pass
+/// too long.
 /// Unlike [`is_tasks_reconcile_candidate`], this still skips a `done`
 /// status with no usable `result.md` outright — sweep's own unattended
 /// background pass stays conservative about writing a terminal outcome
@@ -2090,7 +2149,7 @@ pub fn has_usable_result(root: &Path, task_id: &str) -> bool {
 fn is_reconcile_candidate(
     root: &Path,
     task: &SweepTask,
-    is_working: &impl Fn(&str) -> bool,
+    live: &[LiveAgentStatus],
     cache: &mut LaneProbeCache,
 ) -> bool {
     if task.recorded {
@@ -2099,7 +2158,7 @@ fn is_reconcile_candidate(
     if task.file_status.is_none() {
         return false;
     }
-    if task.pane.as_deref().is_some_and(is_working) {
+    if own_agent_is_working(task, live) {
         return false;
     }
     if lane_is_dirty(root, task, cache) {
@@ -2109,6 +2168,13 @@ fn is_reconcile_candidate(
         return false;
     }
     true
+}
+
+/// Whether `task`'s own agent is listed `Working`: a fix round still
+/// spending.
+fn own_agent_is_working(task: &SweepTask, live: &[LiveAgentStatus]) -> bool {
+    task.own_agent(live)
+        .is_some_and(|agent| agent.status == Some(AgentState::Working))
 }
 
 /// Python `reconcile`'s candidate gate: skip a live WORKING pane (a fix
@@ -2143,9 +2209,10 @@ pub enum TasksReconcileSkip {
     /// No current terminal status file (absent, garbled, or older than
     /// this run's own `started`/`dispatch`).
     NoStatus,
-    /// The task's *own* recorded pane is live and `Working` — a fix round
-    /// still spending. Keyed by [`SweepTask::pane`], never the lane
-    /// owner's: an `--into` task runs in its own pane.
+    /// The task's *own* agent ([`SweepTask::own_agent`]) is live and
+    /// `Working` — a fix round still spending. Keyed by
+    /// [`SweepTask::pane`], never the lane owner's: an `--into` task runs in
+    /// its own pane.
     PaneWorking,
     /// A writing role's `done` lane (named by [`lane_task_id`]) has
     /// uncommitted changes; the text is [`dirty_done_detail_cached`]'s.
@@ -2175,13 +2242,8 @@ pub fn tasks_reconcile_skip(
     if task.file_status.is_none() {
         return Some(TasksReconcileSkip::NoStatus);
     }
-    if let Some(pane) = task.pane.as_deref() {
-        if live
-            .iter()
-            .any(|agent| agent.pane_id == pane && agent.status == Some(AgentState::Working))
-        {
-            return Some(TasksReconcileSkip::PaneWorking);
-        }
+    if own_agent_is_working(task, live) {
+        return Some(TasksReconcileSkip::PaneWorking);
     }
     let detail = dirty_done_detail_cached(root, task, cache)?;
     let unknown = cached_lane_porcelain(root, lane_task_id(task), cache)
@@ -2654,7 +2716,8 @@ fn reconcile_project_inner(
         task.unrecognized_status = None;
         task.outcome_state = Some(item.state.to_string());
         recorded_ids.push(task.task_id.clone());
-        if let Some(pane) = task.pane.as_deref() {
+        // A pane that a later run was started in is that run's to close.
+        if let Some(pane) = task.pane.as_deref().filter(|_| !task.pane_reused) {
             let first = live_status
                 .iter()
                 .find(|agent| agent.pane_id == pane)
@@ -3228,18 +3291,19 @@ pub fn sweep_project_with_live(
         sleep_minutes,
         live,
         agents,
-        |_, _| false,
+        |task, _| !task.brief_held,
     )
 }
 
 /// [`sweep_project_with_live`] using tasks folded from the caller's checked
 /// routing-history snapshot. Fresh write-time concurrency checks still run.
 ///
-/// `held_pane_is_free` is asked before the pane of a task whose brief was
-/// held back ([`SweepTask::brief_held`]) is reclaimed: may it be closed, or
-/// is there still text in its input line? The reader of input lines is in
-/// `mv-engine`, above this crate. [`sweep_project_with_live`] has none and
-/// leaves every such pane open.
+/// `input_line_is_free` is asked right before the pane of a task that failed
+/// to start ([`SweepTask::failed_to_start`]) is reclaimed: may it be closed,
+/// or is there text in its input line? The reader of input lines is in
+/// `mv-engine`, above this crate. [`sweep_project_with_live`] has none, and
+/// leaves every pane open whose brief was held back
+/// ([`SweepTask::brief_held`]).
 #[allow(clippy::too_many_arguments)]
 pub fn sweep_project_from_tasks<A: AgentPanes>(
     root: &Path,
@@ -3251,7 +3315,7 @@ pub fn sweep_project_from_tasks<A: AgentPanes>(
     sleep_minutes: i64,
     live: Option<&[LiveAgentStatus]>,
     agents: &mut A,
-    mut held_pane_is_free: impl FnMut(&SweepTask, &mut A) -> bool,
+    mut input_line_is_free: impl FnMut(&SweepTask, &mut A) -> bool,
 ) -> (SweepReport, Vec<SweepTask>) {
     let adopted = live.map_or_else(Vec::new, |live| {
         adopt_failed_starts(root, &mut tasks, live, None, !dry_run, agents)
@@ -3298,10 +3362,6 @@ pub fn sweep_project_from_tasks<A: AgentPanes>(
         );
     };
     let is_live = |pane: &str| live.iter().any(|agent| agent.pane_id == pane);
-    let is_working = |pane: &str| {
-        live.iter()
-            .any(|agent| agent.pane_id == pane && agent.status == Some(AgentState::Working))
-    };
     // Feeds `auto_supersede`/`expire_awaiting`/`is_awaiting`'s own gate
     // below, not a same-occupant check by itself: `None` when the pane id
     // is gone from the listing, `Some(name)` (possibly empty) when it is
@@ -3333,7 +3393,7 @@ pub fn sweep_project_from_tasks<A: AgentPanes>(
     let stale_indices: Vec<usize> = tasks
         .iter()
         .enumerate()
-        .filter(|(_, task)| is_reconcile_candidate(root, task, &is_working, &mut lane_probe_cache))
+        .filter(|(_, task)| is_reconcile_candidate(root, task, live, &mut lane_probe_cache))
         .map(|(i, _)| i)
         .collect();
     let mut recorded = stale_indices.len();
@@ -3376,11 +3436,7 @@ pub fn sweep_project_from_tasks<A: AgentPanes>(
     let pane_matched: Vec<(&SweepTask, &LiveAgentStatus)> = tasks
         .iter()
         .filter(|task| task.recorded)
-        .filter_map(|task| {
-            let pane = task.pane.as_deref()?;
-            let agent = live.iter().find(|agent| agent.pane_id == pane)?;
-            Some((task, agent))
-        })
+        .filter_map(|task| Some((task, task.own_agent(live)?)))
         .collect();
     let lane_checks = reclaim_lane_checks(root, &tasks, &is_live, &mut lane_probe_cache);
     let candidates: Vec<(&SweepTask, &LiveAgentStatus)> = pane_matched
@@ -3388,8 +3444,9 @@ pub fn sweep_project_from_tasks<A: AgentPanes>(
         .filter(|(task, _)| reclaim_lane_is_safe(task, &lane_checks))
         .collect();
 
-    let mut may_close =
-        |task: &SweepTask, agents: &mut A| !task.brief_held || held_pane_is_free(task, agents);
+    let mut may_close = |task: &SweepTask, agents: &mut A| {
+        !task.failed_to_start() || input_line_is_free(task, agents)
+    };
     let mut reclaimed = 0;
     if dry_run {
         for (task, _) in &candidates {
@@ -3885,12 +3942,15 @@ pub struct StrandedClosure {
 /// neither — it is unconfirmed, and must not read as gone either (card
 /// `20261106-b-2c3d2f` Decision 1): recording `failed` for a still-live
 /// agent just because its name could not be read back invents a terminal
-/// outcome the agent may still be about to settle itself.
+/// outcome the agent may still be about to settle itself. A pane that a
+/// later run was started in ([`SweepTask::pane_reused`]) is gone for this
+/// one, whatever name is in it.
 fn is_awaiting(task: &SweepTask, live_name: &impl Fn(&str) -> Option<String>) -> bool {
     !task.recorded
         && task.file_status.is_none()
         && match task.pane.as_deref() {
             None => true,
+            Some(_) if task.pane_reused => true,
             Some(pane) => match live_name(pane) {
                 None => true,
                 Some(name) if name.is_empty() => false,
@@ -6930,11 +6990,17 @@ mod tests {
     }
 
     /// Drop the `may_close` check before `agents.close` in
-    /// `sweep_project_from_tasks` and the first pass closes the pane.
+    /// `sweep_project_from_tasks` and the first pass closes the pane. Make it
+    /// ask for `brief_held` alone and the ordinary failed start's closes.
     #[test]
-    fn sweep_asks_before_it_reclaims_the_pane_of_a_held_brief() {
+    fn sweep_asks_before_it_reclaims_the_pane_of_a_failed_start() {
         const TASK: &str = "20261220-scout-aaaaaa";
-        for free in [false, true] {
+        for (free, reason) in [
+            (false, BRIEF_HELD),
+            (true, BRIEF_HELD),
+            (false, "start-error"),
+            (true, "start-error"),
+        ] {
             let dir = mv_core::test_support::private_tempdir();
             let root = dir.path();
             write(
@@ -6944,7 +7010,7 @@ mod tests {
                      agent=demo-scou-gk\n\
                      2026-12-20T00:06:00+00:00\tevent=result\ttask={TASK}\tstatus=failed\t\
                      state=failed-to-start\trevisions=0\tpane=w1:p1\t\
-                     reason={BRIEF_HELD}: someone is typing\n"
+                     reason={reason}\n"
                 ),
             );
             for dry_run in [true, false] {
@@ -7967,6 +8033,113 @@ mod tests {
         let report = sweep_project(&root, false, 60, &HashMap::new(), now_utc(), &mut agents);
         assert_eq!(report.reclaimed, 0, "a different agent now holds the pane");
         assert_eq!(agents.calls, 2);
+    }
+
+    /// `older` and then `newer`, both dispatched as `demo-scou-cx` and
+    /// started in `w1:p1`, the older one with a `done` status and result.
+    fn one_pane_used_twice(older: &str, newer: &str) -> tempfile::TempDir {
+        let dir = mv_core::test_support::private_tempdir();
+        let mut log = String::new();
+        for (day, task) in [(1, older), (2, newer)] {
+            log.push_str(&format!(
+                "2026-01-0{day}T00:00:00Z\tevent=dispatch\ttask={task}\trole=scout\tagent=demo-scou-cx\n\
+                 2026-01-0{day}T00:00:01Z\tevent=started\ttask={task}\tpane=w1:p1\n"
+            ));
+        }
+        write(&dir.path().join(".multiverse/routing.log"), &log);
+        let task_dir = dir.path().join(".multiverse/tasks").join(older);
+        write(&task_dir.join("status"), "done");
+        write(&task_dir.join("result.md"), "# Result\ndone.\n");
+        dir
+    }
+
+    /// Card `20261230-b-f84818`. Revert: let `own_agent_is_working` ask by
+    /// pane id alone, and the older run stays unrecorded for as long as the
+    /// newer one works in the pane.
+    #[test]
+    fn a_finished_run_is_recorded_while_a_later_one_works_in_its_old_pane() {
+        let (older, newer) = ("20260101-scout-aaaaaa", "20260102-scout-bbbbbb");
+        for by_sweep in [true, false] {
+            let dir = one_pane_used_twice(older, newer);
+            let root = dir.path();
+            let mut agents = FakeAgents::new_idle(&[("w1:p1", "demo-scou-cx")])
+                .with_status("w1:p1", AgentState::Working);
+            if by_sweep {
+                let report =
+                    sweep_project(root, false, 60, &HashMap::new(), now_utc(), &mut agents);
+                assert_eq!(report.recorded, 1);
+            } else {
+                assert_eq!(reconcile_all(root, &mut agents).recorded, [older]);
+            }
+            let tasks = sweep_tasks(root);
+            assert!(tasks[0].recorded && tasks[0].pane_reused, "{:?}", tasks[0]);
+            assert!(!tasks[1].recorded && !tasks[1].pane_reused);
+            assert!(agents.closed.is_empty());
+        }
+    }
+
+    /// Card `20261230-b-f84818`: agent names are issued again too, so the
+    /// name in the pane does not prove that it is still the finished run's.
+    /// Revert: drop `pane_reused` from `SweepTask::own_agent` and from
+    /// `reconcile_project_inner`, and both passes close the newer run's idle
+    /// pane.
+    #[test]
+    fn a_finished_run_never_closes_the_pane_of_a_later_one_with_its_name() {
+        let (older, newer) = ("20260101-scout-aaaaaa", "20260102-scout-bbbbbb");
+        let idle = || FakeAgents::new_idle(&[("w1:p1", "demo-scou-cx")]);
+
+        let dir = one_pane_used_twice(older, newer);
+        let mut agents = idle();
+        let report = sweep_project(
+            dir.path(),
+            false,
+            60,
+            &HashMap::new(),
+            now_utc(),
+            &mut agents,
+        );
+        assert_eq!((report.recorded, report.reclaimed), (1, 0));
+        assert!(agents.closed.is_empty(), "{:?}", agents.closed);
+
+        let dir = one_pane_used_twice(older, newer);
+        let mut agents = idle();
+        let outcome = reconcile_project(
+            dir.path(),
+            ReconcileRequest {
+                only_task: None,
+                close_panes: true,
+                expire_stale: false,
+                lease_minutes: 60,
+                lease_overrides: &HashMap::new(),
+                now: now_utc(),
+                require_live: true,
+            },
+            &mut agents,
+        );
+        assert_eq!(outcome.recorded, [older]);
+        assert_eq!(outcome.closed_panes, 0);
+        assert!(agents.closed.is_empty(), "{:?}", agents.closed);
+    }
+
+    /// Card `20261230-b-f84818`. Revert: drop the `pane_reused` arm from
+    /// `is_awaiting`, and the older run is never closed while the newer one
+    /// has the pane.
+    #[test]
+    fn a_run_that_left_nothing_is_awaiting_once_a_later_one_has_its_pane() {
+        let dir = mv_core::test_support::private_tempdir();
+        let (older, newer) = ("20260101-scout-aaaaaa", "20260102-scout-bbbbbb");
+        let mut log = String::new();
+        for task in [older, newer] {
+            log.push_str(&format!(
+                "2026-01-01T00:00:00Z\tevent=dispatch\ttask={task}\trole=scout\tagent=demo-scou-cx\n\
+                 2026-01-01T00:00:01Z\tevent=pane\ttask={task}\tpane=w1:p1\n"
+            ));
+        }
+        write(&dir.path().join(".multiverse/routing.log"), &log);
+        let tasks = sweep_tasks(dir.path());
+        let live_name = |_: &str| Some("demo-scou-cx".to_string());
+        assert!(is_awaiting(&tasks[0], &live_name));
+        assert!(!is_awaiting(&tasks[1], &live_name));
     }
 
     #[test]
@@ -10339,6 +10512,7 @@ mod tests {
             outcome_ordinal: None,
             revisions: 0,
             brief_held: false,
+            pane_reused: false,
         }
     }
 

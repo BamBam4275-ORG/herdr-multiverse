@@ -27,6 +27,7 @@ use crate::codex_worktree_permissions;
 use crate::grok_trust;
 use crate::input_line::{self, InputLine, Sending, Target};
 use crate::limits;
+use crate::sweep_nudges::dispatch_brief_prompt;
 
 mod agy_trust;
 pub(crate) mod lane_trust;
@@ -429,7 +430,8 @@ pub trait DispatchStore {
     /// does not own yet. A pane recorded `failed-to-start` whose screen has
     /// been saved is closed all the same (`close_failed_start_pane`), unless
     /// it shows a dialog waiting for a human. One whose brief was held back
-    /// for text in its input line stays open whatever this says.
+    /// for text in its input line, or that has a person's text there when it
+    /// would be closed, stays open whatever this says.
     fn keep_pane_on_failure(&self) -> bool {
         true
     }
@@ -5916,6 +5918,23 @@ fn write_failed_start_pane(
 /// [`finalize_dispatch_attempt`] closes the pane, which then rewrites it.
 const PANE_STILL_OPEN: &str = "The pane is still open; read it to see what the agent is showing.";
 
+/// Whether the pane of a failed start has to stay open because a person's
+/// unsent text is in its input line
+/// ([`input_line::failed_start_pane_is_free`]). One Herdr call, to be made
+/// right before the close it decides on.
+fn holds_typed_text(
+    herdr: &mut impl Herdr,
+    launch: &PreparedLaunch,
+    pane: &str,
+    timeout: Duration,
+) -> bool {
+    let styled = checked(herdr, argv::pane_read_styled(pane), timeout)
+        .ok()
+        .map(|read| read.stdout);
+    let brief = dispatch_brief_prompt(&task_dir(launch).join("brief.md"));
+    !input_line::failed_start_pane_is_free(styled.as_deref(), &launch.kind, &[brief])
+}
+
 /// How the error of a dispatch whose brief was held back for text in the
 /// pane's input line ends.
 const HELD_PANE_NEXT_STEP: &str =
@@ -5989,7 +6008,8 @@ fn listed_agents(
 /// Only a dead pane is closed: a cut launch line, a bare shell, an empty
 /// screen, or an agent that never came up. One read just before the close
 /// that still shows a dialog waiting for a human ([`human_dialog`]), or whose
-/// agent is blocked, stays open and the warning names the dialog.
+/// agent is blocked, stays open and the warning names the dialog. So does one
+/// with a person's text in its input line ([`holds_typed_text`]).
 ///
 /// `workspace` is the workspace this dispatch opened for the pane, if any.
 /// It closes with the pane unless another pane has been opened in it since,
@@ -6082,6 +6102,10 @@ fn close_failed_start_pane(
         ),
         None => (argv::pane_close(pane), format!("pane {pane}")),
     };
+    if holds_typed_text(herdr, launch, pane, COMMAND_TIMEOUT) {
+        store.warn(&held_pane_warning(task, pane, input_line::LEFT_FOR_TYPING));
+        return false;
+    }
     // The safety reads above may have been interrupted after the entry check.
     if herdr.interrupted() {
         store.warn(&format!(
@@ -6135,6 +6159,10 @@ fn confirm_failed_start_pane_gone(
     false
 }
 
+/// How long an interrupted dispatch waits to hear what is in the input line
+/// of the pane it is about to close.
+const INTERRUPTED_READ_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// The routing log's `reason=` for an interrupted dispatch.
 const INTERRUPTED_REASON: &str = "dispatch interrupted";
 
@@ -6151,8 +6179,8 @@ fn or_interrupted<T>(
     }
 }
 
-/// What the operator is told about a pane left open for `held`
-/// ([`StartProgress::held`]).
+/// What the operator is told about a pane left open for text in its input
+/// line: `held` is [`StartProgress::held`] or [`input_line::LEFT_FOR_TYPING`].
 fn held_pane_warning(task: &str, pane: &str, held: &str) -> String {
     format!("task {task:?}: left its failed-to-start pane {pane} open: {held}")
 }
@@ -6161,13 +6189,14 @@ fn held_pane_warning(task: &str, pane: &str, held: &str) -> String {
 /// pane, or the workspace it opened, whatever `keep_pane_on_failure` says,
 /// then record it `failed-to-start`, which releases its reservation.
 ///
-/// Whoever sent the signal may follow it with a KILL, so this makes one
-/// Herdr call and no evidence reads. The pane goes first: a later sweep can
-/// settle an unrecorded dispatch whose pane is gone, but nothing closes an
-/// idle pane whose dispatch is already recorded failed.
+/// Whoever sent the signal may follow it with a KILL, so this makes two
+/// Herdr calls, the first one short, and no evidence reads. The pane goes
+/// first: a later sweep can settle an unrecorded dispatch whose pane is gone,
+/// but nothing closes an idle pane whose dispatch is already recorded failed.
 ///
 /// `held` is [`StartProgress::held`]: with it the pane is left open and the
-/// outcome says so.
+/// outcome says so. Without it, the first call asks whether a person is
+/// typing in the pane ([`holds_typed_text`]), which leaves it open too.
 fn clean_up_interrupted(
     store: &mut impl DispatchStore,
     herdr: &mut impl Herdr,
@@ -6176,8 +6205,15 @@ fn clean_up_interrupted(
     dispatched: Option<&PreparedLaunch>,
     held: Option<&'static str>,
 ) {
+    let keep = held.or_else(|| match (dispatched, owned_pane) {
+        (Some(launch), Some(pane)) => {
+            holds_typed_text(herdr, launch, pane, INTERRUPTED_READ_TIMEOUT)
+                .then_some(input_line::LEFT_FOR_TYPING)
+        }
+        _ => None,
+    });
     let close = match (owned_workspace, owned_pane) {
-        _ if held.is_some() => None,
+        _ if keep.is_some() => None,
         (Some(workspace), _) => Some((
             format!("workspace {workspace}"),
             argv::workspace_close(workspace),
@@ -6207,8 +6243,8 @@ fn clean_up_interrupted(
         )),
         None => {}
     }
-    if let (Some(held), Some(pane)) = (held, owned_pane) {
-        store.warn(&held_pane_warning(task, pane, held));
+    if let (Some(keep), Some(pane)) = (keep, owned_pane) {
+        store.warn(&held_pane_warning(task, pane, keep));
     }
     if let Some(Err(cleanup)) = recorded {
         store.warn(&format!(
@@ -6274,6 +6310,9 @@ fn finalize_dispatch_attempt<T>(
         // unconditionally here is harmless for every other failure (a trust
         // dialog, a halt, a lock timeout): no verdict, no trip.
         let mut pane_closed_by_trip = false;
+        // Whether a person's text in the pane's input line stopped one of the
+        // closes below ([`holds_typed_text`]). Each asks right before it.
+        let mut left_for_typing = false;
         let mut breaker_tripped = false;
         // Card `20261122-b-1961a6`: a pane a fresh read still shows parked
         // on a trust dialog is alive and one keypress from usable, not
@@ -6332,7 +6371,9 @@ fn finalize_dispatch_attempt<T>(
                     // left it instead, the same as a trust/approval dialog
                     // already is. So is a pane with a person's text in it.
                     if !verdict.interactive && progress.held.is_none() {
-                        if let Err(cleanup) =
+                        if holds_typed_text(herdr, launch, pane, COMMAND_TIMEOUT) {
+                            left_for_typing = true;
+                        } else if let Err(cleanup) =
                             checked(herdr, argv::pane_close(pane), COMMAND_TIMEOUT)
                         {
                             store.warn(&format!("could not close pane {pane}: {cleanup}"));
@@ -6406,16 +6447,24 @@ fn finalize_dispatch_attempt<T>(
                 )),
             }
         }
-        let close_pane = !pane_closed_by_trip
+        let mut close_pane = !pane_closed_by_trip
+            && !left_for_typing
             && !matches!(error, RunnerError::NeedsAttention { .. })
             && !store.keep_pane_on_failure();
+        if let (true, Some(launch), Some(pane)) = (close_pane, &dispatched, &owned_pane) {
+            left_for_typing = holds_typed_text(herdr, launch, pane, COMMAND_TIMEOUT);
+            close_pane = !left_for_typing;
+        }
         // A workspace this attempt opened holds nothing but this dispatch's
         // pane. It closes with that pane, or on its own when no pane was
         // ever recorded in it (a reply with no root pane): nothing else
         // knows it exists (card `20261208-b-b9ced6`). A pane kept for a
         // human keeps its workspace.
         let pane_kept = owned_pane.is_some() && !pane_closed_by_trip && !close_pane;
-        if let (true, Some(launch), Some(pane)) = (recorded, &dispatched, &owned_pane) {
+        if let (true, Some(launch), Some(pane)) = (left_for_typing, &dispatched, &owned_pane) {
+            let why = input_line::LEFT_FOR_TYPING;
+            store.warn(&held_pane_warning(&launch.task_id, pane, why));
+        } else if let (true, Some(launch), Some(pane)) = (recorded, &dispatched, &owned_pane) {
             if pane_closed_by_trip {
                 let closed = format!("pane {pane}");
                 pane_gone = confirm_failed_start_pane_gone(
@@ -10167,10 +10216,10 @@ mod tests {
         assert_eq!(store.locks.load(Ordering::SeqCst), 0);
     }
 
-    /// Every phase that has a pane but no started record. The one Herdr call
-    /// after the interrupt closes that pane, although the store keeps failed
-    /// panes. Revert the interrupted branch of `finalize_dispatch_attempt`
-    /// and the pane stays open.
+    /// Every phase that has a pane but no started record. The Herdr calls
+    /// after the interrupt look at that pane's input line and close it,
+    /// although the store keeps failed panes. Revert the interrupted branch of
+    /// `finalize_dispatch_attempt` and the pane stays open.
     #[test]
     fn an_interrupt_in_any_phase_before_started_closes_the_pane_and_records_it() {
         for at in [
@@ -10189,7 +10238,10 @@ mod tests {
             assert_interrupted(&store, &error, &pane);
             assert_eq!(
                 herdr.calls_after(),
-                [format!("pane close {pane}")],
+                [
+                    format!("pane read {pane} --source visible --ansi"),
+                    format!("pane close {pane}")
+                ],
                 "{at:?}"
             );
             assert_eq!(store.lane_env_released, 1, "{at:?}");
@@ -10290,7 +10342,10 @@ mod tests {
             let workspace = pane.split(':').next().unwrap();
             assert_eq!(
                 herdr.calls_after(),
-                [format!("workspace close {workspace}")],
+                [
+                    format!("pane read {pane} --source visible --ansi"),
+                    format!("workspace close {workspace}")
+                ],
                 "{at:?}"
             );
         }
@@ -14804,17 +14859,106 @@ mod tests {
     }
 
     /// The prompt itself fails here, over an empty box. Set `held` for every
-    /// error in `prompt_dispatch` and the dead pane stays open.
+    /// error in `prompt_dispatch` and the dead pane stays open. Each close
+    /// comes right after the read of the input line: drop a
+    /// `holds_typed_text` call from `finalize_dispatch_attempt` or
+    /// `close_failed_start_pane` and one of them does not.
     #[test]
     fn an_ordinary_failed_start_over_an_empty_box_still_closes() {
-        let (_sandbox, mut store, mut fake) = fixture();
-        fake.stalled_prompts = 2;
-        dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+        for (keep, banner) in [(true, None), (false, None), (true, Some(CODEX_ROLLING))] {
+            let (_sandbox, mut store, mut fake) = fixture();
+            store.keep_on_failure = keep;
+            fake.banner = banner;
+            fake.stalled_prompts = 2;
+            dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+            assert_eq!(store.trips.len(), usize::from(banner.is_some()));
+            assert_eq!(store.failed_to_start.len(), 1);
+            assert!(!store.failed_to_start[0]
+                .2
+                .starts_with(mv_state::tasks::BRIEF_HELD));
+            let pane = store.panes[0].1.as_str();
+            assert_eq!(closed_panes(&fake), [pane]);
+            let close = fake
+                .calls
+                .iter()
+                .position(|call| call.argv[1] == "pane" && call.argv[2] == "close")
+                .unwrap();
+            assert_eq!(
+                fake.calls[close - 1].argv[1..],
+                ["pane", "read", pane, "--source", "visible", "--ansi"],
+                "keep: {keep}, banner: {banner:?}"
+            );
+        }
+    }
+
+    /// The brief as a collapsed paste that was never submitted, and a
+    /// person's text behind it.
+    const TYPED_BEHIND_THE_BRIEF: &str = "› [Pasted text #1 +12 lines] and also\n";
+
+    /// The failed start is on record under its own `reason`, and the operator
+    /// was told once that its pane is open because someone is typing there.
+    fn assert_left_for_typing(store: &Store, reason: &str) {
+        assert!(store.started.is_empty());
         assert_eq!(store.failed_to_start.len(), 1);
-        assert!(!store.failed_to_start[0]
-            .2
-            .starts_with(mv_state::tasks::BRIEF_HELD));
-        assert_eq!(closed_panes(&fake), [store.panes[0].1.as_str()]);
+        let (_, pane, recorded) = &store.failed_to_start[0];
+        assert_eq!(recorded, reason);
+        let told = format!(
+            "left its failed-to-start pane {pane} open: {}",
+            input_line::LEFT_FOR_TYPING
+        );
+        assert_eq!(
+            store.warnings.iter().filter(|w| w.contains(&told)).count(),
+            1,
+            "{:?}",
+            store.warnings
+        );
+        assert_eq!(store.released, 1, "its slot is given back");
+    }
+
+    /// Card `20261230-b-bfa520`: the brief was sent, so this is no held
+    /// brief, and a person typed on behind it. Drop the `holds_typed_text`
+    /// call from `close_failed_start_pane` (the pane is kept on failure), from
+    /// the `close_pane` one (it is not) or from the breaker's close in
+    /// `finalize_dispatch_attempt`, and that pane closes with the text in it.
+    #[test]
+    fn an_ordinary_failed_start_with_a_half_typed_line_keeps_its_pane() {
+        let tripped = format!("{}\n{TYPED_BEHIND_THE_BRIEF}", CODEX_ROLLING.trim_end());
+        let tripped: &'static str = Box::leak(tripped.into_boxed_str());
+        for (keep, screen, trips) in [
+            (true, TYPED_BEHIND_THE_BRIEF, 0),
+            (false, TYPED_BEHIND_THE_BRIEF, 0),
+            (true, tripped, 1),
+        ] {
+            let (_sandbox, mut store, mut fake) = fixture();
+            store.keep_on_failure = keep;
+            fake.stuck_pastes = 1;
+            fake.stuck_composer_text = Some(screen);
+            let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+            assert!(
+                error.to_string().contains("holds more than the prompt"),
+                "{error}"
+            );
+            assert_eq!(store.trips.len(), trips);
+            assert!(closed_panes(&fake).is_empty(), "keep: {keep}, {screen:?}");
+            assert!(fake.called("workspace", "close").is_empty());
+            assert_left_for_typing(&store, "start-error");
+        }
+    }
+
+    /// The signal arrives when the brief was typed and never submitted, with a
+    /// person's text behind it. Drop the `holds_typed_text` call from
+    /// `clean_up_interrupted` and the pane closes with the text in it.
+    #[test]
+    fn an_interrupt_after_the_brief_leaves_a_pane_with_a_half_typed_line_open() {
+        let (_sandbox, mut store, mut fake) = fixture();
+        fake.stuck_pastes = 1;
+        fake.stuck_composer_text = Some(TYPED_BEHIND_THE_BRIEF);
+        let mut herdr = InterruptAfter::new(&store, fake, ("agent", "prompt"));
+        let error = dispatch(&mut store, &mut herdr, "w52:p1", &timing()).unwrap_err();
+        assert!(matches!(error, RunnerError::Interrupted), "{error:?}");
+        assert_eq!(herdr.calls_after().len(), 1, "{:?}", herdr.calls_after());
+        assert!(closed_panes(&herdr.fake).is_empty());
+        assert_left_for_typing(&store, INTERRUPTED_REASON);
     }
 
     #[test]
