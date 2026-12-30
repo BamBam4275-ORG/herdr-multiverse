@@ -97,7 +97,7 @@ pub fn read_validated(
     file: File,
     #[cfg(unix)] current_uid: u32,
 ) -> Result<(Vec<String>, Vec<u8>), ConfigError> {
-    let fail = |reason| error(path, 1, reason);
+    let fail = |reason: &str| error(path, 1, reason);
     mv_core::secure_open::validate_private_file(
         &file,
         #[cfg(unix)]
