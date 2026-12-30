@@ -2554,13 +2554,13 @@ pub struct ReconcileOutcome {
 /// Shared reconcile: record UNRECORDED outcomes, optionally close panes
 /// whose outcomes this pass recorded, optionally `converge_stale`. Mirrors
 /// `tasklog.reconcile` plus `converge_stale` so board can call the same function next.
-/// `input_line_is_free` is the caller's input-line guard, asked once, after
-/// identity and readiness checks, immediately before each pane close.
+/// `pane_may_close` is the caller's background-work and input-line guard,
+/// asked once, after identity and readiness checks, immediately before each close.
 pub fn reconcile_project<A: AgentPanes>(
     root: &Path,
     req: ReconcileRequest<'_>,
     agents: &mut A,
-    input_line_is_free: impl FnMut(&SweepTask, &mut A) -> bool,
+    pane_may_close: impl FnMut(&SweepTask, &mut A) -> bool,
 ) -> ReconcileOutcome {
     let live = agents.list_checked();
     if req.require_live && live.is_none() {
@@ -2576,7 +2576,7 @@ pub fn reconcile_project<A: AgentPanes>(
         agents,
         live.unwrap_or_default(),
         &mut tasks,
-        input_line_is_free,
+        pane_may_close,
     )
 }
 
@@ -2589,7 +2589,7 @@ pub fn reconcile_project_with_tasks<A: AgentPanes>(
     req: ReconcileRequest<'_>,
     agents: &mut A,
     tasks: &mut [SweepTask],
-    input_line_is_free: impl FnMut(&SweepTask, &mut A) -> bool,
+    pane_may_close: impl FnMut(&SweepTask, &mut A) -> bool,
 ) -> ReconcileOutcome {
     let live = agents.list_checked();
     if req.require_live && live.is_none() {
@@ -2604,7 +2604,7 @@ pub fn reconcile_project_with_tasks<A: AgentPanes>(
         agents,
         live.unwrap_or_default(),
         tasks,
-        input_line_is_free,
+        pane_may_close,
     )
 }
 
@@ -2614,7 +2614,7 @@ fn reconcile_project_inner<A: AgentPanes>(
     agents: &mut A,
     live_status: Vec<LiveAgentStatus>,
     tasks: &mut [SweepTask],
-    input_line_is_free: impl FnMut(&SweepTask, &mut A) -> bool,
+    pane_may_close: impl FnMut(&SweepTask, &mut A) -> bool,
 ) -> ReconcileOutcome {
     // Feeds `auto_supersede`/`expire_awaiting`'s own `is_awaiting` gate
     // below, not a same-occupant check by itself: `None` when the pane id
@@ -2747,7 +2747,7 @@ fn reconcile_project_inner<A: AgentPanes>(
 
     let mut closed_panes = 0;
     if req.close_panes && !recorded_panes.is_empty() {
-        closed_panes = close_settled_panes(agents, tasks, &recorded_panes, input_line_is_free);
+        closed_panes = close_settled_panes(agents, tasks, &recorded_panes, pane_may_close);
     }
 
     let mut superseded = Vec::new();
@@ -2801,7 +2801,7 @@ fn close_settled_panes<A: AgentPanes>(
     agents: &mut A,
     tasks: &[SweepTask],
     recorded_panes: &[(usize, Option<AgentState>)],
-    mut input_line_is_free: impl FnMut(&SweepTask, &mut A) -> bool,
+    mut pane_may_close: impl FnMut(&SweepTask, &mut A) -> bool,
 ) -> usize {
     let eligible: Vec<&SweepTask> = recorded_panes
         .iter()
@@ -2832,7 +2832,7 @@ fn close_settled_panes<A: AgentPanes>(
         if !current.status.is_some_and(AgentState::is_ready_for_input) {
             continue;
         }
-        if input_line_is_free(task, agents) && agents.close(pane) {
+        if pane_may_close(task, agents) && agents.close(pane) {
             closed += 1;
         }
     }
@@ -3322,10 +3322,10 @@ pub fn sweep_project_with_live(
 /// [`sweep_project_with_live`] using tasks folded from the caller's checked
 /// routing-history snapshot. Fresh write-time concurrency checks still run.
 ///
-/// `input_line_is_free` is asked right before any candidate pane is reclaimed:
-/// may it be closed, or is there text in its input line? The reader of input lines is in
-/// `mv-engine`, above this crate. [`sweep_project_with_live`] has none, and
-/// leaves every pane open whose brief was held back
+/// `pane_may_close` is asked right before any candidate pane is reclaimed:
+/// may it be closed, or does background work or input text keep it open?
+/// The classifier is in `mv-engine`, above this crate.
+/// [`sweep_project_with_live`] has none, and leaves every pane open whose brief was held back
 /// ([`SweepTask::brief_held`]).
 #[allow(clippy::too_many_arguments)]
 pub fn sweep_project_from_tasks<A: AgentPanes>(
@@ -3338,7 +3338,7 @@ pub fn sweep_project_from_tasks<A: AgentPanes>(
     sleep_minutes: i64,
     live: Option<&[LiveAgentStatus]>,
     agents: &mut A,
-    mut input_line_is_free: impl FnMut(&SweepTask, &mut A) -> bool,
+    mut pane_may_close: impl FnMut(&SweepTask, &mut A) -> bool,
 ) -> (SweepReport, Vec<SweepTask>) {
     let adopted = live.map_or_else(Vec::new, |live| {
         adopt_failed_starts(root, &mut tasks, live, None, !dry_run, agents)
@@ -3473,7 +3473,7 @@ pub fn sweep_project_from_tasks<A: AgentPanes>(
             // Preserve the raw preview count for non-idle candidates without
             // reading an input line whose pane this pass could not close.
             reclaimed += if agent.status.is_some_and(AgentState::is_ready_for_input) {
-                usize::from(input_line_is_free(task, agents))
+                usize::from(pane_may_close(task, agents))
             } else {
                 1
             };
@@ -3512,7 +3512,7 @@ pub fn sweep_project_from_tasks<A: AgentPanes>(
                     if Some(second) != first.status || !second.is_ready_for_input() {
                         continue;
                     }
-                    if input_line_is_free(task, agents) && agents.close(pane) {
+                    if pane_may_close(task, agents) && agents.close(pane) {
                         reclaimed += 1;
                     }
                 }
@@ -7016,7 +7016,7 @@ mod tests {
         assert_eq!(outcome.adopted, [FAILED_START_TASK]);
     }
 
-    /// Drop the `input_line_is_free` check before `agents.close` in
+    /// Drop the `pane_may_close` check before `agents.close` in
     /// `sweep_project_from_tasks` and the first pass closes the pane. Make it
     /// ask for `brief_held` alone and the ordinary failed start's closes.
     #[test]

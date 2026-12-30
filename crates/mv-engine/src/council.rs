@@ -898,9 +898,10 @@ where
                                 // `close_pane_when_done` defaults true and
                                 // `council.py`'s own `DispatchRunner().
                                 // dispatch(...)` never turns it off, so each
-                                // councillor's pane is closed (and its row
-                                // tidied) the moment it settles DONE, not
-                                // left open until a later sweep.
+                                // councillor's pane gets teardown when it
+                                // settles DONE. Background work or a draft
+                                // keeps it for a later reclaim; its answer
+                                // and successful status stay unchanged.
                                 if status == TaskStatus::Done {
                                     runner::teardown(herdr, &dispatched, current_pane);
                                 }

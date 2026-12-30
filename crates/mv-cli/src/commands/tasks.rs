@@ -1948,21 +1948,8 @@ fn reclaimable_and_report(
     } else {
         Vec::new()
     };
-    let shell_checks: Vec<ReclaimShellCheck> = candidates
-        .iter()
-        .map(|candidate| match config {
-            Some(config) => {
-                super::dispatch::reclaim_shell_check(config, &lane_tasks, candidate, agents)
-            }
-            None => ReclaimShellCheck::Clear,
-        })
-        .collect();
-    let mut closable = shell_checks
-        .iter()
-        .filter(|check| **check == ReclaimShellCheck::Clear)
-        .count();
-
-    let confirmed = if apply && closable > 0 {
+    let mut closable = candidates.len();
+    let confirmed = if apply && !candidates.is_empty() {
         agents.list_checked()
     } else {
         None
@@ -1972,19 +1959,15 @@ fn reclaimable_and_report(
     } else {
         Vec::new()
     };
-    for (candidate, shell_check) in candidates.iter().zip(&shell_checks) {
-        let shell_check = if *shell_check == ReclaimShellCheck::Clear
-            && reclaim_pane_is_safe(candidate, if apply { confirmed.as_deref() } else { live })
-            && holds_unsent_text(root, config, &lane_tasks, candidate, true, agents)
-        {
-            ReclaimShellCheck::HeldText
-        } else {
-            *shell_check
-        };
+    for candidate in &candidates {
+        let shell_check =
+            if reclaim_pane_is_safe(candidate, if apply { confirmed.as_deref() } else { live }) {
+                super::dispatch::reclaim_shell_check(root, config, &lane_tasks, candidate, agents)
+            } else {
+                ReclaimShellCheck::Clear
+            };
         if let Some(reason) = shell_kept_because(shell_check) {
-            if shell_check == ReclaimShellCheck::HeldText {
-                closable -= 1;
-            }
+            closable -= 1;
             println!(
                 "  kept {} ({}, agent={}, pane={}) — {reason}",
                 sanitize_field(&candidate.task_id),
@@ -2157,19 +2140,7 @@ fn holds_unsent_text(
 
 /// Why a pane [`super::dispatch::reclaim_shell_check`] did not clear is kept.
 fn shell_kept_because(check: ReclaimShellCheck) -> Option<&'static str> {
-    match check {
-        ReclaimShellCheck::Clear => None,
-        ReclaimShellCheck::WaitingOnShell => {
-            Some("waiting-on-shell: a background shell is still running")
-        }
-        ReclaimShellCheck::WaitingOnTask => {
-            Some("waiting-on-task: a background task is still running")
-        }
-        ReclaimShellCheck::Unreadable => {
-            Some("pane could not be read to rule out running background work")
-        }
-        ReclaimShellCheck::HeldText => Some(super::dispatch::HELD_TEXT_REASON),
-    }
+    check.kept_because()
 }
 
 /// `--reclaimable`'s failed-to-start list: each lane recorded that way whose
@@ -2213,9 +2184,14 @@ fn failed_starts_and_report(
             })
             .or_else(|| failed.keep.map(str::to_string))
             .or_else(|| {
-                let config = config.filter(|_| failed.occupied)?;
+                let config = config
+                    .filter(|_| failed.occupied && matches!(kind, "claude" | "antigravity"))?;
                 shell_kept_because(super::dispatch::reclaim_shell_check(
-                    config, lane_tasks, candidate, agents,
+                    root,
+                    Some(config),
+                    lane_tasks,
+                    candidate,
+                    agents,
                 ))
                 .map(str::to_string)
             });

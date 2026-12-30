@@ -1,4 +1,4 @@
-//! Finished panes use the same input-line rule as ordinary failed starts.
+//! Finished panes check background work and input text together before closing.
 #[allow(dead_code)]
 mod support;
 
@@ -23,18 +23,21 @@ impl FinishedPane {
 
     fn with_kind(recorded: bool, kind: &str) -> Self {
         let sandbox = Sandbox::new();
-        if kind == "claude" {
+        if kind != "codex" {
             let path = sandbox.root.join("config/config.toml");
             let config = fs::read_to_string(&path)
                 .unwrap()
-                .replace("kind = \"codex\"", "kind = \"claude\"\nshort = \"cl\"")
+                .replace(
+                    "kind = \"codex\"",
+                    &format!("kind = {kind:?}\nshort = \"bg\""),
+                )
                 .replace(
                     "config_dir_var = \"CODEX_HOME\"",
                     "config_dir_var = \"CLAUDE_CONFIG_DIR\"",
                 )
                 .replace(
                     "codex = \"gpt-test\"",
-                    "codex = \"gpt-test\"\nclaude = \"test-model\"",
+                    &format!("codex = \"gpt-test\"\n{kind} = \"test-model\""),
                 );
             fs::write(path, config).unwrap();
         }
@@ -126,12 +129,25 @@ impl FinishedPane {
             !calls.iter().any(|call| {
                 call.first().map(String::as_str) == Some("pane")
                     && call.get(1).map(String::as_str) == Some("close")
+                    && call.get(2) == Some(&self.pane)
             }),
             "a recorded pane must survive a listing: {calls:?}"
         );
     }
 
     fn assert_last_read(&self, calls: &[Vec<String>], closed: bool) {
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| {
+                    call.first().map(String::as_str) == Some("pane")
+                        && call.get(1).map(String::as_str) == Some("read")
+                        && call.get(2) == Some(&self.pane)
+                })
+                .count(),
+            1,
+            "one read answers both close questions: {calls:?}"
+        );
         let reads: Vec<usize> = calls
             .iter()
             .enumerate()
@@ -301,5 +317,235 @@ fn listings_leave_a_recorded_idle_claude_pane_with_a_running_shell_open() {
         assert_code(&output, 0);
         assert_eq!(fixture.read_screen().as_deref(), Some(screen));
         fixture.assert_no_close(&calls);
+    }
+}
+
+/// Omitting the shared check from any close path closes a running footer;
+/// keeping every finished pane fails the later clear-footer reclaim. Counting
+/// reads rejects a second background-only probe, including for Codex in the
+/// existing draft/empty/suggestion matrix above.
+#[test]
+fn every_finished_close_path_keeps_background_work_until_a_later_reclaim() {
+    let claude =
+        include_str!("../../../tests/fixtures/stall-cause/claude-shell-still-running-idle.txt");
+    let agy = include_str!("../../../tests/fixtures/stall-cause/agy-background-task-running.txt");
+    for (kind, running, cleared, reason) in [
+        (
+            "claude",
+            claude,
+            claude.replace(" · 1 shell", ""),
+            "waiting-on-shell: a background shell is still running",
+        ),
+        (
+            "antigravity",
+            agy,
+            include_str!("../../../tests/fixtures/stall-cause/agy-idle-done-no-task.txt")
+                .to_owned(),
+            "waiting-on-task: a background task is still running",
+        ),
+    ] {
+        for (args, recorded) in [
+            (vec!["sweep"], true),
+            (dispatch_args(), true),
+            (reclaim_args(), true),
+            (vec!["tasks", "sandbox"], false),
+            (vec!["tasks", "sandbox", "--reconcile"], false),
+            (vec!["board", "sandbox", "--no-color"], false),
+        ] {
+            let fixture = FinishedPane::with_kind(recorded, kind);
+            fixture.screen_with_status(running, "idle");
+            let (output, calls) = fixture.run(&args, "background");
+            assert_code(&output, 0);
+            fixture.assert_no_close(&calls);
+            fixture.assert_last_read(&calls, false);
+            assert_eq!(
+                fixture.read_screen().as_deref(),
+                Some(running),
+                "{kind}: {args:?}"
+            );
+            let report = format!("{}{}", stdout(&output), stderr(&output));
+            assert_eq!(
+                report.matches(reason).count(),
+                1,
+                "{kind}: {args:?}: {report}"
+            );
+            let history =
+                fs::read_to_string(fixture.sandbox.project.join(".multiverse/routing.log"))
+                    .unwrap();
+            let results: Vec<_> = history
+                .lines()
+                .filter(|line| {
+                    line.contains("event=result") && line.contains(&format!("task={TASK}\t"))
+                })
+                .collect();
+            assert_eq!(
+                results.len(),
+                1,
+                "outcome must remain recorded once: {history}"
+            );
+            assert!(results[0].contains("status=done\tstate=done"), "{history}");
+            fixture.screen_with_status(&cleared, "idle");
+            let (output, calls) = fixture.run(&reclaim_args(), "background-cleared");
+            assert_code(&output, 0);
+            assert_eq!(
+                fixture.read_screen(),
+                None,
+                "{kind}: {args:?}: a later reclaim must release the pane"
+            );
+            fixture.assert_last_read(&calls, true);
+        }
+    }
+}
+
+/// Exercise the actual --wait and council callers, not only their shared
+/// teardown. Without the background check the new Claude pane is closed;
+/// refusing the successful turn changes exit 0; leaking it fails the later
+/// reclaim after its footer is cleared.
+#[cfg(unix)]
+#[test]
+fn successful_wait_and_council_turns_keep_background_work_for_a_later_reclaim() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for council in [false, true] {
+        let mut fixture = FinishedPane::with_kind(true, "claude");
+        let config_path = fixture.sandbox.root.join("config/config.toml");
+        let mut config = fs::read_to_string(&config_path)
+            .unwrap()
+            .replace(
+                "pool = \"codex:integration\"",
+                "pool = \"claude:integration\"",
+            )
+            .replace(
+                "builder = [\"test-seat\"]",
+                "builder = [\"test-seat\"]\ncouncil = [\"test-seat\", \"second-seat\"]",
+            );
+        config.push_str(&format!(
+            r#"
+[accounts.second-seat]
+kind = "codex"
+short = "cx"
+config_dir_var = "CODEX_HOME"
+config_dir = {:?}
+pool = "codex:second"
+
+[roles.council]
+write_scope = "none"
+skills = []
+
+[roles.council.models]
+claude = "test-model"
+codex = "gpt-test"
+"#,
+            fixture.sandbox.root.join("codex-home").to_str().unwrap()
+        ));
+        fs::write(config_path, config).unwrap();
+        let real = fixture
+            .sandbox
+            .command("true")
+            .get_envs()
+            .find(|(key, _)| *key == "HERDR_BIN_PATH")
+            .and_then(|(_, value)| value.map(std::path::PathBuf::from))
+            .expect("sandbox pins the repository fake");
+        let running =
+            include_str!("../../../tests/fixtures/stall-cause/claude-shell-still-running-idle.txt");
+        let script = fixture.sandbox.root.join("finished-background-herdr.py");
+        fs::write(
+            &script,
+            format!(
+                r#"#!/usr/bin/env python3
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+real = {real:?}
+args = sys.argv[1:]
+if args[:2] != ["agent", "prompt"]:
+    os.execv(real, [real, *args])
+reply = subprocess.run([real, *args], capture_output=True)
+sys.stderr.buffer.write(reply.stderr)
+if reply.returncode == 0:
+    payload = json.loads(reply.stdout)
+    agent = payload["result"]["agent"]
+    if agent["agent"] == "claude":
+        path = Path(os.environ["MV_FAKE_HERDR_STATE"])
+        state = json.loads(path.read_text())
+        state["text"][agent["pane_id"]] = {running}
+        path.write_text(json.dumps(state))
+sys.stdout.buffer.write(reply.stdout)
+sys.exit(reply.returncode)
+"#,
+                real = real.to_str().unwrap(),
+                running = serde_json::to_string(running).unwrap()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let calls_path = fixture.sandbox.root.join("turn-calls.jsonl");
+        let mut command = fixture.sandbox.command(env!("CARGO_BIN_EXE_multiverse"));
+        command
+            .env("HERDR_BIN_PATH", &script)
+            .env("MV_FAKE_HERDR_CALLS", &calls_path);
+        if council {
+            command.env_remove("HERDR_PANE_ID").args([
+                "council",
+                "sandbox",
+                "Which case should we check?",
+                "--yes",
+                "--timeout",
+                "5",
+            ]);
+        } else {
+            command.args(dispatch_args());
+        }
+        let output = command.output().unwrap();
+        assert_code(&output, 0);
+        let report = format!("{}{}", stdout(&output), stderr(&output));
+        assert_eq!(
+            report
+                .matches("waiting-on-shell: a background shell is still running")
+                .count(),
+            1,
+            "{report}"
+        );
+        let state: Value = serde_json::from_slice(
+            &fs::read(fixture.sandbox.root.join("fake-herdr.json")).unwrap(),
+        )
+        .unwrap();
+        let kept = state["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|agent| agent["agent"] == "claude" && agent["name"] != AGENT)
+            .expect("successful turn must leave its Claude pane open");
+        fixture.pane = kept["pane_id"].as_str().unwrap().to_owned();
+        let calls: Vec<Vec<String>> = fs::read_to_string(calls_path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        fixture.assert_no_close(&calls);
+        assert_eq!(fixture.read_screen().as_deref(), Some(running));
+        if council {
+            // Council leaves outcome recording to reconciliation. Recording
+            // the successful answer must also preserve the running footer.
+            let (output, calls) = fixture.run(&["tasks", "sandbox", "--reconcile"], "turn-record");
+            assert_code(&output, 0);
+            fixture.assert_no_close(&calls);
+            fixture.assert_last_read(&calls, false);
+        }
+        let tasks = mv_state::tasks::sweep_tasks(&fixture.sandbox.project);
+        let task = tasks
+            .iter()
+            .find(|task| task.pane.as_deref() == Some(fixture.pane.as_str()))
+            .unwrap();
+        assert!(task.recorded, "successful turn still records its outcome");
+        assert_eq!(task.file_status, Some(mv_state::tasks::TaskStatus::Done));
+        fixture.screen_with_status(&running.replace(" · 1 shell", ""), "idle");
+        let (output, calls) = fixture.run(&reclaim_args(), "turn-reclaim");
+        assert_code(&output, 0);
+        assert_eq!(fixture.read_screen(), None);
+        fixture.assert_last_read(&calls, true);
     }
 }

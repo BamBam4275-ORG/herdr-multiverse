@@ -168,6 +168,7 @@ test && unix	crates/mv-state/src/tasks.rs	tests::sweep_lock_path_occupied_by_a_d
 test && unix	crates/mv-state/src/tasks.rs	tests::sweep_lock_refuses_a_symlinked_lock_path_and_leaves_its_target_untouched
 test && unix	crates/mv-state/src/worktrees.rs	tests::utf8_path_refuses_a_non_utf8_lane_path
 unix	crates/mv-cli/tests/cli_workflows.rs	doctor_reports_plugin_config_dir_failure_separately_from_version
+unix	crates/mv-cli/tests/finished_pane_drafts.rs	successful_wait_and_council_turns_keep_background_work_for_a_later_reclaim
 unix	crates/mv-cli/tests/new_path_spelling.rs	new_symlink_to_registered_project_takes_already_registered_path
 unix && test	crates/mv-core/src/atomic/unix.rs	tests::create_owner_read_write_only_refuses_an_existing_path
 unix && test	crates/mv-core/src/atomic/unix.rs	tests::creates_the_file_with_the_given_contents

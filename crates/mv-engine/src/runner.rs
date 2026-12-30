@@ -2544,16 +2544,25 @@ fn equalize_widths(
 /// `--pane`, and there is no `--tab`), so this equalizes from the
 /// orchestrator's own long-lived pane instead — the same anchor
 /// `_where_to_split` already trusts for the same reason.
-/// A fresh input-line read keeps the pane when a person is typing there.
-/// The ordinary failed-start rule also applies here: an unknown input box
-/// or failed read permits closing; the run's own brief is not a draft.
+/// One fresh styled read checks both background work and the input line.
+/// Keeping a pane does not change the successful result or its exit code.
 pub fn teardown(herdr: &mut impl Herdr, dispatched: &Dispatched, anchor: &str) {
     let pane = &dispatched.pane;
-    if holds_typed_text(herdr, &dispatched.launch, pane, COMMAND_TIMEOUT) {
+    let styled = checked(herdr, argv::pane_read_styled(pane), COMMAND_TIMEOUT)
+        .ok()
+        .map(|read| read.stdout);
+    let brief = dispatch_brief_prompt(&task_dir(&dispatched.launch).join("brief.md"));
+    let check = input_line::finished_pane_check(
+        styled.as_deref(),
+        &dispatched.launch.kind,
+        &[brief],
+        false,
+        true,
+    );
+    if let Some(reason) = check.kept_because() {
         eprintln!(
-            "  kept {} (pane={pane}): {}",
-            dispatched.launch.task_id,
-            input_line::LEFT_FOR_TYPING
+            "  kept {} (pane={pane}): {reason}",
+            dispatched.launch.task_id
         );
         return;
     }
@@ -18116,7 +18125,7 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
         fs::create_dir_all(&store.launch.cwd).unwrap();
         let (_, own_dir) = write_brief(&store.launch).unwrap();
         let brief = dispatch_brief_prompt(&task_dir(&store.launch).join("brief.md"));
-        let dispatched = Dispatched {
+        let mut dispatched = Dispatched {
             launch: store.launch,
             pane: "w1:p1".into(),
             baseline_seq: 0,
@@ -18160,6 +18169,50 @@ esc to cancel                                  auto · Gemini 4 Neon · high · 
                 "empty, vendor-only, own-brief and failed-read cases must close"
             );
             assert_eq!(pane.calls, ["read", "close"]);
+        }
+        // Both dispatch --wait and council route successful turns through
+        // teardown. Dropping its combined check closes running work; retaining
+        // a keep verdict after the footer clears leaks the finished pane.
+        let claude =
+            include_str!("../../../tests/fixtures/stall-cause/claude-shell-still-running-idle.txt");
+        for (kind, running, clear) in [
+            ("claude", claude, claude.replace(" · 1 shell", "")),
+            (
+                "antigravity",
+                include_str!("../../../tests/fixtures/stall-cause/agy-background-task-running.txt"),
+                include_str!("../../../tests/fixtures/stall-cause/agy-idle-done-no-task.txt")
+                    .to_owned(),
+            ),
+        ] {
+            dispatched.launch.kind = kind.to_owned();
+            for shown in [Some(running.to_owned()), None, Some(String::new())] {
+                let mut pane = Pane {
+                    screen: shown.clone(),
+                    calls: Vec::new(),
+                };
+                teardown(&mut pane, &dispatched, "");
+                assert_eq!(
+                    pane.screen, shown,
+                    "{kind}: running or unreadable must stay"
+                );
+                assert_eq!(
+                    pane.calls,
+                    ["read"],
+                    "{kind}: no close or equalize for kept pane"
+                );
+                pane.screen = Some(clear.clone());
+                pane.calls.clear();
+                teardown(&mut pane, &dispatched, "");
+                assert_eq!(
+                    pane.screen, None,
+                    "{kind}: clearing the footer releases the pane"
+                );
+                assert_eq!(
+                    pane.calls,
+                    ["read", "close"],
+                    "{kind}: one read for both questions"
+                );
+            }
         }
     }
 
