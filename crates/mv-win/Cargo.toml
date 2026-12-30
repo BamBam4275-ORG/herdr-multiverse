@@ -1,0 +1,32 @@
+[package]
+name = "mv-win"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Safe wrappers for the few Windows calls Multiverse needs; empty on every other system."
+publish = false
+
+# The one crate that may contain `unsafe`. The workspace forbids it, and
+# `forbid` cannot be overridden inside a crate, so this table replaces
+# `workspace = true`. Keep every other workspace lint here;
+# scripts/ci/test_platform_gated_tests.py compares the two tables.
+[lints.rust]
+unsafe_code = "allow"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    # Only for the FILE_PERSISTENT_ACLS and IO_REPARSE_TAG_* constants.
+    "Win32_System_SystemServices",
+] }
+
+[target.'cfg(windows)'.dev-dependencies]
+tempfile = { workspace = true }

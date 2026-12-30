@@ -8,6 +8,7 @@ members = [
     "crates/mv-engine",
     "crates/mv-board",
     "crates/mv-cli",
+    "crates/mv-win",
 ]
 
 [workspace.package]
