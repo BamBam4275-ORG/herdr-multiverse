@@ -571,7 +571,7 @@ sys.exit(reply.returncode)
             .find(|task| task.pane.as_deref() == Some(fixture.pane.as_str()))
             .unwrap();
         assert!(task.recorded, "successful turn still records its outcome");
-        assert_eq!(task.file_status, Some(mv_state::tasks::TaskStatus::Done));
+        assert_eq!(task.status, Some(mv_state::tasks::TaskStatus::Done));
         fixture.screen_with_status(&running.replace(" · 1 shell", ""), "idle");
         let (output, calls) = fixture.run(&reclaim_args(), "turn-reclaim");
         assert_code(&output, 0);
