@@ -93,6 +93,9 @@ A queued alert that is more than 24 hours old never reaches the phone. The
 next flush takes all such alerts out of the queue together, adds a line with
 `"status": "expired"` for each to `notify-sent.jsonl`, and sends the hub one
 mail with their number, the oldest and newest time and the sending projects.
+A fleet without a topic sends nothing, but its `sweep --tick` lets old alerts
+expire in the same way. The queue holds 200 alerts; one that is dropped to make
+room gets a line with `"status": "dropped"` in `notify-sent.jsonl`.
 See [the queue](architecture.md#damaged-state-reader-policy) for the details.
 
 Each project's own task history — briefs, results, status files, the
@@ -739,8 +742,10 @@ nothing was sent`. The tick prints it as `skipped (…)`, sweep as `not nudged:
 as not reached. A held prompt is not counted as sent and uses up no once-only
 nudge and no grant notice attempt. The next sweep or tick tries again. Commands
 that run once (`activity nudge`, `grant --notify`, `start --reseed`, `down`,
-`upgrade-prep`) must be run again. A dispatch whose first brief is held ends as
-a failed start and [leaves the pane open](#held-first-brief).
+`upgrade-prep`) must be run again; for `start --reseed`, `check` names the
+project until [its re-point lands](#owed-re-points). A dispatch whose first
+brief is held ends as a failed start and [leaves the pane
+open](#held-first-brief).
 
 A draft left in the box therefore holds back every prompt for that agent until
 someone submits or clears it. If a Nexus shows one of these reasons on tick after
@@ -954,7 +959,7 @@ moves its repository directory while keeping history and open cards intact:
 | `<state_dir>/notify-state.json` | `projects.<old>` rate-limit key | **Rewrite** key `<old>` -> `<new>` |
 | `<state_dir>/notify-outbox.jsonl` | `project`, `subject`, `episode_key`, `episode_state` | **Rewrite** matching project name / moved path |
 | `<state_dir>/notify-digested.jsonl` | Append-only log of expired alerts in full | **Leave** untouched |
-| `<state_dir>/notify-sent.jsonl` | Bounded log of accepted sends and expired alerts | **Leave** untouched |
+| `<state_dir>/notify-sent.jsonl` | Bounded log of accepted sends and of expired and dropped alerts | **Leave** untouched |
 | `<hub>/.multiverse/notify-state.json` | `picker_blocked\|<old>\|*` episode keys | **Rewrite** prefix to `picker_blocked\|<new>\|*` |
 | `<state_dir>/breaker-state.json` | `evidence_path`, `trial_project_root`, `trial_artifact_root` | **Rewrite** prefix only when `--path` moves the repo |
 | `<state_dir>/lifecycle/upgrade-resume.json` | `projects[].{name,path,previous_names}`, `pending_asks[].holder`, `heavy_slot_queue`, `dispatch_queue` | **Rewrite** matching project name / moved path; append `<old>` to the snapshot's `previous_names` so upgrade recovery reads pre-rename mail and asks. `pending_asks[].asker` stays the raw log value |
@@ -963,7 +968,7 @@ moves its repository directory while keeping history and open cards intact:
 | `<state_dir>/dispatch-queue/telemetry.jsonl` | Append-only enqueue/skip/start/cancel/drop history | **Leave** untouched (readers see pre-rename names, matching `routing.log`) |
 | `<state_dir>/{gauge,seat}-state.json`, `halt`, `pane-watch.json`, `heavy/`, `status/status.json` | Keyed by pool/seat/pane or ephemeral snapshot | **Leave** untouched |
 | `<project>/.multiverse/routing.log` (+ `.index.fp`, and `.index` from earlier versions) | Append-only CRC32 log (`from`/`to`, backlog cards, task rows) | **Leave** untouched; readers resolve `<old>` via `[projects.<new>].previous_names` |
-| `<project>/.multiverse/activity.{cursor,lastseen,lastack}`, `tasks/`, `evidence/`, `roster.toml`, nudge/hostsleep markers, `nexus.md` | Per-project state inside repo dir | **Leave** untouched (moves with repo on `--path`; `nexus.md` refreshes on next `start`) |
+| `<project>/.multiverse/activity.{cursor,lastseen,lastack}`, `tasks/`, `evidence/`, `roster.toml`, nudge/hostsleep markers, `nexus.md`, `nexus.md.repoint` | Per-project state inside repo dir | **Leave** untouched (moves with repo on `--path`; `nexus.md` refreshes on next `start`) |
 | `<project>/.multiverse/worktrees/*` & `.git/worktrees/*` | Absolute worktree `gitdir` pointers | **Move + repair** on `--path` via `fs::rename` then `git -C <new-dir> worktree repair` |
 | Herdr workspace label | Workspace `label` | **Rename** via `herdr workspace rename` if open (warn-only on failure) |
 | Herdr agent names | Live Nexus and lane `name`s minted from `<old>` | **Rename** via `herdr agent rename <pane> <new>` using the start/dispatch naming helper (warn-only on failure; agents whose names do not match the old slug are left untouched) |
@@ -1161,6 +1166,38 @@ upgrade wrap prompts, `activity nudge`, grant notices, `sweep --tick`,
 never resumes on a `quota_backup_accounts` seat: it resumes on its own seat
 once that seat's reset has passed, and its seat needs no `nexus_slots` for
 its own Nexus.
+
+### Owed re-points
+
+Before `start` writes a seed for a Nexus, it creates
+`<project>/.multiverse/nexus.md.repoint` (mode `0600`; the hub's is in its own
+home directory). The file means that the Nexus was not yet told to read
+`nexus.md`. It is removed when the prompt of `start --reseed` lands or a
+fresh start hands a new Nexus its seed. A refusal, a failed send, a fresh
+Nexus that comes up unseeded and a crash all leave it.
+
+While it exists, `start --reseed` prompts the Nexus even when `nexus.md` is
+current, after the same checks as for a stale one, and does not write the
+seed again. `check` names the project. Without it, a current seed is reported
+as `already current — not re-pointed` and nothing is sent. Only its presence
+counts. Deleting it by hand drops the reminder and changes nothing else.
+
+With `--reseed` the closing line counts what happened, for example
+`reloaded 1 of 3; 1 already current, 1 refused, 0 failed, 0 not open`:
+
+| Count | Meaning |
+|---|---|
+| `reloaded` | The prompt landed |
+| `already current` | The file is current and no re-point is owed; nothing was sent |
+| `refused` | Nothing was typed: the pane is blocked, unreadable, on a dialog or menu, or its input line holds text or could not be read |
+| `failed` | There was no pane to send to, the send did not land, or the project reported `FAILED` |
+| `not open` | No open workspace, so nothing to reseed |
+
+A refused or failed re-point does not change the exit code; a project that
+reports `FAILED` exits 1 as before. Without `--reseed` the line stays
+`opened X of Y`. (`launch_project` and `closing_line` in
+`crates/mv-cli/src/commands/start.rs`; `owe_repoint`, `repoint_is_owed` and
+`clear_repoint` in `crates/mv-engine/src/nexus_seed.rs`.)
 
 ### Current Nexus session
 
@@ -1884,7 +1921,7 @@ default_wait = "30m"            # queue wait when --wait is not given
 | `remote_slots` | `0`..=`8` | `1` | Capacity of the `remote` pool, which exists only when `build_host` is set. `0` refuses remote runs (exit 3). A queued remote run or registered suite re-reads it on each admission poll, so a raised value applies to jobs already waiting. |
 | `per_project_held` | `0`..=`8` | `1` | Maximum held slots per configured project in each pool, plus any active grant. `0` prevents admission without a grant. |
 | `per_project_waiting` | `0`..=`8` | `1` | Waiting threshold per configured project in each pool, plus any active grant; a new request is refused once both the held and waiting thresholds are reached. |
-| `lane_remote` | `"allow"` or `"refuse"` | `"allow"` | Accident guard for dispatched lanes using remote `heavy run`. `allow` prints one stderr warning naming the task, once the config, argument and reachability checks have passed, and preserves stdout and exit status. `refuse` exits 1 before queueing, taking a ticket, probing, or starting SSH; config and argument errors keep their own exit codes. `[projects.<name>] lane_remote` overrides this default for that project's lanes, wherever their cwd is. Local runs and `heavy suite` are unchanged. |
+| `lane_remote` | `"allow"` or `"refuse"` | `"allow"` | Accident guard for dispatched lanes using remote `heavy run`. `allow` prints one stderr warning naming the task, once the config, argument and reachability checks have passed, and preserves stdout and exit status. `refuse` exits 1 before queueing, taking a ticket, probing, or starting SSH; config and argument errors keep their own exit codes. `[projects.<name>] lane_remote` overrides this default for that project's lanes, wherever their cwd is. Local runs and `heavy suite` are unchanged. It also decides what a lane's own `ssh`, `scp`, `sftp` and `rsync` to `build_host` do; see [Lane build host guard](#lane-build-host-guard). |
 | `build_host` | SSH alias: letters, digits, `.`, `_`, `-`; not starting with `-` | unset | Enables the `remote` pool. A `user@host` or `host:port` form is a config error. |
 | `suite_state_dir` | absolute path without `..` | unset | Fixed fleet state directory required by `heavy suite`; must match ordinary fleet state when installing its rule. |
 | `host_lock` | absolute path | unset (off) | An extra lock file the `local` pool must also hold, so heavy runs from fleets with different state directories on the same host still take turns. |
@@ -1953,9 +1990,10 @@ paths in result.md for the Nexus to remove. Cleanup inside the local lane
 still applies. Authorized container commands use `--user` and a
 container-local `target/`, without a bind-mounted host `target/`.
 
-These prompt rules and the `heavy run` policy are an accident guard, not a
+These prompt rules, the `heavy run` policy and the
+[`ssh` wrapper](#lane-build-host-guard) are an accident guard, not a
 security boundary. A lane running as the operator can bypass its own lane
-identity or invoke SSH directly. Host permissions and account isolation
+identity or start the real SSH program directly. Host permissions and account isolation
 remain necessary for a security boundary.
 
 **Local free space.** When `local_min_free` is set, admission measures
@@ -2590,7 +2628,7 @@ which accounts a role's chain draws from, per project.
 | `MULTIVERSE_TEMPLATES_DIR` | Override embedded `templates/` | `mv-engine::prompts` |
 | `MULTIVERSE_DIRECTIVES` | Override the fleet directives directory | `mv-engine::directives` |
 | `MULTIVERSE_TASK_ID` | Full task id of a dispatched lane. `dispatch` and `council` set it on every worker or council pane, for every vendor: a first round, `--into`, `--from-revise`, a drained queue ticket, and the fresh pane after an agent that never started. It is that round's own id and replaces an inherited value, so a lane never has to export it. A `scratch open` pane and a Nexus pane do not get it, and the `dispatch --dry-run` preview does not list it. `activity inbox` does not advance the cursor when it is set, `backlog add` uses it as the card's source when `--source` is missing, `heavy` treats its holder as a lane, and `web` only shows the cards when it is set; `scratch` ignores it | set by `mv-engine::runner` (`prepare_lane`, passed to Herdr by `create_pane`); `activity inbox`; `backlog add`; `heavy`; `web`; the docker skill |
-| `MULTIVERSE_PROJECT` | Configured project name of a dispatched lane, exported beside `MULTIVERSE_TASK_ID` | set by `mv-engine::runner`; `heavy run` reads it to apply that project's `lane_remote` |
+| `MULTIVERSE_PROJECT` | Configured project name of a dispatched lane, exported beside `MULTIVERSE_TASK_ID` | set by `mv-engine::runner`; `heavy run` reads it to apply that project's `lane_remote`. The lane's `ssh` wrapper does not: dispatch writes the setting into it |
 | `HERDR_BIN_PATH` | Override the `herdr` binary Multiverse shells out to | `mv-herdr`; tests and conformance against `fake-herdr` |
 | `MULTIVERSE_ANTIGRAVITY_USAGE` | Absolute path to Home's Antigravity usage file. Unset or empty keeps `<fleet state dir>/home/.multiverse/seat-usage/antigravity.json` | `mv-engine::usage::antigravity_usage_path`; `accounts usage` / board / dispatch selector |
 | `MULTIVERSE_GROK_USAGE` | Absolute path to Home's Grok usage file when the account does not set `usage_file`. Unset or empty keeps `<fleet state dir>/home/.multiverse/seat-usage/grok.json` | `mv-engine::usage::grok_usage_path`; `accounts` / `accounts usage` / board / `sweep` |
@@ -2843,6 +2881,65 @@ Worktree cleanup removes the proxy with the other guard files. As with the
 service-manager guards below, an unsandboxed process running as the same OS
 user can deliberately change permissions or replace files. Tests must create
 their own fake executable inside the worktree and point `HERDR_BIN_PATH` at it.
+
+## Lane build host guard
+
+With `[heavy] build_host` set, dispatch writes three more POSIX `sh` wrappers
+into the lane's guard directory: `ssh`, `scp` and `sftp`, mode `0555`, through
+the same no-follow writer. They apply the `lane_remote` setting of the lane's
+own project, from the same lookup as `heavy run`. **They stop accidents. They
+are not a security boundary.** Without a `build_host` none is written.
+
+| `lane_remote` | A connection to the build host |
+|---|---|
+| `allow` (default) | goes through, after one warning on stderr naming the task |
+| `refuse` | is refused before anything is sent: exit 2 and one message that names the setting and says to list the check as owed in result.md |
+
+- **What counts as the build host.** Dispatch runs one local `ssh -G
+  <build_host>` when it starts the lane and records the host name and port.
+  The wrapper runs `ssh -G` with the caller's own arguments and compares both,
+  so another alias, `user@`, `-l`, `-p`, `-o HostName=`, `ssh://` and `-J` are
+  covered. The user is never compared, because `build_host` cannot name one.
+  Another port on the same machine is another host. A jump (`-J`,
+  `ProxyJump`) through the build host counts too, when it is written as
+  `build_host` or as the recorded host name.
+- **Everything else is untouched**: arguments, input, output, exit code and
+  signals. The cost is one local `ssh -G` per call. `ssh -G`, `-V` and `-Q`
+  pass, and so does a call whose `ssh -G` fails.
+- **`scp` and `sftp`** have `/usr/bin/ssh` built in, so their wrappers add
+  `-S <guard>/ssh`. A caller's own `-S` still wins. `rsync` and `git` find the
+  `ssh` wrapper through `PATH`. After a refusal these tools print a line of
+  their own and exit with their own code: `scp` and `sftp` with 255.
+- **Real programs.** Each wrapper holds the absolute path that dispatch found
+  on its own `PATH` outside every guard directory, or `/usr/bin/<name>`. It
+  never searches `PATH`. If the file is missing, it says so and exits 127.
+- **`heavy run`** decides for itself. What an allowed remote run starts carries
+  `MULTIVERSE_HEAVY_HOST`, and the wrapper then passes without a second
+  warning. A local run removes that variable, so its `ssh` calls are checked.
+- **Deny rules.** Only with `refuse`, Claude and Grok lanes also get
+  `Bash(<path>)` and `Bash(<path> *)` denies for `/usr/bin/ssh`,
+  `/usr/bin/scp` and `/usr/bin/sftp`. A rule cannot see the destination, so
+  these paths are denied for every host. Use the programs by name.
+- The setting is fixed when a lane starts. After a change, running lanes keep
+  the old wrapper, while `heavy run` reads the new value at once.
+- The Nexus's own shell, the timer and the hub never get the wrappers.
+
+What gets round it:
+
+- a direct `/usr/bin/ssh`, `/usr/bin/scp` or `/usr/bin/sftp`, except where a
+  deny rule applies; Codex and Antigravity lanes have none
+- `rsync -e /usr/bin/ssh`, `RSYNC_RSH`, `GIT_SSH`, `GIT_SSH_COMMAND` or the
+  caller's own `-S` naming another program, and an `rsync://` address
+- a shell that loses the guard's place on `PATH`, as described under
+  [Lane service-manager guard](#lane-service-manager-guard)
+- an address that `ssh -G` prints differently from the recorded one, such as
+  the IP address of a host that `HostName` gives by name; the wrapper does not
+  ask DNS
+- a jump through the build host under another alias
+- setting `MULTIVERSE_HEAVY_HOST` by hand
+- another SSH client or library, and anything that connects from outside the
+  lane, such as a daemon
+- editing the wrapper, which a process of the same user can do
 
 ## Lane service-manager guard
 
@@ -3275,7 +3372,8 @@ its pane. It records the lane `failed-to-start` with
 that same signal. A running `lane_setup` is ended first, with 2 s to clean
 up. The lane's worktree is kept, as for any failed start. If the brief had
 already been held back for text in the pane's input line, the pane stays open
-and the reason is the one for [a held first brief](#held-first-brief).
+and the reason is the one for [a held first brief](#held-first-brief). It also
+stays open, under `reason=dispatch interrupted`, if someone is typing in it.
 
 - Once `event=started` is recorded, a signal ends only the `multiverse`
   process. The lane and its pane are left alone.
@@ -3285,7 +3383,8 @@ and the reason is the one for [a held first brief](#held-first-brief).
   `council` closes the panes of the seats it has not prompted yet.
 - A signal that was already ignored when `multiverse` started stays
   ignored, so `nohup multiverse dispatch ...` survives a closed terminal.
-- Cleanup needs one Herdr call, at most 30 s. A pane that is being opened
+- Cleanup needs two Herdr calls: a look at the pane's input line, at most 2 s,
+  and the close, at most 30 s. A pane that is being opened
   when the signal arrives is waited for first, for up to 30 s more, so that
   it can be closed. SIGKILL cannot be caught: give the caller's time limit
   a grace period between its TERM and its KILL, or the pane stays open.
@@ -3315,6 +3414,14 @@ The pane is left open, with a warning that says why, when:
   in the task directory that carries this run's launch id
 - another agent is in the pane, or the pane's label does not name the task
 - its brief was held back for text in its input line (see below)
+- someone's unsent text is in its input line, reported as `someone is typing in
+  the pane; submit or clear the text there, then dispatch again`. The input line
+  is read right before every automatic close: here, on a breaker trip, with
+  `keep_pane_on_failure = false`, and on an interrupt (`holds_typed_text` in
+  `crates/mv-engine/src/runner.rs`). Only text that is really there keeps the
+  pane. An input line that is not recognised or cannot be read does not, or
+  every launch that died would leave its pane behind. Nor does the brief itself,
+  when it sits there unsubmitted with nothing else in the line
 - no screen could be saved, the outcome could not be recorded, or Herdr could
   not list its panes or agents, or read the pane
 
@@ -3322,6 +3429,12 @@ A pane on a dialog is still recorded `failed-to-start`, except one still on a
 trust dialog, which is not recorded. A failed `lane_setup` is recorded
 `lane-setup-failed`. Both of those panes stay open too. A plain limit banner
 that asks nothing is not a dialog: its pane is closed when the breaker trips.
+
+The clean-ups that later close a failed start's pane look for such text in the
+same way: `sweep`, the reclaim pass before a dispatch, `tasks --reclaimable
+--yes`, `--into` and a `-N` retry (`holds_unsent_text` in
+`crates/mv-cli/src/commands/dispatch.rs`). `stop` does not: it closes what you
+tell it to.
 
 <a id="held-first-brief"></a>
 **A held first brief.** If someone is typing in the new pane when the first
@@ -3432,8 +3545,9 @@ suffix.
    These checks run under the fleet lock, so each `git` call that reads a
    lane's files gets 30 seconds. One that runs out also refuses the retry,
    with `a git check timed out` and the lane's name, and closes nothing.
-   A pane whose brief was [held back](#held-first-brief) is left open beside
-   the retry while its input line holds text or its agent is busy.
+   A failed start's pane is left open beside the retry while its input line
+   holds someone's text. One whose brief was [held back](#held-first-brief) is
+   also left open while its agent is busy.
 3. **The reason is recorded and printed.** The retry's `event=dispatch` line
    ends with `retry_of=<task>` and `retry_reason="..."`, and dispatch prints
    `dispatch: <task>-2 is a retry of <task>: <reason>` on stderr. For

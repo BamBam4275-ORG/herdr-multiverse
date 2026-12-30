@@ -1,11 +1,15 @@
 [graph]
 all-features = true
-# Match the shipped platforms in herdr-plugin.toml and the release matrix.
+# The shipped platforms in herdr-plugin.toml and the release matrix, plus the
+# two Windows targets CI builds. Dependencies of an unlisted target are
+# ignored without a word, so list a target before depending on anything there.
 targets = [
     "aarch64-apple-darwin",
     "x86_64-apple-darwin",
     "x86_64-unknown-linux-gnu",
     "aarch64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "x86_64-pc-windows-gnu",
 ]
 
 [advisories]

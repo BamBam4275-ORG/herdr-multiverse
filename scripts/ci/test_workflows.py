@@ -49,7 +49,7 @@ REPO_GUARD = "github.repository == 'BamBam4275-ORG/herdr-multiverse'"
 # Standard free GitHub-hosted labels. ubuntu-latest / macos-latest, plus
 # explicit versioned images such as ubuntu-24.04 and macos-14. Suffixes
 # (-large, -xlarge, -intel, -arm) are outside this set. windows-2025
-# is the explicit standard Windows image used by the mv-core refusal job.
+# is the explicit standard Windows image used by the mv-core and mv-win job.
 STANDARD_LABEL_RE = re.compile(
     r"^(ubuntu-latest|macos-latest|ubuntu-\d+(?:\.\d+)?|macos-\d+|windows-2025)$",
     re.I,

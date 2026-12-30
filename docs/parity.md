@@ -870,7 +870,7 @@ Rust about: Queue, flush or check operator notifications
 | `--check` | — | flag | Rust-only and read-only: lists the messages ntfy holds for the topic (time, priority, title) and the number left today. Conflicts with `--flush` and with `--project`, `--title`, `--message`, `--tag` and the episode flags. |
 | `--episode-key` | KEY | KEY |  |
 | `--episode-state` | PATH | PATH | JSON episode file; only used together with `--episode-key`. |
-| `--flush` | flag | flag | Rust-only bounds: records over 24 hours old are not sent but logged as expired in `notify-sent.jsonl`, kept in full in `notify-digested.jsonl` and mailed to the hub once, and replays count against the fleet hourly cap. It stops at the first 429, refusal, server error, timeout or network failure. `sweep --tick` runs it too, at most five pushes per tick. |
+| `--flush` | flag | flag | Rust-only bounds: records over 24 hours old are not sent but logged as expired in `notify-sent.jsonl`, kept in full in `notify-digested.jsonl` and mailed to the hub once, and replays count against the fleet hourly cap. It stops at the first 429, refusal, server error, timeout or network failure. `sweep --tick` runs it too, at most five pushes per tick, and without a topic only to let old records expire. |
 | `--message` | MESSAGE | TEXT |  |
 | `--priority` | VAL {default, high, low, urgent} | PRIORITY |  |
 | `--project` | NAME | PROJECT |  |
@@ -882,6 +882,9 @@ status; a 2xx without a readable id prints `accepted, no id` and is not queued;
 stderr names why a failed push was queued. With no topic configured both sides
 still print `ntfy unreachable, queued to outbox`; Rust adds a line naming the
 topic file when that file is empty or unreadable, or when no config was named.
+Both sides keep 200 queued records and drop the oldest; Rust also writes a line
+with `"status": "dropped"` for each to `notify-sent.jsonl`, and drops none while
+that file cannot be written.
 
 ### `onboard`
 
@@ -1051,7 +1054,7 @@ keeps the configured-projects listing and adds a one-line hint.
 |---|---|---|---|
 | `--all` | flag | flag |  |
 | `--dashboard` | flag | flag |  |
-| `--reseed` | flag | flag |  |
+| `--reseed` | flag | flag | Rust also re-points a Nexus on a current seed when an earlier prompt never landed, and closes with `reloaded X of Y; ...` instead of `opened X of Y` ([Owed re-points](configuration.md#owed-re-points)) |
 
 ### `status`
 
@@ -1111,7 +1114,7 @@ Rust about: Inspect or update project tasks
 | `--no-reconcile` | flag | flag |  |
 | `--read-only` | flag | flag |  |
 | `--reason` | TEXT | TEXT |  |
-| `--reclaimable` | flag | flag | Rust adds one skip (card `20261122-b-4ad223`): a recorded Claude lane whose pane footer still shows a running shell, or whose pane text cannot be read, prints `kept … waiting-on-shell` (or the unreadable reason) and is never closed. The pre-dispatch reclaim applies the same skip. Rust also lists every failed-to-start lane whose pane is still open, with or without an agent in it (task `20261225-builder-d41830`), and keeps one that shows a vendor dialog as `needs a human: <dialog>` (task `20261225-builder-f9a816`). A lane whose first brief was held back for text in its input line is kept until that line is empty, here and in the pre-dispatch reclaim (card `20261230-b-e5d490`). |
+| `--reclaimable` | flag | flag | Rust adds one skip (card `20261122-b-4ad223`): a recorded Claude lane whose pane footer still shows a running shell, or whose pane text cannot be read, prints `kept … waiting-on-shell` (or the unreadable reason) and is never closed. The pre-dispatch reclaim applies the same skip. Rust also lists every failed-to-start lane whose pane is still open, with or without an agent in it (task `20261225-builder-d41830`), and keeps one that shows a vendor dialog as `needs a human: <dialog>` (task `20261225-builder-f9a816`). A lane whose first brief was held back for text in its input line is kept until that line is empty, here and in the pre-dispatch reclaim (card `20261230-b-e5d490`). Any other failed-to-start lane is kept there while someone's unsent text is in its input line (card `20261230-b-bfa520`). |
 | `--reconcile` | flag | flag |  |
 | `--revisions` | VAL | N |  |
 | `--state` | STATE | STATE |  |
@@ -1120,6 +1123,11 @@ Rust about: Inspect or update project tasks
 | `--supersedes` | ORDINAL | ORDINAL |  |
 | `--task` | TASK | TASK_ID |  |
 | `--yes` | flag | flag |  |
+
+Python matches a task to a live agent by pane id alone. Rust also needs the
+agent's name to fit and no later task started in that pane, here and on the
+board, in `status --json` and in `sweep` (card `20261230-b-f84818`). A history
+line without `agent=` is still matched by the pane.
 
 ### `timer`
 

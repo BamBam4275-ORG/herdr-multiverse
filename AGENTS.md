@@ -7,9 +7,12 @@ worktree, keep unrelated changes out, and report required changes outside
 your scope to the owning lane. Do not read or modify the frozen Python
 reference unless your task explicitly permits it.
 
-The workspace has seven crates with one-way dependencies: `mv-core` at the
-base; `mv-config` and `mv-herdr` above it; `mv-state`, then `mv-engine`;
-`mv-board` and `mv-cli` at the edge. Keep business rules out of the clap CLI
+The workspace has eight crates with one-way dependencies: `mv-win` at the
+bottom, empty except on Windows; `mv-core` above it, the base on every other
+system; `mv-config` and `mv-herdr` above that; `mv-state`, then `mv-engine`;
+`mv-board` and `mv-cli` at the edge. Only `mv-win` may contain `unsafe`: every
+public function there is safe, and every `unsafe` block has a `SAFETY` comment
+naming what guarantees it. Keep business rules out of the clap CLI
 and writes out of board rendering. Use synchronous subprocesses, not a new
 async runtime. Crate module lists were established in Wave 0: never edit
 another lane's `lib.rs` or expand its module list without assigned ownership.

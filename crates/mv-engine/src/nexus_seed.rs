@@ -1085,6 +1085,89 @@ fn refuse_seed_symlink(path: &Path) -> io::Result<()> {
     }
 }
 
+/// `<seed>.repoint`: while this file exists, a live Nexus is still owed the
+/// prompt that points it at the seed. A file of its own, so the seed's bytes
+/// and digest never change with it, and an older version that does not know it
+/// just leaves it alone.
+fn repoint_mark_path(seed: &Path) -> PathBuf {
+    let mut mark = seed.as_os_str().to_os_string();
+    mark.push(".repoint");
+    PathBuf::from(mark)
+}
+
+/// Record that the Nexus reading `seed` is owed a re-point. Called before the
+/// seed is written, so a crash between that write and the prompt still leaves
+/// the mark; only [`clear_repoint`] removes it. Private and durable like the
+/// seed itself.
+pub fn owe_repoint(seed: &Path) -> io::Result<()> {
+    let mark = repoint_mark_path(seed);
+    let write = || {
+        create_seed_dir(seed)?;
+        refuse_seed_symlink(&mark)?;
+        mv_core::atomic::write_atomic(
+            &mark,
+            b"The Nexus was not yet pointed at this seed. `multiverse start --reseed` clears this.\n",
+        )
+    };
+    write().map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "cannot record the owed re-point at {}: {error}",
+                mark.display()
+            ),
+        )
+    })
+}
+
+/// Whether [`owe_repoint`]'s mark is still there. Reads only. Its content is
+/// not judged: any entry at that path counts as owed.
+pub fn repoint_is_owed(seed: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(repoint_mark_path(seed)) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Remove the mark: a prompt landed, or a fresh Nexus was handed the seed.
+/// No mark is not an error.
+pub fn clear_repoint(seed: &Path) -> io::Result<()> {
+    let mark = repoint_mark_path(seed);
+    let remove = || {
+        match fs::remove_file(&mark) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        }
+        match mark.parent() {
+            Some(parent) => mv_core::atomic::fsync_dir(parent),
+            None => Ok(()),
+        }
+    };
+    remove().map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("cannot remove {}: {error}", mark.display()),
+        )
+    })
+}
+
+/// Create the folder that holds `target` at 0700, refusing a symlink.
+fn create_seed_dir(target: &Path) -> io::Result<()> {
+    if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+        refuse_seed_symlink(parent)?;
+        fs::create_dir_all(parent)?;
+        refuse_seed_symlink(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
+}
+
 /// Shared by every seed writer: under the seed's advisory lock, back up a
 /// hand-edited file, create the parent dir at 0700, atomically replace the
 /// rendered text at 0600 via [`mv_core::atomic::write_atomic`], and migrate
@@ -1099,16 +1182,7 @@ fn write_rendered_seed(path: &Path, rendered: &str) -> io::Result<Option<PathBuf
     } else {
         path.to_path_buf()
     };
-    if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
-        refuse_seed_symlink(parent)?;
-        fs::create_dir_all(parent)?;
-        refuse_seed_symlink(parent)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
-        }
-    }
+    create_seed_dir(&target)?;
     refuse_seed_symlink(&target)?;
     let lock_path = seed_lock_path(&target);
     refuse_seed_symlink(&lock_path)?;
@@ -1746,6 +1820,43 @@ mod tests {
         fs::write(&path, "legacy seed without a marker").unwrap();
         assert_eq!(seed_is_stale(&path, &context).unwrap(), Some(true));
         assert!(backup_if_edited(&path).unwrap().is_some());
+    }
+
+    /// Fails when the mark is kept inside the seed (its bytes or digest move),
+    /// when `owe_repoint` does not write a private file, or when
+    /// `clear_repoint` does not remove it.
+    #[test]
+    fn an_owed_repoint_is_a_private_file_that_leaves_the_seed_alone() {
+        let dir = TempDir::new();
+        let context = context(&dir.0);
+        let path = seed_path(&dir.0);
+        assert!(!repoint_is_owed(&path).unwrap());
+        assert!(
+            !path.parent().unwrap().exists(),
+            "asking must create nothing"
+        );
+        clear_repoint(&path).unwrap();
+
+        // Owed first, before there is a seed or even its folder.
+        owe_repoint(&path).unwrap();
+        assert!(repoint_is_owed(&path).unwrap());
+        assert!(write_seed(&path, &context).unwrap().is_none());
+        assert!(repoint_is_owed(&path).unwrap(), "a write must not clear it");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&repoint_mark_path(&path)), 0o600);
+            assert_eq!(mode(path.parent().unwrap()), 0o700);
+        }
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), render_seed(&context));
+        assert_eq!(seed_is_stale(&path, &context).unwrap(), Some(false));
+        assert!(backup_if_edited(&path).unwrap().is_none());
+
+        clear_repoint(&path).unwrap();
+        assert!(!repoint_is_owed(&path).unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), render_seed(&context));
     }
 
     #[test]

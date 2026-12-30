@@ -180,6 +180,29 @@ pub fn held_pane_is_free(styled: Option<&str>, kind: &str, occupied: bool) -> bo
     })
 }
 
+/// Why the pane of any other failed start is left open: [`InputLine::Typed`],
+/// found right before an automatic close ([`failed_start_pane_is_free`]).
+pub(crate) const LEFT_FOR_TYPING: &str =
+    "someone is typing in the pane; submit or clear the text there, then dispatch again";
+
+/// Whether the pane of a failed start whose brief was not held back may be
+/// closed. `styled` is an `--ansi` read of it made right before the close, or
+/// `None` when that failed.
+///
+/// Unlike [`held_pane_is_free`], only text in the box keeps the pane. A box
+/// that is not recognised and a read that failed do not, or every launch that
+/// died would leave its pane behind. `briefs` are the prompts dispatch itself
+/// may have typed there: one that sits in the box unsubmitted, with nothing
+/// else, is nobody's text.
+pub fn failed_start_pane_is_free(styled: Option<&str>, kind: &str, briefs: &[String]) -> bool {
+    styled.is_none_or(|styled| {
+        input_line(styled, kind) != InputLine::Typed
+            || briefs
+                .iter()
+                .any(|brief| holds_only(styled, brief, kind, false))
+    })
+}
+
 /// `error` from a [`send_prompt`] that was a second try, so its reason no
 /// longer claims that nothing was sent.
 pub(crate) fn before_resend(error: RunnerError) -> RunnerError {
@@ -1285,5 +1308,35 @@ mod tests {
         // No box on the screen: hidden while an agent is there, gone with it.
         assert!(!held_pane_is_free(Some("working on it"), "claude", true));
         assert!(held_pane_is_free(Some("host % "), "claude", false));
+    }
+
+    /// Card `20261230-b-bfa520`. Answer `true` for `Typed` and the pane closes
+    /// with a person's text in it; answer `false` for an unknown box or a
+    /// failed read, or drop `briefs`, and dead launches leave their panes.
+    #[test]
+    fn only_a_persons_text_keeps_the_pane_of_an_ordinary_failed_start() {
+        let briefs = ["another brief".to_owned(), PROMPT.to_owned()];
+        let behind = format!("{PROMPT} and also");
+        for (text, briefs, free) in [
+            ("half a line", &briefs[..], false),
+            (behind.as_str(), &briefs[..], false),
+            (PROMPT, &briefs[..0], false),
+            (PROMPT, &briefs[..], true),
+            ("", &briefs[..], true),
+        ] {
+            for (kind, screen) in every_vendor(text) {
+                assert_eq!(
+                    failed_start_pane_is_free(Some(&screen), kind, briefs),
+                    free,
+                    "{kind}: {text:?}"
+                );
+            }
+        }
+        for unknown in [Some("working on it"), Some("host % "), Some(""), None] {
+            assert!(
+                failed_start_pane_is_free(unknown, "claude", &briefs),
+                "{unknown:?}"
+            );
+        }
     }
 }

@@ -5,6 +5,7 @@ import contextlib
 import io
 from pathlib import Path
 import tempfile
+import tomllib
 import unittest
 
 import platform_gated_tests as gated
@@ -264,13 +265,15 @@ class WorkflowTests(unittest.TestCase):
         check = jobs["windows-core-check"]
         self.assertIn("runs-on: ubuntu-latest", check)
         self.assertIn("targets: x86_64-pc-windows-gnu", check)
-        self.assertIn("cargo check -p mv-core --locked --target x86_64-pc-windows-gnu --all-targets", check)
+        self.assertIn("cargo check -p mv-core -p mv-win --locked --target x86_64-pc-windows-gnu --all-targets", check)
+        self.assertIn("components: clippy", check)
+        self.assertIn("cargo clippy -p mv-win --locked --target x86_64-pc-windows-gnu --all-targets -- -D warnings", check)
         native = jobs["windows-core"]
         self.assertIn("runs-on: windows-2025", native)
         self.assertIn("shell: bash", native)
         self.assertIn("GIT_CONFIG_KEY_0: core.autocrlf", native)
         self.assertIn('GIT_CONFIG_VALUE_0: "false"', native)
-        self.assertIn("cargo test -p mv-core --locked --target x86_64-pc-windows-msvc --all-features", native)
+        self.assertIn("cargo test -p mv-core -p mv-win --locked --target x86_64-pc-windows-msvc --all-features", native)
         for name in ("windows-core-check", "windows-core"):
             self.assertIn(name, jobs["runnerless-rerun"].split("timeout-minutes:")[0])
 
@@ -278,6 +281,22 @@ class WorkflowTests(unittest.TestCase):
         source = gated.REPO / "crates/mv-core/src"
         for path in source.rglob("*.rs"):
             self.assertNotIn("#[cfg(not(unix))]", path.read_text(encoding="utf-8"), str(path))
+
+    def test_only_mv_win_may_contain_unsafe(self):
+        def manifest(path):
+            return tomllib.loads((gated.REPO / path).read_text(encoding="utf-8"))
+
+        workspace = manifest("Cargo.toml")["workspace"]
+        self.assertEqual(workspace["lints"]["rust"]["unsafe_code"], "forbid")
+        self.assertIn("crates/mv-win", workspace["members"])
+        for member in workspace["members"]:
+            if member != "crates/mv-win":
+                self.assertEqual(manifest(f"{member}/Cargo.toml")["lints"], {"workspace": True}, member)
+        # mv-win cannot inherit the table, so a new workspace lint must be copied.
+        expected = {tool: dict(lints) for tool, lints in workspace["lints"].items()}
+        expected["rust"].update(unsafe_code="allow", unsafe_op_in_unsafe_fn="deny")
+        expected["clippy"]["undocumented_unsafe_blocks"] = "deny"
+        self.assertEqual(manifest("crates/mv-win/Cargo.toml")["lints"], expected)
 
     def test_platform_summaries_and_parser_check_are_wired(self):
         from test_workflows import collect_jobs

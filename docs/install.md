@@ -446,7 +446,9 @@ screen is the common case — before its old session is reseeded; that
 pane is caught by the same generic blocked/dialog detection
 (`attention_reason`'s `press enter to continue`/`select an option`
 patterns) as a trust dialog, so expect to dismiss it by hand once per
-seat the same way.
+seat the same way. The re-point stays owed until then: `multiverse check`
+names the project, and `multiverse start <project> --reseed` sends it once
+the pane is clear ([Owed re-points](configuration.md#owed-re-points)).
 
 ### Upgrade to the latest release
 
@@ -815,8 +817,9 @@ Home included — one project at a time, not a fleet down. The trigger is
 
 `multiverse sweep --tick` (not halted, not `MULTIVERSE_READ_ONLY=1`)
 does the quota-park work. A non-dry-run, non-read-only `sweep --tick` also
-expires due operator lane grants, sends up to five queued alerts, and
-atomically refreshes
+expires due operator lane grants, sends up to five queued alerts (without an
+ntfy topic it only lets those older than 24 hours expire), and atomically
+refreshes
 `$HERDR_PLUGIN_STATE_DIR/status/status.json` (`trigger: "tick"`), including
 during a fleet halt. For each live Nexus whose `.multiverse/passdown.state` is
 not already a fleet `pending`/`wrapped` or a quota park, the tick writes

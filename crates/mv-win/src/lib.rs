@@ -1,0 +1,15 @@
+//! Safe wrappers for the few Windows calls Multiverse needs.
+//!
+//! This is the only crate in the workspace that may contain `unsafe`. Every
+//! public function is safe to call, and every `unsafe` block names what
+//! guarantees it. Policy does not belong here: callers decide what to refuse.
+//!
+//! On every system other than Windows the crate is empty.
+
+#[cfg(windows)]
+mod file;
+
+#[cfg(windows)]
+pub use file::{
+    file_identity, link_count, open_for_query, reparse_tag, volume_facts, FileIdentity, VolumeFacts,
+};

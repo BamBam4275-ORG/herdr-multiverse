@@ -614,6 +614,16 @@ without `--reseed` does not regenerate a stale seed on an already-open
 workspace (bare `start` focuses the open Nexus pane; `start <project>` skips
 it). A seed `check` cannot read is reported as a warning naming the file.
 
+`start <project> --reseed` writes the new file and then prompts the open
+Nexus to read it. When that prompt does not land (the pane is blocked,
+unreadable, on a dialog or menu, or holds a half-typed line, or the send
+fails), the re-point stays owed. Every `check`, with or without
+`--verbose`, then says `<project>'s Nexus is still owed a re-point`. Clear
+the pane and run `multiverse start <project> --reseed` again: it makes the
+same checks and sends the prompt although the file is already current. If the
+project is not open, `multiverse start <project>` settles it too. See
+[Owed re-points](configuration.md#owed-re-points).
+
 ### Prunable lanes
 
 Finished lanes keep their worktree and branch until you reclaim them.
@@ -632,7 +642,7 @@ keeps everything else; `--prune --deep --yes` clears old copies. See
 
 <!-- source: crates/mv-cli/src/args.rs (start, board, workers, tasks,
 backlog, activity, check, down, up, stop, worktrees),
-crates/mv-cli/src/commands/check.rs (stale_seed_note, prunable_count) -->
+crates/mv-cli/src/commands/check.rs (stale_seed_note, owed_repoint_note, prunable_count) -->
 
 ## Board legend
 
@@ -662,7 +672,7 @@ A task card's status line reads `<seat> <elapsed>`, then any of these:
 | `pane gone, status <s>` | The pane closed after writing status `<s>` | `multiverse tasks <project> --reconcile` |
 | `done but lane has uncommitted changes(...)` | The agent said done but left its worktree dirty | Commit in the lane, then `multiverse tasks <project> --reconcile`; to record a different outcome instead, see `multiverse tasks --help` for `--supersede` |
 | `done but git could not read the lane` | The agent said done, but `git status` failed or timed out in its worktree, so nobody knows whether it holds uncommitted work | Check the lane before pruning it: run `git status` in `.multiverse/worktrees/<task>` and fix what it reports, then `multiverse tasks <project> --reconcile` |
-| `awaiting, no live agent` | No status file and no pane | `multiverse tasks <project> --close-stranded`, or let `sweep` record it `failed` after the lease (60 minutes by default) |
+| `awaiting, no live agent` | No status file, and no pane or one that another agent has by now | `multiverse tasks <project> --close-stranded`, or let `sweep` record it `failed` after the lease (60 minutes by default) |
 | `stale: pane gone <age>` | Same as above, for longer than 30 minutes | `multiverse tasks <project> --close-stranded` |
 | `stalled, agent is live but not working` | The pane exists but Herdr says it is idle | `multiverse workers` to see the pane, then prompt the agent |
 | `possibly frozen: agent reports idle ...` | Idle with no status file for more than 30 minutes (often after host sleep) | `herdr agent prompt <agent>` or `multiverse dispatch --into <task>` |

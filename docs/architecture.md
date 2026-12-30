@@ -18,7 +18,7 @@ not a promise that every command runs a fleet end to end.
 
 ## Workspace layout
 
-The workspace is split into seven crates, chosen to isolate *dependencies*
+The workspace is split into eight crates, chosen to isolate *dependencies*
 (`toml_edit`, `ratatui`, `clap`, subprocess handling) rather than to mirror
 the Python module boundaries one-to-one. Parallel contributors own *files
 inside* a crate; none of them need to edit another crate's public module
@@ -26,6 +26,7 @@ list to add their own code.
 
 ```mermaid
 graph TD
+    win["mv-win (Windows only)"]
     core["mv-core"]
     config["mv-config"]
     herdr["mv-herdr"]
@@ -34,6 +35,7 @@ graph TD
     board["mv-board"]
     cli["mv-cli / multiverse"]
 
+    win -.-> core
     core --> config
     core --> herdr
     config --> state
@@ -48,9 +50,12 @@ Arrows are the one-way crate DAG. Crates also depend on lower layers
 directly: `mv-engine` on `mv-config` and `mv-herdr`; `mv-board` on
 `mv-state` and `mv-core`; `mv-cli` on `mv-board`, `mv-engine`, `mv-config`,
 and `mv-core`. There is no `tokio` dependency.
+The dotted arrow is planned: `mv-win` sits below `mv-core`, but no crate
+depends on it yet. When `mv-core` does, it will be under `cfg(windows)` only.
 
 | Crate | Owns | Does not own |
 |---|---|---|
+| `mv-win` | Safe wrappers for Windows calls, and all `unsafe` code in the workspace | Policy: it reports facts, and callers decide what to refuse |
 | `mv-core` | Exit codes, typed-error leaves, task identifiers, file locking, atomic write-then-rename, timestamp formatting, redaction, CRC32 checksums | Herdr client code, TOML schema, CLI parsing |
 | `mv-config` | Loading and validating `config.toml`/`roster.toml`, placeholder handling, config append semantics, one-shot role-key migrations | Dispatch policy |
 | `mv-herdr` | Argv construction for every Herdr subcommand, JSON envelope parsing, subprocess execution, the `HERDR_BIN_PATH` override, a `fake-herdr` binary for tests | Fleet locking, task records |
@@ -63,11 +68,12 @@ and `mv-core`. There is no `tokio` dependency.
 
 Wave 0 closed each crate's `lib.rs` module list. Implementations fill those
 files; they do not add new modules by editing another lane's `lib.rs`. Every
-module below is implemented today — none of the seven crates has a
+module below is implemented today — none of the eight crates has a
 remaining module-list-only stub.
 
 | Crate | Modules (`src/*.rs`) | Notes |
 |---|---|---|
+| `mv-win` | `file` | Windows only; the crate is empty elsewhere. Opens a file or folder for questions only, without following a final reparse point, and reports its identity, link count, reparse tag, and whether its volume enforces access lists |
 | `mv-core` | `atomic`, `crc32`, `error`, `exit`, `id`, `lock`, `proc`, `redact`, `secure_open`, `time` | Implemented |
 | `mv-config` | `edit`, `error`, `load`, `migrate`, `placeholder`, `roles`, `roster` | Implemented (including single-seat placement keys on `[projects.<name>]` and `[seats.<seat>]`, `[heavy]`, `[accounts.<name>.usage]` validation for `kind = "file" \| "command" \| "http-json"`, `auth_env`/`auth_file`, and RFC 6901 `map` pointers) |
 | `mv-herdr` | `argv`, `envelope`, `error`, `run`, `shapes`, plus `bin/fake-herdr.rs` | Implemented |
@@ -412,7 +418,16 @@ a timeout, no network, or no `curl`. The records it did not try stay queued.
 `sweep --tick` runs the same flush by itself, at most five pushes per tick, and
 prints `notify queue:` lines. Expired records do not count as pushes. It runs during a
 halt, but not under `--dry-run` or `MULTIVERSE_READ_ONLY=1`, and does nothing
-when no topic is configured or the queue is empty.
+when the queue is empty. Without a topic it pushes nothing, but old records
+expire in the same way (`replay_on_tick`); while none is old enough
+(`expiry_pending`) it leaves the queue alone and prints nothing.
+
+The queue holds 200 records. When `enqueue` adds one past that, the oldest
+leave the queue, each with a line in `<state_dir>/notify-sent.jsonl` that has
+the fields of an expired one and `"status": "dropped"`. Their text is not kept
+and the hub is not mailed. The line is written first: if it cannot be, nothing
+is dropped, the queue grows past 200 and stderr says so. Records a flush or a
+crash recovery puts back are not cut.
 
 `notify` prints `sent id=<id> time=<time> status=<status>` only when the server
 answered 2xx with a message id. A 2xx without a readable id prints
@@ -420,7 +435,7 @@ answered 2xx with a message id. A 2xx without a readable id prints
 proof that the ntfy server took the alert, not that a phone showed it. Each
 accepted send adds a line with `project`, `title`, `id`, `time` and `status` to
 `<state_dir>/notify-sent.jsonl` (`0600`, newest 200 lines; a larger batch of
-expired records is kept whole until the next line), never the topic,
+expired or dropped records is kept whole until the next line), never the topic,
 token or body. The direct push of `activity send --ask` is not in that log. A
 failed push is queued and stderr names the reason. `notify --check` sends and
 writes nothing: it lists the messages the server holds for the topic and the
@@ -632,6 +647,23 @@ and prune reports a warning without failing. See
 [configuration](configuration.md#lane-service-manager-guard) for allow lists
 and limits.
 
+When `[heavy] build_host` is set, `write_build_host_guard` adds `ssh`, `scp`
+and `sftp` wrappers to the same directory. They apply the project's
+`lane_remote` setting to connections to that host, and
+`commands::heavy::lane_remote_for` is the one lookup for them, for the deny
+rules and for `heavy run`. `BuildHostGuard::resolve` records the real programs
+and the host's name and port when the lane starts. The `ssh` wrapper compares
+them with the real `ssh -G` for the caller's arguments, then execs the real
+`ssh`, warns first, or exits 2. It does not connect to decide. With `refuse`,
+`trust::direct_ssh_deny_args` also denies the absolute `/usr/bin` paths to
+Claude and Grok lanes.
+
+This too stops accidents and is not a security boundary. Absolute paths where
+no deny rule applies, a lost `PATH` prefix, `rsync -e` or `GIT_SSH` naming
+another program, an address `ssh -G` prints differently, another SSH client,
+`MULTIVERSE_HEAVY_HOST` set by hand, and an edited wrapper all get round it.
+See [Lane build host guard](configuration.md#lane-build-host-guard).
+
 ## Lane trust records
 
 `mv-engine::runner::lane_trust` records each folder-trust entry that dispatch
@@ -702,5 +734,7 @@ Threat notes for the outside side, which treats every byte in the exchange direc
 - **Errors in one lane.** An unreadable or hostile exchange directory is skipped with a diagnostic and never stops the server from serving other lanes.
 
 Remaining gaps: the operator must run `heavy suite-service install --yes` outside the sandbox before a project gets a `heavy.suites` entry. Without the job, a lane's request waits up to `[heavy] default_wait`, and then withdraws with exit 1. The feature stays off unless a project has a `heavy.suites` entry. Turning it on for a real seat still needs a live check of the installed job serving one request.
+
+The workspace forbids `unsafe`, and `forbid` cannot be overridden inside a crate, so `mv-win` has its own `[lints]` table. It allows `unsafe_code`, keeps every other workspace lint, and denies `unsafe_op_in_unsafe_fn` and `clippy::undocumented_unsafe_blocks`. Every public function is safe, and every `unsafe` block has a `SAFETY` comment naming what guarantees it. `scripts/ci/test_platform_gated_tests.py` checks that no other crate opts out and that the tables stay in step. The Linux clippy job sees an empty crate, so the Windows compile job runs clippy on `mv-win` for its Windows target.
 
 `mv-core` selects Unix and Windows implementations behind its `atomic`, `secure_open`, `proc`, and `test_support` modules; lock queueing, reentry, and hold timing stay shared while filesystem and lock operations are selected by platform. The Windows implementations are placeholders for a staged port: unported operations return an explicit “not supported on Windows yet” error before opening files, creating directories, publishing data, deleting entries, invoking callbacks, or starting or signalling processes. Operations that are infallible on Unix (`current_uid`, unreaped-group signals, and private temporary fixtures) are fallible on Windows, and `GroupChild::spawn_with` there requires an error type convertible from `io::Error`; pure command builders and value helpers remain available. Unix callers retain their interfaces and security behaviour. These compile and refusal checks do not establish Windows application support.

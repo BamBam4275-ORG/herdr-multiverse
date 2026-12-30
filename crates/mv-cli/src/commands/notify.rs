@@ -11,7 +11,8 @@
 //! ([`PushFailure`]). `sweep --tick` empties the queue a few alerts at a time
 //! ([`replay_on_tick`]), and `--check` asks the server what it holds. A replay
 //! never pushes an alert older than [`notify::EXPIRE_AFTER`]: the hub gets one
-//! mail about those. Every sender takes its topic, token and state folder from
+//! mail about those. A tick without a topic pushes nothing but lets them expire
+//! all the same. Every sender takes its topic, token and state folder from
 //! [`resolve_paths`], or from the config a sweep already loaded.
 
 use std::fmt;
@@ -539,20 +540,32 @@ fn replay(
 
 /// `sweep --tick`'s own flush: push at most [`TICK_REPLAY_MAX`] queued alerts
 /// and return the lines to print. Nothing is touched, and nothing printed,
-/// when no topic is configured or the queue is empty.
+/// when the queue is empty. Without a topic nothing is pushed, and the queue is
+/// only touched when it holds an alert old enough to expire (card
+/// `20261230-b-af83a3`).
 pub(crate) fn replay_on_tick(config_path: &Path, state_dir: &Path) -> Vec<String> {
-    let topic = resolve_topic(config_path);
-    if topic.is_none() || !notify::replay_pending(state_dir) {
+    let mut hub = || hub_root(config_path, state_dir);
+    let Some(topic) = resolve_topic(config_path) else {
+        if !notify::expiry_pending(state_dir) {
+            return Vec::new();
+        }
+        return replay_lines(state_dir, 0, "an ntfy topic", &mut hub, &mut |_| {
+            Delivery::Failed(PushFailure::NoTopic)
+        });
+    };
+    if !notify::replay_pending(state_dir) {
         return Vec::new();
     }
     let token = resolve_token(config_path);
     replay_lines(
         state_dir,
-        &mut || hub_root(config_path, state_dir),
+        TICK_REPLAY_MAX,
+        "a later tick",
+        &mut hub,
         &mut |record: &QueuedNotification| {
             deliver_recorded(
                 state_dir,
-                topic.as_deref(),
+                Some(topic.as_str()),
                 token.as_deref(),
                 record,
                 &record.priority,
@@ -562,12 +575,16 @@ pub(crate) fn replay_on_tick(config_path: &Path, state_dir: &Path) -> Vec<String
     )
 }
 
+/// [`replay`] at most `max_attempts` pushes and put the outcome in words.
+/// `waits_for` is what the alerts still queued afterwards wait for.
 fn replay_lines(
     state_dir: &Path,
+    max_attempts: usize,
+    waits_for: &str,
     hub: &mut dyn FnMut() -> Result<PathBuf, String>,
     transport: &mut impl FnMut(&QueuedNotification) -> Delivery,
 ) -> Vec<String> {
-    let replayed = match replay(state_dir, TICK_REPLAY_MAX, hub, transport) {
+    let replayed = match replay(state_dir, max_attempts, hub, transport) {
         Ok(replayed) => replayed,
         Err(error) => return vec![format!("notify queue: not replayed: {error}")],
     };
@@ -595,7 +612,7 @@ fn replay_lines(
     let waiting =
         notify::load_outbox(&state_dir.join("notify-outbox.jsonl")).map_or(0, |queue| queue.len());
     if waiting > 0 {
-        lines.push(format!("notify queue: {waiting} waiting for a later tick"));
+        lines.push(format!("notify queue: {waiting} waiting for {waits_for}"));
     }
     lines
 }

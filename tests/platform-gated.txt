@@ -196,3 +196,13 @@ windows	crates/mv-core/tests/windows_refusals.rs	every_filesystem_entry_point_re
 windows	crates/mv-core/tests/windows_refusals.rs	process_entry_points_refuse_before_spawning_or_invoking_callbacks
 windows && test	crates/mv-core/src/proc/windows.rs	tests::child_entry_points_refuse_without_signalling_or_reaping
 windows && test	crates/mv-core/src/proc/windows.rs	tests::refusal_child
+windows && test	crates/mv-win/src/file.rs	tests::a_handle_that_is_not_a_file_gives_the_windows_error
+windows && test	crates/mv-win/src/file.rs	tests::a_junction_is_reported_and_not_followed
+windows && test	crates/mv-win/src/file.rs	tests::a_missing_file_is_not_found
+windows && test	crates/mv-win/src/file.rs	tests::a_path_with_a_nul_is_refused
+windows && test	crates/mv-win/src/file.rs	tests::a_plain_file_and_folder_are_not_reparse_points
+windows && test	crates/mv-win/src/file.rs	tests::a_query_handle_cannot_read_the_content
+windows && test	crates/mv-win/src/file.rs	tests::link_count_follows_a_second_name_coming_and_going
+windows && test	crates/mv-win/src/file.rs	tests::one_file_through_two_names_has_one_identity
+windows && test	crates/mv-win/src/file.rs	tests::the_temporary_folder_is_on_a_volume_that_enforces_access_lists
+windows && test	crates/mv-win/src/file.rs	tests::two_files_have_two_identities

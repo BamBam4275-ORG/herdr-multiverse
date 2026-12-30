@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+use mv_config::load::LaneRemote;
+use mv_engine::runner::{write_build_host_guard, BuildHostGuard, BuildHostRule};
+use mv_state::heavy_store::ResolvedBuildHost;
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -700,6 +703,110 @@ fn stub_ssh_hang(sandbox: &Sandbox) -> PathBuf {
     .unwrap();
     fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
     stub_bin
+}
+
+/// The lane guard's build host wrappers, written by the production generator
+/// around a fake `ssh` that answers `-G`, logs every other call and prints a
+/// load average. Returns the guard directory.
+fn lane_ssh_guard(sandbox: &Sandbox, policy: LaneRemote) -> PathBuf {
+    let real_bin = sandbox.path("real-bin");
+    fs::create_dir_all(&real_bin).unwrap();
+    let ssh = real_bin.join("ssh");
+    fs::write(
+        &ssh,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = -G ]; then\n  printf 'hostname 192.0.2.7\\nport 22\\n'\n  exit 0\nfi\nprintf '%s\\n' \"$*\" >> '{}'\necho '0.10 0.20 0.30 1/1 1'\n",
+            sandbox.path("ssh-calls").display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
+    let guard = sandbox
+        .root
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("lane-guard/guard-bin");
+    let build_host = BuildHostGuard {
+        rule: BuildHostRule {
+            alias: "fixture-host".into(),
+            policy,
+        },
+        resolved: ResolvedBuildHost {
+            hostname: "192.0.2.7".into(),
+            port: 22,
+        },
+        ssh,
+        scp: real_bin.join("scp"),
+        sftp: real_bin.join("sftp"),
+    };
+    write_build_host_guard(&guard, &build_host).unwrap();
+    guard
+}
+
+// In a lane, `heavy run` and the command it starts find the wrapper as `ssh`.
+// Fails if the wrapper ignores MULTIVERSE_HEAVY_HOST (a second warning, or a
+// refusal after `heavy run` allowed the run), or if the load probe does not
+// set it (under a `refuse` wrapper the load is unreadable and the run waits
+// until it times out).
+#[test]
+fn a_lanes_allowed_remote_run_passes_the_ssh_wrapper_and_warns_once() {
+    for wrapper in [LaneRemote::Allow, LaneRemote::Refuse] {
+        let sandbox = Sandbox::new("[heavy]\nbuild_host = 'fixture-host'\nremote_max_load = 48\n");
+        let guard = lane_ssh_guard(&sandbox, wrapper);
+        let output = sandbox
+            .command(&[
+                "heavy",
+                "run",
+                "--pool",
+                "remote",
+                "--wait",
+                "10s",
+                "--",
+                "/bin/sh",
+                "-c",
+                "ssh \"$MULTIVERSE_HEAVY_HOST\" true",
+            ])
+            .env("PATH", path_with_stub(&guard))
+            .env("MULTIVERSE_TASK_ID", LANE_TASK)
+            .output()
+            .unwrap();
+        code(&output, 0);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(stderr.matches("warning:").count(), 1, "{stderr}");
+        assert!(stderr.contains("heavy: warning:"), "{stderr}");
+        let calls = fs::read_to_string(sandbox.path("ssh-calls")).unwrap();
+        assert_eq!(calls.lines().count(), 2, "{calls}");
+        assert_eq!(calls.lines().last(), Some("fixture-host true"));
+    }
+}
+
+// A local run is not a way round the setting. Fails if `heavy run` leaves an
+// inherited MULTIVERSE_HEAVY_HOST in a local child's environment.
+#[test]
+fn a_lanes_local_run_still_meets_the_ssh_wrapper() {
+    let sandbox = Sandbox::new("[heavy]\nbuild_host = 'fixture-host'\nlane_remote = 'refuse'\n");
+    let guard = lane_ssh_guard(&sandbox, LaneRemote::Refuse);
+    let output = sandbox
+        .command(&[
+            "heavy",
+            "run",
+            "--pool",
+            "local",
+            "--",
+            "ssh",
+            "fixture-host",
+            "true",
+        ])
+        .env("PATH", path_with_stub(&guard))
+        .env("MULTIVERSE_TASK_ID", LANE_TASK)
+        .env("MULTIVERSE_HEAVY_HOST", "stale-alias")
+        .output()
+        .unwrap();
+    code(&output, 2);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("lane_remote = \"refuse\""), "{stderr}");
+    assert!(!sandbox.path("ssh-calls").exists());
 }
 
 /// Replace the fake build host's load atomically, so no reader sees half of it.
