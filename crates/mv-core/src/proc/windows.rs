@@ -23,6 +23,8 @@ use mv_win::{JobChild, Pipes};
 
 use super::{ChildStream, ChildStreams};
 
+pub mod suite;
+
 /// A Windows process id. It does not certify ownership of a child or group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pid(u32);

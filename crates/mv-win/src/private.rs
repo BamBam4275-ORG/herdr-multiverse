@@ -317,17 +317,7 @@ fn create_file(name: &[u16], descriptor: &Descriptor) -> io::Result<File> {
 /// The SID of the user this process runs as. It is the same for an elevated
 /// and a normal process of one user.
 pub(crate) fn current_user() -> io::Result<Vec<u8>> {
-    let mut token: HANDLE = null_mut();
-    // SAFETY: GetCurrentProcess returns a constant that is always valid and
-    // needs no closing, and `token` is a live, writable handle.
-    let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) };
-    if ok == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: the call succeeded, so this is an open handle that nothing else
-    // owns, and it is closed with CloseHandle, as `OwnedHandle` does.
-    let token = unsafe { OwnedHandle::from_raw_handle(token) };
-
+    let token = own_token()?;
     // A TOKEN_USER and the largest SID, 68 bytes, with room to spare. As u64
     // so that it is aligned for the pointer in TOKEN_USER.
     let mut buffer = [0u64; 16];
@@ -355,6 +345,20 @@ pub(crate) fn current_user() -> io::Result<Vec<u8>> {
         slice::from_raw_parts(sid.cast::<u8>(), GetLengthSid(sid) as usize).to_vec()
     };
     Ok(user)
+}
+
+/// This process's own token, opened only to ask questions about it.
+pub(crate) fn own_token() -> io::Result<OwnedHandle> {
+    let mut token: HANDLE = null_mut();
+    // SAFETY: GetCurrentProcess returns a constant that is always valid and
+    // needs no closing, and `token` is a live, writable handle.
+    let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the call succeeded, so this is an open handle that nothing else
+    // owns, and it is closed with CloseHandle, as `OwnedHandle` does.
+    Ok(unsafe { OwnedHandle::from_raw_handle(token) })
 }
 
 /// `sid` in the `S-1-...` form. It must be a whole SID.

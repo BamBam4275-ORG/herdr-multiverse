@@ -873,10 +873,31 @@ locks late; the acquisition deadline still bounds the wait.
 
 Windows lock inheritance does not preserve a hold for a child.
 `mv_win::refuse_lock_handover_to_child` names and refuses that operation.
-The heavy-slot callers still require a separate Windows lifecycle port:
-the selected contract is a suite that dies with its wrapper in a
-kill-on-close job, rather than a slot kept alive by an inherited Unix fd.
+A heavy slot therefore works in another way there: see
+[Heavy slots on Windows](#heavy-slots-on-windows).
 See Microsoft's [LockFileEx](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-lockfileex),
 [UnlockFile](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-unlockfile),
 and [POSIX disposition](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_file_disposition_information_ex)
 documentation.
+
+#### Heavy slots on Windows
+
+`mv_core::proc::suite` exists only on Windows. `heavy_store` and the `heavy` command do not use it yet; they still build only on Unix. The promise differs between the systems:
+
+| | Unix | Windows |
+|---|---|---|
+| The wrapper dies while the suite runs | The suite runs on and keeps the slot | The suite is killed, and then the slot is freed |
+| The first program ends, but something it started runs on | That keeps the slot | It is killed when the wrapper ends the run |
+| Who holds the slot | Every process that inherited the descriptor | The wrapper and its keeper, never a process of the suite |
+
+On both, nobody gets the slot while a process of the old suite lives.
+
+- **The slot file** is opened without sharing, so Windows refuses every other opening for reading, writing or deleting until the last handle is closed ([CreateFileW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew)). It holds nothing for others to read. Its handle is not inheritable, so a child started at the same moment cannot keep the slot.
+- **The job.** The suite is a member of a kill-on-close job from its first instruction, with the wrapper's own standard streams and no other handle. Everything it starts is a member too.
+- **The keeper** is a small process that the wrapper starts first, without a console. It gets its handles to the slot file, the job and the wrapper by [DuplicateHandle](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-duplicatehandle), not by inheritance. When the wrapper asks for it, or has ended, the keeper kills the job, waits until it is empty, and only then lets go of the slot. An order in which Windows closes the handles of a dying process is not assumed anywhere.
+- **The mark.** Before the suite starts, the keeper writes its logon session into the slot file. The mark is removed only after the job was seen empty.
+- **Wrapper and keeper killed together**, for example by `taskkill /T` or because an outer job ends. Windows then kills the suite, but nobody is left who sees it gone. The next taker finds the mark and gets `TakeSlot::CutOff`: **the slot is not given out, and waiting does not help**. It becomes free by itself once that logon session has ended, so after signing out or restarting. A person who has made sure that nothing of the suite is left can delete the slot file.
+- **Killed alone.** If only the keeper is killed, the suite runs on and the wrapper does the same work at the end.
+- **Not covered.** A process that a service starts for the suite, for example through WMI, a scheduled task or `runas`, is outside the job. It is neither killed nor waited for.
+- **Looking.** `slot_state` creates nothing and takes nothing. It has the file open for a moment, in which a taker sees the slot as held, so one poll can be lost. A virus scanner can do the same.
+- **Ctrl+C** is not handled here. Windows sends it to every process on the console, so to the wrapper and the suite. By default both end. The keeper has no console, ends what is left and frees the slot.

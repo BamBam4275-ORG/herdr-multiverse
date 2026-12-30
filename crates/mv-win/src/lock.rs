@@ -338,12 +338,12 @@ impl Drop for Allocation {
     }
 }
 
-/// Windows byte locks cannot be handed to a child by handle inheritance.
-/// Step 9 must keep the suite and its wrapper in one kill-on-close job.
+/// Windows byte locks cannot be handed to a child by handle inheritance. A slot
+/// that must outlast its holder is taken with `mv_core::proc::suite` instead.
 pub fn refuse_lock_handover_to_child() -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "Windows byte-range lock hand-over to a child is unsupported; use a job that dies with its wrapper",
+        "Windows byte-range lock hand-over to a child is unsupported; take the slot with mv_core::proc::suite, whose suite ends with its wrapper",
     ))
 }
 

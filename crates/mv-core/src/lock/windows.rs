@@ -182,6 +182,54 @@ pub fn open_lock_file(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+/// Open or privately create a slot file for [`crate::proc::suite`] in a way
+/// that lets nobody else open it to read, write or delete until the last handle
+/// to this opening is closed, in whatever process that handle is. While somebody
+/// else has the file open, that is Windows' sharing violation. The file is
+/// checked and tightened as in [`open_lock_file`]; its folder must exist.
+pub(crate) fn open_unshared(path: &Path) -> io::Result<File> {
+    let open = || {
+        OpenOptions::new()
+            .access_mode(GENERIC_READ | GENERIC_WRITE | READ_CONTROL | WRITE_DAC)
+            .share_mode(0)
+            .custom_flags(OPEN_REPARSE_POINT)
+            .open(path)
+    };
+    let file = match open() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            match mv_win::create_private_file(path) {
+                // Closed at once: this handle shares the file.
+                Ok(created) => drop(created),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+            open()?
+        }
+        opened => opened?,
+    };
+    if reparse_tag(file.as_handle())?.is_some() || !file.metadata()?.is_file() {
+        return Err(refused("slot file is not a plain regular file"));
+    }
+    tighten(&file, false)?;
+    verify_name(&file, path)?;
+    Ok(file)
+}
+
+/// Open an existing slot file only to read it. It fails with a sharing violation
+/// while the file is open through [`open_unshared`], and keeps that from
+/// working for as long as the result is open.
+pub(crate) fn open_to_look(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode(SHARE_ALL)
+        .custom_flags(OPEN_REPARSE_POINT)
+        .open(path)?;
+    if reparse_tag(file.as_handle())?.is_some() || !file.metadata()?.is_file() {
+        return Err(refused("slot file is not a plain regular file"));
+    }
+    Ok(file)
+}
+
 pub(super) fn create_ticket(path: &Path) -> io::Result<File> {
     mv_win::create_private_file(path)
 }

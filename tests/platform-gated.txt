@@ -269,6 +269,13 @@ windows	crates/mv-core/tests/windows_secure_open.rs	refuses_file_directory_and_d
 windows	crates/mv-core/tests/windows_secure_open.rs	refuses_junctions_above_root_at_root_and_at_every_relative_depth
 windows	crates/mv-core/tests/windows_secure_open.rs	refuses_network_device_and_drive_relative_paths
 windows	crates/mv-core/tests/windows_secure_open.rs	replacement_while_open_keeps_the_old_reader
+windows	crates/mv-core/tests/windows_suite.rs	a_killed_wrapper_ends_the_suite_before_anyone_gets_the_slot
+windows	crates/mv-core/tests/windows_suite.rs	a_normal_end_passes_everything_on_and_frees_the_slot
+windows	crates/mv-core/tests/windows_suite.rs	a_slot_whose_wrapper_and_keeper_are_both_killed_is_not_given_out
+windows	crates/mv-core/tests/windows_suite.rs	child
+windows	crates/mv-core/tests/windows_suite.rs	looking_at_a_slot_neither_takes_nor_blocks_it
+windows	crates/mv-core/tests/windows_suite.rs	nothing_starts_without_a_working_keeper
+windows	crates/mv-core/tests/windows_suite.rs	unrelated_children_started_meanwhile_do_not_keep_the_slot
 windows	crates/mv-core/tests/windows_time.rs	a_rule_in_tz_decides_and_no_file_is_read_for_it
 windows	crates/mv-core/tests/windows_time.rs	an_unusable_tz_gives_no_time
 windows	crates/mv-core/tests/windows_time.rs	time_process_helper
@@ -295,6 +302,8 @@ windows && test	crates/mv-core/src/proc/windows.rs	tests::child_entry_points_ref
 windows && test	crates/mv-core/src/proc/windows.rs	tests::first_and_last_captures_truncate_as_on_unix
 windows && test	crates/mv-core/src/proc/windows.rs	tests::refusal_child
 windows && test	crates/mv-core/src/proc/windows.rs	tests::spawn_gives_the_streams_asked_for_and_can_be_repeated
+windows && test	crates/mv-core/src/proc/windows/suite.rs	tests::a_damaged_mark_counts_as_alive
+windows && test	crates/mv-core/src/proc/windows/suite.rs	tests::only_a_whole_line_of_this_version_is_accepted
 windows && test	crates/mv-win/src/file.rs	tests::a_handle_that_is_not_a_file_gives_the_windows_error
 windows && test	crates/mv-win/src/file.rs	tests::a_junction_is_reported_and_not_followed
 windows && test	crates/mv-win/src/file.rs	tests::a_missing_file_is_not_found
@@ -333,12 +342,15 @@ windows && test	crates/mv-win/src/private.rs	tests::the_owner_is_named_and_is_th
 windows && test	crates/mv-win/src/process.rs	tests::a_bare_name_is_not_looked_for_in_the_current_folder
 windows && test	crates/mv-win/src/process.rs	tests::a_batch_file_is_refused
 windows && test	crates/mv-win/src/process.rs	tests::a_child_gets_what_an_ordinary_command_would_give_it
+windows && test	crates/mv-win/src/process.rs	tests::a_given_handle_is_taken_as_a_second_one
 windows && test	crates/mv-win/src/process.rs	tests::a_nul_is_refused_everywhere
 windows && test	crates/mv-win/src/process.rs	tests::a_program_is_found_with_and_without_its_extension
 windows && test	crates/mv-win/src/process.rs	tests::child
 windows && test	crates/mv-win/src/process.rs	tests::dropping_the_child_ends_a_grandchild
 windows && test	crates/mv-win/src/process.rs	tests::each_output_is_a_pipe_or_the_null_device
+windows && test	crates/mv-win/src/process.rs	tests::ending_a_job_leaves_nothing_behind_even_if_it_keeps_growing
 windows && test	crates/mv-win/src/process.rs	tests::killing_the_job_ends_a_grandchild
+windows && test	crates/mv-win/src/process.rs	tests::only_a_handle_to_a_process_becomes_one
 windows && test	crates/mv-win/src/process.rs	tests::the_exit_code_arrives
 windows && test	crates/mv-win/src/process.rs	tests::two_children_started_together_inherit_nothing_but_their_own_handles
 windows && test	crates/mv-win/src/rename.rs	tests::a_folder_swapped_for_a_junction_redirects_nothing
@@ -350,6 +362,7 @@ windows && test	crates/mv-win/src/rename.rs	tests::replacing_keeps_an_old_reader
 windows && test	crates/mv-win/src/rename.rs	tests::the_file_is_private_before_and_after_the_rename_in_a_loose_folder
 windows && test	crates/mv-win/src/rename.rs	tests::what_the_rename_itself_does_with_a_folder
 windows && test	crates/mv-win/src/rename.rs	tests::without_replace_an_existing_file_stays
+windows && test	crates/mv-win/src/session.rs	tests::only_a_real_session_exists
 windows && test	crates/mv-win/src/time.rs	tests::a_half_hour_zone_and_zones_without_summer_time
 windows && test	crates/mv-win/src/time.rs	tests::southern_summer_time_runs_over_new_year
 windows && test	crates/mv-win/src/time.rs	tests::summer_time_starts_and_ends_at_its_own_second

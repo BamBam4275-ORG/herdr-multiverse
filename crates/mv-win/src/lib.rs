@@ -10,6 +10,8 @@
 
 #[cfg(windows)]
 mod file;
+#[cfg(windows)]
+mod job;
 #[cfg(any(windows, test))]
 mod list;
 #[cfg(windows)]
@@ -23,6 +25,8 @@ mod process;
 #[cfg(windows)]
 mod rename;
 #[cfg(windows)]
+mod session;
+#[cfg(windows)]
 mod time;
 
 #[cfg(windows)]
@@ -31,6 +35,8 @@ pub use file::{
     volume_facts, DiskKind, FileIdentity, VolumeFacts,
 };
 #[cfg(windows)]
+pub use job::{take_given, Job, Process};
+#[cfg(windows)]
 pub use open::{check_name, Directory, DirectoryUse, EntryName};
 #[cfg(windows)]
 pub use private::{
@@ -38,9 +44,11 @@ pub use private::{
     WriteAccessFacts,
 };
 #[cfg(windows)]
-pub use process::{JobChild, Pipes};
+pub use process::{spawn_apart, spawn_with_own_streams, JobChild, Pipes};
 #[cfg(windows)]
 pub use rename::{create_unpublished_file, NameHandle};
+#[cfg(windows)]
+pub use session::{current_logon_session, logon_session_exists};
 #[cfg(windows)]
 pub use time::{LocalTime, TimeZone};
 
