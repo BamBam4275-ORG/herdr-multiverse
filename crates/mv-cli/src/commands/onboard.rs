@@ -56,7 +56,7 @@ Day-one cheat sheet (see docs/cheat-sheet.md):
   multiverse check [--verbose]              readiness; exit 0 ready, 3 needs config
   multiverse down / up                      wrap the fleet, then bring it back
   multiverse stop [<project>...] --force    close busy sessions
-  multiverse worktrees <path> --prune [--dry-run]  reclaim finished lanes
+  multiverse worktrees <path> --prune [--yes]  plan, then reclaim finished lanes
 ";
 
 /// Model tiers from ONBOARDING.md §4. The doc is vendor-neutral on

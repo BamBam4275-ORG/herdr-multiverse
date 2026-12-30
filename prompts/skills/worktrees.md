@@ -34,8 +34,9 @@ directory and a branch; use it where that is cheaper than the mistake.
   exclusivity.
 - **Commit before you finish.** A worktree can be removed; committed work
   survives. Uncommitted work in a discarded worktree is simply gone.
-- **Reclaim a finished lane with `multiverse worktrees <path> --prune`, never with
-  `git worktree remove` or `git branch -D` directly.** Prune records the
+- **Reclaim a finished lane with `multiverse worktrees <path> --prune --yes`, never
+  with `git worktree remove` or `git branch -D` directly.** Without `--yes` it is
+  a plan and removes nothing: read the plan first. Prune records the
   task's outcome before it deletes the status file; raw removal deletes the
   status file first and records nothing, silently and unrecoverably — the
   outcome can then only come from a human who still remembers what the task
@@ -86,15 +87,15 @@ directory and a branch; use it where that is cheaper than the mistake.
   itself reversible. A restored branch tells you what an agent once wrote;
   it does not tell you whether that work landed — the behaviour-in-the-tree
   rule above still stands.
-- **`--prune --dry-run` previews every candidate — the reason for each
-  refusal included — and changes nothing.** PREDICT THE SPLIT BEFORE YOU RUN
+- **`--prune` without `--yes` is the plan: every candidate, the reason for
+  each refusal, and the ignored files that go with a lane. It changes
+  nothing.** `--force` also needs `--yes`. PREDICT THE SPLIT BEFORE YOU RUN
   IT, then compare: a preview you predicted against tells you where your
   model of the system is wrong; one you did not only tells you what will
   happen. One project's preview once predicted 22 and got 21 — the one-off
   was a real gate misfire, and the prediction is the only reason it read as
   anything but a normal result. If you count candidates from a preview,
-  exclude the per-section totals (`removed N of M`, `reclaimed N of M`) —
-  the command's own `--help` text has the pattern.
+  exclude the total (`would remove N of M`).
 - **`--prune` lists a lane's own lingering host process (pid, command,
   cwd) and never signals it.** End leftovers by hand, then retry prune or
   merge. Read that listing only for the project whose `sweep` report this

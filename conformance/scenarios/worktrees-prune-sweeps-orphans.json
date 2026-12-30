@@ -1,6 +1,6 @@
 {
   "id": "worktrees-prune-sweeps-orphans",
-  "description": "With no lane directories, prune reclaims recorded ancestors and keeps unique or unrecorded orphan branches.",
+  "description": "With no lane directories, prune --yes reclaims recorded ancestors and keeps unique or unrecorded orphan branches; without --yes it only says so. Intentional divergence from the oracle (card `20261230-b-048b2d`): the oracle reclaims without --yes, and its preview says `reclaimed`.",
   "projects": {
     "sandbox": {
       "git": true,
@@ -37,7 +37,7 @@
       "expect": {
         "exit": 0,
         "stdout_contains": [
-          "reclaimed multiverse/<ID>",
+          "  would reclaim multiverse/<ID>",
           "no recorded outcome",
           "no patch-id or completed assessment retirement authority"
         ]
@@ -53,7 +53,24 @@
       "expect": {
         "exit": 0,
         "stdout_contains": [
-          "reclaimed multiverse/<ID>",
+          "  would reclaim multiverse/<ID>",
+          "no recorded outcome",
+          "no patch-id or completed assessment retirement authority"
+        ]
+      }
+    },
+    {
+      "cwd": "sandbox",
+      "argv": [
+        "worktrees",
+        "{{PROJECT:sandbox}}",
+        "--prune",
+        "--yes"
+      ],
+      "expect": {
+        "exit": 0,
+        "stdout_contains": [
+          "  reclaimed multiverse/<ID>",
           "no recorded outcome",
           "no patch-id or completed assessment retirement authority"
         ]

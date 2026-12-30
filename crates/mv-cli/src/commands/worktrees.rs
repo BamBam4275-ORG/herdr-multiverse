@@ -1,7 +1,14 @@
 //! `worktrees <path> [--prune [--lane TASK_ID]...|--rescue] [--force] [--yes]
 //! [--dry-run] [--deep] [--restore TASK_ID]`: inspect, prune, rescue, or restore lanes.
-//! `--deep` requires `--prune`. During prune, `--yes` or `--force` confirms
-//! disposal of ignored files; all other removal guards still apply.
+//! `--deep` requires `--prune`.
+//!
+//! Card `20261230-b-048b2d`: `--prune` without `--yes` is a plan, the same one
+//! `--dry-run` gives, and changes nothing. `--dry-run` wins over `--yes`, and
+//! `--force` alone is a plan too. The plan judges each lane as the `--yes` run
+//! does, so both give the same lanes the same verdict. `--yes` also confirms
+//! the ignored files that go with a lane, so the plan names them; all other
+//! removal guards still apply. Its last line is the command that does it.
+//!
 //! After pruning, `--deep` sweeps old finished-task leftovers and project
 //! scratch, and named scratch caches in finished, clean surviving lanes, and
 //! `.multiverse/worktree-state/`'s own quarantine copies (card
@@ -10,9 +17,10 @@
 //! the rest once past a 14-day retention window. Last, it removes
 //! `.multiverse/evidence/<task>-failed-to-start.txt` files older than 30
 //! days, except those a breaker entry names or whose task has no recorded
-//! outcome. Like the rest of `--deep`, never part of a plain `--prune`.
+//! outcome. Like the rest of `--deep`, never part of a `--prune` without it.
 //! Audit records (`status` and every `*.md` file, of any size), logs and
-//! small text survive the task sweep. A plain
+//! small text survive the task sweep.
+//!
 //! `--prune` (no `--deep`) also frees a *kept* lane's own lane-root
 //! `target/` once that lane's occupants are all finished and nothing is
 //! still live in it, reporting the bytes freed. A lane that is actually
@@ -27,21 +35,10 @@
 //! project's own state still lists — reporting the same bytes-freed line,
 //! but never for a hash dir a lane in that same run already reported
 //! (card `20261119-b-c3f9f5`).
-//! Card `20261119-b-73759c`: every one of those Rust-only cache frees — a
-//! lane's `target/` and build-dir, the orphaned shared-build sweep, and
-//! `--deep`'s quarantine-copy and failed-to-start evidence removals — needs
-//! the same `--yes` (or `--force`) confirmation ignored-file disposal does;
-//! without it each is measured and reported exactly as `--dry-run`
-//! reports it ("would free ..."). The deletions plain `--prune` has always
-//! made with Python parity — lane removal/archive, branch reclaim, and
-//! `--deep`'s own task/scratch sweep (pinned by the
-//! `worktrees-deep-prune-keeps-audit-and-sweeps-finished-lane-scratch`
-//! conformance scenario) — are unchanged.
-//! `--dry-run`
-//! previews cleanup paths and byte totals without deleting them; with
-//! `--prune` its removable set matches what `--yes` would remove, and with
-//! `--rescue` it names what each lane's rescue would copy without copying
-//! anything, and prints `skipped (regenerable)` for a venv/`*.egg-info`/
+//! A plan measures every one of those and reports it as "would free ...".
+//!
+//! With `--rescue`, `--dry-run` names what each lane's rescue would copy
+//! without copying anything, and prints `skipped (regenerable)` for a venv/`*.egg-info`/
 //! similar cache inside `.multiverse/tasks/<task>/` rather than refusing
 //! the lane on the symlinks those caches contain (card `20261122-b-4961e4`).
 //!
@@ -126,6 +123,44 @@ fn action_line(outcome: &PruneOutcome) -> String {
         PruneOutcome::Removed { .. } => "removed (held nothing)".to_string(),
         PruneOutcome::Archived { tip, .. } => format!("archived at {tip}"),
     }
+}
+
+/// The plan's line for the ignored `paths` that go with a lane
+/// ([`Worktrees::ignored_paths`]), or `None` when there are none. A count and
+/// the first few names, since `--yes` confirms them.
+fn ignored_line(paths: &[String]) -> Option<String> {
+    const SHOWN: usize = 5;
+    if paths.is_empty() {
+        return None;
+    }
+    let mut names = paths[..paths.len().min(SHOWN)].join(", ");
+    if paths.len() > SHOWN {
+        names.push_str(&format!(", and {} more", paths.len() - SHOWN));
+    }
+    Some(format!(
+        "    would delete {} ignored path(s): {names}",
+        paths.len()
+    ))
+}
+
+/// The plan's last line: nothing went, and the command that does what the
+/// plan lists, with the same options.
+fn confirm_line(args: &ArgMatches) -> String {
+    let quote = super::timer::shell_quote;
+    let path = args.get_one::<String>("path").expect("required");
+    let mut command = format!("multiverse worktrees {} --prune", quote(path));
+    for lane in args.get_many::<String>("lane").into_iter().flatten() {
+        command.push_str(&format!(" --lane {}", quote(lane)));
+    }
+    for flag in ["deep", "force"] {
+        if args.get_flag(flag) {
+            command.push_str(&format!(" --{flag}"));
+        }
+    }
+    if let Some(config) = args.get_one::<String>("config") {
+        command.push_str(&format!(" --config {}", quote(config)));
+    }
+    format!("nothing was removed; to do it: {command} --yes")
 }
 
 /// The lines `--prune` prints for the orphaned shared-build sweep: each
@@ -665,12 +700,9 @@ fn prune(worktrees: &Worktrees, args: &ArgMatches) -> Result<(), Failure> {
     let regenerable = mv_config::roster::lane_setup_regenerable(worktrees.project())
         .map_err(|error| Failure::Config(error.to_string()))?;
     let force = args.get_flag("force");
-    let dry_run = args.get_flag("dry-run");
-    let confirm_ignored = force || args.get_flag("yes");
-    // Card `20261119-b-73759c`: every Rust-only cache deletion below is
-    // gated on that same confirmation; without it a real `--prune` reports
-    // each one exactly as `--dry-run` would, deleting none.
-    let preview_caches = dry_run || !confirm_ignored;
+    // Card `20261230-b-048b2d`: nothing goes before `--yes`, whatever else is
+    // given, and `--dry-run` wins over it.
+    let dry_run = args.get_flag("dry-run") || !args.get_flag("yes");
     let only: Option<Vec<String>> = args
         .get_many::<String>("lane")
         .map(|names| names.cloned().collect());
@@ -695,7 +727,7 @@ fn prune(worktrees: &Worktrees, args: &ArgMatches) -> Result<(), Failure> {
         .map(|lane| {
             (
                 lane.task.clone(),
-                worktrees.lane_summary(lane, confirm_ignored, &regenerable),
+                worktrees.lane_summary(lane, true, &regenerable),
             )
         })
         .collect();
@@ -704,6 +736,7 @@ fn prune(worktrees: &Worktrees, args: &ArgMatches) -> Result<(), Failure> {
         .map(|lane| (lane.task.clone(), lane.path.clone()))
         .collect();
 
+    // Ignored files are confirmed in a plan too: it lists what `--yes` takes.
     let mut observer = HerdrLaneObserver::new(worktrees.project());
     let outcomes = worktrees
         .prune_only(
@@ -711,8 +744,8 @@ fn prune(worktrees: &Worktrees, args: &ArgMatches) -> Result<(), Failure> {
             &mut observer,
             force,
             dry_run,
-            confirm_ignored,
-            confirm_ignored,
+            true,
+            true,
             &regenerable,
         )
         .map_err(fail)?;
@@ -774,6 +807,17 @@ fn prune(worktrees: &Worktrees, args: &ArgMatches) -> Result<(), Failure> {
         println!("no worktrees under {}", project_name(worktrees));
     }
 
+    // A plan never says that something happened.
+    let (remove, reclaim, archive, free) = if dry_run {
+        (
+            "would remove",
+            "would reclaim",
+            "would archive",
+            "would free",
+        )
+    } else {
+        ("removed", "reclaimed", "archived", "freed")
+    };
     let (mut removed, mut reclaimed, mut archived, mut kept) = (0u32, 0u32, 0u32, 0u32);
     for outcome in &outcomes {
         let task = outcome_task(outcome);
@@ -808,6 +852,21 @@ fn prune(worktrees: &Worktrees, args: &ArgMatches) -> Result<(), Failure> {
                 println!("    rescued {name} -> {parent}");
             }
         }
+        if matches!(
+            outcome,
+            PruneOutcome::WouldRemove { .. } | PruneOutcome::WouldArchive { .. }
+        ) {
+            if let Some(lane) = found.iter().find(|lane| lane.task == task) {
+                match worktrees.ignored_paths(lane, &regenerable) {
+                    Ok(paths) => {
+                        if let Some(line) = ignored_line(&paths) {
+                            println!("{line}");
+                        }
+                    }
+                    Err(error) => println!("    ignored paths could not be read: {error}"),
+                }
+            }
+        }
         if !is_kept {
             println!("    {}", action_line(outcome));
         }
@@ -836,12 +895,7 @@ fn prune(worktrees: &Worktrees, args: &ArgMatches) -> Result<(), Failure> {
             ..
         } = outcome
         {
-            let verb = if preview_caches {
-                "would free"
-            } else {
-                "freed"
-            };
-            println!("    {verb} target/ ({bytes} bytes)");
+            println!("    {free} target/ ({bytes} bytes)");
         }
         if let PruneOutcome::Kept {
             build_dir_freed: Some(bytes),
@@ -864,12 +918,7 @@ fn prune(worktrees: &Worktrees, args: &ArgMatches) -> Result<(), Failure> {
             ..
         } = outcome
         {
-            let verb = if preview_caches {
-                "would free"
-            } else {
-                "freed"
-            };
-            println!("    {verb} build-dir ({bytes} bytes)");
+            println!("    {free} build-dir ({bytes} bytes)");
         }
         // Card `20261116-b-891676`: on 0.1.9 a lane's build-dir that could
         // not be found or proven safe to delete stayed without a word. Card
@@ -922,7 +971,7 @@ fn prune(worktrees: &Worktrees, args: &ArgMatches) -> Result<(), Failure> {
                     }
                 } else {
                     reclaimed += 1;
-                    println!("    reclaimed branch multiverse/{task}");
+                    println!("    {reclaim} branch multiverse/{task}");
                 }
             }
             PruneOutcome::WouldArchive { .. } | PruneOutcome::Archived { .. } => archived += 1,
@@ -944,11 +993,11 @@ fn prune(worktrees: &Worktrees, args: &ArgMatches) -> Result<(), Failure> {
             }
             BranchOutcome::Reclaimed { task } => {
                 reclaimed += 1;
-                println!("  reclaimed multiverse/{task}");
+                println!("  {reclaim} multiverse/{task}");
             }
             BranchOutcome::Archived { task, .. } => {
                 archived += 1;
-                println!("  archived multiverse/{task} -> refs/multiverse/archive/{task}");
+                println!("  {archive} multiverse/{task} -> refs/multiverse/archive/{task}");
             }
         }
     }
@@ -957,8 +1006,8 @@ fn prune(worktrees: &Worktrees, args: &ArgMatches) -> Result<(), Failure> {
     // lanes this project's own `lanes()` still lists — reported the same
     // way a lane's own `build_dir_freed` already is. Card
     // `20261119-b-c3f9f5`: never a hash dir a lane above already reported
-    // (freed, would free, or kept) — plain `--prune` removes a lane but
-    // only measures its build-dir, which then reads as orphaned here.
+    // (freed, would free, or kept) — a removed lane's kept build-dir is
+    // still on disk and reads as orphaned here.
     let reported_build_dirs: Vec<PathBuf> = outcomes
         .iter()
         .filter_map(|outcome| match outcome {
@@ -972,16 +1021,16 @@ fn prune(worktrees: &Worktrees, args: &ArgMatches) -> Result<(), Failure> {
     let orphaned_build_dirs = match only {
         Some(_) => Vec::new(),
         None => worktrees
-            .prune_orphaned_build_dirs_skipping(preview_caches, &reported_build_dirs)
+            .prune_orphaned_build_dirs_skipping(dry_run, &reported_build_dirs)
             .map_err(fail)?,
     };
-    for line in orphaned_build_dir_lines(&orphaned_build_dirs, preview_caches) {
+    for line in orphaned_build_dir_lines(&orphaned_build_dirs, dry_run) {
         println!("{line}");
     }
     let lanes = outcomes.len();
 
     println!();
-    println!("removed {removed} of {lanes}");
+    println!("{remove} {removed} of {lanes}");
     // Python's real (non-dry-run) path never prints this combined
     // breakdown, or the blank line ahead of it — only `removed N of M`
     // and, when there were orphans, `reclaimed N of M`. The blank line
@@ -995,7 +1044,7 @@ fn prune(worktrees: &Worktrees, args: &ArgMatches) -> Result<(), Failure> {
             None => format!("{orphaned} orphaned branch(es)"),
         };
         let breakdown = format!(
-            "{removed} removed, {reclaimed} reclaimed, {archived} archived, {kept} kept \
+            "{removed} to remove, {reclaimed} to reclaim, {archived} to archive, {kept} kept \
              ({lanes} lane(s), {branches})"
         );
         println!();
@@ -1007,10 +1056,13 @@ fn prune(worktrees: &Worktrees, args: &ArgMatches) -> Result<(), Failure> {
                 .deep_prune(&found, dry_run, &mut std::io::stdout().lock())
                 .map_err(fail)?;
         }
-        print_quarantine_outcomes(worktrees, only, preview_caches)?;
+        print_quarantine_outcomes(worktrees, only, dry_run)?;
         if only.is_none() {
-            prune_failed_start_evidence(worktrees, args, preview_caches)?;
+            prune_failed_start_evidence(worktrees, args, dry_run)?;
         }
+    }
+    if dry_run {
+        println!("{}", confirm_line(args));
     }
     Ok(())
 }
@@ -1104,9 +1156,9 @@ fn quarantine_reason_text(reason: QuarantineReason) -> &'static str {
 /// `--deep`'s own report for `Worktrees::prune_quarantine` (card
 /// `20261106-b-3d2774`), in the same verbose "deep ..." per-path style
 /// `deep_prune` already uses for its own accumulated housekeeping — never
-/// part of a plain `--prune`, matching that convention, and so never
+/// part of a `--prune` without it, matching that convention, and so never
 /// exercised by `conformance/diff_fuzz.py`'s own `worktrees` fuzz action,
-/// which only ever drives plain `--prune`.
+/// which never passes `--deep`.
 fn print_quarantine_outcomes(
     worktrees: &Worktrees,
     only: Option<&[String]>,
@@ -1611,6 +1663,60 @@ mod tests {
     impl Drop for TempRepo {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The plan names every ignored path up to five, then only counts them.
+    #[test]
+    fn ignored_line_counts_every_path_and_names_the_first_five() {
+        let paths: Vec<String> = ["a", "b/", "c", "d", "e", "f", "g"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(ignored_line(&[]), None);
+        assert_eq!(
+            ignored_line(&paths[..5]).unwrap(),
+            "    would delete 5 ignored path(s): a, b/, c, d, e"
+        );
+        assert_eq!(
+            ignored_line(&paths).unwrap(),
+            "    would delete 7 ignored path(s): a, b/, c, d, e, and 2 more"
+        );
+    }
+
+    /// The command a plan ends with is the plan's own plus `--yes`. Fails when
+    /// an option is dropped, or a path the shell would split is not quoted.
+    #[test]
+    fn confirm_line_repeats_the_options_of_the_plan() {
+        for (argv, expected) in [
+            (
+                &["demo", "--prune", "--dry-run"][..],
+                "multiverse worktrees demo --prune --yes",
+            ),
+            (
+                &[
+                    "my project",
+                    "--prune",
+                    "--force",
+                    "--lane",
+                    "one",
+                    "--deep",
+                    "--lane",
+                    "two",
+                    "--config",
+                    "alt.toml",
+                ][..],
+                "multiverse worktrees 'my project' --prune --lane one --lane two --deep \
+                 --force --config alt.toml --yes",
+            ),
+        ] {
+            let matches = crate::args::command()
+                .try_get_matches_from(["multiverse", "worktrees"].iter().chain(argv))
+                .unwrap();
+            let (_, sub) = matches.subcommand().unwrap();
+            assert_eq!(
+                confirm_line(sub),
+                format!("nothing was removed; to do it: {expected}")
+            );
         }
     }
 
@@ -2744,6 +2850,21 @@ mod tests {
         }
     }
 
+    /// A real prune of `task` alone. `--lane` leaves out the project-wide
+    /// shared-build sweep, which a `CARGO_BUILD_BUILD_DIR` inherited by this
+    /// process would point at the host's own cache.
+    fn prune_lane_args<'a>(path: &'a str, task: &'a str) -> [&'a str; 7] {
+        [
+            "multiverse",
+            "worktrees",
+            path,
+            "--prune",
+            "--yes",
+            "--lane",
+            task,
+        ]
+    }
+
     /// Card `20261122-b-78bcf9`, through the real CLI: a done lane whose
     /// branch is *not* merged is kept for that, not for its live cwd. Its
     /// pane is gone (no live Herdr), so `--prune` names the leftover and
@@ -2761,7 +2882,7 @@ mod tests {
 
         let path = repo.0.to_str().unwrap();
         let matches = crate::args::command()
-            .try_get_matches_from(["multiverse", "worktrees", path, "--prune"])
+            .try_get_matches_from(prune_lane_args(path, task))
             .unwrap();
         let (_, sub) = matches.subcommand().unwrap();
         assert!(run(sub).is_ok());
@@ -2781,7 +2902,8 @@ mod tests {
     fn cli_prune_lists_ssh_holders_and_signals_none() {
         let repo = TempRepo::new();
         let worktrees = Worktrees::new(&repo.0).unwrap();
-        let lane = done_lane(&worktrees, "20261101-builder-445c35");
+        let task = "20261101-builder-445c35";
+        let lane = done_lane(&worktrees, task);
         let _herdr = HerdrEnvGuard::unreachable();
         let mut master = LaneChild::sleep_in(&lane.path);
         let mut proxy = LaneChild::sleep_in(&lane.path);
@@ -2805,12 +2927,7 @@ mod tests {
         });
 
         let matches = crate::args::command()
-            .try_get_matches_from([
-                "multiverse",
-                "worktrees",
-                repo.0.to_str().unwrap(),
-                "--prune",
-            ])
+            .try_get_matches_from(prune_lane_args(repo.0.to_str().unwrap(), task))
             .unwrap();
         let (_, sub) = matches.subcommand().unwrap();
         assert!(run(sub).is_ok());
@@ -2892,18 +3009,18 @@ mod tests {
         let _cwd = hold_lane_cwd(&child, &lane.path);
 
         let path = repo.0.to_str().unwrap();
-        let plain = crate::args::command()
-            .try_get_matches_from(["multiverse", "worktrees", path, "--prune"])
+        let confirmed = crate::args::command()
+            .try_get_matches_from(prune_lane_args(path, task))
             .unwrap();
-        let (_, sub) = plain.subcommand().unwrap();
+        let (_, sub) = confirmed.subcommand().unwrap();
         assert!(run(sub).is_ok());
         assert!(
             lane.path.exists(),
-            "a plain --prune must keep a lane with a live process cwd"
+            "--prune --yes must keep a lane with a live process cwd"
         );
         assert!(
             child.borrow_mut().not_signalled(),
-            "a plain --prune must never signal the process"
+            "--prune --yes must never signal the process"
         );
     }
 
@@ -2974,7 +3091,7 @@ mod tests {
         assert_eq!(
             error,
             format!(
-                "{} still has a live agent pane (idle); rerun with --force to remove it anyway.",
+                "{} still has a live agent pane (idle); rerun with --force --yes to remove it anyway.",
                 lane.task
             )
         );

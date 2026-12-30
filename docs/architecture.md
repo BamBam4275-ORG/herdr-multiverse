@@ -675,7 +675,7 @@ at any point leaves no entry without a record. Both changes happen under the
 vendor store's own lock, which also guards the record, so there is no
 separate lock to wait for under `dispatch.lock`.
 
-`worktrees --prune` removes the entries of lanes whose worktree is gone. It
+`worktrees --prune --yes` removes the entries of lanes whose worktree is gone. It
 holds the project lock while it looks at each lane, because lanes are created
 under it, and it never waits for a vendor store's lock while holding it. See
 [configuration](configuration.md#removal-with-the-lane) for what is kept.

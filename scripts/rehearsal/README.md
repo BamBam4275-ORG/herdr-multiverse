@@ -15,6 +15,8 @@ project, a real `config.toml`, or real Herdr — every script here except
 - `write_parity.sh` — the same, extended to commands that write or decide
   (`dispatch --dry-run`, `sweep --dry-run`, `worktrees --prune --dry-run`,
   `tasks --reconcile`, `halt on/off`, `backlog add/annotate/done`).
+  Every `worktrees-prune-*` row is a DIFF by design: Rust's plan says
+  `would remove`, names ignored paths and ends with the command to run.
 - `compare.py` — normalizes and diffs the Python-vs-Rust stdout/stderr
   `read_parity.sh`/`write_parity.sh` capture.
 - `diff_trees.py` — the same normalization, applied to two sandbox

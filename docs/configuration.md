@@ -1217,8 +1217,8 @@ Unclaimed projects are checked without creating `.multiverse/` or `start.lock`.
 
 A session carrying the token must still match the claim before `dispatch`,
 task outcome writes and `--reconcile`, backlog writes, worktree merge,
-prune, rescue or restore, activity send, reply, close, broadcast, nudge or
-update, lifecycle commands, `halt on/off`, `grant` writes, or `council`.
+rescue or restore, `worktrees --prune --yes`, activity send, reply, close,
+broadcast, nudge or update, lifecycle commands, `halt on/off`, `grant` writes, or `council`.
 The hub checks its own claim when acting for the fleet. A leaf session also
 checks any explicitly selected target project. A mismatch refuses before
 writes with exit `2`:
@@ -1423,7 +1423,7 @@ the locks are free, and a ticket that is still queued waits for the next
 drain. A drain that dies halfway leaves the lane, and the next drain removes
 it, unless it holds commits or files the drain did not write. The trust entry
 it left is taken over by the next start of that ticket, or removed by
-`worktrees --prune` once the lane is gone (see
+`worktrees --prune --yes` once the lane is gone (see
 [Removal with the lane](#removal-with-the-lane)).
 
 One drain at a time prepares a lane, holding `dispatch-queue/prepare.lock` in
@@ -2440,15 +2440,31 @@ things before it lands a lane:
   component or contains a control character, an unknown key in
   `[lane_setup]`, or a non-list value is a load error (exit code 3). For
   any other ignored file, the refusal names the path and shows the
-  `regenerable` entry that would declare it. `--prune` uses the same list,
-  discards matching ignored output without rescuing it, and names it as
+  `regenerable` entry that would declare it. `--prune --yes` uses the same
+  list, discards matching ignored output without rescuing it, and names it as
   `skipped (regenerable) <path>` after removing a lane. Tracked changes,
-  unmerged work, live occupants and processes, and other ignored files
-  still prevent removal.
+  unmerged work, and live occupants and processes still prevent removal.
+  Other ignored files go with the lane, so the
+  [plan](#prune-plans-first) names them.
+
+## Prune plans first
+
+`multiverse worktrees <path> --prune` is a plan. It changes nothing, exactly
+like `--prune --dry-run`, and its last line is the command that does it, with
+the same `--lane`, `--deep` and `--force`. Only `--yes` removes anything.
+`--force` alone is a plan too, and `--dry-run` wins over `--yes`.
+
+The plan gives each lane the verdict the `--yes` run gives it. `--yes` also
+confirms the ignored files that go with a lane, and the plan names them:
+`would delete N ignored path(s): <the first five>`. A folder that is ignored
+as a whole counts as one path. Paths that neither the built-in list nor
+`[lane_setup] regenerable` covers come first, because they may exist nowhere
+else. The lane's `.multiverse/` is not in that list: it is
+[kept](#quarantined-lane-state).
 
 ## Git repositories inside a lane's state
 
-`worktrees --prune` removes a lane only after it has copied the lane's
+`worktrees --prune --yes` removes a lane only after it has copied the lane's
 `.multiverse/` to the project's. That copy leaves out folders such as `target`
 and `input`, also inside a clone an agent made there. So prune first looks for
 git repositories in the lane's `.multiverse/`: a folder with a `.git` folder or
@@ -2463,7 +2479,7 @@ while one of them holds:
 
 The reason names the repository and what it holds, for example `kept — git
 repository <path> holds 2 commit(s) on no remote-tracking branch; push or move
-it first`. `--dry-run` says the same, and neither `--yes` nor `--force`
+it first`. The plan says the same, and neither `--yes` nor `--force`
 overrides it. Push the work, or move the repository out of the lane.
 
 A repository git cannot read, one of another user, and a folder prune cannot
@@ -2482,7 +2498,7 @@ folder or from scratch, and prints `deep kept <path> — <reason>`.
 
 ## Quarantined lane state
 
-When `worktrees --prune` removes a lane, it moves the lane's whole
+When `worktrees --prune --yes` removes a lane, it moves the lane's whole
 `.multiverse/` to `.multiverse/worktree-state/<task-id>-<nonce>/` in the
 project, so a late write is not lost. Everything else the lane has there is
 copied to the project's `.multiverse/` first; the line `N artifact(s) are saved
@@ -2492,8 +2508,8 @@ to .multiverse first` counts the files the project does not have yet.
   `venv`, `.venv`, `__pycache__`, `node_modules`, `.pytest_cache`, `target`
   or `*.egg-info` at any depth under `tasks/<id>/`, except inside a nested
   `input/` or `worktrees/`. A symlink with one of those names is removed as
-  a link; its target is not touched. This needs neither `--deep` nor
-  `--yes`. The list is built in: `[lane_setup] regenerable` does not extend
+  a link; its target is not touched. This does not need `--deep`. The list
+  is built in: `[lane_setup] regenerable` does not extend
   it. Do not keep a report or other evidence in a directory with one of
   these names, because rescue does not copy it either. Nothing inside a git
   repository is dropped, and a cache with a repository in it stays whole.
@@ -2522,12 +2538,12 @@ project do not run:
 - **`--deep`:** only the named lanes' copies are considered, by the rules
   above. Old task files, scratch and failed-to-start evidence stay, also
   those of the named lanes. A copy of a lane that is already gone needs a
-  `--prune --deep` without `--lane`, since its id has no worktree to name.
+  `--prune --deep --yes` without `--lane`, since its id has no worktree to name.
 - **Orphaned branches and orphaned build-dirs:** not looked at. A named
   lane's own branch and build-dir are handled as in any prune.
 - **Folder-trust entries:** only those of the lanes this run removed or
   archived go. The entry of any other lane that is gone stays for the next
-  `--prune` without `--lane`.
+  `--prune --yes` without `--lane`.
 
 ## Merge commit, fast-forward, and the merged-tip ref
 
@@ -2716,8 +2732,8 @@ the root counts as a per-lane cache.
 - **Orphan sweep:** any other hash dir under the shared root is freed only
   when every workspace its evidence names is gone. It is kept if it names
   any live workspace or was not read in full.
-- **Authorization:** caches are freed only with `--yes` (or `--force`).
-  Plain `--prune` and `--dry-run` only report `would free`.
+- **Authorization:** caches are freed only with `--yes`. A
+  [plan](#prune-plans-first) only reports `would free`.
 - **Output:** `freed`/`would free build-dir (N bytes)` under a lane, or
   `kept build-dir — <reason>` / `build-dir unresolved — <reason>`. The
   orphan sweep prints `cargo shared-build <dir>` followed by the same
@@ -3329,7 +3345,7 @@ store. The project key is the one the lane guard uses. If the record cannot
 be written, no entry is added: a Codex or Grok dispatch is refused, and an
 Antigravity one warns and continues.
 
-`multiverse worktrees <path> --prune` then removes the recorded entries of
+`multiverse worktrees <path> --prune --yes` then removes the recorded entries of
 every lane of that project whose worktree does not exist: one it has just
 removed or archived, and one whose dispatch was killed before the lane was
 admitted. With `--lane` it removes only those of the lanes it has just removed
@@ -3339,7 +3355,7 @@ that is replaced or continued with `--into`, for as long as its worktree
 exists. A dispatch that is refused takes its own entry back at once,
 including one that a killed dispatch or drain left for the same lane.
 
-Prune prints `removed trust entry of <lane> from <store>`. With `--dry-run`
+Prune prints `removed trust entry of <lane> from <store>`. Without `--yes`
 it prints `would remove trust entry of <lane> from <store>` and writes
 nothing. These entries are always kept:
 

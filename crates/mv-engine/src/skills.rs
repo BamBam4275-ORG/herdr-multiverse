@@ -516,9 +516,10 @@ mod tests {
     }
 
     #[test]
-    fn worktrees_skill_names_the_prune_dry_run_preview() {
+    fn worktrees_skill_says_prune_is_a_plan_without_yes() {
         let body = playbook_from("worktrees", &Source::Embedded).unwrap();
-        assert!(body.contains("--prune --dry-run"));
+        assert!(body.contains("`--prune` without `--yes` is the plan"));
+        assert!(body.contains("multiverse worktrees <path> --prune --yes"));
         assert!(body.contains("PREDICT THE SPLIT"));
     }
 

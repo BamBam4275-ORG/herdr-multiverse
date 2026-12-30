@@ -3303,16 +3303,23 @@ fn worktrees_prune_sweeps_recorded_orphans_without_deleting_unique_work() {
     assert_code(&preview, 0);
     let report = stdout(&preview);
     assert!(
-        report.contains(&format!("reclaimed {merged_branch}")),
+        report.contains(&format!("would reclaim {merged_branch}")),
         "{report}"
     );
-    assert!(report.contains("archived multiverse/patch"), "{report}");
-    assert!(report.contains("archived multiverse/assessed"), "{report}");
+    for task in ["patch", "assessed"] {
+        let line = format!("would archive multiverse/{task}");
+        assert!(report.contains(&line), "{report}");
+    }
     assert!(report.contains("kept multiverse/unique"), "{report}");
     assert!(report.contains("kept multiverse/unrecorded"), "{report}");
     assert_eq!(sandbox.snapshot(), before);
 
-    let result = sandbox.cli(&["worktrees", sandbox.project.to_str().unwrap(), "--prune"]);
+    let result = sandbox.cli(&[
+        "worktrees",
+        sandbox.project.to_str().unwrap(),
+        "--prune",
+        "--yes",
+    ]);
     assert_code(&result, 0);
     assert!(!sandbox
         .project
@@ -3360,7 +3367,7 @@ fn worktrees_deep_requires_prune_before_any_side_effect() {
 
 #[test]
 fn worktrees_prune_confirmation_allows_ignored_files_but_never_tracked_changes() {
-    for confirmation in ["--yes", "--force"] {
+    for confirmation in [&["--yes"][..], &["--yes", "--force"]] {
         let sandbox = Sandbox::new();
         let task = sandbox.seed_task();
         fs::write(
@@ -3375,17 +3382,19 @@ fn worktrees_prune_confirmation_allows_ignored_files_but_never_tracked_changes()
         fs::create_dir(lane.path.join("ignored")).unwrap();
         let ignored = lane.path.join("ignored/only-copy");
         fs::write(&ignored, "confirmed disposal\n").unwrap();
-        let path = sandbox.project.to_str().unwrap();
-        let preview = sandbox.cli(&["worktrees", path, "--prune", "--dry-run"]);
-        assert_code(&preview, 0);
-        assert!(stdout(&preview).contains("unrescued ignored file"));
-        let confirmed = sandbox.cli(&["worktrees", path, "--prune", "--dry-run", confirmation]);
-        assert_code(&confirmed, 0);
-        assert!(
-            stdout(&confirmed).contains("would remove"),
-            "{}",
-            stdout(&confirmed)
-        );
+        for extra in [
+            &[][..],
+            &["--dry-run"],
+            &["--force"],
+            &["--dry-run", "--yes"],
+            &["--dry-run", "--yes", "--force"],
+        ] {
+            let plan = prune_project(&sandbox, extra);
+            assert!(
+                plan.contains("    would delete 1 ignored path(s): ignored/\n    would remove\n"),
+                "{extra:?}: {plan}"
+            );
+        }
         assert_eq!(
             fs::read_to_string(&ignored).unwrap(),
             "confirmed disposal\n"
@@ -3393,9 +3402,8 @@ fn worktrees_prune_confirmation_allows_ignored_files_but_never_tracked_changes()
         assert!(worktrees.branch_exists(task).unwrap());
 
         fs::write(lane.path.join("README.md"), "uncommitted work\n").unwrap();
-        let dirty = sandbox.cli(&["worktrees", path, "--prune", confirmation]);
-        assert_code(&dirty, 0);
-        assert!(stdout(&dirty).contains("lane has uncommitted changes"));
+        let dirty = prune_project(&sandbox, confirmation);
+        assert!(dirty.contains("lane has uncommitted changes"), "{dirty}");
         assert!(ignored.exists());
         worktree_git(
             &sandbox,
@@ -3408,9 +3416,8 @@ fn worktrees_prune_confirmation_allows_ignored_files_but_never_tracked_changes()
             ],
         );
 
-        let removed = sandbox.cli(&["worktrees", path, "--prune", confirmation]);
-        assert_code(&removed, 0);
-        assert!(!lane.path.exists(), "{}", stdout(&removed));
+        let removed = prune_project(&sandbox, confirmation);
+        assert!(!lane.path.exists(), "{removed}");
         assert!(!worktrees.branch_exists(task).unwrap());
     }
 }
@@ -3438,7 +3445,12 @@ fn worktrees_prune_removes_only_the_removed_lanes_guard() {
         fs::create_dir_all(path.join("guard-bin")).unwrap();
         fs::write(path.join("guard-bin/wrapper"), "guard").unwrap();
     }
-    let args = ["worktrees", sandbox.project.to_str().unwrap(), "--prune"];
+    let args = [
+        "worktrees",
+        sandbox.project.to_str().unwrap(),
+        "--prune",
+        "--yes",
+    ];
     let preview = sandbox.cli(&[args[0], args[1], args[2], "--dry-run"]);
     assert_code(&preview, 0);
     assert!(guard.exists());
@@ -3545,7 +3557,12 @@ fn worktrees_prune_removes_only_the_recorded_trust_entries_of_gone_lanes() {
     let gone = [record(pruned, &vendor), record(killed, &vendor)];
     let stay = [record(live, &vendor), record(pruned, &broken)];
 
-    let args = ["worktrees", sandbox.project.to_str().unwrap(), "--prune"];
+    let args = [
+        "worktrees",
+        sandbox.project.to_str().unwrap(),
+        "--prune",
+        "--yes",
+    ];
     let preview = sandbox.cli(&[args[0], args[1], args[2], "--dry-run"]);
     assert_code(&preview, 0);
     for lane in [pruned, killed] {
@@ -3613,7 +3630,12 @@ fn worktrees_prune_warns_and_preserves_symlinked_guards() {
         let target = sandbox.root.join("guard-target");
         fs::rename(&linked, &target).unwrap();
         std::os::unix::fs::symlink(&target, &linked).unwrap();
-        let removed = sandbox.cli(&["worktrees", sandbox.project.to_str().unwrap(), "--prune"]);
+        let removed = sandbox.cli(&[
+            "worktrees",
+            sandbox.project.to_str().unwrap(),
+            "--prune",
+            "--yes",
+        ]);
         assert_code(&removed, 0);
         assert!(!lane.path.exists(), "{}", stdout(&removed));
         assert!(fs::symlink_metadata(&linked).unwrap().is_symlink());
@@ -3676,7 +3698,7 @@ fn worktrees_prune_leads_with_the_live_occupant_refusal() {
         ),
     )
     .unwrap();
-    for extra in [&["--dry-run"][..], &[][..]] {
+    for extra in [&["--dry-run"][..], &["--yes"]] {
         let mut args = vec!["worktrees", sandbox.project.to_str().unwrap(), "--prune"];
         args.extend_from_slice(extra);
         let output = sandbox.cli(&args);
@@ -3698,8 +3720,8 @@ fn worktrees_prune_leads_with_the_live_occupant_refusal() {
 /// Card `20261124-b-458d3f`: a clean, failed-to-start lane (0 commits, no
 /// pane) whose `done` status outlived its `result.md` was kept by `--prune`
 /// on a bare "No such file or directory (os error 2)", even with `--force`
-/// after `--rescue`. Plain `--prune` now keeps it naming the missing file;
-/// `--force` removes it.
+/// after `--rescue`. `--prune --yes` now keeps it naming the missing file;
+/// `--force` removes it, with `--yes` like any other prune.
 #[test]
 fn worktrees_prune_force_removes_a_rescued_lane_missing_its_result() {
     let sandbox = Sandbox::new();
@@ -3723,7 +3745,7 @@ fn worktrees_prune_force_removes_a_rescued_lane_missing_its_result() {
     // The project's copy `--rescue` just made: that status now wins.
     let missing = format!("/.multiverse/tasks/{task}/result.md is missing");
 
-    let kept = sandbox.cli(&["worktrees", path, "--prune"]);
+    let kept = sandbox.cli(&["worktrees", path, "--prune", "--yes"]);
     assert_code(&kept, 0);
     let report = stdout(&kept);
     assert!(
@@ -3732,7 +3754,11 @@ fn worktrees_prune_force_removes_a_rescued_lane_missing_its_result() {
     );
     assert!(lane.path.exists());
 
-    let forced = sandbox.cli(&["worktrees", path, "--prune", "--force"]);
+    let plan = prune_project(&sandbox, &["--force"]);
+    assert!(plan.contains("    would remove\n"), "{plan}");
+    assert!(lane.path.exists(), "--force without --yes is a plan");
+
+    let forced = sandbox.cli(&["worktrees", path, "--prune", "--force", "--yes"]);
     assert_code(&forced, 0);
     assert!(!lane.path.exists(), "{}", stdout(&forced));
 }
@@ -3773,7 +3799,12 @@ fn worktrees_prune_frees_an_orphaned_build_dir_only_with_yes() {
             .expect("run built multiverse binary")
     };
 
-    for extra in [&[][..], &["--dry-run"], &["--dry-run", "--yes"]] {
+    for extra in [
+        &[][..],
+        &["--dry-run"],
+        &["--dry-run", "--yes"],
+        &["--force"],
+    ] {
         let output = prune(extra);
         assert_code(&output, 0);
         let out = stdout(&output);
@@ -3824,10 +3855,9 @@ fn lane_with_build_dir(sandbox: &Sandbox) -> PathBuf {
     build_dir
 }
 
-/// Card `20261119-b-c3f9f5`: plain `--prune` removes an eligible lane but
-/// only measures its build-dir, and the orphaned shared-build sweep in the
-/// same run used to report that same hash dir a second time. Each hash dir
-/// is now reported once per run, and `--yes` still frees it exactly once.
+/// Card `20261119-b-c3f9f5`: the orphaned shared-build sweep used to report a
+/// lane's hash dir a second time in the same run. Each hash dir is now
+/// reported once, in the plan and in the run that frees it.
 #[test]
 fn worktrees_prune_reports_a_removed_lanes_build_dir_once_per_run() {
     let prune = |sandbox: &Sandbox, extra: &[&str]| {
@@ -3845,19 +3875,12 @@ fn worktrees_prune_reports_a_removed_lanes_build_dir_once_per_run() {
     let sandbox = Sandbox::new();
     let build_dir = lane_with_build_dir(&sandbox);
     let out = prune(&sandbox, &[]);
-    assert!(out.contains("    removed"), "{out}");
+    assert!(out.contains("    would remove\n"), "{out}");
     assert_eq!(out.matches("build-dir (").count(), 1, "{out}");
     assert!(out.contains("    would free build-dir ("), "{out}");
     assert!(!out.contains("cargo shared-build"), "{out}");
-    assert!(build_dir.exists(), "plain --prune must not delete it");
-    // The lane is gone now, so only the sweep still sees the hash dir.
-    let out = prune(&sandbox, &["--yes"]);
-    assert_eq!(out.matches("build-dir (").count(), 1, "{out}");
-    assert!(out.contains("    freed build-dir ("), "{out}");
-    assert!(!build_dir.exists(), "--prune --yes must delete it");
+    assert!(build_dir.exists(), "a plan must not delete it");
 
-    let sandbox = Sandbox::new();
-    let build_dir = lane_with_build_dir(&sandbox);
     let out = prune(&sandbox, &["--yes"]);
     assert!(out.contains("    removed"), "{out}");
     assert_eq!(out.matches("build-dir (").count(), 1, "{out}");
@@ -3890,7 +3913,7 @@ fn worktrees_prune_says_a_lanes_build_dir_is_unresolved_without_naming_the_share
     fs::remove_dir_all(&build_dir).unwrap();
     let shared_root = sandbox.root.join("cargo-home/shared-build");
 
-    let out = prune_with_cargo_home(&sandbox, &[]);
+    let out = prune_with_cargo_home(&sandbox, &["--yes"]);
 
     assert!(out.contains("    removed"), "{out}");
     assert!(
@@ -4122,6 +4145,180 @@ const LANE_A: &str = "20261230-builder-aaaaaa";
 const LANE_B: &str = "20261230-builder-bbbbbb";
 const LANE_C: &str = "20261230-builder-cccccc";
 
+/// What the report says about `task`: a kept lane's whole line, else which of
+/// the two ways it goes, in the words of a plan or of a run.
+fn verdict(out: &str, task: &str) -> String {
+    let start = format!("  {task}  ");
+    let mut lines = out.lines().skip_while(|line| !line.starts_with(&start));
+    let first = lines.next().unwrap_or_else(|| panic!("{task}: {out}"));
+    if first.contains("  kept — ") {
+        return first.to_owned();
+    }
+    lines
+        .take_while(|line| line.starts_with("    "))
+        .find_map(|line| match line.trim_start() {
+            "would remove" | "removed (held nothing)" => Some("remove"),
+            "would archive" => Some("archive"),
+            line if line.starts_with("archived at ") => Some("archive"),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{task}: {out}"))
+        .to_owned()
+}
+
+/// Card `20261230-b-048b2d`: a coordinator ran `--prune` to see what it would
+/// do, and it removed every finished lane. Fails when anything goes, or is
+/// written, before `--yes`; when a plan says that something happened; or when
+/// the run treats a lane differently from the plan. `LANE_A` is removable,
+/// `LANE_B` has landed under another sha, `LANE_C` is dirty. Git's index files
+/// are not compared: reading a status may refresh them.
+#[test]
+fn worktrees_prune_is_a_plan_until_yes() {
+    let sandbox = Sandbox::new();
+    let lanes = finished_lanes(&sandbox, &[LANE_A, LANE_B, LANE_C]);
+    let project = sandbox.project.canonicalize().unwrap();
+    fs::create_dir_all(project.join(".git/info")).unwrap();
+    fs::write(project.join(".git/info/exclude"), "local.env\nprivate/\n").unwrap();
+
+    let report = Path::new(".multiverse/tasks")
+        .join(LANE_A)
+        .join("result.md");
+    fs::create_dir_all(lanes[0].join(&report).parent().unwrap()).unwrap();
+    fs::write(lanes[0].join(&report), "finding\n").unwrap();
+    fs::create_dir(lanes[0].join("private")).unwrap();
+    for file in ["local.env", "private/one", "private/two"] {
+        fs::write(lanes[0].join(file), "only here\n").unwrap();
+    }
+
+    let landed = lanes[1].to_str().unwrap();
+    fs::write(lanes[1].join("landed"), "landed\n").unwrap();
+    worktree_git(&sandbox, &["-C", landed, "add", "landed"]);
+    worktree_git(&sandbox, &["-C", landed, "commit", "-m", "landed"]);
+    let landed_tip = worktree_git(&sandbox, &["-C", landed, "rev-parse", "HEAD"]);
+    fs::write(sandbox.project.join("other"), "unrelated\n").unwrap();
+    worktree_git(&sandbox, &["add", "other"]);
+    worktree_git(&sandbox, &["commit", "-m", "unrelated"]);
+    worktree_git(&sandbox, &["cherry-pick", &landed_tip]);
+
+    fs::write(lanes[2].join("README.md"), "uncommitted\n").unwrap();
+
+    worktree_git(&sandbox, &["branch", "multiverse/orphan"]);
+    let log = sandbox.project.join(".multiverse/routing.log");
+    let mut records = fs::read_to_string(&log).unwrap();
+    records.push_str("2026-12-30T00:00:00+00:00\tevent=result\ttask=orphan\tstatus=done\n");
+    fs::write(&log, records).unwrap();
+
+    let state = sandbox.root.join("runtime");
+    fs::create_dir_all(&state).unwrap();
+    let state = state.canonicalize().unwrap();
+    let guard = mv_engine::runner::lane_guard_task_dir(&state, &project, LANE_A).unwrap();
+    fs::create_dir_all(guard.join("guard-bin")).unwrap();
+    fs::write(guard.join("guard-bin/wrapper"), "guard").unwrap();
+    let vendor = mv_core::test_support::private_tempdir();
+    let vendor = vendor.path().canonicalize().unwrap();
+    let store = vendor.join("config.toml");
+    let trusted = project.join(".multiverse/worktrees").join(LANE_A);
+    let entry = format!(
+        "[projects.\"{}\"]\ntrust_level = \"trusted\"\n",
+        trusted.display()
+    );
+    fs::write(&store, &entry).unwrap();
+    let trust = state
+        .join("lane-trust")
+        .join(guard.strip_prefix(state.join("lane-guard")).unwrap());
+    fs::create_dir_all(&trust).unwrap();
+    let name = mv_core::crc32::crc32_hex(store.to_str().unwrap().as_bytes());
+    let record = serde_json::json!({
+        "vendor": "codex",
+        "config_dir": vendor,
+        "store": store,
+        "lane": trusted,
+    });
+    fs::write(trust.join(format!("codex-{name}.json")), record.to_string()).unwrap();
+
+    let snapshot = || {
+        let mut files = sandbox.snapshot();
+        files.retain(|path, _| {
+            (path.starts_with(sandbox.project.file_name().unwrap())
+                && path.file_name().is_none_or(|name| name != "index"))
+                || path.starts_with("runtime/lane-guard")
+                || path.starts_with("runtime/lane-trust")
+        });
+        files
+    };
+    let before = snapshot();
+    let command = format!(
+        "nothing was removed; to do it: multiverse worktrees '{}' --prune",
+        sandbox.project.display()
+    );
+    let plan = prune_project(&sandbox, &[]);
+    for (extra, options) in [
+        (&[][..], ""),
+        (&["--dry-run"][..], ""),
+        (&["--dry-run", "--yes"][..], ""),
+        (&["--force"][..], " --force"),
+        (&["--deep"][..], " --deep"),
+        (
+            &["--dry-run", "--yes", "--force", "--deep"][..],
+            " --deep --force",
+        ),
+    ] {
+        let out = prune_project(&sandbox, extra);
+        assert!(snapshot() == before, "{extra:?} changed something: {out}");
+        assert_eq!(fs::read_to_string(&store).unwrap(), entry, "{extra:?}");
+        let (body, last) = out.trim_end().rsplit_once('\n').unwrap();
+        assert_eq!(last, format!("{command}{options} --yes"), "{extra:?}");
+        for word in ["removed", "rescued", "reclaimed", "archived", "freed"] {
+            assert!(!body.contains(word), "{extra:?} says {word}: {out}");
+        }
+        for task in [LANE_A, LANE_B, LANE_C] {
+            assert_eq!(verdict(&out, task), verdict(&plan, task), "{extra:?}");
+        }
+        if options.is_empty() {
+            assert_eq!(out, plan, "{extra:?}");
+        }
+    }
+    for line in [
+        "    would delete 2 ignored path(s): local.env, private/",
+        "  would reclaim multiverse/orphan",
+        "would remove 1 of 3",
+    ] {
+        assert!(plan.lines().any(|found| found == line), "{line}: {plan}");
+    }
+    assert_eq!(verdict(&plan, LANE_A), "remove");
+    assert_eq!(verdict(&plan, LANE_B), "archive");
+
+    let out = prune_project(&sandbox, &["--yes"]);
+    for task in [LANE_A, LANE_B, LANE_C] {
+        assert_eq!(verdict(&out, task), verdict(&plan, task), "{out}");
+    }
+    assert!(!out.contains("nothing was removed"), "{out}");
+    assert!(!lanes[0].exists() && !lanes[1].exists(), "{out}");
+    assert!(lanes[2].exists(), "{out}");
+    let worktrees = mv_state::worktrees::Worktrees::new(&sandbox.project).unwrap();
+    for (task, stays) in [
+        (LANE_A, false),
+        (LANE_B, false),
+        (LANE_C, true),
+        ("orphan", false),
+    ] {
+        assert_eq!(worktrees.branch_exists(task).unwrap(), stays, "{task}");
+    }
+    assert_eq!(
+        worktree_git(
+            &sandbox,
+            &["rev-parse", &format!("refs/multiverse/archive/{LANE_B}")]
+        ),
+        landed_tip
+    );
+    assert_eq!(
+        fs::read_to_string(sandbox.project.join(&report)).unwrap(),
+        "finding\n"
+    );
+    assert!(!guard.exists(), "{out}");
+    assert!(!fs::read_to_string(&store).unwrap().contains(LANE_A));
+}
+
 /// Fails when `--lane` does not reach the lane pass (the neighbour goes too)
 /// or when the orphaned branch sweep still runs. The full prune at the end
 /// takes both, so neither stayed for a reason of its own.
@@ -4136,7 +4333,7 @@ fn worktrees_prune_lane_removes_only_the_named_lane() {
     fs::write(&log, records).unwrap();
     let worktrees = mv_state::worktrees::Worktrees::new(&sandbox.project).unwrap();
 
-    let out = prune_project(&sandbox, &["--lane", LANE_A]);
+    let out = prune_project(&sandbox, &["--yes", "--lane", LANE_A]);
     assert!(!lanes[0].exists(), "{out}");
     assert!(!worktrees.branch_exists(LANE_A).unwrap(), "{out}");
     assert!(out.contains("removed 1 of 1"), "{out}");
@@ -4145,7 +4342,7 @@ fn worktrees_prune_lane_removes_only_the_named_lane() {
     assert!(worktrees.branch_exists("orphan").unwrap(), "{out}");
     assert!(!out.contains(LANE_B) && !out.contains("orphan"), "{out}");
 
-    let out = prune_project(&sandbox, &[]);
+    let out = prune_project(&sandbox, &["--yes"]);
     assert!(!lanes[1].exists(), "{out}");
     assert!(!worktrees.branch_exists("orphan").unwrap(), "{out}");
 }
@@ -4155,7 +4352,7 @@ fn worktrees_prune_lane_removes_only_the_named_lane() {
 fn worktrees_prune_lane_takes_two_names() {
     let sandbox = Sandbox::new();
     let lanes = finished_lanes(&sandbox, &[LANE_A, LANE_B, LANE_C]);
-    let out = prune_project(&sandbox, &["--lane", LANE_C, "--lane", LANE_A]);
+    let out = prune_project(&sandbox, &["--yes", "--lane", LANE_C, "--lane", LANE_A]);
     assert!(out.contains("removed 2 of 2"), "{out}");
     assert!(!lanes[0].exists() && !lanes[2].exists(), "{out}");
     assert!(lanes[1].exists(), "{out}");
@@ -4217,12 +4414,18 @@ fn worktrees_prune_lane_keeps_an_unmerged_or_dirty_lane_for_the_same_reason() {
             .lines()
             .find(|line| line.starts_with(&format!("  {task}  kept — {reason}")))
             .unwrap_or_else(|| panic!("{full}"));
-        for extra in [&[][..], &["--yes"], &["--force"], &["--dry-run"]] {
+        for (extra, total) in [
+            (&[][..], "would remove 0 of 1"),
+            (&["--force"][..], "would remove 0 of 1"),
+            (&["--dry-run"][..], "would remove 0 of 1"),
+            (&["--yes"][..], "removed 0 of 1"),
+            (&["--yes", "--force"][..], "removed 0 of 1"),
+        ] {
             let mut args = vec!["--lane", task];
             args.extend_from_slice(extra);
             let out = prune_project(&sandbox, &args);
             assert!(out.lines().any(|line| line == kept), "{extra:?}: {out}");
-            assert!(out.contains("removed 0 of 1"), "{extra:?}: {out}");
+            assert!(out.lines().any(|line| line == total), "{extra:?}: {out}");
             assert!(lane.exists(), "{extra:?}: {out}");
         }
     }
@@ -4415,12 +4618,12 @@ fn worktrees_prune_lane_removes_the_trust_entries_of_the_lanes_it_removed() {
     assert_eq!(out.matches("trust entry of").count(), 1, "{out}");
     assert_eq!(fs::read_to_string(&store).unwrap(), entries);
 
-    let out = prune_project(&sandbox, &named);
+    let out = prune_project(&sandbox, &[&named[..], &["--yes"]].concat());
     assert!(out.contains(&line("removed", LANE_A)), "{out}");
     assert_eq!(out.matches("trust entry of").count(), 1, "{out}");
     assert_eq!(trusted(), [false, true, true], "{out}");
 
-    let out = prune_project(&sandbox, &[]);
+    let out = prune_project(&sandbox, &["--yes"]);
     assert!(out.contains(&line("removed", LANE_B)), "{out}");
     assert_eq!(trusted(), [false, false, true], "{out}");
 }
@@ -4448,7 +4651,7 @@ fn worktrees_prune_says_that_artifacts_are_saved_first() {
     );
     assert!(!sandbox.project.join(&report).exists());
 
-    let out = prune_project(&sandbox, &[]);
+    let out = prune_project(&sandbox, &["--yes"]);
     assert!(out.contains(&summary), "{out}");
     assert!(out.contains("    rescued result.md -> "), "{out}");
     assert!(!lanes[0].exists(), "{out}");
@@ -4513,7 +4716,12 @@ fn worktrees_prune_names_the_nested_repository_that_keeps_a_lane() {
         let out = prune_project(&sandbox, extra);
         let kept = format!("  {LANE_A}  kept — {}", holds(&clones[0]));
         assert!(out.contains(&kept), "{extra:?}: {out}");
-        assert!(out.contains("removed 0 of 1"), "{extra:?}: {out}");
+        let runs = extra.contains(&"--yes") && !extra.contains(&"--dry-run");
+        let total = if runs { "removed" } else { "would remove" };
+        assert!(
+            out.contains(&format!("\n{total} 0 of 1\n")),
+            "{extra:?}: {out}"
+        );
         if extra.contains(&"--deep") {
             let kept = format!("bytes) — {}", holds(&clones[1]));
             assert!(out.contains(&kept), "{extra:?}: {out}");
