@@ -1,472 +1,404 @@
-//! Every `multiverse ...` invocation an agent is actually shown in
-//! `prompts/**` must parse under the current CLI — a prompt teaching an
-//! agent a flag the parser rejects is a cutover bug exactly like a CLI
-//! regression would be, just discovered from the other direction.
-//! `templates/**` names none (`templates/claude-account.sh.template` and
-//! `templates/install-wrappers.sh` never mention `multiverse`), so this
-//! file's coverage is `prompts/**` only.
+//! Every `multiverse ...` command an agent is shown in `prompts/**` must
+//! parse under the current CLI — a prompt teaching a flag the parser rejects
+//! is a cutover bug exactly like a CLI regression, just discovered from the
+//! other direction. `templates/**` names no command, so only `prompts/**`
+//! is read.
 //!
-//! Extracted by hand (`grep -rnoE '`multiverse[^`]*`' prompts/`, plus a
-//! second pass for spans a markdown line-wrap split across lines) from
-//! every role prompt, column prompt, and skill file that mentions a
-//! `multiverse` command, as of task `20261102-fixer-4e4057`. Most of
-//! these appear inline in prose, not as copy-pasteable commands, and
-//! several are genuinely incomplete there on purpose — `` `multiverse
-//! tasks --supersede` `` names a flag mid-sentence ("correct the record
-//! with ... naming the duplicate"), not a full command. Testing that
-//! fragment literally would only prove a sentence is a sentence; each
-//! placeholder (`<title>`, `SEQ`, `"..."`, `<path>`, a dangling flag with
-//! its value elided by the prose around it) is filled with a concrete
-//! stand-in so what is actually tested is the complete command the prose
-//! means an agent to run.
+//! The commands are found in the prompt files, never listed by hand. A code
+//! span or a line of a fenced block that holds the word `multiverse` with
+//! something after it shows a command, from that word to its end
+//! ([`shown_commands`]). Each is parsed as written: `<task>`, `SEQ` and
+//! `"..."` are ordinary words to the parser. One that cannot be parsed as
+//! written needs an entry in [`EXCEPTIONS`], which is keyed by its text, not
+//! by file or line. A command outside backticks and fences is not seen.
+//!
+//! Parsing only: [`rejection`] stops the binary before any command runs.
 //!
 //! Run with `cargo test -p mv-cli --test prompt_commands --locked`.
 
-// This test only needs `Sandbox::new`/`cli`/`stderr`; `support`'s other
-// helpers (`herdr`, `dispatch`, `snapshot`, `task_dirs`, `seed_task`) exist
-// for `cli_workflows.rs`'s own coverage and would otherwise warn as unused
-// in this binary's own compilation unit (each integration test compiles
+// This test only needs `Sandbox::new`/`command`/`snapshot`; `support`'s other
+// helpers (`herdr`, `dispatch`, `task_dirs`, `seed_task`) exist for
+// `cli_workflows.rs`'s own coverage and would otherwise warn as unused in
+// this binary's own compilation unit (each integration test compiles
 // `mod support` fresh).
 #[allow(dead_code)]
 mod support;
 
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 
 use support::Sandbox;
 
-/// Clap's own fixed suffix on a genuine parse/usage error — never
-/// written by this crate's own error formatting (`src/exit.rs`'s
-/// `Failure::Display` has no code path that produces it). Checking for
-/// this exact phrase, rather than the exit code alone, separates "the
-/// CLI rejected this argv shape" (this test's only concern) from a
-/// business-level refusal this sandbox's minimal fixture is expected to
-/// hit for some commands (no such project, no reviewer configured, and
-/// so on) — exit code 2 alone is ambiguous, since `presence`'s honest
-/// "status: unknown" answer is also a `Reported(2)`, not a parse
-/// failure (`src/exit.rs`'s own doc comment on `Failure::Reported`).
-const USAGE_ERROR_MARKER: &str = "For more information, try '--help'.";
-
-struct Case {
-    /// The prompt file(s) this shape was read from — never a line number,
-    /// which any edit above the command would make stale.
-    source: &'static str,
-    /// The literal substring (or distinctive first-token run) every file
-    /// `source` cites must contain — checked by
-    /// `prompt_command_labels_point_at_their_command` below, so a prompt
-    /// edit that drops the command fails loudly instead of silently.
-    expect: &'static str,
-    args: Vec<String>,
+/// A text in the prompts and the argument lists to parse for it.
+struct StandIn {
+    shown: &'static str,
+    /// Empty: `shown` is not a command.
+    parse: &'static [&'static [&'static str]],
 }
 
-fn s(args: &[&str]) -> Vec<String> {
-    args.iter().map(|a| a.to_string()).collect()
-}
+/// Commands that do not parse as the prompts write them. `shown` is the whole
+/// command with its line breaks folded; an entry no prompt shows any more
+/// fails the test.
+const EXCEPTIONS: &[StandIn] = &[
+    // Named in prose, with the arguments left to the reader or `--help`.
+    StandIn {
+        shown: "multiverse backlog annotate",
+        parse: &[&["backlog", "annotate", "CARD", "--note", "text"]],
+    },
+    StandIn {
+        shown: "multiverse backlog ask",
+        parse: &[&[
+            "backlog",
+            "ask",
+            "Question?",
+            "--option",
+            "A",
+            "--option",
+            "B",
+            "--recommend",
+            "1",
+            "--ordinary",
+        ]],
+    },
+    StandIn {
+        shown: "multiverse heavy run",
+        parse: &[&["heavy", "run", "--", "true"]],
+    },
+    StandIn {
+        shown: "multiverse tasks --acknowledge",
+        parse: &[&["tasks", "--acknowledge", "TASK"]],
+    },
+    StandIn {
+        shown: "multiverse tasks --supersede",
+        parse: &[&["tasks", "--supersede", "TASK"]],
+    },
+    // Optional parts and alternatives, each spelled out.
+    StandIn {
+        shown: "multiverse dispatch <path> --from-revise <task-id> [--dry-run|--yes]",
+        parse: &[
+            &["dispatch", "PATH", "--from-revise", "TASK"],
+            &["dispatch", "PATH", "--from-revise", "TASK", "--dry-run"],
+            &["dispatch", "PATH", "--from-revise", "TASK", "--yes"],
+        ],
+    },
+    StandIn {
+        shown: "multiverse heavy run [--pool …] -- <command>",
+        parse: &[
+            &["heavy", "run", "--", "true"],
+            &["heavy", "run", "--pool", "remote", "--", "true"],
+        ],
+    },
+    StandIn {
+        shown: "multiverse scratch open|read|close",
+        parse: &[
+            &["scratch", "open"],
+            &["scratch", "read"],
+            &["scratch", "close"],
+        ],
+    },
+    // The placeholder stands for a number.
+    StandIn {
+        shown: "multiverse activity inbox --replay-last N",
+        parse: &[&["activity", "inbox", "--replay-last", "5"]],
+    },
+    // `rejection` passes its own `--config`.
+    StandIn {
+        shown: "multiverse --config … heavy suite",
+        parse: &[&["heavy", "suite"]],
+    },
+    // Not commands: how the inbox shows a sender, a mail permission, the tail
+    // of `activity send multiverse "..." --ask`, and the CLI in general.
+    StandIn {
+        shown: "multiverse (verified)",
+        parse: &[],
+    },
+    StandIn {
+        shown: "multiverse -> PROJECT",
+        parse: &[],
+    },
+    StandIn {
+        shown: "multiverse \"...\" --ask",
+        parse: &[],
+    },
+    StandIn {
+        shown: "multiverse ...",
+        parse: &[],
+    },
+];
 
-fn cases(project: &str) -> Vec<Case> {
-    vec![
-        Case {
-            source: "prompts/role-scout.md, prompts/role-builder.md, prompts/README.md",
-            expect: "multiverse start",
-            args: s(&["start"]),
-        },
-        Case {
-            // Reworded with the same shape across prompts/role-{scout,seer,
-            // watcher,archivist,artisan,critic,builder}.md (file-a-finding
-            // boilerplate); `<title>`/the `--why` text differ only in
-            // prose, never in flag shape.
-            source: "prompts/role-scout.md (and 6 sibling role prompts)",
-            expect: "multiverse backlog add",
-            args: s(&[
-                "backlog",
-                "add",
-                "Placeholder finding title",
-                "--why",
-                "Placeholder: what, where, what it costs",
-            ]),
-        },
-        Case {
-            // Every sibling mentions `--role` as optional ("--role if you
-            // know whose it is"); this case is this test's own addition
-            // covering that combination, not a second literal quote.
-            source: "prompts/role-scout.md (and siblings) + their `--role` addendum",
-            expect: "multiverse backlog add",
-            args: s(&[
-                "backlog",
-                "add",
-                "Placeholder finding title",
-                "--why",
-                "Placeholder: what, where, what it costs",
-                "--role",
-                "scout",
-            ]),
-        },
-        Case {
-            source: "prompts/role-scout.md (and 6 sibling role prompts)",
-            expect: "multiverse backlog list",
-            args: s(&["backlog", "list"]),
-        },
-        Case {
-            source: "prompts/role-scout.md (and 6 sibling role prompts)",
-            expect: "multiverse backlog annotate <card-id> --note",
-            args: s(&[
-                "backlog",
-                "annotate",
-                "20260101-b-aaaaaa",
-                "--note",
-                "Placeholder: what, where, what it costs",
-            ]),
-        },
-        Case {
-            source: "prompts/role-scout.md, prompts/role-builder.md",
-            expect: "multiverse notify",
-            args: s(&["notify"]),
-        },
-        Case {
-            source: "prompts/role-critic.md, prompts/role-nexus.md",
-            expect: "multiverse sweep",
-            args: s(&["sweep"]),
-        },
-        Case {
-            source: "prompts/role-nexus.md",
-            expect: "multiverse board",
-            args: s(&["board"]),
-        },
-        Case {
-            source: "prompts/role-nexus.md",
-            expect: "multiverse board --limit 200",
-            args: s(&["board", "--limit", "200"]),
-        },
-        Case {
-            source: "prompts/role-nexus.md",
-            expect: "multiverse workers",
-            args: s(&["workers"]),
-        },
-        Case {
-            // Prose names the flag mid-sentence ("correct the record with
-            // `multiverse tasks --supersede`, naming the duplicate"); the
-            // value it elides is filled in here.
-            source: "prompts/role-nexus.md",
-            expect: "multiverse tasks --supersede",
-            args: s(&["tasks", "--supersede", "20261101-fixer-aaaaaa"]),
-        },
-        Case {
-            source: "prompts/role-nexus.md",
-            expect: "multiverse tasks --acknowledge",
-            args: s(&["tasks", "--acknowledge", "20261101-fixer-bbbbbb"]),
-        },
-        Case {
-            source: "prompts/role-nexus.md",
-            expect: "multiverse tasks PROJECT --acknowledged",
-            args: s(&["tasks", "sandbox", "--acknowledged"]),
-        },
-        Case {
-            // `--help` is clap's own flag, not one this crate defines;
-            // the expected outcome is `DisplayHelp` (exit 0), asserted
-            // specially below rather than via `USAGE_ERROR_MARKER`.
-            source: "prompts/role-nexus.md",
-            expect: "multiverse activity inbox --help",
-            args: s(&["activity", "inbox", "--help"]),
-        },
-        Case {
-            source: "prompts/role-nexus.md",
-            expect: "multiverse activity inbox",
-            args: s(&["activity", "inbox"]),
-        },
-        Case {
-            // "Ask it with `multiverse backlog ask`, not by hand-writing
-            // the shape above" — references the subcommand, not a full
-            // invocation; its required `question`, and the `--option`
-            // pair plus `--recommend` index the surrounding prose (same
-            // file) teaches every menu needs, are filled in here.
-            source: "prompts/role-nexus.md",
-            expect: "multiverse backlog ask",
-            args: s(&[
-                "backlog",
-                "ask",
-                "Placeholder question?",
-                "--option",
-                "Placeholder option A",
-                "--option",
-                "Placeholder option B",
-                "--recommend",
-                "1",
-                "--ordinary",
-            ]),
-        },
-        Case {
-            source: "prompts/role-nexus.md",
-            expect: "multiverse activity reply SEQ",
-            args: s(&["activity", "reply", "42", "Placeholder reply text"]),
-        },
-        Case {
-            source: "prompts/role-nexus.md",
-            expect: "PROJECT#SEQ",
-            args: s(&[
-                "activity",
-                "reply",
-                "multiverse#42",
-                "Placeholder reply text",
-            ]),
-        },
-        Case {
-            source: "prompts/role-nexus.md",
-            expect: "multiverse activity show SEQ",
-            args: s(&["activity", "show", "42"]),
-        },
-        Case {
-            source: "prompts/role-nexus.md",
-            expect: "multiverse activity show SEQ",
-            args: s(&["activity", "show", "multiverse#42"]),
-        },
-        Case {
-            source: "prompts/role-nexus.md",
-            expect: "multiverse presence",
-            args: s(&["presence"]),
-        },
-        Case {
-            source: "prompts/role-nexus.md",
-            expect: "multiverse activity send multiverse",
-            args: s(&["activity", "send", "multiverse", "Placeholder message text"]),
-        },
-        Case {
-            // "use `multiverse activity send PROJECT "..." --ask`" names
-            // the flag this task's notify-hook warning now hangs off of
-            // (card `20261115-b-51cb75`); `PROJECT`/`"..."` are filled in
-            // the same way the plain-send case above fills them.
-            source: "prompts/role-nexus.md",
-            expect: "multiverse activity send PROJECT",
-            args: s(&[
-                "activity",
-                "send",
-                "multiverse",
-                "Placeholder message text",
-                "--ask",
-            ]),
-        },
-        Case {
-            source: "prompts/role-nexus.md",
-            expect: "multiverse dispatch <path> --from-revise <task-id>",
-            args: s(&[
-                "dispatch",
-                project,
-                "--from-revise",
-                "20261204-builder-3bb0f7",
-                "--dry-run",
-            ]),
-        },
-        Case {
-            source: "prompts/role-nexus.md",
-            expect: "multiverse review-policy",
-            args: s(&["review-policy"]),
-        },
-        Case {
-            source: "prompts/role-nexus.md",
-            expect: "multiverse review-policy --lane",
-            args: s(&["review-policy", "--lane", "20261101-fixer-cccccc"]),
-        },
-        Case {
-            source: "prompts/role-nexus.md",
-            expect: "multiverse stop",
-            args: s(&["stop"]),
-        },
-        Case {
-            // "Reclaim a finished lane with `multiverse worktrees
-            // --prune`" names the flag, not the path argument every real
-            // invocation needs; filled in with this sandbox's own project.
-            source: "prompts/role-nexus.md, prompts/skills/worktrees.md",
-            expect: "multiverse worktrees <path> --prune",
-            args: s(&["worktrees", project, "--prune"]),
-        },
-        Case {
-            source: "prompts/role-nexus.md, prompts/skills/worktrees.md",
-            expect: "multiverse worktrees <path>",
-            args: s(&["worktrees", project]),
-        },
-        Case {
-            source: "prompts/role-nexus.md",
-            expect: "multiverse worktrees <path> --restore",
-            args: s(&["worktrees", project, "--restore", "20261101-fixer-dddddd"]),
-        },
-        Case {
-            source: "prompts/role-nexus.md",
-            expect: "multiverse worktrees <path> --prune --dry-run",
-            args: s(&["worktrees", project, "--prune", "--dry-run"]),
-        },
-        Case {
-            // "Land a finished lane with `multiverse worktrees <path>
-            // --merge <task>`" (and the merge-step parenthetical)
-            // names the flag and the task; the path is filled in with
-            // this sandbox's own project, matching the --prune case.
-            source: "prompts/role-nexus.md",
-            expect: "worktrees <path> --merge <task>",
-            args: s(&["worktrees", project, "--merge", "20261101-fixer-eeeeee"]),
-        },
-        Case {
-            // "Add `--ask` (`multiverse activity broadcast "..." --ask`)" —
-            // card `20261115-b-d4cf40`; `"..."` filled in the same way the
-            // plain-send placeholder above is.
-            source: "prompts/role-nexus-home.md",
-            expect: "multiverse activity broadcast",
-            args: s(&["activity", "broadcast", "Placeholder message text", "--ask"]),
-        },
-        Case {
-            source: "prompts/role-nexus-home.md",
-            expect: "multiverse pickers --decisions --json",
-            args: s(&["pickers", "--decisions", "--json"]),
-        },
-        Case {
-            source: "prompts/role-nexus-home.md",
-            expect: "multiverse pickers --pass-on <card>",
-            args: s(&["pickers", "--pass-on", "20261229-b-abc123"]),
-        },
-        Case {
-            // "`multiverse scratch open|read|close`" names three
-            // subcommands with alternation notation; tested separately.
-            source: "prompts/role-artisan.md, prompts/role-builder.md (open)",
-            expect: "multiverse scratch open|read|close",
-            args: s(&["scratch", "open"]),
-        },
-        Case {
-            source: "prompts/role-artisan.md, prompts/role-builder.md (read)",
-            expect: "multiverse scratch open|read|close",
-            args: s(&["scratch", "read"]),
-        },
-        Case {
-            source: "prompts/role-artisan.md, prompts/role-builder.md (close)",
-            expect: "multiverse scratch open|read|close",
-            args: s(&["scratch", "close"]),
-        },
-        Case {
-            source: "prompts/skills/multiverse.md",
-            expect: "multiverse check",
-            args: s(&["check"]),
-        },
-        Case {
-            source: "prompts/skills/multiverse.md",
-            expect: "multiverse accounts",
-            args: s(&["accounts"]),
-        },
-        Case {
-            // Bare mention — card `20261116-b-f0612d` (Lane A). Unlike the
-            // other bare subcommand cases above, `down`/`up` is not safe
-            // to run unadorned here: with no open Nexus to wrap and no
-            // sidecar ever written, the real handler's default 1800s wait
-            // would make this one case run for 30 minutes before this
-            // test could finish. `--dry-run` returns immediately and
-            // exercises the identical argument shape; neither prompt
-            // mention is itself a dry-run instruction, so this fills in
-            // the one flag needed to make the fragment safe to execute,
-            // the same way other cases above fill in an elided value.
-            source: "prompts/role-nexus.md, prompts/role-nexus-home.md",
-            expect: "multiverse down",
-            args: s(&["down", "--dry-run"]),
-        },
-        Case {
-            source: "prompts/role-nexus.md, prompts/role-nexus-home.md",
-            expect: "multiverse up",
-            args: s(&["up", "--dry-run"]),
-        },
-    ]
-}
+/// Parts the prose names beside a command instead of inside it, so no shown
+/// command holds them. Not found automatically; stale entries fail as above.
+const SPELLED_APART: &[StandIn] = &[
+    StandIn {
+        shown: "`--role`",
+        parse: &[&[
+            "backlog", "add", "Title", "--why", "text", "--role", "scout",
+        ]],
+    },
+    StandIn {
+        shown: "`--replay-since SEQ`",
+        parse: &[&["activity", "inbox", "--replay-since", "42"]],
+    },
+    StandIn {
+        shown: "`multiverse activity show SEQ` (or `PROJECT#SEQ`)",
+        parse: &[&["activity", "show", "PROJECT#42"]],
+    },
+];
 
-#[test]
-fn every_prompt_documented_command_parses() {
-    let sandbox = Sandbox::new();
-    let project = sandbox.project.to_str().unwrap().to_owned();
-
-    for case in cases(&project) {
-        if case.args.first().map(String::as_str) == Some("activity")
-            && case.args.get(1).map(String::as_str) == Some("inbox")
-            && case.args.contains(&"--help".to_string())
+/// Every `prompts/**/*.md` file as its `prompts/...` path and text.
+fn prompt_files() -> BTreeMap<String, String> {
+    let root = support::manifest_dir().join("../..");
+    let mut folders = vec![root.join("prompts")];
+    let mut files = BTreeMap::new();
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(&folder)
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", folder.display()))
         {
-            let argv: Vec<&str> = case.args.iter().map(String::as_str).collect();
-            let output = sandbox.cli(&argv);
-            assert_eq!(
-                output.status.code(),
-                Some(0),
-                "{}: {:?} must be accepted as --help, got:\n{}",
-                located(&case),
-                case.args,
-                support::stderr(&output)
-            );
-            continue;
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if path.extension().is_some_and(|extension| extension == "md") {
+                let name = path.strip_prefix(&root).unwrap().display().to_string();
+                let text =
+                    fs::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {name}: {e}"));
+                files.insert(name, text);
+            }
         }
-
-        let argv: Vec<&str> = case.args.iter().map(String::as_str).collect();
-        let output = sandbox.cli(&argv);
-        let err = support::stderr(&output);
-        assert!(
-            !err.contains(USAGE_ERROR_MARKER),
-            "{}: {:?} was rejected by argument parsing:\n{}",
-            located(&case),
-            case.args,
-            err
-        );
     }
+    files
 }
 
-/// The `prompts/<path>.md` files a `source` label cites; free-form text
-/// around them — "(and 6 sibling role prompts)", "(open)", and the like — is
-/// ignored.
-fn cited_files(source: &str) -> Vec<&str> {
-    source
-        .match_indices("prompts/")
-        .map(|(start, _)| {
-            let rest = &source[start..];
-            let end = rest.find(".md").unwrap_or_else(|| {
-                panic!("source label missing '.md' after a 'prompts/' span: {source}")
-            });
-            &rest[..end + ".md".len()]
+fn folded(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The command `code` shows: from its first word `multiverse` to the end.
+/// The bare word is a name, not a command.
+fn command_in(code: &str) -> Option<String> {
+    let words: Vec<&str> = code.split_whitespace().collect();
+    let start = words.iter().position(|word| *word == "multiverse")?;
+    (start + 1 < words.len()).then(|| words[start..].join(" "))
+}
+
+/// The commands `text` shows, each with the line it starts on. A span may
+/// wrap over lines but not leave its paragraph: a stray backtick would turn
+/// code and prose around and hide what follows, so it panics.
+fn shown_commands(file: &str, text: &str) -> Vec<(usize, String)> {
+    let mut commands = Vec::new();
+    let mut fenced = false;
+    let mut span: Option<(usize, String)> = None;
+    for (index, line) in text.lines().enumerate() {
+        let line = line.trim();
+        let fence = line.starts_with("```");
+        if let Some((start, code)) = &span {
+            assert!(
+                !fence && !line.is_empty(),
+                "{file}:{start}: backtick without a partner before {code:?}"
+            );
+        }
+        if fence {
+            fenced = !fenced;
+        } else if fenced {
+            // A shell comment is not part of the command.
+            let code = line.split(" #").next().unwrap_or(line);
+            commands.extend(command_in(code).map(|command| (index + 1, command)));
+        } else {
+            for (part_index, part) in line.split('`').enumerate() {
+                if part_index > 0 {
+                    span = match span.take() {
+                        Some((start, code)) => {
+                            commands.extend(command_in(&code).map(|command| (start, command)));
+                            None
+                        }
+                        None => Some((index + 1, String::new())),
+                    };
+                }
+                if let Some((_, code)) = &mut span {
+                    code.push_str(part);
+                }
+            }
+            if let Some((_, code)) = &mut span {
+                code.push(' ');
+            }
+        }
+    }
+    commands
+}
+
+/// The arguments of a shown command. Double quotes group words; nothing else
+/// of the shell is understood.
+fn arguments(command: &str) -> Vec<String> {
+    command
+        .split('"')
+        .enumerate()
+        .flat_map(|(index, part)| {
+            if index % 2 == 1 {
+                vec![part.to_owned()]
+            } else {
+                part.split_whitespace().map(str::to_owned).collect()
+            }
         })
+        .skip(1)
         .collect()
 }
 
-fn prompt_text(file: &str) -> String {
-    fs::read_to_string(support::manifest_dir().join("../..").join(file))
-        .unwrap_or_else(|e| panic!("cannot read {file}: {e}"))
+/// Clap's message for [`rejection`]'s own `--config` value.
+const ACCEPTED: &str = "invalid UTF-8 was detected in one or more arguments";
+
+/// Why the CLI's parser rejects `args`, or `None` when it accepts them. No
+/// command runs either way. The binary gets `--config` with a value that is
+/// not UTF-8, which the parser always refuses. It looks at that value only
+/// after it has parsed and validated the whole subcommand, so an error in
+/// `args` is reported instead of it.
+/// `the_parser_check_sees_errors_and_runs_nothing` holds clap to that order.
+fn rejection<S: AsRef<str>>(sandbox: &Sandbox, args: &[S]) -> Option<String> {
+    let args: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
+    // An option here would make the parser look at `--config` too early.
+    if args.first().is_none_or(|first| first.starts_with('-')) {
+        return Some("does not start with a subcommand".to_owned());
+    }
+    let output = sandbox
+        .command(env!("CARGO_BIN_EXE_multiverse"))
+        .arg("--config")
+        .arg(OsStr::from_bytes(b"\xff"))
+        .args(&args)
+        .output()
+        .expect("run built multiverse binary");
+    let error = support::stderr(&output);
+    // Clap answers `--help` itself, with exit 0 and before it looks further.
+    let accepted = match output.status.code() {
+        Some(0) => args.contains(&"--help"),
+        Some(2) => error.contains(ACCEPTED),
+        _ => false,
+    };
+    (!accepted).then(|| format!("{args:?}: {:?}: {error}", output.status))
 }
 
-/// The 1-indexed line `command` first starts on in `text`. Line breaks and
-/// repeated spaces are folded, so a command the prose wraps is still found;
-/// a match must end at a word end, so `multiverse upgrade-prep` does not
-/// stand in for a removed `multiverse up`.
-fn command_line(text: &str, command: &str) -> Option<usize> {
-    let mut folded = String::new();
-    let mut line_starts = Vec::new();
-    for line in text.lines() {
-        line_starts.push(folded.len());
-        for word in line.split_whitespace() {
-            folded.push_str(word);
-            folded.push(' ');
+#[test]
+fn every_command_the_prompts_show_parses() {
+    let sandbox = Sandbox::new();
+    let mut places: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (file, text) in prompt_files() {
+        for (line, command) in shown_commands(&file, &text) {
+            places
+                .entry(command)
+                .or_default()
+                .push(format!("{file}:{line}"));
         }
     }
-    folded
-        .match_indices(command)
-        .find(|(at, _)| {
-            !folded[at + command.len()..]
-                .starts_with(|c: char| c.is_alphanumeric() || c == '-' || c == '_')
-        })
-        .map(|(at, _)| line_starts.partition_point(|&start| start <= at))
+    assert!(!places.is_empty(), "no command found in prompts/");
+
+    let mut problems = Vec::new();
+    for (command, places) in &places {
+        let exception = EXCEPTIONS.iter().find(|entry| entry.shown == command);
+        let errors: Vec<String> = match exception {
+            Some(entry) => entry
+                .parse
+                .iter()
+                .filter_map(|args| rejection(&sandbox, args))
+                .collect(),
+            None => rejection(&sandbox, &arguments(command))
+                .into_iter()
+                .collect(),
+        };
+        for error in errors {
+            problems.push(format!("{}: `{command}`\n{error}", places.join(", ")));
+        }
+    }
+    for entry in EXCEPTIONS {
+        if !places.contains_key(entry.shown) {
+            problems.push(format!("no prompt shows `{}`: drop its entry", entry.shown));
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "correct the prompt, or add the command to EXCEPTIONS if it is only a mention or a \
+         placeholder cannot be parsed:\n\n{}",
+        problems.join("\n")
+    );
 }
 
-/// Where `case`'s command stands right now, for a failure message.
-fn located(case: &Case) -> String {
-    cited_files(case.source)
-        .into_iter()
-        .map(|file| match command_line(&prompt_text(file), case.expect) {
-            Some(line) => format!("{file}:{line}"),
-            None => format!("{file} (no longer contains {:?})", case.expect),
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-/// Keep the Builder/Scout commands around the safety wording covered even
-/// if a citation is removed from a case altogether.
 #[test]
-fn builder_and_scout_command_locations_are_cited() {
-    let cases = cases("placeholder-project");
+fn every_part_the_prose_spells_apart_parses() {
+    let sandbox = Sandbox::new();
+    let prompts: Vec<String> = prompt_files().values().map(|text| folded(text)).collect();
+    for entry in SPELLED_APART {
+        assert!(
+            prompts.iter().any(|text| text.contains(entry.shown)),
+            "no prompt says {}: drop its entry",
+            entry.shown
+        );
+        for args in entry.parse {
+            assert_eq!(rejection(&sandbox, args), None, "{}", entry.shown);
+        }
+    }
+}
 
+/// Without this, a parser that looked at `--config` first would accept every
+/// command above.
+#[test]
+fn the_parser_check_sees_errors_and_runs_nothing() {
+    let sandbox = Sandbox::new();
+    let rejected: [(&[&str], &str); 7] = [
+        (&["no-such-command"], "unrecognized subcommand"),
+        (&["backlog", "list", "--bogus"], "unexpected argument"),
+        (&["backlog", "annotate", "CARD"], "--note <TEXT>"),
+        (&["tasks", "--supersede"], "a value is required"),
+        (&["board", "--limit", "many"], "invalid value"),
+        (
+            &["pickers", "--focus", "1", "--decisions"],
+            "cannot be used with",
+        ),
+        (&["--config", "x", "board"], "does not start with"),
+    ];
+    for (args, expected) in rejected {
+        let error = rejection(&sandbox, args).unwrap_or_else(|| panic!("{args:?} was accepted"));
+        assert!(error.contains(expected), "{args:?}: {error}");
+    }
+
+    let before = sandbox.snapshot();
+    assert_eq!(rejection(&sandbox, &["halt", "on"]), None);
+    assert!(sandbox.snapshot() == before, "`halt on` ran");
+}
+
+#[test]
+fn commands_are_found_in_spans_and_fenced_blocks() {
+    let text = "\
+Run `multiverse backlog
+  done <item> --evidence \"...\"` or `multiverse`, not multiverse board.
+
+```sh
+LANG=C multiverse activity inbox   # until nothing is new
+owner: multiverse
+```
+- `multiverse sweep` and `git status`
+";
+    let found = shown_commands("sample.md", text);
+    let expected = [
+        (1, "multiverse backlog done <item> --evidence \"...\""),
+        (5, "multiverse activity inbox"),
+        (8, "multiverse sweep"),
+    ];
+    assert_eq!(
+        found
+            .iter()
+            .map(|(line, command)| (*line, command.as_str()))
+            .collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(
+        arguments("multiverse backlog add \"<two words>\" --why \"...\""),
+        ["backlog", "add", "<two words>", "--why", "..."]
+    );
+}
+
+/// The Builder/Scout commands around the safety wording must stay in those
+/// prompts, not only somewhere in `prompts/**`.
+#[test]
+fn builder_and_scout_prompts_show_their_commands() {
+    let prompts = prompt_files();
     for (file, command) in [
         ("prompts/role-scout.md", "multiverse start"),
         ("prompts/role-builder.md", "multiverse start"),
@@ -478,39 +410,13 @@ fn builder_and_scout_command_locations_are_cited() {
             "multiverse scratch open|read|close",
         ),
     ] {
-        let line = command_line(&prompt_text(file), command)
-            .unwrap_or_else(|| panic!("{file} no longer contains {command:?}"));
+        let with_arguments = format!("{command} ");
         assert!(
-            cases
+            shown_commands(file, &prompts[file])
                 .iter()
-                .any(|case| case.expect == command && cited_files(case.source).contains(&file)),
-            "{file}:{line}: {command:?} must have a source citation"
+                .any(|(_, shown)| shown == command || shown.starts_with(&with_arguments)),
+            "{file} no longer shows `{command}`"
         );
-    }
-}
-
-/// A `source` label is only useful as long as it still points at the
-/// command it was extracted from. Every file a case cites, read fresh from
-/// the current `prompts/**`, must contain `expect` — so a prompt edit that
-/// drops or rewords the command fails here, loudly, naming the case and the
-/// file, while one that only moves it does not.
-#[test]
-fn prompt_command_labels_point_at_their_command() {
-    for case in cases("placeholder-project") {
-        let files = cited_files(case.source);
-        assert!(
-            !files.is_empty(),
-            "{}: no 'prompts/<file>.md' span found to check",
-            case.source
-        );
-        for file in files {
-            assert!(
-                command_line(&prompt_text(file), case.expect).is_some(),
-                "{}: {file} no longer contains {:?} — label is stale",
-                case.source,
-                case.expect
-            );
-        }
     }
 }
 
@@ -518,11 +424,10 @@ fn prompt_command_labels_point_at_their_command() {
 /// wherever the paragraph happens to break.
 fn unwrapped_prompt(name: &str) -> String {
     let path = support::manifest_dir().join("../../prompts").join(name);
-    fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    folded(
+        &fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display())),
+    )
 }
 
 /// Card `20261226-b-2a0b2f`: every role that files findings is told to look
