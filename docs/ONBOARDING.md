@@ -633,13 +633,20 @@ again without `--dry-run` to do it. When one finished lane must stay, name
 the others: `--prune --lane <task-id>`, once per lane. The same guards apply,
 and a wrong id removes nothing.
 
+A merged lane's reports are safe: `N artifact(s) are saved to .multiverse
+first` means prune copies them to the project before it removes the lane. A
+clone inside the lane's `.multiverse/` with uncommitted, stashed or unpushed
+work keeps the lane, also with `--force`; push or move it first. See
+[Git repositories inside a lane's state](configuration.md#git-repositories-inside-a-lanes-state).
+
 When prune records a merged lane's result from its terminal status file,
 it reclaims that lane's branch in the same pass. A separate reconcile or
 second prune pass is not needed to make that newly recorded result count.
 
 A removed lane's `.multiverse/` moves to `.multiverse/worktree-state/`. Prune
 drops caches such as `venv` and `node_modules` from that copy at once and
-keeps everything else; `--prune --deep --yes` clears old copies. See
+keeps everything else; `--prune --deep --yes` clears old copies, except one
+that alone holds unpushed work or an `input` file. See
 [Quarantined lane state](configuration.md#quarantined-lane-state).
 
 <!-- source: crates/mv-cli/src/args.rs (start, board, workers, tasks,

@@ -77,8 +77,17 @@
 //! is an error before anything is removed. The project-wide steps do not run:
 //! the orphaned branch and shared-build sweeps, `--deep`'s task and scratch
 //! sweep, and its failed-to-start evidence. `--deep` then considers only the
-//! named lanes' quarantine copies. A named lane's folder-trust entries stay
-//! for the next `--prune` without `--lane`, and are reported.
+//! named lanes' quarantine copies. Of the folder-trust entries, only those of
+//! the lanes this run removed or archived go.
+//!
+//! Card `20261230-b-371618`: a lane is kept while a git repository inside its
+//! `.multiverse/` holds work: uncommitted or untracked files, a stash, or
+//! commits that are on no remote-tracking branch. A repository without a
+//! remote may only hold commits a ref of the project reaches. One that cannot
+//! be read keeps the lane too. Neither `--yes` nor `--force` changes that, and
+//! `--deep` never deletes such a repository from a task folder, scratch or a
+//! quarantine copy. An old quarantine copy also stays while it alone holds a
+//! file from a folder named `input` or `worktrees`, which rescue never copies.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -1010,9 +1019,8 @@ fn prune(worktrees: &Worktrees, args: &ArgMatches) -> Result<(), Failure> {
 /// under `dry_run` find those it would remove, and say so. Nothing here
 /// fails the prune: the lanes themselves are already dealt with.
 ///
-/// A real `prune_lane_trust` takes the entries of every lane that is gone, so
-/// under `--lane` (`named`) this only looks, and reports the entries of the
-/// lanes this run took as left for the next full prune.
+/// Under `--lane` (`named`) only the lanes this run took are looked at, not
+/// every lane that is gone.
 fn lane_trust_lines(
     worktrees: &Worktrees,
     args: &ArgMatches,
@@ -1031,11 +1039,11 @@ fn lane_trust_lines(
         .filter(|outcome| !matches!(outcome, PruneOutcome::Kept { .. }))
         .map(|outcome| outcome_task(outcome).to_string())
         .collect();
-    let would_remove = (dry_run || named).then_some(gone.as_slice());
     let cleanups = match mv_engine::runner::prune_lane_trust(
         &state_dir_from_config(&config),
         worktrees.project(),
-        would_remove,
+        dry_run.then_some(gone.as_slice()),
+        named.then_some(gone.as_slice()),
     ) {
         Ok(cleanups) => cleanups,
         Err(error) => return vec![format!("  warning: trust entry cleanup failed: {error}")],
@@ -1044,18 +1052,11 @@ fn lane_trust_lines(
     let mut lines = Vec::new();
     for cleanup in cleanups {
         let lane = cleanup.lane;
-        if named && !gone.contains(&lane) {
-            continue;
-        }
         for store in cleanup.removed {
-            lines.push(if named {
-                format!(
-                    "  trust entry of {lane} stays in {} until a --prune without --lane",
-                    store.display()
-                )
-            } else {
-                format!("  {verb} trust entry of {lane} from {}", store.display())
-            });
+            lines.push(format!(
+                "  {verb} trust entry of {lane} from {}",
+                store.display()
+            ));
         }
         for warning in cleanup.warnings {
             lines.push(format!(
@@ -1142,10 +1143,10 @@ fn print_quarantine_outcomes(
                 bytes += size;
                 removed += 1;
             }
-            QuarantineOutcome::Kept { name, bytes } => {
+            QuarantineOutcome::Kept { name, bytes, holds } => {
                 println!(
-                    "  deep kept .multiverse/worktree-state/{name} ({bytes} bytes) — \
-                     within quarantine retention"
+                    "  deep kept .multiverse/worktree-state/{name} ({bytes} bytes) — {}",
+                    holds.as_deref().unwrap_or("within quarantine retention")
                 );
             }
         }

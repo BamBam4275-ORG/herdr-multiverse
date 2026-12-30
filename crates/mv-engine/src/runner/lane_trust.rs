@@ -265,10 +265,13 @@ pub struct LaneTrustCleanup {
 ///
 /// `would_remove` makes it a dry run, which takes no lock and writes
 /// nothing: the lanes named there count as gone.
+///
+/// `only` limits it to the lanes named there; every other lane is not read.
 pub fn prune_lane_trust(
     state: &Path,
     project: &Path,
     would_remove: Option<&[String]>,
+    only: Option<&[String]>,
 ) -> io::Result<Vec<LaneTrustCleanup>> {
     // No fleet state means no launch ever recorded anything.
     if !state.try_exists()? {
@@ -288,6 +291,9 @@ pub fn prune_lane_trust(
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error),
+    }
+    if let Some(only) = only {
+        lanes.retain(|lane| only.contains(lane));
     }
     lanes.sort();
     let mut cleanups = Vec::new();
@@ -455,7 +461,7 @@ mod tests {
         }
 
         fn prune(&self) -> Vec<LaneTrustCleanup> {
-            prune_lane_trust(&self.state, &self.root, None).unwrap()
+            prune_lane_trust(&self.state, &self.root, None, None).unwrap()
         }
 
         fn recorded(&self) -> usize {
@@ -1045,7 +1051,7 @@ mod tests {
         }
         let dry_run = |lanes: &[String]| {
             let before = f.files();
-            let cleanups = prune_lane_trust(&f.state, &f.root, Some(lanes)).unwrap();
+            let cleanups = prune_lane_trust(&f.state, &f.root, Some(lanes), None).unwrap();
             assert_eq!(f.files(), before);
             cleanups
         };
@@ -1062,6 +1068,36 @@ mod tests {
         f.drop_lane();
         named(dry_run(&[]));
         assert_eq!(f.recorded(), 3);
+    }
+
+    /// Two lanes are gone and one is named. Revert: ignore `only` and the
+    /// other lane's entry goes too.
+    #[test]
+    fn only_the_named_lanes_entry_goes() {
+        let f = Fixture::new();
+        f.trust(Vendor::Codex).unwrap().unwrap();
+        f.drop_lane();
+        let named = |lane: &str, dry_run: bool| {
+            let none: &[String] = &[];
+            prune_lane_trust(
+                &f.state,
+                &f.root,
+                dry_run.then_some(none),
+                Some(&[lane.to_owned()]),
+            )
+            .unwrap()
+        };
+
+        for dry_run in [true, false] {
+            assert!(named("another-lane", dry_run).is_empty());
+            assert!(f.trusts(Vendor::Codex, &f.lane));
+            assert_eq!(f.recorded(), 1);
+        }
+        assert_eq!(named(LANE, true)[0].removed, [f.store(Vendor::Codex)]);
+        assert!(f.trusts(Vendor::Codex, &f.lane));
+        assert_eq!(named(LANE, false)[0].removed, [f.store(Vendor::Codex)]);
+        assert!(!f.trusts(Vendor::Codex, &f.lane));
+        assert_eq!(f.recorded(), 0);
     }
 
     /// Prune waits for no vendor lock, because it holds the project lock.
