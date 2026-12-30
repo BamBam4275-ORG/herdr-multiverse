@@ -138,7 +138,7 @@ fn panic_unless_resolved_under_test_sandbox(state_dir: &Path) {
     }
     let temp_dir = std::env::temp_dir();
     let resolved_state_dir =
-        super::canonical(state_dir).unwrap_or_else(|_| super::plain(state_dir.to_path_buf()));
+        super::canonical(state_dir).unwrap_or_else(|_| mv_core::path::plain(state_dir));
     // macOS temp paths can use either /var or its canonical /private/var spelling.
     if state_dir.starts_with(&temp_dir)
         || resolved_state_dir.starts_with(&temp_dir)

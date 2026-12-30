@@ -4340,9 +4340,10 @@ max_lanes = 2
         );
         let rendered = render_text(&listed, None, now);
         assert!(
-            rendered.contains(
-                "    degraded: routing history unreadable: .multiverse/routing.log: is a directory\n"
-            ),
+            rendered.contains(&format!(
+                "    degraded: routing history unreadable: {}: is a directory\n",
+                Path::new(".multiverse").join("routing.log").display()
+            )),
             "{rendered}"
         );
     }
