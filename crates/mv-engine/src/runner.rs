@@ -955,6 +955,52 @@ impl LaneGuardBinaries {
     }
 }
 
+/// Every name a lane guard directory may wrap, the build host's included.
+const LANE_GUARD_WRAPPED: &[&str] = &["launchctl", "systemctl", "launchd", "ssh", "scp", "sftp"];
+
+/// What the shell startup hooks compare with, fixed when they are written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaneGuardHooks {
+    /// `PATH` entries that hold real programs: the guard goes directly in
+    /// front of the first one, and behind whatever the caller put before it.
+    pub program_dirs: Vec<PathBuf>,
+    /// The Herdr that the lane's proxy starts, by each name it is known by.
+    /// The hooks replace no other `HERDR_BIN_PATH`.
+    pub herdr: Vec<PathBuf>,
+}
+
+impl LaneGuardHooks {
+    /// The system directories and every absolute entry of `path` in which
+    /// one of `LANE_GUARD_WRAPPED` is a real program, and `herdr` with the
+    /// file a bare command name stands for in `path`.
+    pub fn resolve(guard_dir: &Path, herdr: PathBuf, path: Option<&std::ffi::OsStr>) -> Self {
+        let mut program_dirs: Vec<PathBuf> = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+            .map(PathBuf::from)
+            .into();
+        for name in LANE_GUARD_WRAPPED {
+            for candidate in outside_lane_guards(guard_dir, path, name) {
+                let Some(dir) = candidate.parent().filter(|_| is_real_program(&candidate)) else {
+                    continue;
+                };
+                if !program_dirs.iter().any(|known| known == dir) {
+                    program_dirs.push(dir.to_path_buf());
+                }
+            }
+        }
+        let found = herdr
+            .to_str()
+            .filter(|name| !name.contains('/'))
+            .and_then(|name| {
+                outside_lane_guards(guard_dir, path, name)
+                    .find(|candidate| is_real_program(candidate))
+            });
+        Self {
+            program_dirs,
+            herdr: std::iter::once(herdr).chain(found).collect(),
+        }
+    }
+}
+
 fn is_lane_guard_dir(dir: &Path) -> bool {
     dir.file_name() == Some(LANE_GUARD_DIR.as_ref())
         && dir
@@ -1091,12 +1137,16 @@ pub fn lane_guard_scripts(binaries: &LaneGuardBinaries) -> [(&'static str, Strin
 /// (Re)writes the fleet-state guard directory (`0700`), `0755` wrappers,
 /// and `0600` startup files through no-follow directory descriptors. Refuses symlinked or
 /// replaced components rather than redirecting dispatch's writes.
-pub fn write_lane_guard(dir: &Path, binaries: &LaneGuardBinaries) -> Result<(), RunnerError> {
+pub fn write_lane_guard(
+    dir: &Path,
+    binaries: &LaneGuardBinaries,
+    hooks: &LaneGuardHooks,
+) -> Result<(), RunnerError> {
     let mut scripts: Vec<_> = lane_guard_scripts(binaries)
         .into_iter()
         .map(|(name, script)| (name, script, 0o755))
         .collect();
-    scripts.extend(lane_guard_startup_scripts(dir));
+    scripts.extend(lane_guard_startup_scripts(dir, hooks));
     let files: Vec<_> = scripts
         .iter()
         .map(|(name, script, mode)| (*name, script.as_bytes(), *mode))
@@ -1415,8 +1465,29 @@ pub fn remove_lane_guard(state: &Path, project: &Path, task: &str) -> std::io::R
 /// routes prepend this directory to the environment supplied to the vendor.
 fn install_lane_guard(launch: &PreparedLaunch) -> Result<PathBuf, RunnerError> {
     let dir = lane_guard_dir(launch)?;
-    write_lane_guard(&dir, &LaneGuardBinaries::for_host(&dir))?;
+    let path = std::env::var_os("PATH");
+    let hooks = LaneGuardHooks::resolve(&dir, lane_herdr_binary(launch)?, path.as_deref());
+    write_lane_guard(&dir, &LaneGuardBinaries::for_host(&dir), &hooks)?;
     Ok(dir)
+}
+
+/// The Herdr command the lane's proxy starts.
+fn lane_herdr_binary(launch: &PreparedLaunch) -> std::io::Result<PathBuf> {
+    let binary = launch
+        .environment
+        .iter()
+        .find(|(key, _)| key == "HERDR_BIN_PATH")
+        .map(|(_, value)| value.clone())
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(argv::herdr_binary);
+    // A relative executable path was relative to dispatch's cwd, not the
+    // lane's. Bare command names keep the usual PATH lookup; the proxy has
+    // a different name, so prepending the guard cannot recurse into it.
+    if !Path::new(&binary).is_absolute() && binary.contains('/') {
+        Ok(std::env::current_dir()?.join(binary))
+    } else {
+        Ok(PathBuf::from(binary))
+    }
 }
 
 /// Keep lane-side CLI calls working without exposing the original Herdr path
@@ -1432,21 +1503,7 @@ fn write_lane_herdr_proxy(launch: &PreparedLaunch) -> Result<(), RunnerError> {
             "lane Herdr wrapper must be outside the worktree".into(),
         ));
     }
-    let binary = launch
-        .environment
-        .iter()
-        .find(|(key, _)| key == "HERDR_BIN_PATH")
-        .map(|(_, value)| value.clone())
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(argv::herdr_binary);
-    // A relative executable path was relative to dispatch's cwd, not the
-    // lane's. Bare command names keep the usual PATH lookup; the proxy has
-    // a different name, so prepending the guard cannot recurse into it.
-    let binary = if !Path::new(&binary).is_absolute() && binary.contains('/') {
-        std::env::current_dir()?.join(binary)
-    } else {
-        PathBuf::from(binary)
-    };
+    let binary = lane_herdr_binary(launch)?;
     let script = format!(
         "#!/bin/sh\nexec {} \"$@\"\n",
         quote(&binary.to_string_lossy())
@@ -1458,14 +1515,72 @@ fn write_lane_herdr_proxy(launch: &PreparedLaunch) -> Result<(), RunnerError> {
     Ok(())
 }
 
-/// The shell words that put `guard` first on `PATH` and export it. An
-/// empty or unset `PATH` gains no trailing `:`, which would otherwise add
-/// the current directory to the search.
+/// The shell words that put `guard` first on `PATH` and export it, unless it
+/// already is. An empty or unset `PATH` gains no trailing `:`, which would
+/// otherwise add the current directory to the search.
 pub fn lane_guard_path_line(guard: &Path) -> String {
+    let guard = quote(&guard.to_string_lossy());
     format!(
-        "PATH={}\"${{PATH:+:$PATH}}\" && export PATH",
-        quote(&guard.to_string_lossy())
+        "case ${{PATH-}} in {guard}|{guard}:*) ;; *) PATH={guard}\"${{PATH:+:$PATH}}\" ;; esac; \
+         export PATH"
     )
+}
+
+/// Move the guard directly in front of the first entry of `PATH` that holds
+/// real programs. What stands before that entry keeps its place, so a fake
+/// `ssh` that a test put first is still the one that runs. Without such an
+/// entry `PATH` stays as it is: whoever set it chose it.
+///
+/// Every shell sources this, so it starts no program and no subshell, and
+/// neither word splitting nor globbing touches an entry.
+fn lane_guard_path_hook(guard: &Path, program_dirs: &[PathBuf]) -> String {
+    let pattern = |dir: &Path| {
+        let dir = dir.to_string_lossy();
+        format!("{}|{}", quote(&dir), quote(&format!("{dir}/")))
+    };
+    let programs: Vec<_> = program_dirs.iter().map(|dir| pattern(dir)).collect();
+    format!(
+        r#"mv_lane_rest=${{PATH:+"${{PATH}}:"}}
+mv_lane_path=
+mv_lane_found=
+while [ -n "$mv_lane_rest" ]; do
+  mv_lane_dir=${{mv_lane_rest%%:*}}
+  mv_lane_rest=${{mv_lane_rest#*:}}
+  case $mv_lane_dir in
+    {guard}) continue ;;
+    {programs})
+      if [ -z "$mv_lane_found" ]; then
+        mv_lane_path=${{mv_lane_path}}{place}:
+        mv_lane_found=1
+      fi ;;
+  esac
+  mv_lane_path=${{mv_lane_path}}${{mv_lane_dir}}:
+done
+if [ -n "$mv_lane_found" ]; then
+  PATH=${{mv_lane_path%:}}
+  export PATH
+fi
+unset mv_lane_rest mv_lane_path mv_lane_found mv_lane_dir
+"#,
+        guard = pattern(guard),
+        programs = programs.join("|"),
+        place = quote(&guard.to_string_lossy()),
+    )
+}
+
+/// Bind `HERDR_BIN_PATH` to the lane's proxy when it is unset or empty, or
+/// when a user's startup file exported the real Herdr again. Any other value
+/// is somebody's own choice, such as a test's fake.
+fn lane_guard_herdr_hook(proxy: &str, herdr: &[PathBuf]) -> String {
+    let mut test = "[ -z \"${HERDR_BIN_PATH-}\" ]".to_owned();
+    for binary in herdr {
+        let quoted = quote(&binary.to_string_lossy());
+        test.push_str(&format!(" || [ \"$HERDR_BIN_PATH\" = {quoted} ]"));
+        if binary.is_absolute() {
+            test.push_str(&format!(" || [ \"$HERDR_BIN_PATH\" -ef {quoted} ]"));
+        }
+    }
+    format!("if {test}; then\n{proxy}\nfi\n")
 }
 
 /// Source one short setup path on both launch routes, keeping the native
@@ -1477,36 +1592,60 @@ fn lane_guard_setup_line(guard: &Path) -> String {
 /// Reapply PATH after system and user startup files. Keep the user's original
 /// startup directory/hook for chaining, including when setup is sourced again.
 /// Noninteractive sh ignores ENV, and interactive bash ignores BASH_ENV.
-fn lane_guard_startup_scripts(guard: &Path) -> Vec<(&'static str, String, u32)> {
+///
+/// `MULTIVERSE_LANE_ZDOTDIR` stays unset while the user has no `ZDOTDIR`, and
+/// unexported while theirs is: a child then reads its own `HOME`, which a
+/// test may have replaced. `eval` hides zsh's `${(t)...}` from other shells.
+fn lane_guard_startup_scripts(
+    guard: &Path,
+    hooks: &LaneGuardHooks,
+) -> Vec<(&'static str, String, u32)> {
     let directory = quote(&guard.to_string_lossy());
     let bash_env = quote(&guard.join("bash-env.sh").to_string_lossy());
-    let path = lane_guard_path_line(guard);
-    let herdr = format!(
+    let proxy = format!(
         "HERDR_BIN_PATH={}\nexport HERDR_BIN_PATH",
         quote(&guard.join(LANE_HERDR_FILE).to_string_lossy())
     );
+    let first = lane_guard_path_line(guard);
+    let herdr = lane_guard_herdr_hook(&proxy, &hooks.herdr);
+    let path = lane_guard_path_hook(guard, &hooks.program_dirs);
     let mut scripts = vec![
         (
             "lane-env.sh",
             format!(
-                "if [ \"${{ZDOTDIR-}}\" != {directory} ]; then\n\
-                 MULTIVERSE_LANE_ZDOTDIR=\"${{ZDOTDIR-$HOME}}\"\nfi\n\
-                 if [ \"${{BASH_ENV-}}\" != {bash_env} ]; then\n\
-                 MULTIVERSE_LANE_BASH_ENV=\"${{BASH_ENV-}}\"\nfi\n\
-                 ZDOTDIR={directory}\nBASH_ENV={bash_env}\n\
-                 export MULTIVERSE_LANE_ZDOTDIR MULTIVERSE_LANE_BASH_ENV ZDOTDIR BASH_ENV\n\
-                 {herdr}\n{path}\n"
+                r#"if [ "${{ZDOTDIR-}}" != {directory} ]; then
+  unset MULTIVERSE_LANE_ZDOTDIR
+  if [ -n "${{ZDOTDIR+set}}" ]; then
+    MULTIVERSE_LANE_ZDOTDIR=$ZDOTDIR
+    export MULTIVERSE_LANE_ZDOTDIR
+    if [ -n "${{ZSH_VERSION-}}" ]; then
+      eval 'case ${{(t)ZDOTDIR}} in *export*) ;; *) unset MULTIVERSE_LANE_ZDOTDIR ;; esac'
+    fi
+  fi
+fi
+if [ "${{BASH_ENV-}}" != {bash_env} ]; then
+  MULTIVERSE_LANE_BASH_ENV=${{BASH_ENV-}}
+fi
+ZDOTDIR={directory}
+BASH_ENV={bash_env}
+export MULTIVERSE_LANE_BASH_ENV ZDOTDIR BASH_ENV
+{proxy}
+{first}
+"#
             ),
             0o600,
         ),
         (
             "bash-env.sh",
             format!(
-                "if [ -n \"${{MULTIVERSE_LANE_BASH_ENV-}}\" ] && \
-                 [ \"$MULTIVERSE_LANE_BASH_ENV\" != {bash_env} ] && \
-                 [ -r \"$MULTIVERSE_LANE_BASH_ENV\" ]; then\n\
-                 . \"$MULTIVERSE_LANE_BASH_ENV\"\nfi\n\
-                 BASH_ENV={bash_env}\nexport BASH_ENV\n{herdr}\n{path}\n"
+                r#"if [ -n "${{MULTIVERSE_LANE_BASH_ENV-}}" ] &&
+  [ "$MULTIVERSE_LANE_BASH_ENV" != {bash_env} ] &&
+  [ -r "$MULTIVERSE_LANE_BASH_ENV" ]; then
+  . "$MULTIVERSE_LANE_BASH_ENV" || :
+fi
+BASH_ENV={bash_env}
+export BASH_ENV
+{herdr}{path}"#
             ),
             0o600,
         ),
@@ -1516,8 +1655,10 @@ fn lane_guard_startup_scripts(guard: &Path) -> Vec<(&'static str, String, u32)> 
         // Its earlier .zkbd lookup also sees the guard, but only reads a rare cache.
         let history = if name == ".zshrc" {
             format!(
-                "if [ \"${{HISTFILE-}}\" = {directory}/.zsh_history ]; then\n\
-                 HISTFILE=\"$ZDOTDIR/.zsh_history\"\nfi\n"
+                r#"if [ "${{HISTFILE-}}" = {directory}/.zsh_history ]; then
+  HISTFILE=${{ZDOTDIR-$HOME}}/.zsh_history
+fi
+"#
             )
         } else {
             String::new()
@@ -1525,11 +1666,22 @@ fn lane_guard_startup_scripts(guard: &Path) -> Vec<(&'static str, String, u32)> 
         scripts.push((
             name,
             format!(
-                "ZDOTDIR=\"${{MULTIVERSE_LANE_ZDOTDIR-$HOME}}\"\nexport ZDOTDIR\n\
-                 {history}if [ \"$ZDOTDIR\" != {directory} ] && [ -r \"$ZDOTDIR/{name}\" ]; then\n\
-                 . \"$ZDOTDIR/{name}\"\nfi\n\
-                 MULTIVERSE_LANE_ZDOTDIR=\"${{ZDOTDIR-$HOME}}\"\n\
-                 ZDOTDIR={directory}\nexport MULTIVERSE_LANE_ZDOTDIR ZDOTDIR\n{herdr}\n{path}\n"
+                r#"unset ZDOTDIR
+if [ -n "${{MULTIVERSE_LANE_ZDOTDIR+set}}" ]; then
+  ZDOTDIR=$MULTIVERSE_LANE_ZDOTDIR
+  eval 'case ${{(t)MULTIVERSE_LANE_ZDOTDIR}} in *export*) export ZDOTDIR ;; esac'
+fi
+{history}if [ "${{ZDOTDIR-$HOME}}" != {directory} ] && [ -r "${{ZDOTDIR-$HOME}}/{name}" ]; then
+  . "${{ZDOTDIR-$HOME}}/{name}" || :
+fi
+unset MULTIVERSE_LANE_ZDOTDIR
+if [ -n "${{ZDOTDIR+set}}" ]; then
+  MULTIVERSE_LANE_ZDOTDIR=$ZDOTDIR
+  eval 'case ${{(t)ZDOTDIR}} in *export*) export MULTIVERSE_LANE_ZDOTDIR ;; esac'
+fi
+ZDOTDIR={directory}
+export ZDOTDIR
+{herdr}{path}"#
             ),
             0o600,
         ));
@@ -12189,6 +12341,11 @@ mod tests {
         )
     }
 
+    /// The startup hooks' inputs without a `PATH`, for tests of other parts.
+    fn no_hooks() -> LaneGuardHooks {
+        LaneGuardHooks::resolve(Path::new("/none"), PathBuf::from("/none/herdr"), None)
+    }
+
     /// Runs one generated wrapper by its own shebang with `PATH` holding
     /// only the guard directory, so nothing can reach a real binary.
     fn run_guard(guard: &Path, name: &str, args: &[&str]) -> std::process::Output {
@@ -12238,7 +12395,7 @@ mod tests {
         let sandbox = tempfile::tempdir().unwrap();
         let (binaries, launchctl_log, systemctl_log) = guard_recorders(sandbox.path());
         let guard = sandbox.path().canonicalize().unwrap().join(LANE_GUARD_DIR);
-        write_lane_guard(&guard, &binaries).unwrap();
+        write_lane_guard(&guard, &binaries, &no_hooks()).unwrap();
 
         let mut launchctl: Vec<Vec<&str>> = BRIEF_REFUSED
             .iter()
@@ -12302,7 +12459,7 @@ mod tests {
         let sandbox = tempfile::tempdir().unwrap();
         let (binaries, launchctl_log, systemctl_log) = guard_recorders(sandbox.path());
         let guard = sandbox.path().canonicalize().unwrap().join(LANE_GUARD_DIR);
-        write_lane_guard(&guard, &binaries).unwrap();
+        write_lane_guard(&guard, &binaries, &no_hooks()).unwrap();
 
         let mut expected = String::new();
         for sub in LAUNCHCTL_READ_ONLY {
@@ -12368,10 +12525,10 @@ mod tests {
         let sandbox = tempfile::tempdir().unwrap();
         let (binaries, _, _) = guard_recorders(sandbox.path());
         let guard = sandbox.path().canonicalize().unwrap().join(LANE_GUARD_DIR);
-        write_lane_guard(&guard, &binaries).unwrap();
+        write_lane_guard(&guard, &binaries, &no_hooks()).unwrap();
         fs::write(guard.join("launchctl"), "#!/bin/sh\nexit 0\n").unwrap();
         fs::set_permissions(&guard, fs::Permissions::from_mode(0o755)).unwrap();
-        write_lane_guard(&guard, &binaries).unwrap();
+        write_lane_guard(&guard, &binaries, &no_hooks()).unwrap();
         assert_eq!(
             fs::read_to_string(guard.join("launchctl")).unwrap(),
             launchctl_guard_script(&binaries.launchctl)
@@ -12385,7 +12542,7 @@ mod tests {
         fs::create_dir(&target).unwrap();
         let linked = sandbox.path().canonicalize().unwrap().join("linked");
         std::os::unix::fs::symlink(&target, &linked).unwrap();
-        let error = write_lane_guard(&linked, &binaries).unwrap_err();
+        let error = write_lane_guard(&linked, &binaries, &no_hooks()).unwrap_err();
         assert!(
             error.to_string().contains("not a real directory"),
             "{error}"
@@ -12401,7 +12558,7 @@ mod tests {
         let sandbox = tempfile::tempdir().unwrap();
         let (binaries, _, _) = guard_recorders(sandbox.path());
         let guard = sandbox.path().canonicalize().unwrap().join(LANE_GUARD_DIR);
-        write_lane_guard(&guard, &binaries).unwrap();
+        write_lane_guard(&guard, &binaries, &no_hooks()).unwrap();
         let line = lane_guard_path_line(&guard);
         let resolved = std::process::Command::new("/bin/sh")
             .arg("-c")
@@ -12483,7 +12640,7 @@ mod tests {
         )
         .unwrap();
         let (binaries, launch_log, system_log) = guard_recorders(&root);
-        write_lane_guard(&guard, &binaries).unwrap();
+        write_lane_guard(&guard, &binaries, &no_hooks()).unwrap();
         for (shell, flags, trace) in [
             ("/bin/zsh", "-c", "e"),
             ("/bin/zsh", "-lc", "epl"),
@@ -12580,6 +12737,395 @@ mod tests {
                 .unwrap()
                 .success());
         }
+    }
+
+    /// A lane guard with hooks, and three folders of recorders: `real` is
+    /// what the wrappers start and counts as a folder of real programs,
+    /// `fake` is a test's own. No trial that calls a wrapped name has a
+    /// system folder on `PATH` without a recorder or a wrapper before it, so
+    /// a broken hook cannot reach the host's `ssh` either.
+    struct HookFixture {
+        _sandbox: tempfile::TempDir,
+        root: PathBuf,
+        guard: String,
+        fake: String,
+        real: String,
+    }
+
+    const SYSTEM_DIRS: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
+    impl HookFixture {
+        fn new() -> Self {
+            let sandbox = mv_core::test_support::private_tempdir();
+            let root = sandbox.path().canonicalize().unwrap();
+            let guard = root.join("lane-guard/x's").join(LANE_GUARD_DIR);
+            let fake = root.join("fake 'bin' \"q\" *");
+            let real = root.join("real bin");
+            for dir in [&fake, &real, &root.join("home")] {
+                DirBuilder::new().mode(0o700).create(dir).unwrap();
+            }
+            for name in ["ssh", "scp", "sftp", "launchctl", "systemctl", "herdr"] {
+                for (kind, dir) in [("fake", &fake), ("real", &real)] {
+                    let script = format!("#!/bin/sh\necho {kind}-{name}\n");
+                    crate::usage::test_scripts::write_script(&dir.join(name), script, 0o700);
+                }
+            }
+            let path = std::env::join_paths([&real]).unwrap();
+            let hooks = LaneGuardHooks::resolve(&guard, real.join("herdr"), Some(&path));
+            assert_eq!(hooks.program_dirs.last(), Some(&real));
+            let binaries = LaneGuardBinaries {
+                launchctl: real.join("launchctl"),
+                systemctl: real.join("systemctl"),
+            };
+            write_lane_guard(&guard, &binaries, &hooks).unwrap();
+            let build_host = BuildHostGuard {
+                rule: BuildHostRule {
+                    alias: "build-alias".into(),
+                    policy: LaneRemote::Refuse,
+                },
+                resolved: ResolvedBuildHost {
+                    hostname: "192.0.2.7".into(),
+                    port: 22,
+                },
+                ssh: real.join("ssh"),
+                scp: real.join("scp"),
+                sftp: real.join("sftp"),
+            };
+            write_build_host_guard(&guard, &build_host).unwrap();
+            // A shell that starts a wrapper cannot retry ETXTBSY.
+            for name in ["ssh", "launchctl", "systemctl"] {
+                crate::usage::test_scripts::retry_etxtbsy(|| {
+                    Command::new(guard.join(name)).env_clear().output()
+                })
+                .unwrap();
+            }
+            let text = |path: PathBuf| path.to_str().unwrap().to_owned();
+            Self {
+                _sandbox: sandbox,
+                root,
+                guard: text(guard),
+                fake: text(fake),
+                real: text(real),
+            }
+        }
+
+        /// `args` run as a lane's child: the hooks are exported and nothing
+        /// else is, except `path`.
+        fn child(&self, args: &[&str], path: &str) -> Command {
+            let mut command = Command::new(args[0]);
+            command
+                .args(&args[1..])
+                .env_clear()
+                .env("HOME", self.root.join("home"))
+                .env("PATH", path)
+                .env("BASH_ENV", format!("{}/bash-env.sh", self.guard))
+                .env("ZDOTDIR", &self.guard)
+                .stdin(std::process::Stdio::null())
+                .current_dir(&self.root);
+            command
+        }
+
+        /// What `args` printed; nothing may appear on stderr.
+        fn prints(&self, args: &[&str], path: &str) -> String {
+            printed(&mut self.child(args, path))
+        }
+
+        /// `command` in `shell` after two times `lane-env.sh`, as at launch.
+        fn launched(&self, shell: &str, command: &str) -> Command {
+            let setup = lane_guard_setup_line(Path::new(&self.guard));
+            let line = format!("{setup} && {setup} && {command}");
+            let mut args = vec![shell];
+            if shell.ends_with("zsh") {
+                args.push("-f");
+            }
+            args.extend(["-c", line.as_str()]);
+            let mut launched = self.child(&args, &format!("{}:{SYSTEM_DIRS}", self.fake));
+            launched.env_remove("BASH_ENV").env_remove("ZDOTDIR");
+            launched
+        }
+    }
+
+    fn printed(command: &mut Command) -> String {
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{command:?}: {output:?}");
+        assert_eq!(output.stderr, b"", "{command:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn shells(wanted: &[&'static str]) -> Vec<&'static str> {
+        let (found, missing): (Vec<_>, Vec<_>) = wanted
+            .iter()
+            .copied()
+            .partition(|shell| Path::new(shell).exists());
+        if !missing.is_empty() {
+            eprintln!("skipping unavailable shells {missing:?}");
+        }
+        found
+    }
+
+    /// Card `20261230-b-d766f6`: a hook put the guard in front of a test's
+    /// fake `ssh`, and the test reached a production host. Fails if a hook
+    /// moves the guard ahead of what the caller put first, adds it to a
+    /// `PATH` without real programs, leaves it behind one after
+    /// `path_helper`, keeps a second copy, or loses, splits or expands an
+    /// entry. An empty entry means the current folder and must stay one.
+    #[test]
+    fn lane_guard_hooks_put_the_guard_before_real_programs_and_behind_fakes() {
+        let fixture = HookFixture::new();
+        let HookFixture {
+            guard: g,
+            fake: f,
+            real: r,
+            ..
+        } = &fixture;
+        let sys = SYSTEM_DIRS;
+        let cases = [
+            (format!("{f}:{g}:{sys}"), format!("{f}:{g}:{sys}")),
+            (format!("{g}:{f}:{sys}"), format!("{f}:{g}:{sys}")),
+            (format!("{f}:{sys}"), format!("{f}:{g}:{sys}")),
+            (f.clone(), f.clone()),
+            (g.clone(), g.clone()),
+            (format!("/none:{sys}:{g}"), format!("/none:{g}:{sys}")),
+            (format!("{r}:{sys}:{g}"), format!("{g}:{r}:{sys}")),
+            (format!("{g}:{g}:{f}:/bin:{g}"), format!("{f}:{g}:/bin")),
+            (format!("{g}/:{f}:/bin/"), format!("{f}:{g}:/bin/")),
+            (format!(":{f}::{g}:/bin:"), format!(":{f}::{g}:/bin:")),
+            ("::/bin::".into(), format!("::{g}:/bin::")),
+            (
+                "/*:/u?r:~:$HOME:/bin".into(),
+                format!("/*:/u?r:~:$HOME:{g}:/bin"),
+            ),
+        ];
+        for shell in shells(&["/bin/bash", "/bin/zsh"]) {
+            for (path, expected) in &cases {
+                let found = fixture.prints(&[shell, "-c", "printf %s \"$PATH\""], path);
+                assert_eq!(&found, expected, "{shell} {path}");
+            }
+        }
+        // Debian's /etc/zsh/zshenv fills in an empty PATH itself.
+        for bash in shells(&["/bin/bash"]) {
+            assert_eq!(fixture.prints(&[bash, "-c", "printf %s \"$PATH\""], ""), "");
+        }
+    }
+
+    /// The same as calls: fails if a child or grandchild of either shell gets
+    /// a wrapper instead of the test's fake, or a real program instead of
+    /// the wrapper. The wrappers' "real" programs are recorders.
+    #[test]
+    fn lane_guard_hooks_let_a_fake_run_in_children_and_grandchildren() {
+        let fixture = HookFixture::new();
+        let HookFixture {
+            guard, fake, real, ..
+        } = &fixture;
+        let shells = shells(&["/bin/bash", "/bin/zsh"]);
+        for name in ["ssh", "launchctl", "systemctl"] {
+            for shell in &shells {
+                for inner in &shells {
+                    let nested = format!("{name}; {inner} -c '{name}; :'");
+                    for path in [
+                        format!("{guard}:{fake}:{SYSTEM_DIRS}"),
+                        format!("{fake}:{SYSTEM_DIRS}"),
+                        fake.clone(),
+                    ] {
+                        assert_eq!(
+                            fixture.prints(&[shell, "-c", &nested], &path),
+                            format!("fake-{name}\nfake-{name}\n"),
+                            "{shell} {inner} {path}"
+                        );
+                    }
+                }
+                let line = format!("command -v {name}");
+                assert_eq!(
+                    fixture.prints(&[shell, "-c", &line], &format!("{real}:{guard}")),
+                    format!("{guard}/{name}\n"),
+                    "{shell}"
+                );
+            }
+        }
+    }
+
+    /// Fails if a hook stops under `set -e` or `set -u`, needs word splitting
+    /// or globbing, changes an option or `IFS`, or leaves a helper behind.
+    /// The user's own file sets a few of them, and ends with a false test.
+    #[test]
+    fn lane_guard_hooks_survive_and_keep_the_shells_options() {
+        let fixture = HookFixture::new();
+        let HookFixture { guard, fake, .. } = &fixture;
+        let path = format!("{guard}:{fake}:{SYSTEM_DIRS}");
+        let expected = format!("{fake}:{guard}:{SYSTEM_DIRS}");
+        let user = fixture.root.join("user's file");
+        let options = "IFS=/:x\nset -eu\nset -o noglob\n[ -n '' ] && echo no\n";
+        let probe = "printf '%s %s\\n' \"$PATH\" \"$-\"";
+        for shell in shells(&["/bin/bash", "/bin/zsh"]) {
+            for option in ["errexit", "nounset", "noglob", "allexport"] {
+                let args = [shell, "-o", option, "-c", probe];
+                let plain = printed(
+                    fixture
+                        .child(&args, &expected)
+                        .env_remove("BASH_ENV")
+                        .env("ZDOTDIR", "/none"),
+                );
+                assert_eq!(fixture.prints(&args, &path), plain, "{shell} {option}");
+            }
+            let left = fixture.prints(&[shell, "-c", "set"], &path);
+            assert!(!left.contains("mv_lane_"), "{shell}: {left}");
+
+            fs::write(&user, options).unwrap();
+            fs::write(fixture.root.join("home/.zshenv"), options).unwrap();
+            let state = "printf '%s[%s]' \"$PATH\" \"$IFS\"; set -o";
+            let mut command = fixture.child(&[shell, "-e", "-c", state], &path);
+            let found = printed(command.env("MULTIVERSE_LANE_BASH_ENV", &user));
+            assert!(
+                found.starts_with(&format!("{expected}[/:x]")),
+                "{shell}: {found}"
+            );
+            for option in ["errexit", "noglob"] {
+                assert!(
+                    found.lines().any(|line| {
+                        line.split_whitespace().collect::<Vec<_>>() == [option, "on"]
+                    }),
+                    "{shell} {option}: {found}"
+                );
+            }
+            fs::remove_file(fixture.root.join("home/.zshenv")).unwrap();
+        }
+        for option in [
+            "ksh_arrays",
+            "sh_word_split",
+            "glob_subst",
+            "warn_create_global",
+        ] {
+            for zsh in shells(&["/bin/zsh"]) {
+                let args = [zsh, "-o", option, "-c", "printf %s \"$PATH\""];
+                assert_eq!(fixture.prints(&args, &path), expected, "{option}");
+            }
+        }
+    }
+
+    /// Fails if a hook replaces a test's fake Herdr, or leaves a lane with
+    /// none, or with the real one that a user's startup file exported,
+    /// directly or through a link.
+    #[test]
+    fn lane_guard_hooks_replace_only_an_empty_or_the_real_herdr_path() {
+        let fixture = HookFixture::new();
+        let proxy = format!("{}/{LANE_HERDR_FILE}", fixture.guard);
+        let link = fixture.root.join("herdr-link");
+        std::os::unix::fs::symlink(format!("{}/herdr", fixture.real), &link).unwrap();
+        let link = link.to_str().unwrap();
+        let real = format!("{}/herdr", fixture.real);
+        let fake = format!("{}/herdr", fixture.fake);
+        for shell in shells(&["/bin/bash", "/bin/zsh"]) {
+            for (value, expected) in [
+                (None, &proxy),
+                (Some(""), &proxy),
+                (Some(proxy.as_str()), &proxy),
+                (Some(real.as_str()), &proxy),
+                (Some(link), &proxy),
+                (Some(fake.as_str()), &fake),
+            ] {
+                // The grandchild shows that the value is exported.
+                let line = format!("{shell} -c 'printf %s \"$HERDR_BIN_PATH\"; :'");
+                let mut command = fixture.child(&[shell, "-u", "-c", &line], SYSTEM_DIRS);
+                if let Some(value) = value {
+                    command.env("HERDR_BIN_PATH", value);
+                }
+                assert_eq!(&printed(&mut command), expected, "{shell} {value:?}");
+            }
+        }
+    }
+
+    /// Fails if a child reads another startup file than it would outside a
+    /// lane when a test sets its own `BASH_ENV`, `ZDOTDIR` or `HOME`, if the
+    /// user's own files are lost, or if a second `lane-env.sh` changes
+    /// anything. `HOME` counts because zsh reads it without a `ZDOTDIR`.
+    #[test]
+    fn lane_guard_hooks_read_the_startup_files_a_test_chose() {
+        let fixture = HookFixture::new();
+        let root = &fixture.root;
+        for (dir, mark) in [("home", "user"), ("test home", "test"), ("zsh's", "zdot")] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+            fs::write(root.join(dir).join(".zshenv"), format!("MARK={mark}\n")).unwrap();
+        }
+        fs::write(root.join("bash's"), "MARK=bash\n").unwrap();
+        fs::write(root.join("mark"), "printf %s \"$MARK\"\n").unwrap();
+        fs::write(root.join("nested"), "HOME=$TEST_HOME zsh ./mark\n").unwrap();
+        for shell in shells(&["/bin/sh", "/bin/bash", "/bin/zsh", "/bin/dash"]) {
+            let path = printed(&mut fixture.launched(shell, "printf %s \"$PATH\""));
+            assert_eq!(
+                path,
+                format!("{}:{}:{SYSTEM_DIRS}", fixture.guard, fixture.fake),
+                "{shell}"
+            );
+            let run = |command: &str, vars: &[(&str, &str)]| {
+                let mut launched = fixture.launched(shell, command);
+                launched.env("TEST_HOME", root.join("test home"));
+                for (name, file) in vars {
+                    launched.env(name, root.join(file));
+                }
+                printed(&mut launched)
+            };
+            for bash in shells(&["/bin/bash"]) {
+                let own = format!("BASH_ENV=\"$HOME/../bash's\" {bash} ./mark");
+                assert_eq!(run(&own, &[]), "bash", "{shell}");
+                let chained = run(&format!("{bash} ./mark"), &[("BASH_ENV", "bash's")]);
+                assert_eq!(chained, "bash", "{shell}");
+            }
+            if shells(&["/bin/zsh"]).is_empty() {
+                continue;
+            }
+            assert_eq!(run("zsh ./mark", &[]), "user", "{shell}");
+            assert_eq!(run("HOME=$TEST_HOME zsh ./mark", &[]), "test", "{shell}");
+            assert_eq!(run("zsh ./nested", &[]), "test", "{shell}");
+            let zdotdir = [("ZDOTDIR", "zsh's")];
+            assert_eq!(run("zsh ./mark", &zdotdir), "zdot", "{shell}");
+            assert_eq!(run("zsh ./nested", &zdotdir), "zdot", "{shell}");
+            assert_eq!(
+                run("ZDOTDIR=$TEST_HOME zsh ./mark", &zdotdir),
+                "test",
+                "{shell}"
+            );
+        }
+    }
+
+    /// Fails if the list misses a folder of dispatch's own `PATH` that holds
+    /// a wrapped name, takes a relative entry, a guard or a file that cannot
+    /// run, or if a bare Herdr name is not also known by its file.
+    #[test]
+    fn lane_guard_hooks_list_the_folders_that_hold_wrapped_programs() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path().canonicalize().unwrap();
+        let own = root.join("own").join(LANE_GUARD_DIR);
+        let other = root.join("lane-guard/x").join(LANE_GUARD_DIR);
+        let [bin, plain, dead] = ["bin", "plain", "dead"].map(|name| root.join(name));
+        for (dir, name, mode) in [
+            (&own, "ssh", 0o755),
+            (&other, "ssh", 0o755),
+            (&plain, "make", 0o755),
+            (&dead, "ssh", 0o644),
+            (&bin, "sftp", 0o755),
+            (&bin, "herdr", 0o755),
+        ] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join(name), "#!/bin/sh\n").unwrap();
+            fs::set_permissions(dir.join(name), fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let path = std::env::join_paths(
+            [
+                &PathBuf::from("relative"),
+                &own,
+                &other,
+                &plain,
+                &dead,
+                &bin,
+            ]
+            .map(PathBuf::as_path),
+        )
+        .unwrap();
+        let hooks = LaneGuardHooks::resolve(&own, PathBuf::from("herdr"), Some(&path));
+        let system = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"].map(PathBuf::from);
+        assert_eq!(hooks.program_dirs[..4], system);
+        assert_eq!(hooks.program_dirs[4..], [bin.clone()]);
+        assert_eq!(hooks.herdr, [PathBuf::from("herdr"), bin.join("herdr")]);
     }
 
     /// The host search never picks a lane guard's own wrapper or a
@@ -13206,7 +13752,8 @@ exit 23
                 .unwrap();
             assert!(output.status.success(), "{output:?}");
             assert_eq!(output.stdout, wrapper.to_string_lossy().as_bytes());
-            for (name, script, _) in lane_guard_startup_scripts(&guard) {
+            let hooks = LaneGuardHooks::resolve(&guard, binary.clone(), None);
+            for (name, script, _) in lane_guard_startup_scripts(&guard, &hooks) {
                 assert!(
                     script.contains(&format!(
                         "HERDR_BIN_PATH={}\n",
@@ -13214,7 +13761,13 @@ exit 23
                     )),
                     "{name}"
                 );
-                assert!(!script.contains(binary.to_str().unwrap()), "{name}");
+                // The hooks name the original only to recognise it.
+                let quoted = quote(&binary.to_string_lossy());
+                assert_eq!(script.contains(&quoted), name != "lane-env.sh", "{name}");
+                assert!(
+                    !script.contains(&format!("HERDR_BIN_PATH={quoted}")),
+                    "{name}"
+                );
             }
             // Reinstalling startup guards on a retry leaves the proxy's
             // read-only mode and original target intact. Prune removes it.

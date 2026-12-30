@@ -628,7 +628,10 @@ values refuse launch. The Codex lane can read and execute the wrappers but
 cannot write this subtree through its fleet permission profile.
 Creation and replacement use no-follow directory descriptors and validate each
 directory's inode before and after publication, refusing symlinks or changed
-components. Both launch routes put the guard first on the pane's `PATH`.
+components. Both launch routes put the guard first on the pane's `PATH`. The
+shell startup hooks put it back directly in front of the first entry that holds
+real programs, never ahead of what a caller put before that, such as a test's
+fake `ssh`.
 Calls reaching a wrapper pass its read-only allow list to the real binary;
 other calls reaching it exit 126. Claude deny rules cover exact and
 argument-taking state-changing pairs and deny the covered absolute binaries

@@ -2951,8 +2951,11 @@ fails with a permission error instead of overwriting the installed binary.
 
 The wrapper uses the existing guard directory outside the worktree, where
 Codex's fleet permissions allow reads and execution but no writes. Dispatch
-refuses a guard inside the worktree. Both launch routes and the shell startup
-hooks export the proxy path; `launch.sh` carries no original Herdr path.
+refuses a guard inside the worktree. Both launch routes export the proxy path;
+`launch.sh` carries no original Herdr path. The shell startup hooks set it
+again only when `HERDR_BIN_PATH` is unset or empty, or names the Herdr that the
+proxy starts, which is what a user's startup file that exports it does. Any
+other value, such as a test's fake Herdr, stays.
 Worktree cleanup removes the proxy with the other guard files. As with the
 service-manager guards below, an unsandboxed process running as the same OS
 user can deliberately change permissions or replace files. Tests must create
@@ -3056,14 +3059,27 @@ unsandboxed process running as the same user:
   typed into the pane. The setup prepends the guard to PATH and exports `ZDOTDIR` and
   `BASH_ENV`. Generated `.zshenv`, `.zprofile`, `.zshrc`, `.zlogin`, and
   `.zlogout` files chain the user's existing startup and logout files, then
-  restore the guard prefix after system and user startup. The original
-  `ZDOTDIR` (or HOME) is retained, including changes made by those user files.
+  put the guard back in its place on PATH after system and user startup. The original
+  `ZDOTDIR` is retained, including changes made by those user files. Without
+  one, zsh reads the files in the current `HOME`, as it does outside a lane.
   Before sourcing the user's `.zshrc`, the hook corrects macOS's default
   `HISTFILE` from `<guard>/.zsh_history` to the user's `ZDOTDIR/.zsh_history`;
   the user file can still choose its own history path. The bash hook chains
-  an existing readable `BASH_ENV` file, then restores the prefix.
+  an existing readable `BASH_ENV` file, then puts the guard back too.
   Existing `BASH_ENV` values must name a file directly; shell expansions
   within that value are not evaluated by the chaining hook.
+  - **Where the hooks put the guard.** Directly in front of the first `PATH`
+    entry that holds real programs, and nowhere else on `PATH`. Such entries
+    are `/usr/bin`, `/bin`, `/usr/sbin`, `/sbin` and each absolute entry of
+    dispatch's own `PATH` in which it finds `launchctl`, `systemctl`,
+    `launchd`, `ssh`, `scp` or `sftp` when the lane starts. Entries before
+    that point keep their order, so a fake `ssh` that a test puts first on
+    `PATH` is the one that runs, in child shells too. A `PATH` without such an
+    entry stays as it is. The guard replaces no fake: a test needs its own
+    for every program that must not run.
+  - **A test's own startup files.** A child shell started with another
+    `BASH_ENV` or `ZDOTDIR` reads that file instead of the hook, so its `PATH`
+    and `HERDR_BIN_PATH` stay as the test set them.
   - `launchctl` passes `print`, `list`, `print-disabled`, `print-cache`,
     `blame`, `version`, `help`, `procinfo` and `hostinfo` to
     `/bin/launchctl`.
@@ -3092,8 +3108,9 @@ unsandboxed process running as the same user:
     On 2026-12-20, a Codex lane with the guard in its launch script resolved
     `launchctl` to `/bin/launchctl`; its shell reported `/bin/zsh 569X`,
     a non-login shell. This establishes lost PATH priority, not where it
-    was lost. The generated hooks restore priority for ordinary zsh startup
-    and noninteractive bash, including `zsh -lc` and `bash -lc`. They require
+    was lost. The generated hooks put the guard in front of those directories
+    again for ordinary zsh startup and noninteractive bash, including
+    `zsh -lc` and `bash -lc`. They require
     the vendor to preserve `ZDOTDIR` and `BASH_ENV` and allow startup files.
     `zsh -f` and interactive bash are outside this coverage. Noninteractive
     `sh -lc` runs `/etc/profile` (`path_helper`) on macOS but reads neither
