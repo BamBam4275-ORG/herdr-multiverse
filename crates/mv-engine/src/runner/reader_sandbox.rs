@@ -24,8 +24,6 @@
 //!   runs every command, so a Codex seat is refused ([`applies`]).
 
 use std::fs;
-use std::io::ErrorKind;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -33,6 +31,7 @@ use std::time::Duration;
 use mv_config::roles::Role;
 use mv_core::proc::{run_bounded, Limits};
 
+use super::guards::write_guard_files;
 use super::platform::{native_program, quote};
 use super::{PreparedLaunch, RunnerError};
 
@@ -85,7 +84,12 @@ pub fn applies(role: &str, kind: &str) -> Result<bool, RunnerError> {
         ));
     }
     if !cfg!(target_os = "macos") {
-        return Err(refused("only macOS has a sandbox backend so far"));
+        return Err(refused(if cfg!(windows) {
+            "the reader sandbox is not supported on Windows yet; only macOS has a sandbox backend \
+             so far"
+        } else {
+            "only macOS has a sandbox backend so far"
+        }));
     }
     Ok(true)
 }
@@ -166,7 +170,7 @@ pub(super) fn write_launcher(
         quote(&guard.join(PROFILE_FILE).to_string_lossy()),
         quote(&source),
     );
-    mv_core::atomic::write_atomic_files_nofollow(
+    write_guard_files(
         guard,
         &[
             (PROFILE_FILE, sandbox.profile.as_bytes(), 0o600),
@@ -317,7 +321,10 @@ fn sbpl_string(path: &Path) -> Result<String, RunnerError> {
 /// name. A file with several links is passed over, because the other
 /// spelling could be a link to the same file. With nothing to judge by, the
 /// launch is refused.
+#[cfg(unix)]
 fn refuse_case_sensitive_volume(project: &Path) -> Result<(), RunnerError> {
+    use std::os::unix::fs::MetadataExt;
+
     for entry in fs::read_dir(project)? {
         let name = entry?.file_name();
         let Some(swapped) = name.to_str().map(swap_case) else {
@@ -338,7 +345,7 @@ fn refuse_case_sensitive_volume(project: &Path) -> Result<(), RunnerError> {
                 (found.dev(), found.ino()) == (entry.dev(), entry.ino())
                     && (found.is_dir() || found.nlink() == 1)
             }
-            Err(error) if error.kind() == ErrorKind::NotFound => false,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
             Err(error) => return Err(error.into()),
         };
         if ignores_case {
@@ -357,6 +364,16 @@ fn refuse_case_sensitive_volume(project: &Path) -> Result<(), RunnerError> {
     )))
 }
 
+/// Never asked: [`applies`] has refused the launch before.
+#[cfg(windows)]
+fn refuse_case_sensitive_volume(project: &Path) -> Result<(), RunnerError> {
+    Err(refused(format!(
+        "whether the volume of {} ignores case cannot be determined on Windows yet",
+        project.display()
+    )))
+}
+
+#[cfg(unix)]
 fn swap_case(name: &str) -> String {
     name.chars()
         .map(|c| {
@@ -391,7 +408,9 @@ fn is_case_variant(name: &str) -> bool {
     name != ".multiverse" && name.to_uppercase() == ".MULTIVERSE"
 }
 
-#[cfg(test)]
+// Unix only: the profile and its paths are those of macOS. See `windows_tests` for
+// the refusal.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -591,5 +610,42 @@ mod tests {
         assert!(prepare(None, &launch(&root, "codex"), None)
             .unwrap()
             .is_none());
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use crate::runner::test_support::fixture;
+
+    /// With the switch on, a reader is refused and never started without the
+    /// sandbox. A writer needs none.
+    #[test]
+    fn windows_refuses_a_reader_that_must_be_sandboxed() {
+        let (sandbox, mut store, _fake) = fixture();
+        let exec = sandbox.0.join("missing-sandbox-exec");
+        store.launch.kind = "grok".into();
+        for role in ["critic", "scout"] {
+            store.launch.role = role.into();
+            let error = prepare(Some(&exec), &store.launch, None)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("not supported on Windows yet"), "{error}");
+            assert!(prepare(None, &store.launch, None).unwrap().is_none());
+        }
+        assert!(!applies("builder", "grok").unwrap());
+    }
+
+    #[test]
+    fn windows_writes_no_sandbox_launcher() {
+        let (sandbox, _store, _fake) = fixture();
+        let guard = sandbox.0.join("guard");
+        let sandboxed = ReaderSandbox {
+            exec: sandbox.0.join("missing-sandbox-exec"),
+            profile: "(version 1)".into(),
+        };
+        let error = write_launcher(&guard, &sandboxed, &sandbox.0.join("launch.sh")).unwrap_err();
+        assert!(error.to_string().contains("not supported on Windows yet"));
+        assert!(!guard.exists());
     }
 }

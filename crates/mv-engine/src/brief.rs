@@ -807,14 +807,18 @@ pub fn load_from_revise(project_root: &Path, task_id: &str) -> Result<FromRevise
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// An absolute path on this system.
+    fn a_repo() -> PathBuf {
+        PathBuf::from(if cfg!(windows) { r"C:\repo" } else { "/repo" })
+    }
 
     fn a_brief() -> Brief {
         let mut brief = Brief::new(
             "20260906-explorer-abc123",
             "Explorer",
             "claude-personal",
-            PathBuf::from("/repo"),
+            a_repo(),
             "every call site of refresh() is listed with file and line",
         );
         brief.context = vec![
@@ -925,19 +929,28 @@ mod tests {
 
     #[test]
     fn brief_header_carries_role_account_repo_and_paths() {
-        let rendered = a_brief().render();
+        let brief = a_brief();
+        let rendered = brief.render();
         assert!(rendered.contains("Role:        Explorer"));
         assert!(rendered.contains("Account:     claude-personal"));
-        assert!(rendered.contains("Repo:        /repo"));
-        assert!(rendered.contains("Result path: /repo/.multiverse/tasks/"));
-        assert!(rendered.contains("Status path: /repo/.multiverse/tasks/"));
+        let repo = a_repo();
+        for line in [
+            format!("Repo:        {}\n", repo.display()),
+            format!("Result path: {}\n", repo.join(&brief.result_path).display()),
+            format!("Status path: {}\n", repo.join(&brief.status_path).display()),
+        ] {
+            assert!(rendered.contains(&line), "{line}");
+        }
     }
 
     #[test]
     fn completion_paths_are_absolute_under_the_lane_root_everywhere() {
         // Revert mutation: render self.result_path/self.status_path without resolving them.
         let mut brief = a_brief();
-        brief.repo = PathBuf::from("/project/.multiverse/worktrees/lane with spaces");
+        brief.repo = a_repo()
+            .join(".multiverse")
+            .join("worktrees")
+            .join("lane with spaces");
         brief.isolated = true;
         brief.definition_of_done = format!(
             "`{}` contains findings and `{}` contains done.",
@@ -1192,22 +1205,14 @@ mod tests {
         }
     }
 
-    fn temp_file(tag: &str) -> TempFile {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "mv-engine-brief-test-{tag}-{nanos}-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+    fn temp_file() -> TempFile {
+        let dir = mv_core::test_support::private_tempdir().keep();
         TempFile(dir.join("brief.md"))
     }
 
     #[test]
     fn write_to_fsyncs_the_rendered_brief_and_round_trips() {
-        let path = temp_file("write-to");
+        let path = temp_file();
         let brief = a_brief();
         brief.write_to(&path).unwrap();
         let on_disk = std::fs::read_to_string(&path).unwrap();
@@ -1219,16 +1224,17 @@ mod tests {
     /// carries unredacted free text (`task_text`, `context`, `write_scope`,
     /// `scope`) and must not be left world-readable.
     #[test]
-    fn write_to_writes_the_brief_mode_0600() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let path = temp_file("write-to-mode");
+    fn write_to_writes_a_private_brief() {
+        let path = temp_file();
         let brief = a_brief();
         brief.write_to(&path).unwrap();
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert!(mv_core::test_support::is_private(&path));
     }
 
     /// Card `20261206-b-c52281` (c): rewriting a brief (the never-started
@@ -1239,11 +1245,13 @@ mod tests {
     /// sees the new bytes, and the mode stays `0644`.
     #[test]
     fn write_fsync_replaces_an_existing_brief_atomically() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let path = temp_file("write-atomic");
+        let path = temp_file();
         std::fs::write(&path, "earlier brief\n").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
         let mut held = std::fs::File::open(&path).unwrap();
 
         write_fsync(&path, "rewritten brief\n").unwrap();
@@ -1252,10 +1260,13 @@ mod tests {
         held.read_to_string(&mut seen).unwrap();
         assert_eq!(seen, "earlier brief\n");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "rewritten brief\n");
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert!(mv_core::test_support::is_private(&path));
     }
 
     #[test]
@@ -1301,14 +1312,14 @@ mod tests {
 
     #[test]
     fn load_from_revise_refuses_unreadable_history() {
-        let root = tempfile::tempdir().unwrap();
+        let root = mv_core::test_support::private_tempdir();
         let task_id = "20261221-builder-aaaaaa";
-        let task = root.path().join(".multiverse/tasks").join(task_id);
+        let task = root.path().join(".multiverse").join("tasks").join(task_id);
         std::fs::create_dir_all(&task).unwrap();
         std::fs::write(task.join("brief.md"), "## Goal\nOriginal goal\n").unwrap();
         std::fs::write(task.join("revise"), "Widen the scope\n").unwrap();
         assert!(load_from_revise(root.path(), task_id).is_ok());
-        std::fs::create_dir(root.path().join(".multiverse/routing.log")).unwrap();
+        std::fs::create_dir(root.path().join(".multiverse").join("routing.log")).unwrap();
         let error = load_from_revise(root.path(), task_id).unwrap_err();
         assert!(matches!(
             error,
@@ -1318,11 +1329,11 @@ mod tests {
 
     #[test]
     fn load_from_revise_merges_goal_and_sidecar_and_detects_existing_lane() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         let task_id = "20261204-builder-3bb0f7";
-        let lane = root.join(".multiverse/worktrees").join(task_id);
-        let task_dir = lane.join(".multiverse/tasks").join(task_id);
+        let lane = root.join(".multiverse").join("worktrees").join(task_id);
+        let task_dir = lane.join(".multiverse").join("tasks").join(task_id);
         std::fs::create_dir_all(&task_dir).unwrap();
         std::fs::write(lane.join(".git"), "gitdir: ../../../.git/worktrees/lane\n").unwrap();
 
@@ -1351,10 +1362,10 @@ mod tests {
 
     #[test]
     fn load_from_revise_uses_rescued_dir_with_no_lane_when_pruned() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         let task_id = "20261204-builder-836fa5";
-        let task_dir = root.join(".multiverse/tasks").join(task_id);
+        let task_dir = root.join(".multiverse").join("tasks").join(task_id);
         std::fs::create_dir_all(&task_dir).unwrap();
 
         let mut brief = a_brief();
@@ -1376,22 +1387,22 @@ mod tests {
 
     #[test]
     fn load_from_revise_resolves_adopted_owner_lane_from_routing_log() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         let owner_lane = "20261204-builder-111111";
         let task_id = "20261204-builder-222222";
 
         std::fs::create_dir_all(root.join(".multiverse")).unwrap();
         std::fs::write(
-            root.join(".multiverse/routing.log"),
+            root.join(".multiverse").join("routing.log"),
             format!(
                 "2026-12-04T00:00:00Z\tevent=dispatch\ttask={task_id}\trole=builder\tbranch=multiverse/{owner_lane}\n"
             ),
         )
         .unwrap();
 
-        let lane = root.join(".multiverse/worktrees").join(owner_lane);
-        let task_dir = lane.join(".multiverse/tasks").join(task_id);
+        let lane = root.join(".multiverse").join("worktrees").join(owner_lane);
+        let task_dir = lane.join(".multiverse").join("tasks").join(task_id);
         std::fs::create_dir_all(&task_dir).unwrap();
         std::fs::write(lane.join(".git"), "gitdir: ../../../.git/worktrees/lane\n").unwrap();
         std::fs::write(
@@ -1409,7 +1420,7 @@ mod tests {
 
     #[test]
     fn load_from_revise_refuses_invalid_missing_and_empty_inputs() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let root = std::fs::canonicalize(dir.path()).unwrap();
 
         assert!(matches!(
@@ -1422,7 +1433,7 @@ mod tests {
         ));
 
         let empty_brief_id = "20261204-builder-emptyb";
-        let empty_brief_dir = root.join(".multiverse/tasks").join(empty_brief_id);
+        let empty_brief_dir = root.join(".multiverse").join("tasks").join(empty_brief_id);
         std::fs::create_dir_all(&empty_brief_dir).unwrap();
         std::fs::write(empty_brief_dir.join("brief.md"), "   \n").unwrap();
         std::fs::write(empty_brief_dir.join("revise"), "src/a.rs\n").unwrap();
@@ -1432,7 +1443,7 @@ mod tests {
         ));
 
         let no_revise_id = "20261204-builder-norev1";
-        let no_revise_dir = root.join(".multiverse/tasks").join(no_revise_id);
+        let no_revise_dir = root.join(".multiverse").join("tasks").join(no_revise_id);
         std::fs::create_dir_all(&no_revise_dir).unwrap();
         std::fs::write(no_revise_dir.join("brief.md"), "Goal text\n").unwrap();
         assert!(matches!(
@@ -1441,7 +1452,7 @@ mod tests {
         ));
 
         let empty_revise_id = "20261204-builder-emprev";
-        let empty_revise_dir = root.join(".multiverse/tasks").join(empty_revise_id);
+        let empty_revise_dir = root.join(".multiverse").join("tasks").join(empty_revise_id);
         std::fs::create_dir_all(&empty_revise_dir).unwrap();
         std::fs::write(empty_revise_dir.join("brief.md"), "Goal text\n").unwrap();
         std::fs::write(empty_revise_dir.join("revise"), " \n\t\n").unwrap();
@@ -1453,15 +1464,19 @@ mod tests {
 
     #[test]
     fn load_from_revise_refuses_symlinked_sidecar() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let dir = mv_core::test_support::private_tempdir();
+        let root = dir.path().to_path_buf();
         let task_id = "20261204-builder-symlnk";
-        let task_dir = root.join(".multiverse/tasks").join(task_id);
+        let task_dir = root.join(".multiverse").join("tasks").join(task_id);
         std::fs::create_dir_all(&task_dir).unwrap();
         std::fs::write(task_dir.join("brief.md"), "Goal text\n").unwrap();
         let outside = root.join("outside.txt");
         std::fs::write(&outside, "leaked\n").unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink(&outside, task_dir.join("revise")).unwrap();
+        // A link to a file needs a right on Windows that one to a folder does not.
+        #[cfg(windows)]
+        mv_core::test_support::link_dir(&root, &task_dir.join("revise"));
 
         let err = load_from_revise(&root, task_id).unwrap_err();
         assert!(matches!(err, FromReviseError::ReadFailed { .. }), "{err:?}");

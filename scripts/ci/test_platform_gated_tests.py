@@ -264,16 +264,18 @@ class WorkflowTests(unittest.TestCase):
         jobs = {name: body for name, _, body in collect_jobs(workflow)}
         check = jobs["windows-core-check"]
         self.assertIn("runs-on: ubuntu-latest", check)
+        self.assertIn("timeout-minutes: 20", check)
         self.assertIn("targets: x86_64-pc-windows-gnu", check)
-        self.assertIn("cargo check -p mv-core -p mv-win -p mv-config -p mv-herdr -p mv-state --locked --target x86_64-pc-windows-gnu --all-targets", check)
+        self.assertIn("cargo check -p mv-core -p mv-win -p mv-config -p mv-herdr -p mv-state -p mv-engine --locked --target x86_64-pc-windows-gnu --all-targets", check)
         self.assertIn("components: clippy", check)
-        self.assertIn("cargo clippy -p mv-win -p mv-config -p mv-herdr -p mv-state --locked --target x86_64-pc-windows-gnu --all-targets -- -D warnings", check)
+        self.assertIn("cargo clippy -p mv-win -p mv-config -p mv-herdr -p mv-state -p mv-engine --locked --target x86_64-pc-windows-gnu --all-targets -- -D warnings", check)
         native = jobs["windows-core"]
         self.assertIn("runs-on: windows-2025", native)
+        self.assertIn("timeout-minutes: 30", native)
         self.assertIn("shell: bash", native)
         self.assertIn("GIT_CONFIG_KEY_0: core.autocrlf", native)
         self.assertIn('GIT_CONFIG_VALUE_0: "false"', native)
-        self.assertIn("cargo test -p mv-core -p mv-win -p mv-config -p mv-herdr -p mv-state --locked --target x86_64-pc-windows-msvc --all-features", native)
+        self.assertIn("cargo test -p mv-core -p mv-win -p mv-config -p mv-herdr -p mv-state -p mv-engine --locked --target x86_64-pc-windows-msvc --all-features", native)
         for name in ("windows-core-check", "windows-core"):
             self.assertIn(name, jobs["runnerless-rerun"].split("timeout-minutes:")[0])
 

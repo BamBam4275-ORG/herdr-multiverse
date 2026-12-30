@@ -314,6 +314,9 @@ fn utc_date(when: std::time::SystemTime) -> String {
 }
 
 fn project_from_cwd(cwd: &str) -> Option<String> {
+    // On Unix a backslash is an ordinary letter of a name.
+    #[cfg(windows)]
+    let cwd = &cwd.replace('\\', "/");
     let marker = "/Code/";
     let start = cwd.find(marker)? + marker.len();
     let rest = &cwd[start..];
@@ -396,7 +399,10 @@ mod tests {
         );
         assert_eq!(
             dir,
-            Path::new("/home/user/.grok/sessions/%2Fhome%2Fuser%2Fproject/sess-1")
+            Path::new("/home/user/.grok")
+                .join("sessions")
+                .join("%2Fhome%2Fuser%2Fproject")
+                .join("sess-1")
         );
     }
 
@@ -408,6 +414,16 @@ mod tests {
         );
         assert_eq!(project_from_cwd("/home/dev/Code/demo"), Some("demo".into()));
         assert_eq!(project_from_cwd("/home/dev/Code"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn project_from_cwd_reads_a_windows_path() {
+        assert_eq!(
+            project_from_cwd(r"C:\Users\dev\Code\demo\src"),
+            Some("demo".into())
+        );
+        assert_eq!(project_from_cwd(r"C:\Users\dev\Code"), None);
     }
 
     #[test]

@@ -251,7 +251,7 @@ fn nudge_prompt(project_root: &Path, task: &SweepTask, prefix: &str) -> String {
     } else {
         project_root
     };
-    let task_dir = root.join(".multiverse/tasks").join(&task.task_id);
+    let task_dir = root.join(".multiverse").join("tasks").join(&task.task_id);
     format!(
         "{prefix} Write findings to `{}` and then write `done`, `blocked`, or `failed` to `{}`.",
         task_dir.join("result.md").display(),
@@ -2264,23 +2264,20 @@ mod tests {
     }
 
     fn temp_project() -> TempProject {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        loop {
-            let dir = std::env::temp_dir().join(format!(
-                "mv-engine-sweep-nudges-test-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            match std::fs::create_dir(&dir) {
-                Ok(()) => {
-                    std::fs::create_dir_all(dir.join(".multiverse")).unwrap();
-                    return TempProject(dir);
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => panic!("temporary project: {error}"),
-            }
-        }
+        let project = TempProject(mv_core::test_support::private_tempdir().keep());
+        std::fs::create_dir(project.join(".multiverse")).unwrap();
+        project
+    }
+
+    /// The brief of the lane `t1`, spelled as the sweep spells it.
+    fn lane_brief(root: &Path) -> PathBuf {
+        root.join(".multiverse")
+            .join("worktrees")
+            .join("t1")
+            .join(".multiverse")
+            .join("tasks")
+            .join("t1")
+            .join("brief.md")
     }
 
     struct FakeAgents {
@@ -2419,10 +2416,11 @@ mod tests {
     #[test]
     fn every_canned_nudge_addresses_absolute_paths_in_the_actual_lane() {
         // Revert mutation: make nudge_prompt use the project root for multiverse branches.
-        let root = Path::new("/project with spaces");
+        // On Windows this adds the drive, without which no path is absolute.
+        let root = &std::path::absolute("/project with spaces").unwrap();
         let mut t = task("child", "codex-main", "w1:p1", 1);
         for (branch, expected_root) in [
-            ("main", root.to_path_buf()),
+            ("main", root.clone()),
             ("multiverse/owner", root.join(".multiverse/worktrees/owner")),
         ] {
             t.branch = branch.to_string();
@@ -3842,23 +3840,39 @@ mod tests {
                 .to_str()
                 .unwrap()
                 .ends_with("-shared_pool+t1+1.txt"));
-            assert!(log.contains(&format!("evidence: {}", path.display())));
+            // Windows takes both separators, and the log shows them as built.
+            let shown = |text: &str| {
+                if cfg!(windows) {
+                    text.replace('/', "\\")
+                } else {
+                    text.to_owned()
+                }
+            };
+            let evidence = format!("evidence: {}", path.display());
+            assert!(shown(&log).contains(&shown(&evidence)));
             let text = std::fs::read_to_string(&path).unwrap();
             assert_eq!(text, mv_core::redact::redact(herdr.pane_text));
             assert!(!text.contains("test-credential"));
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
-            assert_eq!(
-                std::fs::metadata(&evidence_dir)
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o700
-            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+                assert_eq!(
+                    std::fs::metadata(&evidence_dir)
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o777,
+                    0o700
+                );
+            }
+            #[cfg(windows)]
+            for private in [&path, &evidence_dir] {
+                assert!(mv_core::test_support::is_private(private));
+            }
         } else {
             assert!(!log.contains("evidence:"), "do not link missing evidence");
         }
@@ -4947,7 +4961,7 @@ mod tests {
             name: Some("t1-agent".to_string()),
             status: Some(AgentState::Idle),
         }];
-        let worktree_brief = root.join(".multiverse/worktrees/t1/.multiverse/tasks/t1/brief.md");
+        let worktree_brief = lane_brief(&root);
         let prompt = dispatch_brief_prompt(&worktree_brief);
         let pane_text = boxed_composer(&prompt, "claude", 30);
         let mut herdr = FakeHerdr {
@@ -5143,7 +5157,7 @@ mod tests {
         let config = config_with_claude_account("startup_grace_seconds = 30");
         let t = task("t1", "claude-main", "w1:p1", 5);
         let (_, live) = idle_claude_lane();
-        let brief = root.join(".multiverse/worktrees/t1/.multiverse/tasks/t1/brief.md");
+        let brief = lane_brief(&root);
         let prompt = dispatch_brief_prompt(&brief);
         let alone = boxed_composer(&prompt, "claude", 60);
         let mut herdr = ScreensHerdr {
@@ -5370,7 +5384,7 @@ mod tests {
             name: Some("t1-agent".to_string()),
             status: Some(AgentState::Idle),
         }];
-        let worktree_brief = root.join(".multiverse/worktrees/t1/.multiverse/tasks/t1/brief.md");
+        let worktree_brief = lane_brief(&root);
         let prompt = dispatch_brief_prompt(&worktree_brief);
         let pane_text = boxed_composer(&prompt, "claude", 30);
         let mut herdr = FakeHerdr {
@@ -5409,7 +5423,7 @@ mod tests {
             name: Some("t1-agent".to_string()),
             status: Some(AgentState::Idle),
         }];
-        let worktree_brief = root.join(".multiverse/worktrees/t1/.multiverse/tasks/t1/brief.md");
+        let worktree_brief = lane_brief(&root);
         let prompt = dispatch_brief_prompt(&worktree_brief);
         let pane_text = boxed_composer(&prompt, "claude", 30);
         let mut herdr = FakeHerdr {
@@ -5844,15 +5858,11 @@ mod tests {
                 &mut herdr,
             );
         }
+        let task_dir = root.join(".multiverse").join("tasks").join("t1");
         for prompt in &herdr.prompts {
-            assert!(prompt.contains(&format!(
-                "`{}`",
-                root.join(".multiverse/tasks/t1/result.md").display()
-            )));
-            assert!(prompt.contains(&format!(
-                "`{}`",
-                root.join(".multiverse/tasks/t1/status").display()
-            )));
+            for name in ["result.md", "status"] {
+                assert!(prompt.contains(&format!("`{}`", task_dir.join(name).display())));
+            }
         }
         herdr.prompts
     }
@@ -6109,7 +6119,7 @@ mod tests {
     }
 
     fn live_heavy(task_id: Option<&str>, holder: bool) -> LiveHeavy {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let mut ticket = mv_state::heavy_store::enqueue(
             dir.path(),
             "local",
@@ -6135,7 +6145,7 @@ mod tests {
     }
 
     fn empty_heavy_store() -> (tempfile::TempDir, FleetStateDirGuard) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let guard = FleetStateDirGuard::set(dir.path().to_path_buf());
         (dir, guard)
     }

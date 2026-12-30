@@ -1428,7 +1428,7 @@ mod host_tests {
     #[test]
     fn sweep_report_names_unreadable_history() {
         let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join(".multiverse/routing.log");
+        let log = dir.path().join(".multiverse").join("routing.log");
         std::fs::create_dir_all(&log).unwrap();
         let config = mv_config::load::load_config_str(
             &format!(
@@ -1736,6 +1736,10 @@ pub fn process_cwds_with(
     linux_cwd: &mut impl FnMut(u32) -> Option<PathBuf>,
     os: HostOs,
 ) -> Option<Vec<ProcessCwd>> {
+    // Such a system need not have `ps` either; Windows has not.
+    if os == HostOs::Other {
+        return None;
+    }
     let stdout = probe("ps", &["-axo", "pid=,pcpu=,comm="])?;
     let mut metadata = HashMap::new();
     for line in stdout.lines() {
@@ -1866,8 +1870,24 @@ fn command_name(command: &str) -> &str {
 /// already uses, bounded to 64 hops so a cycle a stub test probe returns
 /// (never a cycle a real `ps` would) cannot loop forever. Stops at the
 /// first hop the probe cannot answer, or at pid 1.
+#[cfg(unix)]
 pub fn own_ancestor_pids() -> Vec<u32> {
     own_ancestor_pids_with(std::process::id(), &mut host_probe)
+}
+
+/// Nothing below this crate tells a process's parent on Windows yet. An empty
+/// list would say that this process has none.
+#[cfg(windows)]
+pub fn own_ancestor_pids() -> std::io::Result<Vec<u32>> {
+    Err(parent_unsupported())
+}
+
+#[cfg(windows)]
+fn parent_unsupported() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "the parent of a process cannot be determined on Windows yet",
+    )
 }
 
 /// Same as [`own_ancestor_pids`], with an injectable `ps` probe and a
@@ -1909,8 +1929,16 @@ pub struct ProcessParent {
 }
 
 /// [`ProcessParent`] for `pid` via the real `ps`.
+#[cfg(unix)]
 pub fn process_parent(pid: u32) -> Option<ProcessParent> {
     process_parent_with(pid, &mut host_probe)
+}
+
+/// An error on Windows, as for [`own_ancestor_pids`]: `None` would say that
+/// the process is gone.
+#[cfg(windows)]
+pub fn process_parent(_pid: u32) -> std::io::Result<Option<ProcessParent>> {
+    Err(parent_unsupported())
 }
 
 /// Same as [`process_parent`], with the same injectable `ps` probe
@@ -2007,6 +2035,33 @@ mod leftover_report_tests {
                 vec![4242],
                 "{os:?}"
             );
+        }
+    }
+
+    /// Fails if a system whose processes cannot be listed looks like one
+    /// without processes, or runs a program to find out.
+    #[test]
+    fn an_unsupported_system_has_no_process_list_rather_than_an_empty_one() {
+        let rows = process_cwds_with(
+            &mut |program, _| panic!("unexpected probe {program}"),
+            &mut |pid| panic!("unexpected lookup of {pid}"),
+            HostOs::Other,
+        );
+        assert_eq!(rows, None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_process_facts_are_unknown_and_not_empty() {
+        assert_eq!(process_cwds(), None);
+        for error in [
+            own_ancestor_pids().unwrap_err(),
+            process_parent(std::process::id()).unwrap_err(),
+        ] {
+            assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+            assert!(error
+                .to_string()
+                .contains("cannot be determined on Windows yet"));
         }
     }
 

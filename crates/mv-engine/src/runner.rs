@@ -665,7 +665,8 @@ pub(crate) fn nested_build_rustc() -> Option<PathBuf> {
     rustc.is_file().then_some(rustc)
 }
 
-#[cfg(test)]
+// Unix only: a shell script stands in for Herdr.
+#[cfg(all(test, unix))]
 mod tests {
     use super::platform::quote;
     use super::test_support::{transport_command, transport_fixture};
@@ -778,6 +779,11 @@ mod tests {
             }
         }
     }
+}
+
+#[cfg(test)]
+mod portable_tests {
+    use super::*;
 
     #[test]
     fn checked_retains_a_transient_spawn_failure_diagnostic() {

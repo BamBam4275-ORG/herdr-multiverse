@@ -31,8 +31,7 @@
 //! caching layer is left for whichever file ends up owning it — see this
 //! task's `result.md`.
 
-use std::io::{Read, Write};
-use std::os::unix::process::CommandExt;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -60,6 +59,10 @@ pub enum UsageProviderError {
     HttpStatus,
     #[error("auth_missing")]
     AuthMissing,
+    /// The program is a `.cmd` or `.bat` file, which mv-core refuses to start.
+    #[cfg(windows)]
+    #[error("cmd_file_not_supported_on_windows_yet")]
+    CmdFile,
 }
 
 impl UsageProviderError {
@@ -70,6 +73,8 @@ impl UsageProviderError {
             Self::Spawn => "spawn",
             Self::HttpStatus => "http_status",
             Self::AuthMissing => "auth_missing",
+            #[cfg(windows)]
+            Self::CmdFile => "cmd_file_not_supported_on_windows_yet",
         }
     }
 }
@@ -195,13 +200,16 @@ fn usage_provider_command(
 
 /// Drain output and feed optional stdin together under one deadline. Neither
 /// a child that never reads its header nor a full stdout pipe can block us.
+#[cfg(unix)]
 fn run_usage_provider_process(
     mut command: Command,
     timeout_ms: u32,
     mut input: &[u8],
 ) -> Result<(Vec<u8>, std::process::ExitStatus), UsageProviderError> {
+    use std::io::Write;
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
+    use std::os::unix::process::CommandExt;
     // A socket lets this synchronous reader apply a deadline while draining
     // stdout. Waiting before reading deadlocks once the child's pipe fills;
     // a detached reader thread can hang on a grandchild holding stdout open.
@@ -287,6 +295,84 @@ fn run_usage_provider_process(
     result.and_then(|output| Ok((output, status?)))
 }
 
+/// As on Unix, one deadline and one output limit for all of it. A `.cmd` file
+/// gets an error of its own, because npm installs its programs as such.
+#[cfg(windows)]
+fn run_usage_provider_process(
+    mut command: Command,
+    timeout_ms: u32,
+    input: &[u8],
+) -> Result<(Vec<u8>, std::process::ExitStatus), UsageProviderError> {
+    if is_cmd_file(Path::new(command.get_program())) {
+        return Err(UsageProviderError::CmdFile);
+    }
+    let streams = ChildStreams {
+        stdin: ChildStream::Piped,
+        stdout: ChildStream::Piped,
+        stderr: ChildStream::Null,
+    };
+    let limits = Limits {
+        stdout: Capture::First(PROVIDER_OUTPUT_LIMIT as usize),
+        ..Limits::within(Duration::from_millis(u64::from(timeout_ms)))
+    };
+    let output = GroupChild::spawn(&mut command, streams)
+        .and_then(|child| child.finish(Some(input.to_vec()), limits))
+        .map_err(|_| UsageProviderError::Spawn)?;
+    if output.truncated {
+        return Err(UsageProviderError::Parse);
+    }
+    let status = output.status.ok_or(UsageProviderError::Timeout)?;
+    Ok((output.stdout, status))
+}
+
+/// Whether Windows runs `program` with `cmd.exe`.
+#[cfg(windows)]
+fn is_cmd_file(program: &Path) -> bool {
+    program.extension().is_some_and(|extension| {
+        extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
+    })
+}
+
+/// The file behind a vendor's command such as `grok`, by its full path. A
+/// `name` with a folder is that file. A bare one is looked for in `path`,
+/// where npm installs `grok.cmd` and no `grok.exe`. Folders that are not
+/// absolute are skipped: a repository could put a program of its own there.
+///
+/// mv-core cannot start a `.cmd` file, and a shell of ours would read the
+/// arguments a second time, so such a file is an error that says so.
+#[cfg(windows)]
+pub(crate) fn vendor_program(
+    name: &str,
+    path: Option<&std::ffi::OsStr>,
+) -> std::io::Result<PathBuf> {
+    use std::io::{Error, ErrorKind};
+    let program = if name.contains(['\\', '/', ':']) {
+        std::path::absolute(name)?
+    } else {
+        let names = if Path::new(name).extension().is_some() {
+            vec![name.to_owned()]
+        } else {
+            vec![format!("{name}.exe"), format!("{name}.cmd")]
+        };
+        std::env::split_paths(path.unwrap_or_default())
+            .filter(|folder| folder.is_absolute())
+            .flat_map(|folder| names.iter().map(move |name| folder.join(name)))
+            // Without following a link, so an app alias counts as a file.
+            .find(|file| file.symlink_metadata().is_ok_and(|found| !found.is_dir()))
+            .ok_or_else(|| Error::new(ErrorKind::NotFound, format!("{name} is not in PATH")))?
+    };
+    if is_cmd_file(&program) {
+        return Err(Error::new(
+            ErrorKind::Unsupported,
+            format!(
+                "starting a .cmd or .bat file is not supported on Windows yet: {}",
+                program.display()
+            ),
+        ));
+    }
+    Ok(program)
+}
+
 fn run_usage_provider_command(
     provider: &mv_config::load::UsageProvider,
 ) -> Result<Vec<u8>, UsageProviderError> {
@@ -300,27 +386,39 @@ fn run_usage_provider_command(
 
 const PROVIDER_AUTH_LIMIT: u64 = 16 * 1024;
 
+/// The file at `path`, if nobody but its owner may read it.
+#[cfg(unix)]
+fn open_auth_file(path: &str) -> Option<std::fs::File> {
+    use std::os::unix::fs::PermissionsExt;
+    let is_private = |metadata: std::fs::Metadata| {
+        metadata.is_file() && metadata.permissions().mode() & 0o077 == 0
+    };
+    if !is_private(std::fs::metadata(path).ok()?) {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    is_private(file.metadata().ok()?).then_some(file)
+}
+
+/// As above; config loading makes the same check.
+#[cfg(windows)]
+fn open_auth_file(path: &str) -> Option<std::fs::File> {
+    mv_core::secure_open::open_private_regular(Path::new(path)).ok()
+}
+
 /// Auth references resolve only on a refresh attempt. Check the opened file's
 /// metadata, not just the pathname inspected earlier by config loading.
 fn usage_provider_auth(
     provider: &mv_config::load::UsageProvider,
 ) -> Result<Vec<u8>, UsageProviderError> {
-    use std::os::unix::fs::PermissionsExt;
     let bad = UsageProviderError::AuthMissing;
     let token = match (&provider.auth_env, &provider.auth_file) {
         (Some(name), None) => std::env::var(name).map_err(|_| bad)?,
         (None, Some(path)) => {
-            let metadata = std::fs::metadata(path).map_err(|_| bad)?;
-            if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
-                return Err(bad);
-            }
-            let file = std::fs::File::open(path).map_err(|_| bad)?;
-            let metadata = file.metadata().map_err(|_| bad)?;
-            if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
-                return Err(bad);
-            }
             let mut token = String::new();
-            file.take(PROVIDER_AUTH_LIMIT + 1)
+            open_auth_file(path)
+                .ok_or(bad)?
+                .take(PROVIDER_AUTH_LIMIT + 1)
                 .read_to_string(&mut token)
                 .map_err(|_| bad)?;
             token
@@ -496,6 +594,8 @@ pub fn usage_provider_last_error(entry: &mv_state::gauge::GaugeEntry) -> Option<
         Some("parse") => Some("parse"),
         Some("auth_missing") => Some("auth_missing"),
         Some("spawn") => Some("spawn"),
+        #[cfg(windows)]
+        Some("cmd_file_not_supported_on_windows_yet") => Some(UsageProviderError::CmdFile.kind()),
         _ => None,
     }
 }
@@ -1748,6 +1848,14 @@ fn default_grok_command_output(
         None if forbid_ambient => return None,
         None => "grok".to_owned(),
     };
+    #[cfg(windows)]
+    let binary = match vendor_program(&binary, std::env::var_os("PATH").as_deref()) {
+        Ok(program) => program,
+        Err(error) => {
+            eprintln!("warning: grok usage was not read: {error}");
+            return None;
+        }
+    };
     run_grok_usage_command(
         Path::new(&binary),
         config_dir_var,
@@ -1812,17 +1920,20 @@ pub fn grok_gauge(
     (!usage.is_stale(now)).then(|| usage.into_gauge_entry())
 }
 
-#[cfg(test)]
+// Unix only: it asks `ps`.
+#[cfg(all(test, unix))]
 #[path = "../../../tests/support/process_inspection.rs"]
 mod process_inspection;
 
-#[cfg(test)]
+// Unix only: the scripts are POSIX shell.
+#[cfg(all(test, unix))]
 #[path = "test_scripts.rs"]
 pub(crate) mod test_scripts;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use test_scripts::write_script;
 
     fn capacity_map() -> mv_config::load::UsageMap {
@@ -2036,12 +2147,15 @@ usage_file = "/legacy.json"
         assert_ne!(recovered.observed_at, gauge.observed_at);
     }
 
+    #[cfg(unix)]
     fn capacity_script(dir: &Path, body: &str) -> PathBuf {
         let script = dir.join("fake-capacity");
         write_script(&script, format!("#!/bin/sh\n{body}\n"), 0o700);
         script
     }
 
+    // Unix only: the provider is a shell script; `windows` has the start there.
+    #[cfg(unix)]
     #[test]
     fn usage_provider_command_drains_output_and_passes_literal_argv() {
         let dir = tempfile::tempdir().unwrap();
@@ -2094,6 +2208,8 @@ usage_file = "/legacy.json"
         );
     }
 
+    // Unix only: the provider is a shell script.
+    #[cfg(unix)]
     #[test]
     fn usage_provider_timeout_keeps_old_value_and_observed_at() {
         let dir = tempfile::tempdir().unwrap();
@@ -2143,6 +2259,7 @@ usage_file = "/legacy.json"
         provider
     }
 
+    #[cfg(unix)]
     fn fake_capacity_curl(dir: &Path, body: &str) -> PathBuf {
         let script = capacity_script(
             dir,
@@ -2159,8 +2276,10 @@ cat stdin >&2
         script
     }
 
+    #[cfg(unix)]
     const HTTP_RESPONSE: &str = r#"cat response; printf '\n%s' "$(cat status)""#;
 
+    #[cfg(unix)]
     fn refresh_http_capacity(
         account: &mv_config::load::Account,
         dir: &Path,
@@ -2215,6 +2334,8 @@ cat stdin >&2
 
     /// Run the auth tests in a separate process so env auth and temporary
     /// HOME/config/state do not race other unit tests or touch ambient state.
+    // Unix only: file modes, and curl is a shell script.
+    #[cfg(unix)]
     #[test]
     fn usage_provider_http_secrets_stay_on_stdin() {
         const CHILD: &str = "MV_HTTP_AUTH_TEST_CHILD";
@@ -2331,6 +2452,8 @@ cat stdin >&2
         }
     }
 
+    // Unix only: file modes, and curl is a shell script.
+    #[cfg(unix)]
     #[test]
     fn usage_provider_http_auth_revalidates_file_and_rejects_bad_headers() {
         use std::os::unix::fs::PermissionsExt;
@@ -2410,6 +2533,8 @@ scale = "percent"
         );
     }
 
+    // Unix only: it is about `ps`.
+    #[cfg(unix)]
     #[test]
     fn process_inspection_skip_prints_reason_when_unavailable() {
         let mut skip_line = Vec::new();
@@ -2434,6 +2559,8 @@ scale = "percent"
         assert_eq!(process_inspection::skip_reason(true), None);
     }
 
+    // Unix only: it asks `ps`, and curl is a shell script.
+    #[cfg(unix)]
     #[test]
     fn usage_provider_http_timeout_kills_child_and_preserves_observation() {
         if process_inspection::skip_if_unavailable() {
@@ -2506,6 +2633,8 @@ scale = "percent"
         panic!("fake curl never recorded its pid, even with an eight-second budget");
     }
 
+    // Unix only: curl is a shell script.
+    #[cfg(unix)]
     #[test]
     fn usage_provider_http_caps_output_and_handles_transport_and_parse_failures() {
         let dir = tempfile::tempdir().unwrap();
@@ -2537,6 +2666,131 @@ scale = "percent"
             fetch_usage_provider_with_curl(&provider, &dir.path().join("missing-curl")),
             Err(UsageProviderError::Spawn)
         );
+    }
+
+    #[cfg(windows)]
+    mod windows {
+        use super::*;
+
+        fn command_provider(argv: &[&str]) -> mv_config::load::UsageProvider {
+            let mut provider = capacity_provider(Path::new("unused"));
+            provider.kind = mv_config::load::UsageKind::Command;
+            provider.path = None;
+            provider.argv = argv.iter().map(|word| (*word).to_owned()).collect();
+            provider.timeout_ms = 60_000;
+            provider
+        }
+
+        #[test]
+        fn a_provider_program_is_bounded_in_output_and_time() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("capacity.json");
+            let mut payload = capacity_fixture();
+            payload["padding"] = Value::from("x".repeat(200_000));
+            std::fs::write(&path, payload.to_string()).unwrap();
+            let shown = command_provider(&["cmd.exe", "/d", "/c", "type", path.to_str().unwrap()]);
+            assert_eq!(fetch_usage_provider(&shown), Ok(payload.clone()));
+
+            payload["padding"] = Value::from("x".repeat(PROVIDER_OUTPUT_LIMIT as usize));
+            std::fs::write(&path, payload.to_string()).unwrap();
+            assert_eq!(fetch_usage_provider(&shown), Err(UsageProviderError::Parse));
+
+            let failing = command_provider(&["cmd.exe", "/d", "/c", "exit", "7"]);
+            assert_eq!(
+                fetch_usage_provider(&failing),
+                Err(UsageProviderError::Spawn)
+            );
+
+            let mut slow = command_provider(&["ping.exe", "-n", "60", "127.0.0.1"]);
+            slow.timeout_ms = 500;
+            assert_eq!(
+                fetch_usage_provider(&slow),
+                Err(UsageProviderError::Timeout)
+            );
+        }
+
+        /// Fails if a provider that npm installed looks like one that is
+        /// missing.
+        #[test]
+        fn a_cmd_file_has_an_error_of_its_own() {
+            let dir = tempfile::tempdir().unwrap();
+            let shim = dir.path().join("capacity.CMD");
+            std::fs::write(&shim, "").unwrap();
+            let error =
+                fetch_usage_provider(&command_provider(&[shim.to_str().unwrap()])).unwrap_err();
+            assert_eq!(error, UsageProviderError::CmdFile);
+            let mut entry = mv_state::gauge::GaugeEntry::default();
+            entry
+                .extra
+                .insert("last_error".into(), Value::from(error.kind()));
+            assert_eq!(usage_provider_last_error(&entry), Some(error.kind()));
+        }
+
+        #[test]
+        fn a_vendor_program_is_found_as_an_exe_or_refused_as_a_cmd_file() {
+            let dir = tempfile::tempdir().unwrap();
+            let folder = |name: &str, files: &[&str]| {
+                let folder = dir.path().join(name);
+                std::fs::create_dir(&folder).unwrap();
+                for file in files {
+                    std::fs::write(folder.join(file), "").unwrap();
+                }
+                folder
+            };
+            let empty = folder("empty", &[]);
+            let npm = folder("npm", &["grok", "grok.cmd", "grok.ps1"]);
+            let native = folder("native", &["grok.cmd", "grok.exe"]);
+            let search = |folders: &[&Path]| {
+                let path = std::env::join_paths(folders).unwrap();
+                vendor_program("grok", Some(path.as_os_str()))
+            };
+            assert_eq!(
+                search(&[&empty, &native, &npm]).unwrap(),
+                native.join("grok.exe")
+            );
+            // The first match counts, as it does for the user.
+            let refused = search(&[&empty, &npm, &native]).unwrap_err();
+            assert_eq!(refused.kind(), std::io::ErrorKind::Unsupported);
+            let shim = npm.join("grok.cmd").display().to_string();
+            for part in [".cmd", "not supported on Windows yet", shim.as_str()] {
+                assert!(refused.to_string().contains(part), "{refused}");
+            }
+            for missing in [search(&[&empty]), search(&[Path::new("native")])] {
+                assert_eq!(missing.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+            }
+            // A configured path is used, and not looked for.
+            let configured = native.join("grok.exe");
+            assert_eq!(
+                vendor_program(configured.to_str().unwrap(), None).unwrap(),
+                configured
+            );
+            assert!(vendor_program(npm.join("grok.cmd").to_str().unwrap(), None).is_err());
+        }
+
+        #[test]
+        fn an_auth_file_has_to_be_private() {
+            let dir = mv_core::test_support::private_tempdir();
+            let token = dir.path().join("token");
+            let mut provider = http_capacity_provider(dir.path());
+            provider.auth_file = Some(token.to_str().unwrap().into());
+            assert_eq!(
+                usage_provider_auth(&provider),
+                Err(UsageProviderError::AuthMissing)
+            );
+            mv_core::atomic::create_owner_read_write_only(&token, b"canary\n").unwrap();
+            assert_eq!(
+                usage_provider_auth(&provider),
+                Ok(b"Authorization: Bearer canary\n".to_vec())
+            );
+            let link = dir.path().join("link");
+            std::fs::create_dir(dir.path().join("folder")).unwrap();
+            mv_core::test_support::link_dir(&dir.path().join("folder"), &link);
+            provider.auth_file = Some(link.to_str().unwrap().into());
+            assert_eq!(
+                usage_provider_auth(&provider),
+                Err(UsageProviderError::AuthMissing)
+            );
+        }
     }
 
     #[test]
@@ -3353,6 +3607,8 @@ scale = "percent"
 
     /// Finding B19: output past a pipe buffer used to block the command
     /// until its timeout, which lost the reading.
+    // Unix only: the command is a shell script.
+    #[cfg(unix)]
     #[test]
     fn run_grok_usage_command_drains_more_than_a_pipe_buffer() {
         let dir = mv_core::test_support::private_tempdir();
@@ -3370,6 +3626,8 @@ scale = "percent"
 
     /// Finding B19: a timeout used to kill only the direct child, leaving
     /// what it had started running.
+    // Unix only: the command is a shell script.
+    #[cfg(unix)]
     #[test]
     fn usage_probe_timeouts_kill_what_the_child_started() {
         let dir = mv_core::test_support::private_tempdir();

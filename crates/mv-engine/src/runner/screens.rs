@@ -1021,12 +1021,14 @@ pub(crate) fn strip_composer_noise(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::runner::orchestration::dispatch;
+    #[cfg(unix)]
+    use crate::runner::test_support::{agy_fixture, timing};
     use crate::runner::test_support::{
-        agy_fixture, boxed_composer, timing, AGY_1_5_25_IDLE, AGY_GENERATING, AGY_IDLE,
-        AGY_INLINE_AUTO_MODE, AGY_MENU, AGY_MENU_ESC_ONLY, AGY_STARTUP_FOOTER, AGY_TRUST,
-        CODEX_APPROVAL, CODEX_EXHAUSTED, CODEX_MODEL_SWITCH, CODEX_TRUST, GROK_APPROVAL,
-        GROK_EXHAUSTED, GROK_TRUST, START_SCREENS,
+        boxed_composer, AGY_1_5_25_IDLE, AGY_GENERATING, AGY_IDLE, AGY_INLINE_AUTO_MODE, AGY_MENU,
+        AGY_MENU_ESC_ONLY, AGY_STARTUP_FOOTER, AGY_TRUST, CODEX_APPROVAL, CODEX_EXHAUSTED,
+        CODEX_MODEL_SWITCH, CODEX_TRUST, GROK_APPROVAL, GROK_EXHAUSTED, GROK_TRUST, START_SCREENS,
     };
 
     #[test]
@@ -1320,6 +1322,8 @@ mod tests {
         }
     }
 
+    // Unix only: Windows refuses to start an agent.
+    #[cfg(unix)]
     #[test]
     fn agy_inline_auto_mode_does_not_bypass_trust_or_permission_dialogs() {
         for (screen, expected_reason) in [

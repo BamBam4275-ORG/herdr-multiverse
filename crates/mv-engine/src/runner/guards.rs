@@ -3,7 +3,6 @@
 //! `PATH`.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -190,9 +189,15 @@ fn outside_lane_guards<'a>(
 }
 
 /// Whether `candidate` is an executable file and not a lane guard's wrapper.
+/// Windows files have no mode that says so: there any file counts.
 fn is_real_program(candidate: &Path) -> bool {
-    let executable = fs::metadata(candidate)
-        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0);
+    let executable = fs::metadata(candidate).is_ok_and(|meta| {
+        #[cfg(unix)]
+        let runs = std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o111 != 0;
+        #[cfg(windows)]
+        let runs = true;
+        meta.is_file() && runs
+    });
     let guarded = fs::canonicalize(candidate)
         .ok()
         .and_then(|real| real.parent().map(is_lane_guard_dir))
@@ -291,6 +296,29 @@ pub fn lane_guard_scripts(binaries: &LaneGuardBinaries) -> [(&'static str, Strin
     ]
 }
 
+/// Write files into the guard directory through no-follow directory
+/// descriptors, creating the directory. On Windows nothing is written: the
+/// guard is POSIX shell, and an empty one would guard nothing.
+pub(super) fn write_guard_files(
+    dir: &Path,
+    files: &[(&str, &[u8], u32)],
+) -> Result<(), RunnerError> {
+    #[cfg(unix)]
+    {
+        mv_core::atomic::write_atomic_files_nofollow(dir, files)?;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        let _ = (dir, files);
+        Err(RunnerError::Refused(
+            "the lane guard is POSIX shell and not supported on Windows yet (card \
+             20261229-b-ca0f0b); nothing was written"
+                .into(),
+        ))
+    }
+}
+
 /// (Re)writes the fleet-state guard directory (`0700`), `0755` wrappers,
 /// and `0600` startup files through no-follow directory descriptors. Refuses symlinked or
 /// replaced components rather than redirecting dispatch's writes.
@@ -308,8 +336,7 @@ pub fn write_lane_guard(
         .iter()
         .map(|(name, script, mode)| (*name, script.as_bytes(), *mode))
         .collect();
-    mv_core::atomic::write_atomic_files_nofollow(dir, &files)?;
-    Ok(())
+    write_guard_files(dir, &files)
 }
 
 /// Exit status of a refused connection to the build host or a production host.
@@ -674,8 +701,7 @@ pub fn write_ssh_guard(dir: &Path, guard: &SshGuard) -> Result<(), RunnerError> 
         .iter()
         .map(|(name, script)| (*name, script.as_bytes(), 0o555))
         .collect();
-    mv_core::atomic::write_atomic_files_nofollow(dir, &files)?;
-    Ok(())
+    write_guard_files(dir, &files)
 }
 
 /// Bind the guard to dispatch's resolved fleet state, never ambient config.
@@ -763,11 +789,7 @@ pub(super) fn write_lane_herdr_proxy(launch: &PreparedLaunch) -> Result<(), Runn
         "#!/bin/sh\nexec {} \"$@\"\n",
         quote(&binary.to_string_lossy())
     );
-    mv_core::atomic::write_atomic_files_nofollow(
-        &guard,
-        &[(LANE_HERDR_FILE, script.as_bytes(), 0o555)],
-    )?;
-    Ok(())
+    write_guard_files(&guard, &[(LANE_HERDR_FILE, script.as_bytes(), 0o555)])
 }
 
 /// The shell words that put `guard` first on `PATH` and export it, unless it
@@ -944,14 +966,15 @@ export ZDOTDIR
     scripts
 }
 
-#[cfg(test)]
+// Unix only: the lane guard is POSIX shell. See `windows_tests` for the refusal.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::runner::orchestration::dispatch;
     use crate::runner::platform::{command_launch_line, task_dir};
     use crate::runner::test_support::{fixture, guarded_launch_script, timing};
     use std::fs::{DirBuilder, File, OpenOptions};
-    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     use std::process::Command;
 
     /// A fake "real binary" that appends its argv to `<name>.log`, each
@@ -2718,27 +2741,6 @@ exit 23
         }
     }
 
-    #[test]
-    fn lane_herdr_proxy_refuses_a_guard_inside_the_worktree() {
-        let (_sandbox, mut store, _fake) = fixture();
-        let state = store.launch.cwd.join("state");
-        fs::create_dir_all(&state).unwrap();
-        store
-            .launch
-            .environment
-            .retain(|(key, _)| key != "MULTIVERSE_STATE_DIR");
-        store.launch.environment.push((
-            "MULTIVERSE_STATE_DIR".into(),
-            state.to_string_lossy().into_owned(),
-        ));
-        let error = write_lane_herdr_proxy(&store.launch).unwrap_err();
-        assert!(
-            error.to_string().contains("outside the worktree"),
-            "{error}"
-        );
-        assert!(!state.join("lane-guard").exists());
-    }
-
     /// Card `20261220-b-b69dd6`: both launch routes write the guard
     /// (`0700` directory, `0755` wrappers naming `/bin/launchctl`) in
     /// isolated fleet state, and `launch.sh`'s first line puts it
@@ -2826,15 +2828,6 @@ exit 23
                 assert!(!task_dir(&store.launch).join(LANE_GUARD_DIR).exists());
             }
         }
-    }
-
-    #[test]
-    fn lane_guard_namespaces_projects_with_the_same_task_id() {
-        let (_sandbox, store, _fake) = fixture();
-        let first = lane_guard_dir(&store.launch).unwrap();
-        let mut second = store.launch.clone();
-        second.project_root = second.project_root.join("other-project");
-        assert_ne!(first, lane_guard_dir(&second).unwrap());
     }
 
     #[test]
@@ -2944,5 +2937,80 @@ exit 23
             "{error}"
         );
         assert!(!state.exists());
+    }
+}
+
+#[cfg(test)]
+mod portable_tests {
+    use super::*;
+    use crate::runner::test_support::fixture;
+
+    #[test]
+    fn lane_herdr_proxy_refuses_a_guard_inside_the_worktree() {
+        let (_sandbox, mut store, _fake) = fixture();
+        let state = store.launch.cwd.join("state");
+        fs::create_dir_all(&state).unwrap();
+        store
+            .launch
+            .environment
+            .retain(|(key, _)| key != "MULTIVERSE_STATE_DIR");
+        store.launch.environment.push((
+            "MULTIVERSE_STATE_DIR".into(),
+            state.to_string_lossy().into_owned(),
+        ));
+        let error = write_lane_herdr_proxy(&store.launch).unwrap_err();
+        assert!(
+            error.to_string().contains("outside the worktree"),
+            "{error}"
+        );
+        assert!(!state.join("lane-guard").exists());
+    }
+
+    #[test]
+    fn lane_guard_namespaces_projects_with_the_same_task_id() {
+        let (_sandbox, store, _fake) = fixture();
+        let first = lane_guard_dir(&store.launch).unwrap();
+        let mut second = store.launch.clone();
+        second.project_root = second.project_root.join("other-project");
+        assert_ne!(first, lane_guard_dir(&second).unwrap());
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use crate::runner::platform::{task_dir, write_launch_script};
+    use crate::runner::test_support::fixture;
+
+    /// An empty guard would pass for a guard, so nothing at all may appear.
+    #[test]
+    fn windows_refuses_every_guard_writer_and_creates_nothing() {
+        let (sandbox, store, _fake) = fixture();
+        let launch = &store.launch;
+        fs::create_dir_all(&launch.cwd).unwrap();
+        let dir = lane_guard_dir(launch).unwrap();
+        let hooks = LaneGuardHooks::resolve(&dir, PathBuf::from("herdr"), None);
+        let ssh = SshGuard {
+            build_host: None,
+            production: Vec::new(),
+            ssh: PathBuf::from("ssh"),
+            scp: PathBuf::from("scp"),
+            sftp: PathBuf::from("sftp"),
+        };
+        for refused in [
+            install_lane_guard(launch).map(|_| ()),
+            write_lane_guard(&dir, &LaneGuardBinaries::for_host(&dir), &hooks),
+            write_ssh_guard(&dir, &ssh),
+            write_lane_herdr_proxy(launch),
+            write_launch_script(launch, "agent").map(|_| ()),
+        ] {
+            let error = refused.unwrap_err().to_string();
+            assert!(error.contains("not supported on Windows yet"), "{error}");
+        }
+        let state = sandbox.0.join("runtime");
+        assert!(!state.join("lane-guard").exists());
+        assert!(!task_dir(launch).exists());
+        // Cleanup still works, and says that there was nothing to remove.
+        assert!(!remove_lane_guard(&state, &launch.project_root, &launch.task_id).unwrap());
     }
 }

@@ -434,7 +434,16 @@ fn format_instant(instant: OffsetDateTime) -> String {
 ///     println!("{line}");
 /// }
 /// ```
+///
+/// Windows has no `pmset`, and nothing reads its sleep log yet. "No sleep"
+/// would be a guess there, so the report is one line that says so.
 pub fn report(project_root: &Path, now: OffsetDateTime, apply: bool) -> SleepReport {
+    if cfg!(windows) {
+        return SleepReport {
+            lines: vec!["host: sleep times are not supported on Windows yet".to_owned()],
+            ..SleepReport::default()
+        };
+    }
     report_with(project_root, now, apply, run_pmset_log)
 }
 
@@ -595,6 +604,22 @@ mod tests {
             Err(PmsetError::Exit(7))
         ));
         assert!(run_pmset_log_with(&dir.0.join("missing").to_string_lossy()).is_err());
+    }
+
+    /// Fails if a host whose sleep log nobody can read looks like one that
+    /// did not sleep.
+    #[cfg(windows)]
+    #[test]
+    fn windows_says_that_sleep_times_are_not_supported() {
+        let dir = tempfile::tempdir().unwrap();
+        let report = report(dir.path(), datetime!(2026-11-02 07:30:00 UTC), true);
+        assert_eq!(
+            report.lines,
+            ["host: sleep times are not supported on Windows yet"]
+        );
+        assert!(!report.authoritative && !report.persisted);
+        assert!(known_intervals(dir.path(), &report).is_empty());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]

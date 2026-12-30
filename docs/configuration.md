@@ -1560,6 +1560,8 @@ config before using configured projects. Use the installed plugin executable rat
 `suite-rule` also requires `[heavy] suite_state_dir` to equal the fleet state
 directory ordinary commands resolve in the operator's current environment.
 It refuses before printing or installing a rule if the locations disagree.
+On Windows `suite-rule` is refused: who can write the program and the folders
+above it is not checked there yet.
 
 Dispatch only reads that file. Existing Codex folder-trust setup is unchanged;
 dispatch never creates or changes anything under `CODEX_HOME/rules`. A registered
@@ -3428,6 +3430,13 @@ handling. Entries already present are a byte-identical no-op. To undo a
 pre-trust decision, remove just that lane's string from
 `trustedWorkspaces`; it can be added again on dispatch while the project
 root remains trusted.
+
+On Windows a dispatch only uses entries that are already there, in any spelling
+of the path, and adds none, because the form in which each vendor writes a
+folder there is not confirmed yet. Codex and Grok lanes are refused: their
+permission rules name paths too. An Antigravity lane starts with a warning and
+may show its trust dialog. An existing store that is not private is never
+replaced, since its access list could not be kept.
 
 ### Removal with the lane
 

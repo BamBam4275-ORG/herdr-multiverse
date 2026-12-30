@@ -925,17 +925,13 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
-    use std::process::Command;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::{Arc, Barrier, Mutex, Weak};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
     use std::time::SystemTime;
 
-    use mv_herdr::argv::{self, HerdrCommand};
+    use mv_herdr::argv::HerdrCommand;
     use mv_herdr::envelope::CommandResult;
-    use serde_json::{json, Value};
 
     // --- Fakes for roster/quorum logic -------------------------------
 
@@ -1096,7 +1092,7 @@ mod tests {
 
     // --- Quorum / vendors / answered / failed -------------------------
 
-    fn councillor(vendor: &str, account: &str) -> Councillor {
+    pub(super) fn councillor(vendor: &str, account: &str) -> Councillor {
         Councillor::new(Seat {
             vendor: vendor.into(),
             account: account.into(),
@@ -1251,7 +1247,7 @@ mod tests {
     #[test]
     fn seat_cap_recheck_refuses_damaged_and_directory_state_without_changing_roster() {
         for directory in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = mv_core::test_support::private_tempdir();
             let root = dir.path().canonicalize().unwrap();
             let path = mv_state::seatstate_store::store_path(&root);
             if directory {
@@ -1271,7 +1267,7 @@ mod tests {
     #[test]
     fn recheck_seat_caps_leaves_an_uncapped_council_alone_without_asking_herdr() {
         let mut council = two_seat_council();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         // No seatstate entries written: every seat reads as uncapped.
         recheck_seat_caps(&mut council, dir.path(), None).unwrap();
         assert!(council.councillors.iter().all(|c| !c.skipped));
@@ -1287,7 +1283,7 @@ mod tests {
                 councillor("grok", "xai"),
             ],
         };
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         mv_state::seatstate_store::save(
             dir.path(),
             &mv_state::seatstate_store::SeatMap::from([(
@@ -1313,7 +1309,7 @@ mod tests {
     #[test]
     fn capped_seats_that_would_leave_fewer_than_two_vendors_raise_too_small() {
         let mut council = two_seat_council();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         mv_state::seatstate_store::save(
             dir.path(),
             &mv_state::seatstate_store::SeatMap::from([(
@@ -1338,7 +1334,7 @@ mod tests {
     /// trip the cap; an account-name map must.
     #[test]
     fn recheck_seat_caps_looks_up_account_name_not_short() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         mv_state::seatstate_store::save(
             dir.path(),
             &mv_state::seatstate_store::SeatMap::from([(
@@ -1389,7 +1385,7 @@ mod tests {
     #[test]
     fn an_unreadable_open_count_listing_treats_a_capped_seat_as_full() {
         let mut council = two_seat_council();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         mv_state::seatstate_store::save(
             dir.path(),
             &mv_state::seatstate_store::SeatMap::from([(
@@ -1757,6 +1753,252 @@ mod tests {
         );
     }
 
+    pub(super) fn timing() -> Timing {
+        Timing {
+            readiness: Duration::ZERO,
+            prompt: Duration::ZERO,
+            poll: Duration::ZERO,
+        }
+    }
+
+    /// Critic-grok3 row 4: an inner reservation must not call `lock_fleet`
+    /// again. A reentrant acquire (`held: None`) would leave the outer
+    /// guard as the one that actually unlocks. Python's
+    /// `DispatchRunner(config=None)` skips the inner lock entirely
+    /// (`council.py:591-606`).
+    #[test]
+    fn convene_does_not_reenter_the_fleet_lock_for_inner_reservations() {
+        struct CountingLockStore {
+            lock_path: PathBuf,
+            project_lock_path: PathBuf,
+            lock_count: Arc<AtomicUsize>,
+        }
+        impl DispatchStore for CountingLockStore {
+            type Guard = mv_core::lock::LockGuard;
+            fn lock_fleet(&mut self) -> Result<Self::Guard, RunnerError> {
+                self.lock_count.fetch_add(1, Ordering::SeqCst);
+                mv_core::lock::acquire(&self.lock_path, "fleet", Duration::from_secs(5))
+                    .map_err(|e| RunnerError::Refused(e.to_string()))
+            }
+            fn lock_project(&mut self) -> Result<Self::Guard, RunnerError> {
+                mv_core::lock::acquire(&self.project_lock_path, "project", Duration::from_secs(5))
+                    .map_err(|e| RunnerError::Refused(e.to_string()))
+            }
+            fn prepare(&mut self) -> Result<runner::PreparedLaunch, RunnerError> {
+                Err(RunnerError::Refused(
+                    "stop before any real pane work".into(),
+                ))
+            }
+            fn unfinished_agent_names(&mut self) -> Result<HashSet<String>, RunnerError> {
+                unreachable!("prepare always fails first")
+            }
+            fn record_started(
+                &mut self,
+                _: &runner::PreparedLaunch,
+                _: &str,
+                _: SystemTime,
+            ) -> Result<(), RunnerError> {
+                unreachable!("prepare always fails first")
+            }
+            fn setup_lane(&mut self, _: &runner::PreparedLaunch) -> Result<(), RunnerError> {
+                unreachable!("prepare always fails first")
+            }
+            fn release_trial(&mut self) -> Result<(), RunnerError> {
+                Ok(())
+            }
+            fn warn(&mut self, _: &str) {}
+        }
+
+        struct NeverCalled;
+        impl Herdr for NeverCalled {
+            fn call(
+                &mut self,
+                _command: &HerdrCommand,
+                _timeout: Duration,
+            ) -> Result<CommandResult, RunnerError> {
+                panic!("herdr must never be reached — `prepare` fails before start touches it")
+            }
+        }
+
+        let dir = mv_core::test_support::private_tempdir();
+        let lock_path = dir.path().join("fleet.lock");
+        let lock_count = Arc::new(AtomicUsize::new(0));
+        let mut council = Council {
+            question: "q".into(),
+            councillors: vec![
+                councillor("claude", "anthropic"),
+                councillor("chatgpt", "openai"),
+            ],
+        };
+        let stores = vec![
+            CountingLockStore {
+                lock_path: lock_path.clone(),
+                project_lock_path: dir.path().join("project-a.lock"),
+                lock_count: lock_count.clone(),
+            },
+            CountingLockStore {
+                lock_path,
+                project_lock_path: dir.path().join("project-b.lock"),
+                lock_count: lock_count.clone(),
+            },
+        ];
+
+        convene(
+            &mut council,
+            stores,
+            vec![NeverCalled, NeverCalled],
+            "w52:p1",
+            &timing(),
+            Duration::from_secs(5),
+        );
+
+        assert_eq!(
+            lock_count.load(Ordering::SeqCst),
+            1,
+            "only the outer convene acquire should call lock_fleet; inner reservations must use AlreadyHeld"
+        );
+        assert_eq!(council.failed().count(), 2);
+    }
+
+    /// Critic-grok3 row 3: Python holds `_fleet_lock` across
+    /// `recheck_seat_caps` / `recheck_seat_availability` / capacity
+    /// (`council.py:650-657`). `admit` runs inside that same
+    /// acquisition, so a foreign lock attempt mid-admit must time out.
+    #[test]
+    fn convene_holds_fleet_lock_across_admission_rechecks() {
+        struct LockingStore {
+            lock_path: PathBuf,
+            project_lock_path: PathBuf,
+        }
+        impl DispatchStore for LockingStore {
+            type Guard = mv_core::lock::LockGuard;
+            fn lock_fleet(&mut self) -> Result<Self::Guard, RunnerError> {
+                mv_core::lock::acquire(&self.lock_path, "fleet", Duration::from_secs(5))
+                    .map_err(|e| RunnerError::Refused(e.to_string()))
+            }
+            fn lock_project(&mut self) -> Result<Self::Guard, RunnerError> {
+                mv_core::lock::acquire(&self.project_lock_path, "project", Duration::from_secs(5))
+                    .map_err(|e| RunnerError::Refused(e.to_string()))
+            }
+            fn prepare(&mut self) -> Result<runner::PreparedLaunch, RunnerError> {
+                Err(RunnerError::Refused(
+                    "stop before any real pane work".into(),
+                ))
+            }
+            fn unfinished_agent_names(&mut self) -> Result<HashSet<String>, RunnerError> {
+                unreachable!("prepare always fails first")
+            }
+            fn record_started(
+                &mut self,
+                _: &runner::PreparedLaunch,
+                _: &str,
+                _: SystemTime,
+            ) -> Result<(), RunnerError> {
+                unreachable!("prepare always fails first")
+            }
+            fn setup_lane(&mut self, _: &runner::PreparedLaunch) -> Result<(), RunnerError> {
+                unreachable!("prepare always fails first")
+            }
+            fn release_trial(&mut self) -> Result<(), RunnerError> {
+                Ok(())
+            }
+            fn warn(&mut self, _: &str) {}
+        }
+
+        struct NeverCalled;
+        impl Herdr for NeverCalled {
+            fn call(
+                &mut self,
+                _command: &HerdrCommand,
+                _timeout: Duration,
+            ) -> Result<CommandResult, RunnerError> {
+                panic!("herdr must never be reached — admit/prepare fail first")
+            }
+        }
+
+        let dir = mv_core::test_support::private_tempdir();
+        let lock_path = dir.path().join("fleet.lock");
+        let mut council = Council {
+            question: "q".into(),
+            councillors: vec![
+                councillor("claude", "anthropic"),
+                councillor("chatgpt", "openai"),
+            ],
+        };
+        let stores = vec![
+            LockingStore {
+                lock_path: lock_path.clone(),
+                project_lock_path: dir.path().join("project-a.lock"),
+            },
+            LockingStore {
+                lock_path: lock_path.clone(),
+                project_lock_path: dir.path().join("project-b.lock"),
+            },
+        ];
+
+        // The probe must not attempt its acquire on a blind guess at how
+        // long admission takes to start — under CI scheduling delays a
+        // fixed pre-sleep can land after admission (and the fleet lock
+        // with it) has already finished, passing for the wrong reason.
+        // Instead the probe waits for admission to actually begin, which
+        // is also the instant the fleet lock is known held. Admission in
+        // turn waits for the probe's acquire to finish rather than for a
+        // fixed sleep, so a late-scheduled probe still runs its whole
+        // acquire while the fleet lock is held.
+        let (admitting_tx, admitting_rx) = std::sync::mpsc::channel::<()>();
+        let (probed_tx, probed_rx) = std::sync::mpsc::channel::<()>();
+
+        let probe_path = lock_path.clone();
+        let probe = std::thread::spawn(move || {
+            admitting_rx.recv().unwrap();
+            let result = mv_core::lock::acquire(&probe_path, "foreign", Duration::from_millis(80));
+            probed_tx.send(()).unwrap();
+            result
+        });
+
+        convene_with_admission(
+            &mut council,
+            stores,
+            vec![NeverCalled, NeverCalled],
+            "w52:p1",
+            &timing(),
+            Duration::from_secs(5),
+            |_| {
+                admitting_tx.send(()).unwrap();
+                probed_rx
+                    .recv_timeout(Duration::from_secs(60))
+                    .expect("the probe never finished its acquire while admit ran");
+                Ok::<(), std::convert::Infallible>(())
+            },
+        )
+        .unwrap();
+
+        let probe_result = probe.join().unwrap();
+        assert!(
+            matches!(probe_result, Err(mv_core::lock::LockError::Timeout(_))),
+            "a foreign acquire must be refused while admit is still running under the fleet lock"
+        );
+    }
+}
+
+// Unix only: every seat here runs a shell script around the fake Herdr, and
+// starts its agent from a `launch.sh`.
+#[cfg(all(test, unix))]
+mod seat_tests {
+    use super::tests::{councillor, timing};
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier, Mutex, Weak};
+    use std::time::SystemTime;
+
+    use mv_herdr::argv::{self, HerdrCommand};
+    use mv_herdr::envelope::CommandResult;
+    use serde_json::{json, Value};
+
     // --- convene, against a real fake-herdr -----------------------------
 
     static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -2021,14 +2263,6 @@ mod tests {
         }
     }
 
-    fn timing() -> Timing {
-        Timing {
-            readiness: Duration::ZERO,
-            prompt: Duration::ZERO,
-            poll: Duration::ZERO,
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn seat_fixture(
         name: &str,
@@ -2090,7 +2324,7 @@ mod tests {
             clear_auth: vec!["OPENAI_API_KEY".into()],
             command: None,
         };
-        let task_dir = launch.cwd.join(".multiverse/tasks").join(&task_id);
+        let task_dir = launch.cwd.join(".multiverse").join("tasks").join(&task_id);
         let store = Store {
             launch,
             fail_prepare,
@@ -2674,7 +2908,7 @@ mod tests {
     /// `b event=dispatch`; lock per seat, and a second `lock_fleet` shows.
     #[test]
     fn convene_reserves_every_seat_under_one_lock_then_starts_them_with_it_free() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let timeline = Timeline::new(dir.path());
         let (_s1, store1, herdr1) = timed_seat("a", "claude", None, &timeline);
         let (_s2, store2, herdr2) = timed_seat("b", "chatgpt", None, &timeline);
@@ -2717,7 +2951,7 @@ mod tests {
     /// next seat still starts and answers.
     #[test]
     fn a_reserved_seat_that_fails_to_start_is_released_and_the_rest_still_start() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let timeline = Timeline::new(dir.path());
         let (_s1, store1, herdr1) = timed_seat("a", "claude", Some("run"), &timeline);
         let (_s2, store2, herdr2) = timed_seat("b", "chatgpt", None, &timeline);
@@ -2760,7 +2994,7 @@ mod tests {
     /// A refused admission reserves no seat at all.
     #[test]
     fn a_refused_admission_reserves_no_seat() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mv_core::test_support::private_tempdir();
         let timeline = Timeline::new(dir.path());
         let (_s1, store1, herdr1) = timed_seat("a", "claude", None, &timeline);
         let (_s2, store2, herdr2) = timed_seat("b", "chatgpt", None, &timeline);
@@ -2784,224 +3018,5 @@ mod tests {
 
         assert_eq!(refused, Err("fleet at capacity"));
         assert_eq!(timeline.seen(), ["a lock_fleet: free"]);
-    }
-
-    /// Critic-grok3 row 4: an inner reservation must not call `lock_fleet`
-    /// again. A reentrant acquire (`held: None`) would leave the outer
-    /// guard as the one that actually unlocks. Python's
-    /// `DispatchRunner(config=None)` skips the inner lock entirely
-    /// (`council.py:591-606`).
-    #[test]
-    fn convene_does_not_reenter_the_fleet_lock_for_inner_reservations() {
-        struct CountingLockStore {
-            lock_path: PathBuf,
-            project_lock_path: PathBuf,
-            lock_count: Arc<AtomicUsize>,
-        }
-        impl DispatchStore for CountingLockStore {
-            type Guard = mv_core::lock::LockGuard;
-            fn lock_fleet(&mut self) -> Result<Self::Guard, RunnerError> {
-                self.lock_count.fetch_add(1, Ordering::SeqCst);
-                mv_core::lock::acquire(&self.lock_path, "fleet", Duration::from_secs(5))
-                    .map_err(|e| RunnerError::Refused(e.to_string()))
-            }
-            fn lock_project(&mut self) -> Result<Self::Guard, RunnerError> {
-                mv_core::lock::acquire(&self.project_lock_path, "project", Duration::from_secs(5))
-                    .map_err(|e| RunnerError::Refused(e.to_string()))
-            }
-            fn prepare(&mut self) -> Result<runner::PreparedLaunch, RunnerError> {
-                Err(RunnerError::Refused(
-                    "stop before any real pane work".into(),
-                ))
-            }
-            fn unfinished_agent_names(&mut self) -> Result<HashSet<String>, RunnerError> {
-                unreachable!("prepare always fails first")
-            }
-            fn record_started(
-                &mut self,
-                _: &runner::PreparedLaunch,
-                _: &str,
-                _: SystemTime,
-            ) -> Result<(), RunnerError> {
-                unreachable!("prepare always fails first")
-            }
-            fn setup_lane(&mut self, _: &runner::PreparedLaunch) -> Result<(), RunnerError> {
-                unreachable!("prepare always fails first")
-            }
-            fn release_trial(&mut self) -> Result<(), RunnerError> {
-                Ok(())
-            }
-            fn warn(&mut self, _: &str) {}
-        }
-
-        struct NeverCalled;
-        impl Herdr for NeverCalled {
-            fn call(
-                &mut self,
-                _command: &HerdrCommand,
-                _timeout: Duration,
-            ) -> Result<CommandResult, RunnerError> {
-                panic!("herdr must never be reached — `prepare` fails before start touches it")
-            }
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let lock_path = dir.path().join("fleet.lock");
-        let lock_count = Arc::new(AtomicUsize::new(0));
-        let mut council = Council {
-            question: "q".into(),
-            councillors: vec![
-                councillor("claude", "anthropic"),
-                councillor("chatgpt", "openai"),
-            ],
-        };
-        let stores = vec![
-            CountingLockStore {
-                lock_path: lock_path.clone(),
-                project_lock_path: dir.path().join("project-a.lock"),
-                lock_count: lock_count.clone(),
-            },
-            CountingLockStore {
-                lock_path,
-                project_lock_path: dir.path().join("project-b.lock"),
-                lock_count: lock_count.clone(),
-            },
-        ];
-
-        convene(
-            &mut council,
-            stores,
-            vec![NeverCalled, NeverCalled],
-            "w52:p1",
-            &timing(),
-            Duration::from_secs(5),
-        );
-
-        assert_eq!(
-            lock_count.load(Ordering::SeqCst),
-            1,
-            "only the outer convene acquire should call lock_fleet; inner reservations must use AlreadyHeld"
-        );
-        assert_eq!(council.failed().count(), 2);
-    }
-
-    /// Critic-grok3 row 3: Python holds `_fleet_lock` across
-    /// `recheck_seat_caps` / `recheck_seat_availability` / capacity
-    /// (`council.py:650-657`). `admit` runs inside that same
-    /// acquisition, so a foreign lock attempt mid-admit must time out.
-    #[test]
-    fn convene_holds_fleet_lock_across_admission_rechecks() {
-        struct LockingStore {
-            lock_path: PathBuf,
-            project_lock_path: PathBuf,
-        }
-        impl DispatchStore for LockingStore {
-            type Guard = mv_core::lock::LockGuard;
-            fn lock_fleet(&mut self) -> Result<Self::Guard, RunnerError> {
-                mv_core::lock::acquire(&self.lock_path, "fleet", Duration::from_secs(5))
-                    .map_err(|e| RunnerError::Refused(e.to_string()))
-            }
-            fn lock_project(&mut self) -> Result<Self::Guard, RunnerError> {
-                mv_core::lock::acquire(&self.project_lock_path, "project", Duration::from_secs(5))
-                    .map_err(|e| RunnerError::Refused(e.to_string()))
-            }
-            fn prepare(&mut self) -> Result<runner::PreparedLaunch, RunnerError> {
-                Err(RunnerError::Refused(
-                    "stop before any real pane work".into(),
-                ))
-            }
-            fn unfinished_agent_names(&mut self) -> Result<HashSet<String>, RunnerError> {
-                unreachable!("prepare always fails first")
-            }
-            fn record_started(
-                &mut self,
-                _: &runner::PreparedLaunch,
-                _: &str,
-                _: SystemTime,
-            ) -> Result<(), RunnerError> {
-                unreachable!("prepare always fails first")
-            }
-            fn setup_lane(&mut self, _: &runner::PreparedLaunch) -> Result<(), RunnerError> {
-                unreachable!("prepare always fails first")
-            }
-            fn release_trial(&mut self) -> Result<(), RunnerError> {
-                Ok(())
-            }
-            fn warn(&mut self, _: &str) {}
-        }
-
-        struct NeverCalled;
-        impl Herdr for NeverCalled {
-            fn call(
-                &mut self,
-                _command: &HerdrCommand,
-                _timeout: Duration,
-            ) -> Result<CommandResult, RunnerError> {
-                panic!("herdr must never be reached — admit/prepare fail first")
-            }
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let lock_path = dir.path().join("fleet.lock");
-        let mut council = Council {
-            question: "q".into(),
-            councillors: vec![
-                councillor("claude", "anthropic"),
-                councillor("chatgpt", "openai"),
-            ],
-        };
-        let stores = vec![
-            LockingStore {
-                lock_path: lock_path.clone(),
-                project_lock_path: dir.path().join("project-a.lock"),
-            },
-            LockingStore {
-                lock_path: lock_path.clone(),
-                project_lock_path: dir.path().join("project-b.lock"),
-            },
-        ];
-
-        // The probe must not attempt its acquire on a blind guess at how
-        // long admission takes to start — under CI scheduling delays a
-        // fixed pre-sleep can land after admission (and the fleet lock
-        // with it) has already finished, passing for the wrong reason.
-        // Instead the probe waits for admission to actually begin, which
-        // is also the instant the fleet lock is known held. Admission in
-        // turn waits for the probe's acquire to finish rather than for a
-        // fixed sleep, so a late-scheduled probe still runs its whole
-        // acquire while the fleet lock is held.
-        let (admitting_tx, admitting_rx) = std::sync::mpsc::channel::<()>();
-        let (probed_tx, probed_rx) = std::sync::mpsc::channel::<()>();
-
-        let probe_path = lock_path.clone();
-        let probe = std::thread::spawn(move || {
-            admitting_rx.recv().unwrap();
-            let result = mv_core::lock::acquire(&probe_path, "foreign", Duration::from_millis(80));
-            probed_tx.send(()).unwrap();
-            result
-        });
-
-        convene_with_admission(
-            &mut council,
-            stores,
-            vec![NeverCalled, NeverCalled],
-            "w52:p1",
-            &timing(),
-            Duration::from_secs(5),
-            |_| {
-                admitting_tx.send(()).unwrap();
-                probed_rx
-                    .recv_timeout(Duration::from_secs(60))
-                    .expect("the probe never finished its acquire while admit ran");
-                Ok::<(), std::convert::Infallible>(())
-            },
-        )
-        .unwrap();
-
-        let probe_result = probe.join().unwrap();
-        assert!(
-            matches!(probe_result, Err(mv_core::lock::LockError::Timeout(_))),
-            "a foreign acquire must be refused while admit is still running under the fleet lock"
-        );
     }
 }
