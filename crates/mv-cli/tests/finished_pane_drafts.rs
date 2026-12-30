@@ -198,7 +198,7 @@ fn codex(text: &str) -> String {
 fn dispatch_args() -> Vec<&'static str> {
     vec![
         "dispatch",
-        "sandbox",
+        ".",
         "Inspect the sample",
         "--role",
         "scout",
@@ -485,12 +485,13 @@ sys.exit(reply.returncode)
         let calls_path = fixture.sandbox.root.join("turn-calls.jsonl");
         let mut command = fixture.sandbox.command(env!("CARGO_BIN_EXE_multiverse"));
         command
+            .current_dir(&fixture.sandbox.project)
             .env("HERDR_BIN_PATH", &script)
             .env("MV_FAKE_HERDR_CALLS", &calls_path);
         if council {
             command.env_remove("HERDR_PANE_ID").args([
                 "council",
-                "sandbox",
+                ".",
                 "Which case should we check?",
                 "--yes",
                 "--timeout",

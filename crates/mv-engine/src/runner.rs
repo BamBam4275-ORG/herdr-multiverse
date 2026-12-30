@@ -13160,7 +13160,11 @@ mod tests {
                 assert_eq!(fixture.prints(&args, &path), plain, "{shell} {option}");
             }
             let left = fixture.prints(&[shell, "-c", "set"], &path);
-            assert!(!left.contains("mv_lane_"), "{shell}: {left}");
+            // `_` is the last word of the last command, whatever ran it.
+            let leftover = left
+                .lines()
+                .find(|line| line.contains("mv_lane_") && !line.starts_with("_="));
+            assert_eq!(leftover, None, "{shell}");
 
             fs::write(&user, options).unwrap();
             fs::write(fixture.root.join("home/.zshenv"), options).unwrap();
