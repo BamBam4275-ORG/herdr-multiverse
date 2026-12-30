@@ -11,10 +11,17 @@
 //! read, so a Rust writer's own output round-trips through a Python reader
 //! (and vice versa) without either side needing to special-case the other.
 
+#[cfg(unix)]
 use std::sync::OnceLock;
 
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
+
+// The parts that need no Windows are tested on every system.
+#[cfg(any(windows, test))]
+mod windows;
+#[cfg(windows)]
+pub use windows::local_datetime;
 
 /// The current instant, in UTC.
 pub fn now_utc() -> OffsetDateTime {
@@ -79,6 +86,7 @@ pub fn local_datetime_in(
     Some(time::PrimitiveDateTime::new(local.date(), local.time()))
 }
 
+#[cfg(unix)]
 fn resolve_ambient_time_zone() -> Option<tz::TimeZone> {
     // Mirrors how `date`/`tzset(3)` pick a zone: an explicit `TZ` (POSIX
     // string, `Region/City`, or empty for UTC) wins; otherwise fall back
@@ -93,6 +101,7 @@ fn resolve_ambient_time_zone() -> Option<tz::TimeZone> {
 /// The ambient system timezone, parsed from the IANA tzdata at most once
 /// per process. A board render touching thousands of cards shares this
 /// one parse; only `local_datetime`'s per-instant offset lookup repeats.
+#[cfg(unix)]
 fn ambient_time_zone() -> Option<&'static tz::TimeZone> {
     static ZONE: OnceLock<Option<tz::TimeZone>> = OnceLock::new();
     ZONE.get_or_init(resolve_ambient_time_zone).as_ref()
@@ -102,6 +111,7 @@ fn ambient_time_zone() -> Option<&'static tz::TimeZone> {
 /// system default). Returns `None` if the zone cannot be resolved, the
 /// same failure mode the old `date`-spawning implementation had when the
 /// child process failed.
+#[cfg(unix)]
 pub fn local_datetime(instant: OffsetDateTime) -> Option<time::PrimitiveDateTime> {
     local_datetime_in(ambient_time_zone()?, instant)
 }
