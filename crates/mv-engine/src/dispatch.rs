@@ -3146,7 +3146,7 @@ mod tests {
         // mv-cli maps this variant to EngineError::QuotaParked and exit 1.
         assert!(matches!(error, DispatchError::QuotaParkUnreadable { .. }));
         let message = error.to_string();
-        let path = root.join(crate::nexus_seed::PASSDOWN_STATE_FILE);
+        let path = mv_core::path::join(root, crate::nexus_seed::PASSDOWN_STATE_FILE);
         assert!(message.contains(&path.display().to_string()), "{message}");
         assert!(
             message.contains("inspect it, then remove it or restore a known value"),
