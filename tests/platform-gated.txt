@@ -38,6 +38,10 @@ all (test, windows)	crates/mv-core/src/lock/windows_tests.rs	replacement_is_a_ne
 all (test, windows)	crates/mv-core/src/lock/windows_tests.rs	sidecar_preserves_existing_parent_access_and_creates_private_missing_parents
 all (test, windows)	crates/mv-core/src/lock/windows_tests.rs	stopped_waiter_is_passed_but_keeps_its_ticket
 all (test, windows)	crates/mv-core/src/lock/windows_tests.rs	timing_and_empty_guard_access_do_not_touch_the_filesystem
+any (windows, test) && test	crates/mv-core/src/time/windows.rs	tests::a_clock_from_windows_keeps_the_fraction_of_the_instant
+any (windows, test) && test	crates/mv-core/src/time/windows.rs	tests::a_name_a_path_or_nonsense_is_refused
+any (windows, test) && test	crates/mv-core/src/time/windows.rs	tests::a_posix_rule_or_an_empty_tz_is_used
+any (windows, test) && test	crates/mv-core/src/time/windows.rs	tests::an_impossible_answer_is_none
 any (windows, test) && test	crates/mv-win/src/open.rs	tests::accepts_plain_components
 any (windows, test) && test	crates/mv-win/src/open.rs	tests::rejects_paths_devices_streams_and_ambiguous_names
 feature = "test-support" && unix && test	crates/mv-core/src/test_support/unix.rs	tests::private_dir_all_protects_new_components_under_umask
@@ -242,6 +246,10 @@ windows	crates/mv-core/tests/windows_secure_open.rs	refuses_file_directory_and_d
 windows	crates/mv-core/tests/windows_secure_open.rs	refuses_junctions_above_root_at_root_and_at_every_relative_depth
 windows	crates/mv-core/tests/windows_secure_open.rs	refuses_network_device_and_drive_relative_paths
 windows	crates/mv-core/tests/windows_secure_open.rs	replacement_while_open_keeps_the_old_reader
+windows	crates/mv-core/tests/windows_time.rs	a_rule_in_tz_decides_and_no_file_is_read_for_it
+windows	crates/mv-core/tests/windows_time.rs	an_unusable_tz_gives_no_time
+windows	crates/mv-core/tests/windows_time.rs	time_process_helper
+windows	crates/mv-core/tests/windows_time.rs	without_tz_the_answer_is_the_one_dotnet_gives
 windows && test	crates/mv-core/src/atomic/windows.rs	tests::a_failure_at_any_step_keeps_the_old_file_and_leaves_no_temp
 windows && test	crates/mv-core/src/atomic/windows.rs	tests::a_failure_at_any_step_of_a_new_file_publishes_nothing
 windows && test	crates/mv-core/src/atomic/windows.rs	tests::an_error_after_the_rename_keeps_the_new_file_and_says_so
@@ -311,3 +319,10 @@ windows && test	crates/mv-win/src/rename.rs	tests::replacing_keeps_an_old_reader
 windows && test	crates/mv-win/src/rename.rs	tests::the_file_is_private_before_and_after_the_rename_in_a_loose_folder
 windows && test	crates/mv-win/src/rename.rs	tests::what_the_rename_itself_does_with_a_folder
 windows && test	crates/mv-win/src/rename.rs	tests::without_replace_an_existing_file_stays
+windows && test	crates/mv-win/src/time.rs	tests::a_half_hour_zone_and_zones_without_summer_time
+windows && test	crates/mv-win/src/time.rs	tests::southern_summer_time_runs_over_new_year
+windows && test	crates/mv-win/src/time.rs	tests::summer_time_starts_and_ends_at_its_own_second
+windows && test	crates/mv-win/src/time.rs	tests::the_current_zone_gives_the_clock_windows_shows
+windows && test	crates/mv-win/src/time.rs	tests::the_limits_of_the_range_are_exact_or_an_error
+windows && test	crates/mv-win/src/time.rs	tests::the_rules_are_those_of_the_year_asked_about
+windows && test	crates/mv-win/src/time.rs	tests::with_adjustment_off_there_is_no_summer_time
