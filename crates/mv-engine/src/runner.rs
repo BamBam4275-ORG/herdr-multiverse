@@ -227,9 +227,9 @@ pub trait DispatchStore {
         None
     }
     /// What the `ssh`, `scp` and `sftp` wrappers in the lane guard directory
-    /// `dir` enforce, or `None` when no build host is configured. Asked at
-    /// every start, without the fleet lock.
-    fn build_host_guard(&mut self, dir: &Path) -> Option<BuildHostGuard> {
+    /// `dir` enforce, or `None` when neither a build host nor a production
+    /// host is configured. Asked at every start, without the fleet lock.
+    fn ssh_guard(&mut self, dir: &Path) -> Option<SshGuard> {
         let _ = dir;
         None
     }
@@ -955,6 +955,52 @@ impl LaneGuardBinaries {
     }
 }
 
+/// Every name a lane guard directory may wrap, with or without a build host.
+const LANE_GUARD_WRAPPED: &[&str] = &["launchctl", "systemctl", "launchd", "ssh", "scp", "sftp"];
+
+/// What the shell startup hooks compare with, fixed when they are written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaneGuardHooks {
+    /// `PATH` entries that hold real programs: the guard goes directly in
+    /// front of the first one, and behind whatever the caller put before it.
+    pub program_dirs: Vec<PathBuf>,
+    /// The Herdr that the lane's proxy starts, by each name it is known by.
+    /// The hooks replace no other `HERDR_BIN_PATH`.
+    pub herdr: Vec<PathBuf>,
+}
+
+impl LaneGuardHooks {
+    /// The system directories and every absolute entry of `path` in which
+    /// one of `LANE_GUARD_WRAPPED` is a real program, and `herdr` with the
+    /// file a bare command name stands for in `path`.
+    pub fn resolve(guard_dir: &Path, herdr: PathBuf, path: Option<&std::ffi::OsStr>) -> Self {
+        let mut program_dirs: Vec<PathBuf> = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+            .map(PathBuf::from)
+            .into();
+        for name in LANE_GUARD_WRAPPED {
+            for candidate in outside_lane_guards(guard_dir, path, name) {
+                let Some(dir) = candidate.parent().filter(|_| is_real_program(&candidate)) else {
+                    continue;
+                };
+                if !program_dirs.iter().any(|known| known == dir) {
+                    program_dirs.push(dir.to_path_buf());
+                }
+            }
+        }
+        let found = herdr
+            .to_str()
+            .filter(|name| !name.contains('/'))
+            .and_then(|name| {
+                outside_lane_guards(guard_dir, path, name)
+                    .find(|candidate| is_real_program(candidate))
+            });
+        Self {
+            program_dirs,
+            herdr: std::iter::once(herdr).chain(found).collect(),
+        }
+    }
+}
+
 fn is_lane_guard_dir(dir: &Path) -> bool {
     dir.file_name() == Some(LANE_GUARD_DIR.as_ref())
         && dir
@@ -1091,12 +1137,16 @@ pub fn lane_guard_scripts(binaries: &LaneGuardBinaries) -> [(&'static str, Strin
 /// (Re)writes the fleet-state guard directory (`0700`), `0755` wrappers,
 /// and `0600` startup files through no-follow directory descriptors. Refuses symlinked or
 /// replaced components rather than redirecting dispatch's writes.
-pub fn write_lane_guard(dir: &Path, binaries: &LaneGuardBinaries) -> Result<(), RunnerError> {
+pub fn write_lane_guard(
+    dir: &Path,
+    binaries: &LaneGuardBinaries,
+    hooks: &LaneGuardHooks,
+) -> Result<(), RunnerError> {
     let mut scripts: Vec<_> = lane_guard_scripts(binaries)
         .into_iter()
         .map(|(name, script)| (name, script, 0o755))
         .collect();
-    scripts.extend(lane_guard_startup_scripts(dir));
+    scripts.extend(lane_guard_startup_scripts(dir, hooks));
     let files: Vec<_> = scripts
         .iter()
         .map(|(name, script, mode)| (*name, script.as_bytes(), *mode))
@@ -1105,10 +1155,10 @@ pub fn write_lane_guard(dir: &Path, binaries: &LaneGuardBinaries) -> Result<(), 
     Ok(())
 }
 
-/// Exit status of a refused connection to the build host.
+/// Exit status of a refused connection to the build host or a production host.
 pub const BUILD_HOST_REFUSED_EXIT: i32 = 2;
 
-/// How long one launch waits for the local `ssh -G <build host>`.
+/// How long one launch waits for each local `ssh -G <host>`.
 const BUILD_HOST_RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// `[heavy] build_host` and the `lane_remote` setting of the lane's project.
@@ -1118,28 +1168,54 @@ pub struct BuildHostRule {
     pub policy: LaneRemote,
 }
 
-/// Everything the build host wrappers need, fixed when the guard is written:
-/// a wrapper never searches `PATH` and never reads the configuration.
+/// The build host as the `ssh` wrapper compares it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuildHostGuard {
     pub rule: BuildHostRule,
     /// What `ssh -G <alias>` printed.
     pub resolved: ResolvedBuildHost,
+}
+
+/// The `production_hosts` of every configured project, and the ones that
+/// this lane was dispatched with `--allow-production-host` for.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProductionHostRule {
+    pub hosts: Vec<String>,
+    pub allowed: Vec<String>,
+}
+
+/// A production host as the `ssh` wrapper compares it, on every port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProductionHost {
+    /// As listed, and as the refusal names it.
+    pub name: String,
+    /// What `ssh -G <name>` printed, unless an allowed host has that one too.
+    pub hostname: Option<String>,
+}
+
+/// Everything the `ssh`, `scp` and `sftp` wrappers need, fixed when the guard
+/// is written: a wrapper never searches `PATH` and never reads the
+/// configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshGuard {
+    pub build_host: Option<BuildHostGuard>,
+    pub production: Vec<ProductionHost>,
     pub ssh: PathBuf,
     pub scp: PathBuf,
     pub sftp: PathBuf,
 }
 
-impl BuildHostGuard {
+impl SshGuard {
     /// Find the real programs in `path` outside every lane guard, falling
-    /// back to `/usr/bin`, and resolve the alias with one local `ssh -G`,
+    /// back to `/usr/bin`, and resolve each host with one local `ssh -G`,
     /// which never connects. If that fails, the wrappers compare with the
-    /// alias itself on port 22, and the second value says why.
+    /// name itself, a build host on port 22, and a warning says why.
     pub fn resolve(
         guard_dir: &Path,
-        rule: BuildHostRule,
+        build_host: Option<BuildHostRule>,
+        production: &ProductionHostRule,
         path: Option<&std::ffi::OsStr>,
-    ) -> (Self, Option<String>) {
+    ) -> (Self, Vec<String>) {
         let find = |name: &str| {
             let default = Path::new("/usr/bin").join(name);
             outside_lane_guards(guard_dir, path, name)
@@ -1147,29 +1223,60 @@ impl BuildHostGuard {
                 .unwrap_or(default)
         };
         let ssh = find("ssh");
-        let (resolved, warning) = match resolve_build_host(&ssh, &rule.alias) {
-            Ok(resolved) => (resolved, None),
-            Err(error) => (
+        let mut warnings = Vec::new();
+        let mut resolve = |setting: &str, name: &str| {
+            resolve_build_host(&ssh, name).unwrap_or_else(|error| {
+                warnings.push(format!(
+                    "could not resolve {setting} {name:?}: {error}; this lane's ssh wrapper \
+                     knows the host only by that name"
+                ));
                 ResolvedBuildHost {
-                    hostname: rule.alias.to_ascii_lowercase(),
+                    hostname: name.to_ascii_lowercase(),
                     port: 22,
-                },
-                Some(format!(
-                    "could not resolve [heavy] build_host {:?}: {error}; this lane's ssh wrapper \
-                     knows the host only by that name",
-                    rule.alias
-                )),
-            ),
+                }
+            })
         };
-        let guard = Self {
+        let build_host = build_host.map(|rule| BuildHostGuard {
+            resolved: resolve("[heavy] build_host", &rule.alias),
             rule,
-            resolved,
+        });
+        let resolved = production
+            .hosts
+            .iter()
+            .map(|name| (name, resolve("production host", name).hostname))
+            .collect();
+        let guard = Self {
+            build_host,
+            production: refused_production_hosts(resolved, &production.allowed),
             scp: find("scp"),
             sftp: find("sftp"),
             ssh,
         };
-        (guard, warning)
+        (guard, warnings)
     }
+}
+
+/// The hosts a lane may not reach. An allowed host is reachable by its name
+/// and its address, also when the address is listed as well; another name
+/// for it stays refused as a name, because it was not the one allowed.
+fn refused_production_hosts(
+    resolved: Vec<(&String, String)>,
+    allowed: &[String],
+) -> Vec<ProductionHost> {
+    let open: Vec<String> = resolved
+        .iter()
+        .filter(|(name, _)| allowed.contains(name))
+        .map(|(_, hostname)| hostname.clone())
+        .collect();
+    let is_open = |host: &str| open.iter().any(|known| known.eq_ignore_ascii_case(host));
+    resolved
+        .into_iter()
+        .filter(|(name, _)| !allowed.contains(name) && !is_open(name))
+        .map(|(name, hostname)| ProductionHost {
+            name: name.clone(),
+            hostname: (!is_open(&hostname)).then_some(hostname),
+        })
+        .collect()
 }
 
 fn resolve_build_host(ssh: &Path, alias: &str) -> Result<ResolvedBuildHost, String> {
@@ -1186,15 +1293,15 @@ fn resolve_build_host(ssh: &Path, alias: &str) -> Result<ResolvedBuildHost, Stri
     }
 }
 
-/// Shared head of the build host wrappers. The variables carry a prefix
-/// because assigning to a name the lane exported would change what the real
-/// program inherits.
-fn build_host_guard_head(real: &Path) -> String {
+/// Shared head of the `ssh`, `scp` and `sftp` wrappers. The variables carry a
+/// prefix because assigning to a name the lane exported would change what the
+/// real program inherits.
+fn ssh_guard_head(real: &Path) -> String {
     format!(
         r#"#!/bin/sh
 # Generated by multiverse dispatch (lane guard); rewritten on every launch.
-# Applies [heavy] lane_remote to connections to the build host. This stops
-# accidents; it is not a security boundary.
+# Refuses production_hosts and applies [heavy] lane_remote to connections to
+# the build host. This stops accidents; it is not a security boundary.
 mv_real={}
 if [ ! -f "$mv_real" ] || [ ! -x "$mv_real" ]; then
   printf 'multiverse: the real program is missing: %s\n' "$mv_real" >&2
@@ -1205,27 +1312,24 @@ fi
     )
 }
 
-/// The `ssh` wrapper between its assignments and its verdict. It falls
-/// through only for a connection to the build host; everything else execs
-/// the real `ssh` with the caller's arguments.
+/// The `ssh` wrapper's look at where the call goes. It execs the real `ssh`
+/// for a call that connects to nothing.
 ///
 /// `ssh` accepts options after the host too, so the search for the caller's
 /// own `-G` reads them twice, as `ssh` does. `-V` and `-Q` need no search:
 /// with them, the added `-G` prints no `hostname`.
-const SSH_GUARD_BODY: &str = r#"# `multiverse heavy run` has already applied lane_remote to what it starts.
-[ -z "${MULTIVERSE_HEAVY_HOST-}" ] || exec "$mv_real" "$@"
-mv_nl='
+const SSH_GUARD_LOOK: &str = r#"mv_nl='
 '
 # -G prints the settings ssh would use and never connects.
 mv_found=$("$mv_real" -G "$@" </dev/null 2>/dev/null) || exec "$mv_real" "$@"
 mv_found=$mv_nl$mv_found$mv_nl
+case $mv_found in *"${mv_nl}hostname "*) ;; *) exec "$mv_real" "$@" ;; esac
 mv_has() {
   case $mv_found in *"$mv_nl$1$mv_nl"*) return 0 ;; esac
   return 1
 }
-mv_is_build_host() {
-  if mv_has "hostname $mv_host" && mv_has "port $mv_port"; then return 0; fi
-  # A jump through the build host connects to it. -G lists jumps as written.
+# Whether "$1" accepts one of the hosts on the way. -G lists them as written.
+mv_jumps_through() {
   case $mv_found in *"${mv_nl}proxyjump "*) ;; *) return 1 ;; esac
   mv_jumps=${mv_found#*"${mv_nl}proxyjump "}
   mv_jumps=${mv_jumps%%"$mv_nl"*},
@@ -1234,18 +1338,15 @@ mv_is_build_host() {
     mv_jumps=${mv_jumps#*,}
     mv_jump=${mv_jump#ssh://}
     mv_jump=${mv_jump##*@}
-    case $mv_jump in
-      "$mv_alias" | "$mv_alias:$mv_port") return 0 ;;
-      "$mv_host" | "$mv_host:$mv_port") return 0 ;;
-      "[$mv_host]" | "[$mv_host]:$mv_port") return 0 ;;
-    esac
+    if "$1" "$mv_jump"; then return 0; fi
   done
   return 1
 }
+mv_options=:1246ab:c:e:fgi:kl:m:no:p:qstvxAB:CD:E:F:GI:J:KL:MNO:P:Q:R:S:TVw:W:XYy
 mv_prints_config() {
   for _ in 1 2; do
     OPTIND=1
-    while getopts :1246ab:c:e:fgi:kl:m:no:p:qstvxAB:CD:E:F:GI:J:KL:MNO:P:Q:R:S:TVw:W:XYy mv_option; do
+    while getopts "$mv_options" mv_option; do
       [ "$mv_option" != G ] || return 0
     done
     shift "$((OPTIND - 1))"
@@ -1254,13 +1355,99 @@ mv_prints_config() {
   done
   return 1
 }
-if ! mv_is_build_host || mv_prints_config "$@"; then exec "$mv_real" "$@"; fi
+if mv_prints_config "$@"; then exec "$mv_real" "$@"; fi
 "#;
 
-/// The `ssh` wrapper: compares what the real `ssh -G` prints for the caller's
-/// arguments with the resolved build host. The user is not compared, since
-/// `build_host` cannot name one.
-fn ssh_guard_script(guard: &BuildHostGuard) -> String {
+/// The `ssh` wrapper's test for a production host: by the host name that `-G`
+/// prints, by the destination as written, and by each jump, on every port. It
+/// comes before the build host's and before what `heavy run` allowed.
+const PRODUCTION_GUARD_BODY: &str = r#"mv_meets_production() {
+  mv_line=${mv_found#*"${mv_nl}hostname "}
+  if mv_is_production "${mv_line%%"$mv_nl"*}"; then return 0; fi
+  if mv_jumps_through mv_is_production; then return 0; fi
+  OPTIND=1
+  while getopts "$mv_options" mv_option; do :; done
+  shift "$((OPTIND - 1))"
+  mv_is_production "${1-}"
+}
+"#;
+
+const BUILD_HOST_GUARD_BODY: &str = r#"mv_is_build_jump() {
+  case $1 in
+    "$mv_alias" | "$mv_alias:$mv_port") return 0 ;;
+    "$mv_host" | "$mv_host:$mv_port") return 0 ;;
+    "[$mv_host]" | "[$mv_host]:$mv_port") return 0 ;;
+  esac
+  return 1
+}
+mv_is_build_host() {
+  if mv_has "hostname $mv_host" && mv_has "port $mv_port"; then return 0; fi
+  mv_jumps_through mv_is_build_jump
+}
+if ! mv_is_build_host; then exec "$mv_real" "$@"; fi
+"#;
+
+/// `multiverse heavy run` has already applied `lane_remote` to what it starts.
+const HEAVY_RUN_PASSES: &str = "[ -z \"${MULTIVERSE_HEAVY_HOST-}\" ] || exec \"$mv_real\" \"$@\"\n";
+
+/// A `case` pattern for `host` in any letter case, also with the dot that may
+/// end a full name.
+fn host_pattern(host: &str) -> String {
+    let mut pattern = String::new();
+    for c in host.strip_suffix('.').unwrap_or(host).chars() {
+        if c.is_ascii_alphabetic() {
+            let (lower, upper) = (c.to_ascii_lowercase(), c.to_ascii_uppercase());
+            pattern.push_str(&format!("[{lower}{upper}]"));
+        } else {
+            pattern.push_str(&quote(&c.to_string()));
+        }
+    }
+    format!("{pattern}|{pattern}.")
+}
+
+/// The production host part of the `ssh` wrapper: refuse, or fall through.
+fn production_guard(hosts: &[ProductionHost]) -> String {
+    let cases: String = hosts
+        .iter()
+        .map(|host| {
+            let patterns: Vec<_> = std::iter::once(&host.name)
+                .chain(&host.hostname)
+                .map(|name| host_pattern(name))
+                .collect();
+            let (pattern, name) = (patterns.join("|"), quote(&host.name));
+            format!("    {pattern}) mv_name={name} ;;\n")
+        })
+        .collect();
+    format!(
+        r#"# Sets mv_name when "$1", [ssh://][user@]host[:port], is a production host.
+mv_is_production() {{
+  mv_at=${{1#ssh://}}
+  mv_at=${{mv_at##*@}}
+  mv_at=${{mv_at%%/*}}
+  case $mv_at in
+    "["*)
+      mv_at=${{mv_at#"["}}
+      mv_at=${{mv_at%%"]"*}}
+      ;;
+    *:*:*) ;;
+    *) mv_at=${{mv_at%%:*}} ;;
+  esac
+  case $mv_at in
+{cases}    *) return 1 ;;
+  esac
+}}
+{PRODUCTION_GUARD_BODY}if mv_meets_production "$@"; then
+  printf 'multiverse: task "%s": production_hosts forbids ssh to the production host "%s" from a dispatched lane; only a dispatch with --allow-production-host %s allows it; nothing was sent\n' "${{MULTIVERSE_TASK_ID-}}" "$mv_name" "$mv_name" >&2
+  exit {BUILD_HOST_REFUSED_EXIT}
+fi
+"#
+    )
+}
+
+/// The build host part of the `ssh` wrapper: exec the real `ssh`, after one
+/// warning if the call goes to the build host, or refuse. The user is not
+/// compared, since `build_host` cannot name one.
+fn build_host_guard(guard: &BuildHostGuard) -> String {
     let verdict = match guard.rule.policy {
         LaneRemote::Refuse => format!(
             r#"printf 'multiverse: task "%s": lane_remote = "refuse" forbids ssh to the build host from a dispatched lane; list the remote check as owed in result.md for the Nexus; nothing was sent\n' "${{MULTIVERSE_TASK_ID-}}" >&2
@@ -1273,12 +1460,31 @@ exec "$mv_real" "$@"
         .to_owned(),
     };
     format!(
-        "{head}mv_alias={alias}\nmv_host={host}\nmv_port={port}\n{SSH_GUARD_BODY}{verdict}",
-        head = build_host_guard_head(&guard.ssh),
+        "mv_alias={alias}\nmv_host={host}\nmv_port={port}\n{BUILD_HOST_GUARD_BODY}{verdict}",
         alias = quote(&guard.rule.alias),
         host = quote(&guard.resolved.hostname),
         port = guard.resolved.port,
     )
+}
+
+/// The `ssh` wrapper: compares what the real `ssh -G` prints for the caller's
+/// arguments with the resolved hosts. Everything it does not refuse execs the
+/// real `ssh` with the caller's arguments.
+fn ssh_guard_script(guard: &SshGuard) -> String {
+    let mut script = ssh_guard_head(&guard.ssh);
+    if guard.production.is_empty() {
+        script.push_str(HEAVY_RUN_PASSES);
+        script.push_str(SSH_GUARD_LOOK);
+    } else {
+        script.push_str(SSH_GUARD_LOOK);
+        script.push_str(&production_guard(&guard.production));
+        script.push_str(HEAVY_RUN_PASSES);
+    }
+    script.push_str(&match &guard.build_host {
+        Some(build_host) => build_host_guard(build_host),
+        None => "exec \"$mv_real\" \"$@\"\n".to_owned(),
+    });
+    script
 }
 
 /// The `scp` or `sftp` wrapper: both have `/usr/bin/ssh` built in, so name
@@ -1287,13 +1493,13 @@ exec "$mv_real" "$@"
 fn ssh_client_guard_script(real: &Path, ssh_wrapper: &Path) -> String {
     format!(
         "{}exec \"$mv_real\" -S {} \"$@\"\n",
-        build_host_guard_head(real),
+        ssh_guard_head(real),
         quote(&ssh_wrapper.to_string_lossy())
     )
 }
 
-/// The build host wrappers of the guard directory `dir`, by file name.
-pub fn build_host_guard_scripts(dir: &Path, guard: &BuildHostGuard) -> [(&'static str, String); 3] {
+/// The `ssh`, `scp` and `sftp` wrappers of the guard directory `dir`.
+pub fn ssh_guard_scripts(dir: &Path, guard: &SshGuard) -> [(&'static str, String); 3] {
     let ssh_wrapper = dir.join("ssh");
     [
         ("ssh", ssh_guard_script(guard)),
@@ -1302,10 +1508,11 @@ pub fn build_host_guard_scripts(dir: &Path, guard: &BuildHostGuard) -> [(&'stati
     ]
 }
 
-/// (Re)writes the build host wrappers into the guard directory `dir`, `0555`
-/// and through the same no-follow writer as the lane's Herdr proxy.
-pub fn write_build_host_guard(dir: &Path, guard: &BuildHostGuard) -> Result<(), RunnerError> {
-    let scripts = build_host_guard_scripts(dir, guard);
+/// (Re)writes the `ssh`, `scp` and `sftp` wrappers into the guard directory
+/// `dir`, `0555` and through the same no-follow writer as the lane's Herdr
+/// proxy.
+pub fn write_ssh_guard(dir: &Path, guard: &SshGuard) -> Result<(), RunnerError> {
+    let scripts = ssh_guard_scripts(dir, guard);
     let files: Vec<_> = scripts
         .iter()
         .map(|(name, script)| (*name, script.as_bytes(), 0o555))
@@ -1415,8 +1622,29 @@ pub fn remove_lane_guard(state: &Path, project: &Path, task: &str) -> std::io::R
 /// routes prepend this directory to the environment supplied to the vendor.
 fn install_lane_guard(launch: &PreparedLaunch) -> Result<PathBuf, RunnerError> {
     let dir = lane_guard_dir(launch)?;
-    write_lane_guard(&dir, &LaneGuardBinaries::for_host(&dir))?;
+    let path = std::env::var_os("PATH");
+    let hooks = LaneGuardHooks::resolve(&dir, lane_herdr_binary(launch)?, path.as_deref());
+    write_lane_guard(&dir, &LaneGuardBinaries::for_host(&dir), &hooks)?;
     Ok(dir)
+}
+
+/// The Herdr command the lane's proxy starts.
+fn lane_herdr_binary(launch: &PreparedLaunch) -> std::io::Result<PathBuf> {
+    let binary = launch
+        .environment
+        .iter()
+        .find(|(key, _)| key == "HERDR_BIN_PATH")
+        .map(|(_, value)| value.clone())
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(argv::herdr_binary);
+    // A relative executable path was relative to dispatch's cwd, not the
+    // lane's. Bare command names keep the usual PATH lookup; the proxy has
+    // a different name, so prepending the guard cannot recurse into it.
+    if !Path::new(&binary).is_absolute() && binary.contains('/') {
+        Ok(std::env::current_dir()?.join(binary))
+    } else {
+        Ok(PathBuf::from(binary))
+    }
 }
 
 /// Keep lane-side CLI calls working without exposing the original Herdr path
@@ -1432,21 +1660,7 @@ fn write_lane_herdr_proxy(launch: &PreparedLaunch) -> Result<(), RunnerError> {
             "lane Herdr wrapper must be outside the worktree".into(),
         ));
     }
-    let binary = launch
-        .environment
-        .iter()
-        .find(|(key, _)| key == "HERDR_BIN_PATH")
-        .map(|(_, value)| value.clone())
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(argv::herdr_binary);
-    // A relative executable path was relative to dispatch's cwd, not the
-    // lane's. Bare command names keep the usual PATH lookup; the proxy has
-    // a different name, so prepending the guard cannot recurse into it.
-    let binary = if !Path::new(&binary).is_absolute() && binary.contains('/') {
-        std::env::current_dir()?.join(binary)
-    } else {
-        PathBuf::from(binary)
-    };
+    let binary = lane_herdr_binary(launch)?;
     let script = format!(
         "#!/bin/sh\nexec {} \"$@\"\n",
         quote(&binary.to_string_lossy())
@@ -1458,14 +1672,72 @@ fn write_lane_herdr_proxy(launch: &PreparedLaunch) -> Result<(), RunnerError> {
     Ok(())
 }
 
-/// The shell words that put `guard` first on `PATH` and export it. An
-/// empty or unset `PATH` gains no trailing `:`, which would otherwise add
-/// the current directory to the search.
+/// The shell words that put `guard` first on `PATH` and export it, unless it
+/// already is. An empty or unset `PATH` gains no trailing `:`, which would
+/// otherwise add the current directory to the search.
 pub fn lane_guard_path_line(guard: &Path) -> String {
+    let guard = quote(&guard.to_string_lossy());
     format!(
-        "PATH={}\"${{PATH:+:$PATH}}\" && export PATH",
-        quote(&guard.to_string_lossy())
+        "case ${{PATH-}} in {guard}|{guard}:*) ;; *) PATH={guard}\"${{PATH:+:$PATH}}\" ;; esac; \
+         export PATH"
     )
+}
+
+/// Move the guard directly in front of the first entry of `PATH` that holds
+/// real programs. What stands before that entry keeps its place, so a fake
+/// `ssh` that a test put first is still the one that runs. Without such an
+/// entry `PATH` stays as it is: whoever set it chose it.
+///
+/// Every shell sources this, so it starts no program and no subshell, and
+/// neither word splitting nor globbing touches an entry.
+fn lane_guard_path_hook(guard: &Path, program_dirs: &[PathBuf]) -> String {
+    let pattern = |dir: &Path| {
+        let dir = dir.to_string_lossy();
+        format!("{}|{}", quote(&dir), quote(&format!("{dir}/")))
+    };
+    let programs: Vec<_> = program_dirs.iter().map(|dir| pattern(dir)).collect();
+    format!(
+        r#"mv_lane_rest=${{PATH:+"${{PATH}}:"}}
+mv_lane_path=
+mv_lane_found=
+while [ -n "$mv_lane_rest" ]; do
+  mv_lane_dir=${{mv_lane_rest%%:*}}
+  mv_lane_rest=${{mv_lane_rest#*:}}
+  case $mv_lane_dir in
+    {guard}) continue ;;
+    {programs})
+      if [ -z "$mv_lane_found" ]; then
+        mv_lane_path=${{mv_lane_path}}{place}:
+        mv_lane_found=1
+      fi ;;
+  esac
+  mv_lane_path=${{mv_lane_path}}${{mv_lane_dir}}:
+done
+if [ -n "$mv_lane_found" ]; then
+  PATH=${{mv_lane_path%:}}
+  export PATH
+fi
+unset mv_lane_rest mv_lane_path mv_lane_found mv_lane_dir
+"#,
+        guard = pattern(guard),
+        programs = programs.join("|"),
+        place = quote(&guard.to_string_lossy()),
+    )
+}
+
+/// Bind `HERDR_BIN_PATH` to the lane's proxy when it is unset or empty, or
+/// when a user's startup file exported the real Herdr again. Any other value
+/// is somebody's own choice, such as a test's fake.
+fn lane_guard_herdr_hook(proxy: &str, herdr: &[PathBuf]) -> String {
+    let mut test = "[ -z \"${HERDR_BIN_PATH-}\" ]".to_owned();
+    for binary in herdr {
+        let quoted = quote(&binary.to_string_lossy());
+        test.push_str(&format!(" || [ \"$HERDR_BIN_PATH\" = {quoted} ]"));
+        if binary.is_absolute() {
+            test.push_str(&format!(" || [ \"$HERDR_BIN_PATH\" -ef {quoted} ]"));
+        }
+    }
+    format!("if {test}; then\n{proxy}\nfi\n")
 }
 
 /// Source one short setup path on both launch routes, keeping the native
@@ -1477,36 +1749,60 @@ fn lane_guard_setup_line(guard: &Path) -> String {
 /// Reapply PATH after system and user startup files. Keep the user's original
 /// startup directory/hook for chaining, including when setup is sourced again.
 /// Noninteractive sh ignores ENV, and interactive bash ignores BASH_ENV.
-fn lane_guard_startup_scripts(guard: &Path) -> Vec<(&'static str, String, u32)> {
+///
+/// `MULTIVERSE_LANE_ZDOTDIR` stays unset while the user has no `ZDOTDIR`, and
+/// unexported while theirs is: a child then reads its own `HOME`, which a
+/// test may have replaced. `eval` hides zsh's `${(t)...}` from other shells.
+fn lane_guard_startup_scripts(
+    guard: &Path,
+    hooks: &LaneGuardHooks,
+) -> Vec<(&'static str, String, u32)> {
     let directory = quote(&guard.to_string_lossy());
     let bash_env = quote(&guard.join("bash-env.sh").to_string_lossy());
-    let path = lane_guard_path_line(guard);
-    let herdr = format!(
+    let proxy = format!(
         "HERDR_BIN_PATH={}\nexport HERDR_BIN_PATH",
         quote(&guard.join(LANE_HERDR_FILE).to_string_lossy())
     );
+    let first = lane_guard_path_line(guard);
+    let herdr = lane_guard_herdr_hook(&proxy, &hooks.herdr);
+    let path = lane_guard_path_hook(guard, &hooks.program_dirs);
     let mut scripts = vec![
         (
             "lane-env.sh",
             format!(
-                "if [ \"${{ZDOTDIR-}}\" != {directory} ]; then\n\
-                 MULTIVERSE_LANE_ZDOTDIR=\"${{ZDOTDIR-$HOME}}\"\nfi\n\
-                 if [ \"${{BASH_ENV-}}\" != {bash_env} ]; then\n\
-                 MULTIVERSE_LANE_BASH_ENV=\"${{BASH_ENV-}}\"\nfi\n\
-                 ZDOTDIR={directory}\nBASH_ENV={bash_env}\n\
-                 export MULTIVERSE_LANE_ZDOTDIR MULTIVERSE_LANE_BASH_ENV ZDOTDIR BASH_ENV\n\
-                 {herdr}\n{path}\n"
+                r#"if [ "${{ZDOTDIR-}}" != {directory} ]; then
+  unset MULTIVERSE_LANE_ZDOTDIR
+  if [ -n "${{ZDOTDIR+set}}" ]; then
+    MULTIVERSE_LANE_ZDOTDIR=$ZDOTDIR
+    export MULTIVERSE_LANE_ZDOTDIR
+    if [ -n "${{ZSH_VERSION-}}" ]; then
+      eval 'case ${{(t)ZDOTDIR}} in *export*) ;; *) unset MULTIVERSE_LANE_ZDOTDIR ;; esac'
+    fi
+  fi
+fi
+if [ "${{BASH_ENV-}}" != {bash_env} ]; then
+  MULTIVERSE_LANE_BASH_ENV=${{BASH_ENV-}}
+fi
+ZDOTDIR={directory}
+BASH_ENV={bash_env}
+export MULTIVERSE_LANE_BASH_ENV ZDOTDIR BASH_ENV
+{proxy}
+{first}
+"#
             ),
             0o600,
         ),
         (
             "bash-env.sh",
             format!(
-                "if [ -n \"${{MULTIVERSE_LANE_BASH_ENV-}}\" ] && \
-                 [ \"$MULTIVERSE_LANE_BASH_ENV\" != {bash_env} ] && \
-                 [ -r \"$MULTIVERSE_LANE_BASH_ENV\" ]; then\n\
-                 . \"$MULTIVERSE_LANE_BASH_ENV\"\nfi\n\
-                 BASH_ENV={bash_env}\nexport BASH_ENV\n{herdr}\n{path}\n"
+                r#"if [ -n "${{MULTIVERSE_LANE_BASH_ENV-}}" ] &&
+  [ "$MULTIVERSE_LANE_BASH_ENV" != {bash_env} ] &&
+  [ -r "$MULTIVERSE_LANE_BASH_ENV" ]; then
+  . "$MULTIVERSE_LANE_BASH_ENV" || :
+fi
+BASH_ENV={bash_env}
+export BASH_ENV
+{herdr}{path}"#
             ),
             0o600,
         ),
@@ -1516,8 +1812,10 @@ fn lane_guard_startup_scripts(guard: &Path) -> Vec<(&'static str, String, u32)> 
         // Its earlier .zkbd lookup also sees the guard, but only reads a rare cache.
         let history = if name == ".zshrc" {
             format!(
-                "if [ \"${{HISTFILE-}}\" = {directory}/.zsh_history ]; then\n\
-                 HISTFILE=\"$ZDOTDIR/.zsh_history\"\nfi\n"
+                r#"if [ "${{HISTFILE-}}" = {directory}/.zsh_history ]; then
+  HISTFILE=${{ZDOTDIR-$HOME}}/.zsh_history
+fi
+"#
             )
         } else {
             String::new()
@@ -1525,11 +1823,22 @@ fn lane_guard_startup_scripts(guard: &Path) -> Vec<(&'static str, String, u32)> 
         scripts.push((
             name,
             format!(
-                "ZDOTDIR=\"${{MULTIVERSE_LANE_ZDOTDIR-$HOME}}\"\nexport ZDOTDIR\n\
-                 {history}if [ \"$ZDOTDIR\" != {directory} ] && [ -r \"$ZDOTDIR/{name}\" ]; then\n\
-                 . \"$ZDOTDIR/{name}\"\nfi\n\
-                 MULTIVERSE_LANE_ZDOTDIR=\"${{ZDOTDIR-$HOME}}\"\n\
-                 ZDOTDIR={directory}\nexport MULTIVERSE_LANE_ZDOTDIR ZDOTDIR\n{herdr}\n{path}\n"
+                r#"unset ZDOTDIR
+if [ -n "${{MULTIVERSE_LANE_ZDOTDIR+set}}" ]; then
+  ZDOTDIR=$MULTIVERSE_LANE_ZDOTDIR
+  eval 'case ${{(t)MULTIVERSE_LANE_ZDOTDIR}} in *export*) export ZDOTDIR ;; esac'
+fi
+{history}if [ "${{ZDOTDIR-$HOME}}" != {directory} ] && [ -r "${{ZDOTDIR-$HOME}}/{name}" ]; then
+  . "${{ZDOTDIR-$HOME}}/{name}" || :
+fi
+unset MULTIVERSE_LANE_ZDOTDIR
+if [ -n "${{ZDOTDIR+set}}" ]; then
+  MULTIVERSE_LANE_ZDOTDIR=$ZDOTDIR
+  eval 'case ${{(t)ZDOTDIR}} in *export*) export MULTIVERSE_LANE_ZDOTDIR ;; esac'
+fi
+ZDOTDIR={directory}
+export ZDOTDIR
+{herdr}{path}"#
             ),
             0o600,
         ));
@@ -5520,8 +5829,15 @@ fn start_agent_in_pane<S: DispatchStore, H: Herdr>(
     let hub_root = store.hub_root().ok().flatten();
     let sandbox = reader_sandbox::prepare(store.reader_sandbox(), launch, hub_root.as_deref())?;
     let guard_dir = lane_guard_dir(launch)?;
-    if let Some(guard) = store.build_host_guard(&guard_dir) {
-        write_build_host_guard(&guard_dir, &guard)?;
+    // Nothing has been typed into the pane yet, so an error here means that no
+    // agent starts without the wrappers.
+    if let Some(guard) = store.ssh_guard(&guard_dir) {
+        write_ssh_guard(&guard_dir, &guard).map_err(|error| {
+            RunnerError::Refused(format!(
+                "cannot write the lane's ssh wrappers, which keep it off the build host and \
+                 production hosts; the lane was not started: {error}"
+            ))
+        })?;
     }
     let cd = format!("cd {}", quote(&launch.cwd.to_string_lossy()));
     let mut vars: Vec<_> = launch.clear_auth.iter().map(String::as_str).collect();
@@ -7145,8 +7461,8 @@ mod tests {
         lane_env_file: Option<PathBuf>,
         /// [`DispatchStore::reader_sandbox`]; `None` is the switch off.
         reader_sandbox: Option<PathBuf>,
-        /// [`DispatchStore::build_host_guard`]'s answer.
-        build_host: Option<BuildHostGuard>,
+        /// [`DispatchStore::ssh_guard`]'s answer.
+        ssh_guard: Option<SshGuard>,
         /// [`DispatchStore::release_lane_env`] calls this store received.
         lane_env_released: usize,
         /// The answer to [`DispatchStore::begin_tentative_lane`].
@@ -7227,8 +7543,8 @@ mod tests {
         fn reader_sandbox(&self) -> Option<&Path> {
             self.reader_sandbox.as_deref()
         }
-        fn build_host_guard(&mut self, _dir: &Path) -> Option<BuildHostGuard> {
-            self.build_host.clone()
+        fn ssh_guard(&mut self, _dir: &Path) -> Option<SshGuard> {
+            self.ssh_guard.clone()
         }
         fn release_lane_env(&mut self) {
             self.lane_env_released += 1;
@@ -8688,7 +9004,7 @@ mod tests {
             launch,
             lane_env_file: None,
             reader_sandbox: None,
-            build_host: None,
+            ssh_guard: None,
             lane_env_released: 0,
             tentative: true,
             lane_stands: true,
@@ -12214,6 +12530,11 @@ mod tests {
         )
     }
 
+    /// The startup hooks' inputs without a `PATH`, for tests of other parts.
+    fn no_hooks() -> LaneGuardHooks {
+        LaneGuardHooks::resolve(Path::new("/none"), PathBuf::from("/none/herdr"), None)
+    }
+
     /// Runs one generated wrapper by its own shebang with `PATH` holding
     /// only the guard directory, so nothing can reach a real binary.
     fn run_guard(guard: &Path, name: &str, args: &[&str]) -> std::process::Output {
@@ -12263,7 +12584,7 @@ mod tests {
         let sandbox = tempfile::tempdir().unwrap();
         let (binaries, launchctl_log, systemctl_log) = guard_recorders(sandbox.path());
         let guard = sandbox.path().canonicalize().unwrap().join(LANE_GUARD_DIR);
-        write_lane_guard(&guard, &binaries).unwrap();
+        write_lane_guard(&guard, &binaries, &no_hooks()).unwrap();
 
         let mut launchctl: Vec<Vec<&str>> = BRIEF_REFUSED
             .iter()
@@ -12327,7 +12648,7 @@ mod tests {
         let sandbox = tempfile::tempdir().unwrap();
         let (binaries, launchctl_log, systemctl_log) = guard_recorders(sandbox.path());
         let guard = sandbox.path().canonicalize().unwrap().join(LANE_GUARD_DIR);
-        write_lane_guard(&guard, &binaries).unwrap();
+        write_lane_guard(&guard, &binaries, &no_hooks()).unwrap();
 
         let mut expected = String::new();
         for sub in LAUNCHCTL_READ_ONLY {
@@ -12393,10 +12714,10 @@ mod tests {
         let sandbox = tempfile::tempdir().unwrap();
         let (binaries, _, _) = guard_recorders(sandbox.path());
         let guard = sandbox.path().canonicalize().unwrap().join(LANE_GUARD_DIR);
-        write_lane_guard(&guard, &binaries).unwrap();
+        write_lane_guard(&guard, &binaries, &no_hooks()).unwrap();
         fs::write(guard.join("launchctl"), "#!/bin/sh\nexit 0\n").unwrap();
         fs::set_permissions(&guard, fs::Permissions::from_mode(0o755)).unwrap();
-        write_lane_guard(&guard, &binaries).unwrap();
+        write_lane_guard(&guard, &binaries, &no_hooks()).unwrap();
         assert_eq!(
             fs::read_to_string(guard.join("launchctl")).unwrap(),
             launchctl_guard_script(&binaries.launchctl)
@@ -12410,7 +12731,7 @@ mod tests {
         fs::create_dir(&target).unwrap();
         let linked = sandbox.path().canonicalize().unwrap().join("linked");
         std::os::unix::fs::symlink(&target, &linked).unwrap();
-        let error = write_lane_guard(&linked, &binaries).unwrap_err();
+        let error = write_lane_guard(&linked, &binaries, &no_hooks()).unwrap_err();
         assert!(
             error.to_string().contains("not a real directory"),
             "{error}"
@@ -12426,7 +12747,7 @@ mod tests {
         let sandbox = tempfile::tempdir().unwrap();
         let (binaries, _, _) = guard_recorders(sandbox.path());
         let guard = sandbox.path().canonicalize().unwrap().join(LANE_GUARD_DIR);
-        write_lane_guard(&guard, &binaries).unwrap();
+        write_lane_guard(&guard, &binaries, &no_hooks()).unwrap();
         let line = lane_guard_path_line(&guard);
         let resolved = std::process::Command::new("/bin/sh")
             .arg("-c")
@@ -12508,7 +12829,7 @@ mod tests {
         )
         .unwrap();
         let (binaries, launch_log, system_log) = guard_recorders(&root);
-        write_lane_guard(&guard, &binaries).unwrap();
+        write_lane_guard(&guard, &binaries, &no_hooks()).unwrap();
         for (shell, flags, trace) in [
             ("/bin/zsh", "-c", "e"),
             ("/bin/zsh", "-lc", "epl"),
@@ -12607,6 +12928,402 @@ mod tests {
         }
     }
 
+    /// A lane guard with hooks, and three folders of recorders: `real` is
+    /// what the wrappers start and counts as a folder of real programs,
+    /// `fake` is a test's own. No trial that calls a wrapped name has a
+    /// system folder on `PATH` without a recorder or a wrapper before it, so
+    /// a broken hook cannot reach the host's `ssh` either.
+    struct HookFixture {
+        _sandbox: tempfile::TempDir,
+        root: PathBuf,
+        guard: String,
+        fake: String,
+        real: String,
+    }
+
+    const SYSTEM_DIRS: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
+    impl HookFixture {
+        fn new() -> Self {
+            let sandbox = mv_core::test_support::private_tempdir();
+            let root = sandbox.path().canonicalize().unwrap();
+            let guard = root.join("lane-guard/x's").join(LANE_GUARD_DIR);
+            let fake = root.join("fake 'bin' \"q\" *");
+            let real = root.join("real bin");
+            for dir in [&fake, &real, &root.join("home")] {
+                DirBuilder::new().mode(0o700).create(dir).unwrap();
+            }
+            for name in ["ssh", "scp", "sftp", "launchctl", "systemctl", "herdr"] {
+                for (kind, dir) in [("fake", &fake), ("real", &real)] {
+                    let script = format!("#!/bin/sh\necho {kind}-{name}\n");
+                    crate::usage::test_scripts::write_script(&dir.join(name), script, 0o700);
+                }
+            }
+            let path = std::env::join_paths([&real]).unwrap();
+            let hooks = LaneGuardHooks::resolve(&guard, real.join("herdr"), Some(&path));
+            assert_eq!(hooks.program_dirs.last(), Some(&real));
+            let binaries = LaneGuardBinaries {
+                launchctl: real.join("launchctl"),
+                systemctl: real.join("systemctl"),
+            };
+            write_lane_guard(&guard, &binaries, &hooks).unwrap();
+            let ssh_guard = SshGuard {
+                build_host: Some(BuildHostGuard {
+                    rule: BuildHostRule {
+                        alias: "build-alias".into(),
+                        policy: LaneRemote::Refuse,
+                    },
+                    resolved: ResolvedBuildHost {
+                        hostname: "192.0.2.7".into(),
+                        port: 22,
+                    },
+                }),
+                production: Vec::new(),
+                ssh: real.join("ssh"),
+                scp: real.join("scp"),
+                sftp: real.join("sftp"),
+            };
+            write_ssh_guard(&guard, &ssh_guard).unwrap();
+            // A shell that starts a wrapper cannot retry ETXTBSY.
+            for name in ["ssh", "launchctl", "systemctl"] {
+                crate::usage::test_scripts::retry_etxtbsy(|| {
+                    Command::new(guard.join(name)).env_clear().output()
+                })
+                .unwrap();
+            }
+            let text = |path: PathBuf| path.to_str().unwrap().to_owned();
+            Self {
+                _sandbox: sandbox,
+                root,
+                guard: text(guard),
+                fake: text(fake),
+                real: text(real),
+            }
+        }
+
+        /// `args` run as a lane's child: the hooks are exported and nothing
+        /// else is, except `path`.
+        fn child(&self, args: &[&str], path: &str) -> Command {
+            let mut command = Command::new(args[0]);
+            command
+                .args(&args[1..])
+                .env_clear()
+                .env("HOME", self.root.join("home"))
+                .env("PATH", path)
+                .env("BASH_ENV", format!("{}/bash-env.sh", self.guard))
+                .env("ZDOTDIR", &self.guard)
+                .stdin(std::process::Stdio::null())
+                .current_dir(&self.root);
+            command
+        }
+
+        /// What `args` printed; nothing may appear on stderr.
+        fn prints(&self, args: &[&str], path: &str) -> String {
+            printed(&mut self.child(args, path))
+        }
+
+        /// `command` in `shell` after two times `lane-env.sh`, as at launch.
+        fn launched(&self, shell: &str, command: &str) -> Command {
+            let setup = lane_guard_setup_line(Path::new(&self.guard));
+            let line = format!("{setup} && {setup} && {command}");
+            let mut args = vec![shell];
+            if shell.ends_with("zsh") {
+                args.push("-f");
+            }
+            args.extend(["-c", line.as_str()]);
+            let mut launched = self.child(&args, &format!("{}:{SYSTEM_DIRS}", self.fake));
+            launched.env_remove("BASH_ENV").env_remove("ZDOTDIR");
+            launched
+        }
+    }
+
+    fn printed(command: &mut Command) -> String {
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{command:?}: {output:?}");
+        assert_eq!(output.stderr, b"", "{command:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn shells(wanted: &[&'static str]) -> Vec<&'static str> {
+        let (found, missing): (Vec<_>, Vec<_>) = wanted
+            .iter()
+            .copied()
+            .partition(|shell| Path::new(shell).exists());
+        if !missing.is_empty() {
+            eprintln!("skipping unavailable shells {missing:?}");
+        }
+        found
+    }
+
+    /// Card `20261230-b-d766f6`: a hook put the guard in front of a test's
+    /// fake `ssh`, and the test reached a production host. Fails if a hook
+    /// moves the guard ahead of what the caller put first, adds it to a
+    /// `PATH` without real programs, leaves it behind one after
+    /// `path_helper`, keeps a second copy, or loses, splits or expands an
+    /// entry. An empty entry means the current folder and must stay one.
+    #[test]
+    fn lane_guard_hooks_put_the_guard_before_real_programs_and_behind_fakes() {
+        let fixture = HookFixture::new();
+        let HookFixture {
+            guard: g,
+            fake: f,
+            real: r,
+            ..
+        } = &fixture;
+        let sys = SYSTEM_DIRS;
+        let cases = [
+            (format!("{f}:{g}:{sys}"), format!("{f}:{g}:{sys}")),
+            (format!("{g}:{f}:{sys}"), format!("{f}:{g}:{sys}")),
+            (format!("{f}:{sys}"), format!("{f}:{g}:{sys}")),
+            (f.clone(), f.clone()),
+            (g.clone(), g.clone()),
+            (format!("/none:{sys}:{g}"), format!("/none:{g}:{sys}")),
+            (format!("{r}:{sys}:{g}"), format!("{g}:{r}:{sys}")),
+            (format!("{g}:{g}:{f}:/bin:{g}"), format!("{f}:{g}:/bin")),
+            (format!("{g}/:{f}:/bin/"), format!("{f}:{g}:/bin/")),
+            (format!(":{f}::{g}:/bin:"), format!(":{f}::{g}:/bin:")),
+            ("::/bin::".into(), format!("::{g}:/bin::")),
+            (
+                "/*:/u?r:~:$HOME:/bin".into(),
+                format!("/*:/u?r:~:$HOME:{g}:/bin"),
+            ),
+        ];
+        for shell in shells(&["/bin/bash", "/bin/zsh"]) {
+            for (path, expected) in &cases {
+                let found = fixture.prints(&[shell, "-c", "printf %s \"$PATH\""], path);
+                assert_eq!(&found, expected, "{shell} {path}");
+            }
+        }
+        // Debian's /etc/zsh/zshenv fills in an empty PATH itself.
+        for bash in shells(&["/bin/bash"]) {
+            assert_eq!(fixture.prints(&[bash, "-c", "printf %s \"$PATH\""], ""), "");
+        }
+    }
+
+    /// The same as calls: fails if a child or grandchild of either shell gets
+    /// a wrapper instead of the test's fake, or a real program instead of
+    /// the wrapper. The wrappers' "real" programs are recorders.
+    #[test]
+    fn lane_guard_hooks_let_a_fake_run_in_children_and_grandchildren() {
+        let fixture = HookFixture::new();
+        let HookFixture {
+            guard, fake, real, ..
+        } = &fixture;
+        let shells = shells(&["/bin/bash", "/bin/zsh"]);
+        for name in ["ssh", "launchctl", "systemctl"] {
+            for shell in &shells {
+                for inner in &shells {
+                    let nested = format!("{name}; {inner} -c '{name}; :'");
+                    for path in [
+                        format!("{guard}:{fake}:{SYSTEM_DIRS}"),
+                        format!("{fake}:{SYSTEM_DIRS}"),
+                        fake.clone(),
+                    ] {
+                        assert_eq!(
+                            fixture.prints(&[shell, "-c", &nested], &path),
+                            format!("fake-{name}\nfake-{name}\n"),
+                            "{shell} {inner} {path}"
+                        );
+                    }
+                }
+                let line = format!("command -v {name}");
+                assert_eq!(
+                    fixture.prints(&[shell, "-c", &line], &format!("{real}:{guard}")),
+                    format!("{guard}/{name}\n"),
+                    "{shell}"
+                );
+            }
+        }
+    }
+
+    /// Fails if a hook stops under `set -e` or `set -u`, needs word splitting
+    /// or globbing, changes an option or `IFS`, or leaves a helper behind.
+    /// The user's own file sets a few of them, and ends with a false test.
+    #[test]
+    fn lane_guard_hooks_survive_and_keep_the_shells_options() {
+        let fixture = HookFixture::new();
+        let HookFixture { guard, fake, .. } = &fixture;
+        let path = format!("{guard}:{fake}:{SYSTEM_DIRS}");
+        let expected = format!("{fake}:{guard}:{SYSTEM_DIRS}");
+        let user = fixture.root.join("user's file");
+        let options = "IFS=/:x\nset -eu\nset -o noglob\n[ -n '' ] && echo no\n";
+        let probe = "printf '%s %s\\n' \"$PATH\" \"$-\"";
+        for shell in shells(&["/bin/bash", "/bin/zsh"]) {
+            for option in ["errexit", "nounset", "noglob", "allexport"] {
+                let args = [shell, "-o", option, "-c", probe];
+                let plain = printed(
+                    fixture
+                        .child(&args, &expected)
+                        .env_remove("BASH_ENV")
+                        .env("ZDOTDIR", "/none"),
+                );
+                assert_eq!(fixture.prints(&args, &path), plain, "{shell} {option}");
+            }
+            let left = fixture.prints(&[shell, "-c", "set"], &path);
+            // `_` is the last word of the last command, whatever ran it.
+            let leftover = left
+                .lines()
+                .find(|line| line.contains("mv_lane_") && !line.starts_with("_="));
+            assert_eq!(leftover, None, "{shell}");
+
+            fs::write(&user, options).unwrap();
+            fs::write(fixture.root.join("home/.zshenv"), options).unwrap();
+            let state = "printf '%s[%s]' \"$PATH\" \"$IFS\"; set -o";
+            let mut command = fixture.child(&[shell, "-e", "-c", state], &path);
+            let found = printed(command.env("MULTIVERSE_LANE_BASH_ENV", &user));
+            assert!(
+                found.starts_with(&format!("{expected}[/:x]")),
+                "{shell}: {found}"
+            );
+            for option in ["errexit", "noglob"] {
+                assert!(
+                    found.lines().any(|line| {
+                        line.split_whitespace().collect::<Vec<_>>() == [option, "on"]
+                    }),
+                    "{shell} {option}: {found}"
+                );
+            }
+            fs::remove_file(fixture.root.join("home/.zshenv")).unwrap();
+        }
+        for option in [
+            "ksh_arrays",
+            "sh_word_split",
+            "glob_subst",
+            "warn_create_global",
+        ] {
+            for zsh in shells(&["/bin/zsh"]) {
+                let args = [zsh, "-o", option, "-c", "printf %s \"$PATH\""];
+                assert_eq!(fixture.prints(&args, &path), expected, "{option}");
+            }
+        }
+    }
+
+    /// Fails if a hook replaces a test's fake Herdr, or leaves a lane with
+    /// none, or with the real one that a user's startup file exported,
+    /// directly or through a link.
+    #[test]
+    fn lane_guard_hooks_replace_only_an_empty_or_the_real_herdr_path() {
+        let fixture = HookFixture::new();
+        let proxy = format!("{}/{LANE_HERDR_FILE}", fixture.guard);
+        let link = fixture.root.join("herdr-link");
+        std::os::unix::fs::symlink(format!("{}/herdr", fixture.real), &link).unwrap();
+        let link = link.to_str().unwrap();
+        let real = format!("{}/herdr", fixture.real);
+        let fake = format!("{}/herdr", fixture.fake);
+        for shell in shells(&["/bin/bash", "/bin/zsh"]) {
+            for (value, expected) in [
+                (None, &proxy),
+                (Some(""), &proxy),
+                (Some(proxy.as_str()), &proxy),
+                (Some(real.as_str()), &proxy),
+                (Some(link), &proxy),
+                (Some(fake.as_str()), &fake),
+            ] {
+                // The grandchild shows that the value is exported.
+                let line = format!("{shell} -c 'printf %s \"$HERDR_BIN_PATH\"; :'");
+                let mut command = fixture.child(&[shell, "-u", "-c", &line], SYSTEM_DIRS);
+                if let Some(value) = value {
+                    command.env("HERDR_BIN_PATH", value);
+                }
+                assert_eq!(&printed(&mut command), expected, "{shell} {value:?}");
+            }
+        }
+    }
+
+    /// Fails if a child reads another startup file than it would outside a
+    /// lane when a test sets its own `BASH_ENV`, `ZDOTDIR` or `HOME`, if the
+    /// user's own files are lost, or if a second `lane-env.sh` changes
+    /// anything. `HOME` counts because zsh reads it without a `ZDOTDIR`.
+    #[test]
+    fn lane_guard_hooks_read_the_startup_files_a_test_chose() {
+        let fixture = HookFixture::new();
+        let root = &fixture.root;
+        for (dir, mark) in [("home", "user"), ("test home", "test"), ("zsh's", "zdot")] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+            fs::write(root.join(dir).join(".zshenv"), format!("MARK={mark}\n")).unwrap();
+        }
+        fs::write(root.join("bash's"), "MARK=bash\n").unwrap();
+        fs::write(root.join("mark"), "printf %s \"$MARK\"\n").unwrap();
+        fs::write(root.join("nested"), "HOME=$TEST_HOME zsh ./mark\n").unwrap();
+        for shell in shells(&["/bin/sh", "/bin/bash", "/bin/zsh", "/bin/dash"]) {
+            let path = printed(&mut fixture.launched(shell, "printf %s \"$PATH\""));
+            assert_eq!(
+                path,
+                format!("{}:{}:{SYSTEM_DIRS}", fixture.guard, fixture.fake),
+                "{shell}"
+            );
+            let run = |command: &str, vars: &[(&str, &str)]| {
+                let mut launched = fixture.launched(shell, command);
+                launched.env("TEST_HOME", root.join("test home"));
+                for (name, file) in vars {
+                    launched.env(name, root.join(file));
+                }
+                printed(&mut launched)
+            };
+            for bash in shells(&["/bin/bash"]) {
+                let own = format!("BASH_ENV=\"$HOME/../bash's\" {bash} ./mark");
+                assert_eq!(run(&own, &[]), "bash", "{shell}");
+                let chained = run(&format!("{bash} ./mark"), &[("BASH_ENV", "bash's")]);
+                assert_eq!(chained, "bash", "{shell}");
+            }
+            if shells(&["/bin/zsh"]).is_empty() {
+                continue;
+            }
+            assert_eq!(run("zsh ./mark", &[]), "user", "{shell}");
+            assert_eq!(run("HOME=$TEST_HOME zsh ./mark", &[]), "test", "{shell}");
+            assert_eq!(run("zsh ./nested", &[]), "test", "{shell}");
+            let zdotdir = [("ZDOTDIR", "zsh's")];
+            assert_eq!(run("zsh ./mark", &zdotdir), "zdot", "{shell}");
+            assert_eq!(run("zsh ./nested", &zdotdir), "zdot", "{shell}");
+            assert_eq!(
+                run("ZDOTDIR=$TEST_HOME zsh ./mark", &zdotdir),
+                "test",
+                "{shell}"
+            );
+        }
+    }
+
+    /// Fails if the list misses a folder of dispatch's own `PATH` that holds
+    /// a wrapped name, takes a relative entry, a guard or a file that cannot
+    /// run, or if a bare Herdr name is not also known by its file.
+    #[test]
+    fn lane_guard_hooks_list_the_folders_that_hold_wrapped_programs() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path().canonicalize().unwrap();
+        let own = root.join("own").join(LANE_GUARD_DIR);
+        let other = root.join("lane-guard/x").join(LANE_GUARD_DIR);
+        let [bin, plain, dead] = ["bin", "plain", "dead"].map(|name| root.join(name));
+        for (dir, name, mode) in [
+            (&own, "ssh", 0o755),
+            (&other, "ssh", 0o755),
+            (&plain, "make", 0o755),
+            (&dead, "ssh", 0o644),
+            (&bin, "sftp", 0o755),
+            (&bin, "herdr", 0o755),
+        ] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join(name), "#!/bin/sh\n").unwrap();
+            fs::set_permissions(dir.join(name), fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let path = std::env::join_paths(
+            [
+                &PathBuf::from("relative"),
+                &own,
+                &other,
+                &plain,
+                &dead,
+                &bin,
+            ]
+            .map(PathBuf::as_path),
+        )
+        .unwrap();
+        let hooks = LaneGuardHooks::resolve(&own, PathBuf::from("herdr"), Some(&path));
+        let system = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"].map(PathBuf::from);
+        assert_eq!(hooks.program_dirs[..4], system);
+        assert_eq!(hooks.program_dirs[4..], *std::slice::from_ref(&bin));
+        assert_eq!(hooks.herdr, [PathBuf::from("herdr"), bin.join("herdr")]);
+    }
+
     /// The host search never picks a lane guard's own wrapper or a
     /// relative `PATH` entry.
     #[test]
@@ -12642,8 +13359,9 @@ mod tests {
     /// The fake real `ssh`: answers `-G` from a small table without any SSH
     /// configuration, and otherwise logs its arguments, copies stdin to
     /// stdout and exits 23. `build-alias` and `second-alias` are
-    /// 192.0.2.7:2222. For `git.example` it runs the requested
-    /// `git-upload-pack`, and for `term.example` it dies of SIGTERM.
+    /// 192.0.2.7:2222, `db-prod` and `db-alias` are 192.0.2.5. For
+    /// `git.example` it runs the requested `git-upload-pack`, and for
+    /// `term.example` it dies of SIGTERM. An rsync server ends at once.
     const FAKE_SSH: &str = r#"#!/bin/sh
 here=${0%/*}
 if [ "$1" = -G ]; then
@@ -12675,6 +13393,7 @@ if [ "$1" = -G ]; then
   case $host in *@*) user=${host%@*} host=${host##*@} ;; esac
   case $host in
     build-alias | second-alias) : "${name:=192.0.2.7}" "${port:=2222}" ;;
+    db-prod | db-alias) : "${name:=192.0.2.5}" ;;
     broken) exit 255 ;;
   esac
   printf 'user %s\nhostname %s\nport %s\n' "$user" "${name:-$host}" "${port:-22}"
@@ -12683,6 +13402,8 @@ if [ "$1" = -G ]; then
 fi
 for a in "$@"; do printf '[%s]' "$a" >> "$here/ssh.log"; done
 printf '\n' >> "$here/ssh.log"
+# Linux's rsync takes its own words back as an answer and then waits forever.
+case " $* " in *" rsync --server "*) exit 23 ;; esac
 for a in "$@"; do
   case $a in
     "git-upload-pack "*) eval "$a"; exit ;;
@@ -12699,11 +13420,17 @@ exit 23
         _sandbox: tempfile::TempDir,
         root: PathBuf,
         dir: PathBuf,
-        guard: BuildHostGuard,
+        guard: SshGuard,
     }
 
     impl BuildHostFixture {
         fn new(policy: LaneRemote) -> Self {
+            Self::with(Some(policy), &[])
+        }
+
+        /// The wrappers for a build host with `policy`, if any, and for
+        /// `production` hosts given by name and resolved host name.
+        fn with(policy: Option<LaneRemote>, production: &[(&str, &str)]) -> Self {
             let sandbox = mv_core::test_support::private_tempdir();
             let root = sandbox.path().canonicalize().unwrap();
             let bin = root.join("real 'bin'");
@@ -12720,20 +13447,29 @@ exit 23
                 );
             }
             let dir = root.join(LANE_GUARD_DIR);
-            let guard = BuildHostGuard {
-                rule: BuildHostRule {
-                    alias: "build-alias".into(),
-                    policy,
-                },
-                resolved: ResolvedBuildHost {
-                    hostname: "192.0.2.7".into(),
-                    port: 2222,
-                },
+            let guard = SshGuard {
+                build_host: policy.map(|policy| BuildHostGuard {
+                    rule: BuildHostRule {
+                        alias: "build-alias".into(),
+                        policy,
+                    },
+                    resolved: ResolvedBuildHost {
+                        hostname: "192.0.2.7".into(),
+                        port: 2222,
+                    },
+                }),
+                production: production
+                    .iter()
+                    .map(|(name, hostname)| ProductionHost {
+                        name: (*name).into(),
+                        hostname: Some((*hostname).into()),
+                    })
+                    .collect(),
                 ssh: bin.join("ssh"),
                 scp: bin.join("scp"),
                 sftp: bin.join("sftp"),
             };
-            write_build_host_guard(&dir, &guard).unwrap();
+            write_ssh_guard(&dir, &guard).unwrap();
             let fixture = Self {
                 _sandbox: sandbox,
                 root,
@@ -12757,17 +13493,25 @@ exit 23
             fixture
         }
 
-        /// The wrapper `name`, or `git`, with a `PATH` that starts with the
-        /// guard and no real HOME or SSH configuration.
+        /// The wrapper `name`, `git` or `rsync`, without a real HOME or SSH
+        /// configuration. `PATH` starts with the guard and then the fakes, so
+        /// a missing wrapper cannot lead to the host's own `ssh`.
         fn command(&self, name: &str) -> Command {
             let mut command = match name {
-                "git" => Command::new("git"),
+                "git" | "/usr/bin/rsync" => Command::new(name),
                 _ => Command::new(self.dir.join(name)),
             };
             command
                 .env_clear()
                 .env("HOME", &self.root)
-                .env("PATH", format!("{}:/usr/bin:/bin", self.dir.display()))
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}:/usr/bin:/bin",
+                        self.dir.display(),
+                        self.guard.ssh.parent().unwrap().display()
+                    ),
+                )
                 .env("MULTIVERSE_TASK_ID", "20261230-builder-abcdef");
             command
         }
@@ -12990,7 +13734,7 @@ exit 23
         fixture.guard.ssh = missing.join("ssh");
         fixture.guard.scp = missing.join("scp");
         fixture.guard.sftp = missing.join("sftp");
-        write_build_host_guard(&fixture.dir, &fixture.guard).unwrap();
+        write_ssh_guard(&fixture.dir, &fixture.guard).unwrap();
         for name in ["ssh", "scp", "sftp"] {
             let output = run(&fixture, name, "other.example");
             assert_eq!(output.status.code(), Some(127), "{name}");
@@ -13013,7 +13757,7 @@ exit 23
         let own = fixture.root.join("own").join(LANE_GUARD_DIR);
         let other = fixture.root.join("lane-guard/x").join(LANE_GUARD_DIR);
         for dir in [&own, &other] {
-            write_build_host_guard(dir, &fixture.guard).unwrap();
+            write_ssh_guard(dir, &fixture.guard).unwrap();
         }
         let path = std::env::join_paths([
             own.as_path(),
@@ -13025,14 +13769,266 @@ exit 23
             alias: alias.into(),
             policy: LaneRemote::Refuse,
         };
-        let (found, warning) = BuildHostGuard::resolve(&own, rule("build-alias"), Some(&path));
+        let none = ProductionHostRule::default();
+        let resolve = |rule| SshGuard::resolve(&own, Some(rule), &none, Some(&path));
+        let (found, warnings) = resolve(rule("build-alias"));
         assert_eq!(found, fixture.guard);
-        assert_eq!(warning, None);
+        assert!(warnings.is_empty(), "{warnings:?}");
 
-        let (found, warning) = BuildHostGuard::resolve(&own, rule("broken"), Some(&path));
-        assert_eq!(found.resolved.hostname, "broken");
-        assert_eq!(found.resolved.port, 22);
-        assert!(warning.unwrap().contains("could not resolve"));
+        let (found, warnings) = resolve(rule("broken"));
+        let resolved = found.build_host.unwrap().resolved;
+        assert_eq!(resolved.hostname, "broken");
+        assert_eq!(resolved.port, 22);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("could not resolve [heavy] build_host"));
+    }
+
+    const PRODUCTION: &[(&str, &str)] = &[
+        ("web-prod.example.invalid", "web-prod.example.invalid"),
+        ("db-prod", "192.0.2.5"),
+        ("2001:db8::5", "2001:db8::5"),
+    ];
+
+    fn assert_production_refusal(output: &std::process::Output, name: &str, case: &str) {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        for part in [
+            "20261230-builder-abcdef",
+            "production_hosts",
+            format!("\"{name}\"").as_str(),
+            format!("--allow-production-host {name} ").as_str(),
+            "nothing was sent",
+        ] {
+            assert!(stderr.contains(part), "{case}: {part}: {stderr}");
+        }
+        assert_eq!(output.stdout, b"", "{case}");
+    }
+
+    /// Fails if a spelling of a production host is missed, by name, by what
+    /// it resolves to, on another port or through a jump; if the build host's
+    /// `allow` or a `heavy run` lifts the rule; or if the real `ssh` runs.
+    #[test]
+    fn production_hosts_are_refused_in_every_spelling_whatever_lane_remote_says() {
+        let cases: &[(&str, &[&str])] = &[
+            ("db-prod", &["db-prod"]),
+            ("db-prod", &["DB-Prod", "ls"]),
+            ("db-prod", &["db-alias", "ls", "-G"]),
+            ("db-prod", &["-l", "root", "-p", "2222", "192.0.2.5"]),
+            ("db-prod", &["root@192.0.2.5", "-p", "2222", "ls"]),
+            ("db-prod", &["ssh://me@db-alias:2222"]),
+            ("db-prod", &["-o", "HostName=192.0.2.5", "other.example"]),
+            // The name counts even when it now stands for another address.
+            ("db-prod", &["-o", "HostName=192.0.2.99", "db-prod"]),
+            ("db-prod", &["-J", "db-prod", "other.example"]),
+            (
+                "db-prod",
+                &["-J", "a@b.example,ssh://me@192.0.2.5:2222", "c"],
+            ),
+            (
+                "web-prod.example.invalid",
+                &["me@Web-Prod.Example.INVALID.", "two  words", "it's", ""],
+            ),
+            ("2001:db8::5", &["2001:DB8::5"]),
+            (
+                "2001:db8::5",
+                &["-J", "me@[2001:db8::5]:2222", "other.example"],
+            ),
+        ];
+        for policy in [None, Some(LaneRemote::Allow), Some(LaneRemote::Refuse)] {
+            let fixture = BuildHostFixture::with(policy, PRODUCTION);
+            for (name, args) in cases {
+                for heavy in [None, Some("build-alias")] {
+                    let mut command = fixture.command("ssh");
+                    if let Some(host) = heavy {
+                        command.env("MULTIVERSE_HEAVY_HOST", host);
+                    }
+                    let output = command.args(*args).output().unwrap();
+                    let case = format!("{policy:?} {heavy:?} {args:?}");
+                    assert_eq!(
+                        output.status.code(),
+                        Some(BUILD_HOST_REFUSED_EXIT),
+                        "{case}"
+                    );
+                    assert_production_refusal(&output, name, &case);
+                    assert_eq!(fixture.calls(), "", "{case}");
+                }
+            }
+        }
+    }
+
+    /// Fails if the rule touches another host, a call that only prints, or
+    /// what `lane_remote` decides about the build host.
+    #[test]
+    fn production_hosts_leave_every_other_call_alone() {
+        let passes: &[&[&str]] = &[
+            &["other.example", "two  words", "it's", "", "$(false); *"],
+            &["other.example", "ssh", "db-prod"],
+            &["my-db-prod"],
+            &["db-prod.example"],
+            &["192.0.2.55"],
+            &["-J", "jump.example", "other.example"],
+            &["-V", "db-prod"],
+            &["-vG", "db-prod"],
+            &["db-prod", "-v", "-G"],
+            &["broken"],
+            &[],
+        ];
+        for policy in [None, Some(LaneRemote::Allow), Some(LaneRemote::Refuse)] {
+            let fixture = BuildHostFixture::with(policy, PRODUCTION);
+            for args in passes {
+                let output = fixture.run("ssh", args);
+                assert_eq!(output.stderr, b"", "{policy:?} {args:?}");
+                assert_eq!(output.status.code(), Some(23), "{policy:?} {args:?}");
+                assert_eq!(output.stdout, b"input\n", "{args:?}");
+                assert_eq!(fixture.calls(), bracketed(args));
+            }
+            let printed = fixture.run("ssh", &["-G", "db-prod"]);
+            assert!(printed.status.success());
+            assert_eq!(
+                String::from_utf8_lossy(&printed.stdout),
+                "user me\nhostname 192.0.2.5\nport 22\n"
+            );
+            let output = fixture.run("ssh", &["build-alias"]);
+            let (code, text) = match policy {
+                None => (23, ""),
+                Some(LaneRemote::Allow) => (23, "lane_remote = \"allow\""),
+                Some(LaneRemote::Refuse) => (2, "lane_remote = \"refuse\""),
+            };
+            assert_eq!(output.status.code(), Some(code), "{policy:?}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains(text), "{policy:?}: {stderr}");
+            assert_eq!(stderr.is_empty(), policy.is_none(), "{stderr}");
+        }
+    }
+
+    /// Fails if a program that starts `ssh` itself gets past the wrapper:
+    /// `scp` and `sftp` have a path built in, `git` and `rsync` look it up.
+    #[test]
+    fn production_hosts_are_refused_to_scp_sftp_git_and_rsync() {
+        let fixture = BuildHostFixture::with(None, PRODUCTION);
+        for name in ["scp", "sftp"] {
+            let output = fixture.run(name, &["db-alias", "it's"]);
+            assert_production_refusal(&output, "db-prod", name);
+            assert_eq!(fixture.calls(), "", "{name}");
+            let output = fixture.run(name, &["other.example", "it's"]);
+            assert_eq!(output.stderr, b"", "{name}");
+            assert_eq!(fixture.calls(), "[-x][--][other.example][it's]\n");
+        }
+        for (program, args) in [
+            ("git", ["ls-remote", "ssh://git@db-prod/none"]),
+            ("/usr/bin/rsync", ["root@192.0.2.5:/none", "copy"]),
+        ] {
+            if program.starts_with('/') && !Path::new(program).exists() {
+                eprintln!("skipping unavailable {program}");
+                continue;
+            }
+            for (host, refused) in [("", true), ("other.example", false)] {
+                let args = args.map(|arg| match host {
+                    "" => arg.to_owned(),
+                    host => arg.replace("db-prod", host).replace("192.0.2.5", host),
+                });
+                let output = fixture
+                    .command(program)
+                    .args(&args)
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .current_dir(&fixture.root)
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .unwrap();
+                assert!(!output.status.success(), "{program} {args:?}");
+                if refused {
+                    assert_production_refusal(&output, "db-prod", program);
+                    assert_eq!(fixture.calls(), "", "{program}");
+                } else {
+                    let calls = fixture.calls();
+                    assert!(calls.contains("other.example"), "{program}: {output:?}");
+                }
+            }
+        }
+    }
+
+    /// Fails if a name that cannot be resolved is dropped or goes unreported,
+    /// if an allowed host stays refused, or if allowing one opens another:
+    /// `db-alias` is a second listed name for `db-prod`'s address.
+    #[test]
+    fn production_hosts_resolve_at_dispatch_and_only_the_named_one_is_allowed() {
+        let fixture = BuildHostFixture::new(LaneRemote::Refuse);
+        let path = fixture.guard.ssh.parent().unwrap().as_os_str().to_owned();
+        let own = fixture.root.join("own").join(LANE_GUARD_DIR);
+        let hosts = ["db-prod", "db-alias", "192.0.2.5", "broken", "Web.invalid"];
+        let resolve = |allowed: &[&str]| {
+            let rule = ProductionHostRule {
+                hosts: hosts.map(String::from).to_vec(),
+                allowed: allowed.iter().map(|name| name.to_string()).collect(),
+            };
+            let (guard, warnings) = SshGuard::resolve(&own, None, &rule, Some(&path));
+            assert_eq!(guard.build_host, None);
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(warnings[0].contains("could not resolve production host \"broken\""));
+            guard
+        };
+        let host = |name: &str, hostname: Option<&str>| ProductionHost {
+            name: name.into(),
+            hostname: hostname.map(String::from),
+        };
+        let others = [
+            host("broken", Some("broken")),
+            host("Web.invalid", Some("Web.invalid")),
+        ];
+        let guard = resolve(&[]);
+        assert_eq!(guard.ssh, fixture.guard.ssh);
+        assert_eq!(
+            guard.production[..3],
+            ["db-prod", "db-alias", "192.0.2.5"].map(|name| host(name, Some("192.0.2.5")))
+        );
+        assert_eq!(guard.production[3..], others);
+
+        let guard = resolve(&["db-prod"]);
+        assert_eq!(guard.production[0], host("db-alias", None));
+        assert_eq!(guard.production[1..], others);
+        write_ssh_guard(&fixture.dir, &guard).unwrap();
+        for args in [["db-prod", "ls"], ["192.0.2.5", "ls"]] {
+            assert_eq!(fixture.run("ssh", &args).status.code(), Some(23));
+            assert_eq!(fixture.calls(), bracketed(&args));
+        }
+        for (args, name) in [
+            (["db-alias", "ls"], "db-alias"),
+            (["web.invalid", "ls"], "Web.invalid"),
+        ] {
+            assert_production_refusal(&fixture.run("ssh", &args), name, name);
+            assert_eq!(fixture.calls(), "", "{name}");
+        }
+    }
+
+    /// Fails if a lane starts although its wrappers could not be written: a
+    /// folder stands where `ssh` belongs.
+    #[test]
+    fn dispatch_starts_no_agent_when_the_ssh_wrappers_cannot_be_written() {
+        for command_route in [false, true] {
+            let (_sandbox, mut store, mut fake) = fixture();
+            let production = BuildHostFixture::with(None, PRODUCTION);
+            store.ssh_guard = Some(production.guard.clone());
+            if command_route {
+                store.launch.kind = "claude".into();
+                store.launch.command = Some("wrapper".into());
+                fake.command_route = true;
+            }
+            let guard = lane_guard_dir(&store.launch).unwrap();
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(guard.join("ssh/in-the-way"))
+                .unwrap();
+            let error = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("cannot write the lane's ssh wrappers"),
+                "{error}"
+            );
+            assert!(fake.called("agent", "start").is_empty());
+            assert!(fake.called("pane", "run").is_empty());
+        }
     }
 
     /// Both launch routes write the wrappers beside the service-manager ones,
@@ -13044,7 +14040,7 @@ exit 23
             for configured in [false, true] {
                 let (_sandbox, mut store, mut fake) = fixture();
                 let host = BuildHostFixture::new(LaneRemote::Allow);
-                store.build_host = configured.then(|| host.guard.clone());
+                store.ssh_guard = configured.then(|| host.guard.clone());
                 if command_route {
                     store.launch.kind = "claude".into();
                     store.launch.command = Some("wrapper".into());
@@ -13053,7 +14049,7 @@ exit 23
                 let task = dispatch(&mut store, &mut fake, "w52:p1", &timing()).unwrap();
                 let guard = lane_guard_dir(&task.launch).unwrap();
                 assert!(guard.join("launchctl").exists());
-                for (name, script) in build_host_guard_scripts(&guard, &host.guard) {
+                for (name, script) in ssh_guard_scripts(&guard, &host.guard) {
                     let path = guard.join(name);
                     assert_eq!(path.exists(), configured, "{name}");
                     if configured {
@@ -13231,7 +14227,8 @@ exit 23
                 .unwrap();
             assert!(output.status.success(), "{output:?}");
             assert_eq!(output.stdout, wrapper.to_string_lossy().as_bytes());
-            for (name, script, _) in lane_guard_startup_scripts(&guard) {
+            let hooks = LaneGuardHooks::resolve(&guard, binary.clone(), None);
+            for (name, script, _) in lane_guard_startup_scripts(&guard, &hooks) {
                 assert!(
                     script.contains(&format!(
                         "HERDR_BIN_PATH={}\n",
@@ -13239,7 +14236,13 @@ exit 23
                     )),
                     "{name}"
                 );
-                assert!(!script.contains(binary.to_str().unwrap()), "{name}");
+                // The hooks name the original only to recognise it.
+                let quoted = quote(&binary.to_string_lossy());
+                assert_eq!(script.contains(&quoted), name != "lane-env.sh", "{name}");
+                assert!(
+                    !script.contains(&format!("HERDR_BIN_PATH={quoted}")),
+                    "{name}"
+                );
             }
             // Reinstalling startup guards on a retry leaves the proxy's
             // read-only mode and original target intact. Prune removes it.

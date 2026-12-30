@@ -640,7 +640,10 @@ values refuse launch. The Codex lane can read and execute the wrappers but
 cannot write this subtree through its fleet permission profile.
 Creation and replacement use no-follow directory descriptors and validate each
 directory's inode before and after publication, refusing symlinks or changed
-components. Both launch routes put the guard first on the pane's `PATH`.
+components. Both launch routes put the guard first on the pane's `PATH`. The
+shell startup hooks put it back directly in front of the first entry that holds
+real programs, never ahead of what a caller put before that, such as a test's
+fake `ssh`.
 Calls reaching a wrapper pass its read-only allow list to the real binary;
 other calls reaching it exit 126. Claude deny rules cover exact and
 argument-taking state-changing pairs and deny the covered absolute binaries
@@ -659,16 +662,23 @@ and prune reports a warning without failing. See
 [configuration](configuration.md#lane-service-manager-guard) for allow lists
 and limits.
 
-When `[heavy] build_host` is set, `write_build_host_guard` adds `ssh`, `scp`
-and `sftp` wrappers to the same directory. They apply the project's
-`lane_remote` setting to connections to that host, and
-`commands::heavy::lane_remote_for` is the one lookup for them, for the deny
-rules and for `heavy run`. `BuildHostGuard::resolve` records the real programs
-and the host's name and port when the lane starts. The `ssh` wrapper compares
-them with the real `ssh -G` for the caller's arguments, then execs the real
-`ssh`, warns first, or exits 2. It does not connect to decide. With `refuse`,
-`trust::direct_ssh_deny_args` also denies the absolute `/usr/bin` paths to
-Claude and Grok lanes.
+When `[heavy] build_host` is set, or any project lists `production_hosts`,
+`write_ssh_guard` adds `ssh`, `scp` and `sftp` wrappers to the same directory.
+They apply the project's `lane_remote` setting to connections to the build
+host, and `commands::heavy::lane_remote_for` is the one lookup for them, for
+the deny rules and for `heavy run`. `SshGuard::resolve` records the real
+programs and the hosts' names and the build host's port when the lane starts.
+The `ssh` wrapper compares them with the real `ssh -G` for the caller's
+arguments, then execs the real `ssh`, warns first, or exits 2. It does not
+connect to decide. With `refuse`, `trust::direct_ssh_deny_args` also denies the
+absolute `/usr/bin` paths to Claude and Grok lanes.
+
+The production hosts of every project come first, on every port, and neither
+`lane_remote` nor `MULTIVERSE_HEAVY_HOST` lifts their refusal. Only
+`dispatch --allow-production-host` leaves a host out of one lane's wrapper; the
+brief, the preview and `routing.log` name it. If the wrappers cannot be
+written, the lane does not start. See
+[Lane production host guard](configuration.md#lane-production-host-guard).
 
 This too stops accidents and is not a security boundary. Absolute paths where
 no deny rule applies, a lost `PATH` prefix, `rsync -e` or `GIT_SSH` naming

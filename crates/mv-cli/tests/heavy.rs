@@ -7,7 +7,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use mv_config::load::LaneRemote;
-use mv_engine::runner::{write_build_host_guard, BuildHostGuard, BuildHostRule};
+use mv_engine::runner::{write_ssh_guard, BuildHostGuard, BuildHostRule, SshGuard};
 use mv_state::heavy_store::ResolvedBuildHost;
 use serde_json::Value;
 use tempfile::TempDir;
@@ -727,20 +727,23 @@ fn lane_ssh_guard(sandbox: &Sandbox, policy: LaneRemote) -> PathBuf {
         .canonicalize()
         .unwrap()
         .join("lane-guard/guard-bin");
-    let build_host = BuildHostGuard {
-        rule: BuildHostRule {
-            alias: "fixture-host".into(),
-            policy,
-        },
-        resolved: ResolvedBuildHost {
-            hostname: "192.0.2.7".into(),
-            port: 22,
-        },
+    let ssh_guard = SshGuard {
+        build_host: Some(BuildHostGuard {
+            rule: BuildHostRule {
+                alias: "fixture-host".into(),
+                policy,
+            },
+            resolved: ResolvedBuildHost {
+                hostname: "192.0.2.7".into(),
+                port: 22,
+            },
+        }),
+        production: Vec::new(),
         ssh,
         scp: real_bin.join("scp"),
         sftp: real_bin.join("sftp"),
     };
-    write_build_host_guard(&guard, &build_host).unwrap();
+    write_ssh_guard(&guard, &ssh_guard).unwrap();
     guard
 }
 

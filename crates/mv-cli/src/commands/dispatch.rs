@@ -180,7 +180,7 @@ pub struct Queued {
 /// `--role`, `--into`, `--from-revise`, `--input`, `--scope`, `--exclude-vendor`, `--force`,
 /// `--title`, `--reviewing`, `--full`, `--column`, `--timeout`,
 /// `--wait-for-seat`, `--wait-for-seat-seconds`, `--dry-run`, `--commits`,
-/// `--no-queue`, `--covers-card`.
+/// `--no-queue`, `--covers-card`, `--allow-production-host`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Request {
     pub project_path: String,
@@ -229,6 +229,9 @@ pub struct Request {
     /// counts. Without it, a merge annotates each linked card and leaves
     /// it open.
     pub covers_card: bool,
+    /// Repeatable `--allow-production-host NAME`: hosts of the project's own
+    /// `production_hosts` that this lane may reach.
+    pub allow_production_host: Vec<String>,
 }
 
 /// A planned dispatch, rendered by `--dry-run` and, once started, returned
@@ -1259,6 +1262,23 @@ fn request_from(args: &ArgMatches) -> Request {
         config_override: one(args, "config"),
         no_queue: args.get_flag("no-queue"),
         covers_card: args.get_flag("covers-card"),
+        allow_production_host: many(args, "allow-production-host"),
+    }
+}
+
+/// `--allow-production-host` opens only what the lane's own project lists.
+fn refuse_unlisted_production_hosts(
+    config: &Config,
+    project: &str,
+    allowed: &[String],
+) -> Result<(), EngineError> {
+    let listed = &config.projects[project].production_hosts;
+    match allowed.iter().find(|name| !listed.contains(name)) {
+        None => Ok(()),
+        Some(name) => Err(EngineError::Refused(format!(
+            "--allow-production-host {name:?}: not in projects.{project}.production_hosts; \
+             nothing was dispatched"
+        ))),
     }
 }
 
@@ -3909,6 +3929,11 @@ fn render_card(
             "  review      single_vendor_review (Critic on the pinned seat's own vendor)\n",
         );
     }
+    for name in &store.allow_production_host {
+        out.push_str(&format!(
+            "  production  this lane may connect to {name} (--allow-production-host)\n"
+        ));
+    }
     for note in &resolved.exclusion_notes {
         out.push_str(&format!("  excluded    {note}\n"));
     }
@@ -3959,6 +3984,7 @@ fn render_card(
     if resolved.borrowed_critic {
         out.push_str("\tborrowed_critic=true");
     }
+    out.push_str(&store.production_exception_field());
     out.push('\n');
     section(&mut out, "PROMPT  (what the agent would receive)");
     out.push_str(&wrap_prompt(&prompt));
@@ -4504,6 +4530,8 @@ impl RealEngine {
         if let Some(refusal) = config.blocked_project_refusal(&project_name) {
             return Err(EngineError::ProjectResolution(refusal));
         }
+
+        refuse_unlisted_production_hosts(&config, &project_name, &request.allow_production_host)?;
 
         let from_revise = match &request.from_revise {
             Some(source_task_id) => Some(
@@ -6048,6 +6076,7 @@ impl Engine for RealEngine {
             wait: request.wait,
             no_reconcile: request.no_reconcile,
             covers_card: request.covers_card,
+            allow_production_host: request.allow_production_host.clone(),
         };
         let enqueued = mv_engine::queue::enqueue(&queue, &ticket, &brief, &frozen)
             .map_err(|e| EngineError::Refused(format!("dispatch queue: {e}")))?;
@@ -6375,6 +6404,7 @@ fn drain_request(frozen: &mv_engine::queue::FrozenRequest, config_path: &Path) -
         config_override: Some(config_path.display().to_string()),
         no_queue: true,
         covers_card: frozen.covers_card,
+        allow_production_host: frozen.allow_production_host.clone(),
     }
 }
 
@@ -7593,6 +7623,8 @@ pub(super) struct RealDispatchStore {
     title: Option<String>,
     /// `--covers-card`: a merge closes linked backlog cards.
     covers_card: bool,
+    /// `--allow-production-host`, each name once.
+    allow_production_host: Vec<String>,
     /// `--into <TASK_ID>`: adopt that lane's already-existing worktree
     /// instead of carving a fresh one from HEAD (critic finding 1, card
     /// `20261102-b-0a4062`). Refused at [`RealEngine::dispatch`] before
@@ -7791,6 +7823,11 @@ impl RealDispatchStore {
             reason,
             title,
             covers_card: request.covers_card,
+            allow_production_host: {
+                let mut seen = HashSet::new();
+                let names = request.allow_production_host.iter();
+                names.filter(|name| seen.insert(*name)).cloned().collect()
+            },
             into: resolved.into,
             isolated: false,
             branch: String::new(),
@@ -7942,6 +7979,7 @@ impl RealDispatchStore {
             reason,
             title: None,
             covers_card: false,
+            allow_production_host: Vec::new(),
             into: None,
             isolated: false,
             branch: String::new(),
@@ -8210,10 +8248,23 @@ impl RealDispatchStore {
                     .to_string(),
             );
         }
-        constraints.push(
+        let mut hosts =
             "Do not connect to the shared build host unless this brief names the exact command to run there. Beyond what that exact command does itself, never delete or overwrite anything there, including your own leftovers. List leftover paths in result.md; the Nexus removes them."
-                .to_string(),
-        );
+                .to_string();
+        if !self.production_hosts().is_empty() {
+            hosts.push_str(" Never connect to a production host.");
+        }
+        constraints.push(hosts);
+        if !self.allow_production_host.is_empty() {
+            constraints.push(format!(
+                "Exception for this task only, from `--allow-production-host`: you may connect to {}.",
+                self.allow_production_host
+                    .iter()
+                    .map(|name| format!("`{name}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
         constraints.push("Do not refactor beyond the stated scope.".to_string());
         constraints.push(
             "Reference paths and line numbers; do not paste file contents into the result."
@@ -9957,6 +10008,44 @@ impl RealDispatchStore {
         })
     }
 
+    /// The routing log's field for `--allow-production-host`, so that the
+    /// exception stays with the task's record; empty without one.
+    fn production_exception_field(&self) -> String {
+        match self.allow_production_host.as_slice() {
+            [] => String::new(),
+            names => format!("\tallow_production_host={}", names.join(",")),
+        }
+    }
+
+    /// [`DispatchStore::ssh_guard`] with the real `ssh` looked up in `path`.
+    /// `None` without a build host and without any production host.
+    fn ssh_guard_from(
+        &mut self,
+        dir: &Path,
+        path: Option<&std::ffi::OsStr>,
+    ) -> Option<runner::SshGuard> {
+        let build_host = self.build_host_rule();
+        let production = runner::ProductionHostRule {
+            hosts: self.production_hosts(),
+            allowed: self.allow_production_host.clone(),
+        };
+        if build_host.is_none() && production.hosts.is_empty() {
+            return None;
+        }
+        let (guard, warnings) = runner::SshGuard::resolve(dir, build_host, &production, path);
+        for warning in warnings {
+            self.warn(&warning);
+        }
+        Some(guard)
+    }
+
+    /// The `production_hosts` of every configured project, each once.
+    fn production_hosts(&self) -> Vec<String> {
+        let projects = self.config.projects.values();
+        let hosts: BTreeSet<&String> = projects.flat_map(|p| &p.production_hosts).collect();
+        hosts.into_iter().cloned().collect()
+    }
+
     /// What must hold for this dispatch's own task before any fleet count:
     /// readable history, no project halt, a valid `lane_env_file`, a free
     /// task id, and an adoptable `--into` lane. The caller holds the fleet
@@ -10461,14 +10550,8 @@ impl DispatchStore for RealDispatchStore {
             .then_some(Path::new(runner::SANDBOX_EXEC_PATH))
     }
 
-    fn build_host_guard(&mut self, dir: &Path) -> Option<runner::BuildHostGuard> {
-        let rule = self.build_host_rule()?;
-        let path = std::env::var_os("PATH");
-        let (guard, warning) = runner::BuildHostGuard::resolve(dir, rule, path.as_deref());
-        if let Some(warning) = warning {
-            self.warn(&warning);
-        }
-        Some(guard)
+    fn ssh_guard(&mut self, dir: &Path) -> Option<runner::SshGuard> {
+        self.ssh_guard_from(dir, std::env::var_os("PATH").as_deref())
     }
 
     fn release_lane_env(&mut self) {
@@ -10889,6 +10972,7 @@ impl DispatchStore for RealDispatchStore {
         if self.borrowed_critic {
             line.push_str("\tborrowed_critic=true");
         }
+        line.push_str(&self.production_exception_field());
         if let Some(id) = &launch_id {
             line.push_str(&format!("\tlaunch_id={id}"));
         }
@@ -11848,10 +11932,18 @@ mod tests {
             "--wait-for-seat-seconds",
             "12.5",
             "--wait",
+            "--allow-production-host",
+            "db.invalid",
+            "--allow-production-host",
+            "192.0.2.5",
         ]);
         let request = request_from(&args);
         assert_eq!(request.project_path, "proj");
         assert_eq!(request.task, "task text");
+        assert_eq!(
+            request.allow_production_host,
+            vec!["db.invalid", "192.0.2.5"]
+        );
         assert_eq!(request.role.as_deref(), Some("builder"));
         assert_eq!(request.into.as_deref(), Some("lane-a"));
         assert_eq!(request.inputs, vec!["a.md", "b.md"]);
@@ -12054,6 +12146,7 @@ mod tests {
             config_override: None,
             no_queue: false,
             covers_card: false,
+            allow_production_host: Vec::new(),
         };
         for role in ["Scout", "Seer", "Archivist", "Critic"] {
             assert_eq!(check_read_only_flags(&request, role, "none").unwrap(), None);
@@ -13620,6 +13713,166 @@ review_scope = "repo"
         }
     }
 
+    /// Revert: drop the check in `resolve_planned`, or accept a name that
+    /// only another project lists. Without the flag nothing may mention it.
+    #[test]
+    fn allow_production_host_takes_only_what_the_lanes_own_project_lists() {
+        let _state_dir = StateDirEnvGuard::new();
+        let (dir, mut request) = parity_fixture("scout");
+        let other = dir.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let config_path = Path::new(request.config_override.as_deref().unwrap());
+        let toml = std::fs::read_to_string(config_path).unwrap().replace(
+            "short = \"sb\"\n",
+            "short = \"sb\"\nproduction_hosts = [\"db.invalid\"]\n",
+        );
+        let toml = format!(
+            "{toml}\n[projects.other]\npath = {other:?}\nproduction_hosts = [\"other.invalid\"]\n"
+        );
+        std::fs::write(config_path, toml).unwrap();
+
+        let report = RealEngine.plan(&request).unwrap().dry_run_report;
+        assert!(!report.contains("allow_production_host="), "{report}");
+        assert!(!report.contains("--allow-production-host"), "{report}");
+
+        for name in ["other.invalid", "unknown.invalid"] {
+            request.allow_production_host = vec!["db.invalid".into(), name.into()];
+            match RealEngine.plan(&request) {
+                Err(EngineError::Refused(message)) => {
+                    assert!(message.contains(name), "{message}");
+                    assert!(
+                        message.contains("projects.sandbox.production_hosts"),
+                        "{message}"
+                    );
+                }
+                Err(other) => panic!("{name}: expected a refusal, got {other:?}"),
+                Ok(_) => panic!("{name}: planned"),
+            }
+        }
+
+        request.allow_production_host = vec!["db.invalid".into(), "db.invalid".into()];
+        let report = RealEngine.plan(&request).unwrap().dry_run_report;
+        let preview =
+            "  production  this lane may connect to db.invalid (--allow-production-host)\n";
+        assert_eq!(report.matches(preview).count(), 1, "{report}");
+        assert!(
+            report.contains("\tallow_production_host=db.invalid\n"),
+            "{report}"
+        );
+    }
+
+    /// Revert: say the sentence always or never, count only the lane's own
+    /// project, or leave the exception out of the brief.
+    #[test]
+    fn the_brief_speaks_of_production_hosts_only_when_some_are_configured() {
+        let _state_dir = StateDirEnvGuard::new();
+        let dir = mv_core::test_support::private_tempdir();
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let mut store = store_for(
+            &project,
+            dir.path(),
+            Role::Builder,
+            "20261230-builder-aaaaaa",
+        );
+        let constraints = |store: &RealDispatchStore| {
+            store
+                .build_brief(&project, Vec::new(), store.role.display_name())
+                .unwrap()
+                .constraints
+        };
+        let speaking = |lines: &[String]| {
+            lines
+                .iter()
+                .filter(|line| line.contains("production"))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let plain = constraints(&store);
+        assert_eq!(speaking(&plain), Vec::<String>::new());
+
+        store.config = load::load_config_str(
+            "[projects.p]\npath = '/nonexistent/p'\n\
+             [projects.q]\npath = '/nonexistent/q'\nproduction_hosts = ['db.invalid']\n",
+            &dir.path().join("config.toml"),
+        )
+        .unwrap();
+        let ruled = constraints(&store);
+        assert_eq!(ruled.len(), plain.len());
+        let lines = speaking(&ruled);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].starts_with("Do not connect to the shared build host ")
+                && lines[0].ends_with(" Never connect to a production host."),
+            "{lines:?}"
+        );
+
+        store.allow_production_host = vec!["db.invalid".into()];
+        let excepted = constraints(&store);
+        assert_eq!(excepted.len(), plain.len() + 1);
+        assert!(
+            excepted.contains(
+                &"Exception for this task only, from `--allow-production-host`: \
+                  you may connect to `db.invalid`."
+                    .to_string()
+            ),
+            "{excepted:?}"
+        );
+    }
+
+    /// Revert: read only the lane's own project, return no guard without a
+    /// build host, or drop the exception on the way to the wrappers. The
+    /// `ssh` it asks is a recorder, never the real one.
+    #[test]
+    fn the_ssh_guard_covers_the_production_hosts_of_every_project() {
+        let dir = mv_core::test_support::private_tempdir();
+        let project = dir.path().join("project");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        for name in ["ssh", "scp", "sftp"] {
+            let fake = bin.join(name);
+            std::fs::write(
+                &fake,
+                "#!/bin/sh\n[ \"$1\" = -G ] || exit 9\nprintf 'hostname %s\\nport 22\\n' \"$2\"\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let guard_dir = dir.path().join("guard");
+        let mut store = store_for(
+            &project,
+            dir.path(),
+            Role::Builder,
+            "20261230-builder-aaaaaa",
+        );
+        assert_eq!(
+            store.ssh_guard_from(&guard_dir, Some(bin.as_os_str())),
+            None
+        );
+
+        store.config = load::load_config_str(
+            "[projects.p]\npath = '/nonexistent/p'\nproduction_hosts = ['own.invalid']\n\
+             [projects.q]\npath = '/nonexistent/q'\n\
+             production_hosts = ['other.invalid', 'own.invalid']\n",
+            &dir.path().join("config.toml"),
+        )
+        .unwrap();
+        for (allowed, refused) in [
+            (vec![], vec!["other.invalid", "own.invalid"]),
+            (vec!["own.invalid".to_string()], vec!["other.invalid"]),
+        ] {
+            store.allow_production_host = allowed;
+            let guard = store
+                .ssh_guard_from(&guard_dir, Some(bin.as_os_str()))
+                .unwrap();
+            assert_eq!(guard.build_host, None);
+            assert_eq!(guard.ssh, bin.join("ssh"));
+            let names: Vec<&str> = guard.production.iter().map(|h| h.name.as_str()).collect();
+            assert_eq!(names, refused);
+        }
+    }
+
     #[test]
     fn reviewing_reads_only_the_projects_log_and_excludes_all_author_vendors() {
         let _state_dir = StateDirEnvGuard::new();
@@ -15005,6 +15258,7 @@ review_scope = "repo"
                 config_override: None,
                 no_queue: false,
                 covers_card: false,
+                allow_production_host: Vec::new(),
             };
             let error = RealEngine.dispatch(&request, plan()).unwrap_err();
             assert!(matches!(error, EngineError::Refused(_)), "{bad:?}");
@@ -16110,6 +16364,7 @@ review_scope = "repo"
             wait: false,
             no_reconcile: true,
             covers_card: false,
+            allow_production_host: Vec::new(),
         };
         mv_engine::queue::enqueue(store, &ticket, "# brief\n", &frozen).unwrap();
     }
@@ -18405,6 +18660,7 @@ review_scope = "repo"
             config_override: Some(config_path.display().to_string()),
             no_queue: false,
             covers_card: false,
+            allow_production_host: Vec::new(),
         };
         let error = RealEngine.plan(&request).unwrap_err();
         match error {
@@ -19613,8 +19869,8 @@ review_scope = "repo"
 
     #[test]
     fn record_dispatch_logs_the_launch_id_and_claims_its_file() {
-        // Revert mutation: drop launch_id= from the dispatch line, or leave
-        // the file out of unrecorded_scaffold.
+        // Revert mutation: drop launch_id= or allow_production_host= from the
+        // dispatch line, or leave the file out of unrecorded_scaffold.
         let dir = mv_core::test_support::private_tempdir();
         let project = dir.path().join("project");
         let task = "20261102-builder-eeeeee";
@@ -19641,6 +19897,7 @@ review_scope = "repo"
         // `runner::write_brief` writes the id before this hook.
         mv_state::tasks::write_launch_id(&task_dir).unwrap();
         let id = mv_state::tasks::read_launch_id(&task_dir).unwrap();
+        store.allow_production_host = vec!["db.invalid".into(), "192.0.2.5".into()];
         let relative = Path::new(".multiverse/tasks")
             .join(task)
             .join(mv_state::tasks::LAUNCH_ID_FILE);
@@ -19650,6 +19907,13 @@ review_scope = "repo"
         let tasks = mv_state::tasks::sweep_tasks_checked(&project).unwrap();
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].launch_id.as_deref(), Some(id.as_str()));
+        let log = std::fs::read_to_string(project.join(".multiverse/routing.log")).unwrap();
+        assert!(
+            log.contains(&format!(
+                "\tallow_production_host=db.invalid,192.0.2.5\tlaunch_id={id}"
+            )),
+            "{log}"
+        );
         assert_eq!(
             store.unrecorded_scaffold.get(&relative).map(Vec::as_slice),
             Some(id.as_bytes())
@@ -20418,6 +20682,7 @@ review_scope = "repo"
             config_override: Some(config_path.display().to_string()),
             no_queue: false,
             covers_card: false,
+            allow_production_host: Vec::new(),
         };
         // A fully resolvable chain proves this is the `--into`/write-scope
         // refusal specifically, not a side effect of some other failure
@@ -20536,6 +20801,7 @@ review_scope = "repo"
             config_override: Some(config_path.display().to_string()),
             no_queue: false,
             covers_card: false,
+            allow_production_host: Vec::new(),
         };
         let error = RealEngine.plan(&request).unwrap_err();
         match &error {
@@ -22618,6 +22884,11 @@ review_scope = "repo"
             "Implement the parser helper in crates/mv-engine/src/brief.rs.",
         );
         original.write_scope = "declared".into();
+        original.constraints.push(
+            "Exception for this task only, from `--allow-production-host`: \
+             you may connect to `db.invalid`."
+                .into(),
+        );
         original.result_path = format!(".multiverse/tasks/{source_task}/result.md");
         original.status_path = format!(".multiverse/tasks/{source_task}/status");
         std::fs::write(source_dir.join("brief.md"), original.render()).unwrap();
@@ -22674,6 +22945,9 @@ review_scope = "repo"
             ),
             "{report}"
         );
+
+        // The source lane's production host exception is not inherited.
+        assert!(!report.contains("db.invalid"), "{report}");
 
         // Dry-run writes nothing: no routing.log and no second task directory.
         assert!(!project.join(".multiverse/routing.log").exists());
@@ -23432,6 +23706,7 @@ review_scope = "repo"
             config_override: Some(config_path.display().to_string()),
             no_queue: false,
             covers_card: false,
+            allow_production_host: Vec::new(),
         }
     }
 

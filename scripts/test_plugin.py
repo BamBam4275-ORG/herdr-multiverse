@@ -819,8 +819,9 @@ class PluginTests(unittest.TestCase):
         self.assertIn(["tasks", "--read-only", "--reclaimable", "--", "sandbox"], calls)
         herdr_calls = [json.loads(line) for line in herdr_log.read_text().splitlines()]
         self.assertTrue(herdr_calls)
-        self.assertTrue(all(call[:2] in (["agent", "list"], ["pane", "get"])
-                            for call in herdr_calls), herdr_calls)
+        # Reads only: a pane with half-typed text in it is kept.
+        reads = (["agent", "list"], ["pane", "get"], ["pane", "read"])
+        self.assertTrue(all(call[:2] in reads for call in herdr_calls), herdr_calls)
 
     def _dashboard_entry(self):
         return next(

@@ -648,6 +648,7 @@ Rust about: Dispatch a scoped task to a worker; execution requires --yes
 | `--column` | COLUMN {Execute, Explore, Review} | COLUMN |  |
 | `--commits` | repeat SHA | repeat SHA | Repeatable, oldest first. Warns and ignores unless exactly one `--reviewing` id. |
 | `--covers-card` | — | flag | Rust-only. A merge closes linked backlog cards. A card that gained a note after the link is annotated and left open instead. A standalone `covers-card` token in the title or goal also counts. |
+| `--allow-production-host NAME` | — | flag, repeatable | Rust-only. Lets this lane reach a host in its own project's `production_hosts`; any other name is refused (exit 1). Not inherited by a re-dispatch. |
 | `--dry-run` | flag | flag |  |
 | `--exclude-vendor` | repeat VENDOR | repeat VENDOR |  |
 | `--force` | flag | flag |  |

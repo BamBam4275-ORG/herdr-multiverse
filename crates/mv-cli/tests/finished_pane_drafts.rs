@@ -24,12 +24,18 @@ impl FinishedPane {
     fn with_kind(recorded: bool, kind: &str) -> Self {
         let sandbox = Sandbox::new();
         if kind != "codex" {
+            // Only a Claude seat needs a start command.
+            let command = if kind == "claude" {
+                "\ncommand = \"claude-wrap\""
+            } else {
+                ""
+            };
             let path = sandbox.root.join("config/config.toml");
-            let config = fs::read_to_string(&path)
+            let mut config = fs::read_to_string(&path)
                 .unwrap()
                 .replace(
                     "kind = \"codex\"",
-                    &format!("kind = {kind:?}\nshort = \"bg\""),
+                    &format!("kind = {kind:?}\nshort = \"bg\"{command}"),
                 )
                 .replace(
                     "config_dir_var = \"CODEX_HOME\"",
@@ -39,6 +45,16 @@ impl FinishedPane {
                     "codex = \"gpt-test\"",
                     &format!("codex = \"gpt-test\"\n{kind} = \"test-model\""),
                 );
+            if kind == "antigravity" {
+                // The fake cannot start an Antigravity turn. The pane that is
+                // already there is the subject; a new one may be Codex.
+                config = config.replace("scout = [\"test-seat\"]", "scout = [\"new-seat\"]");
+                config.push_str(&format!(
+                    "\n[accounts.new-seat]\nkind = \"codex\"\nshort = \"cx\"\n\
+                     config_dir_var = \"CODEX_HOME\"\nconfig_dir = {:?}\npool = \"codex:new\"\n",
+                    sandbox.root.join("codex-home").to_str().unwrap()
+                ));
+            }
             fs::write(path, config).unwrap();
         }
         let reply = sandbox.herdr(&[
@@ -198,7 +214,7 @@ fn codex(text: &str) -> String {
 fn dispatch_args() -> Vec<&'static str> {
     vec![
         "dispatch",
-        "sandbox",
+        ".",
         "Inspect the sample",
         "--role",
         "scout",
@@ -383,7 +399,11 @@ fn every_finished_close_path_keeps_background_work_until_a_later_reclaim() {
                 1,
                 "outcome must remain recorded once: {history}"
             );
-            assert!(results[0].contains("status=done\tstate=done"), "{history}");
+            let state = if recorded { "done" } else { "reconciled" };
+            assert!(
+                results[0].contains(&format!("status=done\tstate={state}\t")),
+                "{history}"
+            );
             fixture.screen_with_status(&cleared, "idle");
             let (output, calls) = fixture.run(&reclaim_args(), "background-cleared");
             assert_code(&output, 0);
@@ -485,12 +505,13 @@ sys.exit(reply.returncode)
         let calls_path = fixture.sandbox.root.join("turn-calls.jsonl");
         let mut command = fixture.sandbox.command(env!("CARGO_BIN_EXE_multiverse"));
         command
+            .current_dir(&fixture.sandbox.project)
             .env("HERDR_BIN_PATH", &script)
             .env("MV_FAKE_HERDR_CALLS", &calls_path);
         if council {
-            command.env_remove("HERDR_PANE_ID").args([
+            command.args([
                 "council",
-                "sandbox",
+                ".",
                 "Which case should we check?",
                 "--yes",
                 "--timeout",
@@ -517,7 +538,12 @@ sys.exit(reply.returncode)
             .as_array()
             .unwrap()
             .iter()
-            .find(|agent| agent["agent"] == "claude" && agent["name"] != AGENT)
+            .find(|agent| {
+                // The fake's fleet has Claude agents of other projects.
+                agent["agent"] == "claude"
+                    && agent["name"] != AGENT
+                    && agent["cwd"] == json!(fixture.sandbox.project)
+            })
             .expect("successful turn must leave its Claude pane open");
         fixture.pane = kept["pane_id"].as_str().unwrap().to_owned();
         let calls: Vec<Vec<String>> = fs::read_to_string(calls_path)
@@ -526,7 +552,11 @@ sys.exit(reply.returncode)
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         fixture.assert_no_close(&calls);
-        assert_eq!(fixture.read_screen().as_deref(), Some(running));
+        assert_eq!(
+            fixture.read_screen().as_deref(),
+            Some(running),
+            "{report}\n{calls:?}"
+        );
         if council {
             // Council leaves outcome recording to reconciliation. Recording
             // the successful answer must also preserve the running footer.
@@ -541,7 +571,7 @@ sys.exit(reply.returncode)
             .find(|task| task.pane.as_deref() == Some(fixture.pane.as_str()))
             .unwrap();
         assert!(task.recorded, "successful turn still records its outcome");
-        assert_eq!(task.file_status, Some(mv_state::tasks::TaskStatus::Done));
+        assert_eq!(task.status, Some(mv_state::tasks::TaskStatus::Done));
         fixture.screen_with_status(&running.replace(" · 1 shell", ""), "idle");
         let (output, calls) = fixture.run(&reclaim_args(), "turn-reclaim");
         assert_code(&output, 0);
