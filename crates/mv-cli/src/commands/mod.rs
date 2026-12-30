@@ -129,6 +129,15 @@ pub(crate) fn native_paths(text: &str) -> String {
                 text = text.replace(&format!("{key} = {quote}/"), &format!("{key} = {quote}C:/"));
             }
         }
+        // `"C:\folder"` is no TOML string, `'C:\folder'` is; `"C:\\folder"` stays.
+        let lines = text.split('\n').map(|line| {
+            let folder = line
+                .split_once(" = \"")
+                .and_then(|(key, rest)| Some((key, rest.strip_suffix('"')?)))
+                .filter(|(_, path)| path.get(1..3) == Some(r":\") && !path.contains(r"\\"));
+            folder.map_or(line.to_owned(), |(key, path)| format!("{key} = '{path}'"))
+        });
+        text = lines.collect::<Vec<_>>().join("\n");
     }
     text
 }

@@ -2179,7 +2179,7 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
 mod tests {
     use super::*;
     use crate::args;
-    use mv_config::load::load_config_str;
+    use crate::commands::load_config_str;
     use std::path::Path;
 
     fn config() -> Config {

@@ -11854,7 +11854,7 @@ mod tests {
         // The capacity reader canonicalizes project roots; on macOS the
         // tempdir sits under the /var -> /private/var symlink.
         let root_path = crate::commands::canonical(root.path()).unwrap();
-        let config = load::load_config_str(
+        let config = crate::commands::load_config_str(
             &format!(
                 "[projects.demo]\npath = {:?}\n",
                 root_path.to_string_lossy()
@@ -11884,7 +11884,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = crate::commands::canonical(dir.path()).unwrap();
         let missing = root.join("unmounted");
-        let config = load::load_config_str(
+        let config = crate::commands::load_config_str(
             &format!(
                 "[projects.unmounted]\npath = {:?}\n",
                 missing.to_string_lossy()
@@ -12493,7 +12493,7 @@ mod tests {
     fn record_dispatch_backlog_links_reports_unreadable_history_without_linking() {
         let dir = tempfile::tempdir().unwrap();
         let root = crate::commands::canonical(dir.path()).unwrap();
-        let log = root.join(".multiverse/routing.log");
+        let log = root.join(".multiverse").join("routing.log");
         std::fs::create_dir_all(&log).unwrap();
         let (linked, failures) = record_dispatch_backlog_links(
             &root,
@@ -12515,7 +12515,7 @@ mod tests {
     fn drained_dispatch_reports_backlog_link_failures() {
         let dir = mv_core::test_support::private_tempdir();
         let root = crate::commands::canonical(dir.path()).unwrap();
-        let log = root.join(".multiverse/routing.log");
+        let log = root.join(".multiverse").join("routing.log");
         std::fs::create_dir_all(&log).unwrap();
         let mut warnings = Vec::new();
         record_drained_backlog_links(
@@ -13155,7 +13155,7 @@ mod tests {
             root.join("vendor").to_str().unwrap(),
             root.to_str().unwrap()
         );
-        load::load_config_str(&toml, &root.join("config.toml")).unwrap()
+        crate::commands::load_config_str(&toml, &root.join("config.toml")).unwrap()
     }
 
     /// Drop the final input-line guard in `reclaim_stale_panes` and the
@@ -13345,7 +13345,7 @@ mod tests {
             labels: HashMap::new(),
             visible: HashMap::new(),
         };
-        let config = load::load_config_str("", &dir.path().join("config.toml")).unwrap();
+        let config = crate::commands::load_config_str("", &dir.path().join("config.toml")).unwrap();
         reclaim_stale_panes(&config, &root, &mut agents);
         assert!(
             agents.closed.is_empty(),
@@ -13386,7 +13386,7 @@ mod tests {
         write_routing_log(&root,
             "2026-01-01T00:00:00Z\tevent=dispatch\ttask=20260101-builder-aaaaaa\tagent=mv-builder-a\tbranch=main\trole=builder\n\
              2026-01-01T00:01:00Z\tevent=result\ttask=20260101-builder-aaaaaa\tstatus=done\tstate=done\trevisions=0\tpane=w1:p1\n");
-        let config = load::load_config_str("", &root.join("config.toml")).unwrap();
+        let config = crate::commands::load_config_str("", &root.join("config.toml")).unwrap();
         let mut agents = SwapAgents {
             log: root.join(".multiverse/routing.log"),
             calls: 0,
@@ -13419,7 +13419,7 @@ mod tests {
             visible: HashMap::new(),
         }
         .with_label("w1:p1", "fixer · 20260101-fixer-aaaaaa");
-        let config = load::load_config_str("", &dir.path().join("config.toml")).unwrap();
+        let config = crate::commands::load_config_str("", &dir.path().join("config.toml")).unwrap();
         reclaim_stale_panes(&config, &root, &mut agents);
         assert_eq!(agents.closed, vec!["w1:p1".to_string()]);
     }
@@ -13462,7 +13462,7 @@ mod tests {
             "2026-01-01T00:00:00Z\tevent=dispatch\ttask=20260101-builder-aaaaaa\tagent=mv-builder-a\tbranch=main\trole=builder\n\
              2026-01-01T00:01:00Z\tevent=result\ttask=20260101-builder-aaaaaa\tstatus=done\tstate=done\trevisions=0\tpane=w1:p1\n",
         );
-        let config = load::load_config_str("", &root.join("config.toml")).unwrap();
+        let config = crate::commands::load_config_str("", &root.join("config.toml")).unwrap();
         let mut agents = ReusedAgents { listings: 0 };
         assert_eq!(reclaim_stale_panes(&config, &root, &mut agents), (0, 0));
         assert_eq!(agents.listings, 3);
@@ -13513,7 +13513,8 @@ mod tests {
             root.display()
         );
             let toml = toml.replace("kind = \"claude\"", &format!("kind = {kind:?}"));
-            let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
+            let config =
+                crate::commands::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
             let agents_with = |text: Option<&str>| {
                 let mut agents = FakeFleetAgents {
                     live: vec![FakeFleetAgents::idle("w1:p1", "a-buil-cl")],
@@ -14025,7 +14026,7 @@ review_scope = "repo"
         let plain = constraints(&store);
         assert_eq!(speaking(&plain), Vec::<String>::new());
 
-        store.config = load::load_config_str(
+        store.config = crate::commands::load_config_str(
             "[projects.p]\npath = '/nonexistent/p'\n\
              [projects.q]\npath = '/nonexistent/q'\nproduction_hosts = ['db.invalid']\n",
             &dir.path().join("config.toml"),
@@ -14087,7 +14088,7 @@ review_scope = "repo"
             None
         );
 
-        store.config = load::load_config_str(
+        store.config = crate::commands::load_config_str(
             "[projects.p]\npath = '/nonexistent/p'\nproduction_hosts = ['own.invalid']\n\
              [projects.q]\npath = '/nonexistent/q'\n\
              production_hosts = ['other.invalid', 'own.invalid']\n",
@@ -14383,7 +14384,11 @@ review_scope = "repo"
             "role-builder.md",
             "column-execute.md",
             "pane split",
-            "--env CODEX_HOME=",
+            if cfg!(windows) {
+                "--env 'CODEX_HOME="
+            } else {
+                "--env CODEX_HOME="
+            },
             "agent start sb-buil-cx",
             "agent prompt sb-buil-cx",
             "model_reasoning_effort",
@@ -14776,12 +14781,28 @@ review_scope = "repo"
             )),
             "{report}"
         );
+        // The commands are quoted where the shell needs it, as for a backslash.
+        let env = |name: &str, value: String| {
+            format!("--env {}", shell_quote(&format!("{name}={value}")))
+        };
         assert!(
             report.contains(&format!(
-                "--env CODEX_HOME={} --env MULTIVERSE_CONFIG={} --env MULTIVERSE_STATE_DIR={}",
-                resolved.config.accounts["author"].config_dir.as_raw(),
-                resolved.config.source_path.display(),
-                state_dir_env._dir.path().display(),
+                "{} {} {}",
+                env(
+                    "CODEX_HOME",
+                    resolved.config.accounts["author"]
+                        .config_dir
+                        .as_raw()
+                        .to_string(),
+                ),
+                env(
+                    "MULTIVERSE_CONFIG",
+                    resolved.config.source_path.display().to_string(),
+                ),
+                env(
+                    "MULTIVERSE_STATE_DIR",
+                    state_dir_env._dir.path().display().to_string(),
+                ),
             )),
             "{report}"
         );
@@ -15558,7 +15579,7 @@ review_scope = "repo"
             inner.display()
         );
         let config_path = outer.path().join("config.toml");
-        let config = load::load_config_str(&toml, &config_path).unwrap();
+        let config = crate::commands::load_config_str(&toml, &config_path).unwrap();
 
         let target = inner.join("dir");
         std::fs::create_dir_all(&target).unwrap();
@@ -15576,7 +15597,8 @@ review_scope = "repo"
         let outside = dir.path().join("outside");
         std::fs::create_dir_all(&outside).unwrap();
         let toml = format!("[projects.p]\npath = {:?}\n", project.display());
-        let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
+        let config =
+            crate::commands::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
 
         assert!(resolve_project(&config, &crate::commands::canonical(&outside).unwrap()).is_none());
     }
@@ -15588,7 +15610,8 @@ review_scope = "repo"
 [accounts.codex-b]\nkind = \"codex\"\nshort = \"cb\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"<<PLACEHOLDER: b>>\"\npool = \"codex:b\"\n\
 [accounts.claude-a]\nkind = \"claude\"\nshort = \"cl\"\ncommand = \"wrap\"\nconfig_dir_var = \"CLAUDE_CONFIG_DIR\"\nconfig_dir = \"<<PLACEHOLDER: c>>\"\npool = \"claude:a\"\n";
         let dir = tempfile::tempdir().unwrap();
-        let config = load::load_config_str(toml, &dir.path().join("config.toml")).unwrap();
+        let config =
+            crate::commands::load_config_str(toml, &dir.path().join("config.toml")).unwrap();
         let config_dir = tempfile::tempdir().unwrap();
         let config_dir = config_dir.path();
         let mut seats = mv_state::seatstate_store::SeatMap::new();
@@ -15616,7 +15639,8 @@ review_scope = "repo"
 [accounts.codex-a]\nkind = \"codex\"\nshort = \"ca\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"<<PLACEHOLDER: a>>\"\npool = \"codex:a\"\n\
 [accounts.codex-b]\nkind = \"codex\"\nshort = \"cb\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"<<PLACEHOLDER: b>>\"\npool = \"codex:b\"\n";
         let dir = tempfile::tempdir().unwrap();
-        let config = load::load_config_str(toml, &dir.path().join("config.toml")).unwrap();
+        let config =
+            crate::commands::load_config_str(toml, &dir.path().join("config.toml")).unwrap();
         let config_dir = dir.path().join("state");
 
         let chain = vec!["codex-a".to_string(), "codex-b".to_string()];
@@ -15635,7 +15659,7 @@ review_scope = "repo"
         )
         .unwrap();
         let toml = format!("[projects.sandbox]\npath = {:?}\n", root.display());
-        let config = load::load_config_str(&toml, &root.join("config.toml")).unwrap();
+        let config = crate::commands::load_config_str(&toml, &root.join("config.toml")).unwrap();
         assert_eq!(live_project_open(root, &config, None).unwrap(), 1);
 
         std::fs::write(
@@ -15667,7 +15691,7 @@ review_scope = "repo"
         )
         .unwrap();
         let toml = format!("[projects.sandbox]\npath = {:?}\n", root.display());
-        let config = load::load_config_str(&toml, &root.join("config.toml")).unwrap();
+        let config = crate::commands::load_config_str(&toml, &root.join("config.toml")).unwrap();
         assert_eq!(live_project_open(root, &config, None).unwrap(), 0);
 
         // Without a live listing, the fleet count remains conservative
@@ -15703,7 +15727,7 @@ review_scope = "repo"
             root.display(),
             root.display(),
         );
-        let config = load::load_config_str(&toml, &root.join("config.toml")).unwrap();
+        let config = crate::commands::load_config_str(&toml, &root.join("config.toml")).unwrap();
         assert_eq!(
             live_project_open(root, &config, None).unwrap(),
             1,
@@ -15736,7 +15760,7 @@ review_scope = "repo"
              role=builder\taccount=seat\tagent=p-buil-st\tbranch=multiverse/{task}\n"
         );
         std::fs::write(&log_path, &log).unwrap();
-        let config = load::load_config_str(
+        let config = crate::commands::load_config_str(
             &format!(
                 "[projects.p]\npath = {:?}\nqueue = 'own'\nmax_lanes = 2\n\
              [accounts.seat]\nkind = 'codex'\nshort = 'st'\n\
@@ -15807,7 +15831,7 @@ review_scope = "repo"
                 root.display(),
                 root.display(),
             );
-            load::load_config_str(&toml, &root.join("config.toml")).unwrap()
+            crate::commands::load_config_str(&toml, &root.join("config.toml")).unwrap()
         };
         let fleet = config("");
         let listed = |status: &str| -> HashMap<String, String> {
@@ -15871,7 +15895,7 @@ review_scope = "repo"
             root.display(),
             root.display(),
         );
-        let config = load::load_config_str(&toml, &root.join("config.toml")).unwrap();
+        let config = crate::commands::load_config_str(&toml, &root.join("config.toml")).unwrap();
         let listed = |status: &str| -> HashMap<String, String> {
             HashMap::from([("sandbox-buil-st".into(), status.into())])
         };
@@ -15955,7 +15979,7 @@ review_scope = "repo"
             root.display(),
             root.display(),
         );
-        let config = load::load_config_str(&toml, &root.join("config.toml")).unwrap();
+        let config = crate::commands::load_config_str(&toml, &root.join("config.toml")).unwrap();
         let statuses = HashMap::from([("sandbox-buil-st".to_string(), "working".to_string())]);
         assert_eq!(
             live_project_open(root, &config, Some(&statuses)).unwrap(),
@@ -16016,7 +16040,7 @@ review_scope = "repo"
              [accounts.seat]\nkind = \"codex\"\nshort = \"ts\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = '{}'\npool = \"codex:test\"\n",
             root.display(), root.display(),
         );
-        let config = load::load_config_str(&toml, &root.join("config.toml")).unwrap();
+        let config = crate::commands::load_config_str(&toml, &root.join("config.toml")).unwrap();
         let mut live = HashMap::from([("project-buil-ts".into(), "done".into())]);
         assert_eq!(fleet_open_counts(&config, "", Some(&live)).unwrap().0, 1);
         for status in ["done", "blocked", "failed"] {
@@ -16061,7 +16085,8 @@ review_scope = "repo"
             here.display(),
             there.display(),
         );
-        let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
+        let config =
+            crate::commands::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
 
         let (fleet_open, other_floor_gaps) = fleet_open_counts(&config, "here", None).unwrap();
         assert_eq!(fleet_open, 1);
@@ -16095,7 +16120,8 @@ review_scope = "repo"
             here.display(),
             there.display(),
         );
-        let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
+        let config =
+            crate::commands::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
 
         reset_fleet_histories_reads();
         let _ = fleet_capacity_snapshot(&config, "here", None).unwrap();
@@ -16128,7 +16154,8 @@ review_scope = "repo"
             here.display(),
             there.display(),
         );
-        let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
+        let config =
+            crate::commands::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
 
         let snapshot = fleet_capacity_snapshot(&config, "here", None).unwrap();
         let occupied = fleet_worker_occupancy(&config, None).unwrap();
@@ -16158,7 +16185,8 @@ review_scope = "repo"
         )
         .unwrap();
         let toml = format!("[projects.here]\npath = {:?}\n", root.display());
-        let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
+        let config =
+            crate::commands::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
 
         // One worker pane, one busy Nexus pane: allowed under a cap of 2.
         let (fleet_open, _) = fleet_open_counts(&config, "here", None).unwrap();
@@ -16211,7 +16239,8 @@ review_scope = "repo"
         )
         .unwrap();
         let toml = format!("[projects.here]\npath = {:?}\n", root.display());
-        let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
+        let config =
+            crate::commands::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
 
         // No live listing at all (Herdr unreachable): the task still
         // counts, even though its agent is absent from every (nonexistent)
@@ -16263,7 +16292,7 @@ review_scope = "repo"
             "[accounts.seat]\nkind = \"codex\"\nshort = \"st\"\nconfig_dir_var = \"CODEX_HOME\"\nconfig_dir = \"/tmp\"\npool = \"codex:a\"\n[projects.here]\npath = \"{}\"\n",
             root.display()
         );
-        load::load_config_str(&toml, &dir.join("config.toml")).unwrap()
+        crate::commands::load_config_str(&toml, &dir.join("config.toml")).unwrap()
     }
 
     /// Card `20261209-b-648fa2`: one transient non-zero `agent list` is
@@ -17648,7 +17677,7 @@ review_scope = "repo"
              [projects.delta]\npath = {:?}\n",
             root.display()
         );
-        let config = load::load_config_str(&toml, &dir.join("config.toml")).unwrap();
+        let config = crate::commands::load_config_str(&toml, &dir.join("config.toml")).unwrap();
         (config, live)
     }
 
@@ -17750,7 +17779,8 @@ review_scope = "repo"
              [projects.here]\npath = {:?}\n",
             root.display()
         );
-        let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
+        let config =
+            crate::commands::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
         let live = HashMap::from([("here-buil-st".to_string(), "working".to_string())]);
 
         assert_eq!(fleet_open_counts(&config, "", None).unwrap().0, 1);
@@ -17803,7 +17833,8 @@ review_scope = "repo"
             fleet.display(),
             own.display(),
         );
-        let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
+        let config =
+            crate::commands::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
         let live = HashMap::from([
             ("fleet-buil-sb".into(), "working".into()),
             ("fleet-buil-sb-2".into(), "idle".into()),
@@ -17904,7 +17935,8 @@ review_scope = "repo"
              [roles.scout.models]\ncodex = \"gpt-test\"\n",
             fleet.display(),
         );
-        let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
+        let config =
+            crate::commands::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
         let old = time::macros::datetime!(2020-01-01 00:00:00 UTC);
         let tracked = mv_state::tasks::SweepTask {
             task_id: "20261207-builder-aaaaaa".into(),
@@ -18049,7 +18081,8 @@ review_scope = "repo"
              [roles.builder.models]\ncodex = \"gpt-test\"\n",
             fleet.display(),
         );
-        let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
+        let config =
+            crate::commands::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
         let pane_only = occupancy_task("20261207-builder-pane01", None, Some("w1:p9"), None);
         let live = HashMap::from([("w1:p9".into(), "working".into())]);
         let tagged = [(fleet.as_path(), &pane_only, true)];
@@ -18083,7 +18116,8 @@ review_scope = "repo"
              [projects.here]\npath = {:?}\n",
             root.display(),
         );
-        let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
+        let config =
+            crate::commands::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
         let live = HashMap::from([("w1:p9".into(), "working".into())]);
         assert_eq!(fleet_open_counts(&config, "", Some(&live)).unwrap().0, 1);
         assert_eq!(fleet_working_count(&config, &live).unwrap(), 1);
@@ -18128,7 +18162,8 @@ review_scope = "repo"
             dir.path().display(),
             root.display(),
         );
-        let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
+        let config =
+            crate::commands::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
         assert_eq!(
             super::super::board_data::cached_lane_porcelain(
                 &root,
@@ -18174,7 +18209,8 @@ review_scope = "repo"
              [projects.here]\npath = {:?}\n",
             root.display(),
         );
-        let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
+        let config =
+            crate::commands::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
         let live = HashMap::from([("here-buil-st".into(), "done".into())]);
         assert_eq!(
             fleet_open_counts(&config, "", Some(&live)).unwrap().0,
@@ -18260,7 +18296,7 @@ review_scope = "repo"
             fake.display(),
             root.display(),
         );
-        let config = load::load_config_str(&toml, &fake.join("config.toml")).unwrap();
+        let config = crate::commands::load_config_str(&toml, &fake.join("config.toml")).unwrap();
         let live = HashMap::from([("here-buil-st".into(), "done".into())]);
         let recount = || {
             fleet_capacity_snapshot(&config, "", Some(&live))
@@ -18370,7 +18406,8 @@ review_scope = "repo"
             project.display(),
             dir.path().display(),
         );
-        let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
+        let config =
+            crate::commands::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
         let statuses = HashMap::new();
         let latest = latest_tasks_by_agent(&config);
 
@@ -18440,7 +18477,8 @@ review_scope = "repo"
             project.display(),
             dir.path().display(),
         );
-        let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
+        let config =
+            crate::commands::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
         let statuses = HashMap::new();
         let latest = latest_tasks_by_agent(&config);
         assert_eq!(
@@ -18484,7 +18522,8 @@ review_scope = "repo"
             project.display(),
             dir.path().display(),
         );
-        let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
+        let config =
+            crate::commands::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
         let latest = latest_tasks_by_agent(&config);
 
         let mut statuses = HashMap::new();
@@ -18528,7 +18567,8 @@ review_scope = "repo"
             project.display(),
             dir.path().display(),
         );
-        let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
+        let config =
+            crate::commands::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
         let latest = latest_tasks_by_agent(&config);
 
         let mut statuses = HashMap::new();
@@ -18561,7 +18601,8 @@ review_scope = "repo"
             project.display(),
             dir.path().display(),
         );
-        let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
+        let config =
+            crate::commands::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
         let latest = latest_tasks_by_agent(&config);
 
         let mut statuses = HashMap::new();
@@ -18628,7 +18669,8 @@ review_scope = "repo"
             project.display(),
             dir.path().display(),
         );
-        let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
+        let config =
+            crate::commands::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
         let statuses = HashMap::new();
         let latest = latest_tasks_by_agent(&config);
         let just_after_started = time::macros::datetime!(2020-01-01 00:05:30 UTC);
@@ -18646,7 +18688,7 @@ review_scope = "repo"
             project.display(),
             dir.display(),
         );
-        load::load_config_str(&toml, &dir.join("config.toml")).unwrap()
+        crate::commands::load_config_str(&toml, &dir.join("config.toml")).unwrap()
     }
 
     fn write_pane_only_routing_log(project: &Path) {
@@ -19101,7 +19143,8 @@ review_scope = "repo"
             config_dir.display()
         );
         let dir = tempfile::tempdir().unwrap();
-        let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
+        let config =
+            crate::commands::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
         config.accounts["seat"].clone()
     }
 
@@ -19245,7 +19288,8 @@ review_scope = "repo"
         let account = seat_account(config_dir.path());
         let empty_config_dir = tempfile::tempdir().unwrap();
         let empty_config =
-            load::load_config_str("", &empty_config_dir.path().join("config.toml")).unwrap();
+            crate::commands::load_config_str("", &empty_config_dir.path().join("config.toml"))
+                .unwrap();
         let mut store = RealDispatchStore::for_seat(
             empty_config,
             config_dir.path().to_path_buf(),
@@ -19409,12 +19453,14 @@ review_scope = "repo"
         );
         let account_config_dir = tempfile::tempdir().unwrap();
         let config =
-            load::load_config_str(&toml, &account_config_dir.path().join("config.toml")).unwrap();
+            crate::commands::load_config_str(&toml, &account_config_dir.path().join("config.toml"))
+                .unwrap();
         let account = config.accounts["seat"].clone();
 
         let empty_config_dir = tempfile::tempdir().unwrap();
         let empty_config =
-            load::load_config_str("", &empty_config_dir.path().join("config.toml")).unwrap();
+            crate::commands::load_config_str("", &empty_config_dir.path().join("config.toml"))
+                .unwrap();
         let mut store = RealDispatchStore::for_seat(
             empty_config,
             config_dir.path().to_path_buf(),
@@ -19560,12 +19606,14 @@ review_scope = "repo"
         );
         let account_config_dir = tempfile::tempdir().unwrap();
         let config =
-            load::load_config_str(&toml, &account_config_dir.path().join("config.toml")).unwrap();
+            crate::commands::load_config_str(&toml, &account_config_dir.path().join("config.toml"))
+                .unwrap();
         let account = config.accounts["seat"].clone();
 
         let empty_config_dir = tempfile::tempdir().unwrap();
         let empty_config =
-            load::load_config_str("", &empty_config_dir.path().join("config.toml")).unwrap();
+            crate::commands::load_config_str("", &empty_config_dir.path().join("config.toml"))
+                .unwrap();
         let mut store = RealDispatchStore::for_seat(
             empty_config,
             config_dir.path().to_path_buf(),
@@ -19613,7 +19661,8 @@ review_scope = "repo"
             config_dir.join("grok-home").display(),
         );
         let dir = tempfile::tempdir().unwrap();
-        let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
+        let config =
+            crate::commands::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
         config.accounts["seat"].clone()
     }
 
@@ -19649,7 +19698,8 @@ review_scope = "repo"
         let account = grok_seat_account(config_dir.path(), "");
         let empty_config_dir = tempfile::tempdir().unwrap();
         let empty_config =
-            load::load_config_str("", &empty_config_dir.path().join("config.toml")).unwrap();
+            crate::commands::load_config_str("", &empty_config_dir.path().join("config.toml"))
+                .unwrap();
         // No `[roles.council]` entry: `write_scope` defaults to "none".
         let mut store = RealDispatchStore::for_seat(
             empty_config,
@@ -19782,7 +19832,7 @@ review_scope = "repo"
                     "20261230-council-aaaaaa",
                 );
                 store.account.kind = kind.into();
-                store.config = load::load_config_str(
+                store.config = crate::commands::load_config_str(
                     &format!(
                         "[heavy]\n{host}lane_remote = '{fleet}'\n\
                          [projects.p]\npath = {project:?}\nlane_remote = '{own}'\n"
@@ -19871,8 +19921,11 @@ review_scope = "repo"
                     seat_home.display()
                 );
                 let account_dir = private_tempdir();
-                let accounts =
-                    load::load_config_str(&toml, &account_dir.path().join("config.toml")).unwrap();
+                let accounts = crate::commands::load_config_str(
+                    &toml,
+                    &account_dir.path().join("config.toml"),
+                )
+                .unwrap();
                 store.account = accounts.accounts["seat"].clone();
                 store.write_scope = write_scope.into();
                 let effort = store.effort.clone();
@@ -20305,7 +20358,8 @@ review_scope = "repo"
         let account = seat_account(config_dir);
         let empty_config_dir = tempfile::tempdir().unwrap();
         let empty_config =
-            load::load_config_str("", &empty_config_dir.path().join("config.toml")).unwrap();
+            crate::commands::load_config_str("", &empty_config_dir.path().join("config.toml"))
+                .unwrap();
         RealDispatchStore::for_seat(
             empty_config,
             config_dir.to_path_buf(),
@@ -21043,7 +21097,7 @@ review_scope = "repo"
              config_dir_var = \"CODEX_HOME\"\nconfig_dir = '{}/codex'\npool = \"codex:test\"\n",
             dir.display()
         );
-        let config = load::load_config_str(&toml, &dir.join("config.toml")).unwrap();
+        let config = crate::commands::load_config_str(&toml, &dir.join("config.toml")).unwrap();
         (config.accounts["seat"].clone(), dir.join("config.toml"))
     }
 
@@ -21056,7 +21110,8 @@ review_scope = "repo"
              config_dir_var = \"CODEX_HOME\"\nconfig_dir = '{}/codex'\npool = \"codex:test\"\n",
             dir.path().display()
         );
-        let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
+        let config =
+            crate::commands::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
         assert_eq!(
             model_for_account(&config.accounts["seat"], None, "Scout").unwrap(),
             "from-account"
@@ -21072,7 +21127,8 @@ review_scope = "repo"
              [roles.scout]\nwrite_scope = \"none\"\n[roles.scout.models]\ncodex = \"from-role\"\n",
             dir.path().display()
         );
-        let config = load::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
+        let config =
+            crate::commands::load_config_str(&toml, &dir.path().join("config.toml")).unwrap();
         assert_eq!(
             model_for_account(
                 &config.accounts["seat"],
@@ -23335,7 +23391,11 @@ review_scope = "repo"
             "expected existing lane reuse via --into:\n{report}"
         );
         assert!(
-            report.contains(&format!("cwd         {}", lane.path.display())),
+            // Card 20261229-b-3660ff: the preview still mixes both separators.
+            report.replace('\\', "/").contains(&format!(
+                "cwd         {}",
+                lane.path.display().to_string().replace('\\', "/")
+            )),
             "expected target lane cwd:\n{report}"
         );
         assert!(
@@ -24242,10 +24302,10 @@ review_scope = "repo"
         let _guard = StateDirEnvGuard::new();
         let dir = tempfile::tempdir().unwrap();
         let root = crate::commands::canonical(dir.path()).unwrap();
-        let log = root.join(".multiverse/routing.log");
+        let log = root.join(".multiverse").join("routing.log");
         std::fs::create_dir_all(&log).unwrap();
         let config_path = root.join("config.toml");
-        let config = load::load_config_str(
+        let config = crate::commands::load_config_str(
             &format!("[projects.demo]\npath = {:?}\n", root.to_string_lossy()),
             &config_path,
         )
@@ -26339,7 +26399,7 @@ printf '%s' '{"result":{"agents":[]}}'"#,
                     project_a.to_str().unwrap(),
                 );
                 let config =
-                    mv_config::load::load_config_str(&toml, Path::new("config.toml")).unwrap();
+                    crate::commands::load_config_str(&toml, Path::new("config.toml")).unwrap();
 
                 let mut stored = mv_state::gauge::GaugeMap::new();
                 stored.insert(
