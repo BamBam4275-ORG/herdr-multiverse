@@ -594,6 +594,7 @@ fn tasks() -> Command {
             )
             .conflicts_with_all([
                 "projects",
+                "acknowledged",
                 "reconcile",
                 "close-stranded",
                 "reclaimable",
@@ -604,6 +605,19 @@ fn tasks() -> Command {
             ]),
         )
         .arg(value("task", "TASK_ID", "Select one task"))
+        .arg(
+            flag(
+                "acknowledged",
+                "List only the acknowledged outcomes the board counts (read-only)",
+            )
+            .conflicts_with_all([
+                "reconcile",
+                "close-stranded",
+                "reclaimable",
+                "supersede",
+                "acknowledge",
+            ]),
+        )
         .arg(flag("close-stranded", "Close stranded tasks"))
         .arg(flag("reclaimable", "Show reclaimable tasks"))
         .arg(value("supersede", "TASK_ID", "Task to supersede"))
@@ -1287,6 +1301,7 @@ mod tests {
             "--yes",
         ],
         &["tasks", "--no-reconcile"],
+        &["tasks", "one", "--acknowledged"],
         &[
             "board",
             "one",

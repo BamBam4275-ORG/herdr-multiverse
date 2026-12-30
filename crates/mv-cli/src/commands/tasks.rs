@@ -320,8 +320,10 @@ fn classify(
 ) -> (&'static str, String, bool, Option<String>) {
     if let Some(events) = events {
         if let Some(status) = &events.result_status {
+            // A correction answers a wrong record, but one that says
+            // `blocked` still waits for its Nexus, as on the board.
             let flagged = status != "done"
-                && !events.corrected
+                && (!events.corrected || status == "blocked")
                 && !events
                     .result_line
                     .is_some_and(|line| events.acknowledged.contains(&line));
@@ -336,7 +338,7 @@ fn classify(
         let token = mv_board::layout::truncate(raw, 80);
         let note = format!(
             "status file holds an unrecognized value ('{token}'): neither empty (still running) \
-             nor one of done/blocked/failed — needs a human look, not an assumption either way. \
+             nor one of done/blocked/failed — needs a look, not an assumption either way. \
              `--close-stranded` can record a terminal outcome for it."
         );
         return ("garbled", DASH.to_string(), true, Some(note));
@@ -1620,7 +1622,8 @@ fn list(
     // line the folds below skip is named on stderr instead.
     report_history(root)?;
     let live = agents.list_checked();
-    let read_only = read_only_mode(args);
+    let acknowledged_only = args.get_flag("acknowledged");
+    let read_only = acknowledged_only || read_only_mode(args);
     let explicit_reconcile = args.get_flag("reconcile");
     let no_reconcile = args.get_flag("no-reconcile");
 
@@ -1661,7 +1664,7 @@ fn list(
             }
         }
     }
-    let (mut rows, needs_look) = build_rows(
+    let (mut rows, mut needs_look) = build_rows(
         root,
         args,
         live.as_deref(),
@@ -1669,6 +1672,11 @@ fn list(
         &order,
         sweep_tasks.as_deref(),
     );
+    if acknowledged_only {
+        let counted = super::board_data::acknowledged_outcomes(root, live.as_deref());
+        rows.retain(|row| counted.contains(&row.task_id));
+        needs_look = 0;
+    }
     if rows.iter().any(|row| row.state == "stalled") {
         apply_agy_busy_overrides(&mut rows, live.as_deref(), config, agents, &events);
     }
@@ -1683,8 +1691,12 @@ fn list(
     // no dispatched tasks *and* no open backlog — it never prints
     // "no tasks found". Open backlog is a section of this listing, not a
     // fake task row. Found via `conformance/diff_fuzz.py` seed 9000.
-    let mut open_items = mv_state::backlog::read_items_checked(root, true)
-        .map_err(|error| Failure::Operation(error.to_string()))?;
+    let mut open_items = if acknowledged_only {
+        Vec::new()
+    } else {
+        mv_state::backlog::read_items_checked(root, true)
+            .map_err(|error| Failure::Operation(error.to_string()))?
+    };
     sort_open_backlog(&mut open_items);
 
     if !rows.is_empty() || !open_items.is_empty() || !merged_backlog.is_empty() {
@@ -5461,6 +5473,33 @@ mod tests {
         assert_eq!(listing_rows(&root, &args, Some(&[])).1, 0);
         write(&log, &format!("{history}2020-01-01T00:00:00Z\tevent=supersede\ttask=task\tstatus=failed\tsupersedes=2\treason=reviewed\n"));
         assert_eq!(listing_rows(&root, &args, Some(&[])).1, 0);
+        // Corrected to `blocked`: still its Nexus's to look at, as on the
+        // board. Revert: drop `|| status == "blocked"` in `classify`.
+        write(&log, &format!("{history}2020-01-01T00:00:00Z\tevent=supersede\ttask=task\tstatus=blocked\tsupersedes=2\treason=reviewed\n"));
+        assert_eq!(listing_rows(&root, &args, Some(&[])).1, 1);
+    }
+
+    /// Card `20261229-b-2849eb`: `--acknowledged` lists the outcomes the
+    /// board counts, and writes nothing. Revert: drop the `rows.retain` in
+    /// `list` and every task is listed; drop `acknowledged_only` from
+    /// `read_only` and the finished task is recorded.
+    #[test]
+    fn acknowledged_lists_only_what_the_board_counts_and_writes_nothing() {
+        let root = temp_dir("acknowledged-only");
+        let log = root.join(".multiverse/routing.log");
+        let history = "2026-01-01T00:00:00Z\tevent=dispatch\ttask=seen\trole=scout\n\
+             2026-01-01T00:00:00Z\tevent=result\ttask=seen\tstatus=blocked\n\
+             2026-01-01T00:00:00Z\tevent=acknowledged\ttask=seen\tacknowledges=2\n\
+             2026-01-01T00:00:00Z\tevent=dispatch\ttask=new\trole=scout\n\
+             2026-01-01T00:00:00Z\tevent=result\ttask=new\tstatus=blocked\n\
+             2026-01-01T00:00:00Z\tevent=dispatch\ttask=finished\trole=scout\n";
+        write(&log, history);
+        write(&root.join(".multiverse/tasks/finished/status"), "done\n");
+        reset_listing_counters();
+        let args = matches(&["tasks", "--acknowledged"]);
+        list(&root, None, &args, &mut FakeAgents::new(&[]), None).unwrap();
+        assert_eq!(last_list_states(), [("seen".to_string(), "recorded")]);
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), history);
     }
 
     #[test]

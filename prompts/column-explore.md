@@ -79,11 +79,12 @@ Your brief names the result and status paths and the order to write them in.
 
 You have no one to ask. Never raise an interactive question, menu, or
 selection prompt — there is nobody watching who could answer it, so all it
-does is park the card BLOCKED until someone notices and cancels you. Waiting
-on your own background job means polling it or waiting for its own
+does is park the card in BLOCKED, the column for what only the human can
+answer, until someone notices and cancels you. Waiting on your own
+background job means polling it or waiting for its own
 notification, not asking permission to keep waiting. Something that
 genuinely needs a human is a finding, not a prompt: put it in your result
-with status `blocked`.
+with status `blocked`, and your Nexus asks the human.
 
 ## Terminal states, and what they actually mean
 

@@ -1103,6 +1103,7 @@ Rust about: Inspect or update project tasks
 | Flag | Python | Rust | Notes |
 |---|---|---|---|
 | `--acknowledge` | TASK | TASK_ID |  |
+| `--acknowledged` | — | flag | Rust-only. Lists only the acknowledged `blocked` outcomes the board counts in one line per project; read-only, conflicts with the write and `--reclaimable` flags. |
 | `--acknowledges` | ORDINAL | ORDINAL |  |
 | `--close-stranded` | flag | flag |  |
 | `--for-pane` | — | PANE_OR_AGENT | Rust-only. Read-only task details for an exact pane ID or agent name; conflicts with `projects` and the write/select flags. |

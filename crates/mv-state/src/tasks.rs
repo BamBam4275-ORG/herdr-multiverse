@@ -578,6 +578,46 @@ fn acknowledged_targets(
     Ok(out)
 }
 
+/// Every task whose newest outcome record is itself acknowledged.
+///
+/// An acknowledgement names one line, so an outcome recorded after it is new
+/// again, and one that names an older line says nothing about the newest. A
+/// `status=none` result is no outcome.
+pub fn acknowledged_tasks(records: &[IndexedRecord]) -> BTreeSet<String> {
+    let mut acknowledged: BTreeMap<&str, BTreeSet<u64>> = BTreeMap::new();
+    for record in records.iter().filter(|r| r.entry.event == "acknowledged") {
+        let target = record
+            .parse()
+            .ok()
+            .and_then(|parsed| parsed.fields.get("acknowledges")?.parse::<u64>().ok());
+        if let Some(target) = target {
+            let task = record.entry.task.as_str();
+            acknowledged.entry(task).or_default().insert(target);
+        }
+    }
+    let mut newest: BTreeMap<&str, u64> = BTreeMap::new();
+    for record in records {
+        let task = record.entry.task.as_str();
+        if !matches!(record.entry.event.as_str(), "result" | "supersede")
+            || !acknowledged.contains_key(task)
+        {
+            continue;
+        }
+        let outcome = record.parse().is_ok_and(|parsed| {
+            parsed.event() == "supersede"
+                || parsed.fields.get("status").map(String::as_str) != Some("none")
+        });
+        if outcome {
+            newest.insert(task, record.entry.ordinal + 1);
+        }
+    }
+    newest
+        .into_iter()
+        .filter(|(task, line)| acknowledged[task].contains(line))
+        .map(|(task, _)| task.to_string())
+        .collect()
+}
+
 /// `task`'s outcome record at line `ordinal`'s own `status`/`state` fields,
 /// read straight off the routing log — `"?"` for either field a damaged or
 /// unexpectedly short line is missing (`accounts._current_outcome_fields`).
@@ -6069,6 +6109,34 @@ mod tests {
                  state={state}\trevisions=0"
             ))
             .unwrap();
+    }
+
+    /// Card `20261229-b-2849eb`. Revert: compare tasks only, not lines, and
+    /// the outcome recorded after its acknowledgement reads as acknowledged.
+    #[test]
+    fn only_an_acknowledged_newest_outcome_counts_as_acknowledged() {
+        let dir = temp_dir("acknowledged-tasks");
+        let task = "20261101-fixer-aaaaaa";
+        let log = ProjectLog::new(&dir);
+        let read = || acknowledged_tasks(&index_records(log.path(), Selector::Tasks).unwrap());
+        let seen = BTreeSet::from([task.to_string()]);
+
+        write_result(&dir, task, "blocked", "blocked");
+        assert_eq!(read(), BTreeSet::new());
+        assert!(append_acknowledge_if_absent(&dir, task, 1, None).unwrap());
+        assert_eq!(read(), seen);
+        write_result(&dir, task, "none", "settled");
+        assert_eq!(read(), seen, "a status=none result is no outcome");
+        write_result(&dir, "20261101-fixer-bbbbbb", "blocked", "blocked");
+        assert_eq!(read(), seen, "another task's outcome changes nothing");
+
+        write_result(&dir, task, "blocked", "blocked");
+        assert_eq!(read(), BTreeSet::new(), "blocked again is new");
+        // Line 3 is the older `status=none` record.
+        assert!(append_acknowledge_if_absent(&dir, task, 3, None).unwrap());
+        assert_eq!(read(), BTreeSet::new(), "an older line is not the newest");
+        assert!(append_acknowledge_if_absent(&dir, task, 5, None).unwrap());
+        assert_eq!(read(), seen);
     }
 
     #[test]

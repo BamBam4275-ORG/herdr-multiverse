@@ -179,7 +179,7 @@ Slice 1 (`multiverse status --json`, `crates/mv-cli/src/commands/status.rs`) imp
       "short": "pa",
       "nexus": { "alive": true, "parked": false },
       "passdown_state": "up",
-      "lanes": { "running": 2, "blocked": 1, "awaiting": 0 },
+      "lanes": { "running": 2, "blocked": 1, "awaiting": 0, "needs_nexus": 0, "acknowledged": 0 },
       "owed_replies": 1,
       "unread_mail": 0,
       "p1_open": 2,
@@ -246,9 +246,8 @@ error text is exposed. Readable projects omit `error`; a missing log is
 readable empty history.
 
 For that unreadable project, every history-derived project field is `null`:
-`lanes.running`, `lanes.blocked`, `lanes.awaiting`, `owed_replies`,
-`unread_mail`, `p1_open`, `seat_lanes`, and `borrowed_critics`. Its
-`fleet.own_queues[].used` is also `null`. `degraded` is present even without
+every `lanes.*` count, `owed_replies`, `unread_mail`, `p1_open`,
+`seat_lanes`, and `borrowed_critics`. Its `fleet.own_queues[].used` is also `null`. `degraded` is present even without
 a routing retry marker, with `damaged_routing_lines: null`,
 `unrecorded_outcomes: 0`, and `retry_since: null` when no marker exists.
 Config placement, Nexus liveness, cycle sidecars, and healthy siblings

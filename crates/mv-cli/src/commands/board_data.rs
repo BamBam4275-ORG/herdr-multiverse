@@ -36,19 +36,19 @@
 //! - An UNRECORDED task whose recorded pane is confirmed gone, or whose
 //!   status file says `done` while its own writing-role lane still holds
 //!   uncommitted work, or is there but `git` could not read it
-//!   (`dirty_lane_detail`), is now forced into BLOCKED by
-//!   `mv_board::card::split_dispatched`, mirroring `board.py`'s
-//!   `_split_dispatched`'s own `if t.dirty_done or t.reason.startswith
-//!   ("pane gone, status "):` bypass (critic-sweep-board.md finding 6).
+//!   (`dirty_lane_detail`), is sorted first in IN PROGRESS by
+//!   `mv_board::card::placement`: its Nexus has to look at it. `board.py`
+//!   puts it in BLOCKED, which here holds only what waits for the human.
 //!   The dirty-lane check itself (`dirty_lane_detail`,
 //!   `lane_porcelain`, `describe_dirty` below) is narrowed relative to
 //!   `worktrees.DirtyDetail.describe()`: it reports modified/untracked
 //!   counts and up to three example paths, but not the trailing "N
 //!   commits ahead", which needs a merge-base lookup this file does not
 //!   make.
-//! - `limited_count`/`acknowledged` come from a raw count of
-//!   `event=limit`/`event=acknowledged` records naming the task — real,
-//!   but not `supersede`-aware the way `board.py`'s fuller resolve is.
+//! - `limited_count` comes from a raw count of `event=limit` records naming
+//!   the task — real, but not `supersede`-aware the way `board.py`'s fuller
+//!   resolve is. `acknowledged` asks whether the newest outcome line is the
+//!   acknowledged one (`mv_state::tasks::acknowledged_tasks`).
 //! - OWED REPLIES, MAIL, and LAST CYCLE are filled from each project's
 //!   routing log / `activity.cursor` / `activity.lastseen` /
 //!   `orchestrator-pass`. MAIL is one line per project **in the board's
@@ -96,8 +96,8 @@ use time::OffsetDateTime;
 
 use mv_board::accounts::{AccountSnapshot, AccountState};
 use mv_board::card::{
-    BacklogItemSnapshot, BacklogStatus, DirtyDone, DispatchedTaskSnapshot, LiveAgentStatus,
-    TaskOutcome,
+    placement, BacklogItemSnapshot, BacklogStatus, DirtyDone, DispatchedTaskSnapshot,
+    LiveAgentStatus, Placement, TaskOutcome,
 };
 use mv_board::render::{BoardSnapshot, FleetHealth, FleetSnapshot, ProjectSnapshot};
 use mv_board::status_cards::{
@@ -110,7 +110,6 @@ use mv_engine::{breaker, limits, usage};
 use mv_state::activity::{CloseRecord, MessageRecord};
 use mv_state::backlog;
 use mv_state::backlog::BacklogItem;
-#[cfg(test)]
 use mv_state::index::records as index_records;
 use mv_state::index::{FileKey, IndexedRecord, LogSnapshot, Selector};
 use mv_state::log::LogRecord;
@@ -1874,6 +1873,7 @@ impl LiveSource {
             let fold = self.project_fold(project, &root);
             let tasks = resolve_tasks_from(
                 &fold.task_records,
+                &mv_state::tasks::acknowledged_tasks(&fold.task_indexed),
                 &root,
                 agents,
                 now,
@@ -2900,7 +2900,7 @@ fn latest_matching<'a>(
 
 /// Last-write-wins fold of every task-scoped event in `records`. One
 /// forward pass replaces the per-task reverse scans (last matching
-/// dispatch/started/acknowledged, last result/supersede, and a full-log
+/// dispatch/started, last result/supersede, and a full-log
 /// `limit` count) that [`resolve_one_task`] used to do — at fleet scale
 /// that was O(tasks × log lines) and dominated a warm `board --all`.
 pub(super) struct TaskEvents<'a> {
@@ -2911,9 +2911,10 @@ pub(super) struct TaskEvents<'a> {
     /// pane creation and `agent start` (card `20261118-b-c328a3` M2).
     pane: Option<&'a LogRecord>,
     pub(super) started: Option<&'a LogRecord>,
-    acknowledged: Option<&'a LogRecord>,
     pub(super) outcome: Option<&'a LogRecord>,
     limited_count: u32,
+    /// No later task was started in [`TaskEvents::effective_pane`].
+    owns_pane: bool,
 }
 
 impl<'a> TaskEvents<'a> {
@@ -2930,10 +2931,19 @@ impl<'a> TaskEvents<'a> {
             .and_then(|r| r.fields.get("pane"))
             .or_else(|| self.pane.and_then(|r| r.fields.get("pane")))
     }
+
+    /// `listed`, the agent Herdr lists in this task's pane, if it is still
+    /// this task's own. Herdr uses pane ids again, so once a run has ended
+    /// the id alone may name somebody else's pane.
+    pub(super) fn own_agent<'b>(&self, listed: Option<&'b LiveAgent>) -> Option<&'b LiveAgent> {
+        let name = self.dispatch?.fields.get("agent")?;
+        listed.filter(|agent| self.owns_pane && &agent.name == name)
+    }
 }
 
 pub(super) fn index_task_events(records: &[LogRecord]) -> HashMap<&str, TaskEvents<'_>> {
     let mut map: HashMap<&str, TaskEvents<'_>> = HashMap::new();
+    let mut pane_owner: HashMap<&str, &str> = HashMap::new();
     for record in records {
         let Some(task_id) = record.fields.get("task").map(String::as_str) else {
             continue;
@@ -2945,10 +2955,15 @@ pub(super) fn index_task_events(records: &[LogRecord]) -> HashMap<&str, TaskEven
             dispatch: None,
             pane: None,
             started: None,
-            acknowledged: None,
             outcome: None,
             limited_count: 0,
+            owns_pane: false,
         });
+        if matches!(record.event(), "pane" | "started") {
+            if let Some(pane) = record.fields.get("pane") {
+                pane_owner.insert(pane, task_id);
+            }
+        }
         match record.event() {
             "dispatch" => entry.dispatch = Some(record),
             "pane" => entry.pane = Some(record),
@@ -2959,7 +2974,6 @@ pub(super) fn index_task_events(records: &[LogRecord]) -> HashMap<&str, TaskEven
                     entry.outcome = None;
                 }
             }
-            "acknowledged" => entry.acknowledged = Some(record),
             "limit" => entry.limited_count += 1,
             "result" if record.fields.get("status").map(String::as_str) != Some("none") => {
                 entry.outcome = Some(record);
@@ -2967,6 +2981,11 @@ pub(super) fn index_task_events(records: &[LogRecord]) -> HashMap<&str, TaskEven
             "supersede" => entry.outcome = Some(record),
             _ => {}
         }
+    }
+    for (task_id, entry) in &mut map {
+        entry.owns_pane = entry
+            .effective_pane()
+            .is_some_and(|pane| !pane.is_empty() && pane_owner.get(pane.as_str()) == Some(task_id));
     }
     map
 }
@@ -3021,7 +3040,6 @@ fn resolve_tasks(
     resolve_tasks_with(root, agents, now, None)
 }
 
-#[cfg(test)]
 pub(super) fn resolve_tasks_with(
     root: &Path,
     agents: Option<&[LiveAgent]>,
@@ -3032,12 +3050,39 @@ pub(super) fn resolve_tasks_with(
         || mv_state::log::is_hub_root(root),
         |(_, name)| name == mv_state::activity::HUB_PROJECT_NAME,
     );
-    let records: Vec<LogRecord> = mv_state::log::routing_log_path(root, is_hub)
+    let indexed = mv_state::log::routing_log_path(root, is_hub)
         .ok()
         .and_then(|log_path| index_records(&log_path, Selector::Tasks).ok())
-        .map(|indexed| indexed.iter().filter_map(|r| r.parse().ok()).collect())
         .unwrap_or_default();
-    resolve_tasks_from(&records, root, agents, now, context)
+    let records: Vec<LogRecord> = indexed.iter().filter_map(|r| r.parse().ok()).collect();
+    let acknowledged = mv_state::tasks::acknowledged_tasks(&indexed);
+    resolve_tasks_from(&records, &acknowledged, root, agents, now, context)
+}
+
+/// The tasks behind the board's "N acknowledged outcomes" line, for `tasks
+/// --acknowledged`: the same resolve and the same rule, so that the list and
+/// the count agree.
+pub(super) fn acknowledged_outcomes(
+    root: &Path,
+    live: Option<&[mv_state::tasks::LiveAgentStatus]>,
+) -> HashSet<String> {
+    let agents: Option<Vec<LiveAgent>> = live.map(|live| {
+        live.iter()
+            .map(|agent| LiveAgent {
+                pane_id: agent.pane_id.clone(),
+                name: agent.name.clone().unwrap_or_default(),
+                status: agent
+                    .status
+                    .map(|status| status.as_str().to_string())
+                    .unwrap_or_default(),
+            })
+            .collect()
+    });
+    resolve_tasks_with(root, agents.as_deref(), now_utc(), None)
+        .into_iter()
+        .filter(|task| placement(task) == Placement::Acknowledged)
+        .map(|task| task.task_id)
+        .collect()
 }
 
 /// One project resolve's live agents, keyed once so each task's pane and
@@ -3081,8 +3126,11 @@ impl<'a> LiveAgentIndex<'a> {
     }
 }
 
+/// `acknowledged` is [`mv_state::tasks::acknowledged_tasks`]'s answer for the
+/// same records.
 fn resolve_tasks_from(
     records: &[LogRecord],
+    acknowledged: &std::collections::BTreeSet<String>,
     root: &Path,
     agents: Option<&[LiveAgent]>,
     now: OffsetDateTime,
@@ -3131,12 +3179,55 @@ fn resolve_tasks_from(
                 legacy_owner,
                 &mut lane_probe_cache,
             )?;
+            task.acknowledged = acknowledged.contains(task_id);
+            let listed = event
+                .effective_pane()
+                .and_then(|pane| agents?.by_pane(pane));
+            apply_ended_pane(&mut task, event.own_agent(listed));
             if let Some((config, binary)) = context {
                 probe_task_prompt(&mut task, event, agents, config, binary);
             }
             Some(task)
         })
         .collect()
+}
+
+/// Adds what a task's own live pane says once the run has ended: the log
+/// holds a blocked outcome, or the status file holds a token, readable or
+/// not. A prompt that is open there still waits for the human. Otherwise an
+/// open pane keeps the card of an acknowledged outcome on the board.
+fn apply_ended_pane(task: &mut DispatchedTaskSnapshot, own: Option<&LiveAgent>) {
+    let recorded = task.outcome == Some(TaskOutcome::Blocked);
+    let Some(agent) = own.filter(|_| recorded || ended_unrecorded(task)) else {
+        return;
+    };
+    if agent.status == "blocked" {
+        task.live_status = Some(LiveAgentStatus::HerdrBlocked);
+        add_state_note(task, "blocked on a prompt in its pane".to_string());
+    } else if recorded {
+        task.live_status = Some(if agent.status == "working" {
+            LiveAgentStatus::Running
+        } else {
+            LiveAgentStatus::Stalled
+        });
+        add_state_note(task, "its pane is still open".to_string());
+    }
+}
+
+/// Whether the status file holds a token that the log has no outcome for.
+fn ended_unrecorded(task: &DispatchedTaskSnapshot) -> bool {
+    matches!(
+        task.live_status,
+        Some(LiveAgentStatus::Unrecorded | LiveAgentStatus::Garbled)
+    )
+}
+
+/// Puts `note` first: it is news about the pane, and a card has little room.
+fn add_state_note(task: &mut DispatchedTaskSnapshot, note: String) {
+    task.state_note = Some(match task.state_note.take() {
+        Some(before) => format!("{note}, {before}"),
+        None => note,
+    });
 }
 
 /// The two roles Python's reference gives their own worktree and branch
@@ -3399,8 +3490,11 @@ fn probe_task_prompt(
     // BLOCKED column by `herdr_blocked` instead (a separate, pre-computed
     // set), never through this probe. Found via `conformance/diff_fuzz.py`
     // seed 50007 (an extra `agent read` for a herdr-blocked pane).
-    if task.outcome.is_some()
-        || !matches!(
+    // A run that ended is probed too, once its pane is known to be its own:
+    // a prompt can still be open there.
+    let ended = task.outcome.is_some() || ended_unrecorded(task);
+    if !ended
+        && !matches!(
             task.live_status,
             Some(LiveAgentStatus::Running | LiveAgentStatus::Stalled)
         )
@@ -3417,6 +3511,9 @@ fn probe_task_prompt(
         return;
     };
     if current.status == "working" {
+        return;
+    }
+    if ended && (current.status == "blocked" || events.own_agent(Some(current)).is_none()) {
         return;
     }
     let Some(account) = config.accounts.get(&task.account) else {
@@ -3439,7 +3536,7 @@ fn probe_task_prompt(
     };
     if let Some(rule) = rule {
         task.live_status = Some(LiveAgentStatus::PromptBlocked);
-        task.state_note = Some(format!("blocked on prompt: {rule}"));
+        set_prompt_note(task, ended, format!("blocked on prompt: {rule}"));
     } else if let Some(reason @ ("menu" | "approval dialog or menu")) =
         mv_engine::runner::attention_reason_for(&text, &account.kind)
     {
@@ -3448,7 +3545,13 @@ fn probe_task_prompt(
         // Reuse the vendor-aware detector on the same visible read so
         // the board shows it as BLOCKED.
         task.live_status = Some(LiveAgentStatus::PromptBlocked);
-        task.state_note = Some(format!("blocked on prompt: {reason} (open picker)"));
+        set_prompt_note(
+            task,
+            ended,
+            format!("blocked on prompt: {reason} (open picker)"),
+        );
+    } else if ended {
+        // Its outcome already says more than a background job would.
     } else if account.kind == "claude"
         && matches!(current.status.as_str(), "idle" | "done")
         && mv_engine::sweep_nudges::waiting_on_shell(&text)
@@ -3480,6 +3583,15 @@ fn probe_task_prompt(
                 .to_string(),
         );
     }
+}
+
+/// A prompt replaces the note of a lane that merely stalled at it. A run that
+/// `ended` keeps its own note behind it: that reason is still true.
+fn set_prompt_note(task: &mut DispatchedTaskSnapshot, ended: bool, note: String) {
+    if !ended {
+        task.state_note = None;
+    }
+    add_state_note(task, note);
 }
 
 fn resolve_title(root: &Path, task_id: &str, branch: Option<&str>) -> Option<String> {
@@ -3644,7 +3756,7 @@ fn resolve_one_task(
         let token = mv_board::layout::truncate(raw, 80);
         state_note = Some(format!(
             "status file holds an unrecognized value ('{token}'): neither empty (still running) \
-             nor one of done/blocked/failed \u{2014} needs a human look, not an assumption \
+             nor one of done/blocked/failed \u{2014} needs a look, not an assumption \
              either way. `--close-stranded` can record a terminal outcome for it."
         ));
     } else if let Some(status) = status {
@@ -3668,9 +3780,8 @@ fn resolve_one_task(
         // "needs --reconcile" case below, same as when no listing exists at
         // all. Checking `agents.is_some()` alone wrongly called every
         // UNRECORDED task "pane gone" whenever Herdr was merely reachable —
-        // found via `conformance/diff_fuzz.py` seed 50034, which also forced
-        // the card into BLOCKED (`card::split_dispatched`'s "pane gone,
-        // status " bypass) where Python kept it IN PROGRESS.
+        // found via `conformance/diff_fuzz.py` seed 50034, which also marked
+        // the card as one its Nexus has to look at (`card::placement`).
         let pane_confirmed_gone = agents.is_some() && pane.is_some() && matched.is_none();
         state_note = match (
             still_working,
@@ -4680,8 +4791,8 @@ mod tests {
     /// *from* that listing. A done-but-unrecorded task whose pane is still
     /// listed (just not `working`, e.g. `done`) is the ordinary "needs
     /// --reconcile" case, same as when Herdr cannot be reached at all; it
-    /// must not read as "pane gone, status done" (which also forces the
-    /// card into BLOCKED via `card::split_dispatched`) just because *some*
+    /// must not read as "pane gone, status done" (which also sends its
+    /// Nexus to look, `card::placement`) just because *some*
     /// agent list came back.
     #[test]
     fn an_unrecorded_done_task_whose_pane_is_still_listed_needs_reconcile_not_pane_gone() {
@@ -4713,8 +4824,8 @@ mod tests {
     /// The pane-confirmed-gone counterpart to the test above: the same
     /// done-but-unrecorded task, but its recorded pane is genuinely absent
     /// from a reachable listing. This is the one case `state_note` must
-    /// still call "pane gone", so BLOCKED still gets it
-    /// (`card::split_dispatched`'s bypass, critic finding 6).
+    /// still call "pane gone", so its Nexus still has to look at it
+    /// (`card::placement`, critic finding 6).
     #[test]
     fn an_unrecorded_done_task_whose_pane_is_confirmed_gone_still_reports_pane_gone() {
         let root = temp_project("unrecorded-pane-confirmed-gone");
@@ -4783,13 +4894,11 @@ mod tests {
             .expect("a garbled task always carries a note");
         assert!(note.contains("donedone"), "note was: {note}");
 
-        let (blocked, in_progress) = mv_board::card::split_dispatched(&tasks);
         assert_eq!(
-            blocked.len(),
-            1,
+            placement(&tasks[0]),
+            Placement::NeedsNexus,
             "garbled must read as needing a look, not running"
         );
-        assert!(in_progress.is_empty());
     }
 
     /// Card `20261118-b-c328a3` M2: a kill between pane creation and
@@ -4958,6 +5067,122 @@ mod tests {
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].outcome, Some(TaskOutcome::Blocked));
         assert!(tasks[0].state_note.is_none());
+    }
+
+    /// `Placement` of the one task whose dispatch, start in `w1:p1` and
+    /// further `events` make up the log, with `listed` agents as `(pane,
+    /// name, status)`.
+    fn placed_with(
+        root: &Path,
+        status: &str,
+        events: &[&str],
+        listed: &[(&str, &str, &str)],
+    ) -> (Placement, Option<String>) {
+        let task_id = "20261102-builder-abcdef";
+        std::fs::write(task_dir(root, task_id).join("status"), status).unwrap();
+        let mut log = format!(
+            "2026-11-02T00:00:00Z\tevent=dispatch\ttask={task_id}\trole=scout\taccount=seat-a\tagent=sb-scou-cx\n\
+             2026-11-02T00:00:01Z\tevent=started\ttask={task_id}\tpane=w1:p1\n"
+        );
+        for event in events {
+            let event = event.replace("TASK", task_id);
+            log.push_str(&format!("2026-11-02T00:05:00Z\tevent={event}\n"));
+        }
+        std::fs::write(root.join(".multiverse/routing.log"), log).unwrap();
+        let agents: Vec<LiveAgent> = listed
+            .iter()
+            .map(|(pane_id, name, status)| LiveAgent {
+                pane_id: (*pane_id).into(),
+                name: (*name).into(),
+                status: (*status).into(),
+            })
+            .collect();
+        let tasks = resolve_tasks(root, Some(&agents), now_utc());
+        let task = tasks.iter().find(|task| task.task_id == task_id).unwrap();
+        (placement(task), task.state_note.clone())
+    }
+
+    const BLOCKED_LINE: &str = "result\ttask=TASK\tstatus=blocked";
+    /// The first outcome is line 3: dispatch, start, outcome.
+    const SEEN_LINE: &str = "acknowledged\ttask=TASK\tacknowledges=3";
+
+    /// Card `20261229-b-2849eb`: from the log to the column. Revert: take any
+    /// acknowledgement of the task for one of its newest outcome, and the
+    /// third case reads `Acknowledged`.
+    #[test]
+    fn an_outcome_counts_as_acknowledged_only_until_the_next_one() {
+        let root = temp_project("acknowledged-outcomes");
+        for (events, expected) in [
+            (&[BLOCKED_LINE][..], Placement::NeedsNexus),
+            (&[BLOCKED_LINE, SEEN_LINE][..], Placement::Acknowledged),
+            (
+                &[BLOCKED_LINE, SEEN_LINE, BLOCKED_LINE][..],
+                Placement::NeedsNexus,
+            ),
+        ] {
+            let (found, note) = placed_with(&root, "blocked", events, &[]);
+            assert_eq!(found, expected, "{events:?}");
+            assert_eq!(note, None, "{events:?}");
+            let listed = acknowledged_outcomes(&root, Some(&[]));
+            assert_eq!(
+                listed.len(),
+                usize::from(expected == Placement::Acknowledged),
+                "`tasks --acknowledged` must list what the board counts: {events:?}"
+            );
+        }
+    }
+
+    /// Revert: skip `apply_ended_pane`, and the first two cases are counted
+    /// away while their pane is open; skip the checks in `own_agent`, and a
+    /// pane id somebody else has now keeps an old outcome on the board.
+    #[test]
+    fn an_acknowledged_outcome_keeps_its_card_while_its_own_pane_is_live() {
+        let root = temp_project("acknowledged-live-pane");
+        let seen = [BLOCKED_LINE, SEEN_LINE];
+        let place = |events: &[&str], listed: &[(&str, &str, &str)]| {
+            placed_with(&root, "blocked", events, listed)
+        };
+        assert_eq!(
+            place(&seen, &[("w1:p1", "sb-scou-cx", "blocked")]),
+            (
+                Placement::Blocked,
+                Some("blocked on a prompt in its pane".into())
+            )
+        );
+        assert_eq!(
+            place(&seen, &[("w1:p1", "sb-scou-cx", "idle")]),
+            (Placement::InProgress, Some("its pane is still open".into()))
+        );
+        let gone = (Placement::Acknowledged, None);
+        assert_eq!(place(&seen, &[("w1:p1", "other-scou-cx", "blocked")]), gone);
+        assert_eq!(place(&seen, &[("w1:p2", "sb-scou-cx", "blocked")]), gone);
+        let reused = [
+            BLOCKED_LINE,
+            SEEN_LINE,
+            "started\ttask=20261103-scout-bbbbbb\tpane=w1:p1",
+        ];
+        assert_eq!(place(&reused, &[("w1:p1", "sb-scou-cx", "blocked")]), gone);
+    }
+
+    /// A finished run whose own pane still shows a prompt waits for the
+    /// human, and its card keeps the other reason too.
+    #[test]
+    fn a_prompt_in_the_pane_of_a_finished_run_is_in_blocked() {
+        let root = temp_project("ended-at-prompt");
+        for (status, reason) in [
+            ("done", "unrecorded, needs --reconcile"),
+            ("donedone", "unrecognized value"),
+        ] {
+            let (found, note) =
+                placed_with(&root, status, &[], &[("w1:p1", "sb-scou-cx", "blocked")]);
+            assert_eq!(found, Placement::Blocked, "{status}");
+            let note = note.unwrap();
+            assert!(
+                note.starts_with("blocked on a prompt in its pane, "),
+                "{note}"
+            );
+            assert!(note.contains(reason), "{note}");
+        }
     }
 
     #[test]
@@ -6179,6 +6404,58 @@ esac"#,
         }
     }
 
+    /// Card `20261229-b-2849eb`: a prompt Herdr calls idle also keeps an
+    /// acknowledged outcome in BLOCKED. Revert: return early from
+    /// `probe_task_prompt` for every recorded outcome.
+    #[test]
+    fn an_acknowledged_outcome_at_a_prompt_herdr_calls_idle_is_blocked() {
+        let root = temp_project("board-acknowledged-prompt");
+        let task = "20000101-scout-aaaaaa";
+        task_dir(&root, task);
+        let stamp = mv_core::time::now_stamp();
+        std::fs::write(
+            root.join(".multiverse/routing.log"),
+            format!("{stamp}\tevent=dispatch\ttask={task}\trole=scout\taccount=seat\tagent=mv-scout-cx\n{stamp}\tevent=started\ttask={task}\tpane=w1:p1\n{stamp}\tevent=result\ttask={task}\tstatus=blocked\n{stamp}\tevent=acknowledged\ttask={task}\tacknowledges=3\n"),
+        )
+        .unwrap();
+        let config = mv_config::load::load_config_str(&format!("[accounts.seat]\nkind = 'codex'\nconfig_dir_var = 'CODEX_HOME'\nconfig_dir = {:?}\nshort = 'cx'\n[projects.demo]\npath = {:?}\n", root.join("vendor").to_str().unwrap(), root.to_str().unwrap()), Path::new("config.toml")).unwrap();
+        let source = live_source(config, &root.join("state"));
+        let fake = fake_board_herdr(
+            &root,
+            r#"cd "$(dirname "$0")" || exit 1
+case "$1 $2" in
+'agent list') printf '%s\n' '{"result":{"agents":[{"pane_id":"w1:p1","name":"mv-scout-cx","agent_status":"idle"}]}}' ;;
+'agent read') cat pane-text ;;
+*) exit 1 ;;
+esac"#,
+        );
+        for (text, expected, note) in [
+            (
+                include_str!(
+                    "../../../../tests/fixtures/sandbox-dialog/codex-directory-trust-prompt.txt"
+                ),
+                Placement::Blocked,
+                "blocked on prompt: codex_directory_trust_prompt, its pane is still open",
+            ),
+            (
+                "\u{203a} Ask Codex to do anything\n",
+                Placement::InProgress,
+                "its pane is still open",
+            ),
+        ] {
+            std::fs::write(root.join("pane-text"), text).unwrap();
+            let (_, view) = source
+                .snapshot_with(&BoardScope::All, fake.to_str().unwrap())
+                .unwrap();
+            let BoardView::Project(snapshot) = view else {
+                panic!("one project")
+            };
+            let task = &snapshot.project.tasks[0];
+            assert_eq!(placement(task), expected);
+            assert_eq!(task.state_note.as_deref(), Some(note));
+        }
+    }
+
     /// Approval wording takes precedence over the generic menu reason.
     /// Accepting only `Some("menu")` leaves this Claude lane Stalled.
     #[test]
@@ -6640,7 +6917,7 @@ cat "$(dirname "$0")/pane-text""#,
     /// file says `done` with no `event=result` confirming it, and its own
     /// lane still holds an uncommitted change — `dirty_done_detail` must
     /// be populated (and the task not dropped as finished), so
-    /// `mv_board::card::split_dispatched` routes it to BLOCKED instead of
+    /// `mv_board::card::placement` has its Nexus look at it instead of
     /// silently finishing it.
     #[test]
     fn a_done_status_with_an_uncommitted_lane_is_dirty_done_not_finished() {
@@ -6668,10 +6945,7 @@ cat "$(dirname "$0")/pane-text""#,
                 "0 modified + 1 untracked: uncommitted.txt".into()
             ))
         );
-
-        let (blocked, in_progress) = mv_board::card::split_dispatched(&tasks);
-        assert_eq!(blocked.len(), 1);
-        assert!(in_progress.is_empty());
+        assert_eq!(placement(task), Placement::NeedsNexus);
     }
 
     /// The same status/role/branch shape, but a clean lane: `_dirty_done`
@@ -6703,7 +6977,7 @@ cat "$(dirname "$0")/pane-text""#,
     }
 
     /// Card `20261229-b-b74759`: a `done` lane whose `git status` fails or
-    /// hangs says so on the board and sits in BLOCKED, for the one probe it
+    /// hangs says so on the board for its Nexus, for the one probe it
     /// always cost. Its card does not say it has uncommitted changes (card
     /// `20261229-b-bb7267`). A lane whose directory is gone shows nothing.
     /// Revert: answer `None`, or `Uncommitted`, from `dirty_lane_detail` when
@@ -6748,8 +7022,8 @@ cat "$(dirname "$0")/pane-text""#,
         for tasks in [failed, hung] {
             assert_eq!(tasks[0].dirty_done_detail, Some(DirtyDone::Unreadable));
             let (blocked, in_progress) = mv_board::card::split_dispatched(&tasks);
-            assert_eq!((blocked.len(), in_progress.len()), (1, 0));
-            let card = blocked[0].status_text.as_deref().unwrap();
+            assert_eq!((blocked.len(), in_progress.len()), (0, 1));
+            let card = in_progress[0].status_text.as_deref().unwrap();
             assert!(card.contains("git could not read the lane"), "{card}");
             assert!(!card.contains("has uncommitted changes"), "{card}");
         }
@@ -7898,10 +8172,6 @@ scout = ["seat"]
                 latest_matching(&records, "dispatch", task_id)
             );
             assert_eq!(entry.started, latest_matching(&records, "started", task_id));
-            assert_eq!(
-                entry.acknowledged,
-                latest_matching(&records, "acknowledged", task_id)
-            );
             assert_eq!(entry.outcome, latest_outcome(&records, task_id));
             let limited = records
                 .iter()
