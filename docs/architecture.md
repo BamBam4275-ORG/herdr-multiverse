@@ -647,6 +647,23 @@ and prune reports a warning without failing. See
 [configuration](configuration.md#lane-service-manager-guard) for allow lists
 and limits.
 
+When `[heavy] build_host` is set, `write_build_host_guard` adds `ssh`, `scp`
+and `sftp` wrappers to the same directory. They apply the project's
+`lane_remote` setting to connections to that host, and
+`commands::heavy::lane_remote_for` is the one lookup for them, for the deny
+rules and for `heavy run`. `BuildHostGuard::resolve` records the real programs
+and the host's name and port when the lane starts. The `ssh` wrapper compares
+them with the real `ssh -G` for the caller's arguments, then execs the real
+`ssh`, warns first, or exits 2. It does not connect to decide. With `refuse`,
+`trust::direct_ssh_deny_args` also denies the absolute `/usr/bin` paths to
+Claude and Grok lanes.
+
+This too stops accidents and is not a security boundary. Absolute paths where
+no deny rule applies, a lost `PATH` prefix, `rsync -e` or `GIT_SSH` naming
+another program, an address `ssh -G` prints differently, another SSH client,
+`MULTIVERSE_HEAVY_HOST` set by hand, and an edited wrapper all get round it.
+See [Lane build host guard](configuration.md#lane-build-host-guard).
+
 ## Lane trust records
 
 `mv-engine::runner::lane_trust` records each folder-trust entry that dispatch

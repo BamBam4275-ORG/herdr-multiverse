@@ -95,7 +95,8 @@ use sha2::{Digest, Sha256};
 use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM};
 
 use mv_config::load::{
-    self, Account, Config, FallbackPolicy as ConfigFallbackPolicy, Project, RoleSettings,
+    self, Account, Config, FallbackPolicy as ConfigFallbackPolicy, LaneRemote, Project,
+    RoleSettings,
 };
 use mv_config::roles::Role;
 use mv_core::proc::{self, Limits};
@@ -9802,6 +9803,15 @@ impl mv_state::worktrees::LaneObserver for AlreadyCheckedLaneObserver {
 }
 
 impl RealDispatchStore {
+    /// The configured build host and the setting that `heavy run` applies to
+    /// a lane of this project; `None` without a build host.
+    fn build_host_rule(&self) -> Option<runner::BuildHostRule> {
+        Some(runner::BuildHostRule {
+            alias: self.config.heavy.build_host.clone()?,
+            policy: super::heavy::lane_remote_for(&self.config, Some(&self.project_name)),
+        })
+    }
+
     /// What must hold for this dispatch's own task before any fleet count:
     /// readable history, no project halt, a valid `lane_env_file`, a free
     /// task id, and an adoptable `--into` lane. The caller holds the fleet
@@ -10303,6 +10313,16 @@ impl DispatchStore for RealDispatchStore {
             .then_some(Path::new(runner::SANDBOX_EXEC_PATH))
     }
 
+    fn build_host_guard(&mut self, dir: &Path) -> Option<runner::BuildHostGuard> {
+        let rule = self.build_host_rule()?;
+        let path = std::env::var_os("PATH");
+        let (guard, warning) = runner::BuildHostGuard::resolve(dir, rule, path.as_deref());
+        if let Some(warning) = warning {
+            self.warn(&warning);
+        }
+        Some(guard)
+    }
+
     fn release_lane_env(&mut self) {
         self.lane_env_snapshot = None;
     }
@@ -10593,6 +10613,12 @@ impl DispatchStore for RealDispatchStore {
             self.role,
             &self.project_root,
         ));
+        if self
+            .build_host_rule()
+            .is_some_and(|rule| rule.policy == LaneRemote::Refuse)
+        {
+            native_args.extend(mv_engine::trust::direct_ssh_deny_args(&self.account.kind));
+        }
         let short = self
             .config
             .projects
@@ -18844,6 +18870,61 @@ review_scope = "repo"
             "{line}"
         );
         assert!(line.contains(" '--deny' 'Bash(sudo *)' "), "{line}");
+    }
+
+    /// Card `20261229-b-368b3a`: the project's own `lane_remote` decides both
+    /// the wrapper's policy and the direct `ssh` denies. Fails if the denies
+    /// ignore the setting or the missing build host, if the fleet value beats
+    /// the project's, or if any other launch argument changes with it.
+    #[test]
+    fn lane_remote_refuse_adds_the_direct_ssh_denies_and_nothing_else() {
+        let _cwd = mv_state::worktrees::CwdProbeOverride::none();
+        let _herdr = HerdrEnvGuard::unreachable();
+        let home = mv_core::test_support::private_tempdir();
+        let _home = HomeEnvGuard::set(home.path());
+        let repo = mv_core::test_support::private_tempdir();
+        let project = std::fs::canonicalize(repo.path()).unwrap();
+        git(&project, &["init", "-q", "-b", "main"]);
+        let config_dir = mv_core::test_support::private_tempdir();
+        let host = "build_host = 'build-alias'\n";
+        for kind in ["claude", "grok", "codex"] {
+            let mut plain = None;
+            for (host, fleet, own, policy) in [
+                ("", "refuse", "refuse", None),
+                (host, "refuse", "allow", Some(LaneRemote::Allow)),
+                (host, "allow", "refuse", Some(LaneRemote::Refuse)),
+            ] {
+                let mut store = store_for(
+                    &project,
+                    config_dir.path(),
+                    Role::Council,
+                    "20261230-council-aaaaaa",
+                );
+                store.account.kind = kind.into();
+                store.config = load::load_config_str(
+                    &format!(
+                        "[heavy]\n{host}lane_remote = '{fleet}'\n\
+                         [projects.p]\npath = {project:?}\nlane_remote = '{own}'\n"
+                    ),
+                    &config_dir.path().join("config.toml"),
+                )
+                .unwrap();
+                let case = format!("{kind} {policy:?}");
+                assert_eq!(
+                    store.build_host_rule().map(|rule| rule.policy),
+                    policy,
+                    "{case}"
+                );
+                let args = store.prepare().unwrap().native_args;
+                let plain = plain.get_or_insert_with(|| args.clone());
+                let mut expected = plain.clone();
+                if policy == Some(LaneRemote::Refuse) {
+                    expected.extend(mv_engine::trust::direct_ssh_deny_args(kind));
+                    assert_eq!(args.len() > plain.len(), kind != "codex", "{case}");
+                }
+                assert_eq!(args, expected, "{case}");
+            }
+        }
     }
 
     // --- task 20261225-builder-ee8c65: the read-only rules, from `prepare`

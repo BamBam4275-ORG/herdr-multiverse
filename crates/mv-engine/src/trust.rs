@@ -543,6 +543,33 @@ pub fn claude_specialist_launch_args(
     args
 }
 
+/// Absolute paths that go round the lane guard's build host wrappers.
+const DIRECT_SSH_PATHS: &[&str] = &["/usr/bin/ssh", "/usr/bin/scp", "/usr/bin/sftp"];
+
+/// Deny arguments for a lane whose project sets `lane_remote = "refuse"`,
+/// after its other arguments (card `20261229-b-368b3a`). The caller passes
+/// them only then.
+///
+/// A rule sees the command's text, not where it connects, so this denies the
+/// absolute paths for every host. `ssh`, `scp` and `sftp` by name stay
+/// allowed: they reach the wrappers, which let other hosts through. Any kind
+/// but claude and grok gets nothing. A repeated
+/// [`CLAUDE_DISALLOWED_TOOLS_FLAG`] adds to the first.
+pub fn direct_ssh_deny_args(kind: &str) -> Vec<String> {
+    let rules = DIRECT_SSH_PATHS
+        .iter()
+        .flat_map(|path| [format!("Bash({path})"), format!("Bash({path} *)")]);
+    match kind {
+        "claude" => std::iter::once(CLAUDE_DISALLOWED_TOOLS_FLAG.to_string())
+            .chain(rules)
+            .collect(),
+        "grok" => rules
+            .flat_map(|rule| [GROK_DENY_FLAG.to_string(), rule])
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// Read-only commands a dispatched Grok critic or scout runs without a
 /// prompt (task `20261225-builder-ee8c65`): those seats sat 18-40 minutes on
 /// prompts for reads such as `git grep x | head`. Grok checks every segment
@@ -887,6 +914,34 @@ mod tests {
                         }
                     })
             })
+    }
+
+    /// Fails if a path or the bare form is dropped, if grok gets claude's
+    /// one-flag shape, if `ssh` by name is denied (it must reach the
+    /// wrapper), or if another vendor gets a rule.
+    #[test]
+    fn direct_ssh_denies_cover_the_absolute_paths_only() {
+        let expected = [
+            "Bash(/usr/bin/ssh)",
+            "Bash(/usr/bin/ssh *)",
+            "Bash(/usr/bin/scp)",
+            "Bash(/usr/bin/scp *)",
+            "Bash(/usr/bin/sftp)",
+            "Bash(/usr/bin/sftp *)",
+        ];
+        let claude = direct_ssh_deny_args("claude");
+        assert_eq!(claude[0], "--disallowedTools");
+        assert_eq!(claude[1..], expected);
+        let grok = direct_ssh_deny_args("grok");
+        assert_eq!(grok.len(), 2 * expected.len());
+        for (pair, rule) in grok.chunks(2).zip(expected) {
+            assert_eq!(pair, ["--deny", rule]);
+        }
+        for kind in ["codex", "agy"] {
+            assert!(direct_ssh_deny_args(kind).is_empty(), "{kind}");
+        }
+        assert!(bash_denied(&claude[1..], "/usr/bin/ssh build-alias ls"));
+        assert!(!bash_denied(&claude[1..], "ssh build-alias ls"));
     }
 
     /// Task `20261225-builder-0651d4`: the exact rules, spelled out so a

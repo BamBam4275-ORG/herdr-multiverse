@@ -232,6 +232,9 @@ fn read_build_host_load(alias: &str, remaining: Duration) -> LoadReading {
         return Err("ssh timed out after 0s".into());
     };
     let mut command = Command::new("ssh");
+    // In a lane `ssh` is the guard's wrapper. `lane_remote` was applied before
+    // this run queued, and this variable tells the wrapper so.
+    command.env("MULTIVERSE_HEAVY_HOST", alias);
     // ControlMaster=no reuses a running master but never leaves a new one behind.
     command
         .args(["-o", "BatchMode=yes", "-o", "ControlMaster=no", "-o"])
@@ -711,15 +714,20 @@ fn label(args: &ArgMatches, argv: &[OsString]) -> Result<String, Failure> {
 /// The `lane_remote` policy for the calling lane. `MULTIVERSE_PROJECT`, which
 /// the runner exports beside the task id, names the lane's own project wherever
 /// its cwd is. A lane launched by an older version has no such variable and
-/// falls back to `cwd_project`. When the project is still unknown, a `refuse`
-/// anywhere in the config applies.
+/// falls back to `cwd_project`.
 fn lane_remote_policy(config: &Config, cwd_project: Option<&str>) -> LaneRemote {
-    let project = match std::env::var_os("MULTIVERSE_PROJECT") {
-        Some(name) => name.to_str().and_then(|name| config.projects.get(name)),
-        None => cwd_project.and_then(|name| config.projects.get(name)),
-    };
+    match std::env::var_os("MULTIVERSE_PROJECT") {
+        Some(name) => lane_remote_for(config, name.to_str()),
+        None => lane_remote_for(config, cwd_project),
+    }
+}
+
+/// The `lane_remote` policy for a lane of `project`. Dispatch asks here too,
+/// for the lane's `ssh` wrapper and deny rules. When the project is unknown,
+/// a `refuse` anywhere in the config applies.
+pub(super) fn lane_remote_for(config: &Config, project: Option<&str>) -> LaneRemote {
     let fleet = config.heavy.lane_remote;
-    match project {
+    match project.and_then(|name| config.projects.get(name)) {
         Some(project) => project.lane_remote.unwrap_or(fleet),
         None if config
             .projects
