@@ -2328,11 +2328,8 @@ pub(crate) mod tests {
         );
         let warnings = take_torn_warnings();
         assert_eq!(warnings.len(), 1);
-        assert!(
-            warnings[0].contains(&sidecars[0].display().to_string()),
-            "{}",
-            warnings[0]
-        );
+        let sidecar = sidecars[0].file_name().unwrap().to_str().unwrap();
+        assert!(warnings[0].contains(sidecar), "{}", warnings[0]);
     }
 
     // Windows has no folder mode that forbids new files to its owner. There
@@ -2978,13 +2975,9 @@ pub(crate) mod tests {
         ];
         for (name, kind, tail, complete) in cases {
             let _ = take_torn_warnings();
-            let path = project.0.join(name);
+            let path = project.0.canonicalize().unwrap().join(name);
             fs::write(&path, tail).unwrap();
-            let mut file = OpenOptions::new()
-                .read(true)
-                .append(true)
-                .open(&path)
-                .unwrap();
+            let mut file = mv_core::private::open_file(&path, true).unwrap();
             append_complete_lines_for(&mut file, &path, &["next"], kind).unwrap();
             let after = fs::read(&path).unwrap();
             if complete {
@@ -3015,14 +3008,10 @@ pub(crate) mod tests {
                 AppendKind::QueueTelemetry,
             ] {
                 let project = TempProject::in_target();
-                let path = project.0.join("log");
+                let path = project.0.canonicalize().unwrap().join("log");
                 let source = b"complete\nunterminated fragment";
                 fs::write(&path, source).unwrap();
-                let mut file = OpenOptions::new()
-                    .read(true)
-                    .append(true)
-                    .open(&path)
-                    .unwrap();
+                let mut file = mv_core::private::open_file(&path, true).unwrap();
                 SIDECAR_FAIL_AT.with(|slot| slot.set(Some(step)));
                 let restore = Restore;
                 assert!(append_complete_lines_for(&mut file, &path, &["next"], kind).is_err());

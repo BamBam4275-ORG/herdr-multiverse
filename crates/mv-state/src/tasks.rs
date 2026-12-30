@@ -4638,7 +4638,7 @@ pub fn close_stranded(
                     format!(
                         "result.md exists at {} with no status file; the pane is gone and nothing \
                      further is coming",
-                        path.strip_prefix(root).unwrap_or(&path).display()
+                        crate::names::recorded_path(&path, root)
                     ),
                 )
             } else if !is_writing_role(&task.role) {
@@ -5082,7 +5082,7 @@ pub fn expire_awaiting(
         let state = if let Some(path) = awaiting_result_path(root, &task.task_id, lane) {
             format!(
                 "abandoned: pane gone, partial result kept at {}",
-                path.strip_prefix(root).unwrap_or(&path).display()
+                crate::names::recorded_path(&path, root)
             )
         } else {
             let (tip, has_unmerged) = branch_evidence(root, lane);
