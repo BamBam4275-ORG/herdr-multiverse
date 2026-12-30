@@ -27,7 +27,7 @@ use mv_engine::runner::{Herdr, ProcessHerdr};
 use mv_engine::selector;
 #[cfg(test)]
 use mv_state::tasks::sweep_tasks;
-use mv_state::tasks::{sweep_tasks_checked, SweepTask};
+use mv_state::tasks::{sweep_tasks_checked, LiveAgentStatus, SweepTask};
 
 use super::doctor::{project_path, resolve_config_path, state_dir_from_config};
 use super::{is_retired_role_key_error, MIGRATE_FIX_LINE};
@@ -127,7 +127,7 @@ fn project_open_agents(
 struct OpenSnapshot {
     counts: BTreeMap<String, u32>,
     by_short: BTreeMap<String, u32>,
-    panes: BTreeSet<String>,
+    agents: Vec<LiveAgentStatus>,
     live_nexus: BTreeSet<String>,
 }
 
@@ -162,10 +162,10 @@ fn any_capped_seat(
 }
 
 // Calls Herdr's `agent list` once and reduces its JSON payload to the
-// three shapes callers need: per-project open counts (via
+// shapes callers need: per-project open counts (via
 // `project_open_agents`), per-account-short open counts (via
-// `seatstate::cap_counts_from_payload`), and the raw set of pane
-// ids, all from the same live snapshot so the counts stay consistent
+// `seatstate::cap_counts_from_payload`), and pane occupants for awaiting
+// tasks, all from the same live snapshot so the counts stay consistent
 // with each other.
 fn fetch_live_open_counts(config: &Config) -> Result<OpenSnapshot, String> {
     let mut herdr = ProcessHerdr;
@@ -204,12 +204,32 @@ fn fetch_live_open_counts(config: &Config) -> Result<OpenSnapshot, String> {
     Ok(OpenSnapshot {
         counts: project_open_agents(config, &refs).map_err(|error| error.to_string())?,
         by_short,
-        panes: agents
+        agents: refs
             .iter()
-            .filter_map(|agent| agent["pane_id"].as_str().map(str::to_owned))
+            .filter_map(|agent| {
+                Some(LiveAgentStatus {
+                    pane_id: agent.pane?.to_string(),
+                    name: agent.name.map(str::to_owned),
+                    status: None,
+                })
+            })
             .collect(),
         live_nexus: live_nexus_projects(config, &refs),
     })
+}
+
+/// Runs still awaiting an outcome whose own agent is gone. A listed pane
+/// may belong to another run; `own_agent` checks its name and `pane_reused`.
+fn awaiting_count(tasks: &[SweepTask], live: &[LiveAgentStatus]) -> usize {
+    tasks
+        .iter()
+        .filter(|task| {
+            !task.recorded
+                && task.file_status.is_none()
+                && task.pane.is_some()
+                && task.own_agent(live).is_none()
+        })
+        .count()
 }
 
 /// Suffix on the hub project's `check` line so a first-run user can tell
@@ -1685,14 +1705,14 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
         }
     };
     let any_manual_start = config.projects.values().any(|project| !project.autostart);
-    let mut live_panes = None;
+    let mut live_agents = None;
     let mut live_nexus: Option<BTreeSet<String>> = None;
     let (open_counts, live_by_short) = if history_unreadable {
         (None, None)
     } else if needs_listing {
         match fetch_live_open_counts(&config) {
             Ok(snapshot) => {
-                live_panes = Some(snapshot.panes);
+                live_agents = Some(snapshot.agents);
                 live_nexus = Some(snapshot.live_nexus);
                 (Some(snapshot.counts), Some(snapshot.by_short))
             }
@@ -1899,15 +1919,8 @@ pub(crate) fn run(args: &ArgMatches) -> Result<(), Failure> {
             }
         };
         blocks.extend(unrecorded_note(&project.name, &tasks));
-        if let Some(panes) = &live_panes {
-            let awaiting = tasks
-                .iter()
-                .filter(|task| {
-                    !task.recorded
-                        && task.file_status.is_none()
-                        && task.pane.as_ref().is_some_and(|pane| !panes.contains(pane))
-                })
-                .count();
+        if let Some(live) = &live_agents {
+            let awaiting = awaiting_count(&tasks, live);
             if awaiting > 0 {
                 blocks.push(with_onboarding_link(format!("note: {} has {awaiting} task(s) awaiting with no live agent, still inside their {}m lease. `multiverse tasks {} --close-stranded` classifies one right now; left alone, `sweep` records it `failed` once the lease expires.", sanitize_field(&project.name), config.awaiting_lease_minutes, sanitize_field(&project.name)), NoteKind::Awaiting));
             }
@@ -2214,6 +2227,69 @@ mod tests {
             ),
         )
         .unwrap();
+    }
+
+    /// Card `20261230-b-65abb9`: the same pane id with a different
+    /// occupant is awaiting, but the run's own live agent is not.
+    #[test]
+    fn awaiting_count_matches_the_agent_name_as_well_as_the_pane() {
+        let dir = tempfile::tempdir().unwrap();
+        write_unrecorded(dir.path(), "sandbox-buil-st");
+        let tasks = sweep_tasks(dir.path());
+        assert_eq!(tasks.len(), 1);
+        let mut live = [LiveAgentStatus {
+            pane_id: "w1:p1".into(),
+            name: Some("other-buil-st".into()),
+            status: None,
+        }];
+        assert_eq!(awaiting_count(&tasks, &live), 1);
+        live[0].name = Some("sandbox-buil-st".into());
+        assert_eq!(awaiting_count(&tasks, &live), 0);
+        assert_eq!(awaiting_count(&tasks, &[]), 1);
+    }
+
+    #[test]
+    fn awaiting_count_excludes_a_later_run_in_a_reused_pane() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        write_unrecorded(dir.path(), "sandbox-buil-st");
+        let mut log = fs::OpenOptions::new()
+            .append(true)
+            .open(dir.path().join(".multiverse/routing.log"))
+            .unwrap();
+        writeln!(
+            log,
+            "2020-01-01T00:10:00+00:00\tevent=dispatch\ttask=20250101-builder-bbbbbb\t\
+             project=sandbox\trole=builder\tagent=sandbox-buil-st\n\
+             2020-01-01T00:10:01+00:00\tevent=started\ttask=20250101-builder-bbbbbb\t\
+             pane=w1:p1"
+        )
+        .unwrap();
+        let tasks = sweep_tasks(dir.path());
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks.iter().filter(|task| task.pane_reused).count(), 1);
+        let live = [LiveAgentStatus {
+            pane_id: "w1:p1".into(),
+            name: Some("sandbox-buil-st".into()),
+            status: None,
+        }];
+        assert_eq!(awaiting_count(&tasks, &live), 1);
+    }
+
+    #[test]
+    fn awaiting_count_excludes_recorded_terminal_and_unstarted_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        write_unrecorded(dir.path(), "sandbox-buil-st");
+        let mut tasks = sweep_tasks(dir.path());
+        tasks[0].recorded = true;
+        assert_eq!(awaiting_count(&tasks, &[]), 0);
+        tasks[0].recorded = false;
+        tasks[0].file_status = Some(mv_state::tasks::TaskStatus::Done);
+        assert_eq!(awaiting_count(&tasks, &[]), 0);
+        tasks[0].file_status = None;
+        tasks[0].pane = None;
+        assert_eq!(awaiting_count(&tasks, &[]), 0);
     }
 
     fn two_project_config(sandbox: &Path, other: &Path) -> Config {
