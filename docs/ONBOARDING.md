@@ -662,7 +662,7 @@ A task card's status line reads `<seat> <elapsed>`, then any of these:
 | `pane gone, status <s>` | The pane closed after writing status `<s>` | `multiverse tasks <project> --reconcile` |
 | `done but lane has uncommitted changes(...)` | The agent said done but left its worktree dirty | Commit in the lane, then `multiverse tasks <project> --reconcile`; to record a different outcome instead, see `multiverse tasks --help` for `--supersede` |
 | `done but git could not read the lane` | The agent said done, but `git status` failed or timed out in its worktree, so nobody knows whether it holds uncommitted work | Check the lane before pruning it: run `git status` in `.multiverse/worktrees/<task>` and fix what it reports, then `multiverse tasks <project> --reconcile` |
-| `awaiting, no live agent` | No status file and no pane | `multiverse tasks <project> --close-stranded`, or let `sweep` record it `failed` after the lease (60 minutes by default) |
+| `awaiting, no live agent` | No status file, and no pane or one that another agent has by now | `multiverse tasks <project> --close-stranded`, or let `sweep` record it `failed` after the lease (60 minutes by default) |
 | `stale: pane gone <age>` | Same as above, for longer than 30 minutes | `multiverse tasks <project> --close-stranded` |
 | `stalled, agent is live but not working` | The pane exists but Herdr says it is idle | `multiverse workers` to see the pane, then prompt the agent |
 | `possibly frozen: agent reports idle ...` | Idle with no status file for more than 30 minutes (often after host sleep) | `herdr agent prompt <agent>` or `multiverse dispatch --into <task>` |

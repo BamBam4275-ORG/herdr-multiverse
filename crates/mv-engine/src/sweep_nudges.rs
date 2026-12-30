@@ -598,12 +598,13 @@ fn recorded_task_ids(tasks: &[SweepTask]) -> BTreeSet<&str> {
         .collect()
 }
 
-fn pane_status(live: &[LiveAgentStatus], pane: &str) -> Option<AgentState> {
-    live.iter().find(|agent| agent.pane_id == pane)?.status
+/// The state of `task`'s own agent, never of whoever has its old pane id now.
+fn pane_status(live: &[LiveAgentStatus], task: &SweepTask) -> Option<AgentState> {
+    task.own_agent(live)?.status
 }
 
-fn is_live(live: &[LiveAgentStatus], pane: &str) -> bool {
-    live.iter().any(|agent| agent.pane_id == pane)
+fn is_live(live: &[LiveAgentStatus], task: &SweepTask) -> bool {
+    task.own_agent(live).is_some()
 }
 
 /// Re-verifies, from a listing taken right now — never the `live` snapshot
@@ -870,7 +871,7 @@ pub fn nudge_idle_lanes_to_finish(
             continue;
         }
         let pane = task.pane.as_deref().expect("base_eligible checked pane");
-        if !pane_status(live, pane).is_some_and(AgentState::is_ready_for_input) {
+        if !pane_status(live, task).is_some_and(AgentState::is_ready_for_input) {
             continue;
         }
         if mv_state::nudge_memory::finish_nudge_already_sent(project_root, &task.task_id, &recorded)
@@ -990,10 +991,10 @@ fn find_stuck_signal(
         .pane
         .as_deref()
         .expect("base_running_candidate checked pane");
-    if !is_live(live, pane) {
+    if !is_live(live, task) {
         return false;
     }
-    let working = pane_status(live, pane) == Some(AgentState::Working);
+    let working = pane_status(live, task) == Some(AgentState::Working);
     let Some(text) = safe_pane_text(herdr, task, pane, &account.kind) else {
         return false;
     };
@@ -1319,7 +1320,7 @@ pub fn cap_long_running_lanes(
             .pane
             .as_deref()
             .expect("base_running_candidate checked pane");
-        if !is_live(live, pane) {
+        if !is_live(live, task) {
             continue;
         }
         let Some(account) = account_for(task, config) else {
@@ -1347,7 +1348,7 @@ pub fn cap_long_running_lanes(
             let Some(text) = safe_pane_text(herdr, task, pane, &account.kind) else {
                 continue;
             };
-            let working = pane_status(live, pane) == Some(AgentState::Working);
+            let working = pane_status(live, task) == Some(AgentState::Working);
             // A healthy lane still `Working` past its cap gets no further
             // action beyond the one cap prompt already sent: time alone is
             // not a corroborating signal (real configs set caps as low as
@@ -1789,7 +1790,7 @@ fn submit_unsubmitted_composers(
             continue;
         }
         let pane = task.pane.as_deref().expect("base_eligible checked pane");
-        if !pane_status(live, pane).is_some_and(AgentState::is_ready_for_input) {
+        if !pane_status(live, task).is_some_and(AgentState::is_ready_for_input) {
             observe_followup_composer(project_root, &task.task_id, None, apply, now);
             continue;
         }
@@ -1942,7 +1943,7 @@ pub fn wake_stalled_lanes(
             continue;
         }
         let pane = task.pane.as_deref().expect("base_eligible checked pane");
-        if !pane_status(live, pane).is_some_and(AgentState::is_ready_for_input) {
+        if !pane_status(live, task).is_some_and(AgentState::is_ready_for_input) {
             continue;
         }
         if !mv_state::nudge_memory::finish_nudge_already_sent(
@@ -2235,6 +2236,7 @@ mod tests {
             outcome_ordinal: None,
             revisions: 0,
             brief_held: false,
+            pane_reused: false,
         }
     }
 
@@ -2543,6 +2545,57 @@ mod tests {
             herdr.prompts.is_empty(),
             "the finish nudge must never reach other-agent's pane"
         );
+    }
+
+    /// Card `20261230-b-f84818`. Revert: let `pane_status` and `is_live` ask
+    /// by pane id alone, and the pane of an agent that was never `t1`'s is
+    /// read, and `t1` reported as nudged and capped.
+    #[test]
+    fn a_pane_that_is_another_agents_now_is_neither_nudged_nor_capped() {
+        let config = config_with_codex_account("max_runtime_minutes = 1");
+        let own = task("t1", "codex-main", "w1:p1", 600);
+        let mut reused = own.clone();
+        reused.pane_reused = true;
+        for (t, name) in [(own, "other-agent"), (reused, "t1-agent")] {
+            let root = temp_project();
+            let live = vec![LiveAgentStatus {
+                pane_id: "w1:p1".to_string(),
+                name: Some(name.to_string()),
+                status: Some(AgentState::Idle),
+            }];
+            let mut herdr = FakeHerdr {
+                pane_text: "ready for next instruction",
+                prompts: Vec::new(),
+            };
+            let mut agents = FakeAgents { live: live.clone() };
+            let tasks = std::slice::from_ref(&t);
+            let now = mv_core::time::now_utc();
+            let nudged = nudge_idle_lanes_to_finish(
+                &root,
+                tasks,
+                &live,
+                &config,
+                true,
+                now,
+                &[],
+                &mut agents,
+                &mut herdr,
+            );
+            assert!(nudged.is_empty(), "{name}");
+            let capped = cap_long_running_lanes(
+                &root,
+                tasks,
+                &live,
+                &config,
+                true,
+                now,
+                &[],
+                &mut agents,
+                &mut herdr,
+            );
+            assert!(capped.is_empty(), "{name}");
+            assert!(herdr.prompts.is_empty(), "{name}");
+        }
     }
 
     #[test]

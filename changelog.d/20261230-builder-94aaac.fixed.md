@@ -4,3 +4,8 @@
   on an interrupt, and later in `sweep`, the reclaim before a dispatch,
   `tasks --reclaimable --yes` and a `-N` retry. Dead launches still close: an
   input line that is not recognised or cannot be read does not keep a pane.
+- Board, `status --json`, `tasks` and `sweep`: an unfinished task no longer shows
+  the state of another agent that Herdr has since put in its old pane. It reads
+  as awaiting, or can be recorded when it left a status file, even while that
+  agent works. `sweep` and `tasks --reconcile` no longer close the idle pane of
+  a later task that got the same pane id and the same agent name.

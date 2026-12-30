@@ -104,6 +104,9 @@ struct TaskEvents {
     /// The `rule=` of every `event=limit` recorded since this task's current
     /// pane started: banners a listing has already reported once.
     limit_rules: Vec<String>,
+    /// Whether a later task was started in [`TaskEvents::effective_pane`]:
+    /// the pane id is that task's now.
+    pane_reused: bool,
 }
 
 impl TaskEvents {
@@ -119,6 +122,17 @@ impl TaskEvents {
         self.started_pane
             .as_deref()
             .or(self.pane_event_pane.as_deref())
+    }
+
+    /// The agent `live` lists in this task's pane, unless it is somebody
+    /// else's by now. The same rule as [`mv_state::tasks::SweepTask::own_agent`].
+    fn own_agent<'a>(&self, live: &'a [LiveAgentStatus]) -> Option<&'a LiveAgentStatus> {
+        let pane = self.effective_pane().filter(|_| !self.pane_reused)?;
+        live.iter()
+            .find(|agent| agent.pane_id == pane)
+            .filter(|agent| {
+                mv_state::tasks::may_be_same_agent(&self.agent, agent.name.as_deref().unwrap_or(""))
+            })
     }
 }
 
@@ -150,6 +164,8 @@ fn gather_task_events(root: &Path) -> (HashMap<String, TaskEvents>, Vec<String>)
     GATHER_TASK_EVENTS_COUNT.with(|count| count.set(count.get() + 1));
     let mut by_task: HashMap<String, TaskEvents> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
+    // The task that was started last in each pane.
+    let mut pane_owner: HashMap<String, String> = HashMap::new();
     let Ok(log_path) = mv_state::log::routing_log_path_for_root(root) else {
         return (by_task, order);
     };
@@ -165,6 +181,11 @@ fn gather_task_events(root: &Path) -> (HashMap<String, TaskEvents>, Vec<String>)
         };
         if !by_task.contains_key(&task_id) {
             order.push(task_id.clone());
+        }
+        if matches!(parsed.event(), "pane" | "started") {
+            if let Some(pane) = parsed.fields.get("pane") {
+                pane_owner.insert(pane.clone(), task_id.clone());
+            }
         }
         match parsed.event() {
             "dispatch" => {
@@ -186,6 +207,7 @@ fn gather_task_events(root: &Path) -> (HashMap<String, TaskEvents>, Vec<String>)
                         corrected: false,
                         acknowledged: Vec::new(),
                         limit_rules: Vec::new(),
+                        pane_reused: false,
                     },
                 );
             }
@@ -234,6 +256,12 @@ fn gather_task_events(root: &Path) -> (HashMap<String, TaskEvents>, Vec<String>)
             }
             _ => {}
         }
+    }
+    for (task_id, events) in &mut by_task {
+        events.pane_reused = events
+            .effective_pane()
+            .and_then(|pane| pane_owner.get(pane))
+            .is_some_and(|owner| owner != task_id);
     }
     (by_task, order)
 }
@@ -349,18 +377,14 @@ fn classify(
     // here is what keeps that crash window classifying running/stalled
     // instead of a lying "awaiting" (card `20261118-b-c328a3` M2).
     let started_pane = events.and_then(TaskEvents::effective_pane);
-    let pane_is_live = live.is_some_and(|agents| {
-        started_pane.is_some_and(|pane| agents.iter().any(|agent| agent.pane_id == pane))
-    });
+    let own_agent = events
+        .zip(live)
+        .and_then(|(events, live)| events.own_agent(live));
+    let pane_is_live = own_agent.is_some();
 
     if let Some(status) = file_status {
         let status = status.as_str();
-        let working = live.is_some_and(|agents| {
-            agents.iter().any(|agent| {
-                Some(agent.pane_id.as_str()) == started_pane
-                    && agent.status == Some(AgentState::Working)
-            })
-        });
+        let working = own_agent.is_some_and(|agent| agent.status == Some(AgentState::Working));
         let note = if working || skip == Some(&TasksReconcileSkip::PaneWorking) {
             format!("status file says '{status}', but pane is still working: a live fix round, \
                      not a lingering finish — `--reconcile` leaves it alone until the pane settles.")
@@ -407,12 +431,7 @@ fn classify(
     }
 
     if pane_is_live {
-        let status = live.and_then(|agents| {
-            agents
-                .iter()
-                .find(|agent| Some(agent.pane_id.as_str()) == started_pane)
-                .and_then(|agent| agent.status)
-        });
+        let status = own_agent.and_then(|agent| agent.status);
         if let Some(status) = status.filter(|status| *status != AgentState::Working) {
             let pane = started_pane.expect("live pane has a recorded id");
             let note = format!(
@@ -424,7 +443,14 @@ fn classify(
         }
         return ("running", DASH.to_string(), true, None);
     }
-    let note = if started_pane.is_some() {
+    let pane_is_listed = live.is_some_and(|agents| {
+        started_pane.is_some_and(|pane| agents.iter().any(|agent| agent.pane_id == pane))
+    });
+    let note = if pane_is_listed {
+        "no status file and its pane id is another agent's now: uncertain, not dead. Its own \
+         pane is gone; that agent's pane does not hold the result."
+            .to_string()
+    } else if started_pane.is_some() {
         "no status file and recorded pane is not among live panes: uncertain, not dead. The \
          result, if any, is in its pane."
             .to_string()
@@ -5216,6 +5242,51 @@ mod tests {
         }];
         let (state, ..) = classify(events.get(task), None, None, None, Some(&live));
         assert_eq!(state, "running");
+    }
+
+    /// Card `20261230-b-f84818`. Revert: match by pane id alone in
+    /// `TaskEvents::own_agent`, and an unfinished run is listed with the
+    /// state of whoever has its old pane id now.
+    #[test]
+    fn a_run_whose_pane_id_is_another_agents_now_is_not_listed_with_its_state() {
+        let dir = mv_core::test_support::private_tempdir();
+        let task = "20260101-scout-aaaaaa";
+        let log = format!(
+            "2026-01-01T00:00:00Z\tevent=dispatch\ttask={task}\trole=scout\tagent=agent-a\n\
+             2026-01-01T00:00:01Z\tevent=started\ttask={task}\tpane=w1:p1\n"
+        );
+        let later = "2026-01-02T00:00:00Z\tevent=started\ttask=20260102-scout-bbbbbb\tpane=w1:p1\n";
+        for (log, name, own) in [
+            (log.clone(), Some("agent-a"), true),
+            (log.clone(), None, true),
+            (log.clone(), Some("agent-b"), false),
+            (format!("{log}{later}"), Some("agent-a"), false),
+        ] {
+            write(&dir.path().join(".multiverse/routing.log"), &log);
+            let (events, _order) = gather_task_events(dir.path());
+            for status in [AgentState::Working, AgentState::Idle] {
+                let live = [LiveAgentStatus {
+                    pane_id: "w1:p1".into(),
+                    name: name.map(str::to_string),
+                    status: Some(status),
+                }];
+                let listed = |file| classify(events.get(task), file, None, None, Some(&live));
+                let (state, _, _, note) = listed(None);
+                let shown = match (own, status) {
+                    (false, _) => "awaiting",
+                    (true, AgentState::Working) => "running",
+                    (true, _) => "stalled",
+                };
+                assert_eq!(state, shown, "{name:?}");
+                if !own {
+                    let note = note.unwrap();
+                    assert!(note.contains("another agent's now"), "{note}");
+                }
+                let (_, _, _, note) = listed(Some(TaskStatus::Done));
+                let note = note.unwrap();
+                assert_eq!(note.contains("its pane is gone"), !own, "{note}");
+            }
+        }
     }
 
     /// Card `20261118-b-c328a3` M2: the same crash window

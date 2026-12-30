@@ -4818,6 +4818,7 @@ nexus sessions ? (excluded from workers; they do not count against max_concurren
                         outcome_ordinal: None,
                         revisions: 0,
                         brief_held: false,
+                        pane_reused: false,
                     }]
                 } else if root == bravo_root {
                     vec![
@@ -4841,6 +4842,7 @@ nexus sessions ? (excluded from workers; they do not count against max_concurren
                             outcome_ordinal: None,
                             revisions: 0,
                             brief_held: false,
+                            pane_reused: false,
                         },
                         // Unlisted startup-grace task: only counted in
                         // `workers 2/3` when `fleet_worker_count_from_tagged`
@@ -4864,6 +4866,7 @@ nexus sessions ? (excluded from workers; they do not count against max_concurren
                             outcome_ordinal: None,
                             revisions: 0,
                             brief_held: false,
+                            pane_reused: false,
                         },
                     ]
                 } else {

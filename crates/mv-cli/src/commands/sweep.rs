@@ -300,9 +300,7 @@ fn closed_lane_processes(
         let Ok(root) = root.canonicalize() else {
             continue;
         };
-        let pane_still_live = task.pane.as_deref().is_some_and(|pane| {
-            live.is_some_and(|live| live.iter().any(|agent| agent.pane_id == pane))
-        });
+        let pane_still_live = live.is_some_and(|live| task.own_agent(live).is_some());
         if task.recorded && !pane_still_live {
             closed.entry(root).or_insert_with(|| task.task_id.clone());
         } else {
@@ -1454,12 +1452,8 @@ fn reviewer_over_timeout_from_tasks(
     if candidates.is_empty() {
         return None;
     }
-    let live = agents.list();
-    candidates.retain(|task| {
-        task.pane
-            .as_deref()
-            .is_some_and(|pane| live.iter().any(|agent| agent.pane_id == pane))
-    });
+    let live = agents.list_checked().unwrap_or_default();
+    candidates.retain(|task| task.own_agent(&live).is_some());
     let mut overdue: Vec<String> = candidates
         .iter()
         .map(|task| {
@@ -8025,6 +8019,33 @@ vendor = "grok"
         );
 
         let _ = std::fs::remove_dir_all(&project_root);
+    }
+
+    /// Card `20261230-b-f84818`. Revert: look for the pane id alone, and a
+    /// Critic that is gone is reported for as long as another agent has its
+    /// old pane id.
+    #[test]
+    fn reviewer_over_timeout_line_is_none_when_the_pane_is_another_agents_now() {
+        let dir = mv_core::test_support::private_tempdir();
+        std::fs::create_dir_all(dir.path().join(".multiverse")).unwrap();
+        let now = mv_core::time::now_utc();
+        let old = mv_core::time::format_seconds_utc(now - time::Duration::hours(2));
+        std::fs::write(
+            dir.path().join(".multiverse/routing.log"),
+            format!(
+                "{old}\tevent=dispatch\ttask=20250101-reviewer-aaaaaa\tbranch=main\trole=reviewer\tagent=demo-crit-cx\n\
+                 {old}\tevent=started\ttask=20250101-reviewer-aaaaaa\tpane=w1:p1\n"
+            ),
+        )
+        .unwrap();
+        let tasks = mv_state::tasks::sweep_tasks(dir.path());
+        for (name, reported) in [("demo-crit-cx", true), ("demo-buil-cx", false)] {
+            let mut agents = NamedFakeAgents {
+                panes: vec![("w1:p1".to_string(), name.to_string())],
+            };
+            let line = reviewer_over_timeout_from_tasks(&tasks, 30, now, &mut agents);
+            assert_eq!(line.is_some(), reported, "{name}: {line:?}");
+        }
     }
 
     #[test]

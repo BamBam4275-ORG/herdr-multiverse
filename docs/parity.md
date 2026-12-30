@@ -1121,6 +1121,11 @@ Rust about: Inspect or update project tasks
 | `--task` | TASK | TASK_ID |  |
 | `--yes` | flag | flag |  |
 
+Python matches a task to a live agent by pane id alone. Rust also needs the
+agent's name to fit and no later task started in that pane, here and on the
+board, in `status --json` and in `sweep` (card `20261230-b-f84818`). A history
+line without `agent=` is still matched by the pane.
+
 ### `timer`
 
 Rust-only. Python has no matching subcommand.

@@ -17052,6 +17052,7 @@ review_scope = "repo"
             outcome_ordinal: None,
             revisions: 0,
             brief_held: false,
+            pane_reused: false,
         };
         let empty_id = mv_state::tasks::SweepTask {
             task_id: String::new(),
@@ -17072,6 +17073,7 @@ review_scope = "repo"
             outcome_ordinal: None,
             revisions: 0,
             brief_held: false,
+            pane_reused: false,
         };
         let live = HashMap::from([
             ("fleet-buil-sb".into(), "working".into()),
@@ -17154,6 +17156,7 @@ review_scope = "repo"
             outcome_ordinal: None,
             revisions: 0,
             brief_held: false,
+            pane_reused: false,
         }
     }
 

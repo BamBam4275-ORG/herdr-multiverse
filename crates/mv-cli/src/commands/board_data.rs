@@ -2932,9 +2932,24 @@ impl<'a> TaskEvents<'a> {
             .or_else(|| self.pane.and_then(|r| r.fields.get("pane")))
     }
 
-    /// `listed`, the agent Herdr lists in this task's pane, if it is still
-    /// this task's own. Herdr uses pane ids again, so once a run has ended
-    /// the id alone may name somebody else's pane.
+    /// `listed`, the agent Herdr lists in this task's pane, unless it is
+    /// known to be somebody else's: a later task was started there, or it
+    /// has another name than the one recorded. For a run without an outcome.
+    /// Old history has no agent name and a listing can lack one; that alone
+    /// must not show a working lane as gone.
+    pub(super) fn run_agent<'b>(&self, listed: Option<&'b LiveAgent>) -> Option<&'b LiveAgent> {
+        let recorded = self
+            .dispatch
+            .and_then(|record| record.fields.get("agent"))
+            .map_or("", String::as_str);
+        listed.filter(|agent| {
+            self.owns_pane && mv_state::tasks::may_be_same_agent(recorded, &agent.name)
+        })
+    }
+
+    /// `listed`, the agent Herdr lists in this task's pane, if it is proven
+    /// to be still this task's own: [`TaskEvents::run_agent`], with both
+    /// names present. Once a run has ended, nothing less counts.
     pub(super) fn own_agent<'b>(&self, listed: Option<&'b LiveAgent>) -> Option<&'b LiveAgent> {
         let name = self.dispatch?.fields.get("agent")?;
         listed.filter(|agent| self.owns_pane && &agent.name == name)
@@ -3507,7 +3522,8 @@ fn probe_task_prompt(
     let Some(pane) = events.effective_pane() else {
         return;
     };
-    let Some(current) = agents.and_then(|agents| agents.by_pane(pane)) else {
+    let listed = agents.and_then(|agents| agents.by_pane(pane));
+    let Some(current) = events.run_agent(listed) else {
         return;
     };
     if current.status == "working" {
@@ -3645,7 +3661,8 @@ fn resolve_one_task(
     // here is what keeps that crash window reading as a live pane instead
     // of a lying AWAITING (card `20261118-b-c328a3` M2).
     let pane = events.effective_pane().filter(|p| !p.is_empty());
-    let matched = agents.and_then(|list| pane.and_then(|pane| list.by_pane(pane)));
+    let matched =
+        events.run_agent(agents.and_then(|list| pane.and_then(|pane| list.by_pane(pane))));
     let branch = dispatch.and_then(|r| r.fields.get("branch").cloned());
     let dispatched_at = dispatch.and_then(|r| mv_core::time::parse_flexible(&r.when).ok());
     let started_at = events
@@ -4907,14 +4924,14 @@ mod tests {
     /// started` — but Herdr still lists that pane live under the
     /// dispatched agent. `resolve_one_task` used to read `events.started`
     /// alone for `pane`, so this crash-window lane fell back to AWAITING
-    /// even while the agent was live and working. The live agent's own
-    /// name deliberately does not match the dispatch's recorded
-    /// `agent=sb-build-cx`, so `legacy_owner`'s agent-name fallback
-    /// (`board_data.rs`'s own `legacy_live`, which only ever fires when
-    /// `pane.is_none()`) cannot mask a missing pane fallback and paper
-    /// over this test. Revert check: drop the `events.pane` fallback in
-    /// `resolve_one_task` and this fails (`live_status` reads `Awaiting`,
-    /// not `Running`).
+    /// even while the agent was live and working. The listing deliberately
+    /// has no name for the live agent: the recorded `agent=sb-build-cx`
+    /// would let `legacy_owner`'s agent-name fallback (`board_data.rs`'s own
+    /// `legacy_live`, which only ever fires when `pane.is_none()`) mask a
+    /// missing pane fallback and paper over this test, and any other name
+    /// would make it somebody else's pane. Revert check: drop the
+    /// `events.pane` fallback in `resolve_one_task` and this fails
+    /// (`live_status` reads `Awaiting`, not `Running`).
     #[test]
     fn a_crash_window_lane_with_only_event_pane_reads_as_running_not_awaiting() {
         let root = temp_project("crash-window-event-pane-only");
@@ -4929,7 +4946,7 @@ mod tests {
         )
         .unwrap();
         let agents = parse_live_agents(
-            r#"{"result":{"agents":[{"pane_id":"w1:p1","name":"a-different-live-name","agent_status":"working"}]}}"#,
+            r#"{"result":{"agents":[{"pane_id":"w1:p1","agent_status":"working"}]}}"#,
         )
         .unwrap();
 
@@ -5163,6 +5180,58 @@ mod tests {
             "started\ttask=20261103-scout-bbbbbb\tpane=w1:p1",
         ];
         assert_eq!(place(&reused, &[("w1:p1", "sb-scou-cx", "blocked")]), gone);
+    }
+
+    /// Card `20261230-b-f84818`. Revert: match by pane id alone in
+    /// `resolve_one_task`, and a run without an outcome shows the state of
+    /// whoever has its old pane id now.
+    #[test]
+    fn an_unfinished_run_never_shows_the_state_of_another_agent_in_its_old_pane() {
+        const LATER: &str =
+            "2026-11-02T01:00:00Z\tevent=started\ttask=20261102-scout-bbbbbb\tpane=w1:p1\n";
+        let task_id = "20261102-scout-aaaaaa";
+        let resolved = |status: Option<&str>, later: &str, name: &str, state: &str| {
+            let root = temp_project("unfinished-reused-pane");
+            let dir = task_dir(&root, task_id);
+            if let Some(status) = status {
+                std::fs::write(dir.join("status"), status).unwrap();
+            }
+            std::fs::write(
+                root.join(".multiverse/routing.log"),
+                format!(
+                    "2026-11-02T00:00:00Z\tevent=dispatch\ttask={task_id}\trole=scout\taccount=seat-a\tagent=sb-scou-cx\n\
+                     2026-11-02T00:00:01Z\tevent=started\ttask={task_id}\tpane=w1:p1\n{later}"
+                ),
+            )
+            .unwrap();
+            let agents = [LiveAgent {
+                pane_id: "w1:p1".into(),
+                name: name.into(),
+                status: state.into(),
+            }];
+            let tasks = resolve_tasks(&root, Some(&agents), now_utc());
+            let task = tasks.iter().find(|task| task.task_id == task_id).unwrap();
+            (task.live_status, task.state_note.clone())
+        };
+        let gone = (
+            Some(LiveAgentStatus::Awaiting),
+            Some("awaiting, no live agent".to_string()),
+        );
+        let running = (Some(LiveAgentStatus::Running), None);
+        assert_eq!(resolved(None, "", "sb-scou-cx", "working"), running);
+        assert_eq!(resolved(None, "", "", "working"), running);
+        for state in ["working", "idle", "blocked"] {
+            assert_eq!(resolved(None, "", "sb-buil-cx", state), gone, "{state}");
+            // The same name again: only the later start tells them apart.
+            assert_eq!(resolved(None, LATER, "sb-scou-cx", state), gone, "{state}");
+        }
+        assert_eq!(
+            resolved(Some("done"), "", "sb-buil-cx", "working"),
+            (
+                Some(LiveAgentStatus::Unrecorded),
+                Some("pane gone, status done".to_string())
+            )
+        );
     }
 
     /// A finished run whose own pane still shows a prompt waits for the
