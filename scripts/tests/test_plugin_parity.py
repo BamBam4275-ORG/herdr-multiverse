@@ -758,8 +758,9 @@ class PluginParityTests(unittest.TestCase):
         self.assertGreater(outcome.stdout.index(f"would close {TASK}"), sandbox)
         self.assert_nothing_written(outcome)
         self.assertTrue(outcome.calls)
+        reads = (["agent", "list"], ["pane", "get"], ["pane", "read"])
         for call in outcome.calls:
-            self.assertIn(call["argv"][:2], (["agent", "list"], ["pane", "get"]))
+            self.assertIn(call["argv"][:2], reads)
             self.assert_managed(call)
 
     def test_reclaim_preview_goes_on_after_a_failing_project(self):
