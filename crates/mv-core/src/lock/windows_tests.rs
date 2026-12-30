@@ -95,6 +95,33 @@ fn missing_path_uses_the_created_identity_and_a_refused_opener_creates_nothing()
     }
 }
 
+/// Fails if tightening an existing folder takes away the access that files in
+/// it inherited from there, or leaves new files in it without a usable list.
+#[test]
+fn a_lock_in_an_ordinary_folder_leaves_the_files_there_usable() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("ordinary");
+    fs::create_dir_all(folder.join("sub")).unwrap();
+    let old = [folder.join("old"), folder.join("sub/old")];
+    for file in &old {
+        fs::write(file, "old").unwrap();
+    }
+    let is_private = |path: &Path| {
+        let handle = mv_win::open_for_access_query(path).unwrap();
+        mv_win::access_facts(handle.as_handle()).unwrap().private
+    };
+    assert!(!is_private(&folder), "the fixture has nothing to tighten");
+    let held = acquire(&folder.join("lock"), "test", Duration::ZERO).unwrap();
+    assert!(is_private(&folder));
+    for file in &old {
+        assert_eq!(fs::read(file).unwrap(), b"old");
+        fs::write(file, "changed").unwrap();
+    }
+    fs::write(folder.join("new"), "new").unwrap();
+    assert_eq!(fs::read(folder.join("new")).unwrap(), b"new");
+    drop(held);
+}
+
 /// Fails if existing Everyone write access survives or tightening changes identity/bytes.
 #[test]
 fn existing_loose_lock_is_tightened_without_replacing_or_truncating_it() {

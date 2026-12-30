@@ -21,6 +21,7 @@ all (test, unix) && unix	crates/mv-core/src/lock.rs	tests::a_fresh_lock_file_is_
 all (test, unix) && unix	crates/mv-core/src/lock.rs	tests::a_lock_path_occupied_by_a_directory_is_an_io_error_and_left_untouched
 all (test, unix) && unix	crates/mv-core/src/lock.rs	tests::a_symlinked_lock_path_is_refused_and_its_target_is_untouched
 all (test, unix) && unix	crates/mv-core/src/lock.rs	tests::an_existing_lock_file_is_tightened_to_mode_0600
+all (test, windows)	crates/mv-core/src/lock/windows_tests.rs	a_lock_in_an_ordinary_folder_leaves_the_files_there_usable
 all (test, windows)	crates/mv-core/src/lock/windows_tests.rs	another_thread_times_out_then_acquires_after_release_without_a_stale_key
 all (test, windows)	crates/mv-core/src/lock/windows_tests.rs	busy_ticket_is_polled_again_and_a_dead_open_ticket_can_be_replaced_immediately
 all (test, windows)	crates/mv-core/src/lock/windows_tests.rs	case_verbatim_and_hard_link_aliases_reenter_without_calling_the_opener

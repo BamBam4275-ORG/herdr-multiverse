@@ -158,12 +158,16 @@ pub fn remove_file_posix(handle: OwnedHandle) -> io::Result<()> {
 ///
 /// This is the handle equivalent of tightening an existing Unix lock file.
 /// New files must instead use [`crate::create_private_file`] so they are
-/// private from creation. The grants have no inheritance flags, so tightening
-/// an existing parent does not propagate new grants to its children.
+/// private from creation.
+///
+/// Pass `folder` for a folder: its grants are then handed down. Windows works
+/// out the inherited part of every list below it again when a folder's list
+/// changes, so without grants to hand down, what is already in the folder would
+/// lose the access it had from there, and new files would get no list from it.
 ///
 /// Microsoft: [GetSecurityInfo](https://learn.microsoft.com/en-us/windows/win32/api/aclapi/nf-aclapi-getsecurityinfo),
 /// [SetSecurityInfo](https://learn.microsoft.com/en-us/windows/win32/api/aclapi/nf-aclapi-setsecurityinfo).
-pub fn restrict_access_to_owner(handle: BorrowedHandle<'_>) -> io::Result<()> {
+pub fn restrict_access_to_owner(handle: BorrowedHandle<'_>, folder: bool) -> io::Result<()> {
     let mut owner = null_mut();
     let mut descriptor = null_mut();
     // SAFETY: the borrowed handle is live. All non-null output pointers are
@@ -207,7 +211,8 @@ pub fn restrict_access_to_owner(handle: BorrowedHandle<'_>) -> io::Result<()> {
         }
         String::from_utf16_lossy(std::slice::from_raw_parts(text, len))
     };
-    let sddl: Vec<u16> = format!("D:P(A;;FA;;;{owner})(A;;FA;;;SY)(A;;FA;;;BA)")
+    let down = if folder { "OICI" } else { "" };
+    let sddl: Vec<u16> = format!("D:P(A;{down};FA;;;{owner})(A;{down};FA;;;SY)(A;{down};FA;;;BA)")
         .encode_utf16()
         .chain([0])
         .collect();

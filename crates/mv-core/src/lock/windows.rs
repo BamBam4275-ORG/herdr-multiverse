@@ -116,7 +116,7 @@ pub(super) fn create_private_dir(path: &Path) -> io::Result<()> {
     mv_win::create_private_dir(path)
 }
 
-fn tighten(file: &File) -> io::Result<()> {
+fn tighten(file: &File, folder: bool) -> io::Result<()> {
     if !volume_facts(file.as_handle())?.enforces_access_lists {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -133,7 +133,7 @@ fn tighten(file: &File) -> io::Result<()> {
         return Err(refused("lock object belongs to another user"));
     }
     if !facts.private {
-        mv_win::restrict_access_to_owner(file.as_handle())?;
+        mv_win::restrict_access_to_owner(file.as_handle(), folder)?;
         if !access_facts(file.as_handle())?.private {
             return Err(refused("Windows did not keep the private lock access list"));
         }
@@ -150,7 +150,7 @@ fn set_owner_only(path: &Path) -> io::Result<()> {
     if reparse_tag(file.as_handle())?.is_some() || !file.metadata()?.is_dir() {
         return Err(refused("lock parent is not a plain directory"));
     }
-    tighten(&file)
+    tighten(&file, true)
 }
 
 /// Open or privately create a regular lock file, without following a reparse
@@ -173,7 +173,7 @@ pub fn open_lock_file(path: &Path) -> io::Result<File> {
             if reparse_tag(file.as_handle())?.is_some() || !file.metadata()?.is_file() {
                 return Err(refused("lock file is not a plain regular file"));
             }
-            tighten(&file)?;
+            tighten(&file, false)?;
             file
         }
         Err(error) => return Err(error),

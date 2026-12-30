@@ -773,7 +773,8 @@ opens read/write with read, write and delete sharing. Unlike Unix append mode,
 Windows needs write-data access for truncating diagnostic text; callers that
 retain existing text must seek explicitly. `acquire_sidecar_preserving_parent`
 leaves existing parents alone; ordinary `acquire` creates missing parents
-privately and tightens the immediate existing parent.
+privately and tightens the immediate existing parent. A tightened
+folder hands the same three grants down, so files already in it stay usable.
 
 `mv_win::try_lock_exclusive` and `try_lock_shared` use nonblocking `LockFileEx`
 on exactly one reserved byte at offset **2^62**. This offset is part of the
