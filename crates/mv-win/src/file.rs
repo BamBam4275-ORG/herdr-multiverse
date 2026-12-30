@@ -6,12 +6,14 @@
 use std::ffi::OsString;
 use std::fs::OpenOptions;
 use std::io;
+use std::marker::PhantomData;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, BorrowedHandle, OwnedHandle};
 use std::path::Path;
 use std::ptr::null_mut;
 
+use windows_sys::Wdk::Storage::FileSystem::RtlSetThreadPlaceholderCompatibilityMode;
 use windows_sys::Win32::Foundation::MAX_PATH;
 use windows_sys::Win32::Storage::FileSystem::{
     FileAttributeTagInfo, FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
@@ -142,7 +144,11 @@ pub fn link_count(handle: BorrowedHandle<'_>) -> io::Result<u32> {
 }
 
 /// The reparse tag if the handle is to a reparse point, otherwise `None`.
+///
+/// Windows can disguise the placeholder of a cloud file as an ordinary file
+/// from some programs. It is asked not to for this question.
 pub fn reparse_tag(handle: BorrowedHandle<'_>) -> io::Result<Option<u32>> {
+    let _exposed = ExposedPlaceholders::on_this_thread()?;
     let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
     // SAFETY: `BorrowedHandle` keeps the handle open for the call. `info` is a
     // live, writable FILE_ATTRIBUTE_TAG_INFO, the type FileAttributeTagInfo
@@ -160,6 +166,42 @@ pub fn reparse_tag(handle: BorrowedHandle<'_>) -> io::Result<Option<u32>> {
     }
     // The tag field has no meaning unless the attribute is set.
     Ok((info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0).then_some(info.ReparseTag))
+}
+
+/// While this lives, Windows shows cloud placeholders to this thread as the
+/// reparse points they are. The raw pointer type keeps it on this thread.
+///
+/// Microsoft: [RtlSetThreadPlaceholderCompatibilityMode](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlsetthreadplaceholdercompatibilitymode),
+/// since Windows 10, version 1709.
+struct ExposedPlaceholders {
+    before: i8,
+    _this_thread: PhantomData<*const ()>,
+}
+
+impl ExposedPlaceholders {
+    fn on_this_thread() -> io::Result<Self> {
+        /// From that page; windows-sys does not have it.
+        const PHCM_EXPOSE_PLACEHOLDERS: i8 = 2;
+        // SAFETY: the call takes no pointer and changes only a mode of the
+        // calling thread, which `drop` sets back.
+        let before = unsafe { RtlSetThreadPlaceholderCompatibilityMode(PHCM_EXPOSE_PLACEHOLDERS) };
+        if before < 0 {
+            return Err(io::Error::other(
+                "Windows did not agree to show cloud placeholders",
+            ));
+        }
+        Ok(Self {
+            before,
+            _this_thread: PhantomData,
+        })
+    }
+}
+
+impl Drop for ExposedPlaceholders {
+    fn drop(&mut self) {
+        // SAFETY: as above, with the mode that Windows returned there.
+        unsafe { RtlSetThreadPlaceholderCompatibilityMode(self.before) };
+    }
 }
 
 /// Facts about the volume that holds the open file.

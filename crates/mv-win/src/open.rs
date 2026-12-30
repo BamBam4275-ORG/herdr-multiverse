@@ -40,6 +40,27 @@ fn check_component(name: &[u16]) -> io::Result<()> {
     Ok(())
 }
 
+/// The rule for a name that Windows itself listed. It is opened as it is, by
+/// the native call, which does not reinterpret names. So a trailing dot or a
+/// device name is harmless here, and only what could lead out of the folder or
+/// into a stream is refused.
+fn check_listed(name: &[u16]) -> io::Result<()> {
+    let dot = u16::from(b'.');
+    if name.is_empty()
+        || name == [dot]
+        || name == [dot, dot]
+        || name
+            .iter()
+            .any(|&c| c == 0 || b"\\/:".iter().any(|&b| c == u16::from(b)))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the folder lists a name that is not one plain entry",
+        ));
+    }
+    Ok(())
+}
+
 fn invalid_name() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
@@ -50,12 +71,13 @@ fn invalid_name() -> io::Error {
 #[cfg(windows)]
 pub(crate) use handles::component_units;
 #[cfg(windows)]
-pub use handles::{check_name, Directory};
+pub use handles::{check_name, Directory, DirectoryUse, EntryName};
 
 #[cfg(windows)]
 mod handles {
-    use super::{check_component, invalid_name};
+    use super::{check_component, check_listed, invalid_name};
     use std::ffi::{OsStr, OsString};
+    use std::fmt;
     use std::fs::{File, OpenOptions};
     use std::io;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -66,7 +88,8 @@ mod handles {
     use windows_sys::Wdk::Storage::FileSystem::{
         NtCreateFile, FILE_COMPLETE_IF_OPLOCKED, FILE_CREATE, FILE_DIRECTORY_FILE,
         FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_NO_RECALL, FILE_OPEN_REPARSE_POINT,
-        FILE_SYNCHRONOUS_IO_NONALERT, NTCREATEFILE_CREATE_DISPOSITION, NTCREATEFILE_CREATE_OPTIONS,
+        FILE_SYNCHRONOUS_IO_NONALERT, FILE_WRITE_THROUGH, NTCREATEFILE_CREATE_DISPOSITION,
+        NTCREATEFILE_CREATE_OPTIONS,
     };
     use windows_sys::Win32::Foundation::{
         RtlNtStatusToDosError, OBJECT_ATTRIBUTE_FLAGS, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE,
@@ -75,15 +98,15 @@ mod handles {
     use windows_sys::Win32::Storage::FileSystem::{
         GetDriveTypeW, GetVolumeNameForVolumeMountPointW, DELETE, FILE_ACCESS_RIGHTS,
         FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, READ_CONTROL,
-        SYNCHRONIZE,
+        FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+        FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
+        READ_CONTROL, SYNCHRONIZE, WRITE_DAC,
     };
     use windows_sys::Win32::System::WindowsProgramming::DRIVE_REMOTE;
     use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
-    use crate::file::{disk_kind, DiskKind};
-    use crate::private::Descriptor;
+    use crate::file::{disk_kind, volume_facts, DiskKind};
+    use crate::private::{confirm, current_user, require_access_lists, Descriptor};
 
     /// Refuse anything but one plain name, as every function that takes a name
     /// below a [`Directory`] does. For a caller that has to know before it
@@ -102,9 +125,66 @@ mod handles {
         Ok(units)
     }
 
+    /// The name of one entry below a [`Directory`]: either a plain one that a
+    /// caller gave, or one that Windows listed.
+    #[derive(Clone, PartialEq, Eq)]
+    pub struct EntryName {
+        /// Not empty, one component, and its length in bytes fits in a `u16`.
+        units: Vec<u16>,
+        listed: bool,
+    }
+
+    impl EntryName {
+        /// Refuses what [`check_name`] refuses. Upper and lower case count as
+        /// the same when the entry is looked up, as everywhere on Windows.
+        pub fn new(name: &OsStr) -> io::Result<Self> {
+            Ok(Self {
+                units: component_units(name)?,
+                listed: false,
+            })
+        }
+
+        /// A name from a listing of the folder in which it will be looked up,
+        /// as it is. Names that programs normally cannot use, such as one with
+        /// a trailing dot, are accepted.
+        pub(crate) fn listed(units: Vec<u16>) -> io::Result<Self> {
+            check_listed(&units)?;
+            if u16::try_from(size_of_val(units.as_slice())).is_err() {
+                return Err(invalid_name());
+            }
+            Ok(Self {
+                units,
+                listed: true,
+            })
+        }
+    }
+
+    impl fmt::Debug for EntryName {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fmt::Debug::fmt(&OsString::from_wide(&self.units), f)
+        }
+    }
+
+    /// What a folder is opened for, which decides the rights that are asked
+    /// for. Every use can open what is below the folder.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum DirectoryUse {
+        /// Nothing more.
+        Traverse,
+        /// Also [`Directory::names`].
+        List,
+        /// Also reading and replacing its access list.
+        Restrict,
+        /// Also [`Directory::names`] and [`crate::remove_entry`]. Windows
+        /// refuses this while a program has the folder open without sharing
+        /// deletion, as it does for a process's current folder.
+        Remove,
+    }
+
     /// An existing directory held open independently of its name. The handle
-    /// has only read/traverse rights. Creating or renaming a file below it
-    /// needs no more: Windows checks those rights against the folder itself.
+    /// has read/traverse rights, and those of its [`DirectoryUse`]. Creating or
+    /// renaming a file below it needs no more: Windows checks those rights
+    /// against the folder itself.
     #[derive(Debug)]
     pub struct Directory(OwnedHandle);
 
@@ -159,20 +239,74 @@ mod handles {
         /// Never follows a reparse point. The caller also checks the returned
         /// handle's attributes, since OPEN_REPARSE_POINT can open the point itself.
         pub fn open_directory(&self, name: &OsStr) -> io::Result<Self> {
-            self.open_child(name, true, false).map(Self)
+            self.open_directory_for(&EntryName::new(name)?, DirectoryUse::Traverse)
+        }
+
+        /// Like [`Self::open_directory`], for a given use.
+        pub fn open_directory_for(
+            &self,
+            name: &EntryName,
+            usage: DirectoryUse,
+        ) -> io::Result<Self> {
+            let rights = match usage {
+                DirectoryUse::Traverse => 0,
+                DirectoryUse::List => FILE_LIST_DIRECTORY,
+                DirectoryUse::Restrict => READ_CONTROL | WRITE_DAC,
+                DirectoryUse::Remove => FILE_LIST_DIRECTORY | DELETE,
+            };
+            self.open_entry(
+                name,
+                FILE_READ_ATTRIBUTES | FILE_TRAVERSE | SYNCHRONIZE | rights,
+                OBJ_DONT_REPARSE,
+                FILE_OPEN,
+                // Windows takes only a few options together with
+                // FILE_DIRECTORY_FILE, and answers ERROR_INVALID_PARAMETER to
+                // FILE_OPEN_NO_RECALL.
+                FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+                None,
+            )
+            .map(Self)
+        }
+
+        /// Create a folder below this one and hold it open. It is private from
+        /// its creation, with the owner and the list of
+        /// [`crate::create_private_dir`], which are read back. Any existing
+        /// entry is an error and stays as it is.
+        ///
+        /// Refuses a volume that does not enforce access lists. An error after
+        /// creation, when Windows did not keep the list, leaves the empty folder.
+        ///
+        /// The options are among those that Microsoft lists as compatible with
+        /// FILE_DIRECTORY_FILE. OBJ_DONT_REPARSE alone keeps a link from being
+        /// followed. FILE_WRITE_THROUGH asks for the new entry to reach the
+        /// disk; no page promises that for a folder.
+        ///
+        /// Microsoft: [NtCreateFile](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntcreatefile).
+        pub fn create_private_directory(&self, name: &EntryName) -> io::Result<Self> {
+            require_access_lists(&volume_facts(self.as_handle())?)?;
+            let folder = self.open_entry(
+                name,
+                FILE_READ_ATTRIBUTES | FILE_TRAVERSE | SYNCHRONIZE | READ_CONTROL,
+                OBJ_DONT_REPARSE,
+                FILE_CREATE,
+                FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_WRITE_THROUGH,
+                Some(&Descriptor::private(&current_user()?, "OICI")?),
+            )?;
+            confirm(folder.as_handle())?;
+            Ok(Self(folder))
         }
 
         /// Open one existing child for synchronous reading, sharing reads, writes
         /// and deletion. The caller checks that
         /// the returned object is a regular disk file, not a reparse point.
         pub fn open_file(&self, name: &OsStr) -> io::Result<File> {
-            self.open_child(name, false, false).map(File::from)
+            self.open_child(name, false).map(File::from)
         }
 
         /// Like [`Self::open_file`], requesting READ_CONTROL as well, for a
         /// caller that must inspect the owner and access list on this handle.
         pub fn open_file_for_access_query(&self, name: &OsStr) -> io::Result<File> {
-            self.open_child(name, false, true).map(File::from)
+            self.open_child(name, true).map(File::from)
         }
 
         /// Whether the entry under `name` is a folder, or `None` if there is no
@@ -182,7 +316,7 @@ mod handles {
         ///
         /// Reads attributes only, so no other program's sharing refuses it.
         pub fn entry_is_folder(&self, name: &OsStr) -> io::Result<Option<bool>> {
-            match self.open_entry_for_query(name) {
+            match self.open_entry_for_query(&EntryName::new(name)?) {
                 Ok(entry) => Ok(Some(disk_kind(entry.as_handle())? == DiskKind::Directory)),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
                 Err(error) => Err(error),
@@ -190,15 +324,35 @@ mod handles {
         }
 
         /// Open whatever has this name, a link itself included, only to ask
-        /// about it.
-        pub(crate) fn open_entry_for_query(&self, name: &OsStr) -> io::Result<OwnedHandle> {
+        /// about it. No other program's sharing refuses this.
+        pub fn open_entry_for_query(&self, name: &EntryName) -> io::Result<OwnedHandle> {
+            self.open_any(name, FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+        }
+
+        /// Open whatever has this name, a link itself included, to look at it
+        /// and then pass the same handle to [`crate::remove_entry`]. The caller
+        /// decides by the handle what may be removed: this does not refuse a
+        /// link or a folder.
+        ///
+        /// Fails while a program has the entry open without sharing deletion.
+        pub fn open_entry_to_remove(&self, name: &EntryName) -> io::Result<OwnedHandle> {
+            self.open_any(name, DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+        }
+
+        /// Open a file or a folder without knowing which. These options are not
+        /// combined with FILE_DIRECTORY_FILE, which would not allow them.
+        fn open_any(
+            &self,
+            name: &EntryName,
+            access: FILE_ACCESS_RIGHTS,
+        ) -> io::Result<OwnedHandle> {
             self.open_entry(
                 name,
-                FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                access,
                 // One name below a held folder, and the open is of a reparse
                 // point itself, so there is nothing for OBJ_DONT_REPARSE to
                 // refuse but the very entry that is asked about.
-                OBJ_CASE_INSENSITIVE,
+                0,
                 FILE_OPEN,
                 FILE_OPEN_REPARSE_POINT
                     | FILE_OPEN_NO_RECALL
@@ -217,9 +371,9 @@ mod handles {
             descriptor: &Descriptor,
         ) -> io::Result<File> {
             self.open_entry(
-                name,
+                &EntryName::new(name)?,
                 FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE,
-                OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+                OBJ_DONT_REPARSE,
                 FILE_CREATE,
                 FILE_OPEN_REPARSE_POINT | FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
                 Some(descriptor),
@@ -227,35 +381,19 @@ mod handles {
             .map(File::from)
         }
 
-        fn open_child(
-            &self,
-            name: &OsStr,
-            directory: bool,
-            access_list: bool,
-        ) -> io::Result<OwnedHandle> {
-            let access = FILE_READ_ATTRIBUTES
-                | SYNCHRONIZE
-                | if directory {
-                    FILE_TRAVERSE
-                } else {
-                    FILE_READ_DATA
-                }
-                | if access_list { READ_CONTROL } else { 0 };
-            // Windows takes only a few options together with FILE_DIRECTORY_FILE,
-            // and answers ERROR_INVALID_PARAMETER to FILE_OPEN_NO_RECALL.
-            let options = FILE_OPEN_REPARSE_POINT
-                | FILE_SYNCHRONOUS_IO_NONALERT
-                | if directory {
-                    FILE_DIRECTORY_FILE
-                } else {
-                    FILE_OPEN_NO_RECALL | FILE_COMPLETE_IF_OPLOCKED
-                };
+        fn open_child(&self, name: &OsStr, access_list: bool) -> io::Result<OwnedHandle> {
             self.open_entry(
-                name,
-                access,
-                OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+                &EntryName::new(name)?,
+                FILE_READ_ATTRIBUTES
+                    | SYNCHRONIZE
+                    | FILE_READ_DATA
+                    | if access_list { READ_CONTROL } else { 0 },
+                OBJ_DONT_REPARSE,
                 FILE_OPEN,
-                options,
+                FILE_OPEN_REPARSE_POINT
+                    | FILE_SYNCHRONOUS_IO_NONALERT
+                    | FILE_OPEN_NO_RECALL
+                    | FILE_COMPLETE_IF_OPLOCKED,
                 None,
             )
         }
@@ -263,7 +401,7 @@ mod handles {
         /// The one native open. `options` must ask for synchronous IO.
         fn open_entry(
             &self,
-            name: &OsStr,
+            name: &EntryName,
             access: FILE_ACCESS_RIGHTS,
             lookup: OBJECT_ATTRIBUTE_FLAGS,
             disposition: NTCREATEFILE_CREATE_DISPOSITION,
@@ -271,7 +409,11 @@ mod handles {
             descriptor: Option<&Descriptor>,
         ) -> io::Result<OwnedHandle> {
             debug_assert_ne!(options & FILE_SYNCHRONOUS_IO_NONALERT, 0);
-            let mut units = component_units(name)?;
+            // A listed name means exactly one entry, also where a folder tells
+            // upper and lower case apart. Without the flag Windows uses "the
+            // default system settings", by the page on OBJECT_ATTRIBUTES.
+            let case = if name.listed { 0 } else { OBJ_CASE_INSENSITIVE };
+            let mut units = name.units.clone();
             let length = size_of_val(units.as_slice()) as u16;
             let name = UNICODE_STRING {
                 Length: length,
@@ -282,7 +424,7 @@ mod handles {
                 Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
                 RootDirectory: self.0.as_raw_handle(),
                 ObjectName: &raw const name,
-                Attributes: lookup,
+                Attributes: lookup | case,
                 SecurityDescriptor: descriptor.map_or(null(), |d| d.as_ptr().cast_const().cast()),
                 SecurityQualityOfService: null(),
             };
@@ -392,6 +534,26 @@ mod tests {
                 "{control}"
             );
         }
+    }
+
+    /// Fails if a listed name could leave its folder, open a stream or be cut
+    /// off, or if one that Windows can store and list is refused: such an entry
+    /// could then never be deleted.
+    #[test]
+    fn listed_names_are_refused_only_if_they_are_not_one_entry() {
+        for name in ["", ".", "..", "a/b", r"a\b", r"\a", "a:b", ":b", "a\0b"] {
+            let units: Vec<u16> = name.encode_utf16().collect();
+            assert_eq!(
+                check_listed(&units).unwrap_err().kind(),
+                io::ErrorKind::InvalidData,
+                "{name:?}"
+            );
+        }
+        for name in ["a", "a.", "a ", "...", "NUL", "com1.txt", "résumé", "文"] {
+            check_listed(&name.encode_utf16().collect::<Vec<_>>()).unwrap();
+        }
+        // Half of a surrogate pair, which Windows allows in a name.
+        check_listed(&[0xd800]).unwrap();
     }
 
     /// Fails if validation rejects ordinary Unicode, leading dots, internal
