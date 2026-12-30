@@ -158,6 +158,10 @@ test && unix	crates/mv-engine/src/limits.rs	tests::sweep_tick_gauge_tests::a_rea
 test && unix	crates/mv-engine/src/usage.rs	tests::refresh_configured_usage_providers_dedupes_pools_skips_builtins_and_maps_last_error
 test && unix	crates/mv-engine/src/usage.rs	tests::run_grok_usage_command_succeeds_and_enforces_timeout
 test && unix	crates/mv-engine/src/usage.rs	tests::usage_provider_fetch_does_not_block_concurrent_gauge_writer
+test && unix	crates/mv-herdr/src/argv.rs	tests::posix_quote_round_trips_hostile_text_through_sh
+test && unix	crates/mv-herdr/src/run.rs	tests::a_timeout_kills_grandchild_processes_and_leaves_no_zombie
+test && unix	crates/mv-herdr/src/run.rs	tests::run_errors_when_the_binary_is_not_executable
+test && unix	crates/mv-herdr/src/run.rs	tests::run_survives_a_non_unicode_environment_variable
 test && unix	crates/mv-state/src/activity.rs	tests::a_handle_waiting_on_the_lock_when_its_root_moves_refuses_after_waking
 test && unix	crates/mv-state/src/activity.rs	tests::an_activity_write_corrects_an_existing_loosely_permissioned_state_dir_to_0700
 test && unix	crates/mv-state/src/activity.rs	tests::append_line_creates_routing_log_at_mode_0600_under_umask_000
@@ -188,6 +192,7 @@ test && windows	crates/mv-config/src/migrate.rs	tests::windows_rewrites_and_back
 test && windows	crates/mv-config/src/migrate.rs	tests::windows_uncertain_publication_and_failed_restore_keep_private_backups
 test && windows	crates/mv-config/src/roster.rs	tests::windows_a_roster_in_use_is_an_error_not_none
 test && windows	crates/mv-config/src/roster.rs	tests::windows_an_unreadable_regenerable_list_is_an_error
+test && windows	crates/mv-herdr/src/run.rs	tests::windows_error_numbers_do_not_trigger_unix_resource_retries
 unix	crates/mv-cli/tests/cli_workflows.rs	doctor_reports_plugin_config_dir_failure_separately_from_version
 unix	crates/mv-cli/tests/finished_pane_drafts.rs	successful_wait_and_council_turns_keep_background_work_for_a_later_reclaim
 unix	crates/mv-cli/tests/new_path_spelling.rs	new_symlink_to_registered_project_takes_already_registered_path
@@ -304,6 +309,11 @@ windows	crates/mv-core/tests/windows_time.rs	a_rule_in_tz_decides_and_no_file_is
 windows	crates/mv-core/tests/windows_time.rs	an_unusable_tz_gives_no_time
 windows	crates/mv-core/tests/windows_time.rs	time_process_helper
 windows	crates/mv-core/tests/windows_time.rs	without_tz_the_answer_is_the_one_dotnet_gives
+windows	crates/mv-herdr/tests/run.rs	a_windows_timeout_ends_a_grandchild_that_provably_ran
+windows	crates/mv-herdr/tests/run.rs	windows::a_non_unicode_windows_environment_value_does_not_panic
+windows	crates/mv-herdr/tests/run.rs	windows::environment_name_case_is_respected_end_to_end
+windows	crates/mv-herdr/tests/run.rs	windows::oversized_commands_name_the_limit_and_leave_no_trace
+windows	crates/mv-herdr/tests/run.rs	windows::path_lookup_and_batch_refusal_have_distinct_diagnostics
 windows && test	crates/mv-core/src/atomic/windows.rs	tests::a_batch_makes_the_folder_private_first_and_every_file_from_its_creation
 windows && test	crates/mv-core/src/atomic/windows.rs	tests::a_batch_stops_when_its_folder_is_replaced
 windows && test	crates/mv-core/src/atomic/windows.rs	tests::a_failure_at_any_step_keeps_the_old_file_and_leaves_no_temp
@@ -376,6 +386,7 @@ windows && test	crates/mv-win/src/process.rs	tests::each_output_is_a_pipe_or_the
 windows && test	crates/mv-win/src/process.rs	tests::ending_a_job_leaves_nothing_behind_even_if_it_keeps_growing
 windows && test	crates/mv-win/src/process.rs	tests::killing_the_job_ends_a_grandchild
 windows && test	crates/mv-win/src/process.rs	tests::only_a_handle_to_a_process_becomes_one
+windows && test	crates/mv-win/src/process.rs	tests::the_command_line_limit_counts_quotes_and_the_terminating_nul
 windows && test	crates/mv-win/src/process.rs	tests::the_exit_code_arrives
 windows && test	crates/mv-win/src/process.rs	tests::two_children_started_together_inherit_nothing_but_their_own_handles
 windows && test	crates/mv-win/src/rename.rs	tests::a_folder_swapped_for_a_junction_redirects_nothing

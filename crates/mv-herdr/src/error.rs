@@ -70,13 +70,19 @@ pub enum HerdrError {
     /// `run` was about to exec the bare `herdr` PATH-lookup token — the
     /// shape `argv::herdr_binary()` returns only when `HERDR_BIN_PATH` is
     /// unset or blank — while `MV_TEST_FORBID_REAL_HERDR` forbids it.
+    /// On Windows this also refuses case variants, `.exe`, and paths whose
+    /// final component names Herdr.
     /// Card `20261103-b-1da16f`: a test run from inside a live Herdr pane
     /// once reached that pane's own real `herdr` this exact way and split
     /// empty panes into the operator's tab.
-    #[error(
-        "refusing to run the bare `herdr` token for {purpose}: HERDR_BIN_PATH is unset/blank \
+    #[cfg_attr(windows, error("refusing to run Herdr for {purpose}: MV_TEST_FORBID_REAL_HERDR forbids Herdr names and paths on Windows. Set HERDR_BIN_PATH to a fake executable with a different name."))]
+    #[cfg_attr(
+        unix,
+        error(
+            "refusing to run the bare `herdr` token for {purpose}: HERDR_BIN_PATH is unset/blank \
          and MV_TEST_FORBID_REAL_HERDR forbids falling back to a real herdr on PATH. \
          Set HERDR_BIN_PATH to a fake binary before this call."
+        )
     )]
     RealHerdrForbidden { purpose: String },
 
