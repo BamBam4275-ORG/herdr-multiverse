@@ -21,6 +21,11 @@ all (test, unix) && unix	crates/mv-core/src/lock.rs	tests::a_fresh_lock_file_is_
 all (test, unix) && unix	crates/mv-core/src/lock.rs	tests::a_lock_path_occupied_by_a_directory_is_an_io_error_and_left_untouched
 all (test, unix) && unix	crates/mv-core/src/lock.rs	tests::a_symlinked_lock_path_is_refused_and_its_target_is_untouched
 all (test, unix) && unix	crates/mv-core/src/lock.rs	tests::an_existing_lock_file_is_tightened_to_mode_0600
+all (test, windows)	crates/mv-config/src/load.rs	windows_tests::aliases_share_the_default_by_identity
+all (test, windows)	crates/mv-config/src/load.rs	windows_tests::an_identity_error_is_never_a_different_file
+all (test, windows)	crates/mv-config/src/load.rs	windows_tests::auth_file_requires_a_private_owned_handle_without_reading_contents
+all (test, windows)	crates/mv-config/src/load.rs	windows_tests::home_and_sentinel_child
+all (test, windows)	crates/mv-config/src/load.rs	windows_tests::native_absolute_paths_and_tilde_separators_are_distinct
 all (test, windows)	crates/mv-core/src/lock/windows_tests.rs	a_lock_in_an_ordinary_folder_leaves_the_files_there_usable
 all (test, windows)	crates/mv-core/src/lock/windows_tests.rs	another_thread_times_out_then_acquires_after_release_without_a_stale_key
 all (test, windows)	crates/mv-core/src/lock/windows_tests.rs	busy_ticket_is_polled_again_and_a_dead_open_ticket_can_be_replaced_immediately
@@ -102,8 +107,15 @@ test && unix	crates/mv-cli/src/commands/sweep.rs	tests::a_dry_run_never_spends_a
 test && unix	crates/mv-cli/src/commands/sweep.rs	tests::a_tick_pass_probes_a_drained_codex_pool_once_and_refreshes_its_gauge
 test && unix	crates/mv-cli/src/commands/sweep.rs	tests::sweep_symlink_quota_park_keeps_hold_finishes_tick_and_exits_one
 test && unix	crates/mv-cli/src/commands/sweep.rs	tests::the_public_wrapper_honors_the_codex_binary_env_override
+test && unix	crates/mv-config/src/lane_env.rs	tests::rejects_permissions_owner_and_limits
+test && unix	crates/mv-config/src/lane_env.rs	tests::unix_reservations_stay_case_sensitive
+test && unix	crates/mv-config/src/load.rs	tests::usage_http_validates_url_auth_and_private_file_permissions
 test && unix	crates/mv-config/src/migrate.rs	tests::a_failed_later_write_restores_every_earlier_file
-test && unix	crates/mv-config/src/migrate.rs	tests::migrate_file_keeps_a_symlinked_config_a_symlink
+test && unix	crates/mv-config/src/migrate.rs	tests::directory_fsync_errors_on_first_and_later_writes_restore_current_file
+test && unix	crates/mv-config/src/migrate.rs	tests::failed_rollback_keeps_backup_and_reports_recovery_path
+test && unix	crates/mv-config/src/migrate.rs	tests::later_roster_edit_between_planning_and_commit_survives_and_rolls_back_prefix
+test && unix	crates/mv-config/src/migrate.rs	tests::success_keeps_original_modes_and_private_backups
+test && unix	crates/mv-config/src/migrate.rs	tests::uncertain_publication_keeps_external_bytes_and_backup_even_on_first_write
 test && unix	crates/mv-config/src/roster.rs	tests::an_unreadable_roster_file_is_none_not_an_error
 test && unix	crates/mv-config/src/roster.rs	tests::an_unreadable_roster_is_an_error_for_the_regenerable_list
 test && unix	crates/mv-engine/src/codex_trust.rs	tests::dangling_store_symlink_is_refused_without_replacing_link
@@ -167,6 +179,15 @@ test && unix	crates/mv-state/src/tasks.rs	tests::sweep_lock_acquire_writes_its_m
 test && unix	crates/mv-state/src/tasks.rs	tests::sweep_lock_path_occupied_by_a_directory_is_an_io_error_and_left_untouched
 test && unix	crates/mv-state/src/tasks.rs	tests::sweep_lock_refuses_a_symlinked_lock_path_and_leaves_its_target_untouched
 test && unix	crates/mv-state/src/worktrees.rs	tests::utf8_path_refuses_a_non_utf8_lane_path
+test && windows	crates/mv-config/src/lane_env.rs	tests::windows_enforces_limits_and_refuses_crlf
+test && windows	crates/mv-config/src/lane_env.rs	tests::windows_reserves_mixed_case_environment_selectors
+test && windows	crates/mv-config/src/lane_env.rs	tests::windows_validation_refuses_a_public_handle_even_after_its_name_changes
+test && windows	crates/mv-config/src/migrate.rs	tests::windows_failures_before_and_after_publication_restore_private_files
+test && windows	crates/mv-config/src/migrate.rs	tests::windows_later_edit_survives_and_rolls_back_the_prefix
+test && windows	crates/mv-config/src/migrate.rs	tests::windows_rewrites_and_backups_are_private_and_user_owned
+test && windows	crates/mv-config/src/migrate.rs	tests::windows_uncertain_publication_and_failed_restore_keep_private_backups
+test && windows	crates/mv-config/src/roster.rs	tests::windows_an_unreadable_regenerable_list_is_an_error
+test && windows	crates/mv-config/src/roster.rs	tests::windows_an_unreadable_roster_is_none
 unix	crates/mv-cli/tests/cli_workflows.rs	doctor_reports_plugin_config_dir_failure_separately_from_version
 unix	crates/mv-cli/tests/new_path_spelling.rs	new_symlink_to_registered_project_takes_already_registered_path
 unix && test	crates/mv-core/src/atomic/unix.rs	tests::create_owner_read_write_only_refuses_an_existing_path
@@ -262,6 +283,8 @@ windows	crates/mv-core/tests/windows_refusals.rs	every_unported_filesystem_entry
 windows	crates/mv-core/tests/windows_refusals.rs	process_entry_points_that_need_unix_identities_refuse
 windows	crates/mv-core/tests/windows_secure_open.rs	owned_reader_checks_the_stored_acl_and_allows_public_reading
 windows	crates/mv-core/tests/windows_secure_open.rs	preserves_missing_and_wrong_kind_errors
+windows	crates/mv-core/tests/windows_secure_open.rs	private_validation_refuses_an_open_reparse_point
+windows	crates/mv-core/tests/windows_secure_open.rs	private_validation_uses_the_open_handle_and_requires_query_rights
 windows	crates/mv-core/tests/windows_secure_open.rs	reads_plain_files_with_drive_and_verbatim_roots
 windows	crates/mv-core/tests/windows_secure_open.rs	refuses_a_second_hard_link
 windows	crates/mv-core/tests/windows_secure_open.rs	refuses_ambiguous_names_in_the_root_and_relative_path
@@ -304,6 +327,7 @@ windows && test	crates/mv-core/src/proc/windows.rs	tests::refusal_child
 windows && test	crates/mv-core/src/proc/windows.rs	tests::spawn_gives_the_streams_asked_for_and_can_be_repeated
 windows && test	crates/mv-core/src/proc/windows/suite.rs	tests::a_damaged_mark_counts_as_alive
 windows && test	crates/mv-core/src/proc/windows/suite.rs	tests::only_a_whole_line_of_this_version_is_accepted
+windows && test	crates/mv-core/src/secure_open/windows.rs	tests::private_files_require_the_user_and_a_private_list
 windows && test	crates/mv-win/src/file.rs	tests::a_handle_that_is_not_a_file_gives_the_windows_error
 windows && test	crates/mv-win/src/file.rs	tests::a_junction_is_reported_and_not_followed
 windows && test	crates/mv-win/src/file.rs	tests::a_missing_file_is_not_found

@@ -84,10 +84,15 @@ pub fn config_path(
 fn expand_user(path: &Path, home: &Path) -> PathBuf {
     match path.to_str() {
         Some("~") => home.to_path_buf(),
-        Some(s) => match s.strip_prefix("~/") {
-            Some(rest) => home.join(rest),
-            None => path.to_path_buf(),
-        },
+        Some(s) => {
+            let rest = s.strip_prefix("~/");
+            #[cfg(windows)]
+            let rest = rest.or_else(|| s.strip_prefix("~\\"));
+            match rest {
+                Some(rest) => home.join(rest),
+                None => path.to_path_buf(),
+            }
+        }
         None => path.to_path_buf(),
     }
 }
@@ -155,7 +160,10 @@ fn normalize_lexically(path: &Path) -> PathBuf {
 /// Pure: takes already-resolved paths and the override value, so the
 /// alias/no-alias/override/missing-file branches are all unit-testable
 /// against real temporary files and symlinks without touching process
-/// environment. See [`config_state_dir_from_env`] for the wrapper that
+/// environment. On Windows, missing files fall through but other identity
+/// errors panic rather than silently splitting fleet state; the infallible
+/// signature remains compatible with existing callers.
+/// See [`config_state_dir_from_env`] for the wrapper that
 /// reads `MULTIVERSE_STATE_DIR`.
 pub fn config_state_dir(
     configured: &Path,
@@ -165,7 +173,15 @@ pub fn config_state_dir(
     if let Some(dir) = state_dir_override {
         return dir.to_path_buf();
     }
+    #[cfg(unix)]
     let shares_the_default = same_file(configured, default).unwrap_or(false);
+    #[cfg(windows)]
+    let shares_the_default = match same_file(configured, default) {
+        Ok(same) => same,
+        // An absent default/config is normal before first configuration.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => panic!("cannot compare config file identities: {error}"),
+    };
     let parent_of = if shares_the_default {
         default
     } else {
@@ -182,6 +198,7 @@ pub fn config_state_dir(
 /// `Err` (most commonly: one side does not exist) is treated by the
 /// caller as "not the same file", matching `config_state_dir`'s
 /// `OSError` fallthrough (`config.py:2849-2862` step 4).
+#[cfg(unix)]
 fn same_file(a: &Path, b: &Path) -> io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
     let ma = fs::metadata(a)?;
@@ -189,7 +206,29 @@ fn same_file(a: &Path, b: &Path) -> io::Result<bool> {
     Ok(ma.dev() == mb.dev() && ma.ino() == mb.ino())
 }
 
-/// `$HOME` if set to a non-empty value, else the home directory recorded
+/// Windows compares volume and 128-bit file ids while both handles remain
+/// open. Following the operator's aliases here is deliberate. Query failures
+/// propagate; there is no spelling-based fallback.
+#[cfg(windows)]
+fn same_file(a: &Path, b: &Path) -> io::Result<bool> {
+    let a = fs::File::open(a)?;
+    let b = fs::File::open(b)?;
+    Ok(mv_core::secure_open::file_identity(&a)? == mv_core::secure_open::file_identity(&b)?)
+}
+
+fn usable_home(home: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        !home.as_os_str().is_empty()
+    }
+    #[cfg(windows)]
+    {
+        home.is_absolute()
+    }
+}
+
+/// `$HOME` if set to a usable value (absolute on Windows, non-empty on Unix),
+/// else the home directory recorded
 /// in the OS user-database entry for the running process's uid — the
 /// same fallback Python's `Path.home()` takes via `pwd.getpwuid`, so a
 /// caller that reaches this instead of a bare `$HOME` read behaves the
@@ -206,7 +245,7 @@ fn same_file(a: &Path, b: &Path) -> io::Result<bool> {
 /// [`home_dir_from_env`] for the one fallback that may still do that.
 pub fn resolve_home_dir() -> Option<PathBuf> {
     match std::env::var_os("HOME") {
-        Some(home) if !home.is_empty() => Some(PathBuf::from(home)),
+        Some(home) if usable_home(Path::new(&home)) => Some(PathBuf::from(home)),
         _ => dirs::home_dir(),
     }
 }
@@ -216,7 +255,10 @@ pub fn resolve_home_dir() -> Option<PathBuf> {
 /// best-effort path (a default config/project location, a cache
 /// override) rather than a security boundary — see
 /// [`resolve_home_dir`]'s own doc for the callers that must not use
-/// this fallback.
+/// this fallback. On Windows this is reachable only when `HOME` is unusable
+/// and the OS profile lookup also fails. `/` is then current-drive rooted:
+/// default config, plugin and `home` paths refer to that drive's root, not a
+/// user profile. Security-boundary callers must use `resolve_home_dir` instead.
 pub fn home_dir_from_env() -> PathBuf {
     resolve_home_dir().unwrap_or_else(|| PathBuf::from("/"))
 }
@@ -924,6 +966,7 @@ fn parse_usage_provider_inner(value: &Value, scope: &str) -> Result<UsageProvide
             validate_absolute_usable_string(scope, key, path)?;
         }
     }
+    #[cfg(unix)]
     if let Some(path) = &auth_file {
         use std::os::unix::fs::PermissionsExt;
         // Inspect metadata only. Fetching (and opening the credential safely at
@@ -932,6 +975,16 @@ fn parse_usage_provider_inner(value: &Value, scope: &str) -> Result<UsageProvide
             if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
                 return Err(ConfigError::new("auth file must be owner-only"));
             }
+        }
+    }
+    #[cfg(windows)]
+    if let Some(path) = &auth_file {
+        // Check the stored owner/list on an opened handle, without reading the
+        // credential. Missing credentials can still be provisioned later.
+        match mv_core::secure_open::open_private_regular(Path::new(path)) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Err(ConfigError::new("auth file must be owner-only")),
         }
     }
     match kind {
@@ -1258,7 +1311,7 @@ fn validate_absolute_usable_string(scope: &str, key: &str, value: &str) -> Resul
             "{scope}: {key:?} must be an absolute path, not {value:?} (~ is not expanded)"
         )));
     }
-    if !value.starts_with('/') {
+    if !Path::new(value).is_absolute() {
         return Err(ConfigError::new(format!(
             "{scope}: {key:?} must be an absolute path, got {value:?}"
         )));
@@ -3844,6 +3897,34 @@ impl fmt::Display for Config {
 }
 
 #[cfg(test)]
+fn native_fixture(text: &str) -> String {
+    // Only synthetic, rooted fixture paths need a drive on Windows. JSON
+    // pointers, relative paths and operator/native temporary paths stay exact.
+    #[cfg(windows)]
+    {
+        let mut text = text.to_owned();
+        for key in [
+            "path",
+            "config_dir",
+            "usage_file",
+            "auth_file",
+            "lane_env_file",
+            "host_lock",
+            "suite_state_dir",
+        ] {
+            for quote in ['\'', '"'] {
+                text = text.replace(&format!("{key} = {quote}/"), &format!("{key} = {quote}C:/"));
+            }
+        }
+        text
+    }
+    #[cfg(unix)]
+    {
+        text.to_owned()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -3903,18 +3984,26 @@ mod tests {
 
     #[test]
     fn lane_env_file_load_accepts_an_absolute_path_without_opening_it() {
+        let load_config_str =
+            |text: &str, path: &Path| super::load_config_str(&native_fixture(text), path);
         let text =
             "[projects.example]\npath = '/example'\nlane_env_file = '/does-not-exist/lane.env'\n";
         let config = load_config_str(text, Path::new("/config.toml")).unwrap();
         assert_eq!(
             config.lane_env_files["example"],
-            Path::new("/does-not-exist/lane.env")
+            Path::new(if cfg!(windows) {
+                "C:/does-not-exist/lane.env"
+            } else {
+                "/does-not-exist/lane.env"
+            })
         );
         assert!(config.warnings.is_empty());
     }
 
     #[test]
     fn lane_env_file_load_refuses_relative_parent_and_non_string() {
+        let load_config_str =
+            |text: &str, path: &Path| super::load_config_str(&native_fixture(text), path);
         for value in ["'relative.env'", "'/tmp/../lane.env'", "42"] {
             let text = format!("[projects.example]\npath = '/example'\nlane_env_file = {value}\n");
             let error = load_config_str(&text, Path::new("/config.toml")).unwrap_err();
@@ -3923,7 +4012,7 @@ mod tests {
     }
 
     fn usage_config(text: &str) -> Result<UsageProvider, ConfigError> {
-        let table: Table = text.parse().unwrap();
+        let table: Table = native_fixture(text).parse().unwrap();
         parse_usage_provider(&Value::Table(table), "accounts.sample")
     }
 
@@ -4036,6 +4125,8 @@ scale = "percent"
         }
     }
 
+    // Unix mode assertions; Windows checks stored lists in its counterpart.
+    #[cfg(unix)]
     #[test]
     fn usage_http_validates_url_auth_and_private_file_permissions() {
         use std::os::unix::fs::PermissionsExt;
@@ -4138,13 +4229,21 @@ path = "/capacity.json"
 pct_left = "/summary/left" # Mapping comment
 scale = "percent"
 "#;
+        let config = native_fixture(config);
         let mut doc: toml_edit::DocumentMut = config.parse().unwrap();
         crate::edit::append_account(&mut doc, "other", &[("kind", "local")]).unwrap();
-        assert!(doc.to_string().starts_with(config));
+        assert!(doc.to_string().starts_with(&config));
         let root: Table = doc.to_string().parse().unwrap();
         let account =
             parse_account("sample", &root["accounts"]["sample"], &mut Vec::new()).unwrap();
-        assert_eq!(account.usage_file.as_deref(), Some("/legacy.json"));
+        assert_eq!(
+            account.usage_file.as_deref(),
+            Some(if cfg!(windows) {
+                "C:/legacy.json"
+            } else {
+                "/legacy.json"
+            })
+        );
         assert_eq!(
             account.usage.unwrap().map.pct_left.as_deref(),
             Some("/summary/left")
@@ -4163,7 +4262,10 @@ scale = "percent"
         );
     }
 
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_file as symlink;
     use tempfile::tempdir;
 
     #[test]
@@ -4468,14 +4570,29 @@ scale = "percent"
 
     #[test]
     fn resolve_config_path_is_absolute_and_lexically_normalized() {
-        let cwd = Path::new("/home/user/project");
+        let cwd = Path::new(if cfg!(windows) {
+            "C:/home/user/project"
+        } else {
+            "/home/user/project"
+        });
         assert_eq!(
             resolve_config_path(Path::new("relative/config.toml"), cwd),
-            PathBuf::from("/home/user/project/relative/config.toml")
+            cwd.join("relative/config.toml")
         );
         assert_eq!(
-            resolve_config_path(Path::new("/a/b/../c/./config.toml"), cwd),
-            PathBuf::from("/a/c/config.toml")
+            resolve_config_path(
+                Path::new(if cfg!(windows) {
+                    "C:/a/b/../c/./config.toml"
+                } else {
+                    "/a/b/../c/./config.toml"
+                }),
+                cwd
+            ),
+            PathBuf::from(if cfg!(windows) {
+                "C:/a/c/config.toml"
+            } else {
+                "/a/c/config.toml"
+            })
         );
     }
 
@@ -4591,7 +4708,7 @@ write_scope = "none"
 claude = "<<PLACEHOLDER: model id>>"
 
 [projects.example]
-path = "{path}"
+path = '{path}'
 
 [projects.example.chains]
 scout = ["claude-personal"]
@@ -5029,7 +5146,7 @@ write_scope = "declared"
 claude = "<<PLACEHOLDER: x>>"
 
 [projects.example]
-path = "{path}"
+path = '{path}'
 "#,
             path = project_root.display()
         );
@@ -5053,7 +5170,7 @@ config_dir_var = "CLAUDE_CONFIG_DIR"
 config_dir = "<<PLACEHOLDER: x>>"
 
 [projects.example]
-path = "{path}"
+path = '{path}'
 [projects.example.chains]
 fixer = ["a"]
 "#,
@@ -5080,7 +5197,7 @@ config_dir = "<<PLACEHOLDER: x>>"
 roles_allowed = ["fixer"]
 
 [projects.example]
-path = "{path}"
+path = '{path}'
 "#,
             path = project_root.display()
         );
@@ -5137,6 +5254,8 @@ short = "ax"
 
     #[test]
     fn two_accounts_sharing_a_pool_need_the_same_config_dir() {
+        let load_config_str =
+            |text: &str, path: &Path| super::load_config_str(&native_fixture(text), path);
         let dir = tempdir().unwrap();
         let content = r#"
 [accounts.alpha]
@@ -5213,7 +5332,7 @@ interactive = true
 claude = "<<PLACEHOLDER: x>>"
 
 [projects.example]
-path = "{path}"
+path = '{path}'
 [projects.example.chains]
 scout = ["human"]
 "#,
@@ -5245,7 +5364,7 @@ interactive = true
 claude = "<<PLACEHOLDER: x>>"
 
 [projects.example]
-path = "{path}"
+path = '{path}'
 [projects.example.chains]
 scout = ["human"]
 "#,
@@ -5264,7 +5383,7 @@ scout = ["human"]
         let content = format!(
             r#"
 [projects.example]
-path = "{path}"
+path = '{path}'
 [projects.example.chains]
 scout = ["ghost"]
 "#,
@@ -5292,7 +5411,7 @@ config_dir = "<<PLACEHOLDER: x>>"
 claude = "<<PLACEHOLDER: x>>"
 
 [projects.example]
-path = "{path}"
+path = '{path}'
 [projects.example.chains]
 scout = ["codex-one"]
 "#,
@@ -5315,11 +5434,11 @@ scout = ["codex-one"]
 max_concurrent = 3
 
 [projects.a]
-path = "{a}"
+path = '{a}'
 min_slots = 2
 
 [projects.b]
-path = "{b}"
+path = '{b}'
 min_slots = 2
 "#,
             a = project_a.display(),
@@ -5343,11 +5462,11 @@ min_slots = 2
 max_concurrent = 3
 
 [projects.a]
-path = "{a}"
+path = '{a}'
 min_slots = {max}
 
 [projects.b]
-path = "{b}"
+path = '{b}'
 min_slots = 2
 "#,
             a = project_a.display(),
@@ -5375,11 +5494,11 @@ min_slots = 2
 max_concurrent = 4
 
 [projects.a]
-path = "{a}"
+path = '{a}'
 min_slots = 2
 
 [projects.b]
-path = "{b}"
+path = '{b}'
 min_slots = 2
 "#,
             a = project_a.display(),
@@ -5515,15 +5634,18 @@ min_slots = 2
         let real = dir.path().join("real");
         fs::create_dir_all(&real).unwrap();
         let alias = dir.path().join("alias");
+        #[cfg(unix)]
         symlink(&real, &alias).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(&real, &alias).unwrap();
 
         let content = format!(
             r#"
 [projects.one]
-path = "{real}"
+path = '{real}'
 
 [projects.two]
-path = "{alias}"
+path = '{alias}'
 "#,
             real = real.display(),
             alias = alias.display()
@@ -5571,7 +5693,7 @@ path = "<<PLACEHOLDER: path>>"
         let content = format!(
             r#"
 [projects.one]
-path = "{path}"
+path = '{path}'
 "#,
             path = file_path.display()
         );
@@ -5602,11 +5724,11 @@ path = "<<PLACEHOLDER: absolute path to the project root>>"
         let content = format!(
             r#"
 [projects.one]
-path = "{a}"
+path = '{a}'
 short = "exam"
 
 [projects.two]
-path = "{b}"
+path = '{b}'
 short = "exam"
 "#,
             a = a.display(),
@@ -5790,6 +5912,8 @@ allowlist = "security/.gitleaks.toml"
 
     #[test]
     fn quota_backup_accounts_defaults_to_the_seats_kind_in_declaration_order() {
+        let load_config_str =
+            |text: &str, path: &Path| super::load_config_str(&native_fixture(text), path);
         let dir = tempdir().unwrap();
         let config_path = dir.path().join("config.toml");
         let account = |name: &str, kind: &str, var: &str, extra: &str| {
@@ -5883,7 +6007,7 @@ allowlist = "security/.gitleaks.toml"
         let content = format!(
             r#"
 [projects.a]
-path = "{a}"
+path = '{a}'
 
 [activity]
 pairs = {{ a = ["ghost"] }}
@@ -5905,7 +6029,7 @@ pairs = {{ a = ["ghost"] }}
         let a = dir.path().join("a");
         fs::create_dir_all(&a).unwrap();
         let content = format!(
-            "[projects.multiverse]\npath = \"{hub}\"\n\n[projects.a]\npath = \"{a}\"\n",
+            "[projects.multiverse]\npath = '{hub}'\n\n[projects.a]\npath = '{a}'\n",
             hub = hub.display(),
             a = a.display()
         );
@@ -5933,7 +6057,7 @@ pairs = {{ a = ["ghost"] }}
             let root = dir.path().join(name);
             fs::create_dir_all(&root).unwrap();
             content.push_str(&format!(
-                "[projects.{name}]\npath = \"{}\"\n\n",
+                "[projects.{name}]\npath = '{}'\n\n",
                 root.display()
             ));
         }
@@ -5964,7 +6088,7 @@ pairs = {{ a = ["ghost"] }}
         let mut content = String::new();
         for (name, root) in &roots {
             content.push_str(&format!(
-                "[projects.{name}]\npath = \"{}\"\n\n",
+                "[projects.{name}]\npath = '{}'\n\n",
                 root.display()
             ));
         }
@@ -6090,7 +6214,7 @@ pairs = {{ a = ["ghost"] }}
         let content = format!(
             r#"
 [projects.one]
-path = "{path}"
+path = '{path}'
 "#,
             path = not_cloned.display()
         );
@@ -6109,10 +6233,10 @@ path = "{path}"
         let content = format!(
             r#"
 [projects.one]
-path = "{path}"
+path = '{path}'
 
 [projects.two]
-path = "{path}"
+path = '{path}'
 "#,
             path = not_cloned.display()
         );
@@ -6164,7 +6288,7 @@ path = "{path}"
         let a = dir.path().join("a");
         fs::create_dir_all(&a).unwrap();
         let content = format!(
-            "[projects.multiverse]\n\n[projects.a]\npath = \"{a}\"\n",
+            "[projects.multiverse]\n\n[projects.a]\npath = '{a}'\n",
             a = a.display()
         );
         let config_path = dir.path().join("config.toml");
@@ -6334,7 +6458,7 @@ claude = "<<PLACEHOLDER: x>>"
 grok = "<<PLACEHOLDER: x>>"
 
 [projects.example]
-path = "{path}"
+path = '{path}'
 [projects.example.chains]
 scout = ["claude-personal"]
 "#,
@@ -6365,7 +6489,7 @@ config_dir_var = "CLAUDE_CONFIG_DIR"
 config_dir = "<<PLACEHOLDER: x>>"
 
 [projects.example]
-path = "{path}"
+path = '{path}'
 [projects.example.chains]
 scout = ["claude-personal"]
 "#,
@@ -6382,7 +6506,10 @@ scout = ["claude-personal"]
     /// Two projects, `alpha` and `bravo`, each with its own roster.toml,
     /// loaded as one config.
     fn load_two_rosters(alpha: &str, bravo: &str) -> Result<Config, ConfigError> {
+        #[cfg(unix)]
         let dir = mv_core::test_support::private_tempdir();
+        #[cfg(windows)]
+        let dir = tempdir().unwrap();
         let mut content = String::from(
             r#"
 [accounts.codex-seat]
@@ -6602,7 +6729,7 @@ claude = ""
         let content = format!(
             r#"
 [projects.example]
-path = "{path}"
+path = '{path}'
 [projects.example.chains]
 scout = []
 "#,
@@ -6799,6 +6926,8 @@ mod heavy_tests {
 
     #[test]
     fn lane_remote_defaults_overrides_and_invalid_values() {
+        let load_config_str =
+            |text: &str, path: &Path| super::load_config_str(&native_fixture(text), path);
         let parse = |s: &str| load_config_str(s, Path::new("config.toml")).unwrap();
         assert_eq!(parse("").heavy.lane_remote, LaneRemote::Allow);
         for (raw, policy) in [("allow", LaneRemote::Allow), ("refuse", LaneRemote::Refuse)] {
@@ -6829,6 +6958,8 @@ mod heavy_tests {
 
     #[test]
     fn heavy_defaults_and_operator_settings() {
+        let load_config_str =
+            |text: &str, path: &Path| super::load_config_str(&native_fixture(text), path);
         let parse = |s: &str| load_config_str(s, Path::new("config.toml")).unwrap();
         assert_eq!(parse("").heavy, Heavy::default());
         let config = parse("[heavy]\nlocal_slots = 0\nbuild_host = 'build-alias'\ndefault_wait = '1h30m'\nhost_lock = '/isolated/host.lock'\n");
@@ -7081,6 +7212,8 @@ mod heavy_tests {
 
     #[test]
     fn previous_names_parses_resolves_and_rejects_collisions() {
+        let load_config_str =
+            |text: &str, path: &Path| super::load_config_str(&native_fixture(text), path);
         let toml = r#"
 [projects.beta]
 path = "/tmp/beta"
@@ -7183,6 +7316,8 @@ previous_names = ["alpha", "alpha-v0"]
 
     #[test]
     fn docker_context_block_and_comments_survive_toml_edit_writers_byte_identical() {
+        let load_config_str =
+            |text: &str, path: &Path| super::load_config_str(&native_fixture(text), path);
         // Revert-mutation: have any toml_edit writer rewrite or drop lines in an untouched block (e.g. [accounts.claude-personal], [docker], or max_concurrent) -> byte-identical span assertion fails.
         let top_block = "\
 # Top comment
@@ -7298,11 +7433,11 @@ config_dir_var = "CODEX_HOME"
 config_dir = "<<PLACEHOLDER: y>>"
 
 [projects.alpha]
-path = "{a}"
+path = '{a}'
 {project_keys}
 
 [projects.beta]
-path = "{b}"
+path = '{b}'
 {extra}
 "#,
             a = a.display(),
@@ -7546,7 +7681,7 @@ config_dir_var = "CODEX_HOME"
 config_dir = "<<PLACEHOLDER: x>>"
 
 [projects.alpha]
-path = "{project}"
+path = '{project}'
 {project_keys}
 "#,
             project = project.display(),
@@ -7661,6 +7796,8 @@ mod heavy_suite_tests {
 
     #[test]
     fn suite_state_dir_is_optional_but_must_be_absolute_without_parent_components() {
+        let load_config_str =
+            |text: &str, path: &Path| super::load_config_str(&native_fixture(text), path);
         let path = Path::new("/isolated/config.toml");
         assert!(load_config_str("", path)
             .unwrap()
@@ -7671,7 +7808,11 @@ mod heavy_suite_tests {
             load_config_str("[heavy]\nsuite_state_dir = '/isolated/state'\n", path).unwrap();
         assert_eq!(
             config.heavy.suite_state_dir.as_deref(),
-            Some(Path::new("/isolated/state"))
+            Some(Path::new(if cfg!(windows) {
+                "C:/isolated/state"
+            } else {
+                "/isolated/state"
+            }))
         );
         for value in ["relative", "/isolated/../state", ""] {
             let text = format!("[heavy]\nsuite_state_dir = {value:?}\n");
@@ -7684,6 +7825,8 @@ mod heavy_suite_tests {
 
     #[test]
     fn registered_suites_are_opt_in_and_name_existing_projects() {
+        let load_config_str =
+            |text: &str, path: &Path| super::load_config_str(&native_fixture(text), path);
         let path = Path::new("config.toml");
         assert!(load_config_str("", path).unwrap().heavy.suites.is_empty());
         let config = load_config_str("[projects.demo]\npath = '/isolated/demo'\n[heavy.suites.demo]\nscript = '.multiverse/suite.sh'\n", path).unwrap();
@@ -7698,6 +7841,8 @@ mod heavy_suite_tests {
 
     #[test]
     fn suite_paths_must_stay_relative_beneath_the_main_root() {
+        let load_config_str =
+            |text: &str, path: &Path| super::load_config_str(&native_fixture(text), path);
         for script in [
             "''",
             "'/absolute'",
@@ -7711,6 +7856,191 @@ mod heavy_suite_tests {
                 load_config_str(&content, Path::new("config.toml")).is_err(),
                 "{script}"
             );
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn set_fixture_acl(path: &Path, sddl: &str) {
+    // Fixed script, with paths and descriptors supplied as data. Stored ACLs
+    // are inspected by mv-core; access probes alone lie on elevated runners.
+    let script = r#"$ErrorActionPreference='Stop'; $u=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; $a=New-Object System.Security.AccessControl.FileSecurity; $a.SetSecurityDescriptorSddlForm($env:MV_TEST_SDDL.Replace('@USER@',$u)); [System.IO.File]::SetAccessControl($env:MV_TEST_FILE,$a)"#;
+    let output = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("MV_TEST_FILE", path)
+        .env("MV_TEST_SDDL", sddl)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "setting fixture ACL failed: {output:?}"
+    );
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    /// Fails if an ASCII case alias, a symlink or a hard link splits fleet state.
+    /// The open identities are compared, not the strings or their case folds.
+    #[test]
+    fn aliases_share_the_default_by_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let default = dir.path().join("Config.toml");
+        fs::write(&default, "config").unwrap();
+        let other_dir = dir.path().join("alias");
+        fs::create_dir(&other_dir).unwrap();
+        let hard = other_dir.join("hard.toml");
+        fs::hard_link(&default, &hard).unwrap();
+        let link = other_dir.join("link.toml");
+        std::os::windows::fs::symlink_file(&default, &link).unwrap();
+        let case = dir.path().join("CONFIG.TOML");
+        for alias in [&hard, &link, &case] {
+            assert!(same_file(alias, &default).unwrap());
+            assert_eq!(config_state_dir(alias, &default, None), dir.path());
+        }
+        let different = other_dir.join("different.toml");
+        fs::write(&different, "config").unwrap();
+        assert!(!same_file(&different, &default).unwrap());
+    }
+
+    /// Fails if an open/query failure is called a different file and selects
+    /// the alias's parent. Sharing conflicts apply even to administrators.
+    #[test]
+    fn an_identity_error_is_never_a_different_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "config").unwrap();
+        let _held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        assert!(same_file(&path, &path).is_err());
+        assert!(std::panic::catch_unwind(|| config_state_dir(&path, &path, None)).is_err());
+    }
+
+    /// Fails if native rooted paths are confused with fully qualified paths,
+    /// either separator fails, or `..` pops a drive prefix.
+    #[test]
+    fn native_absolute_paths_and_tilde_separators_are_distinct() {
+        for path in [
+            r"C:\Users\example",
+            "C:/Profiles/example",
+            r"\\server\share\example",
+        ] {
+            assert!(usable_home(Path::new(path)), "{path}");
+            validate_absolute_usable_string("test", "path", path).unwrap();
+        }
+        for path in [
+            "",
+            "/c/Profiles/example",
+            r"\Users\example",
+            "C:relative",
+            "relative",
+            "~/config",
+        ] {
+            assert!(!usable_home(Path::new(path)), "{path}");
+            assert!(
+                validate_absolute_usable_string("test", "path", path).is_err(),
+                "{path}"
+            );
+        }
+        let home = Path::new(r"C:\Users\example");
+        assert_eq!(
+            expand_user(Path::new(r"~\config.toml"), home),
+            home.join("config.toml")
+        );
+        assert_eq!(
+            expand_user(Path::new("~/config.toml"), home),
+            home.join("config.toml")
+        );
+        assert_eq!(
+            normalize_lexically(Path::new(r"C:\a\..\..")),
+            PathBuf::from(r"C:\")
+        );
+    }
+
+    /// Fails if config loading reads credential bytes, accepts a public/null
+    /// DACL, follows a credential symlink, or skips a stored ACL check.
+    #[test]
+    fn auth_file_requires_a_private_owned_handle_without_reading_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token");
+        mv_core::atomic::create_owner_read_write_only(&path, b"\xffcredential-canary").unwrap();
+        let text = format!("kind='http-json'\nurl='https://example.invalid/capacity'\nauth_file='{}'\n[map]\npct_left='/left'\nscale='percent'\n", path.display());
+        let parse = || {
+            let table: Table = text.parse().unwrap();
+            parse_usage_provider(&Value::Table(table), "accounts.sample")
+        };
+        assert!(!format!("{:?}", parse().unwrap()).contains("credential-canary"));
+        for acl in [
+            "O:@USER@D:P(A;;FA;;;@USER@)(A;;FR;;;WD)",
+            "O:@USER@D:NO_ACCESS_CONTROL",
+        ] {
+            set_fixture_acl(&path, acl);
+            assert!(parse().is_err());
+        }
+        set_fixture_acl(&path, "O:@USER@D:P(A;;FA;;;@USER@)");
+        assert!(parse().is_ok());
+        let link = dir.path().join("link");
+        std::os::windows::fs::symlink_file(&path, &link).unwrap();
+        let linked = text.replace(path.to_str().unwrap(), link.to_str().unwrap());
+        let table: Table = linked.parse().unwrap();
+        assert!(parse_usage_provider(&Value::Table(table), "accounts.sample").is_err());
+    }
+
+    /// Each invocation gets its own environment. Fails if HOME isolation stops
+    /// working or either slash-prefixed cargo sentinel reaches path resolution.
+    #[test]
+    fn home_and_sentinel_child() {
+        const CHILD: &str = "MV_CONFIG_WINDOWS_HOME_CHILD";
+        if let Ok(case) = std::env::var(CHILD) {
+            let expected = if case == "absolute" {
+                Some(PathBuf::from(std::env::var_os("HOME").unwrap()))
+            } else {
+                dirs::home_dir()
+            };
+            assert_eq!(resolve_home_dir(), expected);
+            assert!(resolve_config_path_from_env(None).is_err());
+            let override_path = Path::new("C:/isolated/config.toml");
+            assert_eq!(
+                resolve_config_path_from_env(Some(override_path)).unwrap(),
+                override_path
+            );
+            assert!(std::panic::catch_unwind(|| config_state_dir_from_env(override_path)).is_err());
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        for case in ["absolute", "git-bash", "unset", "empty"] {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "load::windows_tests::home_and_sentinel_child",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, case)
+                .env("MULTIVERSE_CONFIG", FORBIDDEN_LIVE_CONFIG_SENTINEL)
+                .env("MULTIVERSE_STATE_DIR", FORBIDDEN_LIVE_STATE_DIR_SENTINEL);
+            match case {
+                "absolute" => {
+                    command.env("HOME", home.path());
+                }
+                "git-bash" => {
+                    command.env("HOME", "/c/Profiles/example");
+                }
+                "empty" => {
+                    command.env("HOME", "");
+                }
+                "unset" => {
+                    command.env_remove("HOME");
+                }
+                _ => unreachable!(),
+            }
+            let output = command.output().unwrap();
+            assert!(output.status.success(), "{case}: {output:?}");
         }
     }
 }

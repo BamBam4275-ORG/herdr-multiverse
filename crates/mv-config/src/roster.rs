@@ -418,7 +418,7 @@ claude = "<<PLACEHOLDER: x>>"
 grok = "<<PLACEHOLDER: x>>"
 
 [projects.example]
-path = "{path}"
+path = '{path}'
 [projects.example.chains]
 critic = ["claude-work"]
 "#,
@@ -474,6 +474,49 @@ critic = ["claude-work"]
             "{error}"
         );
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(lane_setup_regenerable(dir.path()).unwrap(), ["gen/"]);
+    }
+
+    /// Windows has no Unix mode 000. A handle without read sharing makes the
+    /// same read failure deterministic even under the hosted administrator.
+    /// Fails if the optional roster's read failure is no longer `None`.
+    #[cfg(windows)]
+    #[test]
+    fn windows_an_unreadable_roster_is_none() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("roster.toml");
+        fs::write(&path, "[chains]\ncritic = ['grok-work']\n").unwrap();
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        assert!(fs::read_to_string(&path).is_err());
+        assert_eq!(load_roster(&path).unwrap(), None);
+        drop(held);
+        assert!(load_roster(&path).unwrap().is_some());
+    }
+
+    /// Fails if an unreadable declaration allows regenerable-list defaults.
+    /// Sharing denial tests this without relying on UAC or bypassable modes.
+    #[cfg(windows)]
+    #[test]
+    fn windows_an_unreadable_regenerable_list_is_an_error() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempdir().unwrap();
+        fs::create_dir(dir.path().join(".multiverse")).unwrap();
+        let path = dir.path().join(".multiverse/roster.toml");
+        fs::write(&path, "[lane_setup]\nregenerable = ['gen/']\n").unwrap();
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        assert!(fs::read_to_string(&path).is_err());
+        let error = lane_setup_regenerable(dir.path()).unwrap_err();
+        assert!(error.to_string().contains("could not read roster.toml"));
+        drop(held);
         assert_eq!(lane_setup_regenerable(dir.path()).unwrap(), ["gen/"]);
     }
 
@@ -605,7 +648,7 @@ interactive = true
 claude = "<<PLACEHOLDER: x>>"
 
 [projects.example]
-path = "{path}"
+path = '{path}'
 "#,
             path = project_root.display()
         );

@@ -180,3 +180,66 @@ fn non_directory(label: &str) -> io::Error {
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
+
+pub(super) fn require_current_user(owner: mv_win::Owner) -> io::Result<()> {
+    match owner {
+        mv_win::Owner::CurrentUser => Ok(()),
+        mv_win::Owner::Administrators | mv_win::Owner::System | mv_win::Owner::Other => {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "must be owned by the current user",
+            ))
+        }
+    }
+}
+
+pub(super) fn validate_private_file(file: &File) -> io::Result<()> {
+    let handle = file.as_handle();
+    no_reparse(handle, "private file")?;
+    if disk_kind(handle)? != DiskKind::File || link_count(handle)? != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "must be a regular single-link file",
+        ));
+    }
+    if !mv_win::volume_facts(handle)?.enforces_access_lists {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the volume does not enforce access lists",
+        ));
+    }
+    validate_private_access(mv_win::access_facts(handle)?)
+}
+
+fn validate_private_access(facts: mv_win::AccessFacts) -> io::Result<()> {
+    require_current_user(facts.owner)?;
+    if !facts.private {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "must have a protected access list granting only the current user, Administrators and SYSTEM"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Fails if a trusted system owner is accepted in place of the actual
+    /// user, or a public list passes. Synthetic facts cannot be bypassed by
+    /// the administrator token on the hosted Windows runner.
+    #[test]
+    fn private_files_require_the_user_and_a_private_list() {
+        for owner in [
+            mv_win::Owner::CurrentUser,
+            mv_win::Owner::Administrators,
+            mv_win::Owner::System,
+            mv_win::Owner::Other,
+        ] {
+            for private in [false, true] {
+                assert_eq!(
+                    validate_private_access(mv_win::AccessFacts { owner, private }).is_ok(),
+                    owner == mv_win::Owner::CurrentUser && private
+                );
+            }
+        }
+    }
+}

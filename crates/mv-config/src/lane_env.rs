@@ -1,11 +1,10 @@
 //! Validation of a project environment file, without retaining its values.
 //!
-//! The CLI opens with `O_NOFOLLOW | O_NONBLOCK` and supplies the current uid;
-//! metadata is checked on that same descriptor before reading any content.
+//! Callers open without following links or blocking on special files. Ownership
+//! and privacy are checked on that same handle before reading any content.
 
 use std::fs::File;
 use std::io::Read;
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use crate::error::ConfigError;
@@ -27,6 +26,30 @@ fn allowed_value_byte(byte: u8) -> bool {
 }
 
 fn reserved(key: &str) -> bool {
+    #[cfg(windows)]
+    let normalized = key.to_ascii_uppercase();
+    #[cfg(windows)]
+    let key = normalized.as_str();
+    #[cfg(windows)]
+    if matches!(
+        key,
+        "USERPROFILE"
+            | "HOMEDRIVE"
+            | "HOMEPATH"
+            | "APPDATA"
+            | "LOCALAPPDATA"
+            | "PROGRAMDATA"
+            | "COMSPEC"
+            | "PATHEXT"
+            | "SYSTEMROOT"
+            | "WINDIR"
+            | "TEMP"
+            | "TMP"
+            | "USERNAME"
+            | "PSMODULEPATH"
+    ) {
+        return true;
+    }
     matches!(
         key,
         "PATH"
@@ -51,8 +74,18 @@ fn reserved(key: &str) -> bool {
 /// Validate an already securely opened descriptor and return key names only.
 /// The caller must open without following a final symlink and without blocking
 /// on special files. No file contents are included in any error or return value.
-pub fn validate(path: &Path, file: File, current_uid: u32) -> Result<Vec<String>, ConfigError> {
-    read_validated(path, file, current_uid).map(|(keys, _)| keys)
+pub fn validate(
+    path: &Path,
+    file: File,
+    #[cfg(unix)] current_uid: u32,
+) -> Result<Vec<String>, ConfigError> {
+    read_validated(
+        path,
+        file,
+        #[cfg(unix)]
+        current_uid,
+    )
+    .map(|(keys, _)| keys)
 }
 
 /// [`validate`], also returning the exact bytes that passed validation so a
@@ -62,19 +95,15 @@ pub fn validate(path: &Path, file: File, current_uid: u32) -> Result<Vec<String>
 pub fn read_validated(
     path: &Path,
     file: File,
-    current_uid: u32,
+    #[cfg(unix)] current_uid: u32,
 ) -> Result<(Vec<String>, Vec<u8>), ConfigError> {
-    let fail = |reason| error(path, 1, reason);
-    let metadata = file.metadata().map_err(|_| fail("cannot read metadata"))?;
-    if !metadata.is_file() {
-        return Err(fail("must be a regular file"));
-    }
-    if metadata.uid() != current_uid {
-        return Err(fail("must be owned by the current uid"));
-    }
-    if metadata.mode() & 0o077 != 0 {
-        return Err(fail("must have no group or world permissions"));
-    }
+    let fail = |reason: &str| error(path, 1, reason);
+    mv_core::secure_open::validate_private_file(
+        &file,
+        #[cfg(unix)]
+        current_uid,
+    )
+    .map_err(|reason| fail(&reason.to_string()))?;
     let mut bytes = Vec::new();
     file.take((MAX_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
@@ -99,6 +128,11 @@ pub fn read_validated(
         let (key, value) = line
             .split_once('=')
             .ok_or_else(|| error(path, number, "expected KEY=VALUE"))?;
+        // Windows resolves environment names without regard to ASCII case.
+        #[cfg(windows)]
+        if reserved(key) {
+            return Err(error(path, number, "reserved key"));
+        }
         if !key.starts_with(|c: char| c.is_ascii_uppercase() || c == '_')
             || !key
                 .bytes()
@@ -129,11 +163,14 @@ pub fn read_validated(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
+    #[cfg(unix)]
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     const CANARY: &str = "private-canary-456";
 
+    #[cfg(unix)]
     fn check(bytes: &[u8], mode: u32, wrong_uid: bool) -> Result<Vec<String>, ConfigError> {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("lane.env");
@@ -152,6 +189,143 @@ mod tests {
             assert!(!text.contains(CANARY));
         }
         result
+    }
+
+    #[cfg(windows)]
+    fn check(bytes: &[u8], _unix_mode: u32, wrong_uid: bool) -> Result<Vec<String>, ConfigError> {
+        assert!(!wrong_uid, "Unix uid test must stay Unix-only");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lane.env");
+        mv_core::atomic::create_owner_read_write_only(&path, bytes).unwrap();
+        let result = validate(
+            &path,
+            mv_core::secure_open::open_private_regular(&path).unwrap(),
+        );
+        if let Err(ref error) = result {
+            let message = error.to_string();
+            assert!(message.contains(path.to_str().unwrap()));
+            assert!(message.contains("line "));
+            assert!(!message.contains(CANARY));
+        }
+        result
+    }
+
+    /// Fails if Windows-specific reservations or case folding leak into Unix.
+    #[cfg(unix)]
+    #[test]
+    fn unix_reservations_stay_case_sensitive() {
+        assert!(!reserved("Path"));
+        assert!(!reserved("git_dir"));
+        assert_eq!(
+            check(b"TEMP=ok\nUSERPROFILE=ok\n", 0o600, false).unwrap(),
+            ["TEMP", "USERPROFILE"]
+        );
+    }
+
+    /// Fails if Windows compares names by case, or forgets a code/path selector.
+    #[cfg(windows)]
+    #[test]
+    fn windows_reserves_mixed_case_environment_selectors() {
+        for key in [
+            "Path",
+            "home",
+            "UserProfile",
+            "HomeDrive",
+            "HomePath",
+            "AppData",
+            "LocalAppData",
+            "ProgramData",
+            "ComSpec",
+            "PathExt",
+            "SystemRoot",
+            "WinDir",
+            "Temp",
+            "Tmp",
+            "UserName",
+            "PSModulePath",
+            "git_dir",
+            "herdr_token",
+            "multiverse_token",
+            "Node_Options",
+            "ld_preload",
+            "dyld_test",
+        ] {
+            let error =
+                check(format!("OK=1\n{key}={CANARY}\n").as_bytes(), 0o600, false).unwrap_err();
+            assert!(
+                error.to_string().ends_with("line 2: reserved key"),
+                "{key}: {error}"
+            );
+        }
+        assert_eq!(
+            check(b"PATH_SUFFIX=ok\nTEMPORARY=ok\n", 0o600, false).unwrap(),
+            ["PATH_SUFFIX", "TEMPORARY"]
+        );
+    }
+
+    /// Fails if either public entrypoint skips the open-handle privacy check,
+    /// checks a replacement at `path`, or exposes file values in its error.
+    #[cfg(windows)]
+    #[test]
+    fn windows_validation_refuses_a_public_handle_even_after_its_name_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lane.env");
+        let moved = dir.path().join("moved.env");
+        mv_core::atomic::create_owner_read_write_only(
+            &path,
+            format!("TOKEN={CANARY}\n").as_bytes(),
+        )
+        .unwrap();
+        let held = File::open(&path).unwrap();
+        crate::load::set_fixture_acl(&path, "O:@USER@D:P(A;;FA;;;@USER@)(A;;FR;;;WD)");
+        std::fs::rename(&path, &moved).unwrap();
+        mv_core::atomic::create_owner_read_write_only(&path, b"TOKEN=safe\n").unwrap();
+        let error = validate(&path, held).unwrap_err().to_string();
+        assert!(error.contains("protected access list"), "{error}");
+        assert!(!error.contains(CANARY));
+        let error = read_validated(&path, File::open(&moved).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("protected access list"), "{error}");
+        assert!(!error.contains(CANARY));
+    }
+
+    /// Fails if the Windows reader skips either bound or changes CRLF bytes
+    /// into accepted shell input. The file grammar remains LF-only everywhere.
+    #[cfg(windows)]
+    #[test]
+    fn windows_enforces_limits_and_refuses_crlf() {
+        let entries: String = (0..65).map(|i| format!("KEY_{i}=x\n")).collect();
+        assert!(check(entries.as_bytes(), 0o600, false)
+            .unwrap_err()
+            .to_string()
+            .contains("line 65:"));
+        assert_eq!(
+            check(
+                &entries.as_bytes()[..entries.rfind("KEY_64=").unwrap()],
+                0o600,
+                false
+            )
+            .unwrap()
+            .len(),
+            64
+        );
+        check(
+            format!("TOKEN={}", "a".repeat(MAX_BYTES)).as_bytes(),
+            0o600,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(
+            check(
+                format!("TOKEN={}", "a".repeat(MAX_BYTES - 6)).as_bytes(),
+                0o600,
+                false
+            )
+            .unwrap(),
+            ["TOKEN"]
+        );
+        check(b"TOKEN=x\r\n", 0o600, false).unwrap_err();
     }
 
     #[test]
@@ -238,6 +412,8 @@ mod tests {
         }
     }
 
+    // Unix uid and mode bits; Windows stored-list counterparts are in mv-core.
+    #[cfg(unix)]
     #[test]
     fn rejects_permissions_owner_and_limits() {
         for mode in [0o644, 0o640, 0o620, 0o604, 0o602, 0o610, 0o601] {
@@ -280,10 +456,22 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("lane.env");
         let contents = format!("# note\nTOKEN={CANARY}\n\n");
+        #[cfg(unix)]
         fs::write(&path, &contents).unwrap();
+        #[cfg(unix)]
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        #[cfg(unix)]
         let uid = fs::metadata(&path).unwrap().uid();
-        let (keys, bytes) = read_validated(&path, File::open(&path).unwrap(), uid).unwrap();
+        #[cfg(windows)]
+        mv_core::atomic::create_owner_read_write_only(&path, contents.as_bytes()).unwrap();
+        let file = mv_core::secure_open::open_private_regular(&path).unwrap();
+        let (keys, bytes) = read_validated(
+            &path,
+            file,
+            #[cfg(unix)]
+            uid,
+        )
+        .unwrap();
         assert_eq!(keys, ["TOKEN"]);
         assert_eq!(bytes, contents.as_bytes());
     }
