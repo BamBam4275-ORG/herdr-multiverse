@@ -11,6 +11,7 @@ use mv_state::activity::HUB_PROJECT_NAME;
 use mv_state::backlog;
 
 use crate::directives::{self, content_digest, NO_DIRECTIVE_DIGEST};
+use crate::prompts::DELETE_RULE;
 
 /// The current seed filename. A project already carrying
 /// [`LEGACY_SEED_FILENAME`] is migrated onto this one the next time its
@@ -685,7 +686,8 @@ fn seed_part_digests(context: &SeedContext<'_>) -> [(SeedPart, String); 4] {
                 "multiverse",
                 &shell_word(&context.repository.to_string_lossy()),
             ),
-            SeedPart::RolePrompt => role_prompt(context).to_string(),
+            // With the delete rule, so `check` reports a seed without it.
+            SeedPart::RolePrompt => format!("{DELETE_RULE}\n\n{}", role_prompt(context)),
             SeedPart::ReviewPolicy => context.review_policy.trim().to_string(),
             SeedPart::FleetRules => format!(
                 "max_concurrent={} dispatch_min_quota_percent={} lend_interactive_to_workers={}",
@@ -833,6 +835,7 @@ fn seed_body(context: &SeedContext<'_>, command: &str) -> String {
         text.push_str(&format!("Warning: {}\n\n", cell(&warning)));
     }
     text.push_str(&upgrade_recovery_block(context.repository));
+    text.push_str(&format!("{DELETE_RULE}\n\n"));
     text.push_str("## Before you dispatch anything\n\n```sh\n");
     text.push_str(&format!("cd {repository}\n"));
     for action in [
@@ -1203,6 +1206,7 @@ fn home_seed_body(context: &HomeSeedContext<'_>, command: &str) -> String {
     if let Some(warning) = warning {
         text.push_str(&format!("Warning: {}\n\n", cell(&warning)));
     }
+    text.push_str(&format!("{DELETE_RULE}\n\n"));
     text.push_str("## Configured projects\n\n");
     if context.projects.is_empty() {
         text.push_str("No projects are configured yet.\n\n");
@@ -1637,6 +1641,28 @@ mod tests {
         assert!(!seed.contains("--role fixer"));
         assert!(!seed.contains("--role explorer"));
         assert!(!seed.contains("multiverse tasks 'demo'\nmultiverse"));
+    }
+
+    #[test]
+    fn both_seeds_carry_the_delete_rule_before_their_first_commands() {
+        let dir = TempDir::new();
+        let none: [(String, PathBuf); 0] = [];
+        for (seed, first_commands) in [
+            (
+                render_seed(&context(&dir.0)),
+                "## Before you dispatch anything",
+            ),
+            (
+                render_home_seed(&home_context(&dir.0, &none)),
+                "## Checking on projects",
+            ),
+        ] {
+            assert_eq!(seed.matches(DELETE_RULE).count(), 1, "{first_commands}");
+            assert!(
+                seed.find(DELETE_RULE).unwrap() < seed.find(first_commands).unwrap(),
+                "{first_commands}"
+            );
+        }
     }
 
     #[test]

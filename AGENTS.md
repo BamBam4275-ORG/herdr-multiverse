@@ -68,6 +68,10 @@ runtime state in `HERDR_PLUGIN_STATE_DIR`, and project history in each
 project's `.multiverse/`. Use script-derived paths for plugin executables.
 Document changes to actions, write surfaces, or lifecycle behavior and test
 them with `scripts/test_plugin.py`. Shell scripts must remain POSIX sh.
+A script deletes only a path it made itself: a `mktemp` result, with the trap
+set after the variable, or a literal name under a checked folder. Write
+`"${VAR:?}"` when the variable can be empty or comes from the caller, and
+never put a bare wildcard behind a variable.
 
 ## Commits
 
