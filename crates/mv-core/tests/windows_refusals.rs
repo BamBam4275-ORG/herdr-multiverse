@@ -1,6 +1,7 @@
 //! Windows placeholders must refuse before touching caller-owned data.
 //!
-//! `atomic::create_owner_read_write_only` works and is tested beside its code.
+//! `atomic::create_owner_read_write_only` works and is tested beside its code,
+//! and the atomic writers in `windows_atomic.rs`.
 #![cfg(windows)]
 
 use std::cell::Cell;
@@ -54,31 +55,13 @@ fn refused<T>(root: &Path, before: &[Entry], result: io::Result<T>) {
 }
 
 #[test]
-fn every_unported_filesystem_entry_point_refuses_without_changes_or_callbacks() {
+fn every_unported_filesystem_entry_point_refuses_without_changes() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     fs::write(root.join("existing"), b"keep these bytes").unwrap();
     fs::create_dir(root.join("tree")).unwrap();
     fs::write(root.join("tree/child"), b"keep this child").unwrap();
     let before = snapshot(root);
-    for path in [root.join("existing"), root.join("missing/parent/file")] {
-        refused(root, &before, atomic::write_atomic(&path, b"replace"));
-        refused(
-            root,
-            &before,
-            atomic::write_atomic_with_mode(&path, b"replace", 0o600),
-        );
-        let called = Cell::new(false);
-        refused(
-            root,
-            &before,
-            atomic::write_atomic_new(&path, |_| {
-                called.set(true);
-                Ok(())
-            }),
-        );
-        assert!(!called.get());
-    }
     for path in [root.join("tree"), root.join("missing/parent")] {
         refused(
             root,

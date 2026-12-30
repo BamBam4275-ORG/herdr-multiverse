@@ -48,7 +48,9 @@ fn invalid_name() -> io::Error {
 }
 
 #[cfg(windows)]
-pub use handles::Directory;
+pub(crate) use handles::component_units;
+#[cfg(windows)]
+pub use handles::{check_name, Directory};
 
 #[cfg(windows)]
 mod handles {
@@ -62,24 +64,47 @@ mod handles {
     use std::ptr::{null, null_mut};
     use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
     use windows_sys::Wdk::Storage::FileSystem::{
-        NtCreateFile, FILE_COMPLETE_IF_OPLOCKED, FILE_DIRECTORY_FILE, FILE_OPEN,
-        FILE_OPEN_NO_RECALL, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
+        NtCreateFile, FILE_COMPLETE_IF_OPLOCKED, FILE_CREATE, FILE_DIRECTORY_FILE,
+        FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_NO_RECALL, FILE_OPEN_REPARSE_POINT,
+        FILE_SYNCHRONOUS_IO_NONALERT, NTCREATEFILE_CREATE_DISPOSITION, NTCREATEFILE_CREATE_OPTIONS,
     };
     use windows_sys::Win32::Foundation::{
-        RtlNtStatusToDosError, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE,
+        RtlNtStatusToDosError, OBJECT_ATTRIBUTE_FLAGS, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE,
         STATUS_OPLOCK_BREAK_IN_PROGRESS, UNICODE_STRING,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        GetDriveTypeW, GetVolumeNameForVolumeMountPointW, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, READ_CONTROL, SYNCHRONIZE,
+        GetDriveTypeW, GetVolumeNameForVolumeMountPointW, DELETE, FILE_ACCESS_RIGHTS,
+        FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, READ_CONTROL,
+        SYNCHRONIZE,
     };
     use windows_sys::Win32::System::WindowsProgramming::DRIVE_REMOTE;
     use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
-    /// An existing directory held open independently of its name. This type
-    /// owns only read/traverse rights today; later mutations will need explicit
-    /// access rights, rather than reopening the directory by its old path.
+    use crate::file::{disk_kind, DiskKind};
+    use crate::private::Descriptor;
+
+    /// Refuse anything but one plain name, as every function that takes a name
+    /// below a [`Directory`] does. For a caller that has to know before it
+    /// starts something that would have to be undone.
+    pub fn check_name(name: &OsStr) -> io::Result<()> {
+        component_units(name).map(drop)
+    }
+
+    /// One checked name as UTF-16. Its length in bytes fits in a `u16`.
+    pub(crate) fn component_units(name: &OsStr) -> io::Result<Vec<u16>> {
+        let units: Vec<u16> = name.encode_wide().collect();
+        check_component(&units)?;
+        if u16::try_from(size_of_val(units.as_slice())).is_err() {
+            return Err(invalid_name());
+        }
+        Ok(units)
+    }
+
+    /// An existing directory held open independently of its name. The handle
+    /// has only read/traverse rights. Creating or renaming a file below it
+    /// needs no more: Windows checks those rights against the folder itself.
     #[derive(Debug)]
     pub struct Directory(OwnedHandle);
 
@@ -150,34 +175,64 @@ mod handles {
             self.open_child(name, false, true).map(File::from)
         }
 
+        /// Whether the entry under `name` is a folder, or `None` if there is no
+        /// such entry. A link is not followed: a junction and a link to a
+        /// folder are folders themselves, and a link to a file is not. The
+        /// answer can be out of date as soon as it is given.
+        ///
+        /// Reads attributes only, so no other program's sharing refuses it.
+        pub fn entry_is_folder(&self, name: &OsStr) -> io::Result<Option<bool>> {
+            match self.open_entry_for_query(name) {
+                Ok(entry) => Ok(Some(disk_kind(entry.as_handle())? == DiskKind::Directory)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error),
+            }
+        }
+
+        /// Open whatever has this name, a link itself included, only to ask
+        /// about it.
+        pub(crate) fn open_entry_for_query(&self, name: &OsStr) -> io::Result<OwnedHandle> {
+            self.open_entry(
+                name,
+                FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                // One name below a held folder, and the open is of a reparse
+                // point itself, so there is nothing for OBJ_DONT_REPARSE to
+                // refuse but the very entry that is asked about.
+                OBJ_CASE_INSENSITIVE,
+                FILE_OPEN,
+                FILE_OPEN_REPARSE_POINT
+                    | FILE_OPEN_NO_RECALL
+                    | FILE_COMPLETE_IF_OPLOCKED
+                    | FILE_SYNCHRONOUS_IO_NONALERT,
+                None,
+            )
+        }
+
+        /// Create a file with this owner and access list, open for reading,
+        /// writing and deleting. Any existing entry is `AlreadyExists`, and is
+        /// not followed. The caller reads back whether Windows kept the list.
+        pub(crate) fn create_file(
+            &self,
+            name: &OsStr,
+            descriptor: &Descriptor,
+        ) -> io::Result<File> {
+            self.open_entry(
+                name,
+                FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE,
+                OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+                FILE_CREATE,
+                FILE_OPEN_REPARSE_POINT | FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+                Some(descriptor),
+            )
+            .map(File::from)
+        }
+
         fn open_child(
             &self,
             name: &OsStr,
             directory: bool,
             access_list: bool,
         ) -> io::Result<OwnedHandle> {
-            let mut units: Vec<u16> = name.encode_wide().collect();
-            check_component(&units)?;
-            let length = units
-                .len()
-                .checked_mul(2)
-                .and_then(|n| u16::try_from(n).ok())
-                .ok_or_else(invalid_name)?;
-            let name = UNICODE_STRING {
-                Length: length,
-                MaximumLength: length,
-                Buffer: units.as_mut_ptr(),
-            };
-            let attributes = OBJECT_ATTRIBUTES {
-                Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
-                RootDirectory: self.0.as_raw_handle(),
-                ObjectName: &raw const name,
-                Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
-                SecurityDescriptor: null(),
-                SecurityQualityOfService: null(),
-            };
-            let mut handle = null_mut();
-            let mut status_block = IO_STATUS_BLOCK::default();
             let access = FILE_READ_ATTRIBUTES
                 | SYNCHRONIZE
                 | if directory {
@@ -191,11 +246,50 @@ mod handles {
                 | FILE_COMPLETE_IF_OPLOCKED
                 | FILE_SYNCHRONOUS_IO_NONALERT
                 | if directory { FILE_DIRECTORY_FILE } else { 0 };
+            self.open_entry(
+                name,
+                access,
+                OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+                FILE_OPEN,
+                options,
+                None,
+            )
+        }
+
+        /// The one native open. `options` must ask for synchronous IO.
+        fn open_entry(
+            &self,
+            name: &OsStr,
+            access: FILE_ACCESS_RIGHTS,
+            lookup: OBJECT_ATTRIBUTE_FLAGS,
+            disposition: NTCREATEFILE_CREATE_DISPOSITION,
+            options: NTCREATEFILE_CREATE_OPTIONS,
+            descriptor: Option<&Descriptor>,
+        ) -> io::Result<OwnedHandle> {
+            debug_assert_ne!(options & FILE_SYNCHRONOUS_IO_NONALERT, 0);
+            let mut units = component_units(name)?;
+            let length = size_of_val(units.as_slice()) as u16;
+            let name = UNICODE_STRING {
+                Length: length,
+                MaximumLength: length,
+                Buffer: units.as_mut_ptr(),
+            };
+            let attributes = OBJECT_ATTRIBUTES {
+                Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                RootDirectory: self.0.as_raw_handle(),
+                ObjectName: &raw const name,
+                Attributes: lookup,
+                SecurityDescriptor: descriptor.map_or(null(), |d| d.as_ptr().cast_const().cast()),
+                SecurityQualityOfService: null(),
+            };
+            let mut handle = null_mut();
+            let mut status_block = IO_STATUS_BLOCK::default();
             // SAFETY: the parent stays open through `self`. `name` contains
             // exactly one checked component in a live UTF-16 buffer; all
-            // pointers in `attributes` remain valid until the call returns.
-            // Both output objects are writable and live. FILE_OPEN creates
-            // nothing, and no asynchronous IO is requested.
+            // pointers in `attributes`, with the descriptor that `descriptor`
+            // keeps alive, remain valid until the call returns. Both output
+            // objects are writable and live. Every caller in this module asks
+            // for synchronous IO, so Windows keeps no pointer after return.
             let status = unsafe {
                 NtCreateFile(
                     &raw mut handle,
@@ -203,9 +297,10 @@ mod handles {
                     &raw const attributes,
                     &raw mut status_block,
                     null(),
-                    0,
+                    // Counts only for a file that this call creates.
+                    FILE_ATTRIBUTE_NORMAL,
                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                    FILE_OPEN,
+                    disposition,
                     options,
                     null(),
                     0,

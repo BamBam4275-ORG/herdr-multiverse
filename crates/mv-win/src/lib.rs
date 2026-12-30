@@ -18,6 +18,8 @@ mod open;
 mod private;
 #[cfg(windows)]
 mod process;
+#[cfg(windows)]
+mod rename;
 
 #[cfg(windows)]
 pub use file::{
@@ -25,7 +27,7 @@ pub use file::{
     volume_facts, DiskKind, FileIdentity, VolumeFacts,
 };
 #[cfg(windows)]
-pub use open::Directory;
+pub use open::{check_name, Directory};
 #[cfg(windows)]
 pub use private::{
     access_facts, create_private_dir, create_private_file, write_access_facts, AccessFacts, Owner,
@@ -33,6 +35,8 @@ pub use private::{
 };
 #[cfg(windows)]
 pub use process::JobChild;
+#[cfg(windows)]
+pub use rename::{create_unpublished_file, NameHandle};
 
 #[cfg(windows)]
 pub use lock::{

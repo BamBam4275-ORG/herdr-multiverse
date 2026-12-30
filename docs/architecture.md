@@ -73,7 +73,7 @@ remaining module-list-only stub.
 
 | Crate | Modules (`src/*.rs`) | Notes |
 |---|---|---|
-| `mv-win` | `file`, `open`, `private`, `process` | Windows only; the crate is empty elsewhere. `file` opens a file or folder for questions only, without following a final reparse point, and reports its identity, link count, reparse tag, and whether its volume enforces access lists. `open` opens one checked child name relative to a held directory handle. Its pure name tests also run off Windows. `private` creates private files and folders and reports the owner of an open one and whether it is private (see [Private files on Windows](#private-files-on-windows)). `process` starts a program inside its own job object with an explicit list of inherited handles, waits for it with a deadline, and kills the whole job |
+| `mv-win` | `file`, `lock`, `open`, `private`, `process`, `rename` | Windows only; the crate is empty elsewhere. `file` opens a file or folder for questions only, without following a final reparse point, and reports its identity, link count, reparse tag, and whether its volume enforces access lists. `open` opens one checked child name relative to a held directory handle. Its pure name tests also run off Windows. `rename` creates a private file below such a handle and gives it its name in one step (see [Atomic replacement on Windows](#atomic-replacement-on-windows)). `lock` holds the byte-range locks (see [Windows file locks](#windows-file-locks)). `private` creates private files and folders and reports the owner of an open one and whether it is private (see [Private files on Windows](#private-files-on-windows)). `process` starts a program inside its own job object with an explicit list of inherited handles, waits for it with a deadline, and kills the whole job |
 | `mv-core` | `atomic`, `crc32`, `error`, `exit`, `id`, `lock`, `proc`, `redact`, `secure_open`, `time` | Implemented |
 | `mv-config` | `edit`, `error`, `load`, `migrate`, `placeholder`, `roles`, `roster` | Implemented (including single-seat placement keys on `[projects.<name>]` and `[seats.<seat>]`, `[heavy]`, `[accounts.<name>.usage]` validation for `kind = "file" \| "command" \| "http-json"`, `auth_env`/`auth_file`, and RFC 6901 `map` pointers) |
 | `mv-herdr` | `argv`, `envelope`, `error`, `run`, `shapes`, plus `bin/fake-herdr.rs` | Implemented |
@@ -737,7 +737,7 @@ Remaining gaps: the operator must run `heavy suite-service install --yes` outsid
 
 The workspace forbids `unsafe`, and `forbid` cannot be overridden inside a crate, so `mv-win` has its own `[lints]` table. It allows `unsafe_code`, keeps every other workspace lint, and denies `unsafe_op_in_unsafe_fn` and `clippy::undocumented_unsafe_blocks`. Every public function is safe, and every `unsafe` block has a `SAFETY` comment naming what guarantees it. `scripts/ci/test_platform_gated_tests.py` checks that no other crate opts out and that the tables stay in step. The Linux clippy job sees an empty crate, so the Windows compile job runs clippy on `mv-win` for its Windows target.
 
-`mv-core` selects Unix and Windows implementations behind its `atomic`, `secure_open`, `proc`, and `test_support` modules; lock queueing, reentry, and hold timing stay shared while filesystem and lock operations are selected by platform. The Windows implementations are a staged port. `atomic::create_owner_read_write_only`, `atomic::open_owned_regular`, `secure_open::open_regular`, `proc::run_bounded` and the lock operations described below work; the other staged operations remain placeholders. Unported operations return an explicit “not supported on Windows yet” error before opening files, creating directories, publishing data, deleting entries, invoking callbacks, or starting or signalling processes. Operations that are infallible on Unix (`current_uid`, unreaped-group signals, and private temporary fixtures) are fallible on Windows, and `GroupChild::spawn_with` there requires an error type convertible from `io::Error`; pure command builders and value helpers remain available. Unix callers retain their interfaces and security behaviour. These checks do not establish Windows application support.
+`mv-core` selects Unix and Windows implementations behind its `atomic`, `secure_open`, `proc`, and `test_support` modules; lock queueing, reentry, and hold timing stay shared while filesystem and lock operations are selected by platform. The Windows implementations are a staged port. `atomic::write_atomic`, `atomic::write_atomic_with_mode`, `atomic::write_atomic_new`, `atomic::create_owner_read_write_only`, `atomic::open_owned_regular`, `secure_open::open_regular`, `proc::run_bounded` and the lock operations described below work; the other staged operations remain placeholders. Unported operations return an explicit “not supported on Windows yet” error before opening files, creating directories, publishing data, deleting entries, invoking callbacks, or starting or signalling processes. Operations that are infallible on Unix (`current_uid`, unreaped-group signals, and private temporary fixtures) are fallible on Windows, and `GroupChild::spawn_with` there requires an error type convertible from `io::Error`; pure command builders and value helpers remain available. Unix callers retain their interfaces and security behaviour. These checks do not establish Windows application support.
 
 #### Child processes on Windows
 
@@ -771,27 +771,32 @@ The Windows promise is **no reparse points of any kind**, including symlinks, ju
 
 `mv_win::Directory` accepts a single checked component for each child open. Its one name validator refuses separators, streams (`:`), control characters, wildcards, reserved device names with or without extensions, trailing dots or spaces, empty names and dot components. Pure UTF-16 tests cover these rules on every system; the production crate remains empty off Windows.
 
-`atomic::open_owned_regular` uses the same walk and inspects the final handle's owner and ACL on a volume that enforces access lists. Owners may be the current user, Administrators or SYSTEM. Only those three may have writing rights, including deletion or changing ownership or the ACL. Other principals may read or execute, as public reading is also allowed by the Unix function. Inherited ACLs are allowed here. A missing or unreadable ACL, unknown ACE, or unknown right granted to another principal is refused. This reader does not claim that the file is private, and does not change it. Atomic replacement, handle-relative creation and deletion remain unimplemented and refuse.
+`atomic::open_owned_regular` uses the same walk and inspects the final handle's owner and ACL on a volume that enforces access lists. Owners may be the current user, Administrators or SYSTEM. Only those three may have writing rights, including deletion or changing ownership or the ACL. Other principals may read or execute, as public reading is also allowed by the Unix function. Inherited ACLs are allowed here. A missing or unreadable ACL, unknown ACE, or unknown right granted to another principal is refused. This reader does not claim that the file is private, and does not change it.
 
-#### Pending Windows atomic replacement
+#### Atomic replacement on Windows
 
-`atomic::write_atomic`, `atomic::write_atomic_with_mode` and
-`atomic::write_atomic_new` still return `Unsupported` on Windows. Holding a
-`mv_win::Directory` keeps an operation attached to the opened folder when its
-path changes. It does not reserve a child name. An inspection through
-`Directory::open_file` describes the opened object; deletion is shared, so
-another writer can change that name after inspection.
+`atomic::write_atomic`, `atomic::write_atomic_with_mode` and `atomic::write_atomic_new` create a private temporary file in the target's own folder, write and flush it, and give it the target's name in one rename. A reader sees the whole old or the whole new file. An error means that nothing was published: the old file is still in place and the temporary file is removed. The one exception is an error that Windows reports although the rename happened, for example because the disk failed to write it through. The code looks for that, keeps the new file, and says in the error that it is in place.
 
-Microsoft's [FILE_RENAME_INFORMATION](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_rename_information)
-documents replacement by source handle, destination folder handle and name.
-Its extended flags do not include an expected destination identity or a
-condition that the destination is not a reparse point. A separate target
-inspection therefore does not establish that condition at publication. Before
-enabling replacement with a promise to refuse reparse targets even during a
-concurrent name change, the port needs a protocol that preserves that
-inspection through rename, or an explicit trust boundary excluding concurrent
-changes to the final entry. This is a design gap identified from the interface;
-the interleaving has not been reproduced on Windows.
+- **The rename.** `mv_win::NameHandle::rename` renames an open file by handle, with [`FILE_RENAME_POSIX_SEMANTICS`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_rename_information). There is no fallback to a weaker rename, to `ReplaceFileW`, or to a copy. A file system without it gives `Unsupported`, and the error names that file system.
+- **What is replaced.** As with a Unix rename, the entry under the target's name at that moment, a file or a link to a file. A link is never followed: what it points to stays as it is. Nobody inspects the file first, so there is no promise about which file is replaced. A read-only file is replaced too, because on Unix the mode of the old file does not matter either.
+- **Folders are refused.** A folder, a junction and a link to a folder give `IsADirectory`. Microsoft documents that a rename does not replace a folder, but not whether that holds with POSIX semantics for an empty one or a junction. `mv-core` therefore asks `mv_win::Directory::entry_is_folder` just before each attempt. What remains is the moment between that question and the rename: an **empty** folder or a junction that appears just then may be replaced. What a junction points to is not touched even then.
+- **The folder is held.** The target's folder is opened component by component through held handles, and the temporary file and the rename are relative to that handle. Replacing the folder, or one above it, with a junction redirects nothing. Every folder on the path must be a real one on a local drive. This is stricter than on Unix, which follows links there, and is the same rule as for [secure reads](#secure-reads-on-windows).
+- **Publishing only if absent.** `write_atomic_new` uses the same rename without the replace flag. Any existing entry is `AlreadyExists`: a file, a folder, a junction, and a link, dangling or not. Where Windows says "access denied" instead, the entry is looked up before the error is called that.
+- **A reader in the way.** A program that has the target open and shares deletion keeps the old file. One that does not share it blocks the rename. The rename is tried again for one second, and then the error says so. Unix has no such case.
+- **The access list.** The new file has its own private list from the moment it is created. It never takes over the list of the file it replaces, nor what the folder grants. See [Private files on Windows](#private-files-on-windows).
+- **Leftovers.** A process that is killed can leave its temporary file behind. The file is private and its name starts with `.tmp`, as on Unix.
+
+The `mode` argument means the following on Windows. A refused mode is refused before anything is created.
+
+| Mode | On Windows |
+|---|---|
+| No bit for group or others (`mode & 0o077 == 0`), such as `0600`, `0700` | Private |
+| The same without owner write, such as `0400` | Private; the read-only attribute is not set |
+| Any bit for group or others, such as `0644`, `0640`, `0755` | `Unsupported`; the error names the mode |
+
+The owner's read, write and execute bits have no meaning on Windows, nor have the set-id and sticky bits.
+
+**Durability.** The contents are flushed before the rename. The rename itself is written through on NTFS as far as Microsoft documents it: the handle that renames is opened with `FILE_FLAG_WRITE_THROUGH`, which by the [CreateFileW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew) page makes NTFS flush metadata changes such as a rename. That page does not mention POSIX semantics. A separate guarantee for a folder does not exist on Windows, so `atomic::fsync_dir` still refuses there, and the atomic writers do not call it. `atomic::write_atomic_files_nofollow` and `atomic::remove_dir_tree_nofollow` refuse as well until they are ported.
 
 #### Windows file locks
 
