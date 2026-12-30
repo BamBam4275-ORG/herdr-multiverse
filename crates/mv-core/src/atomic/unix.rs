@@ -145,8 +145,7 @@ fn write_atomic_new_with_cleanup(
 /// Setting `mode` on the open temp file before fsync and rename makes the
 /// mode part of the atomic commit: no reader ever observes the published
 /// inode with a transient `0600` mode, and a crash between rename and a
-/// follow-up `chmod` cannot leave `path` with the wrong permissions. On
-/// non-Unix targets `mode` is ignored.
+/// follow-up `chmod` cannot leave `path` with the wrong permissions.
 pub fn write_atomic_with_mode(path: &Path, contents: &[u8], mode: u32) -> io::Result<()> {
     write_atomic_with_mode_hook(path, contents, mode, |_| Ok(()))
 }
@@ -529,23 +528,10 @@ fn open_new_owner_read_write_only(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-#[cfg(not(unix))]
-fn open_new_owner_read_write_only(path: &Path) -> io::Result<File> {
-    fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-}
-
 #[cfg(unix)]
 fn set_file_mode(file: &File, mode: u32) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     file.set_permissions(fs::Permissions::from_mode(mode))
-}
-
-#[cfg(not(unix))]
-fn set_file_mode(_file: &File, _mode: u32) -> io::Result<()> {
-    Ok(())
 }
 
 #[cfg(test)]

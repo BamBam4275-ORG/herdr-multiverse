@@ -26,7 +26,9 @@ use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rustix::process::{getpgid, kill_process_group, waitid, Pid, Signal, WaitId, WaitIdOptions};
+use rustix::process::{getpgid, kill_process_group, waitid, WaitId, WaitIdOptions};
+
+pub use rustix::process::{Pid, Signal};
 
 /// The real user id of the calling process.
 pub fn current_uid() -> u32 {
@@ -567,7 +569,7 @@ pub fn clear_git_location(command: &mut Command) {
 }
 
 #[cfg(test)]
-#[path = "../../../tests/support/manifest_dir.rs"]
+#[path = "../../../../tests/support/manifest_dir.rs"]
 mod manifest_dir;
 
 #[cfg(test)]
@@ -839,7 +841,7 @@ mod tests {
         let kill_u = format!("\"{}\"", "-u");
         let mut hits = Vec::new();
         walk_rs(&crates, &mut |path, source| {
-            if path.ends_with("proc.rs") {
+            if path.ends_with("proc.rs") || path.ends_with("proc/unix.rs") {
                 return;
             }
             for (line_no, line) in source.lines().enumerate() {

@@ -101,7 +101,7 @@ mod tests {
     #[test]
     fn private_tempdirs_are_private_and_canonical_under_umask() {
         with_umasks(
-            "test_support::tests::private_tempdirs_are_private_and_canonical_under_umask",
+            "test_support::unix::tests::private_tempdirs_are_private_and_canonical_under_umask",
             || {
                 let root = private_tempdir();
                 assert_eq!(mode(root.path()), 0o700);
@@ -119,7 +119,7 @@ mod tests {
     #[test]
     fn private_dir_all_protects_new_components_under_umask() {
         with_umasks(
-            "test_support::tests::private_dir_all_protects_new_components_under_umask",
+            "test_support::unix::tests::private_dir_all_protects_new_components_under_umask",
             || {
                 let root = private_tempdir();
                 let leaf = root.path().join("one/two/three");
@@ -134,7 +134,7 @@ mod tests {
     #[test]
     fn private_dir_all_repairs_existing_leaf_under_umask() {
         with_umasks(
-            "test_support::tests::private_dir_all_repairs_existing_leaf_under_umask",
+            "test_support::unix::tests::private_dir_all_repairs_existing_leaf_under_umask",
             || {
                 let root = private_tempdir();
                 let parent = root.path().join("existing");

@@ -48,9 +48,10 @@ REPO_GUARD = "github.repository == 'BamBam4275-ORG/herdr-multiverse'"
 
 # Standard free GitHub-hosted labels. ubuntu-latest / macos-latest, plus
 # explicit versioned images such as ubuntu-24.04 and macos-14. Suffixes
-# (-large, -xlarge, -intel, -arm, windows-*) are outside this set.
+# (-large, -xlarge, -intel, -arm) are outside this set. windows-2025
+# is the explicit standard Windows image used by the mv-core refusal job.
 STANDARD_LABEL_RE = re.compile(
-    r"^(ubuntu-latest|macos-latest|ubuntu-\d+(?:\.\d+)?|macos-\d+)$",
+    r"^(ubuntu-latest|macos-latest|ubuntu-\d+(?:\.\d+)?|macos-\d+|windows-2025)$",
     re.I,
 )
 SELF_HOSTED_RE = re.compile(r"self-hosted", re.I)
@@ -312,6 +313,8 @@ class WorkflowHygieneTests(unittest.TestCase):
         self.assertIsNotNone(STANDARD_LABEL_RE.search("macos-14"))
         self.assertIsNone(STANDARD_LABEL_RE.search("ubuntu-latest-large"))
         self.assertIsNone(STANDARD_LABEL_RE.search("macos-15-intel"))
+        self.assertIsNotNone(STANDARD_LABEL_RE.search("windows-2025"))
+        self.assertIsNone(STANDARD_LABEL_RE.search("windows-2025-large"))
         self.assertIsNone(STANDARD_LABEL_RE.search("windows-latest"))
         self.assertIsNone(STANDARD_LABEL_RE.search("self-hosted"))
         self.assertIsNone(STANDARD_LABEL_RE.search("Linux"))
@@ -454,7 +457,7 @@ jobs:
             self.assertTrue(failures, (line, failures))
 
     def test_versioned_free_labels_are_accepted(self):
-        for label in ("ubuntu-24.04", "macos-14"):
+        for label in ("ubuntu-24.04", "macos-14", "windows-2025"):
             text = (
                 "on: push\njobs:\n  x:\n"
                 f"    if: {REPO_GUARD}\n"

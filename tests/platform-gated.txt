@@ -1,4 +1,30 @@
 # cfg expression(s)	file	test (includes enclosing module cfgs)
+all (test, unix)	crates/mv-core/src/lock.rs	tests::a_dead_or_stopped_waiter_holds_nobody_up
+all (test, unix)	crates/mv-core/src/lock.rs	tests::a_fair_acquire_is_reentrant_and_queues_no_ticket
+all (test, unix)	crates/mv-core/src/lock.rs	tests::a_fair_waiter_times_out_like_any_other_and_leaves_the_queue
+all (test, unix)	crates/mv-core/src/lock.rs	tests::a_killed_holder_process_releases_the_lock_to_a_new_process
+all (test, unix)	crates/mv-core/src/lock.rs	tests::a_long_hold_reports_its_phases_and_a_short_one_nothing
+all (test, unix)	crates/mv-core/src/lock.rs	tests::a_panic_while_holding_releases_the_lock_for_this_and_other_threads
+all (test, unix)	crates/mv-core/src/lock.rs	tests::a_second_acquirer_times_out_while_the_first_holds_it
+all (test, unix)	crates/mv-core/src/lock.rs	tests::a_second_process_times_out_while_another_process_holds_it
+all (test, unix)	crates/mv-core/src/lock.rs	tests::a_second_thread_blocks_until_the_first_releases
+all (test, unix)	crates/mv-core/src/lock.rs	tests::a_waiter_at_its_deadline_never_overtakes_a_live_one_ahead
+all (test, unix)	crates/mv-core/src/lock.rs	tests::acquire_with_does_not_create_missing_parents_when_opener_refuses
+all (test, unix)	crates/mv-core/src/lock.rs	tests::acquire_with_shares_reentrancy_and_contention_with_acquire
+all (test, unix)	crates/mv-core/src/lock.rs	tests::creates_a_missing_parent_directory_at_mode_0700
+all (test, unix)	crates/mv-core/src/lock.rs	tests::fair_waiters_get_the_lock_in_the_order_they_asked
+all (test, unix)	crates/mv-core/src/lock.rs	tests::only_the_outermost_timed_hold_collects_phases
+all (test, unix)	crates/mv-core/src/lock.rs	tests::reentrant_acquire_on_the_same_thread_does_not_deadlock
+all (test, unix)	crates/mv-core/src/lock.rs	tests::releasing_lets_a_later_acquirer_through
+all (test, unix)	crates/mv-core/src/lock.rs	tests::the_outermost_guard_exposes_its_file_and_a_reentrant_one_does_not
+all (test, unix) && unix	crates/mv-core/src/lock.rs	tests::a_fresh_lock_file_is_a_regular_file_at_mode_0600
+all (test, unix) && unix	crates/mv-core/src/lock.rs	tests::a_lock_path_occupied_by_a_directory_is_an_io_error_and_left_untouched
+all (test, unix) && unix	crates/mv-core/src/lock.rs	tests::a_symlinked_lock_path_is_refused_and_its_target_is_untouched
+all (test, unix) && unix	crates/mv-core/src/lock.rs	tests::an_existing_lock_file_is_tightened_to_mode_0600
+all (test, windows)	crates/mv-core/src/lock.rs	windows_tests::timing_and_empty_guard_access_do_not_touch_the_filesystem
+feature = "test-support" && unix && test	crates/mv-core/src/test_support/unix.rs	tests::private_dir_all_protects_new_components_under_umask
+feature = "test-support" && unix && test	crates/mv-core/src/test_support/unix.rs	tests::private_dir_all_repairs_existing_leaf_under_umask
+feature = "test-support" && unix && test	crates/mv-core/src/test_support/unix.rs	tests::private_tempdirs_are_private_and_canonical_under_umask
 test && not (target_os = "macos")	crates/mv-cli/src/commands/presence.rs	tests::non_macos_has_no_probe_and_always_reports_unknown
 test && target_os = "linux"	crates/mv-cli/src/commands/board_data.rs	tests::agent_list_survives_a_transient_executable_file_busy_on_the_herdr_binary
 test && target_os = "linux"	crates/mv-cli/src/commands/doctor.rs	tests::herdr_probe_survives_a_transient_executable_file_busy_on_the_herdr_binary
@@ -18,3 +44,155 @@ test && target_os = "macos"	crates/mv-engine/src/runner.rs	tests::a_sandboxed_re
 test && target_os = "macos"	crates/mv-engine/src/runner.rs	tests::a_sandboxed_reader_gains_nothing_from_a_case_variant
 test && target_os = "macos"	crates/mv-engine/src/runner.rs	tests::a_sandboxed_reader_writes_project_state_and_its_own_seat_state
 test && target_os = "macos"	crates/mv-engine/src/runner/reader_sandbox.rs	tests::a_project_on_a_case_sensitive_volume_is_refused_before_any_variant_exists
+test && unix	crates/mv-cli/src/commands/add.rs	tests::lock_config_creates_private_missing_directory
+test && unix	crates/mv-cli/src/commands/add.rs	tests::lock_config_preserves_existing_directory_mode
+test && unix	crates/mv-cli/src/commands/add.rs	tests::register_keeps_a_symlinked_config_a_symlink_and_writes_its_target
+test && unix	crates/mv-cli/src/commands/add.rs	tests::register_replaces_the_live_config_by_atomic_rename_never_in_place
+test && unix	crates/mv-cli/src/commands/board_data.rs	tests::board_watch_poll_loop_never_spawns_provider_or_writes_gauge_state
+test && unix	crates/mv-cli/src/commands/board_data.rs	tests::header_names_a_reconcile_append_this_frame_could_not_make
+test && unix	crates/mv-cli/src/commands/import_python.rs	tests::a_dangling_symlinked_destination_is_refused_not_followed
+test && unix	crates/mv-cli/src/commands/import_python.rs	tests::a_symlinked_destination_is_refused_then_replaced_not_written_through
+test && unix	crates/mv-cli/src/commands/import_python.rs	tests::a_symlinked_source_is_copied_as_its_target_bytes
+test && unix	crates/mv-cli/src/commands/import_python.rs	tests::force_replaces_by_rename_so_an_open_reader_keeps_the_old_bytes
+test && unix	crates/mv-cli/src/commands/lifecycle.rs	tests::ensure_pending_sidecar_refuses_symlink_even_when_target_is_wrapped_and_preserves_modes
+test && unix	crates/mv-cli/src/commands/lifecycle.rs	tests::symlinked_passdown_is_a_sidecar_error_without_reading_or_changing_target
+test && unix	crates/mv-cli/src/commands/migrate.rs	tests::backup_is_written_at_mode_0600_regardless_of_umask
+test && unix	crates/mv-cli/src/commands/migrate.rs	tests::backup_keeps_a_symlinked_config_a_symlink
+test && unix	crates/mv-cli/src/commands/migrate.rs	tests::backup_preserves_existing_config_directory_mode
+test && unix	crates/mv-cli/src/commands/migrate.rs	tests::migrate_file_preserves_symlink_target_directory_mode
+test && unix	crates/mv-cli/src/commands/new.rs	tests::new_preserves_existing_config_directory_mode
+test && unix	crates/mv-cli/src/commands/onboard.rs	tests::a_missing_config_is_created_from_the_example_in_a_new_private_directory
+test && unix	crates/mv-cli/src/commands/onboard.rs	tests::a_symlinked_config_stays_a_symlink_through_a_merge
+test && unix	crates/mv-cli/src/commands/onboard.rs	tests::onboard_keeps_an_existing_config_parent_at_mode_0755
+test && unix	crates/mv-cli/src/commands/onboard.rs	tests::write_config_creates_only_new_parents_at_mode_0700
+test && unix	crates/mv-cli/src/commands/status.rs	tests::next_generation_refuses_symlinked_generation_sidecar
+test && unix	crates/mv-cli/src/commands/status.rs	tests::passdown_state_refuses_a_symlink_to_a_known_value
+test && unix	crates/mv-cli/src/commands/sweep.rs	tests::a_dry_run_never_spends_a_codex_recovery_probe
+test && unix	crates/mv-cli/src/commands/sweep.rs	tests::a_tick_pass_probes_a_drained_codex_pool_once_and_refreshes_its_gauge
+test && unix	crates/mv-cli/src/commands/sweep.rs	tests::sweep_symlink_quota_park_keeps_hold_finishes_tick_and_exits_one
+test && unix	crates/mv-cli/src/commands/sweep.rs	tests::the_public_wrapper_honors_the_codex_binary_env_override
+test && unix	crates/mv-config/src/migrate.rs	tests::a_failed_later_write_restores_every_earlier_file
+test && unix	crates/mv-config/src/migrate.rs	tests::migrate_file_keeps_a_symlinked_config_a_symlink
+test && unix	crates/mv-config/src/roster.rs	tests::an_unreadable_roster_file_is_none_not_an_error
+test && unix	crates/mv-config/src/roster.rs	tests::an_unreadable_roster_is_an_error_for_the_regenerable_list
+test && unix	crates/mv-engine/src/codex_trust.rs	tests::dangling_store_symlink_is_refused_without_replacing_link
+test && unix	crates/mv-engine/src/codex_trust.rs	tests::non_regular_store_symlinks_are_refused_before_locking_or_reading
+test && unix	crates/mv-engine/src/codex_trust.rs	tests::regular_store_is_written_with_private_mode
+test && unix	crates/mv-engine/src/codex_trust.rs	tests::seat_local_fifo_is_refused_without_waiting_for_a_writer
+test && unix	crates/mv-engine/src/codex_trust.rs	tests::symlink_target_check_refuses_a_foreign_owner
+test && unix	crates/mv-engine/src/codex_trust.rs	tests::symlinked_store_drops_special_permission_bits
+test && unix	crates/mv-engine/src/codex_trust.rs	tests::symlinked_store_updates_target_and_preserves_link_and_modes
+test && unix	crates/mv-engine/src/codex_trust.rs	tests::symlinked_target_owned_by_current_user_is_accepted
+test && unix	crates/mv-engine/src/directives.rs	tests::refuses_even_dangling_or_inside_root_symlinks_and_sets_modes
+test && unix	crates/mv-engine/src/dockerreport.rs	host_tests::subprocess_probe_captures_only_fake_docker_output
+test && unix	crates/mv-engine/src/dockerreport.rs	tests::collect_with_unset_context_spawns_no_docker_and_reports_not_configured
+test && unix	crates/mv-engine/src/dockerreport.rs	tests::isolated_probe_uses_only_read_argv_and_propagates_failure
+test && unix	crates/mv-engine/src/grok_trust.rs	tests::a_held_seat_lock_excludes_the_writer_until_released
+test && unix	crates/mv-engine/src/grok_trust.rs	tests::dangling_store_symlink_is_refused_without_replacing_link
+test && unix	crates/mv-engine/src/grok_trust.rs	tests::non_regular_store_symlinks_are_refused_before_locking_or_reading
+test && unix	crates/mv-engine/src/grok_trust.rs	tests::regular_store_is_written_with_private_mode
+test && unix	crates/mv-engine/src/grok_trust.rs	tests::seat_local_fifo_is_refused_without_waiting_for_a_writer
+test && unix	crates/mv-engine/src/grok_trust.rs	tests::symlink_target_check_refuses_a_foreign_owner
+test && unix	crates/mv-engine/src/grok_trust.rs	tests::symlinked_store_drops_special_permission_bits
+test && unix	crates/mv-engine/src/grok_trust.rs	tests::symlinked_store_updates_target_and_preserves_link_and_modes
+test && unix	crates/mv-engine/src/grok_trust.rs	tests::symlinked_target_owned_by_current_user_is_accepted
+test && unix	crates/mv-engine/src/hostdisk.rs	tests::df_subprocess_is_always_an_explicit_fake
+test && unix	crates/mv-engine/src/hostsleep.rs	tests::isolated_probe_runs_only_the_injected_binary_and_propagates_failure
+test && unix	crates/mv-engine/src/limits.rs	tests::codex_probe_tests::a_chatty_probe_is_not_blocked_on_its_own_output
+test && unix	crates/mv-engine/src/limits.rs	tests::codex_probe_tests::a_drained_pool_is_probed_and_its_gauge_refreshed
+test && unix	crates/mv-engine/src/limits.rs	tests::codex_probe_tests::a_healthy_gauge_above_the_floor_is_never_probed
+test && unix	crates/mv-engine/src/limits.rs	tests::codex_probe_tests::a_hung_probe_is_killed_with_everything_it_started
+test && unix	crates/mv-engine/src/limits.rs	tests::codex_probe_tests::a_non_codex_or_non_chatgpt_seat_is_never_probed
+test && unix	crates/mv-engine/src/limits.rs	tests::codex_probe_tests::a_seat_that_launches_by_command_is_never_probed
+test && unix	crates/mv-engine/src/limits.rs	tests::codex_probe_tests::a_second_probe_inside_the_interval_is_a_no_op
+test && unix	crates/mv-engine/src/limits.rs	tests::codex_probe_tests::a_zero_dispatch_min_quota_percent_disables_probing
+test && unix	crates/mv-engine/src/limits.rs	tests::codex_probe_tests::grok_seat_gauge_respects_newer_evidence_and_preserves_last_probe_at
+test && unix	crates/mv-engine/src/limits.rs	tests::codex_probe_tests::no_gauge_reading_at_all_is_never_probed
+test && unix	crates/mv-engine/src/limits.rs	tests::sweep_tick_gauge_tests::a_failed_or_empty_read_yields_no_gauge
+test && unix	crates/mv-engine/src/limits.rs	tests::sweep_tick_gauge_tests::a_kind_with_no_gauge_reader_is_never_read
+test && unix	crates/mv-engine/src/limits.rs	tests::sweep_tick_gauge_tests::a_readable_pane_with_a_known_gauge_shape_is_read_and_parsed
+test && unix	crates/mv-engine/src/limits.rs	tests::sweep_tick_gauge_tests::a_readable_pane_with_no_gauge_line_yields_none
+test && unix	crates/mv-engine/src/usage.rs	tests::refresh_configured_usage_providers_dedupes_pools_skips_builtins_and_maps_last_error
+test && unix	crates/mv-engine/src/usage.rs	tests::run_grok_usage_command_succeeds_and_enforces_timeout
+test && unix	crates/mv-engine/src/usage.rs	tests::usage_provider_fetch_does_not_block_concurrent_gauge_writer
+test && unix	crates/mv-state/src/activity.rs	tests::a_handle_waiting_on_the_lock_when_its_root_moves_refuses_after_waking
+test && unix	crates/mv-state/src/activity.rs	tests::an_activity_write_corrects_an_existing_loosely_permissioned_state_dir_to_0700
+test && unix	crates/mv-state/src/activity.rs	tests::append_line_creates_routing_log_at_mode_0600_under_umask_000
+test && unix	crates/mv-state/src/activity.rs	tests::concurrent_reply_losing_lock_file_creation_race_gets_ask_not_found_not_enoent
+test && unix	crates/mv-state/src/activity.rs	tests::hub_activity_log_uses_mail_subdir_and_chmods_only_mail_dir
+test && unix	crates/mv-state/src/activity.rs	tests::hub_activity_reader_errors_loudly_on_tombstone_without_mail_dir
+test && unix	crates/mv-state/src/activity.rs	tests::verified_lock_open_refuses_symlinks_and_propagates_genuine_enoent
+test && unix	crates/mv-state/src/breaker_store.rs	tests::reentrant_store_lock_does_not_follow_a_replaced_symlink
+test && unix	crates/mv-state/src/lifecycle.rs	tests::a_lifecycle_lock_path_occupied_by_a_directory_maps_to_io_and_is_untouched
+test && unix	crates/mv-state/src/lifecycle.rs	tests::lock_pid_is_written_through_the_held_descriptor_not_the_path
+test && unix	crates/mv-state/src/lifecycle.rs	tests::manifest_is_written_at_mode_0600_inside_mode_0700_dir
+test && unix	crates/mv-state/src/lifecycle.rs	tests::symlink_alias_to_same_state_dir_matches_while_symlinked_manifest_is_refused
+test && unix	crates/mv-state/src/mail.rs	tests::append_event_creates_the_events_file_at_mode_0600_under_umask_000
+test && unix	crates/mv-state/src/notify.rs	tests::claim_preserves_a_dangling_pid_claim_and_occupied_suffix
+test && unix	crates/mv-state/src/tasks.rs	tests::nested_result_symlinks_are_ignored_in_lane_and_main_checkout
+test && unix	crates/mv-state/src/tasks.rs	tests::sweep_ignores_nested_status_symlink_outside_the_task_directory
+test && unix	crates/mv-state/src/tasks.rs	tests::sweep_ignores_nested_status_symlink_to_another_tasks_done_status
+test && unix	crates/mv-state/src/tasks.rs	tests::sweep_lock_acquire_writes_its_marker_to_a_0600_file_and_releases_on_drop
+test && unix	crates/mv-state/src/tasks.rs	tests::sweep_lock_path_occupied_by_a_directory_is_an_io_error_and_left_untouched
+test && unix	crates/mv-state/src/tasks.rs	tests::sweep_lock_refuses_a_symlinked_lock_path_and_leaves_its_target_untouched
+test && unix	crates/mv-state/src/worktrees.rs	tests::utf8_path_refuses_a_non_utf8_lane_path
+unix	crates/mv-cli/tests/cli_workflows.rs	doctor_reports_plugin_config_dir_failure_separately_from_version
+unix	crates/mv-cli/tests/new_path_spelling.rs	new_symlink_to_registered_project_takes_already_registered_path
+unix && test	crates/mv-core/src/atomic/unix.rs	tests::create_owner_read_write_only_refuses_an_existing_path
+unix && test	crates/mv-core/src/atomic/unix.rs	tests::creates_the_file_with_the_given_contents
+unix && test	crates/mv-core/src/atomic/unix.rs	tests::fsync_dir_succeeds_on_an_existing_directory
+unix && test	crates/mv-core/src/atomic/unix.rs	tests::migration_target_requires_a_regular_file_and_matching_owner
+unix && test	crates/mv-core/src/atomic/unix.rs	tests::nofollow_batch_creates_and_regenerates_with_modes_and_no_temps
+unix && test	crates/mv-core/src/atomic/unix.rs	tests::nofollow_batch_failure_on_a_later_file_keeps_earlier_publications_and_no_temp
+unix && test	crates/mv-core/src/atomic/unix.rs	tests::nofollow_batch_refuses_a_symlink_at_every_intermediate_component
+unix && test	crates/mv-core/src/atomic/unix.rs	tests::nofollow_batch_refuses_directory_swaps_without_redirecting_writes
+unix && test	crates/mv-core/src/atomic/unix.rs	tests::nofollow_batch_refuses_relative_paths_and_escaping_names
+unix && test	crates/mv-core/src/atomic/unix.rs	tests::nofollow_batch_refuses_symlinks_in_any_component
+unix && test	crates/mv-core/src/atomic/unix.rs	tests::nofollow_batch_replaces_file_symlink_without_touching_target
+unix && test	crates/mv-core/src/atomic/unix.rs	tests::nofollow_batch_swap_mid_batch_refuses_with_partial_publication_in_the_original
+unix && test	crates/mv-core/src/atomic/unix.rs	tests::nofollow_cleanup_trims_empty_parents_but_keeps_root_and_neighbors
+unix && test	crates/mv-core/src/atomic/unix.rs	tests::rejects_a_path_with_no_parent
+unix && test	crates/mv-core/src/atomic/unix.rs	tests::replaces_existing_contents_wholesale_with_no_leftover_temp_file
+unix && test	crates/mv-core/src/atomic/unix.rs	tests::write_atomic_directory_fsync_failure_is_reported_after_a_whole_publish
+unix && test	crates/mv-core/src/atomic/unix.rs	tests::write_atomic_new_does_not_fall_back_for_other_rename_errors
+unix && test	crates/mv-core/src/atomic/unix.rs	tests::write_atomic_new_failures_leave_absent_or_complete_destination
+unix && test	crates/mv-core/src/atomic/unix.rs	tests::write_atomic_new_fallback_refuses_existing_entries_without_temps
+unix && test	crates/mv-core/src/atomic/unix.rs	tests::write_atomic_new_falls_back_when_rename_is_unsupported
+unix && test	crates/mv-core/src/atomic/unix.rs	tests::write_atomic_new_publishes_complete_private_file_without_temps
+unix && test	crates/mv-core/src/atomic/unix.rs	tests::write_atomic_new_refuses_existing_entries_without_temps
+unix && test	crates/mv-core/src/atomic/unix.rs	tests::write_atomic_new_reports_unsupported_publish_with_path
+unix && test	crates/mv-core/src/atomic/unix.rs	tests::write_atomic_new_retries_unlink_and_keeps_publication_on_cleanup_failure
+unix && test	crates/mv-core/src/atomic/unix.rs	tests::write_atomic_with_mode_rejects_a_path_with_no_parent
+unix && test	crates/mv-core/src/proc/unix.rs	tests::capture_first_flags_dropped_bytes
+unix && test	crates/mv-core/src/proc/unix.rs	tests::capture_last_keeps_exactly_the_newest_bytes_across_many_reads
+unix && test	crates/mv-core/src/proc/unix.rs	tests::crates_never_invoke_pkill_killall_or_raw_bin_kill_outside_this_module
+unix && test	crates/mv-core/src/proc/unix.rs	tests::git_calls_that_grow_with_the_project_get_a_longer_deadline
+unix && test	crates/mv-core/src/proc/unix.rs	tests::git_command_drops_every_inherited_repository_location
+unix && test	crates/mv-core/src/proc/unix.rs	tests::has_exited_reports_an_exit_without_reaping_the_child
+unix && test	crates/mv-core/src/proc/unix.rs	tests::kill_own_group_kills_a_process_group_we_created
+unix && test	crates/mv-core/src/proc/unix.rs	tests::kill_own_group_pid_refuses_a_pid_that_does_not_fit_in_i32
+unix && test	crates/mv-core/src/proc/unix.rs	tests::kill_own_group_pid_refuses_pid_0_and_pid_1
+unix && test	crates/mv-core/src/proc/unix.rs	tests::kill_own_group_refuses_a_non_group_leader
+unix && test	crates/mv-core/src/proc/unix.rs	tests::kill_own_group_refuses_an_already_reaped_child
+unix && test	crates/mv-core/src/proc/unix.rs	tests::run_bounded_captures_both_streams_the_status_and_stdin
+unix && test	crates/mv-core/src/proc/unix.rs	tests::run_bounded_feeds_and_drains_more_than_a_pipe_buffer
+unix && test	crates/mv-core/src/proc/unix.rs	tests::run_bounded_kills_the_whole_group_of_a_child_past_its_deadline
+unix && test	crates/mv-core/src/proc/unix.rs	tests::run_bounded_lets_a_child_clean_up_on_term_before_the_kill
+unix && test	crates/mv-core/src/proc/unix.rs	tests::run_bounded_stops_a_leftover_descendant_that_holds_the_pipes
+unix && test	crates/mv-core/src/secure_open/unix.rs	tests::a_missing_path_reads_as_not_found
+unix && test	crates/mv-core/src/secure_open/unix.rs	tests::reads_a_plain_file_through_the_openat_chain
+unix && test	crates/mv-core/src/secure_open/unix.rs	tests::refuses_a_directory_in_place_of_a_regular_file
+unix && test	crates/mv-core/src/secure_open/unix.rs	tests::refuses_a_fifo_without_waiting_for_a_writer
+unix && test	crates/mv-core/src/secure_open/unix.rs	tests::refuses_a_hard_linked_file
+unix && test	crates/mv-core/src/secure_open/unix.rs	tests::refuses_a_symlinked_final_component_not_followed
+unix && test	crates/mv-core/src/secure_open/unix.rs	tests::refuses_a_symlinked_intermediate_directory_not_followed
+unix && test && unix	crates/mv-core/src/atomic/unix.rs	tests::create_owner_read_write_only_refuses_a_symlink
+unix && test && unix	crates/mv-core/src/atomic/unix.rs	tests::create_owner_read_write_only_writes_contents_at_mode_0600
+unix && test && unix	crates/mv-core/src/atomic/unix.rs	tests::write_atomic_failures_up_to_the_rename_keep_the_old_file_and_no_temp
+unix && test && unix	crates/mv-core/src/atomic/unix.rs	tests::write_atomic_onto_a_directory_fails_the_rename_and_leaves_it_and_no_temp
+unix && test && unix	crates/mv-core/src/atomic/unix.rs	tests::write_atomic_with_mode_sets_mode_before_persist
+unix && test && unix	crates/mv-core/src/atomic/unix.rs	tests::writes_the_file_at_mode_0600
+windows	crates/mv-core/tests/windows_refusals.rs	every_filesystem_entry_point_refuses_without_changes_or_callbacks
+windows	crates/mv-core/tests/windows_refusals.rs	process_entry_points_refuse_before_spawning_or_invoking_callbacks
+windows && test	crates/mv-core/src/proc/windows.rs	tests::child_entry_points_refuse_without_signalling_or_reaping
+windows && test	crates/mv-core/src/proc/windows.rs	tests::refusal_child
