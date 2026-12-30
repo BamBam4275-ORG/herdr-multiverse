@@ -3219,7 +3219,9 @@ starts with `reason: <tag>`. The same tag is the routing-log `reason=`
 field (`failed_to_start_reason`):
 
 - `needs-attention` — a parked dialog or menu other than a still-up
-  trust dialog
+  trust dialog, or text already in the input box, so the brief was held
+  back (see [Input line check](#input-line-check)); that is not a prompt
+  for a human to answer
 - `needs-attention:trust-dialog` — a trust dialog (evidence is written;
   the task is not recorded `failed-to-start` while the dialog is still
   up)
