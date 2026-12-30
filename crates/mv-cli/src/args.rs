@@ -305,6 +305,10 @@ pub fn command() -> Command {
             Command::new("worktrees").about("Inspect, prune, rescue, restore, or merge task worktrees")
                 .arg(positional("path", true, "Project path"))
                 .arg(flag("prune", "Prune eligible worktrees").conflicts_with("rescue"))
+                // Named one by one: clap drops an unmet `requires` when the
+                // required option conflicts with one that is present, so
+                // `--rescue --lane X` would otherwise rescue every lane.
+                .arg(repeat("lane", "TASK_ID", "With --prune, look at only this lane (repeatable); every guard still applies, and an id with no worktree here removes nothing").requires("prune").conflicts_with_all(["rescue", "restore", "merge"]))
                 .arg(flag("rescue", "Rescue worktrees").conflicts_with("prune"))
                 .arg(flag("force", "Override permitted prune guards"))
                 .arg(yes()).arg(dry_run()).arg(flag("deep", "Inspect deeper worktree history"))
@@ -1372,6 +1376,15 @@ mod tests {
             "--restore",
             "lane",
         ],
+        &[
+            "worktrees",
+            "project",
+            "--prune",
+            "--lane",
+            "one",
+            "--lane",
+            "two",
+        ],
         &["worktrees", "project", "--rescue"],
         &[
             "check",
@@ -1997,6 +2010,26 @@ mod tests {
         command()
             .try_get_matches_from(std::iter::once("multiverse").chain(argv.iter().copied()))
             .expect_err("expected a usage error")
+    }
+
+    /// `--lane` narrows `--prune` and nothing else. Fails when `requires` is
+    /// dropped (the first case parses) or one of the conflicts is (that mode
+    /// then runs over the whole project and ignores the name).
+    #[test]
+    fn worktrees_lane_is_a_usage_error_without_prune() {
+        for mode in [
+            &[][..],
+            &["--rescue"],
+            &["--restore", "other"],
+            &["--merge", "other"],
+            &["--prune", "--restore", "other"],
+        ] {
+            let mut argv = vec!["worktrees", "project", "--lane", "one"];
+            argv.extend_from_slice(mode);
+            assert_eq!(parse_err(&argv).exit_code(), 2, "{mode:?}");
+        }
+        let error = parse_err(&["worktrees", "project", "--lane", "one"]);
+        assert!(error.to_string().contains("--prune"), "{error}");
     }
 
     #[test]

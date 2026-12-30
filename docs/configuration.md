@@ -2469,6 +2469,22 @@ If a cache cannot be removed, prune prints a warning naming the copy and
 the cache stays with it. Copies made by an earlier version keep their
 caches until `--deep` removes the whole copy.
 
+`--prune --lane <task-id>` (repeatable) looks at only the named lanes. Every
+guard still applies: a lane that is unmerged, dirty or occupied is kept with
+the same reason, and the exit code is still 0. If one id has no worktree
+here, prune names it, removes nothing and exits 1. Steps that cover the whole
+project do not run:
+
+- **`--deep`:** only the named lanes' copies are considered, by the rules
+  above. Old task files, scratch and failed-to-start evidence stay, also
+  those of the named lanes. A copy of a lane that is already gone needs a
+  `--prune --deep` without `--lane`, since its id has no worktree to name.
+- **Orphaned branches and orphaned build-dirs:** not looked at. A named
+  lane's own branch and build-dir are handled as in any prune.
+- **Folder-trust entries:** none is removed. Prune prints `trust entry of
+  <lane> stays in <store> until a --prune without --lane` for each one a
+  removed lane leaves behind.
+
 ## Merge commit, fast-forward, and the merged-tip ref
 
 `worktrees --merge` lands a lane with a subject that names only the

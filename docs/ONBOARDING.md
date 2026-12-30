@@ -581,7 +581,7 @@ crates/mv-config/src/load.rs (Account.model, role models) -->
 | `multiverse down` / `multiverse up` | `down` halts dispatch, asks each Nexus to wrap up, then closes its workspace; `up` reopens them and clears the halt | Before leaving the fleet idle, and when coming back |
 | `multiverse upgrade-prep` / `multiverse down --for-upgrade` | Halts dispatch first, wraps open Nexus sessions hub-last with a live progress view, rescues lane artifacts before closing (keeping conflicts/busy workspaces open), writes the upgrade-resume manifest, and prints `Safe to shut down / upgrade now` only when every project completes | Before a host or binary upgrade |
 | `multiverse stop [<project>...] --force` | Closes project sessions even when an agent is not idle or done | A plain `stop` refused because an agent was still busy |
-| `multiverse worktrees <path> --prune [--dry-run]` | Reclaims, archives or removes finished lanes and branches | `check --verbose` reports prunable lanes |
+| `multiverse worktrees <path> --prune [--lane <task-id>...] [--dry-run]` | Reclaims, archives or removes finished lanes and branches; `--lane` limits it to the named lanes | `check --verbose` reports prunable lanes |
 | `multiverse status --json` / `--write` | Prints schema v1 fleet status JSON (`--json`) or atomically writes `$HERDR_PLUGIN_STATE_DIR/status/status.json` (`--write`, mode `0600`). Plain `status` prints each project's seat, queue, and Critic review mode | Feeding widgets or scripts (`blocked[]`, `fleet.grants`, `fleet.heavy_slots`, seats, projects) |
 | `multiverse heavy run -- <command>...` / `multiverse heavy status` | Runs a heavy command once it holds the FIFO slot set by [`[heavy]`](configuration.md#heavy-heavy-job-slots); `status` shows holders and waiters | Before a build or test suite that should not overlap another on the same host |
 | `multiverse grant <project> [--lanes N] [--seat S] [--for 2h] [--role R] [--reason TEXT] [--card CARD_ID] [--brief PATH]` | Reserves fleet lanes for a project and notifies its Nexus (`--list`, `--revoke`, `--notify`) | Giving one project temporary capacity past `max_concurrent` / `max_slots` |
@@ -629,7 +629,9 @@ project is not open, `multiverse start <project>` settles it too. See
 Finished lanes keep their worktree and branch until you reclaim them.
 Nothing removes them automatically. `multiverse worktrees <path> --prune
 --dry-run` lists what would be reclaimed, archived or removed; run it
-again without `--dry-run` to do it.
+again without `--dry-run` to do it. When one finished lane must stay, name
+the others: `--prune --lane <task-id>`, once per lane. The same guards apply,
+and a wrong id removes nothing.
 
 When prune records a merged lane's result from its terminal status file,
 it reclaims that lane's branch in the same pass. A separate reconcile or

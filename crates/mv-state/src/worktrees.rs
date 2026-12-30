@@ -3326,6 +3326,26 @@ impl Worktrees {
         Ok(lanes)
     }
 
+    /// The lanes in [`Self::lanes`] that `names` asks for, each once. One
+    /// error names every entry with no worktree here, so a caller that asks
+    /// before it changes anything never acts on part of a wrong list.
+    pub fn named_lanes(&self, names: &[String]) -> Result<Vec<Lane>> {
+        let mut lanes = self.lanes()?;
+        let unknown: Vec<String> = names
+            .iter()
+            .filter(|name| !lanes.iter().any(|lane| lane.task == **name))
+            .map(|name| format!("{name:?}"))
+            .collect();
+        if !unknown.is_empty() {
+            return Err(WorktreeError::Refused(format!(
+                "no worktree here for {}; nothing was removed",
+                unknown.join(", ")
+            )));
+        }
+        lanes.retain(|lane| names.contains(&lane.task));
+        Ok(lanes)
+    }
+
     fn registrations(&self) -> Result<BTreeMap<PathBuf, String>> {
         self.registrations_within(proc::LONG_GIT_TIMEOUT)
     }
@@ -3938,6 +3958,32 @@ impl Worktrees {
         free_caches: bool,
         regenerable: &[String],
     ) -> Result<Vec<PruneOutcome>> {
+        self.prune_only(
+            None,
+            observer,
+            force,
+            dry_run,
+            allow_ignored,
+            free_caches,
+            regenerable,
+        )
+    }
+
+    /// [`Self::prune_with_ignored`] over the lanes `only` names, or over
+    /// every lane for `None`. A name is no authorization: a named lane passes
+    /// the same guards as in a full pass. A name with no worktree here is
+    /// [`Self::named_lanes`]' error, before anything is changed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prune_only(
+        &self,
+        only: Option<&[String]>,
+        observer: &mut impl LaneObserver,
+        force: bool,
+        dry_run: bool,
+        allow_ignored: bool,
+        free_caches: bool,
+        regenerable: &[String],
+    ) -> Result<Vec<PruneOutcome>> {
         // The one switch every cache free below reads: a real removal
         // never implies permission to delete a build cache on its own.
         let measure_only = dry_run || !free_caches;
@@ -3947,8 +3993,9 @@ impl Worktrees {
         } else {
             Some(lock(&self.project)?)
         };
+        let named = only.map(|names| self.named_lanes(names)).transpose()?;
         if !dry_run {
-            self.restore_unfinishable_pending_archives()?;
+            self.restore_unfinishable_pending_archives(only)?;
         }
         // Resolved once per call, not once per lane: every lane this pass
         // touches shares the same shared build root and the same main
@@ -3991,7 +4038,11 @@ impl Worktrees {
                 build_dir: build_dir.path,
             }
         };
-        for lane in self.lanes()? {
+        let lanes = match named {
+            Some(named) => named,
+            None => self.lanes()?,
+        };
+        for lane in lanes {
             // Card `20261219-b-5f2825`: an earlier lane's removal may have
             // recorded a result (`record_prune_in`) after
             // `recorded_outcomes` was read, and an assessment's recorded
@@ -4633,6 +4684,17 @@ impl Worktrees {
     /// dropped a copy's regenerable caches (`drop_quarantined_caches`), so
     /// both rules here are about everything else.
     pub fn prune_quarantine(&self, dry_run: bool) -> Result<Vec<QuarantineOutcome>> {
+        self.prune_quarantine_only(None, dry_run)
+    }
+
+    /// [`Self::prune_quarantine`] over the copies of the lanes `only` names,
+    /// or over every copy for `None`. A copy of any other lane is neither
+    /// read nor returned.
+    pub fn prune_quarantine_only(
+        &self,
+        only: Option<&[String]>,
+        dry_run: bool,
+    ) -> Result<Vec<QuarantineOutcome>> {
         let _lock = if dry_run {
             None
         } else {
@@ -4662,6 +4724,9 @@ impl Worktrees {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned();
+            if only.is_some_and(|tasks| !tasks.iter().any(|task| is_quarantine_of(&name, task))) {
+                continue;
+            }
             let bytes = deep_prune_size(&path);
             let reason = if quarantine_is_redundant(&path, &project_state)? {
                 Some(QuarantineReason::Redundant)
@@ -5231,9 +5296,12 @@ impl Worktrees {
     /// crash left pending gets it back before that lane is judged, rather
     /// than reading as branchless. Archives that can be finished, and any
     /// failure here, are left to [`Self::prune_orphans`], which reports
-    /// them.
-    fn restore_unfinishable_pending_archives(&self) -> Result<()> {
+    /// them. `only` leaves every lane it does not name alone.
+    fn restore_unfinishable_pending_archives(&self, only: Option<&[String]>) -> Result<()> {
         for (task, tip) in self.pending_archives()? {
+            if only.is_some_and(|names| !names.contains(&task)) {
+                continue;
+            }
             if matches!(
                 self.pending_archive_step(&task, &tip),
                 Ok(PendingArchiveStep::RestoreBranch)
@@ -7503,6 +7571,17 @@ fn nonce() -> String {
         "{nanos}-{}",
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     )
+}
+
+/// Whether the quarantine copy `name` is one `remove_lane` made of `task`:
+/// `<task>-` and a [`nonce`], two numbers. A longer task id that starts with
+/// `<task>-` is another lane.
+fn is_quarantine_of(name: &str, task: &str) -> bool {
+    let number = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    name.strip_prefix(task)
+        .and_then(|rest| rest.strip_prefix('-'))
+        .and_then(|nonce| nonce.split_once('-'))
+        .is_some_and(|(nanos, next)| number(nanos) && number(next))
 }
 
 /// Every path a rescue would consider under a state directory: `None` for a
