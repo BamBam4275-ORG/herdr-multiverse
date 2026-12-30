@@ -241,11 +241,15 @@ mod handles {
                     FILE_READ_DATA
                 }
                 | if access_list { READ_CONTROL } else { 0 };
+            // Windows takes only a few options together with FILE_DIRECTORY_FILE,
+            // and answers ERROR_INVALID_PARAMETER to FILE_OPEN_NO_RECALL.
             let options = FILE_OPEN_REPARSE_POINT
-                | FILE_OPEN_NO_RECALL
-                | FILE_COMPLETE_IF_OPLOCKED
                 | FILE_SYNCHRONOUS_IO_NONALERT
-                | if directory { FILE_DIRECTORY_FILE } else { 0 };
+                | if directory {
+                    FILE_DIRECTORY_FILE
+                } else {
+                    FILE_OPEN_NO_RECALL | FILE_COMPLETE_IF_OPLOCKED
+                };
             self.open_entry(
                 name,
                 access,
